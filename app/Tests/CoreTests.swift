@@ -1841,8 +1841,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         appR.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: true)
         appR.dashFrame(#"{"kind":"delta","seq":5,"rev":5,"base_seq":4,"ts":11}"#, server: true)
         let secondServerProc = appR.dashStream.dashProc
-        _ = spin(until: { oldServerExited.v })
-        let serverReplacedClean = serverStarts == 2 && secondServerProc !== firstServerProc && secondServerProc?.isRunning == true
+        let oldServerDone = spin(until: { oldServerExited.v })
+        let serverReplacedClean = oldServerDone && serverStarts == 2 && secondServerProc !== firstServerProc && secondServerProc?.isRunning == true
             && ((try? (secondServerProc?.standardInput as? Pipe)?.fileHandleForWriting.write(contentsOf: Data("\n".utf8))) != nil)
 
         appR.dashStream.streamLocalDash()
@@ -1850,8 +1850,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         appR.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: false)
         appR.dashFrame(#"{"kind":"delta","seq":5,"rev":5,"base_seq":4,"ts":11}"#, server: false)
         let secondLocalProc = appR.dashStream.localDashProc
-        _ = spin(until: { oldLocalExited.v })
-        let localReplacedClean = localStarts == 2 && secondLocalProc !== firstLocalProc && appR.dashStream.localDashProc === secondLocalProc
+        let oldLocalDone = spin(until: { oldLocalExited.v })
+        let localReplacedClean = oldLocalDone && localStarts == 2 && secondLocalProc !== firstLocalProc && appR.dashStream.localDashProc === secondLocalProc
             && secondLocalProc?.isRunning == true
             && ((try? (secondLocalProc?.standardInput as? Pipe)?.fileHandleForWriting.write(contentsOf: Data("\n".utf8))) != nil)
         appR.dashStream.stopAll(); sshOverride = savedSshB
@@ -1863,7 +1863,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         )
         check("stream: a frame survives a title escape before it and repairs only lone surrogates while keeping valid pairs and literal backslashes",
               DashboardStreamCoordinator.frameText("\u{1b}]0;host\u{07}{\"seq\":1}") == "{\"seq\":1}"
-              && DashboardStreamCoordinator.frameText("{ \"seq\": 1 }") == "{ \"seq\": 1 }"
+              && DashboardStreamCoordinator.frameText("{devbox}{\"kind\":\"full\",\"seq\":1}") == "{\"kind\":\"full\",\"seq\":1}"
+              && DashboardStreamCoordinator.frameText("{devbox}") == nil
               && DashboardStreamCoordinator.frameText("Welcome to devbox") == nil
               && mixedFrame?["goal"] as? String == "ship \u{fffd} now"
               && mixedFrame?["low"] as? String == "bad \u{fffd} end"
@@ -1941,36 +1942,40 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             outboxC.questions = []; outboxC.setSeen(50, testH)
             let (p1, pipe1) = startRealTail()
             let replayedBoth = spin(until: { startLine.v == "#start 0 2" && outboxC.seen(testH) == 2 && outboxC.waiting.map(\.key) == ["rb1", "rb2"] })
-            try appendLine(#"{"text":"Third?","key":"rb3"}"#)
-            let gotThird = spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.contains { $0.key == "rb3" } })
-            stopTail(p1, pipe1)
+            let gotThird: Bool = try { defer { stopTail(p1, pipe1) }
+                try appendLine(#"{"text":"Third?","key":"rb3"}"#)
+                return spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.contains { $0.key == "rb3" } })
+            }()
 
             // 2. Rebuilt empty host (seen=50, file has 0 lines): resets seen to 0 and receives next append
             try "".write(to: boxURL, atomically: true, encoding: .utf8)
             outboxC.questions = []; outboxC.setSeen(50, testH)
             let (p2, pipe2) = startRealTail()
             let resetEmpty = spin(until: { startLine.v == "#start 0 0" && outboxC.seen(testH) == 0 })
-            try appendLine(#"{"text":"After empty?","key":"rb4"}"#)
-            let gotAfterEmpty = spin(until: { outboxC.seen(testH) == 1 && outboxC.waiting.map(\.key) == ["rb4"] })
-            stopTail(p2, pipe2)
+            let gotAfterEmpty: Bool = try { defer { stopTail(p2, pipe2) }
+                try appendLine(#"{"text":"After empty?","key":"rb4"}"#)
+                return spin(until: { outboxC.seen(testH) == 1 && outboxC.waiting.map(\.key) == ["rb4"] })
+            }()
 
             // 3. Unchanged outbox (seen=2, file has 2 lines): skips existing 2 and delivers only newly appended 3rd
             try (#"{"text":"Old1?","key":"old1"}"# + "\n" + #"{"text":"Old2?","key":"old2"}"# + "\n").write(to: boxURL, atomically: true, encoding: .utf8)
             outboxC.questions = []; outboxC.setSeen(2, testH)
             let (p3, pipe3) = startRealTail()
             let startedSame = spin(until: { startLine.v == "#start 2 2" })
-            try appendLine(#"{"text":"New3?","key":"new3"}"#)
-            let gotOnlyNew = spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["new3"] })
-            stopTail(p3, pipe3)
+            let gotOnlyNew: Bool = try { defer { stopTail(p3, pipe3) }
+                try appendLine(#"{"text":"New3?","key":"new3"}"#)
+                return spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["new3"] })
+            }()
 
             // 4. First run (seen=-1, file has 2 lines): starts at end, skips existing 2, delivers newly appended 3rd
             try (#"{"text":"Init1?","key":"init1"}"# + "\n" + #"{"text":"Init2?","key":"init2"}"# + "\n").write(to: boxURL, atomically: true, encoding: .utf8)
             outboxC.questions = []; ud.removeObject(forKey: "seen-\(hostNorm(testH))")
             let (p4, pipe4) = startRealTail()
             let startedFresh = spin(until: { startLine.v == "#start 2 2" && outboxC.seen(testH) == 2 })
-            try appendLine(#"{"text":"Fresh3?","key":"fresh3"}"#)
-            let gotOnlyFresh = spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["fresh3"] })
-            stopTail(p4, pipe4)
+            let gotOnlyFresh: Bool = try { defer { stopTail(p4, pipe4) }
+                try appendLine(#"{"text":"Fresh3?","key":"fresh3"}"#)
+                return spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["fresh3"] })
+            }()
 
             check("core: tailOutbox resets to 0 on a shorter or empty replacement outbox and skips seen lines when unchanged or fresh",
                   replayedBoth && gotThird && resetEmpty && gotAfterEmpty && startedSame && gotOnlyNew && startedFresh && gotOnlyFresh)

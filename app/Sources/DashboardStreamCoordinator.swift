@@ -316,7 +316,7 @@ final class DashboardStreamCoordinator {
 
     /// A frame without what a startup file on the host printed before it on the same line (a title escape has no newline).
     static func frameText(_ l: String) -> String? {
-        if l.hasPrefix("{") { return l }
+        if l.hasPrefix("{\"") { return l }
         return l.range(of: "{\"").map { String(l[$0.lowerBound...]) }
     }
 
