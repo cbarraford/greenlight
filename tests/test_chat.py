@@ -5749,10 +5749,11 @@ def test_status_reply_survives_unrelated_stage_move_and_logs_exact_expiry_reason
     assert "mr-1" in captured[0]["text"] and "head commit changed" in captured[0]["text"] and "composed" in captured[0]["text"]
 
 
-def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine"):
+def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdin=True, message="tell fix-login to rebase"):
     """One real turn against a fake CLI: `script` is its body, `text` its prompt. Returns the events and how often it ran."""
     binary = tmp_path / engine
-    binary.write_text("#!/usr/bin/env python3\nimport json, os, sys\nif '--help' in sys.argv:\n    sys.exit()\ntext = sys.stdin.read()\n"
+    stdin_line = "text = sys.stdin.read()\n" if read_stdin else "text = ''\n"
+    binary.write_text("#!/usr/bin/env python3\nimport json, os, sys\nif '--help' in sys.argv:\n    sys.exit()\n" + stdin_line +
                       f"with open({str(binary)!r} + '.runs', 'a') as log:\n    log.write('run ')\n"
                       "resumed = '--resume' in sys.argv or 'resume' in sys.argv\n"
                       "def emit(**d):\n    print(json.dumps(d), flush=True)\n" + script)
@@ -5765,7 +5766,7 @@ def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine"):
     monkeypatch.setattr(chat._cc_warm, "enabled", lambda *a, **k: False)
     if session:
         chat.session(engine, session)
-    chat.turn("tell fix-login to rebase", engine, None, fallbacks=[])
+    chat.turn(message, engine, None, fallbacks=[])
     return events, len((tmp_path / f"{engine}.runs").read_text().split())
 
 
@@ -5773,9 +5774,11 @@ LOST = "No conversation found with session ID: mine"
 
 
 @pytest.mark.parametrize(("engine", "gone", "answer"), [
-    ("claude", f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\n    sys.exit({LOST!r})",
+    ("claude", f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\n    sys.exit(1)",
      "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
     ("codex", "sys.exit('Error: thread/resume: thread/resume failed: no rollout found for thread id mine (code -32600)')",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
+    ("codex", "emit(type='error', message='thread/resume failed: no rollout found for thread id mine (code -32600)')\n    sys.exit(1)",
      "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
 ])
 def test_a_session_the_cli_lost_starts_a_new_one(tmp_path, monkeypatch, engine, gone, answer):
@@ -5784,19 +5787,43 @@ def test_a_session_the_cli_lost_starts_a_new_one(tmp_path, monkeypatch, engine, 
     assert events[-1]["ok"] and events[-1]["text"] == "Told it." and chat.session(engine) == "new", events
 
 
-@pytest.mark.parametrize("did", [
-    "emit(type='system', subtype='init', session_id='mine')",
-    "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+def test_claude_error_result_uses_errors_list_without_stderr(tmp_path, monkeypatch):
+    events, runs = cli_turn(
+        tmp_path, monkeypatch, "claude",
+        "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['bad config'])\nsys.exit(1)\n",
+    )
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == "bad config", events
+
+
+@pytest.mark.parametrize(("did", "tail", "expect"), [
+    ("emit(type='system', subtype='init', session_id='mine')",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+     f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\nsys.exit(1)", LOST),
+    ("emit(type='system', subtype='init', session_id='mine')",
+     "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['No conversation found with session ID: other'])\nsys.exit(1)",
+     "session ID: other"),
 ])
-def test_a_reply_cut_off_partway_never_runs_twice(tmp_path, monkeypatch, did):
-    events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"{did}\nsys.exit('API Error: Connection closed mid-response')\n")
-    assert runs == 1 and not events[-1]["ok"] and "Connection closed" in events[-1]["text"], events
+def test_a_reply_cut_off_partway_never_runs_twice(tmp_path, monkeypatch, did, tail, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"{did}\n{tail}\n")
+    assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"], events
     assert chat.session("claude") == "mine"
 
 
-def test_a_cli_that_only_prints_words_fails_with_them(tmp_path, monkeypatch):
-    events, _ = cli_turn(tmp_path, monkeypatch, "claude", "print('Please update Claude Code to continue')\n", session=None)
-    assert not events[-1]["ok"] and events[-1]["text"] == "Please update Claude Code to continue", events
+@pytest.mark.parametrize(("session", "read_stdin", "message", "body", "expect"), [
+    (None, True, "tell fix-login to rebase", "print('Please update Claude Code to continue')\n", "Please update Claude Code to continue"),
+    ("mine", False, "x" * 200_000, "print('Please update Claude Code to continue', flush=True)\n", "Please update Claude Code to continue"),
+    ("mine", True, "hi", "print('DeprecationWarning', file=sys.stderr)\nprint('Please update Claude Code to continue')\n", "Please update Claude Code to continue"),
+    ("mine", True, "hi", "print(json.dumps('Please update Claude Code to continue'))\n", "Please update Claude Code to continue"),
+])
+def test_a_cli_that_only_prints_words_fails_with_them(tmp_path, monkeypatch, session, read_stdin, message, body, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", body, session=session, read_stdin=read_stdin, message=message)
+    assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"], events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+    if session:
+        assert chat.session("claude") == session
 
 
 def test_a_cli_that_isnt_installed_is_named(tmp_path, monkeypatch):
@@ -5815,11 +5842,24 @@ def test_an_approved_command_with_odd_bytes_or_its_own_signal_is_not_a_stop(tmp_
     monkeypatch.setattr(chat, "emit", lambda **e: None)
     rc, out = chat.run_approved(r"printf 'caf\351 done'")
     assert rc == 0 and out == "caf\ufffd done"
-    rc, out = chat.run_approved("echo before; kill -9 $$")
-    assert rc == -9 and "before" in out
+    for sig, expect_rc in (("KILL", -9), ("TERM", -15), ("HUP", -1)):
+        rc, out = chat.run_approved(f"echo before; kill -{sig} $$")
+        assert rc == expect_rc and "before" in out, (sig, rc, out)
 
 
 def test_standing_instructions_in_another_encoding_still_reach_the_chat(tmp_path, monkeypatch):
     monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
     (tmp_path / "instructions.md").write_bytes(b"Always say caf\xe9.")
     assert "Always say caf\ufffd." in chat._turn_prompt(None)
+    (tmp_path / "instructions.md").write_bytes("Always say café.".encode("utf-16"))
+    prompt = chat._turn_prompt(None)
+    assert "Always say café." in prompt and "\x00" not in prompt
+    events, runs = cli_turn(
+        tmp_path, monkeypatch, "claude",
+        "emit(type='result', result='ok', is_error=False, session_id='new')\n",
+        session=None,
+    )
+    assert runs == 1 and events[-1]["ok"] and events[-1]["text"] == "ok", events
+    (tmp_path / "instructions.md").write_bytes("Always say hi.".encode("utf-16-le"))
+    prompt = chat._turn_prompt(None)
+    assert "Always say hi." in prompt and "\x00" not in prompt

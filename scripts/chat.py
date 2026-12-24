@@ -1372,7 +1372,7 @@ def _spawn_run_proc(cmd, env=None):
         with contextlib.suppress(OSError):
             os.remove(PIDFILE)
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, errors="replace", cwd=DIR, start_new_session=True,
+                             text=True, encoding="utf-8", errors="replace", cwd=DIR, start_new_session=True,
                              **({"env": env} if env else {}))
         birth = auto.process_start(p.pid)
         if not birth:
@@ -1534,6 +1534,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
             state["plain"] = (state["plain"] + line)[-2000:]  # words instead of events: often why it can't run
             continue
         if not isinstance(d, dict):
+            state["plain"] = (state["plain"] + line)[-2000:]
             continue
         wpid = d.get("_warm_pid")
         if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
@@ -1565,16 +1566,18 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     if not done and p.returncode in (-15, 143):  # SIGTERM from `chat.py stop`
         return sid, "Stopped"
     if not done and not state.get("heard"):
-        cli_error = cli_error or str(state.get("plain") or "").strip()
+        plain = str(state.get("plain") or "").strip()
+        cli_error = "\n".join(filter(None, (cli_error, plain)))
     norm.unfinished = bool(not done and norm.images and not p.returncode)
     if not done and harness.fallback_reason(cli_error):  # some harnesses omit the final event or exit 0 after a provider error
+        return sid, cli_error
+    if not done and not p.returncode and not state.get("heard") and cli_error:
+        norm.plain_exit = True
         return sid, cli_error
     if not done and not p.returncode and state.get("input_closed"):
         return sid, "model closed its input before reading the prompt"
     if norm.unfinished:
         return sid, cli_error or attach.IMAGE_ERROR
-    if not done and not p.returncode and not state.get("heard") and cli_error:
-        return sid, cli_error
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
         if sid:
             session(engine, sid)
@@ -1949,7 +1952,7 @@ def run_approved(cmd):
             os.killpg(p.pid, signal.SIGTERM)
 
     old = _install_run_signals(_kill)
-    timed_out = False
+    timed_out = stopped = False
     try:
         try:
             out, errs = p.communicate(input="", timeout=RUN_TIMEOUT)
@@ -1960,14 +1963,17 @@ def run_approved(cmd):
     except (OSError, ValueError, subprocess.SubprocessError):
         out, errs = "", ""
     finally:
+        with scope_lock():
+            rec = pid_record()
+            stopped = not scope_current_unlocked() or not (rec and rec["pid"] == p.pid and rec["birth"] == birth)
         _cleanup_run_proc(p, birth, old, _kill)
     rc = p.returncode
     text = _cap_output((out or "") + (("\n" if out else "") + errs if errs else ""))
     if timed_out:
         text += f"\n(timed out after {RUN_TIMEOUT}s)"
-    diag.event("chat_approval_run", ok=rc == 0 and not timed_out, rc=rc if isinstance(rc, int) else None, secs=round(time.monotonic() - t0, 2))
-    emit(e="step_done", id=sid, ok=rc == 0 and not timed_out, out=short(text or f"exit {rc}", 120))
-    return (None if rc is None or (rc in (-signal.SIGTERM, -signal.SIGHUP) and not timed_out) else rc), text
+    diag.event("chat_approval_run", ok=rc == 0 and not timed_out and not stopped, rc=rc if isinstance(rc, int) else None, secs=round(time.monotonic() - t0, 2))
+    emit(e="step_done", id=sid, ok=rc == 0 and not timed_out and not stopped, out=short(text or f"exit {rc}", 120))
+    return (None if rc is None or stopped else rc), text
 
 
 def _run_approved(execs, text, reservation, always=False):
@@ -2573,7 +2579,10 @@ class _ChatRequest:
 
 
 # Claude and Codex, when the session they're asked to resume is gone.
-LOST_SESSION_RE = re.compile(r"No conversation found with session ID|no rollout found for thread id", re.I)
+LOST_SESSION_RES = {
+    "claude": re.compile(r"No conversation found with session ID:\s*(\S+)", re.I),
+    "codex": re.compile(r"no rollout found for thread id[:\s]+(\S+)", re.I),
+}
 
 
 @dataclass(repr=False)
@@ -2588,15 +2597,24 @@ class _ChatAttempt:
     start_failed: bool = False
 
 
+def _turn_progressed(norm):
+    """Whether the attempt already emitted assistant text or tool activity."""
+    return bool(norm.acted or norm.text or norm.chars or norm.cmds or norm.running or norm.shells)
+
+
 def _session_lost(result, sid):
     """Whether the CLI couldn't resume conversation `sid`. One that named it had resumed it, whatever broke
     later: a new session would forget the conversation and could do the work twice."""
-    if not result.err or result.err in ("Stopped", "another turn running", "retry"):
+    if not result.err or result.err in ("Stopped", "another turn running", "retry",
+                                        "model closed its input before reading the prompt"):
         return False
     text = _attempt_err_text(result.err, result.norm)
-    if LOST_SESSION_RE.search(text):  # Claude names the session it was asked for, in a final event
+    if harness.fallback_reason(text):
+        return False
+    rx = LOST_SESSION_RES.get(result.engine)
+    if not _turn_progressed(result.norm) and rx and any(m.group(1).strip(".,;:'\"()[]{}") == sid for m in rx.finditer(text)):
         return True
-    return result.err != "model failed" and result.new_sid != sid and not harness.fallback_reason(text)
+    return not result.norm.plain_exit and result.err != "model failed" and result.new_sid != sid
 
 
 def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
@@ -2625,10 +2643,12 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
             new_sid, err = run(cmd, engine, payload, norm, check=first and not request.compact, guard=request.guard, defer_done=True)
         except (ValueError, OSError) as exc:
             seen_forget()
-            missing = isinstance(exc, FileNotFoundError)
+            missing = False
             said = str(exc)
-            if isinstance(exc, FileNotFoundError) and exc.filename not in (None, DIR):
-                said = f"{engine} isn't installed where Greenlight runs, or isn't on its PATH."
+            if isinstance(exc, FileNotFoundError):
+                missing = True
+                if exc.filename not in (None, DIR):
+                    said = f"{engine} isn't installed where Greenlight runs, or isn't on its PATH."
             return _ChatAttempt(engine, norm, seen, err=said, missing_bin=missing,
                                 unusable=isinstance(exc, ValueError), start_failed=True)
         return _ChatAttempt(engine, norm, seen, new_sid, err)
@@ -2802,14 +2822,30 @@ def _store_turn_files(files, reservation):
         raise _TurnRejected(f"The attached files couldn't be saved where greenlight runs ({exc.strerror or exc}).") from exc
 
 
+def _read_text_lossy(path):
+    """Read a user-edited text file in UTF-8, UTF-16/32 (with BOM), or another encoding, without NUL bytes."""
+    with open(path, "rb") as rf:
+        raw = rf.read()
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        text = raw.decode("utf-32", errors="replace")
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="replace")
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+    return text.replace("\x00", "")
+
+
 def _turn_prompt(name):
     prompt = PROMPT
     if name and name.lower() != "greenlight":
         prompt += f" The user has named you {name} in the app; answer to that name."
     rules = os.path.expanduser(os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "instructions.md"))
     # A change in Settings takes effect on the next turn.
-    with contextlib.suppress(FileNotFoundError), open(rules, errors="replace") as rf:
-        prompt += "\n\nThe user's standing instructions, which override the defaults above:\n" + rf.read().strip()
+    with contextlib.suppress(FileNotFoundError):
+        prompt += "\n\nThe user's standing instructions, which override the defaults above:\n" + _read_text_lossy(rules).strip()
     return prompt
 
 

@@ -231,6 +231,8 @@ class Norm:
         self.images: list[str] = []
         self.stored: list[dict[str, Any]] = []  # the files this message attached, its images among them
         self.unfinished = False  # an image turn's CLI exited cleanly with no final event
+        self.plain_exit = False  # exited 0 after printing only plain words (no JSON events)
+        self.acted = False  # emitted assistant text, tool steps, plan, or background shells
         self.pending_done: dict[str, Any] | None = None
         self.image_marker = ""
         self.image_refused = False  # the reply held the marker, in any of its messages
@@ -304,6 +306,8 @@ class Norm:
         out = []
         for e in evs:
             out.append(e)
+            if e["e"] in ("step", "step_done", "text", "bg", "plan"):
+                self.acted = True
             if e["e"] == "step":
                 self.running.append((e["id"], e["title"]))
             elif e["e"] == "step_done":
@@ -401,7 +405,7 @@ class Norm:
         raw_denials = d.get("permission_denials")
         self.denials = raw_denials if isinstance(raw_denials, list) else []
         errors = d.get("errors") if d.get("is_error") else None  # one that never started has no result, only these
-        said = "\n".join(x for x in errors if isinstance(x, str)) if isinstance(errors, list) else ""
+        said = "\n".join(x for x in errors if isinstance(x, str) and x.strip()) if isinstance(errors, list) else ""
         return [{"e": "done", "ok": not d.get("is_error"), "text": d.get("result") or said or self.text,
                  "context": self.context, "window": self.window, "ms": d.get("duration_ms")}]
 
