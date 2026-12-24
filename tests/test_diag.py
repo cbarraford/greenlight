@@ -1505,3 +1505,29 @@ def test_doctor_names_an_automations_file_nothing_can_read(diag_env):
     # self_update needs the timer even with no enabled automations
     (diag_env / "config.json").write_text(json.dumps({"self_update": {"source": "/src"}}))
     assert {"check": "auto_timer", "ok": False, "state": "missing"} in diag.doctor(quick=True)["checks"]
+
+
+def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
+    checks = [
+        {"check": "tick_driver", "ok": False, "state": "none"},
+        {"check": "microticks_overdue", "ok": False, "n": 2},
+        {"check": "stray_uitest_apps", "ok": False, "n": 1},
+    ]
+    fixes = diag.with_fixes({"ok": False, "checks": checks})["fixes"]
+    assert "microtick.py watch" in fixes["tick_driver"] and "auto.py install" in fixes["tick_driver"]
+    assert "microtick.py drain" in fixes["microticks_overdue"]
+    assert "test copies" in fixes["stray_uitest_apps"]
+    for state, needle in (
+        ("dirty", "stash"),
+        ("diverged", "fast-forward"),
+        ("branch", "self_update.ref"),
+        ("other_checkout", "self_update.source"),
+        ("git", "self_update.ref"),
+        ("versions", "managed by the app"),
+        ("link", "symlinked"),
+        ("none", "reinstall"),
+    ):
+        fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": state}]})["fixes"]["self_update"]
+        assert needle in fix, (state, fix)
+        if state == "dirty":
+            assert "commit or undo" not in fix.lower()

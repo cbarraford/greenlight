@@ -413,17 +413,31 @@ def _git(src: Path, *args: str, out: bool = True) -> str:
     return p.stdout.strip() if out else ""
 
 
+def _self_update_config() -> tuple[Path, str] | None:
+    conf = read_json(diag.home() / "config.json", {})
+    conf = conf.get("self_update") if isinstance(conf, dict) else None
+    if not (isinstance(conf, dict) and isinstance(conf.get("source"), str) and conf["source"].strip()):
+        return None
+    return Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main")
+
+
+def _git_ref_target(ref: str) -> tuple[str, str, str]:
+    """(remote, branch, full_ref) for a self_update ref such as 'origin/main'."""
+    remote, _, branch = ref.partition("/")
+    # in full: a local branch or tag may be called "origin/main" too, and git would take that one
+    return (remote if branch else ""), (branch or ref), (f"refs/remotes/{ref}" if branch else ref)
+
+
 def deploy(wait: float = 600.0) -> dict[str, Any]:
     """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
     "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
     tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them. Off without
     the setting; never for a versioned install (it updates itself). A git checkout whose "source" is the checkout itself
     fast-forwards instead (_deploy_git)."""
-    conf = read_json(diag.home() / "config.json", {})
-    conf = conf.get("self_update") if isinstance(conf, dict) else None
-    if not (isinstance(conf, dict) and isinstance(conf.get("source"), str) and conf["source"].strip()):
+    cfg = _self_update_config()
+    if cfg is None:
         return {"ok": True, "did": "off"}
-    src, ref = Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main")
+    src, ref = cfg
     if managed() == "git" and src.resolve() == skill_path().resolve():
         return _deploy_git(src, ref, wait)
     if managed() != "copy":
@@ -452,21 +466,21 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
 
 
-def self_update_blocked() -> str | None:
+def self_update_status() -> str | None:
     """For diag.py doctor: None when self_update is off, "ok", or why deploy() leaves this install as it is."""
-    conf = read_json(diag.home() / "config.json", {})
-    conf = conf.get("self_update") if isinstance(conf, dict) else None
-    if not (isinstance(conf, dict) and isinstance(conf.get("source"), str) and conf["source"].strip()):
+    cfg = _self_update_config()
+    if cfg is None:
         return None
-    src, ref, how = Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main"), managed()
-    branch = ref.partition("/")[2]
+    src, ref = cfg
+    how = managed()
     try:
         if how == "git":
-            if src.resolve() == skill_path().resolve():
-                return _git_blocked(src, branch or ref, f"refs/remotes/{ref}" if branch else ref) or "ok"
-            return "other_checkout"
+            if src.resolve() != skill_path().resolve():
+                return "other_checkout"
+            _, branch, target = _git_ref_target(ref)
+            return _git_blocked(src, branch, target) or "ok"
         if how == "copy":
-            _git(src, "rev-parse", f"{ref}^{{commit}}")
+            _git(src, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
             return "ok"
     except (UpdateError, OSError, subprocess.SubprocessError):
         return "git"
@@ -491,12 +505,10 @@ def _deploy_git(src: Path, ref: str, wait: float) -> dict[str, Any]:
     """The skill's own git checkout, fast-forwarded to ref once that tree passes smoke(). Only a clean checkout on ref's
     branch moves, and only forward: local commits or edits are someone's work, so it reports "skip" and leaves them.
     Every commit on main came in through a PR whose CI gate passed (the repo is squash-only), so ff-only takes only those."""
-    remote, _, branch = ref.partition("/")
-    if branch:
+    remote, branch, target = _git_ref_target(ref)
+    if remote:
         _git(src, "fetch", "-q", remote, out=False)
-    # in full: a local branch or tag may be called "origin/main" too, and git would take that one
-    target = f"refs/remotes/{ref}" if branch else ref
-    if why := _git_blocked(src, branch or ref, target):
+    if why := _git_blocked(src, branch, target):
         return {"ok": True, "did": "skip", "managed": "git", "why": why}
     head, sha = (_git(src, "rev-parse", f"{r}^{{commit}}") for r in ("HEAD", target))
     if head == sha:
@@ -509,7 +521,7 @@ def _deploy_git(src: Path, ref: str, wait: float) -> dict[str, Any]:
         if why := smoke(root):
             raise UpdateError("smoke", why)
     with drained(wait):
-        if why := _git_blocked(src, branch or ref, sha):  # it may have changed during the smoke test and the wait
+        if why := _git_blocked(src, branch, sha):  # it may have changed during the smoke test and the wait
             return {"ok": True, "did": "skip", "managed": "git", "why": why}
         _git(src, "merge", "--ff-only", "--no-overwrite-ignore", "-q", sha, out=False)
     return {"ok": True, "did": "deployed", "version": sha[:8], "previous": head[:8]}

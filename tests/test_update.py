@@ -473,22 +473,74 @@ def test_a_git_that_hangs_is_a_refusal_not_a_crash(tmp_path, monkeypatch):
         update._git(tmp_path, "fetch", "-q", "origin")
 
 
-def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill):
-    def check():
-        out = {}
-        diag._doctor_self_update(lambda name, ok, **kw: out.update({name: (ok, kw.get("state"))}))
-        return out.get("self_update")
+def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill, monkeypatch):
+    def doctor_self_update(quick=False):
+        d = diag.with_fixes(diag.doctor(quick=quick))
+        chk = next((c for c in d["checks"] if c["check"] == "self_update"), None)
+        return chk, d.get("fixes", {}).get("self_update")
+
+    # isolate unrelated forge/agent subprocesses while running the real diag.doctor() path
+    monkeypatch.setattr(diag, "_cli", lambda _name: False)
+    monkeypatch.setattr(diag, "_doctor_agents", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_ade", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_driver", lambda *_a, **_k: None)
     _origin, skill = git_skill
-    assert check() == (True, "ok")
+    assert doctor_self_update(quick=True) == (None, None)  # quick skips self_update
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": True, "state": "ok"} and fix is None
     (skill / "SKILL.md").write_text("mine\n")
-    assert check() == (False, "dirty")
-    assert "self_update" in diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "dirty"}]})["fixes"]
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": False, "state": "dirty"} and "stash" in fix
     _git_at(skill, "commit", "-qam", "mine")
-    assert check() == (False, "diverged")
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": False, "state": "diverged"} and "fast-forward" in fix
     _git_at(skill, "checkout", "-q", "-b", "side")
-    assert check() == (False, "branch")
-    (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": str(_origin)}}))
-    assert check() == (False, "other_checkout")
-    assert "self_update.source" in diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "other_checkout"}]})["fixes"]["self_update"]
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": False, "state": "branch"} and "self_update.ref" in fix
+    # git checkout pointing at a different source checkout
+    other = skill.parent / "other-checkout"
+    other.mkdir()
+    for elsewhere in (other, _origin):
+        (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": str(elsewhere)}}))
+        chk, fix = doctor_self_update()
+        assert chk == {"check": "self_update", "ok": False, "state": "other_checkout"} and "self_update.source" in fix
     (diag.home() / "config.json").unlink()
-    assert check() is None  # self_update is off
+    assert doctor_self_update() == (None, None)  # self_update is off
+
+
+def test_doctor_self_update_copy_errors_and_other_install_modes(env, monkeypatch):
+    origin = _source_repo(env["tmp"] / "origin")
+    _git_at(origin, "branch", "-M", "main")
+    src = env["tmp"] / "src"
+    subprocess.run(["git", "clone", "-q", str(origin), str(src)], check=True)
+    # copy install (a real directory with VERSION and no .git)
+    env["skill"].mkdir(parents=True)
+    (env["skill"] / "VERSION").write_text("00000000\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "origin/main"}}))
+    assert update.self_update_status() == "ok"
+    # malformed refs beginning with '-' or ranges must fail rather than report ok
+    for bad_ref in ("--bad", "-bad", "HEAD..HEAD", "origin/no-such-branch"):
+        (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": bad_ref}}))
+        assert update.self_update_status() == "git", bad_ref
+    # missing source directory
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(env["tmp"] / "missing")}}))
+    assert update.self_update_status() == "git"
+    # restore valid config and exercise versions / link / none install layouts
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "origin/main"}}))
+    shutil.rmtree(env["skill"])
+    assert update.self_update_status() == "none"
+    external = env["tmp"] / "external-skill"
+    external.mkdir()
+    env["skill"].symlink_to(external)
+    assert update.self_update_status() == "link"
+    env["skill"].unlink()
+    v1 = env["gl"] / "code" / "versions" / "1.0.0"
+    v1.mkdir(parents=True)
+    (env["gl"] / "code" / "current").symlink_to(v1)
+    env["skill"].symlink_to(env["gl"] / "code" / "current")
+    assert update.self_update_status() == "versions"
+    # unexpected exception inside _doctor_self_update is recorded as ok=None without crashing
+    monkeypatch.setattr(update, "self_update_status", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    got = []
+    diag._doctor_self_update(lambda name, ok, **kw: got.append({"check": name, "ok": ok, **kw}))
+    assert got == [{"check": "self_update", "ok": None, "err": "RuntimeError"}]
