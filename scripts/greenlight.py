@@ -270,7 +270,7 @@ def whoami():
     f = STATE / "me.json"
     try:
         return json.loads(f.read_text())["me"]
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         pass
     bins.ensure_path()  # ssh/launchd/systemd PATHs lack ~/.local/bin's glab/gh
     for cmd, key in ((["glab", "api", "user"], "username"), (["gh", "api", "user"], "login")):
@@ -2524,8 +2524,8 @@ def agent_overlay(ws, terminals):
 
 def backfills_load():
     try:
-        return json.loads((STATE / "goal_backfill.json").read_text())
-    except (OSError, ValueError):
+        return {k: v for k, v in json.loads((STATE / "goal_backfill.json").read_text()).items() if isinstance(v, dict)}
+    except (OSError, ValueError, AttributeError):
         return {}
 
 
@@ -3745,8 +3745,8 @@ def pinged(update=None):
     f = STATE / "pinged.json"
     if update is None:
         try:
-            return json.loads(f.read_text()) if f.exists() else {}
-        except (OSError, ValueError):
+            return dict(json.loads(f.read_text())) if f.exists() else {}
+        except (OSError, ValueError, TypeError):
             return {}
     _ensure_state_dir()
     tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")

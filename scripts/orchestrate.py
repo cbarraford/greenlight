@@ -110,8 +110,10 @@ from orch.briefs import (  # noqa: E402
 )
 
 HERE = Path(__file__).resolve().parent
-OPTS = dict(_orch_ctx.DEFAULT_OPTS) | (greenlight.CONFIG.get("orchestrator") or {})
 from _gl import paths as _paths
+from _gl import config_store as _config_store
+
+OPTS = dict(_orch_ctx.DEFAULT_OPTS) | _config_store.orchestrator_opts(greenlight.CONFIG.get("orchestrator"))
 
 _CTX = TickContext.from_opts(OPTS)
 
@@ -4410,8 +4412,9 @@ def scanned():
     from dash_rpc.snapshot import scan_error  # noqa: PLC0415
     try:
         res = json.loads((greenlight.STATE / "last.json").read_text())
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):  # a damaged one: the next scan writes it again
         res = None
+    res = res if isinstance(res, dict) and isinstance(res.get("rows"), list) else None
     err = scan_error((res or {}).get("ts"), (res or {}).get("started"))
     why = f"the last scan failed: {err['msg']}{'; ' + err['fix'] if err['fix'] else ''}" if err else ""
     if res is None:

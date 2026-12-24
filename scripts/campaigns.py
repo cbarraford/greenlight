@@ -55,7 +55,9 @@ def load():
         data = json.loads(_file().read_text())
     except (OSError, ValueError):
         return {"campaigns": []}
-    return data if isinstance(data, dict) and isinstance(data.get("campaigns"), list) else {"campaigns": []}
+    if not isinstance(data, dict) or not isinstance(data.get("campaigns"), list):
+        return {"campaigns": []}
+    return data | {"campaigns": [c for c in data["campaigns"] if isinstance(c, dict)]}
 
 
 @contextlib.contextmanager
