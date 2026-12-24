@@ -204,22 +204,59 @@ final class RulesStore: ObservableObject {
         let from = Self.importSources.map(\.0).filter(importOn.contains) + (paths.isEmpty ? [] : ["folder"])
         return (try? JSONSerialization.data(withJSONObject: ["from": from, "paths": paths], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
-    /// What to show for a repo that can't be added: its name, or its whole path when a folder above it (or `..` / length) stops it opening.
-    nonisolated static func badFolder(_ path: String) -> String {
-        let name = repoFolderName(path)
-        return path != "/" && name != "/" && name.range(of: #"\A[\p{L}\p{N}_.-]{1,100}\z"#, options: .regularExpression) != nil ? path : name
+    private enum InvalidRepoReason: Hashable {
+        case badName, nameTooLong, dotDot, pathTooLong, badParent
+
+        func clause(plural: Bool) -> String {
+            switch self {
+            case .badName: return "folder names must be letters, digits and ._- only"
+            case .nameTooLong: return plural ? "folder names over 100 characters aren’t supported" : "the folder name is over 100 characters"
+            case .dotDot: return "paths with “..” aren’t supported"
+            case .pathTooLong: return plural ? "paths over 301 characters aren’t supported" : "the path is over 301 characters"
+            case .badParent: return "a folder above \(plural ? "them" : "it") has a character other than letters, digits, spaces and ._@+~(),#=%-"
+            }
+        }
     }
-    /// Why a path returned verbatim by `badFolder` can't be opened as a pane folder.
-    nonisolated static func badPathError(_ path: String) -> String {
-        if path.contains("..") { return "Greenlight can’t open \(path): paths with “..” aren’t supported." }
-        if path.unicodeScalars.count > 301 { return "Greenlight can’t open \(path): the path is over 301 characters." }
-        return "Greenlight can’t open \(path): a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-."
+    /// Classify one entry from `invalid_repos` into what to show (name vs full path) and why it can't be added.
+    private nonisolated static func classifyInvalidRepo(_ path: String) -> (label: String, reason: InvalidRepoReason) {
+        let name = repoFolderName(path)
+        let validNameChars = path != "/" && name != "/" && name.range(of: #"\A[\p{L}\p{N}_.-]+\z"#, options: .regularExpression) != nil
+        if !validNameChars { return (name, .badName) }
+        if name.unicodeScalars.count > 100 { return (name, .nameTooLong) }
+        if path.contains("..") { return (path, .dotDot) }
+        if path.unicodeScalars.count > 301 { return (path, .pathTooLong) }
+        return (path, .badParent)
+    }
+    /// Single-folder refusal message for one entry from `invalid_repos`.
+    nonisolated static func singleInvalidRepoError(_ path: String) -> String {
+        let (label, reason) = classifyInvalidRepo(path)
+        switch reason {
+        case .badName: return "Greenlight needs a folder name of letters, digits and ._- only."
+        case .nameTooLong: return "Greenlight needs a folder name of 100 characters or fewer."
+        case .dotDot, .pathTooLong, .badParent: return "Greenlight can’t open \(label): \(reason.clause(plural: false))."
+        }
+    }
+    /// One or more skipped invalid repos grouped by their exact reason, so a bad folder name isn't lumped with bad paths.
+    nonisolated static func skippedInvalidReposNote(_ rawPaths: [String]) -> String? {
+        guard !rawPaths.isEmpty else { return nil }
+        var order: [InvalidRepoReason] = []
+        var grouped: [InvalidRepoReason: [String]] = [:]
+        for raw in rawPaths {
+            let (label, reason) = classifyInvalidRepo(raw)
+            if grouped[reason] == nil { order.append(reason) }
+            grouped[reason, default: []].append(label)
+        }
+        if order.count == 1, let reason = order.first, let items = grouped[reason] {
+            return "Skipped \(items.joined(separator: ", ")): \(reason.clause(plural: items.count > 1))."
+        }
+        let clauses = order.compactMap { reason -> String? in
+            guard let items = grouped[reason] else { return nil }
+            return "\(items.joined(separator: ", ")) (\(reason.clause(plural: items.count > 1)))"
+        }
+        return "Skipped \(clauses.joined(separator: "; "))."
     }
     static func skippedRepoNamesNote(_ j: [String: Any]) -> String? {
-        let names = ((j["invalid_repos"] as? [String]) ?? []).map(badFolder)
-        guard !names.isEmpty else { return nil }
-        let label = names.contains { $0.hasPrefix("/") && $0 != "/" } ? "paths" : "folder names"
-        return "Skipped \(names.count == 1 ? "a repo" : "\(names.count) repos") with unsupported \(label): \(names.joined(separator: ", "))."
+        skippedInvalidReposNote((j["invalid_repos"] as? [String]) ?? [])
     }
     func importRun(apply: Bool) {
         let body = importBody

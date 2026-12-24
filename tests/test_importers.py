@@ -373,13 +373,16 @@ def test_apply_rejects_invalid_folder_names_before_writing_and_reports_existing(
     assert again["repos"] == [] and again["existing"] == [str(good.resolve())] and again["invalid_repos"] == []
     assert again["resolved_paths"] == [str(good.resolve())]
     assert ade_basement.saved() == [str(good.resolve())]
-    # A folder above it with a space, or a path containing "..": no pane could open there, so it's reported too; one already in the list stays listed
+    # A parent folder with spaces is openable (TREE_PATH_RE); an unsupported character or ".." in the path is reported, while one already in the list stays listed
     spaced = git_init(home / "My Projects" / "app")
-    body = json.dumps({"from": ["folder"], "paths": [str(spaced)]})
-    assert dash.settings("import-apply", "-", body)["invalid_repos"] == [str(spaced.resolve())]
-    ade_basement.remember(str(spaced.resolve()))
-    assert dash.settings("import-apply", "-", body)["existing"] == [str(spaced.resolve())]
+    assert dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(spaced)]}))["repos"] == [str(spaced.resolve())]
     ade_basement.forget(str(spaced.resolve()))
+    odd_parent = git_init(home / "My$Projects" / "app")
+    body = json.dumps({"from": ["folder"], "paths": [str(odd_parent)]})
+    assert dash.settings("import-apply", "-", body)["invalid_repos"] == [str(odd_parent.resolve())]
+    ade_basement.remember(str(odd_parent.resolve()))
+    assert dash.settings("import-apply", "-", body)["existing"] == [str(odd_parent.resolve())]
+    ade_basement.forget(str(odd_parent.resolve()))
     dotdot = git_init(home / "app..v2")
     assert dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(dotdot)]}))["invalid_repos"] == [str(dotdot.resolve())]
     # Symlinked repo path and non-standard $HOME ~/path both report exact resolved_paths on the host
