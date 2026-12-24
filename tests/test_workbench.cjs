@@ -347,7 +347,7 @@ test("edge cases: renamed files don't duplicate, split context notes survive lay
 
   // invalid workspace path fails cleanly with toast instead of hanging
   await page.evaluate(() => {
-    const p = puckOf("deploy-z"); p.path = "/w/has space";
+    const p = puckOf("deploy-z"); p.path = "/w/has;semicolon";
     openPage("deploy-z");
   });
   await page.click("#wp-del");

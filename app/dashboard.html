@@ -8885,7 +8885,7 @@ ui.skew = 0;  // this Mac's clock minus the host's (the snapshot's ts), so a rep
 const ACT_SETTLE = 180, ACT_LOST = 30 * 60e3;  // s after the reply (the scans keep failing: show what we have); ms with no reply (a sign-off may run 10 min, plus ssh)
 const hostNow = () => Date.now() / 1000 - ui.skew;
 function act(p, fail, msg){
-  if (msg && msg.path != null && (!/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d./@+-]{1,300}$/u.test(msg.path) || msg.path.includes("..")))  // the app refuses these paths without a reply (App.swift)
+  if (msg && msg.path != null && badTreePath(msg.path))
     return note(fail, "Greenlight can't act on a workspace at this path (unusual characters).", true);
   hideCard(); ui.acting[p.name] = {fail, path: p.path, sig: p.sig, at: Date.now(), done: 0};
   if (msg) post(msg);
