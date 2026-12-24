@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -216,6 +217,32 @@ def test_wait_for_rc_completion_and_timeout():
         ):
             r3 = pane._wait_for_rc(missing, "%1", timeout=5.0)
         assert r3["exit_code"] is None and r3["timed_out"] is False and r3["exited"] is True
+
+
+def test_a_pane_outlives_its_command_in_a_plain_shell(tmp_path):
+    """With no rc files zsh and bash exec the last command, so nothing hands the terminal back to the shell that follows."""
+    if not shutil.which("tmux"):
+        return
+    sock = f"gl-pane-{os.getpid()}"
+    env = {"HOME": str(tmp_path), "ZDOTDIR": str(tmp_path)}
+    with mock.patch.object(ade_basement, "TMUX_SOCKET", sock), mock.patch.object(pane, "_attach_recorder_args", return_value=[]):
+        try:
+            for sh in [x for x in ("/bin/zsh", "/bin/bash") if Path(x).exists()]:
+                with mock.patch.dict(os.environ, {**env, "SHELL": sh}):
+                    subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)  # the server keeps its first SHELL
+                    rc = tmp_path / f"{Path(sh).name}.rc"
+                    asked = [pane._spawn_session(str(tmp_path), ["/bin/sh", "-c", "sleep 0.3; echo why it failed; exit 3"], rc_file=rc),
+                             pane._spawn_session(str(tmp_path), ["/bin/sleep", "0.3"])]
+                    ade_basement._spawn("mc-aaaabbbb", str(tmp_path), "claude", ["/bin/sleep", "0.3"])
+                    deadline = time.monotonic() + 20
+                    while not (rc.exists() and rc.read_text()) and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    time.sleep(2)  # the shell after the command has started, or died
+                    live = subprocess.run(["tmux", "-L", sock, "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True).stdout.split()
+                    assert rc.read_text() == "3\n" and {x["session"] for x in asked} | {"mc-aaaabbbb"} <= set(live), (sh, live)
+                    assert "why it failed" in pane.capture_pane(asked[0]["pane_id"])["text"]
+        finally:
+            subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
 
 
 def test_vanished_pane_mid_read():
