@@ -154,7 +154,7 @@ def parse_remote_url(remote):
         p = urllib.parse.urlparse(u)
         host = p.hostname or ""
         if host and p.scheme.lower() in ("ssh", "git+ssh"):
-            host = _ssh_server(_raw_url_host(p.netloc) or host)
+            host = _ssh_server(_raw_url_host(p.netloc))
         path = p.path.lstrip("/")
     else:
         m = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([^:/]+):(.+)", u)

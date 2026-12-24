@@ -67,6 +67,7 @@ def test_a_remote_through_an_ssh_config_alias_is_its_real_forge(monkeypatch):
         assert ade_common.parse_remote_url(f"git{at}git.corp.example:team/app.git") == ("git.corp.example", "team/app")
         assert ade_common.parse_remote_url("https://github-work/octo/repo.git") == ("github-work", "octo/repo")
         assert ade_common.parse_remote_url(f"git{at}-oProxyCommand=x:a/b") == ("-oproxycommand=x", "a/b")
+        assert ade_common.parse_remote_url(f"ssh://git{at}[2001:db8::1]:2222/team/app.git") == ("2001:db8::1", "team/app")
         assert asked == []
     finally:
         ade_common.ssh_util.ssh_hostname.cache_clear()
