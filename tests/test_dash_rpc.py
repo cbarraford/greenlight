@@ -879,3 +879,19 @@ def test_a_damaged_last_scan_reads_as_no_scan_yet(text, tmp_path, monkeypatch):
     (tmp_path / "repos.json").write_text(text)
     monkeypatch.setattr(ade_basement, "_repos", lambda: tmp_path / "repos.json")
     assert ade_basement.saved() == []
+
+
+def test_tree_new_replies_name_their_branch(monkeypatch, capsys):
+    """Two New workspace requests for one repo can be on their way at once: each reply, an error too, says which it is."""
+    def new(path, o):
+        if o["name"] == "bad":
+            raise ValueError("no room")
+        return {"paused": True, "questions": []}
+
+    monkeypatch.setattr(dash, "tree_new", new, raising=False)
+    for name in ("feat", "bad"):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"name": name})))
+        dash._cli_tree(["tree", "new", "/v/widgets"])
+        out = json.loads(capsys.readouterr().out)
+        assert (out["op"], out["path"], out["name"]) == ("new", "/v/widgets", name)
+    assert out["error"] == "no room"

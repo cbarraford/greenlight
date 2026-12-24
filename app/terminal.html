@@ -3518,7 +3518,7 @@ const dlgBack = ({a, at}) => {
   if (!to || document.activeElement !== to) cur?.focus.t.focus();
 };
 // an answer that comes back while a dialog holds something you typed (a half-written New workspace): it waits for that one to close, and for one that opens right after it
-const lateDlgs = [], written = () => !$("dlg").hidden && [...$("dlg").querySelectorAll("textarea, input")].some(x => x.value !== x.defaultValue);
+const lateDlgs = [], written = () => !$("dlg").hidden && (!!$("dlg").querySelector(".nwq") || [...$("dlg").querySelectorAll("textarea, input")].some(x => x.value !== x.defaultValue));  // .nwq: a new workspace waits on its questions
 const later = f => new Promise(res => { const go = () => res(f()); written() ? lateDlgs.push(go) : go() });
 new MutationObserver(() => setTimeout(() => { while ($("dlg").hidden && lateDlgs.length) lateDlgs.shift()() })).observe($("dlg"), {attributes: true, attributeFilter: ["hidden"]});
 const askLater = o => later(() => ask(o));
@@ -3591,11 +3591,10 @@ async function treeDone(o){
     return toast(o.via === "launch" ? `Started ${agentLabel(o.agent || defAgent)} in ${wsName(o.path)} with your notes` : o.queued ? `Queued your notes for ${wsName(o.path)}'s agent` : `Sent your notes to ${wsName(o.path)}'s agent`);
   }
   if (o.op === "new") {
-    const asked = newAsk;  // now: another may be asked for before a late one shows
-    if (o.error) return asked?.path === o.path && trees.some(w => w.path === o.path && w.main && w.ade) ? later(() => newWsDialog({...asked, error: o.error}))
+    const asked = takeAsk(o);  // now: another may be asked for before a late one shows
+    if (o.error) return asked && trees.some(w => w.path === o.path && w.main && w.ade) ? later(() => newWsDialog({...asked, error: o.error}))
       : askLater({icon: "warn", title: "Couldn't make the workspace", text: o.error, cancel: false});
     if (o.paused) return later(() => newWsAsk(o, asked));
-    newAsk = null;
     if (o.warn) toast(o.warn);
     newTab(o.path, undefined, true, SESSION_OK(o.session) ? o.session : undefined);  // the agent's own session when the Basement started it, else a shell there
     made.set(o.path, wsInfo(o.repo)?.project || ""); reveal(o.path); save(); return render();
@@ -5600,7 +5599,7 @@ function palPv(it){
     const home = it.kind === "host", hh = hostOf(it.ws);
     if (it.tab) f("Workspace", wsName(it.ws));
     if (w) { if (it.tab) { f("Project", projOf(w)?.name || w.project); f("Branch", w.branch) }  // a workspace's row already says both
-      if (m) { f("MR", `${m.ref} · ${m.draft ? "draft" : m.state}`); f("Title", m.title); m.state === "opened" && CI[m.pipeline] && f("CI", CI[m.pipeline][2] + (jobs.length ? ": " + jobs.join(", ") : ""), "k-" + CI[m.pipeline][0]) } }
+      if (m?.ref) { f("MR", `${m.ref} · ${m.draft ? "draft" : m.state}`); f("Title", m.title); m.state === "opened" && CI[m.pipeline] && f("CI", CI[m.pipeline][2] + (jobs.length ? ": " + jobs.join(", ") : ""), "k-" + CI[m.pipeline][0]) } }
     if (home) { f("Workspaces", String(visTrees().filter(x => hostOf(x.path) === hh).length)); f("Tabs", `${tabs.filter(x => tabInView(x) && hostOf(x.ws) === hh).length} open`); hh === "local" && f("Rename", "> Rename this Mac") }
     else f("Host", hh === "local" ? LOCALNAME : hh);
     if (home) ;
@@ -6029,7 +6028,13 @@ function toAgent(ws, text){
 }
 // a branch name from the goal: its first five words, lowercase, dashed
 const slug = t => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").slice(0, 5).join("-").slice(0, 40).replace(/-+$/, "");
-let newAsk = null;  // the last New workspace asked for: sent again with the answers when preflight pauses it
+const newAsks = new Map();  // each New workspace on its way, by repo and branch: sent again with the answers when preflight pauses it
+const sendNew = (a, more) => { newAsks.set(`${a.path}\n${a.o.name}`, a); post({cmd: "tree", op: "new", path: a.path, text: JSON.stringify({...a.o, ...more})}); toast(`Making ${a.o.name} in ${a.project || "the repo"}…`) };
+// the one a reply is about, no longer on its way; an older greenlight's reply doesn't name the branch: the repo's latest
+function takeAsk(o){
+  const path = o.ok ? o.repo : o.path, k = o.name ? `${path}\n${o.name}` : [...newAsks.keys()].filter(k => newAsks.get(k).path === path).pop(), a = newAsks.get(k);
+  newAsks.delete(k); return a;
+}
 // preflight (dash.py tree_new) read the goal as ambiguous: nothing is made yet; its 1-2 questions, each with options or your own words
 function newWsAsk(o, pend){
   if (!pend || pend.path !== o.path) return;
@@ -6045,7 +6050,7 @@ function newWsAsk(o, pend){
     box.append(Object.assign(el("span"), {textContent: q.q}), opts, own); body.append(box);
   }
   body.append(err);
-  const send = more => { post({cmd: "tree", op: "new", path: pend.path, text: JSON.stringify({...pend.o, ...more})}); toast(`Making ${pend.o.name} in ${pend.project || "the repo"}…`) };
+  const send = more => sendNew(pend, more);
   const anyway = Object.assign(el("button"), {type: "button", textContent: "Start anyway", title: `Start ${who} on the goal as written`});
   anyway.onclick = () => { send({force: true}); [...$("dlg").querySelectorAll(".btns>button")].find(b => b.textContent === "Cancel")?.click() };  // closes as Cancel does
   dlgForm(o.questions?.length > 1 ? `Two questions before ${who} starts` : `One question before ${who} starts`, body, "Start with answers", () => {
@@ -6096,9 +6101,8 @@ function newWsDialog(again){  // again: the last ask, with the error that stoppe
     if (!ok(n)) return bad("Branch: letters, digits, and . _ - /");
     if (trees.some(w => w.project === repo()?.project && w.branch === n)) return bad(`${repo().project} already has a workspace on ${n}`);
     if (b && !ok(b)) { err.textContent = "From: a branch name, or empty for the default branch"; base.focus(); return false }
-    newAsk = {path: sel.value, o: {name: n, base: b, goal: goal.value.trim(), agent: ag.checked, setup: !sl.hidden && su.checked ? sc.textContent : ""}, project: repo()?.project};
-    post({cmd: "tree", op: "new", path: sel.value, text: JSON.stringify(newAsk.o)});
-    toast(`Making ${n} in ${repo()?.project || "the repo"}…`); return true;
+    sendNew({path: sel.value, o: {name: n, base: b, goal: goal.value.trim(), agent: ag.checked, setup: !sl.hidden && su.checked ? sc.textContent : ""}, project: repo()?.project});
+    return true;
   }, null, {cls: "big nw", sub: `A worktree on a new branch, on ${host}`, left: [foot]});
   $("dlg").querySelector("button.pri").replaceChildren("Create workspace", h("kbd", null, "↩"));
   if (redo) { name.select(); err.scrollIntoView({block: "nearest"}) } else goal.focus();

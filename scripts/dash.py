@@ -629,6 +629,13 @@ def _cli_tree(a: list[str]) -> None:
     from dash_rpc import run_ops, trees as tmod  # noqa: PLC0415
 
     op, arg = a[1], a[2]
+    base: dict[str, Any] = {"op": op, "path": arg}
+
+    def new() -> Any:
+        o = json.loads(sys.stdin.read(8193) or "{}")
+        base["name"] = str(o.get("name") or "")[:100]  # which one this answers: the page may have several on their way
+        return _resolve("tree_new", tmod.tree_new)(arg, o)
+
     dispatch: dict[str, Any] = {
         "info": lambda: {**_resolve("tree_info", tmod.tree_info)(arg), **_resolve("tree_session", tmod.tree_session)(arg)},
         "merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=False),
@@ -638,7 +645,7 @@ def _cli_tree(a: list[str]) -> None:
         "rm": lambda: _resolve("tree_rm", tmod.tree_rm)(arg, "--force" in a[3:], sys.stdin.read()[:2000]),
         "goal": lambda: _resolve("tree_goal", tmod.tree_goal)(arg, sys.stdin.read()[:2000]),
         "diff": lambda: _resolve("tree_diff", tmod.tree_diff)(arg, sys.stdin.read(20).strip()),
-        "new": lambda: _resolve("tree_new", tmod.tree_new)(arg, json.loads(sys.stdin.read(8193) or "{}")),
+        "new": new,
         "attempt": lambda: _resolve("tree_attempt", run_ops.tree_attempt)(arg, sys.stdin.read(2048)),
         "reset-attempts": lambda: _resolve("tree_reset_attempts", run_ops.tree_reset_attempts)(arg),
         "preview": lambda: _resolve("tree_preview", tmod.tree_preview)(arg, sys.stdin.read(4096)),
@@ -650,7 +657,7 @@ def _cli_tree(a: list[str]) -> None:
         "hold": lambda: _resolve("tree_hold", tmod.tree_hold)(arg, sys.stdin.read(8).strip() == "on"),
         "cfg": lambda: _resolve("tree_cfg", tmod.tree_cfg)(arg, sys.stdin.read(32769)),
     }
-    _cli_json(a, dispatch[op], {"op": op, "path": arg}, cap=300)
+    _cli_json(a, dispatch[op], base, cap=300)
 
 
 def _cli_named_ws(a: list[str]) -> bool:
