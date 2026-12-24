@@ -603,3 +603,24 @@ def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
         assert (default_gl / "auto/last_tick").exists()
         m_run.side_effect = FileNotFoundError("systemctl")
         assert "already ticking" in run_for(default_gl, "install", "--if-missing")
+
+
+def test_a_minute_the_timer_steps_over_still_runs(gl_home):
+    """launchd counts 60 s from start to start, so the ticks drift and one minute in a few days gets none."""
+    auto.save({"daily": {"schedule": "0 9 * * *", "prompt": "check", "enabled": True}})
+    nine = int(time.mktime((2026, 10, 23, 9, 0, 0, 0, 0, -1)))
+
+    def started(*ticks):
+        (gl_home / "auto" / "last_tick").unlink(missing_ok=True)
+        with mock.patch.object(auto, "spawn") as spawn, mock.patch.object(auto, "poll_microticks", return_value=True), \
+                mock.patch.object(auto, "deploy_copy"):
+            for t in ticks:
+                auto.tick(now=nine + t)
+        return spawn.call_count
+    assert started(-1, 60) == 1  # 08:59:59, then 09:01:00: 09:00 got no tick
+    assert started(-60, 0, 60) == 1  # the usual case
+    assert started(-30, 1, 58, 118) == 1  # two ticks within 09:00
+    assert started(5) == 1  # the very first tick
+    assert started(-60, 4 * 60 + 59) == 1  # a busy machine held it back for five minutes
+    assert started(-3600, 1800) == 0  # asleep from 08:00 to 09:30: not started late
+    assert started(7200, 0) == 1  # the clock was set back
