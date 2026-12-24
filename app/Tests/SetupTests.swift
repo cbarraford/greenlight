@@ -174,6 +174,10 @@ func checkSetup(check: (String, Bool) -> Void) {
     // Persisted ~/ path expands relative to home in localPython
     setLocalPythonPath("~/.pyenv/shims/python3")
     check("setup: localPython expands ~/ against home", localPython(home: "/h", exists: ["/h/.pyenv/shims/python3"].contains) == "/h/.pyenv/shims/python3")
+    check("setup: a tool is found in every folder setup searches, in its order, and nowhere else",
+          toolPath("uv", home: "/h", exists: ["/h/.cargo/bin/uv", "/opt/local/bin/uv"].contains) == "/h/.cargo/bin/uv"
+          && toolPath("uv", home: "/h", exists: ["/opt/homebrew/bin/uv"].contains) == "/opt/homebrew/bin/uv"
+          && toolPath("uv", home: "/h", exists: ["/elsewhere/uv"].contains) == nil)
     // Persisted /usr/bin/python3 still respects appleTools() if Command Line Tools are later removed
     setLocalPythonPath(apple)
     check("setup: persisted /usr/bin/python3 is rejected once Command Line Tools are absent",
