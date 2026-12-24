@@ -641,24 +641,24 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
 
 
 def with_fixes(d):
-    """doctor()'s result for a person: each check that needs something says what. Only the command prints it: a bundle
-    carries doctor()'s tokens and nothing else."""
-    out = []
+    """doctor()'s result for a person: `fixes` says what to do about each failed check. Only the command prints it: a
+    bundle carries doctor()'s tokens and nothing else."""
+    fixes = {}
     for c in d["checks"]:
-        name, agent = c["check"], c["check"].removeprefix("agent_")
-        failed = c.get("ok") is False  # a note has no ok: clean() drops a None
-        fix = _FIX.get(name) if failed else None
-        if fix and name in ("gh_auth", "glab_auth") and c.get("msg_class") != "auth":  # offline, a timeout: signing in won't help
+        if c.get("ok") is not False:  # a note has no ok: clean() drops a None
+            continue
+        name, agent, signed_out = c["check"], c["check"].removeprefix("agent_"), c.get("state") == "signed_out"
+        fix = _FIX.get(name)
+        if name in ("gh_auth", "glab_auth") and c.get("msg_class") != "auth":  # offline, a timeout: signing in won't help
             fix = f"run {name.removesuffix('_auth')} auth status to see what's wrong"
-        if name == "agent_cli" and c.get("state") == "signed_out":
-            fix = "sign in to one: " + " or ".join(_LOGIN[a] for a in _LOGIN if any(
-                x["check"] == f"agent_{a}" for x in d["checks"]))
-        elif agent in _AGENT_CLIS and c.get("state") == "signed_out":
-            fix = _LOGIN.get(agent)
-        elif agent in _AGENT_CLIS and failed:
-            fix = f"install {agent}, or take it out of \"agents\" in ~/.greenlight/config.json"
-        out.append({**c, "fix": fix} if fix else c)
-    return {**d, "checks": out}
+        elif name == "agent_cli" and signed_out:
+            out = {x["check"] for x in d["checks"] if x.get("state") == "signed_out"}
+            fix = "sign in to one: " + " or ".join(cmd for a, cmd in _LOGIN.items() if f"agent_{a}" in out)
+        elif agent in _AGENT_CLIS:
+            fix = _LOGIN.get(agent) if signed_out else f"install {agent}, or take it out of \"agents\" in ~/.greenlight/config.json"
+        if fix:
+            fixes[name] = fix
+    return {"ok": d["ok"], **({"fixes": fixes} if fixes else {}), "checks": d["checks"]}
 
 
 def _doctor_ade(add):

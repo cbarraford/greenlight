@@ -165,24 +165,25 @@ def test_doctor_checks_and_auto_timer(diag_env, monkeypatch):
 
 
 def _agents(diag_env, monkeypatch, states, config=None, quick=False):
-    """doctor's agent checks, with fixes, when `states` maps each installed agent to unavailable()'s answer."""
+    """doctor's agent checks by name, and `fixes`, when `states` maps each installed agent to unavailable()'s answer."""
     import harness
     monkeypatch.setattr(diag, "_cli", lambda name: name in states)
     monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": states[name])
     out = []
     diag._doctor_agents(lambda check, ok, **kw: out.append(diag.clean({"check": check, "ok": ok, **kw})), config, quick)
-    return {c["check"]: c for c in diag.with_fixes({"ok": True, "checks": out})["checks"]}
+    d = diag.with_fixes({"ok": True, "checks": out})
+    return {c["check"]: c for c in d["checks"]} | ({"fixes": d["fixes"]} if "fixes" in d else {})
 
 
 def test_doctor_agent_sign_in(diag_env, monkeypatch):
     both = _agents(diag_env, monkeypatch, {"claude": "auth", "codex": "auth"})
-    assert both["agent_cli"] == {"check": "agent_cli", "ok": False, "n": 2, "state": "signed_out",
-                                 "fix": "sign in to one: claude auth login or codex login"}
-    assert both["agent_claude"]["fix"] == "claude auth login" and both["agent_codex"]["fix"] == "codex login"
+    assert both["agent_cli"] == {"check": "agent_cli", "ok": False, "n": 2, "state": "signed_out"}
+    assert both["fixes"] == {"agent_cli": "sign in to one: claude auth login or codex login"}
     one = _agents(diag_env, monkeypatch, {"claude": None, "codex": "auth"})  # one is enough; the other is a note
-    assert one["agent_cli"] == {"check": "agent_cli", "ok": True, "n": 2} and "ok" not in one["agent_codex"]
-    none = _agents(diag_env, monkeypatch, {})["agent_cli"]
-    assert none["ok"] is False and none["state"] == "missing" and none["fix"].startswith("install a coding agent")
+    assert one["agent_cli"] == {"check": "agent_cli", "ok": True, "n": 2} and "ok" not in one["agent_codex"] and "fixes" not in one
+    none = _agents(diag_env, monkeypatch, {})
+    assert none["agent_cli"] == {"check": "agent_cli", "ok": False, "n": 0, "state": "missing"}
+    assert none["fixes"]["agent_cli"].startswith("install a coding agent")
     # an agent whose sign-in greenlight can't see isn't called signed in
     assert _agents(diag_env, monkeypatch, {"gemini": None})["agent_cli"] == {"check": "agent_cli", "ok": True, "n": 1, "state": "unchecked"}
     # --quick runs no commands, so it never asks
@@ -192,9 +193,9 @@ def test_doctor_agent_sign_in(diag_env, monkeypatch):
 def test_doctor_configured_agents_must_be_signed_in(diag_env, monkeypatch):
     d = _agents(diag_env, monkeypatch, {"claude": None, "codex": "auth"}, ["claude", "codex", "agy", 3])
     assert d == {"agent_claude": {"check": "agent_claude", "ok": True},
-                 "agent_codex": {"check": "agent_codex", "ok": False, "state": "signed_out", "fix": "codex login"},
-                 "agent_agy": {"check": "agent_agy", "ok": False, "state": "missing",
-                               "fix": 'install agy, or take it out of "agents" in ~/.greenlight/config.json'}}
+                 "agent_codex": {"check": "agent_codex", "ok": False, "state": "signed_out"},
+                 "agent_agy": {"check": "agent_agy", "ok": False, "state": "missing"},
+                 "fixes": {"agent_codex": "codex login", "agent_agy": 'install agy, or take it out of "agents" in ~/.greenlight/config.json'}}
 
 
 def test_doctor_agent_signed_in_through_a_subscription(diag_env, monkeypatch):
@@ -210,7 +211,7 @@ def test_doctor_agent_signed_in_through_a_subscription(diag_env, monkeypatch):
 
 def test_doctor_fixes_match_the_failure():
     def fix(check, **kw):
-        return diag.with_fixes({"ok": False, "checks": [{"check": check, "ok": False, **kw}]})["checks"][0].get("fix")
+        return diag.with_fixes({"ok": False, "checks": [{"check": check, "ok": False, **kw}]}).get("fixes", {}).get(check)
     assert fix("glab_auth", msg_class="auth").startswith("glab auth login")
     assert fix("glab_auth", msg_class="timeout") == "run glab auth status to see what's wrong"  # not a sign-in problem
     assert "brew install worktrunk" in fix("worktrunk", state="missing") and "brew install tmux" in fix("tmux", state="missing")
@@ -231,9 +232,10 @@ def test_doctor_fixes_stay_out_of_the_bundle(diag_env, monkeypatch, capsys):
         {"check": "gh_auth", "ok": False, "rc": 1, "msg_class": "auth"}, {"check": "disk", "ok": True}, {"check": "glab_auth", "state": "missing"}]})
     with pytest.raises(SystemExit) as e:
         diag.main(["doctor"])
-    shown = json.loads(capsys.readouterr().out)["checks"]
-    assert e.value.code == 1 and [c.get("fix") for c in shown] == ["gh auth login", None, None], shown
-    assert not any("fix" in c for c in diag.bundle(0)["doctor"]["checks"])
+    shown = json.loads(capsys.readouterr().out)
+    assert e.value.code == 1 and shown["fixes"] == {"gh_auth": "gh auth login"}, shown
+    assert list(shown["checks"][0]) == ["check", "ok", "rc", "msg_class"]  # the checks themselves are doctor()'s
+    assert "fixes" not in diag.bundle(0)["doctor"]
 
 
 def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
