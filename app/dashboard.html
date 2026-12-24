@@ -3105,21 +3105,28 @@ function topBar(fsAll){
   const bar = document.getElementById("bar");
   bar.style.display = !ui.page && !shows("hex") ? "none" : "";
   if (ui.page) {
-    bar._mode = "page"; bar._board = null;
-    const had = bar.contains(document.activeElement) && document.activeElement.id;
+    const pageKey = `${ui.page.name}\0${ui.page.host || ""}`;
+    const had = bar._mode === "page" && bar._page === pageKey && bar.contains(document.activeElement) && document.activeElement.id;
+    bar._mode = "page"; bar._page = pageKey; bar._board = null;
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
-    bar.append(h("button", {class:"btn back", id:"pg-back", onclick: closePage}, icon("chevron-left"), ui.view !== "loft" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
+    bar.append(h("button", {class:"btn back", id:"pb-back", onclick: closePage}, icon("chevron-left"), ui.view !== "loft" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
     const busy = agentBusy(p) || (p && ui.acting[p.name] ? "Greenlight is on it" : null);
     if (p && mr.iid) for (const y of currentMoves(p).filter(y => Object.hasOwn(MOVE, y.kind) && y.kind !== "review")) {  // the MR's fixes, as on the hover card: threads, CI, conflicts
       const [l, sub, short] = MOVE[y.kind](mr, y);
-      bar.append(h("button", {class:"btn", id:"pg-mv-" + y.kind, disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => { if (!busy) act(p, "The agent didn't start", moveRequest(p, y)) }}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
+      bar.append(h("button", {class:"btn", id:"pb-mv-" + y.kind, disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => { if (!busy) act(p, "The agent didn't start", moveRequest(p, y)) }}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
     }
-    if (p) bar.append(h("button", {class:"btn", id:"pg-basement", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
-    if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", id:"pg-open", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
-    if (had) keysHere(() => document.getElementById(had)?.focus({preventScroll: true}));  // as renderMain keeps #main's
+    if (p) bar.append(h("button", {class:"btn", id:"pb-basement", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
+    if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", id:"pb-open", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
+    if (had) keysHere(() => {
+      if (!ui.page || `${ui.page.name}\0${ui.page.host || ""}` !== pageKey) return;
+      const el = document.getElementById(had);
+      const dst = el && !el.disabled && bar.contains(el) ? el
+        : document.getElementById("pb-basement") || document.getElementById("pb-open") || document.getElementById("pb-back");
+      if (dst && bar.contains(dst)) dst.focus({preventScroll: true});
+    });  // as renderMain keeps #main's
     return;
   }
   const n = ui.snap ? counts() : {}, live = !!ui.snap && ui.snap.pucks.length > 0;  // not live: nothing to switch or search; Chief starts the first task
@@ -7846,6 +7853,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (fid) keysHere(() => {
     let fi = document.getElementById(fid);
     if (!fi && fid === "wp-next") fi = document.getElementById("ci-link") || document.getElementById("wp-goal");
+    if (!fi && fid.startsWith("lc-")) fi = main.querySelector(".lchips button, #lg-state");
     if (!fi && fsName) fi = fsKeysFor(fsName);
     if (!fi && wasLoft && ui.view === "loft" && !ui.page) fi = loftKeys(fid);
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");

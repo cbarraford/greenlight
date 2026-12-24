@@ -104,23 +104,53 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   assert.equal(await page.evaluate(() => ui.page.name), "billing");
 });
 
-test("a refresh keeps the control Tab reached, in the board's views and on a workspace's page, even while the page reads as unfocused", async page => {
+test("a refresh or activation keeps the control Tab reached, in the board's views and on a workspace's page, even while the page reads as unfocused", async page => {
   await page.evaluate(() => { document.hasFocus = () => false });  // Center's window isn't key, yet the page has the keys (behind a ride, a background --uitest: #846)
   let ts = 2;
-  const kept = async sel => { await page.focus(sel); await page.evaluate(u => mc.update(u), moved(SNAP, ts++));
+  const kept = async (sel, snap = SNAP) => { await page.focus(sel); await page.evaluate(u => mc.update(u), moved(snap, ts++));
     assert.equal(await page.evaluate(s => document.activeElement === document.querySelector(s), sel), true, `a refresh dropped the focus from ${sel}`) };
   await page.click("#bar .seg button:has-text('List')");
-  for (const sel of ["#lc-needs", "#lg-project"]) await kept(sel);
+  for (const sel of ["#lc-needs", "#lg-project"]) {
+    await kept(sel);
+    await page.keyboard.press("Enter");  // keyboard activation rebuilds #main and keeps the control's place
+    assert.equal(await page.evaluate(s => document.activeElement === document.querySelector(s), sel), true, `Enter dropped the focus from ${sel}`);
+  }
+  await page.evaluate(() => { ui.listOnly = "you"; renderMain() });
+  await page.focus("#lc-glance"); await page.keyboard.press("Enter");  // removing the glance chip hands focus to a remaining List control
+  assert.ok(await page.evaluate(() => !!document.activeElement.closest(".lsum")), "clearing #lc-glance dropped the focus to body");
   const SNAP_FS = {...SNAP, pucks: SNAP.pucks.map((p, i) => i ? p : {...p, full_send: true, full_send_since: 1700000000})};
   await page.evaluate(u => mc.update(u), SNAP_FS); await page.click("#fsbox");
-  await page.focus("#fs-logtog"); await page.evaluate(u => mc.update(u), moved(SNAP_FS, ts++));
-  assert.equal((await active(page)).id, "fs-logtog", "a refresh dropped the focus from Full send's log toggle");
-  await page.evaluate(() => mc.openPage("auth-login"));
-  for (const sel of ["#pg-back", "#pg-basement", "#wa-commits"]) await kept(sel);
-  await page.focus("#pg-back"); await page.evaluate(u => { keysLeft(); mc.update(u) }, moved(SNAP, ts++));  // never taken back from the chat composer ...
+  await kept("#fs-logtog", SNAP_FS);
+  await page.evaluate(() => { ui.fsPick = null; renderMain() });  // fleet view: row buttons keep focus across refreshes
+  await kept("#fsfn-auth-login", SNAP_FS);
+  const SNAP_PG = {...SNAP, pucks: [
+    ...SNAP.pucks.map(p => p.name === "billing" ? {...p, state: "needs",
+      mr: {iid: 42, web_url: "https://example.com/mr/42", pipeline: "failed", forge: "github"},
+      moves: [{kind: "ci", jobs: ["lint"]}],
+      agent: {state: "idle", type: "claude", last: "", since: 1700000000000, task: "", tool: "", input: ""}} : p),
+    puck("back", "Back workspace", "working", {steps: [{name: "mr_open", status: "done"}]}),
+  ]};
+  await page.evaluate(u => { mc.update(u); mc.openPage("billing") }, SNAP_PG);
+  for (const sel of ["#pb-back", "#pb-mv-ci", "#pb-basement", "#pb-open", "#wp-viewlog", "#wp-mr", "#wp-open", "#wa-commits"]) await kept(sel, SNAP_PG);
+  await page.focus("#wa-commits"); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "wa-commits", "Enter dropped the focus from #wa-commits");
+  await page.focus("#pb-mv-ci"); await page.keyboard.press("Enter");  // act() disables #pb-mv-ci on rebuild -> falls back to an enabled toolbar control
+  assert.equal((await active(page)).id, "pb-basement", "activating #pb-mv-ci dropped focus to body when disabled");
+  await page.evaluate(u => { delete ui.acting.billing; mc.update(u) }, moved(SNAP_PG, ts++));
+  await page.focus("#pb-mv-ci");
+  const SNAP_PG_NO_MV = {...SNAP_PG, pucks: SNAP_PG.pucks.map(p => p.name === "billing" ? {...p, moves: []} : p)};
+  await page.evaluate(u => mc.update(u), moved(SNAP_PG_NO_MV, ts++));  // move vanished on refresh -> falls back in the toolbar
+  assert.equal((await active(page)).id, "pb-basement", "removing #pb-mv-ci on refresh dropped focus to body");
+  await page.focus("#pb-back"); await page.evaluate(u => { keysLeft(); mc.update(u) }, moved(SNAP_PG_NO_MV, ts++));  // never taken back from the chat composer ...
   assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "a refresh focus()ed the page's bar with the keys in the composer");
   await page.evaluate(() => dispatchEvent(new Event("focus")));  // ... but there again with the keys
-  assert.equal((await active(page)).id, "pg-back");
+  assert.equal((await active(page)).id, "pb-back");
+  // page -> board while focusLater is armed never steals focus onto a board control (including a workspace named "back" with #pg-back)
+  await page.focus("#pb-back"); await page.evaluate(u => { keysLeft(); mc.update(u); closePage(); dispatchEvent(new Event("focus")) }, moved(SNAP_PG_NO_MV, ts++));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "closing a page left a stale bar focusLater armed");
+  // board -> page while keysAway is true never captures board-bar #q into focusLater
+  await page.focus("#q"); await page.evaluate(() => { keysLeft(); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) });
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "board -> page captured #q into focusLater");
 });
 
 test("the Decision Queue and an answer sheet never refocus themselves on a refresh while the keys are in the composer; they get them back with the keys", async page => {
