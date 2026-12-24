@@ -1165,6 +1165,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard !paletteModel.actionsMode, scope == .transcript || (scope == .all && trimmed.count >= 2) else {
             paletteModel.transcriptSearching = false
             paletteModel.transcriptPending = 0
+            paletteModel.transcriptFailed = []
             return
         }
         let gen = transcriptSearchGen
@@ -1192,6 +1193,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         var mergedHits: [PaletteTranscriptHit] = []
         var totalPending = 0
         var pendingHosts: [String] = []
+        var failed: [String] = []
 
         for h in targetHosts {
             var out = ""
@@ -1201,13 +1203,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let proc = ssh(cmd, on: h, stdin: query, onLine: { out += $0 }, onExit: { [weak self] _ in
                 guard let self, gen == self.transcriptSearchGen else { return }
                 if let data = out.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], obj["hits"] is [Any] {
                     let parsed = PaletteBuilder.parseTranscriptHits(obj, host: h)
                     mergedHits.append(contentsOf: parsed.hits)
                     if parsed.pending > 0 {
                         totalPending += parsed.pending
                         pendingHosts.append(h)
                     }
+                } else {  // unreachable, or its search broke: not "no matches"
+                    failed.append(h == "local" ? self.greenlight.localShown : h)
                 }
                 remaining -= 1
                 if remaining == 0 {
@@ -1234,6 +1238,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     configuredProjects: self.paletteConfiguredProjects
                 )
                 self.paletteModel.transcriptPending = totalPending
+                self.paletteModel.transcriptFailed = failed
                 self.paletteModel.transcriptSearching = remaining > 0
                 if remaining == 0, totalPending > 0, Date().timeIntervalSince(self.transcriptIndexLastKick) > 60 {
                     self.transcriptIndexLastKick = Date()
@@ -1299,8 +1304,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     func runPaletteDWIM(_ text: String, from web: WKWebView?) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, t.count <= 300 else { return }
+        guard !t.isEmpty else { return }
         let c = greenlight
+        if web == nil { setChat(hidden: false) }  // no terminal page to toast on: the result, and its Cancel or Undo, show in the chat
         let onToast: (DwimToast?) -> Void = { [weak web] toastItem in
             guard let toastItem else { return }
             let msg = toastItem.pending ? "\(toastItem.text) in \(Int(Core.launchGrace)) s" : toastItem.text
