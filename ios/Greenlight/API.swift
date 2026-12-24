@@ -54,16 +54,18 @@ enum Outcome: Equatable {
 
 /// Where a phone server may be: https anywhere, plain http only on this device in Debug builds (tests).
 enum HostAddress {
-    static func parse(_ text: String) -> URL? {
+    #if DEBUG
+    static let defaultAllowLoopbackHTTP = true
+    #else
+    static let defaultAllowLoopbackHTTP = false
+    #endif
+
+    static func parse(_ text: String, allowLoopbackHTTP: Bool = defaultAllowLoopbackHTTP) -> URL? {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var c = URLComponents(string: raw.contains("://") ? raw : "https://" + raw),
               let scheme = c.scheme?.lowercased(), let host = c.host?.lowercased(), !host.isEmpty,
               c.user == nil, c.password == nil else { return nil }
-        #if DEBUG
-        let allowed = scheme == "https" || (scheme == "http" && ["127.0.0.1", "localhost"].contains(host))
-        #else
-        let allowed = scheme == "https"
-        #endif
+        let allowed = scheme == "https" || (allowLoopbackHTTP && scheme == "http" && ["127.0.0.1", "localhost"].contains(host))
         guard allowed else { return nil }
         c.scheme = scheme
         c.host = host
@@ -86,7 +88,7 @@ struct PairLink: Hashable, Sendable {
     init?(_ link: URL) {
         guard link.scheme?.lowercased() == "greenlight", link.host()?.lowercased() == "pair",
               let q = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems,
-              let url = q.first(where: { $0.name == "url" })?.value.flatMap(HostAddress.parse),
+              let url = q.first(where: { $0.name == "url" })?.value.flatMap({ HostAddress.parse($0) }),
               let code = q.first(where: { $0.name == "code" })?.value else { return nil }
         self.init(url: url, code: code)
     }

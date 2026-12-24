@@ -25,7 +25,11 @@ import SwiftUI
         #endif
         guard let vault = argument("vault") else { return Store() }
         Push.on = false
-        return Store(vault: Vault(account: "test-" + vault), every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
+        let storeVault = Vault(account: "test-" + vault)
+        #if DEBUG
+        if argument("corrupt") == "1" { _ = storeVault.write(Data("not-valid-json{".utf8)) }
+        #endif
+        return Store(vault: storeVault, every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
     }
 }
 

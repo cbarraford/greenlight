@@ -140,14 +140,14 @@ import Testing
         func first() async { while bodies.isEmpty, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) } }
     }
     /// `expire`: iOS runs out of patience while the host has the request in hand.
-    private func push(_ hosts: Result<[Host], Vault.LoadError>, expire: (slow: LocalHTTP, gate: AsyncGate)? = nil) async -> Shown {
+    private func push(_ hosts: Result<[Host], Vault.LoadError>, expire: AsyncGate? = nil) async throws -> Shown {
         let n = Notify(), shown = Shown()
         n.vault = StubVault(hosts)
         n.didReceive(UNNotificationRequest(identifier: "p", content: came("a", ["q-1"]), trigger: nil)) { shown.add($0) }
         if let expire {
-            while expire.slow.requests.isEmpty { try? await Task.sleep(for: .milliseconds(10)); if Task.isCancelled { break } }
+            try await expire.waitEntered()
             n.serviceExtensionTimeWillExpire()
-            await expire.gate.open()
+            expire.open()
         }
         await shown.first()
         try? await Task.sleep(for: .milliseconds(700))  // long enough for a second one to come
@@ -157,10 +157,10 @@ import Testing
     @Test(.timeLimit(.minutes(1))) func theExtensionShowsAPushOnce() async throws {
         let srv = try server(["q-1"])
         let gate = AsyncGate(), slow = try LocalHTTP { _ in gate.blockRequest(); return .json(200, #"{"questions":[\#(questionJSON(text: "Run q-1?"))]}"#) }
-        defer { srv.stop(); slow.stop() }
-        #expect(await push(.success([host(srv, "a")])).bodies == ["Run q-1?"])
-        #expect(await push(.success([host(slow, "a")]), expire: (slow, gate)).bodies == ["Something needs your answer."])
-        #expect(await push(.failure(.unavailable)).bodies == ["Something needs your answer."])
+        defer { gate.openAll(); srv.stop(); slow.stop() }
+        #expect(try await push(.success([host(srv, "a")])).bodies == ["Run q-1?"])
+        #expect(try await push(.success([host(slow, "a")]), expire: gate).bodies == ["Something needs your answer."])
+        #expect(try await push(.failure(.unavailable)).bodies == ["Something needs your answer."])
     }
 
     // ---- away hours
@@ -276,11 +276,11 @@ import Testing
         defer { a.stop() }
         let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
         let save = Task { await store.setAway(away(300, at: 0)) }
-        await gate.waitEntered()
+        try await gate.waitEntered()
         hours.edit(away(90, at: 1010))
         let sync = Task { await store.syncAway() }
         try await Task.sleep(for: .milliseconds(200))
-        await gate.open()
+        gate.open()
         await save.value
         await sync.value
         #expect(hours.now.start == 90 && store.away?.start == 90)
@@ -297,10 +297,10 @@ import Testing
         defer { a.stop() }
         let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
         let first = Task { await store.setAway(away(300, at: 0)) }
-        await gate.waitEntered()
+        try await gate.waitEntered()
         let second = Task { await store.setAway(away(320, at: 0)) }
         try await Task.sleep(for: .milliseconds(200))
-        await gate.open()
+        gate.open()
         await first.value
         await second.value
         #expect(hours.now.start == 320 && store.away == hours.now && !store.awayUnsaved)

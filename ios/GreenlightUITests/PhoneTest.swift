@@ -64,7 +64,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         app.launch()
     }
 
-    func pair(_ target: HostControl? = nil) throws {
+    func openPairLink(_ target: HostControl? = nil) throws {
         let h = target ?? host
         let before = try h.phones
         let c = try h("code")
@@ -74,6 +74,10 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         see(app.staticTexts["Pair a host"])
         XCTAssertEqual(app.textFields["Address"].value as? String, c["url"] as? String)
         XCTAssertEqual(try h.phones, before, "a link alone pairs nothing")
+    }
+
+    func pair(_ target: HostControl? = nil) throws {
+        try openPairLink(target)
         app.buttons["pair"].tap()
         XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")  // it covers the tabs
     }
