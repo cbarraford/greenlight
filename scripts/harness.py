@@ -550,6 +550,9 @@ def agy_home(env=None) -> Path:
     return Path(src.get("AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli")
 
 
+LOGIN_CHECKED = ("claude", "codex", "agy")  # the agents whose sign-in unavailable() looks at; any other passes once installed
+
+
 def unavailable(name: str, sub: str = "default") -> str | None:
     """Local preflight, independent of model quota. Never start a paid turn to probe login.
     `sub`: a configured subscription, checked in its own credential directory."""

@@ -7,7 +7,7 @@
     diag.py bundle [--since 7d] [--out F|-]                 a bug-report bundle (summary, errors, recent events), re-checked for leaks
     diag.py report --title T [--body-file F|-] [--execute]  preview the GitHub issue for a bug; --execute files it (gh)
     diag.py bug                                             the app's error reports: JSON on stdin, status | file | skip (error_reports.py)
-    diag.py doctor                                          setup checks: forge auth, agent CLIs, disk, the automations timer
+    diag.py doctor                                          setup checks, each failure with its fix: forge auth, agent CLIs and sign-in, disk, the automations timer
     diag.py doctor --quick                                  the same without network checks (update.py's smoke test)
     diag.py version                                         {version, protocol, serves, schema, compat, state}: what the app checks it against
     diag.py bench [--since 30d] [--json]                    the outcome scorecard per harness, model, step and repo, decision outcome rates (bench.py)
@@ -623,6 +623,154 @@ def _cli(name):
     return bool(p) and (_is_exec(p) if os.sep in p else bool(shutil.which(p)))
 
 
+def _claude_set_up(env):
+    """Claude's own first-run questions are answered. `claude auth login` doesn't ask them: the first agent would stop there.
+    Returns None when `.claude.json` can't be read or parsed (treated as unchecked, not a broken greenlight config)."""
+    try:
+        with open(Path(env.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json") as f:
+            data = json.load(f)
+        return data.get("hasCompletedOnboarding") is True if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return None
+
+
+def _agent_state(name, quick=False):
+    """ready, signed_out, setup_unfinished, missing, invalid or error for one agent CLI; unchecked when greenlight
+    can't tell if that CLI is signed in. quick runs no commands: installed is ready."""
+    if not _cli(name):
+        return "missing"
+    if quick:
+        return "ready"
+    try:
+        import harness  # noqa: PLC0415 - lazy: diag.py runs alone too
+        import subscriptions  # noqa: PLC0415
+        if name not in harness.LOGIN_CHECKED:
+            return "unchecked"
+        subs = subscriptions.for_harness(name)
+    except ImportError:
+        return "unchecked"
+    except Exception as e:  # noqa: BLE001 - a broken install or probe never stops the other checks
+        cfg_err = getattr(sys.modules.get("subscriptions"), "ConfigError", ())
+        return "invalid" if isinstance(e, cfg_err) else "error"
+    seen: set[str] = set()
+    for sub in subs:
+        try:
+            if harness.unavailable(name, sub["id"]) is not None:
+                continue
+            if name != "claude":
+                return "ready"
+            setup = _claude_set_up(subscriptions.child_env(os.environ, name, sub["id"]))
+            if setup is True:
+                return "ready"
+            seen.add("unchecked" if setup is None else "setup_unfinished")
+        except Exception:  # noqa: BLE001 - a broken later subscription doesn't hide an earlier ready one
+            seen.add("error")
+    for st in ("error", "unchecked", "setup_unfinished"):
+        if st in seen:
+            return st
+    return "signed_out"
+
+
+def _doctor_agents(add, agents, quick=False):
+    """Configured agents must each be installed and signed in; otherwise at least one installed agent must be.
+    quick: installed is enough."""
+    configured = isinstance(agents, list) and bool(agents)
+    states = {a: _agent_state(a, quick) for a in _AGENT_CLIS if not configured or a in agents}
+    if configured:
+        for a, st in states.items():
+            add(f"agent_{a}", st in ("ready", "unchecked"), state=None if st == "ready" else st)
+        return
+    found = {a: st for a, st in states.items() if st != "missing"}
+    usable = [st for st in found.values() if st in ("ready", "unchecked")]
+    state: str | None
+    if not found:
+        state = "missing"
+    elif not usable:
+        state = next((st for st in (*_NEEDS_LOGIN, "invalid", "error") if st in found.values()), "error")
+    else:
+        state = None if "ready" in usable else "unchecked"
+    add("agent_cli", bool(usable), n=len(found), state=state)
+    for a, st in found.items():
+        if st in _NEEDS_LOGIN:  # only a note: another agent may do, and agent_cli fails when none does
+            add(f"agent_{a}", None, state=st)
+        elif st in ("invalid", "error"):  # broken subscription config or probe failure always fails
+            add(f"agent_{a}", False, state=st)
+
+
+_NEEDS_LOGIN = ("signed_out", "setup_unfinished")
+_LOGIN = {"claude": "run claude once, to sign in and answer its setup questions", "codex": "codex login", "agy": "agy"}
+_FIX = {  # what to run or do about a failed setup check; fixed text only, never anything read from this machine
+    "gh_auth": "gh auth login",
+    "glab_auth": "glab auth login (not needed if you don't use GitLab)",
+    "python": "install Python 3.12 or newer (macOS: brew install python)",
+    "config_json": "fix the JSON in ~/.greenlight/config.json, or move the file aside to start from the defaults",
+    "agent_cli": "install a coding agent (claude, codex, agy, opencode, pi or gemini) and run it once to sign in",
+    "disk": "free up some disk space",
+    "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
+    "auto_timer": "python3 scripts/auto.py install",
+    "tmux": "install tmux (macOS: brew install tmux)",
+    "git": "install git (macOS: xcode-select --install)",
+    "worktrunk": "install Worktrunk (macOS: brew install worktrunk; others: https://worktrunk.dev)",
+}
+
+
+def _login_fix(agent, state="signed_out"):
+    """Human-facing sign-in fix for `agent`; notes the directory env var when all configured subscriptions are
+    non-default, and macOS ssh Keychain hiding when Claude looks signed out. Fixed text only — never names or paths."""
+    fix = _LOGIN.get(agent) or f"run {agent} to sign in"
+    try:
+        import subscriptions  # noqa: PLC0415 - lazy: diag.py runs alone too
+        if agent in subscriptions.DIRECTORY:
+            subs = subscriptions.for_harness(agent)
+            if subs and all(subscriptions.environment(agent, s["id"]) for s in subs):
+                field, var = subscriptions.DIRECTORY[agent]
+                fix = f"{fix} (with {var}=<{field}> from ~/.greenlight/config.json)"
+    except (ImportError, ValueError):
+        pass
+    if agent == "claude" and state == "signed_out" and sys.platform == "darwin" and os.environ.get("SSH_CONNECTION"):
+        fix = f"{fix} (over ssh a Mac hides a sign-in: run doctor in its own Terminal to be sure)"
+    return fix
+
+
+def _agent_fix(name, state, checks):
+    if name == "agent_cli":
+        if state in _NEEDS_LOGIN:
+            by_agent = {x["check"]: x.get("state") for x in checks if x.get("state") in _NEEDS_LOGIN}
+            cmds = [_login_fix(a, by_agent[f"agent_{a}"]) for a in _LOGIN if f"agent_{a}" in by_agent]
+            return "do one: " + "; or ".join(cmds) if cmds else _FIX["agent_cli"]
+        return None if state in ("invalid", "error") else _FIX["agent_cli"]
+    agent = name.removeprefix("agent_")
+    if state in _NEEDS_LOGIN:
+        return _login_fix(agent, state)
+    if state == "invalid":
+        return f'fix "harnesses.{agent}.subscriptions" in ~/.greenlight/config.json'
+    if state == "error":
+        return f"check {agent} directly (sign-in probe failed)"
+    return f'install {agent}, or take it out of "agents" in ~/.greenlight/config.json'
+
+
+def with_fixes(d):
+    """doctor()'s result for a person: `fixes` says what to do about each failed check. Only the command prints it: a
+    bundle carries doctor()'s tokens and nothing else."""
+    fixes = {}
+    for c in d["checks"]:
+        if c.get("ok") is not False:  # a note has no ok: clean() drops a None
+            continue
+        name, state = c["check"], c.get("state")
+        fix: str | None
+        if name in ("gh_auth", "glab_auth") and c.get("msg_class") != "auth":  # offline, a timeout: signing in won't help
+            fix = f"run {name.removesuffix('_auth')} auth status to see what's wrong"
+        elif name == "agent_cli" or (name.startswith("agent_") and name.removeprefix("agent_") in _AGENT_CLIS):
+            fix = _agent_fix(name, state, d["checks"])
+        else:
+            fix = _FIX.get(name)
+        if fix:
+            fixes[name] = fix
+    return {"ok": d["ok"], **({"fixes": fixes} if fixes else {}), "checks": d["checks"]}
+
+
 def _doctor_ade(add):
     try:
         import ade
@@ -688,7 +836,7 @@ def doctor(quick=False):
             continue
         try:
             with span("cmd", tool=tool, sub="auth") as d:
-                p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+                p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)  # a signed-out glab can take 30 s
                 cls = classify(p.stderr + p.stdout) if p.returncode else None
                 d.update(rc=p.returncode, msg_class=cls, ok=p.returncode == 0)
             add(f"{tool}_auth", p.returncode == 0, rc=p.returncode, msg_class=cls)
@@ -708,14 +856,7 @@ def doctor(quick=False):
                 add("config_json", False, state="invalid")
         except (OSError, ValueError):
             add("config_json", False, state="invalid")
-    agents = cfg_raw.get("agents")
-    if isinstance(agents, list) and agents:
-        for a in agents:
-            if a in _AGENT_CLIS:
-                add(f"agent_{a}", _cli(a))
-    else:
-        found = [a for a in _AGENT_CLIS if _cli(a)]
-        add("agent_cli", bool(found), n=len(found))
+    _doctor_agents(add, cfg_raw.get("agents"), quick)
     s1 = cfg_raw.get("system_one")
     s1_prov = s1 if isinstance(s1, str) else s1.get("provider", "local") if isinstance(s1, dict) else "local"
     aud_raw = cfg_raw.get("audit")
@@ -1354,7 +1495,7 @@ def main(argv=None):
             out = bench.compute(since(a.since))
         print(json.dumps(out) if a.json else json.dumps(out, indent=1))
     elif a.cmd == "doctor":
-        d = doctor(a.quick)
+        d = with_fixes(doctor(a.quick))
         print(json.dumps(d, indent=1))
         sys.exit(0 if d["ok"] else 1)
     elif a.cmd == "bundle":

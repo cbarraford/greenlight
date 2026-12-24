@@ -164,6 +164,327 @@ def test_doctor_checks_and_auto_timer(diag_env, monkeypatch):
     assert {c["check"]: c for c in diag.doctor()["checks"]}["auto_timer"]["state"] == "fresh"
 
 
+def _agents(monkeypatch, states, config=None, quick=False):
+    """doctor's agent checks by name, and `fixes`, when `states` maps each installed agent to unavailable()'s answer."""
+    import harness
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.setattr(diag, "_cli", lambda name: name in states)
+    monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": states[name])
+    monkeypatch.setattr(diag, "_claude_set_up", lambda env: True)
+    out = []
+    diag._doctor_agents(lambda check, ok, **kw: out.append(diag.clean({"check": check, "ok": ok, **kw})), config, quick)
+    d = diag.with_fixes({"ok": all(c.get("ok") is not False for c in out), "checks": out})
+    return {c["check"]: c for c in d["checks"]} | ({"fixes": d["fixes"]} if "fixes" in d else {})
+
+
+def test_doctor_agent_sign_in(diag_env, monkeypatch):
+    both = _agents(monkeypatch, {"claude": "auth", "codex": "auth"})
+    assert both["agent_cli"] == {"check": "agent_cli", "ok": False, "n": 2, "state": "signed_out"}
+    assert both["fixes"] == {"agent_cli": "do one: run claude once, to sign in and answer its setup questions; or codex login"}
+    one = _agents(monkeypatch, {"claude": None, "codex": "auth"})  # one is enough; the other is a note
+    assert one["agent_cli"] == {"check": "agent_cli", "ok": True, "n": 2} and "ok" not in one["agent_codex"] and "fixes" not in one
+    none = _agents(monkeypatch, {})
+    assert none["agent_cli"] == {"check": "agent_cli", "ok": False, "n": 0, "state": "missing"}
+    assert none["fixes"]["agent_cli"].startswith("install a coding agent")
+    # an agent whose sign-in greenlight can't see isn't called signed in
+    assert _agents(monkeypatch, {"gemini": None})["agent_cli"] == {"check": "agent_cli", "ok": True, "n": 1, "state": "unchecked"}
+    # --quick runs no commands, so it never asks
+    assert _agents(monkeypatch, {"claude": "auth"}, quick=True) == {"agent_cli": {"check": "agent_cli", "ok": True, "n": 1}}
+
+
+def test_doctor_configured_agents_must_be_signed_in(diag_env, monkeypatch):
+    d = _agents(monkeypatch, {"claude": None, "codex": "auth"}, ["claude", "codex", "agy", 3])
+    assert d == {"agent_claude": {"check": "agent_claude", "ok": True},
+                 "agent_codex": {"check": "agent_codex", "ok": False, "state": "signed_out"},
+                 "agent_agy": {"check": "agent_agy", "ok": False, "state": "missing"},
+                 "fixes": {"agent_codex": "codex login", "agent_agy": 'install agy, or take it out of "agents" in ~/.greenlight/config.json'}}
+
+
+def test_doctor_agent_signed_in_through_a_subscription(diag_env, monkeypatch):
+    import harness
+    import subscriptions
+    monkeypatch.setattr(subscriptions, "for_harness", lambda name: [{"id": "work"}, {"id": "home"}])
+    monkeypatch.setattr(diag, "_cli", lambda name: name == "claude")
+    monkeypatch.setattr(diag, "_claude_set_up", lambda env: True)
+    monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": None if sub == "home" else "auth")
+    assert diag._agent_state("claude") == "ready"
+    monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": "auth")
+    assert diag._agent_state("claude") == "signed_out"
+
+
+def test_doctor_agent_probe_errors_fail_instead_of_unchecked(diag_env, monkeypatch):
+    import harness
+    import subscriptions
+    monkeypatch.setattr(diag, "_cli", lambda name: name == "claude")
+    monkeypatch.setattr(subscriptions, "for_harness", lambda name: (_ for _ in ()).throw(subscriptions.ConfigError("bad")))
+    assert diag._agent_state("claude") == "invalid"
+    out = []
+    diag._doctor_agents(lambda check, ok, **kw: out.append(diag.clean({"check": check, "ok": ok, **kw})), None)
+    d = diag.with_fixes({"ok": all(c.get("ok") is not False for c in out), "checks": out})
+    by = {c["check"]: c for c in d["checks"]}
+    assert d["ok"] is False and by["agent_cli"] == {"check": "agent_cli", "ok": False, "n": 1, "state": "invalid"}
+    assert by["agent_claude"] == {"check": "agent_claude", "ok": False, "state": "invalid"}
+    assert d["fixes"] == {"agent_claude": 'fix "harnesses.claude.subscriptions" in ~/.greenlight/config.json'}
+
+    monkeypatch.setattr(subscriptions, "for_harness", lambda name: [{"id": "default"}])
+    monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": (_ for _ in ()).throw(RuntimeError("boom")))
+    assert diag._agent_state("claude") == "error"
+    out.clear()
+    diag._doctor_agents(lambda check, ok, **kw: out.append(diag.clean({"check": check, "ok": ok, **kw})), ["claude"])
+    d_err = diag.with_fixes({"ok": False, "checks": out})
+    assert d_err["checks"] == [{"check": "agent_claude", "ok": False, "state": "error"}]
+    assert d_err["fixes"] == {"agent_claude": "check claude directly (sign-in probe failed)"}
+
+    # Short-circuit: a ready first subscription returns immediately without probing a broken second one
+    probed = []
+    monkeypatch.setattr(subscriptions, "for_harness", lambda name: [{"id": "first"}, {"id": "second"}])
+    def probe(name, sub="default"):
+        probed.append(sub)
+        if sub == "first":
+            return None
+        raise RuntimeError("later sub should not be probed")
+    monkeypatch.setattr(harness, "unavailable", probe)
+    monkeypatch.setattr(diag, "_claude_set_up", lambda env: True)
+    assert diag._agent_state("codex") == "missing"  # only claude is installed via _cli above
+    assert diag._agent_state("claude") == "ready" and probed == ["first"]
+
+    # When no subscription is ready, an error beats unchecked/setup_unfinished regardless of subscription order
+    monkeypatch.setattr(diag, "_claude_set_up", lambda env: None)
+    for order in ([{"id": "bad"}, {"id": "unreadable"}], [{"id": "unreadable"}, {"id": "bad"}]):
+        monkeypatch.setattr(subscriptions, "for_harness", lambda name, _o=order: _o)
+        monkeypatch.setattr(
+            harness, "unavailable",
+            lambda name, sub="default": (_ for _ in ()).throw(RuntimeError("boom")) if sub == "bad" else None,
+        )
+        assert diag._agent_state("claude") == "error", order
+
+    # Missing LOGIN_CHECKED attribute degrades to "error" instead of crashing doctor()
+    monkeypatch.delattr(harness, "LOGIN_CHECKED")
+    assert diag._agent_state("claude") == "error"
+
+
+def test_doctor_claude_signed_in_but_never_set_up(tmp_path, monkeypatch):
+    """After `claude auth login` alone, the first agent stops on Claude's "Choose the text style"."""
+    import harness
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(diag, "_cli", lambda name: name in ("claude", "codex"))
+    monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": None if name == "claude" else "auth")
+    def cli():
+        out = []
+        diag._doctor_agents(lambda check, ok, **kw: out.append(diag.clean({"check": check, "ok": ok, **kw})), None)
+        return diag.with_fixes({"ok": True, "checks": out})
+    d = cli()
+    assert d["checks"][0] == {"check": "agent_cli", "ok": False, "n": 2, "state": "signed_out"}
+    assert {"check": "agent_claude", "state": "setup_unfinished"} in d["checks"] and "run claude once" in d["fixes"]["agent_cli"]
+    (tmp_path / ".claude.json").write_text('{"hasCompletedOnboarding": true}')
+    assert cli()["checks"][0]["ok"] is True
+    (tmp_path / ".claude.json").write_text("{")
+    assert diag._agent_state("claude") == "unchecked"
+
+
+def test_doctor_says_a_mac_hides_the_sign_in_from_ssh(monkeypatch):
+    monkeypatch.setattr(diag.sys, "platform", "darwin")
+    monkeypatch.setenv("SSH_CONNECTION", "x")
+    assert "Terminal" in diag._login_fix("claude") and diag._login_fix("codex") == "codex login"
+    assert "Terminal" not in diag._login_fix("claude", "setup_unfinished")  # sign-in was already visible over ssh
+    monkeypatch.delenv("SSH_CONNECTION")
+    assert "Terminal" not in diag._login_fix("claude")
+
+
+def test_doctor_fixes_match_the_failure():
+    def fix(check, **kw):
+        return diag.with_fixes({"ok": False, "checks": [{"check": check, "ok": False, **kw}]}).get("fixes", {}).get(check)
+    assert fix("glab_auth", msg_class="auth").startswith("glab auth login")
+    assert fix("glab_auth", msg_class="timeout") == "run glab auth status to see what's wrong"  # not a sign-in problem
+    assert "brew install worktrunk" in fix("worktrunk", state="missing") and "brew install tmux" in fix("tmux", state="missing")
+    assert fix("stale_pids") is None
+    # signed-out agent_cli without matching agent_* notes falls back cleanly instead of emitting a dangling "do one: "
+    assert fix("agent_cli", state="signed_out").startswith("install a coding agent")
+    # bare agent names without the "agent_" prefix do not trigger the agent fix branch
+    assert fix("claude", state="missing") is None
+
+
+def test_doctor_reports_a_missing_worktrunk(diag_env, monkeypatch):
+    import ade
+    monkeypatch.setattr(ade, "name", lambda **kw: "native")
+    monkeypatch.setattr(diag, "_cli", lambda name: name != "wt")
+    out = {}
+    diag._doctor_ade(lambda check, ok, **kw: out.update({check: (ok, kw.get("state"))}))
+    assert out["worktrunk"] == (False, "missing") and out["tmux"] == (True, None)
+
+
+def test_doctor_cli_real_agent_sign_in_and_subscriptions(tmp_path):
+    """End-to-end `diag.py doctor` with real executable fixtures and real subscription dirs (no mocks)."""
+    gl_home = tmp_path / "gl"
+    user_home = tmp_path / "home"
+    bin_dir = tmp_path / "bin"
+    for d in (gl_home, user_home, bin_dir):
+        d.mkdir()
+    (gl_home / "imported.json").write_text("{}")
+    for tool in ("tmux", "git", "wt", "gh", "glab", "ps"):
+        p = bin_dir / tool
+        p.write_text("#!/bin/sh\nexit 0\n")
+        p.chmod(0o755)
+    marker = tmp_path / "probe.ran"
+    claude_flag = tmp_path / "claude.in"
+    claude = bin_dir / "claude"
+    claude.write_text(
+        f'#!/bin/sh\necho "$*" >> "{marker}"\n'
+        f'if [ -f "{claude_flag}" ]; then echo \'{{"loggedIn": true}}\'; exit 0; fi\n'
+        'echo \'{"loggedIn": false}\'; exit 1\n'
+    )
+    codex = bin_dir / "codex"
+    codex.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\necho "Not logged in" >&2; exit 1\n')
+    for exe in (claude, codex):
+        exe.chmod(0o755)
+    # Hide any host-installed extra agent CLIs in /usr/local/bin or /opt/homebrew/bin
+    hide_others = {a: {"bin": str(tmp_path / "no-such-bin")} for a in ("agy", "gemini", "opencode", "pi")}
+    (gl_home / "config.json").write_text(json.dumps({"harnesses": hide_others}))
+
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "HOME": str(user_home),
+        "GREENLIGHT_HOME": str(gl_home),
+        "GREENLIGHT_ADE": "native",
+        "GREENLIGHT_TMUX_SOCKET": f"gl-test-{os.getpid()}",
+        "WORKTRUNK_BIN": str(bin_dir / "wt"),
+    }
+
+    def run_doc(*args):
+        p = subprocess.run([sys.executable, str(ROOT / "scripts" / "diag.py"), "doctor", *args],
+                           capture_output=True, text=True, env=env, timeout=30)
+        return p.returncode, json.loads(p.stdout)
+
+    # 1. --quick runs no agent commands at all
+    rc_q, dq = run_doc("--quick")
+    by_q = {c["check"]: c for c in dq["checks"]}
+    assert not marker.exists(), f"--quick ran a probe: {marker.read_text()}"
+    assert by_q["agent_cli"] == {"check": "agent_cli", "ok": True, "n": 2}, (rc_q, dq)
+
+    # 2. Both claude and codex signed out -> fails with fixes for both
+    rc, d = run_doc()
+    by = {c["check"]: c for c in d["checks"]}
+    assert rc == 1 and d["ok"] is False and marker.exists()
+    assert by["agent_cli"] == {"check": "agent_cli", "ok": False, "n": 2, "state": "signed_out"}
+    assert d["fixes"]["agent_cli"] == "do one: run claude once, to sign in and answer its setup questions; or codex login"
+
+    # 3. Claude signed in without onboarding -> setup_unfinished; once .claude.json is set up -> passes with codex as note
+    claude_flag.write_text("ok")
+    rc_setup, d_setup = run_doc()
+    by_setup = {c["check"]: c for c in d_setup["checks"]}
+    assert rc_setup == 1 and by_setup["agent_claude"] == {"check": "agent_claude", "state": "setup_unfinished"}
+    (user_home / ".claude.json").write_text('{"hasCompletedOnboarding": true}')
+    rc_one, d_one = run_doc()
+    by_one = {c["check"]: c for c in d_one["checks"]}
+    assert by_one["agent_cli"] == {"check": "agent_cli", "ok": True, "n": 2}
+    assert by_one["agent_codex"] == {"check": "agent_codex", "state": "signed_out"}
+    assert "agent_cli" not in d_one.get("fixes", {}) and "agent_codex" not in d_one.get("fixes", {})
+    assert rc_one == 0 and d_one["ok"] is True
+
+    # 4. Non-default codex subscription: default ~/.codex credentials don't pass it, and fix names CODEX_HOME without leaking dir/id
+    (user_home / ".codex").mkdir()
+    (user_home / ".codex" / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk-default"}))
+    team_dir = user_home / ".codex-team"
+    team_dir.mkdir()
+    (gl_home / "config.json").write_text(json.dumps({
+        "agents": ["codex"],
+        "harnesses": {"codex": {"subscriptions": [{"id": "team", "home": str(team_dir)}]}},
+    }))
+    rc_sub, d_sub = run_doc()
+    by_sub = {c["check"]: c for c in d_sub["checks"]}
+    assert rc_sub == 1 and by_sub["agent_codex"] == {"check": "agent_codex", "ok": False, "state": "signed_out"}
+    assert "CODEX_HOME=<home>" in d_sub["fixes"]["agent_codex"] and "codex login" in d_sub["fixes"]["agent_codex"]
+    assert "team" not in d_sub["fixes"]["agent_codex"] and str(team_dir) not in d_sub["fixes"]["agent_codex"]
+    (team_dir / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk-team"}))
+    rc_sub_ok, d_sub_ok = run_doc()
+    assert rc_sub_ok == 0 and {c["check"]: c for c in d_sub_ok["checks"]}["agent_codex"] == {"check": "agent_codex", "ok": True}
+
+    # 5. Multi-subscription Claude onboarding: sign-in and completed onboarding must belong to the same subscription
+    sub_a, sub_b = user_home / ".claude-a", user_home / ".claude-b"
+    sub_a.mkdir()
+    sub_b.mkdir()
+    (sub_b / ".claude.json").write_text('{"hasCompletedOnboarding": true}')  # onboarded, but signed out
+    claude.write_text(
+        f'#!/bin/sh\nif [ "$CLAUDE_CONFIG_DIR" = "{sub_a}" ]; then echo \'{{"loggedIn": true}}\'; exit 0; fi\n'
+        'echo \'{"loggedIn": false}\'; exit 1\n'
+    )
+    claude.chmod(0o755)
+    (gl_home / "config.json").write_text(json.dumps({
+        "agents": ["claude"],
+        "harnesses": {"claude": {"subscriptions": [
+            {"id": "sub_a", "config_dir": str(sub_a)},
+            {"id": "sub_b", "config_dir": str(sub_b)},
+        ]}},
+    }))
+    rc_ca, d_ca = run_doc()
+    assert rc_ca == 1 and {c["check"]: c for c in d_ca["checks"]}["agent_claude"] == {"check": "agent_claude", "ok": False, "state": "setup_unfinished"}
+    assert "CLAUDE_CONFIG_DIR=<config_dir>" in d_ca["fixes"]["agent_claude"]
+    (sub_a / ".claude.json").write_text('{"hasCompletedOnboarding": true}')
+    rc_ca_ok, d_ca_ok = run_doc()
+    assert rc_ca_ok == 0 and {c["check"]: c for c in d_ca_ok["checks"]}["agent_claude"] == {"check": "agent_claude", "ok": True}
+
+    # 6. Broken subscription config fails doctor instead of passing as unchecked
+    (gl_home / "config.json").write_text(json.dumps({"harnesses": {**hide_others, "claude": {"subscriptions": []}}}))
+    rc_bad, d_bad = run_doc()
+    by_bad = {c["check"]: c for c in d_bad["checks"]}
+    assert rc_bad == 1 and d_bad["ok"] is False
+    assert by_bad["agent_claude"] == {"check": "agent_claude", "ok": False, "state": "invalid"}
+    assert d_bad["fixes"]["agent_claude"] == 'fix "harnesses.claude.subscriptions" in ~/.greenlight/config.json'
+
+
+def test_doctor_fixes_stay_out_of_the_bundle(diag_env, monkeypatch, capsys):
+    bin_ = diag_env / "bin"
+    bin_.mkdir()
+    (bin_ / "gh").write_text("#!/bin/sh\necho 'not logged in' >&2; exit 1\n")
+    (bin_ / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    monkeypatch.setattr(diag.bins, "DIRS", ())
+    orig_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda c, *a, **k: None if c in ("glab", "codex") else orig_which(c, *a, **k))
+    (diag_env / "config.json").write_text(json.dumps({"agents": ["codex"]}))
+
+    real_doc = diag.doctor()
+    assert real_doc["ok"] is False and "fixes" not in real_doc
+    assert "fixes" not in diag.bundle(0)["doctor"]
+
+    with pytest.raises(SystemExit) as e:
+        diag.main(["doctor"])
+    shown = json.loads(capsys.readouterr().out)
+    assert e.value.code == 1
+    assert shown["fixes"]["gh_auth"] == "gh auth login"
+    assert shown["fixes"]["agent_codex"] == 'install codex, or take it out of "agents" in ~/.greenlight/config.json'
+    shown_by = {c["check"]: c for c in shown["checks"]}
+    real_by = {c["check"]: c for c in real_doc["checks"]}
+    assert shown_by["gh_auth"] == real_by["gh_auth"] and shown_by["agent_codex"] == real_by["agent_codex"]
+    assert all("fix" not in c and "fixes" not in c for c in shown["checks"])
+
+
+def test_doctor_forge_timeout_continues_and_suggests_status(diag_env, monkeypatch):
+    bin_ = diag_env / "bin"
+    bin_.mkdir()
+    for tool in ("glab", "gh"):
+        p = bin_ / tool
+        p.write_text("#!/bin/sh\nexit 0\n")
+        p.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    monkeypatch.setattr(diag.bins, "DIRS", ())
+    monkeypatch.setattr(diag, "_doctor_agents", lambda add, agents, quick=False: add("agent_cli", True, n=1))
+    real_run = subprocess.run
+
+    def fake_run(cmd, *a, **kw):
+        if Path(cmd[0]).name == "glab" and cmd[1:3] == ["auth", "status"]:
+            assert kw.get("timeout") == 45
+            raise subprocess.TimeoutExpired(cmd, 45)
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    d = diag.with_fixes(diag.doctor())
+    by = {c["check"]: c for c in d["checks"]}
+    assert by["glab_auth"]["ok"] is False and by["glab_auth"]["msg_class"] == "timeout"
+    assert by["gh_auth"]["ok"] is True
+    assert d["fixes"]["glab_auth"] == "run glab auth status to see what's wrong"
+
+
 def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
     # usage: chat turns and automation runs roll up per harness.model; orchestrator and skipped runs aren't agent runs
     for o, c in ((1200, 5.123), (800, 3.0)):
