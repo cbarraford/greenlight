@@ -109,8 +109,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// What Apple's accessibility audit finds on this screen, all of it. `known`: what a new screen's own test says is right as it is, and why.
     /// `wide`: one line may grow in width alone, as in a button with a fixed height, and a navigation bar's title keeps its size.
-    /// `bar`: the title alone may.
-    func audit(_ screen: String, _ look: String, wide: Bool = false, bar: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
+    func audit(_ screen: String, _ look: String, wide: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
         var found: [String] = []
         try app.performAccessibilityAudit(for: [.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
             let e = issue.element
@@ -124,7 +123,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             return true
         }
         // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
-        let bars = wide || bar ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
+        let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
         if look == "large" {
             found += sizes.filter { let was = normal[screen]?[$0.key] ?? .zero; return $0.value.height < was.height * 1.3 && !(wide && $0.value.width >= was.width * 1.3) }
                 .map { "\(screen): doesn't grow with the text size [\($0.key)]" }
@@ -139,13 +138,10 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// `audit`, where words lie partly under what's fixed to the bottom of the screen (the tab bar, or Send above it). Their contrast can't be
     /// told until they're clear of it, so they're scrolled up and checked there: nothing found in the open is let off.
-    /// `bar`: the screen has a title and a button in its navigation bar. iOS sets the title's size, and the button's words are measured on its glass.
-    func auditScrolled(_ screen: String, _ look: String, bar: Bool = false) throws -> [String] {
-        let measured = readable(), top = bar ? app.navigationBars.firstMatch.frame.maxY : 0
+    func auditScrolled(_ screen: String, _ look: String) throws -> [String] {
         let edge = [app.tabBars.firstMatch, app.buttons["send"]].filter(\.exists).map(\.frame.minY).min() ?? .infinity
         var under: Set<String> = []
-        var found = try audit(screen, look, bar: bar) { i in
-            if bar, let e = i.element, e.elementType == .button, e.frame.maxY <= top { return measured(i) }
+        var found = try audit(screen, look) { i in
             guard i.auditType == .contrast, let e = i.element, e.frame.maxY > edge else { return false }
             under.insert(e.label)
             return true

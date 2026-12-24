@@ -4,6 +4,7 @@ import SwiftUI
 struct Answer: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var size
     let id: String
     @Binding var path: [Screen]
     @State private var chosen: String?
@@ -27,7 +28,7 @@ struct Answer: View {
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
-        .navigationTitle(place.map { "\($0 + 1) of \(store.asked.count)" } ?? "")
+        .navigationTitle(size.isAccessibilitySize ? "" : count ?? "")  // a bar's title doesn't grow, so big words go on the page
         .toolbar {
             if let place {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -36,6 +37,7 @@ struct Answer: View {
                         if let next = rest.first, !path.isEmpty { path[path.count - 1] = .answer(next.id) } else { dismiss() }
                     }
                 }
+                .sharedBackgroundVisibility(.hidden)  // plain words on the page's own colour, not on glass
             }
         }
         .onAppear { visible = true }
@@ -50,6 +52,8 @@ struct Answer: View {
 
     /// Where it stands among the open questions, when there's more than one.
     private var place: Int? { store.asked.count > 1 ? store.asked.firstIndex { $0.id == id } : nil }
+
+    private var count: String? { place.map { "\($0 + 1) of \(store.asked.count)" } }
 
     /// Your words are for what it asked before.
     private func moved(_ a: Store.Asked) -> Bool { !words.isEmpty && typedFor != nil && typedFor != a.q.seen }
@@ -81,6 +85,7 @@ struct Answer: View {
         let busy = store.sending[a.id] != nil
         return ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
+                if size.isAccessibilitySize, let count { Text(count).type(DS.TypeRole.titleSm).foregroundStyle(Color.ink) }
                 About(asked: a)
                 Text(a.q.question).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).textSelection(.enabled)
                 Text("Asked \(ago(a.q.askedAt)) on \(a.host.name).").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)

@@ -70,11 +70,19 @@ import XCTest
             shot("loft-goals-" + look)
             found += try audit("loft-goals", look, wide: true, known: readable())
             app.swipeUp()
+            clearOfTheClock()
             shot("loft-goals-lower-" + look)
-            // a line half under the status bar is blurred by iOS, which the audit then takes for words in a picture: it names no element
-            let measured = readable()
-            found += try audit("loft-goals-lower", look, wide: true) { measured($0) || $0.auditType == .elementDetection && $0.element == nil }
+            found += try audit("loft-goals-lower", look, wide: true, known: readable())
         }
         XCTAssertEqual(found, [])
+    }
+
+    /// Scrolls on until no line is half under the status bar, where iOS blurs it.
+    private func clearOfTheClock() {
+        let bar = XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch.frame.maxY
+        for _ in 0..<12 where app.staticTexts.allElementsBoundByIndex.contains(where: { $0.frame.minY < bar && $0.frame.maxY > bar - 24 }) {
+            let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.6))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(.init(dx: 0, dy: -24)), withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
     }
 }
