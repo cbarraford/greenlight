@@ -104,6 +104,31 @@ Pushes need a key from your Apple developer account. Without the key, everything
 When you answer somewhere else, the host tells the phone to take the notification down. iOS delivers that when it chooses to, so it can take a
 while; opening Greenlight does it at once.
 
+## Live Chat
+
+Live Chat is talking with Chief. A voice service, OpenAI or Gemini, listens and reads Chief's answers aloud; Chief on your host does the
+thinking, in the same conversation as the typed chat. Answers also show as text, with their choices as buttons.
+
+It needs a key from [OpenAI](https://platform.openai.com/api-keys) or [Google AI Studio](https://aistudio.google.com/apikey), and calls cost what
+that service charges.
+
+1. Put the key in a file on the host that only you can read:
+
+   ```bash
+   (umask 077; cat > ~/.greenlight/live.key)   # paste the key, then press Return and Control-D
+   ```
+
+2. Say which service it's for in `~/.greenlight/config.json`, `"openai"` or `"gemini"`:
+
+   ```json
+   "phone": {"enabled": true, "live": {"provider": "openai", "key": "~/.greenlight/live.key"}}
+   ```
+
+3. Open the Chief tab. **Live Chat** is at the top right once the host has a key.
+
+You can talk over an answer to cut in. **Stop** or **never mind** ends what Chief is working on. The call ends when you leave the app or lock the
+phone, and after five minutes with nothing from the phone. With Gemini, the answer to a choice you tapped or typed shows but isn't read aloud.
+
 ## Away hours
 
 Away hours are the same everywhere: the Mac app, every host and the phone (the hosts button at the top right). The last change wins. A host
@@ -161,6 +186,8 @@ Chief runs on Claude or Codex here. Codex can only read: it can't ask you for a 
 - There are no cookies, and requests from web pages or from Funnel are refused.
 - Ten wrong pairing codes in a minute stop pairing for everyone until the minute is up.
 - A push carries no question text, no names and no paths. The push key stays on the host.
+- The voice service's key stays on the host too. In Live Chat the phone talks to your host, and the host opens the connection to the service and
+  adds the key. The sound of a call goes to that service; the host stores none of it. Revoking the phone ends its call within seconds.
 - The phone keeps its tokens in the Keychain, on that device only. It accepts `https://` addresses only, and follows no redirects.
 
 ## Test the app

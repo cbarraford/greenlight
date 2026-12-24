@@ -279,6 +279,12 @@ enum API {
         return did == "sent" ? nil : f?.why ?? "Its agent didn't take that."
     }
 
+    /// The voice service this host's Live Chat goes to, or nil without one.
+    static func voice(_ h: Host) async throws(Trouble) -> String? {
+        struct About: Decodable { let live: String? }
+        return try await page(About.self, h, "v1/host", nil)?.0.live
+    }
+
     struct Chat: Decodable, Sendable { let messages: [ChatLine] }
     static func chief(_ h: Host, etag: String?) async throws(Trouble) -> (Chat, etag: String?)? { try await page(Chat.self, h, "v1/chief", etag) }
 
