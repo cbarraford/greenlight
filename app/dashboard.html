@@ -4055,7 +4055,7 @@ function listAgent(p){
 // and stop propagation. Only the row itself handles Space and Enter.
 function workspaceList(){
   const selector = "article.lrow[data-name]";
-  const open = row => openPage(row.dataset.name, {host: reviewHost({_runHost: row.dataset.host})});
+  const open = row => openPage(row.dataset.name, {host: reviewHost({_runHost: row.dataset.host}), path: row.dataset.path});
   const highlight = e => {
     const row = e.target.closest(selector);
     if (row && !row.contains(e.relatedTarget)) hl(row.dataset.name, e.type === "mouseover");
@@ -4073,7 +4073,7 @@ function workspaceList(){
 // are built once, when a long list brings the row near the viewport or the user focuses it.
 function listRow(p){
   return h("article", {class:"lrow" + (p.state === "needs" || asking(p) ? " needs" : "") + (inDock(p) ? " indock" : ""),
-    "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, role:"button", tabindex:"0"});
+    "data-name": p.name, "data-path": p.path, "data-dock": dockable(p), "data-host": p._runHost || null, role:"button", tabindex:"0"});
 }
 function fillListRow(row){
   const p = row._pending;
@@ -6067,7 +6067,7 @@ const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d ./
 const reviews = new Map(), sends = new Map(), removals = new Map(), goalEdits = new Map();  // goalEdits: a page's open goal box, kept while another page shows
 let reviewReq = Date.now(), visibleDiff = null;
 const reviewHost = p => p._runHost || ui.snap?.host || "";
-const openPuck = p => openPage(p.name, {host: reviewHost(p)});
+const openPuck = p => openPage(p.name, {host: reviewHost(p), path: p.path});
 const reviewKey = p => JSON.stringify([reviewHost(p), p.path, p.worktreeId || p.name]);
 function pagePuck(raw = false){
   const list = raw ? ui.raw?.pucks : ui.snap?.pucks;
@@ -7960,7 +7960,7 @@ function applyPendingRestore(){
     if (p) {
       pendingRestore = null;
       const tab = pr.page.tab === "diff" ? "diff" : "overview";
-      openPage(p.name, {host: reviewHost(p), tab, ...(pr.page.mode ? {mode: pr.page.mode} : {})});
+      openPage(p.name, {host: reviewHost(p), path: p.path, tab, ...(pr.page.mode ? {mode: pr.page.mode} : {})});
       if (tab === "overview" && sc.main > 0) pendingPageScroll = sc.main;
     } else {
       // Wait for the target's host on partial dual-host launch snapshots before dropping the restored page.
@@ -8115,7 +8115,8 @@ function openPage(name, target = {}){
   if (!shows("hex")) return post({cmd: "openPage", name, target});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
-  const p = ui.snap?.pucks.find(x => x.name === name && (!target.host || reviewHost(x) === target.host));
+  const same = arr(ui.snap?.pucks).filter(x => x.name === name && (!target.host || reviewHost(x) === target.host));
+  const p = same.find(x => x.path === target.path) || same[0];  // two repos can each have a workspace of this name
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
   ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow()};
@@ -8136,7 +8137,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   if (fresh) ui.page.resp = ui.page.prev = null;
   const p = pagePuck(), host = (p && reviewHost(p)) || ui.page.host;  // a twin not in the snapshot yet: the host it was opened for
   ui.page.ciTarget = ciTarget(p); ui.page.ci = {now: ciSeen(p), of: [ciSeen(p)], left: []};
-  post({cmd: "page", name: ui.page.name, fresh, quick, req, ...(host && {host})});
+  post({cmd: "page", name: ui.page.name, ...(p?.path && {path: p.path}), fresh, quick, req, ...(host && {host})});
   render();
 }
 function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; if (ui.view === "loft") (document.getElementById("tp-" + cssId(name || "")) || loftKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
@@ -8476,7 +8477,7 @@ function ciActions(p, page){
     prepare ? nextBtn(p, true) : null,
     !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p.name)}, "Open terminal") : null,
     !page && !badTreePath(p.path) ? h("button", {class:"btn sm", onclick: () => {
-      openPage(p.name, {tab: "diff", host: reviewHost(p)});
+      openPage(p.name, {tab: "diff", host: reviewHost(p), path: p.path});
     }}, "View diff") : null,
     safeHttpUrl(url) ? h("a", {id:"ci-link", class:"btn sm", href:url}, "View CI") : null);
 }
@@ -8659,7 +8660,7 @@ function showCard(el, p){
     live.hoverReq = requestPage.seq = (requestPage.seq || 0) + 1;
     live.hoverTarget = cardTarget(rawPuckFor(p));
     const host = reviewHost(p);
-    post({cmd:"page", name:p.name, req:live.hoverReq, quick:true, fresh:false, ...(host && {host})});
+    post({cmd:"page", name:p.name, path:p.path, req:live.hoverReq, quick:true, fresh:false, ...(host && {host})});
     sentHoverPage = true;
   }
   const tk = hoverThumbKey(p);
@@ -8667,7 +8668,7 @@ function showCard(el, p){
     const req = requestPage.seq = (requestPage.seq || 0) + 1;
     hoverThumbReq = {req, name: p.name, key: tk};
     const host = reviewHost(p);
-    post({cmd:"page", name:p.name, req, quick:true, fresh:false, ...(host && {host})});
+    post({cmd:"page", name:p.name, path:p.path, req, quick:true, fresh:false, ...(host && {host})});
   }
   const old = cardEl(), card = hoverCard(p);
   card.addEventListener("mouseleave", leaveCard);

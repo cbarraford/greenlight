@@ -180,7 +180,7 @@ enum DashboardCommand {
     case context(items: [[String: Any]])
     case rescan
     case usageReset(raw: [String: Any])
-    case page(name: String, req: Int?, fresh: Bool, quick: Bool, host: String?)
+    case page(name: String, path: String?, req: Int?, fresh: Bool, quick: Bool, host: String?)
     case transcript(name: String, before: String)
     case logextras(name: String, text: String, req: Int)
     case logshare(name: String, text: String, req: Int)
@@ -311,7 +311,7 @@ enum DashboardCommand {
             return .usageReset(raw: body)
         case "page":
             guard let name = d.string("name") else { return nil }
-            return .page(name: name, req: d.int("req"), fresh: d.bool("fresh"), quick: d.bool("quick"), host: d.string("host"))
+            return .page(name: name, path: d.string("path"), req: d.int("req"), fresh: d.bool("fresh"), quick: d.bool("quick"), host: d.string("host"))
         case "transcript":
             guard let name = d.string("name") else { return nil }
             return .transcript(name: name, before: d.string("before") ?? "")
