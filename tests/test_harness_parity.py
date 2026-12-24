@@ -1,4 +1,5 @@
 """Offline protocol and workspace matrix. No provider logins or network."""
+import contextlib
 import hashlib
 import json
 import os
@@ -77,7 +78,8 @@ def interrupt_result(bindir):
             output += client.read(10, until=prompt) if answer else b""
             rc = None
             for _ in range(200):  # Keep pressing until it exits, so a press lands while the first one unwinds.
-                os.write(client.fd, b"\x03")
+                with contextlib.suppress(OSError):  # macOS: EIO once it closed its terminal, just before it exits
+                    os.write(client.fd, b"\x03")
                 output += client.read(0.02)
                 if (rc := exit_code(client.pid, 0)) is not None:
                     break
