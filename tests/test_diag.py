@@ -1530,6 +1530,9 @@ def test_doctor_checks_the_timer_when_only_self_update_needs_it(diag_env):
         return next((c for c in diag.doctor(quick=True)["checks"] if c["check"] == "auto_timer"), None)
 
     assert timer() is None  # nothing on a schedule
+    for off in ({"source": " "}, {"source": 5}, {}, "x"):
+        (diag_env / "config.json").write_text(json.dumps({"self_update": off}))
+        assert timer() is None, off
     (diag_env / "config.json").write_text(json.dumps({"self_update": {"source": "/x"}}))
     assert timer() == {"check": "auto_timer", "ok": False, "state": "missing"}
     (diag_env / "auto").mkdir(exist_ok=True)

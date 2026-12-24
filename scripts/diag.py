@@ -947,7 +947,8 @@ def _doctor_timer(add, self_update):
     if not isinstance(autos, dict):  # the tick can't read it either: nothing on a schedule runs
         add("automations_json", False, state="invalid")
         autos = {}
-    updates = isinstance(self_update, dict) and self_update.get("source")  # as auto.deploy_copy asks
+    source = self_update.get("source") if isinstance(self_update, dict) else None
+    updates = isinstance(source, str) and source.strip()  # on, as update.py reads it
     if any(automation_on(a) for a in autos.values()) or updates:
         age = None
         with contextlib.suppress(OSError):

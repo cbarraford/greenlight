@@ -440,7 +440,7 @@ def _record_deploy(cfg: tuple[Path, str], failed: str | None) -> None:
 
 
 def deploy(wait: float = 600.0) -> dict[str, Any]:
-    """_deploy(), with its outcome kept for doctor. A busy tick or a skip tried nothing, so the last outcome stands."""
+    """_deploy(), with its outcome kept for doctor. A busy tick or a skip finished no update, so the last outcome stands."""
     cfg = _self_update_config()
     if cfg is None:
         return {"ok": True, "did": "off"}
@@ -487,7 +487,9 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
                     if (old := skill_path() / link.relative_to(root)).is_symlink():
                         old.unlink()
             shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
-                            ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"])
+                            ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"
+                                                     or n == "VERSION" and Path(d) == root])
+            shutil.copy2(root / "VERSION", skill_path() / "VERSION")  # last: a copy that failed partway isn't "current" next time
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
 
 

@@ -613,12 +613,15 @@ def test_doctor_reports_a_copy_whose_deploy_fails(env, monkeypatch):
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
     real = shutil.copytree
 
-    def full(*_a, **_k):
-        raise OSError(28, "No space left on device")
+    def partly(*a, **k):  # copytree goes on past a file it can't write, and raises at the end
+        real(*a, **k)
+        raise shutil.Error([("a", "b", "Permission denied")])
 
-    monkeypatch.setattr(update.shutil, "copytree", full)
-    with pytest.raises(OSError, match="No space"):
-        update.deploy(wait=1)
-    assert update.self_update_status() == "deploy_failed"
+    monkeypatch.setattr(update.shutil, "copytree", partly)
+    for _ in range(2):  # the next tick tries again: a half-written copy is never "current"
+        with pytest.raises(shutil.Error):
+            update.deploy(wait=1)
+        assert update.self_update_status() == "deploy_failed"
+    assert (env["skill"] / "VERSION").read_text() == "0ld0ld0\n"
     monkeypatch.setattr(update.shutil, "copytree", real)
     assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
