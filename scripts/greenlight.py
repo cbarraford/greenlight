@@ -3156,6 +3156,14 @@ def workspace_row(w, branch, forge, project, backfills):
     return row, superseded
 
 
+def _stopped_rebase(w, members):
+    """The rebase a branchless checkout is in the middle of. Full send's own workspaces only count on the branch they joined with."""
+    import fullsend  # noqa: PLC0415
+    path, wid = w.get("path"), w.get("worktreeId")
+    found = fullsend.interrupted(path, wid, members)
+    return found if found or fullsend.member(path, wid=wid, snapshot=members) else fullsend.rebasing(path)
+
+
 def _scan_rows(wts, projects, backfills, save=False):
     """-> (rows, skipped, superseded_backfills) for every trackable worktree."""
     import workbench
@@ -3165,10 +3173,10 @@ def _scan_rows(wts, projects, backfills, save=False):
     members = fullsend.members()
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")
-        rebase = None if branch else fullsend.interrupted(w.get("path"), w.get("worktreeId"), members)
+        rebase = None if branch or w.get("isMainWorktree") else _stopped_rebase(w, members)
         if rebase:
             branch = rebase["branch"]
-        if w.get("isMainWorktree") or not branch or on_base(w, bases):
+        if w.get("isMainWorktree") or not branch or on_base({**w, "branch": branch}, bases):
             skipped += 1  # main checkouts, detached HEADs (cache trees), base-branch copies
             continue
         forge, project = projects.get(w["repoId"], ("", ""))

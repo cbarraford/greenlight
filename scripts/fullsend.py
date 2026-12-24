@@ -368,15 +368,22 @@ def interrupted(path, wid=None, snapshot=None, *, include_merge=False):
         return None
     if include_merge and (Path(gitdir.strip()) / "MERGE_HEAD").exists():
         return {"merge": True}  # a resolved merge can have an empty index
-    for backend in ("rebase-merge", "rebase-apply"):
-        folder = Path(gitdir.strip()) / backend
+    found = rebasing(path, gitdir)
+    return found if found and found["branch"] == m["branch"] else None
+
+
+def rebasing(path, gitdir=None):
+    """The branch a stopped rebase in this checkout will come back to, and its conflicted files; None without one."""
+    import local_gates  # noqa: PLC0415
+    gitdir = gitdir or (local_gates._git(path, "rev-parse", "--absolute-git-dir") if path else None)
+    for backend in ("rebase-merge", "rebase-apply") if gitdir else ():
         try:
-            ref = (folder / "head-name").read_text().strip()
-        except OSError:
+            ref = (Path(gitdir.strip()) / backend / "head-name").read_text().strip()
+        except (OSError, ValueError):
             continue
-        if ref == "refs/heads/" + m["branch"]:
+        if ref.startswith("refs/heads/"):  # else it started on a detached HEAD
             files = local_gates._git(path, "diff", "--name-only", "--diff-filter=U", "-z")
-            return {"branch": m["branch"], "files": [f for f in (files or "").split("\0") if f]}
+            return {"branch": ref.removeprefix("refs/heads/"), "files": [f for f in (files or "").split("\0") if f]}
     return None
 
 
