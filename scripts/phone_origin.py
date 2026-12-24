@@ -68,9 +68,8 @@ def _says_all(verb: str, args: list[str]) -> bool:
     """Whether a forge command that writes has all its words in it. "-" and a comment without any ask for them in an editor."""
     if any(re.fullmatch(r"(?:--?[\w-]+=)?-", a) or re.match(r"-[^\s]", a) and a.split("=")[0] not in FLAGS for a in args):
         return False
-    given = [v or after for a, after in zip(args, [*args[1:], ""], strict=True) for f, eq, v in [a.partition("=")]
-             if f in ("-b", "--body", "-m", "--message") and (v or not eq)]
-    return verb not in ("comment", "note") or any(g.strip() for g in given)
+    words = [v if eq else after for a, after in zip(args, [*args, ""][1:], strict=True) for f, eq, v in [a.partition("=")] if f in ("-b", "--body", "-m", "--message")]
+    return verb not in ("comment", "note") or bool(words) and all(w.strip() for w in words)
 
 
 def _part_ok(argv: list[str], scripts_dir: str) -> bool:

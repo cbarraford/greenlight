@@ -54,6 +54,7 @@ def test_the_phone_may_approve(cmd):
     "gh pr create -T x.md", "gh pr create --fill-verbose", "gh pr create -e", "gh pr create --recover=x", "gh issue comment 5 --attach x", "gh issue edit 5 -w", "glab issue update 5 -d -",
     "glab mr create -t x --description=- --yes", "glab mr create -t x -d=- --yes", "glab issue update 5 --description=-", "glab issue note 5", "glab issue note 5 -m ''",
     "glab issue note 5 --message=", "gh pr comment 5",
+    "gh pr comment", "glab issue note", "gh pr comment 5 --body=hi --body=", "gh pr comment 5 -b hi -b ''", "gh pr comment 5 -b",
     f"python3 {S}/dash.py park foo off", f"python3 {S}/dash.py park foo", f"python3 {S}/dash.py park foo off on", f"python3 {S}/dash.py steward on x",
     # files and git
     "gh pr view 5 > /tmp/x", "git -C /w push origin main", "git -C /w fetch origin main:main", "git -C /w fetch --upload-pa=x origin",

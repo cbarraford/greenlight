@@ -54,14 +54,21 @@ def folder() -> Path:
 
 
 def _whole(doc: Any) -> bool:
-    def strings(d: Any, *keys: str) -> bool:
-        return isinstance(d, dict) and all(isinstance(d.get(k), str) for k in keys)
+    """Whether this can be used as it is, by this module and by the app, which refuses a conversation that lacks a field."""
+    def has(d: Any, **types: type) -> bool:
+        return isinstance(d, dict) and all(type(d.get(k)) is t for k, t in types.items())
+
+    def strings(d: dict[str, Any], key: str) -> bool:
+        return isinstance(d.get(key, []), list) and all(isinstance(v, str) for v in d.get(key, []))
 
     def reply(r: Any) -> bool:
-        return strings(r, "turn", "state", "text") and isinstance(r.get("took"), bool) and isinstance(r.get("approvals"), list) and all(
-            strings(i, "id", "what") and isinstance(i.get("held"), bool) for i in r["approvals"])
-    return isinstance(doc, dict) and all(isinstance(doc.get(k, []), list) for k in LISTS) and all(isinstance(d, str) for d in doc.get("denied", [])) and all(
-        strings(m, "id", "kind", "text") and type(m.get("at")) in (int, float) and ("reply" not in m or reply(m["reply"])) for m in doc.get("messages", []))
+        return has(r, turn=str, rev=int, state=str, text=str, status=str, steps=list, options=list, approvals=list, model=str, accepted=bool, took=bool) and strings(
+            r, "options") and all(has(i, id=str, tool=str, what=str, held=bool) for i in r["approvals"]) and all(has(i, title=str) for i in r["steps"])
+
+    def message(m: Any) -> bool:
+        return has(m, id=str, kind=str, text=str) and type(m.get("at")) in (int, float) and strings(m, "denied") and (
+            "reply" not in m or has(m, turn=str) and reply(m["reply"]))
+    return isinstance(doc, dict) and isinstance(doc.get("messages", []), list) and all(map(message, doc.get("messages", []))) and strings(doc, "ids") and strings(doc, "denied")
 
 
 def _load(f: Path) -> dict[str, Any]:
@@ -269,7 +276,7 @@ def _spawn(body: str, args: list[str]) -> str:
         if p.stdout:
             p.stdout.close()
     with contextlib.suppress(ValueError):
-        if isinstance(first := json.loads(line), dict) and first.get("e") == "turn" and first.get("id"):
+        if (first := json.loads(line)).get("e") == "turn":
             return str(first["id"])
     if timed_out.is_set() or _logs() - had:
         raise TimeoutError("it didn't say whether it started")
@@ -372,6 +379,8 @@ def stop() -> dict[str, Any]:
 def clear() -> dict[str, Any]:
     """Start over. What was sent stays known by its id, but for an answer no model took: relay still has that to hand over."""
     with _thread() as doc:
+        if _running(doc):  # its log goes, and with it whether a model has the answer it carries
+            return dict(BUSY)
         if not _quick("new"):
             return {"did": "failed", "why": "The host couldn't start this over."}
         for m in doc["messages"]:

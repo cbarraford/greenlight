@@ -96,6 +96,7 @@ def _make_handler(phone_api):
     class Handler(phone_api.Handler):
         """The real one, except that `cut` drops the connection after an answer is recorded and `delay` slows one request."""
         cut = False
+        cut_next = False
         fail = None
         delay_path = ""
         delay_secs = 0.0
@@ -132,8 +133,11 @@ def _make_handler(phone_api):
             super().do_DELETE()
 
         def _reply(self, code, obj, etag=""):
+            if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
+                Handler.cut_next = False
+                raise ConnectionResetError
             if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell", "/send", "/decide")):
-                Handler.cut = False
+                Handler.cut, Handler.cut_next = False, Handler.cut == "twice"
                 raise ConnectionResetError
             super()._reply(code, obj, etag)
 
@@ -175,7 +179,7 @@ class Control:
         self.stop()
         self.quiet()
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
-        self.handler_cls.cut = False
+        self.handler_cls.cut = self.handler_cls.cut_next = False
         self.handler_cls.fail = None
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
@@ -192,6 +196,8 @@ class Control:
         """End what Chief is doing: it writes in the folder about to be emptied."""
         import phone_chief  # noqa: PLC0415
         self.go()
+        with contextlib.suppress(OSError):  # a test that failed may have left it so
+            self.unreadable(on="no")
         phone_chief.stop()
         end = time.monotonic() + 10
         while time.monotonic() < end and any(phone_chief._alive(f.stem) for f in phone_chief.folder().glob("turns/*.json")):
@@ -267,8 +273,9 @@ class Control:
         rec = next(r for r in self.decisions.load() if r["id"] == id)
         return self.decisions.deliver(f'{self.decisions.REPLY["notification"]}{rec["question"]}")\n{text}')
 
-    def cut(self, **_):
-        self.handler_cls.cut = True
+    def cut(self, times="once", **_):
+        """The next answer is recorded and its reply lost; "twice": and so is the next look at Chief's conversation."""
+        self.handler_cls.cut = times
 
     def fail(self, asks="", **_):
         """The next message gets an error, and by then its agent asks something else."""

@@ -57,10 +57,13 @@ private struct Talk: View {
     private struct Beat: Hashable { let phase: ScenePhase, beat: Int }
     private var running: Turn? { lines?.last?.reply.flatMap { $0.over ? nil : $0 } }
 
-    /// Said by the message field: the conversation above it is an old one, and scrolled to its end.
-    private var stale: String? {
-        guard lines != nil, host.trouble == nil, let trouble else { return nil }
-        return said(trouble, "this may be out of date.")
+    private var busy: Bool { going != nil || deciding }
+
+    /// Said by the message field. The conversation above it is scrolled to its end, so this is also where it's called an old one.
+    private var notes: String? {
+        guard lines != nil, host.trouble == nil, let trouble else { return note }
+        if case .refused(let why) = trouble { return [note, "\(why) This may be out of date."].compactMap(\.self).joined(separator: "\n") }
+        return note ?? said(trouble, "this may be out of date.")
     }
 
     var body: some View {
@@ -80,7 +83,7 @@ private struct Talk: View {
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
-                Composer(prompt: "Ask Chief", words: $words, note: note ?? stale, going: going != nil, busy: deciding, stop: running == nil ? nil : { act("stop", "Couldn't stop it. Try again.") }) {
+                Composer(prompt: "Ask Chief", words: $words, note: notes, going: going != nil, busy: deciding, stop: running == nil ? nil : { act("stop", "Couldn't stop it. Try again.") }) {
                     Task { await send(words) }
                 }
             }
@@ -132,7 +135,7 @@ private struct Talk: View {
 
     private var actions: some View {
         HStack(spacing: DS.Space.s8) {
-            if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil) }
+            if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
         }
     }
 
@@ -174,7 +177,7 @@ private struct Talk: View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             Fact(icon: "alert", words: "\(host.host.name) stopped before Chief confirmed this, so it may not have arrived.")
             if last, l.kind != "allowed" {
-                Button("Send again") { Task { await send(Saying.again(l), lost: l.id) } }.buttonStyle(.ds(.secondary)).disabled(going != nil)
+                Button("Send again") { Task { await send(Saying.again(l), lost: l.id) } }.buttonStyle(.ds(.secondary)).disabled(busy)
             }
         }
     }
@@ -198,7 +201,7 @@ private struct Talk: View {
                         Text(o)
                     }
                 }
-                .buttonStyle(.ds(.secondary)).disabled(going != nil)
+                .buttonStyle(.ds(.secondary)).disabled(busy)
             }
         }
     }
@@ -224,7 +227,7 @@ private struct Talk: View {
                     Button("Deny") { decide(l, open, false) }.buttonStyle(.ds(.secondary))
                     Button(open.count == 1 ? "Allow once" : "Allow all \(open.count) once") { decide(l, open, true) }.buttonStyle(.ds(.secondary))
                 }
-                .disabled(deciding)
+                .disabled(busy)
             }
         }
         .card()
@@ -238,7 +241,13 @@ private struct Talk: View {
         do throws(Trouble) {
             let new = try await API.chief(host.host, etag: etag)
             guard !Task.isCancelled else { return }
-            if let new { (lines, etag) = (new.0.messages, new.etag) }
+            if let new {
+                (lines, etag) = (new.0.messages, new.etag)
+                if let d = undecided, lines?.first(where: { $0.id == d.asked })?.decided != nil {  // it did arrive
+                    undecided = nil
+                    if note?.hasSuffix(Self.unheard) == true { note = nil }
+                }
+            }
             trouble = nil
         } catch {
             if !Task.isCancelled { trouble = error }
@@ -261,7 +270,7 @@ private struct Talk: View {
 
     private func send(_ text: String, lost: String? = nil) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard going == nil, !text.isEmpty else { return }
+        guard !busy, !text.isEmpty else { return }
         let m = Saying.next(text, after: unsure, lost: lost)
         (going, note) = (m, nil)
         defer { going = nil }
@@ -276,6 +285,8 @@ private struct Talk: View {
         beat += 1
     }
 
+    private static let unheard = "your answer may not have arrived. This shows it once it has."
+
     private func decide(_ l: ChatLine, _ open: [Turn.Approval], _ yes: Bool) {
         let d = Decision(asked: l.id, ids: open.map(\.id), allow: yes).after(undecided)
         deciding = true
@@ -285,10 +296,9 @@ private struct Talk: View {
                 undecided = nil
             } catch {
                 undecided = d
-                note = said(error, "your answer may not have arrived. This shows it once it has.")
+                note = said(error, Self.unheard)
             }
             await refresh()
-            if undecided != nil, lines?.first(where: { $0.id == l.id })?.decided != nil { (undecided, note) = (nil, nil) }  // it did arrive
             deciding = false
             beat += 1
         }

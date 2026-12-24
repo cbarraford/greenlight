@@ -91,12 +91,29 @@ import XCTest
         XCTAssertEqual(try host.heard, 1)
     }
 
+    func testNothingIsSentWhileADecisionIsOnItsWay() throws {
+        try chief()
+        write("Please add a task")
+        see(app.buttons["Allow once"])
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        field.tap()
+        field.typeText("And then?")
+        XCTAssertTrue(app.buttons["Send"].isEnabled)
+        try host("delay", ["secs": "6", "path": "/decide"])
+        app.buttons["Allow once"].tap()
+        let off = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == false"), object: app.buttons["Send"])
+        XCTAssertEqual(XCTWaiter.wait(for: [off], timeout: 5), .completed)
+        see(text("You allowed echo hello-from-run"))
+        try until("Chief heard it") { try host.heard == 2 }
+        XCTAssertEqual(field.value as? String, "And then?")
+    }
+
     func testAConversationThatCantBeReadAnyMoreSaysSo() throws {
         try chief()
         write("Hello")
         see(text("Looking at it."))
         try host("unreadable")
-        see(text("Something went wrong on the host"))
+        see(text("This may be out of date"))
         see(text("Looking at it."))
         try host("unreadable", ["on": "no"])
         let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: text("Something went wrong on the host"))
@@ -107,12 +124,12 @@ import XCTest
         try chief()
         write("Please add a task")
         see(app.buttons["Allow once"])
-        try host("cut")
+        try host("cut", ["times": "twice"])  // the look right after it fails as well
         app.buttons["Allow once"].tap()
         see(text("You allowed echo hello-from-run"))
         see(text("Looking at it."))
         XCTAssertFalse(app.buttons["Allow once"].exists)
-        XCTAssertFalse(text("may not have arrived").exists)
+        XCTAssertTrue(text("may not have arrived").waitForNonExistence(timeout: 15))
         XCTAssertEqual(try host.heard, 2)
     }
 
@@ -135,7 +152,8 @@ import XCTest
         try host("revoke")
         see(text("no longer knows this iPhone"))
         try pair()
-        see(app.textFields["Ask Chief"].exists ? app.textFields["Ask Chief"] : app.textViews["Ask Chief"])
+        app.tabBars.buttons["Chief"].tap()  // a pairing link opens the Loft
+        see(text("You: Is it green?"))
         write("And now?")
         see(text("You: And now?"))
         try until("Chief heard it") { try host.heard == 2 }
