@@ -1614,23 +1614,23 @@ test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, an
   const p = await boot(page.context().browser(), {});
   try {
     const now = Math.floor(Date.now() / 1000);
-    const ghPre = {...puck("gh-pre", "Open MR for billing", "working"), forge: "github", project: "octo/repo",
-      state: "queued", step: "mr_open", steps: ["mr_open", "ci_green", "merge"], step_index: 0, owner: "agent",
-      agent: {state: "idle", type: "claude", last: "", since: 0, task: "", tool: "", input: ""}};
-    const ghOpen = {...puck("gh-open", "Ship billing", "working"), forge: "github", project: "octo/repo",
-      state: "queued", step: "mr_open", steps: ["mr_open", "ci_green", "ready", "merge"], step_index: 0, owner: "dependency",
+    const mk = (name, goal, extra) => ({...puck(name, goal, "idle"), state: "queued", step: "mr_open",
+      steps: ["mr_open", "ci_green", "merge"], owner: "agent", ...extra});
+    const ghPre = mk("gh-pre", "Open MR for billing", {forge: "github", project: "octo/repo"});
+    const ghOpen = mk("gh-open", "Ship billing", {forge: "github", project: "octo/repo",
+      steps: ["mr_open", "ci_green", "ready", "merge"], owner: "dependency",
       mr: {iid: 42, ref: "#42", forge: "github", state: "opened", title: "Fix MR link in footer", web_url: "https://github.com/octo/repo/pull/42", sha: "abc1234", target_branch: "main"},
-      agent: {state: "idle", type: "claude", last: "", since: 0, task: "", tool: "", input: ""}};
-    const ghFs = {...ghOpen, name: "gh-fs", path: "/w/gh-fs", full_send: true, full_send_since: now - 300,
-      activity: [
-        {ts: now - 120, kind: "stage", summary: "(new) → 1.0 mr_open/agent"},
-        {ts: now - 60, kind: "stage", summary: "1.0 mr_open/agent → 2.0 ready/dependency"},
-      ]};
-    const glPre = {...puck("gl-pre", "Open MR for gitlab", "working"), forge: "gitlab", project: "acme/core",
-      state: "queued", step: "mr_open", steps: ["mr_open", "ci_green", "merge"], step_index: 0, owner: "agent",
-      agent: {state: "idle", type: "claude", last: "", since: 0, task: "", tool: "", input: ""}};
+      activity: [{ts: now - 30, kind: "stage", step: "mr_open", summary: "Opened PR"}]});
+    const fsActs = [
+      {ts: now - 1000, kind: "stage", step: "mr_open", summary: "(new) → 1.0 mr_open/agent"},
+      {ts: now - 900, kind: "dispatch", agent: "claude", step: "mr_open", summary: "Dispatched claude (claude via autorun)"},
+      {ts: now - 60, kind: "stage", step: "ready", summary: "1.0 mr_open/agent → 2.0 ready/dependency"},
+    ];
+    const ghFs = {...ghOpen, name: "gh-fs", path: "/w/gh-fs", full_send: true, full_send_since: now - 300, activity: fsActs};
+    const glPre = mk("gl-pre", "Open MR for gitlab", {forge: "gitlab", project: "acme/core"});
+    const glFs = {...glPre, name: "gl-fs", path: "/w/gl-fs", full_send: true, full_send_since: now - 300, activity: fsActs};
 
-    // All-GitHub board: pre-PR hex says "No PR", hover card says "Implement & open PR" and "on another PR"
+    // All-GitHub board: pre-PR hex says "No PR", hover card says "Implement & open PR", "on another PR", and "PR activity log"
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [ghPre, ghOpen, ghFs]});
     assert.equal(await p.textContent(".cell[data-name='gh-pre'] .hin span"), "No PR");
     await p.hover(".cell[data-name='gh-open']");
@@ -1641,6 +1641,8 @@ test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, an
     assert.match(cardText, /Implement & open PR/);
     assert.match(cardText, /on another PR/);
     assert.doesNotMatch(cardText, /Implement & open MR|on another MR/);
+    await p.click("#hcard [role=tab]:has-text('Log')");
+    assert.equal(await p.getAttribute("#hcard .hclog", "aria-label"), "PR activity log");
 
     // Switch to List via real click: all-GitHub column says "Pull request", pre-PR row says "No PR yet" & "Open PR", goal & PR title keep "MR"
     await p.click("#bar .seg button[data-view=list]");
@@ -1659,8 +1661,9 @@ test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, an
     assert.doesNotMatch(pageText, /MR open|Merge request/);
     await p.click("#bar .back");
 
-    // Full send view via real click: stage bar and tooltip say "Open PR" and "with another PR" (never "another MR")
+    // Full send view via real click: fleet bar, stage bar, agent run tooltip, stage tooltip, and activity log step metadata say PR on GitHub
     await p.click("#fsbox");
+    assert.match(await p.locator(".fsfl[data-fs='gh-fs'] .fsbar").first().textContent(), /Open PR/);
     await p.click(".fsfl[data-fs='gh-fs'] .fsfn");
     const stageBar = p.locator(".fsl[data-lane='stage'] .fsbar").first();
     assert.match(await stageBar.textContent(), /Open PR/);
@@ -1668,10 +1671,17 @@ test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, an
     const tipText = await p.textContent("#fstip");
     assert.match(tipText, /with another PR/, `expected dependency owner in tooltip to say PR, got: ${tipText}`);
     assert.doesNotMatch(tipText, /another MR/);
+    await p.keyboard.press("Escape");
+    await p.locator(".fsl[data-lane='agents'] .fsbar").first().hover();
+    assert.match(await p.textContent("#fstip"), /Claude Code on Open PR/);
+    assert.match(await p.textContent("#fs-actlog"), /Open PR/);
+    assert.doesNotMatch(await p.textContent("#fs-actlog"), /Open MR/);
 
-    // Mixed board (GitHub + GitLab): GitLab keeps "No MR", GitHub keeps "No PR", mixed List header reverts to "Merge request"
+    // Mixed board (GitHub + GitLab): GitLab keeps "No MR" & Full send log keeps "Open MR", GitHub keeps "No PR", mixed List header reverts to "Merge request"
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [ghPre, ghOpen, glPre, glFs]});
+    await p.click(".fsfl[data-fs='gl-fs'] .fsfn");
+    assert.match(await p.textContent("#fs-actlog"), /Open MR/);
     await p.click("#bar .seg button[data-view=overview]");
-    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [ghPre, ghOpen, glPre]});
     assert.equal(await p.textContent(".cell[data-name='gh-pre'] .hin span"), "No PR");
     assert.equal(await p.textContent(".cell[data-name='gl-pre'] .hin span"), "No MR");
     await p.click("#bar .seg button[data-view=list]");

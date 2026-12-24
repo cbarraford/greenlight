@@ -5052,7 +5052,7 @@ function fsTipRun(s, c){  // an agent's launch, or one working spell of it (s.ru
   const verdict = e.role === "verify" || !e.role && e.step === "verified" ? fsVerdict(c.acts.slice(c.acts.indexOf(e), then ? c.acts.indexOf(then.e) : undefined), fsUnlogged(c), run.t0, Math.min(run.t1 + 60, then?.t0 ?? Infinity), e.sha, run.t1) : null;
   const stage = sp.stages.find(x => x.step === e.step && x.t0 <= run.t0 && x.t1 > run.t0), due = stage?.agentAt?.findLast(t => t <= run.t0), first = due && !sp.runs.some(r => r.t0 >= due && r.t0 < run.t0);
   const tries = e.sha ? sp.runs.filter(r => r.e.step === e.step && r.e.sha === e.sha && r.t0 <= run.t0).length : 0, late = first ? run.t0 - due : 0;
-  return {title: fsWho(fsRunAgent(e) || "Agent") + (e.step ? ` on ${fsTipStep(e.step)}` : ""), status: fsRunEnd(s, run, c, verdict), ...fsWhen(span, now),
+  return {title: fsWho(fsRunAgent(e) || "Agent") + (e.step ? ` on ${fsTipStep(e.step, p)}` : ""), status: fsRunEnd(s, run, c, verdict), ...fsWhen(span, now),
     text: run.done && run.end.ok === false && run.end.detail || verdict?.why || fsNote(e), rows: [
       ["Started by", fsBy(e, p)],
       ["Model", fsModel(e)],
@@ -5794,12 +5794,16 @@ function renderLoft(main, keep){  // returns where to leave the scroll
   const row = g => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openGoal(g.id) }},
     h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "lftname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "lftsay"}, g.say)),
     h("td", {}, goalPill(g.kind)), h("td", {class: "lftc-done"}, goalBar(g)), h("td", {class: "lftc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "lftc-at"}, g.at ? ago(Math.max(0, Date.now() / 1000 - g.at) / 3600) : ""));
-  const [emptyIc, emptyH, emptyP, emptyBtn] = searching()
-    ? ["search", "No goals match", "Center's search looks through every workspace.", h("button", {type: "button", id: "lft-center", class: "btn", onclick: () => toView("overview")}, "Search in Center")]
-    : gap ? ["bolt", "No goals to show", short(gap, 300), null]
-    : first ? ["bolt", "Your goals appear here", "The first scan takes about a minute.", h("button", {type: "button", id: "lft-first", class: "btn", onclick: newGoal}, "New goal…")]
-    : goals.length ? ["bolt", "Nothing is moving", "Hand one of your quiet goals to Chief from Center.", null]
-    : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", h("button", {type: "button", id: "lft-first", class: "btn", onclick: newGoal}, "New goal…")];
+  const loftEmpty = () => {
+    const newBtn = () => h("button", {type: "button", id: "lft-first", class: "btn", onclick: newGoal}, "New goal…");
+    const [ic, h2, body, btn] = searching()
+      ? ["search", "No goals match", "Center's search looks through every workspace.", h("button", {type: "button", id: "lft-center", class: "btn", onclick: () => toView("overview")}, "Search in Center")]
+      : gap ? ["bolt", "No goals to show", short(gap, 300), null]
+      : first ? ["bolt", "Your goals appear here", "The first scan takes about a minute.", newBtn()]
+      : goals.length ? ["bolt", "Nothing is moving", "Hand one of your quiet goals to Chief from Center.", null]
+      : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", newBtn()];
+    return h("div", {class: "lftnone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
+  };
   main.append(h("div", {class: "lft"},
     h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, lost ? GAP_SAY.lost : died ? GAP_SAY.died : first ? GAP_SAY.first : head),
       gap || first ? null : h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), loftConf()),
@@ -5807,7 +5811,7 @@ function renderLoft(main, keep){  // returns where to leave the scroll
     n > 2 && !searching() ? h("button", {type: "button", id: "lft-queue", class: "btn quiet sm lftall", onclick: () => window.mc.queue(true)}, `${n - 2} more waiting…`) : null,
     rows.length ? h("table", {class: "lftt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "lftc-done"}, "Done"), h("th", {scope: "col", class: "lftc-by"}, "Driven by"), h("th", {scope: "col", class: "lftc-at"}, "Moved"))),
       h("tbody", {}, rows.map(row)))
-      : h("div", {class: "lftnone"}, icon(emptyIc, 20), h("h2", {}, emptyH), h("p", {}, emptyP), emptyBtn),
+      : loftEmpty(),
     rest.length ? h("p", {class: "lftrest"}, `Also in Center: ${rest.join(" and ")}`, h("button", {type: "button", id: "lft-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,
     shipped.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Shipped lately"), h("ul", {class: "lftship"}, shipped.map(({p, ts}) => h("li", {}, icon("done", 14), h("span", {}, goalTitle({...p, campaign: null})), h("span", {class: "muted"}, dayOf(ts)))))) : null,
     calls.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Decided for you in the last day", h("span", {class: "muted"}, String(calls.length)),

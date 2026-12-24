@@ -479,6 +479,7 @@ with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName":
 assert _sn["scan_started"] is None, "a last.json from before scans kept their start: the page falls back to scanned"
 assert (pk["forge"], pk["mr"]["ref"], pk["mr"]["forge"], pk["state"], pk["steps"][0]) == ("github", "#23", "github", "queued", "mr_open")
 # pre-PR GitHub workspace: puck still carries top-level forge before any PR exists
+_gh_last = (dash.greenlight.STATE / "last.json").read_text()
 (dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [
     {"id": "w1", "name": "ws-gh-pre", "path": "/nonexistent", "project": "octo/greenlight", "forge": "github", "goal": "Open PR",
      "mr": None, "next": {"step": "mr_open", "owner": "agent", "action": "open PR"}, "agent": {"state": "none", "type": None, "last": ""}}]}))
@@ -486,10 +487,7 @@ with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName":
                                                                   "branch": "refs/heads/b"}, {})}):
     _sn_pre = dash.snapshot()
 assert _sn_pre["pucks"][0]["forge"] == "github" and not _sn_pre["pucks"][0]["mr"], "pre-PR puck carries forge"
-(dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [
-    {"id": "w1", "name": "ws-gh", "path": "/nonexistent", "project": "octo/greenlight", "forge": "github", "goal": "Merge MR for #20",
-     "mr": {"iid": 23, "ref": "#23", "forge": "github", "web_url": "u", "state": "opened", "role": "author"},
-     "next": {"step": "ready", "owner": "greenlight", "action": "mark ready for review"}, "agent": {"state": "none", "type": None, "last": ""}}]}))
+(dash.greenlight.STATE / "last.json").write_text(_gh_last)
 # a workspace the scan hasn't seen yet (just created) is a puck at once, with its working agent; every puck carries the ADE's repo name,
 # which the dashboard matches against the picked projects (a window's paths are older than the workspace)
 with mock.patch.object(dash, "live_agents", return_value={
