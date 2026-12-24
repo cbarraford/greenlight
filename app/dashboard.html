@@ -7124,7 +7124,7 @@ function outMore(){  // the top of the log: Load earlier, or where the sessions 
   const had = el.contains(document.activeElement);  // its button is rebuilt: keep the keyboard on it (or on the log), never behind the dialog
   el.replaceChildren(!o.loaded ? h("span", {}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}), "Loading output…")
     : o.more ? h("button", {class:"btn sm", id:"aout-older", disabled: o.older, onclick: olderOut}, o.older ? "Loading…" : o.olderErr ? "Couldn't load. Try again" : "Load earlier output")
-    : (o.entries.length || o.tail) ? h("span", {}, "Start of this workspace's agent sessions") : null);
+    : (o.entries.length || o.tail) ? h("span", {}, "Start of this workspace's agent sessions") : "");
   const b = document.getElementById("aout-older");
   if (had) (b && !b.disabled ? b : document.getElementById("aout-log")).focus();  // a disabled one can't hold focus
 }
@@ -7684,7 +7684,7 @@ function outShareRender(first){
   const ready = sh.status === "ready" && sh.text.length > 0, fname = `agent-log-${new Date().toISOString().slice(0, 10)}.txt`;  // not the workspace's name: it may be private
   const cut = sh.counts[sh.range] && sh.counts[sh.range].kept < sh.counts[sh.range].n ? sh.counts[sh.range].kept : 0;
   const had = box.contains(document.activeElement) && document.activeElement.id;
-  box.replaceChildren(
+  box.replaceChildren(...[
     h("div", {class:"shd"}, h("h2", {id:"aout-share-t", style:"flex-grow:1"}, "Share this log"), h("button", {class:"btn ico", "aria-label":"Close", onclick: () => outShare(false)}, icon("close", 14))),
     h("fieldset", {class:"aorange"}, h("legend", {}, "What to include"), ...ranges.map(([k, label, note]) => { const n = sh.counts[k].n;
       return h("label", {class:"aoopt"}, h("input", {type:"radio", name:"aout-range", id:`aout-r-${k}`, value: k, checked: sh.range === k, onchange: () => { sh.range = k; if (sh.status !== "checking") outShareAsk(); outShareRender() }}),
@@ -7698,7 +7698,7 @@ function outShareRender(first){
     h("div", {class:"aosf"},
       sh.status === "error" ? h("button", {class:"btn", id:"aout-share-retry", onclick: () => { outShareAsk(); outShareRender() }}, "Try again") : null,
       h("button", {class:"btn", id:"aout-share-copy", disabled: !ready, onclick: () => { post({cmd: "copyText", text: sh.text}); sh.copied = true; outShareRender() }}, icon(sh.copied ? "check" : "copy", 12), sh.copied ? "Copied" : "Copy"),
-      h("button", {class:"btn primary", id:"aout-share-save", disabled: !ready, onclick: () => post({cmd: "saveText", text: sh.text, filename: fname})}, "Save as file…")));
+      h("button", {class:"btn primary", id:"aout-share-save", disabled: !ready, onclick: () => post({cmd: "saveText", text: sh.text, filename: fname})}, "Save as file…"))].filter(Boolean));  // replaceChildren writes a null out as "null"
   const f = first ? document.getElementById(`aout-r-${sh.range}`) : had && document.getElementById(had);
   if (f) f.focus(); else if (!box.contains(document.activeElement)) document.getElementById(`aout-r-${sh.range}`)?.focus();
 }
