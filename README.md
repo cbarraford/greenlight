@@ -79,7 +79,7 @@ python3 scripts/greenlight.py repos add /path/to/your/repo   # register your fir
 python3 scripts/decide.py config --provider haiku            # enable model-backed semantic audit (or set audit.require_model=false)
 python3 scripts/greenlight.py report   # first scan: writes ~/.greenlight/report.html
 python3 scripts/auto.py install        # the scheduler (systemd user timer, or launchd on macOS; remove with `auto.py uninstall`)
-app/build.sh                           # optional: ~/Applications/Greenlight.app (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
+app/build.sh                           # optional: ~/Applications/Greenlight.app, a few minutes to compile (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
 ```
 
 **Update** a checkout with `git pull`, on each host Greenlight runs on (and `app/build.sh` again for the app). **Uninstall**: `auto.py uninstall`, quit the app and delete it, then

@@ -6207,7 +6207,7 @@ const footIcon = state => state === "raised" ? "your-move" : state === "quiet" ?
 function foot(list = UM.list){
   const f = $("bfoot"), fid = umFocusId(f), fb = ["rescan", "bugb"].find(c => f.contains(document.activeElement) && document.activeElement.classList.contains(c)), um = umMeters(list), S = scanFoot, live = S.at && Date.now() - S.at < 90e3, now = Date.now() / 1000 - S.skew, n = {};
   for (const w of trees) if (inView(w)) { const state = footState(w); if (state) n[state] = (n[state] || 0) + 1 }
-  const st = el("span", "live" + (live ? "" : S.at ? " off" : " connecting")); st.textContent = live ? "Live" : S.at ? `Last update ${ago(S.at)}` : "Connecting…";
+  const st = el("span", "live" + (live ? "" : S.at ? " off" : " connecting")); st.textContent = live ? "Live" : S.at ? `Last update ${ago(S.at)}` : scanFailure() ? "Not loaded" : "Connecting…";
   const hrs = S.scanned ? (now - S.scanned) / 3600 : NaN, sc = el("span", "scan" + (hrs > 2 ? " bad" : hrs > .75 ? " warn" : ""));
   sc.textContent = S.rescanning ? "Refreshing…" : !S.scanned ? "Not scanned yet" : `Scanned ${ago((S.scanned + S.skew) * 1000)}`;
   sc.title = "When greenlight last checked GitLab, GitHub and your workspaces. It rescans when Greenlight opens and on the scan interval in Settings.";
@@ -6682,7 +6682,7 @@ window.term = {
     basementFoot(o?.usage); const hmChanged = o?.hostMetrics ? applyHostMetrics(o.hostMetrics, false) : false;
     const rev = Number.isInteger(o?.rev) ? o.rev : null;
     const sameRev = !pendingWs && stale === (o?._stale === true) && rev !== null && rev === lastWsRev && treesIn && !o?.hostsPending && !hostsPending && !made.size && !o?.pane_events?.length && !o?.panes && (o?.listOk !== false) === listOk;
-    Object.assign(scanFoot, {at: Date.now(), scanned: o?.scanned == null ? null : +o.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {});
+    Object.assign(scanFoot, {at: o?._stale === true ? scanFoot.at : Date.now(), scanned: o?.scanned == null ? null : +o.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {});
     const lastError = scanFoot.rescanErr;
     if (lastError && (scanFoot.err?.ts >= lastError.ts || scanFoot.scanned > lastError.prevScanned)) scanFoot.rescanErr = null;
     if (sameRev) {

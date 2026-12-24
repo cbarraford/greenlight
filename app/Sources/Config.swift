@@ -279,11 +279,20 @@ func protocolGate(_ remote: String, on h: String, code: String? = nil) -> String
     return "[ ! -f \(code)/\(appProtocol == 1 ? "PROTOCOLS" : "scripts/greenlight.py") ] || grep -qsx \(appProtocol) \(code)/PROTOCOLS || sh -c \(says) || exit \(misfit); "
 }
 
+/// What goes before a command that runs python3 on this Mac. A login shell reads .zprofile and not .zshrc, so a PATH set only there
+/// leaves Apple's Python 3.9, too old for the scripts, while a newer one sits in a usual folder: that folder goes first then, which
+/// brings the gh, tmux and agents beside it too. Nothing is run to find out.
+func findPython(_ remote: String, dirs: [String] = SetupFacts.dirs, apple: String = "/usr/bin/python3") -> String {
+    guard remote.contains("python3 ") else { return "" }
+    return "case \"$(command -v python3)\" in ''|\(apple)) for gl_p in \(dirs.map(shellPath).joined(separator: " ")); do "
+        + "if [ -x \"$gl_p/python3\" ]; then PATH=\"$gl_p:$PATH\"; export PATH; break; fi; done;; esac; "
+}
+
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
     if host.isEmpty || host == "local" {
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
         if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
-        return (posixLoginShell(), ["-lc", localBackendPrefix() + protocolGate(remote, on: host) + remote])
+        return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + remote])
     }
     let remote = shLine(protocolGate(remote, on: host) + remote)
     if let muxSocket {
