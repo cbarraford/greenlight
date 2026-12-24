@@ -2051,7 +2051,8 @@ function closePane(p){
   const tab = p.tab; unsplit(p);
   const left = paneOf(tab);
   if (!left.length) return dropTab(tab);
-  if (tab.focus === p) focusPane(left[left.length - 1]); else render();
+  if (tab.focus === p && tab === cur) focusPane(left[left.length - 1]);
+  else { if (tab.focus === p) { tab.focus = left[left.length - 1]; inSight(tab) } render() }  // a shell that ended in a tab you're not in doesn't take you there
   refit(tab);
 }
 // a workspace deleted outside this window (greenlight's cleanup, the ADE): once a complete listing (every host in, no failed fetch)
@@ -2076,6 +2077,7 @@ function dropTab(tab){
   // the closed tab's workspace keeps the focus while it has tabs; else the tab you used last
   const last = a => a.sort((a, b) => b.used - a.used)[0];
   if (tab === cur) show(last(setTabs(tab)) || wsTabs(tab.ws).sort((a, b) => b.used - a.used)[0] || [...tabs].sort((a, b) => b.used - a.used)[0], false, false); else render();
+  if (editing === tab) { editing = null; render() }  // its name box goes with it
 }
 function focusPane(p){
   cancelOpen();
@@ -2631,7 +2633,7 @@ function nameField(x, into){
   const was = x.name || paneTitle(x.focus);  // a commit compares with what it opened with: the focus (a banner, ⌘W) or its title can change while it's open
   const inp = el("input"); inp.value = was; inp.setAttribute("aria-label", "Tab name"); inp.placeholder = "Tab name";
   let done = false;
-  const commit = keep => { if (done) return; done = true; if (keep && inp.value.trim() !== was.trim()) { x.name = inp.value.trim(); x.manual = !!x.name } editing = null; render(); x.focus.t.focus() };
+  const commit = keep => { if (done) return; done = true; if (keep && inp.value.trim() !== was.trim()) { x.name = inp.value.trim(); x.manual = !!x.name } editing = null; render(); (tabs.includes(x) ? x : cur)?.focus.t.focus() };
   inp.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter") commit(true); else if (e.key === "Escape") commit(false) };
   inp.onblur = () => setTimeout(() => commit(true), 0);
   inp.onmousedown = inp.onclick = e => e.stopPropagation();
@@ -5453,8 +5455,12 @@ function palette(open = $("pal").hidden){
   if (!open) return cur && cur.focus.t.focus();
   Object.assign(pal, {scope: "all", act: false}); $("pq").value = ""; palRender(); $("pq").focus();
 }
-// ghostty-web's focus() (and open()) focuses the terminal again a tick later: a pane just made can take it back after the palette opened, and your keys go to its shell
-addEventListener("focusin", e => { if (!$("pal").hidden && e.target.closest?.(".t")) $("pq").focus() });
+// ghostty-web's focus() (and open()) focuses the terminal again a tick later: a pane just made can take it back after the palette or a dialog opened, and your keys go to its shell
+addEventListener("focusin", e => {
+  if (!e.target.closest?.(".t")) return;
+  if (!$("pal").hidden) $("pq").focus();
+  else if (!$("dlg").hidden) ($("dlg").contains(dlgAt) ? dlgAt : $("dlg").querySelector(DLG_KEYS))?.focus();
+});
 function palAll(){
   const strip = setTabs(cur), ws = visTrees().map(w => { const b = !w.dir && badge(w);
     return {kind: "ws", group: b?.[1] === "o" ? "needs" : "ws", main: w.name, sub: [projOf(w)?.name || w.project, w.branch].filter(Boolean).join(" · "),
@@ -6625,7 +6631,7 @@ window.term = {
     });
     if (dead.length) render();
   },
-  closeTab: () => cur && (paneOf(cur).length > 1 ? closePane(cur.focus) : closeTab()),  // ⌘W: the focused pane first
+  closeTab: () => cur && $("dlg").hidden && $("pal").hidden && (paneOf(cur).length > 1 ? closePane(cur.focus) : closeTab()),  // ⌘W: the focused pane first; never the shell behind a dialog or the palette
   back: () => histFree() && histGo(-1),  // the app's Window › Back / Forward: a click, or a key the page didn't take itself (another layout's [)
   forward: () => histFree() && histGo(1),
   named: (key, name) => {
