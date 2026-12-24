@@ -949,8 +949,9 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   {
     const q = await b.newPage({ viewport: { width: 391, height: 600 } });
     await q.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
-    // long entrances, each finished once it's measured: a slow frame can't outlast one before its start is seen
-    await q.evaluate(() => { for (const d of ["fast", "base"]) document.documentElement.style.setProperty("--ds-duration-" + d, "20s");
+    // finish the boot Listening card's entrance before wiring the recorder so a slow boot frame can't race the first check
+    await q.evaluate(() => { document.getElementById("s").getAnimations().forEach(x => x.finish());
+      for (const d of ["fast", "base"]) document.documentElement.style.setProperty("--ds-duration-" + d, "20s");
       window.holdEntries = false;
       document.addEventListener("animationstart", e => { if (e.target.id !== "s") return;
         const a = e.target.getAnimations().find(x => x.animationName === e.animationName), d = document.scrollingElement;
@@ -982,8 +983,13 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     await q.evaluate(() => { window.entries = []; window.holdEntries = true; stage.text({ md: "First line", live: true }); });
     await q.waitForFunction(() => window.entries.length === 1);
     await q.evaluate(() => { stage.text({ md: "First line\n\nSecond line", live: true }); });
-    await q.evaluate(() => { const f = document.querySelector("#s .fresh"); f.getAnimations().forEach(x => x.finish()); });
-    await q.waitForTimeout(50);
+    const childEnded = await q.evaluate(() => new Promise(resolve => {
+      const s = document.getElementById("s"), f = s.querySelector(".fresh"), anims = f.getAnimations();
+      if (!anims.length) return resolve(false);
+      s.addEventListener("animationend", function onEnd(e) { if (e.target === f) { s.removeEventListener("animationend", onEnd); resolve(true); } });
+      anims.forEach(x => x.finish());
+    }));
+    assert.equal(childEnded, true, "child .fresh animationend bubbled to #s");
     assert.equal(await q.evaluate(() => document.getElementById("s").dataset.anim), "emerge", "child .fresh animationend leaves card emerge running");
     await q.evaluate(() => { stage.text({ md: "First line\n\nSecond line done." }); });  // stream ends while emerge is still running
     await q.evaluate(() => { window.holdEntries = false; document.getElementById("s").getAnimations().forEach(x => x.finish()); });
@@ -1001,14 +1007,18 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     await q.evaluate(() => stage.status(""));
     // frame and status cards sized by window height with zero overflow in default and phosphor looks
     await enters("frame card", "fade", () => q.evaluate(() => stage.html("<p>embedded</p>")));
-    assert.ok(await q.evaluate(() => Math.abs(document.getElementById("s").getBoundingClientRect().height - innerHeight) <= 1), "frame card fills window height");
-    await q.evaluate(() => stage.status("Running checks"));
+    assert.ok(await q.evaluate(() => Math.abs(document.getElementById("s").getBoundingClientRect().height - innerHeight) <= 1
+      && Math.abs(document.querySelector("#s iframe").getBoundingClientRect().height - innerHeight) <= 1), "frame card and iframe fill window height");
+    await q.evaluate(() => { stage.status("Running checks"); document.getElementById("status").getAnimations().forEach(x => x.finish()); });
     for (const look of [null, "phosphor"]) {
       await q.evaluate(l => { if (l) document.documentElement.dataset.look = l; else delete document.documentElement.dataset.look; }, look);
       assert.ok(await q.evaluate(() => {
-        const s = document.getElementById("s"), st = document.getElementById("status"), d = document.scrollingElement;
-        return s.getBoundingClientRect().bottom <= st.getBoundingClientRect().top + 1 && d.scrollHeight === d.clientHeight;
-      }), `frame card with status fits above strip (${look || "default"})`);
+        const s = document.getElementById("s"), ifr = s.querySelector("iframe"), st = document.getElementById("status"), d = document.scrollingElement;
+        return s.getBoundingClientRect().bottom <= st.getBoundingClientRect().top + 1
+          && ifr.getBoundingClientRect().bottom <= st.getBoundingClientRect().top + 1
+          && ifr.getBoundingClientRect().height > 400
+          && d.scrollHeight === d.clientHeight;
+      }), `frame card and iframe fit above settled strip (${look || "default"})`);
     }
     // overflowing options on a frame card in a short window remain reachable by scrolling, both without and with status
     await q.evaluate(() => { delete document.documentElement.dataset.look; stage.status(""); });
@@ -1016,7 +1026,7 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     await q.evaluate(() => { stage.html("<p>embedded</p>"); stage.options(Array.from({ length: 6 }, (_, i) => `Option ${i} with a longer label to wrap`)); });
     await q.evaluate(() => document.getElementById("s").getAnimations({ subtree: true }).forEach(x => x.finish()));
     for (const st of ["", "Running checks"]) {
-      await q.evaluate(s => { stage.status(s); scrollTo(0, 99999); }, st);
+      await q.evaluate(s => { stage.status(s); if (s) document.getElementById("status").getAnimations().forEach(x => x.finish()); scrollTo(0, 99999); }, st);
       assert.ok(await q.evaluate(hasSt => {
         const last = [...document.querySelectorAll(".options a.option")].at(-1);
         const r = last.getBoundingClientRect();
@@ -1067,6 +1077,8 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     try {
       const sp = await sb.newPage({ viewport: { width: 391, height: 600 } });
       await sp.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
+      // force space-taking scrollbars even on macOS setups with overlay scrollbars
+      await sp.addStyleTag({ content: "html::-webkit-scrollbar{width:15px;height:15px}" });
       await sp.evaluate(() => {
         for (const d of ["fast", "base"]) document.documentElement.style.setProperty("--ds-duration-" + d, "20s");
         stage.targets({ "!12": 3 });

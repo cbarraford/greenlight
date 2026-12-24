@@ -56,7 +56,9 @@
 }
 *{box-sizing:border-box}
 /* html scrolls and body clips, so a card that moves as it enters never overflows the stage: an always-on scrollbar would flash
-   and shift its links under a click. Wide text can still be scrolled to, except while a card slides in from the right. */
+   and shift its links under a click. Sized from html's inner height (min-height:100%), not 100vh: a wide card's sideways
+   scrollbar takes height, and 100vh would then bring up a vertical one. Wide text can still be scrolled to, except while a
+   card slides in from the right. */
 html{height:100%;overflow:auto}
 body:has(#s[data-anim=slide-fwd]){overflow:clip}
 body{display:flex;flex-direction:column;min-height:100%;background:var(--bg);color:var(--text);font:var(--ds-type-body-copy);font-family:var(--font);letter-spacing:var(--ds-type-body-copy-track);-webkit-font-smoothing:antialiased;margin:0;overflow:visible clip}
