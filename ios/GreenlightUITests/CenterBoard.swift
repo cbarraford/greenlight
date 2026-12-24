@@ -85,7 +85,7 @@ import XCTest
         app.buttons["My words still fit"].tap()
         app.buttons["Send"].tap()
         see(text("Sent to its agent"))
-        XCTAssertEqual(try host.typed, ["In the database"])
+        XCTAssertEqual(try host.typed, ["\u{1B}", "In the database"])  // Escape closes the choices first, as on the Mac
     }
 
     func testAMessageWhoseReplyIsLostIsTypedOnce() throws {
