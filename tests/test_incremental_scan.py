@@ -99,6 +99,12 @@ for err, sends in (("GraphQL: API rate limit already exceeded for user ID 1.", 1
     assert info["class"] == "rate_limit" and "an hour" in info["fix"], info
 greenlight._backoff["spent"] = 0.0
 
+# who am I: gitlab.com answers 429 to a glab nobody signed in, so it isn't waited out, and gh's name isn't kept in its place
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="glab: HTTP 429"), proc(0, out='{"login": "octo"}')]) as ran, \
+        mock.patch.object(greenlight.time, "sleep") as slept:
+    assert greenlight.whoami() == "octo"
+assert ran.call_count == 2 and not slept.called and not (STATE / "me.json").exists()
+
 # not a forge, not retried on a 429 unless the caller asked for tries; a 5xx with tries=1 isn't retried either
 with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="429")) as ran, mock.patch.object(greenlight.time, "sleep"), \
         contextlib.suppress(RuntimeError):

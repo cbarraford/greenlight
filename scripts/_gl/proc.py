@@ -258,6 +258,7 @@ def run_with_retries(
     slot_cm: Callable[..., Any] | None = None,
     retry_wait_fn: Callable[[int, str, bool], float] | None = None,
     classify_exc: Callable[[BaseException], str] | None = None,
+    limit_tries: int = RATE_LIMIT_TRIES,
 ) -> str:
     """Run one command with retries, rate-limit backoff, and forge concurrency slots."""
     span_d: dict[str, Any] = {} if d is None else d
@@ -322,8 +323,8 @@ def run_with_retries(
             span_d["rate_limited_tries"] = limited
             wait = wait_fn(limited - 1, err, True)
             hourly = bool(HOURLY_LIMIT_RE.search(scrub(err)))
-            if hourly or limited >= RATE_LIMIT_TRIES or not spend_backoff(wait):
-                span_d["backoff_spent"] = (not hourly and limited < RATE_LIMIT_TRIES) or None
+            if hourly or limited >= limit_tries or not spend_backoff(wait):
+                span_d["backoff_spent"] = (not hourly and limited < limit_tries) or None
                 span_d["msg_class"] = failure._gl_class = "rate_limit"  # type: ignore[attr-defined]
                 raise failure
         else:

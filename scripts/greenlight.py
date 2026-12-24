@@ -172,11 +172,11 @@ _backoff_lock = _proc._backoff_lock
 OWNERS = _evaluator.OWNERS
 
 
-def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=()):
-    # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff; a forge's 429 is always retried
+def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_TRIES):
+    # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff; a forge's 429 is tried `limit_tries` times
     sub = cmd[1] if len(cmd) > 1 and re.fullmatch(r"[a-z][a-z-]{0,20}", cmd[1]) else None  # "api", "mr": never an argument
     with diag.span("cmd", tool=Path(cmd[0]).name, sub=sub) as d:
-        return _run(cmd, timeout, tries, d, cwd=cwd, pass_fds=pass_fds)
+        return _run(cmd, timeout, tries, d, cwd=cwd, pass_fds=pass_fds, limit_tries=limit_tries)
 
 
 def _cmd_error(msg, tool="", msg_class=None, rc=None, err=""):
@@ -238,7 +238,7 @@ SLOT_BUSY_TRIES = _proc.SLOT_BUSY_TRIES
 _slots = _proc._slots
 
 
-def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
+def _run(cmd, timeout, tries, d, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_TRIES):
     """One command with retries (thin wrapper around `_gl.proc.run_with_retries`)."""
     return _proc.run_with_retries(
         _forge.with_host(cmd, gl=_SELF),
@@ -251,6 +251,7 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
         slot_cm=forge_slot,
         retry_wait_fn=retry_wait,
         classify_exc=diag.classify,
+        limit_tries=limit_tries,
     )
 
 
@@ -266,18 +267,24 @@ def _ensure_state_dir():
 
 
 def whoami():
-    """Your forge username: me.json, else glab's user, else gh's (cached). "" when neither answers."""
+    """Your forge username: me.json, else glab's user, else gh's (cached). "" when neither answers.
+    A 429 isn't waited out: gitlab.com limits signed-out calls per address, so a glab nobody signed in would hold every
+    script up for minutes. The answer isn't kept then: it may be gh's name for someone glab knows under another."""
     f = STATE / "me.json"
     try:
         return json.loads(f.read_text())["me"]
     except (OSError, ValueError, KeyError):
         pass
     bins.ensure_path()  # ssh/launchd/systemd PATHs lack ~/.local/bin's glab/gh
+    limited = False
     for cmd, key in ((["glab", "api", "user"], "username"), (["gh", "api", "user"], "login")):
         try:
-            me = json.loads(run(cmd, timeout=20))[key]
-        except Exception:  # noqa: BLE001 - not installed or not logged in: try the next
+            me = json.loads(run(cmd, timeout=20, limit_tries=1))[key]
+        except Exception as e:  # noqa: BLE001 - not installed or not logged in: try the next
+            limited = limited or getattr(e, "_gl_class", "") == "rate_limit"
             continue
+        if limited:
+            return me
         _ensure_state_dir()
         from _gl import state_io  # noqa: PLC0415
         state_io.write_json_atomic(f, {"me": me})
