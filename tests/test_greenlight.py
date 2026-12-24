@@ -659,6 +659,13 @@ th = lambda first, last, done=False: {"isResolved": done, "first": {"nodes": [{"
 p = gh_pr(reviewThreads={"nodes": [th("alice", "alice"), th("alice", "octo"), th("alice", "alice", True)]})
 assert len(greenlight.unresolved(p)) == 2 and not p["blocking_discussions_resolved"]
 assert [d["notes"][-1]["author"]["username"] for d in greenlight.unresolved(p)] == ["alice", greenlight.ME]
+# more than 100 threads: the unresolved one is on the last page, and still counts
+_page = lambda nodes, after: {"nodes": nodes, "pageInfo": {"hasNextPage": bool(after), "endCursor": after}}
+_more = [json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": t}}}}) for t in (_page([th("alice", "bob", True)] * 100, "c2"), _page([th("alice", "alice")], None))]
+with mock.patch.object(greenlight, "run", side_effect=[gh_raw(reviewThreads=_page([th("alice", "bob", True)] * 100, "c1")), *_more]) as _r:
+    p = greenlight.gh_pr("octo/greenlight", 23)
+assert len(p["_discussions"]) == 201 and len(greenlight.unresolved(p)) == 1 and not p["blocking_discussions_resolved"]
+assert [a for c in _r.call_args_list for a in c.args[0] if a.startswith("after=")] == ["after=c1", "after=c2"]
 # {threads} and {failed_jobs}: who, where, the first line; GitHub's failed checks with their links
 p = gh_pr(reviewThreads={"nodes": [{"isResolved": False, "first": {"nodes": [{"author": {"login": "alice"}, "body": "\n Why this?\nmore", "path": "a.py", "line": 3}]},
                                     "last": {"nodes": [{"author": {"login": "alice"}}]}}]})
