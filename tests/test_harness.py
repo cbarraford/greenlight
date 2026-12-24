@@ -16,7 +16,7 @@ from chat import Norm
 @pytest.fixture()
 def harness_env(gl_home, monkeypatch):
     monkeypatch.setattr(harness, "binary", lambda n: n)
-    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag: True)  # the installed CLI's --help: see test_claude_snapshot_probe
+    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag, sub="": not sub)  # the installed CLI's --help: see test_claude_snapshot_probe
     monkeypatch.setattr(harness.diag, "version", lambda: "deadbeef")
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))  # no models cache: an effort passes as asked
     return harness.CONFIG.setdefault("harnesses", {})
@@ -1498,3 +1498,10 @@ def test_default_agy_model_and_bughunt_slot(harness_env, gl_home, monkeypatch):
     harness_env["agy"] = {"bypass": True, "model": "gemini-4-neon-high", "effort": "high"}
     assert harness.default_agy_model() == "gemini-4-neon-high"
     assert harness.default_model_for("agy", "bughunt") == ("gemini-4-neon-high", "high")
+
+
+def test_codex_effort_uses_the_flag_its_cli_has(harness_env, monkeypatch):
+    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag, sub="": (flag, sub) == ("--effort <", "exec"))
+    cmd = harness.argv("codex", "x", model="m", effort="low", sid="t1")[0]
+    assert cmd[cmd.index("--effort") + 1] == "low" and not any("model_reasoning_effort" in a for a in cmd)
+    assert "-c" in harness.model_args("codex", "m", "low")  # the interactive CLI has no --effort

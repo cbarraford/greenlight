@@ -5038,6 +5038,9 @@ def _ade_launch_busy(cleaned):
 
 
 def _run_ade_cli(raw_args):
+    if not raw_args or raw_args[0] in ("--help", "-h", "help") or raw_args[-1] in ("--help", "-h"):
+        print(ade.HELP)
+        return
     if why := create_refused(raw_args):
         print(why, file=sys.stderr)
         sys.exit(3)

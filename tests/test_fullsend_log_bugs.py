@@ -298,3 +298,27 @@ def test_emit_fallback_and_emit_quota_dedupe(monkeypatch):
     assert len(quota_events) == 2
     assert [e["harness"] for e in quota_events] == ["claude", "codex"]
     assert quota_events[0]["model"] == "claude-opus-5-5"
+
+
+@pytest.mark.parametrize("args", [[], ["--help"], ["worktree", "create", "--help"], ["agent", "launch", "-h"]])
+def test_run_ade_cli_help_prints_usage_and_does_nothing(args, capsys):
+    with mock.patch.object(greenlight, "orca") as call:
+        greenlight._run_ade_cli(args)
+    call.assert_not_called()
+    assert "worktree create --repo" in capsys.readouterr().out
+
+
+def test_run_ade_cli_missing_verb_is_one_line(capsys):
+    with pytest.raises(SystemExit) as exc:
+        greenlight._run_ade_cli(["worktree"])
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "ade --help" in err and err.count("\n") == 1
+
+
+def test_run_ade_cli_unknown_verb_is_a_json_error_naming_help(capsys):
+    with pytest.raises(SystemExit) as exc:
+        greenlight._run_ade_cli(["worktree", "delete"])
+    out = capsys.readouterr()
+    error = json.loads(out.out)["error"]
+    assert exc.value.code == 1 and not out.err
+    assert "worktree delete has no" in error and "ade --help" in error and "\n" not in error

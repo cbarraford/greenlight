@@ -120,12 +120,27 @@ def get(n=None):
 
 
 class Usage(ValueError):
-    """A call missing a flag its verb needs: the caller's mistake, not a crash."""
+    """A call missing a flag its verb needs, or naming no verb at all: the caller's mistake, not a crash."""
+
+
+HELP = """greenlight.py ade <noun> <verb> [--flag value ...]   (prints JSON; <id> is a workspace's path)
+
+  repo list
+  worktree list | ps
+  worktree show   --worktree id:<id>
+  worktree create --repo id:<repo path> --name <branch> [--comment "<goal>"] [--agent <agent>|auto] [--prompt "<brief>"]
+                  [--base-branch <ref>] [--model <id>] [--effort <level>] [--change "<what the user asked to change>"]
+  worktree set    --worktree id:<id> --comment "<goal>"
+  worktree rm     --worktree id:<id> [--force]
+  agent launch    --worktree id:<id> [--agent <agent>|auto] [--prompt "<brief>"] [--model <id>] [--effort <level>]
+  terminal list
+  terminal read   --terminal <handle> [--limit <lines>]
+  terminal send   --terminal <handle> --text "<text>" [--enter]"""
 
 
 NEEDS = {("terminal", "read"): ("terminal",), ("terminal", "send"): ("terminal",), ("worktree", "create"): ("repo", "name"),
          ("worktree", "set"): ("worktree",), ("worktree", "rm"): ("worktree",), ("agent", "launch"): ("worktree",)}
-CALLS = "worktree ps|list|show|create|set|rm, terminal list|read|send, agent launch, repo list"
+CALLS = "worktree ps|list|show|create|set|rm, terminal list|read|send, agent launch, repo list (`greenlight.py ade --help` has their flags)"
 
 
 def dispatch(b, *args):
@@ -160,7 +175,7 @@ def dispatch(b, *args):
             b.set_goal(wid, f["comment"] if isinstance(f["comment"], str) else "")
         return {}
     off = {"hooks": False} if f.get("hooks") == "off" else {}  # --hooks off: the caller ran (or skipped) the repo's hook itself
-    if noun == "worktree" and verb == "rm":
+    if noun == "worktree" and verb in ("rm", "remove"):
         b.remove(wid, force="force" in f, **off)
         return {"removed": wid}
     if noun == "worktree" and verb == "create":

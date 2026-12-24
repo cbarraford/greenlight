@@ -1,5 +1,6 @@
 """The real hook datagram path and the stream's pane-confirmed follow-up."""
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -242,3 +243,29 @@ def test_poke_wakes_stream_even_when_hook_relay_disabled(tmp_path, monkeypatch):
         dash._RELAY_EVENTS.clear()
         dash._RELAY_LAST.clear()
         hook_relay.close(sock)
+
+
+def test_listen_sweeps_dead_sockets_and_old_test_folders(tmp_path, monkeypatch):
+    with tempfile.TemporaryDirectory(prefix="gl-", dir="/tmp") as top:
+        root = Path(top).resolve() / "gl-relay-mine"
+        other, young = root.with_name("gl-relay-other"), root.with_name("gl-relay-young")
+        kept = root.with_name("gl-relay-kept")
+        for d in (root, other, young, kept):
+            d.mkdir(mode=0o700)
+        (kept / "notes.txt").write_text("not ours")
+        for d in (root, other):
+            dead = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            dead.bind(str(d / "s-1-dead"))
+            dead.close()
+        live = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        live.bind(str(root / "s-2-live"))
+        for d in (other, kept):
+            os.utime(d, (1, 1))
+        monkeypatch.setattr(hook_relay, "directory", lambda: root)
+        sock = hook_relay.listen()
+        try:
+            assert sorted(p.name for p in root.iterdir()) == sorted(["s-2-live", Path(sock.getsockname()).name])
+            assert not other.exists() and young.exists() and (kept / "notes.txt").exists()
+        finally:
+            hook_relay.close(sock)
+            live.close()

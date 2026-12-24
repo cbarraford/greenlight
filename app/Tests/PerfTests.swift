@@ -379,6 +379,15 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let third = sshHosts(configPath: cfg.path)
         check("perf: sshHosts caches by file stat key and invalidates immediately on config change",
               first == ["alpha", "beta"] && second == ["alpha", "beta"] && third == ["alpha", "beta", "gamma"])
+        // Include: a relative glob, a file that includes itself, and one added after the first read
+        let more = dir.appendingPathComponent("conf.d")
+        try? FileManager.default.createDirectory(at: more, withIntermediateDirectories: true)
+        try? "Include conf.d/*.conf\nHost alpha\n".write(to: cfg, atomically: true, encoding: .utf8)
+        try? "Include \"\(more.path)/a.conf\"\nHost devbox *.x\n".write(to: more.appendingPathComponent("a.conf"), atomically: true, encoding: .utf8)
+        let included = sshHosts(configPath: cfg.path)
+        try? "Host late\n".write(to: more.appendingPathComponent("b.conf"), atomically: true, encoding: .utf8)
+        check("sshHosts follows Include, and notices a file added to an included folder",
+              included == ["devbox", "alpha"] && sshHosts(configPath: cfg.path) == ["devbox", "late", "alpha"])
     }
 
     // 5. PaletteModel.reset() single-recompute + ASCII/Unicode fuzzy parity + single-pass group sorting

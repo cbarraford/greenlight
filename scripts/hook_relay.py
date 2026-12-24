@@ -51,6 +51,27 @@ def enabled() -> bool:
         return False
 
 
+def _sweep(root: Path) -> None:
+    """Remove the sockets killed streams left in `root`, and in the short fallback folders beside it (one per long home, so
+    a test run leaves many). A folder goes once it's empty and a minute old: a younger one may be about to get its socket."""
+    siblings = [d for d in root.parent.glob("gl-relay-*") if d != root] if root.name.startswith("gl-relay-") else []
+    for d in (root, *siblings):
+        with contextlib.suppress(OSError):
+            if d.is_symlink() or d.stat().st_uid != os.getuid():
+                continue
+            old = time.time() - d.stat().st_mtime > 60
+            for path in d.glob("s-*"):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+                    try:
+                        probe.connect(str(path))
+                    except ConnectionRefusedError:  # nobody has it open
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        continue
+            if d != root and old:
+                d.rmdir()
+
+
 def listen() -> socket.socket | None:
     """Give each stream its own socket; another stream on this host receives the same wakeup."""
     root = directory()
@@ -60,6 +81,7 @@ def listen() -> socket.socket | None:
         if root.is_symlink() or root.stat().st_uid != os.getuid():
             return None
         os.chmod(root, 0o700)
+        _sweep(root)
         path = root / f"s-{os.getpid()}-{secrets.token_hex(3)}"
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         sock.bind(str(path))

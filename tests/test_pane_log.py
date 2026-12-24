@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -679,3 +680,25 @@ def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
         pane_log.last_visible_output_ts("mc-dir1", log_dir=log_dir)
 
 
+def test_record_survives_its_folder_being_deleted(tmp_path):
+    log_dir = tmp_path / "pane-logs"
+    r_fd, w_fd = os.pipe()
+
+    def _writer():
+        os.write(w_fd, b"first\n")
+        time.sleep(0.4)
+        shutil.rmtree(log_dir)
+        for _ in range(12):
+            os.write(w_fd, b"x" * 900 + b"\n")
+            time.sleep(0.05)
+        os.write(w_fd, b"the end\n")
+        os.close(w_fd)
+
+    th = threading.Thread(target=_writer)
+    th.start()
+    try:
+        pane_log.record(session="mc-gone1", cwd="/w/proj", max_bytes=8192, log_dir=log_dir, in_fd=r_fd)
+    finally:
+        os.close(r_fd)
+        th.join(timeout=5)
+    assert "the end" in (log_dir / "mc-gone1.jsonl").read_text()

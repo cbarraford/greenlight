@@ -41,8 +41,11 @@ FORGE_READS = (("gh", "pr", ("view", "list", "diff", "checks", "status")), ("gh"
 GIT_READS = ("log", "status", "diff", "show", "branch", "rev-parse")
 SCRIPT_READS = ("dash.py board", "dash.py forge", "ws_state.py show", "ws_state.py brief", "ws_state.py top",
                 "diag.py summary", "diag.py errors", "diag.py tail", "diag.py doctor", "diag.py bench", "diag.py version",
-                "placement.py list", "greenlight.py scan", "peers.py boards", "peers.py locate",
+                "placement.py list", "greenlight.py scan", "greenlight.py ade --help", "peers.py boards", "peers.py locate",
                 "tasks.py list", "tasks.py show", "brief.py show")
+# These read every workspace on the host, panes included: a window scoped to some of them has to ask
+HOST_READS = ("greenlight.py ade repo list", "greenlight.py ade worktree list", "greenlight.py ade worktree ps",
+              "greenlight.py ade terminal list", "greenlight.py ade terminal read")
 FILTERS = frozenset({"head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "sort", "uniq", "jq", "cut", "tr", "column", "cat"})
 READ_ONLY_ONE = frozenset({"ls", "pwd", "date", "whoami", "uname", "df", "du", "stat", "file", "which", "realpath", "basename", "dirname"})
 WRAPPERS = frozenset({"bash", "sh", "zsh", "fish", "dash", "env", "xargs", "sudo", "doas", "eval", "exec", "time", "nohup", "nice",
@@ -100,7 +103,11 @@ def valid_rule(rule):
 def _read_rules(wts):
     allow = [f"Bash({cli} {grp} {verb}:*)" for cli, grp, verbs in FORGE_READS for verb in verbs]
     allow += [f"Bash(git -C {wt} {verb}:*)" for wt in wts for verb in GIT_READS]
-    allow += [f"Bash(python3 {SCRIPTS}/{s}:*)" for s in SCRIPT_READS] if _safe_dir(SCRIPTS) else []
+    # claude matches a rule on the command as typed: SKILL.md writes these paths with ~, and SCRIPTS is what they resolve to
+    spelled = [d for d in ("~/.claude/skills/greenlight/scripts", os.path.expanduser("~/.claude/skills/greenlight/scripts"))
+               if os.path.realpath(os.path.expanduser(d)) == SCRIPTS and not PATH_UNSAFE.search(d)]
+    allow += [f"Bash(python3 {d}/{s}:*)" for d in dict.fromkeys([*([SCRIPTS] if _safe_dir(SCRIPTS) else []), *spelled])
+              for s in (*SCRIPT_READS, *(HOST_READS if window_only() is None else ()))]
     return allow
 
 
