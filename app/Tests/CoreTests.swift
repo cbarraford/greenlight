@@ -1859,6 +1859,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let uBoth = mergeSnapshots(["usage": srvUsage], ["usage": macUsage], primaryHost: "devbox", secondaryHost: "local")?["usage"] as? [[String: Any]]
     let uMac = mergeTreesPayload(["usage": [[String: Any]]()], ["usage": macUsage], primaryHost: "devbox", secondaryHost: "local")?["usage"] as? [[String: Any]]
     let uNone = mergeTreesPayload(["trees": [[String: Any]]()], nil, primaryHost: "devbox", secondaryHost: "local")?["usage"]
+    let agentTrees = mergeTreesPayload(
+        ["trees": [["path": "/srv/a"], ["path": "/srv/b", "launch_agent": "gemini"]], "agents": ["codex", "claude"]],
+        ["trees": [["path": "/mac/a"]], "agents": ["claude"]], primaryHost: "devbox", secondaryHost: "local")
+    let agentRows = (agentTrees?["trees"] as? [[String: Any]] ?? []).map { $0["launch_agent"] as? String ?? "" }
+    let agentsMacOnly = mergeTreesPayload(nil, ["agents": ["agy"]], primaryHost: "devbox", secondaryHost: "local")?["agents"] as? [String]
+    check("merged trees keep the server's default agent, and each row its own host's",
+          agentTrees?["agents"] as? [String] == ["codex", "claude"] && agentRows == ["codex", "gemini", "claude"] && agentsMacOnly == ["agy"])
     let listOf: ([String: Any]?, [String: Any]?) -> Bool? = { mergeTreesPayload($0, $1, primaryHost: "devbox", secondaryHost: "local")?["listOk"] as? Bool }
     check("trees merge: listOk is false when either host's listing was incomplete (tmux or an ADE), true when both were complete or said nothing",
           listOf(["listOk": true], ["listOk": true]) == true && listOf(["listOk": false], ["listOk": true]) == false
