@@ -800,6 +800,8 @@ test("footer: a scan that died says why and how to fix it until a newer scan lan
   await page.evaluate(s => window.mc.update(s), {...snap, scanned: 0, pucks: [], scan_error: seFresh});
   assert.equal(await page.textContent("#foot .scan"), "Not scanned yet");
   assert.match(await page.getAttribute("#foot .scanerr", "title"), /^The scan stopped just now, so no workspaces have been scanned yet\./);
+  assert.equal(await page.textContent("#main .empty h2"), "Couldn’t check your workspaces");  // a failed scan doesn't pass for "No workspaces yet"
+  assert.equal(await page.textContent("#main .empty .ep"), `The last scan failed: ${seFresh.msg} · ${seFresh.fix}`);
   // the selected host never sent a board (the app's merge says why): the Mac's empty one doesn't pass for "No workspaces yet"
   await page.evaluate(s => window.mc.update(s), {...snap, scanned: now, pucks: [], scan_error: {msg: "devbox couldn’t load its workspaces", why: "Greenlight needs Python 3.12", ts: now}});
   assert.equal(await page.textContent("#main .empty h2"), "Couldn’t load your workspaces");

@@ -7709,11 +7709,12 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
   const lost = none && ui.snap.scan_error?.why;  // the selected host never sent its board: the Mac's empty one isn't the whole story
   const first = none && !ui.snap.scanned && !ui.snap.scan_error;  // a new install: "none" isn't known until its first scan ends
+  const died = none && !lost && ui.snap.scan_error;  // the newest scan failed: there may be workspaces it never got to
   const left = none && !lost && ui.snap.scanned ? arr(ui.snap.trees).filter(t => t.noforge).length : 0;  // no remote and no goal: the scan skips these
   main.append(h("div", {class:"empty"},
     icon("hex", 56, "ehx"),
-    h("h2", {class:"eh"}, lost ? "Couldn’t load your workspaces" : first ? "Looking for your workspaces" : none ? "No workspaces yet" : "No workspaces in this view"),
-    lost ? h("p", {class:"ep"}, short(lost, 300)) : first ? h("p", {class:"ep"}, "The first scan takes about a minute. Workspaces it finds appear here as hexes.") : none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
+    h("h2", {class:"eh"}, lost ? "Couldn’t load your workspaces" : died ? "Couldn’t check your workspaces" : first ? "Looking for your workspaces" : none ? "No workspaces yet" : "No workspaces in this view"),
+    lost ? h("p", {class:"ep"}, short(lost, 300)) : died ? h("p", {class:"ep"}, `The last scan failed: ${died.msg || "unknown error"}${died.fix ? ` · ${died.fix}` : ""}`) : first ? h("p", {class:"ep"}, "The first scan takes about a minute. Workspaces it finds appear here as hexes.") : none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
       : h("p", {class:"ep"}, "The project or parked filter hides every workspace."),
     left ? h("p", {class:"ep"}, `${left} worktree${left === 1 ? " isn’t shown: it has" : "s aren’t shown: they have"} no GitHub or GitLab remote and no goal. Set a goal in the Basement and ${left === 1 ? "it appears" : "they appear"} here after the next scan.`) : null,
     none ? null : h("button", {class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
