@@ -46,6 +46,7 @@ import diag  # noqa: E402
 import harness  # noqa: E402
 import update  # noqa: E402
 from _gl import paths as _paths  # noqa: E402
+from _gl import state_io  # noqa: E402
 from greenlight import CONFIG, ping, pinged, resolve  # noqa: E402
 
 
@@ -809,6 +810,16 @@ def _install_timer(if_missing: bool) -> None:
     (_install_launchd if sys.platform == "darwin" else _install_systemd)(if_missing)
 
 
+def _one_editor(fn):
+    """Two changes saved together (two switches in Settings, the app and the chat) both stay."""
+    def run():
+        edits = sys.argv[1:2] in (["add"], ["edit"], ["rm"])
+        with state_io.file_lock(_file().with_suffix(".lock"), mode=0o600) if edits else contextlib.nullcontext():
+            fn()
+    return run
+
+
+@_one_editor
 def main():
     args = sys.argv[1:]
     cmd, name = (args or ["list"])[0], (args[1] if len(args) > 1 else None)

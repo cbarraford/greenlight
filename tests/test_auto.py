@@ -3,7 +3,9 @@ import json
 import os
 import plistlib
 import subprocess
+import sys
 import time
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -624,3 +626,16 @@ def test_a_minute_the_timer_steps_over_still_runs(gl_home):
     assert started(-60, 4 * 60 + 59) == 1  # a busy machine held it back for five minutes
     assert started(-3600, 1800) == 0  # asleep from 08:00 to 09:30: not started late
     assert started(7200, 0) == 1  # the clock was set back
+
+
+def test_automations_added_together_are_all_kept(gl_home):
+    """Each command reads the file, changes it and writes it back: without a lock the last one wins."""
+    env = {**os.environ, "GREENLIGHT_HOME": str(gl_home)}
+    script = Path(auto.__file__)
+    # every reader is slow, so the commands overlap on any machine
+    slow = "import time, auto; load = auto.load; auto.load = lambda: (load(), time.sleep(.3))[0]; auto.main()"
+    names = [f"job{i}" for i in range(4)]
+    procs = [subprocess.Popen([sys.executable, "-c", slow, "add", n, "--schedule", "0 9 * * *", "--prompt", "x"],
+                              cwd=script.parent, env=env, stdout=subprocess.DEVNULL) for n in names]
+    assert [p.wait(timeout=60) for p in procs] == [0] * len(names)
+    assert sorted(json.loads((gl_home / "automations.json").read_text())) == names
