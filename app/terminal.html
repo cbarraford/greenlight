@@ -272,6 +272,8 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 #bfoot .live.off::before{background:var(--ds-status-queued-solid)} #bfoot .live.connecting::before{background:var(--ds-status-working-solid)}
 #bfoot .rescan{display:flex;margin-left:calc(-1 * var(--ds-space-8));padding:2px;border:0;border-radius:var(--r-xs);background:none;color:inherit;cursor:pointer} #bfoot .rescan:hover:not(:disabled){background:var(--ds-element-hover);color:var(--fg)}
 #bfoot .rescan:disabled{cursor:default} #bfoot .rescan.on svg{animation:spin .9s linear infinite} #bfoot .scan.warn{color:var(--o)} #bfoot .scan.bad,#bfoot .scanerr{color:var(--r)}
+#bfoot .bugb{display:inline-flex;align-items:center;justify-content:center;gap:var(--ds-space-4);min-width:24px;height:24px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);white-space:nowrap;cursor:default;flex-shrink:0}
+#bfoot .bugb:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)} #bfoot .bugb:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none} #bfoot .bugb .bs,#bfoot.tight .bugb .bl,#bfoot.tightest .bugb .bs,#bfoot.tightest:has(.scanerr) .bugb{display:none} #bfoot.tight:not(.tightest) .bugb .bs{display:inline}
 #bfoot .scanerr{flex-shrink:0} #sfoot .fst{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:20px;margin:0 calc(-1 * var(--ds-space-4));padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;font:inherit;white-space:pre;cursor:default}
 #sfoot .fst svg{color:var(--tn)} #sfoot .fst:hover,#sfoot .fst[aria-expanded="true"]{background:var(--ds-element-hover)} #sfoot .fst:focus-visible{outline:none;box-shadow:var(--ds-ring)}  /* its tone (.k-*) stays its colour, at rest and open */
 /* a count's popover (the usage meters' .umpop): its state, then one row per workspace */
@@ -6201,7 +6203,7 @@ function showEmptyWorkspaces(panel, failure){
 }
 const footIcon = state => state === "raised" ? "your-move" : state === "quiet" ? "waiting" : state;
 function foot(list = UM.list){
-  const f = $("bfoot"), fid = umFocusId(f), um = umMeters(list), S = scanFoot, live = S.at && Date.now() - S.at < 90e3, now = Date.now() / 1000 - S.skew, n = {};
+  const f = $("bfoot"), fid = umFocusId(f), fb = ["rescan", "bugb"].find(c => f.contains(document.activeElement) && document.activeElement.classList.contains(c)), um = umMeters(list), S = scanFoot, live = S.at && Date.now() - S.at < 90e3, now = Date.now() / 1000 - S.skew, n = {};
   for (const w of trees) if (inView(w)) { const state = footState(w); if (state) n[state] = (n[state] || 0) + 1 }
   const st = el("span", "live" + (live ? "" : S.at ? " off" : " connecting")); st.textContent = live ? "Live" : S.at ? `Last update ${ago(S.at)}` : "Connecting…";
   const hrs = S.scanned ? (now - S.scanned) / 3600 : NaN, sc = el("span", "scan" + (hrs > 2 ? " bad" : hrs > .75 ? " warn" : ""));
@@ -6219,7 +6221,9 @@ function foot(list = UM.list){
     if (se.fix) { const x = el("span", "scanfix"); x.textContent = ` · ${se.fix}`; e.append(x) }
     out.push(e);
   }
-  const kids = [...out, ...um ? [um] : []], counts = FOOT.filter(([k]) => n[k]).map(([k, tone, label, short]) => {
+  const bug = iconBtn("bugb", dsIcon("alert", 12), "Report a bug", () => post({cmd: "bug"}));  // Center's: a preview first, nothing filed by the click
+  bug.append(umEl("span", "bl", "Report a bug"), umEl("span", "bs", "Bug"));
+  const kids = [...out, bug, ...um ? [um] : []], counts = FOOT.filter(([k]) => n[k]).map(([k, tone, label, short]) => {
     const s = h("button", {class: `fst k-${tone}` + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), type: "button", title: label},
       g16(footIcon(k)), String(n[k]), h("span", {class: "lbl"}, ` ${label.toLowerCase()}`), h("span", {class: "sh"}, ` ${short || label.toLowerCase()}`));
     s.dataset.k = k; s.setAttribute("aria-label", `${label}: ${n[k]}`);
@@ -6228,7 +6232,7 @@ function foot(list = UM.list){
     s.addEventListener("click", () => { const shut = !!FS.pop && FS.at === k; fsToggle(k); if (shut && cm.on) setTimeout(() => cmRender(true)) });
     return s });
   const fSig = kids.map(k => k.outerHTML).join(""), sf = $("sfoot"), sSig = counts.map(k => k.outerHTML).join(""), sfid = sf.contains(document.activeElement) ? document.activeElement.dataset.k : null;
-  if (f._footSig !== fSig) { f._footSig = fSig; f.replaceChildren(...kids); umRestoreFocus(f, fid) }
+  if (f._footSig !== fSig) { f._footSig = fSig; f.replaceChildren(...kids); umRestoreFocus(f, fid); if (fb) f.querySelector(`.${fb}`).focus({preventScroll: true}) }
   if (sf._footSig !== sSig) { sf._footSig = sSig; sf.replaceChildren(...counts); if (sfid) fsFind(sfid)?.focus({preventScroll: true}) }
   basementFit(); umPlace(); fsFill(); fsPlace();
 }

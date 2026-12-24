@@ -213,6 +213,13 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   assert.deepEqual(await fitAt(200), ["tight tighter", true], "the narrowest sidebar: words only where they ask for you");
   assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1"], ["Done", "1"]], "the rest: status and number, the label on hover");
   assert.deepEqual(await page.$$eval("#sfoot .fst svg", icons => icons.map(i => i.dataset.icon)), ["needs", "waiting", "done"]);
+  const bug = await page.$eval("#bfoot .bugb", b => ({say: b.innerText.trim(), aria: b.getAttribute("aria-label"), icon: b.querySelector("svg")?.dataset.icon}));
+  assert.deepEqual(bug, {say: "Report a bug", aria: "Report a bug", icon: "alert"}, "Center's button (#844)");
+  await page.focus("#bfoot .bugb"); await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "bug")).length, 1, "the app opens the report, with its preview");
+  await page.evaluate(() => { scanFoot.scanned -= 60; foot() });
+  assert.ok(await page.$eval("#bfoot .bugb", b => b === document.activeElement), "a redraw leaves the keys on it");
+  await page.evaluate(() => { scanFoot.scanned += 60; foot() });
   await page.click("#bfoot .rescan");
   assert.equal((await posts(page, "rescan")).length, 1);
   assert.match(await f(), /Refreshing…/); assert.ok(await page.$eval("#bfoot .rescan", b => b.disabled && b.classList.contains("on")), "one scan at a time");
