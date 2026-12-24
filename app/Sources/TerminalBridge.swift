@@ -199,10 +199,10 @@ extension App {
             suggest(name)
 
         case .tree(let op, let path, let text, let force):  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff|feedback|hold <path>, answered with term.tree(json)
-            let preview = op == "preview" ? (text.data(using: .utf8)).flatMap {
+            let body = op == "preview" || op == "new" ? (text.data(using: .utf8)).flatMap {
                 try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
             } : nil
-            let isReadOnly = cancelableTreeRead(op, previewAction: preview?["action"] as? String)
+            let isReadOnly = cancelableTreeRead(op, previewAction: body?["action"] as? String)
             let rpcKey = "term-tree:\(wid):\(op):\(path)"
             let token = isReadOnly ? beginCancelableRPC(rpcKey) : 0
             let h = workspaceHost(path: path, fallback: greenlight.chatHost)
@@ -214,7 +214,8 @@ extension App {
                 }
                 let out = result.stdout
                 var fallback: [String: Any] = ["op": op, "path": path, "error": noAnswer(host: h, result: result)]
-                if let request = preview?["request"] as? Int { fallback["request"] = request }
+                if let request = body?["request"] as? Int { fallback["request"] = request }
+                if op == "new", let name = body?["name"] as? String { fallback["name"] = name }  // which New workspace this is about
                 let js = safeJSONPayload(out, fallback: fallback)
                 web?.terminalJS.tree(js)
                 if !isReadOnly && op != "preview" { self?.wantTrees(.action, only: treesSide(of: h)) }

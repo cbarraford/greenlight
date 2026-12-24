@@ -955,6 +955,28 @@ test("new workspace: an ambiguous goal pauses before anything is made; chips ans
   assert.equal(await page.isHidden("#dlg"), true);
   assert.deepEqual(page._errs, []);
 });
+test("new workspace: two on their way at once: each one's questions, error and answers are its own", async page => {
+  const make = async goal => { await page.evaluate(() => newWsDialog()); await page.waitForSelector("#dlg:not([hidden]) textarea:focus"); await page.fill("#dlg textarea", goal); await page.click("#dlg button.pri") };
+  const last = async () => JSON.parse((await posts(page, "tree")).filter(m => m.op === "new").pop().text), dlg = () => page.textContent("#dlg");
+  const tell = o => page.evaluate(o => term.tree(o), {op: "new", path: "/w/widgets", ...o});
+  const Q = name => ({name, paused: true, questions: [{id: "done", q: "Which page?", options: ["Web", "Mobile"]}]});
+  await make("improve the login page"); await make("speed up the export");
+  await tell(Q("improve-the-login-page")); assert.match(await dlg(), /“improve the login page”/, "the first one's questions name its goal");
+  await tell(Q("speed-up-the-export")); assert.match(await dlg(), /“improve the login page”/, "the second's wait for the first's");
+  await page.click("#dlg .opts button"); await page.click("#dlg button.pri");
+  assert.deepEqual([(await last()).name, (await last()).answers], ["improve-the-login-page", {done: "Web"}], "the answers go with their own goal");
+  await page.waitForFunction(() => !$("dlg").hidden); assert.match(await dlg(), /“speed up the export”/, "then the second's");
+  await page.click("#dlg button:has-text('Start anyway')"); assert.deepEqual([(await last()).name, (await last()).force], ["speed-up-the-export", true]);
+  await tell({path: "/w/made", repo: "/w/widgets", name: "speed-up-the-export", ok: true});
+  await tell({name: "improve-the-login-page", error: "no room"});
+  assert.equal(await page.inputValue("#dlg textarea"), "improve the login page", "one was made; the other's error brings its own form back");
+  assert.deepEqual(page._errs, []);
+});
+test("⌘J's preview says nothing about an MR for a workspace without one", async page => {
+  await page.evaluate(t => term.workspaces({trees: t}), TREES.trees.map(w => ({...w, mr: {}})));
+  await page.evaluate(() => palPv({ws: "/w/widgets", w: trees.find(w => w.path === "/w/widgets"), kind: "ws"}));
+  const t = await page.textContent("#pv"); assert.ok(t); assert.doesNotMatch(t, /undefined|MR/);
+});
 test("new workspace in a project window: the repo offered first is one of the window's", async page => {
   page = await boot(page.context().browser(), null, "?only=" + encodeURIComponent('["p2"]'));
   await page.evaluate(() => { term.projects([{id: "p2", name: "Widgets", repos: ["acme/widgets"], dirs: []}]);
