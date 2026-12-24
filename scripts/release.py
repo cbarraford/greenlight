@@ -87,6 +87,11 @@ def tag_num(tag: str) -> tuple[int, ...]:
     return tuple(int(x) for x in m.groups()) if m else ()
 
 
+# On every release page. The feed leaves it out: the app's own update window says it above the notes.
+SAFE = ("Restarting to update is safe: your agents keep running, and your windows, terminals, chats and drafts come back "
+        "where you left them. Open port forwards close.\n\n")
+
+
 def notes(channel: str, ref: str | None = None, repo: str = "", root: Path = ROOT) -> str:
     """Each commit's subject (its PR number links on GitHub by itself), newest first."""
     if channel == "stable":
@@ -104,7 +109,7 @@ def notes(channel: str, ref: str | None = None, repo: str = "", root: Path = ROO
         subject = git("log", "-1", "--format=%s", root=root)
         link = f"https://github.com/{repo}/commit/{commit}" if repo else commit
         body = [f"A build of main at {commit[:7]}: {subject}", "", f"Commit: {link}"]
-    return "\n".join(body) + "\n"
+    return SAFE + "\n".join(body) + "\n"
 
 
 def committed(root: Path = ROOT) -> list[tuple[str, int, str]]:
@@ -207,7 +212,7 @@ def feed(a: argparse.Namespace) -> dict[str, Any]:
         raise ReleaseError(f"unknown channel {a.channel!r}")
     if not a.base_url.startswith("https://"):
         raise ReleaseError("--base-url must be https")
-    notes = Path(a.notes).read_text()[:20000] if a.notes else ""
+    notes = Path(a.notes).read_text().replace(SAFE, "")[:20000] if a.notes else ""
     app, tgz = Path(a.app), Path(a.backend)
     base = a.base_url.rstrip("/")
     body = {"format": 1, "channel": a.channel, "version": a.version, "build": a.build, "commit": a.commit,
