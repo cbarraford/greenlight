@@ -1698,17 +1698,18 @@ def post_review_comment(project, iid, forge, sha, cm, expected_refs=None, review
             raise RuntimeError("forge did not confirm the exact review comment; inspect before retrying")
     elif forge == "gitlab":
         endpoint = f"projects/{quote(project, safe='')}/merge_requests/{iid}"
-        args = ["glab", "api", "-X", "POST", endpoint + "/discussions", "-f", f"body={body}"]
+        post: dict = {"body": body}
         if path:
             if gl_refs is None or position is None:
                 raise RuntimeError("GitLab inline review comment requires diff refs and position")
-            args += ["-f", "position[position_type]=text", "-f", f"position[base_sha]={gl_refs['base_sha']}",
-                     "-f", f"position[start_sha]={gl_refs['start_sha']}", "-f", f"position[head_sha]={sha}",
-                     "-f", f"position[old_path]={position['old_path']}", "-f", f"position[new_path]={position['new_path']}"]
-            for kind in ("old_line", "new_line"):
-                if position[kind] is not None:
-                    args += ["-F", f"position[{kind}]={position[kind]}"]
-        out = _run(args, timeout=90)
+            post["position"] = {"position_type": "text", "base_sha": gl_refs["base_sha"], "start_sha": gl_refs["start_sha"],
+                                "head_sha": sha, **{k: v for k, v in position.items() if v is not None}}
+        # A JSON body: `-f position[x]=…` sends a key by that literal name, and GitLab then drops the line without an error
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as f:
+            json.dump(post, f)
+            f.flush()
+            out = _run(["glab", "api", "-X", "POST", endpoint + "/discussions", "-H", "Content-Type: application/json",
+                        "--input", f.name], timeout=90)
         result = json.loads(out or "null") or {}
         if not result.get("id") or not any(n.get("body") == body for n in result.get("notes") or []):
             raise RuntimeError("forge did not confirm the exact review discussion; inspect before retrying")
@@ -1909,7 +1910,9 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
 def forge_diff(project, iid, forge, sha=None):
     """The MR's diff from the forge; with sha, only if the MR's head is still that commit after the fetch (the forge diffs
     its current head, so a push in between would be audited under the wrong commit)."""
-    out = _run(["gh", "pr", "diff", str(iid), "-R", project] if forge == "github" else ["glab", "mr", "diff", str(iid), "-R", project])
+    # not `glab mr diff`: it prints bare paths with no `diff --git` line, so no comment could be placed on a line
+    out = _run(["gh", "pr", "diff", str(iid), "-R", project] if forge == "github" else
+               ["glab", "api", f"projects/{quote(project, safe='')}/merge_requests/{iid}/raw_diffs"])
     if out is not None and sha and (head := forge_head(project, iid, forge)) != sha:
         raise RuntimeError(f"the MR's head moved ({(head or '?')[:12]}, not {sha[:12]}) while it was audited")
     return out
