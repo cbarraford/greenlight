@@ -323,12 +323,19 @@ final class AppSettings: ObservableObject {
                 : rc == 255 || rc == -1 ? "✗ Can't reach \(h). Run “ssh \(h)” in a terminal: it has to connect without asking anything, a password or a yes." : "✗ \(h) has no \(code)/scripts/greenlight.py. \(bundledBackend == nil ? "Clone the repo there." : "Relaunch, and Greenlight offers to install it.")"
         }
     }
+    private(set) var reopens = false
     func relaunch() {
+        reopens = true
+        NSApp.terminate(nil)
+        reopens = false  // still here: you chose not to quit
+    }
+    /// From applicationWillTerminate, once nothing can stop the quit.
+    func reopenIfAsked() {
+        guard reopens else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
         try? p.run()
-        NSApp.terminate(nil)
     }
 
     // MARK: Automation, autonomy, desk & away hours

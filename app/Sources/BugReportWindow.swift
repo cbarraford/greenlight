@@ -43,7 +43,7 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     }
     /// While the preview is made, what it's made from holds still.
     var frozen: Bool { busy == Self.making }
-    private static let making = "Putting it together…"
+    private static let making = "Putting it together…", filing = "Filing…"
     var ready: Bool { busy.isEmpty && (files.isEmpty || looked) }
 
     func start(on h: String) {
@@ -117,7 +117,7 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
         if p.isRunning { p.terminate() }
     }
     private func submit(_ token: String?) {
-        busy = "Filing…"
+        busy = Self.filing
         var a: [String: Any] = ["title": report["title"] as? String ?? title, "body": words, "diagnostics": diagnostics, "shown": report["body"] as? String ?? ""]
         if let token { a["token"] = token; a["files"] = files.map(\.name) }
         ask(a, execute: true) { [weak self] r, silent in
@@ -205,9 +205,15 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
 
     // MARK: Its window
 
+    /// What quitting now would lose, or nil: the app asks before it does (applicationShouldTerminate).
+    var quitLoses: (title: String, detail: String)? {
+        if busy == Self.filing { return ("Your bug report is still being filed.", "If you quit now, you won’t see whether GitHub got it.") }
+        guard unsaved else { return nil }
+        return ("Quit without filing your bug report?", "What you wrote\(files.isEmpty ? "" : " and the files you added") won’t be kept.")
+    }
     func windowShouldClose(_ w: NSWindow) -> Bool {
         if stoppable { stop(); return false }
-        guard busy != "Filing…" else { NSSound.beep(); return false }  // it's going out: its result has to have somewhere to land
+        guard busy != Self.filing else { NSSound.beep(); return false }  // it's going out: its result has to have somewhere to land
         guard unsaved else { return true }
         let a = NSAlert()
         a.messageText = "Discard this report?"
