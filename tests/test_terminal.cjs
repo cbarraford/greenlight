@@ -90,6 +90,12 @@ test("workspace host labels fall back to Mac on single-host local payloads", asy
   assert.deepEqual(await labels(), []);
 });
 
+test("workspace card: a workspace with no branch or MR shows no stray words", async page => {
+  await page.evaluate(() => term.workspaces({trees:[{ade:"cmux", project:"octo/greenlight", name:"bare", path:"/w/bare", agent:"done"}]}));
+  await page.locator(".ws", {hasText:"bare"}).first().click({button:"right"});
+  assert.doesNotMatch(await page.textContent("#card"), /null|undefined/);
+});
+
 test("workspace card: a legacy answer in flight across a key change must be requested again", async page => {
   const tree = key => page.evaluate(suggest_key => term.workspaces({trees:[{ade:"cmux", project:"octo/greenlight",
     name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done", state:"raised", step:"threads", suggest_key}]}), key);
@@ -210,9 +216,9 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   const vis = () => page.$$eval("#sfoot .fst", es => es.filter(e => e.offsetParent).map(e => [e.title, e.innerText.replace(/\s+/g, " ").trim()]));
   const fitAt = async w => { await page.evaluate(w => { Object.assign($("side").style, {width: w + "px", minWidth: w < 200 ? "0" : ""}); foot() }, w); return page.$eval("#sfoot", e => [e.className, e.scrollWidth <= e.clientWidth]) };
   assert.deepEqual(await fitAt(264), ["tight", true], "the default sidebar: short words");
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1 waiting"], ["Done", "1 done"]], "every count, in its short words");
+  assert.deepEqual(await vis(), [["Needs you", "1 needs you"], ["Waiting on others", "1 waiting"], ["Done", "1 done"]], "every count, in its short words");
   assert.deepEqual(await fitAt(200), ["tight tighter", true], "the narrowest sidebar: words only where they ask for you");
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1"], ["Done", "1"]], "the rest: status and number, the label on hover");
+  assert.deepEqual(await vis(), [["Needs you", "1 needs you"], ["Waiting on others", "1"], ["Done", "1"]], "the rest: status and number, the label on hover");
   assert.deepEqual(await page.$$eval("#sfoot .fst svg", icons => icons.map(i => i.dataset.icon)), ["needs", "waiting", "done"]);
   const bug = await page.$eval("#bfoot .bugb", b => ({say: b.innerText.trim(), aria: b.getAttribute("aria-label"), icon: b.querySelector("svg")?.dataset.icon}));
   assert.deepEqual(bug, {say: "Report a bug", aria: "Report a bug", icon: "alert"}, "Center's button (#844)");
@@ -238,7 +244,7 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   const askW = await page.$eval("#sfoot", f => { const s = getComputedStyle(f); return Math.ceil(f.querySelector(".fst.ask").getBoundingClientRect().width + parseFloat(s.paddingLeft) + parseFloat(s.paddingRight)) + 1 });
   assert.ok(askW < 200, `the needs-you count alone fits in less than the narrowest sidebar: ${askW}px`);
   assert.deepEqual(await fitAt(askW), ["tight tighter tightest", true], `narrower than any real sidebar (${askW}px)`);
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"]], "the count that needs you stays, in its short words");
+  assert.deepEqual(await vis(), [["Needs you", "1 needs you"]], "the count that needs you stays, in its short words");
   assert.deepEqual(await fitAt(askW - 12), ["tight tighter tightest bare", true], "narrower still: the last step");
   assert.deepEqual(await vis(), [["Needs you", "1"]], "its hex and number, the label on hover");
   await page.evaluate(() => toggleSide()); await page.waitForTimeout(400);
