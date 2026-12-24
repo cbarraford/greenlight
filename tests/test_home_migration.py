@@ -693,7 +693,7 @@ def test_every_reader_agrees_an_odd_value_is_off(gl_home):
     for value, on in ((True, True), (1, True), ("true", True), ("false", False), (None, False), ("x", False), ([1], False)):
         autos = {"greenlight": {"kind": "orchestrator", "schedule": "*/5 * * * *", "enabled": value}}
         (gl_home / "automations.json").write_text(json.dumps(autos))
-        assert microtick.orchestrator_enabled() is on and bool(brief._collect_enabled_automations(autos)) is on, value
+        assert microtick.orchestrator_enabled() is on and bool(brief._collect_enabled_automations(autos, int(time.time()))) is on, value
         checks = {c["check"]: c for c in diag.doctor(quick=True)["checks"]}
         assert ("auto_timer" in checks) is on and (checks.get("tick_driver", {}).get("state") == "timer") is on, value
 
