@@ -23,7 +23,7 @@ struct Workspace: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 if let host {
-                    if let trouble { problem(trouble, host) }
+                    if let trouble { Problem(host: host, trouble: trouble, from: updated, pair: pair) }
                     if let p = page { content(p) } else if trouble == nil { Skeleton(); Skeleton() }
                 } else {
                     Note(words: "This host is no longer paired.")
@@ -68,15 +68,6 @@ struct Workspace: View {
             (trouble, updated) = (nil, .now)
         } catch {
             if !Task.isCancelled, mine == fetch { trouble = error }
-        }
-    }
-
-    /// A host that's away says so on every screen. One that answers without this workspace no longer has it.
-    @ViewBuilder private func problem(_ t: Trouble, _ h: Store.HostState) -> some View {
-        if case .refused(let why) = t {
-            Note(words: why)
-        } else {
-            TroubleRow(host: h, trouble: t, from: updated, pair: pair)
         }
     }
 
@@ -186,7 +177,7 @@ struct Workspace: View {
                 Moved(words: p.ask == nil ? "Its agent no longer asks what it did when you started typing." : "Its agent asks something else than when you started typing.") { typedFor = asking }
                     .padding([.horizontal, .top], DS.Space.s16)
             }
-            Composer(prompt: prompt, words: $words, note: moved ? nil : note, going: going?.text != nil, held: held || going != nil, wait: moved) {
+            Composer(prompt: prompt, words: $words, note: moved ? nil : note, going: going?.text != nil, held: held, busy: going != nil || moved) {
                 Task { await send(Message(seen: p.ask?.seen, key: nil, text: words), said: nil) }
             }
         }

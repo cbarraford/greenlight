@@ -157,7 +157,8 @@ struct Answer: View {
     }
 
     private func send(_ a: Store.Asked, stale: Bool) -> some View {
-        let going = store.sending[a.id]?.text, typed = words.trimmingCharacters(in: .whitespacesAndNewlines), text = chosen ?? (typed.isEmpty ? nil : typed)
+        let going = store.sending[a.id]?.text, typed = a.q.typed_held == nil ? words.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let text = chosen ?? (typed.isEmpty ? nil : typed)
         return Button {
             guard let text else { return }
             Task { if await store.answer(a, text), visible { dismiss() } }

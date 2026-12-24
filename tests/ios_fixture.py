@@ -96,6 +96,7 @@ def _make_handler(phone_api):
     class Handler(phone_api.Handler):
         """The real one, except `cut` drops an answer reply, `delay` slows one request, and `fail` returns one 503."""
         cut = False
+        cut_next = False
         fail = None
         delay_path = ""
         delay_secs = 0.0
@@ -130,8 +131,11 @@ def _make_handler(phone_api):
             super().do_POST()
 
         def _reply(self, code, obj, etag=""):
+            if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
+                Handler.cut_next = False
+                raise ConnectionResetError
             if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell", "/send", "/decide")):
-                Handler.cut = False
+                Handler.cut, Handler.cut_next = False, Handler.cut == "twice"
                 raise ConnectionResetError
             super()._reply(code, obj, etag)
 
@@ -178,7 +182,7 @@ class Control:
         self.quiet()
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
         sys.modules["phone_loft"]._last = (0, {})  # the last test's board
-        self.handler_cls.cut = False
+        self.handler_cls.cut = self.handler_cls.cut_next = False
         self.handler_cls.fail = None
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
@@ -200,6 +204,8 @@ class Control:
         """End what Chief is doing: it writes in the folder about to be emptied."""
         import phone_chief  # noqa: PLC0415
         self.go()
+        with contextlib.suppress(OSError):  # a test that failed may have left it so
+            self.unreadable(on="no")
         phone_chief.stop()
         end = time.monotonic() + 10
         while time.monotonic() < end and any(phone_chief._alive(f.stem) for f in phone_chief.folder().glob("turns/*.json")):
@@ -220,6 +226,18 @@ class Control:
 
     def novoice(self, **_):
         self.voice.refuse = True
+
+    def unsure(self, text, **_):
+        """A message the host went down on as it started Chief."""
+        import phone_chief  # noqa: PLC0415
+        with phone_chief._thread() as doc:
+            doc["messages"].append({"id": "x:unsure-1", "kind": "you", "text": text, "at": time.time(), "starting": True})
+
+    def limit(self, **_):
+        """Chief turns down what's approved next: its approvals are gone."""
+        import phone_chief  # noqa: PLC0415
+        for f in phone_chief.folder().glob("approvals*.json"):
+            f.write_text("{}", encoding="utf-8")
 
     def code(self, **_):
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
@@ -273,8 +291,13 @@ class Control:
         rec = next(r for r in self.decisions.load() if r["id"] == id)
         return self.decisions.deliver(f'{self.decisions.REPLY["notification"]}{rec["question"]}")\n{text}')
 
-    def cut(self, **_):
-        self.handler_cls.cut = True
+    def cut(self, times="once", **_):
+        """The next answer is recorded and its reply lost; "twice": and so is the next look at Chief's conversation."""
+        self.handler_cls.cut = times
+
+    def unreadable(self, on="yes", **_):
+        """Chief's conversation can't be read on the host, or can again."""
+        (self.home / "chat-phone/thread.json").chmod(0 if on == "yes" else 0o600)
 
     def delay(self, secs="1.5", path="", **_):
         self.handler_cls.delay_secs = float(secs)

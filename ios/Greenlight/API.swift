@@ -119,8 +119,9 @@ struct Message: Encodable, Sendable {
 /// One of your messages to Chief and its reply (scripts/phone_chief.py). kind: "you", "answer" (to a question) or "allowed".
 struct ChatLine: Codable, Identifiable, Hashable, Sendable {
     let id: String, kind: String, text: String, at: Double, about: String
-    let lost: String?       // "unsure" or "failed": it may not, or didn't, reach Chief
+    let lost: String?       // "unsure": it may not have reached Chief
     let decided: String?    // "allowed" or "denied": what its reply asked for
+    var why: String?        // why nothing came of allowing it: it can be allowed again
     var reply: Turn?
 }
 
@@ -134,8 +135,30 @@ struct Turn: Codable, Hashable, Sendable {
 }
 
 /// The host takes an `id` once, so sending one again after a lost reply is safe.
-struct Saying: Encodable, Sendable { var id = UUID().uuidString; let text: String }
-struct Decision: Encodable, Sendable { var id = UUID().uuidString; let asked: String, ids: [String], allow: Bool }
+struct Saying: Encodable, Sendable {
+    var id = UUID().uuidString
+    let text: String
+
+    /// The same words as one with no word back are that one again. Not when that's the very message the host lists as `lost`: you ask for it anew.
+    static func next(_ text: String, after unsure: Saying?, lost: String? = nil) -> Saying {
+        if let unsure, unsure.text == text, lost?.hasSuffix(unsure.id) != true { return unsure }
+        return Saying(text: text)
+    }
+
+    static let most = 4000  // the host counts Unicode scalars (phone_answers.MAX_TEXT)
+    /// What sending a lost message again says. An answer names its question, as far as that fits.
+    static func again(_ l: ChatLine) -> String {
+        let about = l.about.unicodeScalars, room = most - "My answer to “…”: ".unicodeScalars.count - l.text.unicodeScalars.count
+        if about.isEmpty || room < 20 { return l.text }
+        return "My answer to “\(about.count > room ? String(about.prefix(room)) + "…" : l.about)”: \(l.text)"
+    }
+}
+struct Decision: Encodable, Sendable {
+    var id = UUID().uuidString
+    let asked: String, ids: [String], allow: Bool
+    /// This one, or the one with no word back when it's the same: that keeps its id.
+    func after(_ unsure: Decision?) -> Decision { unsure.flatMap { (asked, ids, allow) == ($0.asked, $0.ids, $0.allow) ? $0 : nil } ?? self }
+}
 
 /// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.
 struct Away: Codable, Equatable, Sendable {

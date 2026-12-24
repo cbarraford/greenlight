@@ -6,18 +6,21 @@ struct Chief: View {
     @Environment(Store.self) private var store
     let pair: () -> Void
     @AppStorage("chief-host") private var chosen = ""
-    @State private var words = ""
+    @State private var words: [URL: String] = [:]   // what you're writing, to each host's Chief
+    @State private var unsure: [URL: Saying] = [:]  // sent, with no word back: the same again keeps its id
+    @State private var undecided: [URL: Decision] = [:]
 
     var body: some View {
         let host = store.hosts.first { $0.id.absoluteString == chosen } ?? store.hosts.first
         Group {
-            if let host { Talk(host: host, words: $words, chosen: $chosen, pair: pair).id(host.id) } else { none }
+            if let host { Talk(host: host, words: Binding { words[host.id] ?? "" } set: { words[host.id] = $0 }, unsure: $unsure[host.id], undecided: $undecided[host.id], chosen: $chosen, pair: pair).id(host.host) } else { none }
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
         .onChange(of: store.draft, initial: true) {
             guard let d = store.draft else { return }
-            (chosen, words, store.draft) = (d.host.absoluteString, [words, d.text].filter { !$0.isEmpty }.joined(separator: "\n\n"), nil)
+            let mine = words[d.host] ?? ""
+            (chosen, words[d.host], store.draft) = (d.host.absoluteString, mine.isEmpty ? d.text : mine + "\n\n" + d.text, nil)
         }
     }
 
@@ -38,6 +41,8 @@ private struct Talk: View {
     @Environment(\.scenePhase) private var phase
     let host: Store.HostState
     @Binding var words: String
+    @Binding var unsure: Saying?
+    @Binding var undecided: Decision?
     @Binding var chosen: String
     let pair: () -> Void
     @State private var lines: [ChatLine]?
@@ -45,7 +50,7 @@ private struct Talk: View {
     @State private var updated: Date?      // when they were last known to be right
     @State private var note: String?
     @State private var going: Saying?       // on its way
-    @State private var unsure: Saying?      // sent, with no word back: the same again keeps its id
+    @State private var trouble: Trouble?    // why the conversation couldn't be read
     @State private var deciding = false
     @State private var clearing = false
     @State private var beat = 0             // goes up to look at once, not at the next refresh
@@ -62,6 +67,15 @@ private struct Talk: View {
     private var settled: String? {
         guard let l = lines?.last, l.reply?.over == true || l.lost != nil else { return nil }
         return l.reply?.turn ?? l.id
+    }
+
+    private var busy: Bool { going != nil || deciding }
+
+    /// Said by the message field. The conversation above it is scrolled to its end, so this is also where it's called an old one.
+    private var notes: String? {
+        guard lines != nil, host.trouble == nil, let trouble else { return note }
+        if case .refused(let why) = trouble { return [note, "\(why) This may be out of date."].compactMap(\.self).joined(separator: "\n") }
+        return note ?? said(trouble, "this may be out of date.")
     }
 
     var body: some View {
@@ -96,21 +110,22 @@ private struct Talk: View {
     private var chat: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s24) {
-                if let t = host.trouble { TroubleRow(host: host, trouble: t, from: updated, pair: pair) }
+                if let t = host.trouble { TroubleRow(host: host, trouble: t, from: updated, pair: pair) } else if lines == nil, let trouble { Problem(host: host, trouble: trouble, from: updated, pair: pair) }
                 if let lines {
                     if lines.isEmpty { empty }
                     ForEach(lines) { l in line(l, last: l.id == lines.last?.id) }
-                } else if host.trouble == nil { Skeleton() }
+                } else if host.trouble == nil, trouble == nil { Skeleton() }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(DS.Space.s16)
         }
         .defaultScrollAnchor(lines?.isEmpty == false ? .bottom : .top)
         .defaultScrollAnchor(.top, for: .alignment)  // a short conversation starts under the title
+        .id(lines == nil)  // the anchor counts when a scroll view first appears, so the conversation gets one of its own
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
-                Composer(prompt: "Ask Chief", words: $words, note: note, going: going != nil, stop: running == nil ? nil : { act("Couldn't stop it. Try again.") { h throws(Trouble) in try await API.chief(h, "stop") } }) {
+                Composer(prompt: "Ask Chief", words: $words, note: notes, going: going != nil, busy: deciding, stop: running == nil ? nil : { act("stop", "Couldn't stop it. Try again.") }) {
                     Task { await send(words) }
                 }
             }
@@ -118,7 +133,7 @@ private struct Talk: View {
         .safeAreaInset(edge: .top) { head }
         .toolbar(.hidden, for: .navigationBar)
         .confirmationDialog("Start over with Chief?", isPresented: $clearing, titleVisibility: .visible) {
-            Button("Start over", role: .destructive) { act("Couldn't start over. Try again.") { h throws(Trouble) in try await API.chief(h, "clear") } }
+            Button("Start over", role: .destructive) { act("clear", "Couldn't start over. Try again.") }
         } message: { Text("This conversation is forgotten on \(host.host.name). Your goals and workspaces stay as they are.") }
     }
 
@@ -152,7 +167,7 @@ private struct Talk: View {
 
     private var actions: some View {
         HStack(spacing: DS.Space.s8) {
-            if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil) }
+            if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
             if let voice, host.trouble == nil {
                 Button { dial(voice) } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize()
             }
@@ -188,15 +203,17 @@ private struct Talk: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("You: \(l.text)")
             }
-            if let lost = l.lost { missing(l, sure: lost == "failed", last: last) }
+            if l.lost != nil { missing(l, last: last) }
             if let r = l.reply { reply(r, l, last: last) }
         }
     }
 
-    private func missing(_ l: ChatLine, sure: Bool, last: Bool) -> some View {
+    private func missing(_ l: ChatLine, last: Bool) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
-            Fact(icon: "alert", words: sure ? "Chief couldn't be started for this." : "\(host.host.name) restarted before Chief got this, so it may not have.")
-            if last, l.kind == "you" { Button("Send again") { Task { await send(l.text) } }.buttonStyle(.ds(.secondary)).disabled(going != nil) }
+            Fact(icon: "alert", words: "\(host.host.name) stopped before Chief confirmed this, so it may not have arrived.")
+            if last, l.kind != "allowed" {
+                Button("Send again") { Task { await send(Saying.again(l), lost: l.id) } }.buttonStyle(.ds(.secondary)).disabled(busy)
+            }
         }
     }
 
@@ -224,23 +241,25 @@ private struct Talk: View {
                         Text(o)
                     }
                 }
-                .buttonStyle(.ds(.secondary)).disabled(going != nil)
+                .buttonStyle(.ds(.secondary)).disabled(busy)
             }
         }
     }
 
-    /// What Chief was refused. Allowing covers exactly what's shown, once.
+    /// What Chief was refused. Allowing runs a command once, and covers a read or a site for that one reply.
     @ViewBuilder private func approvals(_ all: [Turn.Approval], _ l: ChatLine, last: Bool) -> some View {
         let open = all.filter { !$0.held }
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             Text(open.isEmpty ? "Chief can't do this from your phone" : "Chief needs your OK").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
             ForEach(all, id: \.id) { a in
                 VStack(alignment: .leading, spacing: DS.Space.s4) {
+                    Text(a.tool == "Bash" ? "Run a command" : a.tool).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
                     Text(a.what).type(DS.TypeRole.code).monospaced().foregroundStyle(Color.ink).textSelection(.enabled)
                         .padding(DS.Space.s8).frame(maxWidth: .infinity, alignment: .leading).background(Color.sunken, in: .rect(cornerRadius: DS.Radius.sm))
                     if a.held { Text("This stays on your Mac: ask Chief there.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
                 }
             }
+            if let why = l.why { Note(words: why) }
             if let d = l.decided {
                 Fact(icon: d == "allowed" ? "check" : "close", words: d == "allowed" ? "Allowed once" : "Denied")
             } else if last, !open.isEmpty {
@@ -248,7 +267,7 @@ private struct Talk: View {
                     Button("Deny") { decide(l, open, false) }.buttonStyle(.ds(.secondary))
                     Button(open.count == 1 ? "Allow once" : "Allow all \(open.count) once") { decide(l, open, true) }.buttonStyle(.ds(.secondary))
                 }
-                .disabled(deciding)
+                .disabled(busy)
             }
         }
         .card()
@@ -274,15 +293,15 @@ private struct Talk: View {
         if running != nil, ["stop", "cancel", "never mind", "nevermind"].contains(words.lowercased().trimmingCharacters(in: .punctuationCharacters)) {
             queued = nil
             call?.answer("")
-            act("Couldn't stop it. Try again.") { h throws(Trouble) in try await API.chief(h, "stop") }
-        } else if running != nil || going != nil {
+            act("stop", "Couldn't stop it. Try again.")
+        } else if running != nil || busy {
             queued = [queued, words].compactMap(\.self).joined(separator: " ")
         } else { tell(words) }
     }
 
     /// Said, tapped or typed: Chief gets it the same way. In a call, what went wrong is read out too.
     private func tell(_ words: String) {
-        guard going == nil else { return }
+        guard !busy else { return queued = [queued, words].compactMap(\.self).joined(separator: " ") }
         call?.wait()
         Task {
             await send(words)
@@ -308,9 +327,17 @@ private struct Talk: View {
             let new = try await API.chief(host.host, etag: etag)
             guard !Task.isCancelled else { return }
             store.known.keep(new?.0.messages, "chief", host.host)
-            if let new { (lines, etag) = (new.0.messages, new.etag) }
-            updated = .now
-        } catch {}  // the host's own trouble is shown already
+            if let new {
+                (lines, etag) = (new.0.messages, new.etag)
+                if let d = undecided, lines?.first(where: { $0.id == d.asked })?.decided != nil {  // it did arrive
+                    undecided = nil
+                    if note?.hasSuffix(Self.unheard) == true { note = nil }
+                }
+            }
+            (trouble, updated) = (nil, .now)
+        } catch {
+            if !Task.isCancelled { trouble = error }
+        }
     }
 
     /// The reply as it's written: the host answers each time there's more.
@@ -327,10 +354,10 @@ private struct Talk: View {
         }
     }
 
-    private func send(_ text: String) async {
+    private func send(_ text: String, lost: String? = nil) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard going == nil, !text.isEmpty else { return }
-        let m = unsure.flatMap { $0.text == text ? $0 : nil } ?? Saying(text: text)
+        guard !busy, !text.isEmpty else { return }
+        let m = Saying.next(text, after: unsure, lost: lost)
         (going, note) = (m, nil)
         defer { going = nil }
         do throws(Trouble) {
@@ -344,21 +371,30 @@ private struct Talk: View {
         beat += 1
     }
 
+    private static let unheard = "your answer may not have arrived. This shows it once it has."
+
     private func decide(_ l: ChatLine, _ open: [Turn.Approval], _ yes: Bool) {
+        let d = Decision(asked: l.id, ids: open.map(\.id), allow: yes).after(undecided)
         deciding = true
         Task {
-            do throws(Trouble) { note = try await API.chief(host.host, "decide", Decision(asked: l.id, ids: open.map(\.id), allow: yes)) } catch {
-                note = said(error, "your answer may not have arrived. This shows it once it has.")
+            do throws(Trouble) {
+                note = try await API.chief(host.host, "decide", d)
+                undecided = nil
+            } catch {
+                undecided = d
+                note = said(error, Self.unheard)
             }
             await refresh()
             deciding = false
+            if running == nil, let next = queued { queued = nil; tell(next) }  // said meanwhile
             beat += 1
         }
     }
 
-    private func act(_ otherwise: String, _ what: @escaping (Host) async throws(Trouble) -> String?) {
+    /// "stop" or "clear".
+    private func act(_ op: String, _ otherwise: String) {
         Task {
-            do throws(Trouble) { note = try await what(host.host) } catch { note = otherwise }
+            do throws(Trouble) { note = try await API.chief(host.host, op) } catch { note = otherwise }
             etag = nil
             beat += 1
         }
@@ -480,12 +516,12 @@ struct Composer: View {
     @Binding var words: String
     let note: String?, going: Bool
     var held = false
-    var wait = false  // the words stay and can be changed, but can't be sent yet
+    var busy = false  // the words stay and can be changed, but can't be sent yet
     var stop: (() -> Void)?
     let send: () -> Void
 
     var body: some View {
-        let ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !going && !held && !wait
+        let ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !going && !busy && !held
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             if let note { Note(words: note) }
             HStack(alignment: .bottom, spacing: 0) {

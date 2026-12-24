@@ -23,16 +23,21 @@ import decisions
 import phone_origin
 import _gl.paths as paths
 import _gl.state_io as state_io
+from chat_core.approvals import APPROVAL_TTL
 
 KEEP = 100  # messages
 KEEP_IDS = 300  # ids of messages already taken: they outlast Clear, so a late retry can't start one over
 MAX_REPLY = 20_000
 MAX_STEPS = 40
 START_SECS = 20
+ANSWER_RETRY, RETRY_MAX = 30, 1800  # seconds before an answer no model took is tried again, twice as long each time
 START_GRACE = 10  # a turn whose runner isn't on file yet
 OVER = frozenset({"done", "failed"})
 BUSY = {"did": "busy", "why": "Chief is still on your last message."}
 LOST = "This reply stopped before it finished."
+NOT_STARTED = {"did": "failed", "why": "Chief couldn't be started on the host."}
+LISTS = ("messages", "ids", "denied")  # what thread.json holds
+OWN = frozenset({"model", "accepted", "took"})  # of a turn, for this module only
 CHAT = Path(__file__).resolve().with_name("chat.py")
 # What Chief writes for the Mac's screen: its marks (StageProtocol.swift reads them there), and a drawing
 MARKS = re.compile(r"\[(?:hexe?s?|task|voice|console|open|chat|stage):(?:[^\[\]\n]|\[[^\[\]\n]*\])*(?:\]|$)", re.I | re.M)
@@ -41,30 +46,79 @@ SCREEN = re.compile(r"^[ \t]*\[screen\][ \t]*$", re.I | re.M)
 HALF = re.compile(r"\[[a-z]*\Z|(?:^|\n)[ \t]*`{0,3}(?:o|op|opt|opti|optio|option|options|options:[^\n]*)\Z", re.I)  # a mark or an Options line still being written
 
 
+_tries: dict[str, int] = {}  # of an answer no model took
+
+
 def folder() -> Path:
     return paths.state_path("chat-phone")
 
 
+def _whole(doc: Any) -> bool:
+    """Whether this can be used as it is, by this module and by the app, which refuses a conversation that lacks a field."""
+    def has(d: Any, **types: type) -> bool:
+        return isinstance(d, dict) and all(type(d.get(k)) is t for k, t in types.items())
+
+    def strings(d: dict[str, Any], key: str) -> bool:
+        return isinstance(d.get(key, []), list) and all(isinstance(v, str) for v in d.get(key, []))
+
+    def reply(r: Any) -> bool:
+        return has(r, turn=str, rev=int, state=str, text=str, status=str, steps=list, options=list, approvals=list, model=str, accepted=bool, took=bool) and strings(
+            r, "options") and all(has(i, id=str, tool=str, what=str, held=bool) for i in r["approvals"]) and all(has(i, title=str) for i in r["steps"])
+
+    def message(m: Any) -> bool:
+        return has(m, id=str, kind=str, text=str) and type(m.get("at")) in (int, float) and strings(m, "denied") and (
+            "reply" not in m or has(m, turn=str) and reply(m["reply"]))
+    return isinstance(doc, dict) and isinstance(doc.get("messages", []), list) and all(map(message, doc.get("messages", []))) and strings(doc, "ids") and strings(doc, "denied")
+
+
+def _load(f: Path) -> dict[str, Any]:
+    try:
+        doc = json.loads(f.read_text())
+    except FileNotFoundError:
+        doc = {}
+    except ValueError:
+        doc = None
+    if not _whole(doc):  # torn or edited by hand: a copy is kept, and the conversation starts over
+        state_io.set_aside(f, _whole)
+        doc = {}
+    return {k: [] for k in LISTS} | doc
+
+
+def _forget(doc: dict[str, Any], mid: str) -> None:
+    """As if this message was never sent: nothing came of it, so it may be sent again, with the denials it carried."""
+    doc["denied"] = [d for m in doc["messages"] if m["id"] == mid for d in m.get("denied", [])] + doc["denied"]
+    doc["messages"] = [m for m in doc["messages"] if m["id"] != mid]
+    doc["ids"] = [i for i in doc["ids"] if i != mid]
+
+
+def _unspent(doc: dict[str, Any]) -> None:
+    """An approval chat.py turned down before it ran anything (a usage limit, say) goes back to being asked, with the reason."""
+    asked, m = doc["messages"][-2:] if len(doc["messages"]) > 1 else ({}, {})
+    if m.get("kind") == "allowed" and (r := m.get("reply")) and r.get("accepted") is False:
+        asked.pop("decided", None)
+        asked["why"] = r["text"]
+        _forget(doc, m["id"])
+
+
 @contextlib.contextmanager
 def _thread() -> Iterator[dict[str, Any]]:
-    """thread.json, under its lock and written back: {"messages": [{id, kind, text, at, about?, turn?, reply?, lost?, decided?}],
+    """thread.json, under its lock and written back: {"messages": [{id, kind, text, at, about?, turn?, reply?, lost?, decided?, why?, stopped?, denied?}],
     "ids": [...], "denied": [...]}. A message being started holds the lock, so one still `starting` here was cut off by a restart."""
     folder().mkdir(mode=0o700, parents=True, exist_ok=True)
     f = folder() / "thread.json"
     with state_io.file_lock(folder() / "thread.lock"):
-        before = f.read_text() if f.exists() else "{}"
-        doc = json.loads(before)
-        for k in ("messages", "ids", "denied"):
-            doc.setdefault(k, [])
+        doc = _load(f)
         for m in doc["messages"]:
             if m.pop("starting", None):
                 m["lost"] = "unsure"
             if m.get("turn") and not m.get("reply") and (r := read_turn(m["turn"]))["state"] in OVER:
                 m["reply"] = r
+        _unspent(doc)
         try:
             yield doc
         finally:
-            if (after := json.dumps(doc)) != before:
+            after = json.dumps(doc)
+            if after != (f.read_text(errors="replace") if f.exists() else json.dumps({k: [] for k in LISTS})):  # what's on disk: _start writes too
                 state_io.write_private_atomic(f, after)
 
 
@@ -72,6 +126,10 @@ def _thread() -> Iterator[dict[str, Any]]:
 
 def _log(tid: str) -> Path:
     return folder() / "turns" / f"{tid}.jsonl"
+
+
+def _logs() -> set[Path]:
+    return set((folder() / "turns").glob("*.jsonl"))
 
 
 def _alive(tid: str) -> bool:
@@ -118,12 +176,13 @@ def read_turn(tid: str) -> dict[str, Any]:
     """{turn, rev, state: running|done|failed, text, status, steps: [{title, ok}], options, approvals: [{id, tool, what, held}]}.
     `rev` grows with the log. What a command printed stays on the host."""
     alive = _alive(tid)  # before the log: one that ends between the two is read once more, not called lost
-    text, status, model, done = "", "", "", None
+    text, status, model, accepted, took, done = "", "", "", False, False, None
     steps: dict[str, dict[str, Any]] = {}
     items: list[dict[str, Any]] = []
     events = _events(tid)
     for e in events:
         kind = e.get("e")
+        took = took or kind in ("text", "step")
         if kind == "text":
             text += str(e.get("delta") or "")
         elif kind == "text_reset":
@@ -138,22 +197,31 @@ def read_turn(tid: str) -> dict[str, Any]:
             s["ok"] = e.get("ok") is not False
         elif kind == "approval":
             items = [{"id": i["id"], "tool": str(i.get("tool") or ""), "what": str(i.get("what") or ""), "held": i.get("kind") == "blocked"} for i in e.get("items") or []]
+        elif kind == "approval_accepted":
+            accepted = True
         elif kind == "done":
             done = e
     state = "running" if done is None and alive else "done" if done and done.get("ok") else "failed"
     words, options = clean(str(done.get("text") or "") or text if done else text, live=state == "running")
     if done and (done.get("question_status") == "expired" or options and done.get("question_status") == "none"):
         options = []
+    # "start" comes before the CLI is even launched. With no word on how it ended, a model may still be at it.
+    took = took or bool(done and done.get("ok")) or done is None and not alive and bool(model)
     if done is None and not alive:
         words = "\n\n".join(p for p in (words, LOST) if p)
     return {"turn": tid, "rev": len(events) + (state in OVER), "state": state, "text": words, "status": status if state == "running" else "",
-            "steps": list(steps.values())[-MAX_STEPS:], "options": options, "approvals": items if done else [], "model": model}
+            "steps": list(steps.values())[-MAX_STEPS:], "options": options, "approvals": items if done else [], "model": model, "accepted": accepted,
+            "took": took}
+
+
+def _public(r: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in r.items() if k not in OWN}
 
 
 def _shown(m: dict[str, Any]) -> dict[str, Any]:
     r = m.get("reply") or (read_turn(m["turn"]) if m.get("turn") else None)
     return {"id": m["id"], "kind": m["kind"], "text": m["text"], "at": m["at"], "about": m.get("about") or "", "lost": m.get("lost"), "decided": m.get("decided"),
-            "reply": {k: v for k, v in r.items() if k != "model"} if r else None}
+            "why": m.get("why"), "reply": _public(r) if r else None}
 
 
 def thread() -> dict[str, Any]:
@@ -173,15 +241,17 @@ def waiting() -> str | None:
 def wait(tid: str, after: int, stopped: threading.Event, secs: float = 20) -> dict[str, Any] | None:
     """The turn once it's past `after`, or as it is when `secs` are up. None: no such turn (cleared, or too old)."""
     end, was, looked = time.monotonic() + secs, -1, 0.0
-    while _log(tid).exists():
-        size, now = _log(tid).stat().st_size, time.monotonic()
+    while True:
+        try:
+            size, now = _log(tid).stat().st_size, time.monotonic()
+        except FileNotFoundError:
+            return None
         over = now >= end or stopped.is_set()
         if size != was or over or now - looked > 2:  # nothing is written when a runner dies, so look now and then
             was, looked, r = size, now, read_turn(tid)
-            if r["rev"] > after or over:
-                return {k: v for k, v in r.items() if k != "model"}
+            if r["rev"] > after or r["state"] in OVER or over:
+                return _public(r)
         stopped.wait(0.15)
-    return None
 
 
 # ---- what the phone does
@@ -193,28 +263,37 @@ def _chat(*args: str) -> subprocess.Popen[str]:
 
 def _spawn(body: str, args: list[str]) -> str:
     """Start a turn; its id. Its runner is a process of its own, which outlives `chat.py send` and this server."""
+    had = _logs()
     p = _chat("send", *args)
-    late = threading.Timer(START_SECS, p.kill)
+    timed_out = threading.Event()
+
+    def give_up() -> None:
+        timed_out.set()
+        p.kill()
+    late = threading.Timer(START_SECS, give_up)
     late.start()
     try:
         assert p.stdin and p.stdout
         with contextlib.suppress(BrokenPipeError):
             p.stdin.write(body)
             p.stdin.close()
-        first = json.loads(p.stdout.readline() or "{}")
+        line = p.stdout.readline()
     finally:
         late.cancel()
         p.kill()  # it would only follow the log for us
         p.wait()
         if p.stdout:
             p.stdout.close()
-    if first.get("e") != "turn":
-        raise OSError(str(first.get("text") or "it gave no turn id"))
-    return str(first["id"])
+    with contextlib.suppress(ValueError):
+        if (first := json.loads(line)).get("e") == "turn":
+            return str(first["id"])
+    if timed_out.is_set() or _logs() - had:
+        raise TimeoutError("it didn't say whether it started")
+    raise OSError("it gave no turn id")
 
 
 def _start(doc: dict[str, Any], m: dict[str, Any], body: str, args: list[str]) -> dict[str, Any]:
-    """Under the lock: write the message down, then start its turn."""
+    """Under the lock: write the message down, then start its turn. One that can't start is as if it was never sent."""
     denied = doc["denied"]
     doc["messages"] = [*doc["messages"], m | {"at": int(time.time()), "starting": True}][-KEEP:]
     doc["ids"] = [*doc["ids"], m["id"]][-KEEP_IDS:]
@@ -222,23 +301,38 @@ def _start(doc: dict[str, Any], m: dict[str, Any], body: str, args: list[str]) -
     m = doc["messages"][-1]
     try:
         m["turn"] = _spawn(body, [*args, *(["--done", "\n".join(denied)] if denied else [])])
-        doc["denied"] = []
+        m["denied"], doc["denied"] = denied, []
+    except TimeoutError:
+        m["lost"] = "unsure"  # its runner may be going: never sent twice by itself
     except (OSError, ValueError):
-        m["lost"] = "failed"
+        _forget(doc, m["id"])
+        return dict(NOT_STARTED)
     del m["starting"]
-    return {"did": "sent"} if m.get("turn") else {"did": "failed", "why": "Chief couldn't be started on the host."}
+    return {"did": "sent"}
 
 
 def _running(doc: dict[str, Any]) -> bool:
-    return any(m.get("turn") and _alive(m["turn"]) for m in doc["messages"][-3:])  # not its reply: the runner tidies up after that
+    # _thread has just read each reply, so one without is still going, whatever its runner did since; and after its reply the runner tidies up
+    return any(m.get("turn") and (not m.get("reply") or _alive(m["turn"])) for m in doc["messages"][-3:])
+
+
+def _asking(doc: dict[str, Any]) -> bool:
+    """Whether the last reply waits for an OK that can still be given: a turn started now would take that away."""
+    m = doc["messages"][-1] if doc["messages"] else {}
+    if m.get("decided") or not any(not i["held"] for i in (m.get("reply") or {}).get("approvals") or []):
+        return False
+    try:
+        return time.time() - _log(m["turn"]).stat().st_mtime < APPROVAL_TTL
+    except OSError:
+        return False
 
 
 def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str | None = None) -> dict[str, Any]:
-    """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed"."""
+    """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed": nothing was sent."""
     with _thread() as doc:
         if mid in doc["ids"]:
             return {"did": "sent"}
-        if _running(doc):
+        if _running(doc) or kind == "answer" and _asking(doc):
             return dict(BUSY)
         return _start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {})}, body if body is not None else text, [])
 
@@ -252,60 +346,94 @@ def decide(mid: str, asked: str, ids: list[str], yes: bool) -> dict[str, Any]:
         items = [i for i in (m.get("reply") or {}).get("approvals") or [] if not i["held"]]
         if m.get("id") != asked or m.get("decided") or not items or sorted(ids) != sorted(i["id"] for i in items):
             return {"did": "changed", "why": "Chief isn't waiting for that any more. Ask again if you still want it."}
+        if yes and _running(doc):
+            return dict(BUSY)
         what = [i["what"] for i in items]
+        m.pop("why", None)
         m["decided"] = "allowed" if yes else "denied"
         if not yes:
             doc["denied"] += [f"Denied: {w}" for w in what]
-            doc["ids"].append(mid)
+            doc["ids"] = [*doc["ids"], mid][-KEEP_IDS:]
             return {"did": "sent"}
         # The words the Mac app sends (Core.swift), which chat.py's approval path expects
         body = (f"(Greenlight, not typed by the user: they approved what your last turn was denied: {', '.join(f'`{w}`' for w in what)}. An approved command Greenlight "
                 "has already run for you, its output below; any other approved call is allowed for this turn only: make it now as it was. Then carry on with what they asked.)")
         model = ["--model", m["reply"]["model"]] if m["reply"].get("model") else []
-        return _start(doc, {"id": mid, "kind": "allowed", "text": "\n".join(what)}, body, ["--approve", ",".join(ids), *model])
+        res = _start(doc, {"id": mid, "kind": "allowed", "text": "\n".join(what)}, body, ["--approve", ",".join(ids), *model])
+        if res["did"] == "failed":
+            del m["decided"]
+        return res
 
 
-def _quick(cmd: str) -> None:
-    p = _chat(cmd)
-    try:
-        p.communicate(timeout=START_SECS)
-    finally:
-        p.kill()
+def _quick(cmd: str) -> bool:
+    """Run one of chat.py's commands that isn't a turn. False: it didn't do it."""
+    with _chat(cmd) as p:
+        try:
+            p.communicate(timeout=START_SECS)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    return p.returncode == 0
 
 
 def stop() -> dict[str, Any]:
-    _quick("stop")
+    with _thread() as doc:  # held throughout, or this could stop a turn that started meanwhile
+        if not _quick("stop"):
+            return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
+        for m in doc["messages"][-1:]:
+            if m.get("turn") and not m.get("reply"):
+                m["stopped"] = True  # relay doesn't try this one again
     return {"did": "stopped"}
 
 
 def clear() -> dict[str, Any]:
-    """Start over. What was sent stays known by its id."""
+    """Start over. What was sent stays known by its id, but for an answer no model took: relay still has that to hand over."""
     with _thread() as doc:
-        _quick("new")
+        if _running(doc):  # its log goes, and with it whether a model has the answer it carries
+            return dict(BUSY)
+        if not _quick("new"):
+            return {"did": "failed", "why": "The host couldn't start this over."}
+        for m in doc["messages"]:
+            if m["kind"] == "answer" and not m.get("stopped") and m.get("reply") and not m["reply"]["took"]:
+                _forget(doc, m["id"])
         doc["messages"], doc["denied"] = [], []
     return {"did": "cleared"}
 
 
 # ---- answers Chief acts on
 
-def relay() -> bool:
-    """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land). False: there's more to do than it could."""
+def _heard(mid: str) -> bool | None:
+    """Whether an answer sent before got to a model. None: not known yet. One that didn't is forgotten, to be sent again."""
+    with _thread() as doc:
+        m: dict[str, Any] = next((m for m in doc["messages"] if m["id"] == mid), {})
+        if not m.get("turn"):
+            return mid in doc["ids"]  # cleared, or cut off as it started: it may have been heard, and is never said twice
+        r = m.get("reply") or read_turn(m["turn"])
+        if r["took"] or m.get("stopped"):
+            _tries.pop(mid, None)
+            return True
+        if r["state"] == "running" or time.time() - m["at"] < min(ANSWER_RETRY * 2 ** _tries.get(mid, 0), RETRY_MAX):
+            return None
+        _tries[mid] = _tries.get(mid, 0) + 1
+        _forget(doc, mid)
+        return False
+
+
+def relay() -> None:
+    """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land), and mark it once a model has it."""
     waiting = [r for r in decisions.load() if (r.get("chief") or {}).get("state") == "waiting"]
     if not waiting:
-        return True
+        return
     r = min(waiting, key=lambda r: r.get("answered_ns") or 0)
     if r.get("answer") and not r.get("undone"):
-        body = f"{decisions.REPLY['notification']}{r['question']}\")\n{r['answer']}"
-        res = send(mid := f"answer-{r['id']}-{r['answered_ns']}", r["answer"], kind="answer", about=r["question"], body=body)
-        if res["did"] == "busy":
-            return False
-        if res["did"] == "failed":  # nothing started: forget it was tried, and try again
-            with _thread() as doc:
-                doc["messages"] = [m for m in doc["messages"] if m["id"] != mid]
-                doc["ids"] = [i for i in doc["ids"] if i != mid]
-            raise OSError("Chief couldn't be started")
+        mid = f"answer-{r['id']}-{r['answered_ns']}"
+        heard = _heard(mid)
+        if heard is False:
+            body = f"{decisions.REPLY['notification']}{r['question']}\")\n{r['answer']}"
+            if send(mid, r["answer"], kind="answer", about=r["question"], body=body)["did"] == "failed":
+                raise OSError("Chief couldn't be started")
+        if not heard:
+            return
     with decisions.book() as recs:
         for x in recs:
             if x["id"] == r["id"] and x.get("answered_ns") == r.get("answered_ns") and x.get("chief"):
                 x["chief"] = {"state": "sent"}
-    return len(waiting) == 1

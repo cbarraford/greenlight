@@ -299,10 +299,10 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
             {"messages":[{"id":"d:1","kind":"you","text":"Hi","at":1700000000,"about":"","lost":null,"decided":null,"reply":
               {"turn":"0a","rev":4,"state":"running","text":"Looking","status":"Reading","steps":[{"title":"Read the board","ok":null}],"options":["Yes"],
                "approvals":[{"id":"b1","tool":"Bash","what":"ls","held":false}]}},
-             {"id":"d:2","kind":"you","text":"Hi","at":1700000001,"about":"","lost":"unsure","decided":null,"reply":null}]}
+             {"id":"d:2","kind":"you","text":"Hi","at":1700000001,"about":"","lost":"unsure","decided":null,"why":"Nothing ran.","reply":null}]}
             """.utf8))
         #expect(page.messages[0].reply?.over == false && page.messages[0].reply?.approvals.first?.what == "ls")
-        #expect(page.messages[1].lost == "unsure" && page.messages[1].reply == nil)
+        #expect(page.messages[1].lost == "unsure" && page.messages[1].why == "Nothing ran." && page.messages[0].why == nil && page.messages[1].reply == nil)
     }
 
     @Test func chiefsWordsKeepTheirShape() {
@@ -351,6 +351,35 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         let press = Message(seen: "f", key: "1", text: nil)
         #expect(press.same(Message(seen: "f", key: "1", text: nil)))
         for other in [Message(seen: "g", key: "1", text: nil), Message(seen: "f", key: "2", text: nil), m] { #expect(!press.same(other)) }
+    }
+
+    private func lostLine(_ text: String, about: String = "") -> ChatLine {
+        ChatLine(id: "phone:m-1", kind: about.isEmpty ? "you" : "answer", text: text, at: 1, about: about, lost: "unsure", decided: nil)
+    }
+
+    @Test func aMessageWithNoWordBackKeepsItsIdUntilYouAskAnew() {
+        let sent = Saying(id: "m-1", text: "Hi")
+        #expect(Saying.next("Hi", after: sent).id == "m-1")
+        #expect(Saying.next("Hello", after: sent).id != "m-1" && Saying.next("Hi", after: nil).id != "m-1")
+        #expect(Saying.next("Hi", after: sent, lost: "phone:m-1").id != "m-1", "the host lists that very one as lost, and would take its id for sent")
+        #expect(Saying.next("Hi", after: sent, lost: "phone:m-0").id == "m-1", "Send again was itself sent, with no word back")
+    }
+
+    @Test func sendingAnAnswerAgainNamesItsQuestionAsFarAsItFits() {
+        #expect(Saying.again(lostLine("Hi")) == "Hi")
+        #expect(Saying.again(lostLine("Lint only", about: "Run it?")) == "My answer to “Run it?”: Lint only")
+        let long = Saying.again(lostLine(String(repeating: "a", count: 3900), about: String(repeating: "é👍🏽", count: 200)))
+        #expect(long.unicodeScalars.count <= 4000 && long.contains("…”: aaa"))
+        #expect(Saying.again(lostLine(String(repeating: "a", count: 4000), about: "Run it?")).count == 4000)
+    }
+
+    @Test func aDecisionWithNoWordBackKeepsItsId() {
+        let sent = Decision(asked: "a", ids: ["1", "2"], allow: true)
+        #expect(Decision(asked: "a", ids: ["1", "2"], allow: true).after(sent).id == sent.id)
+        for other in [Decision(asked: "b", ids: ["1", "2"], allow: true), Decision(asked: "a", ids: ["1"], allow: true), Decision(asked: "a", ids: ["1", "2"], allow: false)] {
+            #expect(other.after(sent).id == other.id)
+        }
+        #expect(sent.after(nil).id == sent.id)
     }
 
     private nonisolated func board(_ spaces: [(id: String, name: String, ref: String, state: String)]) -> String {

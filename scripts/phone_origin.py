@@ -20,8 +20,9 @@ ENGINES = ("claude", "codex")  # whose safe mode is known to hold: Claude runs w
 
 # Our own scripts, by "<script> <subcommand>". Not dash.py answer or tree goal|hold|cfg|rm, ade terminal send, peers.py, audit.py,
 # adopt.py, autonomy.py, decisions.py, fullsend.py or ws_state.py steward: each can merge, sign off, promote, or lift what stops a merge.
+# `dash.py park` too, except to park: a parked goal isn't merged.
 SCRIPTS = frozenset({
-    "brief.py show", "campaigns.py status", "ci_intel.py summary", "dash.py ask", "dash.py board", "dash.py forge", "dash.py park",
+    "brief.py show", "campaigns.py status", "ci_intel.py summary", "dash.py ask", "dash.py board", "dash.py forge",
     "dash.py run", "dash.py transcript", "dash.py trees", "diag.py bench", "diag.py doctor", "diag.py errors", "diag.py summary",
     "diag.py tail", "greenlight.py history", "greenlight.py note", "greenlight.py scan", "greenlight.py report", "peers.py boards",
     "peers.py locate", "placement.py list", "stacks.py list", "tasks.py add", "tasks.py close", "tasks.py drop", "tasks.py list",
@@ -35,14 +36,23 @@ FORGE = {
     "gh": {"pr": {"checks", "close", "comment", "create", "diff", "list", "reopen", "status", "view"},
            "issue": {"close", "comment", "create", "edit", "list", "reopen", "status", "view"},
            "run": {"cancel", "list", "rerun", "view"}, "repo": {"view"}},
-    "glab": {"mr": {"close", "create", "diff", "list", "note", "reopen", "view"},
+    "glab": {"mr": {"close", "create", "diff", "list", "reopen", "view"},  # not note: GitLab does what a comment's /merge says
              "issue": {"close", "create", "list", "note", "reopen", "update", "view"}, "ci": {"list", "retry", "status", "view"}},
 }
 GIT = frozenset({"diff", "log", "rev-parse", "show", "status"})
-PLAIN = frozenset({"cat", "cut", "column", "date", "df", "du", "echo", "egrep", "fgrep", "grep", "head", "jq", "ls", "printf", "ps", "pwd",
+# Only ones that can't write: not uniq (its second file), printf (-v sets a variable, and runs code) or date (-s)
+PLAIN = frozenset({"cat", "cut", "column", "df", "du", "echo", "egrep", "fgrep", "grep", "head", "jq", "ls", "ps", "pwd",
                    "stat", "tail", "tr", "uname", "wc", "whoami"})
 SLASH = re.compile(r"(?:^|=|^-\w)\s*/\w+(?:\s|$)")  # "/merge" in a comment is an order to the forge
 MERGES = re.compile(r"--?[\w-]*(?:merge|approve|admin|auto\b)", re.I)  # a forge flag that merges or approves
+BOT = re.compile(r"(?:/|@[\w\[\]-]+\s.*?)\b(?:merge|approve|squash)\b", re.I)  # words a forge or its bots act on: "/merge", "@dependabot merge"
+# The only flags for the verbs that write: others take words from a file, a template, a commit or an editor, which the phone doesn't show
+WRITES = frozenset({"comment", "create", "edit", "note", "update"})
+FLAGS = frozenset({"-a", "-B", "-b", "-d", "-H", "-l", "-m", "-R", "-r", "-s", "-t", "-y", "--add-label", "--assignee", "--base", "--body", "--description", "--draft",
+                   "--head", "--label", "--message", "--milestone", "--remove-label", "--repo", "--reviewer", "--source-branch", "--target-branch", "--title", "--yes"})
+# A command bash reads just as chief_perms._segments does: outside quotes nothing it would expand, escape or take for a comment, no
+# expansion in double quotes, and no quoted text that is only an operator. Without this, what is checked isn't what runs.
+LITERAL = re.compile(r"""(?:[^\s'"\\$`#{}*?\[\]~\x00-\x1f\x7f]|[ \t]|'(?![();<>&|]+')[^']*'|"(?![();<>&|]+")(?:[^"\\$`]|\\["\\])*")*""")
 
 
 def here() -> bool:
@@ -55,18 +65,30 @@ def refuse() -> None:
         raise SystemExit(WHY)
 
 
+def _says_all(verb: str, args: list[str]) -> bool:
+    """Whether a forge command that writes has all its words in it. "-" and a comment without any ask for them in an editor."""
+    if any(re.fullmatch(r"(?:--?[\w-]+=)?-", a) or re.match(r"-[^\s]", a) and a.split("=")[0] not in FLAGS for a in args):
+        return False
+    words = [v if eq else after for a, after in zip(args, [*args, ""][1:], strict=True) for f, eq, v in [a.partition("=")] if f in ("-b", "--body", "-m", "--message")]
+    return verb not in ("comment", "note") or bool(words) and all(w.strip() for w in words)
+
+
 def _part_ok(argv: list[str], scripts_dir: str) -> bool:
     head, rest = argv[0], argv[1:]
     if head in PLAIN:
         return True
     if head in FORGE and len(rest) > 1:
-        return rest[1] in FORGE[head].get(rest[0], ()) and not any(MERGES.match(a) for a in rest[2:])
+        if rest[1] in WRITES and not _says_all(rest[1], rest[2:]):
+            return False
+        return rest[1] in FORGE[head].get(rest[0], ()) and not any(MERGES.match(a) or BOT.search(a) for a in rest[2:])
     if head == "git" and len(rest) > 2 and rest[0] == "-C":
         if rest[2] == "fetch":  # a remote and branches; no refspec, transport or --upload-pack
             return all(re.fullmatch(r"[\w./-]+", a) and (not a.startswith("-") or a in ("--prune", "--all", "--tags")) for a in rest[3:])
-        return rest[2] in GIT and not any(a.startswith(("--o", "--e", "--te")) for a in rest[3:])  # git takes shortened flags
+        return rest[2] in GIT and not any(a.startswith(("--o", "--e", "--te")) and a != "--oneline" for a in rest[3:])  # git takes shortened flags
     if head == "python3" and rest and os.path.dirname(rest[0]) == scripts_dir:
         mine = [os.path.basename(rest[0]), *rest[1:]]
+        if mine[:2] == ["dash.py", "park"]:
+            return mine[3:] == ["on"]
         return any(" ".join(mine[:n]) in known for n, known in ((2, SCRIPTS), (3, SCRIPT_DEEPER), (4, SCRIPT_DEEPER)))
     return False
 
@@ -76,7 +98,7 @@ def held_command(cmd: str) -> str | None:
     import asks  # noqa: PLC0415 - these import this module
     import chief_perms  # noqa: PLC0415
     import phone_answers  # noqa: PLC0415
-    parts = chief_perms._segments(cmd)
+    parts = chief_perms._segments(cmd) if LITERAL.fullmatch(cmd) else None
     if parts is None or not all(_part_ok(argv, chief_perms.SCRIPTS) for argv, _ in parts):
         return WHY
     words = [a for argv, _ in parts for a in argv]

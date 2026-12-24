@@ -25,12 +25,7 @@ from dash_rpc.transcripts import last_said
 STAGES = ("Define", "Build", "Verify", "Review", "Land")
 TERMINAL_LINES = 300
 MAX_TEXT = phone_answers.MAX_TEXT
-# What an agent may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust or money (MAC_ACT), or a yes that outlives this one question (LASTING)
-MAC_ACT = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:bill(?:ed|ing)|invoices?|credits?|extra usage|upgrad(?:e|es|ing)|"
-                     r"pay(?:s|ing|ments?)?|purchas(?:e|es|ing)|buy(?:s|ing)?|spend(?:s|ing)?|(?:add|more) funds|subscri(?:be|ptions?)|charg(?:e|es|ing))\b|"
-                     r"[$€£]\s?\d|\d\s?(?:usd|eur|gbp|dollars|euros)\b", re.I)
-LASTING = re.compile(r"\b(?:don['’]t|do not|never) (?:ask|show|prompt)|\balways\b|\ballow all\b|\ball edits\b|\bbypass\b|\bauto[ -]?(?:accept|mode)\b|"
-                     r"\b(?:for|during) (?:this|the|the rest of (?:this|the)) session\b", re.I)
+MAC_ACT, LASTING = phone_answers.MAC_ACT, phone_answers.LASTING
 # The same said in your own words. "Merge" and "pay" are ordinary words in code too, so here it's the order to do it that counts. It catches the usual
 # ways to say it, not every one: an agent still has its own rules about what it may do.
 MAC_TELL = re.compile(phone_answers.MAC_SAY.pattern + phone_answers.LAND_IT + r"|(?<!\bthe )(?<!\ba )\bmerge(?:\s+(?:now|please|this|that|them|these|everything|all))*\s*(?:$|[.!?;,])|"
@@ -45,8 +40,6 @@ MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_r
                      r"fullsend\.py(?:on|config)|ws_state\.pysteward|gitpush.{0,80}?(?:origin|upstream|[:+/])(?:main|master)(?!ten|tain)", re.I)
 TICKING = re.compile(r"^\s*[✻✽✶✳✢·*•\u2800-\u28ff]\s(.*(?:…\s*|\bWorking\s)\()(?:\d+[hms]\s?)+")  # "✻ Waiting for 2 background agents… (3m 12s)"
 CODEX_FOOT = re.compile(r"\btab to add notes\b.*\bto submit\b.*\bto interrupt$")  # its question's own "esc to interrupt", however it wraps
-ASKS = re.compile(r"\?|\b(?:confirm|approve|approval|(?:say|type|reply|answer)\s+(?:with\s+)?[\"'“‘`]?(?:yes|ok|the word)|want me to|"
-                  r"waiting for you|your (?:ok|okay|call|go-ahead))\b", re.I)
 # What answers "Shall I merge it?": one or two words, whichever they are, or more that say go ahead. Not when it opens with a no.
 NO = re.compile(r"^\W*(?:(?:please|just)\s+)?(?:no(?!\s+problem)|nope|not|don['’]t|do not|never|stop|wait|hold|cancel)\b", re.I)
 YES = re.compile(r"^\W*(?:i\s+(?:do\s+)?)?(?:y|yes|yep|yeah|yup|ok|okay|sure|absolutely|definitely|correct|confirm|approve|agree)\b|[,;.!]\s*yes\b|"
@@ -154,14 +147,6 @@ def _held(question: str, label: str, screen: str) -> str | None:
     return ON_MAC if any(r.search(asked) for r in (MAC_ACT, LASTING, phone_answers.MAC_ASK)) or MAC_RUN.search(screen) else None
 
 
-def _typed_held(question: str, waiting: bool = True) -> str | None:
-    """Why this can't be answered in words from the phone: the last sentences that ask, each with the one before it, count, not all it reported.
-    A waiting agent's last sentence asks, however it's put; a finished one's may only report."""
-    said = [x for x in re.split(r"(?<=[.!?])\s+|\n+", question) if x.strip()]
-    ends = [i for i, x in enumerate(said) if ASKS.search(x) or waiting and i == len(said) - 1][-3:]
-    return _held(" ".join(x for i in ends for x in said[max(0, i - 1):i + 1]), "", "") or phone_answers.words_held(question)
-
-
 def _message(ag: dict[str, Any]) -> str:
     """What the agent last said, as far as its state tells."""
     return str(ag.get("lastAssistantMessage") or ag.get("said") or "").strip()
@@ -193,7 +178,7 @@ def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
         options = []  # ponytail: several questions, or several picks, are answered in words; pane_ask.answer_batch can press them when that isn't enough
         question = "\n\n".join("\n".join([str(q["question"]), *(f"• {o.get('label') if isinstance(o, dict) else o}" for o in q.get("options") or [])]) for q in several)
     menu = raw["kind"] == "menu" or bool(several)
-    held = ON_MAC if mac or menu and (MAC_RUN.search(screen) or MAC_ACT.search(whole) or LASTING.search(question)) else _typed_held(question)
+    held = ON_MAC if mac or menu and (MAC_RUN.search(screen) or MAC_ACT.search(whole) or LASTING.search(question)) else phone_answers.words_held(question)
     key = [w.get("worktreeId"), ag.get("paneKey"), ag.get("stateStartedAt"), question, options, _screen(tail) if _stopped(tail) else ""]
     return {"seen": hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32], "question": question, "typed_held": held,
             "options": [{"key": o["key"], "label": o["label"].removesuffix(" (esc)"), "does": o.get("detail") or "", "held": ON_MAC if mac else _held(f"{question}\n{lead}", f"{o['label']}\n{o.get('detail') or ''}", screen)}
@@ -274,7 +259,7 @@ def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
         return {"did": "held", "why": COMMANDS}
     elif asks.risky_say(text, pattern=MAC_TELL) or ask and ask["typed_held"]:
         return {"did": "held", "why": ON_MAC}
-    elif not ask and _agrees(text) and _typed_held(_message(t[1]) or last_said(p["path"]), waiting=False):
+    elif not ask and _agrees(text) and phone_answers.words_held(_message(t[1]) or last_said(p["path"]), waiting=False):
         return {"did": "held", "why": ON_MAC}  # it ended its turn on "Shall I merge it?": a no, or something else to do, can still be said
     if (t[3].get("draft") or "").strip():
         return {"did": "busy", "why": "There's unsent text in that agent's input box. Send or clear it on your Mac."}

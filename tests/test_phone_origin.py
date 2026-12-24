@@ -19,8 +19,9 @@ def phone(gl_home, monkeypatch):
 @pytest.mark.parametrize("cmd", [
     f"python3 {S}/dash.py run foo", f"python3 {S}/dash.py tree new a b", f"python3 {S}/greenlight.py ade worktree create --name x",
     f"echo 'fix it' | python3 {S}/dash.py run foo", f"python3 {S}/tasks.py add 'a thing'", "gh pr comment 5 --body 'about the merge'",
-    "gh pr create --title x --body y", "gh run rerun 5 | head -3", "glab mr note 5 -m x", "echo PR#12", "gh pr list --search merge",
-    f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", "git -C /w fetch origin main", "git -C /w log -3",
+    f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", "gh pr list --search merge",
+    f"python3 {S}/dash.py park foo on", "git -C /w log --oneline -3", "gh pr comment 5 --body \"it's #5; done & dusted\"", "gh pr list --search 'a|b'",
+    "gh pr create --title x --body y", "gh pr create --title=x --body '- one thing' --draft", "glab mr create -t x -d y --yes", "gh run rerun 5 | head -3", "glab issue note 5 -m x", "git -C /w fetch origin main", "git -C /w log -3",
 ])
 def test_the_phone_may_approve(cmd):
     assert phone_origin.held_command(cmd) is None
@@ -44,6 +45,22 @@ def test_the_phone_may_approve(cmd):
     "echo PR#12 && gh pr merge 12 --squash", "glab mr note 5 -m /merge", "glab mr note 5 -m/approve", "gh pr comment 5 --body='/merge squash'",
     "echo /merge | gh pr comment 5 -F -", f"python3 {S}/dash.py run foo 'merge PR 5'", f"echo 'then land it' | python3 {S}/dash.py run foo",
     f"python3 {S}/dash.py tree new a b 'push it to main'", "uniq /tmp/a /tmp/b",
+    # what bash reads otherwise than our parser: comments, quotes, expansions and quoted operators
+    "gh pr view 5#; gh pr merge 5", "echo ok#; gh pr merge 5", "echo $'\\''; gh pr merge 5; echo \\'", "gh pr create --title x $'--auto-merge'",
+    "glab mr create --{auto-merge,draft}", "glab mr create ${x:---auto-merge}", "echo ${x:=$'\\x24'}; echo ${x@P}", "glab mr create --title a# --auto-merge",
+    "glab mr create --title ';' echo --auto-merge", "git -C /w diff --no-index ';' cat --output=/x", "git -C /w diff --{output,x}=/tmp/x",
+    "gh pr view 5 ~", "ls *", "echo \"$HOME\"", "echo \"\\$HOME\"", "echo a\rb", "echo \";\" gh",
+    # reads that write, or run code
+    "uniq in out", "printf -v PATH %s /x; gh pr view 5", "date -s 1", "echo x | uniq - /x",
+    # words a forge or its bots act on, and text the phone doesn't show
+    "glab mr note 5 -m /merge", "glab mr note 5 -m x", "glab mr create -d /merge", "gh pr comment 5 --body '@dependabot merge'",
+    "gh pr comment 5 --body '@dependabot squash and merge'", "gh pr comment 5 --body-file /tmp/x", "gh pr comment 5 -F /tmp/x", "echo /merge | gh pr comment 5 -F -",
+    "glab mr create --template release --yes", "glab mr create --fill --yes", "glab mr create -yf", "glab mr create --recover", "glab mr create -d -", "glab mr create --push",
+    "gh pr create -T x.md", "gh pr create --fill-verbose", "gh pr create -e", "gh pr create --recover=x", "gh issue comment 5 --attach x", "gh issue edit 5 -w", "glab issue update 5 -d -",
+    "glab mr create -t x --description=- --yes", "glab mr create -t x -d=- --yes", "glab issue update 5 --description=-", "glab issue note 5", "glab issue note 5 -m ''",
+    "glab issue note 5 --message=", "gh pr comment 5",
+    "gh pr comment", "glab issue note", "gh pr comment 5 --body=hi --body=", "gh pr comment 5 -b hi -b ''", "gh pr comment 5 -b",
+    f"python3 {S}/dash.py park foo off", f"python3 {S}/dash.py park foo", f"python3 {S}/dash.py park foo off on", f"python3 {S}/dash.py steward on x",
     # files and git
     "gh pr view 5 > /tmp/x", "git -C /w push origin main", "git -C /w fetch origin main:main", "git -C /w fetch --upload-pa=x origin",
     "git -C /w fetch ext::sh", "git -C /w diff --output=/tmp/x", "git -C /w -c core.sshCommand=x fetch", "rm -rf /w", "", "echo 'open",
@@ -74,6 +91,8 @@ def test_a_phone_turn_runs_with_our_rules_alone(phone, monkeypatch):
     chief_perms.add_always(["Bash(gh pr merge:*)"])  # said on the Mac
     settings = chat._chief_settings("claude")
     assert settings and "gh pr merge" not in json.dumps(settings)
+    git = [r for r in chief_perms.profile(["/w"])["permissions"]["allow"] if "git -C" in r]
+    assert git == ["Bash(git -C /w status:*)", "Bash(git -C /w rev-parse:*)"]  # a prefix rule for log lets --output write a file, one for branch deletes
     argv, _ = harness.argv("claude", "hi", settings=settings)
     assert argv[argv.index("--permission-mode") + 1] == "default" and "--dangerously-skip-permissions" not in argv
     assert argv[argv.index("--setting-sources") + 1] == "" and "--strict-mcp-config" in argv
@@ -90,6 +109,8 @@ def test_the_places_that_decide_refuse(phone, monkeypatch, capsys):
     import autonomy
     import decisions
     import greenlight
+    import trust
+    import ws_state
     from dash_rpc import admin, trees
     assert audit.checked_merge("github", "a/b", 5, "main", "a" * 40, "b" * 40, []) == 4
     monkeypatch.setattr(greenlight, "STATE", phone)
@@ -102,11 +123,32 @@ def test_the_places_that_decide_refuse(phone, monkeypatch, capsys):
     assert admin.fullsend_op("on", "w") == {"ok": False, "error": phone_origin.WHY}
     assert decisions.deliver("x")["did"] == "held"
     assert decisions.tick_answer(decisions.REPLY["notification"] + 'Merge it?")\nMerge it') is None
-    for call in (lambda: autonomy.approve_promotion("x", "a/b", "low"), lambda: greenlight.run(["gh", "pr", "merge", "5"])):
+    for call in (lambda: autonomy.approve_promotion("x", "a/b", "low"), lambda: autonomy.never_promote("x"), lambda: greenlight.run(["gh", "pr", "merge", "5"])):
         with pytest.raises((ValueError, RuntimeError), match="your Mac"):
             call()
-    with pytest.raises(SystemExit, match="your Mac"):
-        autonomy._cmd_set(lambda f: None)
+    monkeypatch.setattr(ws_state, "resolve_card_key", lambda *a, **k: ("w", None))
+    for call in (lambda: autonomy._cmd_set(lambda f: None), lambda: ws_state._cli_steward(["steward", "w", "on"], lambda f: None),
+                 lambda: ws_state._cli_steward(["steward", "w", "confirm"], lambda f: None)):
+        with pytest.raises(SystemExit, match="your Mac"):
+            call()
+    kept = (phone / "verify.json").read_text()
+    for argv in (["signoff", "p", "5", "s"], ["verify", "p", "5", "pass", "--sha", "s"]):
+        monkeypatch.setattr("sys.argv", ["greenlight.py", *argv])
+        with pytest.raises(SystemExit, match="your Mac"):
+            greenlight.main()
+    assert not (phone / "signoffs.json").exists() and (phone / "verify.json").read_text() == kept
+    for op in ("on", "confirm"):
+        assert admin.steward_op(op, "w") == {"error": phone_origin.WHY}
+    with pytest.raises(RuntimeError, match="your Mac"):
+        trust.allow(str(phone))
+    assert decisions.heard(decisions.REPLY["notification"] + 'Merge it?")\nMerge it') is None
+
+
+def test_another_host_is_told_it_was_the_phone(phone, monkeypatch):
+    import peers
+    assert f"{phone_origin.ENV}=phone python3 " in peers.remote("dash.py", ["board"])
+    monkeypatch.delenv(phone_origin.ENV)
+    assert phone_origin.ENV not in peers.remote("dash.py", ["board"])
 
 
 def test_agents_put_to_work_from_the_phone_are_ordinary_ones():

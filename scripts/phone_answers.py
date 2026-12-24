@@ -40,7 +40,15 @@ MAC_TOLD = re.compile(
     + LAND_IT,
     re.I,
 )
-# What a question may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust, money, or a yes that outlives this one question
+# What a question may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust or money (MAC_ACT), or a yes that outlives this one question (LASTING)
+MAC_ACT = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[\s-]*off\b|\bpromot\w*|\btrust\w*|\b(?:bill(?:ed|ing)|invoices?|credits?|extra usage|upgrad(?:e|es|ing)|"
+                     r"pay(?:s|ing|ments?)?|purchas(?:e|es|ing)|buy(?:s|ing)?|spend(?:s|ing)?|(?:add|more) funds|subscri(?:be|ptions?)|charg(?:e|es|ing))\b|"
+                     r"[$€£]\s?\d|\d\s?(?:usd|eur|gbp|dollars|euros)\b", re.I)
+LASTING = re.compile(r"\b(?:don['’]t|do not|never) (?:ask|show|prompt)|\balways\b|\ballow all\b|\ball edits\b|\bbypass\b|\bauto[ -]?(?:accept|mode)\b|"
+                     r"\b(?:for|during) (?:this|the|the rest of (?:this|the)) session\b", re.I)
+ASKS = re.compile(r"\?|\b(?:confirm|approve|approval|(?:say|type|reply|answer)\s+(?:with\s+)?[\"'“‘`]?(?:yes|ok|the word)|want me to|"
+                  r"waiting for you|your (?:ok|okay|call|go-ahead))\b", re.I)
+# The same, as our own questions put it
 MAC_ASK = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:don['’]t|do not|never) ask|\balways\b|"
                      r"\ballow all\b|\ball edits\b|\bbypass\b|\b(?:billing|credits|extra usage|upgrade)\b", re.I)
 LANDS = re.compile(MAC_ASK.pattern + r"|\b(?:land|ship|squash)\b|\bpush\b[^.\n]*\b(?:main|master)\b|\bapprov(?:e|al)\b", re.I)
@@ -67,12 +75,17 @@ def seen(rec: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
-def words_held(question: str) -> str | None:
-    """Why this question can't be answered in words from the phone, where a bare "yes" would be the Mac's yes. Its last questions
-    count, and what its last paragraph waits to hear, not all it reported."""
+def words_held(question: str, waiting: bool = True) -> str | None:
+    """Why this can't be answered in words from the phone, where a bare "yes" would be the Mac's yes: the last sentences that ask, each
+    with the one before it, count, not all it reported. What waits for you asks in its last sentence, however it's put; a finished
+    agent's may only report. Its last questions count too, and what its last paragraph waits to hear."""
+    said = [x for x in re.split(r"(?<=[.!?])\s+|\n+", question) if x.strip()]
+    ends = [i for i, x in enumerate(said) if ASKS.search(x) or waiting and i == len(said) - 1][-3:]
+    asked = " ".join(x for i in ends for x in said[max(0, i - 1):i + 1])
+    asked += " " + " ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])
     last = re.split(r"\n\s*\n", question.strip())[-1]
     waits = [s for s in re.split(r"(?<=[.!?])\s+|\n", last) if WAITS.search(s)]
-    return ON_MAC if MAC_ASK.search(" ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])) or any(LANDS.search(s) for s in waits[-3:]) else None
+    return ON_MAC if any(r.search(asked) for r in (MAC_ACT, LASTING, MAC_ASK)) or any(LANDS.search(s) for s in waits[-3:]) else None
 
 
 def held(rec: dict[str, Any], answer: str | None) -> str | None:

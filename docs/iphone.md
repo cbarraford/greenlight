@@ -221,7 +221,8 @@ verdict, trusting a folder, and any kind of question that isn't on the list in `
 ## What Chief may do from your phone
 
 Chief can look things up, keep your tasks, and start or message agents. Anything else it wants to run shows on the phone with **Allow once** and
-**Deny**. Allowing covers exactly the command shown, one time. There is no "always allow" on the phone.
+**Deny**. Allowing runs exactly the command shown, one time. For a page on the web or a file, it covers the site or folder shown until that
+reply ends. There is no "always allow" on the phone.
 
 What stays on the Mac stays there when Chief is asked too: Greenlight's own commands refuse a merge, a sign-off, a promotion or a verdict from a
 phone's conversation, and Chief runs without your Claude settings, so nothing you allowed on the Mac is allowed here. An agent Chief starts or messages
