@@ -1298,6 +1298,72 @@ def test_claude_setup_screens_wait_on_the_user():
         assert ade_basement.state("host.local", screen, "claude") == "waiting"  # its pane title is still the host's name
 
 
+# Codex 0.180.0 with nobody signed in, captured live
+CODEX_SIGN_IN = """\
+  Welcome to Codex, OpenAI's command-line coding agent
+
+  Choose how you want to use Codex.
+
+> 1. Sign in with ChatGPT
+     Usage included with Plus, Pro, Business, and Enterprise plans
+
+  2. Sign in with Device Code
+     Sign in from another device with a one-time code
+
+  3. Sign in another way
+     Use an API key or another provider
+
+  Press enter to continue
+""".splitlines()
+
+
+# Gemini 0.74.1 with nobody signed in, captured live (its box narrowed)
+GEMINI_SIGN_IN = """\
+⚠  Warning: True color (24-bit) support not detected. Using a terminal with true color enabled will result in
+a better visual experience.
+╭────────────────────────────────────────────────────────────────────────────╮
+│                                                                            │
+│ ? Get started                                                              │
+│                                                                            │
+│ How would you like to authenticate for this project?                       │
+│                                                                            │
+│ ● 1. Sign in with Google                                                   │
+│ 2. Use Gemini API Key                                                      │
+│ 3. Vertex AI                                                               │
+│                                                                            │
+│ No authentication method selected.                                         │
+│                                                                            │
+│ (Use Enter to select)                                                      │
+│                                                                            │
+│ Terms of Services and Privacy Notice for Gemini CLI                        │
+│                                                                            │
+│ https://geminicli.com/docs/resources/tos-privacy/                          │
+│                                                                            │
+╰────────────────────────────────────────────────────────────────────────────╯
+""".splitlines()
+
+
+def test_gemini_sign_in_menu_waits_on_the_user():
+    """The same for Gemini: Enter there picks "Sign in with Google"."""
+    wrapped = [*GEMINI_SIGN_IN[:5], "│   How would you like to authenticate for │", "│   this project?   │", *GEMINI_SIGN_IN[7:]]
+    for screen in (GEMINI_SIGN_IN, wrapped):
+        assert ade_common.prompt_ask(screen) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
+        assert ade_common.draft(screen) == ""
+        assert ade_basement.state("host.local", screen, "gemini") == "waiting"
+    box = ["╭" + "─" * 40 + "╮", "│ > fix the bug" + " " * 26 + "│", "╰" + "─" * 40 + "╯"]
+    assert not ade_common.gemini_setup([*GEMINI_SIGN_IN, *box]) and ade_common.draft([*GEMINI_SIGN_IN, *box]) == "fix the bug"
+
+
+def test_codex_sign_in_menu_waits_on_the_user():
+    """Read as a finished turn, its agent looked idle, and a message sent to it pressed Enter on "Sign in with ChatGPT"."""
+    assert ade_common.prompt_ask(CODEX_SIGN_IN) == {"agent": "codex", "kind": "trust", "text": ade_common.CODEX_SETUP_TEXT, "cmd": ""}
+    assert ade_common.draft(CODEX_SIGN_IN) == ""
+    assert ade_common.screen_state(CODEX_SIGN_IN)["state"] == "waiting_for_user"
+    assert ade_basement.state("host.local", CODEX_SIGN_IN, "codex") == "waiting"
+    quoted = ["• Ran cat signin.txt", *(f"  └ {x}" for x in CODEX_SIGN_IN), "", "› fix the bug", "", "  gpt-6-luna · ~/app"]
+    assert not ade_common.codex_setup(quoted) and ade_common.draft(quoted) == "fix the bug"
+
+
 def test_claude_setup_words_in_a_session_are_not_the_setup():
     """Setup is over once a trust question, an input box or a reply follows it, and a session may quote its words."""
     rule = "─" * 60

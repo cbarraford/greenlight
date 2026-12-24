@@ -1440,7 +1440,7 @@ def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None)
         ws_label = name or names.get(ws_id) or Path(path).name
         key = f"@trust:{ws_id}"
         if key not in greenlight.pinged():
-            text = (f"{ws_label}: {ade_common.SETUP_TEXT}." if ask.get("text") == ade_common.SETUP_TEXT
+            text = (f"{ws_label}: {ask['text']}." if ask.get("text") in ade_common.SETUP_TEXTS
                     else f"{ws_label}: {agent} is waiting on a trust prompt — open its terminal to confirm or decline.")
             ws_arg = [ws_id] if ws_id in names else [ws_label]
             greenlight.ping(text, key=key, ws=ws_arg, kind="trust-prompt", ask=True, dedupe=False)  # a new prompt: banner again (#638)

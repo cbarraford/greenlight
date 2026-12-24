@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterable, Iterator, Sequence
 
 from harnesses.protocol import BaseAdapter
-from harnesses.screen_parse import MENU_ITEM_RE, OPTION_RE, WRAPPED_MAX
+from harnesses.screen_parse import MENU_ITEM_RE, OPTION_RE, WRAPPED_MAX, plain
 
 CODEX_PROMPTS: tuple[tuple[str, str, str], ...] = (
     ("codex", "command", r"Would you like to run the following command\?"),
@@ -18,6 +18,9 @@ CODEX_PROMPTS: tuple[tuple[str, str, str], ...] = (
     ("codex", "model_switch", r"Switch to [a-z0-9._-]+ for lower credit usage[?]"),
 )
 
+# Codex's own sign-in menu (0.180.0). Enter picks "Sign in with ChatGPT", which opens a browser.
+CODEX_SETUP_TEXT = "Codex isn't signed in: choose how to sign in in the terminal, then the agent starts on its task"
+
 CODEX_HINT_RE = re.compile(r"^\s*(?:[^\w\s] for agents|\? for shortcuts|esc again to edit previous message)(?:\s|$)")
 CODEX_STATUS_RE = re.compile(r"\bcontext\s+\d+%\s+(?:left|used)\b|\b\d+%\s+context\s+(?:left|used)\b", re.I)
 CODEX_QUESTION_RE = re.compile(r"Question ([0-9]+)/([0-9]+) \([0-9]+ unanswered\)")
@@ -27,6 +30,13 @@ CODEX_TIMER_RE = re.compile(
 CODEX_WAIT_RE = re.compile(r"^[◦•] Waiting for background terminal \(\d+[hms]\b.*esc to interrupt\)")
 HOOK_COUNT_RE = re.compile(r"^(\d+) hooks?\b", re.I)
 HOOK_OPTIONS = ("Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)")
+
+
+def codex_setup(lines: Sequence[object]) -> bool:
+    """Whether the screen is Codex's sign-in menu: its welcome line, the ChatGPT row, and "Press enter to continue" as the last row."""
+    rows = [t for x in lines if (t := plain(str(x)).strip())]
+    top = max((i for i, x in enumerate(rows) if x.startswith("Welcome to Codex, OpenAI's")), default=-1)
+    return top >= 0 and rows[-1] == "Press enter to continue" and any(re.match(r"(?:> )?1\. Sign in with ChatGPT$", x) for x in rows[top:])
 
 
 def codex_footer(rows: Sequence[str], typed: bool) -> int:
