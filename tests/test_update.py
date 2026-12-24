@@ -622,6 +622,19 @@ def test_doctor_reports_a_copy_whose_deploy_fails(env, monkeypatch):
         with pytest.raises(shutil.Error):
             update.deploy(wait=1)
         assert update.self_update_status() == "deploy_failed"
-    assert (env["skill"] / "VERSION").read_text() == "0ld0ld0\n"
+    # neither the old version nor the new: a tick that waited for the lock must not run its old code over these files
+    assert (env["skill"] / "VERSION").read_text().startswith("partial-")
     monkeypatch.setattr(update.shutil, "copytree", real)
     assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
+
+    # back to the version it had before a failed update: the files are put back, not taken as already there
+    before = (env["skill"] / "SKILL.md").read_text()
+    good = _git_at(src, "rev-parse", "HEAD")
+    _commit(src, "# broken update\n")
+    monkeypatch.setattr(update.shutil, "copytree", partly)
+    with pytest.raises(shutil.Error):
+        update.deploy(wait=1)
+    assert (env["skill"] / "SKILL.md").read_text() == "# broken update\n"
+    monkeypatch.setattr(update.shutil, "copytree", real)
+    _git_at(src, "reset", "-q", "--hard", good)
+    assert update.deploy(wait=1)["did"] == "deployed" and (env["skill"] / "SKILL.md").read_text() == before
