@@ -48,10 +48,12 @@ struct Workspace: View {
 
     private func refresh() async {
         guard let h = host?.host else { return trouble = .unpaired }
+        if page == nil, let was = store.known.last(SpacePage.self, "space " + place.id, h) { (page, updated) = was }
         do throws(Trouble) {
             let new = try await API.space(h, place.id, etag: etag)
             guard !Task.isCancelled else { return }
             if let new { (page, etag) = (new.0, new.etag) }
+            store.known.keep(new?.0, "space " + place.id, h)
             (trouble, updated) = (nil, .now)
         } catch {
             if !Task.isCancelled { trouble = error }
@@ -63,7 +65,7 @@ struct Workspace: View {
         if case .refused(let why) = t {
             Note(words: why)
         } else {
-            TroubleRow(host: h, trouble: t, pair: pair)
+            TroubleRow(host: h, trouble: t, from: updated, pair: pair)
         }
     }
 

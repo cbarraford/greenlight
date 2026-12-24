@@ -108,6 +108,9 @@ private final class LocalHTTP: @unchecked Sendable {
     }
 }
 
+/// A store that polls only when told, and remembers nothing from another test.
+@MainActor private func testStore(_ vault: any HostVault) -> Store { Store(vault: vault, known: Known(name: "test-" + UUID().uuidString), every: .seconds(600)) }
+
 private final class StubVault: HostVault, @unchecked Sendable {
     private let lock = NSLock()
     var loadResult: Result<[Host], Vault.LoadError>
@@ -297,7 +300,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(SecItemUpdate(query as CFDictionary, [kSecValueData: rawCorrupt] as CFDictionary) == errSecSuccess)
         #expect(vault.load() == .failure(.corrupt))
 
-        let store = Store(vault: vault, every: .seconds(600))
+        let store = testStore(vault)
         #expect(store.vaultError == .corrupt)
         let link = try #require(PairLink(url: URL(string: "http://127.0.0.1:9")!, code: "ABCDE-FGHJK"))
         do {
@@ -377,7 +380,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         }
         defer { srv.stop() }
         let host = Host(url: srv.url, name: "studio", token: "tok1", device: "d")
-        let store = Store(vault: StubVault(.success([host])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host])))
 
         // Start slow GET #1, then complete fast GET #2 before releasing GET #1
         let t1 = Task { await store.refresh() }
@@ -407,7 +410,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         }
         defer { srv.stop() }
         let host = Host(url: srv.url, name: "studio", token: "tok1", device: "d")
-        let store = Store(vault: StubVault(.success([host])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host])))
         await store.refresh()
         let a = try #require(store.asked.first)
 
@@ -429,12 +432,37 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             return phase2.next() == 1 ? .json(200, #"{"questions":[\#(questionJSON(id: "q-2", seen: "v1"))]}"#) : .json(200, #"{"questions":[]}"#)
         }
         defer { srv2.stop() }
-        let store2 = Store(vault: StubVault(.success([Host(url: srv2.url, name: "s2", token: "t2", device: "d")])), every: .seconds(600))
+        let store2 = testStore(StubVault(.success([Host(url: srv2.url, name: "s2", token: "t2", device: "d")])))
         await store2.refresh()
         let a2 = try #require(store2.asked.first)
         #expect(await store2.answer(a2, "Retry it") == true)
         #expect(store2.notes.isEmpty)
         #expect(store2.done?.words == "That was already settled.")
+    }
+
+    @Test @MainActor func anAnswerWaitsForItsHostAndGoesOnlyToTheSameQuestion() async throws {
+        let sent = Counter(), asked = Counter()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return sent.next() == 2 ? .json(200, #"{"did":"tick"}"#) : .json(503, "{}") }
+            let n = asked.next()
+            return .json(200, #"{"questions":[\#(n < 3 ? questionJSON(id: "q-1", seen: "v1") : questionJSON(id: "q-2", seen: "v\(n)"))]}"#)
+        }
+        defer { srv.stop() }
+        let store = testStore(StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])))
+        await store.refresh()
+        #expect(await store.answer(try #require(store.asked.first), "Retry it"))
+        #expect(store.held.map(\.answer) == ["Retry it"] && store.asked.isEmpty)
+        await store.refresh()  // the host is back, asking the same
+        #expect(store.held.isEmpty && store.asked.isEmpty)
+        #expect(store.done?.words == "Answered: Retry it")
+
+        await store.refresh()
+        let second = try #require(store.asked.first)
+        #expect(await store.answer(second, "Retry it"))
+        await store.refresh()  // it asks something else now
+        #expect(store.held.isEmpty && store.asked.map(\.id) == [second.id])
+        #expect(store.notes[second.id]?.contains("changed before") == true)
+        #expect(srv.requests.filter { $0.path.hasSuffix("/answer") }.count == 3)
     }
 
     @Test @MainActor func storeUnpairProtectsSaveFailureAndSlowRepairRaceAndRevokesReplacedToken() async throws {
@@ -459,7 +487,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         defer { raceSrv.stop() }
         let hostA = Host(url: raceSrv.url, name: "studio", token: "tok-a", device: "d")
         let raceVault = StubVault(.success([hostA]))
-        let raceStore = Store(vault: raceVault, every: .seconds(600))
+        let raceStore = testStore(raceVault)
         let slowUnpair = Task { await raceStore.unpair(hostA) }
         await raceGate.waitEntered()
         // Pair a new token for the same URL while slowUnpair's DELETE is still in flight
@@ -470,7 +498,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
 
         // 2. Save failure on unpair must keep host in memory and return .notSaved (not .untold)
         let saveVault = StubVault(.success([Host(url: srvFast.url, name: "fast", token: "tok-1", device: "d")]))
-        let saveStore = Store(vault: saveVault, every: .seconds(600))
+        let saveStore = testStore(saveVault)
         saveVault.saveAllowed = false
         let res = await saveStore.unpair(saveStore.hosts[0].host)
         #expect(res == .notSaved)
@@ -490,7 +518,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
 
         // 5. Unavailable vault refuses pair until reloadVault() recovers
         let lockedVault = StubVault(.failure(.unavailable))
-        let lockedStore = Store(vault: lockedVault, every: .seconds(600))
+        let lockedStore = testStore(lockedVault)
         #expect(lockedStore.vaultError == .unavailable)
         do {
             try await lockedStore.pair(PairLink(url: srvFast.url, code: "ABCDE-FGHJK")!, phone: "iPhone")

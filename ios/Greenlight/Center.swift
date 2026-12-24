@@ -14,10 +14,9 @@ struct Center: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 header(spots)
+                Troubles(pair: pair)
                 ForEach(store.hosts) { h in
-                    if let t = h.trouble {
-                        TroubleRow(host: h, trouble: t, pair: pair)
-                    } else if h.boardPage.failed {
+                    if h.trouble == nil, h.boardPage.failed {
                         Text("The board on \(h.host.name) didn't load. Greenlight keeps trying.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
                     }
                 }
@@ -73,8 +72,9 @@ struct Center: View {
 
     private func working(_ spots: [Store.Spot]) -> String {
         let busy = spots.filter { $0.space.agent == "working" }, on = Set(busy.map(\.host.name))
-        guard !busy.isEmpty else { return "No agent is working" }
-        return "\(busy.count) \(busy.count == 1 ? "agent" : "agents") working on \(on.count == 1 ? on.first ?? "" : "\(on.count) hosts")"
+        let was = store.offline ? store.asOf : nil  // what it knew then, not what is
+        guard !busy.isEmpty else { return was == nil ? "No agent is working" : "No agent was working" }
+        return "\(busy.count) \(busy.count == 1 ? "agent" : "agents") \(was == nil ? "" : busy.count == 1 ? "was " : "were ")working on \(on.count == 1 ? on.first ?? "" : "\(on.count) hosts")\(was.map { " " + ago($0) } ?? "")"
     }
 
     private func board(_ spots: [Store.Spot]) -> some View {
