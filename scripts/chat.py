@@ -1564,14 +1564,15 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     cli_error = "\n".join(filter(None, (str(norm.error or ""), "".join(stderr_buf).strip())))
     if not done and p.returncode in (-15, 143):  # SIGTERM from `chat.py stop`
         return sid, "Stopped"
+    norm.plain_exit = False
     if not done and not state.get("heard"):
         plain = str(state.get("plain") or "").strip()
         cli_error = "\n".join(filter(None, (cli_error, plain)))
+        norm.plain_exit = bool(plain or (not p.returncode and cli_error))
     norm.unfinished = bool(not done and norm.images and not p.returncode)
     if not done and harness.fallback_reason(cli_error):  # some harnesses omit the final event or exit 0 after a provider error
         return sid, cli_error
-    if not done and not p.returncode and not state.get("heard") and cli_error:
-        norm.plain_exit = True
+    if not done and not p.returncode and norm.plain_exit:
         return sid, cli_error
     if not done and not p.returncode and state.get("input_closed"):
         return sid, INPUT_CLOSED_ERR
@@ -1721,7 +1722,7 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
         )
         if early:
             return sid, early
-        if not state["done"] and not norm.text and not norm.chars and not norm.running and not norm.cmds:
+        if not state["done"] and not state["heard"] and not state["plain"].strip():
             with scope_lock():
                 stale = not scope_current_unlocked()
             if stale or wp.returncode in (-15, 143):
@@ -2580,10 +2581,11 @@ class _ChatRequest:
 
 INPUT_CLOSED_ERR = "model closed its input before reading the prompt"
 
-# Claude and Codex, when the session they're asked to resume is gone.
+# Claude, Codex, and Antigravity, when the session they're asked to resume is gone.
 LOST_SESSION_RES = {
     "claude": re.compile(r"No conversation found with session ID:\s*(\S+)", re.I),
     "codex": re.compile(r"no rollout found for thread id[:\s]+(\S+)", re.I),
+    "agy": re.compile(r'conversation\s+["\']?([^\s"\']+)["\']?\s+not found', re.I),
 }
 
 

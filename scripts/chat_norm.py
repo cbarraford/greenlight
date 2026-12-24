@@ -231,7 +231,7 @@ class Norm:
         self.images: list[str] = []
         self.stored: list[dict[str, Any]] = []  # the files this message attached, its images among them
         self.unfinished = False  # an image turn's CLI exited cleanly with no final event
-        self.plain_exit = False  # exited 0 after printing only plain words (no JSON events)
+        self.plain_exit = False  # exited after printing only plain words (no JSON events)
         self.acted = False  # emitted assistant text, tool steps, plan, or background shells
         self.pending_done: dict[str, Any] | None = None
         self.image_marker = ""
