@@ -214,7 +214,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 .urow .uconfirm-acts{display:flex;align-items:center;justify-content:flex-end;gap:var(--ds-space-8)}
 .urow .uconfirm .ubtn:not(.danger){background:var(--ds-bg-raised);border:1px solid var(--ds-border-subtle)}
 .urow .uconfirm .ubtn:not(.danger):hover:not(:disabled){background:var(--ds-element-hover)}
-.umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
+.umpop .ufoot{color:var(--ds-fg-muted);font:var(--ds-type-caption)}
 /* usage-meters:end */
 #umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow-x:auto;scrollbar-width:none}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
 /* bug-report (issue 777): the footer button (§10.11) and its popover (§10.13), on the usage popover's recipe */
@@ -875,11 +875,11 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fsflink{border:0;padding:0;background:none;font:inherit;color:var(--ds-status-needs-fg);text-decoration:underline;text-underline-offset:2px;cursor:pointer;border-radius:var(--ds-radius-xs)} .fsflink:hover{color:var(--ds-fg-default)} .fsflink:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .fsnoff .fsflink{color:var(--ds-fg-default)}
 .fsfsum{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
-.fsfleet{min-width:720px} .fsfh{margin:var(--sp-2) 0 0;font:var(--ds-type-caption);font-weight:600;color:var(--ds-fg-faint)}
+.fsfleet{min-width:720px} .fsfh{margin:var(--sp-2) 0 0;font:var(--ds-type-caption);font-weight:600;color:var(--ds-fg-muted)}
 .fsfl{display:grid;grid-template-columns:200px minmax(0,1fr) 160px;align-items:center;min-height:36px;border-top:1px solid var(--ds-border-subtle);cursor:pointer} .fsfl:hover{background:var(--ds-element-hover)}
 .fsfl.ax{min-height:16px;border:0;cursor:default;background:none} .fsfl.ax .fslt{height:16px}
 .fsfn{display:flex;align-items:center;gap:var(--sp-2);min-width:0;padding:var(--sp-1) var(--sp-2) var(--sp-1) 0;border:0;background:none;text-align:left;color:var(--ds-fg-default);border-radius:var(--ds-radius-xs)} .fsfn:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.fsfn>span{display:flex;flex-direction:column;min-width:0} .fsfn>.fsgl{flex-shrink:0} .fsfn b{font:var(--ds-type-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .fsfn small{font:var(--ds-type-caption);color:var(--ds-fg-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fsfn>span{display:flex;flex-direction:column;min-width:0} .fsfn>.fsgl{flex-shrink:0} .fsfn b{font:var(--ds-type-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .fsfn small{font:var(--ds-type-caption);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsfnow{padding-left:var(--sp-3);font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums} .fsfnow.ask{color:var(--ds-status-needs-fg)}
 .fsfl.ax .fsfnow{font:var(--ds-type-caption);color:var(--ds-fg-muted)}
 @media (max-width:760px){ .fslin{min-width:0} .fsl.ax .fsax:nth-child(even),.fsordinal{display:none} .fsfl{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"n w" "t t";padding-bottom:var(--sp-1)} .fsfl>.fsfn{grid-area:n} .fsfl>.fslt{grid-area:t} .fsfl>.fsfnow{grid-area:w} .fsfl.ax .fsfnow{display:none} }  /* narrow: each lane under its name, full width */
@@ -2176,6 +2176,7 @@ function buildProjectPicker({list, only, here = true, onEdit}){
 }
 // project-picker:end
 const ago = fmtAgoHours, dur = fmtDurSecs, short = fmtShort;
+const imeKey = e => e.isComposing || e.keyCode === 229;  // 229: WebKit's Enter that ends an IME composition
 const svgNS = "http://www.w3.org/2000/svg";
 function s(tag, attrs, ...kids){
   const e = document.createElementNS(svgNS, tag);
@@ -2572,7 +2573,7 @@ function searchKey(e){  // Esc clears the search, then leaves the field; Enter o
   if (e.key === "Escape") {
     e.preventDefault(); e.stopPropagation();  // the field's own: never also backs out of a stack or a page
     if (e.target.value) setSearch(""); else e.target.blur();
-  } else if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && searching() && SEARCH.top) {  // 229: WebKit's Enter that ends an IME composition
+  } else if (e.key === "Enter" && !imeKey(e) && searching() && SEARCH.top) {
     e.preventDefault(); ui.view === "fullsend" ? fsSelect(SEARCH.top) : ui.view === "loft" ? openGoal(SEARCH.top) : openPage(SEARCH.top);
   }
 }
@@ -3718,7 +3719,7 @@ function footer(){
   if (ui.snap) {
     kids.push(h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
       title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText),
-      h("button", {class: "rescan" + (ui.rescan ? " on" : ""), title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
+      h("button", {class: "rescan" + (ui.rescan ? " on" : ""), id: "rescan-btn", title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
         onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
     if (se) {
       const lead = se.why ? se.why : ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
@@ -3726,7 +3727,7 @@ function footer(){
         `Scan failed: ${se.msg || "unknown error"}`, se.fix ? h("span", {class: "scanfix"}, ` · ${se.fix}`) : null));
     }
   }
-  if (showParked) kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
+  if (showParked) kids.push(h("button", {class: "rescan", id: "parked-btn", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
   if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
@@ -3734,10 +3735,11 @@ function footer(){
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + stateWord(k)), h("span", {class:"sh"}, " " + (FOOT_SHORT[k] || stateWord(k))))));
   if (um) kids.push(um);
-  const onBug = document.activeElement === bugBtn() && !!bugBtn();
+  const onBug = document.activeElement === bugBtn() && !!bugBtn(), had = f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
   if (um) umRestoreFocus(f, fid);
   if (onBug) bugBtn().focus({preventScroll: true});
+  else if (had) document.getElementById(had)?.focus({preventScroll: true});  // Refresh, parked, Stats
   footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
   umPlace(); bugPlace();
 }
@@ -6460,7 +6462,7 @@ function batchQuestion(st, qs, i, busy){
     h("label", {class: "aother"}, h("kbd", {}, String(os.length + 1)),
       h("input", {id: "aother", type: "text", maxlength: "1000", placeholder: "Something else…", "aria-label": `${qHead(q, i)}: something else`, value: b.other[i] || "", disabled: busy,
         oninput: e => { const was = !!bOther(b, i); b.other[i] = e.target.value; if (!multi && e.target.value.trim()) b.picks[i] = []; if (was !== !!bOther(b, i)) render() },
-        onkeydown: e => { if (e.key === "Enter" && !e.isComposing && !e.metaKey && !e.ctrlKey && bDone(b, i)) { e.preventDefault(); b.step = i + 1; bNext() } }})));
+        onkeydown: e => { if (e.key === "Enter" && !imeKey(e) && !e.metaKey && !e.ctrlKey && bDone(b, i)) { e.preventDefault(); b.step = i + 1; bNext() } }})));
 }
 function batchReview(st, qs, busy){
   const b = bState(st);
@@ -6559,7 +6561,7 @@ function answerBox(p, onPage){
         "aria-label": talking ? "Your message about this question" : opts.length ? "Or write a reply" : "Your reply", title:"Enter sends · Shift+Enter for a new line",
         disabled: locked, oninput: e => { st.draft = e.target.value; if (st.chat) st.chat.at = Date.now(); grow(e.target); document.getElementById("asend").disabled = !st.draft.trim() },
         onkeydown: e => {  // as the input did: Enter sends, Shift+Enter is a new line
-          if (e.key !== "Enter" || e.isComposing || e.shiftKey || e.altKey || e.ctrlKey) return;
+          if (e.key !== "Enter" || imeKey(e) || e.shiftKey || e.altKey || e.ctrlKey) return;
           e.preventDefault(); reply();
         }}, st.draft || ""),
       h("div", {class:"srow"}, h("button", {type:"submit", class:"btn primary", id:"asend", title:"Enter sends · Shift+Enter for a new line", disabled: locked || !String(st.draft || "").trim()}, talking ? "Send" : "Send reply"))),
@@ -7387,7 +7389,7 @@ function outToolbar(){
     h("div", {class:"aoq"}, icon("search", 14),
       h("input", {id:"aout-q", type:"search", placeholder:"Search the log", "aria-label":"Search the log", autocomplete:"off", spellcheck:"false",
         oninput: e => { clearTimeout(outSearch.t); const v = e.currentTarget.value; outSearch.t = setTimeout(() => outSearch(v, true), 120) },
-        onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); outStep(e.shiftKey ? -1 : 1) } }}),
+        onkeydown: e => { if (e.key === "Enter" && !imeKey(e)) { e.preventDefault(); outStep(e.shiftKey ? -1 : 1) } }}),
       h("span", {class:"aoqn", id:"aout-qn"}), h("kbd", {class:"kbd", id:"aout-qk", "aria-hidden":"true"}, "⌘F"),
       h("button", {class:"btn ico sm", id:"aout-qprev", "aria-label":"Previous match", title:"Previous match (⇧Return)", hidden: true, onclick: () => outStep(-1)}, icon("chevron-up", 12)),
       h("button", {class:"btn ico sm", id:"aout-qnext", "aria-label":"Next match", title:"Next match (Return)", hidden: true, onclick: () => outStep(1)}, icon("chevron-down", 12)),
@@ -9441,7 +9443,7 @@ function dqKeys(e){
   if (!ui.dq.open) return;
   const t = e.target, items = dqItems(), it = dqCur(items);
   if (t && t.id === "dq-reply") {  // typing: only Enter and Escape are the queue's
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply && !e.repeat) dqSend(it, t.value) }
+    if (e.key === "Enter" && !e.shiftKey && !imeKey(e)) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply && !e.repeat) dqSend(it, t.value) }
     else if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); ui.dq.reply = false; dqFocus() }
     return;
   }
@@ -9534,7 +9536,7 @@ function goalSheet(name){
   const p = puckOf(name); if (!p || !p.path || document.querySelector(".kdlg")) return;
   const save = () => { const t = ta.value.trim(); if (!t || go.disabled) return; go.disabled = true; go.textContent = "Saving…"; ui.goaling.set(p.path, {name, el: dlg, text: t}); post({cmd: "goal", path: p.path, text: t}) };
   const ta = h("textarea", {class: "ptext", id: "kgoal", spellcheck: "true", "aria-label": `${name}'s goal`, onkeydown: e => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); save() } }}, ui.goalKept.get(p.path) ?? pageGoal(p));
+    if (e.key === "Enter" && !e.shiftKey && !imeKey(e)) { e.preventDefault(); save() } }}, ui.goalKept.get(p.path) ?? pageGoal(p));
   const go = h("button", {type: "button", class: "btn primary", onclick: save}, "Save goal");
   const dlg = kdialog(`Goal · ${name}`, h("div", {class: "kbody"}, ta, h("span", {class: "phelp"}, "Enter saves · Shift+Enter adds a line. “(parked)” or “hold” in it work as on the card.")),
     [h("span", {class: "kerr", id: "kgoal-err", role: "alert"}), h("button", {type: "button", class: "btn", onclick: () => dlg._close()}, "Cancel"), go], {first: "#kgoal"});
