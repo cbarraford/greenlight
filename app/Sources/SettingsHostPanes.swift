@@ -322,10 +322,11 @@ extension SettingsView {
     }
     func addDir() {
         var d = rs.draftDir.trimmingCharacters(in: .whitespaces)
-        if (host.isEmpty || host == "local") && (d == "~" || d.hasPrefix("~/")) { d = NSHomeDirectory() + d.dropFirst() }
+        let here = isLocalHost(host)
+        if here && (d == "~" || d.hasPrefix("~/")) { d = NSHomeDirectory() + d.dropFirst() }
         while d.count > 1 && d.hasSuffix("/") { d.removeLast() }
         guard d.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !d.contains("..") else {
-            rs.projNote = "\(d) isn't a full path (letters, digits and ._-@+/ only)."; return
+            rs.projNote = "\(d) isn't a full path" + (here ? "" : " on \(hostLabel), starting with /") + " (letters, digits and ._-@+/ only)."; return
         }
         let id = rs.proj
         commitProjects { l in if let j = l.firstIndex(where: { pid($0) == id }), !pstrings(l[j], "dirs").contains(d) { l[j]["dirs"] = pstrings(l[j], "dirs") + [d] } }
@@ -372,7 +373,7 @@ extension SettingsView {
                 }
             }
             ruled(HStack(spacing: 10) {
-                TextField("~/src/another-repo", text: $rs.draftDir).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).onSubmit(addDir)
+                TextField(isLocalHost(host) ? "~/src/another-repo" : "/srv/src/another-repo", text: $rs.draftDir).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).onSubmit(addDir)
                     .accessibilityLabel("New folder path")
                 Button("Add folder", action: addDir).disabled(rs.draftDir.trimmingCharacters(in: .whitespaces).isEmpty)
                 if host.isEmpty || host == "local" { Button("Choose folder…", action: chooseDir) }
@@ -381,7 +382,7 @@ extension SettingsView {
         box("Repositories", aside: "\(repos.count) \(repos.count == 1 ? "repo" : "repos")") {
             ForEach(repos, id: \.self) { r in
                 pathRow("branch", r) {
-                    Button("Open") { c.settingsTab = "Repositories"; rs.adding = false; rs.pick(r) }.buttonStyle(.borderless)
+                    Button("Open") { c.settingsTab = "Repositories"; rs.adding = false; rs.open(r) }.buttonStyle(.borderless)
                     xButton("Remove \(r) from this project") { setProject(r, "") }
                 }
             }
@@ -404,7 +405,7 @@ extension SettingsView {
             ForEach(allRepos, id: \.self) { r in
                 let on = !rs.adding && rs.repo == r
                 let hostTag = lookupRepoHost(r, in: rs.repoHosts)?.target == "mac" ? " · Mac" : ""
-                listItem(r, (projectOf(r).map(pname) ?? "No project") + hostTag, on: on, tag: on && rs.source == "yours" ? "yours" : nil) { rs.adding = false; rs.projNote = ""; rs.pick(r) }
+                listItem(r, (projectOf(r).map(pname) ?? "No project") + hostTag, on: on, tag: on && rs.source == "yours" ? "yours" : nil) { rs.adding = false; rs.projNote = ""; rs.open(r) }
             }
             if allRepos.isEmpty && rs.busy { note("Loading…").padding(DS.Space.s12) }
         } detail: {
@@ -418,11 +419,12 @@ extension SettingsView {
             return
         }
         let p = c.settingsRepo.split(separator: "/").map(String.init); if p.isEmpty { return }
+        let kind = p.count > 1 && RulesStore.kinds.contains { $0.0 == p[1] } ? p[1] : nil
         if p.count > 1 {
-            if RulesStore.kinds.contains(where: { $0.0 == p[1] }) { rs.kind = p[1]; rs.rtab = "prompts" }
+            if kind != nil { rs.rtab = "prompts" }
             else if ["stages", "auto", "rules", "prompts", "config"].contains(p[1]) { rs.rtab = p[1] }
         }
-        rs.adding = false; rs.pick(p[0]); c.settingsRepo = ""
+        rs.adding = false; rs.open(p[0], kind: kind); c.settingsRepo = ""
     }
 
     enum AddRepoPlan: Equatable {
@@ -513,7 +515,7 @@ extension SettingsView {
                 if stillCurrent() {
                     let dropped = !assign.isEmpty && !projExists ? "That project no longer exists; the repository was added without a project." : nil
                     if let msg = [note, dropped].compactMap({ $0 }).joined(separator: " ") as String?, !msg.isEmpty { rs.projNote = msg }
-                    rs.adding = false; rs.rtab = "stages"; rs.pick(first)
+                    rs.adding = false; rs.rtab = "stages"; rs.open(first)
                 }
                 actions.refreshTrees()
                 actions.rescan()
@@ -881,7 +883,7 @@ extension SettingsView {
 
     @ViewBuilder var prompts: some View {
         let kindName = RulesStore.kinds.first { $0.0 == rs.kind }?.1 ?? ""
-        let kindBind = Binding(get: { rs.kind }, set: { rs.kind = $0; rs.getPrompt() })
+        let kindBind = Binding(get: { rs.kind }, set: { rs.pickKind($0) })
         let ownBind = Binding(get: { rs.reviewOwn }, set: { rs.reviewOwn = $0; if $0 && rs.review.isEmpty { rs.review = "{default}\n\n" } })
         let ownPicker = Picker("Prompt", selection: ownBind) {
             Text("Your own").tag(true); Text("Default").tag(false)

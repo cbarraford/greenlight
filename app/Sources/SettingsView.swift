@@ -133,7 +133,7 @@ struct SettingsView: View {
     @ObservedObject var telemetry: TelemetryStore
     @ObservedObject var preview = LivePreview.shared
     @ObservedObject var audio = AudioDevices.shared  // the pickers follow devices plugged in or out while Settings is open
-    @StateObject var rs = RulesStore()
+    @StateObject var rs = RulesStore.reopened()
     @FocusState private var searching: Bool
     var actions = SettingsActions()
 
@@ -173,6 +173,7 @@ struct SettingsView: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(bg).ignoresSafeArea()
         .tint(accent)
         .onAppear { rs.load(); rs.projs = actions.savedProjects() }
+        .onDisappear { rs.closed() }
         .onChange(of: settings.settingsTab) {
             rs.projs = actions.savedProjects()
             rs.q = ""
