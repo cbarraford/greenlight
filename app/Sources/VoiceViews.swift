@@ -93,9 +93,9 @@ func transcribe(_ url: URL, engine: String, done: @escaping (String?, String?) -
     default:
         SFSpeechRecognizer.requestAuthorization { status in
             DispatchQueue.main.async {
-                guard status == .authorized, let r = SFSpeechRecognizer(), r.isAvailable else {
-                    return finish(nil, "speech recognition is off: System Settings → Privacy & Security → Speech Recognition")
-                }
+                let made = SFSpeechRecognizer()
+                if let why = appleSpeechProblem(status, made: made != nil, available: made?.isAvailable == true) { return finish(nil, why) }
+                guard let r = made else { return }
                 recognizer = r
                 let req = SFSpeechURLRecognitionRequest(url: url)
                 req.requiresOnDeviceRecognition = r.supportsOnDeviceRecognition
@@ -112,6 +112,13 @@ func transcribe(_ url: URL, engine: String, done: @escaping (String?, String?) -
             }
         }
     }
+}
+
+/// Why Apple's dictation can't start, or nil. Only a refused permission is fixed in Privacy & Security.
+func appleSpeechProblem(_ status: SFSpeechRecognizerAuthorizationStatus, made: Bool, available: Bool) -> String? {
+    guard status == .authorized else { return "speech recognition is off: System Settings → Privacy & Security → Speech Recognition" }
+    guard made else { return "Apple's dictation doesn't know this Mac's language: pick Whisper or OpenAI in Settings → Voice" }
+    return available ? nil : "Apple's dictation isn't available right now: check that you're online, or try again in a moment"
 }
 
 /// "#RRGGBB" from the dashboard's theme; gray if it isn't one.

@@ -2492,7 +2492,7 @@ final class Core: ObservableObject {
     @Published var alwaysInterruptDraft = ""
     func syncDeskDrafts() {
         roundTimesDraft = roundTimes.joined(separator: ", "); roundTimesError = nil  // the saved times again: nothing invalid shows
-        alwaysInterruptDraft = alwaysInterrupt.joined(separator: ", ")
+        alwaysInterruptDraft = alwaysInterrupt.joined(separator: ", "); alwaysInterruptError = nil
     }
     /// Set when the last edit had a time that isn't one (25:00, 9:72): nothing was saved, so a typo never silently turns rounds off.
     @Published var roundTimesError: String?
@@ -2514,7 +2514,16 @@ final class Core: ObservableObject {
             setAutonomy(roundTimesSyncArgs(parsed))
         }
     }
+    /// As roundTimesError: an entry that can't be a ping kind ("ci outage") is named, and nothing is saved, instead of dropping it.
+    @Published var alwaysInterruptError: String?
     func commitAlwaysInterrupt() {
+        let bad = Self.alwaysInterruptEntries(alwaysInterruptDraft).filter { Self.parseAlwaysInterruptCSV($0).isEmpty }
+        guard bad.isEmpty else {
+            let kept = alwaysInterrupt.isEmpty ? "The list stays empty." : "Kept \(alwaysInterrupt.joined(separator: ", "))."
+            alwaysInterruptError = "\(bad.joined(separator: ", ")) \(bad.count == 1 ? "isn’t a ping kind" : "aren’t ping kinds") (like ci-outage, no spaces). \(kept)"
+            return
+        }
+        alwaysInterruptError = nil
         let parsed = Self.parseAlwaysInterruptCSV(alwaysInterruptDraft)
         alwaysInterrupt = parsed
         alwaysInterruptDraft = parsed.joined(separator: ", ")
@@ -2644,12 +2653,13 @@ final class Core: ObservableObject {
     static func parseRoundTimesCSV(_ text: String) -> [String] { parseRoundTimes(roundTimeTokens(text)).map(\.label) }
     static func invalidRoundTimes(_ text: String) -> [String] { roundTimeTokens(text).filter { parseRoundTimes([$0]).isEmpty } }
 
+    static func alwaysInterruptEntries(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0 == "," || $0 == "\n" }).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
     static func parseAlwaysInterruptCSV(_ text: String) -> [String] {
         var seen = Set<String>()
         var out: [String] = []
-        for raw in text.split(whereSeparator: { $0 == "," || $0 == "\n" }) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+        for trimmed in alwaysInterruptEntries(text) {
             let tok = normalizePingKind(trimmed)
             guard tok != "other" || trimmed.lowercased() == "other" else { continue }
             if seen.insert(tok).inserted { out.append(tok) }
