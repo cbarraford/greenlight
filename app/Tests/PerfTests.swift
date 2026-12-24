@@ -393,7 +393,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         try? "Host spaced\n".write(to: spaced.appendingPathComponent("s.conf"), atomically: true, encoding: .utf8)
         try? "Host singled\n".write(to: single.appendingPathComponent("q.conf"), atomically: true, encoding: .utf8)
         try? "Host escaped\n".write(to: dir.appendingPathComponent("a b.conf"), atomically: true, encoding: .utf8)
-        try? "Host hashed\nHost web#1\n".write(to: dir.appendingPathComponent("team#1.conf"), atomically: true, encoding: .utf8)
+        try? "Host hashed\nHost web#1\n".write(to: dir.appendingPathComponent("team#1.conf"), atomically: true, encoding: .utf8)  // web#1 must stay whole and be filtered out, never truncated to "web"
         try? "Host =eqhost\n".write(to: dir.appendingPathComponent("eq.conf"), atomically: true, encoding: .utf8)
         try? "Host teamA1\n".write(to: teamA.appendingPathComponent("one.conf"), atomically: true, encoding: .utf8)
         try? """

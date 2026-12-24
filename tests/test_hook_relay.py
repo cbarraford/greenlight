@@ -6,9 +6,9 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from types import SimpleNamespace
 
 import agent_hook
 import dash
@@ -291,11 +291,11 @@ def test_listen_from_normal_relay_dir_sweeps_home_fallback_folders(monkeypatch):
         unrelated = fb_home / "gl-relay-backups"
         for d in (stale, unrelated):
             d.mkdir(mode=0o700)
-            os.utime(d, (1, 1))
         dead = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         dead.bind(str(stale / "s-1-dead"))
         dead.close()
-        os.utime(stale, (1, 1))
+        for d in (stale, unrelated):
+            os.utime(d, (1, 1))
         monkeypatch.setattr(hook_relay, "directory", lambda: root)
         monkeypatch.setattr(hook_relay, "_fallback_parent", lambda: fb_home)
         sock = hook_relay.listen()
@@ -306,16 +306,24 @@ def test_listen_from_normal_relay_dir_sweeps_home_fallback_folders(monkeypatch):
             hook_relay.close(sock)
 
 
-@pytest.mark.parametrize("when", ["before_lstat", "before_chmod", "before_bind"])
+@pytest.mark.parametrize("when", ["during_mkdir", "before_lstat", "before_chmod", "before_bind"])
 def test_listen_recovers_if_dir_removed_during_setup(monkeypatch, when):
     with tempfile.TemporaryDirectory(prefix="gl-", dir="/tmp") as top:
         root = Path(top).resolve() / "gl-relay-0123456789abcdef"
         root.mkdir(mode=0o700)
         monkeypatch.setattr(hook_relay, "directory", lambda: root)
-        real_mkdir, real_chmod = Path.mkdir, os.chmod
+        real_mkdir, real_is_dir, real_chmod = Path.mkdir, Path.is_dir, os.chmod
         removed = False
 
-        if when == "before_lstat":
+        if when == "during_mkdir":
+            def race_is_dir(self, *a, **kw):
+                nonlocal removed
+                if not removed and self == root:
+                    removed = True
+                    root.rmdir()
+                return real_is_dir(self, *a, **kw)
+            monkeypatch.setattr(Path, "is_dir", race_is_dir)
+        elif when == "before_lstat":
             def race_mkdir(self, *a, **kw):
                 nonlocal removed
                 real_mkdir(self, *a, **kw)

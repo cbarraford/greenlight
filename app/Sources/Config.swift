@@ -336,7 +336,7 @@ private func sshConfigTokens(_ line: Substring) -> [String] {
     for ch in line {
         if escaped { cur.append(ch); inToken = true; escaped = false; continue }
         if let q = quote {
-            if ch == q { quote = nil } else if q == "\"" && ch == "\\" { escaped = true } else { cur.append(ch) }
+            if ch == q { quote = nil } else if ch == "\\" { escaped = true } else { cur.append(ch) }
             continue
         }
         if ch == "#" && !inToken { break }
@@ -382,9 +382,9 @@ func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [Strin
             if up == dir { break }
             dir = up
         }
-        keys[dir] = stamp(dir)  // stamp ancestor before enumerating children
+        if keys[dir] == nil { keys[dir] = stamp(dir) }  // stamp ancestor before enumerating children, keeping earliest stamp
         for pat in chain.reversed() {
-            for m in globMatches(pat) where isDirectory(m) { keys[m] = stamp(m) }
+            for m in globMatches(pat) where keys[m] == nil && isDirectory(m) { keys[m] = stamp(m) }
         }
     }
     func read(_ path: String, depth: Int) {
