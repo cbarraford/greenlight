@@ -1528,6 +1528,39 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     yes = true; safe.open("gizmos")
     check("settings: a repo or prompt switch asks before it drops edits, and Cancel keeps both; no edits, no question",
           clean && stayed && safe.repo == "gizmos" && safe.repoEdits.isEmpty && safe.rules == "Widgets only")
+    // A save's answer comes a moment later: what was typed meanwhile stays, still to be saved, and a switch that wasn't saved goes back
+    var held = [() -> Void](), refuse = false
+    let slow = RulesStore(executor: CfgExec { cmd, _, _, done in
+        let op = cmd.components(separatedBy: "task '").last?.components(separatedBy: "'").first ?? ""
+        let answers = [
+            "lifecycle-get": #"{"stages":[{"key":"ci","req":"ci"}],"options":{"solo":""},"rules":"Old","source":"yours","builtins":{"ci":"CI"}}"#,
+            "lifecycle-set": #"{"stages":[{"key":"ci","req":"ci"}],"options":{"solo":""},"rules":"Sent","source":"yours","builtins":{"ci":"CI"}}"#,
+            "prompt-get": #"{"kind":"review","text":"Old","default":"Def","own":true,"vars":["mr"]}"#,
+            "prompt-set": #"{"kind":"review","text":"Sent","default":"Def","own":true,"vars":["mr"]}"#,
+            "autorun-get": #"{"on":{},"kinds":[{"kind":"ci","when":"fail","gates":["a"]}]}"#,
+            "instructions-get": #"{"text":"Old"}"#, "instructions-set": #"{"text":"Sent"}"#,
+        ]
+        let answer = RPCResult(stdout: refuse ? #"{"error":"host is down"}"# : answers[op] ?? "{}", exitCode: 0)
+        if op.hasSuffix("-set") && op != "prompt-agent-set" { held.append { done(answer) } } else { done(answer) }
+    })
+    slow.targetHost = "devbox.example"
+    slow.loadInstructions(); slow.pick("widgets")
+    func saveAll(typing: String?) {
+        slow.instructions = "Sent"; slow.rules = "Sent"; slow.review = "Sent"
+        slow.saveInstructions(); slow.save(); slow.saveReview()
+        if let typing { slow.instructions = typing; slow.rules = typing; slow.review = typing }
+        let answers = held; held = []; answers.forEach { $0() }
+    }
+    saveAll(typing: "Sent, and more")
+    check("settings: what you type while a save runs stays, and still counts as unsaved",
+          slow.instructions == "Sent, and more" && slow.rules == "Sent, and more" && slow.review == "Sent, and more"
+              && slow.instructionsEdited && slow.repoEdits == ["lifecycle and rules", "prompt"])
+    saveAll(typing: nil)
+    check("settings: a save with nothing typed since leaves nothing unsaved", !slow.instructionsEdited && slow.repoEdits.isEmpty && slow.rules == "Sent")
+    refuse = true; slow.setAuto("ci", 0)
+    let flipped = slow.autoOn["ci"] == 0
+    held.forEach { $0() }
+    check("settings: an auto-run switch that couldn't be saved goes back to off and says why", flipped && slow.autoOn.isEmpty && slow.status == "host is down")
     asked = []; yes = false
     safe.openNote((name: "n2", text: "new")); safe.noteText = "typed"
     safe.newNote(); safe.openNote((name: "n1", text: "hello")); safe.openNote((name: "n2", text: "new")); safe.loadNotes()

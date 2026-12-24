@@ -821,6 +821,7 @@ extension SettingsView {
             }
             if rs.autoKinds.isEmpty { note(rs.busy ? "Loading…" : "No auto-run jobs from \(hostLabel).").padding(DS.Space.s16) }
         }
+        if !rs.status.isEmpty { note(rs.status) }
     }
 
     /// Settings › Repositories › Config: what the repo checks in (.greenlight/config.json over .greenlight.json), key by
