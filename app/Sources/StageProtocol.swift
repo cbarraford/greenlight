@@ -122,6 +122,9 @@ private func _stagedUncached(_ s: String) -> Staged {
                   stageOpen: stageOpen?.isEmpty == false ? stageOpen : nil)
 }
 
+/// Chief's [console: @center]: back up to the Center view. No session, path or workspace name starts with @.
+let centerMark = "@center"
+
 /// The forges Greenlight tracks (greenlight.py's forge_project): the only hosts Chief's [open: …] may send the browser to.
 let forgeHosts: Set<String> = ["github.com", "gitlab.com"]
 /// Chief's [open: URL] (or [open: [!3](URL)]) as a URL the browser may open: http(s) on a forge host (or its www.), no user:password@, no odd port; else nil.

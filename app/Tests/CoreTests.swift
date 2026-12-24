@@ -526,6 +526,19 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let askedDone = carryStdin.contains("has an unsent draft") && carryStdin.contains("is now done")
     carrying?(nextOne)  // done reads like a draft after Esc too: named, not opened
     let namedNext = carrying != nil && askedDone && consoled.count == shownDone && mainC.msgs.last?.text == "Next: ws-b, not opened: you may still be typing in ws-wait's terminal." && mainC.pointed?.name == "ws-b"
+    // the last one done: back up to Center, which a finished agent doesn't hold, but keys since their answer do
+    let upNow = #"{"e":"done","ok":true,"text":"That was the last.\n[console: @center]"}"#
+    carrying = nil
+    snap("waiting"); mainC.send("[point] guard, up")
+    mainC.keyAt = Date(timeIntervalSinceNow: -9); mainC.pointed?.typed = mainC.keyAt
+    snap("done"); carrying?(upNow)
+    let wentUp = carrying != nil && carryStdin.contains("[console: @center]") && consoled.last == centerMark && mainC.pointed == nil
+    carrying = nil
+    snap("waiting"); mainC.send("[point] guard, up, typing"); mainC.typed(in: "/w/ws-wait"); snap("working"); mainC.typed(in: "/w/ws-wait")
+    let shownUp = consoled.count
+    carrying?(upNow)
+    let stayedDown = carrying != nil && consoled.count == shownUp && mainC.msgs.last?.text.hasPrefix("Next: the Center view, not opened") == true
+    check("core: Chief's [console: @center] goes up after the last agent, not while you type", wentUp && stayedDown)
     sshOverride = plain
     check("core: [console:] on a waiting agent carries on once the user answers it there (not on its own, another worktree, or after a newer message), once, held while speaking or a turn runs: "
           + "\(notWaiting) \(armed) \(noClaim) \(typedWaiting) \(fired) \(once) \(newerDrops) \(submitDrops) \(submitNoFire) \(staleNoArm) \(commandKeeps) \(spokenDrops) \(armedThere) \(carriedThere) \(heldSpeaking) \(heldLines) \(afterSpeaking) \(liveHeld) \(liveLetGo) \(watching) \(heldTurn) \(afterTurn) \(keptKeys) \(openedNext) \(namedNext)",
