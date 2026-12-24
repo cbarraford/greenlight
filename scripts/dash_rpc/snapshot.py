@@ -1011,14 +1011,19 @@ def scan_error(scanned: Any, scan_started: Any = None) -> dict[str, Any] | None:
     return {k: str(e.get(k) or "") for k in ("msg", "fix")} | {"ts": ts}
 
 
+_last_usage: list[Any] = []  # a failed read shows these, so the meters and their open popover stay
+
+
 def usage_now(since: Any = 0, *, source: DashDataSource | None = None) -> list[Any]:
     import usage  # noqa: PLC0415
 
+    global _last_usage
     try:
-        return usage.current(since=since if isinstance(since, int | float) else 0)
+        _last_usage = usage.current(since=since if isinstance(since, int | float) else 0)
+        return _last_usage
     except Exception as e:
         resolve("oops", oops, source=source)(["usage"], e)
-        return []
+        return _last_usage
 
 
 def host_metrics_now(*, source: DashDataSource | None = None) -> dict[str, Any] | None:

@@ -895,3 +895,19 @@ def test_tree_new_replies_name_their_branch(monkeypatch, capsys):
         out = json.loads(capsys.readouterr().out)
         assert (out["op"], out["path"], out["name"]) == ("new", "/v/widgets", name)
     assert out["error"] == "no room"
+
+
+def test_a_failed_usage_read_keeps_the_last_meters(monkeypatch):
+    import usage
+    from dash_rpc import snapshot as snap_mod
+
+    monkeypatch.setattr(snap_mod, "_last_usage", [])
+    monkeypatch.setattr(usage, "current", lambda since=0: [{"id": "claude"}])
+    src = DashDataSource(oops=lambda *a: None)
+    assert snap_mod.usage_now(source=src) == [{"id": "claude"}]
+
+    def broken(since=0):
+        raise OSError("no")
+
+    monkeypatch.setattr(usage, "current", broken)
+    assert snap_mod.usage_now(source=src) == [{"id": "claude"}]

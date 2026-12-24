@@ -7253,6 +7253,23 @@ const EXTRAS = {name: "plan-b", usage: {in_tokens: 1820400, out_tokens: 41200, c
   files: {mode: "branch", base: "main", files: [["scripts/queue.py", "3", "1"], ["tests/{old_test.py => new_test.py}", "2", "0"], ["logo.png", "-", "-"]], status: ["M", "R", "A"], cut: false,
     patch: "diff --git a/scripts/queue.py b/scripts/queue.py\nindex 1..2\n--- a/scripts/queue.py\n+++ b/scripts/queue.py\n@@ -1,3 +1,5 @@\n keep\n-old\n+new\n+newer\n+newest\ndiff --git a/tests/new_test.py b/tests/new_test.py\nnew file\n@@ -0,0 +1,2 @@\n+a\n+b\n"}};
 
+test("footer: a new scan time keeps the focus on Refresh and Stats; an Enter that ends an IME word doesn't send the answer or the goal", async page => {
+  for (const id of ["rescan-btn", "stats-btn"]) {
+    await page.focus("#" + id);
+    await page.evaluate(s => mc.update(s), {...SNAP, ts: Date.now() / 1000, scanned: Date.now() / 1000 - (id === "stats-btn" ? 300 : 120)});
+    assert.equal(await page.evaluate(() => document.activeElement.id), id);
+  }
+  const ime = sel => page.$eval(sel, e => { e.focus(); const k = new KeyboardEvent("keydown", {key: "Enter", bubbles: true, cancelable: true}); Object.defineProperty(k, "keyCode", {get: () => 229}); e.dispatchEvent(k) });
+  await page.evaluate(() => openAnswer("plan-a"));
+  await page.fill("#areply", "にほ");
+  await page.evaluate(() => { window.__posts.length = 0 }); await ime("#areply");
+  assert.equal(await page.inputValue("#areply"), "にほ");
+  await page.evaluate(() => goalSheet("plan-b"));
+  await page.fill("#kgoal", "にほ"); await ime("#kgoal");
+  assert.equal(await page.inputValue("#kgoal"), "にほ", "the sheet stays open");
+  assert.deepEqual((await page.evaluate(() => window.__posts)).filter(m => ["goal", "answer", "send", "reply"].includes(m.cmd)), []);
+});
+
 test("All output labels unavailable and partial totals", async page => {
   await page.click(".acard[data-name=plan-b] button.aline");
   const usage = {missing: 1, breakdown: [{harness: "agy", in_tokens: null}]};
