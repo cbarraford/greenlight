@@ -1594,3 +1594,29 @@ def test_cleanup_seed_safety_fallbacks(gl_home, monkeypatch):
     cleanup.clear_caches()
     assert _evaluate(world2, {"path": "/w/just-merged", "branch": "refs/heads/just-merged"}, _gh_repo()) == ("keep", "MR #22 is open")
     assert any(c[0] == "gh" for c in world2.calls)
+
+
+def test_a_reused_name_or_a_strangers_fork_never_deletes_the_workspace(gl_home, tmp_path, monkeypatch):
+    """An MR/PR found only by the branch's name counts when this checkout's branch is its work: not one merged before the
+    branch was made, nor a stranger's from their fork. A number the workspace names itself is always kept."""
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "octo")
+    monkeypatch.setattr(cleanup.greenlight, "gh", lambda *_a: [[]])  # the PR's commits: none known
+    wt, who = str(tmp_path / "wt"), ["-c", "user.name=tester", "-c", "user.email=tester"]
+    for a in (["init", "-q", "-b", "main", wt], ["-C", wt, *who, "commit", "-q", "--allow-empty", "-m", "base"],
+              ["-C", wt, "update-ref", "refs/remotes/origin/develop", "HEAD"], ["-C", wt, "checkout", "-q", "-b", "docs"]):
+        subprocess.run(["git", *a], check=True, capture_output=True)
+    tip = cleanup.git(wt, "rev-parse", "HEAD")
+    pr = {"label": "#7", "iid": 7, "sha": "old", "state": "merged", "merged_at": None, "target": "develop", "ended_at": None, "strangers": False}
+    rp = _repo()
+    rp.host = "github.com"
+
+    def verdict(m, **more):
+        rp.mrs = lambda branch, iids=(): [m]
+        return cleanup.evaluate({"id": wt, "path": wt, "branch": "refs/heads/docs", **more}, rp, set())[1]
+
+    old, later = 1_000, 32_503_680_000_000
+    assert "#7" not in verdict({**pr, "ended_at": old})
+    assert "#7" in verdict({**pr, "ended_at": later})
+    assert "#7" not in verdict({**pr, "ended_at": later, "strangers": True})
+    assert "#7" in verdict({**pr, "sha": tip, "state": "open", "strangers": True})  # its head is checked out here
+    assert "#7" in verdict({**pr, "ended_at": old}, linkedPR=7)

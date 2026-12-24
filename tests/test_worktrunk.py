@@ -223,3 +223,19 @@ def test_real_worktrunk_end_to_end(tmp_path, monkeypatch):
     assert reattached and (tmp_path / reattached).is_dir()
     worktrunk.remove(str(repo), reattached)
     assert not (tmp_path / reattached).exists()
+
+
+def test_git_fallback_doesnt_track_the_base(tmp_path, monkeypatch):
+    """Without wt, a branch cut from origin/develop doesn't push to develop (its open PR would pass for this branch's own)."""
+    def missing(*a, **k):
+        raise worktrunk._WtMissing("wt")
+
+    repo, dest = tmp_path / "repo", tmp_path / "docs"
+    for a in (["init", "-q", "-b", "main", str(repo)],
+              ["-C", str(repo), "-c", "user.name=tester", "-c", "user.email=tester", "commit", "-q", "--allow-empty", "-m", "base"],
+              ["-C", str(repo), "remote", "add", "origin", str(repo)], ["-C", str(repo), "update-ref", "refs/remotes/origin/develop", "HEAD"]):
+        subprocess.run(["git", *a], check=True, capture_output=True)
+    monkeypatch.setattr(worktrunk, "run", missing)
+    monkeypatch.setattr(worktrunk, "_git_wt_dest", lambda _repo, _branch: str(dest))
+    assert worktrunk.create(str(repo), "docs", "origin/develop") == str(dest)
+    assert subprocess.run(["git", "-C", str(repo), "config", "branch.docs.merge"], capture_output=True, text=True, check=False).stdout == ""

@@ -135,7 +135,7 @@ def create(repo, branch, base=None):
         return _switch_path(repo, branch, run(repo, *args))
     except _WtMissing:
         dest = _git_wt_dest(repo, branch)
-        git_args = ["add", "-b", branch, dest]
+        git_args = ["add", "--no-track", "-b", branch, dest]  # as wt: the base isn't where it pushes
         if base is not None:
             git_args.append(base)
         _git_worktree(repo, *git_args)

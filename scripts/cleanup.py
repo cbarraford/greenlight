@@ -223,9 +223,11 @@ class Repo:
                     elif not ap.get("user_can_approve", True) and m["source_branch"] != branch:
                         state = "not mine to approve"  # review checkout, my commits are in it: nothing left for me
                 out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha"),
-                                 "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch")}
+                                 "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch"),
+                                 "ended_at": _ms(m.get("merged_at") or m.get("closed_at")),
+                                 "strangers": greenlight.strangers_fork(m)}
             return sorted(out.values(), key=lambda m: -m["iid"])
-        fields = "number,state,headRefOid,headRefName,author,latestReviews,mergedAt,baseRefName"
+        fields = "number,state,headRefOid,headRefName,author,latestReviews,mergedAt,closedAt,isCrossRepository,baseRefName"
         repo_ref = self._gh_repo()
         ps = [json.loads(run(["gh", "pr", "view", str(n), "-R", repo_ref, "--json", fields]).stdout) for n in iids]
         if branch:
@@ -240,7 +242,9 @@ class Repo:
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
-                             "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"), "state":
+                             "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
+                             "ended_at": _ms(p.get("mergedAt") or p.get("closedAt")),
+                             "strangers": greenlight.strangers_fork(p), "state":
                              "approved by me" if p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                              and any((r.get("author") or {}).get("login") == me and r.get("state") == "APPROVED" for r in p["latestReviews"])
                              else p["state"].lower()} for p in reversed(ps)}
@@ -775,6 +779,15 @@ def _evaluate_removable(wt, repo, path, busy, mrs, reason):
     return "candidate", reason + DRAFT_NOTE if draft else reason
 
 
+def _is_ours(repo, path, branch, m):
+    """An MR/PR found only by the branch's name is this workspace's (greenlight.RowScanner.is_ours): an older one whose name
+    was reused, or a stranger's from a fork, never deletes it."""
+    if m.get("strangers") and not greenlight.holds_tip({"path": path, "branch": branch, "forge": repo.forge,
+                                                        "project": repo.project, "_base_branch": repo.default}, m):
+        return False
+    return m["state"] == "open" or not greenlight.born_after(path, branch, m.get("ended_at"), repo.default)
+
+
 def evaluate(wt, repo, busy, *, allow_seed=True):
     """-> (verdict, reason) with verdict in candidate / keep / skip."""
     path, branch = wt["path"], (wt.get("branch") or "").removeprefix("refs/heads/")
@@ -782,7 +795,7 @@ def evaluate(wt, repo, busy, *, allow_seed=True):
         return early
     remote_name = branch and git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
     pushed_as_self = bool(branch) and remote_name == branch
-    lookup = remote_name if remote_name and remote_name != repo.default else branch
+    lookup = remote_name if remote_name and remote_name not in (repo.default, *greenlight.BASE_NAMES) else branch
     tip = wt.get("_tip") or git(path, "rev-parse", "HEAD")
 
     iids = mr_numbers(wt, branch, repo)
@@ -791,7 +804,7 @@ def evaluate(wt, repo, busy, *, allow_seed=True):
         mrs = seeded
     else:
         try:
-            mrs = repo.mrs(lookup or None, iids)
+            mrs = [m for m in repo.mrs(lookup or None, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
         except Exception as e:
             return "skip", f"MR lookup failed: {e}"
 
