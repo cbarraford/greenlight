@@ -7,7 +7,7 @@
     diag.py bundle [--since 7d] [--out F|-]                 a bug-report bundle (summary, errors, recent events), re-checked for leaks
     diag.py report --title T [--body-file F|-] [--execute]  preview the GitHub issue for a bug; --execute files it (gh)
     diag.py bug                                             the app's error reports: JSON on stdin, status | file | skip (error_reports.py)
-    diag.py doctor                                          setup checks: forge auth, agent CLIs, disk, the automations timer
+    diag.py doctor                                          setup checks, each failure with its fix: forge auth, agent CLIs and sign-in, disk, the automations timer
     diag.py doctor --quick                                  the same without network checks (update.py's smoke test)
     diag.py version                                         {version, schema, compat, protocol}: the app checks it matches
     diag.py bench [--since 30d] [--json]                    the outcome scorecard per harness, model, step and repo, decision outcome rates (bench.py)
@@ -589,6 +589,78 @@ def _cli(name):
     return bool(p) and (_is_exec(p) if os.sep in p else bool(shutil.which(p)))
 
 
+def _agent_state(name, quick=False):
+    """ready, signed_out or missing for one agent CLI; unchecked when greenlight can't tell if that CLI is signed in.
+    quick runs no commands: installed is ready."""
+    if not _cli(name):
+        return "missing"
+    if quick:
+        return "ready"
+    try:
+        import harness  # noqa: PLC0415 - lazy: diag.py runs alone too
+        import subscriptions  # noqa: PLC0415
+        if name not in harness.LOGIN_CHECKED:
+            return "unchecked"
+        subs = [sub["id"] for sub in subscriptions.for_harness(name)]
+        return "ready" if any(harness.unavailable(name, sub) is None for sub in subs) else "signed_out"
+    except Exception:  # noqa: BLE001 - an incomplete install or a bad config.json never stops the other checks
+        return "unchecked"
+
+
+def _doctor_agents(add, agents, quick=False):
+    """The configured agents, or whichever are installed: at least one has to be signed in. quick: installed is enough."""
+    configured = isinstance(agents, list) and bool(agents)
+    states = {a: _agent_state(a, quick) for a in _AGENT_CLIS if not configured or a in agents}
+    if configured:
+        for a, st in states.items():
+            add(f"agent_{a}", st in ("ready", "unchecked"), state=None if st == "ready" else st)
+        return
+    found = {a: st for a, st in states.items() if st != "missing"}
+    usable = [st for st in found.values() if st != "signed_out"]
+    add("agent_cli", bool(usable), n=len(found),
+        state="missing" if not found else "signed_out" if not usable else None if "ready" in usable else "unchecked")
+    for a, st in found.items():
+        if st == "signed_out":  # only a note: another agent may do, and agent_cli fails when none does
+            add(f"agent_{a}", None, state=st)
+
+
+_LOGIN = {"claude": "claude auth login", "codex": "codex login", "agy": "agy"}
+_FIX = {  # what to run or do about a failed setup check; fixed text only, never anything read from this machine
+    "gh_auth": "gh auth login",
+    "glab_auth": "glab auth login (not needed if you don't use GitLab)",
+    "python": "install Python 3.12 or newer (macOS: brew install python)",
+    "config_json": "fix the JSON in ~/.greenlight/config.json, or move the file aside to start from the defaults",
+    "agent_cli": "install a coding agent (claude, codex, agy, opencode, pi or gemini) and run it once to sign in",
+    "disk": "free up some disk space",
+    "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
+    "auto_timer": "python3 scripts/auto.py install",
+    "tmux": "install tmux (macOS: brew install tmux)",
+    "git": "install git (macOS: xcode-select --install)",
+    "worktrunk": "install Worktrunk (macOS: brew install worktrunk; others: https://worktrunk.dev)",
+}
+
+
+def with_fixes(d):
+    """doctor()'s result for a person: each check that needs something says what. Only the command prints it: a bundle
+    carries doctor()'s tokens and nothing else."""
+    out = []
+    for c in d["checks"]:
+        name, agent = c["check"], c["check"].removeprefix("agent_")
+        failed = c.get("ok") is False  # a note has no ok: clean() drops a None
+        fix = _FIX.get(name) if failed else None
+        if fix and name in ("gh_auth", "glab_auth") and c.get("msg_class") != "auth":  # offline, a timeout: signing in won't help
+            fix = f"run {name.removesuffix('_auth')} auth status to see what's wrong"
+        if name == "agent_cli" and c.get("state") == "signed_out":
+            fix = "sign in to one: " + " or ".join(_LOGIN[a] for a in _LOGIN if any(
+                x["check"] == f"agent_{a}" for x in d["checks"]))
+        elif agent in _AGENT_CLIS and c.get("state") == "signed_out":
+            fix = _LOGIN.get(agent)
+        elif agent in _AGENT_CLIS and failed:
+            fix = f"install {agent}, or take it out of \"agents\" in ~/.greenlight/config.json"
+        out.append({**c, "fix": fix} if fix else c)
+    return {**d, "checks": out}
+
+
 def _doctor_ade(add):
     try:
         import ade
@@ -654,7 +726,7 @@ def doctor(quick=False):
             continue
         try:
             with span("cmd", tool=tool, sub="auth") as d:
-                p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+                p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)  # a signed-out glab can take 30 s
                 cls = classify(p.stderr + p.stdout) if p.returncode else None
                 d.update(rc=p.returncode, msg_class=cls, ok=p.returncode == 0)
             add(f"{tool}_auth", p.returncode == 0, rc=p.returncode, msg_class=cls)
@@ -674,14 +746,7 @@ def doctor(quick=False):
                 add("config_json", False, state="invalid")
         except (OSError, ValueError):
             add("config_json", False, state="invalid")
-    agents = cfg_raw.get("agents")
-    if isinstance(agents, list) and agents:
-        for a in agents:
-            if a in _AGENT_CLIS:
-                add(f"agent_{a}", _cli(a))
-    else:
-        found = [a for a in _AGENT_CLIS if _cli(a)]
-        add("agent_cli", bool(found), n=len(found))
+    _doctor_agents(add, cfg_raw.get("agents"), quick)
     s1 = cfg_raw.get("system_one")
     s1_prov = s1 if isinstance(s1, str) else s1.get("provider", "local") if isinstance(s1, dict) else "local"
     aud_raw = cfg_raw.get("audit")
@@ -1320,7 +1385,7 @@ def main(argv=None):
             out = bench.compute(since(a.since))
         print(json.dumps(out) if a.json else json.dumps(out, indent=1))
     elif a.cmd == "doctor":
-        d = doctor(a.quick)
+        d = with_fixes(doctor(a.quick))
         print(json.dumps(d, indent=1))
         sys.exit(0 if d["ok"] else 1)
     elif a.cmd == "bundle":

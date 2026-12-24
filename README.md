@@ -65,7 +65,7 @@ Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before swit
 ```bash
 git clone https://github.com/cbarraford/greenlight ~/.claude/skills/greenlight   # Claude Code's personal-skill path
 cd ~/.claude/skills/greenlight
-python3 scripts/diag.py doctor         # checks glab/gh auth, agent CLIs and the rest of the setup
+python3 scripts/diag.py doctor         # checks glab/gh and agent sign-in and the rest of the setup; each failure says how to fix it
 python3 scripts/greenlight.py repos add /path/to/your/repo   # register your first repo
 python3 scripts/decide.py config --provider haiku            # enable model-backed semantic audit (or set audit.require_model=false)
 python3 scripts/greenlight.py report   # first scan: writes ~/.greenlight/report.html
