@@ -99,11 +99,20 @@ for err, sends in (("GraphQL: API rate limit already exceeded for user ID 1.", 1
     assert info["class"] == "rate_limit" and "an hour" in info["fix"], info
 greenlight._backoff["spent"] = 0.0
 
-# who am I: gitlab.com answers 429 to a glab nobody signed in, so it isn't waited out, and gh's name isn't kept in its place
-with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="glab: HTTP 429"), proc(0, out='{"login": "octo"}')]) as ran, \
-        mock.patch.object(greenlight.time, "sleep") as slept:
-    assert greenlight.whoami() == "octo"
-assert ran.call_count == 2 and not slept.called and not (STATE / "me.json").exists()
+# who am I: gitlab.com answers 429 to a glab nobody signed in, so it isn't waited out; gh's name stands in for ME_RETRY, then
+# glab is asked again and its name is kept for good
+_glab_429, _now = proc(1, err="glab: HTTP 429"), greenlight.time.time()
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[
+        _glab_429, proc(0, out='{"login": "octo"}'), proc(0, out='{"username": "octo-gl"}')]) as ran, \
+        mock.patch.object(greenlight.time, "sleep") as slept, mock.patch.object(greenlight.time, "time", return_value=_now) as clock:
+    assert greenlight.whoami() == "octo" and ran.call_count == 2 and not slept.called
+    clock.return_value = _now + greenlight.ME_RETRY - 1
+    assert greenlight.whoami() == "octo" and ran.call_count == 2, "asked once, not in every process"
+    clock.return_value = _now + greenlight.ME_RETRY + 1
+    assert greenlight.whoami() == "octo-gl" and ran.call_count == 3
+    clock.return_value = _now + 10 * greenlight.ME_RETRY
+    assert greenlight.whoami() == "octo-gl" and ran.call_count == 3
+(STATE / "me.json").unlink()
 
 # not a forge, not retried on a 429 unless the caller asked for tries; a 5xx with tries=1 isn't retried either
 with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="429")) as ran, mock.patch.object(greenlight.time, "sleep"), \

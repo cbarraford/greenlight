@@ -266,13 +266,18 @@ def _ensure_state_dir():
         os.chmod(STATE, 0o700)
 
 
+ME_RETRY = 600  # seconds gh's name stands in for a rate-limited glab's
+
+
 def whoami():
     """Your forge username: me.json, else glab's user, else gh's (cached). "" when neither answers.
     A 429 isn't waited out: gitlab.com limits signed-out calls per address, so a glab nobody signed in would hold every
-    script up for minutes. The answer isn't kept then: it may be gh's name for someone glab knows under another."""
+    script up for minutes. gh's answer is kept only ME_RETRY then: glab may know you under another name."""
     f = STATE / "me.json"
     try:
-        return json.loads(f.read_text())["me"]
+        kept = json.loads(f.read_text())
+        if time.time() < kept.get("until", float("inf")):
+            return kept["me"]
     except (OSError, ValueError, KeyError):
         pass
     bins.ensure_path()  # ssh/launchd/systemd PATHs lack ~/.local/bin's glab/gh
@@ -283,11 +288,9 @@ def whoami():
         except Exception as e:  # noqa: BLE001 - not installed or not logged in: try the next
             limited = limited or getattr(e, "_gl_class", "") == "rate_limit"
             continue
-        if limited:
-            return me
         _ensure_state_dir()
         from _gl import state_io  # noqa: PLC0415
-        state_io.write_json_atomic(f, {"me": me})
+        state_io.write_json_atomic(f, {"me": me, **({"until": time.time() + ME_RETRY} if limited else {})})
         return me
     return ""
 
