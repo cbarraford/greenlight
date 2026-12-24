@@ -535,4 +535,9 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(lockedStore.reloadVault())
         #expect(lockedStore.vaultError == nil && lockedStore.hosts.count == 1)
     }
+    @Test func aRuleAcrossTheTerminalFitsThePhone() {
+        #expect(Terminal.rule(String(repeating: "─", count: 120)).count == 20)
+        #expect(Terminal.rule("--- a/file.txt with a long name ---") == "--- a/file.txt with a long name ---")
+        #expect(Terminal.rule("────") == "────")
+    }
 }

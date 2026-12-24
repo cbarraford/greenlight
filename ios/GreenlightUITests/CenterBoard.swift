@@ -157,6 +157,16 @@ import XCTest
         shot("center-broken")
     }
 
+    func testABoardThatNeverLoadedSaysNothingAboutAgents() throws {
+        try host("board", ["name": "broken"])
+        launch()
+        try pair()
+        app.tabBars.buttons["Center"].tap()
+        see(text("The board on studio didn't load"))
+        XCTAssertFalse(text("No agent is working").exists)
+        shot("center-never")
+    }
+
     func testTheCenterReadsWell() throws {
         try center()
         var found: [String] = []

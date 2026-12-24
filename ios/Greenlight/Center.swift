@@ -43,7 +43,8 @@ struct Center: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: DS.Space.s2) {
                     Text("Center").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
-                    if !store.hosts.isEmpty, !store.loadingBoard { Text(working(spots)).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
+                    if store.hosts.contains(where: { $0.boardPage.page != nil }), !store.loadingBoard {  // no board, no claim about agents
+                        Text(working(spots)).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
                 }
                 Spacer()
                 if !size.isAccessibilitySize, !spots.isEmpty {

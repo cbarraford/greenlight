@@ -67,7 +67,8 @@ struct Loft: View {
         if store.offline { return store.hosts.count == 1 ? "Can't reach your host" : "Can't reach your hosts" }
         if n > 0 { return Question.count(n) }
         if store.loading, store.hosts.contains(where: { $0.updated == nil }) { return "Checking your hosts" }
-        if store.hosts.contains(where: { $0.trouble != nil }) { return "No questions that it knows of" }
+        if store.hosts.allSatisfy({ $0.trouble == .unpaired }) { return store.hosts.count == 1 ? "Pair your host again" : "Pair your hosts again" }
+        if store.hosts.contains(where: { $0.trouble != nil }) { return store.hosts.contains { $0.trouble == nil } ? "No questions from the rest" : "Can't read your host\(store.hosts.count == 1 ? "" : "s")" }
         let move = store.goals.count { $0.kind == .move }, off = store.goals.count { $0.kind == .off }
         if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
         if off > 0 { return off == 1 ? "One goal off track" : "\(off) goals off track" }
