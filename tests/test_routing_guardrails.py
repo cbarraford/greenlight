@@ -1376,7 +1376,8 @@ def test_missing_and_signed_out_fallback_across_workflows(stock_agents, monkeypa
     assert [e["harness"] for e in json.loads(capsys.readouterr().out)] == ["agy"]
     (stock_agents / ".gemini/antigravity-cli/antigravity-oauth-token").write_text("{}")
     assert bughunt_quality.pick_cross_model_reviewer("codex") == ("none", False)
-    assert "agy (auth)" in orchestrate.dispatch(row("ws"), ws_state.load("ws"))[1]
+    assert orchestrate.dispatch(row("ws"), ws_state.load("ws"))[1] == (
+        "rejected: No agent can start. codex, agy: not signed in (run it once in a terminal on that machine)")
 
 
 def test_explicit_config_and_scoped_review_quota(stock_agents, capsys):
