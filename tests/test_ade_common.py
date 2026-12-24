@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import ade_basement  # noqa: E402
 import ade_common  # noqa: E402
+import agent_sessions  # noqa: E402
 import cleanup  # noqa: E402
 import dash  # noqa: E402
 import greenlight  # noqa: E402
@@ -320,6 +321,25 @@ def test_review_findings():
     assert ade_common.prompt_ask(claude_edit)["cmd"] == ""
     # opencode's bare ┃ composer under a numbered list ending in a question: an idle reply, not a prompt
     assert ade_common.prompt_ask(["Do you want to proceed with the refactor?", "1. Yes", "2. No", "┃"]) is None
+
+
+def test_claudes_folder_for_a_long_path_or_an_emoji_is_the_one_claude_makes(tmp_path, monkeypatch):
+    long = "/private/tmp/gl-folder-name/" + "fix-\U0001f680" * 18 + "/" + "b" * 90
+    made = "-private-tmp-gl-folder-name-" + "fix---" * 18 + "-" + "b" * 63 + "-j8yoxd"  # what 2.1.358 named it
+    assert ade_common.project_folder(long) == made
+    assert ade_common.project_folder("/w/fix-\U0001f680-\u00dcber.x") == "-w-fix-----ber-x"
+    assert ade_common.project_folder("/w/plain_1") == "-w-plain-1"
+    assert ade_common.project_folder("/" + "a" * 199) == "-" + "a" * 199
+    for platform, short in (("darwin", "-w-caf-"), ("linux", "-w-cafe-")):  # é as two characters: Claude composes it on a Mac only
+        monkeypatch.setattr(sys, "platform", platform)
+        assert ade_common.project_folder("/w/cafe\u0301") == short
+        composed = ade_common.project_folder(long + "/caf\u00e9")
+        assert (ade_common.project_folder(long + "/cafe\u0301") == composed) is (platform == "darwin")
+    transcript = tmp_path / "projects" / made / "s1.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("{}\n")
+    assert ade_common.claude_transcripts(long, str(tmp_path)) == [transcript]
+    assert agent_sessions._claude_latest_session(long, 0, tmp_path / "projects")[1] == "s1"
 
 
 def test_basement_state_never_done_on_a_prompt():

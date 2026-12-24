@@ -37,6 +37,7 @@ from harnesses.claude import (
     claude_setup as claude_setup,
     claude_turns as _claude_turns,
     on_screen as on_screen,
+    project_folder as project_folder,
 )
 from harnesses.codex import (
     CODEX_HINT_RE as CODEX_HINT_RE,
@@ -559,7 +560,7 @@ def claude_transcripts(path, login=None):
     """The Claude transcripts of sessions in path: every login's, only one's (its directory), or none's ("")."""
     if login == "":
         return []
-    folder = re.sub(r"[^A-Za-z0-9]", "-", path)
+    folder = project_folder(path)
     return [f for root in ([Path(login) / "projects"] if login else claude_projects()) for f in (root / folder).glob("*.jsonl")]
 
 

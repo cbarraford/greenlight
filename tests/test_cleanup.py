@@ -781,6 +781,19 @@ def test_last_turn_reads_every_transcript_shape(gl_home, tmp_path, monkeypatch):
     assert cleanup._turn_ms(agy) == 7000 * 1000  # agy's own stamp, not the mtime
 
 
+def test_last_turn_reads_subagents_of_a_long_path(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    # the folder Claude Code 2.1.358 made for this path
+    ws = "/private/tmp/gl-folder-name/" + "fix-\U0001f680" * 18 + "/" + "b" * 90
+    proj = tmp_path / ".claude/projects" / ("-private-tmp-gl-folder-name-" + "fix---" * 18 + "-" + "b" * 63 + "-j8yoxd")
+    (proj / "s1/subagents").mkdir(parents=True)
+    (proj / "s1.jsonl").write_text(json.dumps({"type": "user", "timestamp": _iso(5000)}) + "\n")
+    assert cleanup.last_turn_ms(ws) == 5000 * 1000
+    (proj / "s1/subagents/agent-a.jsonl").write_text(json.dumps({"timestamp": _iso(6000)}) + "\n")
+    assert cleanup.last_turn_ms(ws) == 6000 * 1000
+
+
 def test_idle_since_reads_signed_head_moves(gl_home, tmp_path, monkeypatch):
     # log.showSignature prints "No signature" on stdout ahead of the reflog selector for a signed commit
     monkeypatch.setenv("HOME", str(tmp_path))
