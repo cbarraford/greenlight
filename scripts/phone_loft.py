@@ -14,6 +14,7 @@ from typing import Any
 
 import decisions
 import fullsend
+import greenlight
 from dash_rpc.snapshot import snapshot
 
 KINDS = ("needs", "off", "move", "track", "quiet", "done")  # most urgent first
@@ -150,18 +151,25 @@ def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | Non
             "confidence": fullsend.confidence_info()["zone"], "scanned": snap.get("scanned") or None}
 
 
-_lock = threading.Lock()
+_lock = threading.Lock()  # held while a snapshot is built
 _last: tuple[float, dict[str, Any]] = (0, {})
 
 
 def board() -> dict[str, Any]:
-    """The board's snapshot, at most FRESH_SECS old. It reads the worktrees and their terminals, so requests take turns."""
+    """The board's snapshot, FRESH_SECS old, or older while the next one is built: it reads the worktrees and their terminals, which can
+    take many seconds, and only one request does that. The very first ones wait for it."""
     global _last  # noqa: PLW0603
-    with _lock:
+    if not _lock.acquire(blocking=not _last[1]):
+        return _last[1]
+    try:
         if not _last[1] or time.monotonic() - _last[0] > FRESH_SECS:
+            if not (greenlight.STATE / "last.json").exists():  # a host that has never scanned: nothing on its board, which is no error
+                return {"pucks": []}
             snap = snapshot()
             _last = (time.monotonic(), snap)
         return _last[1]
+    finally:
+        _lock.release()
 
 
 def current() -> dict[str, Any]:

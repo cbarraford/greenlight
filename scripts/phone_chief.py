@@ -161,6 +161,15 @@ def thread() -> dict[str, Any]:
         return {"messages": [_shown(m) for m in doc["messages"]]}
 
 
+def waiting() -> str | None:
+    """The message whose reply waits for you to allow something, if one does."""
+    if not (folder() / "thread.json").exists():  # looked at every few seconds, also on a host nobody chats with
+        return None
+    with _thread() as doc:
+        m = doc["messages"][-1] if doc["messages"] else {}
+        return str(m["id"]) if not m.get("decided") and any(not i["held"] for i in (m.get("reply") or {}).get("approvals") or []) else None
+
+
 def wait(tid: str, after: int, stopped: threading.Event, secs: float = 20) -> dict[str, Any] | None:
     """The turn once it's past `after`, or as it is when `secs` are up. None: no such turn (cleared, or too old)."""
     end, was, looked = time.monotonic() + secs, -1, 0.0

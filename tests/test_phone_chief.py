@@ -143,12 +143,13 @@ def test_an_approval_runs_what_was_shown_once(srv, chief):  # noqa: F811
     say(srv, token, "add a task", "message-1")
     m = settled(srv, token)
     [item] = m["reply"]["approvals"]
-    assert item["what"] == "echo hello-from-run" and item["held"] is False
+    assert item["what"] == "echo hello-from-run" and item["held"] is False and phone_chief.waiting() == m["id"]
     assert decide(srv, token, "approve-1", m["id"], ["other"], True).code == 409
     assert decide(srv, token, "approve-1", "message-0", [item["id"]], True).code == 409
     assert decide(srv, token, "approve-1", m["id"], [], True).code == 400
     assert decide(srv, token, "approve-1", m["id"], [item["id"]], True).code == 200
     after = settled(srv, token)
+    assert phone_chief.waiting() is None
     assert after["kind"] == "allowed" and after["reply"]["state"] == "done" and messages(srv, token)[0]["decided"] == "allowed"
     assert "hello-from-run" in heard(chief)[1][0].split("its output below")[1]  # it ran, and Chief was told what it printed
     assert decide(srv, token, "approve-1", m["id"], [item["id"]], True).code == 200 and len(heard(chief)) == 2  # a retry
@@ -165,6 +166,10 @@ def test_a_denial_reaches_chief_with_the_next_message(srv, chief):  # noqa: F811
     say(srv, token, "Go on", "message-2")
     settled(srv, token)
     assert "Denied: echo hello-from-run" in heard(chief)[1][0]
+
+
+def test_looking_for_what_waits_makes_no_conversation(home):  # noqa: F811
+    assert phone_chief.waiting() is None and not phone_chief.folder().exists()
 
 
 def test_a_blocked_command_cannot_be_approved(srv, home):  # noqa: F811

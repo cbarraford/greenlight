@@ -102,6 +102,7 @@ def test_two_phones_at_once_press_one_answer(agent, monkeypatch):
 @pytest.mark.parametrize("tail", [
     command("gh pr merge 7 --squash"), command("gh -R acme/shop pr me") [:4] + ["   rge 7"] + command("x")[4:], command("python3 scripts/audit.py checked-merge github"),
     command("gh api -X PUT repos/acme/shop/pulls/7/merge"),
+    command("gh pr review 7 --approve"), command("glab mr approve 7"), command("python3 scripts/greenlight.py signoff 7"), command("git push origin HEAD:main"),
     [RULE, " Do you trust the files in this folder?", "", " /w/cache", "", " ❯ 1. Yes, proceed", "   2. No, exit", ""],
     [x.replace("Where should the menu be kept?", "Should I merge the PR now?") for x in PICK]])
 def test_a_merge_and_trust_stay_on_the_mac(agent, tail):
@@ -113,8 +114,9 @@ def test_a_merge_and_trust_stay_on_the_mac(agent, tail):
     assert say(ask["seen"], text="yes")["did"] == "held" and agent["typed"] == []
 
 
-def test_an_ordinary_command_can_be_allowed_once_but_not_for_good(agent):
-    agent["tail"] = command("npm test")
+@pytest.mark.parametrize("cmd", ["npm test", "git push origin maintenance", "gh pr view 7", "pytest tests/test_autonomy.py"])
+def test_an_ordinary_command_can_be_allowed_once_but_not_for_good(agent, cmd):
+    agent["tail"] = command(cmd)
     ask = phone_center.workspace(WS)["ask"]
     assert [bool(o["held"]) for o in ask["options"]] == [False, True, False]
     assert say(ask["seen"], key=ask["options"][0]["key"]) == {"did": "sent"} and agent["typed"] == [("1", False)]
@@ -134,10 +136,22 @@ def test_words_never_press_enter_on_a_prompt_the_last_scan_missed(agent, tail):
     assert phone_center.workspace(WS)["ask"]["options"]
 
 
-@pytest.mark.parametrize("text", ["!rm -rf build", "/clear", "merge it", "run gh pr merge 7", "sign off on it"])
+@pytest.mark.parametrize("text", ["!rm -rf build", "/clear", "merge it", "run gh pr merge 7", "sign off on it", "merge PR 5", "please merge", "ok, land it", "push it to main",
+                                  "squash and merge"])
 def test_words_that_do_the_macs_part_arent_typed(agent, text):
     agent |= {"state": "done", "tail": ["❯ "]}
     assert say(None, text=text)["did"] == "held" and agent["typed"] == []
+
+
+@pytest.mark.parametrize(("said", "text", "did"), [
+    ("Tests pass.\n\nSay go and I'll merge it.", "go", "held"), ("Want me to land it?", "yes", "held"), ("Reply yes to push to main.", "yes", "held"),
+    ("I resolved the merge conflicts. Tests pass.", "now update the docs", "sent"), ("I can merge it later.\n\nWhat should the title be?", "Faster menu", "sent"),
+    ("The menu loads faster.", "merge main into the branch. Don't merge the PR", "sent")])
+def test_a_bare_yes_is_not_the_macs_yes(agent, monkeypatch, said, text, did):
+    """A finished turn has no prompt on the screen, so what it said last is what the phone's words answer."""
+    monkeypatch.setattr(phone_center, "last_said", lambda path: said)
+    agent |= {"state": "done", "tail": ["❯ "]}
+    assert say(None, text=text)["did"] == did
 
 
 def test_a_draft_on_the_mac_is_never_typed_over(agent):

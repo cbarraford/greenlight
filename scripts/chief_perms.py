@@ -136,6 +136,7 @@ def _segments(cmd):
         return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
+    lex.commenters = ""  # `echo PR#12 && …`: to a shell that # is a letter, so what follows it runs
     try:
         toks = list(lex)
     except ValueError:
