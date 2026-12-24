@@ -3193,6 +3193,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                             GetApplicationEventTarget(), 0, &voiceRef)
     }
 
+    /// ⌘Q, Relaunch or a log out: an unfinished bug report is the one thing kept nowhere but its window.
+    func applicationShouldTerminate(_ s: NSApplication) -> NSApplication.TerminateReply {
+        guard !uitest, let lost = BugReportState.shared.quitLoses else { return .terminateNow }  // --uitest: an alert would hang the run
+        bugReportWindow.makeKeyAndOrderFront(nil); s.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = lost.title; a.informativeText = lost.detail
+        a.addButton(withTitle: "Go back to it"); a.addButton(withTitle: "Quit anyway")
+        return a.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
     func applicationWillTerminate(_ n: Notification) {
         Updater.shared.cameUp()
         emitCheckIn(checkIn.end())
@@ -3226,6 +3235,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         uitestServer?.stop()
         if let suite = uitestSuiteName, uitestSuiteKept == nil { dropDomain(suite) }  // a kept one is the test's to remove
         try? FileManager.default.removeItem(atPath: Diag.marker)  // a clean quit: no prev_crash next launch
+        greenlight.settings.reopenIfAsked()
     }  // port tunnels die with the app
     /// Opening the app again (Dock, Spotlight, Finder, `open`) shows the window.
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool {
