@@ -50,7 +50,7 @@ import phone_push
 import update
 import _gl.paths as paths
 import _gl.state_io as state_io
-from _gl.config_store import get_section
+from _gl.config_store import config_path, get_section
 from web_terminal import LoginRateLimiter, is_allowed_host
 
 API = 1
@@ -74,7 +74,11 @@ STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200
 
 
 def _is_enabled() -> bool:
-    cfg = get_section("phone")
+    """Raises while config.json is missing or half written: that isn't somebody turning it off."""
+    whole = json.loads(config_path().read_text())  # read once: a second read could meet a half-written file and call it "off"
+    if not isinstance(whole, dict):
+        raise ValueError("config.json isn't an object")
+    cfg = whole.get("phone")
     return isinstance(cfg, dict) and cfg.get("enabled") is True
 
 
@@ -509,7 +513,16 @@ def _relay(srv: Server) -> None:
             pause = RELAY_RETRY
 
 
+def _config_reads() -> bool:
+    with contextlib.suppress(OSError, ValueError):
+        _is_enabled()
+        return True
+    return False
+
+
 def serve(service: bool = False) -> int:
+    while service and not _config_reads():  # stopping here would look like "turned off", and nothing would start it again
+        time.sleep(WATCH_SECS)
     cfg = settings()
     if not cfg["enabled"]:
         print('The phone server is off. Turn it on with `"phone": {"enabled": true}` in config.json.', file=sys.stderr)
@@ -639,12 +652,23 @@ def _service_file() -> Path:
         (f"{UNIT}.plist" if sys.platform == "darwin" else f"{UNIT}.service")
 
 
+def _install_warnings(script: Path) -> list[str]:
+    out = []
+    if (script.parent.parent / ".git").is_file():  # a linked worktree: git's own is a folder
+        out.append(f"it runs from the worktree {script.parent.parent}, and stops working when that is removed. Install it from a checkout you keep.")
+    if not (shutil.which("claude") or shutil.which("codex")):
+        out.append("neither claude nor codex is on this shell's PATH, so Chief won't answer the phone. Run this again from a shell where one of them works.")
+    return out
+
+
 def install() -> int:
     if not settings()["enabled"]:
         print('Turn it on first: "phone": {"enabled": true} in config.json.', file=sys.stderr)
         return 2
     argv = [sys.executable, str(update.stable_script("phone_api.py", __file__)), "serve", "--service"]
     env = {k: v for k in ("PATH", "GREENLIGHT_HOME") if (v := os.environ.get(k))}  # a service starts with a bare PATH
+    for warning in _install_warnings(Path(argv[1])):
+        print(f"Note: {warning}", file=sys.stderr)
     f = _service_file()
     f.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":

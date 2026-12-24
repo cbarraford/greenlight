@@ -54,7 +54,8 @@ import WidgetKit
         // started by a push before the iPhone's first unlock, it can't read its pairings yet: that isn't having none
         guard Push.on, !store.hosts.isEmpty || UIApplication.shared.isProtectedDataAvailable else { return }
         let known = store.hosts.filter { $0.trouble == nil && $0.fresh }
-        await Alerts.clear(open: Dictionary(known.map { ($0.host.device, Set($0.questions.map(\.id))) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)))
+        await Alerts.clear(open: Dictionary(known.map { ($0.host.device, Set($0.questions.map(\.id))) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)),
+                           chief: store.floor == .chief && UIApplication.shared.applicationState == .active)
         if !store.loading { try? await UNUserNotificationCenter.current().setBadgeCount(store.asked.count) }
         WidgetCenter.shared.reloadAllTimelines()
     }
@@ -66,8 +67,12 @@ import WidgetKit
         let closed = Set(info["closed"] as? [String] ?? [])
         await store.refresh()
         await tidy(closed: closed)
+        rest()
         return .newData
     }
+
+    /// What was asked in the background is soon old: until the app has asked again, nothing on it counts as settled.
+    private func rest() { if UIApplication.shared.applicationState != .active { store.rest() } }
 
     #if DEBUG && targetEnvironment(simulator)
     /// Pushes in UI tests: `simctl push` starts no extension and wakes the app only sometimes, so the app collects them from
@@ -120,15 +125,19 @@ import WidgetKit
         if action == Alerts.remind { return await Alerts.remindLater(about) }
         let words = action == Alerts.reply ? (typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : action.hasPrefix(Alerts.answer) ? String(action.dropFirst(Alerts.answer.count)) : ""
         guard !words.isEmpty, let q = about.question else {
-            await store.refresh()
-            store.opened = about.id.map { Store.Asked.id(host, $0) }
-            return
+            if about.chief { store.lookAtChief(host.id) } else if let id = about.id {
+                store.doubt(host.id, unlessKnown: id)
+                store.opened = Store.Asked.id(host, id)
+            }
+            return await store.refresh()
         }
         let a = Store.Asked(host: host, q: q)
         let settled = await store.answer(a, words)
         if store.held.contains(where: { $0.id == a.id }) {
             await Alerts.waiting(about, host: host.name)
         } else if !settled { await Alerts.notSent(about, why: store.notes[a.id] ?? "Open Greenlight and answer it there.") }
+        await store.refresh()
         await tidy()
+        rest()
     }
 }

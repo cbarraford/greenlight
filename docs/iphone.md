@@ -28,6 +28,8 @@ same tailnet, with HTTPS certificates turned on for the tailnet.
    python3 scripts/phone_api.py install
    ```
 
+   The service runs from the checkout you run this in, so use one that stays where it is.
+
 3. **Give it an address on your tailnet.** Port 8443 leaves anything you already serve on 443 alone:
 
    ```bash
@@ -59,6 +61,27 @@ turned on.
    (cd ios && xcodegen generate) && python3 scripts/ios.py device deploy --cwd ios
    ```
 
+### TestFlight
+
+TestFlight installs and updates the app over the air, with no cable. Builds go to your own team only and last 90 days. Do steps 1 and 2
+above, then, once:
+
+1. Connect the iPhone with a cable and run the app on it once, as above. That registers the phone with your team, which Xcode needs to sign
+   the build.
+2. At [App Store Connect](https://appstoreconnect.apple.com) › Apps, make a new iOS app. Its bundle ID is the `GL_BUNDLE_ID` in
+   `ios/Config/App.xcconfig`, or the one you set in `Local.xcconfig`. The name must be unused on the App Store, so add something of your own to it.
+3. In that app, open TestFlight and make an internal testing group with yourself in it. Turn on automatic distribution.
+4. Install TestFlight on the iPhone and sign in with the same Apple Account.
+
+For each build, run this. It builds the app, checks it and uploads it:
+
+```bash
+scripts/ios_testflight.sh          # add --check to build and check it without uploading
+```
+
+Apple takes a few minutes to process a build, then TestFlight offers it. A TestFlight build replaces one you installed by cable and keeps its
+pairings.
+
 ## Pair it
 
 On the host:
@@ -74,7 +97,7 @@ the camera, or open the link, or tap **Pair a host…** in Greenlight and type t
 ## Notifications
 
 A phone gets a push when a question starts to hold you up: one whose kind raises a banner on the Mac (Settings › Notifications), outside
-your away hours. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
+your away hours. It also gets one when Chief, in the phone's own conversation, can't go on until you allow something. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
 phone fetches the words over Tailscale before it shows them. With Tailscale off, you see only that line.
 
 Touch and hold a notification to answer it. The phone asks you to unlock it first. **Remind me in an hour** needs no unlocking.
@@ -170,6 +193,7 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 - **See** the board, each workspace's next step, its agent's last message and its terminal, which is only to read.
 - **Tell** an agent something, or answer what it's asking. The words are typed into its terminal once, and only while it is asking what the phone
   showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, and a yes that covers more than this one time, stay on the Mac.
+  So do words that tell an agent to merge, land or ship something, and a yes to an agent that is waiting to do that.
 - **Talk to Chief.** Your phones share a conversation of their own on each host, apart from the Mac's. An answer in your own words goes there too, for
   Chief to carry out.
 
@@ -183,7 +207,7 @@ Chief can look things up, keep your tasks, and start or message agents. Anything
 
 What stays on the Mac stays there when Chief is asked too: Greenlight's own commands refuse a merge, a sign-off, a promotion or a verdict from a
 phone's conversation, and Chief runs without your Claude settings, so nothing you allowed on the Mac is allowed here. An agent Chief starts or messages
-for you works with that agent's usual permissions.
+for you works with that agent's usual permissions, but Chief can't tell it to merge or land something.
 
 Chief runs on Claude or Codex here. Codex can only read: it can't ask you for a permission from the phone.
 

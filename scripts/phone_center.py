@@ -27,7 +27,9 @@ TERMINAL_LINES = 300
 MAX_TEXT = phone_answers.MAX_TEXT
 MAC_ASK = phone_answers.MAC_ASK
 # The commands that do it, looked for in the prompt's whole block with the spaces out: a terminal wraps a command anywhere
-MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff", re.I)
+MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff|"
+                     r"prreview(?:.{0,200}?--approve|.{0,40}?-a(?!c))|mrapprove|greenlight\.py(?:signoff|verify)|(?<!_)autonomy\.py(?:set|promote|demote)|"
+                     r"fullsend\.py(?:on|config)|ws_state\.pysteward|gitpush.{0,80}?(?:origin|upstream|[:+/])(?:main|master)(?!ten|tain)", re.I)
 ON_MAC = phone_answers.ON_MAC
 COMMANDS = "Commands are typed on your Mac. Say what you want in words."
 
@@ -119,7 +121,8 @@ def workspace(ws: str) -> dict[str, Any] | None:
     return {**_row(p), "goal_text": str(p.get("goal") or "")[:MAX_TEXT], "stages": list(STAGES), "stage": life.get("stage"), "at": str(life.get("sub_name") or ""),
             "do": str(life.get("do") or p.get("action") or "")[:600], "by": str(life.get("holder") or ""), "said": said, "ask": ask,
             "agent": {"state": (t[1].get("state") if t else None) or ag.get("state") or "none", "type": str((t[1].get("agentType") if t else None) or ag.get("type") or ""),
-                      "since": _secs(t[1].get("stateStartedAt")) if t else None}, "terminal": t is not None}
+                      "since": _secs(t[1].get("stateStartedAt")) if t else None}, "terminal": t is not None,
+            "asks": [q["id"] for q in phone_loft.about(p, phone_loft.questions())]}
 
 
 def _secs(at: Any) -> int | None:
@@ -165,7 +168,7 @@ def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
             return {"did": "held", "why": pick["held"]} if pick else {"did": "changed", "why": "That choice is no longer there."}
     elif text[:1] in "!/":
         return {"did": "held", "why": COMMANDS}
-    elif asks.risky_say(text, pattern=phone_answers.MAC_SAY) or ask and ask["typed_held"]:
+    elif asks.risky_say(text, pattern=phone_answers.MAC_TOLD) or (ask["typed_held"] if ask else phone_answers.words_held(last_said(p["path"]))):
         return {"did": "held", "why": ON_MAC}
     if (t[3].get("draft") or "").strip():
         return {"did": "busy", "why": "There's unsent text in that agent's input box. Send or clear it on your Mac."}

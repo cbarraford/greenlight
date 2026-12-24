@@ -32,7 +32,7 @@ def key(tmp_path):
 def host(tmp_path, monkeypatch, key):
     monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
     monkeypatch.setattr(greenlight, "STATE", tmp_path)
-    monkeypatch.setattr(phone_push, "_quiet_until", 0.0)
+    monkeypatch.setattr(phone_push, "_quiet", {})
     monkeypatch.setattr(phone_push, "_jwt", ("", 0.0, ""))
     (tmp_path / "config.json").write_text(json.dumps({"away": NOON, "phone": {"enabled": True, "push": {
         "key": str(key), "key_id": "KEY1234567", "team_id": "TEAM123456"}}}))
@@ -125,6 +125,39 @@ def test_a_dead_token_is_dropped_and_a_blip_is_tried_again_later(host):
     assert len(host.sent) == 3
     with phone_api._devices() as doc:
         assert "push" not in doc["devices"][0]
+
+
+def test_one_phone_apple_refuses_does_not_quiet_the_others(host):
+    with phone_api._devices(write=True) as doc:
+        doc["devices"].append({"id": "phone2", "name": "iPhone", "hash": "y", "paired": 1, "seen": 1})
+    phone_push.register(phone_api._devices, "phone2", {"token": "cd" * 32, "topic": "com.example.app", "sandbox": True})
+    ask(1)
+    now = time.time()
+    host.says = (500, "{}")
+    tick(now)
+    assert [u[-64:] for u, _, _ in host.sent] == [TOKEN, "cd" * 32]  # each was tried
+    phone_push._quiet.pop("phone2")
+    host.says = (200, "")
+    tick(now + 5)
+    assert [u[-64:] for u, _, _ in host.sent[2:]] == ["cd" * 32]
+
+
+def test_chief_waiting_for_your_ok_is_pushed_once_and_taken_down(host, monkeypatch):
+    waits = {"on": None}
+    monkeypatch.setattr(phone_push.phone_chief, "waiting", lambda: waits["on"])
+    tick()
+    waits["on"] = "m1"
+    noon = time.time() // 86400 * 86400 + 12 * 3600
+    away.save(NOON | {"start": 660, "end": 780, "at": 2})
+    tick(noon)
+    assert host.sent == []
+    tick(noon + 2 * 3600)
+    tick(noon + 2 * 3600 + 5)
+    waits["on"] = None
+    tick(noon + 2 * 3600 + 10)
+    first, last = (b for _, _, b in host.sent)
+    assert first["chief"] == "chief:m1" and "question" not in first and "category" not in first["aps"]
+    assert last["closed"] == ["chief:m1"]
 
 
 def test_registering(host):

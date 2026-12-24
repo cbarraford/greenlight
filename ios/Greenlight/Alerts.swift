@@ -10,19 +10,22 @@ enum Alerts {
     /// What a notification is about: the host that sent it, by this phone's id there, and the question as it was shown.
     struct About: Sendable {
         let device: String, id: String?, question: Question?
+        let chief: Bool  // Chief waits for an OK on this phone: `id` is that message's, not a question's
         init(_ info: [AnyHashable: Any]) {
             device = info["host"] as? String ?? ""
-            id = info["question"] as? String
+            chief = info["chief"] is String
+            id = (info["question"] ?? info["chief"]) as? String
             question = (info["ask"] as? String).flatMap { try? JSONDecoder().decode(Question.self, from: Data($0.utf8)) }
         }
     }
 
     /// Fills in a push. Left as it came, "Something needs your answer", when its host can't be reached.
-    static func fill(_ c: UNMutableNotificationContent, hosts: [Host]) async {
-        let lists = await API.questions(hosts), about = About(c.userInfo)
-        if lists.allSatisfy({ $0.questions != nil }) { c.badge = lists.reduce(0) { $0 + ($1.questions?.count ?? 0) } as NSNumber }
+    static func fill(_ c: UNMutableNotificationContent, hosts: [Host]?) async {
+        let about = About(c.userInfo), (glance, lists, whole) = await Glance.ask(hosts, first: about.device)
+        if whole, let n = glance.count { c.badge = n as NSNumber }
         guard let (host, found) = lists.first(where: { $0.host.device == about.device }), let open = found else { return }
-        if hosts.count > 1 { c.subtitle = host.name }
+        if lists.count > 1 { c.subtitle = host.name }
+        if about.chief { return }  // its words are already all there is to say
         guard let id = about.id else {
             if !open.isEmpty { (c.title, c.body) = (Question.count(open.count), open.prefix(2).map(\.question).joined(separator: "\n")) }
             return
@@ -60,6 +63,7 @@ enum Alerts {
         c.userInfo = ["host": about.device, "question": q.id]
         c.sound = .default
         await show(q, in: c)
+        c.subtitle = "Your reminder from an hour ago"
         try? await center.add(UNNotificationRequest(identifier: "remind \(about.device) \(q.id)", content: c, trigger: UNTimeIntervalNotificationTrigger(timeInterval: after, repeats: false)))
     }
 
@@ -79,11 +83,13 @@ enum Alerts {
     }
 
     /// Takes down what's settled, or from a host no longer `paired`. `open`: the ids still open on each host that answered, by this phone's id there.
-    static func clear(open: [String: Set<String>], closed: Set<String> = [], paired: Set<String>) async {
+    /// `chief`: you're looking at Chief, so what it waits for is on the screen.
+    static func clear(open: [String: Set<String>], closed: Set<String> = [], paired: Set<String>, chief: Bool = false) async {
         func settled(_ r: UNNotificationRequest) -> Bool {
             let a = About(r.content.userInfo)
             guard paired.contains(a.device) else { return true }
             guard let id = a.id else { return open[a.device]?.isEmpty ?? false }
+            if a.chief { return chief || closed.contains(id) }
             return closed.contains(id) || !(open[a.device]?.contains(id) ?? true)
         }
         center.removeDeliveredNotifications(withIdentifiers: await center.deliveredNotifications().map(\.request).filter(settled).map(\.identifier))

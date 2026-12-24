@@ -40,7 +40,8 @@ FORGE = {
 }
 GIT = frozenset({"diff", "log", "rev-parse", "show", "status"})
 PLAIN = frozenset({"cat", "cut", "column", "date", "df", "du", "echo", "egrep", "fgrep", "grep", "head", "jq", "ls", "printf", "ps", "pwd",
-                   "stat", "tail", "tr", "uname", "uniq", "wc", "whoami"})
+                   "stat", "tail", "tr", "uname", "wc", "whoami"})
+SLASH = re.compile(r"(?:^|=|^-\w)\s*/\w+(?:\s|$)")  # "/merge" in a comment is an order to the forge
 MERGES = re.compile(r"--?[\w-]*(?:merge|approve|admin|auto\b)", re.I)  # a forge flag that merges or approves
 
 
@@ -72,10 +73,17 @@ def _part_ok(argv: list[str], scripts_dir: str) -> bool:
 
 def held_command(cmd: str) -> str | None:
     """Why the phone may not approve this command, or None. Every part must be one it may."""
-    import chief_perms  # noqa: PLC0415 - it imports this module
+    import asks  # noqa: PLC0415 - these import this module
+    import chief_perms  # noqa: PLC0415
+    import phone_answers  # noqa: PLC0415
     parts = chief_perms._segments(cmd)
     if parts is None or not all(_part_ok(argv, chief_perms.SCRIPTS) for argv, _ in parts):
         return WHY
+    words = [a for argv, _ in parts for a in argv]
+    if any(argv[0] in FORGE for argv, _ in parts) and any(SLASH.search(a) for a in words):
+        return WHY
+    if any(argv[0] == "python3" for argv, _ in parts) and asks.risky_say(" ".join(words), pattern=phone_answers.MAC_TOLD):
+        return WHY  # what an agent it starts would be told
     return None
 
 

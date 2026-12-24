@@ -5,8 +5,14 @@ import SwiftUI
     @UIApplicationDelegateAdaptor private var push: Push
 
     init() {  // the count on Loft is of things that need you, so it isn't the system's red
-        UITabBarItem.appearance().badgeColor = UIColor(Color(DS.Palette.statusNeedsSolid))
-        UITabBarItem.appearance().setBadgeTextAttributes([.foregroundColor: UIColor(Color(DS.Palette.statusNeedsOnSolid))], for: .normal)
+        let bar = UITabBarAppearance()
+        for item in [bar.stackedLayoutAppearance, bar.inlineLayoutAppearance, bar.compactInlineLayoutAppearance] {
+            for state in [item.normal, item.selected] {
+                state.badgeBackgroundColor = UIColor(Color(DS.Palette.statusNeedsSolid))
+                state.badgeTextAttributes = [.foregroundColor: UIColor(Color(DS.Palette.statusNeedsOnSolid))]
+            }
+        }
+        (UITabBar.appearance().standardAppearance, UITabBar.appearance().scrollEdgeAppearance) = (bar, bar)
     }
 
     var body: some Scene {
@@ -70,12 +76,13 @@ struct Root: View {
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .task(id: "\(phase) \(store.hosts.count)") {
-            guard phase == .active else { return }
+        .task(id: store.hosts.filter { $0.fresh && $0.trouble == nil }.map(\.host.device)) {  // a host that was away hears it when it's back
+            guard phase == .active, store.hosts.contains(where: { $0.fresh && $0.trouble == nil }) else { return }
             await push.register()
             await store.syncAway()
         }
         .onChange(of: store.asked.map(\.id) + (store.loading ? ["loading"] : [])) { Task { await push.tidy() } }
+        .onChange(of: store.floor) { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }
             (store.floor, loft, store.opened) = (.loft, [.answer(id)], nil)
@@ -89,7 +96,7 @@ struct Root: View {
         NavigationStack(path: path) {
             home().navigationDestination(for: Screen.self) { screen in
                 switch screen {
-                case .answer(let id): Answer(id: id)
+                case .answer(let id): Answer(id: id, path: path).id(id)  // each question starts with no words of its own
                 case .hosts: Hosts { pairing = PairRequest() }
                 case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }
                 case .terminal(let place): Terminal(place: place)

@@ -251,11 +251,16 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(try page("javascript:alert(1)").link == nil && page("tel:1").link == nil, "a host can only link to a web page")
     }
 
-    /// The host types an id once: the same words sent again must keep it, other words must not.
+    /// The host types an id once: the same words sent again must keep it, whatever its agent shows by then (they may be what changed it),
+    /// and other words must not.
     @Test func aMessageIsTheSameOnlyWhenItSaysTheSame() {
         let m = Message(seen: "f", key: nil, text: "go")
         #expect(m.same(Message(seen: "f", key: nil, text: "go")))
-        for other in [Message(seen: "g", key: nil, text: "go"), Message(seen: "f", key: "1", text: nil), Message(seen: "f", key: nil, text: "stop")] { #expect(!m.same(other)) }
+        #expect(m.same(Message(seen: "g", key: nil, text: "go")))
+        for other in [Message(seen: "f", key: "1", text: nil), Message(seen: "f", key: nil, text: "stop")] { #expect(!m.same(other)) }
+        let press = Message(seen: "f", key: "1", text: nil)
+        #expect(press.same(Message(seen: "f", key: "1", text: nil)))
+        for other in [Message(seen: "g", key: "1", text: nil), Message(seen: "f", key: "2", text: nil), m] { #expect(!press.same(other)) }
     }
 
     @Test func aSuggestionSaysHowOftenYouPickedIt() {
@@ -529,5 +534,10 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         lockedVault.loadResult = .success([Host(url: srvFast.url, name: "fast", token: "tok-old", device: "d")])
         #expect(lockedStore.reloadVault())
         #expect(lockedStore.vaultError == nil && lockedStore.hosts.count == 1)
+    }
+    @Test func aRuleAcrossTheTerminalFitsThePhone() {
+        #expect(Terminal.rule(String(repeating: "─", count: 120)).count == 20)
+        #expect(Terminal.rule("--- a/file.txt with a long name ---") == "--- a/file.txt with a long name ---")
+        #expect(Terminal.rule("────") == "────")
     }
 }

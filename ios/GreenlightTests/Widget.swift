@@ -63,5 +63,20 @@ import WidgetKit
         let about = Alerts.About(["host": "a", "question": "Sign-in", "ask": String(decoding: try JSONEncoder().encode(q), as: UTF8.self)])
         #expect((about.device, about.id, about.question) == ("a", "Sign-in", q))
         #expect(Alerts.About(["aps": 1, "ask": "{"]).question == nil)
+        #expect(!about.chief)
+        let chief = Alerts.About(["host": "a", "chief": "chief:d:1"])
+        #expect((chief.device, chief.id, chief.chief) == ("a", "chief:d:1", true))
+    }
+
+    /// Before the first unlock the Keychain can't be read. That isn't having no hosts: what was known stands, with its date.
+    @Test func aLockedKeychainForgetsNothing() async throws {
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        try JSONEncoder().encode(Glance.look([(try host("a"), [try question("Export", asked: 10)])], was: [:], at: t0).known).write(to: file)
+        let locked = await Glance.ask(nil, file: file)
+        #expect((locked.glance.words, locked.glance.detail, locked.glance.asOf) == ("1 answer needed", "Export is waiting", t0))
+        #expect(!locked.whole, "no badge from a count nobody gave")
+        #expect(!(await Glance.ask([], file: file)).whole)
     }
 }

@@ -14,6 +14,7 @@ from typing import Any
 
 import decisions
 import fullsend
+import greenlight
 from dash_rpc.snapshot import snapshot
 
 KINDS = ("needs", "off", "move", "track", "quiet", "done")  # most urgent first
@@ -74,12 +75,12 @@ def _groups(pucks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return [ps for _, ps in out]
 
 
-def _asks(p: dict[str, Any], questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def about(p: dict[str, Any], questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The open questions about this workspace. A question can be about several."""
-    def about(q: dict[str, Any]) -> bool:
+    def on(q: dict[str, Any]) -> bool:
         return any(s.get("workspace") == p["name"] and (not s.get("repo") or not p.get("project") or s["repo"] == p["project"])
                    for s in q.get("workspaces") or [q])
-    return [q for q in questions if about(q)]
+    return [q for q in questions if on(q)]
 
 
 def _part(p: dict[str, Any], asked: bool) -> tuple[str, str]:
@@ -123,7 +124,7 @@ def _progress(ps: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _goal(ps: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[str, Any]:
-    asks = {id(p): _asks(p, questions) for p in ps}
+    asks = {id(p): about(p, questions) for p in ps}
     kind, say = min((_part(p, bool(asks[id(p)])) for p in ps), key=lambda x: KINDS.index(x[0]))
     lead = next((p for p in ps if TRUNK.fullmatch((p.get("mr") or {}).get("target_branch") or "")), ps[0])
     live = sorted((p for p in ps if not _gone(p)), key=lambda p: KINDS.index(_part(p, bool(asks[id(p)]))[0]))
@@ -150,19 +151,31 @@ def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | Non
             "confidence": fullsend.confidence_info()["zone"], "scanned": snap.get("scanned") or None}
 
 
-_lock = threading.Lock()
+_lock = threading.Lock()  # held while a snapshot is built
 _last: tuple[float, dict[str, Any]] = (0, {})
 
 
 def board() -> dict[str, Any]:
-    """The board's snapshot, at most FRESH_SECS old. It reads the worktrees and their terminals, so requests take turns."""
+    """The board's snapshot, FRESH_SECS old, or older while the next one is built: it reads the worktrees and their terminals, which can
+    take many seconds, and only one request does that. The very first ones wait for it."""
     global _last  # noqa: PLW0603
-    with _lock:
+    if not _lock.acquire(blocking=not _last[1]):
+        return _last[1]
+    try:
         if not _last[1] or time.monotonic() - _last[0] > FRESH_SECS:
+            if not (greenlight.STATE / "last.json").exists():  # a host that has never scanned: nothing on its board, which is no error
+                return {"pucks": []}
             snap = snapshot()
             _last = (time.monotonic(), snap)
         return _last[1]
+    finally:
+        _lock.release()
+
+
+def questions() -> list[dict[str, Any]]:
+    """The open decision records."""
+    return [r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
 
 
 def current() -> dict[str, Any]:
-    return loft(board(), [r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)])
+    return loft(board(), questions())
