@@ -1036,7 +1036,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .lmain .t{display:flex;align-items:center;gap:var(--sp-2);min-width:0}
 .lmain b{font-size:var(--fs-3);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ltag{flex-shrink:0;height:18px;padding:0 6px;border-radius:var(--r-0);background:var(--fill);color:var(--text2);font-size:var(--fs-1);line-height:18px;font-weight:500}
-.lmeta{display:flex;gap:6px;min-width:0;font-size:var(--fs-2);color:var(--text3);white-space:nowrap}.lmeta .mono{overflow:hidden;text-overflow:ellipsis}
+.lmeta{display:flex;gap:6px;min-width:0;font-size:var(--fs-2);color:var(--text3);white-space:nowrap}.lmeta{flex-wrap:wrap;block-size:1lh;overflow:hidden}.lmeta>*{max-width:100%;overflow:hidden;text-overflow:ellipsis}  /* no room: whole items wrap out of sight, last first; the name stays */
 .lwhy{font-size:var(--fs-2);line-height:var(--lh-2);color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lcyc{display:flex;flex-direction:column;gap:6px;min-width:0}
 .lsegs{display:flex;gap:2px}.lsegs span{flex-grow:1;height:4px;border-radius:var(--r-full);background:var(--track)}
@@ -1892,7 +1892,7 @@ const GLDiff = (() => {
 .gldiff .dfh .fp{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ds-fg-default)} .gldiff .dff.vw .dfh .fp{color:var(--ds-fg-muted)}
 .gldiff .dch{display:inline-flex;border:0;background:none;color:var(--ds-fg-muted);padding:var(--ds-space-2);border-radius:var(--ds-radius-xs);cursor:pointer} .gldiff .dch:disabled{cursor:default;opacity:.4}
 .gldiff .dvc{display:inline-flex;align-items:center;gap:var(--ds-space-4);cursor:pointer;color:var(--ds-fg-muted);font:var(--ds-type-label-sm)} .gldiff .dvc input{margin:0}
-.gldiff .dl{white-space:pre;padding-right:var(--ds-space-12);min-height:18px} .gldiff .dl i{display:inline-block;width:44px;padding-right:var(--ds-space-8);text-align:right;color:var(--ds-fg-faint);font-style:normal;user-select:none}
+.gldiff .dl{white-space:pre;padding-right:var(--ds-space-12);min-height:18px} .gldiff .dl i{display:inline-block;width:44px;padding-right:var(--ds-space-8);text-align:right;color:var(--ds-fg-faint);font-style:normal;-webkit-user-select:none;user-select:none}
 .gldiff .dl[data-at],.gldiff .dl[title]{cursor:pointer} .gldiff .dl[data-at]:hover,.gldiff .dl[title]:hover,.gldiff .dl.sel{box-shadow:inset 2px 0 0 var(--ds-accent-ring)} .gldiff .dl.sel{background:var(--ds-element-hover)}
 .gldiff .dl.ad{background:var(--ds-diff-add-bg);color:var(--ds-diff-add-fg)} .gldiff .dl.rm{background:var(--ds-diff-remove-bg);color:var(--ds-diff-remove-fg)}
 .gldiff .dl.hk{color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-4) var(--ds-space-12)}
@@ -1951,7 +1951,7 @@ const STEP_GOALS = {mr_open:"MR open", ci_green:"CI green", no_conflicts:"No con
 // lifecycle-shared:start
 // Shared lifecycle labels, owner words, move icons, and step title formatter (Center + Basement).
 const STEP_NAMES = {mr_open:"Open MR", ci_green:"CI pending", no_conflicts:"Conflicts", verified:"Verify", review_bot:"Add review bot", milestone:"Set milestone",
-  ready:"Undraft", threads:"Threads", approved:"Needs approval", merge:"Merge", review:"Your review", freeform:"Goal", done:"Done", error:"Error", parked:"Parked"};
+  ready:"Undraft", threads:"Threads", approved:"Needs approval", merge:"Merge", review:"Your review", goal:"Goal", freeform:"Goal", done:"Done", error:"Error", parked:"Parked"};
 const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conflicts: "No conflicts", verified: "Verified end to end", review_bot: "Review bot assigned", milestone: "Milestone set",
   ready: "Ready for review", threads: "Threads resolved", approved: "Approved", merge: "Merged", review: "Your review"};
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
@@ -2986,8 +2986,9 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   return card;
 }
 /* the action a human request asks for, said the same in every row that offers it */
-const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer") : p.mr && p.mr.role === "review" ? "Review MR" : p.step === "merge" ? "Review merge"
-  : p.step === "milestone" ? "Set milestone" : p.state === "crashed" ? "Inspect failure" : p.state === "needs" ? "View request" : "Review MR";  // only an agent asking (a question, or a chat's reply) has one
+const reviewWord = p => p.mr.forge === "github" ? "Review PR" : "Review MR";
+const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer") : p.mr && p.mr.role === "review" ? reviewWord(p) : p.step === "merge" ? "Review merge"
+  : p.step === "milestone" ? "Set milestone" : p.state === "crashed" ? "Inspect failure" : p.state === "needs" ? "View request" : p.mr?.iid ? reviewWord(p) : "Open workspace";  // only an agent asking (a question, or a chat's reply) has one
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
 function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
   const detached = !docked && ui.only === "agents";
@@ -4083,7 +4084,7 @@ function fillListRow(row){
     h("div", {class:"lmain"},
       h("div", {class:"t"}, h("b", {title: mrTitle(p)}, mrTitle(p)), mr.draft ? h("span", {class:"ltag"}, "Draft") : null,
         stepTag(p) ? h("span", {class:"ltag"}, stepTag(p)) : null),
-      h("div", {class:"lmeta"}, h("span", {class:"mono", title: p.name}, p.name), ...[mr.iid && mrRef(mr), p.project, mr.author].filter(Boolean).flatMap(x => [h("span", {}, "·"), h("span", {}, x)])),
+      h("div", {class:"lmeta"}, h("span", {class:"mono", title: p.name}, p.name), ...[mr.iid && mrRef(mr), p.project, mr.author].filter(Boolean).map(x => h("span", {}, "· ", x))),
       (w => w ? h("div", {class:"lwhy", title: w, style: mine ? `color:${c("--text")}` : null}, w) : null)(p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p))),  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
     h("div", {class:"lcyc"},
       steps.length ? h("div", {class:"lsegs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {style: k < i ? `background:${c("--green")}` : k === i ? `background:${col}` : null}))) : null,

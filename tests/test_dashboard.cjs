@@ -6356,6 +6356,21 @@ test("agent avatars, hover cards, and All output support Claude, Codex, and Anti
   assert.match(await page.textContent("#aout-sub"), /Antigravity is working/);
 });
 
+test("list rows: a workspace with no MR never offers to review one, a GitHub one says PR, and a narrow row keeps its name", async page => {
+  const mr = {iid: 7, ref: "#7", state: "opened", role: "author", title: "A long enough title to fill the row", author: "a-rather-long-author-name", pipeline: "success"};
+  const row = (name, more) => ({...puck(name, "Goal", "raised"), state: "raised", project: "some-group/some-project", ...more});
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [
+    row("nothing-open", {step: "goal", mr: {}}), row("on-github", {step: "ready", mr: {...mr, forge: "github"}}), row("on-gitlab", {step: "ready", mr: {...mr, ref: "!7", forge: "gitlab"}})]});
+  await page.setViewportSize({width: 460, height: 600});
+  await page.evaluate(() => { ui.view = "list"; render() });
+  const label = n => page.textContent(`article.lrow[data-name="${n}"] .lbtn`);
+  assert.equal(await label("nothing-open"), "Open workspace");
+  assert.equal(await label("on-github"), "Review PR");
+  assert.equal(await label("on-gitlab"), "Review MR");
+  assert.equal(await page.textContent('article.lrow[data-name="nothing-open"] .ltag'), "Goal");
+  assert.ok(await page.$eval('article.lrow[data-name="on-github"] .lmeta .mono', e => e.getBoundingClientRect().width) > 40, "the name still shows");
+});
+
 test("Agent log view phase 1: status strip, per-line relative-time gutter, and 'Since you last looked' divider", async page => {
   const now = Date.now();
   const rich = {
