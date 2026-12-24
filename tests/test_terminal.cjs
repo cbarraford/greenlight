@@ -3334,6 +3334,22 @@ test("new workspace: the branch is the goal's slug; a taken branch opens Advance
   const p = (await posts(page, "tree")).pop(); assert.equal(p.op, "new"); assert.equal(p.path, "/w/widgets");
   assert.deepEqual(JSON.parse(p.text), {name: "login-keeps-the-page-you", base: "", goal: "Login keeps the page you were on!", agent: true, setup: ""});
 });
+test("new workspace: one that can't be made comes back with what you typed and why", async page => {
+  await page.setViewportSize({width: 480, height: 640});  // the smallest window: the form scrolls
+  await page.evaluate(() => newWsDialog()); await page.waitForSelector("#dlg:not([hidden]) textarea:focus");
+  await page.fill("#dlg textarea", "Keep the page you were on"); await page.fill('#dlg input[placeholder="the default branch"]', "develop");
+  await page.uncheck("#dlg .tile input"); await page.click("#dlg button.pri");
+  const sent = JSON.parse((await posts(page, "tree")).pop().text);
+  const error = "widgets already has a branch named keep-the-page-you-were: pick another name";
+  await page.evaluate(error => term.tree({op: "new", path: "/w/widgets", error}), error);
+  assert.equal(await page.$eval("#dlg .err", d => d.textContent), `Couldn't make it: ${error}`);
+  assert.equal(await page.evaluate(() => document.activeElement.value), sent.name, "the branch is ready to type over");
+  assert.equal(await page.$eval("#dlg .err", d => { const r = d.getBoundingClientRect(); return document.elementFromPoint(r.left + 4, r.bottom - 3) === d }), true, "the reason is in view");
+  await page.keyboard.type("keep-page"); await page.keyboard.press("Enter");
+  assert.deepEqual(JSON.parse((await posts(page, "tree")).pop().text), {...sent, name: "keep-page"}, "the goal, base and agent choice are kept");
+  await page.evaluate(() => term.tree({op: "new", path: "/w/elsewhere", error: "no"}));
+  assert.equal(await page.$eval("#dlg h3", d => d.textContent), "Couldn't make the workspace", "not the one asked for here: only the reason");
+});
 test("a narrow window keeps the strip's + in view, and New workspace's footer whole", async page => {
   await page.setViewportSize({width: 480, height: 640});
   await page.evaluate(() => { for (let i = 0; i < 4; i++) newTab() });
