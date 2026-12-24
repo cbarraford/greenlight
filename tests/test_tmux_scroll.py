@@ -179,7 +179,9 @@ def test_pane_cmd_and_launch_skip_outer_login_shells_and_support_ssh_mux():
     src = (ROOT / "app/Sources/App.swift").read_text()
     body = re.search(r"func paneCmd\(.*?\n    \}\n", src, re.S).group(0)
     assert "App.fastPathPrefix" in body, "paneCmd prepends standard tool dirs so sh finds tmux without a login shell"
-    assert '"exec sh -c "' in body and '"exec $SHELL -lc "' not in body, "remote paneCmd uses sh -c, not a redundant login shell"
+    assert "shLine(inner)" in body and '"exec $SHELL -lc "' not in body, "remote paneCmd uses sh -c, not a redundant login shell"
+    line = re.search(r"func shLine\(.*?\n}\n", (ROOT / "app/Sources/Models.swift").read_text(), re.S).group(0)
+    assert '"exec sh -c \'"' in line and "SHELL" not in line
     launch = re.search(r"func paneLaunch\(.*?\n    \}\n", src, re.S).group(0)
     # remote panes: ssh, as sshBin (/usr/bin/ssh outside a uitest server session, CoreTests' sshBinary)
     assert '"/bin/sh"' in launch and launch.count("(sshBin, SshMux.") == 2

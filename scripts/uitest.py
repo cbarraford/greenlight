@@ -540,6 +540,9 @@ def _mode() -> str:
 
 
 def _rewrite_remote(cmd: str, target_home: str, target_tmux: str) -> str:
+    words = shlex.split(cmd)
+    if words[:3] == ["exec", "sh", "-c"] and len(words) == 4:  # the app's shLine: what sh is to run
+        cmd = words[3]
     # at the start, or after the app's version check (protocolGate), which goes before them
     pat = r"(^|; )(?:\\s*(?:GREENLIGHT_HOME|GREENLIGHT_TMUX_SOCKET)=(?:'[^']*'|\\"[^\\"]*\\"|\\S+))+"
     body = re.sub(pat, r"\\1", cmd).lstrip()

@@ -392,5 +392,5 @@ private func checkProtocolGate(dir: String, check: (String, Bool) -> Void) {
     check("compat: a backend runs the commands of the apps it lists", rc(1) == misfit && rc(2) == 0 && rc(3) == 0 && rc(4) == misfit)
     check("compat: what reports on a backend or updates it always runs", rc(4, "diag.py") == 0 && rc(4, "update.py") == 0 && protocolGate("echo hi", on: "box").isEmpty)
     let args = remoteArgv("python3 \(shellPath(greenlightCode))/scripts/dash.py x", on: "box").1
-    check("compat: every command over ssh carries it", args.last?.hasPrefix("[ ! -f ") == true)
+    check("compat: every command over ssh carries it", args.last?.hasPrefix("exec sh -c '[ ! -f ") == true)
 }

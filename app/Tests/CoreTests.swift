@@ -1782,6 +1782,20 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let lineGot = (try? String(contentsOfFile: lineOut, encoding: .utf8)) ?? ""
             check("pane: a new shell preserves a folder ending in newline through its own cd", lineGot.hasSuffix("/line\n\n"))
         }
+        // a fish login shell has no `$1`: the run goes through sh, and the pane still ends in the user's own shell
+        if hermetic {
+            _ = login("\(sock) kill-server 2>/dev/null"); try? FileManager.default.removeItem(atPath: out)
+            let fish = dir + "/fish"
+            try? "#!/bin/sh\ncase \"$1\" in -lic) echo no >&2; exit 2;; esac\nexec /bin/sh \"$@\"\n".write(toFile: fish, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fish)
+            let p = Pty(); p.onOutput = { _ in }
+            p.start(cols: 80, rows: 24, cmd: "export SHELL=\(shellQuote(fish)); " + cmd)
+            let until = Date() + 15
+            while !FileManager.default.fileExists(atPath: out) && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
+            RunLoop.main.run(until: Date() + 0.5); p.stop()
+            check("pane: a long run reaches a fish user's pane whole", (try? String(contentsOfFile: out, encoding: .utf8)) == prompt && leftovers() == 0)
+            try? FileManager.default.removeItem(atPath: out)
+        }
         _ = login("\(sock) kill-server 2>/dev/null")
         check("pane: the long-run check's tmux server is gone", [1, 127].contains(login("\(sock) has-session 2>/dev/null")))  // not -1: couldn't ask
         // ensure's rc 3 (a server holds the socket but doesn't answer): a plain shell that says why, and no tmux server started
@@ -2057,6 +2071,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               mux.exe == "/usr/bin/ssh" && mux.args.contains("-S") && mux.args.contains(s1)
               && mux.args.contains("ControlMaster=no") && mux.args.contains("ControlPersist=no")
               && (mux.args.last ?? "").hasPrefix("exec sh -c ") && !(mux.args.last ?? "").contains("$SHELL -lc"))
+
+        // A host's login shell reads the whole line first, and fish reads `\\\\` and `\\'` inside single quotes as escapes
+        let odd = "a=1; printf '%s|' \"$a\" $((a+1)) 'it'\\''s' 'a\\\\b' 'x\\'", shells = ["/bin/sh", "/bin/zsh", "/bin/tcsh", "/opt/homebrew/bin/fish"].filter { FileManager.default.isExecutableFile(atPath: $0) }
+        check("shLine: sh runs the command whatever the login shell (\(shells.count) here), and no quoted part holds a backslash",
+              shells.allSatisfy { Subprocess.runBounded(exe: $0, args: ["-c", shLine(odd)], timeout: 10).stdout == "1|2|it's|a\\\\b|x\\|" }
+              && shLine("a\\'b") == "exec sh -c 'a'\\\\''\\''b'"
+              && [mux.args.last ?? "", remoteArgv("printf 'a\\n'", on: "box").1.last ?? ""].allSatisfy { $0.hasPrefix("exec sh -c '") && !$0.contains("\\n") })
 
         let dirLaunch = delegate.paneLaunch(session: "mc-fast3", cwd: "/w/a", on: "box", muxSocket: nil)
         check("paneLaunch: remote direct fallback uses ControlPath=none and exec sh -c",
