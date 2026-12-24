@@ -9170,6 +9170,31 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
     await w2.evaluate(() => mc.paletteAction("view", "fullsend"));
     assert.equal(await w1.evaluate(() => localStorage.getItem("view")), "list", "main keeps its view key");
     assert.equal(await w2.evaluate(() => localStorage.getItem("w:l1:2:view")), "fullsend", "L1 scopes its view key");
+    // L1 goes to the Loft from its Overview, and the quit loses its localStorage: the way back down is its own, not the main window's List
+    await w2.click("#bar .seg button[data-view=overview]");
+    await w2.evaluate(() => { mc.floor("loft"); mc.flushState() });
+    const savedLoft = (await posts(w2, "saveState")).at(-1).state;
+    assert.equal(savedLoft.seg, "overview", "dash-state records the way back down from the Loft");
+    // Both scoped keys lost, or only seg lost (while view stayed "loft"): real Swift startup order (mode -> restoreState -> update)
+    for (const drop of [["w:l1:2:view", "w:l1:2:seg"], ["w:l1:2:seg"]]) {
+      await w2.evaluate(keys => {
+        for (const k of keys) localStorage.removeItem(k);
+        if (!keys.includes("w:l1:2:view")) localStorage.setItem("w:l1:2:view", "loft");
+        localStorage.setItem("view", "list"); localStorage.setItem("seg", "list");
+      }, drop);  // the app's windows share one store; these pages don't
+      await w2.reload();
+      await w2.evaluate(({st, s}) => { mc.mode({}); mc.restoreState(st); mc.update(s) }, {st: savedLoft, s: SNAP});
+      assert.equal(await w2.evaluate(() => ui.view), "loft");
+      await w2.evaluate(() => mc.floor("greenlight"));
+      assert.equal(await w2.evaluate(() => ui.view), "overview", "down from the Loft to its own Overview (" + drop.join("+") + ")");
+      assert.equal(await w2.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
+    }
+    // A corrupt/hand-edited seg: "loft" must not overwrite a valid way down and trap the window in the Loft
+    await w2.reload();
+    await w2.evaluate(({st, s}) => { mc.mode({}); mc.restoreState(st); mc.update(s) }, {st: {...savedLoft, seg: "loft"}, s: SNAP});
+    assert.equal(await w2.evaluate(() => ui.view), "loft");
+    await w2.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await w2.evaluate(() => ui.view), "overview", "corrupt seg: loft does not trap the Loft window");
 
     const bigSnap = {...SNAP, pucks: Array.from({length: 30}, (_, i) => puck(`ws-${i}`, `Goal ${i}`, i % 2 ? "working" : "idle"))};
     await w1.evaluate(s => window.mc.update(s), bigSnap);
