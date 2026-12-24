@@ -167,6 +167,7 @@ class Control:
         self.stop()
         self.quiet()
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
+        sys.modules["phone_loft"]._last = (0, {})  # the last test's board
         self.handler_cls.cut = False
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""

@@ -69,6 +69,7 @@ import XCTest
         title("One answer needed")
         try host("revoke")
         see(app.staticTexts["studio no longer knows this iPhone"])
+        title("Pair your host again")
         XCTAssertFalse(app.buttons["Retry it"].exists, "a revoked phone shows no question")
         shot("revoked")
     }

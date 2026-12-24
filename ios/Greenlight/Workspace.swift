@@ -266,7 +266,7 @@ struct Terminal: View {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 if let why { Note(words: why) }
                 if let lines {
-                    Text(lines.joined(separator: "\n")).type(DS.TypeRole.code).monospaced().foregroundStyle(Color.ink).textSelection(.enabled)
+                    Text(lines.map { Self.rule($0) }.joined(separator: "\n")).type(DS.TypeRole.code).monospaced().foregroundStyle(Color.ink).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading).accessibilityIdentifier("terminal")
                 } else if why == nil { Skeleton() }
             }
@@ -282,6 +282,11 @@ struct Terminal: View {
                 try? await Task.sleep(for: store.every)
             }
         }
+    }
+
+    /// A line drawn across a wide terminal, short enough not to wrap on a phone.
+    nonisolated static func rule(_ line: String) -> String {
+        line.count > 20 && Set(line).isSubset(of: ["─", "━", "═", "-", "="]) ? String(line.prefix(20)) : line
     }
 
     private func refresh() async {
