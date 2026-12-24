@@ -1105,7 +1105,9 @@ def push_scan_stale(path, row, execute=False):
     if not (row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch")):
         return False
     refs = forge_refs(row["project"], mr["iid"], row["forge"])
-    if not refs or refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]:
+    if not refs:  # the forge didn't answer: a rescan can't read it either, and the gate says so
+        return False
+    if refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]:
         return True
     if (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]:
         return True
@@ -1388,6 +1390,31 @@ def _run(cmd, timeout=90):
     return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
 
 
+def _gh_rest(project, path):
+    """One object from GitHub's REST API, or {}. `gh pr` and GraphQL share an hourly limit that a busy host uses up; REST has
+    its own, so the gates read the same live facts here instead of refusing a push that's fine."""
+    import greenlight  # noqa: PLC0415
+    out = _run(["gh", "api", *greenlight._gh_host_flags(project), f"repos/{project}/{path}"], timeout=60)
+    try:
+        d = json.loads(out or "")
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _gh_rest_refs(project, iid):
+    """forge_refs() through REST, or None."""
+    pr = _gh_rest(project, f"pulls/{iid}")
+    head, target = (pr.get("head") or {}).get("sha"), (pr.get("base") or {}).get("ref")
+    if not (head and target and pr.get("state")):
+        return None
+    if pr["state"] != "open":
+        return _ForgeRefs(head, target, None, closed=True)
+    # The PR's own base.sha can be old: read the live branch.
+    oid = (_gh_rest(project, f"git/ref/heads/{quote(target)}").get("object") or {}).get("sha")
+    return _ForgeRefs(head, target, oid)
+
+
 def forge_head(project, iid, forge):
     """The MR's head sha as the forge has it now, or None."""
     out = _run(["gh", "pr", "view", str(iid), "-R", project, "--json", "headRefOid"] if forge == "github"
@@ -1395,7 +1422,7 @@ def forge_head(project, iid, forge):
     try:
         d = json.loads(out or "")
     except ValueError:
-        return None
+        return (_gh_rest(project, f"pulls/{iid}").get("head") or {}).get("sha") if forge == "github" else None
     return d.get("headRefOid") if forge == "github" else d.get("sha")
 
 
@@ -1408,7 +1435,9 @@ def source_is_origin(project, iid, forge):
         try:
             return json.loads(out or "").get("isCrossRepository") is False
         except ValueError:
-            return False
+            pr = _gh_rest(project, f"pulls/{iid}")
+            head, base = (((pr.get(side) or {}).get("repo") or {}).get("id") for side in ("head", "base"))
+            return bool(head) and head == base  # a deleted fork has no repo: not ours
     out = _run(["glab", "mr", "view", str(iid), "-R", repo_ref, "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
@@ -1465,7 +1494,7 @@ def forge_refs(project, iid, forge):
                 return _ForgeRefs(pr["headRefOid"], pr["baseRefName"], target_oid, closed=closed)
         except (ValueError, KeyError, TypeError, AttributeError):
             pass
-        return None
+        return _gh_rest_refs(project, iid)
     out = _run(["glab", "mr", "view", str(iid), "-R", greenlight.forge_repo(project), "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
@@ -2623,10 +2652,13 @@ def _preflight_push_gate(path, row, mr):
         raise RuntimeError("cannot identify the commit to push")
     scoped = bool(row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch"))
     refs = forge_refs(row["project"], mr["iid"], row["forge"]) if scoped else None
-    if scoped and refs and getattr(refs, "closed", False):
+    if scoped and not refs:
+        raise RuntimeError(f"{'GitHub' if row['forge'] == 'github' else 'GitLab'} didn't answer about this MR/PR, often because "
+                           "its hourly limit is used up; try again later, a rescan won't help")
+    if refs and getattr(refs, "closed", False):
         raise RuntimeError("MR/PR is already merged or closed; don't push to it")
-    if scoped and (not refs or refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]
-                   or (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]):
+    if refs and (refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]
+                 or (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]):
         raise RuntimeError("scanned MR head or local target ref is stale; rescan and fetch before the push audit")
     return sha, scoped, refs
 
@@ -3134,7 +3166,8 @@ def main(argv=None):
 
 # Why a gate refused, as a token for the diag trail (never the message): the first AUDIT ERROR's cause, else the first
 # BLOCKED contract (with `.scan` when the deterministic scan, not a model, found it).
-BLOCK_REASONS = (("scanned MR head or local target ref is stale", "stale_scan"), ("local source ref is stale", "stale_source"),
+BLOCK_REASONS = (("didn't answer about", "no_forge_answer"),
+                 ("scanned MR head or local target ref is stale", "stale_scan"), ("local source ref is stale", "stale_source"),
                  ("local target ref is stale", "stale_target"), ("no principal goal", "no_goal"), ("not clean", "dirty"),
                  ("diff too large", "too_large"), ("no audited push receipt", "no_receipt"), ("fork", "fork"),
                  ("destination", "destination"), ("no model answer", "no_model"), ("changed while", "moved"),

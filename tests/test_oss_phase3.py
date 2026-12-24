@@ -103,6 +103,9 @@ def test_self_hosted_forge_map_works_across_greenlight_and_adopt(monkeypatch):
     monkeypatch.setattr(audit, "_run", fake_audit_run)
     assert audit.forge_refs("org/svc", 7, "github") == ("sha1234", "main", "base123")
     assert ref_cmds[-1][:4] == ["gh", "api", "--hostname", "github.corp.com"]
+    ref_cmds.clear()
+    assert audit._gh_rest("org/svc", "pulls/7") and len(ref_cmds) == 1
+    assert greenlight._forge.with_host(ref_cmds[0], gl=greenlight).count("--hostname") == 1 and "github.corp.com" in ref_cmds[0]
     assert audit.forge_refs("team/app", 9, "gitlab") == ("glsha", "main", "glbase")
     assert ref_cmds[-2][:5] == ["glab", "mr", "view", "9", "-R"] and ref_cmds[-2][5] == "gitlab.corp.com/team/app"
     assert ref_cmds[-1][:4] == ["glab", "api", "--hostname", "gitlab.corp.com"]

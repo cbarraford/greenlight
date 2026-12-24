@@ -766,6 +766,36 @@ with mock.patch.object(audit, "_run", side_effect=['{"isCrossRepository":false}'
                                                 '{"source_project_id":43,"target_project_id":42}']):
     assert audit.source_is_origin("o/x", 1, "github") and not audit.source_is_origin("o/x", 1, "github")
     assert audit.source_is_origin("o/x", 1, "gitlab") and not audit.source_is_origin("o/x", 1, "gitlab")
+# GitHub's hourly limit covers `gh pr` and GraphQL, not REST: when they fail, the gates read the same facts from REST.
+def _rest(pr, branch=None):
+    """audit._run on a host whose GraphQL limit is used up."""
+    def run(cmd, timeout=90):
+        if cmd[:2] != ["gh", "api"] or cmd[2] == "graphql":
+            return None
+        return json.dumps(pr) if "/pulls/" in cmd[-1] else json.dumps(branch) if branch else None
+    return mock.patch.object(audit, "_run", side_effect=run)
+
+
+_open_pr = {"state": "open", "merged": False, "merge_commit_sha": "test-merge", "head": {"sha": "abc", "repo": {"id": 1}},
+            "base": {"ref": "main", "sha": "old", "repo": {"id": 1}}}
+_live = {"object": {"sha": "base1"}}
+github_refs["data"]["repository"]["pullRequest"]["baseRef"] = {"target": {"oid": "base1"}}
+with mock.patch.object(audit, "_run", return_value=json.dumps(github_refs)):
+    _graphql = audit.forge_refs("o/x", 1, "github")
+with _rest(_open_pr, _live):
+    # an open PR's merge_commit_sha is GitHub's test merge, not a merge; either read must match the other across an audit
+    assert audit.forge_refs("o/x", 1, "github") == _graphql == ("abc", "main", "base1") and not _graphql.closed
+    assert audit.forge_head("o/x", 1, "github") == "abc" and audit.source_is_origin("o/x", 1, "github")
+with _rest(_open_pr):  # the target branch is gone, or couldn't be read
+    assert audit.forge_refs("o/x", 1, "github") == ("abc", "main", None)
+with _rest(_open_pr | {"state": "closed", "merged": True}, _live):
+    assert audit.forge_refs("o/x", 1, "github").closed
+for _repo in ({"id": 2}, None):  # a fork, a deleted fork
+    with _rest(_open_pr | {"head": {"sha": "abc", "repo": _repo}}, _live):
+        assert not audit.source_is_origin("o/x", 1, "github")
+with mock.patch.object(audit, "_run", return_value=None):
+    assert audit.forge_refs("o/x", 1, "github") is None and audit.forge_head("o/x", 1, "github") is None
+    assert not audit.source_is_origin("o/x", 1, "github")
 for url, project, forge, good in [("https://github.com/o/x.git", "o/x", "github", True),
                                   ("git@" + "github.com:o/x.git", "o/x", "github", True),
                                   ("ssh://git@" + "gitlab.com/group/x.git", "group/x", "gitlab", True),
@@ -930,6 +960,11 @@ with mock.patch.object(audit, "row_for", return_value={"path": wt, "goal": "Merg
      mock.patch.object(audit, "forge_refs", return_value=("abc", "main", "stale-target")):
     code, out = cli("gate", "push", "--path", wt)
 assert code == 4 and "scanned MR head or local target ref is stale" in out, out
+with mock.patch.object(audit, "row_for", return_value={"path": wt, "goal": "Merge #1", "project": "o/x", "forge": "github",
+                                                    "mr": {"iid": 23, "target_branch": "main"}}), \
+     mock.patch.object(audit, "forge_refs", return_value=None):
+    code, out = cli("gate", "push", "--path", wt)
+assert code == 4 and "GitHub didn't answer" in out and "stale" not in out and audit.block_reason(out) == "no_forge_answer", out
 scanned_source = g("rev-parse", "HEAD")
 target_source = g("rev-parse", "refs/remotes/origin/main")
 g("update-ref", "refs/remotes/origin/feat", scanned_source)
