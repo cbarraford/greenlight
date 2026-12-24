@@ -2630,7 +2630,9 @@ function nameField(x, into){
   inp.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter") commit(true); else if (e.key === "Escape") commit(false) };
   inp.onblur = () => setTimeout(() => commit(true), 0);
   inp.onmousedown = inp.onclick = e => e.stopPropagation();
-  into.append(inp, iconBtn("ib", I.spark(13), "Name it with AI", () => { done = true; aiName(x) }));
+  const ai = iconBtn("ib", I.spark(13), "Name it with AI", () => { done = true; aiName(x) });
+  ai.onmousedown = e => { e.preventDefault(); e.stopPropagation() };  // the press keeps focus in the field: its blur would redraw the bar and take the button away before the click
+  into.append(inp, ai);
   requestAnimationFrame(() => { inp.focus(); inp.select() });
 }
 // AI names a tab from what's on screen in its panes (claude -p on this Mac, Haiku)

@@ -2347,7 +2347,7 @@ test("Name it with AI: no answer says so and keeps the name", async page => {
   await page.waitForSelector("#tabs input:focus");
   await page.keyboard.type("mine"); await page.keyboard.press("Enter");
   await page.dblclick("#tabs .tab.on .nm");
-  await page.click('#tabs [title="Name it with AI"], #tabs [aria-label="Name it with AI"]');
+  await page.click('#tabs [title="Name it with AI"], #tabs [aria-label="Name it with AI"]', {delay: 120});  // held as a hand does: the press must not close the field under it
   const n = (await posts(page, "name")).pop();
   assert.equal(n.auto, false);
   await page.evaluate(k => term.named(k, ""), n.tab);
