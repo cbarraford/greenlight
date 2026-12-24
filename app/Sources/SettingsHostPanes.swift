@@ -21,18 +21,20 @@ extension SettingsView {
             }
         }
         let failed = !c.greenlightEveryNote.isEmpty && !c.greenlightEveryLoading
+        let intervals = [10, 15, 30, 60]
         box("Workspace scan") {
             row("Scan every", c.greenlightEveryLoading ? "Checking \(hostLabel)…" : c.greenlightEvery == 0 ? "Off: nothing scans or starts agents on a schedule."
                 : "Scans every workspace on \(hostLabel), starts agents when work is waiting, and refreshes the dashboard.") {
                 Picker("Scan interval", selection: Binding(get: { c.greenlightEvery }, set: c.setGreenlightEvery)) {
                     Text("Off").tag(0)
-                    ForEach([10, 15, 30, 60], id: \.self) { Text($0 == 60 ? "1 hour" : "\($0) min").tag($0) }
-                    if ![0, 10, 15, 30, 60].contains(c.greenlightEvery) { Text(c.greenlightEvery < 0 ? "Custom" : "\(c.greenlightEvery) min").tag(c.greenlightEvery) }
+                    ForEach(intervals, id: \.self) { Text($0 == 60 ? "1 hour" : "\($0) min").tag($0) }
+                    if c.greenlightEvery != 0 && !intervals.contains(c.greenlightEvery) { Text(c.greenlightEvery < 0 ? "Custom" : "\(c.greenlightEvery) min").tag(c.greenlightEvery) }
                 }.labelsHidden().fixedSize().onAppear(perform: c.loadGreenlightEvery).disabled(c.greenlightEveryLoading)
             }
         }
         if failed {
-            banner("crashed", c.greenlightEveryNote + " The schedule shown may be out of date.", failed: true) { Button("Retry", action: c.loadGreenlightEvery) }
+            let msg = c.greenlightEveryFail == nil ? c.greenlightEveryNote : c.greenlightEveryNote + " The schedule shown may be out of date."
+            banner("crashed", msg, failed: true) { Button("Retry", action: c.retryGreenlightEvery) }
                 .padding(.top, -DS.Space.s16)
         }
         box("Background agents") {
