@@ -243,6 +243,7 @@ import XCTest
             relaunch(args)
             app.tabBars.buttons["Chief"].tap()
             see(app.buttons["Allow once"])
+            try until("the conversation opens at its end", 10) { app.buttons["Allow once"].isHittable }
             shot("chief-approval-" + look)
             found += try audit("chief-approval", look, wide: true, known: readable())
         }
