@@ -476,6 +476,37 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && paths(lateFetch) == ["/w/a", "/w/new"] && splits(lateFetch) == 1  // listed over 60 s before a frame that landed first
               && paths(afterFetch(cur, got: parse(legacy), frameNewer: true)) == [] && afterFetch(nil, got: nil, frameNewer: false) == nil
               && parsedTrees(#"{"trees": []}"#) != nil && parsedTrees("[1]") == nil)
+        let old = parsedTrees(#"{"error": "Greenlight needs Python 3.12 or later"}"#)
+        func says(_ o: [String: Any]?) -> String? { (o?["scan_error"] as? [String: Any])?["msg"] as? String }
+        let first = afterFetch(nil, got: old, frameNewer: false), later = afterFetch(cur, got: old, frameNewer: false)
+        let merged = mergeTreesPayload(first, ["trees": [["path": "/w/mac"]], "scanned": 5, "listOk": true], primaryHost: "devbox", secondaryHost: "local")
+        check("config: a trees fetch that only says why is a failed one: its reason, never an empty listing",
+              says(first) == "Greenlight needs Python 3.12 or later" && first?["listOk"] as? Bool == false && first?["_stale"] as? Bool == true
+              && says(later) == says(first) && paths(later) == ["/w/a", "/w/new"] && later?["listOk"] as? Bool == false
+              && says(afterFetch(cur, got: old, frameNewer: true)) == nil  // a frame since then: it works
+              && says(merged) == says(first) && paths(merged) == ["/w/mac"])
+    }
+    do {  // a login shell whose PATH has only Apple's python3: the first usual folder with one of its own, never one that's already right
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent("gl py \(getpid())").path
+        defer { try? fm.removeItem(atPath: root) }
+        for d in ["apple", "new one", "mine", "none"] { try? fm.createDirectory(atPath: "\(root)/\(d)", withIntermediateDirectories: true) }
+        for d in ["apple", "new one", "mine"] {
+            fm.createFile(atPath: "\(root)/\(d)/python3", contents: Data("#!/bin/sh\necho '\(d)'\n".utf8), attributes: [.posixPermissions: 0o755])
+        }
+        func ran(_ path: String, _ sh: String, _ dirs: [String]) -> String {
+            let p = Process(), out = Pipe()
+            p.executableURL = URL(fileURLWithPath: sh)
+            p.arguments = ["-c", findPython("python3 x", dirs: dirs.map { "\(root)/\($0)" }, apple: shellQuote("\(root)/apple/python3")) + "python3 x"]
+            p.environment = ["PATH": path]; p.standardOutput = out; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return "" }
+            let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+            return String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        check("config: findPython swaps Apple's python3, or none, for one in a usual folder, and leaves any other alone",
+              ["/bin/sh", "/bin/zsh", "/bin/bash"].allSatisfy {
+                  ran("\(root)/apple", $0, ["none", "new one"]) == "new one" && ran("/nonexistent", $0, ["none", "new one"]) == "new one"
+                  && ran("\(root)/mine", $0, ["new one"]) == "mine" && ran("\(root)/apple", $0, ["none"]) == "apple"
+              } && findPython("git status") == "")
     }
     check("config: paneWhere validates @host and absolute paths without ..",
           paneWhere("@devbox")?.host == "devbox" && paneWhere("@bad host") == nil

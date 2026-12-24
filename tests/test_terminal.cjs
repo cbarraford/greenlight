@@ -4289,6 +4289,24 @@ test("sidebar states: a failed scan can retry in the empty tree and recovers on 
   assert.equal((await posts(page, "rescan")).length, 2);
 });
 
+test("sidebar states: a listing that never loaded says why, and isn't Live or empty", async page => {
+  const b = page.context().browser(), fresh = await b.newPage({viewport: {width: 1200, height: 800}});
+  await fresh.addInitScript(() => { window.webkit = {messageHandlers: {term: {postMessage: () => {}}}} });
+  await fresh.goto(PAGE);
+  await fresh.evaluate(() => { term.restore(null); if (document.body.classList.contains("noside")) toggleSide() });
+  const why = "Greenlight needs Python 3.12 or later, and this python3 is 3.9.6";
+  await fresh.evaluate(msg => term.workspaces({trees: [], listOk: false, _stale: true, scan_error: {msg, ts: Math.floor(Date.now() / 1000)}}), why);
+  assert.equal(await fresh.textContent("#tree .nows [role=status]"), "Scan failed");
+  assert.equal(await fresh.textContent("#tree .nows .reason"), why);
+  assert.equal(await fresh.textContent("#bfoot .live"), "Not loaded");
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 1}));
+  assert.match(await fresh.textContent("#tree .nows"), /No workspaces yet/);
+  assert.equal(await fresh.textContent("#bfoot .live"), "Live");
+  await fresh.evaluate(msg => term.workspaces({trees: [], listOk: false, _stale: true, scan_error: {msg, ts: Math.floor(Date.now() / 1000)}}), why);
+  assert.equal(await fresh.textContent("#tree .nows .reason"), why, "and once it had loaded");
+  await fresh.close();
+});
+
 test("sidebar states: the empty tree keeps its action and keyboard focus across scans", async page => {
   const panel = page.locator("#tree .nows"), button = panel.locator("button");
   const update = rev => page.evaluate(rev => term.workspaces({rev, trees: [], ts: 90, scanned: 10}), rev);
