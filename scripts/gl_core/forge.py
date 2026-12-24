@@ -26,6 +26,10 @@ GITHUB_CACHE_TTL = 120
 LIVE_PIPELINE: frozenset[str] = frozenset({"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"})
 LIVE_MERGE_STATUS: frozenset[str] = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing", "in_merge_queue"})
 
+GH_THREADS = """pageInfo { hasNextPage endCursor } nodes { isResolved
+        first: comments(first: 1) { nodes { author { login } body path line } } last: comments(last: 1) { nodes { author { login } } } }"""
+GH_THREADS_QUERY = """query($owner: String!, $name: String!, $n: Int!, $after: String!) { repository(owner: $owner, name: $name) {
+  pullRequest(number: $n) { reviewThreads(first: 100, after: $after) { """ + GH_THREADS + """ } } } }"""
 GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -39,8 +43,7 @@ GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
       reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
       latestOpinionatedReviews(first: 30) { nodes { state author { login } } }
       myReviews: reviews(last: 30) { nodes { author { login } commit { oid } } }
-      reviewThreads(first: 100) { nodes { isResolved
-        first: comments(first: 1) { nodes { author { login } body path line } } last: comments(last: 1) { nodes { author { login } } } } }
+      reviewThreads(first: 100) { """ + GH_THREADS + """ }
       commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes { __typename
         ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
         ... on StatusContext { context state targetUrl } } } } } } }
@@ -540,14 +543,19 @@ def _gh_detailed_status(p: dict[str, Any], conflicts: bool | None, pipeline: str
 def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
     """Fetch a GitHub PR via GraphQL and normalize it into the GitLab MR shape."""
     owner, name = project.split("/", 1)
-    d = json.loads(
-        gl.run(
-            ["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
-             "-F", f"n={number}", "-f", f"query={GH_PR_QUERY}"],
-            timeout=45, tries=3,
-        )
-    )["data"]
+
+    def ask(query: str, *extra: str) -> Any:
+        cmd = ["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
+               "-F", f"n={number}", *extra, "-f", f"query={query}"]
+        return json.loads(gl.run(cmd, timeout=45, tries=3))["data"]
+
+    d = ask(GH_PR_QUERY)
     me, repo, p = d["viewer"]["login"], d["repository"], d["repository"]["pullRequest"]
+    # every page: threads come oldest first, so an unresolved one past the first 100 would read as "all resolved" and be merged over
+    all_threads, page = [*p["reviewThreads"]["nodes"]], p["reviewThreads"].get("pageInfo") or {}
+    while page.get("hasNextPage"):
+        more = ask(GH_THREADS_QUERY, "-f", f"after={page['endCursor']}")["repository"]["pullRequest"]["reviewThreads"]
+        all_threads, page = all_threads + more["nodes"], more["pageInfo"]
     gl_me = gl._me()
 
     def user(u: Any) -> dict[str, Any]:
@@ -562,7 +570,7 @@ def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
              "position": {"new_path": f.get("path"), "new_line": f.get("line")}},
             {"author": user((t["last"]["nodes"] or [{}])[0].get("author"))},
         ]}
-        for t in p["reviewThreads"]["nodes"]
+        for t in all_threads
         for f in [(t["first"]["nodes"] or [{}])[0]]
     ]
     reviews = [(r["state"], user(r["author"])["username"]) for r in p["latestOpinionatedReviews"]["nodes"]]
@@ -583,7 +591,7 @@ def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
         "reviewers": [{"username": n} for n in dict.fromkeys(requested + [u for _, u in reviews])],
         "milestone": p["milestone"], "labels": [lb["name"] for lb in p["labels"]["nodes"]],
         "head_pipeline": pipeline and {"status": pipeline, "web_url": p["url"] + "/checks"},
-        "detailed_merge_status": status, "blocking_discussions_resolved": all(t["isResolved"] for t in p["reviewThreads"]["nodes"]),
+        "detailed_merge_status": status, "blocking_discussions_resolved": all(t["isResolved"] for t in all_threads),
         "source_branch": p["headRefName"], "target_branch": p["baseRefName"], "sha": p["headRefOid"], "updated_at": p["updatedAt"],
         "created_at": p.get("createdAt"), "merged_at": p.get("mergedAt"), "closed_at": p.get("closedAt"), "fork": bool(p.get("isCrossRepository")),
         "target_oid": ((p.get("baseRef") or {}).get("target") or {}).get("oid"),
