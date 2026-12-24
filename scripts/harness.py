@@ -498,14 +498,23 @@ def installed(name):
     return bins.is_executable(b) if os.sep in b else bool(shutil.which(b))
 
 
-def _lead_with_installed(cfg: dict[str, Any]) -> None:
-    """The default `agents` start with one this host has, so someone with only Codex isn't given Claude; any other list you set stays."""
-    agents = cfg.get("agents")
-    if agents == list(DEFAULT_AGENTS) and not installed(agents[0]):
-        cfg["agents"] = sorted(agents, key=lambda a: not installed(a))
+def _lead_with_installed() -> None:
+    """When `agents` is unset in config.json, put an installed agent first."""
+    if _gl_config_store.has_explicit("agents"):
+        return
+    agents = CONFIG.get("agents")
+    if agents != list(DEFAULT_AGENTS) or installed(agents[0]):
+        return
+    found = [a for a in agents[1:] if installed(a)]
+    if found:
+        CONFIG["agents"] = found + [a for a in agents if a not in found]
+        return
+    extras = [a for a in harnesses_gen.FALLBACK_ORDER if a not in agents and installed(a)]
+    if extras:
+        CONFIG["agents"] = extras + list(agents)
 
 
-_lead_with_installed(CONFIG)  # once per process: the lists the pages and dispatch read need no lookup of their own
+_lead_with_installed()  # once per process: the lists the pages and dispatch read need no lookup of their own
 
 
 def _probe_login(name: str, env: Mapping[str, str] | None = None) -> bool:

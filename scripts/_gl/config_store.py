@@ -178,6 +178,12 @@ def usable(cfg: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in cfg.items() if k not in SCHEMA or _matches_types(v, SCHEMA[k])}
 
 
+def has_explicit(key: str, *, path: str | Path | None = None) -> bool:
+    """Whether `config.json` explicitly sets a schema-usable value for `key`."""
+    raw = state_io.stat_cached_json(config_path(path), default=None, copy_result=False)
+    return isinstance(raw, dict) and key in usable(raw)
+
+
 def config(
     *,
     path: str | Path | None = None,
