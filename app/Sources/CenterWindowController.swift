@@ -473,13 +473,13 @@ extension App {
             self.pushPicks(l.web)
         }
         c.openPage = { [weak l] name in
-            guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard isValidWorkspaceName(name) else { return }
             l?.web.dashboardJS.openPage(name)
         }
         let downHere: (String) -> Void = { [weak self, weak w] p in self?.toWorkspace(p, from: w) }  // up comes back to this window, as its floor bar
         c.openBasement = downHere; c.openConsole = downHere  // its voice stage's board links (the canvas draws no board), and its Chief's [console: …]
         c.dockWorkspace = { [weak l] name in
-            guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard isValidWorkspaceName(name) else { return }
             l?.web.dashboardJS.dock(name)
         }
         c.unattach = { [weak l] key in

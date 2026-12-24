@@ -11,7 +11,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
-NAME_RE = re.compile(r"^[\w.@+/-]{1,200}\Z")
+NAME_RE = re.compile(r"^[\w .@+~(),/-]{1,200}\Z")  # a workspace, spaces and all; the app's isValidWorkspaceName
+TREE_PATH_RE = re.compile(r"^/[\w ./@+~(),-]{1,300}\Z")  # its folder; the app's isValidPosixPath
 SESSION_RE = re.compile(r"^mc-[\w-]{1,64}\Z")  # a Basement pane's tmux session (the page names them mc-…)
 TASK_ID_RE = re.compile(r"^t-[0-9a-f]{4,32}\Z")
 HIST_RE = re.compile(r"^- (\d{4}-\d\d-\d\d \d\d:\d\d) (.*)")

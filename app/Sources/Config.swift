@@ -353,6 +353,6 @@ func runsScripts(_ ws: String) -> Bool { !ws.hasPrefix("@") || ws == "@local" ||
 /// A pane's host and folder: "@name" is a host's home (the Hosts rows), anything else a folder on GREENLIGHT_HOST.
 func paneWhere(_ ws: String) -> (host: String, cwd: String)? {
     if ws.hasPrefix("@") { return ws.range(of: #"^@\w[\w.-]{0,63}$"#, options: .regularExpression) != nil ? (String(ws.dropFirst()), "") : nil }
-    return ws.isEmpty || (ws.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil && !ws.contains("..")) ? (host, ws) : nil
+    return ws.isEmpty || isValidPosixPath(ws) ? (host, ws) : nil
 }
 

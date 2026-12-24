@@ -37,6 +37,11 @@ private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [
                   && isValidSessionName("mc-abc_1") && !isValidSessionName("mc-abc\n")
                   && isValidTranscriptCursor("ws.1:42") && !isValidTranscriptCursor("ws.1:42\n")
                   && isValidMoveKind("fix_ci") && !isValidMoveKind("fix_ci\n"))
+            let odd = ["'", "\"", "$", "`", ";", "&", "|", "\\", "\t", "\n", "*", "<"]
+            check("InputValidation takes a folder with spaces, and nothing a shell reads",
+                  isValidPosixPath("/v/My Projects/Dropbox (Personal)/com~apple~CloudDocs/a, b")
+                  && isValidWorkspaceName("cool app.feat-a") && !isValidWorkspaceName("") && !isValidPosixPath("My Projects")
+                  && odd.allSatisfy { !isValidPosixPath("/w/a\($0)b") && !isValidWorkspaceName("a\($0)b") })
             check("parseCSSColor parses rgb() and color(srgb ...)",
                   parseCSSColor("rgb(255, 0, 128)") != nil
                   && parseCSSColor("color(srgb 0.2 0.4 0.6)") != nil

@@ -3272,7 +3272,7 @@ function wsMenu(e, ws, w, into){
   if (also.length) { const a = el("div", "also", h("span", null, "Also")); also.forEach(x => a.append(tagK(btn("", [ico(MI[x.kind], 12), MOVE[x.kind](m, x)[2]], run(x), busy), x.kind))); a._sig = JSON.stringify(also.map(mvSig)); top.push(a) }
   land.forEach(x => top.push(x.kind === "merge" ? mergeBtn(ws, m, x) : x.kind === "signoff" ? signoffBtn(ws, m, x) : readyBtn(ws, m)));  // under a review it still waits on: merge when you're happy
   const pk = !all.length && ["needs", "raised"].includes(w.state) && (w.puck || w.name);  // only when it waits on you: you block its MR, or the next move is yours
-  if (pk && /^[\w.@+/-]{1,200}$/.test(pk)) {  // greenlight's next step toward the goal, as a prompt (dash.py suggest: the Next model, Haiku by default)
+  if (pk && /^[\p{L}\p{M}\p{Nd}_ .@+~(),/-]{1,200}$/u.test(pk)) {  // greenlight's next step toward the goal, as a prompt (dash.py suggest: the Next model, Haiku by default)
     const currentSuggestion = () => {
       const live = wsInfo(ws);
       if (!live || live.suggest_key !== w.suggest_key || ["working", "waiting"].includes(live.agent)) return;
@@ -3400,7 +3400,7 @@ const suggOld = new Map();  // greenlight's name → the row's suggestion_stale:
 const suggFor = (pk, key) => { const s = sugg.get(pk); return s && (!key || !s.key || s.key === key) ? s : undefined };
 const goalOf = (ws, w) => { const h = goalHold.get(ws); if (h) { if (Date.now() - h.at <= 15e3) return h.v; goalHold.delete(ws) } return (wsInfo(ws) || w)?.goal || "" };
 function askSugg(pk, refresh, key){  // refresh: card open re-asks after 60 s; cardSync asks once when pk has never been suggested (or not for this state)
-  if (!/^[\w.@+/-]{1,200}$/.test(pk)) return;
+  if (!/^[\p{L}\p{M}\p{Nd}_ .@+~(),/-]{1,200}$/u.test(pk)) return;
   const now = Date.now(), had = suggFor(pk, key), a = suggAsked.get(pk);
   if (refresh ? now - (had?.at || 0) < 60e3 : had) return;
   // one ask per row key: in flight for 60 s, or answered under another key (asking again for this one gets the same answer)
@@ -3983,7 +3983,6 @@ const under = (path, d) => path === d || path?.startsWith(d + "/");
 const projOf = w => (w.project ? repoOwners.get(w.project) : undefined) ?? allP.find(p => p.dirs.some(d => under(w.path, d)));
 const inView = w => !activeOnly() || activeOnly().includes(projOf(w)?.id ?? "");
 const tabInView = t => !activeOnly() || !t.ws || t.ws[0] === "@" || inView(wsInfo(t.ws) || {path: t.ws, project: made.get(t.ws) || ""});
-const DIR_OK = d => /^\/[\w./@+-]{1,300}$/.test(d) && !d.includes("..");  // as the app's paneWhere
 // what this window lists: in-view trees, plus each in-view project's folders that aren't a tree already
 const visTrees = () => [...trees.filter(inView), ...allP.filter(p => !activeOnly() || activeOnly().includes(p.id)).flatMap(p => p.dirs)
   .filter((d, i, a) => a.indexOf(d) === i && !wsInfo(d)).map(d => ({project: "", name: d.split("/").pop() || d, path: d, dir: true}))];
@@ -4001,7 +4000,7 @@ const HOME_OK = d => typeof d === "string" && /^(?:~|\/[\p{L}\p{M}\p{Nd}_./@+-]{
 const withLogin = (harness, home, cmd) => !home ? cmd : HOME_OK(home) && Object.hasOwn(LOGIN_VAR, harness) ? `env ${LOGIN_VAR[harness]}=${home === "~" ? "" : home} ${cmd}` : "";
 const HARNESS_ALIAS = HARNESS_ALIASES_GEN;
 // web:sessions:end
-const BIN_OK = b => typeof b === "string" && DIR_OK(b);
+const BIN_OK = b => typeof b === "string" && /^\/[\w./@+-]{1,300}$/.test(b) && !b.includes("..");  // it's typed in a shell: no spaces
 // ...and while Codex runs, the tab's session names that login's directory, so its usage limits and revival are that login's
 // (ade_basement.session_home; Claude records which session it's in by itself)
 const inLogin = (h, home, cmd) => {

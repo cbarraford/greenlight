@@ -658,7 +658,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let a: [String: Any] = ["name": "ws-a", "path": "/w/a", "sig": "a1", "built": false, "suggestion": NSNull()]
         let b: [String: Any] = ["name": "ws-b", "sig": "b1", "built": false, "suggestion": NSNull()]
         queue.replaceRows([a, b, ["name": "done", "sig": "d", "built": false, "state": "done"],
-                           ["name": "unsafe name", "sig": "x", "built": false]])
+                           ["name": "unsafe;name", "sig": "x", "built": false]])
         let off = queue.startPages(limit: 0)
         let first = queue.startPages(limit: 1)
         let busy = queue.startPages(limit: 1)

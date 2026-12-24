@@ -7681,7 +7681,7 @@ test("Agents view: copy session ID and launch new terminal window connected to t
   // All output (#aout): focus stays inside modal if session controls vanish on refresh, and error toast paints above #aout
   const spacedPuck = {
     ...puck("spaced", "Spaced path", "done"),
-    path: "/w/my folder",
+    path: "/w/my$folder",
     state: "quiet",
     agent: {...puck("spaced", "Spaced path", "done").agent, type: "claude", state: "done",  // idle: a working one's Connect waits (#432)
       session_id: sidCl, session_harness: "claude"},
@@ -7690,7 +7690,10 @@ test("Agents view: copy session ID and launch new terminal window connected to t
   const beforeBadConn = await page.evaluate(() => window.__posts.filter(m => m.cmd === "connectSession").length);
   await page.click("#aout-strip button.aconn");
   assert.equal(await page.evaluate(() => window.__posts.filter(m => m.cmd === "connectSession").length), beforeBadConn);
-  assert.match(await page.textContent(".toast"), /spaces or unusual characters/i);
+  assert.match(await page.textContent(".toast"), /unusual characters/i);
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [{...spacedPuck, path: "/w/my folder"}]});  // a space is fine
+  await page.click("#aout-strip button.aconn");
+  assert.equal(await page.evaluate(() => window.__posts.filter(m => m.cmd === "connectSession").pop().path), "/w/my folder");
   assert.ok(Number(await page.evaluate(() => getComputedStyle(document.querySelector(".toast")).zIndex)) > Number(await page.evaluate(() => getComputedStyle(document.getElementById("aout")).zIndex)));
   await page.focus("#aout-strip button.asid");
   await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [{...spacedPuck, agent: {...spacedPuck.agent, session_id: null}}]});

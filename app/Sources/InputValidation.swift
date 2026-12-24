@@ -3,11 +3,12 @@ import Foundation
 
 /// Centralized, `\A...\z`-anchored validators for untrusted WebView inputs that reach shell/SSH commands or file APIs.
 func isValidWorkspaceName(_ s: String) -> Bool {
-    s.range(of: #"\A[\w.@+/-]{1,200}\z"#, options: .regularExpression) != nil
+    s.range(of: #"\A[\w .@+~(),/-]{1,200}\z"#, options: .regularExpression) != nil
 }
 
+/// A folder's full path, spaces and all ("~/My Projects/app", iCloud's com~apple~CloudDocs): always pass it on through `shellQuote`.
 func isValidPosixPath(_ s: String) -> Bool {
-    s.range(of: #"\A/[\w./@+-]{1,300}\z"#, options: .regularExpression) != nil && !s.contains("..")
+    s.range(of: #"\A/[\w ./@+~(),-]{1,300}\z"#, options: .regularExpression) != nil && !s.contains("..")
 }
 
 func isValidRepoName(_ s: String) -> Bool {
