@@ -1407,6 +1407,7 @@ test("connecting: after 15s with no update it says so, and Retry says hello to t
   await page.evaluate(() => window.mc.update({error: "Greenlight needs Python 3.12 or later"}));
   await page.clock.fastForward(15000);
   assert.match(await page.textContent("#main"), /Couldn’t load your workspaces.*needs Python 3\.12/, "the host's own reason is shown");
+  assert.match(await page.textContent("body"), /Couldn’t load(?! your)/, "the footer names the same failure, not a timeout");
   // a late error arriving after the 15s timeout replaces the generic timeout screen and keeps focus
   await page.click("#retry");
   await page.clock.fastForward(15000);

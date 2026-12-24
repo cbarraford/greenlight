@@ -3672,7 +3672,7 @@ function footer(){
   const age = old && old.ts ? Math.round((Date.now() / 1000 - old.ts)) : NaN;
   const live = !!(ui.snap && age < 45), from = two ? ` from ${old.label}` : "";
   const stale = !!(ui.view === "fullsend" && !ui.page && !ui.rescan && (ui.snap?.scan_error || ui.rescanErr));
-  const liveText = live && stale ? "stale" : !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time";
+  const liveText = live && stale ? "stale" : !ui.snap ? (CONN.failed ? (CONN.why ? "Couldn’t load" : "Update timed out") : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time";
   const failAt = !ui.snap && CONN.failed ? "Last attempt at " + new Date(CONN.last).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}) : "";
   const todo = ui.snap ? ui.snap.pucks.filter(p => !p.built && p.state !== "done").length : 0, nb = ui.builds ? ui.builds.building.length : 0;
   const buildsTitle = ui.builds ? ui.builds.building.join("\n") : "", buildsPar = !(ui.builds && !ui.builds.parallel);
