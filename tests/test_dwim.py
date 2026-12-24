@@ -516,15 +516,21 @@ def test_stage_cards_diff_and_system_one(dwim_env, tmp_path):
     (repo / "x.py").write_text("a\nb\n")
     git("add", "x.py")
     git("commit", "-q", "-m", "x")
+    git("checkout", "-q", "main")  # main moves on: its new file isn't this workspace's
+    (repo / "theirs.py").write_text("q\n")
+    git("add", "theirs.py")
+    git("commit", "-q", "-m", "theirs")
+    git("update-ref", "refs/remotes/origin/main", "main")
+    git("checkout", "-q", "f")
 
     c = dwim.stage({"text": "what changed in auth-login", "pucks": [_puck("auth-login", 42, path=str(repo))]})
     assert c["kind"] == "diff" and c["files"] == [{"path": "x.py", "add": 2, "del": 0}] and c["add"] == 2, c
     assert c["title"] == "1 tracked file changed"
     (repo / "x.py").write_text("a\nb\nc\n")
-    (repo / "y.py").write_text("z\n")
-    git("add", "y.py")
+    (repo / "é.py").write_text("z\n")
+    git("add", "é.py")
     c = dwim.stage({"text": "what changed in auth-login", "pucks": [_puck("auth-login", 42, path=str(repo))]})
-    assert c["kind"] == "diff" and {f["path"]: f["add"] for f in c["files"]} == {"x.py": 3, "y.py": 1} and c["add"] == 4, c
+    assert c["kind"] == "diff" and {f["path"]: f["add"] for f in c["files"]} == {"x.py": 3, "é.py": 1} and c["add"] == 4, c
 
     calls: list = []
     pick = lambda k, q: {"choice": "table", "confidence": 0.9, "provider": "jev"}
