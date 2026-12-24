@@ -1,3 +1,4 @@
+import Security
 import SwiftUI
 
 @main struct GreenlightApp: App {
@@ -20,7 +21,17 @@ import SwiftUI
 
     private static func makeStore() -> Store {
         guard let vault = argument("vault") else { return Store() }
-        return Store(vault: Vault(account: "test-" + vault), every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
+        let account = "test-" + vault
+        #if DEBUG
+        if argument("corrupt") == "1" {
+            let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "greenlight", kSecAttrAccount: account]
+            let bad: [CFString: Any] = [kSecValueData: Data("not-valid-json{".utf8), kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+            if SecItemUpdate(query as CFDictionary, bad as CFDictionary) == errSecItemNotFound {
+                SecItemAdd(query.merging(bad) { $1 } as CFDictionary, nil)
+            }
+        }
+        #endif
+        return Store(vault: Vault(account: account), every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
     }
 }
 
