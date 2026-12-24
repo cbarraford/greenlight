@@ -890,9 +890,10 @@ def test_questions_about_two_repos_workspaces_of_one_name_name_the_repo(isolated
     # changing the generated wording must supersede the old question (proves `(gadgets)` was stripped)
     assert not orchestrate._open_question_matches(rows[1], "dark-mode: different question?", gen_file, decisions.load())
 
-    # unanchored body mention of `name (repo)` must not be stripped by without_repo
+    # unanchored body mention of `name (repo)` or word-char tail must not be stripped by without_repo
     assert greenlight.without_repo("dark-mode: inspect dark-mode (gadgets)", "dark-mode", "acme/gadgets") == "dark-mode: inspect dark-mode (gadgets)"
     assert greenlight.without_repo("dark-mode (acme/gadgets): inspect dark-mode (gadgets)", "dark-mode", "acme/gadgets") == "dark-mode: inspect dark-mode (gadgets)"
+    assert greenlight.without_repo("dark-mode (gadgets)-2: x", "dark-mode", "acme/gadgets") == "dark-mode (gadgets)-2: x"
     assert greenlight.without_repo("dark-mode (): x", "dark-mode", "") == "dark-mode (): x"
 
     named = greenlight.with_repo
@@ -909,28 +910,31 @@ def test_questions_about_two_repos_workspaces_of_one_name_name_the_repo(isolated
     assert res and res.get("asked")
     assert decisions.load()[-1]["question"].startswith("dark-mode (widgets):")
 
-    # Full send composed ping (`if q: q["text"] = named(q["text"])`) also keeps the repo qualifier
+    # Full send composed ping: model writes a question without the name, asks._text prepends bare `dark-mode: `,
+    # so only `if q: q["text"] = named(q["text"])` adds `(widgets)`
+    import dash
     (isolated_home / "last.json").write_text(json.dumps({"rows": rows}))
     (isolated_home / "fullsend.json").write_text(json.dumps({"members": {"widgets-id": {"name": "dark-mode", "card": "widgets-id", "since": 1}}}))
-    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_kw: None)
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_kw: {
+        "question": "Which way should this go?", "now": "", "why_you": "Needs a call.", "tried": [],
+        "answers": [{"id": "o0", "label": "Dispatch again", "does": "Retry."}, {"id": "o1", "label": "Leave it", "does": "Wait."}],
+        "confidence": 0.5, "first_kept": True,
+    })
     composed = greenlight.ping("dark-mode: stuck on review?\nOptions: Dispatch again | Leave it", "widgets-id", ["widgets-id"], "agent-stuck", dedupe=False)
     assert composed and composed.get("asked")
     composed_rec = decisions.load()[-1]
-    assert composed_rec.get("acts") and composed_rec["question"].startswith("dark-mode (widgets):")
+    assert composed_rec.get("acts") and composed_rec["question"].startswith("dark-mode (widgets): Which way should this go?")
 
-    # Loop-breaker diagnostic ask also names the repo
+    # Loop-breaker diagnostic ask runs the real asks.diagnostic_ask builder and keeps the repo qualifier
     loop_info = {"step": "ci_green", "count": 3, "limit": 2, "window_h": 24, "signature": "ci_green@deadbeef"}
     monkeypatch.setattr(autonomy, "loop_state", lambda *_a, **_kw: loop_info)
-    monkeypatch.setattr(asks, "diagnostic_ask", lambda raw="", loop=None, ws=(), **_kw: {
-        "text": "dark-mode: Stuck in a loop on ci_green\nOptions: Park it | Leave it",
-        "options": ["Park it", "Leave it"], "shown": ["Park it", "Leave it"],
-        "acts": [{"id": "park", "label": "Park it"}, {"id": "leave", "label": "Leave it"}],
-        "raw": raw, "auto": None, "written": False, "loop": loop, "defer": False,
-    })
+    monkeypatch.setattr(dash, "fresh_candidate", lambda *_a, **_kw: "codex")
     looped = greenlight.ping("dark-mode: agent stuck\nOptions: Dispatch again | Leave it", "@stuck:widgets:1", ["widgets-id"], "agent-stuck", dedupe=False)
     assert looped and looped.get("asked")
     looped_rec = decisions.load()[-1]
-    assert looped_rec.get("loop_breaker") and looped_rec["question"].startswith("dark-mode (widgets): Stuck in a loop")
+    assert not any(e.get("op") == "compose" and e.get("err") for e in _diag_events(isolated_home))
+    assert looped_rec.get("loop_breaker") and looped_rec.get("loop_snapshot")
+    assert looped_rec["question"].startswith("dark-mode (widgets): Stuck in a loop")
 
 
 def test_auto_recovery_and_asked_lately_survive_repo_qualifier_flip(isolated_home: Path) -> None:
