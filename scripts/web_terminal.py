@@ -459,7 +459,7 @@ def _run_tmux_ro(socket_name: str, args: list[str], timeout: float = 5.0) -> tup
     env = dict(os.environ)
     env.pop("GREENLIGHT_RUN", None)
     try:
-        p = subprocess.run([exe, "-L", socket_name, *args], capture_output=True, text=True, timeout=timeout, env=env)
+        p = subprocess.run([exe, "-u", "-L", socket_name, *args], capture_output=True, text=True, timeout=timeout, env=env)
         return p.returncode, p.stdout, p.stderr
     except (FileNotFoundError, OSError, subprocess.SubprocessError) as exc:
         return 127, "", type(exc).__name__

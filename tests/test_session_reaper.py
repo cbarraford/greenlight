@@ -1117,3 +1117,45 @@ def test_orphan_waiting_or_rate_limited_is_reaped_and_empty_ansi_frames_ignored(
     assert sr._activity_advanced({"category": "superseded", "owner": None, "harness": "codex"}, live, log_dir, scan_ms) == (
         "new visible output appeared since scan"
     )
+
+
+def test_a_dead_recorder_does_not_make_a_working_agent_idle(gl_home, monkeypatch):
+    """After a full disk the pane log stops while the agent works on: tmux's activity time counts then."""
+    now_ms = 1_800_000_000_000.0
+    log_dir = gl_home / "pane-logs"
+    a, b = ({**_pane(f"mc-{n * 8}", f"%{n}", "/w/feat", at=int(now_ms / 1000) - 60, created=1000 + int(n)), "recorded": False}
+            for n in "12")
+    _write_log(log_dir, a["session"], int(now_ms - 300 * 60_000))
+    _write_log(log_dir, b["session"], int(now_ms - 299 * 60_000))
+    b["at"] = 1000
+
+    def age(pane, category):
+        return sr._idle_age_minutes(pane, "opencode", "/w/feat", category, now_ms, log_dir=log_dir)[0]
+
+    assert (age(a, "idle"), age(a, "superseded"), age(a, "orphan")) == (1.0, 1.0, 300.0)
+    assert age({**a, "recorded": True}, "idle") == 300.0  # a redraw alone doesn't keep a recorded pane
+    assert age(b, "idle") == 299.0  # quiet by both clocks
+    vis, _ = sr._collect_vis_by_session({"/w/feat": [a, b]}, log_dir)
+    assert sr._primary_session("/w/feat", [a, b], {}, vis_by_session=vis) == a["session"]
+    assert "since scan" in (sr._activity_advanced({"category": "idle"}, a, log_dir, now_ms - 120_000) or "")
+
+
+def test_list_panes_in_a_c_locale_knows_who_is_recorded(tmp_path, monkeypatch):
+    import os
+    import shutil
+    import subprocess
+
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return
+    sock = f"gl-test-rec-{os.getpid()}"
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
+    monkeypatch.setenv("LC_ALL", "C")
+    try:
+        for s in ("mc-00000001", "mc-00000002"):
+            subprocess.run([tmux_bin, "-L", sock, "new-session", "-d", "-s", s, "-c", str(tmp_path), "sh"], check=True)
+        subprocess.run([tmux_bin, "-L", sock, "pipe-pane", "-O", "-t", "=mc-00000001:", "cat >/dev/null"], check=True)
+        assert {p["session"]: p["recorded"] for p in sr.list_panes()} == {"mc-00000001": True, "mc-00000002": False}
+        assert {p["session"] for p in ade_basement.panes()} == {"mc-00000001", "mc-00000002"}
+    finally:
+        subprocess.run([tmux_bin, "-L", sock, "kill-server"], capture_output=True)
