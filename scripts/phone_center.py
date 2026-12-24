@@ -17,6 +17,7 @@ import asks
 import greenlight
 import phone_answers
 import phone_loft
+import safety_prompts
 from dash_rpc import pane_ask
 from dash_rpc.source import DashDataSource
 from dash_rpc.transcripts import last_said
@@ -26,17 +27,23 @@ TERMINAL_LINES = 300
 MAX_TEXT = phone_answers.MAX_TEXT
 # What an agent may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust or money (MAC_ACT), or a yes that outlives this one question (LASTING)
 MAC_ACT = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:bill(?:ed|ing)|invoices?|credits?|extra usage|upgrad(?:e|es|ing)|"
-                     r"pay(?:s|ing|ments?)?|purchas(?:e|es|ing)|buy(?:s|ing)?|spend(?:s|ing)?|(?:add|more) funds|subscri(?:be|ptions?))\b|[$€£]\s?\d", re.I)
-LASTING = re.compile(r"\b(?:don['’]t|do not|never) (?:ask|show)|\balways\b|\ballow all\b|\ball edits\b|\bbypass\b|\bauto[ -]?(?:accept|mode)\b|"
+                     r"pay(?:s|ing|ments?)?|purchas(?:e|es|ing)|buy(?:s|ing)?|spend(?:s|ing)?|(?:add|more) funds|subscri(?:be|ptions?)|charg(?:e|es|ing))\b|"
+                     r"[$€£]\s?\d|\d\s?(?:usd|eur|gbp|dollars|euros)\b", re.I)
+LASTING = re.compile(r"\b(?:don['’]t|do not|never) (?:ask|show|prompt)|\balways\b|\ballow all\b|\ball edits\b|\bbypass\b|\bauto[ -]?(?:accept|mode)\b|"
                      r"\b(?:for|during) (?:this|the|the rest of (?:this|the)) session\b", re.I)
-# The same said in your own words. "Merge" and "pay" are ordinary words in code too, so here it's the order to do it that counts.
+# The same said in your own words. "Merge" and "pay" are ordinary words in code too, so here it's the order to do it that counts. It catches the usual
+# ways to say it, not every one: an agent still has its own rules about what it may do.
 MAC_TELL = re.compile(phone_answers.MAC_SAY.pattern + r"|(?<!\bthe )(?<!\ba )\bmerge(?:\s+(?:now|please|this|that|them|these|everything|all))*\s*(?:$|[.!?;,])|"
-                      r"\bmerge\b(?!\s+(?:conflict|main\b|master\b|origin\b))[^.!?\n]{0,40}(?:\b(?:PR|MR|pull request|merge request)s?\b|[#!]\d)|"
-                      r"\bmerge\s+(?:this|the|my|our|your)\s+branch\b|\b[pm]r\s+merge\b|(?:pulls|merge_requests)/\d+/merge\b|\bmergePullRequest\b|"
-                      r"\bsigning[\s-]*off\b|\bpromot(?:e|es|ing)\b|\b(?:buy|purchase)\b|\bpay\s+(?:for|the|this|that|it)\b|\b(?:pay|spend)\s+[$€£]?\d|"
+                      r"\bmerge\b(?!\s+(?:conflict|main\b|master\b|origin\b))[^.!?\n]{0,40}(?:\b(?:PR|MR|pull request|merge request)s?\b|[#!]\d|\binto\s+(?:main|master|trunk|develop)\b)|"
+                      r"\bmerge\s+(?:this|the|my|our|your)\s+branch\b|\b[pm]r\s+merge\b|\btree\s+(?:(?:auto-)?merge|signoff)\b|(?:pulls|merge_requests)/\d+/merge\b|\bmergePullRequest\b|"
+                      r"\bsigning[\s-]*off\b|\bpromot(?:e|es|ing)\b|\b(?:buy|purchase)\b|\bpay\s+(?:for|the|this|that|it)\b|\b(?:pay|spend|charge)\b[^.!?\n]{0,30}(?:[$€£]\s?\d|\d\s?(?:usd|eur|gbp|dollars|euros)\b)|"
+                      r"\bcharge\s+(?:\w+\s+)?card\b|\bsubscribe\s+(?:(?:me|us)\s+)?to\s+(?:\w+\s+){0,3}plan\b|"
                       r"\b(?:add|use|enable|turn on)\s+(?:\w+\s+)?(?:funds|credits|extra usage)\b|\bupgrade\s+(?:\w+\s+)?(?:plan|subscription)\b", re.I)
 # The commands that do it, looked for in the prompt's whole block with the spaces out: a terminal wraps a command anywhere
 MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff", re.I)
+TICKING = re.compile(r"^\s*[✻✽✶✳✢·*•\u2800-\u28ff]\s.*\(\d+[hms]\b")  # "✻ Waiting for 2 background agents… (3m 12s)"
+FOOTER = re.compile(r"\b(?:enter to submit|tab to add notes)\b|^\s*esc to interrupt\s*$", re.I)  # Codex's question says "esc to interrupt" too
+YES = re.compile(r"\b(?:y|yes|yep|yeah|ok|okay|sure|go|do|proceed|please|approved?|confirm(?:ed)?|agreed?|sounds good|lgtm|ship)\b", re.I)
 ON_MAC = phone_answers.ON_MAC
 COMMANDS = "Commands are typed on your Mac. Say what you want in words."
 
@@ -90,14 +97,28 @@ def _term(p: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, dict[
     return w, ag, h, rd
 
 
+def _lines(tail: list[Any]) -> list[str]:
+    """The screen's lines, out of the box some prompts are drawn in."""
+    return [re.sub(r"^\s*│\s?|\s*│\s*$", "", ade_common.plain(str(x))) for x in tail]
+
+
 def _stopped(tail: list[Any]) -> bool:
     """Whether a working agent's screen ends on a prompt. A list in its output can look like a menu; with no sign of work under it, it is one."""
-    busy = any(ade_common.BUSY_RE.search(ade_common.plain(str(x))) for x in [x for x in tail if str(x).strip()][-8:])
+    lines = _lines(tail)
+    busy = any(ade_common.BUSY_RE.search(x) and not FOOTER.search(x) for x in lines[_menu_end(lines):])
     return bool(ade_common.prompt_ask(tail) or not busy and pane_ask.menu(tail))
 
 
+def _menu_end(lines: list[str]) -> int:
+    """The line after the last thing that reads as a choice."""
+    return max((i for i, x in enumerate(lines) if pane_ask.MENU_RE.match(x)), default=-1) + 1
+
+
 def _cursor(tail: list[Any]) -> bool:
-    return any(pane_ask.MENU_RE.match(x) and x.lstrip()[:1] in "❯›●▸>" for x in (ade_common.plain(str(x)) for x in tail[-30:]))
+    """Whether one of the last list's own lines is picked out, as only a menu's are. An older menu may still be on screen above it."""
+    lines = _lines(tail)
+    first = max((i for i, x in enumerate(lines) if (m := pane_ask.MENU_RE.match(x)) and m[1] == "1"), default=len(lines))
+    return any(pane_ask.MENU_RE.match(x) and x.lstrip()[:1] in "❯›●▸>" for x in lines[first:])
 
 
 def _keys(tail: list[Any]) -> set[str]:
@@ -106,10 +127,11 @@ def _keys(tail: list[Any]) -> set[str]:
 
 
 def _screen(tail: list[Any]) -> str:
-    """The prompt on screen down to its last choice, without what moves while it waits: the cursor, the footer, how lines wrap."""
-    lines = [ade_common.plain(str(x)) for x in tail]
-    end = max((i for i, x in enumerate(lines) if pane_ask.MENU_RE.match(x)), default=-1) + 1
-    return re.sub(r"[\s│|❯›●▸>]+", "", "".join(lines[max(0, end - 40):end]))
+    """The prompt on screen down to its last choice, without what moves while it waits: the cursor, the footer and how long it has waited. All else counts: a command can turn on one `>` or space."""
+    lines = _lines(tail)
+    end = _menu_end(lines)
+    text = "\n".join(" ".join(re.sub(r"^(\s*)[❯›●▸>]\s*(?=\d\.\s)", r"\1", x).split()) for x in lines[max(0, end - 40):end] if not TICKING.match(x))
+    return safety_prompts.COUNTDOWN_RE.sub("", text)
 
 
 def _held(question: str, label: str, screen: str) -> str | None:
@@ -119,9 +141,10 @@ def _held(question: str, label: str, screen: str) -> str | None:
 
 
 def _typed_held(question: str) -> str | None:
-    """Why this question can't be answered in words from the phone: only its last questions, each with the sentence before it, count, not all it reported."""
-    asked = " ".join(re.findall(r"(?:[^.!?\n]*[.!]\s+)?[^.!?\n]*\?", question)[-3:])
-    return ON_MAC if MAC_ACT.search(asked) or LASTING.search(asked) else None
+    """Why this question can't be answered in words from the phone: its last questions, each with the sentence before it, and its last words count, not all it reported."""
+    said = [x for x in re.split(r"(?<=[.!?])\s+|\n+", question) if x.strip()]
+    ends = [i for i, x in enumerate(said) if "?" in x][-3:]
+    return _held(" ".join(x for i in ends for x in said[max(0, i - 1):i + 1]), "".join(said[-1:]), "")
 
 
 def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
@@ -135,7 +158,7 @@ def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
         return None  # a finished turn's last message is `said`, not a question
     question, options = str(raw["question"]), raw["options"]
     screen = re.sub(r"[\s│|]+", "", "".join(ade_common.plain(str(x)) for x in tail[-40:]))
-    mac = raw["kind"] == "trust" or any(o["key"].startswith("hooks:") for o in options)
+    mac = raw["kind"] == "trust" or (ade_common.prompt_ask(tail) or {}).get("kind") == "hooks"
     several = raw.get("questions") or []
     # words answer the whole menu, so what any of its choices does counts, but not a "don't ask again": words can't pick that one
     whole = "\n".join([question, *(f"{o['label']}\n{o.get('detail') or ''}" for o in options), json.dumps(several, ensure_ascii=False)])
@@ -210,7 +233,7 @@ def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
         return {"did": "gone", "why": "No agent is open in this workspace." if p else "That workspace is no longer on the board."}
     ask, key = _ask(p, t), doc.get("key")
     text = " ".join(pane_ask._strip_ctrl(doc.get("text") or "").split())  # what is checked is what is typed
-    if key is None and text in _keys(t[3].get("tail") or []):
+    if ask and key is None and text in _keys(t[3].get("tail") or []):
         key = text  # typed on a menu, a choice's number presses it
     if (ask or {}).get("seen") != doc.get("seen"):
         return {"did": "changed", "why": "Its question changed since you saw it." if ask else "It isn't asking that any more."}
@@ -223,6 +246,8 @@ def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
         return {"did": "held", "why": COMMANDS}
     elif asks.risky_say(text, pattern=MAC_TELL) or ask and ask["typed_held"]:
         return {"did": "held", "why": ON_MAC}
+    elif not ask and YES.search(text) and _typed_held(str(t[1].get("lastAssistantMessage") or t[1].get("said") or "")):
+        return {"did": "held", "why": ON_MAC}  # it ended its turn on "Shall I merge it?": anything but a yes can still be said
     if (t[3].get("draft") or "").strip():
         return {"did": "busy", "why": "There's unsent text in that agent's input box. Send or clear it on your Mac."}
     if t[1].get("state") == "working" and not ask:  # it reads this when its turn allows; pane_ask.answer would take a list in its output for a menu

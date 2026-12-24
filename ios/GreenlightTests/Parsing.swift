@@ -250,12 +250,12 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let a = try LocalHTTP(board: true) { req in
             .json(200, req.path == "/v1/center" ? self.board([("a1", "search", "#1", "quiet"), ("a2", "one", "#2", "working"), ("a3", "two", "#2", "quiet"), ("a4", "main", "", "quiet")]) : #"{"questions":[]}"#)
         }
-        let b = try LocalHTTP(board: true) { req in .json(200, req.path == "/v1/center" ? self.board([("b1", "search", "#1", "needs"), ("b4", "main", "", "quiet")]) : #"{"questions":[]}"#) }
+        let b = try LocalHTTP(board: true) { req in .json(200, req.path == "/v1/center" ? self.board([("b1", "search", "#1", "needs"), ("b2", "three", "#2", "needs"), ("b4", "main", "", "quiet")]) : #"{"questions":[]}"#) }
         defer { a.stop(); b.stop() }
         let hosts = [("a", a), ("b", b)].map { Host(url: $0.1.url, name: $0.0, token: "t", device: "d") }
         let store = Store(vault: StubVault(.success(hosts)), every: .seconds(600))
         await store.refresh()
-        #expect(store.spots.map(\.space.id) == ["b1", "a2", "a4", "b4", "a3"], "the more urgent copy of #1; both of one host's on #2; two hosts' own main")
+        #expect(store.spots.map(\.space.id) == ["b1", "b2", "a2", "a4", "b4", "a3"], "the more urgent copy of #1; both of one host's on #2, and the other's; two hosts' own main")
     }
 
     @Test @MainActor func anOlderBoardArrivingLastIsDropped() async throws {

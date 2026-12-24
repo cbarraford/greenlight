@@ -111,8 +111,11 @@ def waiting_term(
         all_terms = None
     if not w:
         return f"no workspace {name}"
-    if any_state and (ag or {}).get("external"):  # another program's agent has no terminal here, and this one's isn't its
-        ag = greenlight.primary_agent([a for a in w.get("agents") or [] if not a.get("external")])
+    if any_state:
+        if (ag or {}).get("external"):  # another program's agent has no terminal here, and this one's isn't its
+            ag = greenlight.primary_agent([a for a in w.get("agents") or [] if not a.get("external")])
+        if not ag:
+            return "no agent is open there"  # a terminal one has left may be at a shell, which would run what's typed
     state = (ag or {}).get("state")
     if ag and state == "working" and ag.get("shells"):
         row = resolve("_scan_of", _default_scan_of, source=source)(w["worktreeId"])
