@@ -1289,7 +1289,8 @@ def _state_worker(worker: int, seed: int) -> None:
 
 def _torn_state(home: Path) -> str | None:
     """The first shared file a reader without a lock can't parse right now, else None. A journal's last line may still be
-    on its way (an append that crosses a page isn't one step on Linux): every reader skips it, so only finished lines count."""
+    on its way (an append that crosses a page isn't one step on Linux): readers skip a partial line, so only finished
+    lines count here and `_state_problems` validates every line once writers finish."""
     for name in (*STATE_JSON, "decisions.jsonl"):
         try:
             text = (home / name).read_text(encoding="utf-8")
