@@ -1465,12 +1465,14 @@ final class Core: ObservableObject {
 
     func stopVoice() {
         startingVoice = false
+        let url = recorder?.url
         recorder?.stop()  // the WAV is whole before transcribe reads it
         recorder = nil
         recording = nil
         levels = levels.map { _ in 0 }
+        guard let url else { return }
         transcribing = true
-        transcribe(voiceFile, engine: engine) { [weak self] text, err in DispatchQueue.main.async {
+        transcribe(url, engine: engine) { [weak self] text, err in DispatchQueue.main.async {
             guard let self else { return }
             self.transcribing = false
             if let text, !text.isEmpty {

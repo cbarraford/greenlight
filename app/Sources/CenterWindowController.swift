@@ -558,7 +558,7 @@ extension App {
         l.core.abandonPendingAnswers(reason: "window closed before sending")
         l.core.queue = []; l.core.proc?.terminate(); l.core.run = nil  // its turn's late result writes nothing (onExit checks run)
         if !l.core.voice.idle { l.core.voice.stopAll() }
-        l.core.recorder?.stop(); l.core.recorder = nil; l.core.recording = nil
+        l.core.recorder?.stop(); l.core.recorder.map { try? FileManager.default.removeItem(at: $0.url) }; l.core.recorder = nil; l.core.recording = nil
         l.core.cancelPlans()
         for work in l.core.launchWorks.values { work.cancel() }
         l.core.launchWorks.removeAll(); l.core.toastListeners.removeAll()

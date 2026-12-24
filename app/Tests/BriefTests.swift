@@ -117,7 +117,7 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     let sample = BriefPayload(kind: "morning", headline: "Nothing needs you; 4 merged overnight",
                               markdown: "**Morning brief** — Nothing needs you; 4 merged overnight.",
                               spoken: "Good morning. Nothing needs you; four merged overnight.", empty: true)
-    c.voice.on = true; c.voice.lastSpoken = ""
+    c.voice.on = true; c.voice.hush(); c.voice.lastSpoken = ""  // a reply you cut off earlier doesn't silence the brief
     c.speakBriefs = false
     c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
     let silentWhenSettingOff = c.voice.lastSpoken.isEmpty
@@ -129,7 +129,7 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.voice.lastSpoken = ""
     c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
     let silentWhenHoldingFloor = c.voice.lastSpoken.isEmpty
-    c.voice.hush(); c.voice.muted = false  // release floor so Quiet is tested on its own
+    c.voice.hush()  // release floor so Quiet is tested on its own
     c.voice.lastSpoken = ""
     ud.set(true, forKey: "quiet")
     c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
@@ -168,7 +168,7 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
 
     // Completion-time away check (doneAt): starts at 02:59 (outside away 03:00-08:00), finishes at 03:02 (inside away) -> voice stays silent & banner held
     c.roundTimes = ["02:50", "17:00"]; c.resetBriefRuntimeState()
-    c.voice.on = true; c.voice.hush(); c.voice.muted = false; c.voice.lastSpoken = ""
+    c.voice.on = true; c.voice.hush(); c.voice.lastSpoken = ""
     c.speakBriefs = true; c.lastBanner = nil
     var awayCrossingDone: ((BriefPayload?) -> Void)?
     c.briefRunner = { _, _, _, done in awayCrossingDone = done }
