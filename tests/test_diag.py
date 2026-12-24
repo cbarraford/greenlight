@@ -1396,3 +1396,21 @@ def test_attach_takes_only_neutral_names_whole_files_and_githubs_limits(diag_env
     os.utime(diag.attach_dir(TOKEN), (1, 1))  # left behind by a report that never filed
     diag.attach("f" * 32, "screenshot-1.png", 3, io.BytesIO(b"abc"))
     assert not diag.attach_dir(TOKEN).exists() and diag.attach_dir("f" * 32).exists()
+
+
+def test_bundle_into_a_folder_and_with_a_broken_leak_file(diag_env, capsys, monkeypatch):
+    out = diag_env / "my reports"
+    out.mkdir()
+    diag.main(["bundle", "--out", str(out)])
+    f, = out.glob("bundle-*.json")
+    assert capsys.readouterr().out.strip() == str(f) and json.loads(f.read_text())["manifest"]
+    with pytest.raises(SystemExit, match="can't write the bundle"):
+        diag.main(["bundle", "--out", str(f / "x.json")])
+    (diag_env / "leak.re").write_text("[unclosed\n")
+    monkeypatch.setattr(diag, "_leak", False)  # a new process reads it again
+    with pytest.raises(SystemExit, match="leak.re"):
+        diag.main(["bundle"])
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        diag.main(["report", "--title", "x"])
+    assert "leak.re" in json.loads(capsys.readouterr().out)["reason"]

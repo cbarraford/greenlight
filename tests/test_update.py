@@ -462,3 +462,11 @@ def test_auto_tick_starts_a_deploy_at_most_every_ten_minutes(env, monkeypatch):
     assert auto.deploy_copy(now=time.time()) is True and started[-1][-1] == "deploy"
     assert auto.deploy_copy(now=time.time()) is False  # within DEPLOY_EVERY of the last one
     assert auto.deploy_copy(now=time.time() + auto.DEPLOY_EVERY + 1) is True
+
+
+def test_a_git_that_hangs_is_a_refusal_not_a_crash(tmp_path, monkeypatch):
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 120)
+    monkeypatch.setattr(update.subprocess, "run", slow)
+    with pytest.raises(update.UpdateError, match="git fetch took over 2 minutes"):
+        update._git(tmp_path, "fetch", "-q", "origin")
