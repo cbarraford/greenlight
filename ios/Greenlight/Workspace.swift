@@ -199,12 +199,12 @@ struct Workspace: View {
         (going, note) = (m, nil)
         defer { going = nil }
         do throws(Trouble) {
-            let why = try await API.tell(h, place.id, m)
+            let no = try await API.tell(h, place.id, m)
             unsure = nil
-            note = why ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
-            if why == nil, m.text != nil, words == m.text { words = "" }
+            note = no?.why ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
+            if no == nil, m.text != nil, words == m.text { words = "" }
             await refresh()
-            if why != nil { about = page?.ask?.seen }  // it was refused, and this is what's asked now: sending the words again answers that
+            if m.text != nil, no?.changed == true { about = page?.ask?.seen }  // you've been told, and this is what's asked now: sending the words again answers that
         } catch {
             unsure = m
             note = switch error {
@@ -213,6 +213,7 @@ struct Workspace: View {
             case .refused(let why): why
             }
             await refresh()
+            if case .refused = error { return }
             if m.key != nil, trouble == nil, page?.ask?.seen != m.seen { (unsure, note) = (nil, "It isn't asking that any more, so your answer probably arrived.") }
         }
     }

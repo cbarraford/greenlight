@@ -257,12 +257,12 @@ enum API {
         return try await page(Page.self, h, "v1/center/\(id)/terminal", etag).map { ($0.0.lines, $0.1) }
     }
 
-    /// nil once its agent has it, else why not.
-    static func tell(_ h: Host, _ id: String, _ m: Message) async throws(Trouble) -> String? {
+    /// nil once its agent has it, else why not, and whether that's because it asks something else now.
+    static func tell(_ h: Host, _ id: String, _ m: Message) async throws(Trouble) -> (why: String, changed: Bool)? {
         let (code, data, _) = try await call("POST", h.url.appending(path: "v1/center/\(id)/tell"), token: h.token, body: m)
         let f = try? JSONDecoder().decode(Fault.self, from: data)
         guard let did = f?.did else { throw fault(code, data) }
-        return did == "sent" ? nil : f?.why ?? "Its agent didn't take that."
+        return did == "sent" ? nil : (f?.why ?? "Its agent didn't take that.", did == "changed")
     }
 
     private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?) async throws(Trouble) -> (T, etag: String?)? {
