@@ -143,7 +143,8 @@ def test_an_approval_runs_what_was_shown_once(srv, chief):  # noqa: F811
     say(srv, token, "add a task", "message-1")
     m = settled(srv, token)
     [item] = m["reply"]["approvals"]
-    assert item["what"] == "echo hello-from-run" and item["held"] is False and phone_chief.waiting() == m["id"]
+    assert item["what"] == "echo hello-from-run" and item["held"] is False
+    assert phone_chief.waiting() == m["id"]
     assert decide(srv, token, "approve-1", m["id"], ["other"], True).code == 409
     assert decide(srv, token, "approve-1", "message-0", [item["id"]], True).code == 409
     assert decide(srv, token, "approve-1", m["id"], [], True).code == 400
