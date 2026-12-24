@@ -139,7 +139,8 @@ def tmux(*args):
         except Exception:  # noqa: BLE001, S110 - anything else: start it here as before
             pass
     try:
-        p = subprocess.run([exe, "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20, env=_tmux_env())
+        # -u: in a C locale tmux prints SEP as "_", and every session would be missing
+        p = subprocess.run([exe, "-u", "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20, env=_tmux_env())
     except FileNotFoundError:  # no tmux: nothing of ours runs (a listing goes on); starting an agent can't
         if override:
             raise RuntimeError(f"tmux not found at {exe} (bins.tmux in config.json)") from None
