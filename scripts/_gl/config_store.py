@@ -174,8 +174,12 @@ def validate_config(cfg: Any) -> list[str]:
 
 
 def usable(cfg: dict[str, Any]) -> dict[str, Any]:
-    """The settings whose value has a type SCHEMA accepts, and the unknown ones: a mistyped one falls back to its default."""
-    return {k: v for k, v in cfg.items() if k not in SCHEMA or _matches_types(v, SCHEMA[k])}
+    """The settings whose value has a type SCHEMA accepts, and the unknown ones: a mistyped one falls back to its default.
+    An agent under `harnesses` that isn't an object is left out too: every reader calls .get() on it."""
+    good = {k: v for k, v in cfg.items() if k not in SCHEMA or _matches_types(v, SCHEMA[k])}
+    if "harnesses" in good:
+        good["harnesses"] = {h: c for h, c in good["harnesses"].items() if isinstance(c, dict)}
+    return good
 
 
 def has_explicit(key: str, *, path: str | Path | None = None) -> bool:

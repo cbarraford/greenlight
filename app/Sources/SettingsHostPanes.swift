@@ -459,10 +459,12 @@ extension SettingsView {
             let name = repoFolderName(full)
             return validName(name) && seen.insert(name).inserted ? (full, name) : nil
         }
-        let invalid = strList("invalid_repos").map(repoFolderName)
+        let invalid = strList("invalid_repos").map(RulesStore.badFolder)
         let folderErr = ((j["sources"] as? [String: Any])?["folder"] as? [String: Any])?["error"] as? String
         guard let first = added.first ?? existingPairs.first?.name else {
-            let err = !invalid.isEmpty ? "Greenlight needs a folder name of letters, digits and ._- only."
+            let err = !invalid.isEmpty ? (invalid[0].hasPrefix("/")
+                    ? "Greenlight can’t open \(invalid[0]): a folder above it has a space or a character other than letters, digits and ._@+-."
+                    : "Greenlight needs a folder name of letters, digits and ._- only.")
                 : (folderErr.flatMap { $0.isEmpty ? nil : $0 } ?? "There’s no git repository at \(path).")
             return .failed(err)
         }

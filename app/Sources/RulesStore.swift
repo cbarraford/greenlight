@@ -204,8 +204,13 @@ final class RulesStore: ObservableObject {
         let from = Self.importSources.map(\.0).filter(importOn.contains) + (paths.isEmpty ? [] : ["folder"])
         return (try? JSONSerialization.data(withJSONObject: ["from": from, "paths": paths], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
+    /// What to show for a repo that can't be added: its name, or its whole path when it's a folder above it that's odd.
+    nonisolated static func badFolder(_ path: String) -> String {
+        let name = repoFolderName(path)
+        return name.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil ? path : name
+    }
     static func skippedRepoNamesNote(_ j: [String: Any]) -> String? {
-        let names = ((j["invalid_repos"] as? [String]) ?? []).map(repoFolderName)
+        let names = ((j["invalid_repos"] as? [String]) ?? []).map(badFolder)
         guard !names.isEmpty else { return nil }
         return "Skipped \(names.count == 1 ? "a repo" : "\(names.count) repos") with unsupported folder names: \(names.joined(separator: ", "))."
     }

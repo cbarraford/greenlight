@@ -274,6 +274,10 @@ def test_config_store_validate_config() -> None:
     assert any("mr_cache_full_every" in w for w in warns)
     assert any("auto_merge" in w for w in warns)
     assert any("non-string" in w for w in warns)
+    # one agent's settings of the wrong type: named by the check, left out for the readers, the others kept
+    mixed = {"harnesses": {"claude": "opus", "codex": {"model": "x"}}}
+    assert config_store.validate_config(mixed) == ["harnesses.claude: expected dict, got str"]
+    assert config_store.usable(mixed) == {"harnesses": {"codex": {"model": "x"}}}
 
     assert config_store.validate_config({"agents": ["codex", "claude-code"], "harnesses": {"codex": {"model": "x"}}}) == []
     warns = config_store.validate_config({"agents": ["codx"], "harnesses": {"codex": True}})

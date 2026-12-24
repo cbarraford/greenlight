@@ -1860,6 +1860,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && pBareTildeDirect == .apply(assign: ["rootdir"], pick: "rootdir", note: nil)
               && pDirectFallback == .apply(assign: ["a"], pick: "a", note: nil)
               && pInvalidOnly == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/My Code/app"]], typedPath: "/My Code/app", hasProject: hasProj)
+                  == .failed("Greenlight can’t open /My Code/app: a folder above it has a space or a character other than letters, digits and ._@+-.")
               && pMixed == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo: folder names must be letters, digits and ._- only.")
               && pHints == .apply(assign: ["c"], pick: "c", note: "Skipped my repo: folder names must be letters, digits and ._- only.\nc: rename it")
               && pFolderErr == .failed("not a folder: /nope")

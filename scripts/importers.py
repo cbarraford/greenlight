@@ -28,6 +28,7 @@ import ade_basement  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
 from _gl import repo_config  # noqa: E402
+from dash_rpc.source import TREE_PATH_RE  # noqa: E402
 
 SOURCES = ("orca", "t3", "cmux", "herdr", "folder")
 STATUS_LINE_RE = re.compile(r"dispatched \d{4}-\d\d-\d\d")  # an old status line, not a goal (greenlight.STATUS_LINE_RE)
@@ -163,7 +164,8 @@ def plan(found):
             main = ade_basement.main_checkout(r)
             if not main:
                 continue
-            if not _REPO_NAME_RE.fullmatch(repo_config.repo_name(main)):
+            opens = main in have_repos or bool(TREE_PATH_RE.match(main) and ".." not in main)
+            if not _REPO_NAME_RE.fullmatch(repo_config.repo_name(main)) or not opens:
                 if main not in invalid_repos:
                     invalid_repos.append(main)
                 continue

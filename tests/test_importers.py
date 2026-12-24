@@ -373,6 +373,13 @@ def test_apply_rejects_invalid_folder_names_before_writing_and_reports_existing(
     assert again["repos"] == [] and again["existing"] == [str(good.resolve())] and again["invalid_repos"] == []
     assert again["resolved_paths"] == [str(good.resolve())]
     assert ade_basement.saved() == [str(good.resolve())]
+    # A folder above it with a space: no pane could open there, so it's reported too; one already in the list stays listed
+    spaced = git_init(home / "My Projects" / "app")
+    body = json.dumps({"from": ["folder"], "paths": [str(spaced)]})
+    assert dash.settings("import-apply", "-", body)["invalid_repos"] == [str(spaced.resolve())]
+    ade_basement.remember(str(spaced.resolve()))
+    assert dash.settings("import-apply", "-", body)["existing"] == [str(spaced.resolve())]
+    ade_basement.forget(str(spaced.resolve()))
     # Symlinked repo path and non-standard $HOME ~/path both report exact resolved_paths on the host
     link = home / "repo-link"
     link.symlink_to(good)
