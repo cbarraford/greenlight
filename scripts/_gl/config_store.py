@@ -117,6 +117,27 @@ def _format_types(expected: tuple[type[Any], ...]) -> str:
     return " | ".join(names)
 
 
+_CAPS = ("max_dispatch", "max_forge_actions", "max_concurrent_agents")  # orchestrator's whole numbers
+
+
+def whole(val: Any) -> int | None:
+    """`val` as a whole number of 0 or more, however a hand edit wrote it (3, 3.0, "3"); None for anything else."""
+    if isinstance(val, str) and val.strip().isdecimal():
+        return int(val)
+    if isinstance(val, bool) or not isinstance(val, int | float) or val < 0 or val != val // 1:  # nan and inf fail the last
+        return None
+    return int(val)
+
+
+def orchestrator_opts(raw: Any) -> dict[str, Any]:
+    """config.json's `orchestrator` settings for a tick: a cap that isn't a whole number is left out, for its default."""
+    opts = dict(raw) if isinstance(raw, dict) else {}
+    for k in _CAPS:
+        if k in opts and (n := whole(opts.pop(k))) is not None:
+            opts[k] = n
+    return opts
+
+
 def validate_config(cfg: Any) -> list[str]:
     """Validate a raw `config.json` object, returning warning strings for unknown or mistyped top-level keys."""
     if not isinstance(cfg, dict):
@@ -131,6 +152,9 @@ def validate_config(cfg: Any) -> list[str]:
             warnings.append(f"unknown key {key!r}")
         elif not _matches_types(val, expected):
             warnings.append(f"key {key!r}: expected {_format_types(expected)}, got {type(val).__name__}")
+        elif key == "orchestrator":
+            warnings += [f"key 'orchestrator': {k!r} must be a whole number of 0 or more, so it's ignored"
+                         for k in _CAPS if val.get(k) is not None and whole(val[k]) is None]
         elif key == "harnesses":
             warnings += [f"key 'harnesses': {name!r} must hold an object" for name, entry in val.items() if not isinstance(entry, dict)]
         elif key == "agents":

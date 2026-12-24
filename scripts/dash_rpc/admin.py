@@ -521,6 +521,7 @@ def _full_send_conf() -> dict[str, Any]:
 def _max_concurrent_agents() -> int | None:
     """Configured fleet-wide live-agent cap (config.json orchestrator.max_concurrent_agents), or None."""
     import greenlight  # noqa: PLC0415
+    from _gl import config_store  # noqa: PLC0415
 
     try:
         raw = json.loads((greenlight.STATE / "config.json").read_text())
@@ -528,7 +529,7 @@ def _max_concurrent_agents() -> int | None:
         return None
     orch = raw.get("orchestrator") if isinstance(raw, dict) else None
     cap = orch.get("max_concurrent_agents") if isinstance(orch, dict) else None
-    return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 0 else None
+    return config_store.whole(cap)
 
 
 def _full_send_fields(r: dict[str, Any], members: Any = None, card: dict[str, Any] | None = None) -> dict[str, Any]:

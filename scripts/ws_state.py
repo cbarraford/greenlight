@@ -357,7 +357,8 @@ def _decode_card(name, ent):
         return blank(name)
     empty = blank(name)
     card = empty | json.loads(ent[0])
-    return card | {k: v for k, v in empty.items() if card[k] is None}  # a null list in a hand-edited card reads as empty
+    return card | {k: v for k, v in empty.items() if card[k] is None or isinstance(v, list | dict) and not isinstance(card[k], type(v))}
+    # ^ a null list in a hand-edited card, or a word where a list goes, reads as empty
 
 
 @contextlib.contextmanager
@@ -1570,7 +1571,10 @@ def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
             (row.get("mr") or {}).get("iid"), sha, (row.get("mr") or {}).get("threads_fingerprint"),
             (row.get("mr") or {}).get("target_branch"),
         ]
-        old_situation = json.loads(c.get("situation_source") or "null")
+        try:
+            old_situation = json.loads(c.get("situation_source") or "null")
+        except (TypeError, ValueError):  # a damaged card compares as a new one
+            old_situation = None
         if old_situation and len(old_situation) > 3 and old_situation[3] is not None and not (row.get("mr") or {}).get("iid") and row.get("next", {}).get("step") == "error":
             row["_state_reset"], row["_mr_inconclusive"] = False, True
             return c, None

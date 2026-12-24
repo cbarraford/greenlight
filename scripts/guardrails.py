@@ -39,6 +39,7 @@ import greenlight  # noqa: E402
 import harness  # noqa: E402
 import harness_limits  # noqa: E402
 import ws_state  # noqa: E402
+from _gl import config_store  # noqa: E402
 
 SETTLE = 120  # a launch this recent may not show as working yet: it counts against the fleet cap
 USAGE_STALE = 6 * 3600  # a usage reading older than this says nothing about headroom now
@@ -276,7 +277,7 @@ def _load_watch():
         d = json.loads((greenlight.STATE / WATCH).read_text())
     except (OSError, ValueError):
         return {}
-    return d if isinstance(d, dict) else {}
+    return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
 
 
 def _save_watch(d):
@@ -435,7 +436,7 @@ def _hold_killed(rows, state, seen):
 
 
 def main(argv):
-    opts = greenlight.CONFIG.get("orchestrator") or {}
+    opts = config_store.orchestrator_opts(greenlight.CONFIG.get("orchestrator"))
     if argv[:1] == ["route"] and len(argv) >= 2:
         found, source = candidates({"project": argv[2] if len(argv) > 2 else "", "next": {"step": argv[1]}})
         print(json.dumps({"source": source, "candidates": [f"{a}:{m}" if m else a for a, m in found]}, indent=1))
