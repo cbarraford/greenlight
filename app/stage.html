@@ -1366,7 +1366,6 @@ window.stage = {
     }
     const now = wasStreaming ? s : document.getElementById("s");
     now.classList.toggle("streaming", live); streamEl = live ? now : null;
-    if (!live) animEl(now, "");
     caret(now, live);
     if (wasStreaming && now === document.getElementById("s")) {
       if (live) fx.frontier(now); else fx.settle(now);

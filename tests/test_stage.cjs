@@ -951,28 +951,73 @@ const { launchBrowser, ENGINE } = require("./js_harness.cjs");
     await q.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
     // long entrances, each finished once it's measured: a slow frame can't outlast one before its start is seen
     await q.evaluate(() => { for (const d of ["fast", "base"]) document.documentElement.style.setProperty("--ds-duration-" + d, "20s");
+      window.holdEntries = false;
       document.addEventListener("animationstart", e => { if (e.target.id !== "s") return;
         const a = e.target.getAnimations().find(x => x.animationName === e.animationName), d = document.scrollingElement;
-        a.currentTime = 0;
-        window.entries.push([e.animationName, d.scrollWidth - d.clientWidth, d.scrollHeight - d.clientHeight]);
-        a.finish(); }, true); });
+        if (a) a.currentTime = 0;
+        window.entries.push([e.animationName, d.scrollWidth - d.clientWidth, d.scrollHeight - d.clientHeight, getComputedStyle(document.body).overflowX]);
+        if (!window.holdEntries && a) a.finish(); }, true); });
     const card = t => stage.spec({ title: t, kind: "list", items: [{ label: "a" }] });
-    const enters = async (what, want, fn, arg) => {
-      await q.evaluate(() => { window.entries = []; }); await q.evaluate(fn, arg);
+    const enters = async (what, want, fn, arg, wantOx = "visible") => {
+      await q.evaluate(() => { window.entries = []; });
+      if (typeof fn === "function" && fn.constructor.name === "AsyncFunction") await fn(); else await q.evaluate(fn, arg);
       await q.waitForFunction(() => window.entries.length);
       await q.waitForTimeout(250);  // past a second entrance, if there were one
-      assert.deepEqual(await q.evaluate(() => window.entries), [[want, 0, 0]], what);
+      assert.deepEqual(await q.evaluate(() => window.entries), [[want, 0, 0, wantOx]], what);
     };
     await enters("a card", "fade", card, "one");
     await enters("a card over a card", "fade", card, "two");
-    await enters("back", "slideBack", () => stage.back());
-    await enters("forward", "slideFwd", () => stage.forward());
+    await enters("one-shot text over a card", "fade", () => stage.text({ md: "One shot." }));
+    await enters("back via #hist button", "slideBack", async () => { await q.click("#hist [data-go=back]"); });
+    await enters("forward via #hist button", "slideFwd", async () => { await q.click("#hist [data-go=forward]"); }, undefined, "clip");
+    assert.equal(await q.$eval("body", e => getComputedStyle(e).overflowX), "visible", "sideways clip clears once slide-fwd ends");
     await enters("a stream, drawn cold", "in", () => stage.text({ md: "Hello there.", live: true }));
     await q.evaluate(() => { window.entries = []; stage.text({ md: "Hello there. Done." }); });
-    await q.waitForTimeout(500);
-    assert.deepEqual(await q.evaluate(() => window.entries), [], "a stream's end doesn't bring its card in again");
-    // text too wide for the stage can still be scrolled to, and a tall card to its end
-    await q.evaluate(card, "wide"); await q.evaluate(() => stage.options(["o".repeat(150)]));
+    await q.waitForTimeout(300);
+    assert.deepEqual(await q.evaluate(() => window.entries), [], "a cold stream's end doesn't bring its card in again");
+    // a stream emerging from thinking: finishing mid-emerge or after emerge never replays the base rise
+    await q.evaluate(() => { stage.hold("Working"); });
+    await q.waitForFunction(() => document.body.dataset.fx === "think");
+    await q.waitForTimeout(250);
+    await q.evaluate(() => { window.entries = []; window.holdEntries = true; stage.text({ md: "Short", live: true }); });
+    await q.waitForFunction(() => window.entries.length === 1);
+    await q.evaluate(() => { stage.text({ md: "Short reply." }); });  // stream ends while emerge is still running
+    await q.evaluate(() => { window.holdEntries = false; document.getElementById("s").getAnimations().forEach(x => x.finish()); });
+    await q.waitForTimeout(250);
+    assert.deepEqual(await q.evaluate(() => window.entries), [["fade", 0, 0, "visible"]], "a stream ending mid-emerge enters once");
+    await q.evaluate(() => stage.status(""));
+    // frame and status cards sized by window height with zero overflow in default and phosphor looks
+    await enters("frame card", "fade", () => stage.html("<p>embedded</p>"));
+    assert.ok(await q.evaluate(() => Math.abs(document.getElementById("s").getBoundingClientRect().height - innerHeight) <= 1), "frame card fills window height");
+    await q.evaluate(() => stage.status("Running checks"));
+    for (const look of [null, "phosphor"]) {
+      await q.evaluate(l => { if (l) document.documentElement.dataset.look = l; else delete document.documentElement.dataset.look; }, look);
+      assert.ok(await q.evaluate(() => {
+        const s = document.getElementById("s"), st = document.getElementById("status"), d = document.scrollingElement;
+        return s.getBoundingClientRect().bottom <= st.getBoundingClientRect().top + 1 && d.scrollHeight === d.clientHeight;
+      }), `frame card with status fits above strip (${look || "default"})`);
+    }
+    await q.evaluate(() => { delete document.documentElement.dataset.look; stage.status(""); });
+    // real click on a board row's right-aligned action link: entrance doesn't shift it under a click
+    await q.evaluate(() => {
+      stage.targets({ "!12": 3 });
+      stage.wait("Listening", "");
+      window.clicked = [];
+      document.addEventListener("click", e => { const a = e.target.closest("a"); if (a) { e.preventDefault(); window.clicked.push(a.getAttribute("href")); } }, true);
+    });
+    await enters("idle board", "fade", () => stage.spec({ kind: "board", title: "", sections: [{ label: "Needs you", tone: "needs",
+      rows: [{ ref: "!12", title: "auth fix", age: "3h", why: "CI failed" }] }] }));
+    const beforeRect = await q.$eval("ul.board li .bwhy", e => { const r = e.getBoundingClientRect(); return [r.left + 4, r.top + r.height / 2]; });
+    await q.mouse.move(beforeRect[0], beforeRect[1]);
+    await q.click("a.wsa[href='greenlight-basement:3']");
+    assert.deepEqual(await q.evaluate(() => window.clicked), ["greenlight-basement:3"], "real click hits board action link");
+    // text too wide for the stage is clipped sideways only while sliding forward, and can be scrolled to once settled
+    await enters("card before wide", "fade", card, "before-wide");
+    await enters("wide card", "fade", card, "wide");
+    await q.evaluate(() => stage.options(["o".repeat(150)]));
+    await enters("back from wide card", "slideBack", async () => { await q.click("#hist [data-go=back]"); });
+    await enters("forward to wide card clips sideways while sliding", "slideFwd", async () => { await q.click("#hist [data-go=forward]"); }, undefined, "clip");
+    assert.equal(await q.$eval("body", e => getComputedStyle(e).overflowX), "visible", "wide card releases sideways clip after slide-fwd");
     assert.ok(await q.evaluate(() => { scrollTo(9999, 0); return scrollX > 300; }), "wide text is reachable");
     await q.evaluate(() => stage.text({ md: "line\n\n".repeat(80) }));
     await q.evaluate(() => document.getElementById("s").getAnimations({ subtree: true }).forEach(x => x.finish()));
