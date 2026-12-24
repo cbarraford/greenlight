@@ -354,8 +354,8 @@ def test_handoff_all_sections_and_empty_state():
         home = Path(td)
         _write_json(home / "automations.json", {
             "greenlight": {"schedule": "*/30 * * * *", "kind": "orchestrator", "enabled": True},
-            "nightly-sweep": {"schedule": "0 2 * * *", "kind": "agentic", "enabled": True},
-            "paused-job": {"schedule": "0 3 * * *", "kind": "agentic", "enabled": False},
+            "nightly-sweep": {"schedule": "0 2 * * *", "kind": "agentic", "prompt": "Sweep open PRs", "enabled": True},
+            "paused-job": {"schedule": "0 3 * * *", "kind": "agentic", "prompt": "Paused sweep", "enabled": False},
         })
         _write_json(home / "last.json", {
             "ts": NOW,
@@ -713,8 +713,7 @@ def test_last_handoff_window_used_for_next_morning():
         assert res["facts"]["overnight"]["merged_highlights"][0]["ws"] == "ws-after"
 
 
-def _home(files: dict[str, object]) -> Path:
-    home = Path(tempfile.mkdtemp(prefix="gl-brief-truths-"))
+def _seed_home(home: Path, files: dict[str, object]) -> Path:
     for name, obj in files.items():
         if name.endswith(".jsonl"):
             _write_jsonl(home / name, obj)  # type: ignore[arg-type]
@@ -724,23 +723,65 @@ def _home(files: dict[str, object]) -> Path:
 
 
 def _handoff(files: dict[str, object], now: int = NOW, tz: object = UTC) -> dict:
-    return brief.collect_handoff_facts(state=_home(files), now=now, tz=tz)
+    with tempfile.TemporaryDirectory(prefix="gl-brief-truths-") as td:
+        return brief.collect_handoff_facts(state=_seed_home(Path(td), files), now=now, tz=tz)
 
 
 def _morning(files: dict[str, object]) -> dict:
-    return brief.collect_morning_facts(state=_home(files), now=NOW, since=NOW - 16 * 3600, tz=UTC)
+    with tempfile.TemporaryDirectory(prefix="gl-brief-truths-") as td:
+        return brief.collect_morning_facts(state=_seed_home(Path(td), files), now=NOW, since=NOW - 16 * 3600, tz=UTC)
 
 
 def test_handoff_names_everything_greenlight_may_decide():
-    member = {"/w/a": {"name": "a"}}
-    out = brief._render_handoff_template(_handoff({
-        "autonomy.json": {"auto": [], "deadline": ["agent-waiting"]}, "fullsend.json": {"members": member}}))
+    members = {"/w/a": {"name": "a"}, "/w/joining": {"name": "j", "joining": True}, "/w/null": None, "/w/empty": {}}
+    facts = _handoff({
+        "autonomy.json": {
+            "auto": [],
+            "deadline": ["Agent_Waiting", "agent-waiting", "merge-held", "delete-workspace"],
+            "promotions": [
+                {"kind": "agent-stuck", "repo": "acme/api", "risk": "medium"},
+                {"kind": "merge-held", "repo": "acme/api", "risk": "low"},
+            ],
+        },
+        "fullsend.json": {"members": members},
+    })
+    assert facts["will_decide"]["deadline_kinds"] == ["agent-waiting"]
+    assert facts["will_decide"]["promotions"] == [{"kind": "agent-stuck", "repo": "acme/api", "risk": "medium"}]
+    assert facts["will_decide"]["full_send_workspaces"] == 1
+    out = brief._render_handoff_template(facts)
+    assert "Repo promotions: agent-stuck in acme/api." in out["markdown"]
     assert "First option taken when the deadline passes: agent-waiting." in out["markdown"]
     assert "Full send: questions about its 1 workspace," in out["markdown"]
     assert "will not decide anything alone" not in out["spoken"]
-    # at "always ask" Full send answers nothing, so the handoff doesn't say it might
-    asks = _handoff({"config.json": {"orchestrator": {"min_confidence": 1.0}}, "fullsend.json": {"members": member}})
-    assert asks["will_decide"]["full_send_workspaces"] == 0
+    assert "agent-stuck in acme/api" in out["spoken"]
+    assert "deadline: agent-waiting" in out["headline"]
+    assert "Full send: 1 workspace" in out["headline"]
+
+    # Even with min_confidence=1.0, active Full send members still get known-kind Tier 1 proposals;
+    # only invalid/joining entries yield 0.
+    at_one = _handoff({"config.json": {"orchestrator": {"min_confidence": 1.0}}, "fullsend.json": {"members": members}})
+    assert at_one["will_decide"]["full_send_workspaces"] == 1
+    bad_only = _handoff({"fullsend.json": {"members": {"/w/j": {"name": "j", "joining": True}, "/w/x": None, "/w/e": {}}}})
+    assert bad_only["will_decide"]["full_send_workspaces"] == 0
+    assert bad_only["empty"] is True
+
+    # Repo-scoped promotion alone makes handoff non-empty and accurately reported in all views
+    promo_only = _handoff({"autonomy.json": {"promotions": [{"kind": "agent-stuck", "repo": "acme/api", "risk": "medium"}]}})
+    assert promo_only["empty"] is False
+    promo_out = brief._render_handoff_template(promo_only)
+    assert "Repo promotions: agent-stuck in acme/api." in promo_out["markdown"]
+    assert "will not decide anything alone" not in promo_out["spoken"]
+    assert "agent-stuck (acme/api)" in promo_out["headline"]
+
+    # Orphaned written_bar without Full send members does not cause markdown/spoken to disagree
+    bar_only = _handoff({
+        "autonomy.json": {"written_bar": [{"repo": "acme/api", "kind": "ci", "min": 0.9}]},
+        "last.json": {"rows": [{"name": "w1", "project": "acme/api", "next": {"owner": "agent", "step": "ci_green"},
+                                "agent": {"state": "working"}, "life": {"pile": "working"}}]},
+    })
+    bar_out = brief._render_handoff_template(bar_only)
+    assert "Nothing — all decisions wait for you." in bar_out["markdown"]
+    assert "I will not decide anything alone overnight." in bar_out["spoken"]
 
 
 def test_morning_lists_answers_given_at_a_deadline():
@@ -766,11 +807,54 @@ def test_same_named_workspaces_of_two_repos_stay_apart():
                              "question": "Merge it?"}]})["waiting"]
     assert waiting["total"] == 2, waiting  # the question about api, and web's own turn
 
+    # Grouped decision covering same-named workspaces in two repos covers BOTH scan rows
+    grouped_both = _morning({
+        "last.json": {"rows": [row("acme/api", **yours), row("acme/web", **yours)]},
+        "decisions.jsonl": [{"id": "d2", "ts": NOW - 60, "kind": "merge-held", "workspace": "fix-login", "repo": None,
+                             "workspaces": [{"workspace": "fix-login", "repo": "acme/api"},
+                                            {"workspace": "fix-login", "repo": "acme/web"}],
+                             "question": "Merge both?"}]})["waiting"]
+    assert grouped_both["total"] == 1, grouped_both
+
+    # Grouped decision with shared top-level repo and malformed workspace field keeps repo scoped
+    grouped_shared = _morning({
+        "last.json": {"rows": [row("acme/api", **yours), row("acme/web", **yours)]},
+        "decisions.jsonl": [{"id": "d3", "ts": NOW - 60, "kind": "goal", "repo": "acme/api",
+                             "workspaces": [{"workspace": 123, "name": "fix-login"}, "other"],
+                             "question": "Check api?"}]})["waiting"]
+    assert grouped_shared["total"] == 2, grouped_shared
+
     def merged(iid: int) -> dict:
         return {"mr": {"iid": iid, "ref": f"#{iid}", "state": "merged", "merged_at": _iso(NOW - 3600)}}
 
     both = _morning({"last.json": {"rows": [row("acme/api", **merged(1)), row("acme/web", **merged(1))]}})
     assert both["overnight"]["merged_count"] == 2, both["overnight"]
+
+    # MR-less merged and moved logs for same-named workspaces across two repos stay apart
+    no_mr = _morning({
+        "log.jsonl": [
+            {"ts": NOW - 3600, "ws": "fix-login", "repo": "acme/api", "removed": True, "reason": "no MR/PR, branch merged"},
+            {"ts": NOW - 3500, "ws": "fix-login", "repo": "acme/web", "removed": True, "reason": "no MR/PR, branch merged"},
+        ],
+    })
+    assert no_mr["overnight"]["merged_count"] == 2, no_mr["overnight"]
+
+    # Merged in acme/api must not suppress moved in acme/web (both with and without MR numbers)
+    merged_and_moved = _morning({
+        "last.json": {"rows": [
+            row("acme/api", **merged(1)),
+            row("acme/web", mr={"iid": 1, "ref": "#1", "state": "opened", "updated_at": _iso(NOW - 1800)},
+                next={"step": "ci_green", "owner": "agent"}),
+        ]},
+        "log.jsonl": [
+            {"ts": NOW - 3600, "ws": "no-pr", "repo": "acme/api", "removed": True, "reason": "no MR/PR, branch merged"},
+            {"ts": NOW - 1800, "ws": "no-pr", "repo": "acme/web", "did": "dispatched codex for ci_green", "ok": True},
+            {"ts": NOW - 1700, "ws": "both-moved", "repo": "acme/api", "did": "dispatched codex for mr_open", "ok": True},
+            {"ts": NOW - 1600, "ws": "both-moved", "repo": "acme/web", "did": "dispatched codex for mr_open", "ok": True},
+        ],
+    })
+    assert merged_and_moved["overnight"]["merged_count"] == 2, merged_and_moved["overnight"]
+    assert merged_and_moved["overnight"]["moved_count"] == 4, merged_and_moved["overnight"]
 
 
 def test_each_task_once_and_the_rest_counted():
@@ -779,15 +863,27 @@ def test_each_task_once_and_the_rest_counted():
     facts = _morning({"tasks.json": {"tasks": [{"id": f"t{i}", "text": f"Task {i}", **old} for i in range(8)]}})
     assert (facts["tasks"]["due_today_total"], facts["tasks"]["stalled_total"]) == (8, 0)
     assert "+3 more due." in brief._render_morning_template(facts)["markdown"]
+    # Singular overflow in handoff held tasks says "+1 more task." not "+1 more tasks."
+    six = _handoff({"tasks.json": {"tasks": [{"id": f"t{i}", "text": f"Task {i}", **old} for i in range(6)]}})
+    assert "+1 more task." in brief._render_handoff_template(six)["markdown"]
 
 
 def test_handoff_lists_only_automations_that_run_overnight():
-    def job(schedule: str) -> dict:
-        return {"schedule": schedule, "kind": "agentic", "enabled": True}
+    def job(schedule: str, *, prompt: str | None = "Run nightly sweep") -> dict:
+        cfg: dict[str, object] = {"schedule": schedule, "kind": "agentic", "enabled": True}
+        if prompt is not None:
+            cfg["prompt"] = prompt
+        return cfg
 
     local = datetime.fromtimestamp(NOW)  # the scheduler reads cron in the machine's own time
     soon, later = (local.hour + 2) % 24, (local.isoweekday() + 3) % 7
-    facts = _handoff({"automations.json": {"nightly": job(f"0 {soon} * * *"), "weekly": job(f"0 12 * * {later}"), "bad": job("nope")}})
+    facts = _handoff({"automations.json": {
+        "nightly": job(f"0 {soon} * * *"),
+        "weekly": job(f"0 12 * * {later}"),
+        "bad": job("nope"),
+        "no-prompt": job(f"0 {soon} * * *", prompt=None),
+        "bad name": job(f"0 {soon} * * *"),
+    }})
     assert [a["name"] for a in facts["will_run"]["automations"]] == ["nightly"]
     assert "1 automation will run overnight." in brief._render_handoff_template(facts)["spoken"]
 
@@ -801,17 +897,24 @@ def test_handoff_after_midnight_holds_this_mornings_tasks():
 
 
 def test_brief_uses_the_timezone_the_app_saved():
-    home = _home({"autonomy.json": {"round_tz": "Asia/Tokyo"}})
-    seen = []
-    real = brief.collect_morning_facts
-
-    def spy(**kw: object) -> dict:
-        seen.append(kw["tz"])
-        return real(**kw)  # type: ignore[arg-type]
-
-    brief.collect_morning_facts = spy
-    try:
-        brief.generate("morning", state=home, now=NOW, use_model=False)
-    finally:
-        brief.collect_morning_facts = real
-    assert seen == [ZoneInfo("Asia/Tokyo")]
+    # 2026-12-16 16:00 UTC is 2026-12-17 01:00 in Asia/Tokyo: a task due 2026-12-17 is due today in Tokyo, not in UTC.
+    now_utc = int(datetime(2026, 12, 16, 16, 0, tzinfo=UTC).timestamp())
+    tasks = {"tasks": [{"id": "t1", "ts": now_utc - 60, "status": "open", "text": "Tokyo morning task",
+                        "due": "2026-12-17", "history": []}]}
+    with tempfile.TemporaryDirectory(prefix="gl-brief-tz-") as td:
+        home = _seed_home(Path(td), {"autonomy.json": {"round_tz": "Asia/Tokyo"}, "tasks.json": tasks})
+        # Both generate() and direct collect_morning_facts() honor saved round_tz when tz=None
+        gen = brief.generate("morning", state=home, now=now_utc, use_model=False)
+        direct = brief.collect_morning_facts(state=home, now=now_utc, since=now_utc - 16 * 3600)
+        assert [t["id"] for t in gen["facts"]["tasks"]["due_today"]] == ["t1"]
+        assert [t["id"] for t in direct["tasks"]["due_today"]] == ["t1"]
+        # Explicit UTC confirms the same timestamp puts 2026-12-17 in tomorrow, proving round_tz flipped the day
+        in_utc = brief.collect_morning_facts(state=home, now=now_utc, since=now_utc - 16 * 3600, tz=UTC)
+        assert in_utc["tasks"]["due_today"] == []
+        # Handoff with saved round_tz also applies small-hours logic in Tokyo (01:00 -> holds 2026-12-17, not 2026-12-18)
+        _write_json(home / "tasks.json", {"tasks": [
+            {"id": d, "ts": now_utc - 60, "status": "open", "text": d, "due": d, "history": []}
+            for d in ("2026-12-17", "2026-12-18")
+        ]})
+        h_direct = brief.collect_handoff_facts(state=home, now=now_utc)
+        assert [t["due"] for t in h_direct["held_for_morning"]["tasks"]] == ["2026-12-17"]
