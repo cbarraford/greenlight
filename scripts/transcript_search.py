@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -25,7 +26,8 @@ import sqlite3
 import sys
 import time
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -36,7 +38,7 @@ import diag  # noqa: E402
 import harness  # noqa: E402
 import subscriptions  # noqa: E402
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_DAYS = 30
 DEFAULT_LIMIT = 25
 MAX_LIMIT = 100
@@ -97,11 +99,16 @@ def _norm_cwd(val: object) -> str:
         s = unquote(parsed.path or "")
     if not s.startswith("/"):
         return ""
-    return s.rstrip("/") or "/"
+    return _storable(s.rstrip("/") or "/")
+
+
+def _storable(s: str) -> str:
+    """Text cut in the middle of an emoji leaves half of it: valid JSON, but SQLite can't store it."""
+    return s.encode("utf-8", "replace").decode()
 
 
 def _clean_text(text: str, cap: int = MAX_ENTRY_CHARS) -> str:
-    s = _SPACE_RE.sub(" ", text).strip()
+    s = _SPACE_RE.sub(" ", _storable(text)).strip()
     s = _BLANK_LINES_RE.sub("\n\n", s)
     return s[:cap]
 
@@ -194,7 +201,7 @@ def _is_corruption_error(exc: sqlite3.DatabaseError) -> bool:
     msg = str(exc).lower()
     if "locked" in msg or "busy" in msg:
         return False
-    if not isinstance(exc, sqlite3.OperationalError):
+    if type(exc) is sqlite3.DatabaseError:
         return True
     return any(tok in msg for tok in ("malformed", "not a database", "corrupt", "file is encrypted"))
 
@@ -235,6 +242,20 @@ def open_db(db_path: Path | None = None) -> sqlite3.Connection:
                 continue
             raise
     raise RuntimeError("failed to open transcript index")
+
+
+def _rebuilds(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """Damage deep in the file only shows once a query reaches it: start a new index, once."""
+    @functools.wraps(fn)
+    def run(*args: Any, **kw: Any) -> dict[str, Any]:
+        try:
+            return fn(*args, **kw)
+        except sqlite3.DatabaseError as exc:
+            if not _is_corruption_error(exc):
+                raise
+            _unlink_db_files(kw.get("db_path") or index_path())
+            return fn(*args, **kw)
+    return run
 
 
 # ---------- source discovery across harnesses ----------
@@ -654,6 +675,8 @@ def _parse_claude_line(raw: bytes) -> tuple[str, str, list[tuple[str, int, str]]
     return cwd, sid, entries
 
 
+# what Codex puts in the user's name: <environment_context>… and the repo's AGENTS.md
+_CODEX_INJECTED = ("<", "# AGENTS.md instructions")
 _CODEX_TOKENS = (b'"message"', b'"user_message"', b'"agent_message"', b'"function_call"', b'"custom_tool_call"', b'"local_shell_call"', b'"cwd"')
 
 
@@ -666,11 +689,11 @@ def _codex_payload_entries(p: dict[str, Any], ts: int) -> list[tuple[str, int, s
         blocks = [{"text": raw_ct}] if isinstance(raw_ct, str) else (raw_ct if isinstance(raw_ct, list) else [])
         for b in blocks:
             t = str(b.get("text") or "") if isinstance(b, dict) else ""
-            if t.strip() and (role != "user" or not t.lstrip().startswith("<")) and (cleaned := _clean_text(t)):
+            if t.strip() and (role != "user" or not t.lstrip().startswith(_CODEX_INJECTED)) and (cleaned := _clean_text(t)):
                 entries.append((role, ts, cleaned))
     elif ptype in ("user_message", "agent_message"):
         t = str(p.get("message") or "")
-        if ptype == "agent_message" or (t.strip() and not t.lstrip().startswith("<")):
+        if ptype == "agent_message" or (t.strip() and not t.lstrip().startswith(_CODEX_INJECTED)):
             if cleaned := _clean_text(t):
                 entries.append(("user" if ptype == "user_message" else "assistant", ts, cleaned))
     elif ptype in ("function_call", "custom_tool_call", "local_shell_call"):
@@ -990,7 +1013,7 @@ def _should_skip_sync(conn: sqlite3.Connection, sync_ttl: float, harness_filter:
         return False, 0
     if days > last_days:
         return False, 0
-    return (time.time() - last_at) < sync_ttl, last_pending
+    return 0 <= time.time() - last_at < sync_ttl, last_pending  # a clock set back must not stop syncing
 
 
 def _sync_meta_updates(conn: sqlite3.Connection, discovered: list[DiscoveredSource], existing_rows: dict[str, dict[str, Any]]) -> bool:
@@ -1030,6 +1053,22 @@ def _prune_stale_sources(
     return pruned
 
 
+def _index_current(conn: sqlite3.Connection, src: DiscoveredSource, now_s: int) -> bool:
+    """Index one session against its row as it is now: another search may have just added or extended it."""
+    conn.execute("BEGIN IMMEDIATE")
+    done = False
+    try:
+        row = conn.execute("SELECT * FROM sources WHERE source_key = ?", (src.source_key,)).fetchone()
+        if row is None or (row["mtime_ns"], row["size"]) != (src.mtime_ns, src.size):
+            done = _index_one(conn, src, dict(row) if row else None, now_s)
+    finally:
+        if done:
+            conn.commit()
+        else:
+            conn.rollback()
+    return done
+
+
 def sync_index(
     conn: sqlite3.Connection,
     days: int = DEFAULT_DAYS,
@@ -1041,7 +1080,8 @@ def sync_index(
     if skip:
         total = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0])
         return {"indexed": 0, "pending": last_pending, "pruned": 0, "total_sources": total}
-    discovered, failed_harnesses = _discover_sources_with_status(days=days, harness_filter=harness_filter)
+    found, failed_harnesses = _discover_sources_with_status(days=days, harness_filter=harness_filter)
+    discovered = [replace(s, cwd=_storable(s.cwd), title=_storable(s.title)) for s in found]
     deadline = (time.monotonic() + budget_secs) if budget_secs is not None else None
     existing_rows = {
         row["source_key"]: dict(row)
@@ -1068,9 +1108,7 @@ def sync_index(
         if attempted > 0 and deadline is not None and time.monotonic() >= deadline:
             break
         attempted += 1
-        if _index_one(conn, src, existing_rows.get(src.source_key), now_s):
-            conn.commit()
-            indexed += 1
+        indexed += _index_current(conn, src, now_s)
     pending = max(0, len(dirty) - attempted)
     if harness_filter is None and days >= DEFAULT_DAYS:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_sync_at', ?)", (f"{time.time():.3f}",))
@@ -1231,6 +1269,29 @@ def _safe_sync(
         return {"indexed": 0, "pending": 0, "pruned": 0, "total_sources": total}
 
 
+# One row per session: its best line, and how many of its lines match.
+_SEARCH_SQL = """
+WITH m AS MATERIALIZED (
+    SELECT rowid AS id, bm25(entries_fts) AS rank FROM entries_fts WHERE entries_fts MATCH :q
+), scored AS (
+    SELECT e.id, s.harness, CASE WHEN s.session_id != '' THEN s.session_id ELSE s.id END AS session, s.mtime_ns,
+        -m.rank  -- bm25 is negative: more negative is a stronger match
+        + 1.5 / (1.0 + 0.35 * max(0.0, (:now_ms
+            - COALESCE(NULLIF(e.ts_ms, 0), NULLIF(s.last_ts_ms, 0), s.mtime_ns / 1000000)) / 86400000.0))
+        + CASE WHEN e.role IN ('user', 'assistant') THEN 0.25 ELSE 0.0 END AS score
+    FROM m JOIN entries e ON e.id = m.id JOIN sources s ON s.id = e.source_id
+    WHERE s.mtime_ns >= :cutoff_ns AND (:harness IS NULL OR s.harness = :harness)
+), best AS (  -- with MAX(), SQLite takes the other columns from the row that has it
+    SELECT id, MAX(score) AS score, mtime_ns, COUNT(*) AS matches FROM scored GROUP BY harness, session
+)
+SELECT b.score, b.matches, e.role, e.ts_ms, e.text,
+    s.harness, s.session_id, s.cwd, s.title, s.login_home, s.mtime_ns, s.last_ts_ms
+FROM best b JOIN entries e ON e.id = b.id JOIN sources s ON s.id = e.source_id
+ORDER BY b.score DESC, b.mtime_ns DESC LIMIT :limit
+"""
+
+
+@_rebuilds
 def search(
     query: str,
     *,
@@ -1254,50 +1315,19 @@ def search(
         if not fts_query:
             return {"query": query, "hits": [], **stats}
         cutoff_ns = int((time.time() - max(1, days) * 86400) * 1_000_000_000)
-        sql = (
-            "SELECT e.id, e.source_id, e.role, e.ts_ms, e.text,"
-            " s.harness, s.session_id, s.cwd, s.title, s.login_home, s.mtime_ns, s.last_ts_ms,"
-            " bm25(entries_fts) AS rank"
-            " FROM entries_fts"
-            " JOIN entries e ON e.id = entries_fts.rowid"
-            " JOIN sources s ON s.id = e.source_id"
-            " WHERE entries_fts MATCH ? AND s.mtime_ns >= ?"
-        )
-        params: list[Any] = [fts_query, cutoff_ns]
-        if harness_filter:
-            sql += " AND s.harness = ?"
-            params.append(harness_filter)
-        sql += " ORDER BY rank ASC, s.mtime_ns DESC LIMIT ?"
-        params.append(min(400, limit * 12))
+        params = {"q": fts_query, "now_ms": time.time() * 1000.0, "cutoff_ns": cutoff_ns, "harness": harness_filter, "limit": limit}
         try:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(_SEARCH_SQL, params).fetchall()
         except sqlite3.OperationalError:
             return {"query": query, "hits": [], **stats}
-
-        now_ms = time.time() * 1000.0
-        grouped: dict[tuple[str, str], tuple[float, sqlite3.Row, int]] = {}
-        for row in rows:
-            bm = float(row["rank"])  # FTS5 bm25 is negative; more negative = stronger match
-            age_days = max(0.0, (now_ms - float(row["ts_ms"] or row["last_ts_ms"] or (row["mtime_ns"] // 1_000_000))) / 86_400_000.0)
-            recency_boost = 1.5 / (1.0 + age_days * 0.35)
-            role_boost = 0.25 if row["role"] in ("user", "assistant") else 0.0
-            score = (-bm) + recency_boost + role_boost
-            key = (str(row["harness"]), str(row["session_id"] or row["source_id"]))
-            prev = grouped.get(key)
-            if prev is None:
-                grouped[key] = (score, row, 1)
-            else:
-                best_score, best_row, cnt = prev
-                grouped[key] = (score, row, cnt + 1) if score > best_score else (best_score, best_row, cnt + 1)
-
-        ranked = sorted(grouped.values(), key=lambda x: (x[0], int(x[1]["mtime_ns"])), reverse=True)[:limit]
-        bins = _harness_bins({str(row["harness"]) for _, row, _ in ranked})
-        hits = [_format_hit(row, terms, cnt, sc, bins) for sc, row, cnt in ranked]
+        bins = _harness_bins({str(row["harness"]) for row in rows})
+        hits = [_format_hit(row, terms, int(row["matches"]), float(row["score"]), bins) for row in rows]
         return {"query": query, "hits": hits, **stats}
     finally:
         conn.close()
 
 
+@_rebuilds
 def recent_sessions(
     *,
     limit: int = DEFAULT_LIMIT,
@@ -1371,6 +1401,13 @@ def index_status(db_path: Path | None = None) -> dict[str, Any]:
         conn.close()
 
 
+@_rebuilds
+def build_index(*, days: int = DEFAULT_DAYS, harness_filter: str | None = None, budget_secs: float | None = None,
+                db_path: Path | None = None) -> dict[str, Any]:
+    with contextlib.closing(open_db(db_path)) as conn:
+        return sync_index(conn, days=days, harness_filter=harness_filter, budget_secs=budget_secs)
+
+
 # ---------- CLI ----------
 
 
@@ -1433,11 +1470,7 @@ def main(argv: list[str] | None = None) -> None:
             sp["indexed"] = res["indexed"]
             sp["pending"] = res["pending"]
         elif args.cmd == "index":
-            conn = open_db()
-            try:
-                res = sync_index(conn, days=args.days, harness_filter=h_filter, budget_secs=None if args.budget <= 0 else args.budget)
-            finally:
-                conn.close()
+            res = build_index(days=args.days, harness_filter=h_filter, budget_secs=None if args.budget <= 0 else args.budget)
             sp["indexed"] = res["indexed"]
             sp["pending"] = res["pending"]
         else:

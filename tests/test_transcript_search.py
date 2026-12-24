@@ -741,3 +741,85 @@ def test_transient_errors_recent_starvation_ttl_and_meta_updates(isolated_env: d
         c_bud.close()
 
 
+
+
+def _say(text: str, role: str = "user") -> dict:
+    return {"type": role, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "message": {"role": role, "content": text}}
+
+
+def _sid(n: int) -> str:
+    return f"{n:08d}-0000-4000-8000-000000000000"
+
+
+def test_half_an_emoji_in_one_session_doesnt_stop_search(isolated_env: dict[str, Path]) -> None:
+    mod, claude, ws = isolated_env["mod"], isolated_env["claude"], isolated_env["tmp"] / "ws"
+    _write_claude_session(claude, ws, _sid(1), [_say("the deploy plan")])
+    _write_claude_session(claude, ws, _sid(2), [_say("deploy cut short \ud83d")])
+    assert {h["session_id"] for h in mod.search("deploy")["hits"]} == {_sid(1), _sid(2)}
+
+
+def test_one_long_session_doesnt_hide_the_others_and_counts_are_real(isolated_env: dict[str, Path]) -> None:
+    mod, claude, ws = isolated_env["mod"], isolated_env["claude"], isolated_env["tmp"] / "ws"
+    _write_claude_session(claude, ws, _sid(1), [_say(f"deploy step {i}") for i in range(450)])
+    for n in range(2, 7):
+        _write_claude_session(claude, ws, _sid(n), [_say("we should talk about the deploy and what else it needs before Friday")])
+    hits = mod.search("deploy", budget_secs=None)["hits"]
+    assert {h["session_id"]: h["match_count"] for h in hits} == {_sid(1): 450, **{_sid(n): 1 for n in range(2, 7)}}
+    assert len(mod.search("deploy", limit=3)["hits"]) == 3
+    assert mod.search("deploy", harness_filter="codex")["hits"] == []
+
+
+def test_two_searches_index_one_session_once(isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both have listed what's new when one of them gets there first: a first index, then lines added to it."""
+    mod, claude, ws = isolated_env["mod"], isolated_env["claude"], isolated_env["tmp"] / "ws"
+    f = _write_claude_session(claude, ws, _sid(1), [_say("first deploy")])
+    real, busy = mod._sync_meta_updates, []
+
+    def other_search_goes_first(*a: object) -> bool:
+        if not busy:
+            busy.append(1)
+            mod.build_index()
+            busy.clear()
+        return bool(real(*a))
+
+    monkeypatch.setattr(mod, "_sync_meta_updates", other_search_goes_first)
+    assert [h["match_count"] for h in mod.search("deploy")["hits"]] == [1]
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(_say("second deploy")) + "\n")
+    assert [h["match_count"] for h in mod.search("deploy")["hits"]] == [2]
+
+
+def test_a_damaged_index_is_built_again(isolated_env: dict[str, Path]) -> None:
+    mod, claude, ws = isolated_env["mod"], isolated_env["claude"], isolated_env["tmp"] / "ws"
+    for n in range(40):
+        _write_claude_session(claude, ws, _sid(n), [_say(f"deploy {n} " + "words " * 200)])
+    mod.build_index()
+    db = mod.index_path()
+    with sqlite3.connect(db) as c:
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    c.close()
+    size = db.stat().st_size
+    with db.open("r+b") as fh:  # the first pages still open; what's behind them is gone
+        fh.seek(size // 3)
+        fh.write(b"\xff" * (size // 2))
+    assert len(mod.search("deploy", limit=100)["hits"]) == 40
+
+
+def test_a_clock_set_back_doesnt_stop_syncing(isolated_env: dict[str, Path]) -> None:
+    mod, claude, ws = isolated_env["mod"], isolated_env["claude"], isolated_env["tmp"] / "ws"
+    mod.build_index()
+    with sqlite3.connect(mod.index_path()) as c:
+        c.execute("UPDATE meta SET value=? WHERE key='last_sync_at'", (str(time.time() + 86400),))
+    c.close()
+    _write_claude_session(claude, ws, _sid(1), [_say("deploy")])
+    assert len(mod.search("deploy", sync_ttl=5)["hits"]) == 1
+
+
+def test_codex_agents_md_isnt_something_you_said(isolated_env: dict[str, Path]) -> None:
+    mod, ws = isolated_env["mod"], isolated_env["tmp"] / "ws"
+    said = [{"timestamp": "2026-12-17T10:00:01Z", "type": "response_item", "payload": {
+        "type": "message", "role": "user", "content": [{"type": "input_text", "text": t}]}}
+        for t in ("# AGENTS.md instructions for the repo\n\nrun the linter", "fix the login")]
+    _write_codex_rollout(isolated_env["codex"], ws, _sid(1), said)
+    assert mod.search("linter")["hits"] == []
+    assert len(mod.search("login")["hits"]) == 1
