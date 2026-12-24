@@ -4,6 +4,8 @@
 #   "kokoro-mlx==0.1.4",
 #   "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
 # ]
+# [tool.uv]
+# exclude-newer = "2026-11-20T00:00:00Z"  # every package as of a day it worked: torch 2.16 dropped what these need
 # ///
 """Greenlight's Kokoro voice: one JSON line in ({"text", "voice"}), 24 kHz 16-bit mono PCM out, length-prefixed.
 The app runs it with `uv run`, over a pipe; it ends when the app does (stdin closes)."""
