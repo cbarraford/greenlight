@@ -1,6 +1,8 @@
 """uv run python test_dash.py: the state table and layout validation (the page trusts both)."""
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_TMUX_SOCKET=f"gl-test-{os.getpid()}", GREENLIGHT_USAGE="off")  # before greenlight: never the real ~/.greenlight, glab or usage APIs
+with open(os.path.join(os.environ["GREENLIGHT_HOME"], "config.json"), "w") as _f:
+    _f.write('{"agents": ["claude", "codex", "agy"]}')  # claude first, whichever CLIs this computer has
 import dash
 
 
