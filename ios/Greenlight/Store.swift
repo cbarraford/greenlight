@@ -146,13 +146,14 @@ struct Place: Hashable, Sendable { let host: URL, id: String }
     /// Every workspace, the most urgent first. The same PR open on two hosts is shown from the one where it's more urgent, but a host with several on it keeps them all.
     var spots: [Spot] {
         let all = hosts.flatMap { h in (h.boardPage.page?.workspaces ?? []).map { Spot(host: h.host, space: $0) } }
+        func pr(_ s: Spot) -> String { "\(s.space.project) \(s.space.ref)" }
         var best: [String: Spot] = [:], count: [String: Int] = [:]
-        for s in all { count["\(s.host.id) \(s.space.project)\(s.space.ref)", default: 0] += 1 }
+        for s in all { count["\(s.host.id) \(pr(s))", default: 0] += 1 }
         for s in all where !s.space.ref.isEmpty {
-            if let b = best[s.space.project + s.space.ref], b.space.state.rank <= s.space.state.rank { continue }
-            best[s.space.project + s.space.ref] = s
+            if let b = best[pr(s)], b.space.state.rank <= s.space.state.rank { continue }
+            best[pr(s)] = s
         }
-        return all.filter { s in best[s.space.project + s.space.ref].map { $0.host.id == s.host.id } ?? true || count["\(s.host.id) \(s.space.project)\(s.space.ref)", default: 0] > 1 }
+        return all.filter { s in best[pr(s)].map { $0.host.id == s.host.id } ?? true || count["\(s.host.id) \(pr(s))", default: 0] > 1 }
             .sorted { ($0.space.state.rank, $0.space.name, $0.host.name, $0.space.id) < ($1.space.state.rank, $1.space.name, $1.host.name, $1.space.id) }
     }
 
