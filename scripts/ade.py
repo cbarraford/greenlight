@@ -139,7 +139,8 @@ HELP = """greenlight.py ade <noun> <verb> [--flag value ...]   (prints JSON; <id
 
 
 NEEDS = {("terminal", "read"): ("terminal",), ("terminal", "send"): ("terminal",), ("worktree", "create"): ("repo", "name"),
-         ("worktree", "set"): ("worktree",), ("worktree", "rm"): ("worktree",), ("agent", "launch"): ("worktree",)}
+         ("worktree", "set"): ("worktree",), ("worktree", "rm"): ("worktree",), ("worktree", "remove"): ("worktree",),
+         ("agent", "launch"): ("worktree",)}
 CALLS = "worktree ps|list|show|create|set|rm, terminal list|read|send, agent launch, repo list (`greenlight.py ade --help` has their flags)"
 
 

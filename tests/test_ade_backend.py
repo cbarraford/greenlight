@@ -351,7 +351,7 @@ def test_ade_missing_flag_is_a_usage_error(home, monkeypatch, capsys):
                        (("terminal", "read"), "--terminal"), (("terminal", "send", "--text", "hi"), "--terminal"),
                        (("terminal", "read", "--terminal="), "--terminal"), (("terminal", "send", "--terminal", ""), "--terminal"),
                        (("worktree", "create", "--repo", "", "--name", "n"), "--repo"), (("worktree", "set", "--comment", "x"), "--worktree"),
-                       (("worktree", "rm"), "--worktree"), (("agent", "launch"), "--worktree"), ((), "worktree ps"), (("worktree",), "terminal list")):  # empty: tmux reads "" as its current pane
+                       (("worktree", "rm"), "--worktree"), (("worktree", "remove"), "--worktree"), (("agent", "launch"), "--worktree"), ((), "worktree ps"), (("worktree",), "terminal list")):  # empty: tmux reads "" as its current pane
         with pytest.raises(ade.Usage, match=need):
             ade.dispatch(object(), *args)  # a bare object: any backend call would fail with AttributeError instead
     monkeypatch.setattr(greenlight.sys, "argv", ["greenlight.py", "ade", "worktree", "create", "--repo", "r", "--change", "test"])
