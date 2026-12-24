@@ -145,7 +145,7 @@ def _web(path: str, folder: Path, run: dict) -> dict:
             result = {"ok": False, "canceled": True}
             return result
         if not health["ok"]:
-            result = health
+            result = web_env.explain(health, path, url)
             return result
         _phase(folder, run, "Checking routes")
         result = web_env.snap(path, managed=True, out_dir=folder, cancel_file=cancel)

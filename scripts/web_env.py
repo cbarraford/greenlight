@@ -516,6 +516,24 @@ def wait_healthy(url: str, timeout: float, interval: float = 0.5, alive: Callabl
         sleep(interval)
 
 
+def explain(health: dict[str, Any], root: str, url: str) -> dict[str, Any]:
+    """Say what a bare "timeout" means: the answer the server gave, or the other port it listens on."""
+    if health.get("error") != "timeout":
+        return health
+    why = f"no healthy answer from {url} after {health.get('secs') or 0:g} s"
+    if health.get("status"):
+        return {**health, "error": f"{why}: it answers HTTP {health['status']}"}
+    found: list[int] = []
+    with contextlib.suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):  # no lsof or tmux: say what we know
+        from dash import ports  # noqa: PLC0415
+
+        found = sorted({port for port, _ in ports(root)})
+    if found:
+        why += (f"; this folder's terminals listen on {', '.join(map(str, found))} instead. Make the server use $PORT, "
+                "or put {port} in web.start in .greenlight.json")
+    return {**health, "error": why}
+
+
 # ---- Dev-server lifecycle (Basement panes via pane.py)
 
 
@@ -689,6 +707,7 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
             rc_val = _read_rc(rc_path)
             if not health["ok"] and rc_val is not None:
                 health["exit_code"] = rc_val
+            health = explain(health, root, url)
             out["health"], out["ok"] = health, bool(health["ok"])
             sp["healthy"] = bool(health["ok"])
             if not health["ok"]:
