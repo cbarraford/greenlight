@@ -777,20 +777,38 @@ final class Core: ObservableObject {
     var customPage: Bool { get { settings.customPage } set { settings.customPage = newValue } }
     var fluidURL: String { get { settings.fluidURL } set { settings.fluidURL = newValue } }
     var proc: Process?
-    // The greenlight automation's interval in minutes (0 = off). It lives in greenlightHome/automations.json; this is the last value read.
+    // The greenlight automation's interval in minutes (0 = off, -1 = a schedule that isn't "every N minutes"). It lives in greenlightHome/automations.json; this is the last value read.
     @Published var greenlightEvery = ud.object(forKey: "greenlightEvery") as? Int ?? 30
     @Published var greenlightEveryNote = ""
+
+    @Published var bannersOff = false  // macOS shows none of our banners: Settings › Autonomy says so
+    func readBannersOff() {
+        guard !uitest && !unittest && !selftest else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] s in
+            let off = bannersBlocked(s.authorizationStatus, s.alertStyle)
+            DispatchQueue.main.async { self?.bannersOff = off }
+        }
+    }
+
+    /// "*/15 * * * *" → 15; any other schedule → nil
+    static func everyMinutes(_ cron: String) -> Int? {
+        guard let r = cron.range(of: #"^\*/\d+(?=( \*){4}$)"#, options: .regularExpression) else { return nil }
+        return Int(cron[r].dropFirst(2))
+    }
+    /// auto.py on a host where the scan was never scheduled: a fresh setup, not a failure
+    private static func noAutomation(_ r: RPCResult) -> Bool { !r.succeeded && r.stderrTail.contains("no such automation") }
 
     func loadGreenlightEvery() {
         greenlightEveryLoading = true
         executor.run("\(py)/auto.py show greenlight") { [weak self] result in
             let a = result.jsonObject()
-            let m = (a?["schedule"] as? String).flatMap { $0.hasPrefix("*/") ? Int($0.dropFirst(2).prefix { $0.isNumber }) : nil }
+            let m = (a?["schedule"] as? String).flatMap(Self.everyMinutes)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.greenlightEveryLoading = false
+                if Self.noAutomation(result) { self.greenlightEvery = 0; self.greenlightEveryNote = ""; return }  // nothing scheduled yet
                 guard result.succeeded, let a else { self.greenlightEveryNote = "Couldn't read the schedule from \(host)."; return }
-                self.greenlightEvery = (a["enabled"] as? Bool ?? true) ? m ?? self.greenlightEvery : 0
+                self.greenlightEvery = (a["enabled"] as? Bool ?? true) ? m ?? -1 : 0
                 self.greenlightEveryNote = ""
                 ud.set(self.greenlightEvery, forKey: "greenlightEvery")
             }
@@ -859,8 +877,13 @@ final class Core: ObservableObject {
     func setGreenlightEvery(_ m: Int) {
         greenlightEvery = m
         ud.set(m, forKey: "greenlightEvery")
+        let note = { [weak self] (ok: Bool) in
+            DispatchQueue.main.async { self?.greenlightEveryNote = ok ? "" : "Couldn't save the schedule on \(host)." }
+        }
         executor.run("\(py)/auto.py edit greenlight " + (m == 0 ? "--disabled" : "--enabled --schedule '*/\(m) * * * *'")) { [weak self] result in
-            DispatchQueue.main.async { self?.greenlightEveryNote = result.succeeded ? "" : "Couldn't save the schedule on \(host)." }
+            guard Self.noAutomation(result) else { note(result.succeeded); return }
+            if m == 0 { note(true); return }
+            self?.executor.run("\(py)/auto.py add greenlight --orchestrator --schedule '*/\(m) * * * *'") { note($0.succeeded) }
         }
     }
 

@@ -27,6 +27,7 @@ extension SettingsView {
                 Picker("Scan interval", selection: Binding(get: { c.greenlightEvery }, set: c.setGreenlightEvery)) {
                     Text("Off").tag(0)
                     ForEach([10, 15, 30, 60], id: \.self) { Text($0 == 60 ? "1 hour" : "\($0) min").tag($0) }
+                    if ![0, 10, 15, 30, 60].contains(c.greenlightEvery) { Text(c.greenlightEvery < 0 ? "Custom" : "\(c.greenlightEvery) min").tag(c.greenlightEvery) }
                 }.labelsHidden().fixedSize().onAppear(perform: c.loadGreenlightEvery).disabled(c.greenlightEveryLoading)
             }
         }
@@ -107,6 +108,14 @@ extension SettingsView {
     @ViewBuilder var autonomyPane: some View {
         note("Greenlight learns from past answers and asks when it’s unsure.")
         if let r = c.autonomy, let bars = r.writtenBar { fullSendBarBox(r, bars) }  // first, above The Desk: its (?) and rows are the form's first controls
+        Group {
+            if c.bannersOff {
+                banner("bell", "macOS isn't showing Greenlight's banners: they're off in System Settings.") {
+                    Button("Open System Settings") { NSWorkspace.shared.open(notificationSettingsURL) }
+                }
+            }
+        }.onAppear(perform: c.readBannersOff)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in c.readBannersOff() }
         box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round banner. Past the daily budget, non-exempt banner pings wait for the next round.") {
             row("Round times", "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
                 VStack(alignment: .leading, spacing: DS.Space.s4) {

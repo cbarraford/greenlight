@@ -4,6 +4,7 @@ import Foundation
 import Security
 import SwiftUI
 import WebKit
+import UserNotifications
 
 // MARK: core, config, inbox, and keychain unit tests
 
@@ -1167,6 +1168,39 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         }
         done(RPCResult(stdout: "{}", exitCode: 0))
     }
+    // 11b. A host where the scan was never scheduled: Off, and picking an interval schedules it
+    var autoCmds = [String](), scheduled = false
+    let noSuch = RPCResult(stderrTail: "greenlight: no such automation", exitCode: 1)
+    let everyC = Core(session: -9012)
+    everyC.executor = CfgExec { cmd, _, _, done in
+        autoCmds.append(cmd)
+        if cmd.contains("auto.py add") { scheduled = true }
+        done(scheduled || cmd.contains("auto.py add") ? RPCResult(stdout: #"{"schedule":"0 3 * * *","enabled":true}"#, exitCode: 0) : noSuch)
+    }
+    everyC.greenlightEvery = 30
+    everyC.loadGreenlightEvery()
+    let freshOff = spin(until: { !everyC.greenlightEveryLoading }) && everyC.greenlightEvery == 0 && everyC.greenlightEveryNote.isEmpty
+    autoCmds = []; everyC.setGreenlightEvery(0)
+    let offAdds = autoCmds.contains { $0.contains("auto.py add") }
+    autoCmds = []; everyC.setGreenlightEvery(15)
+    let added = autoCmds.last?.hasSuffix("auto.py add greenlight --orchestrator --schedule '*/15 * * * *'") == true
+    everyC.loadGreenlightEvery()
+    let custom = spin(until: { !everyC.greenlightEveryLoading }) && everyC.greenlightEvery == -1
+    check("core: with no scan scheduled the picker says Off, an interval adds one, and another kind of schedule isn't shown as an interval",
+          freshOff && !offAdds && added && custom && everyC.greenlightEveryNote.isEmpty
+          && Core.everyMinutes("*/5 * * * *") == 5 && Core.everyMinutes("*/5 3 * * *") == nil && Core.everyMinutes("*/5-9 * * * *") == nil)
+    try? FileManager.default.removeItem(at: everyC.transcriptFile); try? FileManager.default.removeItem(at: everyC.questionsURL)
+    let sshHome = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-\(UUID().uuidString)")
+    let made = ensureSshConfig(home: sshHome.path)
+    let modeOf = { (p: String) in (try? FileManager.default.attributesOfItem(atPath: p))?[.posixPermissions] as? Int }
+    try? "Host box\n".write(toFile: made, atomically: false, encoding: .utf8)
+    check("hosts: Edit ~/.ssh/config makes a missing file for this user only, and leaves one that's there",
+          modeOf(made) == 0o600 && modeOf(sshHome.appendingPathComponent(".ssh").path) == 0o700
+          && ensureSshConfig(home: sshHome.path) == made && (try? String(contentsOfFile: made, encoding: .utf8)) == "Host box\n")
+    try? FileManager.default.removeItem(at: sshHome)
+    check("notifications: Settings says banners are off when they're denied or set to None, not before macOS has asked",
+          bannersBlocked(.denied, .banner) && bannersBlocked(.authorized, .none) && !bannersBlocked(.authorized, .banner) && !bannersBlocked(.notDetermined, .none))
+
     let rsCfg = RulesStore(executor: cfgExec)
     rsCfg.targetHost = "devbox.example"
     rsCfg.mirrorLocal = false
