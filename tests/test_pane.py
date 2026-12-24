@@ -220,11 +220,12 @@ def test_wait_for_rc_completion_and_timeout():
 
 
 def test_a_pane_outlives_its_command_in_a_plain_shell(tmp_path):
-    """With no rc files zsh and bash exec the last command, so nothing hands the terminal back to the shell that follows."""
+    """With an empty setup zsh and bash exec the last command, so nothing hands the terminal back to the shell that follows."""
     if not shutil.which("tmux"):
         return
     sock = f"gl-pane-{os.getpid()}"
     env = {"HOME": str(tmp_path), "ZDOTDIR": str(tmp_path)}
+    (tmp_path / ".zshrc").touch()  # empty: with no file at all, Debian's zsh stops on its questions for new users
     with mock.patch.object(ade_basement, "TMUX_SOCKET", sock), mock.patch.object(pane, "_attach_recorder_args", return_value=[]):
         try:
             for sh in [x for x in ("/bin/zsh", "/bin/bash") if Path(x).exists()]:
