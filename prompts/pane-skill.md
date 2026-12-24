@@ -24,6 +24,9 @@ gl_pane run --direction down --wait --timeout 180 --json -- make test
 # Send input to a sibling pane
 gl_pane send <session_or_pane_id> --text "rs" --enter --json
 
+# Press keys in a sibling pane (tmux key names)
+gl_pane key <session_or_pane_id> Down Enter --json
+
 # Read unwrapped scrollback from a sibling pane
 gl_pane capture <session_or_pane_id> --lines 300 --unwrap --json
 

@@ -327,6 +327,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && focusScope(["paths": ["/w/a"]]) == #"{"paths":["\/w\/a"],"repos":[]}"# && focusScope(["view": "overview"]) == nil)
     check("focus: Chief hears which window and workspace you were in",
           focusLine(terminal: 2, project: "Platform", ["name": "mr-5339", "path": "/w/mr-5339", "mr": "!5339"]) == "a Basement terminal window showing Platform, on the tab for workspace mr-5339 (/w/mr-5339, !5339)"
+          && focusLine(terminal: 2, project: "", ["name": "w", "path": "/w", "session": "mc-1"]) == "a Basement terminal window, on the tab for workspace w (/w), in terminal mc-1"
           && focusLine(terminal: nil, project: "", ["page": "acme/mr-5339", "view": "overview"]) == "the dashboard, with workspace acme/mr-5339 open"
           && focusLine(terminal: nil, project: "", ["view": "list"]) == "the dashboard (list)")
     do {  // the Keychain cache, on a fake Keychain: what a launch reads again, and what a failed save keeps

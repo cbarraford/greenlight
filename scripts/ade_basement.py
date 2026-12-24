@@ -1211,13 +1211,22 @@ def read(handle, limit, *, join=False):
     return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines], capture=lines)}}
 
 
-def send(handle, text, enter):
+def _leave_copy_mode(handle):
     # copy-mode's keys would eat the Enter or a menu pick: a selection the Basement keeps after a drag, or a wheel into the history.
     # One server-side `if`, so a pane that leaves copy-mode meanwhile can't fail the cancel; its command names the pane (%N), as a
     # command `if -t` runs goes to the server's current pane, another agent's
     pid = tmux("display-message", "-p", "-t", handle, "#{pane_id}").strip()
     if re.fullmatch(r"%\d+", pid):
         tmux("if", "-F", "-t", pid, "#{||:#{==:#{pane_mode},copy-mode},#{==:#{pane_mode},view-mode}}", f"send -X -t {pid} cancel")
+
+
+def send_keys(handle, keys):
+    _leave_copy_mode(handle)
+    tmux("send-keys", "-t", handle, "--", *keys)
+
+
+def send(handle, text, enter):
+    _leave_copy_mode(handle)
     if enter:  # a bracketed paste keeps a multi-line brief one message; then Enter submits it
         buf, exe, override = f"gl-{secrets.token_hex(4)}", tmux_bin(), bins.configured("tmux")
         try:

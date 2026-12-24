@@ -86,6 +86,7 @@ extension App {
 
         case .focusWs(let ws, let session):
             if !ws.isEmpty { greenlight.retractPaneBanners(ws: ws) }
+            if let w = web?.window, w.isKeyWindow { noteFocus(w) }  // another tab or pane in the window you're in: Chief hears which
             if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: session ?? "") }
 
         case .in(let tid, let text, let reply):

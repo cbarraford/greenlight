@@ -684,7 +684,8 @@ func focusLine(terminal id: Int?, project: String, _ o: [String: Any]) -> String
     let s = { (k: String) in (o[k] as? String).map { String($0.prefix(200)) } ?? "" }
     if id != nil {
         let tab = s("name").isEmpty ? "" : ", on the tab for workspace \(s("name")) (\(s("path"))\(s("mr").isEmpty ? "" : ", \(s("mr"))"))"
-        return "a Basement terminal window" + (project.isEmpty ? "" : " showing \(project)") + tab
+        let at = s("session").isEmpty ? "" : ", in terminal \(s("session"))"
+        return "a Basement terminal window" + (project.isEmpty ? "" : " showing \(project)") + tab + at
     }
     return s("page").isEmpty ? "the dashboard (\(s("view")))" : "the dashboard, with workspace \(s("page")) open"
 }
