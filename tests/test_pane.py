@@ -247,13 +247,15 @@ def test_a_pane_outlives_its_command_in_a_plain_shell(tmp_path):
                     rc = tmp_path / f"{Path(sh).name}.rc"
                     asked = [pane._spawn_session(str(tmp_path), ["/bin/sh", "-c", "sleep 0.3; echo why it failed; exit 3"], rc_file=rc),
                              pane._spawn_session(str(tmp_path), ["/bin/sleep", "0.3"])]
-                    ade_basement._spawn("mc-aaaabbbb", str(tmp_path), "claude", ["/bin/sleep", "0.3"])
+                    ade_basement._spawn("mc-aaaabbbb", str(tmp_path), "claude", ["/bin/sh", "-c", "sleep 0.3; echo ran > agent.ran"])
                     deadline = time.monotonic() + 20
                     while not (rc.exists() and rc.read_text()) and time.monotonic() < deadline:
                         time.sleep(0.1)
                     time.sleep(2)  # the shell after the command has started, or died
                     live = subprocess.run(["tmux", "-L", sock, "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True).stdout.split()
                     assert rc.read_text() == "3\n" and {x["session"] for x in asked} | {"mc-aaaabbbb"} <= set(live), (sh, live)
+                    assert (tmp_path / "agent.ran").exists(), f"{sh}: the agent never started"
+                    (tmp_path / "agent.ran").unlink()
                     assert "why it failed" in pane.capture_pane(asked[0]["pane_id"])["text"]
         finally:
             subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
