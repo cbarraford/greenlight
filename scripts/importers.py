@@ -164,8 +164,8 @@ def plan(found):
             main = ade_basement.main_checkout(r)
             if not main:
                 continue
-            opens = main in have_repos or bool(TREE_PATH_RE.match(main) and ".." not in main)
-            if not _REPO_NAME_RE.fullmatch(repo_config.repo_name(main)) or not opens:
+            can_open = bool(TREE_PATH_RE.match(main) and ".." not in main)
+            if not _REPO_NAME_RE.fullmatch(repo_config.repo_name(main)) or (not can_open and main not in have_repos):
                 if main not in invalid_repos:
                     invalid_repos.append(main)
                 continue

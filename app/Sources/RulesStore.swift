@@ -204,15 +204,22 @@ final class RulesStore: ObservableObject {
         let from = Self.importSources.map(\.0).filter(importOn.contains) + (paths.isEmpty ? [] : ["folder"])
         return (try? JSONSerialization.data(withJSONObject: ["from": from, "paths": paths], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
-    /// What to show for a repo that can't be added: its name, or its whole path when it's a folder above it that's odd.
+    /// What to show for a repo that can't be added: its name, or its whole path when a folder above it (or `..` / length) stops it opening.
     nonisolated static func badFolder(_ path: String) -> String {
         let name = repoFolderName(path)
-        return name.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil ? path : name
+        return path != "/" && name != "/" && name.range(of: #"\A[\p{L}\p{N}_.-]{1,100}\z"#, options: .regularExpression) != nil ? path : name
+    }
+    /// Why a path returned verbatim by `badFolder` can't be opened as a pane folder.
+    nonisolated static func badPathError(_ path: String) -> String {
+        if path.contains("..") { return "Greenlight can’t open \(path): paths with “..” aren’t supported." }
+        if path.unicodeScalars.count > 301 { return "Greenlight can’t open \(path): the path is over 301 characters." }
+        return "Greenlight can’t open \(path): a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-."
     }
     static func skippedRepoNamesNote(_ j: [String: Any]) -> String? {
         let names = ((j["invalid_repos"] as? [String]) ?? []).map(badFolder)
         guard !names.isEmpty else { return nil }
-        return "Skipped \(names.count == 1 ? "a repo" : "\(names.count) repos") with unsupported folder names: \(names.joined(separator: ", "))."
+        let label = names.contains { $0.hasPrefix("/") && $0 != "/" } ? "paths" : "folder names"
+        return "Skipped \(names.count == 1 ? "a repo" : "\(names.count) repos") with unsupported \(label): \(names.joined(separator: ", "))."
     }
     func importRun(apply: Bool) {
         let body = importBody

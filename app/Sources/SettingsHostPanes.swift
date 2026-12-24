@@ -462,8 +462,8 @@ extension SettingsView {
         let invalid = strList("invalid_repos").map(RulesStore.badFolder)
         let folderErr = ((j["sources"] as? [String: Any])?["folder"] as? [String: Any])?["error"] as? String
         guard let first = added.first ?? existingPairs.first?.name else {
-            let err = !invalid.isEmpty ? (invalid[0].hasPrefix("/")
-                    ? "Greenlight can’t open \(invalid[0]): a folder above it has a space or a character other than letters, digits and ._@+-."
+            let err = !invalid.isEmpty ? (invalid[0].hasPrefix("/") && invalid[0] != "/"
+                    ? RulesStore.badPathError(invalid[0])
                     : "Greenlight needs a folder name of letters, digits and ._- only.")
                 : (folderErr.flatMap { $0.isEmpty ? nil : $0 } ?? "There’s no git repository at \(path).")
             return .failed(err)
@@ -477,7 +477,10 @@ extension SettingsView {
         let assignExisting = existingPairs.compactMap { pair -> String? in
             (!hasProject(pair.name) || (added.isEmpty && existingPairs.count == 1 && isDirect(pair.full))) ? pair.name : nil
         }
-        let skipped = invalid.isEmpty ? [] : ["Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."]
+        let hasBadPath = invalid.contains { $0.hasPrefix("/") && $0 != "/" }
+        let skipped = invalid.isEmpty ? [] : [hasBadPath
+            ? "Skipped \(invalid.joined(separator: ", ")): unsupported folder paths."
+            : "Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."]
         let notes = skipped + strList("hints")
         return .apply(assign: added + assignExisting, pick: first, note: notes.isEmpty ? nil : notes.joined(separator: "\n"))
     }
