@@ -44,8 +44,8 @@ same tailnet, with HTTPS certificates turned on for the tailnet.
 You need a Mac with Xcode 27 and [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an iPhone on iOS 27 or later with Tailscale
 turned on.
 
-1. In Xcode, sign in under Settings › Accounts with your Apple developer account. It has to be a paid one: Apple doesn't let a free one
-   build an app that takes pushes.
+1. In Xcode, sign in under Settings › Accounts with your Apple developer account. Pushes and TestFlight need a paid one; see
+   [below](#with-a-free-apple-account) for a free one.
 2. Copy your team ID from developer.apple.com › Account › Membership details into `ios/Config/Local.xcconfig`. Git ignores that file:
 
    ```
@@ -60,6 +60,23 @@ turned on.
    ```bash
    (cd ios && xcodegen generate) && python3 scripts/ios.py device deploy --cwd ios
    ```
+
+### With a free Apple account
+
+A free account builds everything except pushes, so Greenlight can't tell you that a question is waiting. The build stops opening after 7 days;
+install it again then. In `ios/Config/Local.xcconfig`, use a bundle ID you won't want later, because Apple keeps it with the free account:
+
+```
+DEVELOPMENT_TEAM = ABCDE12345
+GL_BUNDLE_ID = com.example.greenlight.free
+```
+
+Then, in place of step 4, build with the entitlements that leave pushes out:
+
+```bash
+echo 'CODE_SIGN_ENTITLEMENTS = Notify/Notify.entitlements' > /tmp/no-push.xcconfig
+(cd ios && xcodegen generate) && XCODE_XCCONFIG_FILE=/tmp/no-push.xcconfig python3 scripts/ios.py device deploy --cwd ios
+```
 
 ### TestFlight
 
