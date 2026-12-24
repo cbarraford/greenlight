@@ -1191,7 +1191,7 @@ def baseline_fixes(path, target, sha):
     out: set[str] = set()
     for ln in (log or "").splitlines():
         h, _, why = ln.partition("\t")
-        files = (git(path, "diff-tree", "--no-commit-id", "--name-only", "-r", h) or "").split() if why.strip() else []
+        files = (git(path, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", h) or "").splitlines() if why.strip() else []
         if files and all(f.startswith("tests/") for f in files):
             out.update(files)
     return sorted(out)
