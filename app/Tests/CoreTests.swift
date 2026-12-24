@@ -111,6 +111,21 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("core: testHost formats ok/nopy/ssh/missing states",
           hOk.contains("ready") && hNoPy.contains("no python3") && h255.contains("without asking anything") && hMiss.contains("Clone"))
     check("core: testHost names a python3 that's too old", hOldPy.contains("older than 3.12"))
+    // Relaunch opens the app only once the old one has quit: here a `sleep` stands in for it, and a stub for `open`
+    do {
+        let dir = NSTemporaryDirectory() + "gl-relaunch-\(getpid())", fm = FileManager.default
+        defer { try? fm.removeItem(atPath: dir) }
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        fm.createFile(atPath: dir + "/open", contents: Data("#!/bin/sh\nkill -0 $OLD 2>/dev/null && echo early || echo \"$1\"\n".utf8), attributes: [.posixPermissions: 0o755])
+        let old = Process(); old.executableURL = URL(fileURLWithPath: "/bin/sleep"); old.arguments = ["1.5"]; try? old.run()
+        let again = Process(), out = Pipe(), pid = old.processIdentifier
+        again.executableURL = URL(fileURLWithPath: "/bin/sh"); again.standardOutput = out
+        again.arguments = AppSettings.relaunchArgs(pid: pid, app: "/tmp/My App.app")
+        again.environment = ["PATH": dir + ":/bin:/usr/bin", "OLD": "\(pid)"]; try? again.run()
+        old.waitUntilExit(); again.waitUntilExit()
+        check("core: relaunch opens the app only after the old one has quit",
+              String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) == "/tmp/My App.app\n")
+    }
     // Exercise testHost's actual remote shell probe (nopy, oldpy, missing script, ok) through /bin/sh
     do {
         let probeRoot = FileManager.default.temporaryDirectory.appendingPathComponent("gl-testhost-\(UUID().uuidString)")
