@@ -684,7 +684,7 @@ def _run_default_agents_probe(tmp_path: Path, have: set[str], config: dict | Non
         exe.write_text("#!/bin/sh\nexit 0\n")
         exe.chmod(0o755)
     # Mask only binaries installed in system-wide bins.DIRS (e.g. /opt/homebrew/bin) so PATH stays real.
-    sys_dirs = ("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/nix/var/nix/profiles/default/bin")
+    sys_dirs = tuple(d for d in harness.bins.DIRS if not d.startswith("~"))
     masked = {
         a: str(tmp_path / "absent" / a)
         for a in harness.H
@@ -728,7 +728,9 @@ def _run_default_agents_probe(tmp_path: Path, have: set[str], config: dict | Non
     ({"codex"}, {"agents": ["claude", "codex", "agy"]}, "claude", ["claude", "codex", "agy"]),  # explicit default list stays
     ({"codex"}, {"agents": ["claude", "codex"]}, "claude", ["claude", "codex"]),  # explicit custom list stays
     ({"codex"}, {"agents": "codex"}, "codex", ["codex", "claude", "agy"]),  # mistyped agents counts as unset
-    ({"codex"}, {"agents": []}, "claude", []),  # empty list falls back without IndexError
+    ({"codex"}, {"agents": []}, "codex", ["codex", "claude", "agy"]),  # empty list counts as unset and picks installed
+    ({"codex"}, {"agents": ["", "  ", None, 42]}, "codex", ["codex", "claude", "agy"]),  # unusable list counts as unset
+    ({"codex"}, {"agents": [None, 42, "  ", " codex "]}, "codex", [None, 42, "  ", " codex "]),  # skips blank/non-string entries
     ({"codex"}, {"harnesses": {"claude": True}}, "codex", ["codex", "claude", "agy"]),  # malformed harness entry never breaks import
 ])
 def test_default_agents_start_with_an_installed_one(tmp_path, have, config, want_agent, want_agents):
