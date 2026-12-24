@@ -17,7 +17,7 @@ from pathlib import Path
 import bins
 import harnesses
 from _gl import paths as _paths
-from _gl import state_io
+from _gl import repo_config, ssh_util, state_io
 from harnesses.agy import (
     AGY_FOOT_RE as AGY_FOOT_RE,
     AGY_HEAD_RE as AGY_HEAD_RE,
@@ -112,22 +112,37 @@ def git(path, *args):
 SSH_HOST_ALIASES = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}
 
 
+def _ssh_server(name):
+    """The forge an ssh remote's host reaches: `github-work` in ~/.ssh/config (HostName github.com) is github.com. A name
+    ssh doesn't lead to a forge greenlight knows stays as written."""
+    host = SSH_HOST_ALIASES.get(name.lower(), name.lower())
+    forges = repo_config.global_config().get("forges")
+    known = {*SSH_HOST_ALIASES.values(), *(str(k).strip().lower() for k in (forges if isinstance(forges, dict) else ()))}
+    if host in known:
+        return host
+    real = ssh_util.ssh_hostname(name).lower()
+    real = SSH_HOST_ALIASES.get(real, real)
+    return real if real in known else host
+
+
 def parse_remote_url(remote):
     """Parse SSH/HTTPS/SCP git remote URL -> (host, path) or (None, None).
-    Normalizes ssh.github.com / altssh.gitlab.com, strips userinfo, ports, and trailing .git/."""
+    Normalizes ssh.github.com / altssh.gitlab.com and ssh config aliases, strips userinfo, ports, and trailing .git/."""
     u = (remote or "").strip()
     if not u:
         return None, None
     if "://" in u:
         p = urllib.parse.urlparse(u)
-        host = (p.hostname or "").lower()
+        host = p.hostname or ""
+        if host and p.scheme.lower() in ("ssh", "git+ssh"):
+            host = _ssh_server(host)
         path = p.path.lstrip("/")
     else:
         m = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([^:/]+):(.+)", u)
         if not m:
             return None, None
-        host, path = m[1].lower(), m[2].lstrip("/")
-    host = SSH_HOST_ALIASES.get(host, host)
+        host, path = _ssh_server(m[1]), m[2].lstrip("/")
+    host = SSH_HOST_ALIASES.get(host.lower(), host.lower())
     path = re.sub(r"\.git/?$", "", path).rstrip("/")
     return (host, path) if host and path else (None, None)
 
