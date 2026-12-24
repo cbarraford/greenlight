@@ -2699,6 +2699,7 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
         let view = NSHostingView(rootView: SettingsChoice(title: t.name, selected: false, floor: "greenlight", dark: dark, theme: t) {})
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.colorSpace = .sRGB  // not the display's own profile, which bends the colours read back (#833)
         window.contentView = view
         window.orderBack(nil)
         return (view, window)

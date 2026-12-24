@@ -211,6 +211,27 @@ def launchd_pid():
     return int(m.group(1)) if m else None
 
 
+def uninstall(agents=None):
+    """Undo `start`: remove the LaunchAgent and end its server, unless a terminal still runs in it (an agent may be at
+    work): then only the plist goes and the server is left to the user. -> what to tell them, "" when nothing was there."""
+    f = (agents or Path.home() / "Library" / "LaunchAgents") / f"{LABEL}.plist"
+    pid, had = launchd_pid(), f.exists()
+    if not pid and not had:
+        return ""
+    try:
+        p = _run(shutil.which("tmux") or "tmux", "-L", SOCKET, "list-sessions", "-F", "#{session_id}") if pid else None
+        busy = p is not None and (p.returncode != 0 or bool(p.stdout.strip()))  # no answer is no proof it's idle
+    except (OSError, subprocess.TimeoutExpired):
+        busy = True
+    f.unlink(missing_ok=True)
+    if busy:
+        return (f"{LABEL} launch agent removed, but its terminals still run. Once their work is done, "
+                f"`launchctl bootout gui/{os.getuid()}/{LABEL}` ends them all.")
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        _run("launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}")
+    return f"{LABEL} launch agent removed"
+
+
 def fds(pid, agents=None):
     """The server's open descriptors and its limit, {n, limit}, or None when lsof or ps can't say. Out of them, tmux drops
     every new client ('server exited unexpectedly'). The limit is the LaunchAgent's NumberOfFiles only when the server started

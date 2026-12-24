@@ -82,9 +82,8 @@ python3 scripts/auto.py install        # the scheduler (systemd user timer, or l
 app/build.sh                           # optional: ~/Applications/Greenlight.app, a few minutes to compile (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
 ```
 
-**Update** a checkout with `git pull`, on each host Greenlight runs on (and `app/build.sh` again for the app). **Uninstall**: `auto.py uninstall`, quit the app and delete it, then
-`launchctl bootout gui/$(id -u)/dev.greenlight.tmux` and delete `~/Library/LaunchAgents/dev.greenlight.tmux.plist` on a Mac. `tmux -L greenlight kill-server` ends
-every agent still running. Your repos and workspaces stay; settings and history are in `~/.greenlight`.
+**Update** a checkout with `git pull`, on each host Greenlight runs on (and `app/build.sh` again for the app). **Uninstall**: quit the app and delete it, then
+`auto.py uninstall`. It never ends an agent that's still running: `tmux -L greenlight kill-server` does. Your repos and workspaces stay; settings and history are in `~/.greenlight`.
 **Linux without systemd** (some WSL2 setups, containers): `auto.py install` can't set the timer, so have cron run `auto.py tick` every minute.
 **Before you delete a checkout**, take out what you added from it: `python3 scripts/hook_setup.py remove` (the Codex and Antigravity hooks) and
 `python3 scripts/phone_api.py uninstall` (the phone service).

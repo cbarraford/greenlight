@@ -361,3 +361,20 @@ def test_scrub_never_fails_a_launch(monkeypatch):
 
     monkeypatch.setattr(ts, "_run", boom)
     REAL_SCRUB("/bin/tmux", "gl-none")
+
+
+@pytest.mark.parametrize(("sessions", "rc", "ends"), [("", 0, True), ("$1\n", 0, False), ("", 1, False)])
+def test_uninstall_ends_an_idle_server_and_never_one_with_terminals(monkeypatch, tmp_path, sessions, rc, ends):
+    calls = []
+    f = tmp_path / f"{ts.LABEL}.plist"
+    f.write_text("x")
+    monkeypatch.setattr(ts, "launchd_pid", lambda: 42)
+    monkeypatch.setattr(ts, "_run", lambda *a, **k: calls.append(a) or subprocess.CompletedProcess(a, rc, sessions, ""))
+    said = ts.uninstall(tmp_path)
+    assert not f.exists() and any("bootout" in c for c in calls) is ends and ("still run" in said) is not ends
+
+
+def test_uninstall_with_nothing_installed_says_nothing(monkeypatch, tmp_path):
+    monkeypatch.setattr(ts, "launchd_pid", lambda: None)
+    monkeypatch.setattr(ts, "_run", lambda *a, **k: pytest.fail("ran something"))
+    assert ts.uninstall(tmp_path) == ""
