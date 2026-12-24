@@ -479,11 +479,12 @@ def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill, monkeypat
         chk = next((c for c in d["checks"] if c["check"] == "self_update"), None)
         return chk, d.get("fixes", {}).get("self_update")
 
-    # isolate unrelated forge/agent subprocesses while running the real diag.doctor() path
-    monkeypatch.setattr(diag, "_cli", lambda _name: False)
+    # isolate unrelated forge/agent/ios subprocesses while running the real diag.doctor() path
+    monkeypatch.setattr(diag.bins, "find", lambda *_a, **_k: None)
     monkeypatch.setattr(diag, "_doctor_agents", lambda *_a, **_k: None)
     monkeypatch.setattr(diag, "_doctor_ade", lambda *_a, **_k: None)
     monkeypatch.setattr(diag, "_doctor_driver", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_ios", lambda *_a, **_k: None)
     _origin, skill = git_skill
     assert doctor_self_update(quick=True) == (None, None)  # quick skips self_update
     chk, fix = doctor_self_update()
@@ -508,7 +509,7 @@ def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill, monkeypat
     assert doctor_self_update() == (None, None)  # self_update is off
 
 
-def test_doctor_self_update_copy_errors_and_other_install_modes(env, monkeypatch):
+def test_doctor_self_update_copy_errors_and_other_install_modes(env):
     origin = _source_repo(env["tmp"] / "origin")
     _git_at(origin, "branch", "-M", "main")
     src = env["tmp"] / "src"
@@ -539,7 +540,9 @@ def test_doctor_self_update_copy_errors_and_other_install_modes(env, monkeypatch
     (env["gl"] / "code" / "current").symlink_to(v1)
     env["skill"].symlink_to(env["gl"] / "code" / "current")
     assert update.self_update_status() == "versions"
-    # unexpected exception inside _doctor_self_update is recorded as ok=None without crashing
+
+
+def test_doctor_self_update_records_unexpected_errors(monkeypatch):
     monkeypatch.setattr(update, "self_update_status", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     got = []
     diag._doctor_self_update(lambda name, ok, **kw: got.append({"check": name, "ok": ok, **kw}))

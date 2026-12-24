@@ -722,8 +722,7 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
     "auto_timer": "python3 scripts/auto.py install (on Linux also loginctl enable-linger, or the timer stops when you log out)",
     "automations_json": "fix the JSON in ~/.greenlight/automations.json, or move the file aside: no automation runs until you do",
-    "self_update": "check self_update in ~/.greenlight/config.json and keep the skill's checkout clean on its tracked branch",
-    "tick_driver": "turn an automation on (python3 scripts/auto.py edit <name> --enabled, or add one) and run python3 scripts/auto.py install, or run python3 scripts/microtick.py watch",
+    "tick_driver": "run python3 scripts/microtick.py watch; or turn on (or add) an automation and run python3 scripts/auto.py install",
     "microticks_overdue": "python3 scripts/auto.py install, so the timer runs them; python3 scripts/microtick.py drain runs them now",
     "stray_uitest_apps": "quit the test copies of Greenlight that an earlier test run left open",
     "tmux": "install tmux (macOS: brew install tmux)",
@@ -770,8 +769,8 @@ def _agent_fix(name, state, checks):
 
 _SELF_UPDATE_FIX = {  # fixed text per self_update state; never anything read from this machine
     "dirty": "stash, move to a branch, or discard your local edits in the skill's checkout (committing on the tracked branch leaves it diverged)",
-    "diverged": "push, move to a branch, or reset your local commits in the skill's checkout so it can fast-forward to self_update.ref",
-    "branch": "switch the skill's checkout back to the branch named in self_update.ref (default: main)",
+    "diverged": "fetch and inspect the skill's checkout, save any local commits on a branch, then realign the tracked branch so it can fast-forward to self_update.ref",
+    "branch": "switch the skill's checkout back to the branch named in self_update.ref (default: main), or correct self_update.ref in ~/.greenlight/config.json",
     "other_checkout": "point self_update.source in ~/.greenlight/config.json at the skill checkout itself, or remove self_update",
     "git": "check self_update.source and self_update.ref in ~/.greenlight/config.json (missing repo or unknown ref)",
     "versions": "remove self_update from ~/.greenlight/config.json (this install is managed by the app)",
@@ -794,7 +793,7 @@ def with_fixes(d):
         elif name == "agent_cli" or (name.startswith("agent_") and name.removeprefix("agent_") in _AGENT_CLIS):
             fix = _agent_fix(name, state, d["checks"])
         elif name == "self_update":
-            fix = _SELF_UPDATE_FIX.get(state) or _FIX["self_update"]
+            fix = _SELF_UPDATE_FIX.get(state)
         else:
             fix = _FIX.get(name)
         if fix:

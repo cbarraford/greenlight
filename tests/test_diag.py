@@ -1519,8 +1519,8 @@ def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
     assert "test copies" in fixes["stray_uitest_apps"]
     for state, needle in (
         ("dirty", "stash"),
-        ("diverged", "fast-forward"),
-        ("branch", "self_update.ref"),
+        ("diverged", "save any local commits"),
+        ("branch", "correct self_update.ref"),
         ("other_checkout", "self_update.source"),
         ("git", "self_update.ref"),
         ("versions", "managed by the app"),
@@ -1529,5 +1529,5 @@ def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
     ):
         fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": state}]})["fixes"]["self_update"]
         assert needle in fix, (state, fix)
-        if state == "dirty":
-            assert "commit or undo" not in fix.lower()
+    diverged_fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "diverged"}]})["fixes"]["self_update"]
+    assert "fetch" in diverged_fix and "fast-forward" in diverged_fix and "push" not in diverged_fix.lower()
