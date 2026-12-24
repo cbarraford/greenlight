@@ -2543,10 +2543,23 @@ with mock.patch.object(audit, "forge_diff", return_value=DIFF), mock.patch.objec
     except RuntimeError as e: assert "already posted" in str(e)
     else: assert False, "confirmed review comment must not post twice"
     assert not ran.called
-with mock.patch.object(audit, "forge_diff", return_value=DIFF), mock.patch.object(audit, "_run", side_effect=[json.dumps({"sha": "abc", "diff_refs": {"base_sha": "base", "start_sha": "start", "head_sha": "abc"}}),
-                                                  json.dumps({"id": "D1", "notes": [{"body": "Exact review point"}]})]) as ran:
+gl_sent = []
+def gl_forge(cmd, timeout=90):
+    """GitLab: the MR on a read, the new discussion on a post, whose JSON body is kept (its file is gone afterwards)."""
+    if "POST" not in cmd:
+        return json.dumps({"sha": "abc", "diff_refs": {"base_sha": "base", "start_sha": "start", "head_sha": "abc"}})
+    assert "Content-Type: application/json" in cmd, cmd
+    gl_sent.append(json.loads(Path(cmd[cmd.index("--input") + 1]).read_text(encoding="utf-8")))
+    return json.dumps({"id": f"D{len(gl_sent)}", "notes": [{"body": gl_sent[-1]["body"]}]})
+with mock.patch.object(audit, "forge_diff", return_value=DIFF), mock.patch.object(audit, "_run", side_effect=gl_forge):
     assert audit.post_review_comment("o/x", 23, "gitlab", "abc", review_cm) == "D1"
-    assert "position[head_sha]=abc" in ran.call_args_list[1].args[0] and "body=Exact review point" in ran.call_args_list[1].args[0]
+    # nested, not a key named "position[head_sha]": GitLab ignores that one and the comment loses its line
+    assert gl_sent[0]["position"]["head_sha"] == "abc" and gl_sent[0]["body"] == "Exact review point"
+    assert gl_sent[0]["position"]["base_sha"] == "base" and gl_sent[0]["position"]["start_sha"] == "start"
+# GitLab's diff has to name its files the way git does, or no comment finds its line
+with mock.patch.object(audit, "_run", return_value=DIFF) as ran:
+    assert audit.review_position(audit.forge_diff("o/x", 23, "gitlab"), "app.py", 1)["new_path"] == "app.py"
+    assert ran.call_args.args[0][:2] == ["glab", "api"] and ran.call_args.args[0][-1] == "projects/o%2Fx/merge_requests/23/raw_diffs"
 rename_diff = "diff --git a/old.py b/new.py\nrename from old.py\nrename to new.py\n--- a/old.py\n+++ b/new.py\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n"
 assert audit.review_position(rename_diff, "new.py", 1) == {"old_path": "old.py", "new_path": "new.py", "old_line": None, "new_line": 1}
 assert audit.review_position(rename_diff, "old.py", 1, "LEFT") == {"old_path": "old.py", "new_path": "new.py", "old_line": 1, "new_line": None}
@@ -2554,12 +2567,11 @@ assert audit.review_position(rename_diff, "new.py", 2) == {"old_path": "old.py",
 try: audit.review_position(rename_diff, "new.py", 50)
 except ValueError: pass
 else: assert False, "an unbound line must be rejected before posting"
-with mock.patch.object(audit, "forge_diff", return_value=rename_diff), mock.patch.object(audit, "_run", side_effect=[json.dumps({"sha": "abc", "diff_refs": {"base_sha": "base", "start_sha": "start", "head_sha": "abc"}}),
-                                                  json.dumps({"id": "D2", "notes": [{"body": "Exact review point"}]})]) as ran:
+with mock.patch.object(audit, "forge_diff", return_value=rename_diff), mock.patch.object(audit, "_run", side_effect=gl_forge):
     assert audit.post_review_comment("o/x", 23, "gitlab", "abc", {"body": "Exact review point", "path": "old.py", "line": 1, "side": "LEFT"}) == "D2"
-    args = ran.call_args_list[1].args[0]
-    assert "position[old_path]=old.py" in args and "position[new_path]=new.py" in args
-    assert "position[old_line]=1" in args and not any("position[new_line]" in x for x in args)
+    at_ = gl_sent[1]["position"]
+    assert at_["old_path"] == "old.py" and at_["new_path"] == "new.py"
+    assert at_["old_line"] == 1 and "new_line" not in at_
 print("cli ok")
 g("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 assert audit.default_target(wt) == "main"
