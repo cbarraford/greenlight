@@ -1365,7 +1365,9 @@ a better visual experience.
 
 def test_gemini_sign_in_menu_waits_on_the_user():
     """The same for Gemini: Enter there picks "Sign in with Google"."""
-    wrapped = [*GEMINI_SIGN_IN[:-5], "│ Terms of Services and Privacy │", "│ Notice for Gemini CLI │", *GEMINI_SIGN_IN[-4:]]
+    end = ("(Use Enter to", "select)", "", "Terms of Services", "and Privacy Notice", "for Gemini CLI", "",
+           "https://geminicli.co", "m/docs/resources/tos", "-privacy/", "")  # as a 26-column pane wraps it
+    wrapped = [*GEMINI_SIGN_IN[:-7], *(f"│   {x:<20} │" for x in end), GEMINI_SIGN_IN[-1]]
     second = [x.replace("● 1.", "1.").replace("│ 2.", "│ ● 2.") for x in GEMINI_SIGN_IN]
     short = [GEMINI_SIGN_IN[-n:] for n in (18, 12, 8)]  # a short pane shows the end of the box, without its top border
     for screen in (GEMINI_SIGN_IN, wrapped, second, *short):
