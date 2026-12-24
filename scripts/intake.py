@@ -331,8 +331,9 @@ def gh_issues(src):
                           str(FETCH), "--json", "number,title,body,author,url"], timeout=60, tries=2)
 
     def labelers(n):
-        ev = json.loads(greenlight.run(["gh", "api", f"repos/{src['repo']}/issues/{n}/events?per_page=100"], timeout=60, tries=2))
-        adds = [(e.get("actor") or {}).get("login") for e in ev if e.get("event") == "labeled"
+        pages = json.loads(greenlight.run(["gh", "api", "--paginate", "--slurp", f"repos/{src['repo']}/issues/{n}/events?per_page=100"],
+                                          timeout=60, tries=2))  # oldest first: the last label can be on any page
+        adds = [(e.get("actor") or {}).get("login") for ev in pages for e in ev if e.get("event") == "labeled"
                 and (e.get("label") or {}).get("name") == src["label"]]
         return {adds[-1]} - {None} if adds else set()
     return [{"id": str(i["number"]), "ext_id": str(i["number"]), "title": i.get("title"), "body": i.get("body") or "",
@@ -345,7 +346,7 @@ def gl_issues(src):
     q = urllib.parse.urlencode({"state": "opened", "labels": src["label"], "per_page": FETCH})
 
     def labelers(iid):
-        ev = greenlight.gl(f"projects/{proj}/issues/{iid}/resource_label_events?per_page=100")
+        ev = greenlight.gl_all(f"projects/{proj}/issues/{iid}/resource_label_events")
         adds = [(e.get("user") or {}).get("username") for e in ev if e.get("action") == "add"
                 and (e.get("label") or {}).get("name") == src["label"]]
         return {adds[-1]} - {None} if adds else set()
@@ -363,6 +364,12 @@ def _who(u):
     return {str(u.get(k)) for k in ("email", "displayName", "name", "emailAddress", "accountId") if u.get(k)} if isinstance(u, dict) else set()
 
 
+def _last_by(changes, actor, *applied):
+    """Who made the latest change passing each `applied` test. Linear and Jira list changes newest first. Someone who
+    applied the trigger before it was taken off and put back doesn't vouch for whoever put it back."""
+    return set().union(*(_who(next((c for c in changes or [] if test(c)), {}).get(actor)) for test in applied))
+
+
 def linear_issues(src):
     flt = {"team": {"key": {"eq": src["team"]}}}
     if src.get("state"):
@@ -372,13 +379,9 @@ def linear_issues(src):
     nodes = ((linear(src, LINEAR_Q, {"filter": flt, "n": FETCH}).get("issues") or {}).get("nodes")) or []
 
     def trig(h):
-        who = set()
-        for e in (h or {}).get("nodes") or []:
-            hit = (src.get("state") and (e.get("toState") or {}).get("name") == src["state"]) or \
-                  (src.get("label") and any(lb.get("name") == src["label"] for lb in e.get("addedLabels") or []))
-            if hit:
-                who |= _who(e.get("actor"))
-        return who
+        return _last_by((h or {}).get("nodes"), "actor",
+                        lambda e: src.get("state") and (e.get("toState") or {}).get("name") == src["state"],
+                        lambda e: src.get("label") and any(lb.get("name") == src["label"] for lb in e.get("addedLabels") or []))
     return [{"id": n["identifier"], "ext_id": n["id"], "title": n.get("title"), "body": n.get("description") or "",
              "author": _who(n.get("creator")), "url": n.get("url"), "triggered_by": functools.partial(trig, n.get("history"))}
             for n in nodes if isinstance(n, dict) and n.get("identifier")]
@@ -396,14 +399,13 @@ def jira_issues(src):
     base = src["url"].rstrip("/")
 
     def trig(cl):
-        who = set()
-        for h in (cl or {}).get("histories") or []:
-            for it in h.get("items") or []:
-                to = str(it.get("toString") or "")
-                if (it.get("field") == "labels" and src.get("label") and src["label"] in to.split()) or \
-                        (it.get("field") == "status" and src.get("state") and to == src["state"]):
-                    who |= _who(h.get("author"))
-        return who
+        def labeled(it):  # both strings hold every label: one it had already wasn't applied by this change
+            before, after = (str(it.get(k) or "").split() for k in ("fromString", "toString"))
+            return it.get("field") == "labels" and src.get("label") in after and src["label"] not in before
+        return _last_by((cl or {}).get("histories"), "author",
+                        lambda h: any(labeled(it) for it in h.get("items") or []),
+                        lambda h: src.get("state") and any(it.get("field") == "status" and it.get("toString") == src["state"]
+                                                           for it in h.get("items") or []))
     return [{"id": i["key"], "ext_id": i["key"], "title": (i.get("fields") or {}).get("summary"),
              "body": adf_text((i.get("fields") or {}).get("description")), "author": _who((i.get("fields") or {}).get("reporter")),
              "url": f"{base}/browse/{i['key']}", "triggered_by": functools.partial(trig, i.get("changelog"))}
