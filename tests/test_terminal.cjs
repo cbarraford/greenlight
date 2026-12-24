@@ -2349,6 +2349,19 @@ test("auto names: quiet output asks once; a name you type stops it", async page 
   assert.equal((await lastSave(page)).tabs[0].manual, true);
 });
 
+test("Name it with AI: no answer says so and keeps the name", async page => {
+  await page.dblclick("#tabs .tab.on .nm");
+  await page.waitForSelector("#tabs input:focus");
+  await page.keyboard.type("mine"); await page.keyboard.press("Enter");
+  await page.dblclick("#tabs .tab.on .nm");
+  await page.click('#tabs [title="Name it with AI"], #tabs [aria-label="Name it with AI"]', {delay: 120});  // held as a hand does: the press must not close the field under it
+  const n = (await posts(page, "name")).pop();
+  assert.equal(n.auto, false);
+  await page.evaluate(k => term.named(k, ""), n.tab);
+  assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "mine");
+  await page.waitForFunction(() => document.body.textContent.includes("Couldn’t name the tab with AI"));
+});
+
 test("tab icon: Claude's ✳ title, tmux's ⌬ for codex (not shown in the name), else the shell", async page => {
   const id = (await posts(page, "open"))[0].id, icon = () => page.$eval("#tabs .tab.on svg", e => e.outerHTML);
   assert.match(await icon(), /data-icon="terminal"/);

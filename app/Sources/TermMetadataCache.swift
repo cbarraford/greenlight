@@ -83,7 +83,9 @@ final class TermMetadataCache: Sendable {
             ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").compactMap { l in
                 let l = l.trimmingCharacters(in: .whitespaces)
                 guard !l.hasPrefix("#"), let eq = l.firstIndex(of: "=") else { return nil }
-                return (l[..<eq].trimmingCharacters(in: .whitespaces), l[l.index(after: eq)...].trimmingCharacters(in: .whitespaces))
+                var v = l[l.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                if v.count > 1, v.hasPrefix("\""), v.hasSuffix("\"") { v = String(v.dropFirst().dropLast()) }  // Ghostty takes values quoted or not
+                return (l[..<eq].trimmingCharacters(in: .whitespaces), v)
             }
         }
         let cfg = paths.flatMap(lines)
