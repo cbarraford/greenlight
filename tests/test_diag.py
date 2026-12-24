@@ -485,6 +485,29 @@ def test_doctor_forge_timeout_continues_and_suggests_status(diag_env, monkeypatc
     assert d["fixes"]["glab_auth"] == "run glab auth status to see what's wrong"
 
 
+def test_doctor_names_a_gh_or_glab_too_old_for_greenlight(diag_env, monkeypatch):
+    bin_ = diag_env / "bin"
+    bin_.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    monkeypatch.setattr(diag.bins, "DIRS", ())
+    monkeypatch.setattr(diag, "_doctor_agents", lambda add, agents, quick=False: add("agent_cli", True, n=1))
+
+    def versions(gh, glab, signed_in=0):
+        for tool, said in (("gh", gh), ("glab", glab)):
+            (bin_ / tool).write_text(f'#!/bin/sh\n[ "$1" = auth ] && exit {signed_in}\necho "{said}"\n')
+            (bin_ / tool).chmod(0o755)
+        d = diag.with_fixes(diag.doctor())
+        return [c for c in d["checks"] if c["check"].endswith("_version")], d.get("fixes", {})
+
+    old, fixes = versions("gh version 2.45.0 (2024-03-04 Ubuntu 2.45.0-1)", "glab version 1.36.0 (2024-02-05)")
+    assert {c["check"]: (c["ok"], c["state"], c["version"]) for c in old} == {
+        "gh_version": (False, "old", "2.45"), "glab_version": (False, "old", "1.36")}, old
+    assert "2.48" in fixes["gh_version"] and "1.37" in fixes["glab_version"]
+    assert versions("gh version 2.48.0 (2024-04-17)", "glab 1.112.0 (abc)")[0] == [], "1.112 is newer than 1.37"
+    assert versions("gh version DEV", "glab DEV")[0] == [], "a build of its own: nothing to compare"
+    assert versions("gh version 2.45.0", "glab 1.36.0", signed_in=1)[0] == [], "signing in comes first"
+
+
 def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
     # usage: chat turns and automation runs roll up per harness.model; orchestrator and skipped runs aren't agent runs
     for o, c in ((1200, 5.123), (800, 3.0)):
