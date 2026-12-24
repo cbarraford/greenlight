@@ -53,6 +53,7 @@ import Observation
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
     private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
+    private var awayWork: Task<Void, Never>?            // the last save or sync of `away`: the next waits for it
     private let vault: any HostVault, every: Duration
 
     init(vault: any HostVault = Vault(), every: Duration = .seconds(4)) {
@@ -288,28 +289,40 @@ import Observation
 
     /// The newest edit on any host, passed on to a host that missed it. This phone knows best which time zone you're in.
     func syncAway() async {
-        let all = await each(hosts.map(\.host)) { h in try? await API.away(h) }
-        guard var newest = all.compactMap(\.1).max(by: { $0.at < $1.at }) else { return }
-        if let away, away.at > newest.at { newest = away }  // edited here since, or still unsaved
-        if newest.at > 0, newest.tz != TimeZone.current.identifier { (newest.tz, newest.at) = (TimeZone.current.identifier, newest.at + 0.001) }  // not now: a real edit on a host that's away is later
-        away = newest
-        let missed = newest.at > 0 ? all.filter { $0.1 != nil && $0.1 != newest }.map(\.0) : []
-        await send(newest, to: missed, has: all.contains { $0.1 == newest })
+        await inTurn { [self] in
+            let all = await each(hosts.map(\.host)) { h in try? await API.away(h) }
+            guard var newest = all.compactMap(\.1).max(by: { $0.at < $1.at }) else { return }
+            if let away, away.at > newest.at { newest = away }  // still unsaved, or saved on a host that's away
+            if newest.at > 0, newest.tz != TimeZone.current.identifier { (newest.tz, newest.at) = (TimeZone.current.identifier, newest.at + 0.001) }  // not now: a real edit on a host that's away is later
+            away = newest
+            if all.contains(where: { $0.1 == newest }) { awayUnsaved = false }
+            guard newest.at > 0 else { return }
+            let stands = await send(newest, to: all.filter { $0.1 != nil && $0.1 != newest }.map(\.0))
+            // hours another host has kept stay, whatever this one says: with its clock put back it refuses them and answers with older ones
+            if let stands, awayUnsaved || stands.at > newest.at { (away, awayUnsaved) = (stands, false) }
+        }
     }
 
     /// Saves an edit on every host. One that's away gets it from a later `syncAway`.
     func setAway(_ new: Away) async {
         var edit = new
         (edit.tz, edit.at) = (TimeZone.current.identifier, max(Date.now.timeIntervalSince1970, (away?.at ?? 0) + 0.001))  // later than what it changes, also when a host's clock is ahead
-        away = edit
-        await send(edit, to: hosts.map(\.host))
+        await inTurn { [self, edit] in
+            if let stands = await send(edit, to: hosts.map(\.host)) { (away, awayUnsaved) = (stands, false) } else if edit.at > away?.at ?? 0 { (away, awayUnsaved) = (edit, true) }
+        }
     }
 
-    /// Goes by what the hosts say stands: a later edit, or this one at the host's own time when this phone's clock is ahead. `has`: a host has it already.
-    private func send(_ edit: Away, to missed: [Host], has: Bool = false) async {
-        let stands = await each(missed) { h in try? await API.setAway(h, edit) }.compactMap(\.1) + (has ? [edit] : [])
-        guard away == edit else { return }  // edited again meanwhile: that one's own reply counts
-        if let newest = stands.max(by: { $0.at < $1.at }) { (away, awayUnsaved) = (newest, false) } else if edit.at > 0 { awayUnsaved = true }
+    /// What stands on the hosts now, the newest of it: `edit`, at the host's own time when this phone's clock is ahead, or a later one. nil: none answered.
+    private func send(_ edit: Away, to missed: [Host]) async -> Away? {
+        await each(missed) { h in try? await API.setAway(h, edit) }.compactMap(\.1).max { $0.at < $1.at }
+    }
+
+    /// One at a time, and to the end though its screen has gone: two at once could put an older edit over a newer one.
+    private func inTurn(_ work: @escaping @MainActor () async -> Void) async {
+        let last = awayWork
+        let mine = Task { await last?.value; await work() }
+        awayWork = mine
+        await mine.value
     }
 
     private func each<T: Sendable>(_ hosts: [Host], _ ask: @escaping @Sendable (Host) async -> T?) async -> [(Host, T?)] {

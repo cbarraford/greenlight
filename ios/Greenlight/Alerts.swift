@@ -101,12 +101,13 @@ enum Alerts {
 
     /// Takes down what's settled. `open`: the questions still open on each host that answered, by this phone's id there.
     static func clear(open: [String: [Question]], closed: [String: Set<String>] = [:], paired: Set<String>) async {
-        func left(_ r: UNNotificationRequest) -> Set<String> { Self.left(About(r.content.userInfo), open: open, closed: closed, paired: paired) }
-        let shown = await center.deliveredNotifications().map(\.request)
-        center.removeDeliveredNotifications(withIdentifiers: shown.filter { left($0).isEmpty }.map(\.identifier))
-        for r in shown {
-            if let c = trimmed(r.content, to: left(r), open: open[About(r.content.userInfo).device]) { try? await center.add(UNNotificationRequest(identifier: r.identifier, content: c, trigger: nil)) }
+        func left(_ about: About) -> Set<String> { Self.left(about, open: open, closed: closed, paired: paired) }
+        for r in await center.deliveredNotifications().map(\.request) {
+            let about = About(r.content.userInfo), left = left(about)
+            if left.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: [r.identifier])
+            } else if let c = trimmed(r.content, to: left, open: open[about.device]) { try? await center.add(UNNotificationRequest(identifier: r.identifier, content: c, trigger: nil)) }
         }
-        center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter { left($0).isEmpty }.map(\.identifier))
+        center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter { left(About($0.content.userInfo)).isEmpty }.map(\.identifier))
     }
 }

@@ -43,6 +43,9 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         let edited = SharedAway.mine(AwayHours(enabled: true, startMinutes: 180, endMinutes: 540, interruptKinds: ["automation-failed"]), saved: never, now: 500)
         check("away sharing: hours never shared count as older than any edit; unchanged ones keep their time; an edit is stamped now",
               never.at == 1 && SharedAway.mine(def, saved: never, now: 900) == never && edited.at == 500 && edited.end == 540)
+        let ahead = SharedAway(def, at: 600)
+        check("away sharing: an edit is later than what it changes, though a host with a fast clock made that",
+              SharedAway.mine(AwayHours(enabled: false, startMinutes: 180, endMinutes: 480, interruptKinds: []), saved: ahead, now: 500).at > 600)
         let wire = #"{"enabled": false, "start": 60, "end": 120, "tz": "Europe/Berlin", "interrupt": ["agent-stuck"], "at": 700.5}"#
         ud.removeObject(forKey: SharedAway.key)
         let mac = Core(session: -9051), theirs = try? JSONDecoder().decode(SharedAway.self, from: Data(wire.utf8))

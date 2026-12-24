@@ -20,11 +20,11 @@ struct SharedAway: Codable, Equatable {
         kept.save(defaults)
     }
 
-    /// This Mac's hours: as last shared, or a new edit made `now`. Never shared before: 1, older than any edit and newer than a host nobody set.
+    /// This Mac's hours: as last shared, or a new edit made `now`, and later than what it changes also when a host's clock is ahead. Never shared before: 1, older than any edit and newer than a host nobody set.
     static func mine(_ a: AwayHours, saved: SharedAway?, now: Double) -> SharedAway {
         guard let s = saved else { return SharedAway(a, at: 1) }
         let h = s.hours
-        return (h.enabled, h.startMinutes, h.endMinutes, Set(h.interruptKinds)) == (a.enabled, a.startMinutes, a.endMinutes, Set(a.interruptKinds)) ? s : SharedAway(a, at: now)
+        return (h.enabled, h.startMinutes, h.endMinutes, Set(h.interruptKinds)) == (a.enabled, a.startMinutes, a.endMinutes, Set(a.interruptKinds)) ? s : SharedAway(a, at: max(now, s.at + 0.001))
     }
 }
 

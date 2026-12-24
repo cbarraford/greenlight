@@ -137,17 +137,17 @@ import Testing
         private var kept: [String] = []
         func add(_ c: UNNotificationContent) { lock.withLock { kept.append(c.body) } }
         var bodies: [String] { lock.withLock { kept } }
-        func first() async { while bodies.isEmpty { try? await Task.sleep(for: .milliseconds(10)) } }
+        func first() async { while bodies.isEmpty, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) } }
     }
     /// `expire`: iOS runs out of patience while the host has the request in hand.
-    private func push(_ hosts: Result<[Host], Vault.LoadError>, expire: AsyncGate? = nil) async -> Shown {
+    private func push(_ hosts: Result<[Host], Vault.LoadError>, expire: (slow: LocalHTTP, gate: AsyncGate)? = nil) async -> Shown {
         let n = Notify(), shown = Shown()
         n.vault = StubVault(hosts)
         n.didReceive(UNNotificationRequest(identifier: "p", content: came("a", ["q-1"]), trigger: nil)) { shown.add($0) }
         if let expire {
-            await expire.waitEntered()
+            while expire.slow.requests.isEmpty { try? await Task.sleep(for: .milliseconds(10)); if Task.isCancelled { break } }
             n.serviceExtensionTimeWillExpire()
-            await expire.open()
+            await expire.gate.open()
         }
         await shown.first()
         try? await Task.sleep(for: .milliseconds(700))  // long enough for a second one to come
@@ -159,7 +159,7 @@ import Testing
         let gate = AsyncGate(), slow = try LocalHTTP { _ in gate.blockRequest(); return .json(200, #"{"questions":[\#(questionJSON(text: "Run q-1?"))]}"#) }
         defer { srv.stop(); slow.stop() }
         #expect(await push(.success([host(srv, "a")])).bodies == ["Run q-1?"])
-        #expect(await push(.success([host(slow, "a")]), expire: gate).bodies == ["Something needs your answer."])
+        #expect(await push(.success([host(slow, "a")]), expire: (slow, gate)).bodies == ["Something needs your answer."])
         #expect(await push(.failure(.unavailable)).bodies == ["Something needs your answer."])
     }
 
@@ -263,6 +263,74 @@ import Testing
         await store.setAway(away(300, at: 0))
         await store.syncAway()
         #expect(!store.awayUnsaved && store.away?.start == 90)
+    }
+
+    /// The save has reached the host and its reply is slow; meanwhile the Mac edits, and the app syncs.
+    @Test func aSyncDuringASaveDoesNotSendTheSaveAgain() async throws {
+        let hours = Hours(away(60, at: 100), clock: 1000), gate = AsyncGate(), saves = Counter()
+        let a = try LocalHTTP { r in
+            let reply = hours.reply(r)
+            if r.method == "POST", saves.next() == 1 { gate.blockRequest() }
+            return reply
+        }
+        defer { a.stop() }
+        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let save = Task { await store.setAway(away(300, at: 0)) }
+        await gate.waitEntered()
+        hours.edit(away(90, at: 1010))
+        let sync = Task { await store.syncAway() }
+        try await Task.sleep(for: .milliseconds(200))
+        await gate.open()
+        await save.value
+        await sync.value
+        #expect(hours.now.start == 90 && store.away?.start == 90)
+    }
+
+    /// The first save fails, late; the second was made meanwhile.
+    @Test func theLastOfTwoQuickEditsStands() async throws {
+        let hours = Hours(away(60, at: 100)), gate = AsyncGate(), saves = Counter()
+        let a = try LocalHTTP { r in
+            guard r.method == "POST", saves.next() == 1 else { return hours.reply(r) }
+            gate.blockRequest()
+            return .json(500, "{}")
+        }
+        defer { a.stop() }
+        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let first = Task { await store.setAway(away(300, at: 0)) }
+        await gate.waitEntered()
+        let second = Task { await store.setAway(away(320, at: 0)) }
+        try await Task.sleep(for: .milliseconds(200))
+        await gate.open()
+        await first.value
+        await second.value
+        #expect(hours.now.start == 320 && store.away == hours.now && !store.awayUnsaved)
+    }
+
+    /// A host with a fast clock made the hours that this phone changes next.
+    @Test func anEditIsLaterThanWhatItChanges() async throws {
+        let hours = Hours(away(60, at: Date.now.timeIntervalSince1970 + 50))
+        let a = try LocalHTTP { hours.reply($0) }
+        defer { a.stop() }
+        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        await store.syncAway()
+        await store.setAway(away(300, at: 0))
+        #expect(hours.now.start == 300 && store.away == hours.now)
+    }
+
+    /// Saved on a, which is away now. b can't take it: it fails, and then its clock is behind its own hours. Neither makes the edit unsaved or undoes it here.
+    @Test func whatOneHostSavedStaysSaved() async throws {
+        let up = Counter(), old = Hours(away(120, at: 950), clock: 900), posts = Counter()
+        let a = try LocalHTTP { r in up.next() == 1 ? .json(200, String(decoding: r.body, as: UTF8.self)) : .json(500, "{}") }
+        let b = try LocalHTTP { r in r.method == "POST" && posts.next() <= 2 ? .json(500, "{}") : old.reply(r) }
+        defer { a.stop(); b.stop() }
+        let store = Store(vault: StubVault(.success([host(a, "a"), host(b, "b")])), every: .seconds(600))
+        await store.setAway(away(300, at: 0))
+        #expect(!store.awayUnsaved)
+        for _ in 0..<2 {
+            await store.syncAway()
+            #expect(!store.awayUnsaved && store.away?.start == 300)
+        }
+        #expect(old.now.start == 120)
     }
 
     @Test func aPhoneInAnotherZoneSaysSoWithoutPassingForAnEdit() async throws {
