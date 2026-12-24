@@ -4,6 +4,7 @@ import os
 import struct
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -68,3 +69,10 @@ def test_kokoro_framing_and_error_recovery(tmp_path):
     assert samples == (0, 16383, -32767, 0)
     assert frames[1] == b""
     assert frames[2] == b""
+
+
+def test_packages_are_held_at_a_date():
+    """Only two packages are pinned; without a date a fresh install gets newer ones that don't work together (torch 2.16)."""
+    head = (ROOT / "app" / "kokoro.py").read_text().split("# ///\n")[0]
+    meta = tomllib.loads("".join(ln[2:] for ln in head.splitlines(keepends=True) if ln.startswith("# ") and "///" not in ln))
+    assert meta["tool"]["uv"]["exclude-newer"] < "2026-12"

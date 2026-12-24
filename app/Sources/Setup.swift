@@ -220,6 +220,10 @@ func appleTools(_ exists: (String) -> Bool = FileManager.default.fileExists) -> 
     exists("/Library/Developer/CommandLineTools/usr/bin/python3") || exists("/var/db/xcode_select_link")
 }
 private func expandTilde(_ p: String, home: String) -> String { p.hasPrefix("~/") ? home + p.dropFirst(1) : p }
+/// Where a command-line tool is on this Mac, for what's started without a shell: the first of `dirs` that has it.
+func toolPath(_ name: String, home: String = NSHomeDirectory(), dirs: [String] = SetupFacts.dirs, exists: (String) -> Bool = isExecutableBinary) -> String? {
+    dirs.lazy.map { expandTilde($0, home: home) + "/" + name }.first(where: exists)
+}
 /// This Mac's Python for what's started without a shell.
 func localPython(home: String = NSHomeDirectory(), exists: ((String) -> Bool)? = nil) -> String? {
     let binOk = exists ?? isExecutableBinary
