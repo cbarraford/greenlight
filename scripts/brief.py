@@ -219,25 +219,21 @@ def _extract_ws_pairs(r: dict[str, Any]) -> list[tuple[str, str]]:
     own = raw_repo.strip() if isinstance(raw_repo, str) else ""
     out: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    seen_names: set[str] = set()
     for field in ("workspaces", "ws"):
         for x in _as_list(r.get(field)):
             pair = _ws_pair(x, own)
             if pair is None:
                 continue
-            name_l, repo_l = pair[0].lower(), pair[1].lower()
-            if not repo_l and name_l in seen_names:
-                continue
-            key = (name_l, repo_l)
+            key = (pair[0].lower(), pair[1].lower())
             if key not in seen:
                 seen.add(key)
-                seen_names.add(name_l)
                 out.append(pair)
     if not out:
         w = r.get("workspace")
         if isinstance(w, str) and w.strip():
             out.append((w.strip(), own))
-    return out
+    scoped = {name.lower() for name, repo in out if repo}
+    return [(name, repo) for name, repo in out if repo or name.lower() not in scoped]
 
 
 def _extract_ws_list(r: dict[str, Any]) -> list[str]:
@@ -1048,6 +1044,30 @@ def _render_morning_template(facts: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _named_list(items: list[str], limit: int) -> str:
+    if len(items) <= limit:
+        return ", ".join(items)
+    return f"{', '.join(items[:limit])} and {len(items) - limit} more"
+
+
+def _handoff_auto_parts(wd: dict[str, Any], *, compact: bool = False) -> list[str]:
+    parts: list[str] = []
+    if wd["auto_kinds"]:
+        parts.append(_count(len(wd["auto_kinds"]), "auto kind") if compact else f"auto: {_named_list(wd['auto_kinds'], 3)}")
+    if wd["promotions"]:
+        p0 = wd["promotions"][0]
+        parts.append(
+            f"promo: {p0['kind']} ({p0['repo']})"
+            if not compact and len(wd["promotions"]) == 1
+            else _count(len(wd["promotions"]), "repo promotion")
+        )
+    if wd["deadline_kinds"]:
+        parts.append(_count(len(wd["deadline_kinds"]), "deadline kind") if compact else f"deadline: {_named_list(wd['deadline_kinds'], 3)}")
+    if wd["full_send_workspaces"]:
+        parts.append(f"Full send: {_count(wd['full_send_workspaces'], 'workspace')}")
+    return parts
+
+
 def _handoff_headline(wr: dict[str, Any], wd: dict[str, Any], hm: dict[str, Any]) -> str:
     parts: list[str] = []
     if wr["workspaces_total"] and wr["automations_total"]:
@@ -1056,19 +1076,14 @@ def _handoff_headline(wr: dict[str, Any], wd: dict[str, Any], hm: dict[str, Any]
         parts.append(f"{wr['workspaces_total']} running overnight")
     elif wr["automations_total"]:
         parts.append(f"{_count(wr['automations_total'], 'automation')} overnight")
-    if wd["auto_kinds"]:
-        parts.append(f"auto: {', '.join(wd['auto_kinds'][:3])}")
-    elif wd["promotions"]:
-        promos = ", ".join(f"{p['kind']} ({p['repo']})" for p in wd["promotions"][:2])
-        parts.append(f"auto: {promos}")
-    if wd["deadline_kinds"]:
-        parts.append(f"deadline: {', '.join(wd['deadline_kinds'][:3])}")
-    if wd["full_send_workspaces"]:
-        parts.append(f"Full send: {_count(wd['full_send_workspaces'], 'workspace')}")
     held_n = hm["decisions_total"] + hm["tasks_total"]
     if held_n:
         parts.append(f"{held_n} held for the morning")
-    return " · ".join(parts) if parts else "End-of-day handoff ready"
+    auto_parts = _handoff_auto_parts(wd)
+    line = " · ".join([*parts, *auto_parts])
+    if len(line) > MAX_HEADLINE_CHARS and auto_parts:
+        line = " · ".join([*parts, *_handoff_auto_parts(wd, compact=True)])
+    return _clean_text(line, MAX_HEADLINE_CHARS) if line else "End-of-day handoff ready"
 
 
 def _handoff_running_lines(wr: dict[str, Any]) -> list[str]:
@@ -1108,12 +1123,12 @@ def _handoff_spoken(wr: dict[str, Any], wd: dict[str, Any], hm: dict[str, Any], 
     else:
         bits.append("Nothing is running overnight.")
     if wd["auto_kinds"]:
-        bits.append(f"I may decide {', '.join(wd['auto_kinds'][:3])} alone within approved autonomy.")
+        bits.append(f"I may decide {_named_list(wd['auto_kinds'], 3)} alone within approved autonomy.")
     if wd["promotions"]:
-        promos = ", ".join(f"{p['kind']} in {p['repo']}" for p in wd["promotions"][:3])
+        promos = _named_list([f"{p['kind']} in {p['repo']}" for p in wd["promotions"]], 3)
         bits.append(f"I may decide {promos} alone.")
     if wd["deadline_kinds"]:
-        bits.append(f"I take the first option for {', '.join(wd['deadline_kinds'][:3])} if its deadline passes.")
+        bits.append(f"I take the first option for {_named_list(wd['deadline_kinds'], 3)} if its deadline passes.")
     if wd["full_send_workspaces"]:
         bits.append(f"I may answer for {_count(wd['full_send_workspaces'], 'workspace')} in Full send when I'm sure enough.")
     if not _may_decide_alone(wd):

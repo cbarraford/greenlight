@@ -773,9 +773,40 @@ def test_handoff_names_everything_greenlight_may_decide():
     assert "will not decide anything alone" not in promo_out["spoken"]
     assert "agent-stuck (acme/api)" in promo_out["headline"]
 
+    # Auto kinds + multiple promotions + deadline + Full send + running + held:
+    # headline mentions promotions alongside auto kinds, keeps held count intact within MAX_HEADLINE_CHARS,
+    # spoken notes overflow, and _diag_counts deduplicates overlapping auto/deadline kinds.
+    many_promos = [{"kind": "agent-stuck", "repo": f"acme-platform/service-{i}", "risk": "medium"} for i in range(6)]
+    full_facts = _handoff({
+        "autonomy.json": {
+            "auto": ["agent-stuck", "keep-draft", "milestone"],
+            "deadline": ["agent-stuck", "agent-waiting", "keep-draft"],
+            "promotions": many_promos,
+        },
+        "fullsend.json": {"members": {"/w/a": {"name": "a"}, "/w/b": {"name": "b"}}},
+        "last.json": {"rows": [
+            {"name": f"run-{i}", "project": "acme/api", "next": {"owner": "agent", "step": "ci_green"},
+             "agent": {"state": "working"}, "life": {"pile": "working"}}
+            for i in range(3)
+        ]},
+        "tasks.json": {"tasks": [
+            {"id": f"t{i}", "ts": NOW - 60, "status": "open", "text": f"Task {i}", "due": "2026-12-17", "history": []}
+            for i in range(4)
+        ]},
+    })
+    full_out = brief._render_handoff_template(full_facts)
+    assert len(full_out["headline"]) <= brief.MAX_HEADLINE_CHARS, full_out["headline"]
+    assert "4 held for the morning" in full_out["headline"], full_out["headline"]
+    assert "6 repo promotions" in full_out["headline"], full_out["headline"]
+    assert "Full send: 2 workspaces" in full_out["headline"], full_out["headline"]
+    assert "and 3 more" in full_out["spoken"], full_out["spoken"]
+    assert "(+1 more)" in full_out["markdown"], full_out["markdown"]
+    # 4 unique auto|deadline kinds + 6 promotions + 2 Full send workspaces = 12
+    assert brief._diag_counts("handoff", full_facts)["auto_n"] == 12
+
     # Orphaned written_bar without Full send members does not cause markdown/spoken to disagree
     bar_only = _handoff({
-        "autonomy.json": {"written_bar": [{"repo": "acme/api", "kind": "ci", "min": 0.9}]},
+        "autonomy.json": {"written_bar": [{"repo": "acme/api", "kinds": ["ci"], "min": 0.9}]},
         "last.json": {"rows": [{"name": "w1", "project": "acme/api", "next": {"owner": "agent", "step": "ci_green"},
                                 "agent": {"state": "working"}, "life": {"pile": "working"}}]},
     })
@@ -823,6 +854,15 @@ def test_same_named_workspaces_of_two_repos_stay_apart():
                              "workspaces": [{"workspace": 123, "name": "fix-login"}, "other"],
                              "question": "Check api?"}]})["waiting"]
     assert grouped_shared["total"] == 2, grouped_shared
+
+    # Unscoped + repo-scoped entries for the same workspace prefer the scoped pair in either order
+    for entries in (["fix-login", {"workspace": "fix-login", "repo": "acme/api"}],
+                    [{"workspace": "fix-login", "repo": "acme/api"}, "fix-login"]):
+        ordered = _morning({
+            "last.json": {"rows": [row("acme/api", **yours), row("acme/web", **yours)]},
+            "decisions.jsonl": [{"id": "d4", "ts": NOW - 60, "kind": "goal", "workspaces": entries,
+                                 "question": "Check api?"}]})["waiting"]
+        assert ordered["total"] == 2, (entries, ordered)
 
     def merged(iid: int) -> dict:
         return {"mr": {"iid": iid, "ref": f"#{iid}", "state": "merged", "merged_at": _iso(NOW - 3600)}}
