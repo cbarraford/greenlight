@@ -133,7 +133,7 @@ struct Place: Hashable, Sendable { let host: URL, id: String }
     /// Every workspace, the most urgent first. The same PR open on two hosts is shown from the one where it's more urgent, but a host with several on it keeps them all.
     var spots: [Spot] {
         let all = hosts.flatMap { h in (h.boardPage.page?.workspaces ?? []).map { Spot(host: h.host, space: $0) } }
-        func pr(_ s: Spot) -> String { "\(s.space.project) \(s.space.ref)" }
+        func pr(_ s: Spot) -> String { s.space.project + s.space.ref }
         var best: [String: Spot] = [:], count: [String: Int] = [:]
         for s in all { count["\(s.host.id) \(pr(s))", default: 0] += 1 }
         for s in all where !s.space.ref.isEmpty {

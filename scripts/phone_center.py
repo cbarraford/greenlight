@@ -41,11 +41,14 @@ MAC_TELL = re.compile(phone_answers.MAC_SAY.pattern + r"|(?<!\bthe )(?<!\ba )\bm
                       r"\b(?:add|use|enable|turn on)\s+(?:\w+\s+)?(?:funds|credits|extra usage)\b|\bupgrade\s+(?:\w+\s+)?(?:plan|subscription)\b", re.I)
 # The commands that do it, looked for in the prompt's whole block with the spaces out: a terminal wraps a command anywhere
 MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff", re.I)
-TICKING = re.compile(r"^[✻✽✶✳✢·*•\u2800-\u28ff]\s(.*(?:…\s*|\bWorking\s)\()((?:\d+[hms]\s?)+)")  # "✻ Waiting for 2 background agents… (3m 12s)"
-ASKS = re.compile(r"\?|\b(?:confirm|let me know|approve|approval|say (?:yes|so|go|the word)|want me to|reply|waiting (?:for|on) you|your (?:ok|okay|call|go-ahead))\b", re.I)
-# A yes to that: a short one that is the whole message or opens it, or a plain go-ahead anywhere in it but after a "don't"
-YES = re.compile(r"^\W*(?:y|yes|yep|yeah|yup|ok|okay|sure|absolutely|definitely|correct|confirm(?:ed)?|agreed?)\b|^\W*(?:please|go|please do|do)\W*$|^\s*[👍✅]|[,;.!]\s*yes\b|"
-                 r"(?<!n't )(?<!n’t )(?<!not )(?<!never )\b(?:go ahead|go for it|do (?:it|so)|proceed|approved|sounds good|looks good|lgtm|sgtm|(?:ship|land) it)\b", re.I)
+TICKING = re.compile(r"^\s*[✻✽✶✳✢·*•\u2800-\u28ff]\s(.*(?:…\s*|\bWorking\s)\()(?:\d+[hms]\s?)+")  # "✻ Waiting for 2 background agents… (3m 12s)"
+CODEX_FOOT = re.compile(r"\btab to add notes\b.*\bto submit\b.*\bto interrupt$")  # its question's own "esc to interrupt", however it wraps
+ASKS = re.compile(r"\?|\b(?:confirm|approve|approval|(?:say|type|reply|answer)\s+(?:with\s+)?[\"'“‘`]?(?:yes|ok|the word)|want me to|"
+                  r"waiting for you|your (?:ok|okay|call|go-ahead))\b", re.I)
+# What answers "Shall I merge it?": one or two words, whichever they are, or more that say go ahead. Not when it opens with a no.
+NO = re.compile(r"^\W*(?:(?:please|just)\s+)?(?:no(?!\s+problem)|nope|not|don['’]t|do not|never|stop|wait|hold|cancel)\b", re.I)
+YES = re.compile(r"^\W*(?:i\s+(?:do\s+)?)?(?:y|yes|yep|yeah|yup|ok|okay|sure|absolutely|definitely|correct|confirm|approve|agree)\b|[,;.!]\s*yes\b|"
+                 r"(?<!n't )(?<!n’t )(?<!not )(?<!never )\b(?:go ahead|go for it|do (?:it|so|that)|proceed|approved|sounds good|looks good|lgtm|sgtm|(?:ship|land) it)\b", re.I)
 ON_MAC = phone_answers.ON_MAC
 COMMANDS = "Commands are typed on your Mac. Say what you want in words."
 
@@ -92,7 +95,7 @@ def _term(p: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, dict[
     if isinstance(t, str):
         return None
     w, ag, h, rd = t
-    tail = _lines(rd.get("tail") or [])
+    tail = _unboxed(rd.get("tail") or [])
     rd = {**rd, "tail": tail}
     if ag.get("state") != "waiting" and _stopped(tail) and (ag.get("state") == "working" or ade_common.prompt_ask(tail) or _cursor(tail)):
         # the last scan is behind, or it's a menu a scan calls finished, like a usage limit's. A finished reply's own list has no cursor on it.
@@ -100,19 +103,24 @@ def _term(p: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, dict[
     return w, ag, h, rd
 
 
-def _lines(tail: list[Any]) -> list[str]:
-    """The screen's lines, out of the box some prompts are drawn in."""
-    return [re.sub(r"^\s*│\s?|\s*│\s*$", "", ade_common.plain(str(x))) for x in tail]
+def _unboxed(tail: list[Any]) -> list[str]:
+    """The screen's lines, with a menu out of the box some are drawn in: pane_ask reads its choices only then."""
+    lines = [ade_common.plain(str(x)) for x in tail]
+    bare = [re.sub(r"^\s*│\s?|\s*│\s*$", "", x) for x in lines]
+    return bare if not pane_ask.menu(lines) and pane_ask.menu(bare) else lines
 
 
 def _stopped(tail: list[str]) -> bool:
-    """Whether a working agent's screen ends on a prompt. A list in its output can look like a menu; with no sign of work under it, it is one.
-    Codex's question has "esc to interrupt" in its own footer."""
-    return bool(ade_common.prompt_ask(tail) or ade_common._codex_question_menu(tail, None) or not _busy(tail) and pane_ask.menu(tail))
+    """Whether a working agent's screen ends on a prompt. A list in its output can look like a menu; with no sign of work under it, it is one."""
+    under = tail[_menu_end(tail):]
+    busy = any(ade_common.BUSY_RE.search(x) for x in under) and not CODEX_FOOT.search(" ".join(" ".join(under).split()))
+    return bool(ade_common.prompt_ask(tail) or not busy and pane_ask.menu(tail))
 
 
-def _busy(tail: list[str]) -> bool:
-    return any(ade_common.BUSY_RE.search(x) for x in tail[_menu_end(tail):])
+def _lead(tail: list[str]) -> str:
+    """The line right above a menu's choices: what it asks, when nothing marks it as a question ("Pay $50")."""
+    first = next((i for i, x in enumerate(tail) if pane_ask.MENU_RE.match(x)), 0) if pane_ask.menu(tail) else 0
+    return next((x.strip() for x in reversed(tail[:first]) if re.search(r"\w", x)), "")
 
 
 def _menu_end(lines: list[str]) -> int:
@@ -152,6 +160,15 @@ def _typed_held(question: str, waiting: bool = True) -> str | None:
     return _held(" ".join(x for i in ends for x in said[max(0, i - 1):i + 1]), "", "")
 
 
+def _message(ag: dict[str, Any]) -> str:
+    """What the agent last said, as far as its state tells."""
+    return str(ag.get("lastAssistantMessage") or ag.get("said") or "").strip()
+
+
+def _agrees(text: str) -> bool:
+    return bool(YES.search(text)) or len(text.split()) < 3 and not NO.search(text)
+
+
 def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
     """What its agent is stopped on, as the phone shows it, bound by `seen` to what was on the screen. None when it asks nothing."""
     w, ag, _, rd = t
@@ -165,8 +182,11 @@ def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
     screen = re.sub(r"[\s│|]+", "", "".join(tail[-40:]))
     mac = raw["kind"] == "trust"
     several = raw.get("questions") or []
+    lead = _lead(tail)
+    if lead and not several and question == _message(ag)[-4000:]:
+        question = lead  # pane_ask found no question above the menu, and gave what the agent said before it
     # words answer the whole menu, so what any of its choices does counts, but not a "don't ask again": words can't pick that one
-    whole = "\n".join([question, *(f"{o['label']}\n{o.get('detail') or ''}" for o in options), json.dumps(several, ensure_ascii=False)])
+    whole = "\n".join([question, lead, *(f"{o['label']}\n{o.get('detail') or ''}" for o in options), json.dumps(several, ensure_ascii=False)])
     if len(several) > 1 or any(q.get("multiSelect") for q in several):
         options = []  # ponytail: several questions, or several picks, are answered in words; pane_ask.answer_batch can press them when that isn't enough
         question = "\n\n".join("\n".join([str(q["question"]), *(f"• {o.get('label') if isinstance(o, dict) else o}" for o in q.get("options") or [])]) for q in several)
@@ -174,13 +194,14 @@ def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
     held = ON_MAC if mac or menu and (MAC_RUN.search(screen) or MAC_ACT.search(whole) or LASTING.search(question)) else _typed_held(question)
     key = [w.get("worktreeId"), ag.get("paneKey"), ag.get("stateStartedAt"), question, options, _screen(tail) if _stopped(tail) else ""]
     return {"seen": hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32], "question": question, "typed_held": held,
-            "options": [{"key": o["key"], "label": o["label"].removesuffix(" (esc)"), "does": o.get("detail") or "", "held": ON_MAC if mac else _held(question, f"{o['label']}\n{o.get('detail') or ''}", screen)}
+            "options": [{"key": o["key"], "label": o["label"].removesuffix(" (esc)"), "does": o.get("detail") or "", "held": ON_MAC if mac else _held(f"{question}\n{lead}", f"{o['label']}\n{o.get('detail') or ''}", screen)}
                         for o in options]}
 
 
 def _reading(t: Any) -> DashDataSource:
     """pane_ask on the terminal just read, so what is checked is what is answered; and on the draft its menu hides, once that is closed."""
-    return DashDataSource(waiting_term=lambda *_a, **_k: t, draft_under_menu=_draft)
+    read = DashDataSource(_tail=lambda h: _unboxed(pane_ask._tail(h)))  # a boxed menu that stays open isn't a closed one
+    return DashDataSource(waiting_term=lambda *_a, **_k: t, draft_under_menu=_draft, _picker_closed=lambda h: pane_ask._picker_closed(h, source=read))
 
 
 def _draft(h: str) -> str:
@@ -251,9 +272,8 @@ def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
         return {"did": "held", "why": COMMANDS}
     elif asks.risky_say(text, pattern=MAC_TELL) or ask and ask["typed_held"]:
         return {"did": "held", "why": ON_MAC}
-    elif (not ask and not (t[1].get("state") == "working" and _busy(t[3]["tail"])) and YES.search(text)
-          and _typed_held(str(t[1].get("lastAssistantMessage") or t[1].get("said") or ""), waiting=False)):
-        return {"did": "held", "why": ON_MAC}  # it ended its turn on "Shall I merge it?": anything but a yes can still be said
+    elif not ask and _agrees(text) and _typed_held(_message(t[1]) or last_said(p["path"]), waiting=False):
+        return {"did": "held", "why": ON_MAC}  # it ended its turn on "Shall I merge it?": a no, or something else to do, can still be said
     if (t[3].get("draft") or "").strip():
         return {"did": "busy", "why": "There's unsent text in that agent's input box. Send or clear it on your Mac."}
     if t[1].get("state") == "working" and not ask:  # it reads this when its turn allows; pane_ask.answer would take a list in its output for a menu
