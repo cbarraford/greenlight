@@ -456,6 +456,17 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
     return out
 
 
+def _mark_copy(ver: str) -> None:
+    """Set a copied install's VERSION in one step: a write that fails never leaves it empty."""
+    tmp = skill_path() / f".VERSION.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(ver + "\n")
+        os.replace(tmp, skill_path() / "VERSION")
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
 def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
     """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
     "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
@@ -471,7 +482,7 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
         _git(src, "fetch", "-q", ref.split("/", 1)[0], out=False)
     sha = _git(src, "rev-parse", "--short=8", f"{ref}^{{commit}}")
     cur = version_info(skill_path())["version"]
-    if cur != "unknown" and (sha.startswith(cur) or cur.startswith(sha)):
+    if cur and cur != "unknown" and (sha.startswith(cur) or cur.startswith(sha)):
         return {"ok": True, "did": "current", "version": sha}
     with tempfile.TemporaryDirectory(prefix="gl-deploy-") as t:
         tar, root = Path(t) / "tree.tar", Path(t) / "tree"
@@ -484,7 +495,7 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
         with drained(wait):
             # no version until every file is in: a copy that fails partway is then never "current", and a tick that waited
             # for the lock (orch/phases.py take_tick_lock) sees the code changed under it
-            (skill_path() / "VERSION").write_text(f"partial-{sha}\n")
+            _mark_copy(f"partial-{sha}")
             for link in (p for p in root.rglob("*") if p.is_symlink()):  # copytree can't overwrite a link (EEXIST): the copy's goes first
                 with contextlib.suppress(FileNotFoundError):
                     if (old := skill_path() / link.relative_to(root)).is_symlink():
@@ -492,7 +503,7 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
             shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
                             ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"
                                                      or n == "VERSION" and Path(d) == root])
-            shutil.copy2(root / "VERSION", skill_path() / "VERSION")
+            _mark_copy(sha)
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
 
 
