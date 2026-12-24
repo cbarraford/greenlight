@@ -381,7 +381,7 @@ def _run_candidates(a, log):
     candidates, skips = harness.subscription_eligible(chain, record=True)
     for reason in skips:
         print(f"Skipping {reason}", file=log)
-    rec = {"status": "failed", "engine": chain[0][0], "summary": "No eligible automation models: " + ", ".join(skips)}
+    rec = {"status": "failed", "engine": chain[0][0], "summary": harness.none_ready(skips)}
     for idx, (keyed, model, effort) in enumerate(candidates):
         engine, sub = subscriptions.split(keyed)
         primary = (engine, model, effort) == chain[0]
