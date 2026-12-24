@@ -187,6 +187,9 @@ def test_define_build_verify_review_land_and_done(lifestage_env, monkeypatch):
     assert _life(theirs(_discussions=[_thread("octo", "alice")])) == ("4.4", "yours", "you", "Re-review !7")
     assert _life(theirs(_discussions=[_thread("octo", "octo")])) == ("4.3", "waiting", "the author", None)
     assert _life(theirs(_can_approve=False)) == ("4.5", "waiting", "reviewers", None)
+    # GitLab says only that it won't take my approval: an account with no rights there gets that too, not just a co-author
+    said = _do(theirs(_can_approve=False))
+    assert "GitLab won't take your approval" in said and "your account can't approve there" in said
 
 
 def test_builtin_verify_step_places_in_verify_author_check(lifestage_env):
