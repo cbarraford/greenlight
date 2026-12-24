@@ -1496,7 +1496,7 @@ const GLDiff = (() => {
         f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: "", _parts: []}; files.push(f); by.set(path, f) }
         hk = null; continue;
       }
-      if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
+      if (!f || !l || l[0] === "\\" || !hk && SKIP.test(l)) continue;  // inside a hunk "--- x" is a removed "-- x"
       const m = l.match(HUNK);
       if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f._parts.push(l); continue }
       if (!hk || !" +-".includes(l[0])) { f.note = (f.note ? f.note + " " : "") + l; continue }  // "(file exceeds diff size limit)"
@@ -7450,10 +7450,10 @@ function outMarkEl(el, e){
   const q = o.q, cur = o.hits[o.hit] === e.id;
   if (!q || !o.hitSet || !o.hitSet.has(e.id)) { if (tx.querySelector("mark")) tx.textContent = text; delete el.dataset.mk; return }
   const mk = `${q}\u0000${cur}\u0000${text}`; if (el.dataset.mk === mk && tx.querySelector("mark")) return; el.dataset.mk = mk;  // unchanged: a selection in it survives the poll
-  const parts = [], low = text.toLowerCase(); let i = 0, first = true;
-  for (let j; (j = low.indexOf(q, i)) >= 0; i = j + q.length) {
-    if (j > i) parts.push(text.slice(i, j));
-    parts.push(h("mark", {class: cur && first ? "cur" : null}, text.slice(j, j + q.length))); first = false;
+  const parts = []; let i = 0, first = true;
+  for (const m of text.matchAll(new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"))) {  // on the text itself: lowercasing "İ" makes it longer
+    if (m.index > i) parts.push(text.slice(i, m.index));
+    parts.push(h("mark", {class: cur && first ? "cur" : null}, m[0])); first = false; i = m.index + m[0].length;
   }
   parts.push(text.slice(i)); tx.replaceChildren(...parts);
 }
@@ -7599,11 +7599,13 @@ function outFiles(open){
   if (open) { outFilesPanel(); if (!o.extras) pollExtras() }
 }
 function splitPatch(patch){  // "diff --git a/x b/y" chunks by the new path
-  const out = {}; let cur = null;
+  const out = {}; let cur = null, hunk = false;
   for (const line of String(patch || "").split("\n")) {
-    const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-    if (m) { cur = out[m[2]] = []; continue }
-    if (cur && !/^(index |--- |\+\+\+ |new file|deleted file|similarity |rename |old mode|new mode)/.test(line)) cur.push(line);
+    if (line.startsWith("diff --git ")) {
+      const m = /^diff --git (?:"a\/.*?"|a\/.*?) (?:"b\/(.*)"|b\/(.*))$/.exec(line);
+      cur = out[m ? m[1] ?? m[2] : line] = []; hunk = false; continue }
+    if (line.startsWith("@@")) hunk = true;  // from here "--- x" is a removed "-- x", not a header
+    if (cur && (hunk || !/^(index |--- |\+\+\+ |new file|deleted file|similarity |rename |old mode|new mode)/.test(line))) cur.push(line);
   }
   for (const k in out) while (out[k].length && out[k][out[k].length - 1] === "") out[k].pop();  // the patch's last newline isn't a line
   return out;
@@ -7626,7 +7628,7 @@ function outFilesPanel(){
     h("button", {class:"btn sm", id:"aout-files-retry", onclick: e => { e.currentTarget.focus(); o.extras = null; aside.dataset.key = ""; outFilesPanel(); pollExtras() }}, "Retry")));
   if (!files.length) return aside.replaceChildren(head, h("div", {class:"aofe"}, h("b", {}, "No files changed yet"), h("span", {}, "Files the agent edits show here, with their diff.")));
   if (!o.file || !files.some(f => f[0] === o.file)) o.file = files[0][0];
-  const newPath = p => String(p).replace(/\{[^{}]* => ([^{}]*)\}/, "$1").replace(/^.* => /, "").replace(/\/\//g, "/");  // git's rename form: dir/{old => new}.py
+  const newPath = p => String(p).replace(/\{[^{}]* => ([^{}]*)\}/, "$1").replace(/^.* => /, "").replace(/\/\//g, "/").replace(/^"(.*)"$/, "$1");  // git's rename form: dir/{old => new}.py
   const st = arr(d.status), chunks = splitPatch(d.patch), STN = {M: "Modified", A: "Added", D: "Deleted", R: "Renamed", U: "New, not committed", C: "Copied"};
   const rows = files.map(([path, a, r], i) => { const slash = path.lastIndexOf("/") + 1, k = (st[i] || "M")[0];
     return h("button", {class:"aofrow" + (path === o.file ? " sel" : ""), "data-path": path, "aria-pressed": String(path === o.file), title: path, onclick: () => { o.file = path; outFilesPanel() }},
@@ -7673,7 +7675,7 @@ function outShareAsk(){
   post({cmd: "logshare", name: o.name, text, req});
 }
 function gotShare(r){
-  const o = ui.out, sh = o && o.share; if (!sh || r.name !== o.name || sh.status !== "checking" || r.req !== sh.req) return;  // an older ask's answer
+  const o = ui.out, sh = o && o.share; if (!sh || r.name !== o.name || !["checking", "error"].includes(sh.status) || r.req !== sh.req) return;  // an older ask's answer; "error": this one's, after the wait gave up
   if (sh.sent !== sh.range) { outShareAsk(); outShareRender(); return }  // the range changed while it was checking: ask again
   if (r.error || typeof r.text !== "string") { sh.status = "error"; sh.err = r.error || "no text came back" }
   else { sh.status = "ready"; sh.text = r.text; sh.removed = Number(r.removed) || 0 }

@@ -1352,7 +1352,7 @@ def _untracked_diff(root: Path, rel: str, want_patch: bool) -> tuple[str, str, s
 
 
 def tree_diff(path: str, mode: str) -> dict[str, Any]:
-    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=30)
+    git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", *a], capture_output=True, text=True, timeout=30)
     base, label = "HEAD", "HEAD"
     if mode == "branch":
         base, ref = _branch_base(path, git)

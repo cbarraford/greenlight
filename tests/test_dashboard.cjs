@@ -7288,6 +7288,30 @@ test("footer: a new scan time keeps the focus on Refresh and Stats; an Enter tha
   assert.deepEqual((await page.evaluate(() => window.__posts)).filter(m => ["goal", "answer", "send", "reply"].includes(m.cmd)), []);
 });
 
+test("log view: removed lines that start with \"-- \" stay in Files, a non-ASCII name finds its diff, and marks sit on the match after a letter that grows in lower case", async page => {
+  const dq = '"';
+  await openLog(page, [...paneLog(), {id: "mc-s1.g0:900", role: "line", text: "İstanbul İzmir build broken here", ts: Date.now(), kind: "pane"}]);
+  await page.evaluate(r => mc.logextras(r), {...EXTRAS, files: {...EXTRAS.files, files: [["a.sql", "1", "2"], [dq + "caf\\303\\251.txt" + dq, "1", "0"]], status: ["M", "M"],
+    patch: `diff --git a/a.sql b/a.sql\nindex 1..2\n--- a/a.sql\n+++ b/a.sql\n@@ -1,3 +1,2 @@\n select 1;\n--- drop old rows\n-delete from t;\n+++ x\ndiff --git ${dq}a/caf\\303\\251.txt${dq} ${dq}b/caf\\303\\251.txt${dq}\nindex 1..2\n@@ -1 +1,2 @@\n hello\n+more\n`}});
+  await page.click("#aout-files-btn");
+  const lines = () => page.$$eval("#aout-files .aodiff .dl", ds => ds.map(d => d.textContent));
+  assert.deepEqual(await lines(), [" select 1;", "--- drop old rows", "-delete from t;", "+++ x"]);
+  await page.click("#aout-files .aofrow:nth-of-type(2)");
+  assert.deepEqual(await lines(), [" hello", "+more"]);
+  await page.click("#aout-files-btn");
+  await page.fill("#aout-q", "broken"); await page.waitForFunction(() => document.querySelector("#aout-list mark"));
+  assert.deepEqual(await page.$$eval("#aout-list mark", ms => ms.map(m => m.textContent)), ["broken"]);
+});
+
+test("log view: the private-details check that answers after the wait gave up still counts", async page => {
+  await openLog(page);
+  await page.click("#aout-share-btn");
+  const req = (await posts(page, "logshare")).pop().req;
+  await page.evaluate(() => { ui.out.share.status = "error"; ui.out.share.error = "no answer from the host" });  // what the timer does
+  await page.evaluate(req => mc.logshared({name: "plan-b", req, text: "clean text", removed: 0, by: {}}), req);
+  assert.notEqual(await page.evaluate(() => ui.out.share.status), "error");
+});
+
 test("All output labels unavailable and partial totals", async page => {
   await page.click(".acard[data-name=plan-b] button.aline");
   const usage = {missing: 1, breakdown: [{harness: "agy", in_tokens: null}]};
