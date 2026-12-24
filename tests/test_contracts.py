@@ -504,6 +504,7 @@ def test_every_harness_list_names_every_harness():
                         ("external.AGENTS", external.AGENTS), ("osc.RESUME_ALLOWLIST", osc.RESUME_ALLOWLIST),
                         ("diag._AGENT_CLIS", diag._AGENT_CLIS), ("usage.NAMES", usage.NAMES), ("usage.SOURCES", usage.SOURCES)]:
         missing += [f"{label}: {h}" for h in sorted(names - set(have))]
+    assert set(harness.LOGIN_CHECKED) == set(diag._LOGIN), (harness.LOGIN_CHECKED, diag._LOGIN)
     missing += [f"ade_basement.agent_type: {h}" for h in sorted(names) if ade_basement.agent_type("", h) != h]
     for label, rx in [("harness_limits.AUTH_ERR_RE", harness_limits.AUTH_ERR_RE), ("ade_common.DEAD_RE", ade_common.DEAD_RE)]:
         missing += [f"{label} (`Run {h} login`): {h}" for h in sorted(names) if not rx.search(f"Run `{h} login`")]
