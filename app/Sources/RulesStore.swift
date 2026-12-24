@@ -152,6 +152,11 @@ final class RulesStore: ObservableObject {
         let from = Self.importSources.map(\.0).filter(importOn.contains) + (paths.isEmpty ? [] : ["folder"])
         return (try? JSONSerialization.data(withJSONObject: ["from": from, "paths": paths], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
+    static func skippedRepoNamesNote(_ j: [String: Any]) -> String? {
+        let names = ((j["invalid_repos"] as? [String]) ?? []).map { ($0 as NSString).lastPathComponent }
+        guard !names.isEmpty else { return nil }
+        return "Skipped \(names.count == 1 ? "a repo" : "\(names.count) repos") with unsupported folder names: \(names.joined(separator: ", "))."
+    }
     func importRun(apply: Bool) {
         let body = importBody
         importDone = ""; status = ""
@@ -167,6 +172,7 @@ final class RulesStore: ObservableObject {
                 self.importDone = "Imported \(n) repo\(n == 1 ? "" : "s") and \(g) goal\(g == 1 ? "" : "s")."
                     + (failed.isEmpty ? "" : " Couldn't read \(failed.joined(separator: ", ")): run it again once \(failed.count == 1 ? "it's" : "they're") up.")
                     + (folder.map { " Skipped \($0.contains("; ") ? "folders" : "a folder"): \($0)." } ?? "")
+                    + (Self.skippedRepoNamesNote(j).map { " \($0)" } ?? "")
                 self.importPlan = nil
             }
         }

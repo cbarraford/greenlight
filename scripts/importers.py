@@ -110,20 +110,27 @@ def gather(sources, paths=()):
             goals: dict = {}
             bad: list = []
             if s == "folder":
+                resolved_paths: list[str] = []
                 for p in paths:  # each on its own: a typo in one never drops the others
                     try:
                         repos += from_folder(p, bad)
+                        resolved_paths.append(str(Path(p).expanduser().resolve()))
                     except (OSError, RuntimeError) as e:
                         bad.append(str(e)[:200])
             else:
                 repos, goals = from_backend(s)
             bad = list(dict.fromkeys(bad))  # overlapping folders name a skipped one once; and only the first few
             err = "; ".join(bad[:3]) + (f"; and {len(bad) - 3} more" if len(bad) > 3 else "")
-            out[s] = {"repos": list(dict.fromkeys(repos)), "goals": goals, **({"error": err} if bad else {})}
+            out[s] = {"repos": list(dict.fromkeys(repos)), "goals": goals,
+                      **({"resolved_paths": list(dict.fromkeys(resolved_paths))} if s == "folder" else {}),
+                      **({"error": err} if bad else {})}
         except Exception as e:  # noqa: BLE001 - an ADE that isn't running, or changed its CLI: report it, import the rest
             out[s] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
             diag.event("import", source=s, err=type(e).__name__, msg_class=diag.classify(str(e)))
     return out
+
+
+_REPO_NAME_RE = re.compile(r"[\w.-]{1,100}")
 
 
 def plan(found):
@@ -132,11 +139,20 @@ def plan(found):
     readable(ade_basement.REPOS, list)
     readable(ade_common.GOALS, dict)
     have_repos, have_goals = set(ade_basement.saved()), ade_common.goals()
-    repos, goals, kept = [], {}, {}
+    repos, existing, invalid_repos, goals, kept = [], [], [], {}, {}
     for s, f in found.items():
         for r in f.get("repos") or []:
             main = ade_basement.main_checkout(r)
-            if main and main not in have_repos and main not in repos:
+            if not main:
+                continue
+            if not _REPO_NAME_RE.fullmatch(Path(main).name):
+                if main not in invalid_repos:
+                    invalid_repos.append(main)
+                continue
+            if main in have_repos:
+                if main not in existing:
+                    existing.append(main)
+            elif main not in repos:
                 repos.append(main)
         for path, g in (f.get("goals") or {}).items():
             if have_goals.get(path):
@@ -144,7 +160,9 @@ def plan(found):
                     kept[path] = {"kept": have_goals[path], "from": s}  # never overwritten
             elif path not in goals:
                 goals[path] = g
-    return {"repos": repos, "goals": goals, "kept": kept,
+    resolved_paths = list(dict.fromkeys((found.get("folder") or {}).get("resolved_paths") or ()))
+    return {"repos": repos, "existing": existing, "invalid_repos": invalid_repos,
+            "resolved_paths": resolved_paths, "goals": goals, "kept": kept,
             "sources": {s: ({"repos": len(f.get("repos") or []), "goals": len(f.get("goals") or {}),
                              **({"error": f["error"]} if "error" in f else {})})
                         for s, f in found.items()}}

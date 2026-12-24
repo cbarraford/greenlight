@@ -68,6 +68,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import _gl  # noqa: E402, F401 - first: it stops an old python3 with a reason the app can show
 from dash_rpc.source import (  # noqa: E402
     HIST_RE,
     NAME_RE,

@@ -228,6 +228,17 @@ func checkSetup(check: (String, Bool) -> Void) {
     check("setup: pythonPath before exec python3 and command -v python3 resolves the discovered binary",
           execRes.exitCode == 0 && execRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "custom"
           && cmdvRes.exitCode == 0 && cmdvRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == customPyDir + "/python3")
+    // Test's version check asks the python3 setup chose, not an older one first on the host's PATH
+    let tooOldDir = dir + "/tooold", newEnoughDir = dir + "/new enough"
+    tool(tooOldDir + "/python3", "exit 1")
+    tool(newEnoughDir + "/python3", "exit 0")
+    let versionCheck: (String) -> String = { chosen in
+        setPythonDir(chosen, on: "box")
+        st.testHost(executor: MockExecutor { cmd, _, _ in testHostCmd = cmd; return RPCResult(stdout: "ok\n", exitCode: 0) })
+        return Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "PATH=\(shellQuote(tooOldDir + ":/usr/bin:/bin")); \(testHostCmd)"], timeout: 10).stdout
+    }
+    check("setup: AppSettings.testHost checks the version of the python3 setup chose",
+          versionCheck("").contains("oldpy") && !versionCheck(newEnoughDir).contains("oldpy"))
     setPythonDir("/o p/bin", on: "box")
     // Missing archive reports a clear error instead of silently returning
     ui.archive = URL(fileURLWithPath: dir + "/missing.tar.gz")

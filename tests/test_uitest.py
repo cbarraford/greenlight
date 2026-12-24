@@ -1107,8 +1107,47 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui.home
     projects = json.loads((ui.home / "app-support" / "projects.json").read_text())
     assert len(projects) == 1 and projects[0]["name"] == "New project", projects
+    verify_add_repository(ui)
     assert ui.action("closeSettings")["ok"]
     print("ok  Settings launch and appearance choices, links, fonts, preview, reset, search, built-in stages and first project")
+
+
+def verify_add_repository(ui: uitest.UITestSession) -> None:
+    """The open Add repository form takes a folder and registers it, or no scan ever looks in it; a bare name is refused."""
+    assert ui.home and ui.root
+    repo = ui.root / "repos" / "first-repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    registered = ui.home / "repos.json"
+    projects_file = ui.home / "app-support" / "projects.json"
+    before = json.loads(registered.read_text())
+    before_projects = projects_file.read_text()
+
+    def submit(text: str) -> None:
+        press(ui, "find@settings")
+        time.sleep(0.5)  # Find moves the keyboard on a later turn: a Tab right behind it is lost
+        press(ui, "key:tab@settings")  # to the form's first text field, its text selected
+        time.sleep(0.5)
+        press(ui, *[f"key:{c}@settings" for c in text], "key:return@settings")
+
+    try:
+        submit("first-repo")
+        time.sleep(1.5)
+        assert ui.action("settingsFit")["fields"] == 2, "a bare name closed the form"
+        assert json.loads(registered.read_text()) == before
+        submit(str(repo))
+        deadline = time.time() + 20
+        now, projects = [], []
+        while time.time() < deadline:
+            now = json.loads(registered.read_text())
+            projects = json.loads(projects_file.read_text())
+            if str(repo.resolve()) in now and projects and projects[0].get("repos") == ["first-repo"]:
+                break
+            time.sleep(0.3)
+        assert set(now) == {*before, str(repo.resolve())}, now
+        assert projects[0]["repos"] == ["first-repo"], projects
+    finally:
+        registered.write_text(json.dumps(before))
+        projects_file.write_text(before_projects)
 
 
 def verify_repo_config_typing(ui: uitest.UITestSession, shot_dir: Path) -> None:

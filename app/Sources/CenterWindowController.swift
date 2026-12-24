@@ -398,7 +398,7 @@ extension App {
                 if waitingDash.contains(id), canShowDash(for: web) {
                     waitingDash.remove(id); readyDash.insert(id)
                     pushPaths(to: web)
-                    if let snap = dashSnapObj { web.dashboardJS.update(snap) }
+                    dashStream.replayInitialBoard(to: web)
                 } else if changed, readyDash.contains(id) {
                     pushPaths(to: web)
                 }

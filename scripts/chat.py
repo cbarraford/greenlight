@@ -2675,8 +2675,23 @@ def _tidy_image_attempt(result):
             d["tool_name"] = "run_command"
 
 
+def _shown_error(result):
+    done = result.norm.pending_done if result.err == "model failed" else None
+    return _said(done["text"] if done else result.err)
+
+
+def _name_both_failures(result, first):
+    """The pick failed and so did its fallback: say both, or a signed-out Claude reads as a problem with Codex."""
+    text = f"{first[0]}: {first[1]}\n\n{result.engine}: {_shown_error(result)}"
+    if result.err == "model failed" and result.norm.pending_done:
+        result.norm.pending_done["text"] = text
+    else:
+        result.err = text
+
+
 def _run_chat_candidates(ordered, proactive, request):
     """Try the next available provider only when the previous attempt left no live shell."""
+    first = None
     for idx, (keyed, model, effort) in enumerate(ordered):
         engine, sub = subscriptions.split(keyed)
         TURN.update(harness=engine, model=model, subscription=sub if sub != "default" else "",
@@ -2701,7 +2716,10 @@ def _run_chat_candidates(ordered, proactive, request):
         if result.norm.images:
             _clean_image_error(result, err_text, why)
         if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
+            if first and first[0] != engine:
+                _name_both_failures(result, first)
             return result
+        first = first or (engine, _shown_error(result))
         _reset_stream_for_fallback(result.norm)
         nxt_keyed, nxt_model, _ = ordered[idx + 1]
         nxt_engine = subscriptions.split(nxt_keyed)[0]

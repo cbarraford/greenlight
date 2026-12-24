@@ -268,7 +268,7 @@ class Net:
 
     def __init__(self, *names: str, root: Path | None = None):
         # /tmp, not TMPDIR: a ControlPath under a Mac's or pytest's long temp folder passes the ~104-byte socket limit
-        self.root = root or Path(tempfile.mkdtemp(prefix="gl-ssh-", dir="/tmp"))  # noqa: S108 - mkdtemp: private to this account
+        self.root = root or Path(tempfile.mkdtemp(prefix="gl-ssh-", dir="/tmp")).resolve()  # noqa: S108 - mkdtemp: private to this account; resolved: a Mac's /tmp is a link, and git lists real paths
         self.ssh = self.root / "bin/ssh"
         self.known = self.root / "known_hosts"
         self.machines = {n: Machine(self, n) for n in names or (d.parent.name for d in self.root.glob("*/port"))}

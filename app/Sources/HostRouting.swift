@@ -165,7 +165,9 @@ func switchProjectNote(project: String, host h: String) -> String {
 
 /// Merges dashboard snapshots from server and local Mac hosts, preferring each host's native worktrees so paired
 /// Orca runtimes never let one host hijack the other's `_runHost` or overwrite its scan data.
-func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String) -> [String: Any]? {
+/// `primaryError`: why the primary has sent no board at all (its stream only errs), or the secondary's rows would pass for all of them.
+func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String,
+                    primaryError: [String: Any]? = nil) -> [String: Any]? {
     guard primary != nil || secondary != nil else { return nil }
     let tag: ([[String: Any]], String) -> [[String: Any]] = { items, h in items.map { var m = $0; m["_runHost"] = h; return m } }
     let isNative: ([String: Any]) -> Bool = { $0["nativeHost"] as? Bool != false }
@@ -187,6 +189,7 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     var out = mergedDashboardMetadata(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
     out["pucks"] = pucks
     out["trees"] = trees
+    if primary == nil, let primaryError { out["scan_error"] = primaryError }
     return out
 }
 

@@ -1983,8 +1983,8 @@ const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overvie
   goal: null, goalAway: null, loftAll: false, seg: VIEWS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Loft: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
-const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
-function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Date.now(); CONN.failed = CONN.slow = false;
+const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
+function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Date.now(); CONN.failed = CONN.slow = false; CONN.why = "";
   CONN.t5 = setTimeout(() => { if (!ui.snap) { CONN.slow = true; renderMain() } }, 5000);  // 5s in: Settings is offered while it keeps waiting
   CONN.t = setTimeout(() => { if (!ui.snap) { CONN.failed = true; renderMain(); footer(); if (CONN.refocus) { CONN.refocus = false; document.getElementById("retry").focus() } } }, 15000) }  // ponytail: fixed 15s; the stream restarts every 10s, so one missed cycle plus slack
 
@@ -3690,7 +3690,7 @@ function footer(){
   });
   const fSig = JSON.stringify([
     !!ui.snap, live, stale, liveText, failAt, todo, nb, buildsTitle, buildsPar,
-    scanText, scanTone, each, !!ui.rescan, se ? [se.msg || "", se.fix || "", seWhen, !!ui.snap?.scanned] : null,
+    scanText, scanTone, each, !!ui.rescan, se ? [se.msg || "", se.fix || "", se.why || "", seWhen, !!ui.snap?.scanned] : null,
     showParked, np, !!ui.showParked, !ui.page, !!ui.stats, bugSt, !!BUG.pop, fnSig, umSig,
   ]);
   if (f._footSig === fSig) {
@@ -3714,7 +3714,7 @@ function footer(){
       h("button", {class: "rescan" + (ui.rescan ? " on" : ""), title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
         onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
     if (se) {
-      const lead = ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
+      const lead = se.why ? se.why : ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
       kids.push(h("span", {class: "scanerr", title: lead + (se.fix ? `\nFix: ${se.fix}.` : "")},
         `Scan failed: ${se.msg || "unknown error"}`, se.fix ? h("span", {class: "scanfix"}, ` · ${se.fix}`) : null));
     }
@@ -7707,10 +7707,11 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
     h("button", {class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
+  const lost = none && ui.snap.scan_error?.why;  // the selected host never sent its board: the Mac's empty one isn't the whole story
   main.append(h("div", {class:"empty"},
     icon("hex", 56, "ehx"),
-    h("h2", {class:"eh"}, none ? "No workspaces yet" : "No workspaces in this view"),
-    none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
+    h("h2", {class:"eh"}, lost ? "Couldn’t load your workspaces" : none ? "No workspaces yet" : "No workspaces in this view"),
+    lost ? h("p", {class:"ep"}, short(lost, 300)) : none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
       : h("p", {class:"ep"}, "The project or parked filter hides every workspace."),
     none ? null : h("button", {class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
 }
@@ -7777,8 +7778,8 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     const retry = () => { CONN.tries++; CONN.refocus = true; post({cmd: "ready"}); armConn(); renderMain(); footer(); document.querySelector("#main .empty").focus() };  // the page's own hello again: the app answers with the latest update
     main.append(h("div", {class:"empty" + (bad ? " bad" : ""), role: bad ? "alert" : "status", tabindex: "-1"},  // Retry's focus waits here, and comes back to Retry if this try fails too
       h("span", {class:"ehex" + (bad ? "" : " wait"), "aria-hidden":"true"}, icon("hex", 44), bad ? h("b", {}, "!") : h("i", {class:"spin"})),  // one 44px slot: waiting spins in the hex, failing marks it
-      h("h2", {class:"eh sm"}, bad ? "Workspace update timed out" : "Connecting"),
-      h("p", {class:"ep"}, bad ? "No update received after 15 seconds. Retry, or check the workspace host in Settings." : "Loading your workspaces and agent activity."),
+      h("h2", {class:"eh sm"}, bad ? (CONN.why ? "Couldn’t load your workspaces" : "Workspace update timed out") : "Connecting"),
+      h("p", {class:"ep"}, bad ? (CONN.why ? short(CONN.why, 300) : "No update received after 15 seconds. Retry, or check the workspace host in Settings.") : "Loading your workspaces and agent activity."),
       h("small", {class:"etry", "aria-hidden": bad ? null : "true"}, bad ? (CONN.tries ? `Retried ${CONN.tries} time${CONN.tries > 1 ? "s" : ""}. Still no update.` : "")  // the line is kept: nothing shifts when it fills
         : [retrying ? `Attempt ${CONN.tries + 1} · ` : "Waiting ", h("span", {class:"mono", "data-since": CONN.last}, clock(CONN.last))]),
       h("div", {class:"ebtns", style: bad || retrying || CONN.slow ? null : "visibility:hidden"}, bad || retrying ? h("button", {class:"btn primary", id:"retry", disabled: retrying, onclick: retry}, icon("refresh", 13), retrying ? "Retrying…" : "Retry") : null,
@@ -9628,6 +9629,17 @@ function boardSignature(snap){
     : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
 }
 function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
+  if (snap && snap.error && !ui.snap) {
+    const why = String(snap.error);
+    if (CONN.why !== why) {
+      CONN.why = why;
+      if (CONN.failed) {
+        const activeId = document.activeElement && document.activeElement.closest("#main") ? document.activeElement.id : "";
+        renderMain();
+        if (activeId) document.getElementById(activeId)?.focus();
+      }
+    }
+  }
   if (!snap || snap.error) return;
   beforeEdit.clear();
   clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;

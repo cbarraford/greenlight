@@ -53,14 +53,23 @@ Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before swit
 
 ## Requirements
 
-- Python 3.12+ (stdlib only).
-- `glab` (GitLab) and/or `gh` (GitHub), authenticated.
-- At least one coding agent CLI: `claude`, `codex`, `agy` (Antigravity), `opencode`, `pi` or `gemini` (Gemini CLI).
+- Python 3.12+ (stdlib only). macOS's own `python3` is 3.9 and Ubuntu 22.04's is 3.10: install a newer one first (`python3 --version` checks).
+- `glab` (GitLab) and/or `gh` (GitHub), authenticated: `glab auth login`, `gh auth login`.
+- At least one coding agent CLI, signed in (run it once; `diag.py doctor` doesn't check this): `claude`, `codex`, `agy` (Antigravity), `opencode`, `pi` or `gemini` (Gemini CLI).
 - Install [Worktrunk](https://worktrunk.dev/) (`wt`), `git`, and `tmux`; `diag.py doctor` checks all three. Orca and other ADEs are not required to run Greenlight. Greenlight creates and removes workspaces through Worktrunk with Worktrunk hooks disabled, since Greenlight runs its own repo setup and teardown. It lists the resulting Git worktrees, stores registered repos in `~/.greenlight/repos.json` (`greenlight.py repos add <path>`, `greenlight.py repos rm <path|name>`, or Settings → Repositories), runs agents in `tmux -L greenlight` (`tmux -L greenlight attach`; on a Mac that server starts from the LaunchAgent `dev.greenlight.tmux` (`scripts/tmux_server.py`), so a Force Quit of a Greenlight app, which ends everything in its process coalition, doesn't take the agents with it; `diag.py doctor` flags a server still in an app's coalition), and stores goals in `~/.greenlight/goals.json`. `GREENLIGHT_ADE`, if set, must be `native` (setting `GREENLIGHT_ADE=orca` or another legacy name raises an error), while existing `config.json` `"ade"` settings auto-migrate to `native` on the next run; the first native listing imports their repos and goals when those sources are available. `wt remove` keeps branches when Greenlight cleans up a workspace.
 - Coming from another ADE: `greenlight.py import` to preview, `greenlight.py import apply` to do it (or Settings → Import, offered on first launch) copies Orca's, T3 Code's, cmux's or herdr's repos and workspace goals in, read-only on their side; `--path DIR` adds the git repos under a folder (Rex, plain terminals). The first native listing runs it once by itself (not when `repos.json` already exists; a source that wasn't up is tried again later). While another app runs an agent in a worktree, Greenlight sees it (`scripts/external.py`) and keeps off that worktree: no dispatch, merge or delete under that agent.
-- The menubar app: macOS with Xcode or the Command Line Tools (`swiftc`). The backend runs on macOS and Linux (Windows requires WSL2).
+- The menubar app: macOS with Xcode 27 or the Command Line Tools 27 (`xcode-select --install`); older ones don't compile it. The backend runs on macOS and Linux (Windows requires WSL2).
 
 ## Quick start
+
+On a new Mac, install the tools first (Linux: the same ones from your package manager or their own sites):
+
+```bash
+xcode-select --install                               # git and swiftc
+brew install python tmux worktrunk gh glab           # gh for GitHub, glab for GitLab; then sign in: gh auth login, glab auth login
+```
+
+Then, with a coding agent installed and signed in:
 
 ```bash
 git clone https://github.com/cbarraford/greenlight ~/.claude/skills/greenlight   # Claude Code's personal-skill path
@@ -72,6 +81,11 @@ python3 scripts/greenlight.py report   # first scan: writes ~/.greenlight/report
 python3 scripts/auto.py install        # the scheduler (systemd user timer, or launchd on macOS; remove with `auto.py uninstall`)
 app/build.sh                           # optional: ~/Applications/Greenlight.app (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
 ```
+
+**Update** a checkout with `git pull` (and `app/build.sh` again for the app). **Uninstall**: `auto.py uninstall`, quit the app and delete it, then
+`launchctl bootout gui/$(id -u)/dev.greenlight.tmux` and delete `~/Library/LaunchAgents/dev.greenlight.tmux.plist` on a Mac. `tmux -L greenlight kill-server` ends
+every agent still running. Your repos and workspaces stay; settings and history are in `~/.greenlight`.
+**Linux without systemd** (some WSL2 setups, containers): `auto.py install` can't set the timer, so have cron run `auto.py tick` every minute.
 
 For Claude Code, Antigravity or Codex, [set up the harness on each agent host](#set-up-a-workspace-agent).
 You can also run `/greenlight` in Claude Code, or add a scheduled run with `auto.py add` (see `SKILL.md`). For a scheduled run
@@ -89,7 +103,7 @@ queue one the moment a local agent pane goes from working to done or waiting, or
 drain within seconds; without it, the minute timer drains the queue. Bursts within the debounce window run once, and each workspace has a cooldown. Forge CI and review events
 can queue micro-ticks too, through `webhooks.py serve`, a signed listener on 127.0.0.1 (see its docstring).
 
-Greenlight can run on another machine (a dev box that's always on): put the checkout there, and pick it in the app's **Settings › Hosts** (any `Host` in `~/.ssh/config`; **Test** checks it, then relaunch), or set `GREENLIGHT_HOST`. `scripts/sync.sh` copies a local checkout to that host.
+Greenlight can run on another machine (a dev box that's always on): put the checkout there, and pick it in the app's **Settings › Hosts** (any `Host` in `~/.ssh/config`; **Test** checks it, then relaunch; `ssh <host>` in a terminal must connect without asking for a password or a yes), or set `GREENLIGHT_HOST`. `scripts/sync.sh` copies a local checkout to that host.
 When a remote host is selected, Greenlight Center combines its workspaces with those on the local Mac, regardless of which host runs Chief or each repo. The Basement also lists workspaces from both machines; its other SSH hosts are shell destinations.
 Chief's board lists the workspaces on other hosts that run greenlight too: `config.json` `peers` names them (ssh host aliases, e.g. `["buildbox"]`; when Chief runs on the Mac, the app adds the selected host). `scripts/peers.py` lists their boards over ssh (cached 2 minutes; one that doesn't answer shows as unreachable) and runs an allowlisted greenlight command on one (`peers.py run <host> -- greenlight.py ade worktree rm --worktree id:<id>`), and a "no workspace" error for one names the host it lives on.
 

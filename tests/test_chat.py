@@ -5252,6 +5252,27 @@ def test_chat_same_login_model_cap_emits_one_fallback(gl_home, monkeypatch):
     assert events[0]["e"] == "fallback" and events[0]["model"] == "sonnet"
 
 
+def test_both_failures_are_named_when_the_fallback_fails_too(gl_home, monkeypatch):
+    from types import SimpleNamespace
+
+    def attempt(engine, *_):
+        said = {"claude": "Not logged in · Please run /login", "codex": "Not logged in. Run codex login"}[engine]
+        norm = SimpleNamespace(images=[], denials=[], shells=[], running=[], plan_keys=None, text="", error=None,
+                               pending_done={"text": said} if engine == "claude" else None)
+        return SimpleNamespace(engine=engine, norm=norm, err="model failed" if engine == "claude" else said, missing_bin=False, unusable=False)
+
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setattr(chat, "_run_chat_attempt", attempt)
+    monkeypatch.setattr(chat, "emit", lambda **e: None)
+    request = SimpleNamespace(reservation=None)
+    both = chat._run_chat_candidates([("claude", "opus", None), ("codex", None, None)], False, request)
+    assert both.err == "claude: Not logged in · Please run /login\n\ncodex: Not logged in. Run codex login"
+    reversed_both = chat._run_chat_candidates([("codex", None, None), ("claude", "opus", None)], False, request)
+    assert reversed_both.norm.pending_done["text"] == "codex: Not logged in. Run codex login\n\nclaude: Not logged in · Please run /login"
+    alone = chat._run_chat_candidates([("claude", "opus", None)], False, request)
+    assert alone.norm.pending_done["text"] == "Not logged in · Please run /login"
+
+
 def test_approval_requires_issuing_login_even_without_session(gl_home, monkeypatch):
     import greenlight
 

@@ -311,11 +311,13 @@ final class AppSettings: ObservableObject {
     func testHost(executor: RemoteExecutor = defaultExecutor) {
         let h = runHost, code = runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode
         hostCheck = "Checking \(h)…"
-        executor.run("\(pythonPath(on: h))command -v python3 >/dev/null || { echo nopy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
+        let path = pythonPath(on: h)  // covers one command, so each python3 needs its own
+        executor.run("\(path)command -v python3 >/dev/null || { echo nopy; exit 3; }; \(path)python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || { echo oldpy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
             let out = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? ""
             let rc = result.exitCode
             self?.hostCheck = out == "ok" ? "✓ \(h) is ready: greenlight is at \(code)." : out == "nopy" ? "✗ \(h) has no python3."
-                : rc == 255 || rc == -1 ? "✗ Can't reach \(h) over ssh (BatchMode: it needs key auth)." : "✗ \(h) has no \(code)/scripts/greenlight.py. \(bundledBackend == nil ? "Clone the repo there." : "Relaunch, and Greenlight offers to install it.")"
+                : out == "oldpy" ? "✗ \(h)’s python3 is older than 3.12, which Greenlight needs."
+                : rc == 255 || rc == -1 ? "✗ Can't reach \(h). Run “ssh \(h)” in a terminal: it has to connect without asking anything, a password or a yes." : "✗ \(h) has no \(code)/scripts/greenlight.py. \(bundledBackend == nil ? "Clone the repo there." : "Relaunch, and Greenlight offers to install it.")"
         }
     }
     func relaunch() {
