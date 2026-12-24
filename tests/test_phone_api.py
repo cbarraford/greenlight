@@ -567,3 +567,34 @@ def test_away_hours_and_push_tokens_through_the_server(srv, home):
     assert call(srv, "POST", "/v1/device/push", push, token).code == 200
     assert call(srv, "POST", "/v1/device/push", push | {"token": "no"}, token).code == 400
     assert json.loads((home / "phone.json").read_text())["devices"][0]["push"] == push | {"told": []}
+
+
+def test_the_push_loop_outlives_a_failure_and_notes_each_kind_once(home, monkeypatch):
+    fails, noted = [ValueError("a"), ValueError("b"), OSError(), None, OSError()], []
+    s = phone_api.Server(0)
+
+    def tick(_devices):
+        if not fails:
+            s.stopped.set()
+        elif e := fails.pop(0):
+            raise e
+    monkeypatch.setattr(phone_api, "PUSH_SECS", 0.001)
+    monkeypatch.setattr(phone_api.phone_push, "tick", tick)
+    monkeypatch.setattr(phone_api.diag, "event", lambda kind, **f: noted.append((kind, f["op"], f["err"])))
+    phone_api._push(s)
+    s.server_close()
+    assert noted == [("phone", "push", "ValueError"), ("phone", "push", "OSError"), ("phone", "push", "OSError")]
+
+
+def test_check_and_push_say_what_the_key_needs(home, capsys):
+    def key(push):
+        (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "push": push}}))
+    assert phone_api.check()["push"].startswith("off: no push key") and phone_api.main(["push"]) == 2
+    key({"key": "/nowhere", "key_id": "KEY1234567", "team_id": "TEAM123456"})
+    assert "no file at /nowhere" in phone_api.check()["push"]
+    capsys.readouterr()
+    assert phone_api.main(["push"]) == 2 and "no file at /nowhere" in capsys.readouterr().err
+    (home / "k.p8").touch(0o600)
+    key({"key": str(home / "k.p8"), "key_id": "KEY1234567", "team_id": "TEAM123456"})
+    assert phone_api.check()["push"] == "on"
+    assert phone_api.main(["push"]) == 1 and "No phones are paired" in capsys.readouterr().out

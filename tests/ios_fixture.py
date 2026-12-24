@@ -141,7 +141,7 @@ class Control:
             if f.name == OWNED_MARKER:
                 continue
             shutil.rmtree(f) if f.is_dir() else f.unlink()
-        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}}), encoding="utf-8")
+        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}, "away": {"enabled": False}}), encoding="utf-8")
         self.start()
         return self.code()
 

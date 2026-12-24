@@ -25,9 +25,20 @@ struct Glance: Hashable {
                 glance.asOf = glance.asOf ?? at
             }
         }
-        if !known.isEmpty { glance.count = known.values.reduce(0) { $0 + $1.count } }
-        glance.about = known.values.filter { $0.count > 0 }.min { $0.asked < $1.asked }?.about
+        glance.add(known)
         return (glance, known)
+    }
+
+    /// The pairings can't be read, as before the first unlock: that isn't having none. What was known, as of then.
+    static func unread(was: [String: Known]) -> Glance {
+        var glance = Glance(asOf: was.values.map(\.at).min())
+        glance.add(was)
+        return glance
+    }
+
+    private mutating func add(_ known: [String: Known]) {
+        if !known.isEmpty { count = known.values.reduce(0) { $0 + $1.count } }
+        about = known.values.filter { $0.count > 0 }.min { $0.asked < $1.asked }?.about
     }
 
     var words: String {

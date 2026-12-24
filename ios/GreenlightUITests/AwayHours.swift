@@ -25,6 +25,13 @@ import XCTest
         try until("off, the last of three quick taps") { try host("away")["enabled"] as? Bool == false }
         on.switches.firstMatch.tap()
         try until("and on") { try host("away")["enabled"] as? Bool == true }
+        on.switches.firstMatch.tap()  // and gone from the screen before the save starts
+        app.navigationBars.buttons.firstMatch.tap()
+        try until("off, though the screen was left at once") { try host("away")["enabled"] as? Bool == false }
+        app.buttons["Hosts"].tap()
+        see(on)
+        on.switches.firstMatch.tap()
+        try until("and on once more") { try host("away")["enabled"] as? Bool == true }
         try host("stop")
         on.switches.firstMatch.tap()
         wait(note: "isn't saved")

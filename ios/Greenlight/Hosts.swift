@@ -85,6 +85,11 @@ private struct AwayHours: View {
             if failed { Note(words: "No host could be reached, so this isn't saved.") }
         }
         .card()
+        .onDisappear {  // left before the pause below was over
+            guard hours != base else { return }
+            let new = hours
+            Task { if !(await store.setAway(new)) { store.hostNotice = "No host could be reached, so your away hours weren't saved." } }
+        }
         .onChange(of: store.away) { _, now in
             guard let now, hours == base, !saving else { return }  // an edit made here is still to be sent, or on its way
             (hours, base, failed) = (now, now, false)

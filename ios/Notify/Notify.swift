@@ -1,30 +1,34 @@
+import os
 @preconcurrency import UserNotifications
 import WidgetKit
 
 /// Runs when a push arrives, before it shows: fetches the question from its host and puts it on the notification.
 final class Notify: UNNotificationServiceExtension {
-    nonisolated(unsafe) private var show: ((UNNotificationContent) -> Void)?
-    nonisolated(unsafe) private var content: UNMutableNotificationContent?
+    private let show = OSAllocatedUnfairLock<((UNNotificationContent) -> Void)?>(uncheckedState: nil)
+    nonisolated(unsafe) private var came: UNNotificationContent?
     nonisolated(unsafe) private var work: Task<Void, Never>?
 
     override func didReceive(_ request: UNNotificationRequest, withContentHandler show: @escaping (UNNotificationContent) -> Void) {
-        guard let c = request.content.mutableCopy() as? UNMutableNotificationContent else { return show(request.content) }
-        (self.show, content) = (show, c)
+        self.show.withLockUnchecked { $0 = show }
+        came = request.content
+        guard let c = request.content.mutableCopy() as? UNMutableNotificationContent, case .success(let hosts) = Vault().load() else { return finish(request.content) }
         nonisolated(unsafe) let me = self
         work = Task {
-            await Alerts.fill(c, hosts: (try? Vault().load().get()) ?? [])
+            await Alerts.fill(c, hosts: hosts)
             WidgetCenter.shared.reloadAllTimelines()
-            me.finish()
+            me.finish(c)
         }
     }
 
+    /// Shows the push as it came: `work` may still be writing to its own copy.
     override func serviceExtensionTimeWillExpire() {
         work?.cancel()
-        finish()
+        if let came { finish(came) }
     }
 
-    private func finish() {
-        if let content { show?(content) }
-        show = nil
+    /// Once, whichever of the two is first.
+    private func finish(_ content: UNNotificationContent) {
+        let show = show.withLockUnchecked { s in defer { s = nil }; return s }
+        show?(content)
     }
 }

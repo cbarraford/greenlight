@@ -10,9 +10,11 @@ enum Alerts {
     /// What a notification is about: the host that sent it, by this phone's id there, and the question as it was shown.
     struct About: Sendable {
         let device: String, id: String?, question: Question?
+        let several: Set<String>  // the questions of a push about more than one
         init(_ info: [AnyHashable: Any]) {
             device = info["host"] as? String ?? ""
             id = info["question"] as? String
+            several = Set(info["questions"] as? [String] ?? [])
             question = (info["ask"] as? String).flatMap { try? JSONDecoder().decode(Question.self, from: Data($0.utf8)) }
         }
     }
@@ -24,7 +26,8 @@ enum Alerts {
         guard let (host, found) = lists.first(where: { $0.host.device == about.device }), let open = found else { return }
         if hosts.count > 1 { c.subtitle = host.name }
         guard let id = about.id else {
-            if !open.isEmpty { (c.title, c.body) = (Question.count(open.count), open.prefix(2).map(\.question).joined(separator: "\n")) }
+            let left = open.filter { about.several.contains($0.id) }
+            if left.isEmpty { (c.title, c.body, c.sound) = ("Already settled", "These questions were answered while the notification was on its way.", nil) } else { show(left, in: c) }
             return
         }
         guard let q = open.first(where: { $0.id == id }) else {
@@ -32,6 +35,11 @@ enum Alerts {
             return
         }
         await show(q, in: c)
+    }
+
+    private static func show(_ several: [Question], in c: UNMutableNotificationContent) {
+        (c.title, c.body) = (Question.count(several.count), several.prefix(2).map(\.question).joined(separator: "\n"))
+        c.userInfo["questions"] = several.map(\.id)
     }
 
     static func show(_ q: Question, in c: UNMutableNotificationContent) async {
@@ -70,15 +78,31 @@ enum Alerts {
         try? await center.add(UNNotificationRequest(identifier: "not sent \(about.device) \(about.id ?? "")", content: c, trigger: nil))
     }
 
-    /// Takes down what's settled, or from a host no longer `paired`. `open`: the ids still open on each host that answered, by this phone's id there.
-    static func clear(open: [String: Set<String>], closed: Set<String> = [], paired: Set<String>) async {
-        func settled(_ r: UNNotificationRequest) -> Bool {
-            let a = About(r.content.userInfo)
-            guard paired.contains(a.device) else { return true }
-            guard let id = a.id else { return open[a.device]?.isEmpty ?? false }
-            return closed.contains(id) || !(open[a.device]?.contains(id) ?? true)
+    /// Whether nothing a notification is about needs you any more, or its host is no longer `paired`.
+    static func settled(_ a: About, open: [String: [Question]], closed: Set<String>, paired: Set<String>) -> Bool {
+        guard paired.contains(a.device) else { return true }
+        let ids = a.id.map { [$0] } ?? a.several
+        return ids.subtracting(closed).isDisjoint(with: open[a.device].map { Set($0.map(\.id)) } ?? ids)
+    }
+
+    /// A notification about several questions, now that some are settled: the ones left, without a sound. nil: it's right as it is.
+    static func trimmed(_ was: UNNotificationContent, open: [String: [Question]]) -> UNNotificationContent? {
+        let about = About(was.userInfo)
+        guard about.id == nil, let left = open[about.device]?.filter({ about.several.contains($0.id) }), !left.isEmpty, left.count < about.several.count,
+              let c = was.mutableCopy() as? UNMutableNotificationContent else { return nil }
+        show(left, in: c)
+        (c.sound, c.interruptionLevel) = (nil, .passive)
+        return c
+    }
+
+    /// Takes down what's settled. `open`: the questions still open on each host that answered, by this phone's id there.
+    static func clear(open: [String: [Question]], closed: Set<String> = [], paired: Set<String>) async {
+        func settled(_ r: UNNotificationRequest) -> Bool { Self.settled(About(r.content.userInfo), open: open, closed: closed, paired: paired) }
+        let shown = await center.deliveredNotifications().map(\.request)
+        center.removeDeliveredNotifications(withIdentifiers: shown.filter(settled).map(\.identifier))
+        for r in shown where !settled(r) {
+            if let c = trimmed(r.content, open: open) { try? await center.add(UNNotificationRequest(identifier: r.identifier, content: c, trigger: nil)) }
         }
-        center.removeDeliveredNotifications(withIdentifiers: await center.deliveredNotifications().map(\.request).filter(settled).map(\.identifier))
         center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter(settled).map(\.identifier))
     }
 }

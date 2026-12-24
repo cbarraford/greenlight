@@ -27,6 +27,8 @@ APPLE = {False: "https://api.push.apple.com", True: "https://api.sandbox.push.ap
 JWT_SECS = 40 * 60  # Apple takes one between 20 and 60 minutes old
 RETRY_SECS = 60
 EXPIRES_SECS = 12 * 3600
+MAX_IDS = 50  # in one push: Apple takes 4 KB
+FRESH_SECS = 15  # a question newer than this may have come after the phone last asked for the list
 GONE = {"Unregistered", "BadDeviceToken", "DeviceTokenNotForTopic", "ExpiredToken"}  # this phone's push token is no good: it sends a new one when it opens
 _jwt: tuple[str, float, str] = ("", 0.0, "")  # (settings it was made from, when, token)
 _quiet_until = 0.0
@@ -63,7 +65,7 @@ def _raw_signature(der: bytes) -> bytes:
     """openssl's DER SEQUENCE of two INTEGERs as the 64 bytes JWT wants."""
     out, at = b"", 2
     for _ in range(2):
-        n = der[at + 1]
+        n = der[at + 1] if at + 1 < len(der) else 0
         out += der[at + 2:at + 2 + n].lstrip(b"\0").rjust(32, b"\0")
         at += 2 + n
     if len(out) != 64 or at != len(der):
@@ -104,7 +106,7 @@ def send(cfg: dict[str, str], to: dict[str, Any], payload: dict[str, Any], colla
     now = time.time() if now is None else now
     silent = "alert" not in payload["aps"]
     code, text = _curl(f"{APPLE[to['sandbox']]}/3/device/{to['token']}", {
-        "authorization": f"bearer {token(cfg)}", "apns-topic": to["topic"], "apns-push-type": "background" if silent else "alert",
+        "authorization": f"bearer {token(cfg, now)}", "apns-topic": to["topic"], "apns-push-type": "background" if silent else "alert",
         "apns-priority": "5" if silent else "10", "apns-expiration": str(int(now) + EXPIRES_SECS), "apns-collapse-id": collapse[:64],
         "content-type": "application/json"}, json.dumps(payload, separators=(",", ":")))
     if code == 200:
@@ -127,7 +129,7 @@ def payload(device: str, ids: list[str]) -> dict[str, Any]:
     """`host`: this phone's own id here, so it knows which of its hosts is asking. Never a word of the question."""
     body = "Something needs your answer." if len(ids) == 1 else f"{len(ids)} things need your answer."
     return {"aps": {"alert": {"title": "Greenlight", "body": body}, "sound": "default", "mutable-content": 1, "category": "question", "thread-id": "questions"},
-            "host": device, **({"question": ids[0]} if len(ids) == 1 else {})}
+            "host": device, **({"question": ids[0]} if len(ids) == 1 else {"questions": ids[:MAX_IDS]})}
 
 
 def tick(devices: Any, now: float | None = None) -> None:
@@ -144,14 +146,14 @@ def tick(devices: Any, now: float | None = None) -> None:
     due = [i for i, r in recs.items() if blocking(r) and not away.holds(decisions.slug(r.get("kind") or ""), now, hours)]
     for d in phones:
         told = d["push"].get("told") or []
-        new, closed = [i for i in due if i not in told], [i for i in told if i not in recs]
+        new, closed = [i for i in due if i not in told], [i for i in told if i not in recs][:MAX_IDS]  # the rest at the next tick
         if not new and not closed:
             continue
         with diag.span("phone", op="push", outcome="new" if new else "closed", name_h=diag.h(d["id"])) as sp:
             try:
                 if closed:
-                    send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed[-50:]}, "closed", now)
-                    _note(devices, d, told := [i for i in told if i in recs])
+                    send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed}, f"closed {closed[0]}", now)
+                    _note(devices, d, told := [i for i in told if i not in closed])
                 if new:
                     send(cfg, d["push"], payload(d["id"], new), new[0] if len(new) == 1 else "several", now)
                     _note(devices, d, told + new)
@@ -175,7 +177,8 @@ def _note(devices: Any, phone: dict[str, Any], told: list[str] | None) -> None:
 
 
 def register(devices: Any, device: str, doc: dict[str, Any]) -> bool:
-    """Keep a phone's push token; an empty one stops pushes to it. False: it isn't one. What's open now is on its screen already."""
+    """Keep a phone's push token; an empty one stops pushes to it. False: it isn't one. What's open now is on its screen already,
+    but for what was asked a moment ago."""
     tok, topic, sandbox = doc.get("token"), doc.get("topic"), doc.get("sandbox")
     if tok != "" and not (isinstance(tok, str) and re.fullmatch(r"[0-9a-f]{32,200}", tok) and isinstance(topic, str)
                           and re.fullmatch(r"[A-Za-z0-9.-]{1,155}", topic) and isinstance(sandbox, bool)):
@@ -186,7 +189,7 @@ def register(devices: Any, device: str, doc: dict[str, Any]) -> bool:
                 continue
             was = d.pop("push", None) or {}
             if tok:
-                told = was["told"] if was.get("token") == tok else [q["id"] for q in phone_answers.questions()]
+                told = was["told"] if was.get("token") == tok else [q["id"] for q in phone_answers.questions() if q["asked"] < time.time() - FRESH_SECS]
                 d["push"] = {"token": tok, "topic": topic, "sandbox": sandbox, "told": told}
     return True
 

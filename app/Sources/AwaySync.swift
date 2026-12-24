@@ -14,6 +14,12 @@ struct SharedAway: Codable, Equatable {
     }
     var hours: AwayHours { AwayHours(enabled: enabled, startMinutes: AwayHours.clampMinutes(start), endMinutes: AwayHours.clampMinutes(end), interruptKinds: AwayHours.normalizeKinds(interrupt)) }
 
+    /// A host took `sent`, at an earlier time when this Mac's clock runs ahead. Go by that one, or a later edit on the phone would lose to it.
+    static func kept(_ kept: SharedAway, sent: SharedAway, _ defaults: UserDefaults = ud) {
+        guard kept.at < sent.at, kept.hours == sent.hours, saved(defaults) == sent else { return }
+        kept.save(defaults)
+    }
+
     /// This Mac's hours: as last shared, or a new edit made `now`. Never shared before: 1, older than any edit and newer than a host nobody set.
     static func mine(_ a: AwayHours, saved: SharedAway?, now: Double) -> SharedAway {
         guard let s = saved else { return SharedAway(a, at: 1) }
@@ -43,7 +49,8 @@ extension Core {
     }
 
     func meetAway(_ theirs: SharedAway, from h: String) {
-        let mine = SharedAway.saved() ?? SharedAway.mine(settings.awayHoursConfig, saved: nil, now: 0)
+        shareAway()  // an edit made here in the last second isn't shared yet, and `theirs` mustn't undo it
+        guard let mine = SharedAway.saved() else { return }
         guard theirs.at > mine.at else {
             if mine.at > theirs.at { sendAway(mine, to: h) }
             return
@@ -59,6 +66,8 @@ extension Core {
 
     private func sendAway(_ a: SharedAway, to h: String) {
         guard !unittest && !uitest, let d = try? JSONEncoder().encode(a) else { return }
-        executor.run("\(pyCmd(on: h))/away.py set \(shellQuote(String(decoding: d, as: UTF8.self)))", on: h) { _ in }  // missed: the next syncAway sends it
+        executor.run("\(pyCmd(on: h))/away.py set \(shellQuote(String(decoding: d, as: UTF8.self)))", on: h) { r in  // missed: the next syncAway sends it
+            if r.succeeded, let kept = r.decode(SharedAway.self) { SharedAway.kept(kept, sent: a) }
+        }
     }
 }

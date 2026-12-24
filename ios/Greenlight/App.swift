@@ -60,12 +60,12 @@ struct Root: View {
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .task(id: "\(phase) \(store.hosts.count)") {
+        .task(id: "\(phase) \(store.reached)") {  // again for a host just paired, or back after it couldn't be told
             guard phase == .active else { return }
             await push.register()
             await store.syncAway()
         }
-        .onChange(of: store.asked.map(\.id) + (store.loading ? ["loading"] : [])) { Task { await push.tidy() } }
+        .onChange(of: store.shown) { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }
             (path, store.opened) = ([.answer(id)], nil)

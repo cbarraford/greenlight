@@ -5,7 +5,6 @@ import WidgetKit
 /// The app's side of notifications: asks to send them, tells each host where to, and answers from their buttons.
 @MainActor final class Push: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     static var on = true  // off in UI tests that aren't about notifications
-    private var token: String?
     private var store: Store { GreenlightApp.store }
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -26,10 +25,6 @@ import WidgetKit
 
     func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken data: Data) {
         Task { await tell(data.map { String(format: "%02x", $0) }.joined()) }
-    }
-
-    func application(_: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
-        store.muted = true
     }
 
     private func tell(_ token: String) async {
@@ -54,8 +49,8 @@ import WidgetKit
         // started by a push before the iPhone's first unlock, it can't read its pairings yet: that isn't having none
         guard Push.on, !store.hosts.isEmpty || UIApplication.shared.isProtectedDataAvailable else { return }
         let known = store.hosts.filter { $0.trouble == nil && $0.updated != nil }
-        await Alerts.clear(open: Dictionary(known.map { ($0.host.device, Set($0.questions.map(\.id))) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)))
-        if !store.loading { try? await UNUserNotificationCenter.current().setBadgeCount(store.asked.count) }
+        await Alerts.clear(open: Dictionary(known.map { ($0.host.device, $0.questions) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)))
+        if let n = store.count { try? await UNUserNotificationCenter.current().setBadgeCount(n) }
         WidgetCenter.shared.reloadAllTimelines()
     }
 
@@ -117,15 +112,20 @@ import WidgetKit
 
     private func act(_ action: String, _ about: Alerts.About) async {
         guard let host = store.hosts.first(where: { $0.host.device == about.device })?.host else { return }
-        if action == Alerts.remind { return await Alerts.remindLater(about) }
+        if action == Alerts.remind { return await Alerts.remindLater(about, after: GreenlightApp.argument("remind").flatMap(TimeInterval.init) ?? 3600) }
         guard action.hasPrefix(Alerts.answer), let q = about.question else {
             await store.refresh()
             store.opened = about.id.map { Store.Asked.id(host, $0) }
             return
         }
         let a = Store.Asked(host: host, q: q)
+        if !store.asked.contains(where: { $0.id == a.id }) { await store.refresh(host) }  // it came while the app was closed or asleep
         let settled = await store.answer(a, String(action.dropFirst(Alerts.answer.count)))
-        if !settled { await Alerts.notSent(about, why: store.notes[a.id] ?? "Open Greenlight and answer it there.") }
-        await tidy()
+        if !settled {
+            let down = store.hosts.contains { $0.host == host && $0.trouble != nil }
+            await Alerts.notSent(about, why: store.notes[a.id] ?? (down ? "\(host.name) couldn't be reached. Open Greenlight and answer it there." : "Open Greenlight and answer it there."))
+        }
+        await store.refresh()  // what the app last knew may be hours old, and `tidy` goes by it
+        await tidy(closed: settled ? [q.id] : [])
     }
 }

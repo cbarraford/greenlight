@@ -74,6 +74,12 @@ import Observation
     /// Every open question, the longest-waiting first.
     var asked: [Asked] { hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.sorted { $0.q.asked < $1.q.asked } }
     var loading: Bool { hosts.contains { $0.updated == nil && $0.trouble == nil } }
+    /// The hosts that answered last time, by this phone's id there.
+    var reached: [String] { hosts.filter { $0.updated != nil && $0.trouble == nil }.map(\.host.device) }
+    /// What the notifications, the badge and the widget go by.
+    var shown: [[String]] { [asked.map(\.id), hosts.map(\.host.device), reached] }
+    /// How many answers are needed, or nil while a host that was never reached could have more.
+    var count: Int? { hosts.allSatisfy { $0.updated != nil || $0.trouble == .unpaired } ? asked.count : nil }
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
     func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix(Asked.id($0.host, "")) } }
 
@@ -138,10 +144,11 @@ import Observation
         }
     }
 
-    func refresh() async {
+    /// Every host's questions, or only `one`'s.
+    func refresh(_ one: Host? = nil) async {
         if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
         await withTaskGroup { group in
-            for id in hosts.map(\.id) { group.addTask { _ = await self.refreshHost(id) } }
+            for id in hosts.map(\.id) where one == nil || one?.id == id { group.addTask { _ = await self.refreshHost(id) } }
         }
     }
 
@@ -207,6 +214,7 @@ import Observation
             if hostState.trouble == .unpaired { return false }
             guard let now = asked.first(where: { $0.id == a.id && $0.host == a.host }) else {
                 staleSeen[a.id] = nil
+                guard hostState.updated != nil, hostState.trouble == nil else { return false }  // not in the list because there is none yet
                 done = Notice(words: "That was already settled.")
                 return true
             }
@@ -269,7 +277,7 @@ import Observation
         let all = await each { h in try? await API.away(h) }
         guard var newest = all.compactMap(\.1).max(by: { $0.at < $1.at }) else { return }
         if let away, away.at > newest.at { newest = away }  // saved while the hosts were being asked
-        if newest.at > 0, newest.tz != TimeZone.current.identifier { (newest.tz, newest.at) = (TimeZone.current.identifier, Date.now.timeIntervalSince1970) }
+        if newest.at > 0, newest.tz != TimeZone.current.identifier { (newest.tz, newest.at) = (TimeZone.current.identifier, newest.at + 0.001) }  // not now: a real edit on a host that's away is later
         away = newest
         for (h, theirs) in all where newest.at > 0 && theirs != nil && theirs != newest { _ = try? await API.setAway(h, newest) }
     }
