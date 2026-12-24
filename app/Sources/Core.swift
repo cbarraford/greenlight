@@ -762,7 +762,7 @@ final class Core: ObservableObject {
         switch a {
         case .open: openPage(name)
         case .basement:
-            guard let path = p["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") else { return }
+            guard let path = p["path"] as? String, isValidPosixPath(path) else { return }
             openBasement(path)
         case .attach: dockWorkspace(name)
         }

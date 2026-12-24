@@ -314,14 +314,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.popoverShown = { [weak self] in NSApp.isActive && self?.chatShown == true }
         greenlight.popChat = { [weak self] in self?.popChat(out: $0) }
         greenlight.openPage = { [weak self] name in  // as the page's own openPage message
-            guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard let self, isValidWorkspaceName(name) else { return }
             self.greenlight.inboxOpen = false
             self.web(showing: "hex").dashboardJS.openPage(name)
             if let w = self.viewWindows["hex"] { self.presentWindow(w, activate: false) } else { self.show() }
         }
         greenlight.openBasement = { [weak self] path in self?.toWorkspace(path, from: self?.window) }
         greenlight.dockWorkspace = { [weak self] name in  // the stage's attach link (#14): the dashboard docks it, and tells the chat
-            guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard let self, isValidWorkspaceName(name) else { return }
             self.web(showing: "hex").dashboardJS.dock(name)
         }
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
@@ -1826,11 +1826,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// The projects ([{id, name, repos, dirs, dir?}]) from Settings › Projects: checked, saved, sent to every terminal window.
     @discardableResult
     func saveProjects(_ any: Any?) -> Bool {
-        let dir = #"^/[\w./@+-]{1,300}$"#
         guard let list = any as? [[String: Any]], list.count <= 100, list.allSatisfy({ p in
             (p["id"] as? String)?.range(of: #"^p\w{1,40}$"#, options: .regularExpression) != nil && (p["name"] as? String)?.count ?? 0 <= 80
-            && (p["repos"] as? [String])?.count ?? 999 <= 500 && ((p["dirs"] as? [String]).map { $0.count <= 100 && $0.allSatisfy { $0.range(of: dir, options: .regularExpression) != nil && !$0.contains("..") } } ?? false)
-            && (p["dir"] == nil || (p["dir"] as? String).map { $0.range(of: dir, options: .regularExpression) != nil && !$0.contains("..") } ?? false)  // the default folder
+            && (p["repos"] as? [String])?.count ?? 999 <= 500 && ((p["dirs"] as? [String]).map { $0.count <= 100 && $0.allSatisfy(isValidPosixPath) } ?? false)
+            && (p["dir"] == nil || (p["dir"] as? String).map(isValidPosixPath) ?? false)  // the default folder
         }), JSONSerialization.isValidJSONObject(list), let d = try? JSONSerialization.data(withJSONObject: list) else { return false }
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         try? d.write(to: projectsFile, options: .atomic)

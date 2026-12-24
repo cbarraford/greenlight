@@ -1000,12 +1000,17 @@ test("card actions: errors keep their end, join, and time out at 5s; a late repl
   assert.equal(await page.textContent("#main .empty h2"), "Working on it", "the last workspace mid-action reads as a filter hiding everything");
   assert.equal(await page.$("#main .empty button"), null);
   // a path the app refuses without a reply: nothing hides, the toast says why
-  await page.evaluate(s => { delete ui.acting["plan-a"]; s.pucks[0].path = "/w/My Projects/a"; window.mc.update({...s, ts: Math.floor(Date.now() / 1000)});
+  await page.evaluate(s => { delete ui.acting["plan-a"]; s.pucks[0].path = "/w/My;Projects/a"; window.mc.update({...s, ts: Math.floor(Date.now() / 1000)});
     document.body.append(hoverCard(puckOf("plan-a"))) }, snap);
   await page.click("#hcard .mg .go");
   assert.deepEqual(await page.evaluate(() => Object.keys(ui.acting)), []);
-  assert.equal((await posts(page, "signoff")).filter(m => m.path.includes(" ")).length, 0);
+  assert.equal((await posts(page, "signoff")).filter(m => m.path.includes(";")).length, 0);
   assert.equal(await page.textContent(".toast.bad .tmsg b"), "Deploy didn't finish");
+  // a folder with spaces is fine
+  await page.evaluate(s => { s.pucks[0].path = "/w/My Projects/a"; window.mc.update({...s, ts: Math.floor(Date.now() / 1000)});
+    document.body.append(hoverCard(puckOf("plan-a"))) }, snap);
+  await page.click("#hcard .mg .go");
+  assert.equal((await posts(page, "signoff")).pop().path, "/w/My Projects/a");
 });
 
 // The open card's Next step label. Missing: say whose card is open (or that none is) rather than wait out a bare 30 s timeout (#453).
@@ -7681,7 +7686,7 @@ test("Agents view: copy session ID and launch new terminal window connected to t
   // All output (#aout): focus stays inside modal if session controls vanish on refresh, and error toast paints above #aout
   const spacedPuck = {
     ...puck("spaced", "Spaced path", "done"),
-    path: "/w/my folder",
+    path: "/w/my$folder",
     state: "quiet",
     agent: {...puck("spaced", "Spaced path", "done").agent, type: "claude", state: "done",  // idle: a working one's Connect waits (#432)
       session_id: sidCl, session_harness: "claude"},
@@ -7690,7 +7695,10 @@ test("Agents view: copy session ID and launch new terminal window connected to t
   const beforeBadConn = await page.evaluate(() => window.__posts.filter(m => m.cmd === "connectSession").length);
   await page.click("#aout-strip button.aconn");
   assert.equal(await page.evaluate(() => window.__posts.filter(m => m.cmd === "connectSession").length), beforeBadConn);
-  assert.match(await page.textContent(".toast"), /spaces or unusual characters/i);
+  assert.match(await page.textContent(".toast"), /unusual characters/i);
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [{...spacedPuck, path: "/w/my folder"}]});  // a space is fine
+  await page.click("#aout-strip button.aconn");
+  assert.equal(await page.evaluate(() => window.__posts.filter(m => m.cmd === "connectSession").pop().path), "/w/my folder");
   assert.ok(Number(await page.evaluate(() => getComputedStyle(document.querySelector(".toast")).zIndex)) > Number(await page.evaluate(() => getComputedStyle(document.getElementById("aout")).zIndex)));
   await page.focus("#aout-strip button.asid");
   await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [{...spacedPuck, agent: {...spacedPuck.agent, session_id: null}}]});

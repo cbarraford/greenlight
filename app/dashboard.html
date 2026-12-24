@@ -2898,8 +2898,8 @@ function connectSession(p){
   const cur = p && ui.snap && arr(ui.snap.pucks).find(x => x.name === p.name && x.path === p.path && (x._runHost || "") === (p._runHost || "")),
     c = cur && connPlan(cur);
   if (!c || c.busy || typeof cur.path !== "string" || !cur.path) return (renderMain(), ui.out && outHead());  // gone or busy since: redraw it
-  if (!/^\/[\w./@+-]{1,300}$/.test(cur.path) || cur.path.includes(".."))
-    return note("Couldn't open terminal", "Greenlight can't open a terminal at this path (spaces or unusual characters).", true);
+  if (badTreePath(cur.path))
+    return note("Couldn't open terminal", "Greenlight can't open a terminal at this path (unusual characters).", true);
   if (c.live) return post({cmd: "basement", path: cur.path, resume: {session: c.live}});
   const s = c.s;
   post({cmd: "connectSession", path: cur.path, resume: {harness: s.harness, sessionId: s.id, ...(s.bin ? {bin: s.bin} : {}), ...(s.home ? {home: s.home} : {})}});
@@ -6050,7 +6050,7 @@ function renderPage(main){
    with dash.py tree feedback, which types them into its live pane, or starts one with them when it's idle. */
 const HOLD_RE = /(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])/i;  // greenlight.HOLD_RE: a merge hold in the goal
 const pageGoal = p => String(typeof p.goal_live === "string" ? p.goal_live : p.goal || "");
-const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d./@+-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
+const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d ./@+~(),-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
 // In-memory only. A display name can belong to two hosts, even with identical paths.
 const reviews = new Map(), sends = new Map(), removals = new Map();
 let reviewReq = Date.now(), visibleDiff = null;
@@ -6106,10 +6106,10 @@ function pageBar(p){
       p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
         : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
-        () => { if (badTreePath(p.path)) return note("Couldn't change the hold", "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+        () => { if (badTreePath(p.path)) return note("Couldn't change the hold", "Greenlight can't act on a workspace at this path (unusual characters).", true);
           pg.holding = true; post({cmd: "tree", op: "hold", path: p.path, text: held ? "off" : "on"}); render() }, pg.holding),
       h("button", {type:"button", id:"wp-del", class:"btn sm" + (pg.del ? " on" : ""), "aria-expanded": String(!!pg.del), title: "Delete the worktree (its branch stays)",
-        onclick: () => { if (pg.del) pg.del = null; else if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+        onclick: () => { if (pg.del) pg.del = null; else if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (unusual characters).", true);
           else { pg.del = {loading: true}; post({cmd: "tree", op: "info", path: p.path}) } render() }}, icon("trash", 13), "Delete")));
 }
 function cleanupSkipBox(p){
@@ -6123,14 +6123,14 @@ function cleanupSkipBox(p){
     h("div", {class:"wrow", style:"flex-shrink:0;gap:6px"},
       h("button", {type:"button", class:"btn sm", onclick: () => { pg.tab = "diff"; reviewFor(p).tab = "diff"; loadDiff(p); render() }}, icon("diff", 13), "Inspect diff"),
       h("button", {type:"button", class:"btn sm danger", onclick: () => {
-        if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+        if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (unusual characters).", true);
         pg.del = {loading: true}; post({cmd: "tree", op: "info", path: p.path}); render();
       }}, icon("trash", 13), "Discard & remove")));
 }
 function goalBox(p){
   const g = ui.page.goal, save = () => {
     if (g.saving) return;
-    if (badTreePath(p.path)) return note("Couldn't save the goal", "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+    if (badTreePath(p.path)) return note("Couldn't save the goal", "Greenlight can't act on a workspace at this path (unusual characters).", true);
     g.saving = true; post({cmd: "tree", op: "goal", path: p.path, text: g.draft.trim()}); render();
   };
   const cancel = () => { ui.page.goal = null; render() };
@@ -6184,7 +6184,7 @@ function loadDiff(p, mode = reviewFor(p).mode || localGet("gl.diff.compare") || 
   localSet("gl.diff.compare", mode);
   const bad = badTreePath(p.path), review = reviewFor(p), req = ++reviewReq;
   review.mode = mode;
-  ui.page.diff = {req, review, target, path: p.path, mode, loading: !bad, inst: null, err: bad ? "Greenlight can't read a workspace at this path (spaces or unusual characters)." : null};
+  ui.page.diff = {req, review, target, path: p.path, mode, loading: !bad, inst: null, err: bad ? "Greenlight can't read a workspace at this path (unusual characters)." : null};
   if (!bad) post({cmd: "tree", op: "diff", req, host: reviewHost(p), path: p.path, text: mode});
 }
 function diffHint(p, stale){
@@ -8885,8 +8885,8 @@ ui.skew = 0;  // this Mac's clock minus the host's (the snapshot's ts), so a rep
 const ACT_SETTLE = 180, ACT_LOST = 30 * 60e3;  // s after the reply (the scans keep failing: show what we have); ms with no reply (a sign-off may run 10 min, plus ssh)
 const hostNow = () => Date.now() / 1000 - ui.skew;
 function act(p, fail, msg){
-  if (msg && msg.path != null && (!/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d./@+-]{1,300}$/u.test(msg.path) || msg.path.includes("..")))  // the app refuses these paths without a reply (App.swift)
-    return note(fail, "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+  if (msg && msg.path != null && badTreePath(msg.path))
+    return note(fail, "Greenlight can't act on a workspace at this path (unusual characters).", true);
   hideCard(); ui.acting[p.name] = {fail, path: p.path, sig: p.sig, at: Date.now(), done: 0};
   if (msg) post(msg);
   render();
