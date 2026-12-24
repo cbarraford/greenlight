@@ -3249,7 +3249,7 @@ function wsMenu(e, ws, w, into){
     act(() => post({cmd:"url", url:wsInfo(ws)?.mr?.pipeline_url}))), "ci"));
   if (m.web_url) ft.append(tagK(btn("", [`Open ${m.ref || "MR"} `, IC.ext()], act(() => { const u = (wsInfo(ws) || w).mr?.web_url || m.web_url; post({cmd: "url", url: u}) })), "open"));
   const cp = tagK(btn("", [IC.copy(), "Copy ", I.chev(10)], () => { const cw = wsInfo(ws) || w, cm = cw.mr || {}, r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: cp}, [
-    cw.branch && ["Branch name", "", () => post({cmd: "copy", text: cw.branch})], ["Worktree path", "", () => post({cmd: "copy", text: ws})], cm.web_url && ["MR link", "", () => post({cmd: "copy", text: cm.web_url})]].filter(Boolean)) }), "copy");
+    cw.branch && ["Branch name", "", () => post({cmd: "copy", text: cw.branch})], ["Worktree path", "", () => post({cmd: "copy", text: ws})], cm.web_url && [forgeSay(cw, "MR link"), "", () => post({cmd: "copy", text: cm.web_url})]].filter(Boolean)) }), "copy");
   ft.append(cp, tagK(btn("", [I.x(12), `Close ${n}`], act(() => wsTabs(ws).forEach(closeTab)), !n && "No terminals open here"), "close"));
   if (!w.main) ft.append(tagK(btn("del", "Delete…", act(() => delWs(ws))), "del"));
   // the smart button: this MR's most urgent move (dash.py moves, in order); the others it also needs sit under it as "Also"
@@ -3346,6 +3346,9 @@ const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conf
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
 const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
 const needYou = n => n === 1 ? "needs you" : "need you";
+// GitHub calls it a PR, GitLab an MR: our own words, said the way the workspace's forge does. A list is GitHub's only when every row is; never pass it a title or a goal
+const onGithub = p => Array.isArray(p) ? p.length > 0 && p.every(onGithub) : (p?.forge || p?.mr?.forge || (String(p?.mr?.ref || "")[0] === "#" ? "github" : "")) === "github";
+const forgeSay = (p, text) => text && onGithub(p) ? String(text).replace(/\bMR\b/g, "PR").replace(/\bMerge request/g, "Pull request").replace(/\bmerge request/g, "pull request") : text;
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // lifecycle-shared:end
 // footer-fit:start
@@ -3365,9 +3368,9 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 }
 // footer-fit:end
 let stepsOpen = store("stepsOpen") === "1";
-const stepName = k => STEP_DONE[k] || k.replace(/_/g, " ").replace(/^./, m => m.toUpperCase());
+const stepName = (k, w) => forgeSay(w, STEP_DONE[k]) || k.replace(/_/g, " ").replace(/^./, m => m.toUpperCase());
 // the step it's on, in Center's words (STEP_NAMES, "Fix CI"); the card's checklist says what each one is once done
-const stepHere = w => w.state === "done" ? "Done" : w.step === "ci_green" && w.mr?.pipeline === "failed" ? "Fix CI" : STEP_NAMES[w.step] || stepName(w.step || "");
+const stepHere = w => w.state === "done" ? "Done" : w.step === "ci_green" && w.mr?.pipeline === "failed" ? "Fix CI" : forgeSay(w, STEP_NAMES[w.step]) || stepName(w.step || "");
 function lifeEls(w){
   const out = [];
   if (w.advice === null || w.advice) {  // "" or absent: not on you; null: no rule, the model writes it
@@ -3388,8 +3391,8 @@ function lifeEls(w){
     j === after + 1 && after >= 0 ? h("li", {class: "sep", "aria-hidden": "true"}, "After merge") : null,
     h("li", {class: j < i ? "ok" : j === i ? "cur" : null},
       h("span", {"aria-hidden": "true"}, j < i ? "✓" : j === i ? "●" : "○"),
-      h("span", null, h("span", {class: "vh"}, j < i ? "done: " : j === i ? "now: " : "ahead: "), stepName(k),
-        j === i && OWNER_SAY[w.owner] ? h("span", {class: "ow"}, h("span", {class: "vh"}, " · "), `on ${OWNER_SAY[w.owner]}`) : null)),
+      h("span", null, h("span", {class: "vh"}, j < i ? "done: " : j === i ? "now: " : "ahead: "), stepName(k, w),
+        j === i && OWNER_SAY[w.owner] ? h("span", {class: "ow"}, h("span", {class: "vh"}, " · "), `on ${forgeSay(w, OWNER_SAY[w.owner])}`) : null)),
   ]));
   list.hidden = !stepsOpen;
   const box = el("div", "life"); box.append(bar, list); out.push(box);
@@ -5312,7 +5315,7 @@ const kbd = (k, c = "") => k ? h("kbd", {class: c || null}, k) : null;
 const hay = (w, tab) => [
   ...(tab ? paneOf(tab).flatMap(p => [["Pane", (p.title || "").replace(SPIN, "")], ["Folder", p.cwd]]) : []),
   ...(w ? [["Project", projOf(w)?.name], ["Repo", w.project], ["Branch", w.branch], ["Goal", goalOf(w.path, w)], ["Status", w.why], ["State", badge(w)?.[0]], ["Agent", AGENT[w.agent]?.[1]], ["greenlight", w.puck], ["Path", w.path]] : []),
-  ...(m => m ? [["MR", m.ref && `${m.ref} ${m.ref.replace(/^\D+/, "")}`], ["MR", m.title], ["Target", m.target_branch], ["Milestone", m.milestone], ["Author", m.by?.name],
+  ...(m => m ? [[forgeSay(w, "MR"), m.ref && `${m.ref} ${m.ref.replace(/^\D+/, "")}`], [forgeSay(w, "MR"), m.title], ["Target", m.target_branch], ["Milestone", m.milestone], ["Author", m.by?.name],
     ["Assigned", (m.assignees || []).map(a => a.name).join(", ")], ["Labels", (m.labels || []).join(", ")], ["Failing", (w.moves || []).flatMap(x => x.jobs || []).join(", ")], ["Description", m.description]] : [])(w?.mr),
 ].filter(x => x[1]);
 const near = (s, i, n) => (i > 12 ? "…" : "") + s.slice(Math.max(0, i - 12), i + n + 28).replace(/\s+/g, " ");
@@ -5642,7 +5645,7 @@ function palDraw(){
   $("pscope").replaceChildren(...SCOPES.map(([k, label]) => { const b = el("button", "", label); b.type = "button"; b.tabIndex = -1; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", pal.scope === k);
     b.onmousedown = e => e.preventDefault(); b.onclick = () => { pal.scope = k; palRender() }; return b }));
   if (pal.act) setPftAct(pal.items[pal.sel]?.side);
-  else if (qs) $("pft").replaceChildren(h("span", null, kbd("↵", "amb"), "Jump"), h("span", null, kbd("⌥↵"), "Split right"), h("span", null, "Matches the name, then MR, title, branch, people…"), h("span", {class: "end"}, "Esc clears · Esc again closes"));
+  else if (qs) $("pft").replaceChildren(h("span", null, kbd("↵", "amb"), "Jump"), h("span", null, kbd("⌥↵"), "Split right"), h("span", null, forgeSay(trees.filter(w => w.forge), "Matches the name, then MR, title, branch, people…")), h("span", {class: "end"}, "Esc clears · Esc again closes"));
   else $("pft").replaceChildren(h("span", null, kbd("↵", "amb"), "Jump"), h("span", null, kbd("⌘↵"), "New set of tabs"), h("span", null, kbd("⌥↵"), "Split right"), h("span", null, kbd("⇥"), "Scope"), h("span", {class: "end"}, "Type ", kbd(">"), " for actions"));
   palPv(pal.items[pal.sel]);
 }
@@ -5658,7 +5661,7 @@ function palPv(it){
     const home = it.kind === "host", hh = hostOf(it.ws);
     if (it.tab) f("Workspace", wsName(it.ws));
     if (w) { if (it.tab) { f("Project", projOf(w)?.name || w.project); f("Branch", w.branch) }  // a workspace's row already says both
-      if (m?.ref) { f("MR", `${m.ref} · ${m.draft ? "draft" : m.state}`); f("Title", m.title); m.state === "opened" && CI[m.pipeline] && f("CI", CI[m.pipeline][2] + (jobs.length ? ": " + jobs.join(", ") : ""), "k-" + CI[m.pipeline][0]) } }
+      if (m?.ref) { f(forgeSay(w, "MR"), `${m.ref} · ${m.draft ? "draft" : m.state}`); f("Title", m.title); m.state === "opened" && CI[m.pipeline] && f("CI", CI[m.pipeline][2] + (jobs.length ? ": " + jobs.join(", ") : ""), "k-" + CI[m.pipeline][0]) } }
     if (home) { f("Workspaces", String(visTrees().filter(x => hostOf(x.path) === hh).length)); f("Tabs", `${tabs.filter(x => tabInView(x) && hostOf(x.ws) === hh).length} open`); hh === "local" && f("Rename", "> Rename this Mac") }
     else f("Host", hh === "local" ? LOCALNAME : hh);
     if (home) ;
@@ -6272,7 +6275,7 @@ function showEmptyWorkspaces(panel, failure){
   const busy = scanFoot.rescanning, failed = !trees.length && !busy && failure;
   // Keep Create available during a refresh. A retry keeps its own focus until the result arrives.
   const retrying = busy && (panel.dataset.mode === "failed" || panel.dataset.mode === "retrying");
-  const first = scanFoot.scanned === 0 && !busy && !failed;  // a new install: "none" isn't known until its first scan ends
+  const first = (scanFoot.scanned === 0 || hostsPending) && !busy && !failed;  // a new install, or a host yet to answer: "none" isn't known yet
   const mode = retrying ? "retrying" : busy ? "busy" : failed ? "failed" : first ? "first" : "empty";
   const reason = failed && failure.msg || "";
   if (panel.dataset.mode === mode && panel._reason === reason) return;
@@ -6346,7 +6349,7 @@ function fsSays(w){
   if (k === "quiet" && w.parked) return ["parked", ""];
   if (k === "working" && w.agent === "working") return [`on ${OWNER_SAY.working}`, w.why || ""];  // state_of: a working agent wins over the scan's next owner
   if (k === "needs") return ["on you", w.state === "needs" ? w.why || "" : w.agent === "waiting" ? "agent is waiting on your answer" : "greenlight is asking about it"];
-  return [OWNER_SAY[w.owner] ? `on ${OWNER_SAY[w.owner]}` : "", w.why || ""];
+  return [OWNER_SAY[w.owner] ? `on ${forgeSay(w, OWNER_SAY[w.owner])}` : "", w.why || ""];
 }
 function fsRow(w){
   const r = umEl("div", "fsrow"), go = umEl("button", "fsgo"), nm = w.name || wsName(w.path), step = w.step ? stepHere(w) : "", [who, why] = fsSays(w), m = w.mr || {};

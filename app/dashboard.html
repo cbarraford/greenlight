@@ -1959,6 +1959,9 @@ const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conf
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
 const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
 const needYou = n => n === 1 ? "needs you" : "need you";
+// GitHub calls it a PR, GitLab an MR: our own words, said the way the workspace's forge does. A list is GitHub's only when every row is; never pass it a title or a goal
+const onGithub = p => Array.isArray(p) ? p.length > 0 && p.every(onGithub) : (p?.forge || p?.mr?.forge || (String(p?.mr?.ref || "")[0] === "#" ? "github" : "")) === "github";
+const forgeSay = (p, text) => text && onGithub(p) ? String(text).replace(/\bMR\b/g, "PR").replace(/\bMerge request/g, "Pull request").replace(/\bmerge request/g, "pull request") : text;
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // lifecycle-shared:end
 // footer-fit:start
@@ -2466,7 +2469,7 @@ function prepareSearch(input){
 }
 function searchFields(p){  // [weight, fuzzy, text]: what a workspace is called, then what it's doing, then what it said
   const mr = p.mr || {}, a = p.agent || {}, life = p.life || {}, str = x => x == null || x === false ? "" : typeof x === "object" ? Object.values(x).filter(v => typeof v === "string" || typeof v === "number").join(" ") : String(x);
-  const st = STATE[faceOf(p)], step = p.step && (STEP_NAMES[p.step] || "") + " " + String(p.step).replace(/_/g, " ");
+  const st = STATE[faceOf(p)], step = p.step && forgeSay(p, STEP_NAMES[p.step] || "") + " " + String(p.step).replace(/_/g, " ");
   return [
     [3, true, p.name, true], [3, true, mr.title], [3, false, mr.iid ? `${mrRef(mr)} !${mr.iid} #${mr.iid} ${mr.iid}` : ""],
     [2.5, true, p.goal], [2.5, true, p.goal_live !== p.goal && p.goal_live],
@@ -2598,8 +2601,9 @@ const mrRef = mr => mr.ref || "!" + mr.iid;  // "!5131" (GitLab MR) or "#23" (Gi
 const forgeName = mr => mr.forge === "github" ? "GitHub" : "GitLab";
 function hexLabel(p){
   const bst = boardState(p);
-  return {num: p.mr && p.mr.iid ? mrRef(p.mr) : "No MR",
-    sub: bst === "needs" && p.step !== "review" ? (asking(p) ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : bst === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : p.state === "done" ? (p.mr && p.mr.state === "merged" ? "Merged" : "Done") : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
+  const none = !(p.mr && p.mr.iid);
+  return {none, num: none ? forgeSay(p, "No MR") : mrRef(p.mr),
+    sub: bst === "needs" && p.step !== "review" ? (asking(p) ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : bst === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : p.state === "done" ? (p.mr && p.mr.state === "merged" ? "Merged" : "Done") : none ? "Goal" : HEXSUB[p.step] || forgeSay(p, STEP_NAMES[p.step] || p.step || "")};
 }
 const fixCI = p => p.step === "ci_green" && p.mr && p.mr.pipeline === "failed";  // the step is green CI and the last pipeline failed
 /* opts: {num, sub} override the label, stacked draws two cards behind, compact = number only, who = the workspace's name in place of the number */
@@ -2614,7 +2618,7 @@ function hexEl(p, R, opts = {}){
       bst === "ci" ? h("span", {class:"cimark"}, icon(STATE.ci.glyph, 10, "")) : null);
   }
   const col = c(STATE[bst].color), {n, i} = stepsOf(p), o = R * .06, cells = R < 40 ? 5 : 8;
-  const lb = Object.assign(hexLabel(p), opts);
+  const lb = Object.assign(hexLabel(p), opts), nomr = lb.none && !opts.num;
   const compact = opts.compact || R < 34, nuc = R * .8 * Math.round(cells * .62) / cells;  // CI, conflicts and threads live in the hover card, not glyphs in the core
   const svg = s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
     opts.stacked ? s("polygon", {class:"back", points: hpoly(R * .97), transform: `translate(${2 * o} ${-2 * o})`}) : null,
@@ -2626,16 +2630,16 @@ function hexEl(p, R, opts = {}){
     i ? s("polygon", {class:"prog", points: hpoly(R * .92), "stroke-width": 2, pathLength: n, "stroke-dasharray": "0.86 0.14 ".repeat(i) + `0 ${n}`}) : null);
   const step = opts.live && p.agent && p.agent.state === "working" && p.steps && p.steps.length && p.step_index != null && i < n ? s("svg", {class:"step", width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
     s("polygon", {points: hpoly(R * .92), "stroke-width": 2, pathLength: n, "stroke-dasharray": `0 ${i} 0.86 ${n}`})) : null;
-  const b = Math.max(6, Math.round(R * .15)), named = !compact && R >= 50 && lb.num !== "No MR" && !opts.num;  // named: task, MR, step
+  const b = Math.max(6, Math.round(R * .15)), named = !compact && R >= 50 && !lb.none && !opts.num;  // named: task, MR, step
   const ly = named ? R * 1.02 : R * 1.04;  // under the bell and agent dot's band
-  return h("div", {class:"hx st-" + bst + (lb.num === "No MR" ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px;--hc:${col}`}, svg, step,
+  return h("div", {class:"hx st-" + bst + (nomr ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px;--hc:${col}`}, svg, step,
     h("div", {class:"hin", style:`width:${Math.max(nuc * 1.9, R * 1.5)}px;top:${ly}px`},
       !compact && R >= 40 && STATE[bst].glyph ? icon((bst === "needs" || bst === "crashed" ? FILLED[STATE[bst].glyph] : null) || STATE[bst].glyph, R >= 60 ? 16 : 12, "hg") : bst === "ci" ? icon(STATE.ci.glyph, 10, "hg") : null,  // the state's shape, so the hex never leans on colour alone; too small for the word CI, it still has the hourglass
       named ? h("b", {class:"hname"}, p.name.split("/").pop().replace(/-/g, " ")) : null,  // big enough: which task, then its MR
       opts.who ? h("b", {class:"hname", style:`font-size:var(--fs-1);width:${Math.round(R * 1.6)}px`}, p.name.split("/").pop().replace(/-/g, " ")) :
-      lb.num === "No MR" && !opts.num ? h("b", {class:"hname", style: compact || R < 40 ? `font-size:var(--fs-1);display:block;white-space:nowrap;text-overflow:ellipsis;width:${Math.round(R * 1.75)}px;margin:0 auto;text-align:center` : null}, compact || R < 40 ? shortName(p.name, opts.cut) : p.name.split("/").pop().replace(/-/g, " ")) :  // no MR yet: its name says which one
+      nomr ? h("b", {class:"hname", style: compact || R < 40 ? `font-size:var(--fs-1);display:block;white-space:nowrap;text-overflow:ellipsis;width:${Math.round(R * 1.75)}px;margin:0 auto;text-align:center` : null}, compact || R < 40 ? shortName(p.name, opts.cut) : p.name.split("/").pop().replace(/-/g, " ")) :  // no MR yet: its name says which one
       h("b", {style:`font-size:${compact ? Math.max(12, Math.round(R * .28)) : named ? 11 : R >= 60 ? 14 : R >= 46 ? 13 : 12}px` + (named ? ";font-weight:500" : "")}, lb.num),
-      !compact && R >= 40 && lb.sub && !(lb.num === "No MR" && lb.sub === "Goal" && R < 60) ? h("span", {}, lb.num === "No MR" && lb.sub === "Goal" ? "No MR" : lb.sub) : null),
+      !compact && R >= 40 && lb.sub && !(nomr && lb.sub === "Goal" && R < 60) ? h("span", {}, nomr && lb.sub === "Goal" ? lb.num : lb.sub) : null),
     p.asked ? (() => { const z = Math.max(11, Math.round(R * .2));  // greenlight asked about it: the inbox bell, top-left (the agent dot is top-right)
       return h("span", {class:"hbell", style:`left:${R - R * .34 - z / 2}px;top:${R - R * .68 - z / 2}px;width:${z}px;height:${z}px`}, bellSvg(Math.round(z * .64), true)) })() : null,
     (p.steward || p.steward_drift) && !compact ? (() => { const z = Math.max(12, Math.round(R * .2));  // steward mode or drift pause: small badge at bottom-center
@@ -2709,7 +2713,7 @@ function mrGroup(g){
   const lead = m[0], agent = asking(lead) ? {...lead.agent, state: "waiting"} : lead.agent;  // preserve asking() across the synthetic "mr:..." name (chatOn keys on p.name)
   return {...lead, name: "mr:" + mrKey(lead), agent, members: m, dup: true};  // the lead's state, progress, agent and bell
 }
-const stackTitle = st => st.dup ? mrRef(st.mr) : STEP_NAMES[st.step] || st.step;  // an MR's stack goes by its number, the rest by their step
+const stackTitle = st => st.dup ? mrRef(st.mr) : forgeSay(st.members || st, STEP_NAMES[st.step] || st.step);  // an MR's stack goes by its number, the rest by their step
 
 /* stacks: same (state, step, owner) 3+ times → one hex, fanned into honeycomb rings by stackFan() */
 function stackUp(pucks){
@@ -2769,7 +2773,7 @@ function stackFan(st, hx, hy, R, WW, HH){
       onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, mr, {compact: true, who: st.dup, cut})), {_key: hexKey(p)}));  // an MR's fan: the number is the hub's, so each says which workspace
   });
   fan.append(h("div", {class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
-    role:"button", tabindex:"0", "aria-label":`${label}, ${n} workspaces${st.dup ? " on the same MR" : ""}. Hover to fan out, click to open.`,
+    role:"button", tabindex:"0", "aria-label":`${label}, ${n} workspaces${st.dup ? forgeSay(st, " on the same MR") : ""}. Hover to fan out, click to open.`,
     onclick: () => drill(st.name), onkeydown: e => e.key === "Enter" && drill(st.name)},
     hexEl(st, R, {live: true, stacked: true, num: label, sub: st.dup ? hexLabel(st).sub : STATE[boardState(st)].label}),
     h("span", {class:"badge"}, `×${n}`)));
@@ -2959,7 +2963,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   const q = agentAsk(p).replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
   const ci = CIWORD[mr.pipeline], cig = CI_GLYPH[mr.pipeline];
   const curKey = steps.length && i < n && p.state !== "done" ? steps[i] : null;
-  const curName = curKey ? (curKey === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
+  const curName = curKey ? forgeSay(p, curKey === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
   const sig = (ic, text, cls) => h("span", {class:"asig" + (cls ? " " + cls : "")}, icon(ic, 12, ""), text);
   const metaItems = [
     ci && cig ? sig(cig[0], `CI ${ci[0]}`, cig[1]) : null,
@@ -2978,13 +2982,13 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
         h("span", {class:"el", "data-since": t0}, clock(t0)),
         h("button", {class:"open" + (wait ? " ans" : ""), onclick: () => wait && !trust ? openAnswer(p.name) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
     h("div", {class:"astatus"},
-      statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working"),
+      statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : forgeSay(p, DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working")),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
     steps.length ? h("div", {class:"prog" + (ui.stage && ui.stage.name === p.name ? " steady" + (ui.stage.up ? " up" : "") + (ui.stage.hush ? " hush" : "") : ""), id: `pg-${cssId(p.name)}`, tabindex:"0", "aria-label": `Step ${Math.min(i + 1, n)} of ${n}: ${curName || "done"}`, "aria-describedby": `sp-${cssId(p.name)}`,
         onmouseenter: e => placeStages(e, p.name), onfocus: e => placeStages(e, p.name), onmouseleave: unStages, onblur: unStages,
         onkeydown: e => { if (e.key === "Escape" && !e.currentTarget.classList.contains("hush")) { e.stopPropagation(); e.currentTarget.classList.add("hush"); if (ui.stage) ui.stage.hush = true } }},  // Esc puts the list away; Esc again backs out as usual
       h("div", {class:"segs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {}, h("i", {class: k === i ? "cur" : null, style:`width:${k < i ? 100 : k === i ? 50 : 0}%`})))),
-      h("div", {class:"lbls", "aria-hidden":"true"}, steps.map((s, k) => h("span", {class: k < i ? "done" : k === i ? "cur" : null}, HEXSUB[s] || STEP_NAMES[s] || s))),  // the stage list names them all: no title tips over it
+      h("div", {class:"lbls", "aria-hidden":"true"}, steps.map((s, k) => h("span", {class: k < i ? "done" : k === i ? "cur" : null}, HEXSUB[s] || forgeSay(p, STEP_NAMES[s] || s)))),  // the stage list names them all: no title tips over it
       stageList(p, steps, i, n)) : null,
     wait ? h("div", {class:"askrow"}, h("div", {class:"ask" + (full ? " full" : ""), role:"status", title: full ? null : q}, full ? q : short(q || "Waiting on you", 240)),  // two lines of the question, or all of it
         long ? h("button", {class:"fullq", "aria-expanded": String(!!full), onclick: () => { ui.fullAsk[p.name] = !full; renderMain() }}, full ? "Less" : "Full question") : null)
@@ -2996,9 +3000,8 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   return card;
 }
 /* the action a human request asks for, said the same in every row that offers it */
-const reviewWord = p => p.mr.forge === "github" ? "Review PR" : "Review MR";
-const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer") : p.mr && p.mr.role === "review" ? reviewWord(p) : p.step === "merge" ? "Review merge"
-  : p.step === "milestone" ? "Set milestone" : p.state === "crashed" ? "Inspect failure" : p.state === "needs" ? "View request" : p.mr?.iid ? reviewWord(p) : "Open workspace";  // only an agent asking (a question, or a chat's reply) has one
+const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer") : p.mr && p.mr.role === "review" ? forgeSay(p, "Review MR") : p.step === "merge" ? "Review merge"
+  : p.step === "milestone" ? "Set milestone" : p.state === "crashed" ? "Inspect failure" : p.state === "needs" ? "View request" : p.mr?.iid ? forgeSay(p, "Review MR") : "Open workspace";  // only an agent asking (a question, or a chat's reply) has one
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
 function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
   const detached = !docked && ui.only === "agents";
@@ -3924,7 +3927,7 @@ function renderOverview(main, prevCells){
   let head = prevHead;
   if (!head || head._headSig !== headSig) {
     const crumbs = st ? [h("button", {class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
-      h("h2", {}, `${stackTitle(st)} · ${STATE[boardState(st)].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
+      h("h2", {}, `${stackTitle(st)} · ${STATE[boardState(st)].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? forgeSay(st, " on this MR") : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
     crumbs.push(searchNote(found.length, undefined, [out, `${out} outside this stack`, () => drill(null)]));
     head = h("div", {class:"whead"}, ...crumbs, h("span", {class:"sp"}),
       ...ORDER.filter(k => on[k]).map(k => h("span", {class:"lg"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, on[k]))));  // the shelf counts its own
@@ -4026,12 +4029,12 @@ function renderOverview(main, prevCells){
 }
 
 /* list: one row per workspace carrying what its hex says: number, state, lifecycle, MR signals, agent */
-const LGROUP = {state: faceOf, project: p => p.project.split("/").pop(), step: p => STEP_NAMES[p.step] || p.step || "—"};
+const LGROUP = {state: faceOf, project: p => p.project.split("/").pop(), step: p => STEP_NAMES[p.step] || p.step || "—"};  // both forges share a step's group
 function sig(k, txt, tn){ return h("span", {class:"sig", style: tn ? `color:${ink(tn)}` : null}, k === "pips" ? txt[0] : icon(k, 14), h("span", {class:"st"}, k === "pips" ? txt[1] : txt)) }
 const pips = (have, need) => h("span", {class:"pips", "aria-hidden":"true"}, Array.from({length: need}, (_, k) => h("i", {class: k < have ? "on" : null})));
 function listSignals(p){
   const mr = p.mr;
-  if (!mr || !mr.iid) return h("div", {class:"lsig nomr"}, h("span", {class:"sig"}, "No MR yet"));
+  if (!mr || !mr.iid) return h("div", {class:"lsig nomr"}, h("span", {class:"sig"}, forgeSay(p, "No MR yet")));
   const appr = mr.approvals || 0, need = Math.max(mr.approvals_required || 0, appr), [ci, tn, ic] = ciSay({pipeline: pipelineOf(p)}, mr), run = ciRun(p);
   return h("div", {class:"lsig"},
     sig(tn === "run" ? run.glyph : ic, tn === "ok" ? "CI passed" : tn === "bad" ? "CI failed" : "CI " + ci, {ok:"--green", bad:"--red", run:run.tone}[tn]),
@@ -4040,7 +4043,7 @@ function listSignals(p){
     p.step === "milestone" ? sig("flag", "No milestone") : null,
     need ? sig("pips", [pips(appr, need), `${appr}/${need} approvals`], appr >= need ? "--green" : null) : null);
 }
-const stepTag = p => p.state === "crashed" ? "Crashed" : faceOf(p) === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || "";
+const stepTag = p => p.state === "crashed" ? "Crashed" : faceOf(p) === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || forgeSay(p, STEP_NAMES[p.step] || p.step || "");
 function listAgent(p){
   const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPuck(p) };
   const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
@@ -4048,12 +4051,12 @@ function listAgent(p){
   if (asking(p)) return h("div", {class:"lag"}, sub(av(), "waiting ", el()),
     trustAsking(p) ? h("button", {class:"lbtn", onclick: go, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
       : h("button", {class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer"));
-  if (a.state === "working") { const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : DOING[p.step];  // nothing to add: "working" alone says it
+  if (a.state === "working") { const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : forgeSay(p, DOING[p.step]);  // nothing to add: "working" alone says it
     return h("div", {class:"lag"}, sub(av(), "working ", el()), act ? sub(h("span", {class:"mono", title: act}, act)) : null) }
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
     a.type ? sub(av(), p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : sub(p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
     h("button", {class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: go}, askLabel(p)));
-  const say = p.state === "queued" ? `Next: ${STEP_NAMES[p.step] || p.step}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
+  const say = p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
   return h("div", {class:"lag"}, sub(say));
 }
 // Delegate shared interactions once per list. Action buttons handle their own click
@@ -4099,7 +4102,7 @@ function fillListRow(row){
       (w => w ? h("div", {class:"lwhy", title: w, style: mine ? `color:${c("--text")}` : null}, w) : null)(p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p))),  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
     h("div", {class:"lcyc"},
       steps.length ? h("div", {class:"lsegs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {style: k < i ? `background:${c("--green")}` : k === i ? `background:${col}` : null}))) : null,
-      h("div", {}, h("span", {}, showFixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || p.step || ""), steps.length ? h("span", {class:"muted"}, `Step ${Math.min(i + 1, n)} of ${n}`) : null)),
+      h("div", {}, h("span", {}, forgeSay(p, showFixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || p.step || "")), steps.length ? h("span", {class:"muted"}, `Step ${Math.min(i + 1, n)} of ${n}`) : null)),
     listSignals(p),
     listAgent(p),
     h("span", {class:"lage", style: mine ? `color:${ink("--orange")}` : null}, ago(p.agent.idle_h)));
@@ -4207,7 +4210,7 @@ function renderList(main, live, all){
   const q = searching(), ps = all.filter(p => listKeeps(p) && (!q || matches(p)));
   if (q) ps.sort(byMatch);  // the strongest match's group comes first
   const next = [listSummary(all, by, ps.length)];
-  next.push(h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, "Merge request"), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {style:"text-align:right"}, "Age")));
+  next.push(h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, forgeSay(ps, "Merge request")), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {style:"text-align:right"}, "Age")));
   const groups = new Map();
   if (by === "state" && !q) ORDER.forEach(k => groups.set(k, []));
   for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
@@ -4218,7 +4221,7 @@ function renderList(main, live, all){
     const liveDone = st && k === "done" ? rows.filter(agentLive) : [], hasFoldable = st && k === "done" && !ui.listOnly && !q && liveDone.length < rows.length;
     const fold = hasFoldable && !ui.showDone;  // a search shows the done ones it finds; live-agent done rows stay visible
     next.push(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
-      st ? st.label : k, h("b", {}, rows.length), h("span", {class:"rule"}),
+      st ? st.label : by === "step" ? forgeSay(rows, k) : k, h("b", {}, rows.length), h("span", {class:"rule"}),
       hasFoldable ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
     const visible = fold ? liveDone : rows;
     for (const p of visible) {
@@ -4578,7 +4581,7 @@ function fsStepOrder(ps){
 }
 const fsRecovery = p => p.full_send_status && p.agent?.state !== "working" &&
   ["publish", "approval", "audit", "sibling", "ci_queued", "ci_running"].includes(p.full_send_flow?.state) ? p.full_send_flow.state : "";
-const fsStepNow = p => FS_PHASE[fsRecovery(p)] || fsStepName(p.step);
+const fsStepNow = p => FS_PHASE[fsRecovery(p)] || fsStepName(p.step, p);
 function fsStage(p){  // the next action can differ from the published PR's lifecycle dot
   if (fsNeeds(p)) return "needs";
   if (p.state === "done") return "done";
@@ -4587,13 +4590,13 @@ function fsStage(p){  // the next action can differ from the published PR's life
   if (n && (!off || st === "done")) return "step:" + steps[cur];  // past its end, not done yet: at its last step
   return "step:" + (!n && ["", "goal", "done"].includes(st) ? "freeform" : st);  // no lifecycle steps: its goal is its one stage, set or reached
 }
-const fsStepName = k => STEP_NAMES[k] || STEP_GOALS[k] || cap(String(k || "").replace(/_/g, " "));  // a group's head and its rows name a step alike
+const fsStepName = (k, p) => forgeSay(p, STEP_NAMES[k] || STEP_GOALS[k] || cap(String(k || "").replace(/_/g, " ")));  // a group's head and its rows name a step alike
 function fsStages(ps){  // [{key, title, rows}]: needs you on top, then the lifecycle's steps in order, done at the bottom; none empty
   const by = new Map();
   for (const p of ps) { const k = fsStage(p); by.has(k) || by.set(k, []); by.get(k).push(p) }
   const order = fsStepOrder(ps), rank = k => k === "needs" ? -2 : k === "done" ? 1e9 : k === "step:" ? order.length + 1 : (i => i >= 0 ? i : order.length)(order.indexOf(k.slice(5)));  // a step nobody lists: after the known ones, then Other
   return [...by.entries()].map(([key, rows]) => ({key, rows, title: key === "needs" ? "Needs you" : key === "done" ? "Done" :
-    key === "step:" ? "Other" : key.startsWith("flow:") ? FS_PHASE[key.slice(5)] : fsStepName(key.slice(5))}))
+    key === "step:" ? "Other" : key.startsWith("flow:") ? FS_PHASE[key.slice(5)] : fsStepName(key.slice(5), rows)}))
     .sort((a, b) => rank(a.key) - rank(b.key) || (a.key < b.key ? -1 : 1));  // steps nobody lists by name: the snapshot's order never moves a group
 }
 function fsStageOf(name){ const p = fsFind(name); return p ? fsStage(p) : "" }
@@ -4626,7 +4629,7 @@ function fsGroup(g, prevSec){  // one stage's rows. One lifecycle among them: it
   const makeGh = () => h("div", {class: "fsgh"}, h("h3", {}, h("button", {type: "button", id: "fsgt-" + id, class: "fsgt", "aria-expanded": String(!shut), "aria-controls": "fsgb-" + id,
       title: `${shut ? "Show" : "Hide"} ${g.title}`, onclick: () => fsFold(g.key)},
     icon(shut ? "chevron-right" : "chevron-down", 14), h("b", {}, g.title), h("span", {class: "fsgc" + (g.key === "needs" ? " asks" : ""), title: `${c} workspace${c === 1 ? "" : "s"}`}, String(c)))),
-    one && n && !shut ? h("div", {class: "fscols", "aria-hidden": "true"}, steps.map((k, j) => h("span", {title: STEP_GOALS[k] || fsCol(k)}, h("b", {}, fsCol(k)), h("i", {}, at[j] ? String(at[j]) : "")))) : null,
+    one && n && !shut ? h("div", {class: "fscols", "aria-hidden": "true"}, steps.map((k, j) => h("span", {title: forgeSay(xs, STEP_GOALS[k] || fsCol(k))}, h("b", {}, forgeSay(xs, fsCol(k))), h("i", {}, at[j] ? String(at[j]) : "")))) : null,
     shut ? null : h("span", {class: "fsghn", "aria-hidden": "true"}, "Now"));
   if (prevSec && prevSec._fsGroupKey === g.key) {
     if (prevSec.className !== cls) prevSec.className = cls;
@@ -4963,7 +4966,7 @@ const fsWhen = (s, now) => ({when: `${fsStamp(s.t0, now)} to ${fsLive(s, now) ? 
 const fsCommit = (sha, target, latest) => !sha ? "" : sha.slice(0, 8) + (latest && latest !== sha ? ` → ${latest.slice(0, 8)}` : "") + (target ? ` into ${target}` : "");
 const fsRest = e => { const s = String(e.summary || ""), k = fsRep(e); return [k ? s.slice(k.length + 3) : "", e.detail].filter(Boolean).join(". ") };  // after "Waiting for test Mac · "
 const fsModel = e => [e.model && modelLabel(e.model), e.effort].filter(Boolean).join(" · ");
-const fsTipStep = k => k === "ci_green" ? "CI" : fsStepName(k);  // "CI pending" is where a workspace is now; a tip also tells of a step that passed
+const fsTipStep = (k, p) => k === "ci_green" ? "CI" : fsStepName(k, p);  // "CI pending" is where a workspace is now; a tip also tells of a step that passed
 const fsRunAgent = e => e.agent || /\((\S+) via \S+\)/.exec(String(e.summary || ""))?.[1] || "";  // older launches name it only in their words
 const fsPhaseSay = k => k === "done" ? "Done" : FS_PHASE[k] || "";
 function fsSay(e){  // a move in words: a stage move by its steps' names, anything else by its summary
@@ -4997,7 +5000,7 @@ function fsTipEvents(c, t0, t1, but){  // the moves inside a span, failures kept
 function fsStageEnd(s, c, verdict){  // how a step ended: [icon, tone, word]
   if (s.open) return fsGlyph(c.p);
   const next = s.next?.step, steps = arr(c.p.steps), own = s.owners.filter(o => o !== "working").pop();
-  if (next === "done" && c.p.mr?.state === "closed") return ["stop", "", "MR closed"];
+  if (next === "done" && c.p.mr?.state === "closed") return ["stop", "", forgeSay(c.p, "MR closed")];
   if (next === "done" && !(s.step === "ci_green" && own === "agent") || next && fsBefore(s.step, next, steps)) return ["done", "done", "Passed"];
   if (s.step === "ci_green" && own === "agent") return ["crashed", "crashed", "CI failed"];  // the lifecycle's rule: CI's while it runs, an agent's once it fails
   if (verdict) return verdict.status;
@@ -5021,9 +5024,9 @@ function fsTipStage(bar, c){
   const status = fsStageEnd(s, c, verdict), [why, whyE] = !s.open && !verdict && ["Went back", "CI failed"].includes(status[2]) ? fsStageWhy(s, sp, c.acts) : [];
   const by = [...new Set(runs.map(r => fsBy(r.e, p)))], usual = c.usual[s.step] ? dur(c.usual[s.step]) : "";
   const ci = s.step === "ci_green" ? ["ci_queued", "ci_running"].map(k => c.spans.filter(x => x.state === k).map(fsHost).reduce((n, [a, b]) => n + Math.max(0, Math.min(b, s.t1) - Math.max(a, s.t0)), 0)) : [0, 0];
-  return {title: fsTipStep(s.step), status, ...fsWhen(s, now), text: verdict?.why || why || (!s.open ? "" : asking(p) ? agentAsk(p) || p.why : p.full_send_status || (p.asked ? p.why : "")), rows: [
-    ["From", s.from && s.from !== s.step ? fsTipStep(s.from) : ""],
-    ["To", s.next ? fsTipStep(s.next.step) + (s.next.own !== "ci" && OWNER_SAY[s.next.own] ? `, with ${OWNER_SAY[s.next.own]}` : "") : ""],
+  return {title: fsTipStep(s.step, p), status, ...fsWhen(s, now), text: verdict?.why || why || (!s.open ? "" : asking(p) ? agentAsk(p) || p.why : p.full_send_status || (p.asked ? p.why : "")), rows: [
+    ["From", s.from && s.from !== s.step ? fsTipStep(s.from, p) : ""],
+    ["To", s.next ? fsTipStep(s.next.step, p) + (s.next.own !== "ci" && OWNER_SAY[s.next.own] ? `, with ${OWNER_SAY[s.next.own]}` : "") : ""],
     ["With", owners.length && !runs.length && !(s.step === "ci_green" && owners.length === 1 && s.owners[0] === "ci") ? cap(andJoin(owners)) : ""],  // "CI with CI" says nothing
     ["Verdict", verdict?.say],
     ["CI", [ci[0] && `${dur(ci[0])} queued`, ci[1] && `${dur(ci[1])} running`].filter(Boolean).join(", ")],
@@ -5090,7 +5093,7 @@ function fsTipMark(e, c){  // one moment: a decision, or Chief taking or giving 
 function fsTipAsk(c){  // your turn, now
   const {p, acts, sp, now} = c, wait = fsAskSecs(p, sp, acts, now);
   return {title: "Waiting on you", status: fsGlyph(p), when: wait != null ? `Since ${fsStamp(now - wait, now)}` : "Now", took: wait != null ? dur(wait) : "", text: asking(p) ? agentAsk(p) || p.why : p.why, rows: [
-    ["Asked by", asking(p) ? fsWho(p.agent.asking?.agent || p.agent.type || "agent") : "Chief"], ["Step", p.step ? fsTipStep(p.step) : ""]]};
+    ["Asked by", asking(p) ? fsWho(p.agent.asking?.agent || p.agent.type || "agent") : "Chief"], ["Step", p.step ? fsTipStep(p.step, p) : ""]]};
 }
 const fsTipOff = (o, c) => ({title: o.title, status: ["alert", "needs", "Looks off"], ...(o.span ? fsWhen(o.span, c.now) : {when: fsStamp(o.at, c.now)}), text: o.ev});
 function fsTipEl(d){
@@ -5259,7 +5262,7 @@ function fsSwimBody(p, acts, data){
     inWin.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, inWin.map(o => h("div", {class: "fsoff", id: "fsoff-" + pin.get(o), "data-off": fsOffKey(o), tabindex: "-1", role: "listitem"},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, o.ev)),
       o.act === "session" && p.path ? h("button", {type: "button", class: "btn sm sec", onclick: () => toBasement(p.name), title: basementTip(p)}, "Open its session")
-        : o.act === "run" && safeHttpUrl(p.mr?.web_url) ? h("a", {class: "btn sm sec", href: p.mr.web_url}, "Open the MR") : null)))
+        : o.act === "run" && safeHttpUrl(p.mr?.web_url) ? h("a", {class: "btn sm sec", href: p.mr.web_url}, forgeSay(p, "Open the MR")) : null)))
       : h("p", {class: "fsnoff"}, "Nothing off in this window"),
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
       h("span", {}, h("i", {class: "off"}), "Off from usual"), h("span", {}, h("i", {class: "nw"}), "Now"))];
@@ -5430,7 +5433,7 @@ function fsNowText(p, sp, now, wait){  // the fleet row's Now: who's on it this 
   if (p.full_send_status) return [String(p.full_send_status).split(" · ")[0], ""];
   if (fsChecking(p)) return ["Checking conflicts", ""];
   const st = sp.stages[sp.stages.length - 1];
-  return [st ? `${fsStepName(st.step)} · ${dur(now - st.t0)}` : fsStepName(p.step), ""];
+  return [st ? `${fsStepName(st.step, p)} · ${dur(now - st.t0)}` : fsStepName(p.step, p), ""];
 }
 function fsFleet(all){  // no workspace picked (issue 616): who waits on you, then every workspace as one lane on one clock, grouped, then what's off across them
   const now = Date.now() / 1000, usual = fsUsual(all, now), win = FS_FWIN.find(w => w[0] === ui.fsFWin) || FS_FWIN[1], w0 = now - win[1];
@@ -5787,18 +5790,18 @@ function renderLoft(main, keep){  // returns where to leave the scroll
   const count = (k, one, many) => { const c = goals.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
   const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
     || count("needs", "goal needs you", "goals need you") || (more ? "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
-  const goalOf = it => goals.find(g => g.items.includes(it));
+  const goalOf = it => goals.find(g => g.items.includes(it)), {lost, died, first} = boardGap(), gap = lost || died;  // no board to judge by: say that, never "Nothing needs you"
   const row = g => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openGoal(g.id) }},
     h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "lftname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "lftsay"}, g.say)),
     h("td", {}, goalPill(g.kind)), h("td", {class: "lftc-done"}, goalBar(g)), h("td", {class: "lftc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "lftc-at"}, g.at ? ago(Math.max(0, Date.now() / 1000 - g.at) / 3600) : ""));
   main.append(h("div", {class: "lft"},
-    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, head),
-      h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), loftConf()),
+    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, lost ? GAP_SAY.lost : died ? GAP_SAY.died : first ? GAP_SAY.first : head),
+      gap || first ? null : h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), loftConf()),
     n && !searching() ? h("div", {class: "lftcards"}, asks.slice(0, 2).map((it, i) => loftDecision(it, goalOf(it), !i))) : null,
     n > 2 && !searching() ? h("button", {type: "button", id: "lft-queue", class: "btn quiet sm lftall", onclick: () => window.mc.queue(true)}, `${n - 2} more waiting…`) : null,
     rows.length ? h("table", {class: "lftt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "lftc-done"}, "Done"), h("th", {scope: "col", class: "lftc-by"}, "Driven by"), h("th", {scope: "col", class: "lftc-at"}, "Moved"))),
       h("tbody", {}, rows.map(row)))
-      : h("div", {class: "lftnone"}, icon(searching() ? "search" : "bolt", 20), h("h2", {}, searching() ? "No goals match" : goals.length ? "Nothing is moving" : "No goals yet"), h("p", {}, searching() ? "Center's search looks through every workspace." : goals.length ? "Hand one of your quiet goals to Chief from Center." : "Tell Chief what you want done. It becomes a goal here."),
+      : h("div", {class: "lftnone"}, icon(searching() ? "search" : "bolt", 20), h("h2", {}, searching() ? "No goals match" : gap ? "No goals to show" : first ? "Your goals appear here" : goals.length ? "Nothing is moving" : "No goals yet"), h("p", {}, searching() ? "Center's search looks through every workspace." : gap ? short(gap, 300) : first ? "The first scan takes about a minute." : goals.length ? "Hand one of your quiet goals to Chief from Center." : "Tell Chief what you want done. It becomes a goal here."),
         searching() ? h("button", {type: "button", id: "lft-center", class: "btn", onclick: () => toView("overview")}, "Search in Center") : goals.length ? null : h("button", {type: "button", id: "lft-first", class: "btn", onclick: newGoal}, "New goal…")),
     rest.length ? h("p", {class: "lftrest"}, `Also in Center: ${rest.join(" and ")}`, h("button", {type: "button", id: "lft-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,
     shipped.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Shipped lately"), h("ul", {class: "lftship"}, shipped.map(({p, ts}) => h("li", {}, icon("done", 14), h("span", {}, goalTitle({...p, campaign: null})), h("span", {class: "muted"}, dayOf(ts)))))) : null,
@@ -5876,7 +5879,7 @@ function lifecycle(p, ml){
     const mark = t === "ok" && !now ? icon("check", 12) : t === "bad" ? icon("close", 12) : t === "run" ? icon(run.glyph, 12) : null;
     return h("li", {"aria-current": now ? "step" : null, style: (tok ? `--c:${c(tok)};` : "") + (i <= cur && t === "ok" ? `--lc:${c("--green")}` : "")},
       h("span", {class:"rb" + (t === "ok" && !now ? " ok" : tok ? " on" : "")}, mark),
-      h("b", {style: now ? `color:${ink(tok)}` : ""}, now && showFixCI(p) && k === "ci_green" ? "Fix CI" : STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " "))),
+      h("b", {style: now ? `color:${ink(tok)}` : ""}, now && showFixCI(p) && k === "ci_green" ? "Fix CI" : forgeSay(p, STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " ")))),
       h("span", {class:"n", title: k === "ci_green" ? ciSay(ml, p.mr || {})[0] : note, style: tok && tok !== "--green" ? `color:${ink(tok)}` : ""}, now && !mark && !t && (wait || p.state === "raised") ? "waiting on you" : note));
   })));
 }
@@ -5980,12 +5983,12 @@ function mrFacts(p, ml){
     ["Threads", h("span", {style: un ? `color:${ink("--orange")}` : null}, `${un} unresolved` + (mr.threads_total ? ` of ${mr.threads_total}` : ""))],
     ["Approvals", appr.length ? h("span", {}, h("span", {style: need ? `color:${ink(appr.length >= need ? "--green" : "--orange")}` : null}, need ? `${appr.length} of ${need}` + (appr.length < need ? ` · ${need - appr.length} needed` : "") : `${appr.length}`), ` · ${appr.join(", ")}`) : need ? `0 of ${need} · nobody yet` : "nobody yet"],
     ["Milestone", ml.milestone || "none"], ["Labels", arr(ml.labels).join(", ") || "none"],
-    ["MR", safeHttpUrl(mr.web_url) ? h("a", {href: mr.web_url}, mrRef(mr), mr.author ? h("span", {class:"muted"}, ` by ${mr.author}`) : null) : h("span", {}, mrRef(mr), mr.author ? h("span", {class:"muted"}, ` by ${mr.author}`) : null)]];
+    [forgeSay(p, "MR"), safeHttpUrl(mr.web_url) ? h("a", {href: mr.web_url}, mrRef(mr), mr.author ? h("span", {class:"muted"}, ` by ${mr.author}`) : null) : h("span", {}, mrRef(mr), mr.author ? h("span", {class:"muted"}, ` by ${mr.author}`) : null)]];
   if (p.host) rows.push(["Host", hostFact(p)]);
   const v = (ui.page && ui.page.resp && ui.page.resp.facts && ui.page.resp.facts.verify) || mr.verify;  // the page's live receipt, else the scan's
   if (v) rows.push(["Verification", verifyFact(v)]);
   if (ml.error) rows.push([forgeName(mr), h("span", {style:`color:${c("--red")}`}, short(ml.error, 120))]);
-  return h("section", {class:"panel"}, h("h2", {class:"sect"}, mr.role === "review" ? "Merge request you review" : "Merge request"),
+  return h("section", {class:"panel"}, h("h2", {class:"sect"}, forgeSay(p, mr.role === "review" ? "Merge request you review" : "Merge request")),
     h("dl", {class:"facts"}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])));
 }
 function activity(r){
@@ -6034,7 +6037,7 @@ function renderPage(main){
   const st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
   const pill = wait ? ["Needs you", "wait"] : st === "crashed" ? ["Crashed", "red"] : st === "done" ? ["Done", "green"]
-    : p.agent.state === "working" ? [DOING[p.step] || STEP_NAMES[p.step] || p.step, "blue"] : faceOf(face) === "ci" ? [STATE.ci.label, "teal"] : [STATE[st].label, st === "raised" ? "yellow" : st === "quiet" ? "purple" : "blue"];
+    : p.agent.state === "working" ? [forgeSay(p, DOING[p.step] || STEP_NAMES[p.step] || p.step), "blue"] : faceOf(face) === "ci" ? [STATE.ci.label, "teal"] : [STATE[st].label, st === "raised" ? "yellow" : st === "quiet" ? "purple" : "blue"];
   const why = (p.asked ? puckOf(p.name, true) || p : p).why || "", {n, i} = stepsOf(p), you = st === "raised" || st === "needs";
   const brief = you && BRIEF[p.step] ? BRIEF[p.step](mr) : short(p.action || why, 120), fl = factsLine(p, ml) || (why !== brief ? why : "");
   if (ui.page.goal === undefined) ui.page.goal = goalEdits.get(reviewKey(p)) || null;
@@ -6103,11 +6106,11 @@ function pageBar(p){
   return h("div", {class:"wbar", role:"toolbar", "aria-label":"Workspace actions"},
     h("div", {class:"wgrp"},
       h("button", {type:"button", id:"wp-merge", "data-once": "", class:"btn sm" + (armed ? " danger" : merge ? " go" : ""), disabled: !!(busy || !merge),
-        title: no(merge, mr.iid ? "Greenlight doesn't say it can merge yet" : "No MR yet") || (armed ? "Can't be undone: click again within 5s" : `${merge.how} into ${merge.target || "its target"}`),
+        title: no(merge, mr.iid ? "Greenlight doesn't say it can merge yet" : forgeSay(p, "No MR yet")) || (armed ? "Can't be undone: click again within 5s" : `${merge.how} into ${merge.target || "its target"}`),
         onclick: mergeGo}, icon("merge", 13), armed ? `Confirm merge ${ref}` : ref ? `Merge ${ref}` : "Merge"),
       armed ? h("button", {type:"button", class:"btn sm", id:"wp-mergeno", onclick: () => { disarm(); render() }}, "Cancel") : null,
       h("button", {type:"button", id:"wp-ready", class:"btn sm" + (ready ? " primary" : ""), disabled: !!(busy || !ready),
-        title: no(ready, !mr.iid ? "No MR yet" : mr.draft ? "Greenlight doesn't say it's ready to come out of draft" : "Not a draft") || "Takes it out of draft",
+        title: no(ready, !mr.iid ? forgeSay(p, "No MR yet") : mr.draft ? "Greenlight doesn't say it's ready to come out of draft" : "Not a draft") || "Takes it out of draft",
         onclick: () => act(p, `Didn't mark ${ref} ready`, {cmd: "undraft", path: p.path})}, icon("check", 13), "Mark ready"),
       h("button", {type:"button", id:"wp-signoff", class:"btn sm" + (so ? " primary" : ""), disabled: !!(busy || !so),
         title: no(so, "No step waits on your sign-off") || (so.run ? `Runs ${short(so.run, 60)}, then signs it off` : "Done: marks the step finished"),
@@ -6116,10 +6119,10 @@ function pageBar(p){
     h("div", {class:"wgrp"},
       h("button", {type:"button", id:"wp-goal", class:"btn sm" + (pg.goal ? " on" : ""), "aria-expanded": String(!!pg.goal), title: "Edit the workspace's goal: what greenlight steers it by",
         onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; if (pg.goal) goalEdits.set(reviewKey(p), pg.goal); else goalEdits.delete(reviewKey(p)); render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
-      tog("wp-steward", p.steward, "flag", "Steward", open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge",
+      tog("wp-steward", p.steward, "flag", "Steward", forgeSay(p, open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge"),
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
       tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send",
-        fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? `MR is already ${mr.state}` : p.step === "done" ? "Workspace is already done" : "Full send: hand it to Chief to drive to merge"),
+        fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? forgeSay(p, `MR is already ${mr.state}`) : p.step === "done" ? "Workspace is already done" : "Full send: hand it to Chief to drive to merge"),
         () => fullSend([p.name], !fsOn(p), [p]), (mr.state === "merged" || mr.state === "closed" || p.step === "done") && !fsOn(p)),
       p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
         : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p], !parked)),
@@ -7166,7 +7169,7 @@ function outStrip(o, p){
   const ciLabel = ciTone === "ok" ? "CI passed" : ciTone === "bad" ? "CI failed" : ciText ? `CI ${ciText}` : "";
   const ciGlyph = ciTone ? ciIcon : "ci";
   const ciCol = {ok:"--green", bad:"--red", run:"--blue"}[ciTone];
-  const {n, i} = p ? stepsOf(p) : {n: 0, i: 0}, stepLabel = p && p.step ? (STEP_GOALS[p.step] || STEP_NAMES[p.step] || cap(String(p.step).replace(/_/g, " "))) : "";
+  const {n, i} = p ? stepsOf(p) : {n: 0, i: 0}, stepLabel = p && p.step ? forgeSay(p, STEP_GOALS[p.step] || STEP_NAMES[p.step] || cap(String(p.step).replace(/_/g, " "))) : "";
   const cost = outCost(o);
   const sess = p ? sessionInfo(p) : null;
   const sidState = sess && ui.copiedSid && ui.copiedSid.key === `ao:${p.name}` && (ui.copiedSid.text === sess.id || ui.copiedSid.text === sess.cmd) ? ui.copiedSid.kind : "";
@@ -7185,7 +7188,7 @@ function outStrip(o, p){
     mr.iid ? (safeHttpUrl(mr.web_url)
       ? h("a", {class:"aos-pr", href: mr.web_url, title: mr.title || mrRef(mr)}, icon("mr", 12), mrRef(mr), mr.draft ? h("span", {class:"ltag"}, "Draft") : null)
       : h("span", {class:"aos-pr"}, icon("mr", 12), mrRef(mr), mr.draft ? h("span", {class:"ltag"}, "Draft") : null))
-      : h("span", {class:"aos-item muted"}, "No PR"),
+      : h("span", {class:"aos-item muted"}, forgeSay(p, "No MR")),
     ciLabel ? h("span", {class:"aos-ci", style: ciCol ? `color:${ink(ciCol)}` : null}, icon(ciGlyph, 12), ciLabel) : null,
     n ? h("span", {class:"aos-item aos-step"}, `Step ${Math.min(i + 1, n)} of ${n}`, stepLabel ? [" · ", h("b", {}, p && p.state === "done" ? "Done" : stepLabel)] : null)
       : stepLabel ? h("span", {class:"aos-item aos-step"}, h("b", {}, stepLabel)) : null].filter(Boolean));
@@ -7721,6 +7724,11 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out); flushDashSave() });
+const GAP_SAY = {lost: "Couldn’t load your workspaces", died: "Couldn’t check your workspaces", first: "Looking for your workspaces"};
+const boardGap = () => { const none = !ui.snap.pucks.length, err = ui.snap.scan_error, lost = none && err?.why || "";  // an empty board that isn't an answer yet
+  return {lost,  // the selected host never sent its board: the Mac's empty one isn't the whole story
+    died: none && !lost && err ? `The last scan failed: ${err.msg || "unknown error"}${err.fix ? ` · ${err.fix}` : ""}` : "",  // the newest scan failed: there may be workspaces it never got to
+    first: none && !ui.snap.scanned && !err} };  // a new install: "none" isn't known until its first scan ends
 function renderNone(main){  // no workspaces at all: Chief starts one; all hidden by the project or parked filter: clear them
   const none = !ui.snap.pucks.length, busy = !none && ui.snap.pucks.some(p => p.name in ui.acting && inView(p));
   main.classList.add("ov");
@@ -7730,14 +7738,12 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
     h("button", {class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
-  const lost = none && ui.snap.scan_error?.why;  // the selected host never sent its board: the Mac's empty one isn't the whole story
-  const first = none && !ui.snap.scanned && !ui.snap.scan_error;  // a new install: "none" isn't known until its first scan ends
-  const died = none && !lost && ui.snap.scan_error;  // the newest scan failed: there may be workspaces it never got to
+  const {lost, died, first} = boardGap();
   const left = none && !lost && ui.snap.scanned ? arr(ui.snap.trees).filter(t => t.noforge).length : 0;  // no remote and no goal: the scan skips these
   main.append(h("div", {class:"empty"},
     icon("hex", 56, "ehx"),
-    h("h2", {class:"eh"}, lost ? "Couldn’t load your workspaces" : died ? "Couldn’t check your workspaces" : first ? "Looking for your workspaces" : none ? "No workspaces yet" : "No workspaces in this view"),
-    lost ? h("p", {class:"ep"}, short(lost, 300)) : died ? h("p", {class:"ep"}, `The last scan failed: ${died.msg || "unknown error"}${died.fix ? ` · ${died.fix}` : ""}`) : first ? h("p", {class:"ep"}, "The first scan takes about a minute. Workspaces it finds appear here as hexes.") : none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
+    h("h2", {class:"eh"}, lost ? GAP_SAY.lost : died ? GAP_SAY.died : first ? GAP_SAY.first : none ? "No workspaces yet" : "No workspaces in this view"),
+    lost ? h("p", {class:"ep"}, short(lost, 300)) : died ? h("p", {class:"ep"}, died) : first ? h("p", {class:"ep"}, "The first scan takes about a minute. Workspaces it finds appear here as hexes.") : none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
       : h("p", {class:"ep"}, "The project or parked filter hides every workspace."),
     left ? h("p", {class:"ep"}, `${left} worktree${left === 1 ? " isn’t shown: it has" : "s aren’t shown: they have"} no GitHub or GitLab remote and no goal. Set a goal in the Basement and ${left === 1 ? "it appears" : "they appear"} here after the next scan.`) : null,
     none ? null : h("button", {class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
@@ -8186,8 +8192,8 @@ function hoverCard(p, tab = "overview"){
   const branch = mr ? mr.source_branch : p.branch;
   let body;
   if (!mr) body = [p.goal ? h("div", {class: "goal"}, h("span", {class: "hk"}, "Goal"), h("span", {}, short(p.goal, 220))) : null,
-    h("div", {class: "he"}, h("b", {}, "No merge request yet"), h("span", {class: "hm"}, p.action || "CI, approvals, threads, labels and milestone show up once one is open."))];
-  else if (mr.state !== "opened") body = [h("div", {class: "ms"}, h("span", {class: "hm"}, mrRef(mr)), h("span", {style: `color:${ink(STATE[p.state].color)}`}, `MR ${mr.state}`))];
+    h("div", {class: "he"}, h("b", {}, forgeSay(p, "No merge request yet")), h("span", {class: "hm"}, p.action || "CI, approvals, threads, labels and milestone show up once one is open."))];
+  else if (mr.state !== "opened") body = [h("div", {class: "ms"}, h("span", {class: "hm"}, mrRef(mr)), h("span", {style: `color:${ink(STATE[p.state].color)}`}, forgeSay(p, `MR ${mr.state}`)))];
   else {
     const pipeline = pipelineOf(p);
     const [ct, ci] = CI_SAY[pipeline] || [pipeline || "No pipeline", null];
@@ -8221,7 +8227,7 @@ function hoverCard(p, tab = "overview"){
   const tabs = h("div", {class: "hctabs", role: "tablist", "aria-label": "Card view"},
     h("button", {type: "button", role: "tab", "aria-selected": String(tab !== "log"), onclick: swapTab("overview")}, "Overview"),
     h("button", {type: "button", role: "tab", "aria-selected": String(tab === "log"), onclick: swapTab("log")}, actsLen ? `Log (${actsLen})` : "Log"),
-    mr && mr.state === "opened" ? h("button", {type: "button", class: `sttog${p.steward ? " on" : ""}`, title: p.steward ? "Turn off steward mode" : "Watch this MR to merge",
+    mr && mr.state === "opened" ? h("button", {type: "button", class: `sttog${p.steward ? " on" : ""}`, title: p.steward ? "Turn off steward mode" : forgeSay(p, "Watch this MR to merge"),
       onclick: () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name})},
       icon("flag", 12), p.steward ? "Steward" : "Watch") : null);
   const driftBar = drift ? h("div", {class: "hcdrift", role: "alert"},
@@ -8299,13 +8305,13 @@ function stepsEl(p){
         const card = document.getElementById("hcard");
         if (card) { const r = card.getBoundingClientRect(); card.style.top = `${Math.max(8, Math.min(r.top, innerHeight - 40 - card.offsetHeight))}px` } }},  // taller: keep it on screen
     h("div", {class: "steps", style: `--n:${n}`}, Array.from({length: n}, (_, k) => h("i", {class: k === i ? "cur" : null, style: k < i ? `background:${c("--green")}` : k === i ? `background:${col}` : null}))),  // done green, here in its state color, ahead on the track
-    h("span", {class: "sl"}, `Step ${Math.min(i + 1, n)} of ${n} · `, h("b", {style: `color:${ink(tone)}`}, showFixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || cap(String(p.step || "").replace(/_/g, " "))), lifeLine(p)));
+    h("span", {class: "sl"}, `Step ${Math.min(i + 1, n)} of ${n} · `, h("b", {style: `color:${ink(tone)}`}, showFixCI(p) ? "Fix CI" : forgeSay(p, STEP_NAMES[p.step]) || cap(String(p.step || "").replace(/_/g, " "))), lifeLine(p)));
   const list = () => h("ol", {class: "chk"}, st.flatMap((k, j) => [
     j === after + 1 && after >= 0 ? h("li", {class: "sep", "aria-hidden": "true"}, "After merge") : null,
     h("li", {class: j < i ? "ok" : j === i ? "cur" : null},
       h("span", {"aria-hidden": "true", style: j < i ? `color:${c("--green")}` : j === i ? `color:${col}` : null}, j < i ? "✓" : j === i ? "●" : "○"),
-      h("span", {}, h("span", {class: "vh"}, j < i ? "done: " : j === i ? "now: " : "ahead: "), STEP_DONE[k] || cap(k.replace(/_/g, " ")),
-        j === i && OWNER_SAY[p.owner] ? h("span", {class: "ow"}, h("span", {class: "vh"}, " · "), `on ${OWNER_SAY[p.owner]}`) : null))]));
+      h("span", {}, h("span", {class: "vh"}, j < i ? "done: " : j === i ? "now: " : "ahead: "), forgeSay(p, STEP_DONE[k] || cap(k.replace(/_/g, " "))),
+        j === i && OWNER_SAY[p.owner] ? h("span", {class: "ow"}, h("span", {class: "vh"}, " · "), `on ${forgeSay(p, OWNER_SAY[p.owner])}`) : null))]));
   const box = h("div", {}, bar, ui.stepsOpen ? list() : null);
   return box;
 }
@@ -8727,12 +8733,12 @@ function dockToggle(it){  // ⌘⌥-click a hex or stack: into the chat's contex
 }
 function dockLabel(it){
   if (it.members) return `${stackTitle(it)} · ${it.members.length}`;
-  const n = hexLabel(it).num;
-  return n === "No MR" ? short(it.name, 18) : n;
+  const {none, num} = hexLabel(it);
+  return none ? short(it.name, 18) : num;
 }
 function dockText(it){
-  return (it.members || [it]).map(p => `- workspace ${p.name}: ` + (p.mr && p.mr.iid ? `${mrRef(p.mr)} ${short(p.mr.title, 80)} ${p.mr.web_url || ""}` : "no MR")
-    + ` · ${stateWord(faceOf(p))} · next step ${STEP_NAMES[p.step] || p.step}`).join("\n");
+  return (it.members || [it]).map(p => `- workspace ${p.name}: ` + (p.mr && p.mr.iid ? `${mrRef(p.mr)} ${short(p.mr.title, 80)} ${p.mr.web_url || ""}` : forgeSay(p, "no MR"))
+    + ` · ${stateWord(faceOf(p))} · next step ${forgeSay(p, STEP_NAMES[p.step] || p.step)}`).join("\n");
 }
 function dockLive(it){  // a docked workspace or stack as the snapshot has it now: an agent that stopped leaves CI
   const now = m => ui.snap.pucks.find(p => reviewKey(p) === reviewKey(m)) || m;  // two projects can hold the same name
@@ -9095,7 +9101,7 @@ function dqAgentItem(p){
 function dqDriftItem(p){
   const d = p.steward_drift, what = d.kind === "target_changed" ? `Target changed to ${d.target || "?"}` : `Head changed to ${String(d.sha || "").slice(0, 8)}`;
   return {key: "d:" + p.name, sig: [d.kind, d.sha, d.target].join("|"), tier: "drift", glyph: "alert", tone: "--orange", title: mrTitle(p),
-    text: `${what}. Steward paused until you confirm it should keep watching this MR to merge.`, meta: `Steward paused · ${p.name}`, ts: num(d.ts), ws: p.name, path: p.path,
+    text: `${what}. Steward paused until you confirm it should keep watching this ${forgeSay(p, "MR")} to merge.`, meta: `Steward paused · ${p.name}`, ts: num(d.ts), ws: p.name, path: p.path,
     now: () => { const d = puckOf(p.name)?.steward_drift; return d ? [d.kind, d.sha, d.target].join("|") : "" },
     actions: [{label: "Confirm and keep watching", run: () => post({cmd: "steward", op: "confirm", name: p.name})},
       {label: "Stop watching", run: () => post({cmd: "steward", op: "off", name: p.name})}]};

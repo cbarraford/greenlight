@@ -274,10 +274,10 @@ test("a sidebar count opens its workspaces as a usage meter opens its windows: r
   const rows = () => page.$$eval("#fspop .fsrow", rs => rs.map(r => [r.dataset.ws, ...[...r.querySelector(".fsgo").childNodes].map(c => c.textContent)]));
   assert.match(await page.textContent("#fspop .fshd"), /Needs you\s*4/);
   assert.deepEqual(await rows(), [["/w/greenlight", "greenlight", "on you · octo/greenlight", "agent is waiting on your answer"],
-    ["/w/sidebar", "sidebar#51", "Open MR · on you · octo/greenlight", "agent is waiting on your answer: which port?"],
+    ["/w/sidebar", "sidebar#51", "Open PR · on you · octo/greenlight", "agent is waiting on your answer: which port?"],
     ["/w/blocking", "blocking", "Reviewed · on you · octo/greenlight", "You're blocking: review requested"],
     ["/w/asked", "asked", "Reviewed · on you · octo/greenlight", "greenlight is asking about it"]], "lifted into Needs you: the row says so, not its scan's owner; nothing reads null");
-  assert.equal(await page.$eval("#fspop .fsrow[data-ws='/w/sidebar'] .fsgo", b => b.title), "Open sidebar\nOpen MR · on you · octo/greenlight\nSidebar fix\nagent is waiting on your answer: which port?",
+  assert.equal(await page.$eval("#fspop .fsrow[data-ws='/w/sidebar'] .fsgo", b => b.title), "Open sidebar\nOpen PR · on you · octo/greenlight\nSidebar fix\nagent is waiting on your answer: which port?",
     "its tooltip says the whole of it, the line a long repo ellipsizes too");
   const tone = await page.$eval("#sfoot .fst[data-k=needs]", e => [getComputedStyle(e).color, getComputedStyle(e).getPropertyValue("--tn").trim(), getComputedStyle(e.querySelector("svg")).color]);
   assert.ok(tone[1], "the count has its tone"); assert.equal(tone[0], tone[2], `the count's words keep its tone, as its hex: ${tone}`);

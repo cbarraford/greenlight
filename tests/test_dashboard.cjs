@@ -1585,6 +1585,30 @@ test("Loft: one MR open in two workspaces is one part, and search works while a 
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Loft: a board that hasn't loaded says so, never that nothing needs you", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const now = Math.floor(Date.now() / 1000), head = () => p.textContent(".lfthead h1");
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: 0, pucks: [], trees: []});
+    assert.equal(await head(), "Looking for your workspaces");
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "devbox couldn’t load its workspaces", why: "Greenlight needs Python 3.12", ts: now}});
+    assert.equal(await head(), "Couldn’t load your workspaces");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, and a title is never rewritten", async page => {
+  const p = await boot(page.context().browser(), {});
+  try {
+    const say = (a, b) => p.evaluate(([a, b]) => forgeSay(a, b), [a, b]);
+    assert.equal(await say({forge: "github"}, "Open MR"), "Open PR");
+    assert.equal(await say({forge: "gitlab"}, "Open MR"), "Open MR");
+    assert.equal(await say({mr: {ref: "#4"}}, "Merge request merged"), "Pull request merged");
+    assert.equal(await say([{forge: "github"}, {forge: "gitlab"}], "2 MRs · MR"), "2 MRs · MR", "a mixed list keeps MR");
+    assert.equal(await say(null, "MR"), "MR");
+    assert.equal(await say({forge: "github"}, undefined), undefined);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Loft: the keys stay in the page when their control goes, and a goal's list comes back where it was", async page => {
   const p = await boot(page.context().browser(), {view: "loft"});
   try {
