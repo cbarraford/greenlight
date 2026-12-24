@@ -6192,6 +6192,23 @@ test("workspace page: Branch row shows p.branch (not p.name) and long h1 wraps i
   assert.ok(box.h1Right <= box.htRight + 2, `long h1 overflowed container: ${JSON.stringify(box)}`);
 });
 
+test("workspace page: two repos' workspaces of one name on one host each open their own page", async page => {
+  const s = {...SNAP, pucks: ["api", "web"].map(r => ({...puck("fix-login", "Fix it in " + r, "needs"), project: "acme/" + r, path: `/w/${r}/fix-login`}))};
+  await page.evaluate(s => mc.update(s), s);
+  const asked = async () => (await posts(page, "page")).map(m => m.path);
+  const title = () => page.evaluate(() => pagePuck().project);
+  for (const repo of ["api", "web"]) {
+    await page.evaluate(() => { if (ui.page) closePage(); ui.view = "overview"; render() });
+    await page.evaluate(r => document.querySelectorAll(".cell, .hex, [data-name='fix-login']").forEach(e => e._p?.project === "acme/" + r && e.click()), repo);
+    assert.equal(await title(), "acme/" + repo, "the overview opened the other repo's page");
+    assert.equal((await asked()).at(-1), `/w/${repo}/fix-login`);
+    await page.evaluate(() => { closePage(); ui.view = "list"; render() });
+    await page.locator(`article.lrow[data-path="/w/${repo}/fix-login"]`).click();
+    assert.equal(await title(), "acme/" + repo, "the list opened the other repo's page");
+    assert.equal((await asked()).at(-1), `/w/${repo}/fix-login`);
+  }
+  assert.deepEqual(page._errs, []);
+});
 test("workspace page: Host row says where its agent runs, in needs-you ink when it isn't where Chief runs; none when unknown", async page => {
   const here = {...puck("ws-here", "Here", "idle"), mr: null, host: "devbox", away: false};
   const away = {...puck("ws-away", "Away", "idle"), mr: {iid: 4, ref: "!4", title: "x", web_url: "https://x/4"}, host: "laptop", away: true};

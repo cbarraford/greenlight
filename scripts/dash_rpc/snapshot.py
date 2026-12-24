@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Sequence
 from functools import cached_property
 from typing import Any
@@ -648,6 +649,7 @@ class DisplayFrame:
         self.suggestions: dict[str, dict[str, Any]] = {}
         self.previous: dict[str, dict[str, Any]] = {}
         self.bases: dict[str, Any] | None = None
+        self.shared: set[str] = set()  # names more than one workspace has
         self.listed_panes: list[dict[str, Any]] | None = None
         self.pane_states: dict[str, dict[str, str]] | None = None
 
@@ -733,6 +735,7 @@ def snapshot(
     now = time.time() * 1000
     frame.bases = greenlight.base_branches([w for w, _ in live.values()])
     fleet = frame.cards.keyed(live_rows(snap["rows"], live, bases=frame.bases))
+    frame.shared = {n for n, k in Counter(r["name"] for r in fleet).items() if k > 1}
     rows = fleet if only_name is None else [r for r in fleet if r["name"] == only_name]
     members = fullsend.members()
     wanted = {r["project"] for r in rows if isinstance(r.get("project"), str)}
@@ -888,11 +891,13 @@ def _dashboard_puck(
         for s in stages
         if s["key"] not in greenlight.BUILTIN
     }
-    page_data = resolve("cached_page", cached_page, source=source)(r["name"]) if frame.has_pages else {}
+    page_id = f"{r['name']}@{ws_state.digest(r['path'])}" if r["name"] in frame.shared else r["name"]  # two repos' workspaces of one name: a layout each
+    page_data = resolve("cached_page", cached_page, source=source)(page_id) if frame.has_pages else {}
     by_hand, auto = _parked(r, w, frame, card)
     puck: dict[str, Any] = {
         "name": r["name"],
         "path": r["path"],
+        **({"page_id": page_id} if page_id != r["name"] else {}),
         "project": r["project"],
         "repo": r["repo"],
         "goal": r["goal"],

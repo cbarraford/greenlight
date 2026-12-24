@@ -665,7 +665,8 @@ def _cli_named_ws(a: list[str]) -> bool:
     if cmd == "page":
         from dash_rpc.page_design import page as _page  # noqa: PLC0415
 
-        _cli_json(a, lambda: _resolve("page", _page)(a[1], "--fresh" in a, "--quick" in a, **_model_opts(a)), {"name": a[1]})
+        at = {"path": a[a.index("--path") + 1]} if "--path" in a[:-1] else {}
+        _cli_json(a, lambda: _resolve("page", _page)(a[1], "--fresh" in a, "--quick" in a, **at, **_model_opts(a)), {"name": a[1]})
     elif cmd == "suggest":
         from dash_rpc.page_design import suggest as _suggest  # noqa: PLC0415
 

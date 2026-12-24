@@ -197,7 +197,7 @@ extension App {
         case .usageReset(let raw):
             runUsageReset(raw, from: from, forTerminal: false, fallbackHost: winHost)
 
-        case .page(let name, let req, let fresh, let quick, let rawHost):
+        case .page(let name, let path, let req, let fresh, let quick, let rawHost):
             if let w = from.window { noteFocus(w) }  // a workspace opened while you're in that window
             guard isValidWorkspaceName(name) else {
                 var err: [String: Any] = ["name": name, "error": badNameErr]
@@ -205,6 +205,7 @@ extension App {
                 from.dashboardJS.page(err)
                 return
             }
+            let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""  // which one, when two repos' workspaces share the name
             let freshFlag = fresh ? " --fresh" : ""
             let quickFlag = quick ? " --quick" : ""  // facts now, the cached layout marked stale; the page asks again for a new one
             var out = ""
@@ -212,7 +213,7 @@ extension App {
             let fbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
             let slotKey = "\(ObjectIdentifier(from).hashValue):page"
             let token = beginCancelableRPC(slotKey)
-            let proc = ssh("\(pyCmd(on: h))/dash.py page \(shellQuote(name))\(freshFlag)\(quickFlag) --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+            let proc = ssh("\(pyCmd(on: h))/dash.py page \(shellQuote(name))\(pathFlag)\(freshFlag)\(quickFlag) --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
                 guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
                 self.finishCancelableRPC(slotKey, token: token)
                 var payload: [String: Any]

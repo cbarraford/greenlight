@@ -198,11 +198,12 @@ def _failed_approaches(name: str, detail: dict[str, Any] | None = None) -> list[
     return failed if isinstance(failed, list) else None
 
 
-def facts(name: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
+def facts(name: str, *, path: str | None = None, source: DashDataSource | None = None) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
 
     snap = resolve("snapshot", _default_snapshot, source=source)(full=True, only_name=name)
-    p = next((p for p in snap["pucks"] if p["name"] == name), None)
+    same = [p for p in snap["pucks"] if p["name"] == name]
+    p = next((p for p in same if path and p["path"] == path), same[0] if len(same) == 1 or same and not path else None)
     if not p:
         raise SystemExit(json.dumps({"error": f"no workspace {name}"}))
     hist_fn = resolve("history", history, source=source)
@@ -768,7 +769,7 @@ def _outlive_cancel():
 
 
 def _redesign(
-    name: str,
+    slot: str,
     f: dict[str, Any],
     at: float,
     fresh: bool,
@@ -782,9 +783,9 @@ def _redesign(
     cached_fn = resolve("cached_page", cached_page, source=source)
     design_fn = resolve("design", design, source=source)
     t = time.monotonic()
-    with lock_fn(name) as held:
+    with lock_fn(slot) as held:
         sp["lock_secs"] = time.monotonic() - t
-        cached = cached_fn(name)
+        cached = cached_fn(slot)
         if not held:
             sp["result"] = "busy"
             return cached | {"stale": True}
@@ -803,7 +804,7 @@ def _redesign(
                     "designed": int(time.time()),
                     "layout": design_fn(f, **designer),
                 }
-                _write_json(dash_dir(source=source) / "pages" / f"{safe(name)}.json", cached)
+                _write_json(dash_dir(source=source) / "pages" / f"{safe(slot)}.json", cached)
         except Exception as e:
             sp["result"] = "failed"
             cached = cached | {"error": f"designer failed: {str(e)[:200]}"}
@@ -816,6 +817,7 @@ def page(
     fresh: bool = False,
     quick: bool = False,
     *,
+    path: str | None = None,
     source: DashDataSource | None = None,
     **designer: Any,
 ) -> dict[str, Any]:
@@ -826,15 +828,16 @@ def page(
         facts_fn = resolve("facts", facts, source=source)
         cached_fn = resolve("cached_page", cached_page, source=source)
         t, at = time.monotonic(), time.time()
-        f = facts_fn(name)
+        f = facts_fn(name, path=path) if path else facts_fn(name)
+        slot = f["puck"].get("page_id") or name
         sp["facts_secs"] = time.monotonic() - t
-        cached = cached_fn(name)
+        cached = cached_fn(slot)
         key, parts, whole = page_sigs(f["puck"], source=source)
         sp["op"], sp["changed"] = page_change(cached, key, parts, fresh, whole=whole)
         stale = sp["op"] != "hit" and quick
         if stale:
             sp["result"] = "deferred"
         elif sp["op"] != "hit":
-            cached = _redesign(name, f, at, fresh, sp, designer, source=source)
+            cached = _redesign(slot, f, at, fresh, sp, designer, source=source)
         out = {"name": name, "facts": f, **{k: v for k, v in cached.items() if k not in ("parts", "at")}}
         return (out | {"stale": True}) if stale else out
