@@ -612,19 +612,15 @@ def _agent_state(name, quick=False):
     try:
         import harness  # noqa: PLC0415 - lazy: diag.py runs alone too
         import subscriptions  # noqa: PLC0415
-    except ImportError:
-        return "unchecked"
-    except Exception:  # noqa: BLE001 - a broken module never stops the other checks
-        return "error"
-    try:
         if name not in harness.LOGIN_CHECKED:
             return "unchecked"
         subs = subscriptions.for_harness(name)
-    except subscriptions.ConfigError:
-        return "invalid"
-    except Exception:  # noqa: BLE001 - an unexpected probe failure never stops the other checks
-        return "error"
-    fallback = "signed_out"
+    except ImportError:
+        return "unchecked"
+    except Exception as e:  # noqa: BLE001 - a broken install or probe never stops the other checks
+        cfg_err = getattr(sys.modules.get("subscriptions"), "ConfigError", ())
+        return "invalid" if isinstance(e, cfg_err) else "error"
+    seen: set[str] = set()
     for sub in subs:
         try:
             if harness.unavailable(name, sub["id"]) is not None:
@@ -634,10 +630,13 @@ def _agent_state(name, quick=False):
             setup = _claude_set_up(subscriptions.child_env(os.environ, name, sub["id"]))
             if setup is True:
                 return "ready"
-            fallback = "unchecked" if setup is None else "setup_unfinished" if fallback == "signed_out" else fallback
+            seen.add("unchecked" if setup is None else "setup_unfinished")
         except Exception:  # noqa: BLE001 - a broken later subscription doesn't hide an earlier ready one
-            fallback = "error" if fallback == "signed_out" else fallback
-    return fallback
+            seen.add("error")
+    for st in ("error", "unchecked", "setup_unfinished"):
+        if st in seen:
+            return st
+    return "signed_out"
 
 
 def _doctor_agents(add, agents, quick=False):

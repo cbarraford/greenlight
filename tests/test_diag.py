@@ -248,6 +248,16 @@ def test_doctor_agent_probe_errors_fail_instead_of_unchecked(diag_env, monkeypat
     assert diag._agent_state("codex") == "missing"  # only claude is installed via _cli above
     assert diag._agent_state("claude") == "ready" and probed == ["first"]
 
+    # When no subscription is ready, an error beats unchecked/setup_unfinished regardless of subscription order
+    monkeypatch.setattr(diag, "_claude_set_up", lambda env: None)
+    for order in ([{"id": "bad"}, {"id": "unreadable"}], [{"id": "unreadable"}, {"id": "bad"}]):
+        monkeypatch.setattr(subscriptions, "for_harness", lambda name, _o=order: _o)
+        monkeypatch.setattr(
+            harness, "unavailable",
+            lambda name, sub="default": (_ for _ in ()).throw(RuntimeError("boom")) if sub == "bad" else None,
+        )
+        assert diag._agent_state("claude") == "error", order
+
     # Missing LOGIN_CHECKED attribute degrades to "error" instead of crashing doctor()
     monkeypatch.delattr(harness, "LOGIN_CHECKED")
     assert diag._agent_state("claude") == "error"
