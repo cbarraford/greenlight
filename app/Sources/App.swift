@@ -987,8 +987,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.importProbe = nil
             let found = (j["sources"] as? [String: Bool]) ?? [:]
             guard j["native"] as? Bool == true else { return }  // Orca's own users: nothing to import into yet
+            let offer = (j["repos"] as? Int ?? 0) == 0 && RulesStore.importSources.contains(where: { found[$0.0] == true })
+            if offer && self.greenlight.settingsOpen { return }  // never over the pane you're in: it asks again next launch
             ud.set(true, forKey: "importOffered")
-            guard (j["repos"] as? Int ?? 0) == 0, RulesStore.importSources.contains(where: { found[$0.0] == true }) else { return }
+            guard offer else { return }
             self.greenlight.settingsTab = "Import"; self.appSettings()
         }
     }

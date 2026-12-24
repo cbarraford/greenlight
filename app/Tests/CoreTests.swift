@@ -221,6 +221,71 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         check("core: relaunch test setup", false)
     }
 
+    // The first launch's offer to import: never switches an already-open Settings pane, asks again on the next launch, and stops once offered or unneeded
+    let offerWas = ud.object(forKey: "importOffered"), paneWas = (mainC.settingsOpen, mainC.settingsTab, mainC.inboxOpen)
+    do {
+        defer { ud.set(offerWas, forKey: "importOffered"); (mainC.settingsOpen, mainC.settingsTab, mainC.inboxOpen) = paneWas }
+        ud.removeObject(forKey: "importOffered")
+        var importProbes = 0
+        // Launch 1: Settings › Updates opens while import-detect is answering -> pane stays on Updates, offer stays pending for next launch
+        mainC.settingsOpen = false; mainC.settingsTab = "General"
+        let launch1 = App()
+        responder = { r, _, _ in
+            guard r.contains("import-detect") else { return ([], 0) }
+            importProbes += 1
+            launch1.greenlight.settingsTab = "Updates"; launch1.appSettings()
+            return ([#"{"native":true,"repos":0,"sources":{"orca":true}}"#], 0)
+        }
+        launch1.offerImport()
+        let firstKept = spin(until: { launch1.importProbe == nil })
+            && importProbes == 1 && launch1.greenlight.settingsOpen && launch1.greenlight.settingsTab == "Updates"
+            && !ud.bool(forKey: "importOffered")
+        // Launch 2 (next launch, importOffered untouched): Settings is closed -> opens Settings › Import and marks offered
+        mainC.settingsOpen = false; mainC.settingsTab = "General"
+        let launch2 = App()
+        responder = { r, _, _ in
+            guard r.contains("import-detect") else { return ([], 0) }
+            importProbes += 1
+            return ([#"{"native":true,"repos":0,"sources":{"orca":true}}"#], 0)
+        }
+        launch2.offerImport()
+        let nextOffered = spin(until: { launch2.importProbe == nil })
+            && importProbes == 2 && launch2.greenlight.settingsOpen && launch2.greenlight.settingsTab == "Import"
+            && ud.bool(forKey: "importOffered")
+        // Launch 3 (after offering): no longer probes or opens Settings
+        mainC.settingsOpen = false; mainC.settingsTab = "General"
+        let launch3 = App()
+        launch3.offerImport()
+        let onceOnly = launch3.importProbe == nil && importProbes == 2 && !launch3.greenlight.settingsOpen && launch3.greenlight.settingsTab == "General"
+        // No-offer case with Settings already open (repos already exist): leaves Settings alone and marks offered so it stops probing
+        ud.removeObject(forKey: "importOffered")
+        mainC.settingsTab = "Updates"; mainC.settingsOpen = true
+        let launch4 = App()
+        responder = { r, _, _ in
+            guard r.contains("import-detect") else { return ([], 0) }
+            importProbes += 1
+            return ([#"{"native":true,"repos":1,"sources":{"orca":true}}"#], 0)
+        }
+        launch4.offerImport()
+        let noOfferDone = spin(until: { launch4.importProbe == nil })
+            && importProbes == 3 && launch4.greenlight.settingsOpen && launch4.greenlight.settingsTab == "Updates"
+            && ud.bool(forKey: "importOffered")
+        // No-offer case with no importable sources: leaves Settings closed and marks offered so it stops probing
+        ud.removeObject(forKey: "importOffered")
+        mainC.settingsTab = "General"; mainC.settingsOpen = false
+        let launch5 = App()
+        responder = { r, _, _ in
+            guard r.contains("import-detect") else { return ([], 0) }
+            importProbes += 1
+            return ([#"{"native":true,"repos":0,"sources":{}}"#], 0)
+        }
+        launch5.offerImport()
+        let noSourcesDone = spin(until: { launch5.importProbe == nil })
+            && importProbes == 4 && !launch5.greenlight.settingsOpen && launch5.greenlight.settingsTab == "General"
+            && ud.bool(forKey: "importOffered")
+        check("core: the import offer leaves an open Settings pane alone, asks again next launch, and stops once offered or unneeded",
+              firstKept && nextOffered && onceOnly && noOfferDone && noSourcesDone)
+    }
     responder = { _, _, _ in ([#"{"schedule":"*/15 * * * *","enabled":true}"#], 0) }
     mainC.loadGreenlightEvery()
     let every15 = spin(until: { !mainC.greenlightEveryLoading }) && mainC.greenlightEvery == 15 && mainC.greenlightEveryNote.isEmpty
