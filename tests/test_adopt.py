@@ -628,6 +628,13 @@ def test_self_hosted_server(gl_home, monkeypatch):
         p = adopt.plan([], NOW - 60, now=NOW)
         assert p["items"] == [] and "team/svc!9" in p["dismissed"]
         assert len(fail_calls) == 1, fail_calls
+
+        # Blocked-only mode (adopt.roles=None) with failing self-hosted gl_login: marks scan incomplete, keeps history
+        adopt.gl_login.cache_clear()
+        adopt.save(adopt.STATE_FILE, {"seen": {"team/svc!8": {"id": "w8", "name": "ws8"}}})
+        monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": None})
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert p["items"] == [] and "team/svc!9" in p["dismissed"] and "team/svc!8" in p["seen"]
     finally:
         adopt.gl_login.cache_clear()
 
@@ -709,14 +716,49 @@ def test_self_hosted_github_enterprise_and_cross_host_isolation(gl_home, monkeyp
     assert got == {f"{host}/team/ghe-new": "team/app"}
     m_gh.assert_called_once_with("api", "--hostname", host, "repos/team/app")
 
-    # Case-ambiguous GitHub clones (Org/App and org/app -> ORG/APP) must stay ambiguous in either dict order
+    # Case-ambiguous GitHub clones (Org/App and org/app -> ORG/APP) stay ambiguous in either dict order AND keep history
     adopt.save(adopt._renamed_cache_file(), {})
     for order in (
-        {"Org/App": {"forge": "github"}, "org/app": {"forge": "github"}},
-        {"org/app": {"forge": "github"}, "Org/App": {"forge": "github"}},
+        {"Org/App": {"id": "r1", "path": "/w/1", "forge": "github"}, "org/app": {"id": "r2", "path": "/w/2", "forge": "github"}},
+        {"org/app": {"id": "r2", "path": "/w/2", "forge": "github"}, "Org/App": {"id": "r1", "path": "/w/1", "forge": "github"}},
     ):
         with mock.patch.object(greenlight, "gh", return_value={"full_name": "ORG/APP"}):
             assert adopt.gh_renamed(order, now=NOW) == {}, order
+        adopt.save(adopt.STATE_FILE, {"seen": {"Org/App!8": {"id": "w8", "name": "ws8"}}})
+        adopt.save(adopt.DISMISSED, {"org/app!7": {"ts": NOW, "why": "manual"}})
+        with (
+            mock.patch.object(adopt, "repo_map", return_value=order),
+            mock.patch.object(adopt, "candidates", return_value=([
+                {"key": "ORG/APP!7", "project": "ORG/APP", "project_id": None, "iid": 7, "forge": "github", "title": "t",
+                 "source_branch": "b7", "draft": False, "role": "author", "author": "me", "fork": False,
+                 "updated_at": "2033-05-18T03:00:00Z", "sha": "s7", "web_url": "https://github.com/ORG/APP/pull/7"},
+            ], True)),
+            mock.patch.object(greenlight, "gh", return_value={"full_name": "ORG/APP"}),
+        ):
+            p_amb = adopt.plan([], NOW - 60, now=NOW)
+        assert p_amb["create"] == [] and "org/app!7" in p_amb["dismissed"] and "Org/App!8" in p_amb["seen"], order
+
+    # When both old/r and new/r are cloned, an exact-match PR on new/r is NOT rewritten to old/r
+    adopt.save(adopt._renamed_cache_file(), {})
+    both_repos = {
+        "old/r": {"id": "r-old", "path": "/w/old", "forge": "github"},
+        "new/r": {"id": "r-new", "path": "/w/new", "forge": "github"},
+    }
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=both_repos),
+        mock.patch.object(adopt, "candidates", return_value=([
+            {"key": "new/r!1", "project": "new/r", "project_id": None, "iid": 1, "forge": "github", "title": "t",
+             "source_branch": "b1", "draft": False, "role": "author", "author": "me", "fork": False,
+             "updated_at": "2033-05-18T03:00:00Z", "sha": "s1", "web_url": "https://github.com/new/r/pull/1"},
+            {"key": "other/r!2", "project": "other/r", "project_id": None, "iid": 2, "forge": "github", "title": "t2",
+             "source_branch": "b2", "draft": False, "role": "author", "author": "me", "fork": False,
+             "updated_at": "2033-05-18T03:00:00Z", "sha": "s2", "web_url": "https://github.com/other/r/pull/2"},
+        ], True)),
+        mock.patch.object(greenlight, "gh", return_value={"full_name": "new/r"}),
+        mock.patch.object(adopt, "checked_out", return_value={}),
+    ):
+        p_both = adopt.plan([], NOW - 60, now=NOW)
+    assert [(c["project"], c["repo"]["id"]) for c in p_both["create"]] == [("new/r", "r-new")]
 
     # Host-specific gh_login fallback when viewer.login is absent: uses --hostname, caches per host, retries after failure
     adopt.gh_login.cache_clear()
@@ -759,6 +801,7 @@ def test_repo_map_ssh_alias_fallback_and_cross_host_ambiguity(gl_home, monkeypat
             {"id": "r-gl-pub", "path": "/w/gl-pub", "gitRemoteIdentity": {"canonicalKey": "gitlab.com/team/app"}},
             {"id": "r-dup-pub", "path": "/w/dup-pub", "gitRemoteIdentity": {"canonicalKey": "github.com/org/dup"}},
             {"id": "r-dup-ghe", "path": "/w/dup-ghe", "gitRemoteIdentity": {"canonicalKey": f"{host}/org/dup"}},
+            {"id": "r-exact-gl", "path": "/w/exact-gl", "gitRemoteIdentity": {"canonicalKey": "gitlab.com/Org/Dup"}},
         ]}
         monkeypatch.setattr(greenlight, "orca", lambda *_a: repos)
         monkeypatch.setattr(adopt, "git", lambda path, *a, check=True: "git" + "@github-work:acme/work.git" if path == "/w/alias" else "")
@@ -766,22 +809,27 @@ def test_repo_map_ssh_alias_fallback_and_cross_host_ambiguity(gl_home, monkeypat
         assert rm["acme/work"] == {"id": "r-alias", "path": "/w/alias", "forge": "github"}
         assert rm["org/dup"]["ambiguous"] is True
         assert "org/dup" not in greenlight.PROJECT_HOST
+        assert not rm["Org/Dup"].get("ambiguous")
 
         # plan() skips ambiguous (including case variants) and cross-host GitLab collisions without @no-repo pings,
-        # and preserves seen + dismissed history for ambiguous projects
+        # preserves history for ambiguous projects, while still adopting an exact non-ambiguous match (gitlab.com/Org/Dup)
         adopt.save(adopt.STATE_FILE, {"seen": {"org/dup!8": {"id": "w8", "name": "ws8"}}})
         adopt.save(adopt.DISMISSED, {"org/dup!7": {"ts": NOW, "why": "manual"}})
-        amb_cand = {"key": "Org/Dup!7", "project": "Org/Dup", "project_id": 1, "iid": 7, "forge": "gitlab",
+        amb_cand = {"key": "ORG/DUP!7", "project": "ORG/DUP", "project_id": 1, "iid": 7, "forge": "gitlab",
                     "title": "t", "source_branch": "b7", "draft": False, "role": "author", "author": "me",
                     "fork": False, "updated_at": "2033-05-18T03:00:00Z", "sha": "s7", "web_url": "https://example.com/7"}
+        exact_gl = {"key": "Org/Dup!9", "project": "Org/Dup", "project_id": 3, "iid": 9, "forge": "gitlab",
+                    "title": "t9", "source_branch": "b9", "draft": False, "role": "author", "author": "me",
+                    "fork": False, "updated_at": "2033-05-18T03:00:00Z", "sha": "s9", "web_url": "https://gitlab.com/Org/Dup/-/merge_requests/9"}
         cross_gl = {"key": "team/app!5", "project": "team/app", "project_id": 2, "iid": 5, "forge": "gitlab", "host": gl_host,
                     "title": "t5", "source_branch": "b5", "draft": False, "role": "author", "author": "me",
                     "fork": False, "updated_at": "2033-05-18T03:00:00Z", "sha": "s5", "web_url": f"https://{gl_host}/team/app/-/merge_requests/5"}
-        monkeypatch.setattr(adopt, "candidates", lambda *_a: ([amb_cand, cross_gl], True))
-        monkeypatch.setattr(adopt, "checked_out", dict)
+        monkeypatch.setattr(adopt, "candidates", lambda *_a: ([amb_cand, exact_gl, cross_gl], True))
+        monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
         p = adopt.plan([], NOW - 60, now=NOW)
-        assert p["create"] == [] and p["pings"] == []
-        assert all(i["verdict"] == "skip" and "ambiguous" in i["reason"] for i in p["items"]), p["items"]
+        assert [c["key"] for c in p["create"]] == ["Org/Dup!9"] and p["pings"] == []
+        skipped = [i for i in p["items"] if i["key"] != "Org/Dup!9"]
+        assert all(i["verdict"] == "skip" and "ambiguous" in i["reason"] for i in skipped), skipped
         assert "org/dup!8" in p["seen"] and "org/dup!7" in p["dismissed"]
     finally:
         ade_common.ssh_util.ssh_hostname.cache_clear()

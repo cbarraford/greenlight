@@ -258,7 +258,7 @@ def gl_cands(role, host=""):
     return [cand(m, me=who if host else None) for m in mrs]
 
 
-def gh_renamed(repos, *, now=None):
+def gh_renamed(repos, *, now=None, ambiguous_out=None):
     """{GitHub's current owner/name (or '<host>/owner/name' when self-hosted): the ADE's} for GitHub repos renamed
     or cloned in another letter case. Search reports a PR under the current name, the ADE's remote (and greenlight's
     rows) keeps the cloned one, and GitHub redirects the old to the new."""
@@ -285,8 +285,17 @@ def gh_renamed(repos, *, now=None):
             cache[ck] = {"full_name": name, "at": now}
             dirty = True
         if name != proj:  # another letter case too: GitHub ignores it, but the rows are matched by exact name
-            ok_key = f"{host}/{name}" if host else name
-            out[ok_key] = None if ok_key in out else proj
+            new_key = f"{host}/{name}" if host else name
+            if new_key in out:
+                if ambiguous_out is not None:
+                    if prev := out[new_key]:
+                        ambiguous_out.add(prev)
+                    ambiguous_out.add(proj)
+                if out[new_key] is not None:
+                    print(f"adopt: ignoring ambiguous GitHub rename target {new_key}", file=sys.stderr)
+                out[new_key] = None
+            else:
+                out[new_key] = proj
     if dirty and ttl > 0:
         with contextlib.suppress(OSError):
             save(cache_f, cache)
@@ -296,12 +305,12 @@ def gh_renamed(repos, *, now=None):
 def _parse_roles():
     """config.json's adopt.roles: one name or a list -> (valid roles in canonical order, config_ok).
     Unknown names or invalid types warn and mark the scan incomplete so seen/dismissed history isn't discarded."""
-    want = (greenlight.CONFIG.get("adopt") or {}).get("roles", tuple(ROLES))
+    want = (greenlight.CONFIG.get("adopt") or {}).get("roles", list(ROLES))
     if want is None:
         return [], True
     if isinstance(want, str):
         items: list = [want]
-    elif isinstance(want, (list, tuple, set)):
+    elif isinstance(want, list):
         items = list(want)
     else:
         print(f"adopt: ignoring invalid adopt.roles ({type(want).__name__})", file=sys.stderr)
@@ -334,10 +343,10 @@ def _add_blocked(seen, blocks, down):
     for key, b in sorted((blocks or {}).items()):
         proj, iid = key.rsplit("!", 1)
         host = greenlight.forge_host(proj) or ""
-        if host and ("gitlab", host) in down:
-            continue
         sk = ("gitlab", host, key.lower())
         if sk not in seen:
+            if host and ("gitlab", host) in down:
+                continue
             me = None
             if host:
                 try:
@@ -483,47 +492,36 @@ def _repo_for(repos, c):
 
 
 def _ambiguous(repos, c, ambig_low):
-    return bool((repos.get(c["project"]) or {}).get("ambiguous")) or c["project"].lower() in ambig_low
+    return not _repo_for(repos, c) and c["project"].lower() in ambig_low
 
 
-def _dedupe_cands(cands):
-    """Collapse duplicate candidates on the same (forge, host, key), preserving `block` and preferring `author`."""
-    merged: dict[tuple[str, str, str], dict] = {}
-    for c in cands:
-        mk = (c["forge"], c.get("host") or "", c["key"])
-        if prev := merged.get(mk):
-            if c.get("block") and not prev.get("block"):
-                prev["block"] = c["block"]
-            if c["role"] == "author" and prev["role"] != "author":
-                c["block"] = c.get("block") or prev.get("block")
-                merged[mk] = c
-        else:
-            merged[mk] = c
-    return list(merged.values())
-
-
-def _reconcile_projects(cands, repos, now, ambig_low):
-    """Rewrite candidate project names back to the ADE's spelling (case differences on any forge, and GitHub renames),
-    and deduplicate any candidates that collapse onto the same (forge, host, key)."""
+def _reconcile_projects(cands, repos, now, ambig_low, preserve_projs):
+    """Rewrite candidate project names back to the ADE's spelling (case differences on any forge, and GitHub renames)."""
     by_low: dict[tuple[str, str, str], str | None] = {}
     for proj, r in repos.items():
         if r.get("ambiguous"):
             continue
         lk = (r["forge"], r.get("host") or "", proj.lower())
-        by_low[lk] = None if lk in by_low else proj
+        if lk in by_low:
+            if prev := by_low[lk]:
+                preserve_projs.add(prev)
+                print(f"adopt: ignoring case-ambiguous clones of {proj}", file=sys.stderr)
+            preserve_projs.add(proj)
+            ambig_low.add(proj.lower())
+            by_low[lk] = None
+        else:
+            by_low[lk] = proj
     for c in cands:
         if _repo_for(repos, c) or _ambiguous(repos, c, ambig_low):
             continue
         if matched := by_low.get((c["forge"], c.get("host") or "", c["project"].lower())):
             c.update(project=matched, key=f"{matched}!{c['iid']}")
-    need_ren = any(c["forge"] == "github" and not _repo_for(repos, c) and not _ambiguous(repos, c, ambig_low) for c in cands)
-    if renamed := (gh_renamed(repos, now=now) if need_ren else {}):
-        for c in cands:
-            if c["forge"] == "github" and not _repo_for(repos, c) and not _ambiguous(repos, c, ambig_low):
-                rk = f"{c['host']}/{c['project']}" if c.get("host") else c["project"]
-                if rk in renamed:
-                    c.update(project=renamed[rk], key=f"{renamed[rk]}!{c['iid']}")
-    return _dedupe_cands(cands)
+    unmatched_gh = [c for c in cands if c["forge"] == "github" and not _repo_for(repos, c) and not _ambiguous(repos, c, ambig_low)]
+    if renamed := (gh_renamed(repos, now=now, ambiguous_out=preserve_projs) if unmatched_gh else {}):
+        for c in unmatched_gh:
+            rk = f"{c['host']}/{c['project']}" if c.get("host") else c["project"]
+            if rk in renamed:
+                c.update(project=renamed[rk], key=f"{renamed[rk]}!{c['iid']}")
 
 
 def _hosted_call(c, fn, *args):
@@ -562,25 +560,20 @@ def _check_adoptable(c, repo, busy_cache, create, cap):
 def _check_tombstone_and_review(c, dismissed):
     """Run tombstone re-request and review_done checks; return `(skip_reason_or_None, ok)`.
     Only marks `c["cleared"]` once every check succeeds so a failed follow-up never erases a dismissal."""
-    cleared = False
-    if c["key"] in dismissed:
-        req, ok = _hosted_call(c, rerequested, c, dismissed[c["key"]])
+    tomb, done = dismissed.get(c["key"]), None
+    if tomb:
+        req, ok = _hosted_call(c, rerequested, c, tomb)
         if not ok:
             return f"{c['host']} didn't answer", False
         if not req:
-            return f"tombstoned ({dismissed[c['key']]['why']}): its workspace was removed", True
-        cleared = True
+            return f"tombstoned ({tomb['why']}): its workspace was removed", True
     if c["role"] == "review" and not c.get("block"):
         done, ok = _hosted_call(c, review_done, c)
         if not ok:
             return f"{c['host']} didn't answer", False
-        if done:
-            if cleared:
-                c["cleared"] = True
-            return done, True
-    if cleared:
+    if tomb:
         c["cleared"] = True
-    return None, True
+    return done, True
 
 
 def _evaluate_candidate(c, repos, ambig_low, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap):
@@ -622,11 +615,12 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     repos, items = repo_map(), []
     busy_cache: dict = {}
     create: list = []
-    ambig_low = {p.lower() for p, r in repos.items() if r.get("ambiguous")}
+    preserve_projs = {p for p, r in repos.items() if r.get("ambiguous")}
+    ambig_low = {p.lower() for p in preserve_projs}
     forges = {r["forge"] for r in repos.values() if not r.get("host") and not r.get("ambiguous")}
     hosts = sorted({(r["forge"], r["host"]) for r in repos.values() if r.get("host") and not r.get("ambiguous")})
     cands, blocks_ok = candidates(forges, hosts) if hosts else candidates(forges)
-    cands = _reconcile_projects(cands, repos, now, ambig_low)
+    _reconcile_projects(cands, repos, now, ambig_low, preserve_projs)
     # ponytail: GitHub PRs only in repos the ADE has. Old PRs on forks scatter across GitHub, and a no-repo ping each is noise
     cands = [c for c in cands if c["forge"] != "github" or _repo_for(repos, c) or _ambiguous(repos, c, ambig_low)]
     open_keys = {c["key"] for c in cands if not _ambiguous(repos, c, ambig_low) and (_repo_for(repos, c) or c["project"] not in repos)}
@@ -662,10 +656,12 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
         pings.append(("@adopt-busy", "adopt: can't create a workspace, the branch is checked out elsewhere: "
                       + "; ".join(f"{i['key']} ({i['reason']})" for i in busy) + "\nOptions: free the branches | leave them"))
     cleared = {i["key"] for i in items if i.get("cleared")}
-    dismissed = {k: v for k, v in dismissed.items()
-                 if (k in open_keys or not blocks_ok or k.split("!", 1)[0].lower() in ambig_low) and k not in cleared}
-    kept_seen = {k: v for k, v in seen_before.items()
-                 if (not blocks_ok and k not in open_keys) or k.split("!", 1)[0].lower() in ambig_low}
+
+    def _keep_ambig(k):
+        return k.split("!", 1)[0] in preserve_projs
+
+    dismissed = {k: v for k, v in dismissed.items() if (k in open_keys or not blocks_ok or _keep_ambig(k)) and k not in cleared}
+    kept_seen = {k: v for k, v in seen_before.items() if (not blocks_ok and k not in open_keys) or _keep_ambig(k)}
     seen = {**kept_seen, **cur}
     return {"items": items, "create": create, "dismissed": dismissed, "seen": seen, "pings": pings}
 
