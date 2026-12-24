@@ -2387,6 +2387,14 @@ test("Name it with AI: no answer says so and keeps the name", async page => {
   await page.evaluate(k => term.named(k, ""), n.tab);
   assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "mine");
   await page.waitForFunction(() => document.body.textContent.includes("Couldn’t name the tab with AI"));
+  // a name typed while the model thinks stays
+  await page.dblclick("#tabs .tab.on .nm");
+  await page.click('#tabs [title="Name it with AI"], #tabs [aria-label="Name it with AI"]', {delay: 120});
+  const late = (await posts(page, "name")).pop(); assert.equal(late.auto, false);
+  await page.dblclick("#tabs .tab.on .nm"); await page.waitForSelector("#tabs input:focus");
+  await page.keyboard.press("Meta+a"); await page.keyboard.type("typed since"); await page.keyboard.press("Enter");
+  await page.evaluate(k => term.named(k, "the model's idea"), late.tab);
+  assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "typed since");
 });
 
 test("tab icon: Claude's ✳ title, tmux's ⌬ for codex (not shown in the name), else the shell", async page => {
@@ -3379,6 +3387,21 @@ test("new workspace: one that can't be made comes back with what you typed and w
   await page.evaluate(() => term.tree({op: "new", path: "/w/elsewhere", error: "no"}));
   assert.equal(await page.$eval("#dlg h3", d => d.textContent), "Couldn't make the workspace", "not the one asked for here: only the reason");
 });
+test("an answer that comes back while you're writing in a dialog waits for it to close", async page => {
+  const title = () => page.$eval("#dlg h3", d => d.textContent);
+  await page.evaluate(() => newWsDialog()); await page.waitForSelector("#dlg:not([hidden]) textarea:focus");
+  await page.keyboard.type("A long goal ");
+  await page.evaluate(() => { term.tree({op: "goal", path: "/w/widgets", error: "no answer"}); term.tree({op: "ready", path: "/w/widgets", error: "not yours"}) });
+  await page.waitForTimeout(100);
+  await page.keyboard.type("still being written");
+  assert.equal(await page.$eval("#dlg textarea", t => t.value), "A long goal still being written");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => $("dlg").textContent.includes("Couldn't save the goal"));
+  await page.click("#dlg button"); await page.waitForFunction(() => $("dlg").textContent.includes("not yours"));
+  assert.match(await title(), /^Didn't mark .* ready$/, "one after the other");
+  await page.click("#dlg button"); await page.waitForTimeout(50);
+  assert.equal(await page.$eval("#dlg", d => d.hidden), true, "then none");
+});
 test("a narrow window keeps the strip's + in view, and New workspace's footer whole", async page => {
   await page.setViewportSize({width: 480, height: 640});
   await page.evaluate(() => { for (let i = 0; i < 4; i++) newTab() });
@@ -3652,6 +3675,14 @@ test("workspace card: poll edge cases — newly needed suggest, fresh move/foote
   await page.evaluate(() => term.tree({op: "goal", path: "/w/fx", error: "disk full"}));
   await page.click("#dlg button");
   assert.match(await page.$eval("#card .goal", g => g.textContent), /C/, "failed save reverts to the server goal");
+  await page.click("#card .goal"); await page.fill("#card textarea", "D <b>2</b>"); await page.keyboard.press("Enter");
+  await page.evaluate(() => { goalHold.clear(); term.tree({op: "goal", path: "/w/fx", error: "no answer"}) });  // a dead host's no, after the hold lapsed
+  assert.match(await page.$eval("#dlg", d => d.textContent), /no answerYou wrote: “D <b>2<\/b>”/, "what you typed isn't gone");
+  await page.click("#dlg button:text-is('Try again')");
+  assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "goal", path: "/w/fx", text: "D <b>2</b>"});
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /D <b>2/, "shown again while it saves");
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/fx", error: "no answer"})); await page.click("#dlg button:text-is('Discard')");
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /C/);
   // R3: focus matches buttons by identity, never shifting to an unrelated neighbour when siblings appear/disappear
   await poll({goal: "C", mr: {ref: "!60", state: "opened"}, moves: []});  // no web_url: footer has Copy, Close, Delete
   await page.focus("#card .ft button.del");
@@ -4566,6 +4597,24 @@ test("Basement supports Codex and agy: tab icons, configured default agent launc
   await page.evaluate(s => term.workspaces({agents: ["agy"], trees: [], panes: {[s]: {state: "working", title: "raw-agy", agent: "agy"}}}), sess);
   assert.equal(await page.evaluate(() => agentOf(cur.focus)), "agy", "syncPanes keeps agy identity via prefix");
 });
+
+test("diff notes for an agent whose terminal lost its host aren't pasted into the dead pane: they're sent, and kept until that lands", async page => {
+  await page.evaluate(() => { term.workspaces({trees: [{name: "far", path: "/w/far", branch: "far"}]}); newTab("/w/far", "claude") });
+  const id = await page.evaluate(() => { cur.focus.osc7501 = {app: "claude"}; return cur.focus.id });
+  const diff = () => page.evaluate(() => { diffs.add("/w/far"); diffShow({op: "diff", path: "/w/far", mode: "branch", base: "origin/main", files: [["a.py", "1", "0"]], status: ["M"],
+    patch: "diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+x = 1\n"}) });
+  await diff();
+  await page.click("#dlg .dl.ad");
+  await page.fill("#dlg .dn textarea", "check this");
+  await page.evaluate(id => { term.exited(id, 255); window.__posts.length = 0 }, id);
+  await page.click("#dlg button.pri");
+  const sent = (await posts(page, "tree")).pop();
+  assert.equal(sent?.op, "feedback", "sent through dash.py, not the dead pane");
+  assert.match(sent.text, /check this/);
+  assert.equal(await page.evaluate(() => dnotes.get("/w/far").length), 1, "kept until it lands");
+  await page.evaluate(() => term.tree({op: "feedback", path: "/w/far", error: "Can't reach the host"}));
+  assert.match(await page.textContent("#dlg"), /The notes didn't send/);
+}, "?main=1");
 
 // issue 128: ⌘V of a screenshot, a file dropped on a pane, ⌘⇧P's repo Commands and Open in editor, as the page sees them
 const unbracket = s => s.replace(/\x1b\[20[01]~/g, "");

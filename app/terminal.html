@@ -2633,7 +2633,7 @@ function nameField(x, into){
   const was = x.name || paneTitle(x.focus);  // a commit compares with what it opened with: the focus (a banner, ⌘W) or its title can change while it's open
   const inp = el("input"); inp.value = was; inp.setAttribute("aria-label", "Tab name"); inp.placeholder = "Tab name";
   let done = false;
-  const commit = keep => { if (done) return; done = true; if (keep && inp.value.trim() !== was.trim()) { x.name = inp.value.trim(); x.manual = !!x.name } editing = null; render(); (tabs.includes(x) ? x : cur)?.focus.t.focus() };
+  const commit = keep => { if (done) return; done = true; if (keep && inp.value.trim() !== was.trim()) { x.name = inp.value.trim(); x.manual = !!x.name; x.naming = false } editing = null; render(); (tabs.includes(x) ? x : cur)?.focus.t.focus() };
   inp.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter") commit(true); else if (e.key === "Escape") commit(false) };
   inp.onblur = () => setTimeout(() => commit(true), 0);
   inp.onmousedown = inp.onclick = e => e.stopPropagation();
@@ -3208,7 +3208,7 @@ function wsMenu(e, ws, w, into){
     const done = () => { box.replaceWith(g = goal()); hint.remove(); g.focus() };
     box.onkeydown = e => {
       if (e.key === "Escape") { e.stopPropagation(); done() }
-      else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); const v = box.value.trim(), prev = curGoal(); if (v !== prev) { goalHold.set(ws, {from: new Set([...goalHold.get(ws)?.from || [], prev]), v, at: Date.now()}); post({cmd: "tree", op: "goal", path: ws, text: v}) } done() }
+      else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); const v = box.value.trim(), prev = curGoal(); if (v !== prev) sendGoal(ws, v, prev); done() }
     };
     g.replaceWith(box); box.after(hint); box.focus(); box.select();
   }
@@ -3403,6 +3403,8 @@ const sugg = new Map(), suggAsked = new Map(), goalHold = new Map();  // greenli
 const suggOld = new Map();  // greenlight's name → the row's suggestion_stale: the last step written, shown greyed until a current one lands
 // the answer for the row's state: one written under another suggest_key is out of date (an answer or a row without a key: a host's older dash.py)
 const suggFor = (pk, key) => { const s = sugg.get(pk); return s && (!key || !s.key || s.key === key) ? s : undefined };
+const goalSent = new Map();  // ws → the goal on its way: goalHold's lapses after 15s, and a dead host takes longer to say no
+const sendGoal = (ws, v, prev) => { goalSent.set(ws, v); goalHold.set(ws, {from: new Set([...goalHold.get(ws)?.from || [], prev]), v, at: Date.now()}); post({cmd: "tree", op: "goal", path: ws, text: v}) };
 const goalOf = (ws, w) => { const h = goalHold.get(ws); if (h) { if (Date.now() - h.at <= 15e3) return h.v; goalHold.delete(ws) } return (wsInfo(ws) || w)?.goal || "" };
 function askSugg(pk, refresh, key){  // refresh: card open re-asks after 60 s; cardSync asks once when pk has never been suggested (or not for this state)
   if (!/^[\p{L}\p{M}\p{Nd}_ .@+~(),/-]{1,200}$/u.test(pk)) return;
@@ -3456,14 +3458,14 @@ function signoffBtn(ws, m, x){
 }
 function signoffDone(o){
   const box = cardWs === o.path && !$("card").hidden && $("card").querySelector(".mg.st"), t = stepTitle(o.step || "step"), ref = o.ref || wsName(o.path);
-  if (!box) return o.error ? ask({icon: "warn", title: `${t} didn't finish for ${wsName(o.path)}`, text: o.error, cancel: false}) : toast(`${t}: signed off ${ref}`);
+  if (!box) return o.error ? askLater({icon: "warn", title: `${t} didn't finish for ${wsName(o.path)}`, text: o.error, cancel: false}) : toast(`${t}: signed off ${ref}`);
   box.className = "mg " + (o.error ? "no" : "ok");
   if (o.error) box.replaceChildren(h("b", null, `${t} didn't finish`), h("code", null, o.error));
   else box.replaceChildren(I.check(), h("span", null, h("b", null, `${t} signed off`), h("small", null, o.ran ? "Ran " + o.ran : ref)));
 }
 function readyDone(o){
   const box = cardWs === o.path && !$("card").hidden && $("card").querySelector(".mg.st");
-  if (!box) return o.error ? ask({icon: "warn", title: `Didn't mark ${wsName(o.path)} ready`, text: o.error, cancel: false}) : toast(`${o.ref} is ready for review`);
+  if (!box) return o.error ? askLater({icon: "warn", title: `Didn't mark ${wsName(o.path)} ready`, text: o.error, cancel: false}) : toast(`${o.ref} is ready for review`);
   box.className = "mg " + (o.error ? "no" : "ok");
   if (o.error) box.replaceChildren(h("b", null, "Didn't mark it ready"), h("code", null, o.error));
   else box.replaceChildren(I.check(), h("span", null, h("b", null, `${o.ref} is ready for review`), h("small", null, "Out of draft")));
@@ -3471,7 +3473,7 @@ function readyDone(o){
 function mergeDone(o){
   if (autoMerge.delete(o.path)) return post({cmd: "notify", kind: "auto-merge", ws: o.path || "", title: o.error ? `Didn't merge ${wsName(o.path)}` : `Merged ${o.ref} into ${o.target}`, body: o.error || "Auto-run: greenlight merged it"});
   const box = cardWs === o.path && !$("card").hidden && $("card").querySelector(".mg.st");
-  if (!box) return o.error ? ask({icon: "warn", title: `Didn't merge ${wsName(o.path)}`, text: o.error, cancel: false}) : toast(`Merged ${o.ref} into ${o.target}`);
+  if (!box) return o.error ? askLater({icon: "warn", title: `Didn't merge ${wsName(o.path)}`, text: o.error, cancel: false}) : toast(`Merged ${o.ref} into ${o.target}`);
   box.className = "mg " + (o.error ? "no" : "ok");
   if (o.error) box.replaceChildren(h("b", null, "Didn't merge"), h("code", null, o.error));
   else box.replaceChildren(I.merge(), h("span", null, h("b", null, `Merged ${o.ref} into ${o.target}`), h("small", null, o.how)));
@@ -3515,6 +3517,11 @@ const dlgBack = ({a, at}) => {
   to?.focus();
   if (!to || document.activeElement !== to) cur?.focus.t.focus();
 };
+// an answer that comes back while a dialog holds something you typed (a half-written New workspace): it waits for that one to close, and for one that opens right after it
+const lateDlgs = [], written = () => !$("dlg").hidden && [...$("dlg").querySelectorAll("textarea, input")].some(x => x.value !== x.defaultValue);
+const later = f => new Promise(res => { const go = () => res(f()); written() ? lateDlgs.push(go) : go() });
+new MutationObserver(() => setTimeout(() => { while ($("dlg").hidden && lateDlgs.length) lateDlgs.shift()() })).observe($("dlg"), {attributes: true, attributeFilter: ["hidden"]});
+const askLater = o => later(() => ask(o));
 // a small modal: an icon, a title, some text (string or nodes) or risk rows, an optional checkbox → {checked}, null, or false (superseded)
 function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, cancel = "Cancel", safe}){
   const from = dlgFrom(), prev = dlgClose; dlgClose = null; prev?.();
@@ -3550,7 +3557,7 @@ function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, c
 let delAsk = null;  // the workspace whose Delete waits on that info
 function delWs(ws){ delAsk = ws; post({cmd: "tree", op: "info", path: ws}) }
 function delDialog(o){
-  delAsk = null; const ws = o.path, w = wsInfo(ws) || {}, m = w.mr || {}, td = o.teardown && o.teardown === teardown(ws) ? o.teardown : "";
+  const ws = o.path, w = wsInfo(ws) || {}, m = w.mr || {}, td = o.teardown && o.teardown === teardown(ws) ? o.teardown : "";
   const clean = !o.error && !o.dirty && !o.unpushed && !o.outside, rm = force => post({cmd: "tree", op: "rm", path: ws, ...force && {force: true}, ...td && {text: td}});
   if (clean && noAskDel) return rm(false);
   const pl = (n, s) => `${n} ${s}${n === 1 ? "" : "s"}`, fs = o.files || [], tracked = (o.dirty | 0) - (o.untracked | 0);
@@ -3573,20 +3580,21 @@ function delDialog(o){
 }
 async function treeDone(o){
   if (o.op === "attempt") return;
-  if (o.op === "reset-attempts") return o.error ? ask({icon: "warn", title: "Couldn't reset attempts", text: o.error, cancel: false}) : toast("Stage attempts reset");
+  if (o.op === "reset-attempts") return o.error ? askLater({icon: "warn", title: "Couldn't reset attempts", text: o.error, cancel: false}) : toast("Stage attempts reset");
   if (o.op === "merge" || o.op === "auto-merge") return mergeDone(o);
   if (o.op === "ready") return readyDone(o);
   if (o.op === "signoff") return signoffDone(o);
   if (o.op === "diff") return diffShow(o);
   if (o.op === "feedback") {  // the Diff's notes, sent through dash.py: kept for the next Diff until they land
-    if (o.error) return ask({icon: "warn", title: "The notes didn't send", text: [o.error, h("br"), "They're kept: open the Diff to send them again."], cancel: false});
+    if (o.error) return askLater({icon: "warn", title: "The notes didn't send", text: [o.error, h("br"), "They're kept: open the Diff to send them again."], cancel: false});
     dnotes.delete(o.path);
     return toast(o.via === "launch" ? `Started ${agentLabel(o.agent || defAgent)} in ${wsName(o.path)} with your notes` : o.queued ? `Queued your notes for ${wsName(o.path)}'s agent` : `Sent your notes to ${wsName(o.path)}'s agent`);
   }
   if (o.op === "new") {
-    if (o.error) return newAsk?.path === o.path && trees.some(w => w.path === o.path && w.main && w.ade) ? newWsDialog({...newAsk, error: o.error})
-      : ask({icon: "warn", title: "Couldn't make the workspace", text: o.error, cancel: false});
-    if (o.paused) return newWsAsk(o);
+    const asked = newAsk;  // now: another may be asked for before a late one shows
+    if (o.error) return asked?.path === o.path && trees.some(w => w.path === o.path && w.main && w.ade) ? later(() => newWsDialog({...asked, error: o.error}))
+      : askLater({icon: "warn", title: "Couldn't make the workspace", text: o.error, cancel: false});
+    if (o.paused) return later(() => newWsAsk(o, asked));
     newAsk = null;
     if (o.warn) toast(o.warn);
     newTab(o.path, undefined, true, SESSION_OK(o.session) ? o.session : undefined);  // the agent's own session when the Basement started it, else a shell there
@@ -3617,7 +3625,7 @@ async function treeDone(o){
   }
   if (o.op === "cfg") {  // Save to repo: what you sent is the file's now, so it isn't yours to save any more. What you wear doesn't change
     const sent = saving, wore = bothWorn(); saving = null;
-    if (o.error) { lookRedraw(); return ask({icon: "warn", title: "Couldn't save to the repo", text: o.error, cancel: false}) }
+    if (o.error) { lookRedraw(); return ($("look-ask") ? ask : askLater)({icon: "warn", title: "Couldn't save to the repo", text: o.error, cancel: false}) }
     const w = wsInfo(o.path); if (w) w.cfg = o.cfg; merge();
     const mine = lights === "own" && sent && anyKey(sent), left = (c, was = {}) => Object.fromEntries(Object.entries(c).filter(([k, v]) => was[k] !== v));
     if (mine) {  // a color set since the click stays yours. Local Lights when that's what you wear; else (an older layout, a private color over yours) the rest is worn as it was
@@ -3629,7 +3637,7 @@ async function treeDone(o){
   } else if (o.op === "info") {
     infoPending.delete(o.path);
     facts.set(o.path, {...o, at: Date.now()});
-    if (delAsk === o.path) return delDialog(o);
+    if (delAsk === o.path) { delAsk = null; return later(() => delDialog(o)) }
     const c = $("card"), w = wsInfo(o.path);
     if (cardWs === o.path && !c.hidden) {
       c.querySelector(".st").replaceChildren(...stats(o));
@@ -3642,9 +3650,14 @@ async function treeDone(o){
     }
   } else if (o.risks) {
     const rows = o.risks.map(s => /uncommitted/.test(s) ? ["r", s, "lost"] : /commit/.test(s) ? ["o", s.replace(/ \(.*\)/, ""), /keeps/.test(s) && "branch keeps it"] : ["dim", s[0].toUpperCase() + s.slice(1)]);
-    const r = await ask({icon: "warn", title: `${wsName(o.path)} has unsaved work`, text: "Deleting the worktree loses what's not committed.", rows, cancel: "Keep it", safe: true, ok: "Delete anyway", danger: true});
+    const r = await askLater({icon: "warn", title: `${wsName(o.path)} has unsaved work`, text: "Deleting the worktree loses what's not committed.", rows, cancel: "Keep it", safe: true, ok: "Delete anyway", danger: true});
     if (r) post({cmd: "tree", op: "rm", path: o.path, force: true, ...teardown(o.path) && {text: teardown(o.path)}});
-  } else if (o.error) { if (o.op === "goal") { goalHold.delete(o.path); cardSync(o.path) } ask({icon: "warn", title: o.op === "rm" ? `Couldn't delete ${wsName(o.path)}` : "Couldn't save the goal", text: o.error, cancel: false}) }
+  } else if (o.op === "goal" && o.error) {
+    const v = goalSent.get(o.path); goalSent.delete(o.path); goalHold.delete(o.path); cardSync(o.path);
+    const again = await askLater({icon: "warn", title: "Couldn't save the goal", text: v ? [o.error, h("br"), `You wrote: “${v}”`] : o.error, ...v ? {ok: "Try again", cancel: "Discard"} : {cancel: false}});
+    if (v && again) { sendGoal(o.path, v, goalOf(o.path)); cardSync(o.path) }
+  } else if (o.op === "goal") goalSent.delete(o.path);
+  else if (o.error) askLater({icon: "warn", title: `Couldn't delete ${wsName(o.path)}`, text: o.error, cancel: false});
   else if (o.op === "rm") { if (o.warn) toast(o.warn); facts.delete(o.path); wsTabs(o.path).forEach(t => closeTab(t, {end: true})); if (cardWs === o.path) $("card").hidden = true }
 }
 addEventListener("mousedown", e => { if (!e.target.closest("#menu")) $("menu").hidden = true; if (!e.target.closest("#card, #menu, #dlg")) { clearTimeout(hoverT); $("card").hidden = true; cardHost = null } else cardHover = false }, true);
@@ -6007,8 +6020,9 @@ const cmdsOf = ws => { const c = cfgOf(ws).commands;  // the repo's file: names 
   return Array.isArray(c) ? c.filter(x => x && typeof x.name === "string" && typeof x.run === "string" && x.name && x.run).slice(0, 40)
     .map(x => ({name: x.name.slice(0, 80), run: x.run.slice(0, 2000), agent: x.agent === true})) : [] };
 // a prompt for the workspace's open agent (Claude, Codex or Antigravity): pasted (bracketed) into its pane, not sent, so you read it and press ↩; none open: the clipboard
+const openAgent = ws => wsTabs(ws).flatMap(paneOf).find(p => isAgent(p) && !p.dead);  // a pane that lost its host takes nothing: a paste would only reconnect it
 function toAgent(ws, text){
-  const p = wsTabs(ws).flatMap(paneOf).find(isAgent);
+  const p = openAgent(ws);
   if (!p) { post({cmd: "copy", text}); return toast(`No ${agentLabel(defAgent)} open in ${wsName(ws)}: copied it instead`) }
   const clean = String(text).replace(/\x1b\[20[01]~/g, "").replace(/\r?\n/g, "\r").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
   show(p.tab); focusPane(p); p.t.scrollToBottom(); p.t.paste(clean);
@@ -6017,8 +6031,8 @@ function toAgent(ws, text){
 const slug = t => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").slice(0, 5).join("-").slice(0, 40).replace(/-+$/, "");
 let newAsk = null;  // the last New workspace asked for: sent again with the answers when preflight pauses it
 // preflight (dash.py tree_new) read the goal as ambiguous: nothing is made yet; its 1-2 questions, each with options or your own words
-function newWsAsk(o){
-  const pend = newAsk; if (!pend || pend.path !== o.path) return;
+function newWsAsk(o, pend){
+  if (!pend || pend.path !== o.path) return;
   const ans = {}, body = el("div", "nwb nwq"), err = el("p", "err"), who = agentLabel(defAgent);
   body.append(el("p", "note2", `${who} would start on “${pend.o.goal}”, which reads as ambiguous${o.p_ambiguous != null ? ` (${Math.round(o.p_ambiguous * 100)}% sure)` : ""}. Your answers go to it with the goal.`));
   for (const q of o.questions || []) {
@@ -6095,12 +6109,11 @@ function diffShow(o){  // the shared workbench (app/diff.js) in a dialog: notes 
   const ws = o.path; if (!diffs.has(ws)) return;  // closed before the answer came
   if (o.error) { diffs.delete(ws); return ask({icon: "warn", title: `No diff for ${wsName(ws)}`, text: o.error, cancel: false}) }
   const notes = dnotes.get(ws) || [], dest = el("span", "note2"); dnotes.set(ws, notes);
-  const openAgent = () => wsTabs(ws).flatMap(paneOf).find(isAgent);
-  const targetWho = () => { const ap = openAgent(); return agentLabel(ap ? agentOf(ap) : defAgent) };
+  const targetWho = () => { const ap = openAgent(ws); return agentLabel(ap ? agentOf(ap) : defAgent) };
   const cp = Object.assign(el("button", "lite"), {type: "button", textContent: "Copy notes", title: "Copy the notes instead of sending them", disabled: true});
   // the footer says where notes go: pasted into this workspace's open agent (you press ↩), or sent to it (dash.py feedback starts one when none runs)
   const count = k => {
-    const ap = openAgent(), who = targetWho(), b = $("dlg").querySelector("button.pri"), s = k > 1 ? "s" : "";
+    const ap = openAgent(ws), who = targetWho(), b = $("dlg").querySelector("button.pri"), s = k > 1 ? "s" : "";
     dest.textContent = !k ? "Click a line to start a note · Shift-click another for a range" : ap ? `Pasted into ${who}, not sent: you press Enter` : `No ${who} pane open: sent to it, and it starts if idle`;
     if (b) { b.textContent = ap ? (k ? `Paste ${k} note${s} into ${who}` : `Paste notes into ${who}`) : k ? `Send ${k} note${s} to ${who}` : `Send notes to ${who}`; b.disabled = !k }
     cp.disabled = !k;
@@ -6112,7 +6125,7 @@ function diffShow(o){  // the shared workbench (app/diff.js) in a dialog: notes 
   const ed = Object.assign(el("button", "lite"), {type: "button", textContent: `Open in ${EDITOR}`}); ed.onclick = () => post({cmd: "edit", ws});
   dlgForm(`Diff · ${wsName(ws)}`, dv.el, `Paste notes into ${targetWho()}`, () => {
     const k = notes.filter(n => n.text.trim()).length; if (!k) return false;
-    if (openAgent()) { toAgent(ws, dv.payload()); notes.length = 0 }
+    if (openAgent(ws)) { toAgent(ws, dv.payload()); notes.length = 0 }
     else { post({cmd: "tree", op: "feedback", path: ws, text: dv.payload().slice(0, 16000)}); toast(`Sending ${k} note${k > 1 ? "s" : ""} to ${targetWho()}…`) }  // kept until it lands (treeDone)
     return true;
   }, () => diffs.delete(ws), {cls: "big cc", sub: `Click a line to leave ${targetWho()} a note on it`, head: [seg], left: [ed, cp, dest]});
@@ -6638,8 +6651,8 @@ window.term = {
     const x = tabs.find(x => x.key === key);
     if (autoKeys.delete(key)) { naming--; setTimeout(pump, 0) }  // an auto run is done, even for a tab since closed
     if (!x) return;
-    // an auto name landing after you typed one loses
-    if (x.autoBusy) { x.autoBusy = false; if (name && !x.manual) x.name = name } else { x.naming = false; if (name) { x.name = name; x.manual = false; x.sig = sigOf(x) } else toast("Couldn’t name the tab with AI. Double-click it to type a name.") }
+    // an AI name landing after you typed one loses
+    if (x.autoBusy) { x.autoBusy = false; if (name && !x.manual) x.name = name } else if (x.naming) { x.naming = false; if (name) { x.name = name; x.manual = false; x.sig = sigOf(x) } else toast("Couldn’t name the tab with AI. Double-click it to type a name.") }
     render();
   },
   focus: () => { if (!ready || !restored || editing || !$("find").hidden || !$("dlg").hidden || !$("pal").hidden || !$("adopt").hidden || !$("menu").hidden) return; if (!tabs.length) { if (!pendingWs) newTab(acctHome()) } else cur.focus.t.focus() },  // a waiting request opens the first tab; never steal focus from open Find/dialogs/rename

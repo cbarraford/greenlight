@@ -1233,6 +1233,17 @@ test("answer: sending moves the sheet on to the next agent that needs you; its t
   await page.evaluate(() => { closeAnswer(); openAnswer("plan-b") });
   assert.equal(await page.$(".anote"), null, "a sheet opened afresh carries no old line");
 });
+test("answer sheet: the agent's next question keeps it open past the last answer's close", async page => {
+  await page.evaluate(() => { openAnswer("plan-a"); window.mc.asked({name: "plan-a", kind: "prompt", question: "Run the tests?", options: []}) });
+  await page.fill("#areply", "yes"); await page.keyboard.press("Enter");
+  await page.evaluate(() => window.mc.answered({name: "plan-a", ok: true}));
+  await page.evaluate(() => { const s = JSON.parse(JSON.stringify(ui.snap)), p = s.pucks.find(x => x.name === "plan-a"); s.ts += 1; p.sig += "n"; p.agent.since += 60000; p.agent.last = "Lint too?"; window.mc.update(s);
+    window.mc.asked({name: "plan-a", kind: "prompt", question: "Lint too?", options: []}) });
+  await page.click("#areply"); await page.keyboard.type("only the ");
+  await page.waitForTimeout(2000);
+  await page.keyboard.type("big ones");
+  assert.equal(await page.inputValue("#areply"), "only the big ones");
+});
 
 test("answer: Retry is gone once the agent has moved on to another question; one multi-select question says 1 answer", async page => {
   const s = JSON.parse(JSON.stringify(SNAP)); Object.assign(s.pucks[1], {state: "needs"}); Object.assign(s.pucks[1].agent, {state: "waiting", last: "Ship it?"});

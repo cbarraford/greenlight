@@ -1981,7 +1981,7 @@ const SEGS = ["overview", "list"], VIEWS = ["loft", "fullsend", ...SEGS];  // SE
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
   goal: null, goalAway: null, loftAll: false, seg: VIEWS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Loft: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
-  goaling: null,  // a goal edit on its way (g)
+  goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
 function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Date.now(); CONN.failed = CONN.slow = false; CONN.why = "";
@@ -6025,6 +6025,7 @@ function renderPage(main){
     : p.agent.state === "working" ? [DOING[p.step] || STEP_NAMES[p.step] || p.step, "blue"] : faceOf(face) === "ci" ? [STATE.ci.label, "teal"] : [STATE[st].label, st === "raised" ? "yellow" : st === "quiet" ? "purple" : "blue"];
   const why = (p.asked ? puckOf(p.name, true) || p : p).why || "", {n, i} = stepsOf(p), you = st === "raised" || st === "needs";
   const brief = you && BRIEF[p.step] ? BRIEF[p.step](mr) : short(p.action || why, 120), fl = factsLine(p, ml) || (why !== brief ? why : "");
+  if (ui.page.goal === undefined) ui.page.goal = goalEdits.get(reviewKey(p)) || null;
   main.append(h("div", {class:"wp"},
     h("section", {class:"hero"}, hexEl(face, 34),
       h("div", {class:"ht"}, h("div", {class:"h1r"}, h("h1", {title: t}, m ? m[2] : t), statusPill(pill[1], pill[0])),
@@ -6057,7 +6058,7 @@ const HOLD_RE = /(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])/i;  // greenlig
 const pageGoal = p => String(typeof p.goal_live === "string" ? p.goal_live : p.goal || "");
 const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d ./@+~(),-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
 // In-memory only. A display name can belong to two hosts, even with identical paths.
-const reviews = new Map(), sends = new Map(), removals = new Map();
+const reviews = new Map(), sends = new Map(), removals = new Map(), goalEdits = new Map();  // goalEdits: a page's open goal box, kept while another page shows
 let reviewReq = Date.now(), visibleDiff = null;
 const reviewHost = p => p._runHost || ui.snap?.host || "";
 const openPuck = p => openPage(p.name, {host: reviewHost(p)});
@@ -6102,7 +6103,7 @@ function pageBar(p){
     h("span", {class:"gap"}),
     h("div", {class:"wgrp"},
       h("button", {type:"button", id:"wp-goal", class:"btn sm" + (pg.goal ? " on" : ""), "aria-expanded": String(!!pg.goal), title: "Edit the workspace's goal: what greenlight steers it by",
-        onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
+        onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; if (pg.goal) goalEdits.set(reviewKey(p), pg.goal); else goalEdits.delete(reviewKey(p)); render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
       tog("wp-steward", p.steward, "flag", "Steward", open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge",
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
       tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send",
@@ -6136,9 +6137,9 @@ function goalBox(p){
   const g = ui.page.goal, save = () => {
     if (g.saving) return;
     if (badTreePath(p.path)) return note("Couldn't save the goal", "Greenlight can't act on a workspace at this path (unusual characters).", true);
-    g.saving = true; post({cmd: "tree", op: "goal", path: p.path, text: g.draft.trim()}); render();
+    Object.assign(g, {saving: true, path: p.path, name: p.name}); post({cmd: "tree", op: "goal", path: p.path, text: g.draft.trim()}); render();
   };
-  const cancel = () => { ui.page.goal = null; render() };
+  const cancel = () => { goalEdits.delete(reviewKey(p)); ui.page.goal = null; render() };
   return h("form", {class:"panel wgoal", onsubmit: e => { e.preventDefault(); save() }},
     h("label", {for:"wp-goaltext", class:"sect"}, "Goal"),
     h("textarea", {id:"wp-goaltext", rows:"3", maxlength:"500", disabled: g.saving, "aria-describedby":"wp-goalhint",
@@ -6257,10 +6258,10 @@ function sendNotes(){
   sends.set(req, {sent, name: p.name, review: d.review, path: p.path, comparison: d.comparison});
   post({cmd: "tree", op: "feedback", req, host: reviewHost(p), path: p.path, comparison: d.o.comparison, text}); render();
 }
+const setLiveGoal = (p, g) => { const raw = puckOf(p.name, true); rememberRow(raw); p.goal_live = g; if (raw) raw.goal_live = g; searchStale() };
 // dash.py tree diff|goal|hold|info|rm|feedback answered (mc.tree): each lands on the page that asked, if it's still open
 function pageTree(o){
   const pg = ui.page, p = pg && pagePuck(), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
-  const setLiveGoal = g => { const raw = puckOf(pg.name, true); rememberRow(raw); p.goal_live = g; if (raw) raw.goal_live = g; searchStale() };
   if (o.op === "diff") return diffShown(o);
   if (o.op === "edit") return o.error ? note("Didn't open the editor", o.error, true) : undefined;
   if (o.op === "feedback") {
@@ -6282,15 +6283,18 @@ function pageTree(o){
     render(); return;
   }
   if (o.op === "goal") {
-    if (mine && pg.goal) pg.goal.saving = false;
+    const [key, g] = [...goalEdits].find(([, x]) => x.saving && x.path === o.path) || [];
+    if (g) g.saving = false;
     if (o.error) { note("Couldn't save the goal", o.error, true); render(); return }
-    if (mine) { if (pg.goal) setLiveGoal(pg.goal.draft.trim()); pg.goal = null }
+    goalEdits.delete(key);
+    const at = g && puckOf(g.name); if (at && at.path === o.path) setLiveGoal(at, g.draft.trim());
+    if (mine) pg.goal = null;
     note("Goal saved", "Greenlight steers by it from its next scan"); render(); return;
   }
   if (o.op === "hold") {
     if (mine) pg.holding = false;
     if (o.error) { note("Couldn't change the hold", o.error, true); render(); return }
-    if (mine && o.goal != null) setLiveGoal(o.goal);
+    if (mine && o.goal != null) setLiveGoal(p, o.goal);
     note(o.hold ? `${who} is held` : `Released the hold on ${who}`, o.hold ? "Greenlight won't merge it" : "Greenlight may merge it when it's ready"); render(); return;
   }
   if (o.op === "info") {
@@ -8970,7 +8974,7 @@ const DQ_AGENT_KINDS = new Set(["agent-waiting", "agent-stuck", "agent-stalled",
 const DQ_ROUND_LIMIT = 10;
 const DQ_SNOOZE = 3600e3, DQ_ARM = 5000;
 const DQ_DESTRUCTIVE = /\b(rm|rmdir|dd|mkfs|shred|truncate|kill|pkill|killall|drop|delete|destroy|reset\s+--hard|clean\s+-\w*f|push|merge|rebase|--force)\b/i;
-ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, t: 0, round: null};
+ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, sent: {}, t: 0, round: null};
 ui.dqSeen = new Set();
 ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what, kind, always}]}], busy}; null: an older app (the bell's asked only)
 function dqSnoozed(){ let m; try { m = JSON.parse(localGet("dqSnooze") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
@@ -9298,7 +9302,10 @@ function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it || it.sending) retu
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
-function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim());
+function dqFailed(key, why){  // a typed reply that didn't go: back in its box, with why
+  const text = ui.dq.sent[key]?.text; if (!text) return;
+  ui.dq.sent[key] = {why: String(why || "")}; ui.dq.drafts[key] ||= text; }
+function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim()); ui.dq.sent[it.key] = {text: String(text).trim()};
   if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return }  // refused (its last answer is still sending): not answered, and it stays
   dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
@@ -9332,6 +9339,7 @@ function dqRow(it, on, inRound){
       brLine,
       dlLine,
       noteText ? h("p", {class: "dqn"}, noteText) : null,
+      ui.dq.sent[it.key]?.why ? h("p", {class: "dqn", role: "status"}, `Your reply didn't send: ${short(ui.dq.sent[it.key].why, 160)}`) : null,
       it.loading ? h("p", {class: "dqn"}, "Finding the answers…") : null,
       acts.length ? h("div", {class: "dqa", role: "group", "aria-label": "Choices"}, acts) : null,
       armedA ? h("div", {class: "dqarm", role: "status"}, icon("alert", 12, ""), h("span", {}, `Press Enter again to confirm ${armedA.label}`), h("i", {})) : null,
@@ -9518,19 +9526,21 @@ function keysSheet(){
 }
 function goalSheet(name){
   const p = puckOf(name); if (!p || !p.path || document.querySelector(".kdlg")) return;
-  const save = () => { const t = ta.value.trim(); if (!t || go.disabled) return; go.disabled = true; go.textContent = "Saving…"; ui.goaling = {path: p.path, name, el: dlg}; post({cmd: "goal", path: p.path, text: t}) };
+  const save = () => { const t = ta.value.trim(); if (!t || go.disabled) return; go.disabled = true; go.textContent = "Saving…"; ui.goaling.set(p.path, {name, el: dlg, text: t}); post({cmd: "goal", path: p.path, text: t}) };
   const ta = h("textarea", {class: "ptext", id: "kgoal", spellcheck: "true", "aria-label": `${name}'s goal`, onkeydown: e => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); save() } }}, p.goal || "");
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); save() } }}, ui.goalKept.get(p.path) ?? pageGoal(p));
   const go = h("button", {type: "button", class: "btn primary", onclick: save}, "Save goal");
   const dlg = kdialog(`Goal · ${name}`, h("div", {class: "kbody"}, ta, h("span", {class: "phelp"}, "Enter saves · Shift+Enter adds a line. “(parked)” or “hold” in it work as on the card.")),
     [h("span", {class: "kerr", id: "kgoal-err", role: "alert"}), h("button", {type: "button", class: "btn", onclick: () => dlg._close()}, "Cancel"), go], {first: "#kgoal"});
   ta.setSelectionRange(ta.value.length, ta.value.length);
 }
 function goaled(r){  // mc.goaled: dash.py tree goal's answer
-  const g = ui.goaling; if (!g || !r || r.path !== g.path) return;
-  ui.goaling = null;
+  const g = r && ui.goaling.get(r.path); if (!g) return;
+  ui.goaling.delete(r.path); ui.goalKept.delete(r.path);
+  if (r.error && !g.el.isConnected) { ui.goalKept.set(r.path, g.text); note(`Couldn't save ${g.name}'s goal`, `${r.error}. What you typed is back when you edit the goal again (G).`, true); return }
   if (r.error) { const e = g.el.querySelector("#kgoal-err"), b = g.el.querySelector(".kfoot .btn.primary"); if (e) e.textContent = r.error; if (b) { b.disabled = false; b.textContent = "Save goal" } return }
   if (g.el.isConnected) g.el._close();
+  const p = puckOf(g.name); if (p && p.path === r.path) setLiveGoal(p, g.text);
   note("Goal saved", `${g.name}: the next scan picks it up`);
 }
 function navEls(){
@@ -9979,7 +9989,7 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
-    if (r.state === "failed") delete ui.dq.done["q:" + r.id];  // it waits again: back in the Decision Queue, not only after a reload
+    if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
       const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
@@ -10024,14 +10034,14 @@ window.mc = {
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
     const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
       || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
-    if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
       st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in
       st.chat = {thread: arr(st.chat && st.chat.thread).concat(st.pend).slice(-CHAT_MAX), at: Date.now()};
     }
-    else { st.sent = true; st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { if (ui.answering === r.name) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet
+    else { st.sent = true; st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { if (ui.answering === r.name && ui.ask[r.name] === st && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
     render();
   },
   transcript(r){ gotOut(r) },  // All output's pages

@@ -234,6 +234,14 @@ test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the p
   await page.click("#wp-goal"); await page.focus("#wp-goaltext"); await page.keyboard.press("Escape");
   assert.equal(await page.$("#wp-goaltext"), null, "Esc cancels the edit");
   assert.ok(await page.$("#wp-goal"), "and the page stays");
+  // a half-written goal is there again after a look at another workspace; one that saves meanwhile isn't
+  await page.click("#wp-goal"); await page.fill("#wp-goaltext", "Half a thought");
+  await page.evaluate(() => { openPage("deploy-z"); openPage("feat-x") });
+  assert.equal(await page.$eval("#wp-goaltext", t => t.value), "Half a thought");
+  await page.click("#wp-goalsave");
+  await page.evaluate(() => { openPage("deploy-z"); window.mc.tree({op: "goal", path: "/w/feat-x", ok: true}); openPage("feat-x") });
+  assert.equal(await page.$("#wp-goaltext"), null);
+  await page.click("#wp-goal"); assert.equal(await page.$eval("#wp-goaltext", t => t.value), "Half a thought", "saved from another page: the new goal"); await page.keyboard.press("Escape");
 });
 
 test("Steward, Park and Hold toggle with their state; Hold goes through tree hold and shows from the goal", async page => {
