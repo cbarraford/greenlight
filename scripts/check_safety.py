@@ -36,13 +36,21 @@ def swift_files(root=ROOT):
     return [single] if single.is_file() else []
 
 
+def _is_swift_multiline_open(text: str, j: int) -> bool:
+    """True when `j` (just past opening `\"\"\"`) has only horizontal whitespace before a line break (Swift SE-0168/0200)."""
+    n = len(text)
+    while j < n and text[j] in " \t":
+        j += 1
+    return j < n and text[j] in "\r\n"
+
+
 def _skip_swift_string(text, i):
     """If a Swift string literal (normal, multiline, or `#`-delimited) starts at `i`, return the index after it."""
     n = len(text)
     hashes = 0
     while i + hashes < n and text[i + hashes] == "#":
         hashes += 1
-    if text.startswith('"""', i + hashes):
+    if text.startswith('"""', i + hashes) and _is_swift_multiline_open(text, i + hashes + 3):
         delim = '"""' + "#" * hashes
         i += hashes + 3
     elif i + hashes < n and text[i + hashes] == '"':

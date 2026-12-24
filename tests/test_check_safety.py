@@ -83,11 +83,13 @@ with tempfile.TemporaryDirectory() as td:
     # the code there, not to the outer string, so the literal ends at its own closing quote (and an escaped backslash
     # before `(`, as in the last case, starts no interpolation)
     for lit in ('"[\\(String(repeating: "#", count: f))]"', '"\\(a ?? "/*")"', '"\\(f(")"))"', '#"x \\#(g("\\"#")) y"#',
-                '"""\n\\(x ? "\\"\\"\\"" : "")\n"""', '"a\\\\(b"'):
+                '"""\n\\(x ? "\\"\\"\\"" : "")\n"""', '"a\\\\(b"',
+                '#"""#', '#""""#', '#"""foo"#', '##""""##', '#"""\n"""\n"""#', '#""" \t\r\nx\r\n"""#'):
         assert check_safety._skip_swift_string(lit + " rest", 0) == len(lit), lit
     # an unterminated interpolation runs to the end of the text, never past it
     assert check_safety._skip_swift_string('"\\(f(', 0) == 5
     assert check_safety._extract_brace_block('{ s = "\\(x ? "}" : "")"; reload() } tail', 0).endswith("reload() }")
+    assert check_safety._extract_brace_block('{ s = #""""#; reload() } tail', 0).endswith("reload() }")
 
     # 3. Catches stray UserDefaults.standard outside Config.swift / App.swift cleanup
     (root / "app" / "Sources" / "Views.swift").write_text('let x = UserDefaults.standard.bool(forKey: "a")\n')

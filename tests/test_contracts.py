@@ -281,9 +281,11 @@ def test_webcontent_terminate_handlers_reload():
     # a block comment or a multi-line string keeps its newlines
     assert _swift_code_only("a /* x\ny */ b") == "a  \n b"
     assert _swift_code_only('a """\nx\n""" b') == 'a ""\n\n b'
-    # a string inside an interpolation (a `#` that looks like a raw-string opener, a `/*`, a quoted brace) doesn't
-    # knock the lexer out of step: a later handler is still seen, and a body still ends at its own `}`
-    for pre in ('let s = "[\\(String(repeating: "#", count: f))]"\n', 'let s = "\\(a ?? "/*")"\n'):
+    # a string inside an interpolation (a `#` that looks like a raw-string opener, a `/*`, a quoted brace) or a
+    # single-line raw literal starting with quotes (`#"""#`, `#""""#`) doesn't knock the lexer out of step: a later
+    # handler is still seen, and a body still ends at its own `}`
+    for pre in ('let s = "[\\(String(repeating: "#", count: f))]"\n', 'let s = "\\(a ?? "/*")"\n',
+                'let s = #"""#\n', 'let s = #""""#\n'):
         assert len(_terminate_handlers_without_reload(pre + head + '}\nlet z = "q"#\n')) == 1, pre
     quoted_open = head + '    NSLog("\\(x ? "{" : "")")\n}\nfunc other() { w.reload() }'
     assert len(_terminate_handlers_without_reload(quoted_open)) == 1
@@ -294,7 +296,7 @@ def test_webcontent_terminate_handlers_reload():
     # all of them is still found
     literals: list[str] = []
     _swift_code_only(_swift_source(), literals)
-    assert [s[:80] for s in literals if "\n" in s and not s.lstrip("#").startswith('"""')] == []
+    assert [s[:80] for s in literals if "\n" in s and not re.match(r'^#*"""[ \t]*[\r\n]', s)] == []
     assert len(_terminate_handlers_without_reload(_swift_source() + "\n" + head + "}")) == 1
 
 
