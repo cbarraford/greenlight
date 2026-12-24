@@ -26,8 +26,8 @@ def gemini_setup(lines: Sequence[object]) -> bool:
     rows = [t for x in lines if (t := plain(str(x)).strip())]
     top = max((i for i, x in enumerate(rows) if x.startswith("╭")), default=0)
     box = " ".join(" ".join(BOX_UNI_RE.sub("", x) for x in rows[top:]).split())  # joined: a narrow pane wraps them
-    return bool(rows) and rows[-1].startswith("╰") and all(
-        x in box for x in ("(Use Enter to select)", "Terms of Services and Privacy Notice for Gemini CLI"))
+    return bool(rows) and rows[-1].startswith("╰") and (
+        "(Use Enter to select) Terms of Services and Privacy Notice for Gemini CLI" in box)
 
 
 class GeminiAdapter(BaseAdapter):

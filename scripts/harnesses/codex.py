@@ -34,14 +34,14 @@ HOOK_OPTIONS = ("Review hooks", "Trust all and continue", "Continue without trus
 
 
 def codex_setup(lines: Sequence[object]) -> bool:
-    """Whether the screen is Codex's sign-in menu: its welcome line and ChatGPT row, and no input box, reply or tool output below
-    them (a session that quotes these words has one). A failed sign-in's error sits under the menu, and a short pane cuts its end.
+    """Whether the screen is Codex's sign-in menu: its welcome line first (it has the whole screen), the ChatGPT row, and no input box,
+    reply or tool output below them (a session that quotes these words has one). A failed sign-in's error sits under the menu, and a
+    short pane cuts its end.
     `screen_line` drops the picked row's dim "> 1. ".
     ponytail: under 25 columns the ChatGPT row wraps and isn't recognised."""
     rows = [t for x in lines if (t := plain(str(x)).strip())]
-    top = max((i for i, x in enumerate(rows) if x.startswith("Welcome to Codex,")), default=-1)
-    under = rows[top + 1:]
-    return top >= 0 and any(_SETUP_ROW_RE.match(x) for x in under) and not any(x[0] in "›❯•⏺●└⎿╭│┃─▄▀" for x in under)
+    return bool(rows) and rows[0].startswith("Welcome to Codex,") and any(_SETUP_ROW_RE.match(x) for x in rows) and not any(
+        x[0] in "›❯•⏺●└⎿╭│┃─▄▀" for x in rows)
 
 
 def codex_footer(rows: Sequence[str], typed: bool) -> int:

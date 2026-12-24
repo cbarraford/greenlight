@@ -1365,7 +1365,7 @@ a better visual experience.
 
 def test_gemini_sign_in_menu_waits_on_the_user():
     """The same for Gemini: Enter there picks "Sign in with Google"."""
-    wrapped = [*GEMINI_SIGN_IN[:-6], "│ Terms of Services and Privacy │", "│ Notice for Gemini CLI │", *GEMINI_SIGN_IN[-5:]]
+    wrapped = [*GEMINI_SIGN_IN[:-5], "│ Terms of Services and Privacy │", "│ Notice for Gemini CLI │", *GEMINI_SIGN_IN[-4:]]
     second = [x.replace("● 1.", "1.").replace("│ 2.", "│ ● 2.") for x in GEMINI_SIGN_IN]
     short = [GEMINI_SIGN_IN[-n:] for n in (18, 12, 8)]  # a short pane shows the end of the box, without its top border
     for screen in (GEMINI_SIGN_IN, wrapped, second, *short):
@@ -1396,7 +1396,9 @@ def test_gemini_sign_in_words_in_a_session_are_not_the_menu():
 │   3. No, suggest changes (esc)                                                               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 """.splitlines()  # captured live from 0.74.1, narrowed
-    assert ade_common.prompt_ask(approval)["kind"] == "command"
+    both = "rg -e '(Use Enter to select)' -e 'Terms of Services and Privacy Notice for Gemini CLI'"
+    for screen in (approval, [*approval[:3], f"│ │ {both} │ │", *approval[4:]]):
+        assert ade_common.prompt_ask(screen)["kind"] == "command"
 
 
 def test_codex_sign_in_menu_waits_on_the_user():
@@ -1422,6 +1424,8 @@ def test_codex_sign_in_words_in_a_session_are_not_the_menu():
     for screen in (codex, claude):
         assert not ade_common.codex_setup(screen) and ade_common.draft(screen) == "fix the bug"
         assert ade_common.prompt_ask(screen) is None
+    pasted = ["› Why does this appear?", *(f"  {x}" for x in CODEX_SIGN_IN), "", "  gpt-6-luna · ~/app"]  # not sent yet
+    assert ade_common.prompt_ask(pasted) is None and ade_common.draft(pasted).startswith("Why does this appear?")
 
 
 def test_the_notification_says_which_agent_is_not_signed_in(tmp_path):
