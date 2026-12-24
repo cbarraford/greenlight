@@ -131,7 +131,8 @@ class Machine:
         env = {"HOME": self.home, "PATH": f"{bin_}:/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/sh", "LANG": "en_US.UTF-8",
                "GREENLIGHT_HOME": self.state, "GREENLIGHT_ME": "octo", "GREENLIGHT_ADE": "native", "GREENLIGHT_USAGE": "off",
                "GREENLIGHT_NO_MICROTICK": "1", "GREENLIGHT_WARM_CHIEF": "0", "GREENLIGHT_TMUX_SOCKET": f"{self.net.root.name}-{self.name}"}
-        quoted = " ".join(["env", "-i", *(f"{k}={shlex.quote(str(v))}" for k, v in env.items())])
+        # TERM is the client's, and only on a pty, as sshd has it: tmux won't open there without it. Off one, macOS's sh makes up "dumb"
+        quoted = " ".join(["env", "-i", '${SSH_TTY:+"TERM=$TERM"}', *(f"{k}={shlex.quote(str(v))}" for k, v in env.items())])
         _script(self.root / "shell", SHELL_SRC % {
             "env": quoted, "home": shlex.quote(str(self.home)), "root": shlex.quote(str(self.root)), "net": shlex.quote(str(self.net.root)), "name": self.name,
             "python": shlex.quote(sys.executable), "me": shlex.quote(str(Path(__file__).resolve()))})

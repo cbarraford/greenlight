@@ -1,6 +1,6 @@
 # Over-the-air updates: design
 
-Status: backend updater and release pipeline built (`scripts/update.py`, `scripts/release.py`, `app/release.sh`, `.github/workflows/release.yml`); version checks between the app and the backend built (`PROTOCOLS`, `app/Sources/Setup.swift`); the app's updater built (`app/Sources/Updater.swift`, `app/update.sh`), and not yet proven from one real build to the next (issue 818): `RELEASE_MAIN` stays off until it is.
+Status: backend updater and release pipeline built (`scripts/update.py`, `scripts/release.py`, `app/release.sh`, `.github/workflows/release.yml`); version checks between the app and the backend built (`PROTOCOLS`, `app/Sources/Setup.swift`); the app's updater built (`app/Sources/Updater.swift`, `app/update.sh`) and proven from one real build to the next (`.github/workflows/update-proof.yml`), with test builds signed ad hoc: Developer ID and notarization still need a run with the owner's certificate.
 
 ## Goals (decided)
 
@@ -208,8 +208,10 @@ Built in step 1: `scripts/update.py` (`version`, `status`, `install`, `swap`, `r
 3. **Terminal history** (done: tmux keeps it).
 4. **CI release pipeline** (built; needs the owner's secrets, see `docs/RELEASING.md`).
 5. **The updater** (built).
-6. **The proof** (issue 818): on the test Mac, one signed build updates to the next with an agent, a Chief turn and a terminal running,
-   then with a bad signature and with a build that crashes. `RELEASE_MAIN` stays off until this passes.
+6. **The proof** (built: `.github/update_proof.py`, on pull requests that touch the updater and every night). It drives the app from outside,
+   with a feed and a key of its own: a bad signature, a wrong hash, a build that crashes, then a real update, with an agent, a Chief
+   turn, a terminal, a draft and moved windows. Once with the backend on the same Mac, once on another host over ssh. The nightly Mac
+   runs macOS 15. What macOS 27 does to an app's leftover processes was tried by hand on the test Mac. `RELEASE_MAIN` stays off while it fails.
 
 ## Needs the owner
 
