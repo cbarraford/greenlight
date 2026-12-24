@@ -155,7 +155,8 @@ def route(model, default="claude"):
 
 
 def conf(name):
-    return (CONFIG.get("harnesses") or {}).get(name) or {}
+    c = (CONFIG.get("harnesses") or {}).get(name)
+    return c if isinstance(c, dict) else {}  # a hand-edited "codex": true mustn't take the board down
 
 
 def binary(name):

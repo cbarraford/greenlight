@@ -807,6 +807,16 @@ def _doctor_playbooks(add):
     add("playbook_files", n == 0, state="rejected" if n else "ok", n=n)
 
 
+def _config_warnings():
+    """What doctor's `config_schema` counted, in words that name the settings."""
+    try:
+        from _gl import config_store
+        raw = json.loads((home() / "config.json").read_text())
+    except (ImportError, OSError, ValueError):
+        return []
+    return config_store.validate_config(raw) if isinstance(raw, dict) else []  # config_json says the rest
+
+
 def _doctor_config_schema(add, cfg_raw):
     """Warn on unknown or mistyped top-level config.json keys without breaking standalone diag.py."""
     try:
@@ -1520,6 +1530,8 @@ def main(argv=None):
     elif a.cmd == "doctor":
         d = with_fixes(doctor(a.quick))
         print(json.dumps(d, indent=1))
+        for w in _config_warnings():  # on stderr: the JSON gets pasted into bug reports, so it only counts them
+            print(f"config.json: {w}", file=sys.stderr)
         sys.exit(0 if d["ok"] else 1)
     elif a.cmd == "bundle":
         _bundle_command(a)

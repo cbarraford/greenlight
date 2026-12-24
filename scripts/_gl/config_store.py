@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import paths, state_io
+from .harnesses_gen import ALIASES, HARNESS_IDS
 
 DEFAULT_AGENTS: tuple[str, ...] = ("claude", "codex", "agy")
 
@@ -130,6 +131,10 @@ def validate_config(cfg: Any) -> list[str]:
             warnings.append(f"unknown key {key!r}")
         elif not _matches_types(val, expected):
             warnings.append(f"key {key!r}: expected {_format_types(expected)}, got {type(val).__name__}")
+        elif key == "harnesses":
+            warnings += [f"key 'harnesses': {name!r} must hold an object" for name, entry in val.items() if not isinstance(entry, dict)]
+        elif key == "agents":
+            warnings += [f"key 'agents': no agent called {a!r}" for a in val if a not in (*HARNESS_IDS, *ALIASES)]
     return warnings
 
 
