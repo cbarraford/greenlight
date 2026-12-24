@@ -89,6 +89,16 @@ def test_several_at_once_are_one_push(host):
     assert body["questions"] == ["q1", "q2"]  # so the phone can take it down once these are settled
 
 
+def test_every_question_is_in_a_push_and_no_push_takes_anothers_place(host):
+    for n in range(phone_push.MAX_IDS + 5):
+        ask(n)
+    for _ in range(3):
+        tick()
+    batches = [b["questions"] for _, _, b in host.sent]
+    assert [len(b) for b in batches] == [phone_push.MAX_IDS, 5] and len({i for b in batches for i in b}) == phone_push.MAX_IDS + 5
+    assert len({h["apns-collapse-id"] for _, h, _ in host.sent}) == 2
+
+
 def test_closures_past_what_one_push_holds_go_in_the_next(host):
     ids = [f"q{n}" for n in range(phone_push.MAX_IDS + 10)]
     with phone_api._devices(write=True) as doc:

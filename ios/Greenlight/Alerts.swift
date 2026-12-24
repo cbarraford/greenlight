@@ -78,31 +78,36 @@ enum Alerts {
         try? await center.add(UNNotificationRequest(identifier: "not sent \(about.device) \(about.id ?? "")", content: c, trigger: nil))
     }
 
-    /// Whether nothing a notification is about needs you any more, or its host is no longer `paired`.
-    static func settled(_ a: About, open: [String: [Question]], closed: Set<String>, paired: Set<String>) -> Bool {
-        guard paired.contains(a.device) else { return true }
+    /// What a notification is about that still needs you, by its host's list, or by what has `closed` when that can't be had. None once its host isn't `paired`.
+    static func left(_ a: About, open: [String: [Question]], closed: Set<String>, paired: Set<String>) -> Set<String> {
+        guard paired.contains(a.device) else { return [] }
         let ids = a.id.map { [$0] } ?? a.several
-        return ids.subtracting(closed).isDisjoint(with: open[a.device].map { Set($0.map(\.id)) } ?? ids)
+        return open[a.device].map { ids.intersection($0.map(\.id)) } ?? ids.subtracting(closed)
     }
 
-    /// A notification about several questions, now that some are settled: the ones left, without a sound. nil: it's right as it is.
-    static func trimmed(_ was: UNNotificationContent, open: [String: [Question]]) -> UNNotificationContent? {
-        let about = About(was.userInfo)
-        guard about.id == nil, let left = open[about.device]?.filter({ about.several.contains($0.id) }), !left.isEmpty, left.count < about.several.count,
-              let c = was.mutableCopy() as? UNMutableNotificationContent else { return nil }
-        show(left, in: c)
-        (c.sound, c.interruptionLevel) = (nil, .passive)
+    /// A notification about several questions, now that only `left` are: without a sound, and without the badge it came with.
+    static func trimmed(_ was: UNNotificationContent, to left: Set<String>, open: [Question]?) -> UNNotificationContent? {
+        guard let c = was.mutableCopy() as? UNMutableNotificationContent else { return nil }
+        if let open {
+            show(open.filter { left.contains($0.id) }, in: c)
+        } else {
+            (c.title, c.body) = (Question.count(left.count), "Open Greenlight to see what's left.")
+            c.userInfo["questions"] = left.sorted()
+        }
+        (c.sound, c.badge, c.interruptionLevel) = (nil, nil, .passive)
         return c
     }
 
     /// Takes down what's settled. `open`: the questions still open on each host that answered, by this phone's id there.
     static func clear(open: [String: [Question]], closed: Set<String> = [], paired: Set<String>) async {
-        func settled(_ r: UNNotificationRequest) -> Bool { Self.settled(About(r.content.userInfo), open: open, closed: closed, paired: paired) }
+        func left(_ r: UNNotificationRequest) -> Set<String> { Self.left(About(r.content.userInfo), open: open, closed: closed, paired: paired) }
         let shown = await center.deliveredNotifications().map(\.request)
-        center.removeDeliveredNotifications(withIdentifiers: shown.filter(settled).map(\.identifier))
-        for r in shown where !settled(r) {
-            if let c = trimmed(r.content, open: open) { try? await center.add(UNNotificationRequest(identifier: r.identifier, content: c, trigger: nil)) }
+        center.removeDeliveredNotifications(withIdentifiers: shown.filter { left($0).isEmpty }.map(\.identifier))
+        for r in shown {
+            let about = About(r.content.userInfo), left = left(r)
+            guard about.id == nil, !left.isEmpty, left.count < about.several.count else { continue }
+            if let c = trimmed(r.content, to: left, open: open[about.device]) { try? await center.add(UNNotificationRequest(identifier: r.identifier, content: c, trigger: nil)) }
         }
-        center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter(settled).map(\.identifier))
+        center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter { left($0).isEmpty }.map(\.identifier))
     }
 }

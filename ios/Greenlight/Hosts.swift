@@ -72,7 +72,6 @@ private struct AwayHours: View {
     @State var hours: Away
     @State var base: Away  // what a host last said or was last told: hours that differ are an edit still to send
     @State private var saving = false
-    @State private var failed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
@@ -82,27 +81,26 @@ private struct AwayHours: View {
                 time("To", $hours.end)
             }
             Text("Greenlight holds what can wait until they end. Your Mac and all your hosts use the same hours.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-            if failed { Note(words: "No host could be reached, so this isn't saved.") }
+            if store.awayUnsaved { Note(words: "No host could be reached, so this isn't saved yet.") }
         }
         .card()
         .onDisappear {  // left before the pause below was over
             guard hours != base else { return }
             let new = hours
-            Task { if !(await store.setAway(new)) { store.hostNotice = "No host could be reached, so your away hours weren't saved." } }
+            Task { await store.setAway(new) }
         }
         .onChange(of: store.away) { _, now in
             guard let now, hours == base, !saving else { return }  // an edit made here is still to be sent, or on its way
-            (hours, base, failed) = (now, now, false)
+            (hours, base) = (now, now)
         }
         .task(id: hours) {  // once a picker has stopped moving
-            guard hours != base || failed, (try? await Task.sleep(for: .milliseconds(600))) != nil else { return }
-            let (new, last) = (hours, base)
+            guard hours != base, (try? await Task.sleep(for: .milliseconds(600))) != nil else { return }
+            let new = hours
             (base, saving) = (new, true)
-            let saved = await Task { await store.setAway(new) }.value  // its own task: the next edit cancels this one, not the save
+            await Task { await store.setAway(new) }.value  // its own task: the next edit cancels this one, not the save
             guard base == new else { return }  // a later edit is on its way
-            (saving, failed) = (false, !saved)
-            if !saved { base = last }  // still an edit: a late reply to an earlier save must not undo it
-            else if hours == new, let now = store.away { (hours, base) = (now, now) }
+            saving = false
+            if hours == new, let now = store.away { (hours, base) = (now, now) }
         }
     }
 

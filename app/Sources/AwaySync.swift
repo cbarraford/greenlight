@@ -66,8 +66,13 @@ extension Core {
 
     private func sendAway(_ a: SharedAway, to h: String) {
         guard !unittest && !uitest, let d = try? JSONEncoder().encode(a) else { return }
-        executor.run("\(pyCmd(on: h))/away.py set \(shellQuote(String(decoding: d, as: UTF8.self)))", on: h) { r in  // missed: the next syncAway sends it
-            if r.succeeded, let kept = r.decode(SharedAway.self) { SharedAway.kept(kept, sent: a) }
+        executor.run("\(pyCmd(on: h))/away.py set \(shellQuote(String(decoding: d, as: UTF8.self)))", on: h) { [weak self] r in  // missed: the next syncAway sends it
+            if r.succeeded, let kept = r.decode(SharedAway.self) { self?.awayKept(kept, sent: a, on: h) }
         }
+    }
+
+    /// What stands on a host that was sent `sent`: a later edit this Mac hadn't heard of, or `sent` itself.
+    func awayKept(_ kept: SharedAway, sent: SharedAway, on h: String) {
+        if kept.at > sent.at { meetAway(kept, from: h) } else { SharedAway.kept(kept, sent: sent) }
     }
 }

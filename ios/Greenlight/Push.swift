@@ -121,11 +121,8 @@ import WidgetKit
         let a = Store.Asked(host: host, q: q)
         if !store.asked.contains(where: { $0.id == a.id }) { await store.refresh(host) }  // it came while the app was closed or asleep
         let settled = await store.answer(a, String(action.dropFirst(Alerts.answer.count)))
-        if !settled {
-            let down = store.hosts.contains { $0.host == host && $0.trouble != nil }
-            await Alerts.notSent(about, why: store.notes[a.id] ?? (down ? "\(host.name) couldn't be reached. Open Greenlight and answer it there." : "Open Greenlight and answer it there."))
-        }
+        guard settled else { return await Alerts.notSent(about, why: store.why(a)) }
         await store.refresh()  // what the app last knew may be hours old, and `tidy` goes by it
-        await tidy(closed: settled ? [q.id] : [])
+        await tidy(closed: [q.id])
     }
 }

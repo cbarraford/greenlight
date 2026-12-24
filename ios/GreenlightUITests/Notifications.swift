@@ -62,7 +62,7 @@ import XCTest
         try start()
         lock()
         try host.ask("long")
-        let other = notification("Which")
+        let other = notification("The import finished")
         see(other, 30)
         try host.ask("job")
         let n = notification("The nightly job failed twice")

@@ -53,19 +53,23 @@ import Testing
     @Test func whatTakesANotificationDown() throws {
         let one = Alerts.About(came("a", ["q-1"]).userInfo), two = Alerts.About(came("a", ["q-1", "q-2"]).userInfo)
         let other = try question("q-9"), second = try question("q-2")
-        func settled(_ a: Alerts.About, _ open: [String: [Question]], closed: Set<String> = [], paired: Set<String> = ["a"]) -> Bool {
-            Alerts.settled(a, open: open, closed: closed, paired: paired)
+        func left(_ a: Alerts.About, _ open: [String: [Question]], closed: Set<String> = [], paired: Set<String> = ["a"]) -> Set<String> {
+            Alerts.left(a, open: open, closed: closed, paired: paired)
         }
-        #expect(settled(one, ["a": [other]]) && settled(two, ["a": [other]]))
-        #expect(!settled(two, ["a": [second, other]]))
-        #expect(!settled(one, [:]) && !settled(two, [:]) && !settled(two, [:], closed: ["q-1"]), "a host that didn't answer settles nothing")
-        #expect(settled(one, [:], closed: ["q-1"]) && settled(two, [:], closed: ["q-1", "q-2"]), "but its own word that they closed does")
-        #expect(settled(one, ["a": [try question("q-1")]], paired: []))
+        #expect(left(one, ["a": [other]]).isEmpty && left(two, ["a": [other]]).isEmpty)
+        #expect(left(two, ["a": [second, other]]) == ["q-2"])
+        #expect(left(one, [:]) == ["q-1"] && left(two, [:]) == ["q-1", "q-2"], "a host that didn't answer settles nothing")
+        #expect(left(one, [:], closed: ["q-1"]).isEmpty && left(two, [:], closed: ["q-1"]) == ["q-2"], "but its own word that they closed does")
+        #expect(left(two, ["a": [second]], closed: ["q-2"]) == ["q-2"], "asked again since: the list is newer than the word")
+        #expect(left(one, ["a": [try question("q-1")]], paired: []).isEmpty)
 
-        let left = try #require(Alerts.trimmed(came("a", ["q-1", "q-2"]), open: ["a": [second, other]]))
-        #expect((left.title, left.body) == ("One answer needed", "Run q-2?") && left.sound == nil)
-        #expect(Alerts.trimmed(left, open: ["a": [second, other]]) == nil, "once is enough")
-        #expect(Alerts.trimmed(came("a", ["q-1", "q-2"]), open: [:]) == nil)
+        let was = came("a", ["q-1", "q-2"])
+        was.badge = 2
+        let c = try #require(Alerts.trimmed(was, to: ["q-2"], open: [second, other]))
+        #expect((c.title, c.body) == ("One answer needed", "Run q-2?") && c.sound == nil && c.badge == nil)
+        // one after the other, with the host out of reach
+        let blind = try #require(Alerts.trimmed(was, to: ["q-2"], open: nil))
+        #expect(blind.title == "One answer needed" && left(Alerts.About(blind.userInfo), [:], closed: ["q-2"]).isEmpty)
     }
 
     @Test func theBadgeWaitsForEveryHost() async throws {
@@ -81,12 +85,74 @@ import Testing
         #expect(alone.count == 1)
     }
 
+    @Test func aHostThatForgotThisPhoneHoldsNothingBack() async throws {
+        let srv = try LocalHTTP { _ in .json(401, "{}") }
+        defer { srv.stop() }
+        let a = host(srv, "studio"), store = Store(vault: StubVault(.success([a])), every: .seconds(600)), before = store.shown
+        await store.refresh()
+        #expect(store.count == 0 && store.shown != before, "or the badge it had would stay")
+        let asked = Store.Asked(host: a, q: try question("q-1"))
+        #expect(await store.answer(asked, "Retry it") == false)
+        #expect(store.why(asked) == "studio no longer knows this iPhone. Pair it again.")
+    }
+
+    @Test func aHostThatIsDownIsSaidToBe() async throws {
+        let srv = try LocalHTTP { _ in .json(200, "{}") }
+        let a = host(srv, "studio"), store = Store(vault: StubVault(.success([a])), every: .seconds(600))
+        srv.stop()
+        await store.refresh(a)
+        let asked = Store.Asked(host: a, q: try question("q-1"))
+        #expect(await store.answer(asked, "Retry it") == false)
+        #expect(store.why(asked).hasPrefix("studio couldn't be reached"))
+    }
+
     /// A Lock Screen answer can start the app: its list is empty because nothing was loaded, not because the question is settled.
     @Test func anAnswerToAChangedQuestionIsNotSettledByAnEmptyList() async throws {
         let srv = try LocalHTTP { $0.method == "POST" ? .json(409, #"{"did":"changed","why":"it changed"}"#) : .json(500, "{}") }
         defer { srv.stop() }
         let store = Store(vault: StubVault(.success([host(srv, "a")])), every: .seconds(600))
         #expect(await store.answer(.init(host: host(srv, "a"), q: try question("q-1")), "Retry it") == false)
+    }
+
+    /// The app slept through q-1: its list is an old one, and the new one doesn't come.
+    @Test func anOldListSettlesNothingEither() async throws {
+        let lists = Counter()
+        let srv = try LocalHTTP { r in
+            if r.method == "POST" { return .json(409, #"{"did":"changed","why":"it changed"}"#) }
+            return lists.next() == 1 ? .json(200, #"{"questions":[]}"#) : .json(500, "{}")
+        }
+        defer { srv.stop() }
+        let store = Store(vault: StubVault(.success([host(srv, "a")])), every: .seconds(600))
+        await store.refresh()
+        #expect(await store.answer(.init(host: host(srv, "a"), q: try question("q-1")), "Retry it") == false)
+    }
+
+    // ---- the Notify extension: the simulator never starts it, so these do
+
+    private final class Shown: @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [String] = []
+        func add(_ c: UNNotificationContent) { lock.withLock { kept.append(c.body) } }
+        var bodies: [String] { lock.withLock { kept } }
+        func first() async { while bodies.isEmpty { try? await Task.sleep(for: .milliseconds(10)) } }
+    }
+    private func push(_ hosts: Result<[Host], Vault.LoadError>, expire: Bool = false) async -> Shown {
+        let n = Notify(), shown = Shown()
+        n.vault = StubVault(hosts)
+        n.didReceive(UNNotificationRequest(identifier: "p", content: came("a", ["q-1"]), trigger: nil)) { shown.add($0) }
+        if expire { n.serviceExtensionTimeWillExpire() }
+        await shown.first()
+        try? await Task.sleep(for: .milliseconds(700))  // long enough for a second one to come
+        return shown
+    }
+
+    @Test(.timeLimit(.minutes(1))) func theExtensionShowsAPushOnce() async throws {
+        let srv = try server(["q-1"])
+        let slow = try LocalHTTP { _ in Thread.sleep(forTimeInterval: 0.3); return .json(200, #"{"questions":[\#(questionJSON(text: "Run q-1?"))]}"#) }
+        defer { srv.stop(); slow.stop() }
+        #expect(await push(.success([host(srv, "a")])).bodies == ["Run q-1?"])
+        #expect(await push(.success([host(slow, "a")]), expire: true).bodies == ["Something needs your answer."])
+        #expect(await push(.failure(.unavailable)).bodies == ["Something needs your answer."])
     }
 
     // ---- away hours
@@ -113,8 +179,29 @@ import Testing
         let store = Store(vault: StubVault(.success([host(a, "a"), host(b, "b")])), every: .seconds(600))
         await store.syncAway()
         #expect(old.now == away(120, at: 200) && new.now == old.now && store.away == old.now)
-        #expect(await store.setAway(away(300, at: 0)))
+        await store.setAway(away(300, at: 0))
         #expect(old.now.start == 300 && new.now == old.now && store.away == old.now && old.now.at > 200)
+    }
+
+    @Test func anEditNoHostTookIsSentLaterAndLosesToANewerOne() async throws {
+        let hours = Hours(away(60, at: 100)), up = Counter()  // the first two requests fail
+        let a = try LocalHTTP { up.next() <= 2 ? .json(500, "{}") : hours.reply($0) }
+        defer { a.stop() }
+        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        await store.setAway(away(300, at: 0))
+        #expect(store.awayUnsaved && store.away?.start == 300)
+        await store.syncAway()
+        #expect(store.awayUnsaved)
+        await store.syncAway()
+        #expect(!store.awayUnsaved && hours.now.start == 300)
+
+        let later = Hours(away(90, at: Date.now.timeIntervalSince1970 + 50)), once = Counter()
+        let b = try LocalHTTP { once.next() == 1 ? .json(500, "{}") : later.reply($0) }
+        defer { b.stop() }
+        let other = Store(vault: StubVault(.success([host(b, "b")])), every: .seconds(600))
+        await other.setAway(away(300, at: 0))
+        await other.syncAway()
+        #expect(!other.awayUnsaved && other.away?.start == 90 && later.now.start == 90)
     }
 
     @Test func aPhoneInAnotherZoneSaysSoWithoutPassingForAnEdit() async throws {

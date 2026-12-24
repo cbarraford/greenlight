@@ -129,7 +129,7 @@ def payload(device: str, ids: list[str]) -> dict[str, Any]:
     """`host`: this phone's own id here, so it knows which of its hosts is asking. Never a word of the question."""
     body = "Something needs your answer." if len(ids) == 1 else f"{len(ids)} things need your answer."
     return {"aps": {"alert": {"title": "Greenlight", "body": body}, "sound": "default", "mutable-content": 1, "category": "question", "thread-id": "questions"},
-            "host": device, **({"question": ids[0]} if len(ids) == 1 else {"questions": ids[:MAX_IDS]})}
+            "host": device, **({"question": ids[0]} if len(ids) == 1 else {"questions": ids})}
 
 
 def tick(devices: Any, now: float | None = None) -> None:
@@ -146,7 +146,7 @@ def tick(devices: Any, now: float | None = None) -> None:
     due = [i for i, r in recs.items() if blocking(r) and not away.holds(decisions.slug(r.get("kind") or ""), now, hours)]
     for d in phones:
         told = d["push"].get("told") or []
-        new, closed = [i for i in due if i not in told], [i for i in told if i not in recs][:MAX_IDS]  # the rest at the next tick
+        new, closed = [i for i in due if i not in told][:MAX_IDS], [i for i in told if i not in recs][:MAX_IDS]  # the rest at the next tick
         if not new and not closed:
             continue
         with diag.span("phone", op="push", outcome="new" if new else "closed", name_h=diag.h(d["id"])) as sp:
@@ -155,7 +155,7 @@ def tick(devices: Any, now: float | None = None) -> None:
                     send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed}, f"closed {closed[0]}", now)
                     _note(devices, d, told := [i for i in told if i not in closed])
                 if new:
-                    send(cfg, d["push"], payload(d["id"], new), new[0] if len(new) == 1 else "several", now)
+                    send(cfg, d["push"], payload(d["id"], new), new[0] if len(new) == 1 else f"several {new[0]}", now)
                     _note(devices, d, told + new)
             except NotSent as e:
                 sp["did"] = "gone" if e.gone else "retry"

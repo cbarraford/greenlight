@@ -4,6 +4,7 @@ import WidgetKit
 
 /// Runs when a push arrives, before it shows: fetches the question from its host and puts it on the notification.
 final class Notify: UNNotificationServiceExtension {
+    nonisolated(unsafe) var vault: any HostVault = Vault()
     private let show = OSAllocatedUnfairLock<((UNNotificationContent) -> Void)?>(uncheckedState: nil)
     nonisolated(unsafe) private var came: UNNotificationContent?
     nonisolated(unsafe) private var work: Task<Void, Never>?
@@ -11,7 +12,7 @@ final class Notify: UNNotificationServiceExtension {
     override func didReceive(_ request: UNNotificationRequest, withContentHandler show: @escaping (UNNotificationContent) -> Void) {
         self.show.withLockUnchecked { $0 = show }
         came = request.content
-        guard let c = request.content.mutableCopy() as? UNMutableNotificationContent, case .success(let hosts) = Vault().load() else { return finish(request.content) }
+        guard let c = request.content.mutableCopy() as? UNMutableNotificationContent, case .success(let hosts) = vault.load() else { return finish(request.content) }
         nonisolated(unsafe) let me = self
         work = Task {
             await Alerts.fill(c, hosts: hosts)

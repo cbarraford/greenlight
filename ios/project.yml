@@ -23,6 +23,8 @@ targets:
       - Greenlight
       - path: ../app/Sources/Tokens.swift  # the Mac app's, so there is one copy
         group: Greenlight
+      - path: Notify/Notify.swift  # the extension's; here for the unit tests, as the simulator never starts it
+        group: Notify
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID)
