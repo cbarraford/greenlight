@@ -364,7 +364,7 @@ import XCTest
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Details for'")).firstMatch.tap()
             see(app.buttons["send"])
             shot("answer-" + look)
-            found += try auditScrolled("answer", look)
+            found += try auditScrolled("answer", look, bar: true)
             app.navigationBars.buttons.firstMatch.tap()
             app.buttons["Hosts"].tap()
             see(app.staticTexts["studio"])

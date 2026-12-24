@@ -109,7 +109,8 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// What Apple's accessibility audit finds on this screen, all of it. `known`: what a new screen's own test says is right as it is, and why.
     /// `wide`: one line may grow in width alone, as in a button with a fixed height, and a navigation bar's title keeps its size.
-    func audit(_ screen: String, _ look: String, wide: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
+    /// `bar`: the title alone may.
+    func audit(_ screen: String, _ look: String, wide: Bool = false, bar: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
         var found: [String] = []
         try app.performAccessibilityAudit(for: [.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
             let e = issue.element
@@ -123,7 +124,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             return true
         }
         // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
-        let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
+        let bars = wide || bar ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
         if look == "large" {
             found += sizes.filter { let was = normal[screen]?[$0.key] ?? .zero; return $0.value.height < was.height * 1.3 && !(wide && $0.value.width >= was.width * 1.3) }
                 .map { "\(screen): doesn't grow with the text size [\($0.key)]" }
@@ -138,10 +139,13 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// `audit`, where words lie partly under what's fixed to the bottom of the screen (the tab bar, or Send above it). Their contrast can't be
     /// told until they're clear of it, so they're scrolled up and checked there: nothing found in the open is let off.
-    func auditScrolled(_ screen: String, _ look: String) throws -> [String] {
+    /// `bar`: the screen has a title and a button in its navigation bar. iOS sets the title's size, and the button's words are measured on its glass.
+    func auditScrolled(_ screen: String, _ look: String, bar: Bool = false) throws -> [String] {
+        let measured = readable(), top = app.navigationBars.firstMatch.frame.maxY
         let edge = [app.tabBars.firstMatch, app.buttons["send"]].filter(\.exists).map(\.frame.minY).min() ?? .infinity
         var under: Set<String> = []
-        var found = try audit(screen, look) { i in
+        var found = try audit(screen, look, bar: bar) { i in
+            if bar, let e = i.element, e.elementType == .button, e.frame.maxY <= top { return measured(i) }
             guard i.auditType == .contrast, let e = i.element, e.frame.maxY > edge else { return false }
             under.insert(e.label)
             return true
@@ -163,8 +167,8 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     /// For the screens that scroll under the tab bar. Apple's audit takes the bar's colours for the words', so what it says about
     /// contrast is measured again in the picture; words that are wholly under a bar are looked at once they're scrolled into view.
     func readable() -> (XCUIAccessibilityAuditIssue) -> Bool {
-        let shot = app.screenshot().image
-        return { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(shot, $0.frame) >= 4.5 } ?? false }
+        // a picture for each finding: the page can move during an audit, and an older one shows other words in that place
+        return { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(self.app.screenshot().image, $0.frame) >= 4.5 } ?? false }
     }
 
     /// The contrast between the commonest colour in this part of the picture and the one furthest from it, as WCAG counts it.

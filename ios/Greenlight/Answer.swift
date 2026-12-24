@@ -92,7 +92,6 @@ struct Answer: View {
                 ForEach(a.q.options, id: \.self) { o in choice(o, disabled: busy || stale) }
                 if a.q.typed_held == nil {
                     own(a).disabled(busy || stale)
-                    if moved(a), !stale { Moved(words: "The question changed after you started typing.") { typedFor = a.q.seen } }
                 }
                 Button("Ask Chief about this…") { store.askChief(a.host.id, "About “\(a.q.question)”: ") }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
             }
@@ -100,7 +99,16 @@ struct Answer: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
-            if a.q.typed_held == nil || a.q.options.contains(where: { $0.held == nil }) { send(a, stale: stale) }
+            if a.q.typed_held == nil || a.q.options.contains(where: { $0.held == nil }) {
+                VStack(spacing: DS.Space.s12) {
+                    if a.q.typed_held == nil, moved(a), !stale {  // here, so the keyboard doesn't cover it
+                        Moved(words: "The question changed after you started typing.") { typedFor = a.q.seen }
+                    }
+                    send(a, stale: stale)
+                }
+                .padding(DS.Space.s16)
+                .background(Color.canvas)
+            }
         }
     }
 
@@ -157,8 +165,6 @@ struct Answer: View {
         .buttonStyle(.ds(.primary))
         .disabled(text == nil || going != nil || stale || chosen == nil && moved(a))
         .accessibilityIdentifier("send")
-        .padding(DS.Space.s16)
-        .background(Color.canvas)
     }
 }
 
