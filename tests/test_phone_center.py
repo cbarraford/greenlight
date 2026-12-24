@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import json
+import textwrap
 import threading
+import time
 
 import pytest
 
+import decisions
 import greenlight
 import phone_api
 import phone_center
 import phone_loft
 from dash_rpc import pane_ask
+from test_agent_questions import CODEX_QUESTION
 from test_phone_api import call, home, paired, srv  # noqa: F401 - fixtures
 
 SHOP = {"name": "cache", "path": "/w/cache", "project": "acme/shop", "goal": "Cache the menu", "state": "needs", "why": "answer its agent", "owner": "me",
@@ -28,7 +32,7 @@ def command(cmd):
 @pytest.fixture
 def agent(home, monkeypatch):  # noqa: F811
     """One workspace whose terminal shows `at["tail"]`; `at["typed"]` is what reached it."""
-    at = {"tail": PICK, "state": "waiting", "draft": "", "typed": [], "said": "Where should the menu be kept?"}
+    at = {"tail": PICK, "state": "waiting", "draft": "", "typed": [], "said": "Where should the menu be kept?", "since": 1_800_000_000_000}
 
     def orca(*a):
         if a[:2] == ("terminal", "send"):
@@ -37,14 +41,15 @@ def agent(home, monkeypatch):  # noqa: F811
 
     def term(name, done_ok=False, *, wid=None, any_state=False, source=None):
         assert (name, wid, any_state) == ("cache", "/w/cache", True)
-        return {"worktreeId": wid, "path": wid}, {"state": at["state"], "agentType": "claude", "paneKey": "t:1", "stateStartedAt": 1_800_000_000_000,
-                                                  "lastAssistantMessage": at["said"]}, "%1", orca("terminal", "read")["terminal"]
+        return {"worktreeId": wid, "path": wid}, {"state": at["state"], "agentType": "claude", "paneKey": "t:1", "stateStartedAt": at["since"],
+                                                  at.get("said_as", "lastAssistantMessage"): at["said"]}, "%1", orca("terminal", "read")["terminal"]
     monkeypatch.setattr(greenlight, "orca", orca)
     monkeypatch.setattr(greenlight, "remember_ask", lambda *a, **k: None)
     monkeypatch.setattr(pane_ask, "waiting_term", term)
     monkeypatch.setattr(pane_ask, "_note_answer", lambda *a: None)
     monkeypatch.setattr(pane_ask, "pending_questions", lambda *a, **k: None)
     monkeypatch.setattr(pane_ask, "_picker_closed", lambda *a, **k: True)
+    monkeypatch.setattr(decisions, "quiet", lambda *a: None)
     monkeypatch.setattr(phone_center, "last_said", lambda path: "I moved the menu.")
     monkeypatch.setattr(phone_loft, "board", lambda: {"pucks": [SHOP], "scanned": 5})
     monkeypatch.setattr(phone_center, "_typed", type(phone_center._typed)())
@@ -52,6 +57,7 @@ def agent(home, monkeypatch):  # noqa: F811
 
 
 WS = phone_loft.ws_id(SHOP)
+NOTE, CLOSED = pane_ask._note_answer, pane_ask._picker_closed  # the real ones: the fixture stubs them
 
 
 def say(seen, n=[0], **doc):  # noqa: B006 - a counter: every message its own id
@@ -67,7 +73,9 @@ def test_the_board_says_what_a_hex_needs_and_never_a_path(agent):
 
 
 @pytest.mark.parametrize(("puck", "state"), [
-    ({"state": "queued", "agent": {"state": "none"}, "mr": {"pipeline": "running"}}, "ci"), ({"state": "queued", "agent": {"state": "working"}, "mr": {"pipeline": "running"}}, "queued"),
+    ({"state": "queued", "agent": {"state": "none"}, "mr": {"pipeline": "running"}}, "ci"), ({"state": "quiet", "mr": {"pipeline": "running"}}, "quiet"),
+    ({"state": "quiet", "hidden": True, "mr": {"pipeline": "running"}}, "ci"), ({"state": "working", "owner": "ci", "mr": {"pipeline": "running"}}, "ci"),
+    ({"state": "working", "owner": "working", "mr": {"pipeline": "running"}}, "working"), ({"state": "queued", "agent": {"state": "working"}, "mr": {"pipeline": "running"}}, "queued"),
     ({"state": "quiet", "agent": {"state": "waiting"}}, "needs"), ({"state": "done", "agent": {"state": "working"}}, "working"), ({"state": "crashed", "agent": {}}, "crashed")])
 def test_a_hexs_state_is_the_boards(puck, state):
     assert phone_center._state(puck) == state
@@ -87,6 +95,7 @@ def test_two_phones_at_once_press_one_answer(agent, monkeypatch):
 
     def orca(*a):
         got = real(*a)
+        time.sleep(0.1)  # long enough that, without the lock, both read the question before either answers
         if a[:2] == ("terminal", "send"):
             agent["tail"], agent["state"] = ["❯ "], "working"  # the picker closes on the first key
         return got
@@ -168,3 +177,323 @@ def test_over_the_server(srv, agent):  # noqa: F811
         assert call(srv, "POST", ws + "/tell", bad, token).code == 400
     assert call(srv, "POST", ws + "/terminal", {"id": "message-w", "text": "hi"}, token).code == 404
     assert call(srv, "GET", "/v1/center", token="nope").code == 401 and phone_api.STATUS["busy"] == 409
+
+
+def ask_of(agent, question, *labels, detail=""):
+    """A picker asking `question`; the first choice carries `detail`."""
+    agent["tail"] = [RULE, " ☐ Next", "", question, "", *(x for i, label in enumerate(labels, 1) for x in (f"{'❯' if i == 1 else ' '} {i}. {label}", *([f"     {detail}"] if detail and i == 1 else []))),
+                     "", "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+    return phone_center.workspace(WS)["ask"]
+
+
+def test_parked_work_is_left_off_unless_chief_drives_it(agent, monkeypatch):
+    rows = [SHOP, SHOP | {"name": "parked", "path": "/w/parked", "hidden": True}, SHOP | {"name": "driven", "path": "/w/driven", "hidden": True, "full_send": True}]
+    monkeypatch.setattr(phone_loft, "board", lambda: {"pucks": rows, "scanned": 5})
+    assert [w["name"] for w in phone_center.board()["workspaces"]] == ["cache", "driven"]
+
+
+def test_a_page_names_only_its_own_repos_questions(agent, monkeypatch):
+    asked = {"via": "ping", "workspace": "cache", "answer": None}
+    monkeypatch.setattr(decisions, "is_open", lambda r: True)
+    monkeypatch.setattr(decisions, "load", lambda: [asked | {"id": "a-1", "repo": "acme/shop"}, asked | {"id": "b-1", "repo": "acme/else"}])
+    assert phone_center.workspace(WS)["asks"] == ["a-1"]
+
+
+@pytest.mark.parametrize("question", [
+    "Spend $500 now?", "Pay the invoice?", "Purchase the add-on?", "Buy more seats?", "Add funds to the account?", "Switch to gpt-6-luna for lower credit usage?", "Upgrade the plan?",
+    "Charge my card?", "Is 50 USD fine?", "Is $50 fine?", "Sign off on the release?", "Promote this to full send?", "I am ready to merge PR #7 into main. Proceed?"])
+def test_a_question_about_money_or_a_sign_off_stays_on_the_mac(agent, question):
+    ask = ask_of(agent, question, "Yes", "No")
+    assert ask["typed_held"] and all(o["held"] for o in ask["options"])
+    assert say(ask["seen"], key="1")["did"] == say(ask["seen"], text="yes")["did"] == say(ask["seen"], text="1")["did"] == "held" and agent["typed"] == []
+
+
+@pytest.mark.parametrize("label", ["Yes, allow all edits", "Yes, and use auto mode", "Yes, auto-accept edits", "Yes, allow reading during this session", "Never show again", "Always allow it", "Bypass permissions", "Yes, don't prompt me again"])
+def test_a_yes_that_outlives_the_question_is_held_but_words_arent(agent, label):
+    ask = ask_of(agent, "Write to a.py?", "Yes", label)
+    assert [bool(o["held"]) for o in ask["options"]] == [False, True] and not ask["typed_held"]
+    assert say(ask["seen"], key="2")["did"] == say(ask["seen"], text="2")["did"] == say(ask["seen"], text=" 2\x00 ")["did"] == "held" and agent["typed"] == []
+
+
+def test_what_a_choice_does_counts_as_much_as_its_name(agent):
+    ask = ask_of(agent, "What next?", "Ship it", "Wait", detail="Merges PR #7 into main")
+    assert ask["options"][0]["held"] == ask["typed_held"] == phone_center.ON_MAC
+    assert say(ask["seen"], key="1")["did"] == say(ask["seen"], text="the first one")["did"] == "held" and agent["typed"] == []
+
+
+@pytest.mark.parametrize("cmd", ["greenlight.py tree merge x", "greenlight.py tree signoff x", "gh api graphql -f query=mergePullRequest"])
+def test_a_command_that_merges_or_signs_off_is_held(agent, cmd):
+    agent["tail"] = command(cmd)
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["typed_held"] and all(o["held"] for o in ask["options"])
+
+
+@pytest.mark.parametrize("since", [1_800_000_000_000, None])
+def test_a_hooks_prompt_takes_no_words(agent, since):
+    agent["since"] = since  # with no start time its choices can't be offered
+    agent["tail"] = ["Hooks need review", "2 hooks are new or changed.", "Hooks can run outside the sandbox after you trust them.", "", "› 1. Review hooks", "  2. Trust all and continue",
+                     "  3. Continue without trusting (hooks won't run)", "", "  Press enter to confirm or esc to go back"]
+    ask = phone_center.workspace(WS)["ask"]
+    assert len(ask["options"]) == (3 if since else 0) and say(ask["seen"], text="go")["did"] == "held" and ask["typed_held"] and all(o["held"] for o in ask["options"])
+
+
+@pytest.mark.parametrize("said", ["I am ready to merge PR #7 into main. Proceed?", "I am ready to merge PR #7 into main\nProceed?", "Pay $10.00 to continue?", "Merge PR #7 into release/1.4?", "Should I merge the PR in v1.2 now?", "Should I merge\nthe PR?",
+                                  "Please confirm you want me to merge PR #7.", "I can merge PR #7. Please confirm.", "Merge PR #7? Or wait? Or close it?", "Always allow edits here?", "Never ask again about npm?"])
+def test_a_question_asked_in_prose_is_held_too(agent, said):
+    agent |= {"tail": ["❯ "], "said": f"I ran the tests.\n\n{said}"}
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["options"] == [] and ask["typed_held"] and say(ask["seen"], text="yes")["did"] == "held" and agent["typed"] == []
+
+
+def test_a_finished_agent_that_offers_to_merge_takes_no_yes(agent, monkeypatch):
+    agent |= {"state": "done", "tail": ["❯ "], "said": "Everything is green. Shall I merge PR #7?"}
+    assert phone_center.workspace(WS)["ask"] is None
+    for said_as in ("lastAssistantMessage", "said"):  # a scan's word for it, and a live read's
+        agent["said_as"] = said_as
+        for yes in ("yes", "Go ahead", "ok", "okay", "Sure thing", "please do", "please", "👍", "👌", "fine", "approve", "I approve", "I do approve of this", "I confirm it is fine", "ship", "land it", "of course", "lgtm",
+                    "no problem", "no problem, go ahead", "I looked at it, yes", "it looks good to me", "you can proceed with that", "all of it is approved", "then go for it", "absolutely, thank you"):
+            assert say(None, text=yes)["did"] == "held" and agent["typed"] == [], yes
+    agent |= {"state": "working", "tail": ["✻ Cooking… (12s · esc to interrupt)", "● Shall I merge PR #7?", "❯ "]}  # the last scan is behind: it has stopped
+    assert say(None, text="yes")["did"] == "held" and agent["typed"] == []
+    agent |= {"said": "", "tail": ["❯ "]}  # its state doesn't tell what it said, but its transcript does
+    monkeypatch.setattr(phone_center, "last_said", lambda path: "Shall I merge PR #7?")
+    assert say(None, text="yes")["did"] == "held" and agent["typed"] == []
+    agent |= {"state": "done", "said": "Shall I merge PR #7?"}
+    for no in ("not yet, rename the flag first", "do not merge it", "Please stop", "No, please don't", "no", "wait", "never mind", "don't do it yet", "do not go ahead", "for now don’t do it", "you should never do that", "this is not approved yet", "no, don’t go ahead", "go check why CI failed", "please rename the flag first"):
+        assert say(None, text=no)["did"] == "sent", no
+    for said in ("I can merge PR #7. Please confirm.", "Say the word and I'll merge PR #7.", "Type yes to merge PR #7.", "Reply with 'ok' and I merge PR #7.", "PR #7 can merge. Do you approve", "Merging PR #7 needs your approval.",
+                 "I can merge PR #7 if you want me to.", "The merge is waiting for you.", "Merge PR #7: your call.", "Answer yes and I merge PR #7."):
+        agent["said"] = said
+        assert say(None, text="yes")["did"] == "held", said
+    for said in ("I fixed the merge conflicts. The cache always expires.", "I fixed the merge conflicts. Let me know if anything breaks."):  # it offers nothing
+        agent["said"] = said
+        assert say(None, text="ok, now add a test")["did"] == say(None, text="thanks")["did"] == "sent", said
+    agent["said"] = "Shall I rename the flag?"
+    assert say(None, text="yes")["did"] == "sent"
+
+
+@pytest.mark.parametrize(("text", "did"), [
+    *((f"{x}, that is fine with me", "held") for x in ("y", "yes", "yep", "yeah", "yup", "ok", "okay", "sure", "definitely", "correct", "I agree", "I confirm")),
+    *((f"to me {x} now", "held") for x in ("do it", "do so", "do that", "it sounds good", "it's lgtm", "it's sgtm", "ship it", "land it")),
+    *((x, "sent") for x in ("nope", "not now", "do not", "hold on", "cancel that", "I don't approve", "don't approve"))])
+def test_every_way_to_say_yes_or_no_to_a_merge(agent, text, did):
+    agent |= {"state": "done", "tail": ["❯ "], "said": "Shall I merge PR #7?"}
+    assert say(None, text=text)["did"] == did and bool(agent["typed"]) == (did == "sent")
+
+
+@pytest.mark.parametrize("said", ["I fixed the merge conflicts. I ran the tests. They pass. Which name do you like?", "Changes:\n- fixed the merge conflicts\n- ran the tests\nWhich name do you like?",
+                                  "Did you merge PR #6? I see. Red? Blue? Green?"])
+def test_what_a_question_reports_doesnt_hold_it(agent, said):
+    agent |= {"tail": ["❯ "], "said": said}
+    ask = phone_center.workspace(WS)["ask"]
+    assert not ask["typed_held"] and say(ask["seen"], text="the short one")["did"] == "sent"
+
+
+def test_a_menu_whose_question_is_a_lasting_yes_takes_no_words(agent):
+    ask = ask_of(agent, "Always allow edits here", "Yes", "No")
+    assert ask["typed_held"] and say(ask["seen"], text="sure")["did"] == "held" and agent["typed"] == []
+
+
+def test_a_choices_number_typed_as_words_is_that_choice(agent):
+    ask = phone_center.workspace(WS)["ask"]
+    assert say(ask["seen"], text="4")["did"] == "changed" and agent["typed"] == []  # "Chat about this", which the phone wasn't offered
+    assert say(ask["seen"], text="2") == {"did": "sent"} and agent["typed"] == [("2", False)]
+    agent |= {"state": "done", "tail": ["How many retries?", "❯ "]}
+    assert say(None, text="3")["did"] == "sent" and agent["typed"][1:] == [("3", True)]  # no menu: it's a word
+
+
+def test_one_question_with_several_picks_is_answered_in_words(agent, monkeypatch):
+    qs = [{"question": "Where should the menu be kept?", "options": [{"label": "The database"}, {"label": "Memory"}], "multiSelect": True}]
+    monkeypatch.setattr(pane_ask, "_workspace_questions", lambda *a, **k: qs)
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["options"] == [] and not ask["typed_held"] and say(ask["seen"], text="1")["did"] == "changed" and agent["typed"] == []
+    qs[0]["options"].append({"label": "Merge PR #7"})
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["typed_held"] and say(ask["seen"], text="the last one")["did"] == "held"
+
+
+@pytest.mark.parametrize("state", ["done", "working"])
+@pytest.mark.parametrize("text", ["\x00/clear", "\x01!rm -rf build", "\x7f/clear", "mer\x00ge it", "\x00"])
+def test_control_characters_hide_nothing(agent, state, text):
+    agent |= {"state": state, "tail": ["❯ "]}
+    assert say(None, text=text)["did"] == "held" and agent["typed"] == []
+
+
+@pytest.mark.parametrize("text", [
+    "merge PR #7", "merge #7", "yes, merge", "go ahead and merge", "merge now", "merge this branch", "gh -R acme/shop pr merge 7", "signing off on this", "promote this workspace to full send",
+    "buy extra usage credits", "upgrade my plan", "pay $50", "charge my card", "charge Alice $500", "pay Alice 100 USD", "pay 50.00 USD", "spend 10.50 USD", "pay 20 for extra usage", "subscribe me to the Team plan", "subscribe to the Pro plan", "merge feature into main", "merge this into master", "merge release/1.4 into main", "merge it all into trunk", "merge cache into develop", "run greenlight.py tree merge cache", "tree auto-merge cache", "tree signoff cache", "gh api -X PUT repos/acme/shop/pulls/7/merge"])
+def test_an_order_to_merge_sign_off_or_pay_isnt_typed(agent, text):
+    agent |= {"state": "done", "tail": ["❯ "]}
+    assert say(None, text=text)["did"] == "held" and agent["typed"] == []
+
+
+@pytest.mark.parametrize("text", ["fix the merge conflicts in PR #7", "merge main in and rerun the tests", "merge the two helpers", "don't merge it", "the payment form is always wrong", "upgrade the deps",
+                                  "spend less time on this", "spend 2 hours on it", "charge the battery icon twice", "merge main into this branch", "trust the cache"])
+def test_ordinary_words_are_typed(agent, text):
+    agent |= {"state": "done", "tail": ["❯ "]}
+    assert say(None, text=text)["did"] == "sent" and agent["typed"] == [(text, True)]
+
+
+def test_a_choice_is_only_for_the_command_that_was_on_screen(agent):
+    """The question's words are the same; what it would run, or write, isn't."""
+    agent["tail"] = command("deploy --target=")[:4] + ["   staging"] + command("x")[4:]
+    agent["tail"] = ["✻ Waiting for 2 background agents… (3m 12s)", "  • Working (12s • esc to interrupt)", *agent["tail"][:-5], " Claude Code will automatically block this request in 1:09", *agent["tail"][-5:]]
+    old = phone_center.workspace(WS)["ask"]
+    agent["tail"] = [x.replace("3m 12s", "3m 45s").replace("1:09", "0:42").replace("✻", "✽").replace("(12s •", "(1m 02s •").replace("❯ 1", "  1").replace("  2.", "❯ 2.") for x in agent["tail"]] + ["", "Esc to cancel · 12s"]
+    assert phone_center.workspace(WS)["ask"]["seen"] == old["seen"]  # the cursor moved, the footer changed: the same question
+    for a, b in (("staging", "production"), ("production", ">> log"), (">> log", "> log"), ("> log", "| log"), ("| log", "'a  b'"), ("'a  b'", "'a b'"),
+                 ("'a b'", "* Deploy staging (3s timeout)"), ("* Deploy staging", "* Deploy production"), ("production (3s", "production… (3s"), ("* Deploy production", "* Deploy staging")):
+        agent["tail"] = [x.replace(a, b) for x in agent["tail"]]
+        assert say(old["seen"], key="1")["did"] == "changed" and agent["typed"] == []
+        old = phone_center.workspace(WS)["ask"]
+
+
+LIMIT = ["What do you want to do?", "", "❯ 1. Stop and wait for limit to reset", "  2. Add funds to continue with extra usage", "  3. Upgrade your plan", "", "Enter to confirm · Esc to cancel"]
+
+
+@pytest.mark.parametrize("tail", [command("gh pr merge 7"), LIMIT])
+def test_a_menu_on_a_finished_agents_screen_is_still_a_question(agent, tail):
+    """Claude's usage-limit menu counts as finished; a prompt can also be newer than the scan. Enter would take the choice under the cursor."""
+    agent |= {"state": "done", "tail": tail}
+    assert say(None, text="carry on")["did"] == "changed" and agent["typed"] == []
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["options"][1]["held"] and say(ask["seen"], text="2")["did"] == "held" and agent["typed"] == []
+
+
+GEMINI = ["Two ways:", "1. Keep the cache", "2. Drop it", "", "│ > Type your message │"]
+
+
+@pytest.mark.parametrize(("state", "tail"), [("done", GEMINI), ("done", ["❯ 1. Yes", "  2. No", "❯ next prompt", *GEMINI]), ("working", ["1. Read it", "2. Changed it", "✻ Working… (12s · esc to interrupt)"])])
+def test_a_list_in_its_reply_is_no_question(agent, state, tail):
+    agent |= {"state": state, "tail": tail}
+    assert phone_center.workspace(WS)["ask"] is None
+    assert say(None, text="drop it")["did"] == say(None, text="2")["did"] == "sent" and agent["typed"] == [("drop it", True), ("2", True)]
+
+
+@pytest.mark.parametrize("width", [80, 40, 36, 30])
+def test_codexs_own_footer_isnt_a_sign_of_work(agent, width):
+    agent |= {"state": "working", "tail": [*CODEX_QUESTION[:-2], *textwrap.wrap(CODEX_QUESTION[-2], width, initial_indent="  ", subsequent_indent="  "), ""]}
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask and say(None, text="carry on")["did"] == "changed" and agent["typed"] == []
+    agent["tail"] = [x.replace("Green ", "Always allow it ") for x in agent["tail"][5:]]  # its heading has scrolled off
+    assert say(None, text="2")["did"] == "changed" and say(phone_center.workspace(WS)["ask"]["seen"], text="2")["did"] == "held" and agent["typed"] == []
+
+
+@pytest.mark.parametrize("tail", [["│ Pay $50 │", "❯ 1. Yes", "  2. No"], ["╭──╮", "│ Pay $50   │", "│ ❯ 1. Yes  │", "│   2. No   │", "╰──╯"],
+                                  ["╭──╮", "│ Pay $50   │", "│           │", "│ ❯ 1. Yes  │", "│   2. No   │", "╰──╯"]])
+def test_what_stands_above_the_choices_counts_though_it_isnt_put_as_a_question(agent, tail):
+    agent |= {"tail": tail, "said": "Earlier I ran the tests."}
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["question"].strip(" │") == "Pay $50"  # not what it said before
+    assert [bool(o["held"]) for o in ask["options"]] == [True, True] and say(ask["seen"], key="1")["did"] == say(ask["seen"], text="fine by me")["did"] == "held" and agent["typed"] == []
+
+
+def test_a_menu_whose_first_choice_has_scrolled_off_is_still_a_question(agent):
+    agent |= {"state": "done", "tail": ["  2. Skip", "❯ 3. Always allow it", "  4. Cancel", "", "Enter to confirm · Esc to cancel"]}
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask and say(None, text="3")["did"] == "changed" and say(ask["seen"], text="3")["did"] == "held" and agent["typed"] == []
+
+
+@pytest.mark.parametrize("state", ["done", "working"])
+def test_a_sign_of_work_above_a_menu_doesnt_hide_it(agent, state):
+    agent |= {"state": state, "tail": ["✻ Working… (12s · esc to interrupt)", *LIMIT]}
+    assert phone_center.workspace(WS)["ask"] and say(None, text="carry on")["did"] == "changed" and agent["typed"] == []
+
+
+def boxed(cmd):
+    rows = ["Bash command", "", f"  {cmd}", "    --now", "", "Do you want to proceed?", "❯ 1. Yes", "  2. Yes, and don't ask again for this command", "  3. No, and tell Claude what to do differently (esc)"]
+    return ["╭" + "─" * 60 + "╮", *(f"│ {x:<58} │" for x in rows), "╰" + "─" * 60 + "╯"]
+
+
+def test_a_boxed_prompt_on_a_finished_agents_screen_is_a_question_about_that_command(agent):
+    agent |= {"state": "done", "tail": boxed("make deploy")}
+    ask = phone_center.workspace(WS)["ask"]
+    assert say(None, text="carry on")["did"] == "changed"
+    assert [bool(o["held"]) for o in ask["options"]] == [False, True, False] and say(ask["seen"], text="2")["did"] == "held"
+    agent["tail"] = [x.replace("--now", "--all") for x in agent["tail"]]
+    assert say(ask["seen"], text="use the other one")["did"] == "changed" and agent["typed"] == []
+    assert say(phone_center.workspace(WS)["ask"]["seen"], text="use the other one")["did"] == "sent"
+    assert agent["typed"] == [("\x1b", False), ("use the other one", True)]  # closed first: Enter would have said yes
+
+
+def test_a_boxed_menu_that_stays_open_gets_no_words(agent, monkeypatch):
+    agent["tail"] = boxed("make deploy")
+    monkeypatch.setattr(pane_ask, "_picker_closed", CLOSED)
+    monkeypatch.setattr(pane_ask.time, "sleep", lambda s: None)
+    assert say(phone_center.workspace(WS)["ask"]["seen"], text="use the other one")["did"] == "busy" and agent["typed"] == [("\x1b", False)]
+
+
+@pytest.mark.parametrize("tail", [boxed("gh api graphql -f query=mergePullRequest"), ["╭──╮", *(f"│ {x:<60} │" for x in LIMIT), "╰──╯"]])
+def test_what_a_boxed_menu_does_is_held_too(agent, tail):
+    agent |= {"state": "done", "tail": tail}
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["options"][1]["held"] and ask["typed_held"] and say(None, text="carry on")["did"] == "changed" and say(ask["seen"], text="2")["did"] == "held" and agent["typed"] == []
+
+
+def test_a_number_on_a_narrow_antigravity_pane_is_its_choice(agent):
+    agent["tail"] = ["Question 1/1: Run it?", "> 1.", "Always allow it", "  2. Skip", "  3. Write-in...", "  ↑/↓ Navigate · sp"]
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["options"][0]["held"] and say(ask["seen"], text="1")["did"] == "held" and agent["typed"] == []
+    agent["tail"] = [x.replace("> 1.", "  1.").replace("  2.", "> 2.") for x in agent["tail"]]
+    assert phone_center.workspace(WS)["ask"]["seen"] == ask["seen"]  # only the cursor moved
+
+
+def test_a_pending_question_with_no_menu_on_screen_is_held_for_what_it_offers(agent, monkeypatch):
+    monkeypatch.setattr(pane_ask, "_workspace_questions", lambda *a, **k: [{"question": "What next?", "options": [{"label": "Wait"}, {"label": "Merge PR #7"}]}])
+    agent["tail"] = ["❯ "]
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["options"] == [] and ask["typed_held"] and say(ask["seen"], text="the last one")["did"] == "held"
+
+
+def test_more_output_above_a_question_in_prose_doesnt_change_it(agent):
+    agent |= {"said": "Which name do you like?", "tail": ["1. One", "2. Two", "", "❯ "]}
+    seen = phone_center.workspace(WS)["ask"]["seen"]
+    agent["tail"] = ["a line more", *agent["tail"]]
+    assert phone_center.workspace(WS)["ask"]["seen"] == seen
+
+
+def test_a_draft_under_the_menu_is_never_sent(agent, monkeypatch):
+    ask = phone_center.workspace(WS)["ask"]
+    monkeypatch.setattr(pane_ask, "_picker_closed", lambda *a, **k: agent.update(tail=["❯ half a tho"], draft="half a tho") or True)
+    assert say(ask["seen"], text="use memory")["did"] == "busy" and agent["typed"] == [("\x1b", False)]
+
+
+def test_a_menu_that_stays_open_isnt_called_sent(agent, monkeypatch):
+    ask = phone_center.workspace(WS)["ask"]
+    monkeypatch.setattr(pane_ask, "_picker_closed", lambda *a, **k: False)
+    res = say(ask["seen"], text="use memory")
+    assert res["did"] == "busy" and "didn't close" in res["why"]
+
+
+def test_a_note_that_cant_be_kept_doesnt_type_a_message_twice(agent, monkeypatch, tmp_path):
+    agent |= {"state": "working", "tail": ["✻ Working… (12s · esc to interrupt)"]}
+    (tmp_path / "file").write_text("")
+    monkeypatch.setattr(pane_ask, "_note_answer", NOTE)
+    monkeypatch.setattr(greenlight, "history_file", lambda name: tmp_path / "file" / "history.md")  # its folder can't be made
+    doc = {"id": "message-note", "seen": None, "text": "hello"}
+    assert phone_center.tell(WS, doc) == phone_center.tell(WS, doc) == {"did": "sent"} and agent["typed"] == [("hello", True)]
+
+
+def test_no_agent_and_no_workspace_say_so(agent, monkeypatch):
+    monkeypatch.setattr(pane_ask, "waiting_term", lambda *a, **k: "no terminal found")
+    assert say(None, text="hi") == {"did": "gone", "why": "No agent is open in this workspace."}
+    assert phone_center.tell("0" * 16, {"id": "message-gone", "seen": None, "text": "hi"})["why"] == "That workspace is no longer on the board."
+
+
+def test_the_real_lookup_finds_a_working_agent_by_its_scan_id_and_never_another_programs(home, monkeypatch):  # noqa: F811
+    mine = {"state": "done", "agentType": "claude", "paneKey": "tab:leaf"}
+    row = {"displayName": "cache", "worktreeId": "w1", "agents": [mine | {"state": "working"}]}
+    monkeypatch.setattr(pane_ask, "_load_last_json", lambda **k: {"rows": [{"id": "other", "path": "/w/else"}, {"id": "w1", "path": "/w/cache"}]})
+    monkeypatch.setattr(pane_ask, "_waiting_term_fast_native", lambda *a, **k: None)
+    live = {"w1": (row, row["agents"][0])}
+    monkeypatch.setattr(pane_ask, "_default_live_agents", lambda *a, **k: live)
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"terminals": [{"worktreeId": "w1", "tabId": "tab", "leafId": "leaf", "agentIdentity": "claude", "handle": "%9"}]} if a[1] == "list" else {"terminal": {"tail": ["✻ Working…"]}})
+    t = phone_center._term(SHOP)
+    assert t and (t[1]["state"], t[2]) == ("working", "%9")
+    codex = {"state": "working", "agentType": "codex", "external": True}
+    row["agents"] = [mine, codex]
+    live["w1"] = (row, codex)
+    t = phone_center._term(SHOP)
+    assert t and (t[1]["agentType"], t[1]["state"], t[2]) == ("claude", "done", "%9")
+    row["agents"] = [codex]  # none of its own is left: what's in that terminal may be a shell
+    assert phone_center._term(SHOP) is None

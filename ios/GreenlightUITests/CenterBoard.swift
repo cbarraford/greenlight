@@ -15,10 +15,14 @@ import XCTest
         see(hex("sign-in"))
     }
 
-    private func write(_ words: String) {
+    private func type(_ words: String) {
         let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
         field.tap()
         field.typeText(words)
+    }
+
+    private func write(_ words: String) {
+        type(words)
         app.buttons["Send"].tap()
     }
 
@@ -64,11 +68,47 @@ import XCTest
         app.tabBars.buttons["Center"].tap()
         hex("sign-in").tap()
         see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
         try host("agent", ["asks": "changed"])
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
         see(text("Its question changed since you saw it"))
         see(text("Where should carts be kept?"))
+        app.buttons["Send"].tap()  // words begun for the first question, though a choice was what told us
+        let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: app.buttons["Send"])  // it isn't while a message is on its way
+        XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 15), .completed)
+        see(text("Its question changed since you saw it"))
         XCTAssertEqual(try host.typed, [])
+    }
+
+    func testAChoiceTheHostFailedOnDoesntSayItArrived() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        try host("fail", ["asks": "changed"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
+        see(text("Something went wrong on that host"))
+        see(text("Where should carts be kept?"))
+        XCTAssertFalse(text("your answer probably arrived").exists)
+        XCTAssertEqual(try host.typed, [])
+    }
+
+    func testAChoiceWhoseReplyIsLostSaysItProbablyArrived() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        try host("cut")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
+        see(text("your answer probably arrived"))
+        XCTAssertEqual(try host.typed, ["2"])
+    }
+
+    func testAWorkspacesOpenQuestionIsOneTapAway() throws {
+        try center("")
+        try host("ask", ["name": "job", "workspace": "sign-in"])
+        hex("sign-in").tap()
+        see(text("Next: answer one question"))
+        app.buttons["Answer…"].tap()
+        see(text("The nightly job failed twice"))
     }
 
     func testAMessageWhoseReplyIsLostIsTypedOnce() throws {
@@ -82,6 +122,35 @@ import XCTest
         app.buttons["Send"].tap()
         see(text("Sent to its agent"))
         XCTAssertEqual(try host.typed, ["Add a test for it"])
+    }
+
+    /// The first try answered it, so by the second it asks nothing: still the same message, typed once.
+    func testAnAnswerWhoseReplyIsLostIsTypedOnce() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        try host("cut")
+        write("Keep it in memory")
+        see(text("this may not have arrived"))
+        XCTAssertTrue(text("Where should sessions be kept?").waitForNonExistence(timeout: 15))
+        app.buttons["Send"].tap()
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed.filter { $0 == "Keep it in memory" }.count, 1)
+    }
+
+    func testWordsBegunForOneQuestionDontAnswerTheNext() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("agent", ["asks": "changed"])
+        see(text("Where should carts be kept?"))
+        app.buttons["Send"].tap()
+        see(text("Its question changed since you saw it"))
+        XCTAssertEqual(try host.typed, [])
+        app.buttons["Send"].tap()  // now they've been read against it
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed.last, "Keep it in memory")
     }
 
     func testAPermissionThatOutlivesTheQuestionStaysOnTheMac() throws {
