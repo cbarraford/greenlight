@@ -2292,8 +2292,8 @@ const W = {
   checklist: p => h("div", {class:"w-items"}, arr(p.items).slice(0, 20).map(x => h("div", {class:"w-item"},
     h("span", {style:`color:${x.done ? ink("--green") : c("--text3")};width:14px;flex-shrink:0;align-self:center;display:flex`}, x.done ? icon("check", 14) : "○"),
     h("span", {class:"tx", style: x.done ? `color:${c("--text3")}` : ""}, short(x.text, 200))))),
-  links: p => h("div", {class:"w-items"}, arr(p.links).slice(0, 10).filter(l => /^https:\/\//.test(l.url || "")).map(l =>
-    h("a", {href: l.url, title: l.url}, short(l.label || l.url, 80) + " ↗"))),
+  links: (p, sm, seen = new Set()) => h("div", {class:"w-items"}, arr(p.links).slice(0, 10).filter(l => /^https:\/\//.test(l.url || "")).map(l =>
+    h("a", {id: uniqId(seen, "wp-wlnk-" + h32((l.url || "") + "\0" + (l.label || ""))), href: l.url, title: l.url}, short(l.label || l.url, 80) + " ↗"))),
   callout: p => { const t = TONE[p.tone] ? p.tone : "info";
     return h("div", {class:"w-callout", style:`background:color-mix(in srgb, ${tone(t)} 16%, transparent);border:1px solid ${tone(t)}`}, short(p.text, 600)) },
   heatmap: p => { const rows = arr(p.rows).slice(0, 12), n = Math.min(Math.max(1, ...rows.map(r => arr(r.cells).length)), 40);
@@ -2304,8 +2304,8 @@ const W = {
     arr(p.rows).slice(0, 20).map(r => h("tr", {}, arr(r).slice(0, 8).map(x => h("td", {}, short(x, 120)))))),
   note: p => h("p", {class:"sub"}, short(p.text, 1200)),
 };
-function widget(spec, small){
-  try { return spec && W[spec.widget] ? W[spec.widget](spec.props || {}, small) : null }
+function widget(spec, small, seen){
+  try { return spec && W[spec.widget] ? W[spec.widget](spec.props || {}, small, seen) : null }
   catch { return null }
 }
 
@@ -2564,13 +2564,13 @@ const byMatch = (a, b) => searchScore(b) - searchScore(a);  // best first: a sta
 function setSearch(q){ ui.q = q; const i = document.getElementById("q"); if (i) i.value = q; render() }
 function searchNote(n, keep = () => true, aside = null){  // while searching: what this view found, and the matches it can't show (parked, Chief's or the board's,
   if (!searching() || !ui.snap) return null;  // aside: [count, label, show] the view hides itself: outside the stack, past the list's chip). keep: the view's own filter
-  const fsv = ui.view === "fullsend", quiet = (label, onclick) => h("button", {type: "button", class: "btn quiet sm", onclick}, label);
+  const fsv = ui.view === "fullsend", quiet = (id, label, onclick) => h("button", {type: "button", id, class: "btn quiet sm", onclick}, label);
   const parked = fsv || ui.showParked ? 0 : parkedRows().filter(p => !(p.name in ui.acting) && keep(p) && matches(p)).length;
   const other = fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
   return h("span", {class: "qnote", role: "status"}, h("span", {}, !n ? "No matches" : n === 1 ? "1 match" : `${n} matches`),
-    aside && aside[0] ? quiet(aside[1], aside[2]) : null,
-    parked ? quiet(`Show ${parked} parked`, () => { ui.showParked = true; render() }) : null,
-    other ? quiet(fsv ? `${other} on the board` : `${other} in Full send`, () => toView(fsv ? "overview" : "fullsend")) : null);  // clearing: the field's own × or Esc (§10.4)
+    aside && aside[0] ? quiet("qn-aside", aside[1], aside[2]) : null,
+    parked ? quiet("qn-parked", `Show ${parked} parked`, () => { ui.showParked = true; render() }) : null,
+    other ? quiet("qn-other", fsv ? `${other} on the board` : `${other} in Full send`, () => toView(fsv ? "overview" : "fullsend")) : null);  // clearing: the field's own × or Esc (§10.4)
 }
 function searchKey(e){  // Esc clears the search, then leaves the field; Enter opens the match the view shows first
   if (e.key === "Escape") {
@@ -2768,9 +2768,9 @@ function stackFan(st, hx, hy, R, WW, HH){
       onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
       onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, mr, {compact: true, who: st.dup, cut})), {_key: hexKey(p)}));  // an MR's fan: the number is the hub's, so each says which workspace
   });
-  fan.append(h("div", {class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
+  fan.append(h("div", {id: "hub-" + cssId(st.name), class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
     role:"button", tabindex:"0", "aria-label":`${label}, ${n} workspaces${st.dup ? " on the same MR" : ""}. Hover to fan out, click to open.`,
-    onclick: () => drill(st.name), onkeydown: e => e.key === "Enter" && drill(st.name)},
+    onclick: () => drill(st.name), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); drill(st.name) } }},
     hexEl(st, R, {live: true, stacked: true, num: label, sub: st.dup ? hexLabel(st).sub : STATE[boardState(st)].label}),
     h("span", {class:"badge"}, `×${n}`)));
   return fan;
@@ -2816,6 +2816,8 @@ const DOING = {mr_open:"Opening MR", ci_green:"Fixing CI", no_conflicts:"Resolvi
   ready:"Undrafting", threads:"Answering threads", approved:"Awaiting approval", merge:"Merging", review:"Reviewing"};
 const CIWORD = {success:["passed", "--green"], failed:["failed", "--red"], running:["running", "--blue"], pending:["pending", "--blue"], canceled:["canceled", "--gray"]};
 const cssId = name => String(name).replace(/[^A-Za-z0-9-]/g, c => `_${c.charCodeAt(0).toString(16)}_`);  // one-to-one: "v1.2" and "v1_2" stay apart
+const h32 = s => { let v = 0x811c9dc5; for (let i = 0; i < s.length; i++) v = Math.imul(v ^ s.charCodeAt(i), 0x01000193); return (v >>> 0).toString(36) };
+function uniqId(seen, base){ let id = base; for (let n = 2; seen.has(id); n++) id = `${base}-${n}`; seen.add(id); return id }
 function stageList(p, steps, i, n){  // every step by name: done ones ticked, the current one marked "Now", the one after it "Next"
   const cur = i < n && p.state !== "done" ? steps[i] : null;
   const name = k => k === cur && k === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[k] || STEP_NAMES[k] || String(k).replace(/_/g, " ").replace(/^./, x => x.toUpperCase());  // a lifecycle's own step: "pre_merge" reads "Pre merge"
@@ -2976,7 +2978,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
         h("span", {title: sub}, sub)),
       h("div", {class:"aright"},
         h("span", {class:"el", "data-since": t0}, clock(t0)),
-        h("button", {class:"open" + (wait ? " ans" : ""), onclick: () => wait && !trust ? openAnswer(p.name) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
+        h("button", {type:"button", class:"open" + (wait ? " ans" : ""), id: "ac-open-" + cssId(hexKey(p)), onclick: () => wait && !trust ? openAnswer(p.name) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working"),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
@@ -2987,7 +2989,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
       h("div", {class:"lbls", "aria-hidden":"true"}, steps.map((s, k) => h("span", {class: k < i ? "done" : k === i ? "cur" : null}, HEXSUB[s] || STEP_NAMES[s] || s))),  // the stage list names them all: no title tips over it
       stageList(p, steps, i, n)) : null,
     wait ? h("div", {class:"askrow"}, h("div", {class:"ask" + (full ? " full" : ""), role:"status", title: full ? null : q}, full ? q : short(q || "Waiting on you", 240)),  // two lines of the question, or all of it
-        long ? h("button", {class:"fullq", "aria-expanded": String(!!full), onclick: () => { ui.fullAsk[p.name] = !full; renderMain() }}, full ? "Less" : "Full question") : null)
+        long ? h("button", {type:"button", class:"fullq", id: "ac-fullq-" + cssId(hexKey(p)), "aria-expanded": String(!!full), onclick: () => { ui.fullAsk[p.name] = !full; renderMain() }}, full ? "Less" : "Full question") : null)
       : crash ? (said ? outLine(p, said, "err", icon("crashed", 12, "alic"), h("span", {class:"mono", title: said}, said)) : null)  // its last words, if any
       : outLine(p, act, "", icon("terminal", 12, "alic"),
           h("span", {class:"mono", title: act}, a.tool ? [h("b", {class:"atool"}, a.tool), a.input ? `: ${a.input}` : ""] : act)),
@@ -3025,11 +3027,11 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
   }
   const makeHead = () => {
     const pills = [working ? statusPill("blue", `Working ${working}`) : null, waiting ? statusPill("orange", `${waiting} need${waiting === 1 ? "s" : ""} you`, {title:"Agents waiting on your answer"}) : null];  // agents only: waiting-on-others and done sit on the shelf
-    return h("div", {class:"shead"}, h("h2", {}, "Agents"), ...pills, showCrash ? h("button", {class:"crash" + (crashFilter ? " on" : ""),
+    return h("div", {class:"shead"}, h("h2", {}, "Agents"), ...pills, showCrash ? h("button", {type:"button", id:"ag-crash", class:"crash" + (crashFilter ? " on" : ""),
         onclick: () => { ui.q = crashFilter && detached ? "" : "Crashed"; render() }}, icon("crashed-fill", 12, ""), `${crashed} crashed`) : null,
       live.length || ui.agentsFolded && !ui.only ? null : h("span", {class:"muted", style:"font-size:var(--fs-2)"}, hid ? "No agents match the search" : `No agents working · ${idle} idle`),
       h("span", {class:"sp"}),
-      ui.only || !live.length ? null : h("button", {class:"fold", "aria-expanded": String(!ui.agentsFolded), title: ui.agentsFolded ? "Show agents" : "Hide agents",
+      ui.only || !live.length ? null : h("button", {type:"button", id:"ag-fold", class:"fold", "aria-expanded": String(!ui.agentsFolded), title: ui.agentsFolded ? "Show agents" : "Hide agents",
             onclick: () => { ui.agentsFolded = !ui.agentsFolded; localSet("agentsFolded", ui.agentsFolded ? "1" : ""); renderMain() }},
           ui.agentsFolded ? `Show ${live.length} agent${live.length === 1 ? "" : "s"}` : "Hide", h("span", {class:"chev"},
  icon(ui.agentsFolded ? "chevron-right" : "chevron-down", 12))), popBtn("agents"));
@@ -3039,7 +3041,7 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
     h("h3", {}, hid ? "No matching agents" : "No agents working"),
     h("p", {}, hid ? `Clear the filter to see all ${cand.length} agent${cand.length === 1 ? "" : "s"}.`
       : idle ? `${idle} idle workspace${idle === 1 ? "" : "s"} in Greenlight Center.` : "Start a task in Greenlight Center to see live agents here."),
-    hid ? h("button", {type:"button", class:"btn", onclick: () => { ui.q = ""; renderMain() }}, "Clear filter") : null) : null;
+    hid ? h("button", {type:"button", id:"ag-clear", class:"btn", onclick: () => { ui.q = ""; renderMain() }}, "Clear filter") : null) : null;
   const cls = "agents" + (detached ? " detached" : "");
   const sec = prevStrip && prevStrip.classList.contains("agents") ? prevStrip : h("section", {class: cls});
   if (sec.className !== cls) sec.className = cls;
@@ -3120,13 +3122,8 @@ function topBar(fsAll){
     }
     if (p) bar.append(h("button", {class:"btn", id:"pb-basement", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
     if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", id:"pb-open", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
-    if (had) keysHere(() => {
-      if (ui.page !== page) return;
-      const el = document.getElementById(had);
-      const dst = el && !el.disabled && bar.contains(el) ? el
-        : document.getElementById("pb-basement") || document.getElementById("pb-open") || document.getElementById("pb-back");
-      if (dst && bar.contains(dst)) dst.focus({preventScroll: true});
-    });  // as renderMain keeps #main's
+    refocusIn(bar, had, () => ui.page === page,
+      () => document.getElementById("pb-basement") || document.getElementById("pb-open") || document.getElementById("pb-back"));  // as renderMain keeps #main's
     return;
   }
   const n = ui.snap ? counts() : {}, live = !!ui.snap && ui.snap.pucks.length > 0;  // not live: nothing to switch or search; Chief starts the first task
@@ -3158,9 +3155,11 @@ function topBar(fsAll){
   const B = bar._board;
   const deskSig = deskSt ? `${deskSt.state}|${deskSt.line}|${deskSt.detail}|${deskSt.topKey || ""}|${deskSt.round?.slot || ""}|${deskSt.round?.settled ?? ""}` : "";
   if (B.deskSig !== deskSig) {
+    const hadDesk = B.deskEl.contains(document.activeElement) && document.activeElement.id;
     B.deskSig = deskSig;
     const node = deskStatusNode(deskSt);
     if (node) B.deskEl.replaceChildren(node); else B.deskEl.replaceChildren();
+    refocusIn(bar, hadDesk, () => bar._board === B && !ui.page);
   }
   const attSig = `${att}|${crashedOnly}`;
   if (B.attSig !== attSig) {
@@ -3185,8 +3184,10 @@ function topBar(fsAll){
   if (B.qInp.value !== ui.q) B.qInp.value = ui.q;
   const tailSig = `${dqN}|${ui.dq.open}|${ui.only || ""}|${ui.chat.open}|${ui.chat.n}`;
   if (B.tailSig !== tailSig) {
+    const hadTail = B.tailEl.contains(document.activeElement) && document.activeElement.id;
     B.tailSig = tailSig;
     B.tailEl.replaceChildren(...barTail().filter(Boolean));
+    refocusIn(bar, hadTail, () => bar._board === B && !ui.page);
   }
 }
 function deskBudgetDetail(d){
@@ -3259,7 +3260,7 @@ function deskStatusNode(st){
     if (st.round) { dqOpenRound(st.round); return }
     ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqOpen();
   };
-  return h("button", {type: "button", class: `deskline ${st.state}`, "data-state": st.state, title: st.detail || st.line, "aria-label": label, onclick: onClick},
+  return h("button", {type: "button", id: "bar-desk", class: `deskline ${st.state}`, "data-state": st.state, title: st.detail || st.line, "aria-label": label, onclick: onClick},
     icon(glyph, 12), text);
 }
 function setPathFilter(r, repos, dirs){
@@ -3270,11 +3271,11 @@ function setPathFilter(r, repos, dirs){
 }
 function barTail(){  // bell and chat toggle; new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
   return [
-    (n => h("button", {class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: () => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle() },  // the bell is the Decision Queue: every gate waiting on you
+    (n => h("button", {id:"bar-dq", class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: () => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle() },  // the bell is the Decision Queue: every gate waiting on you
         title: (n ? `${n} decision${n > 1 ? "s" : ""} waiting on you` : "Nothing waiting on you") + "  ⌘⇧U", "aria-label": n ? `Decision queue: ${n} waiting` : "Decision queue: none waiting"},
       bellSvg(16, !!n),
       n ? h("i", {class:"badge needs"}, String(n)) : null))(dqCount()),
-    ui.only ? null : h("button", {class:"btn ico" + (ui.chat.open ? " on" : ""), "aria-pressed": String(ui.chat.open), onclick: () => post({cmd:"toggleChat"}),
+    ui.only ? null : h("button", {id:"bar-chat", class:"btn ico" + (ui.chat.open ? " on" : ""), "aria-pressed": String(ui.chat.open), onclick: () => post({cmd:"toggleChat"}),
         title: (ui.chat.open ? "Hide" : "Show") + " the chat  ⌘⇧C",
         "aria-label": ui.chat.open ? "Hide the chat" : `Show the chat${ui.chat.n ? `, ${ui.chat.n} new` : ""}`},
       icon("panel", 16, ""),
@@ -3673,7 +3674,7 @@ function gotBug(x){  // the app's answer: {op, auto?, mode, host, …diag.py bug
 const FOOT_SHORT = {raised:"your move", quiet:"waiting"};
 const halves = s => s.halves || [s];  // each host's own ts, scanned and scan_started (the app's merge of the server's and the Mac's); one host: the snapshot
 const oldest = (hs, k) => hs.reduce((a, x) => !a || (x[k] || 0) < (a[k] || 0) ? x : a, null);
-function footer(){
+function footer(sc){
   const f = document.getElementById("foot");
   bugPoll();
   const usageList = Array.isArray(ui.snap?.usage) ? ui.snap.usage.filter(p => p && p.id && ["ok", "failed", "na", "out"].includes(p.state)) : [];
@@ -3731,7 +3732,7 @@ function footer(){
   if (ui.snap) {
     kids.push(h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
       title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText),
-      h("button", {class: "rescan" + (ui.rescan ? " on" : ""), id: "rescan-btn", title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
+      h("button", {type: "button", id: "rescan-btn", class: "rescan" + (ui.rescan ? " on" : ""), title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
         onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
     if (se) {
       const lead = se.why ? se.why : ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
@@ -3739,7 +3740,7 @@ function footer(){
         `Scan failed: ${se.msg || "unknown error"}`, se.fix ? h("span", {class: "scanfix"}, ` · ${se.fix}`) : null));
     }
   }
-  if (showParked) kids.push(h("button", {class: "rescan", id: "parked-btn", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
+  if (showParked) kids.push(h("button", {type: "button", id: "parked-btn", class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
   if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
@@ -3747,11 +3748,14 @@ function footer(){
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + (k === "needs" ? needYou(fn[k]) : stateWord(k))), h("span", {class:"sh"}, " " + (k === "needs" ? needYou(fn[k]) : FOOT_SHORT[k] || stateWord(k))))));
   if (um) kids.push(um);
-  const onBug = document.activeElement === bugBtn() && !!bugBtn(), had = f.contains(document.activeElement) && document.activeElement.id;
+  const onBug = document.activeElement === bugBtn() && !!bugBtn();
+  const fScreen = sc ? sc.screen : document.getElementById("main")?._screen;
+  const footFid = !fid && !onBug && (!sc || sc.same) && f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
   if (um) umRestoreFocus(f, fid);
   if (onBug) bugBtn().focus({preventScroll: true});
-  else if (had) document.getElementById(had)?.focus({preventScroll: true});  // Refresh, parked, Stats
+  refocusIn(f, footFid, () => document.getElementById("main")?._screen === fScreen,
+    footFid === "rescan-btn" ? () => document.getElementById("parked-btn") || document.getElementById("stats-btn") || bugBtn() : null);
   footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
   umPlace(); bugPlace();
 }
@@ -3932,7 +3936,7 @@ function renderOverview(main, prevCells){
   const headSig = JSON.stringify([st ? [st.name, stackTitle(st), st.members.length, !!st.dup, boardState(st)] : null, ui.q, found.length, out, ORDER.map(k => on[k] || 0)]);
   let head = prevHead;
   if (!head || head._headSig !== headSig) {
-    const crumbs = st ? [h("button", {class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
+    const crumbs = st ? [h("button", {type:"button", id:"ov-crumb", class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
       h("h2", {}, `${stackTitle(st)} · ${STATE[boardState(st)].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
     crumbs.push(searchNote(found.length, undefined, [out, `${out} outside this stack`, () => drill(null)]));
     head = h("div", {class:"whead"}, ...crumbs, h("span", {class:"sp"}),
@@ -3955,16 +3959,16 @@ function renderOverview(main, prevCells){
       const chips = [...shelfEl.querySelectorAll(".shrow .chips > .chip:not(.more)")];
       for (let i = 0; i < flat.length && i < chips.length; i++) chips[i]._p = flat[i];
     } else {
-      shelfEl = h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
+      shelfEl = h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow", "data-sh": k},
         h("span", {class:"slab"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, ps.length)),
-        h("div", {class:"chips"}, ps.map(p => Object.assign(h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: e => openPuck(e.currentTarget._p), title: `${p.name}\n${p.cleanup_skip?.reason || p.action || p.why}`},
+        h("div", {class:"chips"}, ps.map(p => Object.assign(h("button", {type:"button", id:"sh-" + cssId(hexKey(p)), class:"chip" + (matches(p) ? "" : " dim"), onclick: e => openPuck(e.currentTarget._p), title: `${p.name}\n${p.cleanup_skip?.reason || p.action || p.why}`},
           h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.cleanup_skip ? `${p.mr && p.mr.state === "merged" ? "merged · " : ""}${cleanupSkipLabel(p.cleanup_skip)}` : k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))), {_key: hexKey(p), _p: p}))))));
       shelfEl._shelfSig = shelfSig;
       if (prevShelf) prevShelf.replaceWith(shelfEl);
       else main.append(shelfEl);
       if (ui.shelfAll) shelfEl.querySelectorAll(".shrow .chips").forEach(row => {  // expanded: a row that wraps folds back from its end
         const kids = [...row.children];
-        if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
+        if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {type:"button", id:"sh-more-" + row.parentElement.dataset.sh, class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
       });
       else {
         const shRows = [...shelfEl.querySelectorAll(".shrow .chips")];
@@ -3980,7 +3984,7 @@ function renderOverview(main, prevCells){
           // Estimate "+N more" button width (~72px) from already-measured chip positions to avoid iterative DOM reflows.
           const estW = 76;
           while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + estW > m.rowRight) i--;
-          const more = h("button", {class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }}, `+${m.kids.length - i} more`);
+          const more = h("button", {type:"button", id:"sh-more-" + m.row.parentElement.dataset.sh, class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }}, `+${m.kids.length - i} more`);
           m.row.insertBefore(more, m.kids[i]);
           if (more.offsetTop > m.y && i > 0) {
             const mw = more.offsetWidth + 6;
@@ -4051,17 +4055,17 @@ function listSignals(p){
 }
 const stepTag = p => p.state === "crashed" ? "Crashed" : faceOf(p) === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || "";
 function listAgent(p){
-  const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPuck(p) };
+  const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPuck(p) }, bid = "lb-" + cssId(hexKey(p));
   const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
   const sub = (...k) => h("span", {class:"lsub"}, ...k), el = () => h("span", {class:"el", "data-since": t0}, clock(t0));
   if (asking(p)) return h("div", {class:"lag"}, sub(av(), "waiting ", el()),
-    trustAsking(p) ? h("button", {class:"lbtn", onclick: go, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
-      : h("button", {class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer"));
+    trustAsking(p) ? h("button", {type:"button", id: bid, class:"lbtn", onclick: go, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
+      : h("button", {type:"button", id: bid, class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer"));
   if (a.state === "working") { const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : DOING[p.step];  // nothing to add: "working" alone says it
     return h("div", {class:"lag"}, sub(av(), "working ", el()), act ? sub(h("span", {class:"mono", title: act}, act)) : null) }
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
     a.type ? sub(av(), p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : sub(p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
-    h("button", {class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: go}, askLabel(p)));
+    h("button", {type:"button", id: bid, class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: go}, askLabel(p)));
   const say = p.state === "queued" ? `Next: ${STEP_NAMES[p.step] || p.step}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
   return h("div", {class:"lag"}, sub(say));
 }
@@ -4086,8 +4090,10 @@ function workspaceList(){
 // Keep every workspace in the keyboard order. Expensive contents (signals, icons and clocks)
 // are built once, when a long list brings the row near the viewport or the user focuses it.
 function listRow(p){
-  return h("article", {class:"lrow" + (p.state === "needs" || asking(p) ? " needs" : "") + (inDock(p) ? " indock" : ""),
+  const el = h("article", {class:"lrow" + (p.state === "needs" || asking(p) ? " needs" : "") + (inDock(p) ? " indock" : ""),
     "data-name": p.name, "data-path": p.path, "data-dock": dockable(p), "data-host": p._runHost || null, role:"button", tabindex:"0"});
+  el._key = hexKey(p);
+  return el;
 }
 function fillListRow(row){
   const p = row._pending;
@@ -4228,7 +4234,7 @@ function renderList(main, live, all){
     const fold = hasFoldable && !ui.showDone;  // a search shows the done ones it finds; live-agent done rows stay visible
     next.push(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
       st ? st.label : k, h("b", {}, rows.length), h("span", {class:"rule"}),
-      hasFoldable ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
+      hasFoldable ? h("button", {type:"button", id:"lm-done", class:"lmore", "aria-expanded": String(!fold), onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
     const visible = fold ? liveDone : rows;
     for (const p of visible) {
       const lead = by === "state" && p === visible[0];  // keep the first item of each status section ready
@@ -5255,7 +5261,7 @@ function fsSwimBody(p, acts, data){
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), fsTrack(label, [...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)),
     atNow ? h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"}) : null]));
-  const wa = acts.filter(inW), rangeText = `${fsClock(w0)} to ${atNow ? "now" : fsClock(w1)}`;
+  const wa = acts.filter(inW), rangeText = `${fsClock(w0)} to ${atNow ? "now" : fsClock(w1)}`, seenOff = new Set();
   const nodes = [
     h("div", {class: "fslanes"},
       h("div", {class: "fslh"}, h("h4", {id: "fs-wrange"}, rangeText),
@@ -5265,10 +5271,11 @@ function fsSwimBody(p, acts, data){
       h("div", {class: "fslsc"}, h("div", {class: "fslin", role: "group", "aria-label": `Timeline from ${rangeText}`},
         h("div", {class: "fsl ax", "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, fsClock(t))))),
         lane("stage", "Stage"), lane("chief", "Chief"), lane("agents", "Agents"), lane("ci", "CI and test Mac"), lane("you", "You")))),
-    inWin.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, inWin.map(o => h("div", {class: "fsoff", id: "fsoff-" + pin.get(o), "data-off": fsOffKey(o), tabindex: "-1", role: "listitem"},
+    inWin.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, inWin.map(o => { const aid = uniqId(seenOff, "fsoff-act-" + h32(fsOffKey(o)));
+      return h("div", {class: "fsoff", id: "fsoff-" + pin.get(o), "data-off": fsOffKey(o), tabindex: "-1", role: "listitem"},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, o.ev)),
-      o.act === "session" && p.path ? h("button", {type: "button", class: "btn sm sec", onclick: () => toBasement(p.name), title: basementTip(p)}, "Open its session")
-        : o.act === "run" && safeHttpUrl(p.mr?.web_url) ? h("a", {class: "btn sm sec", href: p.mr.web_url}, "Open the MR") : null)))
+      o.act === "session" && p.path ? h("button", {type: "button", id: aid, class: "btn sm sec", onclick: () => toBasement(p.name), title: basementTip(p)}, "Open its session")
+        : o.act === "run" && safeHttpUrl(p.mr?.web_url) ? h("a", {id: aid, class: "btn sm sec", href: p.mr.web_url}, "Open the MR") : null) }))
       : h("p", {class: "fsnoff"}, "Nothing off in this window"),
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
       h("span", {}, h("i", {class: "off"}), "Off from usual"), h("span", {}, h("i", {class: "nw"}), "Now"))];
@@ -5482,6 +5489,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
         h("button", {type: "button", class: "fsfn", id: "fsfn-" + cssId(fsId(r.p)), title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(fsId(r.p))}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
           h("small", {}, [r.p.mr?.ref, fsStepNow(r.p)].filter(Boolean).join(" · ")))),
         fsTrack(r.p.name, lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
+  const seenOff = new Set();
   return [
     ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
       askRow.wait != null ? [" · ", h("span", {class: "fsfwait"}, askRow.wait < 60 ? "just now" : `waited ${dur(askRow.wait)}`)] : null,
@@ -5499,7 +5507,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     offs.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, offs.slice(0, 6).map(({o, r}) => h("div", {class: "fsoff fsfc", id: "fsoff-" + pin.get(o), role: "listitem",
       onclick: e => e.target.closest("button") || fsSelect(fsId(r.p), {off: o})},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, `${r.p.name} · ${o.ev}`)),
-      h("button", {type: "button", class: "btn sm sec", onclick: () => fsSelect(fsId(r.p), {off: o})}, "Open its lanes"))),
+      h("button", {type: "button", id: uniqId(seenOff, "fsoff-go-" + h32(fsId(r.p) + "\0" + fsOffKey(o))), class: "btn sm sec", onclick: () => fsSelect(fsId(r.p), {off: o})}, "Open its lanes"))),
       offs.length > 6 ? h("p", {class: "fsnoff"}, h("button", {type: "button", id: "fsf-more-off", class: "fsflink", onclick: () => fsSelect(fsId(offs[6].r.p), {off: offs[6].o})}, `+${offs.length - 6} more`), " · open a workspace to see all of its own") : null) : h("p", {class: "fsnoff"}, "Nothing off in this window"),
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
       h("span", {}, h("i", {class: "off"}), "Off from usual"), h("span", {}, "Pick a row to open its own lanes"))];
@@ -5573,7 +5581,7 @@ function renderFullSend(main, liveFs){
       main.replaceChildren(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, makeHead(), fsDial(),
         h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
           h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
-          h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
+          h("button", {type: "button", id: "fs-go-ov", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
     }
     if (ui.fsConfPop) fsConfPopRender();
     return;
@@ -5904,14 +5912,15 @@ function agentPanel(p){
       h("button", {type:"button", class:"btn sm", id:"wp-viewlog", onclick: () => openOut(p.name)}, icon("file-text", 12), "View log")),
     a.state === "working" && a.tool ? h("div", {class:"aline"}, h("span", {class:"mono"}, `${a.tool}${a.input ? ": " + a.input : ""}`)) : null,
     tail && tail.length <= 900 && a.state !== "waiting" ? h("p", {class:"amsg"}, tail) : null,  // a waiting agent's question is in the answer box  // the message once, as prose; the raw log stays folded
-    paras.length > 1 || tail.length > 900 ? h("details", {open: !!ui.msgOpen, ontoggle: e => { ui.msgOpen = e.target.open }}, h("summary", {}, "Last message"), W.log({lines: last.split("\n")})) : null,
+    paras.length > 1 || tail.length > 900 ? h("details", {open: !!ui.msgOpen, ontoggle: e => { if (e.target.isConnected) ui.msgOpen = e.target.open }}, h("summary", {id:"wp-lastmsg"}, "Last message"), W.log({lines: last.split("\n")})) : null,
     sessEl ? h("div", {class:"afoot"}, sessEl) : null);
 }
 function insights(r){
   const head = (sub, ...kids) => h("div", {class:"shd"}, h("h2", {class:"sect"}, "Insights"), sub ? h("small", {}, sub) : null, h("span", {style:"flex-grow:1"}), ...kids);
-  const redo = h("button", {class:"btn ico", onclick: () => requestPage(true), title:"Ask the designer to pick again", "aria-label":"Refresh insights"}, ui.page.loading ? h("span", {class:"spin", style:"width:11px;height:11px"}) : icon("refresh", 14));
-  if (!r || (r.stale && !r.layout)) return h("section", {class:"ins"}, head("picking for this workspace…"), h("div", {class:"tiles"}, [0, 1, 2].map(() => h("article", {class:"tile ghost"}))));
-  const L = r.layout || {}, tiles = arr(L.tiles).map(x => [x, widget(x, false)]).filter(x => x[1]).slice(0, 3), wide = L.wide && widget(L.wide, false);
+  const picking = !r || (r.stale && !r.layout), busyFresh = picking && ui.page.loading;
+  const redo = h("button", {type:"button", id:"wp-ins-refresh", class:"btn ico", "aria-busy": ui.page.loading ? "true" : null, "aria-disabled": busyFresh ? "true" : null, onclick: () => { if (!busyFresh) requestPage(true) }, title:"Ask the designer to pick again", "aria-label":"Refresh insights"}, ui.page.loading ? h("span", {class:"spin", style:"width:11px;height:11px"}) : icon("refresh", 14));
+  if (picking) return h("section", {class:"ins"}, head("picking for this workspace…", redo), h("div", {class:"tiles"}, [0, 1, 2].map(() => h("article", {class:"tile ghost"}))));
+  const L = r.layout || {}, seenW = new Set(), tiles = arr(L.tiles).map(x => [x, widget(x, false, seenW)]).filter(x => x[1]).slice(0, 3), wide = L.wide && widget(L.wide, false, seenW);
   const when = r.designed ? "picked " + new Date(r.designed * 1000).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}) : "";
   return h("section", {class:"ins"}, head(r.error ? r.error : r.stale ? "updating…" : tiles.length || wide ? when : "nothing worth adding right now", redo),
     tiles.length ? h("div", {class:"tiles"}, tiles.map(([x, el]) => h("article", {class:"tile"}, x.title ? h("h3", {}, short(x.title, 40)) : null, el))) : null,
@@ -5942,8 +5951,11 @@ function safeImgDataUri(u){ return typeof u === "string" && /^data:image\/(png|j
 let closeThumbZoom = null;
 function openThumbZoom(src, alt){
   if (closeThumbZoom) closeThumbZoom();
-  const prev = document.activeElement;
-  const close = () => { ov.remove(); document.removeEventListener("keydown", onKey, true); if (closeThumbZoom === close) closeThumbZoom = null; if (prev && prev.isConnected) prev.focus({preventScroll: true}) };
+  const prev = document.activeElement, prevId = prev && prev.id, prevPage = ui.page;
+  const close = () => { ov.remove(); document.removeEventListener("keydown", onKey, true); if (closeThumbZoom === close) closeThumbZoom = null;
+    const cand = prev && prev.isConnected ? prev : prevId && ui.page === prevPage ? document.getElementById(prevId) : null;
+    const dst = cand && (cand === prev || cand._thumbSrc === src) ? cand : null;
+    if (dst && !dst.disabled) dst.focus({preventScroll: true}) };
   const onKey = e => { if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); close() } };
   const ov = h("div", {class: "vzoom", role: "dialog", tabindex: "-1", "aria-label": alt || "Screenshot preview", onclick: close},
     h("img", {src, alt: alt || "Screenshot"}));
@@ -5955,10 +5967,14 @@ function openThumbZoom(src, alt){
 function verifyThumbsEl(v){
   const list = arr(v && v.thumbs).filter(t => t && safeImgDataUri(t.data_uri));
   if (!list.length) return null;
+  const seen = new Set();
   return h("div", {class: "vthumbs", "aria-label": "Verification screenshots"},
-    ...list.map(t => h("button", {type: "button", class: "vthumb", title: t.label || "Screenshot", onclick: e => { e.stopPropagation(); openThumbZoom(t.data_uri, t.label) }},
-      h("img", {src: t.data_uri, alt: t.label || "Screenshot"}),
-      h("span", {}, t.label || "screen"))));
+    ...list.map(t => {
+      const tk = `${t.label || ""}\0${t.data_uri}`;
+      return Object.assign(h("button", {type: "button", id: uniqId(seen, "wp-vthumb-" + h32(tk)), class: "vthumb", title: t.label || "Screenshot", onclick: e => { e.stopPropagation(); openThumbZoom(t.data_uri, t.label) }},
+        h("img", {src: t.data_uri, alt: t.label || "Screenshot"}),
+        h("span", {}, t.label || "screen")), {_thumbSrc: t.data_uri, _focusKey: tk});
+    }));
 }
 // the verify step's receipt: its verdict (green pass, red fail, amber the rest), counts, its one line, and its evidence
 function verifyFact(v){
@@ -5970,7 +5986,7 @@ function verifyFact(v){
   if (arr(v.unproven).length) bits.push(` · ${v.unproven.length} unproven`);
   if (v.summary) bits.push(h("span", {class: "muted"}, ` — ${short(v.summary, 120)}`));
   // a web page links; a file on greenlight's host is named (the app never opens file:// links, and it may be on another machine)
-  if (safeHttpUrl(v.evidence)) bits.push(" · ", h("a", {href: v.evidence}, "Evidence"));
+  if (safeHttpUrl(v.evidence)) bits.push(" · ", h("a", {id:"wp-evidence", href: v.evidence}, "Evidence"));
   else if (typeof v.evidence === "string" && v.evidence) bits.push(" · evidence ", h("span", {class: "mono", title: v.evidence}, short(v.evidence, 80)));
   return h("span", {}, ...bits, verifyThumbsEl(v));
 }
@@ -5984,7 +6000,7 @@ function mrFacts(p, ml){
   const appr = ml.approved_by || [], need = Math.max(mr.approvals_required || 0, appr.length), un = ml.unresolved != null ? ml.unresolved : mr.threads || 0;
   const conflicts = conflictState(ml, mr);
   const rows = [
-    ["Pipeline", safeHttpUrl(ml.pipeline_url || mr.pipeline_url) ? h("a", {href: ml.pipeline_url || mr.pipeline_url}, cis) : cis],
+    ["Pipeline", safeHttpUrl(ml.pipeline_url || mr.pipeline_url) ? h("a", {id:"wp-pipe", href: ml.pipeline_url || mr.pipeline_url}, cis) : cis],
     ["Conflicts", conflicts === null ? "checking" : conflicts ? h("span", {style:`color:${ink("--orange")}`}, "yes, with the target branch") : "none"],
     ["Threads", h("span", {style: un ? `color:${ink("--orange")}` : null}, `${un} unresolved` + (mr.threads_total ? ` of ${mr.threads_total}` : ""))],
     ["Approvals", appr.length ? h("span", {}, h("span", {style: need ? `color:${ink(appr.length >= need ? "--green" : "--orange")}` : null}, need ? `${appr.length} of ${need}` + (appr.length < need ? ` · ${need - appr.length} needed` : "") : `${appr.length}`), ` · ${appr.join(", ")}`) : need ? `0 of ${need} · nobody yet` : "nobody yet"],
@@ -6002,18 +6018,19 @@ function activity(r){
   if (f !== "commits") for (const e of arr(r && r.facts.history)) items.push({ts: e.ts, text: e.text, kind: QUIET.test(e.text) ? "q" : "ch"});
   if (f !== "greenlight") for (const x of arr(r && r.facts.git && r.facts.git.commits)) items.push({ts: x.ts, text: x.subject, kind: "commit"});
   items.sort((a, b) => a.ts < b.ts ? 1 : -1);
-  const rows = [];
+  const rows = [], seenQ = new Set();
   for (let i = 0; i < items.length && rows.length < 40; i++) {
     const e = items[i];
     if (e.kind === "q") {  // fold a run of quiet checks into one line
       let j = i; while (j + 1 < items.length && items[j + 1].kind === "q") j++;
       const key = e.ts, open = ui.actOpen && ui.actOpen.has(key);
       if (j > i) {
+        const qid = uniqId(seenQ, "wa-q-" + cssId(key));
         if (!open) {
           rows.push(h("li", {}, h("span", {class:"t"}, hm(e.ts)), h("span", {class:"k q"}),
-            h("button", {class:"quiet", onclick: () => { (ui.actOpen = ui.actOpen || new Set()).add(key); renderMain() }}, `${j - i + 1} quiet checks since ${hm(items[j].ts)}, nothing changed ▸`)));
+            h("button", {type:"button", id: qid, class:"quiet", onclick: () => { (ui.actOpen = ui.actOpen || new Set()).add(key); renderMain() }}, `${j - i + 1} quiet checks since ${hm(items[j].ts)}, nothing changed ▸`)));
         } else {
-          for (let k = i; k <= j && rows.length < 40; k++) rows.push(h("li", {}, h("span", {class:"t"}, hm(items[k].ts)), h("span", {class:"k q"}), h("span", {class:"tx"}, short(items[k].text, 300))));
+          for (let k = i; k <= j && rows.length < 40; k++) rows.push(h("li", k === i ? {id: qid, tabindex: "-1"} : {}, h("span", {class:"t"}, hm(items[k].ts)), h("span", {class:"k q"}), h("span", {class:"tx"}, short(items[k].text, 300))));
         }
         i = j; continue;
       }
@@ -6148,8 +6165,8 @@ function cleanupSkipBox(p){
       h("span", {class:"why"}, cs.reason),
       commits.length ? h("div", {class:"mono", style:"margin-top:4px;font-size:var(--fs-1);color:var(--text2);white-space:pre-line"}, commits.join("\n")) : null),
     h("div", {class:"wrow", style:"flex-shrink:0;gap:6px"},
-      h("button", {type:"button", class:"btn sm", onclick: () => { pg.tab = "diff"; reviewFor(p).tab = "diff"; loadDiff(p); render() }}, icon("diff", 13), "Inspect diff"),
-      h("button", {type:"button", class:"btn sm danger", onclick: () => {
+      h("button", {type:"button", id:"wp-cskip-diff", class:"btn sm", onclick: () => { pg.tab = "diff"; reviewFor(p).tab = "diff"; loadDiff(p); render() }}, icon("diff", 13), "Inspect diff"),
+      h("button", {type:"button", id:"wp-cskip-rm", class:"btn sm danger", onclick: () => {
         if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (unusual characters).", true);
         pg.del = {loading: true}; post({cmd: "tree", op: "info", path: p.path}); render();
       }}, icon("trash", 13), "Discard & remove")));
@@ -6167,7 +6184,7 @@ function goalBox(p){
       oninput: e => { g.draft = e.target.value }, onkeydown: e => {
         if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancel() } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save() } }}, g.draft),
     h("div", {class:"wrow"}, h("small", {id:"wp-goalhint"}, "Greenlight steers by it from its next scan. \u201c(parked)\u201d, \u201chold\u201d and dates are instructions. \u2318\u21a9 saves."),
-      h("button", {type:"button", class:"btn sm", onclick: cancel}, "Cancel"),
+      h("button", {type:"button", id:"wp-goalno", class:"btn sm", onclick: cancel}, "Cancel"),
       h("button", {type:"submit", id:"wp-goalsave", class:"btn sm primary", disabled: g.saving}, g.saving ? "Saving\u2026" : "Save goal")));
 }
 function delBox(p){  // dash.py tree info first: what goes with it; Delete then forces past those (rm refuses a dirty, unpushed or pinned tree without it)
@@ -6231,14 +6248,14 @@ function diffPanel(p){
   const pg = ui.page, d = pg.diff, o = d.o || {}, [hint, blocked] = diffHint(p, d.inst?.needsReview()), who = agentMeta((p.agent || {}).type).name;
   const k = d.inst ? d.inst.notes.filter(n => String(n.text || "").trim()).length : 0;
   const seg = h("div", {class:"seg", role:"radiogroup", "aria-label":"Compare"}, [["Uncommitted", "head"], [`Branch vs ${o.base || "its base"}`, "branch"]].map(([t, m]) =>
-    h("button", {type:"button", role:"radio", "aria-checked": String(d.mode === m), disabled: !!d.loading, onclick: () => { loadDiff(p, m); render() }}, t)));
+    h("button", {type:"button", id:"wp-dmode-" + m, role:"radio", "aria-checked": String(d.mode === m), disabled: !!d.loading, onclick: () => { loadDiff(p, m); render() }}, t)));
   const send = h("button", {type:"button", id:"wp-dsend", class:"btn sm primary", disabled: !k || blocked || !!d.review.sending, title: hint,
     onclick: sendNotes}, d.review.sending ? "Sending\u2026" : k ? `Send ${k} note${k > 1 ? "s" : ""} to ${who}` : `Send notes to ${who}`);
   const body = d.loading ? h("div", {class:"wdload", role:"status"}, h("i", {class:"spin"}), " Loading the diff\u2026")
-    : d.err ? h("div", {class:"wdload err", role:"alert"}, d.err, h("button", {type:"button", class:"btn sm", onclick: () => { loadDiff(p, d.mode); render() }}, "Retry"))
+    : d.err ? h("div", {class:"wdload err", role:"alert"}, d.err, h("button", {type:"button", id:"wp-dretry", class:"btn sm", onclick: () => { loadDiff(p, d.mode); render() }}, "Retry"))
     : d.inst ? d.inst.el : null;
   return h("section", {class:"wdiff", role:"tabpanel", "aria-labelledby":"wp-tab-diff"},
-    h("div", {class:"wrow"}, seg, h("button", {type:"button", class:"btn sm ico", "aria-label":"Reload the diff", title:"Reload the diff", disabled: !!d.loading, onclick: () => { loadDiff(p, d.mode); render() }}, icon("refresh", 13)),
+    h("div", {class:"wrow"}, seg, h("button", {type:"button", id:"wp-dreload", class:"btn sm ico", "aria-label":"Reload the diff", title:"Reload the diff", disabled: !!d.loading, onclick: () => { loadDiff(p, d.mode); render() }}, icon("refresh", 13)),
       h("span", {class:"gap"}), h("small", {id:"wp-dhint", class:"why"}, k ? hint : "Click a line to leave a note \u00b7 Shift-click another for a range"), send),
     body);
 }
@@ -6550,21 +6567,22 @@ function answerBox(p, onPage){
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
   const folds = lean && (lean !== full || full !== whole), val = o => menu ? o.key : o.label;
   const reply = () => sendAnswer(p.name, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
+  const askSig = `${st.key || askKey(p)}\0${q}`, ak = h32(askSig), seenOpt = new Set();
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),  // the page title already carries the pill
       agentAv(a.type, 12, "av sm"),
       h("small", {style:"flex-grow:1"}, `${ag.name} ${a.state === "done" ? "replied" : "is waiting"}`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null),
-      talking && !(fresh && menu) ? h("button", {type:"button", class:"afull", title: a.state === "waiting" ? "Stop chatting and go back to answering" : "Stop chatting; it no longer waits on you here",
+      talking && !(fresh && menu) ? h("button", {type:"button", id:"aendchat", class:"afull", title: a.state === "waiting" ? "Stop chatting and go back to answering" : "Stop chatting; it no longer waits on you here",
         disabled: st.sending, onclick: () => endChat(st)}, "End chat") : null,
-      folds ? h("button", {type:"button", class:"afull", "aria-expanded": String(!!ui.afull), "aria-controls":"aq", onclick: () => { ui.afull = !ui.afull; render() }}, icon(ui.afull ? "chevron-down" : "chevron-right", 12), ui.afull ? "Less" : "Full message") : null),
+      folds ? h("button", {type:"button", id:"afull", class:"afull", "aria-expanded": String(!!ui.afull), "aria-controls":"aq", onclick: () => { ui.afull = !ui.afull; render() }}, icon(ui.afull ? "chevron-down" : "chevron-right", 12), ui.afull ? "Less" : "Full message") : null),
     chatThread(st, more),
     folds && ui.afull ? h("p", {class:"aq afq", id:"aq"}, whole) : h("p", {class:"aq", id:"aq"}, (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
     !st.loading && opts.length ? h("span", {class:"ahint", id:"ahint"}, menu ? "Choosing an option sends it" : "Suggested replies · choosing one sends it") : null,
     st.loading ? h("div", {class:"askel" + (menu || !rs.kind ? " rows" : ""), "aria-label":"Reading the agent's options", role:"status"}, h("i"), h("i"), h("i"))  // the question shows already; its rows hold their place
-      : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : " chips"), role:"group", "aria-describedby":"ahint"}, opts.map((o, i) => { const mine = (st.sending || sent) && st.sentText === val(o);
-          return h("button", {class: mine ? "on" : null, disabled: st.sending || sent,  // ponytail: no .first highlight, the data marks no default
+      : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : " chips"), role:"group", "aria-describedby":"ahint"}, opts.map((o, i) => { const mine = (st.sending || sent) && st.sentText === val(o), ok = `${askSig}\0${val(o)}\0${o.label}`;
+          return Object.assign(h("button", {type:"button", id: uniqId(seenOpt, `aopt-${ak}-${h32(val(o) + "\0" + o.label)}`), class: mine ? "on" : null, disabled: st.sending || sent,  // ponytail: no .first highlight, the data marks no default
             onclick: () => !justSwapped() && sendAnswer(p.name, val(o), null, null, o.label, menu)}, i < 9 ? h("kbd", {}, String(i + 1)) : null, h("span", {class:"ot"}, h("b", {class:"lbl"}, o.label), o.detail ? h("span", {class:"det"}, o.detail) : null),
-            h("span", {class:"osend"}, mine && st.sending ? "Sending…" : mine ? "Sent" : ["Send", svg(UP)])) }))
+            h("span", {class:"osend"}, mine && st.sending ? "Sending…" : mine ? "Sent" : ["Send", svg(UP)])), {_focusKey: ok}) }))
       : st.suggesting && !talking ? h("div", {class:"asug", role:"status"}, h("span", {class:"ahint"}, icon("sparkles", 12), "Suggesting replies…"), h("div", {class:"askel chips", "aria-hidden":"true"}, h("i"), h("i"), h("i"))) : null,
     canChat ? h("div", {class:"achat"}, chatButton(st, busy)) : null,
     fresh && menu ? h("div", {class:"achat"}, h("span", {class:"ahint"}, "Ask about it or say what's unclear. The agent replies here, and you answer when you're ready."),
@@ -6591,30 +6609,32 @@ function askParts(q){
   const b = at < 0 ? -1 : parts.findIndex(x => x.startsWith("Recommended: ")), best = b < 0 ? "" : parts.splice(b, 1)[0].slice(13);  // said on its button, where it's in view
   return {head, parts, does, best};
 }
-const askPara = x => safeHttpUrl(x) && !/\s/.test(x) ? h("p", {}, h("a", {href: x}, x)) : h("p", {}, x.split("\n").flatMap((l, i) => { const m = ASK_PART.exec(l), nl = i ? "\n" : ""; return m ? [nl, h("b", {}, m[1] + ":"), l.slice(m[0].trimEnd().length)] : [nl + l] }));
+const askPara = (x, linkId, focusKey) => safeHttpUrl(x) && !/\s/.test(x) ? h("p", {}, Object.assign(h("a", {id: linkId || null, href: x}, x), focusKey ? {_focusKey: focusKey} : {})) : h("p", {}, x.split("\n").flatMap((l, i) => { const m = ASK_PART.exec(l), nl = i ? "\n" : ""; return m ? [nl, h("b", {}, m[1] + ":"), l.slice(m[0].trimEnd().length)] : [nl + l] }));
 function pingBox(q, name){
   const {head, parts, does, best} = askParts(q), inSheet = ui.answering === name, rich = Object.keys(does).length > 0;
   const st = ui.pingAns[q.id] ||= {draft: ""}, opts = arr(q.options), others = arr(q.ws).filter(n => n !== name), go = t => {
     if (st.sending || !String(t).trim()) return;
     st.sending = true; st.sentText = t; ansPost(q, t); if (inSheet) closeAnswer();
   }, err = ui.ansd[name]?.id === q.id && ui.ansd[name].state === "failed" ? ui.ansd[name] : null;
+  const pSig = `${q.id || ""}\0${head}`, pk = h32(pSig), seenOpt = new Set();
+  const optId = o => uniqId(seenOpt, `ap-opt-${pk}-${h32(String(o))}`);
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, statusPill("orange", "Needs you"),
       h("small", {style:"flex-grow:1"}, "greenlight asked" + (q.ts ? ((a) => a === "now" ? " just now" : ` ${a} ago`)(ago(Math.max(0, Date.now() / 1000 - q.ts) / 3600)) : "") + (others.length ? ` · also about ${others.join(", ")}` : "")),
       h("span", {style:`color:${ink("--orange")};display:flex`}, bellSvg(15, true)),
-      h("button", {class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
-        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close"))),  // the sheet has its own ✕, which only closes it
+      Object.assign(h("button", {type:"button", id:"ap-dis-" + pk, class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
+        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close")), {_focusKey: pSig + "\0dis"})),  // the sheet has its own ✕, which only closes it
     err ? h("div", {class:"ast err", role:"alert"}, ansSay(err), " ", h("button", {type:"button", id:"aretry", class:"btn sm", disabled: st.sending, onclick: () => go(err.text)}, "Retry")) : null,
-    h("p", {class:"aq"}, head), parts.length ? h("div", {class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(askPara)) : null,
+    h("p", {class:"aq"}, head), parts.length ? Object.assign(h("div", {id:"ap-why-" + pk, class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(x => askPara(x, safeHttpUrl(x) && !/\s/.test(x) ? uniqId(seenOpt, `ap-lnk-${pk}-${h32(x)}`) : null, `${pSig}\0lnk\0${x}`))), {_focusKey: pSig + "\0why"}) : null,
     opts.length && rich ? h("div", {class:"aopts menu", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
-      h("button", {class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
-        h("span", {class:"ot"}, h("span", {class:"lt"}, h("b", {class:"lbl"}, o), best && !i ? h("span", {class:"tag"}, "Recommended") : null), does[o] ? h("span", {class:"det"}, does[o]) : null, best && !i ? h("span", {class:"det"}, h("b", {}, "Why: "), best) : null))))
+      Object.assign(h("button", {type:"button", id: optId(o), class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
+        h("span", {class:"ot"}, h("span", {class:"lt"}, h("b", {class:"lbl"}, o), best && !i ? h("span", {class:"tag"}, "Recommended") : null), does[o] ? h("span", {class:"det"}, does[o]) : null, best && !i ? h("span", {class:"det"}, h("b", {}, "Why: "), best) : null)), {_focusKey: `${pSig}\0opt\0${o}`})))
       : opts.length ? h("div", {class:"pchips", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
-      h("button", {class: i ? "" : "first", disabled: st.sending, onclick: () => go(o)}, o))) : null,
+      Object.assign(h("button", {type:"button", id: optId(o), class: i ? "" : "first", disabled: st.sending, onclick: () => go(o)}, o), {_focusKey: `${pSig}\0opt\0${o}`}))) : null,
     opts.length && !rich ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); go(st.draft) }},
       h("input", {id:"preply", type:"text", placeholder: opts.length ? "Or tell greenlight what to do…" : "Reply to greenlight…", value: st.draft || "", "aria-label":"Reply to greenlight", disabled: st.sending,
         oninput: e => { st.draft = e.target.value }}),
-      h("button", {type:"submit", class:"btn", disabled: st.sending}, "Send")),
+      Object.assign(h("button", {type:"submit", id:"ap-send-" + pk, class:"btn", disabled: st.sending}, "Send"), {_focusKey: pSig + "\0send"})),
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
 function openAnswer(name){ fsForget(name); ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
@@ -7736,7 +7756,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
   const fs = !none && !busy && ui.snap.pucks.every(fsOn) && fsPucks().length;  // every workspace is Chief's (none mid-action, none filtered out): say where they went
   if (fs) return main.append(h("div", {class:"empty"}, icon("bolt", 20, "ehx"),
     h("h2", {class:"eh"}, "Everything is in full send"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
-    h("button", {class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
+    h("button", {type:"button", id:"none-fs", class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
   const lost = none && ui.snap.scan_error?.why;  // the selected host never sent its board: the Mac's empty one isn't the whole story
@@ -7749,36 +7769,57 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
     lost ? h("p", {class:"ep"}, short(lost, 300)) : died ? h("p", {class:"ep"}, `The last scan failed: ${died.msg || "unknown error"}${died.fix ? ` · ${died.fix}` : ""}`) : first ? h("p", {class:"ep"}, "The first scan takes about a minute. Workspaces it finds appear here as hexes.") : none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
       : h("p", {class:"ep"}, "The project or parked filter hides every workspace."),
     left ? h("p", {class:"ep"}, `${left} worktree${left === 1 ? " isn’t shown: it has" : "s aren’t shown: they have"} no GitHub or GitLab remote and no goal. Set a goal in the Basement and ${left === 1 ? "it appears" : "they appear"} here after the next scan.`) : null,
-    none ? null : h("button", {class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
+    none ? null : h("button", {type:"button", id:"none-clear", class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
 }
 // The page's keys went to the window's other controls (the chat composer) or another window, and came back: hasFocus()
 // can't tell, as it stays false while Center's window isn't key (behind a ride, --uitest) even when the page has the keys.
 // A refresh meanwhile can't focus() the ring back (that takes the keys natively): it's rung again once they're back.
 // Meanwhile ringNow() is the ring for whoever asks (the floor bar's way down, a page's or a sheet's way back).
 // A dialog's refresh (the Decision Queue, an answer sheet) waits the same way: keysHere(f) runs its refocus f now, or once they're back.
-let keysAway = false, ringLater = "", focusLater = null, lastRinged = "";
+let keysAway = false, ringLater = "", ringKeyLater = null, focusLater = null, lastRinged = "";
 const keysHere = f => { if (keysAway) focusLater = f; else f() };
+function refocusIn(box, id, ok, fallback){
+  if (!id) return;
+  keysHere(() => {
+    if (focusBlocked() || (ok && !ok())) return;
+    let el = document.getElementById(id), okEl = el && !el.disabled && box.contains(el);
+    if (!okEl && fallback) { el = fallback(); okEl = !!(el && !el.disabled && el.isConnected && !el.closest("[hidden]")) }
+    if (okEl && el !== document.activeElement) el.focus({preventScroll: true});
+  });
+}
+function syncScreen(){
+  const main = document.getElementById("main");
+  const wasPage = main._page || null, wasView = main._view || null, curPage = ui.page || null, curView = curPage ? null : ui.view;
+  const same = wasPage === curPage && (curPage || wasView === curView);
+  if (!same) { main._screen = (main._screen || 0) + 1; main._page = curPage; main._view = curView }
+  return {main, screen: main._screen, same, wasPage, curPage};
+}
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
 addEventListener("blur", keysLeft);
 addEventListener("focusin", e => {
-  ringLater = ""; focusLater = null;
+  ringLater = ""; ringKeyLater = null; focusLater = null;
   const rn = navName(e.target);
   if (rn && rn !== lastRinged) { lastRinged = rn; scheduleDashSave() }
 });  // something else took the focus: nothing waits any more
 addEventListener("focus", () => {
-  const n = ringLater, f = focusLater; keysAway = false; ringLater = ""; focusLater = null;
+  const n = ringLater, rk = ringKeyLater, f = focusLater; keysAway = false; ringLater = ""; ringKeyLater = null; focusLater = null;
   if (f && document.activeElement === document.body) f();  // f looks its element up now: a refresh meanwhile rebuilt it
-  else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false);  // never scrolled: a click may be landing
+  else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
 });
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
-function renderMain(hasFullSend = fsPucks().length > 0){
-  const main = document.getElementById("main");
+function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
+  const main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   let top = keep;
   if (ui.view !== "loft" && ui.goalAway) ui.goal = ui.goalAway = null;
-  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
+  const {same: sameScreen, screen, wasPage, curPage} = sc;
+  if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
+  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = sameScreen && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fsel = fid && [fe.selectionStart, fe.selectionEnd];
+  const drillAct = ui._drillAct || null;
   const fsName = fid && fe.closest(".fsrow")?._fsKey;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
-  const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
+  const rowKey = fid && fe.closest("article.lrow")?._key, cardKey = fid && fe.closest("article.acard")?._cardKey;
+  const fname = !wasPage && !curPage && !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh or board view switch, focused or not (followUp rings it before Center is up)
+  const fkey = fname ? (fe._key || null) : null;
   const fsv = main.querySelector(".fsv"), prevFsK = fsv?.dataset.k, fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
   const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? hexCells(main) : null;
@@ -7851,17 +7892,32 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   }  // ponytail: matched by order; key them if a layout ever reorders logs
   // a Full send row, Retry: never focus() with the keys in the composer; a Connect that now waits hands it to its Copy beside it
   if (fid) keysHere(() => {
+    if (main._screen !== screen || focusBlocked()) return;
     let fi = document.getElementById(fid);
+    if (fi && (fFocusKey !== undefined || fi._focusKey !== undefined) && fi._focusKey !== fFocusKey) fi = null;
+    const back = {"wp-mergeno": "wp-merge", "wp-goalno": "wp-goal", "wp-delno": "wp-del"}[fid];
+    if (!fi && back) fi = document.getElementById(back);
     if (!fi && fid === "wp-next") fi = document.getElementById("ci-link") || document.getElementById("wp-goal");
+    if (!fi && fid.startsWith("wa-q-")) fi = main.querySelector("ol.act button.quiet") || document.getElementById("wa-" + (ui.actF || "all"));
     if (!fi && fid.startsWith("lc-")) fi = main.querySelector(".lchips button, #lg-state");
+    if (!fi && fid === "lm-done") fi = [...main.querySelectorAll("article.lrow")].at(-1) || main.querySelector(".lchips button, #lg-state");
+    if (!fi && fid.startsWith("hub-") && drillAct?.dir === "in") fi = document.getElementById("ov-crumb");
+    if (!fi && fid === "ov-crumb" && drillAct?.dir === "out") fi = (drillAct.from && document.getElementById("hub-" + cssId(drillAct.from))) || main.querySelector(".hub, .cell, .chip");
+    if (!fi && (fid === "qn-aside" || fid === "qn-parked")) fi = main.querySelector(".lchips button, #lg-state, .cell, .hub, article.lrow, .fsrow");
+    if (!fi && fid === "ag-clear") fi = document.getElementById("ag-fold") || main.querySelector("article.acard .open, .cell, .hub");
+    if (!fi && fid === "none-clear") fi = main.querySelector(".cell, .hub, article.lrow, .lchips button, .fsrow, #none-fs");
+    if (!fi && rowKey) fi = [...main.querySelectorAll("article.lrow")].find(el => el._key === rowKey);
+    if (!fi && cardKey) fi = [...main.querySelectorAll("article.acard")].find(el => el._cardKey === cardKey)?.querySelector(".open") || [...main.querySelectorAll(".cell")].find(el => el._key === cardKey);
     if (!fi && fsName) fi = fsKeysFor(fsName);
     if (!fi && wasLoft && ui.view === "loft" && !ui.page) fi = loftKeys(fid);
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
-    if (fi && fi !== document.activeElement) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
+    if (fi?.disabled && /^(aopt-|ap-(opt|dis|send)-)/.test(fid)) fi = fi.closest(".needs")?.querySelector("[tabindex='0']") || document.getElementById("wp-goal") || document.getElementById("fs-pret") || document.getElementById("fs-close");
+    if ((!fi || fi.disabled) && (fid.startsWith("wp-dmode-") || fid === "wp-dreload" || fid === "wp-dretry")) fi = main.querySelector(".wtabs [aria-selected='true']");
+    if (fi && !fi.disabled && main.contains(fi) && fi !== document.activeElement) { const quiet = fi.matches?.(NAV); if (quiet) ui.cardBack = true; fi.focus({preventScroll: true}); if (quiet) ui.cardBack = false; try { fi.setSelectionRange(...fsel) } catch {} }
   });
-  if (fname && keysAway && navEl(fname)) ringLater = fname;  // the keys are elsewhere: rung once they're back
-  else if (ringLater && !navEl(ringLater)) ringLater = "";  // its workspace is gone (or out of view): nothing waits
-  else if (fname) ringBack(fname, false);  // the same hex (no card replayed), never scrolled
+  if (fname && keysAway && navEl(fname, fkey)) { ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back
+  else if (ringLater && !navEl(ringLater, ringKeyLater)) { ringLater = ""; ringKeyLater = null }  // its workspace is gone (or out of view): nothing waits
+  else if (fname) ringBack(fname, false, fkey);  // the same hex (no card replayed), never scrolled
   scheduleDashSave();
 }
 // ---------- Per-window Center view, selection, scroll & review persistence ----------
@@ -8041,7 +8097,7 @@ function sheetSpec(){
 function syncSheet(){  // keep the open sheet mounted across renders so .sheet's open animation doesn't replay or drop hover/clicks
   const spec = sheetSpec(), oldBg = document.querySelector("body > .sheetbg:not(#stats)");
   if (!spec) { if (oldBg) oldBg.remove(); return false }
-  const ae = document.activeElement, inside = !oldBg ? false : !ae || ae === document.body ? "" : oldBg.contains(ae) ? ae.id : false;  // focus in the sheet (or dropped to the body: WebKit's click takes none) stays in it, so its keys still reach it
+  const ae = document.activeElement, inside = !oldBg ? false : !ae || ae === document.body ? "" : oldBg.contains(ae) ? ae.id : false, insideKey = inside && ae ? ae._focusKey : undefined;  // focus in the sheet (or dropped to the body: WebKit's click takes none) stays in it, so its keys still reach it
   const own = id => id !== false && !["q", "areply", "preply", "aother"].includes(id);  // render() puts a text field back itself, caret and all
   if (oldBg && oldBg.dataset.sheetKey === spec.key) {
     if (oldBg._sheetSig === spec.sig) return false;
@@ -8055,7 +8111,11 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
       if (newSh && sTop) newSh.scrollTop = sTop;
       const aq = fresh.querySelector(".aq"); if (aq && qTop) aq.scrollTop = qTop;
       const th = fresh.querySelector(".athread"); if (th && tTop) th.scrollTop = tTop;
-      if (own(inside) && (inside || !focusLater) && !fresh.contains(document.activeElement)) keysHere(() => (document.getElementById(inside || "ahead") || document.getElementById("ahead"))?.focus({preventScroll: true}));  // a pick rebuilt it: the keys still reach the sheet (dropped to the body with them away: a refocus already waiting knows better)
+      if (own(inside) && (inside || !focusLater) && !fresh.contains(document.activeElement)) keysHere(() => {
+        const el = inside && document.getElementById(inside);
+        const okEl = el && !el.disabled && el.closest(".sheetbg") && (insideKey === undefined && el._focusKey === undefined || el._focusKey === insideKey);
+        (okEl ? el : document.getElementById("ahead"))?.focus({preventScroll: true});
+      });  // a pick rebuilt it: the keys still reach the sheet (dropped to the body with them away: a refocus already waiting knows better)
       return true;
     }
   }
@@ -8093,7 +8153,8 @@ function render(){
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "loft" ? "loft" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
-  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
+  const sc = syncScreen();
+  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0, sc); footer(sc); renderFsBox(driving);
   syncToast();
   syncSheet();
   syncQueue();
@@ -8159,7 +8220,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   render();
 }
 function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; if (ui.view === "loft") (document.getElementById("tp-" + cssId(name || "")) || loftKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
-function drill(name){ ui.drill = name; ui.openStack = null; render() }
+function drill(name){ const prev = ui.drill; ui.drill = name; ui.openStack = null; ui._drillAct = name ? {dir: "in"} : {dir: "out", from: prev}; try { render() } finally { ui._drillAct = null } }
 
 /* ---------- hover card ---------- */
 const CI_SAY = {success: ["Passed", "--green"], failed: ["Failed", "--red"], canceled: ["Canceled", null], skipped: ["Skipped", null], manual: ["Manual", "--yellow"],
@@ -8759,12 +8820,19 @@ function dockSync(){
 function renderDock(fromRender){
   let d = document.getElementById("dock");
   if (!d) { d = h("aside", {id: "dock", "aria-label": "Context dock"}); document.body.append(h("div", {class: "dedge"}), d) }
+  const dScreen = document.getElementById("main")?._screen;
+  const had = d.contains(document.activeElement) && document.activeElement.id;
+  const dockFallback = () => d.querySelector("button.dopen, button.dx") || document.getElementById("bar-chat") || document.getElementById("pb-basement") || document.getElementById("pb-back") || document.getElementById("parked-btn") || document.getElementById("stats-btn") || document.getElementById("rescan-btn");
   const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "loft" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
   const gut = dr ? document.body.classList.contains("hasdock") : on, flip = gut !== document.body.classList.contains("hasdock");  // mid-drag the map holds still: the rail floats over it
   document.body.classList.toggle("hasdock", gut);
   d.hidden = !on;
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
-  if (!on) { d._dockSig = ""; return d.replaceChildren() }
+  if (!on) {
+    d._dockSig = ""; d.replaceChildren();
+    if (had && had.startsWith("dk-rm-")) refocusIn(d, had, () => document.getElementById("main")?._screen === dScreen, dockFallback);
+    return;
+  }
   if (ui.snap) for (const k of ui.dock) k.item = dockLive(k.item);
   const dockSig = `${dr ? (dr.out ? "o" : "i") : ""}|${ui.dock.map(k => { const it = k.item; return `${k.key}:${it.state}:${boardState(it)}:${it.mr?.iid || ""}:${it.mr?.ref || ""}:${it.members?.length || 0}` }).join(",")}`;
   if (d._dockSig === dockSig) return;
@@ -8778,13 +8846,14 @@ function renderDock(fromRender){
       const nm = it.members ? `${it.members.length} workspaces` : it.name;
       const full = it.members ? `${nm}: ${it.members.map(p => p.name).join(", ")}` : it.name;  // the whole name, which the rail clips
       return h("div", {class: "dslot full", "data-undock": k.key, "data-name": nm, title: `${full}\nIn the chat's context. Drag out or × to remove.`},
-        h(it.members ? "span" : "button", {type: it.members ? null : "button", class: "dopen", "aria-label": it.members ? null : `Open ${nm}`, onclick: it.members ? null : () => openPage(it.name)},  // one workspace opens; a group has no single page
+        h(it.members ? "span" : "button", {type: it.members ? null : "button", id: it.members ? null : "dk-open-" + cssId(k.key), class: "dopen", "aria-label": it.members ? null : `Open ${nm}`, onclick: it.members ? null : () => openPage(it.name)},  // one workspace opens; a group has no single page
           hexEl(it, R, {num: "", sub: "", stacked: !!it.members, dock: true}),
           h("span", {class: "dlab", style: `height:${2 * R}px`}, it.members ? `×${it.members.length}` : it.mr && it.mr.iid ? mrRef(it.mr) : ""),  // the number in the hex, the name below it
           h("span", {class: "dname"}, it.members ? stackTitle(it) : it.name)),
-        h("button", {type: "button", class: "dx", "aria-label": `Remove ${nm} from chat`, title: "Remove from chat", onclick: () => { ui.dock = ui.dock.filter(x => x.key !== k.key); dockSync() }}, icon("close", 10)));
+        h("button", {type: "button", id: "dk-rm-" + cssId(k.key), class: "dx", "aria-label": `Remove ${nm} from chat`, title: "Remove from chat", onclick: () => { ui.dock = ui.dock.filter(x => x.key !== k.key); dockSync() }}, icon("close", 10)));
     }),
     dr ? "" : h("div", {class: "dcount"}, ui.dock.length ? `${ui.dock.length} in chat` : "Drag here to add to chat"));
+  refocusIn(d, had, () => !d.hidden && document.getElementById("main")?._screen === dScreen, dockFallback);
 }
 function park(ps, on){  // a park takes every host's copy off the floor; an unpark brings back the one copy, so two hosts never both work on it
   const keys = new Set(ps.map(fsTwin)), copies = on ? ui.snap.pucks.filter(p => keys.has(fsTwin(p)) && (isFS(p) || !isParked(p) || p.auto_parked)) : ps;  // one in full send leaves it: dash.py park takes it out
@@ -8797,6 +8866,8 @@ function park(ps, on){  // a park takes every host's copy off the floor; an unpa
 function renderPark(fromRender){
   let d = document.getElementById("park");
   if (!d) { d = h("aside", {id: "park", "aria-label": "Parked workspaces"}); document.body.append(h("div", {class: "pedge"}), d) }
+  const pScreen = document.getElementById("main")?._screen;
+  const had = d.contains(document.activeElement) && document.activeElement.id;
   const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.showParked || ui.view === "loft" ? [] : parkedRows();  // shown parked, they're on the floor
   const fit = Math.max(2, Math.floor((innerHeight - 180) / step)), more = all.length >= fit ? all.length - (fit - 2) : 0;  // the last two slots: "+N" and the drop socket
   const ps = more ? all.slice(0, fit - 2) : all, socks = dr ? 1 : 0;  // one socket mid-drag: where it lands
@@ -8804,22 +8875,28 @@ function renderPark(fromRender){
   document.body.classList.toggle("haspark", gut);  // as the dock: the gutter follows the column, after the drop
   d.hidden = !(ps.length || dr);
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
-  if (d.hidden) { d._parkSig = ""; return d.replaceChildren() }
+  if (d.hidden) {
+    d._parkSig = ""; d.replaceChildren();
+    if (had === "pk-more" && ui.showParked && ui.view !== "loft") refocusIn(document.getElementById("foot"), "parked-btn", () => document.getElementById("main")?._screen === pScreen,
+      () => document.getElementById("pb-basement") || document.getElementById("pb-back") || document.getElementById("rescan-btn"));
+    return;
+  }
   const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${parkKey(p)}:${p.state}:${boardState(p)}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}:${matches(p) ? 1 : 0}`).join(",")}`;  // a search dims the ones it misses
   if (d._parkSig === parkSig) return;
   d._parkSig = parkSig;
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Park"), h("span", {class: "hot"}, "Release to park")] : "Parked"),
-    ...ps.map(p => h("button", {type: "button", class: "dslot full" + (matches(p) ? "" : " dim"), ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name, "data-host": p._runHost || null,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
+    ...ps.map(p => h("button", {type: "button", id: "pk-" + cssId(parkKey(p)), class: "dslot full" + (matches(p) ? "" : " dim"), ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name, "data-host": p._runHost || null,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
       "aria-label": `${p.name}, parked${p.auto_parked ? " automatically" : ""}${faceOf(p) === "ci" ? `, ${STATE.ci.label}` : ""}`,
       title: p.auto_parked ? `${p.name}\nParked automatically: ${p.action || "it waits"}. Click to open, drag to chat.` : `${p.name}\nParked. Click to open, drag out to unpark.`,
       onclick: () => openPuck(p)},
       hexEl(p, R, {num: "", sub: "", dock: true}),
       p.mr && p.mr.iid ? h("span", {class: "dlab", style: `height:${2 * R}px`}, mrRef(p.mr)) : "",
       h("span", {class: "dname"}, p.name))),
-    more ? h("button", {type: "button", class: "dslot more", title: `${more} more parked`, onclick: () => { ui.showParked = true; render() }}, `+${more}`) : "",  // replaceChildren prints null as "null"
+    more ? h("button", {type: "button", id: "pk-more", class: "dslot more", title: `${more} more parked`, onclick: () => { ui.showParked = true; render() }}, `+${more}`) : "",  // replaceChildren prints null as "null"
     ...Array.from({length: socks}, (_, i) => h("div", {class: "dslot" + (i === 0 && dr && !dr.unpark && !dr.auto ? " target" : "")},
       s("svg", {class: "sock", width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"}, s("polygon", {points: hpoly(R * .97)})))),
     dr ? "" : h("div", {class: "dcount"}, `${all.length} parked`));
+  refocusIn(d, had, () => !d.hidden && document.getElementById("main")?._screen === pScreen);
 }
 document.addEventListener("pointerdown", e => {
   if (e.button !== 0) return;
@@ -9484,7 +9561,7 @@ document.addEventListener("focusin", e => { if (ui.dq.open && e.target && e.targ
 /* ---------- windows: any view can live in its own window (same page, told by mc.mode what to show) ---------- */
 ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.ansd = {}; ui.frameAt = 0; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
 function shows(v){ return ui.only ? ui.only === v : !ui.away.includes(v) }
-function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {class:"pop", title:"Move to its own window (close it to bring it back)", "aria-label":"Move to its own window", onclick: () => post({cmd: "detach", view: v})}, icon("window", 14)) }
+function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {type:"button", id:"pop-" + v, class:"pop", title:"Move to its own window (close it to bring it back)", "aria-label":"Move to its own window", onclick: () => post({cmd: "detach", view: v})}, icon("window", 14)) }
 
 /* ---------- the app talks to us through these ---------- */
 // Open projects on L1: the terminal page's dialog (terminal.html pickProjects), the same tiles and buttons; list comes from the app (a terminal page's projects, "" No Man's Land last)
@@ -9506,9 +9583,18 @@ function pickProjects(list, only, here = true){
 /* ---------- keyboard-first Center: j/k between workspaces, single keys for the focused one (never while typing or in a dialog) ---------- */
 const NAV = ".lrow[data-name],.cell[data-name],.fp[data-name]";  // a row, a hex, or a stack's member (focusing it fans the stack out)
 const navName = el => el && el.closest && el.closest("#main") && el.closest(NAV)?.dataset.name || null;
-const navEl = name => name && document.querySelector(`#main :is(${NAV})[data-name="${CSS.escape(name)}"]`) || null;
-function ringBack(name, scroll = true){  // put j/k's ring back on a workspace after a sheet or its page closes (no hover card replayed)
-  const el = navEl(name);
+const navEl = (name, key) => {
+  if (key) {
+    const all = [...document.querySelectorAll(`#main :is(${NAV})`)];
+    const exact = all.find(e => e._key === key);
+    if (exact) return exact;
+    const [, oldHost, oldPath] = key.split("\0");
+    return all.find(e => { const [n, host, path] = (e._key || "").split("\0"); return n === name && path === oldPath && (!oldHost || !host) }) || null;
+  }
+  return (name && document.querySelector(`#main :is(${NAV})[data-name="${CSS.escape(name)}"]`)) || null;
+};
+function ringBack(name, scroll = true, key = null){  // put j/k's ring back on a workspace after a sheet or its page closes (no hover card replayed)
+  const el = navEl(name, key);
   if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false; if (scroll) el.scrollIntoView({block: "nearest"}) }
 }
 function focusedWs(){ return ui.page ? ui.page.name : ringNow() }  // the workspace the keys act on: its page, or the hex or row with the ring
@@ -9584,6 +9670,7 @@ function navMove(d){
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
 const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || ui.fsConfPop || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within,#bugpop:focus-within"));
+const focusBlocked = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within,#bugpop:focus-within,#fs-conf-pop:focus-within"));
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;

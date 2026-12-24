@@ -161,6 +161,568 @@ test("a refresh or activation keeps the control Tab reached, in the board's view
   assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "board -> page captured #q into focusLater");
 });
 
+test("rich Desk and workspace page probe: every visible control keeps focus through full rebuilds and keyboard activation", async page => {
+  await page.evaluate(() => { document.hasFocus = () => false });
+  const day = new Date().toISOString().slice(0, 10);
+  const richPuck = (name, goal, state, extra = {}) => puck(name, goal, state, {
+    why: "waiting on review", progress: 0.4, steps: ["mr_open", "ci_green", "reviewed", "verified", "merge"],
+    step_index: 1, step: "ci_green", owner: "agent", action: "Fix CI",
+    mr: {iid: 42, ref: "#42", title: goal, state: "opened", web_url: "https://example.com/mr/42",
+      pipeline: "failed", pipeline_url: "https://example.com/pipe/1", forge: "github", author: "alice",
+      approvals: 1, approvals_required: 2, threads: 1, threads_total: 3, conflicts: false,
+      verify: {verdict: "fail", round: 1, max_rounds: 3, defects: ["d1"], unproven: ["u1"],
+        summary: "some summary", evidence: "https://example.com/ev/1",
+        thumbs: [{label: "light", data_uri: "data:image/png;base64,iVBORw0KGgo="}]}},
+    agent: {state: "working", type: "claude", last: "First paragraph.\n\nSecond paragraph.",
+      since: 1700000000000, idle_h: 0.5, task: "work", tool: "bash", input: "make test",
+      session_id: "sess1234567890", session_harness: "claude"},
+    ...extra,
+  });
+  const nowSec = Date.now() / 1000;
+  const RICH = {
+    ts: 100, scanned: 100,
+    pucks: [
+      richPuck("ask-me", "Waiting question", "needs", {
+        mr: {iid: 40, ref: "#40", title: "Waiting question", state: "opened", web_url: "https://example.com/mr/40", pipeline: "success", forge: "github", author: "alice"},
+        agent: {state: "waiting", type: "claude", last: "Long question line 1\nLine 2\nLine 3\n" + "x".repeat(150),
+          since: 1700000000000, idle_h: 0.2, task: "t", tool: "", input: "", session_id: "sess1111111111", session_harness: "claude"},
+      }),
+      richPuck("trust-me", "Trust question", "needs", {
+        mr: {iid: 41, ref: "#41", title: "Trust question", state: "opened", web_url: "https://example.com/mr/41", pipeline: "success", forge: "github", author: "alice"},
+        agent: {state: "waiting", type: "claude", last: "Trust?", asking: {kind: "trust", text: "Trust folder?"},
+          since: 1700000000000, idle_h: 0.3, task: "t", tool: "", input: ""},
+      }),
+      richPuck("crashed-one", "Crashed task", "crashed", {
+        mr: {iid: 44, ref: "#44", title: "Crashed task", state: "opened", web_url: "https://example.com/mr/44", pipeline: "failed", forge: "github", author: "alice"},
+        agent: {state: "idle", type: "claude", last: "boom", since: 1700000000000, idle_h: 1.5, task: "", tool: "", input: ""},
+      }),
+      richPuck("merge-me", "Merge ready", "raised", {
+        step: "merge", step_index: 4,
+        mr: {iid: 43, ref: "#43", title: "Merge ready", state: "opened", web_url: "https://example.com/mr/43",
+          pipeline: "success", pipeline_url: "https://example.com/pipe/2", forge: "github", author: "alice"},
+        agent: {state: "idle", type: "claude", last: "done", since: 1700000000000, idle_h: 2.0, task: "", tool: "", input: ""},
+      }),
+      richPuck("working-1", "Working task", "working", {
+        moves: [{kind: "ci", jobs: ["lint"]}],
+        cleanup_skip: {code: "dirty", reason: "Uncommitted edits", commits: ["abc fix"]},
+      }),
+      richPuck("done-1", "Done 1", "done", {mr: null, step: "done", step_index: 5, agent: {state: "idle", type: "claude", last: "", since: 1700000000000, idle_h: 4}}),
+      richPuck("done-2", "Done 2", "done", {mr: null, step: "done", step_index: 5, agent: {state: "idle", type: "claude", last: "", since: 1700000000000, idle_h: 5}}),
+      ...Array.from({length: 12}, (_, i) => richPuck(`quiet-${i}`, `Quiet ${i}`, "quiet", {
+        mr: {iid: 50 + i, ref: `#${50 + i}`, title: `Quiet ${i}`, state: "opened", web_url: `https://example.com/mr/${50 + i}`, pipeline: "success", forge: "github", author: "alice"},
+        step: "approved", step_index: 3, agent: {state: "idle", type: "claude", last: "", since: 1700000000000, idle_h: 3 + i},
+      })),
+      richPuck("fs-1", "Full send 1", "needs", {
+        full_send: true, full_send_since: 1700000000,
+        mr: {iid: 99, ref: "#99", title: "Full send 1", state: "opened", web_url: "https://example.com/mr/99", pipeline: "failed", forge: "github", author: "alice"},
+        agent: {state: "waiting", type: "claude", last: "Approve?", since: 1700000000000, idle_h: 0.1, task: "", tool: "", input: ""},
+        activity: [
+          {ts: nowSec - 300, kind: "stage", summary: "1.1 mr_open/agent -> 1.2 ci_green/agent"},
+          {ts: nowSec - 200, kind: "dispatch", summary: "Started claude (claude via claude)", agent: "claude"},
+          {ts: nowSec - 150, kind: "stage", summary: "1.2 ci_green/agent → 1.1 mr_open/agent"},
+          {ts: nowSec - 100, kind: "stage", summary: "1.1 mr_open/agent → 1.2 ci_green/agent"},
+          {ts: nowSec - 60, kind: "stage", summary: "1.2 ci_green/agent → 1.1 mr_open/agent"},
+        ],
+      }),
+      richPuck("parked-1", "Parked (parked)", "quiet", {mr: null, hidden: true, goal: "Paused (parked)", agent: {state: "idle", type: "", last: "", idle_h: 10}}),
+    ],
+  };
+  let tick = 1;
+  const tickSnap = snap => {
+    tick++;
+    return {
+      ...snap, ts: 100 + tick * 60, scanned: 100 + tick * 60,
+      pucks: snap.pucks.map(p => ({
+        ...p, sig: p.sig + ":" + tick, why: `waiting ${tick}`,
+        agent: {...p.agent, idle_h: (p.agent.idle_h || 0) + tick * 0.25,
+          last: p.agent.last ? p.agent.last + (tick % 2 ? "." : "!") : ""},
+      })),
+    };
+  };
+  const probeAll = async (label, snap) => {
+    const items = await page.evaluate(() => {
+      const sel = 'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
+      window.__visFocusables = () => [...document.querySelectorAll(sel)].filter(el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden";
+      });
+      return window.__visFocusables().map((el, i) => ({
+        i, tag: el.tagName.toLowerCase(), id: el.id || "", name: el.dataset?.name || "", host: el.dataset?.host || "",
+        cls: typeof el.className === "string" ? el.className : "",
+        text: (el.innerText || el.getAttribute("aria-label") || el.title || "").replace(/\s+/g, " ").trim().slice(0, 40),
+      }));
+    });
+    const bad = [];
+    for (const it of items) {
+      const focused = await page.evaluate(item => {
+        const el = item.id ? document.getElementById(item.id)
+          : window.__visFocusables().find(e => item.name && e.dataset?.name === item.name && (e.dataset?.host || "") === item.host)
+            || window.__visFocusables()[item.i];
+        if (!el) return false;
+        window.__probeEl = el;
+        el.focus();
+        return document.activeElement === el;
+      }, it);
+      assert.equal(focused, true, `${label}: failed to focus ${it.tag}#${it.id}.${it.cls}(${it.text})`);
+      await page.evaluate(u => window.mc.update(u), tickSnap(snap));
+      const after = await page.evaluate(() => {
+        const ae = document.activeElement;
+        return {isBody: ae === document.body, sameEl: ae === window.__probeEl, id: ae.id || "", name: ae.dataset?.name || "", host: ae.dataset?.host || ""};
+      });
+      const same = !after.isBody && (it.id ? after.id === it.id : it.name ? after.name === it.name && after.host === it.host : after.sameEl);
+      if (!same) bad.push(`${it.tag}#${it.id}.${it.cls}(${it.text}) -> ${after.isBody ? "body" : `#${after.id || after.name}`}`);
+    }
+    assert.deepEqual(bad, [], `${label}: focus dropped or jumped on refresh: ${bad.join(", ")}`);
+  };
+
+  // Overview: docked agent cards (Answer/Open/Full question), Hide agents, shelf chips & +N more
+  await page.evaluate(s => window.mc.update(s), RICH);
+  await probeAll("Overview", RICH);
+  const fullqId = await page.$eval("article.acard[data-name='ask-me'] button.fullq", el => el.id);
+  await page.focus("#" + fullqId); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, fullqId, "Enter dropped focus from agentCard Full question");
+  await page.focus("#ag-fold"); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "ag-fold", "Enter dropped focus from Agents Hide/Show");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "ag-fold", "second Enter dropped focus from Agents Show");
+  const shMore = await page.$eval(".shelf .chip.more", el => el.id);
+  await page.focus("#" + shMore); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, shMore, "Enter dropped focus from shelf +N more");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, shMore, "Enter dropped focus from shelf Show less");
+  // agentCard Full question vanishing on refresh falls back to that card's Open button
+  await page.focus("#" + fullqId);
+  const RICH_ASK_DONE = {...RICH, pucks: RICH.pucks.map(p => p.name === "ask-me" ? {...p, state: "working", agent: {...p.agent, state: "working", last: "short"}} : p)};
+  await page.evaluate(u => mc.update(u), tickSnap(RICH_ASK_DONE));
+  assert.ok((await active(page)).id.startsWith("ac-open-"), "removing Full question dropped focus off the agent card");
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+
+  // List: Answer, Open (trust), Inspect failure, Review merge, Done Show/Hide, plus Tab forward check & row fallback
+  await page.click("#bar .seg button:has-text('List')");
+  await probeAll("List", RICH);
+  await page.focus("#lm-done");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "lm-done", "Enter dropped focus from Done Show");
+  assert.equal(await page.textContent("#lm-done"), "Hide");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "lm-done", "Enter dropped focus from Done Hide");
+  const ansBtnId = await page.$eval("article.lrow[data-name='ask-me'] button.lbtn", el => el.id);
+  await page.focus("#" + ansBtnId);
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  assert.equal((await active(page)).id, ansBtnId, "rebuilt List Answer row dropped focus");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.closest(".lchips")), null, "Tab after rebuilt Answer row restarted at first List chip");
+  // When Answer vanishes on refresh (agent resumes working), focus falls back to the row instead of body
+  await page.focus("#" + ansBtnId);
+  await page.evaluate(u => mc.update(u), tickSnap(RICH_ASK_DONE));
+  assert.equal((await active(page)).name, "ask-me", "removing List Answer button dropped focus off its row");
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+
+  // Full send fleet: Open its lanes and all fleet controls survive refresh
+  await page.click("#fsbox");
+  await probeAll("Full send fleet", RICH);
+
+  // Workspace page: Last message, Pipeline, Refresh insights, Evidence, thumbs, quiet-checks fold, cleanup_skip
+  const pagePayload = {
+    name: "working-1",
+    facts: {
+      mr_live: {pipeline: "failed", pipeline_url: "https://example.com/pipe/1", jobs: [{name: "lint", status: "failed"}]},
+      puck: {agent: {last: "First paragraph.\n\nSecond paragraph."}},
+      history: [
+        {ts: `${day} 10:09`, text: "CI failed"},
+        {ts: `${day} 10:08`, text: "checked: unchanged"},
+        {ts: `${day} 10:07`, text: "no action needed"},
+        {ts: `${day} 10:06`, text: "CI passed"},
+        {ts: `${day} 10:04`, text: "checked: unchanged"},
+        {ts: `${day} 10:03`, text: "SKIPPED again"},
+      ],
+      git: {commits: [{ts: `${day} 10:01`, subject: "fix: thing"}]},
+    },
+    layout: {tiles: [{title: "T", widget: "stat", props: {value: "1", label: "x"}},
+      {title: "Links", widget: "links", props: {links: [{label: "Docs", url: "https://example.com/docs"}]}}]},
+    designed: Math.floor(Date.now() / 1000),
+  };
+  await page.evaluate(() => mc.openPage("working-1"));
+  await page.evaluate(r => window.mc.page(r), pagePayload);
+  await probeAll("Workspace page", RICH);
+
+  // Verify Tab order after refresh on Pipeline, Last message, Refresh insights, Evidence (never restarts at Open in GitHub)
+  for (const id of ["wp-lastmsg", "wp-ins-refresh", "wp-pipe", "wp-evidence"]) {
+    await page.focus("#" + id);
+    await page.evaluate(u => mc.update(u), tickSnap(RICH));
+    assert.equal((await active(page)).id, id, `refresh dropped focus from #${id}`);
+    await page.keyboard.press("Tab");
+    assert.notEqual((await active(page)).id, "pb-open", `Tab after refresh on #${id} restarted at Open in GitHub`);
+  }
+  // Thumb zoom: closing via Escape after a background refresh rebuilt or prepended thumbs restores focus to the exact same thumb, never an unrelated one or another page's thumb
+  const origThumbId = await page.$eval(".vthumbs button.vthumb", el => el.id);
+  await page.focus("#" + origThumbId);
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".vzoom");
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  await page.keyboard.press("Escape");
+  assert.equal((await active(page)).id, origThumbId, "Escape from thumb zoom after refresh dropped focus");
+  // Prepending a different screenshot while zoomed still restores focus to the original screenshot's thumb
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".vzoom");
+  const RICH_PREPEND_THUMB = {...RICH, pucks: RICH.pucks.map(p => p.name === "working-1" ? {...p, mr: {...p.mr, verify: {...p.mr.verify,
+    thumbs: [{label: "dark", data_uri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="}, ...p.mr.verify.thumbs]}}} : p)};
+  await page.evaluate(u => mc.update(u), tickSnap(RICH_PREPEND_THUMB));
+  await page.keyboard.press("Escape");
+  assert.equal((await active(page)).id, origThumbId, "Escape from thumb zoom jumped to prepended screenshot");
+  // Switching workspace pages underneath an open zoom does not focus the other page's thumb on Escape
+  await page.focus("#" + origThumbId);
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".vzoom");
+  await page.evaluate(() => mc.openPage("merge-me"));
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "Escape from thumb zoom focused another page's thumbnail");
+  await page.evaluate(() => mc.openPage("working-1"));
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  await page.evaluate(r => window.mc.page({...r, req: ui.page.req}), pagePayload);
+  // Last message: Enter toggles details and stays focused across refresh
+  await page.focus("#wp-lastmsg");
+  await page.keyboard.press("Enter");
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  assert.equal((await active(page)).id, "wp-lastmsg", "refresh after toggling Last message dropped focus");
+  assert.equal(await page.evaluate(() => document.getElementById("wp-lastmsg").parentElement.open), true);
+
+  // Refresh insights: Enter starts loading (picking...) and keeps focus; a second Enter while loading does NOT fire a duplicate request
+  const freshBefore = (await posts(page, "page")).filter(m => m.fresh).length;
+  await page.focus("#wp-ins-refresh");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "wp-ins-refresh", "Enter on Refresh insights dropped focus while loading");
+  assert.match(await page.textContent(".ins"), /picking for this workspace/);
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "page")).filter(m => m.fresh).length, freshBefore + 1, "second Enter while loading dispatched a duplicate fresh designer request");
+  await page.evaluate(r => window.mc.page({...r, req: ui.page.req}), pagePayload);
+  assert.equal((await active(page)).id, "wp-ins-refresh", "page reply dropped focus from Refresh insights");
+
+  // Quiet-checks fold: refresh keeps focus; Enter expands in place (not body) and next Tab lands on the second fold
+  const [q1, q2] = await page.$$eval("ol.act button.quiet", els => els.map(e => e.id));
+  assert.ok(q1 && q2, "expected two quiet-check folds");
+  await page.focus("#" + q1);
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  assert.equal((await active(page)).id, q1, "refresh dropped focus from quiet-checks fold");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, q1, "Enter on quiet-checks fold dropped focus to body");
+  assert.equal(await page.evaluate(id => document.getElementById(id).tagName, q1), "LI");
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  assert.equal((await active(page)).id, q1, "refresh dropped focus from expanded quiet-checks row");
+  await page.keyboard.press("Tab");
+  assert.equal((await active(page)).id, q2, "Tab after expanding first quiet-checks fold didn't advance to second fold");
+
+  // Workspace page cancel and Diff-tab fallbacks: wp-mergeno -> wp-merge, wp-goalno -> wp-goal, wp-delno -> wp-del, wp-dmode/dreload/dretry -> wp-tab-diff
+  const RICH_MERGE = {...RICH, pucks: RICH.pucks.map(p => p.name === "working-1" ? {...p, moves: [{kind: "merge", how: "squash", target: "main"}]} : p)};
+  await page.evaluate(u => mc.update(u), tickSnap(RICH_MERGE));
+  await page.focus("#wp-merge"); await page.keyboard.press("Enter");
+  await page.focus("#wp-mergeno"); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "wp-merge", "Cancel merge didn't return focus to #wp-merge");
+  await page.focus("#wp-goal"); await page.keyboard.press("Enter");
+  await page.focus("#wp-goalno"); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "wp-goal", "Cancel goal didn't return focus to #wp-goal");
+  await page.focus("#wp-del"); await page.keyboard.press("Enter");
+  await page.evaluate(() => mc.tree({op: "info", path: "/w/working-1", dirty: 0, untracked: 0, unpushed: 0}));
+  await page.focus("#wp-delno"); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "wp-del", "Keep it didn't return focus to #wp-del");
+  await page.click("#wp-tab-diff");
+  await page.evaluate(() => mc.tree({op: "diff", req: ui.page.diff.req, path: "/w/working-1", mode: ui.page.diff.mode, error: "git error"}));
+  await page.focus("#wp-dretry"); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "wp-tab-diff", "Diff Retry while loading dropped focus to body");
+  await page.evaluate(() => mc.tree({op: "diff", req: ui.page.diff.req, path: "/w/working-1", mode: ui.page.diff.mode, base: "main", head: "abc", files: []}));
+  await page.focus("#wp-dmode-head"); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "wp-tab-diff", "Diff mode switch while loading dropped focus to body");
+  await page.evaluate(() => mc.tree({op: "diff", req: ui.page.diff.req, path: "/w/working-1", mode: ui.page.diff.mode, base: "main", head: "abc", files: []}));
+  await page.focus("#wp-dreload"); await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "wp-tab-diff", "Diff reload while loading dropped focus to body");
+  await page.click("#wp-tab-overview");
+
+  // Replaced ping never transfers focus onto the new question's option button; Enter submits nothing
+  await page.evaluate(() => mc.bell(1, false, [{id: "ping-1", ws: ["working-1"], text: "Deploy now?\n\nhttps://example.com/runbook", options: ["Yes", "No"], ts: Date.now() / 1000}]));
+  const p1Link = await page.$eval(".needs .askwhy a", el => el.id);
+  await page.focus("#" + p1Link);
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  assert.equal((await active(page)).id, p1Link, "ping explanation link lost focus on refresh");
+  const p1Opt = await page.$eval(".needs .pchips button", el => el.id);
+  await page.focus("#" + p1Opt);
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  assert.equal((await active(page)).id, p1Opt, "unchanged ping option lost focus on refresh");
+  const pingPostsBefore = (await posts(page, "answerPing")).length;
+  await page.evaluate(() => mc.bell(1, false, [{id: "ping-2", ws: ["working-1"], text: "Delete prod?", options: ["Yes", "No"], ts: Date.now() / 1000}]));
+  const p2Opt = await page.$eval(".needs .pchips button", el => el.id);
+  assert.notEqual(p2Opt, p1Opt, "replacement ping reused option id even with identical option labels");
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "replaced ping focused a new option");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "answerPing")).length, pingPostsBefore, "Enter after ping replacement submitted the replacement option");
+  // Even an adversarial 32-bit FNV-1a hash collision (ping-6067 vs ping-28407) must NOT transfer focus onto the replacement option
+  await page.evaluate(() => mc.bell(1, false, [{id: "ping-6067", ws: ["working-1"], text: "Deploy build 6067?", options: ["Yes", "No"], ts: Date.now() / 1000}]));
+  const colOpt1 = await page.$eval(".needs .pchips button", el => el.id);
+  await page.focus("#" + colOpt1);
+  await page.evaluate(() => mc.bell(1, false, [{id: "ping-28407", ws: ["working-1"], text: "Deploy build 28407?", options: ["Yes", "No"], ts: Date.now() / 1000}]));
+  const colOpt2 = await page.$eval(".needs .pchips button", el => el.id);
+  assert.equal(colOpt2, colOpt1, "expected FNV-1a collision pair to share DOM id");
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "h32-colliding replacement ping stole focus");
+  await page.evaluate(() => mc.bell(0, false, []));
+
+  // Agent answerBox options (aopt-*): refresh keeps focus, question replacement never transfers focus, Enter on workspace page and answerSheet never drops to body
+  const nextTs = () => 100 + (++tick) * 60;
+  const RICH_SAME_ASK = {...RICH, ts: nextTs(), scanned: nextTs(), pucks: RICH.pucks.map(p => p.name === "ask-me" ? {...p, why: "updated why"} : {...p, sig: p.sig + ":s"})};
+  await page.evaluate(u => { mc.update(u); mc.openPage("ask-me"); mc.asked({name: "ask-me", kind: "menu", question: "Run deploy?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}) }, RICH_SAME_ASK);
+  const a1Opt = await page.$eval(".needs .aopts button", el => el.id);
+  await page.focus("#" + a1Opt);
+  await page.evaluate(u => mc.update(u), {...RICH_SAME_ASK, ts: nextTs(), scanned: nextTs(), pucks: RICH_SAME_ASK.pucks.map(p => p.name === "ask-me" ? {...p, why: "updated why 2"} : p)});
+  assert.equal((await active(page)).id, a1Opt, "unchanged agent option lost focus on refresh");
+  const ansPostsBefore = (await posts(page, "answer")).length;
+  await page.evaluate(() => mc.asked({name: "ask-me", kind: "menu", question: "Drop database?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
+  const a2Opt = await page.$eval(".needs .aopts button", el => el.id);
+  assert.notEqual(a2Opt, a1Opt, "replacement agent question reused option id");
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "replaced agent question focused the new option");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "answer")).length, ansPostsBefore, "Enter after agent question replacement submitted the replacement option");
+  // Activating an agent option on the workspace page with a bell ping also mounted must NOT jump focus onto the ping's Dismiss button
+  await page.evaluate(() => mc.bell(1, false, [{id: "ping-side", ws: ["ask-me"], text: "Unrelated ping?", options: ["Keep", "Drop"], ts: Date.now() / 1000}]));
+  const sidePingsBefore = (await posts(page, "answerPing")).length;
+  await page.focus("#" + a2Opt);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement !== document.body && !!document.activeElement.closest("#main")), true, "Enter on page agent option dropped focus to body when disabled");
+  assert.equal(await page.evaluate(() => document.activeElement.id.startsWith("ap-")), false, "Enter on agent option jumped focus into the unrelated bell ping box");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "answerPing")).length, sidePingsBefore, "second Enter after agent option dismissed the unrelated bell ping");
+  await page.evaluate(() => { mc.bell(0, false, []); delete ui.ask["ask-me"]; closePage(); toView("overview") });
+  // Activating an agent option in answerSheet (single waiting agent) disables it and falls back to #ahead so Escape still works
+  const SINGLE_WAIT = {ts: nextTs(), scanned: nextTs(), pucks: [RICH.pucks.find(p => p.name === "ask-me")]};
+  await page.evaluate(u => { mc.update(u); openAnswer("ask-me"); mc.asked({name: "ask-me", kind: "menu", question: "Ship it?", options: [{key: "1", label: "Ship"}, {key: "2", label: "Wait"}]}) }, SINGLE_WAIT);
+  const shOpt = await page.$eval(".sheet .aopts button", el => el.id);
+  await page.focus("#" + shOpt);
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "ahead", "Enter on answerSheet option dropped focus to body instead of #ahead");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$(".sheet"), null, "Escape after answerSheet option Enter didn't close the sheet");
+  await page.evaluate(u => { delete ui.ask["ask-me"]; delete ui.acting["ask-me"]; mc.update(u) }, tickSnap(RICH));
+
+  // Full send detail & fleet incident IDs follow the incident, not its positional rank
+  await page.evaluate(() => toView("fullsend"));
+  const fsOffBefore = await page.$eval("#fslog-b .fsoff button", el => el.id);
+  await page.focus("#" + fsOffBefore);
+  const RICH_FS_MORE = {...RICH, pucks: [...RICH.pucks, richPuck("fs-0", "Urgent fs", "working", {
+    full_send: true, full_send_since: 1700000000,
+    activity: [
+      {ts: nowSec - 500, kind: "dispatch", summary: "Started codex (codex via codex)", agent: "codex"},
+      {ts: nowSec - 400, kind: "dispatch", summary: "Started claude (claude via claude)", agent: "claude"},
+    ],
+  })]};
+  await page.evaluate(u => mc.update(u), tickSnap(RICH_FS_MORE));
+  assert.equal((await active(page)).id, fsOffBefore, "prepending a higher-rank Full send incident jumped focus to another card");
+  await page.evaluate(() => fsSelect("fs-1"));
+  await probeAll("Full send detail", RICH_FS_MORE);
+  // Full send detail swimlane pin keeps focus even when fsPanelSig rebuilds #fslog-b
+  const fsPin = await page.$eval("#fslog-b button.fspin", el => el.id);
+  assert.ok(fsPin.startsWith("fst-off-"), `expected fst-off- id, got ${fsPin}`);
+  await page.focus("#" + fsPin);
+  await page.evaluate(u => mc.update(u), tickSnap({...RICH_FS_MORE, pucks: RICH_FS_MORE.pucks.map(p => p.name === "fs-1" ? {...p, full_send_status: "Updated status"} : p)}));
+  assert.equal((await active(page)).id, fsPin, "Full send detail swimlane pin lost focus on rebuild");
+  // Non-modal #fs-conf-pop open while focus is outside it must NOT cause refreshes to drop focus
+  await page.click("#fs-conf-info");
+  await page.waitForSelector("#fs-conf-pop");
+  await page.focus("#fs-pret");
+  await page.evaluate(u => mc.update(u), tickSnap({...RICH_FS_MORE, pucks: RICH_FS_MORE.pucks.map(p => p.name === "fs-1" ? {...p, full_send_status: "Status while pop open"} : p)}));
+  assert.equal((await active(page)).id, "fs-pret", "refresh dropped focus while non-modal #fs-conf-pop was open outside it");
+  await page.evaluate(() => fsConfPopClose());
+  // Full send detail: pressing Enter on a disabled agent option falls back to #fs-pret (never body)
+  await page.evaluate(() => { delete ui.ask["fs-1"]; render(); mc.asked({name: "fs-1", kind: "menu", question: "Approve deploy?", options: [{key: "1", label: "Approve"}, {key: "2", label: "Stop"}]}) });
+  const fsAnsOpt = await page.$eval("#fslog-b .aopts button", el => el.id);
+  await page.focus("#" + fsAnsOpt);
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "fs-pret", "Enter on Full send detail agent option dropped focus to body");
+  await page.evaluate(() => { delete ui.ask["fs-1"]; delete ui.acting["fs-1"] });
+
+  // List Done Show/Hide vanishing falls back to the last List row (not top row/chips); multi-host twin fallback stays on the same host and never jumps when a host disappears
+  await page.evaluate(() => toView("list"));
+  await page.focus("#lm-done");
+  const RICH_NO_DONE = {...RICH, pucks: RICH.pucks.filter(p => p.state !== "done")};
+  await page.evaluate(u => mc.update(u), tickSnap(RICH_NO_DONE));
+  assert.equal(await page.evaluate(() => { const rows = [...document.querySelectorAll("#main article.lrow")]; return rows.length > 0 && document.activeElement === rows.at(-1) }), true, "vanishing #lm-done didn't fall back to the last List row");
+  // Overview <-> List view switch via paletteAction preserves the j/k workspace ring
+  await page.evaluate(u => { mc.update(u); toView("overview") }, tickSnap(RICH));
+  await page.evaluate(() => ringBack("working-1"));
+  assert.equal((await active(page)).name, "working-1");
+  await page.evaluate(() => mc.paletteAction("view", "list"));
+  assert.equal((await active(page)).name, "working-1", "Overview -> List via paletteAction lost the j/k ring");
+  // One-way self-removing controls on Enter: hub-*, ov-crumb, qn-aside, qn-parked, ag-clear, none-clear
+  const STACK_SNAP = {...RICH, ts: nextTs(), scanned: nextTs(), pucks: [
+    ...RICH.pucks,
+    richPuck("stack-a", "Stack A", "working"),
+    richPuck("stack-b", "Stack B", "working"),
+    richPuck("stack-c", "Stack C", "working"),
+  ]};
+  await page.evaluate(u => { mc.update(u); toView("overview") }, STACK_SNAP);
+  const hubId = await page.$eval("#main .fan .hub", el => el.id);
+  await page.focus("#" + hubId);
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "ov-crumb", "Enter on stack hub didn't hand focus to #ov-crumb");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, hubId, "Enter on #ov-crumb didn't return focus to the stack hub just left");
+  // A passive background refresh dissolving a stack must NOT jump focus onto an unrelated workspace or pop its hover card
+  await page.focus("#" + hubId);
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body && !document.getElementById("hcard")), true, "dissolving a stack on refresh jumped focus to an unrelated workspace or opened a hover card");
+  await page.evaluate(u => mc.update(u), STACK_SNAP);
+  await page.fill("#q", "parked");
+  await page.focus("#qn-parked");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement !== document.body && !!document.activeElement.closest("#main")), true, "Enter on #qn-parked dropped focus to body");
+  await page.evaluate(() => { ui.showParked = false; ui.q = "zzz-nomatch"; ui.listOnly = "needs"; toView("list") });
+  await page.evaluate(() => { ui.q = "working"; renderMain() });
+  await page.focus("#qn-aside");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement !== document.body && !!document.activeElement.closest("#main")), true, "Enter on #qn-aside dropped focus to body");
+  await page.evaluate(() => { ui.only = "agents"; ui.q = "zzz-nomatch"; render() });
+  await page.focus("#ag-clear");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement !== document.body && !!document.activeElement.closest("#main")), true, "Enter on #ag-clear dropped focus to body");
+  await page.evaluate(() => { ui.only = null; ui.q = ""; mc.paths(["/w/nonexistent"], []) });
+  await page.focus("#none-clear");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement !== document.body && !!document.activeElement.closest("#main")), true, "Enter on #none-clear dropped focus to body");
+  // When every workspace is in Full send and a filter hides them all, Enter on #none-clear hands focus to #none-fs
+  const ALL_FS_SNAP = {...RICH, ts: nextTs(), scanned: nextTs(), pucks: [RICH.pucks.find(p => p.name === "fs-1")]};
+  await page.evaluate(u => { mc.update(u); mc.paths(["/w/nonexistent"], []) }, ALL_FS_SNAP);
+  await page.focus("#none-clear");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "none-fs", "Enter on #none-clear with all workspaces in Full send didn't hand focus to #none-fs");
+  await page.evaluate(u => { ui.showParked = false; mc.update(u); toView("list") }, tickSnap(RICH));
+  const TWIN_SNAP = {
+    ts: nextTs(), scanned: nextTs(),
+    pucks: [
+      richPuck("twin", "Twin A", "needs", {host: "host-a", _runHost: "host-a", path: "/a/twin",
+        agent: {state: "waiting", type: "claude", last: "Long question\n" + "a".repeat(150), since: 1700000000000, idle_h: 0.1}}),
+      richPuck("twin", "Twin B", "needs", {host: "host-b", _runHost: "host-b", path: "/b/twin",
+        agent: {state: "waiting", type: "claude", last: "Long question\n" + "b".repeat(150), since: 1700000000000, idle_h: 0.2}}),
+    ],
+  };
+  await page.evaluate(u => mc.update(u), TWIN_SNAP);
+  const twinBBtn = await page.$eval("article.lrow[data-name='twin'][data-host='host-b'] button.lbtn", el => el.id);
+  await page.focus("#" + twinBBtn);
+  const TWIN_B_WORK = {...TWIN_SNAP, ts: nextTs(), pucks: TWIN_SNAP.pucks.map(p => p._runHost === "host-b" ? {...p, state: "working", agent: {...p.agent, state: "working", last: "ok"}} : p)};
+  await page.evaluate(u => mc.update(u), TWIN_B_WORK);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.host), "host-b", "List twin fallback jumped from host-b to host-a");
+  // Consecutive refreshes on the now-focused host-b row must keep focus on host-b (not jump to host-a via name-only ringBack)
+  await page.evaluate(u => mc.update(u), {...TWIN_B_WORK, ts: nextTs(), pucks: TWIN_B_WORK.pucks.map(p => ({...p, sig: p.sig + ":2", why: "tick 2"}))});
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.host), "host-b", "second refresh on List twin row jumped from host-b to host-a");
+  await page.evaluate(u => mc.update(u), {...TWIN_B_WORK, ts: nextTs(), pucks: TWIN_B_WORK.pucks.map(p => ({...p, sig: p.sig + ":3", why: "tick 3"}))});
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.host), "host-b", "third refresh on List twin row jumped from host-b to host-a");
+  // When host-b disappears completely, focus must NOT jump onto host-a's twin
+  await page.evaluate(u => mc.update(u), {...TWIN_B_WORK, ts: nextTs(), pucks: TWIN_B_WORK.pucks.filter(p => p._runHost !== "host-b")});
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "disappearing host-b transferred focus onto host-a's twin");
+  // Upgrading a unique single-host workspace to multi-host (_runHost unset -> set) keeps the j/k ring
+  const SINGLE_HOST = {ts: nextTs(), scanned: nextTs(), pucks: [richPuck("solo", "Solo", "working", {host: "", _runHost: ""})]};
+  await page.evaluate(u => { mc.update(u); ringBack("solo") }, SINGLE_HOST);
+  assert.equal((await active(page)).name, "solo");
+  await page.evaluate(u => mc.update(u), {ts: nextTs(), scanned: nextTs(), pucks: [richPuck("solo", "Solo", "working", {host: "host-a", _runHost: "host-a"})]});
+  assert.equal((await active(page)).name, "solo", "adding _runHost on a unique workspace lost the j/k ring");
+  // Two repos on one host sharing a workspace name: when the ringed workspace disappears, focus goes to body, never to the other repo's workspace
+  const SAME_HOST_REPOS = {ts: nextTs(), scanned: nextTs(), pucks: [
+    richPuck("same", "Repo A", "working", {host: "", _runHost: "", path: "/repo-a/same", repo: "repo-a"}),
+    richPuck("same", "Repo B", "working", {host: "", _runHost: "", path: "/repo-b/same", repo: "repo-b"}),
+  ]};
+  await page.evaluate(u => { mc.update(u); [...document.querySelectorAll("#main article.lrow[data-name='same']")][1].focus() }, SAME_HOST_REPOS);
+  assert.equal(await page.evaluate(() => document.activeElement._key?.includes("/repo-b/same")), true);
+  await page.evaluate(u => mc.update(u), {ts: nextTs(), scanned: nextTs(), pucks: [SAME_HOST_REPOS.pucks[0]]});
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "disappearing repo-b workspace transferred focus onto repo-a's same-named workspace");
+  await page.click("#bar .seg button:has-text('Overview')");
+  await page.evaluate(u => mc.update(u), {...TWIN_SNAP, ts: nextTs()});
+  const twinBFq = await page.$$eval("article.acard[data-name='twin'] button.fullq", els => els[1].id);
+  await page.focus("#" + twinBFq);
+  await page.evaluate(u => mc.update(u), {...TWIN_B_WORK, ts: nextTs()});
+  assert.equal(await page.evaluate(() => document.activeElement.closest("article.acard")?._cardKey?.includes("host-b")), true, "Overview card twin fallback jumped from host-b to host-a");
+
+  // #bar (bar-desk, bar-dq, bar-chat), #dock (dk-open, dk-rm), #park (pk-*, pk-more), and #foot (rescan-btn) sync & deferred keysAway guards
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  // #bar: deskSig & tailSig rebuilds keep focus, and keysAway board -> page -> board never leaks stale deferred focus
+  await page.evaluate(() => mc.decisions({desk: {nextRound: "14:00", budgetLeft: 2, budgetTotal: 3}, round: {slot: "14:00"}, pings: [{id: "d1", key: "k1", tier: "banner", bannerWaiting: true, bannerShortReason: "Urgent", ws: "ask-me", text: "Need you"}], approvals: []}));
+  await page.focus("#bar-desk");
+  await page.evaluate(() => mc.decisions({desk: {nextRound: "14:00", budgetLeft: 1, budgetTotal: 3}, round: {slot: "14:00"}, pings: [{id: "d1", key: "k1", tier: "banner", bannerWaiting: true, bannerShortReason: "Still urgent", ws: "ask-me", text: "Need you"}], approvals: []}));
+  assert.equal((await active(page)).id, "bar-desk", "deskSig rebuild dropped focus from #bar-desk");
+  await page.focus("#bar-chat");
+  await page.evaluate(() => mc.chat(false, 2));
+  assert.equal((await active(page)).id, "bar-chat", "tailSig rebuild dropped focus from #bar-chat");
+  await page.evaluate(() => { keysLeft(); mc.chat(false, 3); mc.openPage("working-1"); closePage(); dispatchEvent(new Event("focus")) });
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "board -> page -> board leaked deferred #bar focusLater");
+  await page.evaluate(() => { mc.decisions({pings: [], approvals: []}); mc.chat(false, 0) });
+
+  // #dock: dockSig rebuild keeps focus; Enter on Remove from chat moves to remaining dock item; keysAway board -> page -> board never leaks
+  await page.evaluate(() => { ui.dock = [{key: "ask-me", item: puckOf("ask-me")}, {key: "merge-me", item: puckOf("merge-me")}]; dockSync() });
+  const dkOpen = await page.$eval("#dock button.dopen", el => el.id);
+  await page.focus("#" + dkOpen);
+  await page.evaluate(u => mc.update(u), tickSnap({...RICH, pucks: RICH.pucks.map(p => p.name === "ask-me" ? {...p, mr: {...p.mr, iid: 400, ref: "#400"}} : p)}));
+  assert.equal((await active(page)).id, dkOpen, "dockSig rebuild dropped focus from #dock item");
+  const dkRm = await page.$eval("#dock button.dx", el => el.id);
+  await page.focus("#" + dkRm);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => !!document.activeElement.closest("#dock") && document.activeElement !== document.body), true, "Enter on dock Remove dropped focus to body while another item remained");
+  const dkRem = (await active(page)).id;
+  await page.evaluate(u => { keysLeft(); mc.update(u); mc.openPage("working-1"); closePage(); dispatchEvent(new Event("focus")) }, tickSnap({...RICH, pucks: RICH.pucks.map(p => p.name === "merge-me" ? {...p, mr: {...p.mr, iid: 430, ref: "#430"}} : p)}));
+  assert.notEqual((await active(page)).id, dkRem, "board -> page -> board leaked deferred #dock focusLater");
+  // Removing the LAST dock item hands focus to a surviving chrome control (#bar-chat on board, #pb-basement on workspace page), never body
+  const dkLastRm = await page.$eval("#dock button.dx", el => el.id);
+  await page.focus("#" + dkLastRm);
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "bar-chat", "Enter on last dock Remove dropped focus to body");
+  await page.evaluate(() => { ui.dock = [{key: "ask-me", item: puckOf("ask-me")}]; dockSync(); mc.openPage("working-1") });
+  const dkPageRm = await page.$eval("#dock button.dx", el => el.id);
+  await page.focus("#" + dkPageRm);
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "pb-basement", "Enter on last dock Remove on workspace page dropped focus to body");
+  await page.evaluate(() => { closePage(); ui.dock = []; dockSync() });
+
+  // #park: parkSig rebuild keeps focus; Enter on #pk-more hands focus to #parked-btn; keysAway board -> page -> board never leaks
+  const MANY_PARKED = {...RICH, ts: nextTs(), scanned: nextTs(), pucks: [
+    ...RICH.pucks,
+    ...Array.from({length: 14}, (_, i) => richPuck(`parked-extra-${i}`, `Parked ${i}`, "quiet", {mr: null, hidden: true, goal: `P${i} (parked)`, agent: {state: "idle", type: "", last: "", idle_h: 10}})),
+  ]};
+  await page.evaluate(u => mc.update(u), MANY_PARKED);
+  const pkBtn = await page.$eval("#park button.dslot.full", el => el.id);
+  await page.focus("#" + pkBtn);
+  await page.evaluate(u => mc.update(u), {...MANY_PARKED, ts: nextTs(), pucks: MANY_PARKED.pucks.map(p => p.name === "parked-1" ? {...p, action: "changed park action"} : p)});
+  assert.equal((await active(page)).id, pkBtn, "parkSig rebuild dropped focus from #park item");
+  await page.evaluate(u => { keysLeft(); mc.update(u); mc.openPage("working-1"); closePage(); dispatchEvent(new Event("focus")) }, {...MANY_PARKED, ts: nextTs(), pucks: MANY_PARKED.pucks.map(p => p.name === "parked-1" ? {...p, action: "changed park action 2"} : p)});
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "board -> page -> board leaked deferred #park focusLater");
+  await page.focus("#pk-more");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "parked-btn", "Enter on #pk-more didn't hand focus to #parked-btn");
+  await page.evaluate(() => { ui.showParked = false; render() });
+  // Hiding #park on a view switch (without toggling showParked) must NOT spuriously focus #parked-btn
+  await page.focus("#pk-more");
+  await page.evaluate(() => toView("loft"));
+  assert.notEqual((await active(page)).id, "parked-btn", "switching to Loft from #pk-more spuriously focused #parked-btn");
+  // On a workspace page, Enter on #pk-more hands focus to a control that exists on the page (#pb-basement), never body
+  await page.evaluate(() => { toView("overview"); mc.openPage("working-1") });
+  await page.focus("#pk-more");
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "pb-basement", "Enter on #pk-more on workspace page dropped focus to body");
+  await page.evaluate(() => { ui.showParked = false; closePage(); toView("overview") });
+
+  // Footer rescan disables itself on Enter -> hands focus to another footer control (never body)
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  await page.focus("#rescan-btn");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => !!document.activeElement.closest("#foot") && document.activeElement !== document.body), true, "Enter on Refresh now dropped focus to body");
+  await page.evaluate(() => { ui.rescan = false; footer() });
+
+  // keysAway screen-change guards: page -> page and board -> page -> board never leak deferred #main or #foot focusLater
+  await page.evaluate(() => mc.openPage("working-1"));
+  await page.focus("#wp-viewlog");
+  await page.evaluate(u => { keysLeft(); mc.update(u); mc.openPage("ask-me"); dispatchEvent(new Event("focus")) }, tickSnap(RICH));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "page -> page leaked deferred #main focusLater");
+  await page.evaluate(() => { closePage(); toView("list") });
+  await page.focus("#lm-done");
+  await page.evaluate(u => { keysLeft(); mc.update(u); mc.openPage("working-1"); closePage(); dispatchEvent(new Event("focus")) }, tickSnap(RICH));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "board -> page -> board leaked deferred #main focusLater");
+  await page.focus("#parked-btn");
+  await page.evaluate(u => { keysLeft(); mc.update(u); mc.openPage("working-1"); closePage(); dispatchEvent(new Event("focus")) }, tickSnap(RICH));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "board -> page -> board leaked deferred #foot focusLater");
+});
+
 test("the Decision Queue and an answer sheet never refocus themselves on a refresh while the keys are in the composer; they get them back with the keys", async page => {
   const inQ = () => page.evaluate(() => !!document.activeElement.closest("#dq"));
   await page.evaluate(() => mc.queue()); assert.ok(await inQ(), "the queue didn't take the focus");
