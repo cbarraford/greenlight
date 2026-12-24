@@ -688,17 +688,27 @@ def main():
             return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
         d = Path.home() / ".config/systemd/user"
         d.mkdir(parents=True, exist_ok=True)
+        units = ("greenlight-auto.service", "greenlight-auto.timer")
+        prev = {u: (d / u).read_text() if (d / u).exists() else None for u in units}
         (d / "greenlight-auto.service").write_text(
             UNIT.format(exe=_sd_quote(sys.executable), path=_sd_quote(update.stable_script("auto.py", __file__)),
                         env_path=_sd_quote(f"PATH={os.environ.get('PATH', '')}"))
         )
         (d / "greenlight-auto.timer").write_text(TIMER)
+        reloaded = False
         try:
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+            reloaded = True
             subprocess.run(["systemctl", "--user", "enable", "--now", "greenlight-auto.timer"], check=True)
         except (OSError, subprocess.CalledProcessError):  # a container, or WSL without systemd
-            for unit in ("greenlight-auto.timer", "greenlight-auto.service"):
-                (d / unit).unlink(missing_ok=True)
+            for unit, old in prev.items():
+                if old is None:
+                    (d / unit).unlink(missing_ok=True)
+                else:
+                    (d / unit).write_text(old)
+            if reloaded:
+                with contextlib.suppress(OSError):
+                    subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
             sys.exit("The timer needs systemd's user services, and `systemctl --user` doesn't work here. Turn systemd on (WSL: "
                      "systemd=true under [boot] in /etc/wsl.conf), or have cron run `auto.py tick` every minute.")
         print("greenlight-auto.timer enabled")

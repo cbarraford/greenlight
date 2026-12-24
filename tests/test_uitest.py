@@ -1118,7 +1118,9 @@ def verify_add_repository(ui: uitest.UITestSession) -> None:
     repo = ui.root / "repos" / "first-repo"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     registered = ui.home / "repos.json"
+    projects_file = ui.home / "app-support" / "projects.json"
     before = json.loads(registered.read_text())
+    before_projects = projects_file.read_text()
 
     def submit(text: str) -> None:
         press(ui, "find@settings")
@@ -1127,18 +1129,25 @@ def verify_add_repository(ui: uitest.UITestSession) -> None:
         time.sleep(0.5)
         press(ui, *[f"key:{c}@settings" for c in text], "key:return@settings")
 
-    submit("first-repo")
-    time.sleep(1.5)
-    assert ui.action("settingsFit")["fields"] == 2, "a bare name closed the form"
-    assert json.loads(registered.read_text()) == before
-    submit(str(repo))
-    deadline = time.time() + 20
-    while str(repo.resolve()) not in (now := json.loads(registered.read_text())) and time.time() < deadline:
-        time.sleep(0.3)
-    assert set(now) == {*before, str(repo.resolve())}, now
-    projects = json.loads((ui.home / "app-support" / "projects.json").read_text())
-    assert projects[0]["repos"] == ["first-repo"], projects
-    registered.write_text(json.dumps(before))
+    try:
+        submit("first-repo")
+        time.sleep(1.5)
+        assert ui.action("settingsFit")["fields"] == 2, "a bare name closed the form"
+        assert json.loads(registered.read_text()) == before
+        submit(str(repo))
+        deadline = time.time() + 20
+        now, projects = [], []
+        while time.time() < deadline:
+            now = json.loads(registered.read_text())
+            projects = json.loads(projects_file.read_text())
+            if str(repo.resolve()) in now and projects and projects[0].get("repos") == ["first-repo"]:
+                break
+            time.sleep(0.3)
+        assert set(now) == {*before, str(repo.resolve())}, now
+        assert projects[0]["repos"] == ["first-repo"], projects
+    finally:
+        registered.write_text(json.dumps(before))
+        projects_file.write_text(before_projects)
 
 
 def verify_repo_config_typing(ui: uitest.UITestSession, shot_dir: Path) -> None:

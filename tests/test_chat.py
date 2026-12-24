@@ -5267,6 +5267,8 @@ def test_both_failures_are_named_when_the_fallback_fails_too(gl_home, monkeypatc
     request = SimpleNamespace(reservation=None)
     both = chat._run_chat_candidates([("claude", "opus", None), ("codex", None, None)], False, request)
     assert both.err == "claude: Not logged in · Please run /login\n\ncodex: Not logged in. Run codex login"
+    reversed_both = chat._run_chat_candidates([("codex", None, None), ("claude", "opus", None)], False, request)
+    assert reversed_both.norm.pending_done["text"] == "codex: Not logged in. Run codex login\n\nclaude: Not logged in · Please run /login"
     alone = chat._run_chat_candidates([("claude", "opus", None)], False, request)
     assert alone.norm.pending_done["text"] == "Not logged in · Please run /login"
 

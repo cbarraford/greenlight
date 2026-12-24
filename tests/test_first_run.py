@@ -1,4 +1,5 @@
 """What a new install says when the machine isn't ready: an old python3, an old gh."""
+import ast
 import json
 import subprocess
 import sys
@@ -18,12 +19,43 @@ def test_too_old_names_the_version_and_the_fix():
     assert "3.12 or later" in why and "3.9.6" in why and "brew install python" in why
 
 
-@pytest.mark.parametrize("script", ["greenlight.py", "dash.py"])
+@pytest.mark.parametrize("script", ["greenlight.py", "dash.py", "auto.py", "chat.py"])
 def test_an_old_python_gets_one_line_not_a_traceback(script):
-    code = f"import sys; sys.version_info = (3, 9, 6); sys.argv = ['/x/{script}']; sys.path.insert(0, {str(SCRIPTS)!r}); import _gl"
+    for check_path in (SCRIPTS / "_gl" / "__init__.py", SCRIPTS / script):
+        ast.parse(check_path.read_text(encoding="utf-8"), filename=str(check_path), feature_version=(3, 9))
+    path = SCRIPTS / script
+    code = (
+        "import runpy, sys; "
+        f"sys.version_info = (3, 9, 6); sys.argv = [{str(path)!r}]; "
+        f"runpy.run_path({str(path)!r}, run_name='__main__')"
+    )
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert p.returncode == 1 and "Traceback" not in p.stderr and "needs Python 3.12" in p.stderr
     assert (json.loads(p.stdout)["error"] in p.stderr) if script == "dash.py" else p.stdout == ""
+
+
+def test_scan_clock_id_uses_absolute_sysctl_path_when_proc_boot_id_is_absent(monkeypatch):
+    import greenlight
+
+    real_read_text = greenlight.Path.read_text
+
+    def fake_read_text(self, *args, **kwargs):
+        if str(self) == "/proc/sys/kernel/random/boot_id":
+            raise FileNotFoundError(str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(cmd)
+        return SimpleNamespace(stdout="{ sec = 1700000000, usec = 0 }\n")
+
+    monkeypatch.setattr(greenlight, "_SCAN_CLOCK_ID", None)
+    monkeypatch.setattr(greenlight.Path, "read_text", fake_read_text)
+    monkeypatch.setattr(greenlight.subprocess, "run", fake_run)
+    cid = greenlight.scan_clock_id()
+    assert seen == [["/usr/sbin/sysctl", "-n", "kern.boottime"]]
+    assert cid == "{ sec = 1700000000, usec = 0 }"
 
 
 def test_open_prs_are_listed_by_a_gh_without_closing_issues():

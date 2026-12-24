@@ -1379,6 +1379,14 @@ test("connecting: after 15s with no update it says so, and Retry says hello to t
   await page.evaluate(() => window.mc.update({error: "Greenlight needs Python 3.12 or later"}));
   await page.clock.fastForward(15000);
   assert.match(await page.textContent("#main"), /Couldn’t load your workspaces.*needs Python 3\.12/, "the host's own reason is shown");
+  // a late error arriving after the 15s timeout replaces the generic timeout screen and keeps focus
+  await page.click("#retry");
+  await page.clock.fastForward(15000);
+  assert.match(await page.textContent("#main"), /Workspace update timed out/);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "retry");
+  await page.evaluate(() => window.mc.update({error: "Can’t reach devbox over ssh."}));
+  assert.match(await page.textContent("#main"), /Couldn’t load your workspaces.*Can’t reach devbox over ssh/, "a late error updates the failed screen");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "retry", "rerendering on a late error keeps focus on Retry");
 });
 
 test("the bar offers Overview and List; a stored view that's gone (the old CI or tasks view) opens on Overview", async page => {

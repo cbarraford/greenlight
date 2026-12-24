@@ -65,8 +65,7 @@ extension App {
             if canShowDash(for: from) {
                 waitingDash.remove(id); readyDash.insert(id)
                 pushPaths(to: from)
-                if let js = dashSnapJSON { from.dashboardJS.update(js) }
-                else if let snap = dashSnapObj { from.dashboardJS.update(snap) }
+                dashStream.replayInitialBoard(to: from)
             } else {
                 readyDash.remove(id); waitingDash.insert(id)
                 if treesProc == nil { pushTrees() }

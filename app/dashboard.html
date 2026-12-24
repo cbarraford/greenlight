@@ -9629,7 +9629,17 @@ function boardSignature(snap){
     : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
 }
 function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
-  if (snap && snap.error && !ui.snap) CONN.why = String(snap.error);
+  if (snap && snap.error && !ui.snap) {
+    const why = String(snap.error);
+    if (CONN.why !== why) {
+      CONN.why = why;
+      if (CONN.failed) {
+        const activeId = document.activeElement && document.activeElement.closest("#main") ? document.activeElement.id : "";
+        renderMain();
+        if (activeId) document.getElementById(activeId)?.focus();
+      }
+    }
+  }
   if (!snap || snap.error) return;
   beforeEdit.clear();
   clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;

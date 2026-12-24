@@ -278,9 +278,21 @@ extension SettingsView {
         var list = rs.projs; edit(&list)
         if actions.saveProjects(list) { rs.projs = list; rs.projNote = "" } else { rs.projNote = "Couldn't save the projects." }
     }
+    /// Pure project-list update assigning `repo` to `to` (`""` unassigns from all projects),
+    /// returning `nil` if `to` is non-empty and no longer exists (preserving existing assignments).
+    static func assigningProject(_ repo: String, to: String, in projects: [[String: Any]]) -> [[String: Any]]? {
+        guard to.isEmpty || projects.contains(where: { ($0["id"] as? String ?? "") == to }) else { return nil }
+        return projects.map { p in
+            var copy = p
+            let repos = (p["repos"] as? [String] ?? []).filter { $0 != repo }
+            copy["repos"] = repos + ((p["id"] as? String ?? "") == to ? [repo] : [])
+            return copy
+        }
+    }
     /// A repo in one project (to: "" takes it out of every project).
     func setProject(_ r: String, _ to: String) {  // ponytail: a repo the Basement put in two projects ends up in one
-        commitProjects { l in for j in l.indices { l[j]["repos"] = pstrings(l[j], "repos").filter { $0 != r } + (pid(l[j]) == to ? [r] : []) } }
+        guard let next = Self.assigningProject(r, to: to, in: rs.projs) else { return }
+        commitProjects { $0 = next }
     }
     @discardableResult func addProject() -> String {
         let id = "p" + String(UUID().uuidString.lowercased().filter { $0.isLetter || $0.isNumber }.prefix(12))
@@ -407,7 +419,45 @@ extension SettingsView {
         rs.adding = false; rs.pick(p[0]); c.settingsRepo = ""
     }
 
+    enum AddRepoPlan: Equatable {
+        case failed(String)
+        case apply(assign: [String], pick: String, note: String?)
+    }
+
     private var hasDraftProject: Bool { !rs.draftProj.isEmpty && rs.projs.contains { pid($0) == rs.draftProj } }
+    private var trimmedDraftRepo: String { rs.draftRepo.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Computes which repositories to assign, select, or report from an `import-apply` response.
+    /// Already-registered repos inside a parent folder keep their existing project; only newly added repos,
+    /// unassigned repos, or a single explicitly targeted repo (matched by host-resolved path) are assigned.
+    static func resolveAddRepo(response j: [String: Any], typedPath path: String, hasProject: (String) -> Bool) -> AddRepoPlan {
+        let validName: (String) -> Bool = { $0.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil }
+        var seen = Set<String>()
+        let strList: (String) -> [String] = { (j[$0] as? [String]) ?? [] }
+        let added = strList("repos").map { ($0 as NSString).lastPathComponent }.filter { validName($0) && seen.insert($0).inserted }
+        let existingPairs: [(full: String, name: String)] = strList("existing").compactMap { full in
+            let name = (full as NSString).lastPathComponent
+            return validName(name) && seen.insert(name).inserted ? (full, name) : nil
+        }
+        let invalid = strList("invalid_repos").map { ($0 as NSString).lastPathComponent }
+        let folderErr = ((j["sources"] as? [String: Any])?["folder"] as? [String: Any])?["error"] as? String
+        guard let first = added.first ?? existingPairs.first?.name else {
+            let err = !invalid.isEmpty ? "Greenlight needs a folder name of letters, digits and ._- only."
+                : (folderErr.flatMap { $0.isEmpty ? nil : $0 } ?? "There’s no git repository at \(path).")
+            return .failed(err)
+        }
+        let resolvedRoots = Set(strList("resolved_paths").map { ($0 as NSString).standardizingPath })
+        let isDirect: (String) -> Bool = { full in
+            let normFull = (full as NSString).standardizingPath
+            if !resolvedRoots.isEmpty { return resolvedRoots.contains(normFull) }
+            return path.hasPrefix("/") && normFull == (path as NSString).standardizingPath
+        }
+        let assignExisting = existingPairs.compactMap { pair -> String? in
+            (!hasProject(pair.name) || (added.isEmpty && existingPairs.count == 1 && isDirect(pair.full))) ? pair.name : nil
+        }
+        let note = invalid.isEmpty ? nil : "Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."
+        return .apply(assign: added + assignExisting, pick: first, note: note)
+    }
 
     @ViewBuilder var addRepoForm: some View {
         box("Add a repository") {
@@ -425,33 +475,43 @@ extension SettingsView {
                 }
                 Button("New project…") { rs.draftProj = addProject(); rs.proj = rs.draftProj }.fixedSize()
             }
-        }
+        }.disabled(rs.busy)
         if !rs.projNote.isEmpty { note(rs.projNote) }
         HStack {
             Spacer()
-            Button("Cancel") { rs.adding = false }
+            Button("Cancel") { rs.adding = false }.disabled(rs.busy)
             Button("Add repository", action: addRepo).keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
-                .disabled(rs.draftRepo.trimmingCharacters(in: .whitespaces).isEmpty || !hasDraftProject)
+                .disabled(rs.busy || trimmedDraftRepo.isEmpty || !hasDraftProject)
         }
     }
     /// A folder is registered (repos.json, as `greenlight.py repos add` does), or no scan would ever look in it.
     func addRepo() {
-        let path = rs.draftRepo.trimmingCharacters(in: .whitespaces)
+        guard !rs.busy else { return }
+        let path = trimmedDraftRepo
         guard path.hasPrefix("/") || path.hasPrefix("~") else { rs.projNote = "Give the folder’s full path, starting with / or ~."; return }
         guard hasDraftProject else { rs.projNote = "Pick a project for it."; return }
         let proj = rs.draftProj
         let body = (try? JSONSerialization.data(withJSONObject: ["from": ["folder"], "paths": [path]])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         rs.projNote = ""
-        rs.call("import-apply", "-", body, report: { rs.projNote = $0 }) { j in
-            let names = pstrings(j, "repos").map { ($0 as NSString).lastPathComponent }.filter { $0.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil }
-            guard let first = names.first else {
-                rs.projNote = pstrings(j, "repos").isEmpty ? "There’s no git repository at \(path)." : "Greenlight needs a folder name of letters, digits and ._- only."
+        let stillCurrent: () -> Bool = { rs.adding && trimmedDraftRepo == path && rs.draftProj == proj }
+        rs.call("import-apply", "-", body, report: { if stillCurrent() { rs.projNote = $0 } }) { j in
+            switch Self.resolveAddRepo(response: j, typedPath: path, hasProject: { projectOf($0) != nil }) {
+            case let .failed(err):
+                if stillCurrent() { rs.projNote = err }
                 return
+            case let .apply(assign, first, note):
+                let projExists = rs.projs.contains(where: { pid($0) == proj })
+                if projExists {
+                    for n in assign { setProject(n, proj) }
+                }
+                if stillCurrent() {
+                    let dropped = !assign.isEmpty && !projExists ? "That project no longer exists; the repository was added without a project." : nil
+                    if let msg = [note, dropped].compactMap({ $0 }).joined(separator: " ") as String?, !msg.isEmpty { rs.projNote = msg }
+                    rs.adding = false; rs.rtab = "stages"; rs.pick(first)
+                }
+                actions.refreshTrees()
+                actions.rescan()
             }
-            for n in names { setProject(n, proj) }
-            rs.adding = false; rs.rtab = "stages"; rs.pick(first)
-            actions.refreshTrees()
-            actions.rescan()
         }
     }
 
@@ -906,6 +966,7 @@ extension SettingsView {
             let apps = errs.filter { $0.0 != "folder" }.map { k, e in "\(k) (\(e.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? e))" }.sorted()
             if !apps.isEmpty { note("Couldn't read " + apps.joined(separator: ", ") + ". The rest still imports.") }
             if let f = errs.first(where: { $0.0 == "folder" }) { note((f.1.contains("; ") ? "Skipped folders: " : "Skipped a folder: ") + f.1 + ".") }
+            if let skipped = RulesStore.skippedRepoNamesNote(p) { note(skipped) }
         }
         if !rs.importDone.isEmpty { note(rs.importDone) }
         if !rs.status.isEmpty { note(rs.status) }

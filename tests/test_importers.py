@@ -273,3 +273,43 @@ def test_doctor_flags_a_deprecated_driver(home, monkeypatch):
     (home / "home" / "config.json").write_text(json.dumps({"ade": "basment"}))
     chk = next(c for c in diag.doctor(quick=True)["checks"] if c["check"] == "ade_config")
     assert chk["ok"] is False and chk["state"] == "invalid"  # a typo the user should fix
+
+
+def test_apply_rejects_invalid_folder_names_before_writing_and_reports_existing(home):
+    folder = home / "workspace"
+    bad = git_init(folder / "my repo")
+    good = git_init(folder / "good-repo")
+    # Single invalid-named repo: never written to repos.json, reported in invalid_repos
+    single = dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(bad)]}))
+    assert single["repos"] == [] and single["existing"] == []
+    assert single["invalid_repos"] == [str(bad.resolve())]
+    assert ade_basement.saved() == []
+    # Mixed folder: only good-repo is written to repos.json; bad is reported in invalid_repos
+    mixed = dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(folder)]}))
+    assert mixed["repos"] == [str(good.resolve())]
+    assert mixed["existing"] == []
+    assert mixed["invalid_repos"] == [str(bad.resolve())]
+    assert ade_basement.saved() == [str(good.resolve())]
+    # Re-applying an already-registered repo returns it in existing without duplicating repos.json
+    again = dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(good)]}))
+    assert again["repos"] == [] and again["existing"] == [str(good.resolve())] and again["invalid_repos"] == []
+    assert again["resolved_paths"] == [str(good.resolve())]
+    assert ade_basement.saved() == [str(good.resolve())]
+    # Symlinked repo path and non-standard $HOME ~/path both report exact resolved_paths on the host
+    link = home / "repo-link"
+    link.symlink_to(good)
+    via_link = dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(link)]}))
+    assert via_link["existing"] == [str(good.resolve())] and via_link["resolved_paths"] == [str(good.resolve())]
+    custom_home = home / "srv" / "custom" / "root"
+    custom_repo = git_init(custom_home / "foo")
+    orig_home = os.environ.get("HOME")
+    os.environ["HOME"] = str(custom_home)
+    try:
+        via_tilde = dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": ["~/foo"]}))
+    finally:
+        if orig_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = orig_home
+    assert via_tilde["repos"] == [str(custom_repo.resolve())]
+    assert via_tilde["resolved_paths"] == [str(custom_repo.resolve())]

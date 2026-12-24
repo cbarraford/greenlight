@@ -156,6 +156,9 @@ func encodeJSONLiteral(_ obj: Any) -> ValidatedJSON? {
     return ValidatedJSON(raw: json)
 }
 
+/// Optional test observer for `WKWebView.callJS` / `callJSRawJSON` calls (`(web, fn, json)`).
+var callJSObserver: ((WKWebView, String, String) -> Void)?
+
 extension WKWebView {
     /// Forwards a `callAsyncJavaScript` result to an `evaluateJavaScript`-compatible callback, mapping JS `undefined` to `nil`.
     private static func forwardAsyncJSResult(_ result: Result<Any, Error>, to done: ((Any?, Error?) -> Void)?) {
@@ -179,6 +182,7 @@ extension WKWebView {
     /// function body instead of compiling large JSON literals as JS source code.
     func callJS(_ fn: String, _ args: [Any] = [], done: ((Any?, Error?) -> Void)? = nil) {
         if args.isEmpty {
+            callJSObserver?(self, fn, "[]")
             let body = done == nil
                 ? "const __gl_fn = (\(fn)); if (typeof __gl_fn === 'function') __gl_fn();"
                 : "const __gl_fn = (\(fn)); return typeof __gl_fn === 'function' ? __gl_fn() : undefined;"
@@ -190,6 +194,7 @@ extension WKWebView {
         guard JSONSerialization.isValidJSONObject(args),
               let data = try? JSONSerialization.data(withJSONObject: args),
               let json = String(data: data, encoding: .utf8) else { return }
+        callJSObserver?(self, fn, json)
         let body = done == nil
             ? "const __gl_fn = (\(fn)); if (typeof __gl_fn === 'function') __gl_fn(...JSON.parse(__gl_json));"
             : "const __gl_fn = (\(fn)); return typeof __gl_fn === 'function' ? __gl_fn(...JSON.parse(__gl_json)) : undefined;"
@@ -202,6 +207,7 @@ extension WKWebView {
     /// Passes the JSON string via `callAsyncJavaScript` arguments + `JSON.parse` so JSC uses its native C++ JSON parser
     /// instead of compiling multi-MB JSON literals as JS source AST/bytecode.
     func callJSRawJSON(_ fn: String, _ payload: ValidatedJSON, done: ((Any?, Error?) -> Void)? = nil) {
+        callJSObserver?(self, fn, payload.raw)
         let body = done == nil
             ? "const __gl_fn = (\(fn)); if (typeof __gl_fn === 'function') __gl_fn(JSON.parse(__gl_json));"
             : "const __gl_fn = (\(fn)); return typeof __gl_fn === 'function' ? __gl_fn(JSON.parse(__gl_json)) : undefined;"

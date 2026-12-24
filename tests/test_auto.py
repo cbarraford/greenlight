@@ -362,12 +362,36 @@ def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
         mock.patch.object(auto.subprocess, "run") as m_run,
         mock.patch.object(auto.sys, "platform", "linux"),
     ):
+        unit_dir = gl_home / ".config/systemd/user"
+        # Fresh install failing without systemd leaves no unit files behind (both OSError and CalledProcessError).
+        for err in (FileNotFoundError("systemctl"), auto.subprocess.CalledProcessError(1, "systemctl")):
+            m_run.side_effect = err
+            with pytest.raises(SystemExit, match="needs systemd"):
+                run_cli("install")
+            assert not list(unit_dir.glob("greenlight-auto.*"))
+        m_run.side_effect = None
+        m_run.reset_mock()
         assert "greenlight-auto.timer enabled" in run_cli("install")
-        assert (gl_home / ".config/systemd/user/greenlight-auto.service").is_file()
-        assert (gl_home / ".config/systemd/user/greenlight-auto.timer").is_file()
+        svc = unit_dir / "greenlight-auto.service"
+        tmr = unit_dir / "greenlight-auto.timer"
+        assert svc.is_file() and tmr.is_file()
         assert m_run.call_count == 2
-        m_run.side_effect = FileNotFoundError("systemctl")  # a container, or WSL without systemd
+        # Failed reinstall (daemon-reload succeeds, enable fails) restores pre-existing unit files and reloads them.
+        svc.write_text("# custom existing service\n")
+        tmr.write_text("# custom existing timer\n")
+        m_run.reset_mock()
+        m_run.side_effect = [None, auto.subprocess.CalledProcessError(1, "systemctl"), None]
         with pytest.raises(SystemExit, match="needs systemd"):
             run_cli("install")
-        assert not list((gl_home / ".config/systemd/user").glob("greenlight-auto.*"))
+        assert svc.read_text() == "# custom existing service\n"
+        assert tmr.read_text() == "# custom existing timer\n"
+        assert [c.args[0] for c in m_run.call_args_list] == [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", "--now", "greenlight-auto.timer"],
+            ["systemctl", "--user", "daemon-reload"],
+        ]
+        # Uninstall without systemd still removes existing unit files and suppresses daemon-reload OSError.
+        m_run.side_effect = FileNotFoundError("systemctl")
+        assert "greenlight-auto.timer removed" in run_cli("uninstall")
+        assert not list(unit_dir.glob("greenlight-auto.*"))
         assert "not installed" in run_cli("uninstall")

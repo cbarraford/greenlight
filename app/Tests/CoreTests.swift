@@ -110,6 +110,70 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     responder = { _, _, _ in ([], 1) }; mainC.testHost(); let hMiss = mainC.hostCheck
     check("core: testHost formats ok/nopy/oldpy/ssh/missing states",
           hOk.contains("ready") && hNoPy.contains("no python3") && hOldPy.contains("older than 3.12") && h255.contains("without asking anything") && hMiss.contains("Clone"))
+    // Exercise testHost's actual remote shell probe (nopy, oldpy, missing script, ok) through /bin/sh
+    do {
+        let probeRoot = FileManager.default.temporaryDirectory.appendingPathComponent("gl-testhost-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: probeRoot) }
+        let emptyBin = probeRoot.appendingPathComponent("empty-bin")
+        let oldBin = probeRoot.appendingPathComponent("old-bin")
+        let newBin = probeRoot.appendingPathComponent("new-bin")
+        let codeDir = probeRoot.appendingPathComponent("code")
+        try FileManager.default.createDirectory(at: emptyBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: oldBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: codeDir, withIntermediateDirectories: true)
+        let whichPy: () -> String = {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", "command -v python3"]
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let found = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return found.isEmpty ? "/usr/bin/python3" : found
+        }
+        let realPy = ProcessInfo.processInfo.environment["GREENLIGHT_TEST_PY"] ?? whichPy()
+        let makePyStub: (URL, String) throws -> Void = { dir, verTuple in
+            let dst = dir.appendingPathComponent("python3")
+            let body = "#!/bin/sh\nexec \(shellQuote(realPy)) -c 'import sys; sys.version_info = \(verTuple); exec(sys.argv[1])' \"$2\"\n"
+            try body.write(to: dst, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
+        }
+        try makePyStub(oldBin, "(3, 9, 6)")
+        try makePyStub(newBin, "(3, 12, 0)")
+        let savedCode = mainC.runCode
+        defer { mainC.runCode = savedCode }
+        mainC.runCode = codeDir.path
+        let runProbe: (URL) -> (String, Int32) = { binDir in
+            var captured = ""
+            responder = { remote, _, _ in captured = remote; return ([], 0) }
+            mainC.testHost()
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", captured]
+            p.environment = ["PATH": binDir.path, "HOME": probeRoot.path]
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return (String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", p.terminationStatus)
+        }
+        let rNoPy = runProbe(emptyBin)
+        let rOldPy = runProbe(oldBin)
+        let rMiss = runProbe(newBin)
+        try FileManager.default.createDirectory(at: codeDir.appendingPathComponent("scripts"), withIntermediateDirectories: true)
+        try "".write(to: codeDir.appendingPathComponent("scripts/greenlight.py"), atomically: true, encoding: .utf8)
+        let rOk = runProbe(newBin)
+        check("core: testHost shell probe detects missing/old/new python3 and greenlight.py",
+              rNoPy == ("nopy", 3) && rOldPy == ("oldpy", 3) && rMiss.0.isEmpty && rMiss.1 != 0 && rOk == ("ok", 0))
+    } catch {
+        check("core: testHost shell probe setup", false)
+    }
 
     responder = { _, _, _ in ([#"{"schedule":"*/15 * * * *","enabled":true}"#], 0) }
     mainC.loadGreenlightEvery()
@@ -1220,6 +1284,133 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("mergeSnapshots says why the selected host sent no board, until it sends one",
           why(mergeSnapshots(nil, ["ts": 5, "pucks": []], primaryHost: "devbox", secondaryHost: "local", primaryError: noBoard)) == "needs Python 3.12"
           && why(mergeSnapshots(["ts": 6], ["ts": 5], primaryHost: "devbox", secondaryHost: "local", primaryError: noBoard)) == nil)
+    // Exercise DashboardStreamCoordinator error propagation in both arrival orders, live push to ready webviews, ready-replay, and recovery
+    do {
+        var recordedJS = [ObjectIdentifier: [String]]()
+        let savedCallJS = callJSObserver
+        callJSObserver = { web, fn, json in recordedJS[ObjectIdentifier(web), default: []].append(fn + " " + json) }
+        defer { callJSObserver = savedCallJS }
+
+        // Order A: remote error frame before local snapshot, then local snapshot, then server recovers
+        let appA = App()
+        appA.dashStream.primaryHost = "devbox"
+        appA.dashFrame(#"{"error":"Greenlight needs Python 3.12"}"#, server: true)
+        let errStoredA = appA.dashStream.serverError?["why"] as? String == "Greenlight needs Python 3.12"
+        appA.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: false)
+        let mergedErrA = why(appA.dashSnapObj) == "Greenlight needs Python 3.12"
+        appA.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":11,"pucks":[]}"#, server: true)
+        let clearedA = appA.dashStream.serverError == nil && why(appA.dashSnapObj) == nil
+
+        // Order B: local snapshot first, then ssh exit 255 republishes scan_error, then server recovers
+        let appB = App()
+        appB.dashStream.primaryHost = "devbox"
+        appB.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: false)
+        let cleanBeforeB = why(appB.dashSnapObj) == nil
+        let savedSshB = sshOverride
+        sshOverride = { _, _, _, _, onExit in onExit(255); return Process() }
+        appB.dashStream.streamDash()
+        appB.dashStream.stopAll()
+        sshOverride = savedSshB
+        let sshErrB = why(appB.dashSnapObj)?.contains("Can’t reach devbox over ssh") == true
+        appB.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":12,"pucks":[]}"#, server: true)
+        let clearedB = appB.dashStream.serverError == nil && why(appB.dashSnapObj) == nil
+
+        // Order C: ssh exit 255 with no local snapshot pushes directly to an already-ready webview AND replays to a late-ready webview
+        let appC = App()
+        appC.dashStream.primaryHost = "devbox"
+        let liveWeb = WKWebView(frame: .zero)
+        appC.primaryCenter.configureFactories(makeWindow: { NSWindow() }, makeWeb: { liveWeb })
+        appC.readyDash = [ObjectIdentifier(liveWeb)]
+        sshOverride = { _, _, _, _, onExit in onExit(255); return Process() }
+        appC.dashStream.streamDash()
+        appC.dashStream.stopAll()
+        sshOverride = savedSshB
+        let livePushC = (recordedJS[ObjectIdentifier(liveWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("Can’t reach devbox over ssh") }
+        let lateWeb = WKWebView(frame: .zero)
+        appC.dashStream.replayInitialBoard(to: lateWeb)
+        let lateReplayC = (recordedJS[ObjectIdentifier(lateWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("Can’t reach devbox over ssh") }
+
+        // Local fast error before webview ready: replayed via waitingDash -> syncDashPaths(), then replaced by full board once it arrives
+        let appLocal = App()
+        appLocal.dashStream.primaryHost = "local"
+        let localLateWeb = WKWebView(frame: .zero)
+        appLocal.primaryCenter.configureFactories(makeWindow: { NSWindow() }, makeWeb: { localLateWeb })
+        appLocal.waitingDash = [ObjectIdentifier(localLateWeb)]
+        appLocal.dashFrame(#"{"error":"Greenlight needs Python 3.12"}"#, server: true)
+        appLocal.syncDashPaths()
+        let localReplayErr = appLocal.readyDash.contains(ObjectIdentifier(localLateWeb))
+            && (recordedJS[ObjectIdentifier(localLateWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("Greenlight needs Python 3.12") }
+        appLocal.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":15,"pucks":[]}"#, server: true)
+        let localBoardWeb = WKWebView(frame: .zero)
+        appLocal.dashStream.replayInitialBoard(to: localBoardWeb)
+        let localReplayBoard = (recordedJS[ObjectIdentifier(localBoardWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("\"pucks\"") && !$0.contains("Greenlight needs Python 3.12") }
+
+        // primaryHost didSet syncs initialLocalTreesDone only when the host changes
+        let hostApp = App()
+        hostApp.dashStream.primaryHost = "devbox"
+        let remoteFalse = !hostApp.dashStream.initialLocalTreesDone
+        hostApp.dashStream.initialLocalTreesDone = true
+        hostApp.dashStream.primaryHost = "devbox"
+        let sameRemoteKept = hostApp.dashStream.initialLocalTreesDone
+        hostApp.dashStream.primaryHost = "local"
+        let localTrue = hostApp.dashStream.initialLocalTreesDone
+
+        check("DashboardStreamCoordinator propagates stream errors and ssh 255 to live/late webviews across arrival orders and clears on recovery",
+              errStoredA && mergedErrA && clearedA && cleanBeforeB && sshErrB && clearedB && livePushC && lateReplayC
+              && localReplayErr && localReplayBoard && remoteFalse && sameRemoteKept && localTrue)
+
+        // Exercise SettingsView.resolveAddRepo across new, unassigned existing, parent-folder existing (incl. same basename), direct existing (non-standard home, symlink, bare ~, and fallback), invalid, mixed, folder error, and empty cases
+        let assigned = Set(["a", "b", "foo", "rootdir"])
+        let hasProj: (String) -> Bool = { assigned.contains($0) }
+        let pNew = SettingsView.resolveAddRepo(response: ["repos": ["/code/c"], "resolved_paths": ["/code/c"]], typedPath: "/code/c", hasProject: hasProj)
+        let pUnassigned = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/code/d"], "resolved_paths": ["/code"]], typedPath: "/code", hasProject: hasProj)
+        let pParent = SettingsView.resolveAddRepo(response: ["repos": ["/code/c"], "existing": ["/code/a", "/code/b"], "resolved_paths": ["/code"]], typedPath: "/code", hasProject: hasProj)
+        let pSameLeafParent = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/code/foo/foo"], "resolved_paths": ["/code/foo"]], typedPath: "/code/foo", hasProject: hasProj)
+        let pNonStdHomeDirect = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/srv/custom/rootdir/foo"], "resolved_paths": ["/srv/custom/rootdir/foo"]], typedPath: "~/foo", hasProject: hasProj)
+        let pSymlinkDirect = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/Volumes/ssd/foo"], "resolved_paths": ["/Volumes/ssd/foo"]], typedPath: "~/link", hasProject: hasProj)
+        let pBareTildeDirect = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/srv/custom/rootdir"], "resolved_paths": ["/srv/custom/rootdir"]], typedPath: "~", hasProject: hasProj)
+        let pDirectFallback = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/code/a"]], typedPath: "/code/a/", hasProject: hasProj)
+        let pInvalidOnly = SettingsView.resolveAddRepo(response: ["repos": [], "invalid_repos": ["/code/my repo"]], typedPath: "/code/my repo", hasProject: hasProj)
+        let pMixed = SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo"]], typedPath: "/code", hasProject: hasProj)
+        let pFolderErr = SettingsView.resolveAddRepo(response: ["repos": [], "sources": ["folder": ["error": "not a folder: /nope"]]], typedPath: "/nope", hasProject: hasProj)
+        let pEmpty = SettingsView.resolveAddRepo(response: ["repos": []], typedPath: "/empty", hasProject: hasProj)
+        check("SettingsView.resolveAddRepo uses host resolved_paths for direct match (incl. symlinks/non-standard homes), preserves parent-folder projects, and reports invalid/folder errors",
+              pNew == .apply(assign: ["c"], pick: "c", note: nil)
+              && pUnassigned == .apply(assign: ["d"], pick: "d", note: nil)
+              && pParent == .apply(assign: ["c"], pick: "c", note: nil)
+              && pSameLeafParent == .apply(assign: [], pick: "foo", note: nil)
+              && pNonStdHomeDirect == .apply(assign: ["foo"], pick: "foo", note: nil)
+              && pSymlinkDirect == .apply(assign: ["foo"], pick: "foo", note: nil)
+              && pBareTildeDirect == .apply(assign: ["rootdir"], pick: "rootdir", note: nil)
+              && pDirectFallback == .apply(assign: ["a"], pick: "a", note: nil)
+              && pInvalidOnly == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && pMixed == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo: folder names must be letters, digits and ._- only.")
+              && pFolderErr == .failed("not a folder: /nope")
+              && pEmpty == .failed("There’s no git repository at /empty."))
+
+        // Exercise SettingsView.assigningProject: valid move, unassign (""), and missing/deleted target project (nil, preserves assignments)
+        let projFixture: [[String: Any]] = [
+            ["id": "p1", "name": "One", "repos": ["a"]],
+            ["id": "p2", "name": "Two", "repos": ["b"]],
+        ]
+        let moved = SettingsView.assigningProject("a", to: "p2", in: projFixture)
+        let unassigned = SettingsView.assigningProject("a", to: "", in: projFixture)
+        let missingTarget = SettingsView.assigningProject("a", to: "deleted", in: projFixture)
+        check("SettingsView.assigningProject moves, unassigns on empty id, and refuses a deleted project id without stripping assignments",
+              (moved?[0]["repos"] as? [String]) == [] && (moved?[1]["repos"] as? [String]) == ["b", "a"]
+              && (unassigned?[0]["repos"] as? [String]) == [] && (unassigned?[1]["repos"] as? [String]) == ["b"]
+              && missingTarget == nil)
+
+        // Exercise RulesStore.importRun reporting invalid_repos in importDone
+        let impMock = MockExecutor { _, _, _ in
+            RPCResult(stdout: #"{"repos":["/code/good"],"goals":{},"invalid_repos":["/code/my repo"],"sources":{"folder":{"repos":2,"goals":0}}}"#, stderrTail: "", exitCode: 0)
+        }
+        let impStore = RulesStore(executor: impMock)
+        impStore.importPaths = "/code"
+        impStore.importRun(apply: true)
+        check("RulesStore.importRun surfaces invalid_repos in importDone",
+              impStore.importDone.contains("Imported 1 repo") && impStore.importDone.contains("Skipped a repo with unsupported folder names: my repo"))
+    }
     check("mergeSnapshots preserves scan_error across dual-host merges, picks the newer error, and omits scan_started",
           (mergedSnapPrimaryErr?["scan_error"] as? [String: Any])?["msg"] as? String == "GitLab login expired"
           && mergedSnapPrimaryErr?["scan_started"] == nil
