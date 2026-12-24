@@ -202,11 +202,13 @@ import XCTest
         see(app.staticTexts["studio"])
         see(app.staticTexts["mini"])
 
-        // Unpairing unreachable studio shows untold warning and leaves mini paired across relaunch
+        // Unpairing unreachable studio shows untold warning, Dismiss clears it, and mini stays paired across relaunch
         app.buttons["Unpair studio"].tap()
         app.buttons["Unpair"].firstMatch.tap()
         wait(note: "couldn't be told")
         XCTAssertTrue(app.staticTexts["studio"].waitForNonExistence(timeout: 10))
+        app.buttons["Dismiss notice for studio"].tap()
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'note' AND label CONTAINS 'couldn\\'t be told'")).firstMatch.waitForNonExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["mini"].exists)
         app.terminate()
         launch()

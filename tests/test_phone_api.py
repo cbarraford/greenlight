@@ -548,13 +548,20 @@ def test_ios_fixture_is_safe_to_import_and_never_wipes_unowned_home(tmp_path):
     assert p_help.returncode == 0
     assert sentinel.read_text(encoding="utf-8") == '{"devices": [{"id": "keep"}]}'
     assert not list(tmp_path.glob("gl-phone-*"))
-    # _assert_owned refuses any directory missing the fixture ownership marker, and _stop_workers kills slow children
+    # _assert_owned refuses any directory missing the fixture ownership marker
     spec = importlib.util.spec_from_file_location("ios_fixture_test", Path(__file__).resolve().parent / "ios_fixture.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     with pytest.raises(RuntimeError, match="unowned"):
         mod._assert_owned(sentinel_home)
+
+
+def test_ios_fixture_kills_workers_that_ignore_eof():
+    spec = importlib.util.spec_from_file_location("ios_fixture_stop_test", Path(__file__).resolve().parent / "ios_fixture.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
     stubborn = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     mod._stop_workers([stubborn], timeout=0.1)
     assert stubborn.poll() is not None
