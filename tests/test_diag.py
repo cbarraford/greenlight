@@ -167,6 +167,7 @@ def test_doctor_checks_and_auto_timer(diag_env, monkeypatch):
 def _agents(monkeypatch, states, config=None, quick=False):
     """doctor's agent checks by name, and `fixes`, when `states` maps each installed agent to unavailable()'s answer."""
     import harness
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
     monkeypatch.setattr(diag, "_cli", lambda name: name in states)
     monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": states[name])
     monkeypatch.setattr(diag, "_claude_set_up", lambda env: True)
@@ -234,6 +235,23 @@ def test_doctor_agent_probe_errors_fail_instead_of_unchecked(diag_env, monkeypat
     assert d_err["checks"] == [{"check": "agent_claude", "ok": False, "state": "error"}]
     assert d_err["fixes"] == {"agent_claude": "check claude directly (sign-in probe failed)"}
 
+    # Short-circuit: a ready first subscription returns immediately without probing a broken second one
+    probed = []
+    monkeypatch.setattr(subscriptions, "for_harness", lambda name: [{"id": "first"}, {"id": "second"}])
+    def probe(name, sub="default"):
+        probed.append(sub)
+        if sub == "first":
+            return None
+        raise RuntimeError("later sub should not be probed")
+    monkeypatch.setattr(harness, "unavailable", probe)
+    monkeypatch.setattr(diag, "_claude_set_up", lambda env: True)
+    assert diag._agent_state("codex") == "missing"  # only claude is installed via _cli above
+    assert diag._agent_state("claude") == "ready" and probed == ["first"]
+
+    # Missing LOGIN_CHECKED attribute degrades to "error" instead of crashing doctor()
+    monkeypatch.delattr(harness, "LOGIN_CHECKED")
+    assert diag._agent_state("claude") == "error"
+
 
 def test_doctor_claude_signed_in_but_never_set_up(tmp_path, monkeypatch):
     """After `claude auth login` alone, the first agent stops on Claude's "Choose the text style"."""
@@ -258,6 +276,7 @@ def test_doctor_says_a_mac_hides_the_sign_in_from_ssh(monkeypatch):
     monkeypatch.setattr(diag.sys, "platform", "darwin")
     monkeypatch.setenv("SSH_CONNECTION", "x")
     assert "Terminal" in diag._login_fix("claude") and diag._login_fix("codex") == "codex login"
+    assert "Terminal" not in diag._login_fix("claude", "setup_unfinished")  # sign-in was already visible over ssh
     monkeypatch.delenv("SSH_CONNECTION")
     assert "Terminal" not in diag._login_fix("claude")
 
@@ -370,7 +389,31 @@ def test_doctor_cli_real_agent_sign_in_and_subscriptions(tmp_path):
     rc_sub_ok, d_sub_ok = run_doc()
     assert rc_sub_ok == 0 and {c["check"]: c for c in d_sub_ok["checks"]}["agent_codex"] == {"check": "agent_codex", "ok": True}
 
-    # 5. Broken subscription config fails doctor instead of passing as unchecked
+    # 5. Multi-subscription Claude onboarding: sign-in and completed onboarding must belong to the same subscription
+    sub_a, sub_b = user_home / ".claude-a", user_home / ".claude-b"
+    sub_a.mkdir()
+    sub_b.mkdir()
+    (sub_b / ".claude.json").write_text('{"hasCompletedOnboarding": true}')  # onboarded, but signed out
+    claude.write_text(
+        f'#!/bin/sh\nif [ "$CLAUDE_CONFIG_DIR" = "{sub_a}" ]; then echo \'{{"loggedIn": true}}\'; exit 0; fi\n'
+        'echo \'{"loggedIn": false}\'; exit 1\n'
+    )
+    claude.chmod(0o755)
+    (gl_home / "config.json").write_text(json.dumps({
+        "agents": ["claude"],
+        "harnesses": {"claude": {"subscriptions": [
+            {"id": "sub_a", "config_dir": str(sub_a)},
+            {"id": "sub_b", "config_dir": str(sub_b)},
+        ]}},
+    }))
+    rc_ca, d_ca = run_doc()
+    assert rc_ca == 1 and {c["check"]: c for c in d_ca["checks"]}["agent_claude"] == {"check": "agent_claude", "ok": False, "state": "setup_unfinished"}
+    assert "CLAUDE_CONFIG_DIR=<config_dir>" in d_ca["fixes"]["agent_claude"]
+    (sub_a / ".claude.json").write_text('{"hasCompletedOnboarding": true}')
+    rc_ca_ok, d_ca_ok = run_doc()
+    assert rc_ca_ok == 0 and {c["check"]: c for c in d_ca_ok["checks"]}["agent_claude"] == {"check": "agent_claude", "ok": True}
+
+    # 6. Broken subscription config fails doctor instead of passing as unchecked
     (gl_home / "config.json").write_text(json.dumps({"harnesses": {**hide_others, "claude": {"subscriptions": []}}}))
     rc_bad, d_bad = run_doc()
     by_bad = {c["check"]: c for c in d_bad["checks"]}

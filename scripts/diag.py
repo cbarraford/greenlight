@@ -614,22 +614,30 @@ def _agent_state(name, quick=False):
         import subscriptions  # noqa: PLC0415
     except ImportError:
         return "unchecked"
-    if name not in harness.LOGIN_CHECKED:
-        return "unchecked"
+    except Exception:  # noqa: BLE001 - a broken module never stops the other checks
+        return "error"
     try:
-        subs = [sub["id"] for sub in subscriptions.for_harness(name) if harness.unavailable(name, sub["id"]) is None]
-        if not subs:
-            return "signed_out"
-        if name == "claude":
-            setup = [_claude_set_up(subscriptions.child_env(os.environ, name, sub)) for sub in subs]
-            if True in setup:
-                return "ready"
-            return "unchecked" if None in setup else "setup_unfinished"
-        return "ready"
+        if name not in harness.LOGIN_CHECKED:
+            return "unchecked"
+        subs = subscriptions.for_harness(name)
     except subscriptions.ConfigError:
         return "invalid"
     except Exception:  # noqa: BLE001 - an unexpected probe failure never stops the other checks
         return "error"
+    fallback = "signed_out"
+    for sub in subs:
+        try:
+            if harness.unavailable(name, sub["id"]) is not None:
+                continue
+            if name != "claude":
+                return "ready"
+            setup = _claude_set_up(subscriptions.child_env(os.environ, name, sub["id"]))
+            if setup is True:
+                return "ready"
+            fallback = "unchecked" if setup is None else "setup_unfinished" if fallback == "signed_out" else fallback
+        except Exception:  # noqa: BLE001 - a broken later subscription doesn't hide an earlier ready one
+            fallback = "error" if fallback == "signed_out" else fallback
+    return fallback
 
 
 def _doctor_agents(add, agents, quick=False):
@@ -675,9 +683,9 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
 }
 
 
-def _login_fix(agent):
+def _login_fix(agent, state="signed_out"):
     """Human-facing sign-in fix for `agent`; notes the directory env var when all configured subscriptions are
-    non-default, and macOS ssh Keychain hiding for Claude. Fixed text only — never subscription names or paths."""
+    non-default, and macOS ssh Keychain hiding when Claude looks signed out. Fixed text only — never names or paths."""
     fix = _LOGIN.get(agent) or f"run {agent} to sign in"
     try:
         import subscriptions  # noqa: PLC0415 - lazy: diag.py runs alone too
@@ -688,7 +696,7 @@ def _login_fix(agent):
                 fix = f"{fix} (with {var}=<{field}> from ~/.greenlight/config.json)"
     except (ImportError, ValueError):
         pass
-    if agent == "claude" and sys.platform == "darwin" and os.environ.get("SSH_CONNECTION"):  # the sign-in is in the Keychain
+    if agent == "claude" and state == "signed_out" and sys.platform == "darwin" and os.environ.get("SSH_CONNECTION"):
         fix = f"{fix} (over ssh a Mac hides a sign-in: run doctor in its own Terminal to be sure)"
     return fix
 
@@ -696,18 +704,13 @@ def _login_fix(agent):
 def _agent_fix(name, state, checks):
     if name == "agent_cli":
         if state in _NEEDS_LOGIN:
-            out = {x["check"] for x in checks if x.get("state") in _NEEDS_LOGIN}
-            cmds = [_login_fix(a) for a in _LOGIN if f"agent_{a}" in out]
+            by_agent = {x["check"]: x.get("state") for x in checks if x.get("state") in _NEEDS_LOGIN}
+            cmds = [_login_fix(a, by_agent[f"agent_{a}"]) for a in _LOGIN if f"agent_{a}" in by_agent]
             return "do one: " + "; or ".join(cmds) if cmds else _FIX["agent_cli"]
-        if state in ("invalid", "error"):
-            if any(x.get("ok") is False and x["check"].startswith("agent_") and x["check"] != "agent_cli"
-                   and x.get("state") == state for x in checks):
-                return None
-            return 'fix "harnesses" in ~/.greenlight/config.json' if state == "invalid" else "check your coding agents directly (sign-in probe failed)"
-        return _FIX["agent_cli"]
+        return None if state in ("invalid", "error") else _FIX["agent_cli"]
     agent = name.removeprefix("agent_")
     if state in _NEEDS_LOGIN:
-        return _login_fix(agent)
+        return _login_fix(agent, state)
     if state == "invalid":
         return f'fix "harnesses.{agent}.subscriptions" in ~/.greenlight/config.json'
     if state == "error":
