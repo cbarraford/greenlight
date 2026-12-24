@@ -1288,14 +1288,15 @@ def _state_worker(worker: int, seed: int) -> None:
 
 
 def _torn_state(home: Path) -> str | None:
-    """The first shared file a reader without a lock can't parse right now, else None."""
+    """The first shared file a reader without a lock can't parse right now, else None. A journal's last line may still be
+    on its way (an append that crosses a page isn't one step on Linux): every reader skips it, so only finished lines count."""
     for name in (*STATE_JSON, "decisions.jsonl"):
         try:
             text = (home / name).read_text(encoding="utf-8")
         except FileNotFoundError:
             continue
         try:
-            for doc in text.splitlines() if name.endswith(".jsonl") else [text]:
+            for doc in text.split("\n")[:-1] if name.endswith(".jsonl") else [text]:
                 json.loads(doc)
         except ValueError:
             return name
