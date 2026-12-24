@@ -35,9 +35,8 @@ struct Loft: View {
         }
         .padding(.bottom, DS.Space.s4)
         if let done = store.done { Done(notice: done) }
-        ForEach(store.hosts) { h in
-            if let t = h.trouble { TroubleRow(host: h, trouble: t, pair: pair) }
-        }
+        Troubles(pair: pair)
+        ForEach(store.held) { NotSent(held: $0) }
         if store.loading && asked.isEmpty {
             ForEach(0..<2, id: \.self) { _ in Skeleton() }
         }
@@ -49,7 +48,10 @@ struct Loft: View {
         VStack(alignment: .leading, spacing: DS.Space.s2) {
             Text(title(n)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
                 .accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
-            if let driving { Text(driving).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
+            if let at = store.asOf {
+                Text(store.offline ? "Showing what \(store.hosts.count == 1 ? "it" : "they") knew \(ago(at))" : store.loading ? "This is from \(ago(at)). Checking now." : "Some of this is from \(ago(at))")
+                    .type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+            } else if let driving { Text(driving).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
         }
     }
 
@@ -62,8 +64,9 @@ struct Loft: View {
     }
 
     private func title(_ n: Int) -> String {
+        if store.offline { return store.hosts.count == 1 ? "Can't reach your host" : "Can't reach your hosts" }
         if n > 0 { return Question.count(n) }
-        if store.loading { return "Checking your hosts" }
+        if store.loading, store.hosts.contains(where: { $0.updated == nil }) { return "Checking your hosts" }
         if store.hosts.contains(where: { $0.trouble != nil }) { return "No questions that it knows of" }
         let move = store.goals.count { $0.kind == .move }, off = store.goals.count { $0.kind == .off }
         if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
@@ -107,6 +110,7 @@ private struct VaultTrouble: View {
 
 private struct Done: View {
     @Environment(Store.self) private var store
+    @Environment(\.scenePhase) private var phase
     let notice: Store.Notice
     var body: some View {
         HStack(spacing: DS.Space.s8) {
@@ -114,7 +118,8 @@ private struct Done: View {
             Text(notice.words).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.ink)
         }
         .accessibilityElement(children: .combine)
-        .task(id: notice.id) {
+        .task(id: phase == .active ? notice.id : nil) {
+            guard phase == .active else { return }  // an answer can be sent while the app is in the background
             AccessibilityNotification.Announcement(notice.words).post()
             try? await Task.sleep(for: .seconds(6))
             if !Task.isCancelled && store.done?.id == notice.id { store.done = nil }
@@ -122,10 +127,71 @@ private struct Done: View {
     }
 }
 
+/// Each host that isn't answering. With Tailscale off that's one thing to put right, not one for each host.
+struct Troubles: View {
+    @Environment(Store.self) private var store
+    let pair: () -> Void
+    var body: some View {
+        let off = store.hosts.contains { $0.trouble == .unreachable } && !Tailscale.on
+        if off { TailscaleOff() }
+        ForEach(store.hosts) { h in
+            if let t = h.trouble, !(off && t == .unreachable) { TroubleRow(host: h, trouble: t, from: h.updated, pair: pair) }
+        }
+    }
+}
+
+private struct TailscaleOff: View {
+    @Environment(Store.self) private var store
+    @Environment(\.openURL) private var open
+    @Environment(\.dynamicTypeSize) private var size
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            Label { Text("Tailscale is off on this iPhone").type(DS.TypeRole.titleSm) } icon: { Icon("alert") }.foregroundStyle(Color.ink)
+            Text("Your agents are still working. Turn Tailscale on to see what's new and send answers.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            let buttons = size.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: DS.Space.s8)) : AnyLayout(HStackLayout(spacing: DS.Space.s8))
+            buttons {
+                Button("Open Tailscale") {
+                    open(URL(string: "tailscale://")!) { opened in
+                        if !opened { open(URL(string: "https://apps.apple.com/app/tailscale/id1470499037")!) }  // it isn't installed
+                    }
+                }
+                .buttonStyle(.ds(.primary))
+                Button("Try again") { Task { await store.refresh() } }.buttonStyle(.ds(.secondary))
+            }
+        }
+        .card()
+    }
+}
+
+/// An answer waiting for its host.
+struct NotSent: View {
+    @Environment(Store.self) private var store
+    let held: Held
+
+    var body: some View {
+        let going = store.sending[held.id] != nil
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            HStack(spacing: DS.Space.s8) {
+                Icon("waiting", 12)
+                Text(going ? "Sending your answer" : "Not sent yet").type(DS.TypeRole.bodyCopy, 500)
+            }
+            .foregroundStyle(Color.muted)
+            Text(held.q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink)
+            Text("Your answer: \(held.answer). It sends when you're back, if the question is still open.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            Button("Take it back") { store.takeBack(held) }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).disabled(going)
+                .accessibilityLabel("Take back your answer to \(held.q.question)")
+        }
+        .card()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("held")
+    }
+}
+
 /// A host that isn't answering, and what to do about it.
 struct TroubleRow: View {
     @Environment(Store.self) private var store
-    let host: Store.HostState, trouble: Trouble, pair: () -> Void
+    let host: Store.HostState, trouble: Trouble, from: Date?, pair: () -> Void  // from: when what's shown was last known to be right
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
@@ -150,7 +216,7 @@ struct TroubleRow: View {
     }
 
     private var detail: String {
-        let suffix = host.updated.map { " Showing what it knew \(ago($0))." } ?? ""
+        let suffix = from.map { " Showing what it knew \(ago($0))." } ?? ""
         return switch trouble {
         case .unreachable: "Check that Tailscale is on here and on the host." + suffix
         case .notRunning: "On the host, run phone_api.py check to see what's missing." + suffix

@@ -15,7 +15,9 @@ struct Answer: View {
         Group {
             if let a = asked {
                 question(a, stale: stale)
-            } else if let h = store.hostState(forAskedID: id), h.trouble != .unpaired, h.trouble != nil || h.updated == nil {
+            } else if let h = store.held.first(where: { $0.id == id }) {
+                ScrollView { NotSent(held: h).padding(DS.Space.s16) }
+            } else if let h = store.hostState(forAskedID: id), h.trouble != .unpaired, h.trouble != nil || !h.fresh {
                 unknown(h)
             } else {
                 gone
@@ -36,7 +38,7 @@ struct Answer: View {
     /// Opened from a notification before its host has answered.
     private func unknown(_ h: Store.HostState) -> some View {
         VStack {
-            if let t = h.trouble { TroubleRow(host: h, trouble: t) { dismiss() } } else { Skeleton() }
+            if let t = h.trouble { TroubleRow(host: h, trouble: t, from: nil) { dismiss() } } else { Skeleton() }
             Spacer()
         }
         .padding(DS.Space.s16)

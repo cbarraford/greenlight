@@ -14,7 +14,7 @@ import SwiftUI
     }
 
     /// A UI test's launch argument: `-poll 600` is "600". Nothing in a release build.
-    static func argument(_ name: String) -> String? {
+    nonisolated static func argument(_ name: String) -> String? {
         #if DEBUG
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "-" + name), args.count > i + 1 { return args[i + 1] }
@@ -26,11 +26,14 @@ import SwiftUI
 
     private static func makeStore() -> Store {
         #if DEBUG && targetEnvironment(simulator)
-        if argument("fresh") != nil { _ = Vault().save([]) }  // the notification tests need the one the widget and Notify read
+        if argument("fresh") != nil {  // the notification tests need the one the widget and Notify read
+            _ = Vault().save([])
+            try? FileManager.default.removeItem(at: Known().root)
+        }
         #endif
         guard let vault = argument("vault") else { return Store() }
         Push.on = false
-        return Store(vault: Vault(account: "test-" + vault), every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
+        return Store(vault: Vault(account: "test-" + vault), known: Known(name: "test-" + vault), every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
     }
 }
 

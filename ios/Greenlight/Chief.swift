@@ -42,6 +42,7 @@ private struct Talk: View {
     let pair: () -> Void
     @State private var lines: [ChatLine]?
     @State private var etag: String?
+    @State private var updated: Date?      // when they were last known to be right
     @State private var note: String?
     @State private var going: Saying?       // on its way
     @State private var unsure: Saying?      // sent, with no word back: the same again keeps its id
@@ -95,7 +96,7 @@ private struct Talk: View {
     private var chat: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s24) {
-                if let t = host.trouble { TroubleRow(host: host, trouble: t, pair: pair) }
+                if let t = host.trouble { TroubleRow(host: host, trouble: t, from: updated, pair: pair) }
                 if let lines {
                     if lines.isEmpty { empty }
                     ForEach(lines) { l in line(l, last: l.id == lines.last?.id) }
@@ -302,8 +303,14 @@ private struct Talk: View {
     // ---- talking to the host
 
     private func refresh() async {
-        guard let new = try? await API.chief(host.host, etag: etag), !Task.isCancelled else { return }
-        (lines, etag) = (new.0.messages, new.etag)
+        if lines == nil, let was = store.known.last([ChatLine].self, "chief", host.host) { (lines, updated) = was }
+        do throws(Trouble) {
+            let new = try await API.chief(host.host, etag: etag)
+            guard !Task.isCancelled else { return }
+            store.known.keep(new?.0.messages, "chief", host.host)
+            if let new { (lines, etag) = (new.0.messages, new.etag) }
+            updated = .now
+        } catch {}  // the host's own trouble is shown already
     }
 
     /// The reply as it's written: the host answers each time there's more.
