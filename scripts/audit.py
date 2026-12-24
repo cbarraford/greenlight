@@ -1125,10 +1125,17 @@ def fetch_mr_refs(path, row):
 
 def rescan(path=None):
     """Refresh last.json: just this worktree's row (`scan --workspace`, a few forge calls) when path is given, else one
-    full scan. A failure leaves the old scan, which the gate then refuses as before."""
+    full scan. A failure leaves the old scan, which the gate then refuses as before; it's printed, since the gate's own
+    refusal ("no principal goal") can only speak for the old scan."""
     one = ["--workspace", os.path.realpath(path)] if path else []
-    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run([sys.executable, str(HERE / "greenlight.py"), "scan", *one], capture_output=True, timeout=600)
+    try:
+        p = subprocess.run([sys.executable, str(HERE / "greenlight.py"), "scan", *one], capture_output=True, text=True,
+                           errors="replace", timeout=600)
+        why = (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1] if p.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        why = type(e).__name__
+    if why:
+        print(f"audit: the rescan failed, so the older scan still stands: {redact_diff_pii(redact_secrets(why))}")
 
 
 def refresh_stale_scan(path, execute=False):
