@@ -53,13 +53,14 @@ import Testing
     @Test func whatTakesANotificationDown() throws {
         let one = Alerts.About(came("a", ["q-1"]).userInfo), two = Alerts.About(came("a", ["q-1", "q-2"]).userInfo)
         let other = try question("q-9"), second = try question("q-2")
-        func left(_ a: Alerts.About, _ open: [String: [Question]], closed: Set<String> = [], paired: Set<String> = ["a"]) -> Set<String> {
-            Alerts.left(a, open: open, closed: closed, paired: paired)
+        func left(_ a: Alerts.About, _ open: [String: [Question]], closed: Set<String> = [], by device: String = "a", paired: Set<String> = ["a"]) -> Set<String> {
+            Alerts.left(a, open: open, closed: [device: closed], paired: paired)
         }
         #expect(left(one, ["a": [other]]).isEmpty && left(two, ["a": [other]]).isEmpty)
         #expect(left(two, ["a": [second, other]]) == ["q-2"])
         #expect(left(one, [:]) == ["q-1"] && left(two, [:]) == ["q-1", "q-2"], "a host that didn't answer settles nothing")
         #expect(left(one, [:], closed: ["q-1"]).isEmpty && left(two, [:], closed: ["q-1"]) == ["q-2"], "but its own word that they closed does")
+        #expect(left(two, [:], closed: ["q-1"], by: "b") == ["q-1", "q-2"], "another host's word counts for its own")
         #expect(left(two, ["a": [second]], closed: ["q-2"]) == ["q-2"], "asked again since: the list is newer than the word")
         #expect(left(one, ["a": [try question("q-1")]], paired: []).isEmpty)
 
@@ -67,6 +68,8 @@ import Testing
         was.badge = 2
         let c = try #require(Alerts.trimmed(was, to: ["q-2"], open: [second, other]))
         #expect((c.title, c.body) == ("One answer needed", "Run q-2?") && c.sound == nil && c.badge == nil)
+        #expect(Alerts.trimmed(c, to: ["q-2"], open: [second, other]) == nil, "once is enough")
+        #expect(Alerts.trimmed(was, to: [], open: [other]) == nil && Alerts.trimmed(came("a", ["q-2"]), to: ["q-2"], open: [second]) == nil)
         // one after the other, with the host out of reach
         let blind = try #require(Alerts.trimmed(was, to: ["q-2"], open: nil))
         #expect(blind.title == "One answer needed" && left(Alerts.About(blind.userInfo), [:], closed: ["q-2"]).isEmpty)
@@ -136,11 +139,16 @@ import Testing
         var bodies: [String] { lock.withLock { kept } }
         func first() async { while bodies.isEmpty { try? await Task.sleep(for: .milliseconds(10)) } }
     }
-    private func push(_ hosts: Result<[Host], Vault.LoadError>, expire: Bool = false) async -> Shown {
+    /// `expire`: iOS runs out of patience while the host has the request in hand.
+    private func push(_ hosts: Result<[Host], Vault.LoadError>, expire: AsyncGate? = nil) async -> Shown {
         let n = Notify(), shown = Shown()
         n.vault = StubVault(hosts)
         n.didReceive(UNNotificationRequest(identifier: "p", content: came("a", ["q-1"]), trigger: nil)) { shown.add($0) }
-        if expire { n.serviceExtensionTimeWillExpire() }
+        if let expire {
+            await expire.waitEntered()
+            n.serviceExtensionTimeWillExpire()
+            await expire.open()
+        }
         await shown.first()
         try? await Task.sleep(for: .milliseconds(700))  // long enough for a second one to come
         return shown
@@ -148,10 +156,10 @@ import Testing
 
     @Test(.timeLimit(.minutes(1))) func theExtensionShowsAPushOnce() async throws {
         let srv = try server(["q-1"])
-        let slow = try LocalHTTP { _ in Thread.sleep(forTimeInterval: 0.3); return .json(200, #"{"questions":[\#(questionJSON(text: "Run q-1?"))]}"#) }
+        let gate = AsyncGate(), slow = try LocalHTTP { _ in gate.blockRequest(); return .json(200, #"{"questions":[\#(questionJSON(text: "Run q-1?"))]}"#) }
         defer { srv.stop(); slow.stop() }
         #expect(await push(.success([host(srv, "a")])).bodies == ["Run q-1?"])
-        #expect(await push(.success([host(slow, "a")]), expire: true).bodies == ["Something needs your answer."])
+        #expect(await push(.success([host(slow, "a")]), expire: gate).bodies == ["Something needs your answer."])
         #expect(await push(.failure(.unavailable)).bodies == ["Something needs your answer."])
     }
 
@@ -161,16 +169,21 @@ import Testing
     private final class Hours: @unchecked Sendable {
         private let lock = NSLock()
         private var kept: Away
-        init(_ a: Away) { kept = a }
+        private let clock: Double?  // its own time, for one that lags behind
+        init(_ a: Away, clock: Double? = nil) { (kept, self.clock) = (a, clock) }
+        func edit(_ a: Away) { lock.withLock { kept = a } }
         var now: Away { lock.withLock { kept } }
         func reply(_ r: LocalHTTP.Req) -> LocalHTTP.Resp {
             lock.withLock {
-                if r.method == "POST", let new = try? JSONDecoder().decode(Away.self, from: r.body), new.at > kept.at { kept = new }
+                if r.method == "POST", var new = try? JSONDecoder().decode(Away.self, from: r.body) {
+                    new.at = min(new.at, clock ?? new.at)
+                    if new.at > kept.at { kept = new }
+                }
                 return .json(200, String(decoding: (try? JSONEncoder().encode(kept)) ?? Data(), as: UTF8.self))
             }
         }
     }
-    private func away(_ start: Int, tz: String = TimeZone.current.identifier, at: Double) -> Away { Away(enabled: true, start: start, end: 480, tz: tz, interrupt: [], at: at) }
+    nonisolated private func away(_ start: Int, tz: String = TimeZone.current.identifier, at: Double) -> Away { Away(enabled: true, start: start, end: 480, tz: tz, interrupt: [], at: at) }
 
     @Test func theNewestHoursReachEveryHost() async throws {
         let old = Hours(away(60, at: 100)), new = Hours(away(120, at: 200))
@@ -193,7 +206,7 @@ import Testing
         await store.syncAway()
         #expect(store.awayUnsaved)
         await store.syncAway()
-        #expect(!store.awayUnsaved && hours.now.start == 300)
+        #expect(!store.awayUnsaved && hours.now.start == 300 && store.away == hours.now)
 
         let later = Hours(away(90, at: Date.now.timeIntervalSince1970 + 50)), once = Counter()
         let b = try LocalHTTP { once.next() == 1 ? .json(500, "{}") : later.reply($0) }
@@ -202,6 +215,54 @@ import Testing
         await other.setAway(away(300, at: 0))
         await other.syncAway()
         #expect(!other.awayUnsaved && other.away?.start == 90 && later.now.start == 90)
+    }
+
+    /// The failure was over before the app next asked for its questions, so it never saw the host go.
+    @Test(.timeLimit(.minutes(1))) func anUnsavedEditIsTriedAgainWhileTheAppIsOpen() async throws {
+        let hours = Hours(away(60, at: 100)), saves = Counter()
+        let a = try LocalHTTP { r in
+            if r.path == "/v1/questions" { return .json(200, #"{"questions":[]}"#) }
+            return r.method == "POST" && saves.next() == 1 ? .json(500, "{}") : hours.reply(r)
+        }
+        defer { a.stop() }
+        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .milliseconds(20))
+        await store.refresh()
+        await store.setAway(away(300, at: 0))
+        #expect(store.awayUnsaved)
+        let open = Task { await store.follow() }
+        while store.awayUnsaved { try await Task.sleep(for: .milliseconds(10)) }
+        open.cancel()
+        #expect(hours.now.start == 300)
+    }
+
+    /// away.py keeps an edit from a clock that runs ahead at its own time. Going by the phone's, it would undo what's edited elsewhere next.
+    @Test func aPhoneWhoseClockIsAheadGoesByTheHosts() async throws {
+        let hours = Hours(away(60, at: 100), clock: 1000), saves = Counter()
+        let a = try LocalHTTP { r in r.method == "POST" && saves.next() == 1 ? .json(500, "{}") : hours.reply(r) }
+        defer { a.stop() }
+        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        await store.setAway(away(300, at: 0))
+        #expect(store.awayUnsaved && store.away?.start == 300)
+        await store.setAway(away(320, at: 0))  // the one that failed isn't newer for its later time
+        #expect(!store.awayUnsaved && store.away == hours.now && hours.now.start == 320 && hours.now.at == 1000)
+        hours.edit(away(90, at: 1010))  // on the Mac
+        await store.syncAway()
+        #expect(store.away?.start == 90 && hours.now.start == 90)
+    }
+
+    /// Another device's edit lands between this phone's question and its save: the reply says so.
+    @Test func anEditThatLosesOnTheWayIsNotShownAsSaved() async throws {
+        let hours = Hours(away(60, at: 100)), saves = Counter()
+        let a = try LocalHTTP { r in
+            if r.method == "POST", saves.next() == 1 { return .json(500, "{}") }
+            if r.method == "POST" { hours.edit(self.away(90, at: Date.now.timeIntervalSince1970 + 50)) }
+            return hours.reply(r)
+        }
+        defer { a.stop() }
+        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        await store.setAway(away(300, at: 0))
+        await store.syncAway()
+        #expect(!store.awayUnsaved && store.away?.start == 90)
     }
 
     @Test func aPhoneInAnotherZoneSaysSoWithoutPassingForAnEdit() async throws {

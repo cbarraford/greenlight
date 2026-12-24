@@ -81,7 +81,7 @@ private struct AwayHours: View {
                 time("To", $hours.end)
             }
             Text("Greenlight holds what can wait until they end. Your Mac and all your hosts use the same hours.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-            if store.awayUnsaved { Note(words: "No host could be reached, so this isn't saved yet.") }
+            if store.awayUnsaved { Note(words: "No host could be reached, so this isn't saved. Greenlight tries again for as long as it's open.") }
         }
         .card()
         .onDisappear {  // left before the pause below was over

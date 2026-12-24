@@ -126,7 +126,7 @@ final class StubVault: HostVault, @unchecked Sendable {
     }
 }
 
-private actor AsyncGate {
+actor AsyncGate {
     private var entered = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var permits = 0

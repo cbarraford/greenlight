@@ -52,7 +52,7 @@ import Observation
     var opened: String?                                 // the Asked.id of a notification that was tapped
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
-    private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: the next `syncAway` sends it
+    private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
     private let vault: any HostVault, every: Duration
 
     init(vault: any HostVault = Vault(), every: Duration = .seconds(4)) {
@@ -141,6 +141,7 @@ import Observation
     func follow() async {
         while !Task.isCancelled {
             await refresh()
+            if awayUnsaved, !reached.isEmpty { await syncAway() }
             try? await Task.sleep(for: every)
         }
     }
@@ -287,31 +288,33 @@ import Observation
 
     /// The newest edit on any host, passed on to a host that missed it. This phone knows best which time zone you're in.
     func syncAway() async {
-        let all = await each { h in try? await API.away(h) }
+        let all = await each(hosts.map(\.host)) { h in try? await API.away(h) }
         guard var newest = all.compactMap(\.1).max(by: { $0.at < $1.at }) else { return }
-        if let away, away.at > newest.at { newest = away }  // saved while the hosts were being asked
+        if let away, away.at > newest.at { newest = away }  // edited here since, or still unsaved
         if newest.at > 0, newest.tz != TimeZone.current.identifier { (newest.tz, newest.at) = (TimeZone.current.identifier, newest.at + 0.001) }  // not now: a real edit on a host that's away is later
         away = newest
-        var taken = all.contains { $0.1 == newest }
-        for (h, theirs) in all where newest.at > 0 && theirs != nil && theirs != newest { if (try? await API.setAway(h, newest)) != nil { taken = true } }
-        if taken, away == newest { awayUnsaved = false }
+        let missed = newest.at > 0 ? all.filter { $0.1 != nil && $0.1 != newest }.map(\.0) : []
+        await send(newest, to: missed, has: all.contains { $0.1 == newest })
     }
 
-    /// Saves an edit on every host. A host that's away gets it from the next `syncAway`.
+    /// Saves an edit on every host. One that's away gets it from a later `syncAway`.
     func setAway(_ new: Away) async {
         var edit = new
-        (edit.tz, edit.at) = (TimeZone.current.identifier, Date.now.timeIntervalSince1970)
-        let sent = edit
-        guard let stands = await each({ h in try? await API.setAway(h, sent) }).compactMap(\.1).max(by: { $0.at < $1.at }) else {
-            if sent.at > away?.at ?? 0 { (away, awayUnsaved) = (sent, true) }
-            return
-        }
-        if stands.at >= away?.at ?? 0 { (away, awayUnsaved) = (stands, false) }  // not when a later edit was saved first
+        (edit.tz, edit.at) = (TimeZone.current.identifier, max(Date.now.timeIntervalSince1970, (away?.at ?? 0) + 0.001))  // later than what it changes, also when a host's clock is ahead
+        away = edit
+        await send(edit, to: hosts.map(\.host))
     }
 
-    private func each<T: Sendable>(_ ask: @escaping @Sendable (Host) async -> T?) async -> [(Host, T?)] {
+    /// Goes by what the hosts say stands: a later edit, or this one at the host's own time when this phone's clock is ahead. `has`: a host has it already.
+    private func send(_ edit: Away, to missed: [Host], has: Bool = false) async {
+        let stands = await each(missed) { h in try? await API.setAway(h, edit) }.compactMap(\.1) + (has ? [edit] : [])
+        guard away == edit else { return }  // edited again meanwhile: that one's own reply counts
+        if let newest = stands.max(by: { $0.at < $1.at }) { (away, awayUnsaved) = (newest, false) } else if edit.at > 0 { awayUnsaved = true }
+    }
+
+    private func each<T: Sendable>(_ hosts: [Host], _ ask: @escaping @Sendable (Host) async -> T?) async -> [(Host, T?)] {
         await withTaskGroup(of: (Host, T?).self) { group in
-            for h in hosts.map(\.host) { group.addTask { (h, await ask(h)) } }
+            for h in hosts { group.addTask { (h, await ask(h)) } }
             var out: [(Host, T?)] = []
             for await one in group { out.append(one) }
             return out

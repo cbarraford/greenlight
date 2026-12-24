@@ -45,7 +45,7 @@ import WidgetKit
     }()
 
     /// The badge, the notifications and the widget, brought in line with what the store knows.
-    func tidy(closed: Set<String> = []) async {
+    func tidy(closed: [String: Set<String>] = [:]) async {
         // started by a push before the iPhone's first unlock, it can't read its pairings yet: that isn't having none
         guard Push.on, !store.hosts.isEmpty || UIApplication.shared.isProtectedDataAvailable else { return }
         let known = store.hosts.filter { $0.trouble == nil && $0.updated != nil }
@@ -58,7 +58,7 @@ import WidgetKit
 
     /// A silent push: questions this phone was told about have closed.
     func application(_: UIApplication, didReceiveRemoteNotification info: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
-        let closed = Set(info["closed"] as? [String] ?? [])
+        let closed = [info["host"] as? String ?? "": Set(info["closed"] as? [String] ?? [])]
         await store.refresh()
         await tidy(closed: closed)
         return .newData
@@ -123,6 +123,6 @@ import WidgetKit
         let settled = await store.answer(a, String(action.dropFirst(Alerts.answer.count)))
         guard settled else { return await Alerts.notSent(about, why: store.why(a)) }
         await store.refresh()  // what the app last knew may be hours old, and `tidy` goes by it
-        await tidy(closed: [q.id])
+        await tidy(closed: [about.device: [q.id]])
     }
 }
