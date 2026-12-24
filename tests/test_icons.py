@@ -150,6 +150,18 @@ def test_flatten_refuses_what_ios_cannot_draw():
         icons._as_path("ellipse", {})
 
 
+def test_ios_rect_defaults_clamping_and_dashes():
+    # rect omitting x/y and rx=0 emits a clean 4-edge path with no zero-radius arcs
+    plain = icons.flatten(icons._as_path("rect", {"width": "10", "height": "6"}))
+    assert plain == [("M", 0.0, 0.0), ("L", 10.0, 0.0), ("L", 10.0, 6.0), ("L", 0.0, 6.0), ("Z",)]
+    # ry fallback and radius clamping to min(w/2, h/2) avoid inverted segments
+    pill = icons._as_path("rect", {"width": "10", "height": "4", "ry": "9"})
+    assert "a2.0 2.0 0 0 1" in pill and "h6.0" in pill and "v0.0" in pill
+    # comma- or multi-space-separated stroke-dasharray emits valid Swift floats
+    src = icons.ios_source({"dash": [16, "s", [["path", {"d": "M0 0L8 0", "stroke-dasharray": "2,  4.5 1"}]]]})
+    assert "[2, 4.5, 1]" in src
+
+
 def test_ios_file_is_written_where_the_app_is(repo):
     recs, _ = icons.load(repo)
     assert icons.IOS not in icons.expected(recs, repo)

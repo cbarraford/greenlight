@@ -172,6 +172,102 @@ import XCTest
         title("Nothing needs you")
     }
 
+    func testMultiHostOrderingCollisionAndIndependentFailure() throws {
+        // Same question ID on both hosts with different ages: mini is older (30m) than studio (5m)
+        try host.ask("job", mins: 5, id: "abc-1")
+        try host2.ask("long", mins: 30, id: "abc-1")
+        launch()
+        try pair(host)
+        title("One answer needed")
+        try pair(host2)
+        title("Two answers needed")
+
+        // Multi-host attribution shows host names and oldest-first ordering puts mini's question above studio's
+        let miniAbout = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS ', on mini'")).firstMatch
+        let studioAbout = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS ', on studio'")).firstMatch
+        see(miniAbout)
+        see(studioAbout)
+        XCTAssertLessThan(miniAbout.frame.minY, studioAbout.frame.minY, "older question on mini appears first")
+
+        // Answering studio routes only to studio and leaves mini's colliding-ID question intact
+        app.buttons["Retry it"].tap()
+        title("One answer needed")
+        XCTAssertEqual(try host.answers, ["Retry it, phone"])
+        XCTAssertEqual(try host2.answers, [])
+
+        // Stopping studio shows studio's trouble while keeping mini healthy and answerable
+        try host("stop")
+        see(app.staticTexts["Can't reach studio"])
+        app.buttons["Hosts"].tap()
+        see(app.staticTexts["studio"])
+        see(app.staticTexts["mini"])
+
+        // Unpairing unreachable studio shows untold warning and leaves mini paired across relaunch
+        app.buttons["Unpair studio"].tap()
+        app.buttons["Unpair"].firstMatch.tap()
+        wait(note: "couldn't be told")
+        XCTAssertTrue(app.staticTexts["studio"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["mini"].exists)
+        app.terminate()
+        launch()
+        title("One answer needed")
+    }
+
+    func testRepairRevokesOldTokenAndAnswerScreenLiveUpdatesAndDelaySafety() throws {
+        let q1 = try host.ask("job", mins: 20)
+        try host.ask("long", mins: 5)
+        launch()
+        try pair()
+        title("Two answers needed")
+
+        // Re-pairing the same host revokes the prior device token (phones stays 1)
+        try pair()
+        title("Two answers needed")
+        XCTAssertEqual(try host.phones, 1)
+
+        // Pair Cancel is disabled while a delayed pair request is in flight
+        try host("delay", ["secs": "2.0", "path": "/v1/pair"])
+        let c = try host("code")
+        var link = URLComponents(string: "greenlight://pair")!
+        link.queryItems = [.init(name: "url", value: c["url"] as? String), .init(name: "code", value: c["code"] as? String)]
+        app.open(link.url!)
+        see(app.staticTexts["Pair a host"])
+        app.buttons["pair"].tap()
+        let cancel = app.buttons["Cancel"]
+        XCTAssertTrue(cancel.exists)
+        XCTAssertFalse(cancel.isEnabled, "Cancel must be disabled while pairing is in flight")
+        XCTAssertTrue(app.staticTexts["Pair a host"].waitForNonExistence(timeout: 15))
+        XCTAssertEqual(try host.phones, 1)
+
+        // Answer screen live updates: changing question clears selection; settling on Mac shows gone view
+        app.buttons["Details for The nightly job failed twice. Run it again?"].tap()
+        see(app.buttons["send"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Retry it'")).firstMatch.tap()
+        XCTAssertTrue(app.buttons["send"].isEnabled)
+        try host("change", ["id": q1])
+        see(app.staticTexts["The nightly job failed three times. Run it again?"])
+        XCTAssertFalse(app.buttons["send"].isEnabled, "changing the question clears the selection")
+
+        try host("answer", ["id": q1, "text": "Leave it"])
+        see(app.staticTexts["This one is settled"])
+        app.buttons["Back to Loft"].tap()
+        title("One answer needed")
+
+        // Delayed send + navigating back to Hosts must NOT pop Hosts when the answer completes
+        try host("delay", ["secs": "2.0", "path": "/answer"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Details for'")).firstMatch.tap()
+        see(app.buttons["send"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Throw it away'")).firstMatch.tap()
+        app.buttons["send"].tap()
+        app.navigationBars.buttons.firstMatch.tap()
+        see(app.buttons["Hosts"])
+        app.buttons["Hosts"].tap()
+        see(app.staticTexts["studio"])
+        // Wait past the 2s delayed answer completion and verify we are still on Hosts
+        Thread.sleep(forTimeInterval: 3.0)
+        XCTAssertTrue(app.staticTexts["Hosts"].exists, "completing a prior Answer must not pop an unrelated screen")
+    }
+
     // ---- looks
 
     /// Every screen in dark and light, at the default and an accessibility text size, with Apple's accessibility audit.

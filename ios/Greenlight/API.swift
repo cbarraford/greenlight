@@ -34,17 +34,26 @@ enum Trouble: Error, Equatable {
 /// What the host did with an answer.
 enum Outcome: Equatable {
     case recorded
-    case closed(String)     // answered or closed already
+    case closed             // answered or closed already
     case changed            // not the question this phone showed: nothing was recorded
     case held(String)
 }
 
-/// Where a phone server may be: https anywhere, plain http only on this device (tests).
+/// Where a phone server may be: https anywhere, plain http only on this device in Debug builds (tests).
 enum HostAddress {
     static func parse(_ text: String) -> URL? {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var c = URLComponents(string: raw.contains("://") ? raw : "https://" + raw), let host = c.host, !host.isEmpty, c.user == nil, c.password == nil,
-              c.scheme == "https" || c.scheme == "http" && ["127.0.0.1", "localhost"].contains(host) else { return nil }
+        guard var c = URLComponents(string: raw.contains("://") ? raw : "https://" + raw),
+              let scheme = c.scheme?.lowercased(), let host = c.host?.lowercased(), !host.isEmpty,
+              c.user == nil, c.password == nil else { return nil }
+        #if DEBUG
+        let allowed = scheme == "https" || (scheme == "http" && ["127.0.0.1", "localhost"].contains(host))
+        #else
+        let allowed = scheme == "https"
+        #endif
+        guard allowed else { return nil }
+        c.scheme = scheme
+        c.host = host
         c.path = ""
         c.query = nil
         c.fragment = nil
@@ -62,7 +71,8 @@ struct PairLink: Hashable, Sendable {
     }
 
     init?(_ link: URL) {
-        guard link.scheme == "greenlight", link.host() == "pair", let q = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems,
+        guard link.scheme?.lowercased() == "greenlight", link.host()?.lowercased() == "pair",
+              let q = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems,
               let url = q.first(where: { $0.name == "url" })?.value.flatMap(HostAddress.parse),
               let code = q.first(where: { $0.name == "code" })?.value else { return nil }
         self.init(url: url, code: code)
@@ -70,7 +80,8 @@ struct PairLink: Hashable, Sendable {
 
     /// The first link in copied text, which may have the words around it too.
     init?(in text: String) {
-        guard let word = text.split(whereSeparator: \.isWhitespace).first(where: { $0.hasPrefix("greenlight://") }), let link = URL(string: String(word)) else { return nil }
+        guard let word = text.split(whereSeparator: \.isWhitespace).first(where: { $0.lowercased().hasPrefix("greenlight://") }),
+              let link = URL(string: String(word)) else { return nil }
         self.init(link)
     }
 }
@@ -82,7 +93,7 @@ enum API {
         c.timeoutIntervalForRequest = 10
         c.httpCookieStorage = nil
         c.urlCache = nil
-        return URLSession(configuration: c)
+        return URLSession(configuration: c, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
     /// Never follow a redirect: it would carry the token to another address.
@@ -90,7 +101,7 @@ enum API {
         func urlSession(_: URLSession, task _: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse, newRequest _: URLRequest) async -> URLRequest? { nil }
     }
 
-    private struct Fault: Decodable { let error: String?, why: String?, did: String? }
+    private struct Fault: Decodable { let why: String?, did: String? }
 
     private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: [String: String]? = nil) async throws(Trouble) -> (Int, Data, String?) {
         var r = URLRequest(url: url)
@@ -101,7 +112,7 @@ enum API {
             r.httpBody = try? JSONEncoder().encode(body)
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        guard let (data, reply) = try? await session.data(for: r, delegate: NoRedirects()), let http = reply as? HTTPURLResponse else { throw .unreachable }
+        guard let (data, reply) = try? await session.data(for: r), let http = reply as? HTTPURLResponse else { throw .unreachable }
         return (http.statusCode, data, http.value(forHTTPHeaderField: "ETag"))
     }
 
@@ -141,8 +152,8 @@ enum API {
         switch f?.did {
         case "changed": return .changed
         case "held": return .held(f?.why ?? "This one is answered on your Mac.")
-        case "stale", "gone": return .closed(f?.why ?? "")
-        case .some where code == 200: return .recorded
+        case "stale", "gone": return .closed
+        case "tick" where code == 200: return .recorded
         default: throw fault(code, data)
         }
     }
