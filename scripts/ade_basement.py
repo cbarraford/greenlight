@@ -1484,6 +1484,36 @@ def _session_launched(session):
     return out == "GREENLIGHT_LAUNCH=1"
 
 
+_START_SECS = 10
+
+
+def _took_terminal(handle):
+    """Whether the pane's own shell has handed its terminal to the agent's shell, and that one isn't stopped. None: can't tell."""
+    try:
+        tty, _, root = tmux("display-message", "-p", "-t", handle, "#{pane_tty} #{pane_pid}").strip().partition(" ")
+        if not (tty.startswith("/dev/") and root.isdigit()):
+            return None
+        out = subprocess.run(["ps", "-t", tty.removeprefix("/dev/"), "-o", "pgid=,tpgid=,stat="], capture_output=True, text=True, timeout=5).stdout
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return None
+    rows = [r for r in map(str.split, out.splitlines()) if len(r) == 3]
+    if not rows:
+        return None
+    return any(pgid == front != root and not stat.startswith("T") for pgid, front, stat in rows)
+
+
+def _launch_stuck(session, handle):
+    """True when the agent's shell is stopped or never ran, _START_SECS after its launch. One that ran and ended isn't stuck."""
+    deadline = time.monotonic() + _START_SECS
+    while True:
+        late = time.monotonic() >= deadline  # read before the look: a slow tmux must not condemn an agent seen only at its start
+        if _took_terminal(handle) is not False or not _session_launched(session):
+            return False
+        if late:
+            return True
+        time.sleep(0.1)
+
+
 def _pane_working_or_starting(p, now):
     """Return (kind, handle) when pane `p` is actively working or still in its startup grace window."""
     cmd = p.get("cmd", "")
@@ -1573,11 +1603,15 @@ def launch(path, agent, prompt, model=None, effort=None, subscription=None):
             if workspace != f"GREENLIGHT_WORKSPACE={os.path.abspath(path)}":
                 raise RuntimeError("tmux new-session timed out, launch unconfirmed") from None
     launch_ms = int(time.time() * 1000)
-    with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
-        last_agent.note({path: (agent, s, launch_ms)}, force=True)
     handle = ""
     with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):  # attaching is optional, the session has started
         handle = tmux("display-message", "-p", "-t", f"={s}:", "#{pane_id}").strip()
+    if handle and _launch_stuck(s, handle):
+        with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):  # left there, it counts as an agent at work and blocks a retry
+            tmux("kill-session", "-t", f"={s}")
+        raise RuntimeError(f"{agent} didn't start in {path}: its shell was stopped or never ran, so its tab was closed")
+    with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
+        last_agent.note({path: (agent, s, launch_ms)}, force=True)
     if handle:
         _note_run_start(f"{s}:{handle}", launch_ms)
     res: dict = {"terminal": {"handle": handle, "session": s}}
@@ -1614,10 +1648,11 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     runner = "/bin/sh -lc" if non_posix else "$SHELL -lic"
     tail_shell = "${SHELL:-/bin/sh}" if non_posix else "$SHELL"
     # set -m: a plain zsh execs the agent in its own place, so nobody gives the terminal back when it quits and the shell
-    # after it dies, taking the tab and the agent's last words (why it couldn't start) with it
+    # after it dies, taking the tab and the agent's last words (why it couldn't start) with it. Only ever under /bin/sh: a
+    # `zsh -c` with set -m never gives its child the terminal, so the child's -i stops it (state T) before the agent runs
     shell_cmd = (f"set -m; env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
                  f"{clear_launch}; exec env -u GREENLIGHT_RUN {tail_shell} -l")
-    spawn_cmd = ["/bin/sh", "-c", shell_cmd] if non_posix else [shell_cmd]
+    spawn_cmd = ["/bin/sh", "-c", shell_cmd]
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
                                "GREENLIGHT_HOME": str(_home()),

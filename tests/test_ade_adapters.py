@@ -253,6 +253,8 @@ def test_basement_launch_timeout_checks_exact_session_and_workspace(tmp_path, mo
         if args[:3] == ("capture-pane", "-p", "-t"):
             assert args[3] == "%7"
             return "⠋ Working\n"
+        if args == ("display-message", "-p", "-t", "%7", "#{pane_tty} #{pane_pid}"):  # did the agent's shell start: can't tell here
+            return ""
         assert args == ("display-message", "-p", "-t", "=" + starts[0] + ":", "#{pane_id}")
         if receipt == "pane_timeout":
             raise subprocess.TimeoutExpired("tmux", timeout=20)
