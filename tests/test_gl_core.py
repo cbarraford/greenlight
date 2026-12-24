@@ -152,6 +152,8 @@ def test_lifecycle_parse_format_options_and_validation(tmp_path: Path) -> None:
 
     # Validation errors
     assert not lifecycle.writes("acme", {"stages": []})
+    with pytest.raises(ValueError, match=r"digits and _ only: qa, my stage$"):
+        lifecycle.lifecycle_md("acme", {"stages": [{"key": "qa"}, {"key": "qa"}, {"key": "my stage"}, {"key": "merge"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "ci_green"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "post", "done": "check=x"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "early", "done": "label=x"}, {"key": "mr_open"}]})

@@ -3208,7 +3208,8 @@ function wsMenu(e, ws, w, into){
     const done = () => { box.replaceWith(g = goal()); hint.remove(); g.focus() };
     box.onkeydown = e => {
       if (e.key === "Escape") { e.stopPropagation(); done() }
-      else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); const v = box.value.trim(), prev = curGoal(); if (v !== prev) sendGoal(ws, v, prev); done() }
+      else if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); const v = box.value.trim(), prev = curGoal();  // 229: WebKit's Enter that ends an IME word
+        if (v !== prev) sendGoal(ws, v, prev); done() }
     };
     g.replaceWith(box); box.after(hint); box.focus(); box.select();
   }
@@ -6119,7 +6120,8 @@ function newWsAsk(o, pend){
 }
 function newWsDialog(again){  // again: the last ask, with the error that stopped it (as a click handler, its event: neither)
   const redo = again?.error && again.o, repos = trees.filter(w => w.main && w.ade), here = mainOf(curWs) || (activeOnly() && repos.find(inView));  // this workspace's repo, else (a project window) one of its own
-  if (!repos.length) return ask({title: "No repos yet", text: "A repo shows up here once its main checkout is in an ADE, or, with the native engine, once you register it (greenlight.py repos add <path>) or a Basement shell has been in it.", cancel: false});
+  if (!repos.length && (!treesIn || !listOk || hostsPending)) return ask({title: "Your repositories haven't loaded yet", text: "Try again in a moment.", cancel: false});
+  if (!repos.length) return ask({title: "No repositories yet", text: "Add a repository you've cloned, then make a workspace in it for each piece of work.", ok: "Add repository…"}).then(yes => { if (yes) post({cmd: "settings", tab: "Add repository"}) });
   const body = el("div", "nwb nws"), two = el("div", "two"), fld = (label, inp, into = body) => { const l = el("label", "fld"); l.append(Object.assign(el("span"), {textContent: label}), inp); into.append(l); return inp };
   body.append(two);
   const sel = fld("Repo", el("select"), two);

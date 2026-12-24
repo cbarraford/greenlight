@@ -1513,6 +1513,17 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let answer = RPCResult(stdout: answers[op] ?? "{}", exitCode: 0)
         if op.hasSuffix("-get") && cmd.contains("gadgets") { late.append { _ in done(answer) } } else { done(answer) }
     }
+    let keyed = RulesStore(executor: CfgExec { _, _, _, _ in })
+    keyed.repo = "widgets"
+    keyed.got(["stages": [["key": "stage2", "done": "signoff"], ["key": "merge"]], "builtins": ["merge": "Merged", "ci_green": "CI passes"]])
+    keyed.addOwnStage()
+    let freeKey = keyed.stages.map(\.key) == ["stage2", "stage3", "merge"] && keyed.stages.map(\.own) == [true, true, false]
+    keyed.stages.remove(at: 0); keyed.addOwnStage()
+    let gapKey = Set(keyed.stages.map(\.key)).count == 3
+    keyed.stages[0].key = "merge"
+    keyed.save()
+    check("settings: a new stage gets a key no other has, and stays yours while its key reads like a built-in's",
+          freeKey && gapKey && keyed.stages[0].own && keyed.status.contains("built-in stage"))
     let safe = RulesStore(executor: safeExec)
     safe.targetHost = "devbox.example"
     down = true; safe.loadInstructions(); safe.loadNotes()
