@@ -333,7 +333,7 @@ struct Draft: Equatable { let host: URL, text: String }
                 }
             }
             pruneQuestionState()
-            await deliver(id)
+            await deliver(was.id)
         case .failure(let t):
             if t == .unpaired {
                 markUnpaired(was.host)

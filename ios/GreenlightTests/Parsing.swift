@@ -364,7 +364,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let b = try LocalHTTP(board: true) { req in .json(200, req.path == "/v1/center" ? self.board([("b1", "search", "#1", "needs"), ("b2", "three", "#2", "needs"), ("b4", "main", "", "quiet")]) : #"{"questions":[]}"#) }
         defer { a.stop(); b.stop() }
         let hosts = [("a", a), ("b", b)].map { Host(url: $0.1.url, name: $0.0, token: "t", device: "d") }
-        let store = Store(vault: StubVault(.success(hosts)), every: .seconds(600))
+        let store = testStore(StubVault(.success(hosts)))
         await store.refresh()
         #expect(store.spots.map(\.space.id) == ["b1", "b2", "a2", "a4", "b4", "a3"], "the more urgent copy of #1; both of one host's on #2, and the other's; two hosts' own main")
     }
@@ -377,11 +377,11 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             return .json(200, self.board([("new", "new", "", "quiet")]))
         }
         defer { srv.stop() }
-        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "s", token: "t", device: "d")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([Host(url: srv.url, name: "s", token: "t", device: "d")])))
         let slow = Task { await store.refresh() }
-        await gate.waitEntered()
+        try await gate.waitEntered()
         await store.refresh()
-        await gate.open()
+        gate.open()
         await slow.value
         #expect(store.spots.map(\.space.id) == ["new"])
     }
@@ -824,7 +824,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             return .json(200, #"{"questions":[\#(questionJSON(id: "q-1")),\#(questionJSON(id: "q-2"))]}"#)
         }
         defer { srv.stop() }
-        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t1")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([Host(url: srv.url, name: "studio", token: "t1", device: "d")])))
         await store.refresh()
         let first = try #require(store.asked.first { $0.q.id == "q-1" })
         let second = try #require(store.asked.first { $0.q.id == "q-2" })
