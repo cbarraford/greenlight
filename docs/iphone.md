@@ -207,9 +207,9 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 - **Answer** one. An answer carries a fingerprint of the question the phone showed. If the question changed since (its words, its
   answers, or the commit it's about), the answer is refused and nothing is recorded. Sending the same answer again is safe: it runs once.
 - An answer on any device closes the question on the others. The first one wins.
-- **See** the board, each workspace's next step, its agent's last message and its terminal, which is only to read.
+- **See** the board (parked workspaces stay on the Mac), each workspace's next step, its agent's last message and its terminal, which is only to read.
 - **Tell** an agent something, or answer what it's asking. The words are typed into its terminal once, and only while it is asking what the phone
-  showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, and a yes that covers more than this one time, stay on the Mac.
+  showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, orders to buy or pay for something, and a yes that covers more than this one time, stay on the Mac.
   So do words that tell an agent to merge, land or ship something, and a yes to an agent that is waiting to do that.
 - **Talk to Chief.** Your phones share a conversation of their own on each host, apart from the Mac's. An answer in your own words goes there too, for
   Chief to carry out.

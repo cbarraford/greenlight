@@ -51,6 +51,12 @@ def test_stacked_requests_and_a_campaign_are_one_goal():
     assert sorted((g["title"], g["progress"]["done"], g["progress"]["of"]) for g in goals) == [("Do a", 0, 2), ("Do eeeee", 1, 3), ("Faster sign-in", 1, 4)]
 
 
+def test_a_goal_opens_on_its_most_urgent_workspace_and_leaves_out_the_finished():
+    camp = {"id": "c1", "title": "Faster sign-in", "members": 4}
+    ps = [puck("quiet", "quiet", campaign=camp), puck("over", "done", campaign=camp), puck("stopped", "crashed", campaign=camp), puck("asks", "needs", campaign=camp)]
+    assert loft(*ps)["goals"][0]["workspaces"] == [phone_loft.ws_id(ps[i]) for i in (3, 2, 0)]
+
+
 def test_what_isnt_a_goal_of_yours_stays_out():
     out = loft(puck("parked", hidden=True), puck("review", mr={"role": "review"}), puck("closed", mr={"state": "closed"}), puck("none", goal=""),
                puck("kept", hidden=True, full_send=True))

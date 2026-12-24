@@ -28,13 +28,13 @@ struct Draft: Equatable { let host: URL, text: String }
             self.host = host
             known.prune(host)
             if let was = known.last([Question].self, "questions", host) { (questions, updated) = was }
-            loftPage.page = known.last(LoftPage.self, "loft", host)?.page
-            boardPage.page = known.last(BoardPage.self, "board", host)?.page
+            if let was = known.last(LoftPage.self, "loft", host) { (loftPage.page, loftPage.updated) = was }
+            if let was = known.last(BoardPage.self, "board", host) { (boardPage.page, boardPage.updated) = was }
         }
     }
 
-    /// A page as the host last sent it. `failed`: the host answers, but not with this.
-    struct Paged<T> { var page: T?, etag: String?, failed = false }
+    /// A page as the host last sent it. `failed`: the host answers, but not with this. `seq` goes up on each fetch, so an older one ending last is dropped.
+    struct Paged<T> { var page: T?, etag: String?, failed = false, updated: Date?, seq = 0 }
 
     /// A workspace and the host it's on.
     struct Spot: Identifiable, Hashable {
@@ -172,17 +172,18 @@ struct Draft: Equatable { let host: URL, text: String }
 
     var loadingBoard: Bool { hosts.contains { $0.boardPage.page == nil && !$0.boardPage.failed && $0.trouble == nil } }
 
-    /// Every workspace, the most urgent first. The same PR open on two hosts is one: the more urgent copy.
+    /// Every workspace, the most urgent first. The same PR open on two hosts is shown from the one where it's more urgent, but a host with several on it keeps them all.
     var spots: [Spot] {
-        var best: [String: Spot] = [:]
-        for h in hosts {
-            for s in h.boardPage.page?.workspaces ?? [] {
-                let key = s.project + (s.ref.isEmpty ? "/" + s.name : s.ref)
-                if let b = best[key], b.space.state.rank <= s.state.rank { continue }
-                best[key] = Spot(host: h.host, space: s)
-            }
+        let all = hosts.flatMap { h in (h.boardPage.page?.workspaces ?? []).map { Spot(host: h.host, space: $0) } }
+        func pr(_ s: Spot) -> String { s.space.project + s.space.ref }
+        var best: [String: Spot] = [:], count: [String: Int] = [:]
+        for s in all { count["\(s.host.id) \(pr(s))", default: 0] += 1 }
+        for s in all where !s.space.ref.isEmpty {
+            if let b = best[pr(s)], b.space.state.rank <= s.space.state.rank { continue }
+            best[pr(s)] = s
         }
-        return best.values.sorted { ($0.space.state.rank, $0.space.name, $0.host.name) < ($1.space.state.rank, $1.space.name, $1.host.name) }
+        return all.filter { s in best[pr(s)].map { $0.host.id == s.host.id } ?? true || count["\(s.host.id) \(pr(s))", default: 0] > 1 }
+            .sorted { ($0.space.state.rank, $0.space.name, $0.host.name, $0.space.id) < ($1.space.state.rank, $1.space.name, $1.host.name, $1.space.id) }
     }
 
     // ---- hosts
@@ -286,14 +287,18 @@ struct Draft: Equatable { let host: URL, text: String }
     private func refreshBoard(_ id: URL) async { await refresh(id, "board", \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) } }
 
     private func refresh<T: Codable & Sendable>(_ id: URL, _ name: String, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
-        guard let was = hosts.first(where: { $0.id == id }) else { return }
+        guard let at0 = hosts.firstIndex(where: { $0.id == id }) else { return }
+        hosts[at0][keyPath: at].seq += 1
+        let was = hosts[at0], seq = was[keyPath: at].seq
         let got: Result<(T, etag: String?)?, Trouble>
         do throws(Trouble) { got = .success(try await get(was.host, was[keyPath: at].etag)) } catch { got = .failure(error) }
-        guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }) else { return }
+        // revoked, or overtaken by a newer fetch, meanwhile
+        guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }), hosts[i].trouble != .unpaired || was.trouble == .unpaired,
+              hosts[i][keyPath: at].seq == seq else { return }
         if case .success(let new) = got { known.keep(new?.0, name, was.host) }
         switch got {
-        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag)
-        case .success(nil): hosts[i][keyPath: at].failed = false
+        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, updated: .now, seq: seq)
+        case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].updated) = (false, .now)
         case .failure(.unpaired): markUnpaired(was.host)
         case .failure: hosts[i][keyPath: at].failed = true
         }

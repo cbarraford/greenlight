@@ -31,12 +31,13 @@ MAC_SAY = re.compile(
     + r"|\b(?:gh\s+pr\s+review|glab\s+mr\s+approve)\b",
     re.I,
 )
+LAND_IT = (r"|\b(?:land|ship|squash|approve)\s+(?:it|this|that|them|the\s+(?:pr|mr|branch|pull)|pr|mr|[#!]?\d+)\b"
+           r"|\bpush\b[^.;\n]*\b(?:main|master)\b")
 # An order to land something, in words typed on the phone: "merge PR 5", "land it", "push it to main". Not "merge main", "the merge" or "merge conflicts"
 MAC_TOLD = re.compile(
     MAC_SAY.pattern
     + r"|(?<!\bthe )(?<!\ba )\bmerge\b(?!\s*(?:conflicts?|markers?|commits?|queue|base|requests?|(?:in\s+|from\s+)?(?:the\s+)?(?:latest\s+)?(?:origin/)?(?:main|master))\b)"
-    + r"|\b(?:land|ship|squash|approve)\s+(?:it|this|that|them|the\s+(?:pr|mr|branch|pull)|pr|mr|[#!]?\d+)\b"
-    + r"|\bpush\b[^.;\n]*\b(?:main|master)\b",
+    + LAND_IT,
     re.I,
 )
 # What a question may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust, money, or a yes that outlives this one question
@@ -71,7 +72,7 @@ def words_held(question: str) -> str | None:
     count, and what its last paragraph waits to hear, not all it reported."""
     last = re.split(r"\n\s*\n", question.strip())[-1]
     waits = [s for s in re.split(r"(?<=[.!?])\s+|\n", last) if WAITS.search(s)]
-    return ON_MAC if MAC_ASK.search(" ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])) or any(LANDS.search(s) for s in waits) else None
+    return ON_MAC if MAC_ASK.search(" ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])) or any(LANDS.search(s) for s in waits[-3:]) else None
 
 
 def held(rec: dict[str, Any], answer: str | None) -> str | None:

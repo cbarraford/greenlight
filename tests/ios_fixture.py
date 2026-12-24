@@ -96,6 +96,7 @@ def _make_handler(phone_api):
     class Handler(phone_api.Handler):
         """The real one, except `cut` drops an answer reply, `delay` slows one request, and `fail` returns one 503."""
         cut = False
+        fail = None
         delay_path = ""
         delay_secs = 0.0
         fail_path = ""
@@ -118,6 +119,15 @@ def _make_handler(phone_api):
                 self._reply(503, {"error": "down"})
                 return
             super().do_GET()
+
+        def do_POST(self):  # noqa: N802
+            if Handler.fail and self.path.endswith("/tell"):
+                fail, Handler.fail = Handler.fail, None
+                fail()
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self._reply(500, {"error": "internal", "why": "Something went wrong on that host."})
+                return
+            super().do_POST()
 
         def _reply(self, code, obj, etag=""):
             if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell", "/send", "/decide")):
@@ -169,6 +179,7 @@ class Control:
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
         sys.modules["phone_loft"]._last = (0, {})  # the last test's board
         self.handler_cls.cut = False
+        self.handler_cls.fail = None
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
@@ -269,8 +280,12 @@ class Control:
         self.handler_cls.delay_secs = float(secs)
         self.handler_cls.delay_path = path
 
-    def fail(self, path="/v1/questions", **_):
-        self.handler_cls.fail_path = path
+    def fail(self, path="/v1/questions", asks="", **_):
+        """The next GET of `path` gets a 503. With `asks`: the next message gets an error, and by then its agent asks that instead."""
+        if asks:
+            self.handler_cls.fail = lambda: self.agent(asks)
+        else:
+            self.handler_cls.fail_path = path
 
     def revoke(self, **_):
         for d in json.loads((self.home / "phone.json").read_text(encoding="utf-8"))["devices"]:
