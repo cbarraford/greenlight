@@ -597,12 +597,19 @@ PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 def main():
     args = sys.argv[1:]
     cmd, name = (args or ["list"])[0], (args[1] if len(args) > 1 else None)
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    if cmd in ("show", "run", "rm", "edit", "add") and not name:
+        sys.exit(f"usage: auto.py {cmd} <name>{' --schedule ...' if cmd == 'add' else ''} (see `auto.py --help`)")
     opt = lambda k: args[i + 1] if f"--{k}" in args and (i := args.index(f"--{k}")) + 1 < len(args) else None
     try:
         autos = load() if cmd != "tick" else {}  # tick reads it itself, and goes on without it
     except ValueError as e:
         sys.exit(str(e))
     if cmd == "list":
+        if not autos:
+            print("no automations yet: `auto.py add` makes one (see `auto.py --help`)")
         for n, a in autos.items():
             if bad := faults(a):
                 print(f"{n:24} broken: check its {', '.join(bad)} (auto.py show {n})")
@@ -663,8 +670,7 @@ def main():
                 r = json.loads(line)
                 if (text := run_line(r)) and (not name or r["name"] == name):
                     shown.append(text)
-        if shown:
-            print("\n".join(shown[-20:]))
+        print("\n".join(shown[-20:]) or (f"no runs of {name} yet" if name else "no runs yet"))
     elif cmd == "tick":
         tick()
     elif cmd == "watch":

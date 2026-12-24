@@ -4678,7 +4678,8 @@ def scan_cause(e, info, what="scan failed"):
     """One line for a precheck whose scan died: scan_failed()'s summary and fix, then the error's last line
     (without run()'s argv prefix: it has project paths, and it pushed the summary out of auto.py's 200 chars)."""
     text = str(e).partition(": ")[2] if getattr(e, "_gl_tool", None) is not None else str(e)
-    tail = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()), type(e).__name__)
+    tail = next((ln.strip() for ln in reversed(text.splitlines())  # gh's own last line is a second way to sign in
+                 if ln.strip() and not ln.startswith("Alternatively,")), type(e).__name__)
     head = (info or {}).get("msg") or "crashed"
     fix = (info or {}).get("fix")
     return f"{what} ({head}{f'; {fix}' if fix else ''}): {tail[:200]}"
@@ -4700,6 +4701,8 @@ def scan_cli(cmd, workspace=None, reuse=True):
             except Exception as e:
                 if workspace is None:  # one workspace's repo failing isn't the fleet's: no dashboard footer for it
                     info = scan_failed(e, started_ns=scan_start_ns)
+                if getattr(e, "_gl_tool", None):  # glab or gh said no: its cause and fix, not a traceback (diag.py's hook)
+                    e._gl_cause = scan_cause(e, info or scan_failure(e)).replace("↻", "scan again")  # type: ignore[attr-defined]
                 raise
             finally:
                 _flight.span = None
@@ -5061,8 +5064,15 @@ def _run_ade_cli(raw_args):
         sys.exit(1)
 
 
+# what these take, for the usage line when some of it is missing
+NEEDS = {"note": ("<workspace>", "<text>"), "resolve": ("<key>", "[why]"), "history": ("<workspace>",),
+         "signoff": ("<project>", "<iid|@branch>", "<stage>")}
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "scan"
+    if len(sys.argv) - 2 < sum(a.startswith("<") for a in NEEDS.get(cmd, ())):
+        usage_error(f"usage: greenlight.py {cmd} {' '.join(NEEDS[cmd])}")
     if cmd == "note":  # greenlight.py note <workspace> "<what happened>"
         note(sys.argv[2], " ".join(sys.argv[3:]))
         return
@@ -5148,6 +5158,14 @@ def _saved_for_report(gone=None):
         return _reportable((_drop_workspace_from_last(gone) if gone else None) or _saved_scan()[0])
 
 
+def no_workspaces():
+    """What an empty scan prints: silence would read as a broken setup, and this is a new user's first scan."""
+    import ade_basement  # noqa: PLC0415
+    if not ade_basement.saved():
+        return "no repos yet: `greenlight.py repos add <path>` registers one"
+    return "no workspaces yet: each worktree of a registered repo is one. Make one with `wt switch --create <branch>` in the repo"
+
+
 def scan_main(argv):
     """scan / report / precheck (or no argument): scan, then print, report or gate on the result."""
     cmd, opts = scan_args(argv)
@@ -5171,6 +5189,8 @@ def scan_main(argv):
     if opts["json"]:
         print(json.dumps(res, indent=1))
         return
+    if not res["rows"]:
+        print(no_workspaces())
     for r in res["rows"]:
         mr = r["mr"].get("ref") or f"!{r['mr']['iid']}" if r.get("mr") else "-"
         print(f"{r['next']['owner']:10} {r['next']['step']:12} {mr:6} {r['name'][:40]:40} {r['next']['action'][:90]}")

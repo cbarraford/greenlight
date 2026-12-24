@@ -247,6 +247,38 @@ for argv in (("bogus",), ("--bogus",), ("scan", "--jsn"), ("report", "extra"), (
     code, _, err = cli(*argv)
     assert code == 2 and "greenlight.py" in err, (argv, code, err)
 assert "unknown subcommand 'bogus'" in cli("bogus")[2]
+# a command that got too little says what it takes, where it used to end in an IndexError
+for argv in (("note",), ("note", "ws-a"), ("history",), ("resolve",), ("signoff", "acme/x", "7")):
+    code, _, err = cli(*argv)
+    assert code == 2 and f"usage: greenlight.py {argv[0]} <" in err, (argv, code, err)
+
+
+# an empty scan says what to do next, and a scan gh refused says which sign-in it needs, without a traceback
+def empty_scan(repos):
+    out = io.StringIO()
+    with mock.patch.object(greenlight, "scan", return_value={"rows": []}), mock.patch("ade_basement.saved", return_value=repos), \
+            mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan"]), contextlib.redirect_stdout(out):
+        greenlight.main()
+    return out.getvalue()
+
+
+assert "repos add" in empty_scan([]) and "wt switch --create" in empty_scan(["/r"])
+_no = RuntimeError("gh pr list -R acme/x: To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable")
+_no._gl_tool, _no._gl_class = "gh", "auth"
+_err, _hook = io.StringIO(), sys.excepthook
+try:
+    with mock.patch.object(greenlight, "scan", side_effect=_no), mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan"]):
+        greenlight.main()
+    raise AssertionError("a refused scan must still fail")
+except RuntimeError as e:
+    greenlight.diag.install("greenlight")
+    with contextlib.redirect_stderr(_err):
+        sys.excepthook(type(e), e, e.__traceback__)
+finally:
+    sys.excepthook = _hook
+    (greenlight.STATE / "scan_error.json").unlink(missing_ok=True)
+assert _err.getvalue() == ("scan failed (GitHub sign-in needed; run gh auth login, then scan again): "
+                           "To get started with GitHub CLI, please run:  gh auth login\n"), _err.getvalue()
 assert greenlight.scan_args([]) == ("scan", {"json": False, "workspace": None, "fresh": False})
 assert greenlight.scan_args(["--json"]) == ("scan", {"json": True, "workspace": None, "fresh": False})  # bare flags still mean scan
 assert greenlight.scan_args(["scan", "--workspace", "."]) == ("scan", {"json": False, "workspace": ".", "fresh": False})
