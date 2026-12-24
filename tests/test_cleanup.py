@@ -1594,6 +1594,24 @@ def test_cleanup_seed_safety_fallbacks(gl_home, monkeypatch):
     assert _evaluate(world, {"path": "/w/just-merged", "branch": "refs/heads/just-merged", "linkedPR": 20}, _gh_repo()) == ("candidate", "MR #20 merged")
     assert any(c[0] == "gh" for c in world.calls)
 
+    # 4b. The scheduler's tick keeps on a half-hour-old scan without asking (a one-workspace tick doesn't refresh the rest);
+    #     a workspace whose PR it merged itself, a merged one and an older scan are still looked up
+    monkeypatch.setenv("GREENLIGHT_CLEANUP_TICK", "1")
+    row = {"path": "/w/just-merged", "project": "octo/app", "forge": "github", "branch": "just-merged",
+           "next": {"step": "merge", "owner": "greenlight"},
+           "mr": {"iid": 20, "state": "opened", "role": "author", "sha": "h20", "target_branch": "main"}}
+    wt = {"path": "/w/just-merged", "branch": "refs/heads/just-merged", "linkedPR": 20}
+    for age, state, fresh, want in ((1800, "opened", "", "keep"), (1800, "opened", '["/w/just-merged"]', "candidate"),
+                                    (1800, "merged", "", "candidate"), (cleanup.TICK_SEED_AGE + 30, "opened", "", "candidate")):
+        (gl_home / "last.json").write_text(json.dumps({"ts": now - age, "rows": [row | {"mr": row["mr"] | {"state": state}}]}))
+        monkeypatch.setenv("GREENLIGHT_CLEANUP_FRESH_PATHS", fresh)
+        cleanup.clear_caches()
+        world.calls.clear()
+        assert _evaluate(world, wt, _gh_repo())[0] == want, (age, state, fresh)
+        assert any(c[0] == "gh" for c in world.calls) == (want == "candidate")
+    monkeypatch.delenv("GREENLIGHT_CLEANUP_TICK")
+    monkeypatch.delenv("GREENLIGHT_CLEANUP_FRESH_PATHS")
+
     # 5. Cached merged PR in last.json still queries live so a newly opened follow-up PR on the same branch is never deleted
     pr_followup = _gh_pr(22, "OPEN", "just-merged", head_oid="h22") | {"author": {"login": "gh-me"}}
     world2 = _gh_world([pr_followup, pr_merged])
