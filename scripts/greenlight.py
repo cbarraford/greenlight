@@ -241,7 +241,7 @@ _slots = _proc._slots
 def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
     """One command with retries (thin wrapper around `_gl.proc.run_with_retries`)."""
     return _proc.run_with_retries(
-        cmd,
+        _forge.with_host(cmd, gl=_SELF),
         timeout=timeout,
         tries=tries,
         d=d,

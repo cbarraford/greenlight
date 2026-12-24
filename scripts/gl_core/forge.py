@@ -87,6 +87,21 @@ def gh_host_flags(project: str, *, gl: Any) -> list[str]:
     return ["--hostname", h] if h else []
 
 
+_API_PROJECT_RE = re.compile(r"(?:repos/([^/?]+/[^/?]+)|projects/([^/?]+))(?:[/?]|$)")
+
+
+def with_host(cmd: list[str], *, gl: Any) -> list[str]:
+    """A `gh`/`glab` command that names a self-hosted project but not its server, with the server added."""
+    if os.path.basename(cmd[0]) not in ("gh", "glab") or not gl.CONFIG.get("forges"):
+        return cmd
+    if cmd[1:2] == ["api"]:
+        found = next((m for a in cmd[2:] if (m := _API_PROJECT_RE.match(a))), None)
+        h = gl.forge_host(urllib.parse.unquote(found[1] or found[2])) if found and "--hostname" not in cmd else ""
+        return [*cmd[:2], "--hostname", h, *cmd[2:]] if h else cmd
+    i = cmd.index("-R") + 1 if "-R" in cmd else len(cmd)
+    return [*cmd[:i], forge_repo(cmd[i], gl=gl), *cmd[i + 1:]] if i < len(cmd) else cmd
+
+
 def host_for_gl_path(path: str, *, gl: Any) -> str:
     if path.startswith("projects/"):
         parts = path.split("/", 2)
@@ -525,7 +540,7 @@ def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
     owner, name = project.split("/", 1)
     d = json.loads(
         gl.run(
-            ["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-F", f"owner={owner}", "-F", f"name={name}",
+            ["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
              "-F", f"n={number}", "-f", f"query={GH_PR_QUERY}"],
             timeout=45, tries=3,
         )

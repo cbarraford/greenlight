@@ -220,3 +220,27 @@ def test_enterprise_ai_env_vars_and_review_controls(tmp_path, monkeypatch):
     sh_idx = tmux_calls[-1].index("/bin/sh")
     assert tmux_calls[-1][sh_idx + 1] == "-c"
     assert "/bin/sh -lc" in tmux_calls[-1][sh_idx + 2]
+
+
+def test_every_forge_command_names_the_self_hosted_server(monkeypatch):
+    """Callers pass a bare project; `run` adds the server, or gh and glab ask github.com and gitlab.com."""
+    import greenlight
+
+    monkeypatch.setattr(greenlight, "CONFIG", {**greenlight.CONFIG, "forges": {"git.corp.example": "gitlab", "ghe.corp.example": "github"}})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {"grp/sub/app": "git.corp.example", "team/web": "ghe.corp.example", "acme/oss": ""})
+    seen = []
+    monkeypatch.setattr(greenlight._proc, "run_with_retries", lambda cmd, **_kw: seen.append(cmd) or "")
+    for cmd, want in (
+        (["gh", "pr", "diff", "7", "-R", "team/web"], ["gh", "pr", "diff", "7", "-R", "ghe.corp.example/team/web"]),
+        (["glab", "ci", "retry", "9", "-R", "grp/sub/app"], ["glab", "ci", "retry", "9", "-R", "git.corp.example/grp/sub/app"]),
+        (["gh", "api", "repos/team/web/pulls/7"], ["gh", "api", "--hostname", "ghe.corp.example", "repos/team/web/pulls/7"]),
+        (["glab", "api", "-X", "PUT", "projects/grp%2Fsub%2Fapp?x=1"],
+         ["glab", "api", "--hostname", "git.corp.example", "-X", "PUT", "projects/grp%2Fsub%2Fapp?x=1"]),
+    ):
+        greenlight.run(cmd)
+        assert seen.pop() == want
+        greenlight.run(want)
+        assert seen.pop() == want, "naming it twice changes nothing"
+    for cmd in (["gh", "pr", "view", "1", "-R", "acme/oss"], ["gh", "api", "user"], ["git", "log", "-R", "team/web"], ["gh", "pr", "list", "-R"]):
+        greenlight.run(cmd)
+        assert seen.pop() == cmd
