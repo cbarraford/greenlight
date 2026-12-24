@@ -1253,6 +1253,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("Open in editor: this Mac opens the folder in whichever editor; no folder, nothing",
           editorOpen(bid: vs, host: "", cwd: "/w/a") == .folder("/w/a") && editorOpen(bid: zed, host: "local", cwd: "/w/a") == .folder("/w/a")
           && editorOpen(bid: vs, host: "devbox", cwd: "") == nil)
+    let installed = [(cursor, "Cursor"), (vs, "VS Code")].map { TermMetadataCache.EditorInfo(bid: $0.0, url: URL(fileURLWithPath: "/x"), name: $0.1) }
+    check("Editor setting: the pick wins, Automatic and an editor since removed take the first installed, none is none",
+          TermMetadataCache.pickEditor(installed, vs)?.bid == vs && TermMetadataCache.pickEditor(installed, "")?.bid == cursor
+          && TermMetadataCache.pickEditor(installed, zed)?.bid == cursor && TermMetadataCache.pickEditor([], vs) == nil)
     check("Open in editor: a remote host is Zed's ssh:// project, else VS Code's or Cursor's vscode-remote URL, a space in the path encoded",
           editorOpen(bid: zed, host: "devbox", cwd: "/srv/u/w/a") == .zedCLI("ssh://devbox/srv/u/w/a")
           && editorOpen(bid: vs, host: "devbox", cwd: "/srv/u/w/a") == URL(string: "vscode://vscode-remote/ssh-remote+devbox/srv/u/w/a").map(EditorOpen.url)

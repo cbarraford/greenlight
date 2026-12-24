@@ -4593,6 +4593,8 @@ test("Open in editor: the palette, the workspace card and Diff each ask the app 
   await page.click("#dlg button:has-text('Open in Zed')");
   assert.deepEqual((await posts(page, "edit")).pop(), {cmd: "edit", ws: "/w/review"});
   assert.equal((await posts(page, "edit")).length, 3);
+  await page.evaluate(() => { document.getElementById("dlg").hidden = true; term.editor("VS Code") }); await page.keyboard.press("Meta+Shift+p"); await page.fill("#pq", "open in");
+  assert.equal(await page.evaluate(() => pal.items[0]?.main), "Open in VS Code", "a new pick in Settings renames it at once");
 }, "?editor=Zed");
 
 test("issue 236: spinner titles and refreshes keep tab close button & basement workspace nodes stable so hover doesn't flicker and clicks switch workspaces", async page => {

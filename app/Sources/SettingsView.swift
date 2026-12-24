@@ -123,6 +123,7 @@ struct SettingsActions {
     var refreshTrees: () -> Void = { delegate.wantTrees(.action) }
     var rescan: () -> Void = { delegate.rescan() }
     var reportBug: () -> Void = { delegate.appReportBug() }
+    var editors: () -> [TermMetadataCache.EditorInfo] = { delegate.termMetadata.cachedEditors() }
     var bugModeChanged: () -> Void = { delegate.bugModeChanged() }
 }
 
