@@ -217,7 +217,7 @@ func checkSetup(check: (String, Bool) -> Void) {
     setPythonDir("/o p/bin", on: "box")
     let st = AppSettings(); st.runHost = "box"; var testHostCmd = ""
     st.testHost(executor: MockExecutor { cmd, _, _ in testHostCmd = cmd; return RPCResult(stdout: "ok\n", exitCode: 0) })
-    check("setup: AppSettings.testHost uses the host's pythonPath", testHostCmd.hasPrefix("PATH='/o p/bin':\"$PATH\" command -v python3"))
+    check("setup: AppSettings.testHost uses the host's pythonPath", testHostCmd.hasPrefix("PATH='/o p/bin':\"$PATH\" python3 -c"))
     // Verify both `PATH=... exec python3` and `PATH=... command -v python3` select the discovered python3 over an older/missing one on PATH
     let customPyDir = dir + "/custom bin", oldPyDir = dir + "/oldbin"
     tool(oldPyDir + "/python3", "echo old")
@@ -234,11 +234,15 @@ func checkSetup(check: (String, Bool) -> Void) {
     tool(newEnoughDir + "/python3", "exit 0")
     let versionCheck: (String) -> String = { chosen in
         setPythonDir(chosen, on: "box")
-        st.testHost(executor: MockExecutor { cmd, _, _ in testHostCmd = cmd; return RPCResult(stdout: "ok\n", exitCode: 0) })
+        st.testHost(executor: MockExecutor { cmd, _, _ in testHostCmd = cmd; return RPCResult(stdout: "ok\n", exitCode: 0) }, dirs: [])
         return Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "PATH=\(shellQuote(tooOldDir + ":/usr/bin:/bin")); \(testHostCmd)"], timeout: 10).stdout
     }
     check("setup: AppSettings.testHost checks the version of the python3 setup chose",
           versionCheck("").contains("oldpy") && !versionCheck(newEnoughDir).contains("oldpy"))
+    setPythonDir("", on: "box")
+    st.testHost(executor: MockExecutor { _, _, _ in RPCResult(stdout: "pydir /srv/py/bin\nok\n", exitCode: 0) })
+    check("setup: Test keeps the folder of a newer python3 it found off PATH",
+          pythonDir(on: "box") == "/srv/py/bin" && st.hostCheck.contains("is ready"))
     setPythonDir("/o p/bin", on: "box")
     // Missing archive reports a clear error instead of silently returning
     ui.archive = URL(fileURLWithPath: dir + "/missing.tar.gz")

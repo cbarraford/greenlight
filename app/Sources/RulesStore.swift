@@ -97,6 +97,8 @@ final class RulesStore: ObservableObject {
     @Published var status = ""
     @Published var busy = false
     @Published var repoPaths = [String: String]()  // repo → its path in orca, under its name in Repositories
+    @Published var repoForges = [String: String]()  // repo → "github" or "gitlab"
+    var mrWord: String { repoForges[repo] == "github" ? "PR" : "MR" }
     @Published var repoCheckouts = [String: String]()  // repo → its registered main checkout path on host
     var localRepoCheckouts = [String: String]()  // repo → its registered main checkout path on this Mac (when host is remote)
     @Published var adeBackend = "native"
@@ -200,6 +202,7 @@ final class RulesStore: ObservableObject {
             let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? path.split(separator: "/").last.map(String.init)
             guard let n = name, !n.isEmpty else { continue }
+            if let forge = item["host"] as? String, repoForges[n] == nil { repoForges[n] = forge }
             if !path.isEmpty && repoPaths[n] == nil { repoPaths[n] = path }
             if let checkout = item["checkout"] as? String, !checkout.isEmpty {
                 if local { if localRepoCheckouts[n] == nil { localRepoCheckouts[n] = checkout } }

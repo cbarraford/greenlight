@@ -4202,6 +4202,9 @@ test("sidebar states: a skeleton until the workspaces come, then none; no worksp
   await fresh.goto(PAGE); await fresh.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
   await fresh.evaluate(() => { term.restore(null); if (document.body.classList.contains("noside")) toggleSide() });
   assert.equal(await fresh.$$eval("#tree .skel i", x => x.length), 6, "3 rows a section, 2 sections");
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 0}));  // a new install: its first scan is still running
+  assert.match(await fresh.textContent("#tree .nows"), /Looking for your workspaces/);
+  assert.equal(await fresh.textContent("#tree .nows button"), "New workspace…");
   await fresh.evaluate(() => term.workspaces({trees: []}));
   assert.equal(await fresh.$("#tree .skel"), null);
   assert.match(await fresh.textContent("#tree .nows"), /No workspaces yet/);

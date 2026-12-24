@@ -308,13 +308,16 @@ final class AppSettings: ObservableObject {
             || (runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode) != greenlightCode
     }
     /// Test: ssh in (or a shell here) and look for greenlight.py and python3 at the settings' paths.
-    func testHost(executor: RemoteExecutor = defaultExecutor) {
+    func testHost(executor: RemoteExecutor = defaultExecutor, dirs: [String] = SetupFacts.dirs) {
         let h = runHost, code = runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode
         hostCheck = "Checking \(h)…"
-        let path = pythonPath(on: h)  // covers one command, so each python3 needs its own
-        executor.run("\(path)command -v python3 >/dev/null || { echo nopy; exit 3; }; \(path)python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || { echo oldpy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
+        let path = pythonPath(on: h), new = "-c 'import sys; sys.exit(sys.version_info < (3, 12))'"  // path covers one command, so each python3 needs its own
+        // An old or missing python3 on PATH: ssh's shell reads no profile, so uv's or Homebrew's is one setup would find by folder
+        let other = "for d in \(dirs.map(shellPath).joined(separator: " ")); do \"$d/python3\" \(new) 2>/dev/null && { echo \"pydir $d\"; break; }; done"
+        executor.run("\(path)python3 \(new) 2>/dev/null || { d=$(\(other)); if [ -n \"$d\" ]; then echo \"$d\"; elif \(path)command -v python3 >/dev/null; then echo oldpy; exit 3; else echo nopy; exit 3; fi; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
             let out = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? ""
             let rc = result.exitCode
+            if let l = result.stdout.split(separator: "\n").first(where: { $0.hasPrefix("pydir /") }) { setPythonDir(String(l.dropFirst(6)), on: h) }
             self?.hostCheck = out == "ok" ? "✓ \(h) is ready: greenlight is at \(code)." : out == "nopy" ? "✗ \(h) has no python3."
                 : out == "oldpy" ? "✗ \(h)’s python3 is older than 3.12, which Greenlight needs."
                 : rc == 255 || rc == -1 ? "✗ Can't reach \(h). Run “ssh \(h)” in a terminal: it has to connect without asking anything, a password or a yes." : "✗ \(h) has no \(code)/scripts/greenlight.py. \(bundledBackend == nil ? "Clone the repo there." : "Relaunch, and Greenlight offers to install it.")"
