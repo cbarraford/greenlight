@@ -805,6 +805,7 @@ def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
         ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": "REVIEW_REQUIRED", "isDraft": False}, "not_approved"),
         ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": None, "isDraft": False}, "blocked_status"),
         ({"state": "OPEN", "mergeStateStatus": "UNKNOWN", "reviewDecision": None, "isDraft": False}, "checking"),
+        ({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False, "isInMergeQueue": True}, "in_merge_queue"),
     ]:
         assert forge._gh_detailed_status(pr_in, False, "success")[0] == expected_st
     assert forge._gh_detailed_status({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False}, None, "success")[0] == "checking"

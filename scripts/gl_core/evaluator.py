@@ -504,6 +504,8 @@ def blocked_merge(mr: dict[str, Any], opts: Any) -> tuple[str, str, Any]:
         return "me", "GitLab needs a rebase to merge (no conflict): rebase it?", None
     if st in ("ci_must_pass", "ci_still_running", "checking", "unchecked", "preparing"):
         return "ci", f"merge status {st}", None
+    if st == "in_merge_queue":
+        return "ci", "in GitHub's merge queue", None
     if st == "merge_request_blocked" and mr.get("_blocked_by"):
         return "dependency", "waiting on " + ", ".join(f"!{i}" for i in mr["_blocked_by"]) + " to merge first", None
     if st == "blocked_status":
