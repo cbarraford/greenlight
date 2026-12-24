@@ -372,10 +372,11 @@ def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
         m_run.side_effect = None
         m_run.reset_mock()
         assert "greenlight-auto.timer enabled" in run_cli("install")
+        assert (gl_home / ".config/systemd/user/greenlight-auto.service").is_file()
+        assert (gl_home / ".config/systemd/user/greenlight-auto.timer").is_file()
+        assert m_run.call_count == 2
         svc = unit_dir / "greenlight-auto.service"
         tmr = unit_dir / "greenlight-auto.timer"
-        assert svc.is_file() and tmr.is_file()
-        assert m_run.call_count == 2
         # Failed reinstall (daemon-reload succeeds, enable fails) restores pre-existing unit files and reloads them.
         svc.write_text("# custom existing service\n")
         tmr.write_text("# custom existing timer\n")

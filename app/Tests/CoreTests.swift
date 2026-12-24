@@ -108,8 +108,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     responder = { _, _, _ in (["oldpy"], 3) }; mainC.testHost(); let hOldPy = mainC.hostCheck
     responder = { _, _, _ in ([], 255) }; mainC.testHost(); let h255 = mainC.hostCheck
     responder = { _, _, _ in ([], 1) }; mainC.testHost(); let hMiss = mainC.hostCheck
-    check("core: testHost formats ok/nopy/oldpy/ssh/missing states",
-          hOk.contains("ready") && hNoPy.contains("no python3") && hOldPy.contains("older than 3.12") && h255.contains("without asking anything") && hMiss.contains("Clone"))
+    check("core: testHost formats ok/nopy/ssh/missing states",
+          hOk.contains("ready") && hNoPy.contains("no python3") && h255.contains("without asking anything") && hMiss.contains("Clone"))
+    check("core: testHost names a python3 that's too old", hOldPy.contains("older than 3.12"))
     // Exercise testHost's actual remote shell probe (nopy, oldpy, missing script, ok) through /bin/sh
     do {
         let probeRoot = FileManager.default.temporaryDirectory.appendingPathComponent("gl-testhost-\(UUID().uuidString)")
