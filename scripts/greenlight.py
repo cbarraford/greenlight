@@ -362,7 +362,8 @@ def orca_agent(args):
     i = args.index("--agent") + 1
     name = canonical_agent(args[i])
     args[i] = ORCA_AGENTS.get(name, name)
-    model = ((CONFIG.get("harnesses") or {}).get(name) or {}).get("model")
+    entry = (CONFIG.get("harnesses") or {}).get(name)
+    model = entry.get("model") if isinstance(entry, dict) else None
     return args + ["--model", model] if model and "--model" not in args else args
 
 

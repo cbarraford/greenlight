@@ -295,6 +295,25 @@ def test_a_harness_entry_that_is_no_object_is_ignored(monkeypatch: pytest.Monkey
     assert harness.conf("codex") == {} and harness.binary("codex")
 
 
+def test_launching_an_agent_whose_harness_entry_is_no_object_says_so(gl_home: Path) -> None:
+    (gl_home / "config.json").write_text(json.dumps({"harnesses": {"codex": "gpt-5"}}), encoding="utf-8")
+    p = subprocess.run([sys.executable, str(Path(config_store.__file__).parents[1] / "greenlight.py"), "ade", "agent", "launch", "--agent", "codex",
+                        "--worktree", f"path:{gl_home}", "--prompt", "hi"], stdin=subprocess.DEVNULL,
+                       env={**os.environ, "GREENLIGHT_HOME": str(gl_home), "GREENLIGHT_TMUX_SOCKET": "gl-test-odd-harness"},
+                       capture_output=True, text=True, check=False)
+    assert p.returncode != 0 and "Traceback" not in p.stderr
+    assert "harnesses must hold an object for each agent" in p.stderr
+
+
+def test_an_odd_harness_entry_gives_no_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    import greenlight
+    import harness_limits
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": "gpt-5"})
+    assert greenlight.orca_agent(["--agent", "codex"]) == ["--agent", "codex"]
+    assert harness_limits.effective_model("codex") is None
+
+
 def test_diag_doctor_config_schema_check(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import diag
 
