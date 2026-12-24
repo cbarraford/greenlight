@@ -5790,37 +5790,49 @@ def test_a_session_the_cli_lost_starts_a_new_one(tmp_path, monkeypatch, engine, 
 def test_claude_error_result_uses_errors_list_without_stderr(tmp_path, monkeypatch):
     events, runs = cli_turn(
         tmp_path, monkeypatch, "claude",
-        "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['bad config'])\nsys.exit(1)\n",
+        "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['  ', 'bad config'])\nsys.exit(1)\n",
     )
     assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == "bad config", events
+    (tmp_path / "claude.runs").unlink()
+    events, runs = cli_turn(
+        tmp_path, monkeypatch, "claude",
+        "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='text', text='partial reply')]))\n"
+        "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['  ', '\\n'])\nsys.exit(1)\n",
+    )
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == "partial reply", events
 
 
-@pytest.mark.parametrize(("did", "tail", "expect"), [
-    ("emit(type='system', subtype='init', session_id='mine')",
+@pytest.mark.parametrize(("engine", "did", "tail", "expect"), [
+    ("claude", "emit(type='system', subtype='init', session_id='mine')",
      "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
-    ("emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+    ("claude", "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
      "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
-    ("emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+    ("claude", "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
      f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\nsys.exit(1)", LOST),
-    ("emit(type='system', subtype='init', session_id='mine')",
+    ("claude", "emit(type='system', subtype='init', session_id='mine')",
      "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['No conversation found with session ID: other'])\nsys.exit(1)",
      "session ID: other"),
+    ("claude", "emit(type='assistant', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("codex", "", "sys.exit('Error: thread/resume failed: no rollout found for thread id other (code -32600)')", "thread id other"),
 ])
-def test_a_reply_cut_off_partway_never_runs_twice(tmp_path, monkeypatch, did, tail, expect):
-    events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"{did}\n{tail}\n")
+def test_a_reply_cut_off_partway_never_runs_twice(tmp_path, monkeypatch, engine, did, tail, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, f"{did}\n{tail}\n")
     assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"], events
-    assert chat.session("claude") == "mine"
+    assert chat.session(engine) == "mine"
 
 
 @pytest.mark.parametrize(("session", "read_stdin", "message", "body", "expect"), [
     (None, True, "tell fix-login to rebase", "print('Please update Claude Code to continue')\n", "Please update Claude Code to continue"),
     ("mine", False, "x" * 200_000, "print('Please update Claude Code to continue', flush=True)\n", "Please update Claude Code to continue"),
-    ("mine", True, "hi", "print('DeprecationWarning', file=sys.stderr)\nprint('Please update Claude Code to continue')\n", "Please update Claude Code to continue"),
-    ("mine", True, "hi", "print(json.dumps('Please update Claude Code to continue'))\n", "Please update Claude Code to continue"),
+    ("mine", False, "x" * 200_000, "", chat.INPUT_CLOSED_ERR),
+    ("mine", True, "hi", "print('DeprecationWarning', file=sys.stderr)\nprint('Please update Claude Code to continue')\n",
+     "DeprecationWarning Please update Claude Code to continue"),
+    ("mine", True, "hi", "print(json.dumps('Please update Claude Code to continue'))\n", '"Please update Claude Code to continue"'),
 ])
 def test_a_cli_that_only_prints_words_fails_with_them(tmp_path, monkeypatch, session, read_stdin, message, body, expect):
     events, runs = cli_turn(tmp_path, monkeypatch, "claude", body, session=session, read_stdin=read_stdin, message=message)
-    assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"], events
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == expect, events
     assert not any(e.get("text", "").startswith("Session lost") for e in events), events
     if session:
         assert chat.session("claude") == session
@@ -5849,8 +5861,9 @@ def test_an_approved_command_with_odd_bytes_or_its_own_signal_is_not_a_stop(tmp_
 
 def test_standing_instructions_in_another_encoding_still_reach_the_chat(tmp_path, monkeypatch):
     monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
-    (tmp_path / "instructions.md").write_bytes(b"Always say caf\xe9.")
-    assert "Always say caf\ufffd." in chat._turn_prompt(None)
+    (tmp_path / "instructions.md").write_bytes(b"\xef\xbb\xbfAlways say caf\xe9.\r\nSecond line.")
+    prompt = chat._turn_prompt(None)
+    assert "Always say caf\ufffd.\nSecond line." in prompt and "\ufeff" not in prompt and "\r" not in prompt
     (tmp_path / "instructions.md").write_bytes("Always say café.".encode("utf-16"))
     prompt = chat._turn_prompt(None)
     assert "Always say café." in prompt and "\x00" not in prompt

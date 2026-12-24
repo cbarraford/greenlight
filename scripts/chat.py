@@ -1531,10 +1531,9 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
         try:
             d = json.loads(line)
         except ValueError:
-            state["plain"] = (state["plain"] + line)[-2000:]  # words instead of events: often why it can't run
-            continue
+            d = None
         if not isinstance(d, dict):
-            state["plain"] = (state["plain"] + line)[-2000:]
+            state["plain"] = (state["plain"] + line)[-2000:]  # words instead of events: often why it can't run
             continue
         wpid = d.get("_warm_pid")
         if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
@@ -1575,7 +1574,7 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
         norm.plain_exit = True
         return sid, cli_error
     if not done and not p.returncode and state.get("input_closed"):
-        return sid, "model closed its input before reading the prompt"
+        return sid, INPUT_CLOSED_ERR
     if norm.unfinished:
         return sid, cli_error or attach.IMAGE_ERROR
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
@@ -1952,7 +1951,7 @@ def run_approved(cmd):
             os.killpg(p.pid, signal.SIGTERM)
 
     old = _install_run_signals(_kill)
-    timed_out = stopped = False
+    timed_out = False
     try:
         try:
             out, errs = p.communicate(input="", timeout=RUN_TIMEOUT)
@@ -1971,8 +1970,9 @@ def run_approved(cmd):
     text = _cap_output((out or "") + (("\n" if out else "") + errs if errs else ""))
     if timed_out:
         text += f"\n(timed out after {RUN_TIMEOUT}s)"
-    diag.event("chat_approval_run", ok=rc == 0 and not timed_out and not stopped, rc=rc if isinstance(rc, int) else None, secs=round(time.monotonic() - t0, 2))
-    emit(e="step_done", id=sid, ok=rc == 0 and not timed_out and not stopped, out=short(text or f"exit {rc}", 120))
+    ok = rc == 0 and not timed_out and not stopped
+    diag.event("chat_approval_run", ok=ok, rc=rc if isinstance(rc, int) else None, secs=round(time.monotonic() - t0, 2))
+    emit(e="step_done", id=sid, ok=ok, out=short(text or f"exit {rc}", 120))
     return (None if rc is None or stopped else rc), text
 
 
@@ -2578,6 +2578,8 @@ class _ChatRequest:
         return done_note(TURN.get("done")) + self.stale_note + handoff + history + board + WRAP + self.text + files
 
 
+INPUT_CLOSED_ERR = "model closed its input before reading the prompt"
+
 # Claude and Codex, when the session they're asked to resume is gone.
 LOST_SESSION_RES = {
     "claude": re.compile(r"No conversation found with session ID:\s*(\S+)", re.I),
@@ -2599,21 +2601,23 @@ class _ChatAttempt:
 
 def _turn_progressed(norm):
     """Whether the attempt already emitted assistant text or tool activity."""
-    return bool(norm.acted or norm.text or norm.chars or norm.cmds or norm.running or norm.shells)
+    return bool(norm.acted or norm.text or norm.chars)
 
 
 def _session_lost(result, sid):
-    """Whether the CLI couldn't resume conversation `sid`. One that named it had resumed it, whatever broke
-    later: a new session would forget the conversation and could do the work twice."""
-    if not result.err or result.err in ("Stopped", "another turn running", "retry",
-                                        "model closed its input before reading the prompt"):
+    """Whether the CLI couldn't resume conversation `sid`. One that named it or already made progress had resumed
+    it, whatever broke later: a new session would forget the conversation and could do the work twice."""
+    if not result.err or result.err in ("Stopped", "another turn running", "retry", INPUT_CLOSED_ERR):
         return False
     text = _attempt_err_text(result.err, result.norm)
     if harness.fallback_reason(text):
         return False
+    progressed = _turn_progressed(result.norm)
     rx = LOST_SESSION_RES.get(result.engine)
-    if not _turn_progressed(result.norm) and rx and any(m.group(1).strip(".,;:'\"()[]{}") == sid for m in rx.finditer(text)):
-        return True
+    if rx and (matches := list(rx.finditer(text))):
+        return not progressed and any(m.group(1).strip(".,;:'\"()[]{}") == sid for m in matches)
+    if progressed and not result.norm.images:
+        return False
     return not result.norm.plain_exit and result.err != "model failed" and result.new_sid != sid
 
 
@@ -2823,19 +2827,11 @@ def _store_turn_files(files, reservation):
 
 
 def _read_text_lossy(path):
-    """Read a user-edited text file in UTF-8, UTF-16/32 (with BOM), or another encoding, without NUL bytes."""
+    """Read a user-edited text file in UTF-8/UTF-16 (or another encoding), stripping NULs so it is safe in argv."""
     with open(path, "rb") as rf:
         raw = rf.read()
-    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-        text = raw.decode("utf-32", errors="replace")
-    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text = raw.decode("utf-16", errors="replace")
-    else:
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = raw.decode("utf-8", errors="replace")
-    return text.replace("\x00", "")
+    enc = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    return raw.decode(enc, errors="replace").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _turn_prompt(name):
