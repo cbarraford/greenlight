@@ -1058,7 +1058,7 @@ def create_draft_pr(path, project, forge, branch, target, title, body):
                    "--title", title, "--body-file", str(body_file)]
         elif forge == "gitlab":
             cmd = ["glab", "mr", "create", "--repo", project, "--source-branch", branch, "--target-branch", target,
-                   "--draft", "--title", title, "--description-file", str(body_file)]
+                   "--draft", "--title", title, "--description", body, "--yes"]  # glab has no flag for a file
         else:
             raise ValueError(f"unsupported forge: {forge}")
         import greenlight

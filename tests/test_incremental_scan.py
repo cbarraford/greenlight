@@ -907,6 +907,8 @@ with mock.patch.object(greenlight, "run", return_value="https://gitlab.com/a/b/-
         contextlib.redirect_stdout(io.StringIO()) as out:
     assert audit.create_draft_pr("/tmp", "a/b", "gitlab", "feat", "main", "T", "B") == 0
 assert routed.call_args.args[0][:3] == ["glab", "mr", "create"] and routed.call_args.kwargs["cwd"] == "/tmp"
+_mr = routed.call_args.args[0]
+assert _mr[_mr.index("--description") + 1] == "B" and "--description-file" not in _mr, "glab has no --description-file: it refuses the whole command"
 assert "merge_requests/9" in out.getvalue()
 with mock.patch.object(greenlight, "run", side_effect=greenlight._cmd_error("glab mr create --title T: boom", tool="glab", rc=3, err="boom")), \
         contextlib.redirect_stdout(io.StringIO()) as out:
