@@ -4,12 +4,16 @@ The screens are captured from real tmux panes (codex, agy) and Claude's permissi
 import atexit
 import json
 import os
+import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from unittest import mock
+
+import pytest
 
 if not os.environ.get("GREENLIGHT_HOME"):
     _tmp_home = tempfile.mkdtemp(prefix="gl-prompt-tests-")
@@ -1428,6 +1432,59 @@ def test_codex_sign_in_words_in_a_session_are_not_the_menu():
         assert ade_common.prompt_ask(screen) is None
     pasted = ["› Why does this appear?", *(f"  {x}" for x in CODEX_SIGN_IN), "", "  gpt-6-luna · ~/app"]  # not sent yet
     assert ade_common.prompt_ask(pasted) is None and ade_common.draft(pasted).startswith("Why does this appear?")
+
+
+def test_the_scan_sees_codex_sign_in_menu_under_scrollback():
+    """The scan reads 60 lines back, so a shell's history sat above the menu and its pane read as finished. A session that quotes the
+    menu keeps its history and its draft. Real tmux: the split between history and screen is the pane's own."""
+    if not shutil.which("tmux"):
+        pytest.skip("tmux not installed")
+    sock = f"gl-test-signin-{os.getpid()}-{secrets.token_hex(4)}"
+    menu = [*CODEX_SIGN_IN[:5], *(x for x in CODEX_SIGN_IN[5:] if x and not x.startswith("     "))]  # as an 80x12 pane shows it
+    menu = [x.replace("> 1. ", "\x1b[2m\x1b[36m> 1. \x1b[0m\x1b[36m") + "\x1b[0m" for x in menu]
+    history = [*(str(i) for i in range(50)), "› an earlier session's message", ""]
+    quoted, footer = [f"  {x}" for x in menu], ["", "  gpt-6-luna · ~/app"]
+    shown = {"menu": "\n".join([*history, "\x1b[H\x1b[2J" + menu[0], *menu[1:]]),
+             "quote": "\n".join([*history, "• Ran cat signin.txt", *quoted, "", "› fix the bug", *footer]),
+             "tall": "\n".join([*history, "› Why does this appear?", *quoted, "", "", *footer]),  # the draft's first row scrolled off
+             "busy": "\n".join([*history, "• Ran cat signin.txt", *quoted, "", "", "", "◦ Working (12s • esc to interrupt)"])}
+    show = "import sys,time;sys.stdout.write(sys.argv[1]);sys.stdout.flush();time.sleep(600)"
+
+    def seen(name, last):
+        win, pane = ade_basement.tmux("new-session", "-d", "-s", name, "-x", "80", "-y", "12", "-P", "-F", "#{window_id}:#{pane_id}",
+                                      sys.executable, "-c", show, shown[name]).strip().split(":")
+        deadline = time.monotonic() + 10
+        while last not in "\n".join(ade_basement.screen(pane)):
+            assert time.monotonic() < deadline, "the pane never drew its screen"
+            time.sleep(0.05)
+        ws = {"id": "w", "agent": {"type": "codex", "state": "waiting", "pane_key": f"{win}:{pane}"}}
+        state = greenlight.screen(ws, {"w": [{"handle": pane, "tabId": win, "leafId": pane}]})
+        return ade_basement.read(pane, 60)["terminal"], state["state"], ws["agent"].get("asking")
+
+    try:
+        with mock.patch.object(ade_basement, "TMUX_SOCKET", sock), mock.patch.object(greenlight, "orca", ade_basement.call):
+            read, state, asking = seen("menu", "Press enter to continue")
+            assert state == "waiting_for_user" and asking["text"] == ade_common.CODEX_SETUP_TEXT
+            assert read["draft"] == "" and read["tail"][0].startswith("  Welcome to Codex,")
+            read, state, asking = seen("quote", "gpt-6-luna")
+            assert state == "unsent_draft" and read["draft"] == "fix the bug" and not asking and "49" in read["tail"]
+            read, state, asking = seen("tall", "gpt-6-luna")
+            assert state == "unsent_draft" and read["draft"].startswith("Why does this appear?") and not asking and "49" in read["tail"]
+            read, state, asking = seen("busy", "Working")
+            assert state == "working" and not asking and "49" in read["tail"]
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, timeout=10, check=False)
+
+
+def test_a_draft_typed_while_the_menu_is_checked_is_read():
+    """The rows and the pane's height come from one tmux sequence, so what's typed just before it isn't lost to an older read."""
+    old = ["49", *CODEX_SIGN_IN]
+    new = ["• Ran cat signin.txt", *(f"    {x}" for x in CODEX_SIGN_IN), "", "› fix the bug", "", "  gpt-6-luna · ~/app"]
+    with mock.patch.object(ade_basement, "tmux", side_effect=["\n".join(old), "\n".join([*new, "12"])]) as tm:
+        assert ade_basement.read("%1", 60)["terminal"]["draft"] == "fix the bug"
+        assert ";" in tm.call_args.args and tm.call_args.args[-1] == "#{pane_height}"
+    with mock.patch.object(ade_basement, "tmux", return_value="\n".join(old)) as tm:  # joined rows aren't the pane's rows
+        assert ade_basement.read("%1", 60, join=True)["terminal"]["tail"][0] == "49" and tm.call_count == 1
 
 
 def test_the_notification_says_which_agent_is_not_signed_in(tmp_path):

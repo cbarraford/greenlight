@@ -21,6 +21,7 @@ CODEX_PROMPTS: tuple[tuple[str, str, str], ...] = (
 # Codex's own sign-in menu (0.180.0). Enter picks "Sign in with ChatGPT", which opens a browser.
 CODEX_SETUP_TEXT = "Codex isn't signed in: choose how to sign in in the terminal, then the agent starts on its task"
 _SETUP_ROW_RE = re.compile(r"(?:(?:> )?1\. )?Sign in with ChatGPT$")
+_SETUP_PICKED_RE = re.compile(r"(?:> \d\. )?Sign in (?:with|another)\b")
 
 CODEX_HINT_RE = re.compile(r"^\s*(?:[^\w\s] for agents|\? for shortcuts|esc again to edit previous message)(?:\s|$)")
 CODEX_STATUS_RE = re.compile(r"\bcontext\s+\d+%\s+(?:left|used)\b|\b\d+%\s+context\s+(?:left|used)\b", re.I)
@@ -34,14 +35,16 @@ HOOK_OPTIONS = ("Review hooks", "Trust all and continue", "Continue without trus
 
 
 def codex_setup(lines: Sequence[object]) -> bool:
-    """Whether the screen is Codex's sign-in menu: its welcome line first (it has the whole screen), the ChatGPT row, and no input box,
+    """Whether the screen is Codex's sign-in menu: its welcome line first (it has the whole screen), the ChatGPT row, its
+    picked row at the left edge (a session indents what it quotes, and a tall quote can fill a short pane), and no input box,
     reply or tool output below them (a session that quotes these words has one). A failed sign-in's error sits under the menu, and a
     short pane cuts its end.
     `screen_line` drops the picked row's dim "> 1. ".
     ponytail: under 25 columns the ChatGPT row wraps and isn't recognised."""
-    rows = [t for x in lines if (t := plain(str(x)).strip())]
-    return bool(rows) and rows[0].startswith("Welcome to Codex,") and any(_SETUP_ROW_RE.match(x) for x in rows) and not any(
-        x[0] in "›❯•⏺●└⎿╭│┃─▄▀" for x in rows)
+    text = [t for x in lines if (t := plain(str(x)).rstrip())]
+    rows = [x.strip() for x in text]
+    return bool(rows) and rows[0].startswith("Welcome to Codex,") and any(_SETUP_ROW_RE.match(x) for x in rows) and any(
+        _SETUP_PICKED_RE.match(x) for x in text) and not any(x[0] in "›❯•⏺●└⎿╭│┃─▄▀" for x in rows)
 
 
 def codex_footer(rows: Sequence[str], typed: bool) -> int:
