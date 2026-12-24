@@ -1229,6 +1229,56 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     rsCfg.pick("widgets")
     check("repo-config: RulesStore setConfig guards order, preserves newer drafts, surfaces errors & mirror failures",
           keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && sharedMsg && keptResetDraft && mirrorWarn)
+
+    // 11c. A save goes only where its text was loaded from: a load that failed or is still on its way saves nothing
+    var down = false, wrote = [String](), late = [(RPCResult) -> Void]()
+    let safeExec = CfgExec { cmd, _, _, done in
+        let op = cmd.components(separatedBy: "task '").last?.components(separatedBy: "'").first ?? ""
+        if ["lifecycle-set", "prompt-set", "prompt-agent-set", "instructions-set", "memory-set", "autorun-set"].contains(op) { wrote.append(cmd) }
+        if down { done(RPCResult(stdout: #"{"error":"host is down"}"#, exitCode: 0)); return }
+        let answers = [
+            "lifecycle-get": #"{"stages":[{"key":"ci","req":"ci"}],"options":{"solo":""},"rules":"Widgets only","source":"yours","builtins":{"ci":"CI"}}"#,
+            "prompt-get": #"{"kind":"review","text":"Mine","default":"Def","own":true,"vars":["mr"]}"#,
+            "autorun-get": #"{"on":{"ci":0},"kinds":[{"kind":"ci","when":"fail","gates":["a"]}]}"#,
+            "instructions-get": #"{"text":"Be brief"}"#,
+            "instructions-set": #"{"text":"Be brief"}"#,
+            "memory-list": #"{"notes":[{"name":"n1","text":"hello"}]}"#,
+            "memory-set": #"{"notes":[{"name":"n1","text":"hello"},{"name":"n2","text":"new"}]}"#,
+        ]
+        let answer = RPCResult(stdout: answers[op] ?? "{}", exitCode: 0)
+        if op.hasSuffix("-get") && cmd.contains("gadgets") { late.append { _ in done(answer) } } else { done(answer) }
+    }
+    let safe = RulesStore(executor: safeExec)
+    safe.targetHost = "devbox.example"
+    down = true; safe.loadInstructions(); safe.loadNotes()
+    safe.saveInstructions()
+    safe.newNote(); safe.note = "n1"; safe.saveNote()
+    check("settings: instructions and notes that didn't load say why, and can't be saved over what's on the host",
+          wrote.isEmpty && !safe.instructionsLoaded && safe.instructionsError == "host is down" && safe.notesError == "host is down")
+    down = false; safe.loadInstructions(); safe.loadNotes()
+    let keptTyping = safe.noteNew && safe.note == "n1" && !safe.noteText.isEmpty
+    safe.saveNote(); let refused = wrote.isEmpty && safe.status.contains("already exists")
+    safe.note = "N1"; let caseToo = safe.noteTaken
+    safe.note = "n2"; safe.saveNote()
+    let savedNew = wrote.count == 1 && !safe.noteNew && safe.note == "n2"
+    safe.openNote((name: "n1", text: "hello")); safe.saveNote()
+    safe.saveInstructions()
+    check("settings: a new note never replaces one with its name; a note you opened, and instructions that loaded, save",
+          keptTyping && refused && caseToo && savedNew && wrote.count == 3 && safe.instructionsError == "")
+    wrote = []; safe.pick("widgets")
+    let shown = safe.rules == "Widgets only" && safe.reviewOwn && safe.lifecycleLoaded && safe.promptLoaded
+    safe.pick("gadgets")
+    let blank = safe.rules == "" && safe.stages.isEmpty && safe.options.isEmpty && safe.review == "" && safe.autoOn.isEmpty && safe.autoKinds.isEmpty
+    safe.save(); safe.saveReview()
+    check("settings: another repo's page never shows or saves the last one's while it loads", shown && blank && wrote.isEmpty)
+    let answer = RPCResult(stdout: "", exitCode: 0)
+    late.forEach { $0(answer) }
+    safe.save()
+    check("settings: once it's loaded, it saves", safe.lifecycleLoaded && wrote.count == 1 && wrote[0].contains("gadgets"))
+    down = true; safe.pick("gizmos"); wrote = []; safe.save(); safe.saveReview()
+    let whyShown = safe.repoError == "host is down" && safe.repoUnloaded && wrote.isEmpty
+    down = false; safe.retryRepo()
+    check("settings: a repo that didn't load says why, and Retry loads it", whyShown && !safe.repoUnloaded && safe.repoError == "" && safe.rules == "Widgets only")
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
     mainC.dockIcon = "Default"
     // Legacy gemini-4-neon migration on session 0 (uses isolated unittest UserDefaults)
