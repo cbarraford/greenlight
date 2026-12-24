@@ -186,7 +186,7 @@ def test_reuse_of_split_mac_checks_follows_the_suite(isolated):
 
 # ---- 2. Unthrottled local execution (tryout.py & run_py_tests.py) ----
 
-@pytest.mark.parametrize("name", ["test_tmux_scroll.py", "test_home_migration.py"])
+@pytest.mark.parametrize("name", ["test_tmux_scroll.py", "test_home_migration.py", "test_repo_config.py"])
 def test_split_suites_collect_every_case_exactly_once(name):
     import run_py_tests as rpt
 
@@ -219,7 +219,8 @@ def test_a_slow_suite_never_shares_a_batch():
     import run_py_tests as rpt
 
     suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
-    split = {"test_home_migration.py": ["damaged", "not damaged"], "test_tmux_scroll.py": ["vim", "not vim"]}
+    split = {"test_home_migration.py": ["damaged", "not damaged"], "test_tmux_scroll.py": ["vim", "not vim"],
+             "test_repo_config.py": ["port", "not port"]}
     for workers in (1, 4):
         jobs = [cmd for _, cmd in rpt._suite_commands([], suites, workers, True)]
         own = {name: exprs if workers > 1 else [None] for name, exprs in split.items()}
