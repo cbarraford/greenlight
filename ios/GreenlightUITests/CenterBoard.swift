@@ -74,8 +74,21 @@ import XCTest
         see(text("Its question changed since you saw it"))
         see(text("Where should carts be kept?"))
         app.buttons["Send"].tap()  // words begun for the first question, though a choice was what told us
-        XCTAssertTrue(app.buttons["Send"].waitForExistence(timeout: 15))
+        let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: app.buttons["Send"])  // it isn't while a message is on its way
+        XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 15), .completed)
         see(text("Its question changed since you saw it"))
+        XCTAssertEqual(try host.typed, [])
+    }
+
+    func testAChoiceTheHostFailedOnDoesntSayItArrived() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        try host("fail", ["asks": "changed"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
+        see(text("Something went wrong on that host"))
+        see(text("Where should carts be kept?"))
+        XCTAssertFalse(text("your answer probably arrived").exists)
         XCTAssertEqual(try host.typed, [])
     }
 

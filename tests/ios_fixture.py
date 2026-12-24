@@ -96,6 +96,7 @@ def _make_handler(phone_api):
     class Handler(phone_api.Handler):
         """The real one, except that `cut` drops the connection after an answer is recorded and `delay` slows one request."""
         cut = False
+        fail = None
         delay_path = ""
         delay_secs = 0.0
 
@@ -118,6 +119,12 @@ def _make_handler(phone_api):
 
         def do_POST(self):  # noqa: N802
             self._maybe_delay()
+            if Handler.fail and self.path.endswith("/tell"):
+                fail, Handler.fail = Handler.fail, None
+                fail()
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self._reply(500, {"error": "internal", "why": "Something went wrong on that host."})
+                return
             super().do_POST()
 
         def do_DELETE(self):  # noqa: N802
@@ -166,6 +173,7 @@ class Control:
         self.stop()
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
         self.handler_cls.cut = False
+        self.handler_cls.fail = None
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
         for f in self.home.iterdir():
@@ -230,6 +238,10 @@ class Control:
 
     def cut(self, **_):
         self.handler_cls.cut = True
+
+    def fail(self, asks="", **_):
+        """The next message gets an error, and by then its agent asks something else."""
+        self.handler_cls.fail = lambda: self.agent(asks)
 
     def delay(self, secs="1.5", path="", **_):
         self.handler_cls.delay_secs = float(secs)

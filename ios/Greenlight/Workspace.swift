@@ -213,7 +213,7 @@ struct Workspace: View {
             case .refused(let why): why
             }
             await refresh()
-            if case .refused = error { return }
+            if case .refused = error { return }  // it said why: nothing arrived
             if m.key != nil, trouble == nil, page?.ask?.seen != m.seen { (unsure, note) = (nil, "It isn't asking that any more, so your answer probably arrived.") }
         }
     }
