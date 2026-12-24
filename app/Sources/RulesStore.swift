@@ -66,11 +66,26 @@ final class RulesStore: ObservableObject {
     @Published var builtins = [String: String]()
     var loadedDoc = [String: Any]()  // the parts this page loaded as their base's (tracks_base), as loaded, and that base's kind (src):
                                      // a save sends them back, so one you never touched keeps following its base (dash.py lifecycle-set)
+    /// What the page shows belongs to these: a save goes only to the repo (and prompt) its text was loaded from, never to one still
+    /// loading or whose load failed. Else an empty page, or the last repo's, replaces what's on the host.
+    @Published var lifecycleRepo = ""
+    @Published var promptFor = ""  // "repo/kind"
+    var lifecycleLoaded: Bool { lifecycleRepo == repo }
+    var promptLoaded: Bool { promptFor == "\(repo)/\(kind)" }
+    @Published var repoError = ""  // why the host didn't send this repo's lifecycle, prompt or Auto-run
+    var repoUnloaded: Bool { !lifecycleLoaded || !promptLoaded || autoKinds.isEmpty }
     @Published var instructions = ""
+    @Published var instructionsLoaded = false
+    @Published var instructionsError = ""
     @Published var chatAllow = [String]()  // the rules Chief's Always allow kept (chat-allow.json, chief_perms)
     @Published var notes = [(name: String, text: String)]()
     @Published var note = ""
     @Published var noteText = ""
+    @Published var noteNew = false  // being written, not one of notes yet
+    @Published var notesLoaded = false
+    @Published var notesError = ""
+    /// A new note under a name in use would replace that note. Case apart too: a Mac's disk holds one file for both.
+    var noteTaken: Bool { noteNew && notes.contains { $0.name.lowercased() == note.lowercased() } }
     @Published var projs = [[String: Any]]()  // the Basement's projects (projects.json): Settings › Projects edits them
     @Published var projNote = ""
     @Published var review = ""  // your own prompt for repo's kind (review, verify, threads, ci, conflicts); reviewOwn false = the default
@@ -253,8 +268,7 @@ final class RulesStore: ObservableObject {
             if let fp = forge { self.repoHosts.removeValue(forKey: fp) }
             self.hostSync.remove(r, forge)
             if aliases.contains(self.repo) {
-                self.repo = ""; self.stages = []; self.options = [:]; self.rules = ""; self.checklist = ""
-                self.intro = ""; self.source = ""; self.autoOn = [:]; self.review = ""; self.reviewOwn = false; self.promptModel = ""; self.promptEffort = ""
+                self.repo = ""; self.clearRepo()
             }
             let note = j["note"] as? String ?? ""
             self.status = note.isEmpty ? "Removed \(r)." : note
@@ -298,12 +312,50 @@ final class RulesStore: ObservableObject {
                 self.hostSync.merge(combined)
             }
         }
-        call("instructions-get", "-") { self.instructions = $0["text"] as? String ?? "" }
+        loadInstructions()
         call("chat-allow-list", "-") { self.chatAllow = $0["rules"] as? [String] ?? [] }
-        call("memory-list", "-") { self.gotNotes($0) }
+        loadNotes()
+    }
+    func loadInstructions() {
+        instructionsError = ""
+        call("instructions-get", "-", report: { self.instructionsError = $0 }) {
+            self.instructions = $0["text"] as? String ?? ""; self.instructionsLoaded = true
+        }
+    }
+    func loadNotes() {
+        notesError = ""
+        call("memory-list", "-", report: { self.notesError = $0 }) { self.gotNotes($0) }
+    }
+    /// Nothing of the last repo's stays on the page, where a save or a switch would write it to the next one.
+    private func clearRepo() {
+        stages = []; options = [:]; rules = ""; checklist = ""; intro = ""; source = ""; loadedDoc = [:]; lifecycleRepo = ""
+        autoKinds = []; autoOn = [:]
+        clearPrompt()
+    }
+    private func clearPrompt() {
+        review = ""; reviewDefault = ""; reviewOwn = false; promptModel = ""; promptEffort = ""; promptFor = ""
+    }
+    private func getLifecycle(_ r: String, _ seq: Int) {
+        call("lifecycle-get", r, report: { [weak self] e in if self?.repo == r { self?.repoError = e } }) { [weak self] j in
+            guard let self, self.repo == r else { return }
+            self.got(j, for: r, clearOnChange: false, applyHost: self.hostSeqByRepo[r] == seq)
+        }
+    }
+    private func getAuto(_ r: String) {
+        call("autorun-get", r, report: { [weak self] e in if self?.repo == r { self?.repoError = e } }) { [weak self] j in
+            if self?.repo == r { self?.gotAuto(j) }
+        }
+    }
+    /// Ask again for only what didn't come: the parts that did may hold edits.
+    func retryRepo() {
+        repoError = ""
+        if !lifecycleLoaded { getLifecycle(repo, nextHostSeq(for: repo)) }
+        if !promptLoaded { getPrompt() }
+        if autoKinds.isEmpty { getAuto(repo) }
     }
     func pick(_ r: String) {
-        repo = r; status = ""; if !repos.contains(r) { repos = (repos + [r]).sorted() }
+        if repo != r { clearRepo() }
+        repo = r; status = ""; repoError = ""; if !repos.contains(r) { repos = (repos + [r]).sorted() }
         let seq = nextHostSeq(for: r)
         if let cached = lookupRepoHost(r, in: repoHosts) ?? lookupRepoHost(r, in: hostSync.current()) {
             repoHostMode = cached.mode; repoHostTarget = cached.target
@@ -311,12 +363,9 @@ final class RulesStore: ObservableObject {
         } else {
             repoHostMode = "server"; repoHostTarget = "server"; repoNeedsMac = false; repoNeedsMacReason = ""
         }
-        call("lifecycle-get", r) { [weak self] j in
-            guard let self, self.repo == r else { return }
-            self.got(j, for: r, clearOnChange: false, applyHost: self.hostSeqByRepo[r] == seq)
-        }
+        getLifecycle(r, seq)
         getPrompt()
-        call("autorun-get", r) { [weak self] j in if self?.repo == r { self?.gotAuto(j) } }
+        getAuto(r)
         cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]; cfgError = ""
         let cfgSeq = nextCfgSeq(for: r)
         call("repo-config-get", r, report: { [weak self] e in
@@ -432,16 +481,21 @@ final class RulesStore: ObservableObject {
         call("autorun-set", r, s) { [weak self] j in if self?.repo == r { self?.gotAuto(j) } }
     }
     func getPrompt() {
-        let r = repo
-        call("prompt-get", "\(r)/\(kind)") { [weak self] j in if self?.repo == r { self?.gotReview(j) } }
+        let r = repo, k = kind
+        if !promptLoaded { clearPrompt() }
+        call("prompt-get", "\(r)/\(k)", report: { [weak self] e in if self?.repo == r && self?.kind == k { self?.repoError = e } }) { [weak self] j in
+            if self?.repo == r { self?.gotReview(j) }
+        }
     }
     func gotReview(_ j: [String: Any]) {
         guard j["kind"] as? String == kind else { return }  // an answer for the tab you just left
         review = j["text"] as? String ?? ""; reviewDefault = j["default"] as? String ?? ""; reviewOwn = j["own"] as? Bool ?? false
         reviewVars = (j["vars"] as? [String] ?? []).map { "{\($0)}" } + ["{default}"]
         promptModel = j["model"] as? String ?? ""; promptEffort = j["effort"] as? String ?? ""
+        promptFor = "\(repo)/\(kind)"
     }
     func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
+        guard promptLoaded else { status = "This prompt hasn't loaded yet."; return }
         let r = repo, k = kind, text = review, model = promptModel
         let own = reviewOwn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: model.isEmpty ? [:] : ["model": model, "effort": promptEffort])) ?? Data(), as: UTF8.self)
@@ -477,11 +531,13 @@ final class RulesStore: ObservableObject {
             var shown = lifecycleDoc()
             shown["options"] = served  // the host's, not a host pick in flight
             loadedDoc = shown.filter { tracks.contains($0.key) }
+            lifecycleRepo = r
             loadedDoc["src"] = j["tracks_src"] as? String  // their base's kind: a save treats them as unsent only while it's the same kind
         }
         if applyHost { applyHostInfo(j["host_info"] as? [String: Any], for: r, clearOnChange: clearOnChange) }
     }
     func save() {
+        guard lifecycleLoaded else { status = "This lifecycle hasn't loaded yet."; return }
         for s in stages where builtins[s.key] == nil {
             if s.done.hasPrefix("label="), s.done.dropFirst(6).trimmingCharacters(in: .whitespaces).isEmpty {
                 status = "Enter a label name for stage \(s.key)."; return
@@ -525,12 +581,26 @@ final class RulesStore: ObservableObject {
         }
     }
     func removeChatAllow(_ rule: String) { call("chat-allow-rm", rule) { self.chatAllow = $0["rules"] as? [String] ?? [] } }
-    func saveInstructions() { call("instructions-set", "-", instructions) { self.instructions = $0["text"] as? String ?? ""; self.status = "Saved." } }
+    func saveInstructions() {  // empty: dash.py deletes the file, so never before it loaded
+        guard instructionsLoaded else { status = "Your instructions haven't loaded yet."; return }
+        call("instructions-set", "-", instructions) { self.instructions = $0["text"] as? String ?? ""; self.status = "Saved." }
+    }
     func gotNotes(_ j: [String: Any]) {
         notes = ((j["notes"] as? [[String: String]]) ?? []).map { (name: $0["name"] ?? "", text: $0["text"] ?? "") }
-        if !notes.contains(where: { $0.name == note }) { note = ""; noteText = "" }
+        notesLoaded = true
+        if !noteNew && !notes.contains(where: { $0.name == note }) { note = ""; noteText = "" }
     }
-    func saveNote() { call("memory-set", note, noteText) { self.gotNotes($0); self.status = "Saved \(self.note)." } }
+    func newNote() { note = ""; noteText = "---\nname: \ndescription: \nmetadata:\n  type: project\n---\n\n"; noteNew = true; status = "" }
+    func openNote(_ n: (name: String, text: String)) { note = n.name; noteText = n.text; noteNew = false; status = "" }
+    func saveNote() {
+        if noteNew && !notesLoaded { status = "Your notes haven't loaded yet."; return }
+        if noteTaken { status = "A note named \(note) already exists. Pick another name."; return }
+        let n = note
+        call("memory-set", n, noteText) {
+            if self.note == n { self.noteNew = false }
+            self.gotNotes($0); self.status = "Saved \(n)."
+        }
+    }
     func deleteNote() { let n = note; call("memory-delete", n) { self.gotNotes($0); self.status = "Deleted \(n)." } }
 }
 

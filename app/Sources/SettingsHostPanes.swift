@@ -592,13 +592,18 @@ extension SettingsView {
                 if own { Button("Use default", action: rs.reset).buttonStyle(.link).font(sys(size: DS.TypeRole.label.size)).disabled(rs.busy) }
             } }
         }
+        if !rs.repoError.isEmpty && rs.repoUnloaded && rs.rtab != "config" {
+            banner("alert", "Couldn't load all of \(rs.repo): \(rs.repoError)", failed: true) { Button("Retry", action: rs.retryRepo).disabled(rs.busy) }
+        }
         switch rs.rtab {
         case "auto": autoRun
         case "rules":
+            Group {
             editor($rs.rules, "Rules for \(rs.repo)", height: 220, title: "Rules", aside: "Markdown · every agent on \(rs.repo) follows these")
             editor($rs.checklist, "Checklist for \(rs.repo)", height: 180, title: "Reliability checklist", aside: "Diff-triggered checks · run only when matching files change",
                    placeholder: "- `app/*.html`: drive the changed dialogs with real clicks")
-            saveRow("Save", rs.save)
+            }.disabled(!rs.lifecycleLoaded)
+            saveRow("Save", ready: rs.lifecycleLoaded, rs.save)
         case "prompts": prompts
         case "config": repoConfig
         default: lifecycle
@@ -646,6 +651,11 @@ extension SettingsView {
     }
 
     @ViewBuilder var lifecycle: some View {
+        Group { lifecycleRows }.disabled(!rs.lifecycleLoaded)
+        saveRow("Save", ready: rs.lifecycleLoaded, rs.save)
+    }
+
+    @ViewBuilder private var lifecycleRows: some View {
         box("Stages", aside: "In order. The first unmet stage is the \(rs.mrWord)'s next step.") {
             ForEach(rs.stages.indices, id: \.self) { i in stageRow(i) }
             ruled(HStack {
@@ -681,7 +691,6 @@ extension SettingsView {
                 TextField("Release-", text: optText("milestone")).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 180)
             }
         }
-        saveRow("Save", rs.save)
     }
 
     /// Show the order at a glance. Opening a built-in stage reveals the original
@@ -876,7 +885,7 @@ extension SettingsView {
         let ownBind = Binding(get: { rs.reviewOwn }, set: { rs.reviewOwn = $0; if $0 && rs.review.isEmpty { rs.review = "{default}\n\n" } })
         let ownPicker = Picker("Prompt", selection: ownBind) {
             Text("Your own").tag(true); Text("Default").tag(false)
-        }.pickerStyle(.segmented).labelsHidden().fixedSize()
+        }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(!rs.promptLoaded)
         box {
             // Segmented tabs when wide; pop-up beside the own/default toggle (or stacked) at Repositories' 820pt minimum (#372)
             ViewThatFits(in: .horizontal) {
@@ -909,20 +918,24 @@ extension SettingsView {
             row("Agent", "Who runs the \(kindName) button, and on which model. Default: the agent Greenlight picks, on its own model.") {
                 Picker("Agent", selection: Binding(get: { !rs.promptModel.isEmpty }, set: { on in
                     if on { rs.promptModel = c.model.isEmpty ? models[0].1 : c.model; rs.promptEffort = c.effort } else { rs.promptModel = ""; rs.promptEffort = "" }
-                })) { Text("Choose").tag(true); Text("Default").tag(false) }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                })) { Text("Choose").tag(true); Text("Default").tag(false) }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(!rs.promptLoaded)
             }
             if !rs.promptModel.isEmpty {
                 ruled(ModelSelector(c: c, title: "\(kindName) model", hint: "Any harness: Claude Code, Codex, Antigravity, OpenCode, Pi or Gemini CLI. Save prompt keeps your choice.", model: $rs.promptModel, effort: $rs.promptEffort, tier: .capable)
                     .id(rs.repo))  // the same prompt in another repository is another setting: its picker closes
             }
         }
-        saveRow("Save prompt", rs.saveReview)
+        saveRow("Save prompt", ready: rs.promptLoaded, rs.saveReview)
     }
 
     @ViewBuilder var instructions: some View {
         note("These instructions apply to chat and every run. Set repository-specific rules in Repositories › Rules.")
-        editor($rs.instructions, "Instructions for Greenlight", height: 380, placeholder: "Reply in short sentences.\nNever push to main without asking.")
-        saveRow("Save instructions", rs.saveInstructions) { note("Instructions.md on \(hostLabel)") }
+        if !rs.instructionsError.isEmpty {
+            banner("alert", "Couldn't load your instructions: \(rs.instructionsError)", failed: true) { Button("Retry", action: rs.loadInstructions).disabled(rs.busy) }
+        }
+        editor($rs.instructions, "Instructions for Greenlight", height: 380, placeholder: rs.instructionsLoaded ? "Reply in short sentences.\nNever push to main without asking." : "")
+            .disabled(!rs.instructionsLoaded)
+        saveRow("Save instructions", ready: rs.instructionsLoaded, rs.saveInstructions) { note("Instructions.md on \(hostLabel)") }
         box("Always allowed in the chat", aside: "On \(hostLabel)") {
             if rs.chatAllow.isEmpty {
                 note("None yet. When the chat asks to run a command, Always allow keeps it here, so it runs without asking again.").padding(DS.Space.s12)
@@ -982,22 +995,26 @@ extension SettingsView {
 
     @ViewBuilder var memory: some View {
         split("Memory", "Greenlight reads these notes before every run.",
-              add: ("New note", { rs.note = ""; rs.noteText = "---\nname: \ndescription: \nmetadata:\n  type: project\n---\n\n" }),
-              empty: rs.notes.isEmpty && rs.note.isEmpty && rs.noteText.isEmpty && !rs.busy ? ("bookmark", "No notes yet", "A note is one thing Greenlight has learned. It reads them before every run.") : nil) {
+              add: ("New note", rs.newNote),
+              empty: rs.notesLoaded && rs.notes.isEmpty && rs.note.isEmpty && rs.noteText.isEmpty && !rs.busy ? ("bookmark", "No notes yet", "A note is one thing Greenlight has learned. It reads them before every run.") : nil) {
             ForEach(rs.notes, id: \.name) { n in
                 listItem(n.name, n.text.split(separator: "\n").first { $0.hasPrefix("description:") }.map { $0.dropFirst(12).trimmingCharacters(in: .whitespaces) } ?? "",
-                         on: rs.note == n.name) { rs.note = n.name; rs.noteText = n.text }
+                         on: !rs.noteNew && rs.note == n.name) { rs.openNote(n) }
             }
             if rs.notes.isEmpty && rs.busy { note("Loading…").padding(DS.Space.s12) }
         } detail: {
-            let existing = rs.notes.contains { $0.name == rs.note }
+            let existing = !rs.noteNew && rs.notes.contains { $0.name == rs.note }
+            if !rs.notesError.isEmpty {
+                banner("alert", "Couldn't load your notes: \(rs.notesError)", failed: true) { Button("Retry", action: rs.loadNotes).disabled(rs.busy) }
+            }
             if rs.note.isEmpty && rs.noteText.isEmpty {
                 emptyDetail("bookmark", "No note selected", "Pick one from the list, or start a new one under it.")
             } else {
             if existing { Text(rs.note + ".md").font(ds(DS.TypeRole.titleSm)).foregroundColor(fg) }
             else { TextField("my-decision", text: $rs.note).textFieldStyle(DSField()).frame(width: 260).accessibilityLabel("New note name") }
+            if rs.noteTaken { note("A note named \(rs.note) already exists. Pick another name, or open that one from the list.") }
             editor($rs.noteText, "Note text", height: 340, title: "Note", aside: "Keep the frontmatter: it's the index line.")
-            saveRow("Save note", rs.saveNote) {
+            saveRow("Save note", ready: !rs.noteTaken && (rs.notesLoaded || !rs.noteNew), rs.saveNote) {
                 Button("Delete note", role: .destructive, action: rs.deleteNote).disabled(rs.busy || !existing)
             }.disabled(rs.note.isEmpty)
             note("Notes live in greenlight's memory folder on \(hostLabel). A note deleted here can come back from this Mac's copy on the next sync.sh.")

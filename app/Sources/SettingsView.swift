@@ -500,13 +500,13 @@ struct SettingsView: View {
         }
     }
 
-    func saveRow(_ title: String = "Save", _ save: @escaping () -> Void, @ViewBuilder more: () -> some View = { EmptyView() }) -> some View {
+    func saveRow(_ title: String = "Save", ready: Bool = true, _ save: @escaping () -> Void, @ViewBuilder more: () -> some View = { EmptyView() }) -> some View {
         HStack(spacing: DS.Space.s12) {
             more()
             if rs.busy { ProgressView().controlSize(.small) }
             note(rs.status)
             Spacer(minLength: 0)
-            Button(title, action: save).keyboardShortcut("s").buttonStyle(.borderedProminent).disabled(rs.busy)
+            Button(title, action: save).keyboardShortcut("s").buttonStyle(.borderedProminent).disabled(rs.busy || !ready)
                 .background(UITestTag(id: title))
         }
     }
