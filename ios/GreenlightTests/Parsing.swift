@@ -140,17 +140,20 @@ private actor AsyncGate {
     private var entered = 0
     private var waiters: [(id: UUID, cont: CheckedContinuation<Void, any Error>)] = []
     private var permits = 0
-    private var blocked: [@Sendable () -> Void] = []
+    private var blocked: [(id: UUID, wake: @Sendable () -> Void)] = []
     private var closed = false
 
     /// Called ONLY from LocalHTTP's background socket thread, never on @MainActor.
     nonisolated func blockRequest(timeout: DispatchTimeInterval = .seconds(10)) {
+        let id = UUID()
         let sem = DispatchSemaphore(value: 0)
-        Task { await self.arrive { sem.signal() } }
-        _ = sem.wait(timeout: .now() + timeout)
+        Task { await self.arrive(id: id) { sem.signal() } }
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            Task { await self.expireBlocked(id: id) }
+        }
     }
 
-    private func arrive(_ wake: @escaping @Sendable () -> Void) {
+    private func arrive(id: UUID, _ wake: @escaping @Sendable () -> Void) {
         if !waiters.isEmpty {
             waiters.removeFirst().cont.resume()
         } else {
@@ -160,7 +163,14 @@ private actor AsyncGate {
             if !closed { permits -= 1 }
             wake()
         } else {
-            blocked.append(wake)
+            blocked.append((id, wake))
+        }
+    }
+
+    private func expireBlocked(id: UUID) {
+        if let i = blocked.firstIndex(where: { $0.id == id }) {
+            blocked.remove(at: i)
+            if !closed { Issue.record("AsyncGate.blockRequest timed out before open()") }
         }
     }
 
@@ -188,13 +198,13 @@ private actor AsyncGate {
     }
 
     func open() {
-        if !blocked.isEmpty { blocked.removeFirst()() } else { permits += 1 }
+        if !blocked.isEmpty { blocked.removeFirst().wake() } else { permits += 1 }
     }
 
     /// Release all blocked socket threads and waiters cleanly during test teardown.
     func openAll() {
         closed = true
-        for wake in blocked { wake() }
+        for entry in blocked { entry.wake() }
         blocked.removeAll()
         for w in waiters { w.cont.resume(throwing: GateTimeout()) }
         waiters.removeAll()
@@ -472,6 +482,27 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(await storeC.answer(ac, "Retry it") == true)
         #expect(storeC.notes.isEmpty && storeC.staleSeen.isEmpty)
         #expect(storeC.done?.words == "That was already settled.")
+
+        // Case D: .changed -> immediate follow-up refresh returns same v1 (200) or 304 (must leave feedback and allow retry)
+        for status in [200, 304] {
+            let phaseD = Counter()
+            let srvD = try LocalHTTP { req in
+                if req.path.hasSuffix("/answer") { return .json(409, #"{"did":"changed"}"#) }
+                if phaseD.next() == 1 {
+                    return .json(200, #"{"questions":[\#(questionJSON(id: "q-d", seen: "v1"))]}"#, headers: [("ETag", "\"e1\"")])
+                }
+                return status == 304
+                    ? LocalHTTP.Resp(status: 304, headers: [], body: Data())
+                    : .json(200, #"{"questions":[\#(questionJSON(id: "q-d", seen: "v1"))]}"#)
+            }
+            defer { srvD.stop() }
+            let storeD = Store(vault: StubVault(.success([Host(url: srvD.url, name: "sD", token: "tD")])), every: .seconds(600))
+            await storeD.refresh()
+            let ad = try #require(storeD.asked.first)
+            #expect(await storeD.answer(ad, "Retry it") == false)
+            #expect(!storeD.isStale(ad))
+            #expect(storeD.notes[ad.id]?.contains("Try again") == true)
+        }
     }
 
     @Test @MainActor func storeChangedFromReplacedPairingDoesNotDisableNewPairing() async throws {
@@ -528,21 +559,28 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
     @Test @MainActor func storeUnpairPreservesOtherHostNoticesAndDistinguishesSaveFailure() async throws {
         let srvOk = try LocalHTTP { _ in .json(200, #"{"ok":true}"#) }
         defer { srvOk.stop() }
-        let srvDown = try LocalHTTP { _ in .json(500, #"{"error":"down"}"#) }
+        let downStatus = Counter()
+        let srvDown = try LocalHTTP { req in
+            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-a2","name":"down-host"}"#) }
+            if req.method == "DELETE" && downStatus.next() == 1 { return .json(500, #"{"error":"down"}"#) }
+            return .json(200, #"{"questions":[]}"#)
+        }
         defer { srvDown.stop() }
         let hostA = Host(url: srvDown.url, name: "down-host", token: "tok-a")
         let hostB = Host(url: srvOk.url, name: "ok-host", token: "tok-b")
         let vault = StubVault(.success([hostA, hostB]))
         let store = Store(vault: vault, every: .seconds(600))
 
-        // Unpairing unreachable host A records A's notice; unpairing healthy host B must NOT erase A's notice
+        // Unpairing unreachable host A records A's notice; unpairing host B and even re-pairing A's URL must keep A's old-token notice
         await store.unpair(hostA)
-        #expect(store.hostNotices[hostA.id]?.contains("couldn't be told") == true)
+        #expect(store.hostNotices[hostA]?.contains("couldn't be told") == true)
         await store.unpair(hostB)
         #expect(store.hosts.isEmpty)
-        #expect(store.hostNotices[hostA.id]?.contains("couldn't be told") == true)
-        #expect(store.hostNotices[hostB.id] == nil)
-        store.dismissHostNotice(hostA.id)
+        #expect(store.hostNotices[hostA]?.contains("couldn't be told") == true)
+        #expect(store.hostNotices[hostB] == nil)
+        try await store.pair(PairLink(url: srvDown.url, code: "ABCDE-FGHJK")!, phone: "iPhone")
+        #expect(store.hostNotices[hostA]?.contains("couldn't be told") == true, "re-pairing same URL must keep unrevoked old-token notice")
+        store.dismissHostNotice(hostA)
         #expect(store.hostNotices.isEmpty)
 
         // Save failure on unpair keeps host in memory and records save-failure notice (not "couldn't be told")
@@ -551,11 +589,12 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         saveVault.saveAllowed = false
         await saveStore.unpair(hostB)
         #expect(saveStore.hosts.count == 1)
-        #expect(saveStore.hostNotices[hostB.id]?.contains("couldn't remove") == true)
+        #expect(saveStore.hostNotices[hostB]?.contains("couldn't remove") == true)
     }
 
     @Test @MainActor func storeRepairHandlesOldTokenRevocationOn200And401And500() async throws {
         let deleteStatus = Counter()
+        let pairSeq = Counter()
         let srv = try LocalHTTP { req in
             if req.method == "DELETE" {
                 switch deleteStatus.next() {
@@ -565,7 +604,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
                 }
             }
             if req.method == "POST" && req.path == "/v1/pair" {
-                return .json(200, #"{"token":"tok-\#(UUID().uuidString)","name":"studio"}"#)
+                return .json(200, #"{"token":"tok-\#(pairSeq.next())","name":"studio"}"#)
             }
             return .json(200, #"{"questions":[]}"#)
         }
@@ -575,13 +614,21 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let link = try #require(PairLink(url: srv.url, code: "ABCDE-FGHJK"))
 
         try await store.pair(link, phone: "iPhone")
-        #expect(store.hostNotices[srv.url] == nil)
+        #expect(srv.requests.contains { $0.method == "DELETE" && $0.auth == "Bearer tok-0" })
+        #expect(store.hosts.map(\.host.token) == ["tok-1"] && store.hostNotices.isEmpty)
 
         try await store.pair(link, phone: "iPhone")
-        #expect(store.hostNotices[srv.url] == nil, "401 on old-token revoke means already revoked, not an error")
+        #expect(srv.requests.contains { $0.method == "DELETE" && $0.auth == "Bearer tok-1" })
+        #expect(store.hosts.map(\.host.token) == ["tok-2"] && store.hostNotices.isEmpty, "401 on old-token revoke means already revoked, not an error")
 
+        let tok2 = try #require(store.hosts.first?.host)
         try await store.pair(link, phone: "iPhone")
-        #expect(store.hostNotices[srv.url]?.contains("still lists an older pairing") == true)
+        #expect(store.hosts.map(\.host.token) == ["tok-3"])
+        #expect(store.hostNotices[tok2]?.contains("still lists an older pairing") == true)
+    }
+
+    @Test func doneNoticesHaveDistinctIDsForIdenticalWords() {
+        #expect(Store.Notice(words: "Answered: Retry it").id != Store.Notice(words: "Answered: Retry it").id)
     }
 
     @Test @MainActor func storeFollowRecoversAutomaticallyFromUnavailableVault() async throws {
