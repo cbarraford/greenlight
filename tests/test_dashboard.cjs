@@ -7408,6 +7408,26 @@ test("log view: the private-details check that answers after the wait gave up st
   assert.notEqual(await page.evaluate(() => ui.out.share.status), "error");
 });
 
+test("full send: a timeline that starts on another day says which, and time in full send counts from its start, not the first move", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks.at(-1);
+  s.ts = s.scanned = now;
+  p.full_send_since = now - 3600;
+  p.activity = [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - 30 * 3600, secs: 600, summary: "first draft"}];
+  const day = await page.evaluate(() => [fsDayClock(Date.now() / 1000 - 30 * 3600), fsDayClock(Date.now() / 1000 - 20 * 86400), fsDayClock(Date.now() / 1000), fsClock(Date.now() / 1000)]);
+  assert.match(day[0], /^\p{L}+\.? \d/u); assert.match(day[1], /\d+ \d/); assert.equal(day[2], day[3], "today: the time alone");
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.evaluate(() => fsSelect("plan-c"));
+  await page.waitForSelector(".fswh");
+  assert.match(await page.textContent(".fswh"), /1h in full send/);
+  await page.evaluate(() => [...document.querySelectorAll("button")].find(b => b.textContent === "All")?.click());
+  assert.ok((await page.textContent("#main")).includes(`${day[0].split(" ")[0]} `), "the range names the day");
+});
+
+test("counts change unit after rounding, up to billions", async page => {
+  assert.deepEqual(await page.evaluate(() => [999, 4200, 9960, 999600, 1.86e6, 45e6, 2.5e9].map(fmtTokens)), ["999", "4.2k", "10k", "1.00M", "1.86M", "45.0M", "2.50B"]);
+  assert.deepEqual(await page.evaluate(() => [59.4, 59.7].map(fmtSecs)), ["59s", "1m"]);
+});
+
 test("All output labels unavailable and partial totals", async page => {
   await page.click(".acard[data-name=plan-b] button.aline");
   const usage = {missing: 1, breakdown: [{harness: "agy", in_tokens: null}]};
