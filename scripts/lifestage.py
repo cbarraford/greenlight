@@ -481,7 +481,7 @@ def _place_review(step, mr, owner, why):
                         f"{subject} is waiting for your review. Read it, then leave threads or approve.", why)
         if owner == "author":
             return spot("review", "respond", "author", "others", do=f"Waiting for the author to answer your open threads on {ref}.", why=why)
-        return spot("review", "approved", "reviewers", "others", do=f"Your commits are in {ref}, so you can't approve it. Waiting for the other reviewers.", why=why)
+        return spot("review", "approved", "reviewers", "others", do=f"GitLab won't take your approval on {ref}: your account can't approve there, or your own commits are in it. Waiting for the other reviewers.", why=why)
     if step == "threads":
         if owner == "reviewers":
             return spot("review", "re-review", "reviewers", "others",

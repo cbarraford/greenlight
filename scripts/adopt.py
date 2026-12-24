@@ -287,7 +287,7 @@ def review_done(c):
     if any(a["user"]["username"] == ME for a in ap.get("approved_by", [])):
         return "approved by me"
     if not ap.get("user_can_approve", True):
-        return "I can't approve it (my commits are in it)"
+        return "I can't approve it (no permission, or my commits are in it)"
 
 
 def rerequested(c, tomb):

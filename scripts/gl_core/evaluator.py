@@ -669,7 +669,7 @@ def review_step(mr: dict[str, Any], me: str, *, gl: Any) -> dict[str, Any]:
         return {"step": "done", "owner": "done", "action": "approved by me: remove workspace"}
     mine = [d for d in gl.unresolved(mr) if d["notes"][0]["author"]["username"] == me]
     if not mine and not mr.get("_can_approve", True):
-        return {"step": "review", "owner": "reviewers", "action": "your commits are in it: you can't approve, waiting on others"}
+        return {"step": "review", "owner": "reviewers", "action": "GitLab won't take your approval on it: waiting on others"}
     if not mine:
         return {"step": "review", "owner": "me", "action": "review it"}
     if any(gl.awaiting_me(d) for d in mine):
