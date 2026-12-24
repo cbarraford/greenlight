@@ -422,17 +422,22 @@ def test_uninstall_real_tmux_idle_and_busy_and_pid_mismatch(monkeypatch, tmp_pat
             srv.kill()
 
 
+@pytest.mark.parametrize("had", [True, False])
 @pytest.mark.parametrize("print_res", [
     subprocess.TimeoutExpired("launchctl", 10),
     OSError("transient"),
     subprocess.CompletedProcess([], 5, "", "input/output error"),
+    subprocess.CompletedProcess([], 0, "state = running\n", ""),
+    subprocess.CompletedProcess([], 0, "unexpected format\n", ""),
 ])
-def test_uninstall_fails_closed_when_launchctl_print_fails(monkeypatch, tmp_path, print_res):
+def test_uninstall_fails_closed_when_launchctl_print_is_ambiguous(monkeypatch, tmp_path, had, print_res):
     f = tmp_path / f"{ts.LABEL}.plist"
-    f.write_text("x")
+    if had:
+        f.write_text("x")
     calls = _fake_launchctl(monkeypatch, print_res=print_res)
     said = ts.uninstall(tmp_path, socket="gl-unused")
-    assert not f.exists() and not any("bootout" in c for c in calls) and "could not check" in said and "launchctl bootout" in said
+    assert not f.exists() and not any("bootout" in c for c in calls) and "may still run" in said and "launchctl bootout" in said
+    assert ("launch agent removed" in said) is had
 
 
 @pytest.mark.parametrize("tmux_err", [
@@ -457,36 +462,29 @@ def test_uninstall_fails_closed_when_tmux_list_sessions_fails(monkeypatch, tmp_p
 
     monkeypatch.setattr(ts, "_run", run)
     said = ts.uninstall(tmp_path, socket="gl-unused")
-    assert not f.exists() and not any("bootout" in c for c in calls) and "still run" in said
+    assert not f.exists() and not any("bootout" in c for c in calls) and "may still run" in said
 
 
-def test_uninstall_handles_stopped_loaded_stale_plist_nothing_and_bootout_outcomes(monkeypatch, tmp_path):
-    # 1) Nothing installed (not loaded, no plist): says nothing, no bootout.
-    calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 113, "", "Could not find service"))
-    assert ts.uninstall(tmp_path, socket="gl-unused") == ""
-    assert [c[1] for c in calls] == ["print"]
-
-    # 2) Stale plist only (not loaded): removes plist, skips bootout.
+@pytest.mark.parametrize(("had", "print_res", "bootout_res", "verbs", "want"), [
+    (False, subprocess.CompletedProcess([], 113, "", "not found"), None, ["print"], ""),
+    (True, subprocess.CompletedProcess([], 113, "", "not found"), None, ["print"], f"{ts.LABEL} launch agent removed"),
+    (False, subprocess.CompletedProcess([], 0, "state = not running\n", ""), None, ["print", "bootout"], f"{ts.LABEL} launch agent removed"),
+    (False, subprocess.CompletedProcess([], 0, "state = not running\n", ""), subprocess.CompletedProcess([], 3, "", ""), ["print", "bootout"], f"{ts.LABEL} launch agent removed"),
+    (False, subprocess.CompletedProcess([], 0, "state = not running\n", ""), subprocess.CompletedProcess([], 113, "", ""), ["print", "bootout"], f"{ts.LABEL} launch agent removed"),
+    (False, subprocess.CompletedProcess([], 0, "state = not running\n", ""), subprocess.CompletedProcess([], 5, "", "EIO"), ["print", "bootout"], "could not be unloaded"),
+    (False, subprocess.CompletedProcess([], 0, "state = not running\n", ""), subprocess.TimeoutExpired("launchctl", 10), ["print", "bootout"], "could not be unloaded"),
+    (False, subprocess.CompletedProcess([], 0, "state = not running\n", ""), OSError("fail"), ["print", "bootout"], "could not be unloaded"),
+])
+def test_uninstall_outcomes(monkeypatch, tmp_path, had, print_res, bootout_res, verbs, want):
     f = tmp_path / f"{ts.LABEL}.plist"
-    f.write_text("x")
-    calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 113, "", "Could not find service"))
-    assert ts.uninstall(tmp_path, socket="gl-unused") == f"{ts.LABEL} launch agent removed"
-    assert not f.exists() and [c[1] for c in calls] == ["print"]
-
-    # 3) Loaded-but-stopped job after plist already removed (follow-up uninstall once terminals exited): boots out.
-    calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 0, "state = not running\n", ""))
-    assert ts.uninstall(tmp_path, socket="gl-unused") == f"{ts.LABEL} launch agent removed"
-    assert [c[1] for c in calls] == ["print", "bootout"]
-
-    # 4) Bootout raced with exit (rc 3 or 113): still counts as removed.
-    for rc in (3, 113):
-        calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 0, "state = not running\n", ""),
-                                bootout_res=subprocess.CompletedProcess([], rc, "", ""))
-        assert ts.uninstall(tmp_path, socket="gl-unused") == f"{ts.LABEL} launch agent removed"
-
-    # 5) Bootout genuinely fails (error rc or TimeoutExpired/OSError): reports incomplete cleanup + manual command.
-    for err in (subprocess.CompletedProcess([], 5, "", "EIO"), subprocess.TimeoutExpired("launchctl", 10), OSError("fail")):
-        calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 0, "state = not running\n", ""),
-                                bootout_res=err)
-        said = ts.uninstall(tmp_path, socket="gl-unused")
-        assert "could not be unloaded" in said and "launchctl bootout" in said
+    if had:
+        f.write_text("x")
+    calls = _fake_launchctl(monkeypatch, print_res=print_res, bootout_res=bootout_res)
+    said = ts.uninstall(tmp_path, socket="gl-unused")
+    assert not f.exists() and [c[1] for c in calls] == verbs
+    if want == "":
+        assert said == ""
+    else:
+        assert want in said
+    if want == "could not be unloaded":
+        assert "launchctl bootout" in said

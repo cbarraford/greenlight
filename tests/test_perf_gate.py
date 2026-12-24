@@ -1,5 +1,6 @@
 """scripts/perf_gate.py: the benchmarks' operation counts against tests/perf_baseline.json, through the real benchmarks."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -44,26 +45,38 @@ def test_counts_do_not_depend_on_how_deep_the_temp_folder_is(tmp_path, monkeypat
 
 
 def test_counts_do_not_depend_on_how_long_path_is(tmp_path, monkeypatch):
-    import os
     args = perf_gate.CASES["one workspace's details"]
+    base_path = os.environ.get("PATH", "")
+    if not perf_gate.bins._lookup("tmux"):
+        stub = tmp_path / "tbin" / "tmux"
+        stub.parent.mkdir()
+        stub.write_text("#!/bin/sh\nexit 1\n")
+        stub.chmod(0o755)
+        base_path = os.pathsep.join(filter(None, (base_path, str(stub.parent))))
+        monkeypatch.setenv("PATH", base_path)
     here = perf_gate.measure(args)
     extra = [str(tmp_path / f"bin{i}") for i in range(25)]
-    monkeypatch.setenv("PATH", os.pathsep.join([*extra, os.environ.get("PATH", "")]))
+    monkeypatch.setenv("PATH", os.pathsep.join([*extra, base_path]))
     assert perf_gate.measure(args)["files"] == here["files"]
 
 
-def test_measure_never_adds_trailing_colon_when_path_is_unset(monkeypatch):
+def test_measure_path_normalization_edge_cases(monkeypatch):
     seen = {}
 
     def fake_run(cmd, **kw):
-        seen["PATH"] = kw["env"].get("PATH", "")
+        seen["PATH"] = kw["env"].get("PATH")
         return subprocess.CompletedProcess(cmd, 0, '{"warm_counts": {"lines": 1}}', "")
 
-    monkeypatch.delenv("PATH", raising=False)
-    monkeypatch.setattr(perf_gate.shutil, "which", lambda name: "/usr/bin/tmux" if name == "tmux" else None)
     monkeypatch.setattr(perf_gate.subprocess, "run", fake_run)
+    monkeypatch.delenv("PATH", raising=False)
+    monkeypatch.setattr(perf_gate.bins, "_lookup", lambda name: "/usr/bin/tmux" if name == "tmux" else None)
     perf_gate.measure(("bench_panes.py",))
     assert seen["PATH"] == "/usr/bin"
+
+    monkeypatch.setenv("PATH", "/custom/bin")
+    monkeypatch.setattr(perf_gate.bins, "_lookup", lambda name: None)
+    perf_gate.measure(("bench_panes.py",))
+    assert seen["PATH"] == "/custom/bin"
 
 
 def test_committed_baseline_covers_every_case():
