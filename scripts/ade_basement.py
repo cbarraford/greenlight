@@ -471,9 +471,10 @@ def pane_states(listing=None):
 
 def saved():
     try:
-        return [r for r in json.loads(_repos().read_text()) if isinstance(r, str)]
+        got = json.loads(_repos().read_text())
     except (OSError, ValueError):
         return []
+    return [r for r in got if isinstance(r, str)] if isinstance(got, list) else []
 
 
 def _valid_start(v, at_ms=0):
