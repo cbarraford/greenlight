@@ -4907,6 +4907,16 @@ def _unknown_server(path):
             f'GitHub, add "forges": {{"{host}": "gitlab"}} (or "github") to {STATE / "config.json"}')
 
 
+def no_origin(path):
+    """What to do when a clone has remotes but none called origin, else None: its MRs show, but push, cleanup and adopt use origin."""
+    names = ade_common.git(path, "remote").split()
+    if not names or "origin" in names:
+        return None
+    called = f"its remote is called {names[0]}" if len(names) == 1 else f"none of its remotes ({', '.join(names)}) is called origin"
+    return (f"{called}, but Greenlight pushes, fetches and cleans up through origin: rename the one you push to with "
+            f"`git remote rename {names[0] if len(names) == 1 else '<name>'} origin`")
+
+
 def repos_cli(argv):
     """The native engine's repo registry (repos.json): list it, add by path, or rm by path or registered name. Exit code."""
     import ade_basement
@@ -4924,6 +4934,8 @@ def repos_cli(argv):
                 print(f"added {(repo := ade_basement.register(p))}")
                 if hint := _unknown_server(repo):
                     print(hint)
+                if hint := no_origin(repo):
+                    print(f"  {hint}")
             else:
                 print(f"removed {ade_basement.unregister(p)}")
         except RuntimeError as e:
