@@ -1419,7 +1419,7 @@ def _wait_trust_prompt(handle, agent, path):
             return None
         if ask := prompt_ask(lines):
             return {**ask, "agent": canon} if ask.get("kind") == "trust" else None
-        if lines:
+        if any(x.strip() for x in lines):  # blank until the agent draws its first screen
             seen = screen_state(lines, _ask_checked=True)["state"]
             if seen in ("working", "waiting_for_user", "logged_out", "rate_limited") or any(ade_common._empty_prompt(x) for x in lines):
                 return None
@@ -1440,7 +1440,8 @@ def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None)
         ws_label = name or names.get(ws_id) or Path(path).name
         key = f"@trust:{ws_id}"
         if key not in greenlight.pinged():
-            text = f"{ws_label}: {agent} is waiting on a trust prompt — open its terminal to confirm or decline."
+            text = (f"{ws_label}: {ade_common.SETUP_TEXT}." if ask.get("text") == ade_common.SETUP_TEXT
+                    else f"{ws_label}: {agent} is waiting on a trust prompt — open its terminal to confirm or decline.")
             ws_arg = [ws_id] if ws_id in names else [ws_label]
             greenlight.ping(text, key=key, ws=ws_arg, kind="trust-prompt", ask=True, dedupe=False)  # a new prompt: banner again (#638)
     except Exception as e:  # noqa: BLE001 - surfacing never breaks launch()

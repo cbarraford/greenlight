@@ -31,8 +31,10 @@ from harnesses.agy import (
 from harnesses.claude import (
     CLAUDE_NO_CMD_RE as _CLAUDE_NO_CMD_RE,
     CLAUDE_SPIN_RE as CLAUDE_SPIN_RE,
+    SETUP_TEXT as SETUP_TEXT,
     TABS_RE as TABS_RE,
     claude_scan as claude_scan,
+    claude_setup as claude_setup,
     claude_turns as _claude_turns,
     on_screen as on_screen,
 )
@@ -221,6 +223,8 @@ def draft(lines, *, capture=None):
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
     if q := agy_question(lines):
         return q["typed"]
+    if claude_setup(lines):
+        return ""  # its menu's highlighted row, not typed text
     box, open_ = [], False
     for i, x in enumerate(lines):
         t = x.strip()
@@ -470,6 +474,8 @@ def prompt_ask(lines):
     {agent, kind, text (its question), cmd (the command it asks to run, when it shows one)}."""
     if q := agy_question(lines):
         return {"agent": "agy", "kind": "question", "text": clean_prompt_str(q["question"])[:200], "cmd": ""}
+    if claude_setup(lines):  # answered in the terminal, like a trust prompt: nothing may be typed into it from here
+        return {"agent": "claude", "kind": "trust", "text": SETUP_TEXT, "cmd": ""}
     rows = _prompt_rows(lines)
     last = max((i for i, x in enumerate(rows) if OPTION_RE.match(x)), default=-1)
     last = max(last, _unnumbered_trust_last(rows))
