@@ -146,7 +146,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         app.swipeUp()
         for w in under {
             let e = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", w)).firstMatch
-            if e.frame.maxY > edge { found.append("\(screen)-\(look): never clear of the bar [\(w)] \(e.frame)") }
+            if !e.exists || !e.isHittable || e.frame.maxY > edge { found.append("\(screen)-\(look): never clear of the bar [\(w)] \(e.frame)") }
         }
         try app.performAccessibilityAudit(for: .contrast) { i in
             if let e = i.element, under.contains(e.label) { found.append("\(screen)-\(look): \(i.compactDescription) [\(e.label)] \(e.frame)") }
