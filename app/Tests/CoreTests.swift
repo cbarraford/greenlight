@@ -1818,6 +1818,28 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         appLocal.dashStream.replayInitialBoard(to: localBoardWeb)
         let localReplayBoard = (recordedJS[ObjectIdentifier(localBoardWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("\"pucks\"") && !$0.contains("Greenlight needs Python 3.12") }
 
+        // a lost frame ends the stream so a new one sends the whole board: it has to start again
+        let appR = App(); appR.dashStream.primaryHost = "devbox"; appR.dashStream.retryAfter = 0.05
+        var starts = 0
+        sshOverride = { remote, _, _, _, onExit in
+            guard remote.contains("dash.py stream") else { return Process() }
+            starts += 1
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sleep"); p.arguments = ["30"]
+            p.terminationHandler = { _ in DispatchQueue.main.async { onExit(15) } }
+            try? p.run(); return p
+        }
+        appR.dashStream.streamDash()
+        appR.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: true)
+        appR.dashFrame(#"{"kind":"delta","seq":5,"rev":5,"base_seq":4,"ts":11}"#, server: true)
+        let restartBy = Date() + 5
+        while starts < 2 && Date() < restartBy { RunLoop.main.run(until: Date() + 0.02) }
+        appR.dashStream.stopAll(); sshOverride = savedSshB
+        check("stream: a missed frame restarts the stream (\(starts) starts)", starts == 2)
+        check("stream: a frame survives a title escape before it and half an emoji inside it",
+              DashboardStreamCoordinator.frameText("\u{1b}]0;host\u{07}{\"seq\":1}") == "{\"seq\":1}" && DashboardStreamCoordinator.frameText("Welcome to devbox") == nil
+              && DashboardStreamCoordinator.frameObject(#"{"goal":"ship \ud83d now","n":"\ud83d\ude80"}"#)?["goal"] as? String == "ship \u{fffd} now"
+              && DashboardStreamCoordinator.frameObject(#"{"n":"\ud83d\ude80"}"#)?["n"] as? String == "🚀")
+
         // primaryHost didSet syncs initialLocalTreesDone only when the host changes
         let hostApp = App()
         hostApp.dashStream.primaryHost = "devbox"

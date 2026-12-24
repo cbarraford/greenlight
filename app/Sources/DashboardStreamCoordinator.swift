@@ -42,6 +42,7 @@ final class DashboardStreamCoordinator {
     var lastTreesObj: [String: Any]?
     var lastTreesJSON: ValidatedJSON?
     private var lastTermMetricsSig = ""
+    var retryAfter = 10.0  // seconds before an ended stream starts again; tests shorten it
     private var serverStreamGen: UInt64 = 0
     private var localStreamGen: UInt64 = 0
     private var dashPublishGen: UInt64 = 0
@@ -274,7 +275,7 @@ final class DashboardStreamCoordinator {
             if code == 255, !isLocalHost(self.primaryHost) {
                 self.noServerBoard("Can’t reach \(hostDisplayName(self.primaryHost)) over ssh. Check that it’s on, and that ssh connects in a terminal without asking anything.")
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + retryAfter) { [weak self] in
                 guard let self, self.serverStreamGen == gen else { return }
                 self.streamDash()
             }
@@ -311,11 +312,20 @@ final class DashboardStreamCoordinator {
         })
     }
 
+    /// A frame without what a startup file on the host printed before it on the same line (a title escape has no newline).
+    static func frameText(_ l: String) -> String? { l.range(of: "{\"").map { String(l[$0.lowerBound...]) } }
+
+    /// Python writes half an emoji (`\ud83d`) as it is and JSONSerialization refuses the whole line: a frame that doesn't
+    /// parse is read once more with its surrogate escapes replaced.
+    static func frameObject(_ l: String) -> [String: Any]? {
+        let parse = { (s: String) in s.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
+        return parse(l) ?? parse(l.replacingOccurrences(of: #"\\u[dD][89a-fA-F][0-9a-fA-F]{2}"#, with: #"\\ufffd"#, options: .regularExpression))
+    }
+
     private func enqueueDashFrame(_ l: String, server: Bool, gen: UInt64) {
-        guard l.hasPrefix("{") else { return }
+        guard let l = Self.frameText(l) else { return }
         streamParseQ.async { [weak self] in
-            guard let d = l.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+            guard let obj = Self.frameObject(l) else { return }
             let box = UncheckedBox(value: obj)
             DispatchQueue.main.async {
                 guard let self, gen == (server ? self.serverStreamGen : self.localStreamGen) else { return }
@@ -348,14 +358,12 @@ final class DashboardStreamCoordinator {
             if server {
                 guard now.timeIntervalSince(lastServerResyncAt) > 5 else { return }
                 lastServerResyncAt = now
-                serverStreamState.reset()
-                serverStreamGen &+= 1
+                serverStreamState.reset()  // same generation: its exit handler starts the next one
                 if let p = dashProc, p.isRunning { p.terminate() } else { pushTrees(server: true, local: false) }
             } else {
                 guard now.timeIntervalSince(lastLocalResyncAt) > 5 else { return }
                 lastLocalResyncAt = now
                 localStreamState.reset()
-                localStreamGen &+= 1
                 if let p = localDashProc, p.isRunning { p.terminate() } else { pushTrees(server: false, local: true) }
             }
         case let .update(snap, basement, _, basementChanged, fresh, paneEvents):
