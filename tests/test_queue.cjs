@@ -1044,6 +1044,22 @@ test("Desk round: a failed send (first of three, on a workspace) comes back to r
   assert.deepEqual(await rounds(page), [["fail-first", 3, 0], ["next", 3, 3]]);
 });
 
+test("a typed reply that doesn't go is back in its box, with why", async page => {
+  await open(page);
+  const put = async (key, text) => { await page.evaluate(k => { ui.dq.sel = k; syncQueue() }, key); await page.click("#dq-reply"); await page.keyboard.type(text); await page.keyboard.press("Enter") };
+  await page.evaluate(() => { window.__ack = false });
+  await put("q:p-q", "Hold until the tests pass");
+  await page.evaluate(() => window.mc.answerState({id: "p-q", ws: [], q: "", text: "Hold until the tests pass", state: "failed", why: "host unreachable"}));
+  await page.evaluate(() => { ui.dq.sel = "q:p-q"; syncQueue() });
+  assert.equal(await page.inputValue("#dq-reply"), "Hold until the tests pass");
+  assert.match(await page.textContent("#dq-active"), /Your reply didn't send: host unreachable/);
+  await put("w:ask-ws", "Postgres, on the shared box");
+  await page.evaluate(() => window.mc.answered({name: "ask-ws", error: "no agent there"}));
+  await page.evaluate(() => { ui.dq.sel = "w:ask-ws"; syncQueue() });
+  assert.equal(await page.inputValue("#dq-reply"), "Postgres, on the shared box");
+  assert.match(await page.textContent("#dq-active"), /didn't send: no agent there/);
+  await page.keyboard.press("Escape");
+});
 test("Desk round: a failed final send isn't logged as complete; Escape while it's sending logs once it lands, with no answer when it failed", async page => {
   await page.evaluate(ps => {
     localStorage.clear(); window.__ack = false;
