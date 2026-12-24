@@ -245,7 +245,7 @@ def _host(tmp_path):
     home, bins = tmp_path / "host", tmp_path / "bin"
     home.mkdir()
     bins.mkdir()
-    (bins / "ssh").write_text(f'#!/bin/bash\nshift\ncd "{home}" && HOME="{home}" exec bash -c "$*"\n')
+    (bins / "ssh").write_text(f'#!/bin/bash\nshift\necho "$*" >> "{tmp_path}/ssh.log"\ncd "{home}" && HOME="{home}" exec bash -c "$*"\n')
     (bins / "rsync").write_text(f'#!/bin/bash\necho "$*" >> "{tmp_path}/rsync.log"\n')
     for b in bins.iterdir():
         b.chmod(0o755)
@@ -274,6 +274,14 @@ def test_sync_sh_copies_only_onto_a_plain_copy(tmp_path):
     r, copied = sync(GREENLIGHT_CODE="~/my copy's")
     assert r.returncode == 0 and copied and (home / "my copy's").is_dir(), r.stderr
     assert (src / "VERSION").read_text().strip().endswith("-dirty")  # uncommitted edits aren't passed off as the commit
+
+    bare = tmp_path / "bare"  # a minimal Linux box: no rsync
+    bare.mkdir()
+    for tool in ("bash", "sh", "dirname"):
+        (bare / tool).symlink_to(shutil.which(tool))
+    shutil.copy(tmp_path / "bin/ssh", bare)
+    r, copied = sync(PATH=str(bare))
+    assert r.returncode == 1 and not copied and "devbox has no rsync" in r.stderr
 
     (skill / ".git").mkdir()
     r, copied = sync()
@@ -305,3 +313,4 @@ def test_make_deploy_pulls_a_checkout_and_leaves_an_installed_version_to_the_app
     assert pulled == ["pull --ff-only"] and "no git checkout there" in r.stderr
     (home / "it's/.git").mkdir(parents=True)
     assert deploy(GREENLIGHT_CODE="~/it's")[1][1] == "-C it's pull --ff-only"
+    assert set((tmp_path / "ssh.log").read_text().splitlines()) == {"sh"}  # the login shell may be fish: it only starts sh

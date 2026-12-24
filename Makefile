@@ -174,14 +174,14 @@ report: ## scan and write ~/.greenlight/report.html
 sync: ## copy this checkout to GREENLIGHT_HOST (try a branch there; deploy main with `make deploy`)
 	scripts/sync.sh
 
-# The host's skill is a git clone: pull it, never rsync over it (sync.sh leaves it dirty). The Mac's own skill copy self-deploys (auto.py)
+# The host's skill is a git clone: pull it, never rsync over it (sync.sh leaves it dirty). sh reads the line there: fish can't. The Mac's own skill copy self-deploys (auto.py)
 deploy: ## pull main, pull GREENLIGHT_HOST's skill checkout, rebuild and restart the app
 	git pull --ff-only
 	@H=$${GREENLIGHT_HOST:-$$(defaults read dev.greenlight.app host 2>/dev/null || true)}; \
 	if [ -n "$$H" ] && [ "$$H" != local ]; then \
 	  D=$${GREENLIGHT_CODE:-.claude/skills/greenlight}; \
 	  D=$$(printf '%s' "$${D#"~/"}" | sed "s/'/'\\\\''/g"); \
-	  ssh "$$H" "if [ -d '$$D' ] && ! git -C '$$D' rev-parse --git-dir >/dev/null 2>&1; then echo 'no git checkout there to pull: a copy is updated by the app, or by make sync' >&2; else git -C '$$D' pull --ff-only; fi"; \
+	  printf '%s\n' "if [ -d '$$D' ] && ! git -C '$$D' rev-parse --git-dir >/dev/null 2>&1; then echo 'no git checkout there to pull: a copy is updated by the app, or by make sync' >&2; else git -C '$$D' pull --ff-only; fi" | ssh "$$H" sh; \
 	fi
 	$(MAKE) build restart
 
