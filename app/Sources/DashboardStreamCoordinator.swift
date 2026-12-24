@@ -271,14 +271,24 @@ final class DashboardStreamCoordinator {
                        onExit: { [weak self] code in
             guard let self else { return }
             self.closeStdin(self.dashProc)
-            if code == 255, !isLocalHost(self.primaryHost) {
-                self.noServerBoard("Can’t reach \(hostDisplayName(self.primaryHost)) over ssh. Check that it’s on, and that ssh connects in a terminal without asking anything.")
-            }
+            if let why = Self.streamFailure(self.primaryHost, code) { self.noServerBoard(why) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
                 guard let self, self.serverStreamGen == gen else { return }
                 self.streamDash()
             }
         })
+    }
+
+    /// Why `h`'s stream couldn't start, from its exit code. nil: it ran and then ended (a drop, a restart).
+    static func streamFailure(_ h: String, _ rc: Int32, bundled: Bool = bundledBackend != nil) -> String? {
+        let name = hostDisplayName(h), code = hostPaths(for: h).code, cloned = bundled ? nil : "git -C \(code) pull"
+        switch rc {
+        case 255 where !isLocalHost(h): return "Can’t reach \(name) over ssh. Check that it’s on, and that ssh connects in a terminal without asking anything."
+        case misfit: return "This app and the Greenlight on \(name) are different versions. " + (cloned.map { "Update both: “\($0)” there, and a new app/build.sh on this Mac." } ?? "Help › Set Up Greenlight says which one to update.")
+        case 2: return "Greenlight isn’t in \(code) on \(name). " + (bundled ? "Help › Set Up Greenlight installs it." : "Clone it there, as the README’s Quick start does.")
+        case 127: return "There’s no python3 on \(name). Install Python 3.12 or newer there."
+        default: return nil
+        }
     }
 
     /// A stream's poke pipe (keepStdin), closed once it ends rather than whenever its Process is released.

@@ -294,7 +294,7 @@ func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = n
         if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
         return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + remote])
     }
-    let remote = shLine(protocolGate(remote, on: host) + remote)
+    let remote = "exec sh -c " + shellQuote(protocolGate(remote, on: host) + remote)  // sshd hands it to the login shell there: fish and tcsh can't read `VAR=x cmd`
     if let muxSocket {
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }

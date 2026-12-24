@@ -1753,6 +1753,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         appLocal.dashStream.replayInitialBoard(to: localBoardWeb)
         let localReplayBoard = (recordedJS[ObjectIdentifier(localBoardWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("\"pucks\"") && !$0.contains("Greenlight needs Python 3.12") }
 
+        // a stream that can't start says why, on a cloned build in words it can act on
+        let why2 = { (h: String, rc: Int32, b: Bool) in DashboardStreamCoordinator.streamFailure(h, rc, bundled: b) ?? "" }
+        check("stream: no scripts, another version, no python3 and no ssh each say so and what to do; an ordinary end says nothing",
+              why2("devbox", 2, false).contains("README") && why2("devbox", 2, true).contains("Set Up Greenlight") && why2("devbox", misfit, false).contains("pull")
+              && why2("local", 127, false).contains("python3") && why2("devbox", 255, false).contains("ssh") && why2("local", 255, false).isEmpty
+              && why2("devbox", 0, false).isEmpty && why2("devbox", 1, false).isEmpty)
+
         // primaryHost didSet syncs initialLocalTreesDone only when the host changes
         let hostApp = App()
         hostApp.dashStream.primaryHost = "devbox"
@@ -2005,6 +2012,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
           attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ") + shellQuote("exec $SHELL -l"))
           && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#))
+    do {  // a login shell that isn't POSIX still runs the pane's command (no tmux on this PATH: the plain-shell branch)
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = ["-i", "SHELL=/bin/tcsh", "PATH=/usr/bin:/bin", "HOME=\(NSTemporaryDirectory())", "TMPDIR=\(NSTemporaryDirectory())", "/bin/sh", "-c",
+                       App.goCmd("$1") + shellQuote("X='a b'; echo \"got $X\" 2>/dev/null")]
+        p.standardOutput = out; p.standardError = out; p.standardInput = FileHandle.nullDevice
+        try? p.run()
+        let said = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); p.waitUntilExit()
+        check("pane: a tcsh or fish user's pane runs its agent's command", said.contains("got a b"))
+    }
     let beside = delegate.paneCmd(session: "mc-new", cwd: "/w/agent", on: "local", from: "mc-src")
     let ask = beside.range(of: "d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null && printf x)")
     let guardAt = beside.range(of: "tmux_server.py ensure"), startAt = beside.range(of: "unset TMUX; printf")

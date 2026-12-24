@@ -403,4 +403,8 @@ private func checkProtocolGate(dir: String, check: (String, Bool) -> Void) {
     check("compat: what reports on a backend or updates it always runs", rc(4, "diag.py") == 0 && rc(4, "update.py") == 0 && protocolGate("echo hi", on: "box").isEmpty)
     let args = remoteArgv("python3 \(shellPath(greenlightCode))/scripts/dash.py x", on: "box").1
     check("compat: every command over ssh carries it", args.last?.hasPrefix("exec sh -c '[ ! -f ") == true)
+    // sshd hands it to the login shell there; tcsh can't read `VAR=x cmd` or `2>/dev/null` itself (nor can an old fish)
+    let odd = remoteArgv("X=it\\'s sh -c 'echo \"$X\" 2>/dev/null'", on: "box").1.last ?? ""
+    let tcsh = Subprocess.runBounded(exe: "/bin/tcsh", args: ["-f", "-c", odd], timeout: 10)
+    check("ssh: a host whose login shell is tcsh or fish runs the app's sh commands", tcsh.exitCode == 0 && tcsh.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "it's")
 }
