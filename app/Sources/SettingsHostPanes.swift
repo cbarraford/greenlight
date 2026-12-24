@@ -21,17 +21,20 @@ extension SettingsView {
             }
         }
         let failed = !c.greenlightEveryNote.isEmpty && !c.greenlightEveryLoading
+        let intervals = [10, 15, 30, 60]
         box("Workspace scan") {
             row("Scan every", c.greenlightEveryLoading ? "Checking \(hostLabel)…" : c.greenlightEvery == 0 ? "Off: nothing scans or starts agents on a schedule."
                 : "Scans every workspace on \(hostLabel), starts agents when work is waiting, and refreshes the dashboard.") {
                 Picker("Scan interval", selection: Binding(get: { c.greenlightEvery }, set: c.setGreenlightEvery)) {
                     Text("Off").tag(0)
-                    ForEach([10, 15, 30, 60], id: \.self) { Text($0 == 60 ? "1 hour" : "\($0) min").tag($0) }
+                    ForEach(intervals, id: \.self) { Text($0 == 60 ? "1 hour" : "\($0) min").tag($0) }
+                    if c.greenlightEvery != 0 && !intervals.contains(c.greenlightEvery) { Text(c.greenlightEvery < 0 ? "Custom" : "\(c.greenlightEvery) min").tag(c.greenlightEvery) }
                 }.labelsHidden().fixedSize().onAppear(perform: c.loadGreenlightEvery).disabled(c.greenlightEveryLoading)
             }
         }
         if failed {
-            banner("crashed", c.greenlightEveryNote + " The schedule shown may be out of date.", failed: true) { Button("Retry", action: c.loadGreenlightEvery) }
+            let msg = c.greenlightEveryFail == nil ? c.greenlightEveryNote : c.greenlightEveryNote + " The schedule shown may be out of date."
+            banner("crashed", msg, failed: true) { Button("Retry", action: c.retryGreenlightEvery) }
                 .padding(.top, -DS.Space.s16)
         }
         box("Background agents") {
@@ -107,6 +110,11 @@ extension SettingsView {
     @ViewBuilder var autonomyPane: some View {
         note("Greenlight learns from past answers and asks when it’s unsure.")
         if let r = c.autonomy, let bars = r.writtenBar { fullSendBarBox(r, bars) }  // first, above The Desk: its (?) and rows are the form's first controls
+        if c.bannersOff {
+            banner("bell", "macOS isn't showing Greenlight's banners: they're off in System Settings.") {
+                Button("Open System Settings") { NSWorkspace.shared.open(notificationSettingsURL) }
+            }
+        }
         box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round banner. Past the daily budget, non-exempt banner pings wait for the next round.") {
             row("Round times", "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
                 VStack(alignment: .leading, spacing: DS.Space.s4) {
@@ -142,7 +150,9 @@ extension SettingsView {
             row("Morning brief & handoff", "Post Chief's morning brief at the first day round and end-of-day handoff at the last, in Center's chat and as one notification.") {
                 Toggle("Morning brief & handoff", isOn: $c.briefsEnabled).labelsHidden().toggleStyle(.switch)
             }
-        }.onAppear(perform: c.syncDeskDrafts).onDisappear { c.commitRoundTimes(); c.commitAlwaysInterrupt() }
+        }.onAppear { c.syncDeskDrafts(); c.readBannersOff() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in c.readBannersOff() }
+            .onDisappear { c.commitRoundTimes(); c.commitAlwaysInterrupt() }
         Group {
             if let r = c.autonomy {
                 ForEach(r.candidates, id: \.kind) { cand in

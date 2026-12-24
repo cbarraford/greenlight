@@ -15,7 +15,7 @@
   auto.py runs [name]       # last 20 runs
   auto.py tick              # the timer calls this every minute (it also polls for and drains micro-ticks, see microtick.py)
   auto.py watch [--interval S]   # micro-ticks within seconds: drain the queue every S s (default 2) until killed
-  auto.py install           # writes and starts the timer: a systemd user timer, or a launchd agent on macOS
+  auto.py install [--if-missing] # writes and starts the timer (systemd user timer or macOS launchd agent)
 
 Automations live in ~/.greenlight/automations.json, runs in ~/.greenlight/auto/.
 Schedules are 5-field cron in the machine's local time (*, */n, a-b, a,b; Sunday=0).
@@ -30,7 +30,9 @@ import fcntl
 import getpass
 import json
 import os
+import plistlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -595,6 +597,193 @@ PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+_HOME_CONFLICT = "A timer is already installed for another state folder; run `auto.py tick` for this one from cron."
+_SYSTEMD_ERR = ("The timer needs systemd's user services, and `systemctl --user` doesn't work here. Turn systemd on (WSL: "
+                "systemd=true under [boot] in /etc/wsl.conf), or have cron run `auto.py tick` every minute.")
+
+
+def _sd_quote(s: object) -> str:
+    text = str(s)
+    if any(c in text for c in ("\n", "\r", "\0")):
+        raise ValueError(f"control char in systemd ExecStart path: {text!r}")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def _default_home() -> Path:
+    return (Path.home() / ".greenlight").resolve()
+
+
+def _own_home() -> str:
+    """GREENLIGHT_HOME to embed in generated timer units (matching #911 when env or STATE differs from ~/.greenlight)."""
+    return str(_state().absolute()) if os.environ.get("GREENLIGHT_HOME") or _state().resolve() != _default_home() else ""
+
+
+def _plist_home(path: Path) -> str | None:
+    """GREENLIGHT_HOME from a launchd plist (XML or binary): '' if unset, None if unreadable."""
+    try:
+        pl = plistlib.loads(path.read_bytes())
+    except Exception:  # noqa: BLE001 - corrupt/unreadable plist: fail closed
+        return None
+    if not isinstance(pl, dict):
+        return None
+    env = pl.get("EnvironmentVariables")
+    if env is None:
+        return ""
+    if not isinstance(env, dict):
+        return None
+    val = env.get("GREENLIGHT_HOME")
+    return "" if val is None else val if isinstance(val, str) else None
+
+
+def _systemd_home(path: Path) -> str | None:
+    """GREENLIGHT_HOME from a systemd [Service] section: '' if unset, None if unparseable or EnvironmentFile."""
+    try:
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    in_service, found = False, ""
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line == "[Service]"
+            continue
+        if not in_service or "=" not in line:
+            continue
+        key, val = (p.strip() for p in line.split("=", 1))
+        if key == "EnvironmentFile":
+            return None
+        if key != "Environment":
+            continue
+        if not val:
+            found = ""
+            continue
+        try:
+            tokens = shlex.split(val)
+        except ValueError:
+            return None
+        for tok in tokens:
+            if tok.startswith("GREENLIGHT_HOME="):
+                found = tok.split("=", 1)[1].replace("%%", "%")
+    return found
+
+
+def _unit_state_dir(got: str | None) -> Path | None:
+    if got is None:
+        return None
+    return Path(got).expanduser().resolve() if got else _default_home()
+
+
+def _home_matches(got: str | None) -> bool:
+    return _unit_state_dir(got) == _state().resolve()
+
+
+def _ticking_recently() -> bool:
+    tick_file = _dir() / "last_tick"
+    with contextlib.suppress(OSError):
+        if tick_file.exists() and time.time() - tick_file.stat().st_mtime < 600:
+            print("greenlight-auto already ticking")
+            return True
+    return False
+
+
+def _restore_files(prev: dict[Path, bytes | None]) -> None:
+    for p, old in prev.items():
+        if old is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.write_bytes(old)
+
+
+def _systemd_service_unit() -> str:
+    own_home = _own_home()
+    env = " ".join(_sd_quote(v) for v in (f"PATH={os.environ.get('PATH', '')}", own_home and f"GREENLIGHT_HOME={own_home}") if v)
+    return UNIT.format(exe=_sd_quote(sys.executable), path=_sd_quote(update.stable_script("auto.py", __file__)), env_path=env)
+
+
+def _install_launchd(if_missing: bool) -> None:
+    f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
+    if if_missing and f.exists():
+        if not _home_matches(_plist_home(f)):
+            sys.exit(_HOME_CONFLICT)
+        try:
+            if subprocess.run(["launchctl", "list", "greenlight-auto"], capture_output=True).returncode == 0:
+                print("greenlight-auto already installed")
+                return
+            subprocess.run(["launchctl", "load", "-w", str(f)], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            sys.exit(f"Couldn't load the launch agent ({f}).")
+        print(f"greenlight-auto launch agent loaded ({f})")
+        return
+    f.parent.mkdir(parents=True, exist_ok=True)
+    prev = {f: f.read_bytes() if f.exists() else None}
+    own_home = _own_home()
+    # launchd starts with a bare PATH: keep this shell's, so glab/gh/orca and the agents are found
+    plist = PLIST.format(exe=xml_escape(sys.executable), path=xml_escape(str(update.stable_script("auto.py", __file__))),
+                         env_path=xml_escape(os.environ.get("PATH", "")),
+                         home=f"<key>GREENLIGHT_HOME</key><string>{xml_escape(own_home)}</string>" if own_home else "")
+    f.write_text(plist)
+    unloaded = False
+    try:
+        unloaded = subprocess.run(["launchctl", "unload", str(f)], capture_output=True).returncode == 0
+        subprocess.run(["launchctl", "load", "-w", str(f)], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        _restore_files(prev)
+        if unloaded and prev[f] is not None:
+            with contextlib.suppress(OSError):
+                subprocess.run(["launchctl", "load", "-w", str(f)], capture_output=True)
+        sys.exit(f"Couldn't load the launch agent ({f}).")
+    print(f"greenlight-auto launch agent loaded ({f})")
+
+
+def _install_systemd(if_missing: bool) -> None:
+    d = Path.home() / ".config/systemd/user"
+    svc, tmr = d / "greenlight-auto.service", d / "greenlight-auto.timer"
+    if if_missing and svc.exists() and not _home_matches(_systemd_home(svc)):
+        sys.exit(_HOME_CONFLICT)
+    if if_missing and svc.exists() and tmr.exists():
+        try:
+            if subprocess.run(["systemctl", "--user", "is-active", "--quiet", "greenlight-auto.timer"],
+                              capture_output=True).returncode == 0:
+                print("greenlight-auto already installed")
+                return
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "--user", "enable", "--now", "greenlight-auto.timer"], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            sys.exit(_SYSTEMD_ERR)
+        print("greenlight-auto.timer enabled")
+        return
+    d.mkdir(parents=True, exist_ok=True)
+    prev: dict[Path, bytes | None] = {}
+    if not (if_missing and svc.exists()):
+        prev[svc] = svc.read_bytes() if svc.exists() else None
+        svc.write_text(_systemd_service_unit())
+    if not (if_missing and tmr.exists()):
+        prev[tmr] = tmr.read_bytes() if tmr.exists() else None
+        tmr.write_text(TIMER)
+    reloaded = False
+    try:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        reloaded = True
+        subprocess.run(["systemctl", "--user", "enable", "--now", "greenlight-auto.timer"], check=True)
+    except (OSError, subprocess.CalledProcessError):  # a container, or WSL without systemd
+        _restore_files(prev)
+        if reloaded:
+            with contextlib.suppress(OSError):
+                subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        sys.exit(_SYSTEMD_ERR)
+    print("greenlight-auto.timer enabled")
+    if not Path("/var/lib/systemd/linger", getpass.getuser()).exists():
+        print("It stops when you log out of this machine. To keep it running: loginctl enable-linger")
+
+
+def _install_timer(if_missing: bool) -> None:
+    if if_missing and _ticking_recently():
+        return
+    (_install_launchd if sys.platform == "darwin" else _install_systemd)(if_missing)
+
+
 def main():
     args = sys.argv[1:]
     cmd, name = (args or ["list"])[0], (args[1] if len(args) > 1 else None)
@@ -608,7 +797,6 @@ def main():
         autos = load() if cmd not in ("tick", "install", "uninstall") else {}  # tick reads it itself, and goes on without it
     except ValueError as e:
         sys.exit(str(e))
-    own_home = str(_paths.home().absolute()) if os.environ.get("GREENLIGHT_HOME") else ""  # the timer starts without this shell's
     if cmd == "list":
         if not autos:
             print("no automations yet: `auto.py add` makes one (see `auto.py --help`)")
@@ -679,60 +867,24 @@ def main():
         import microtick
         with contextlib.suppress(KeyboardInterrupt):
             microtick.watch(float(microtick._arg(sys.argv[2:], "--interval", "2")))
-    elif cmd == "install" and sys.platform == "darwin":
-        f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
-        f.parent.mkdir(parents=True, exist_ok=True)
-        # launchd starts with a bare PATH: keep this shell's, so glab/gh/orca and the agents are found
-        f.write_text(PLIST.format(exe=xml_escape(sys.executable), path=xml_escape(str(update.stable_script("auto.py", __file__))),
-                                  env_path=xml_escape(os.environ.get("PATH", "")),
-                                  home=f"<key>GREENLIGHT_HOME</key><string>{xml_escape(own_home)}</string>" if own_home else ""))
-        subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
-        subprocess.run(["launchctl", "load", "-w", str(f)], check=True)
-        print(f"greenlight-auto launch agent loaded ({f})")
     elif cmd == "install":
-        def _sd_quote(s):
-            s = str(s)
-            if any(c in s for c in ("\n", "\r", "\0")):
-                raise ValueError(f"control char in systemd ExecStart path: {s!r}")
-            return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
-        d = Path.home() / ".config/systemd/user"
-        d.mkdir(parents=True, exist_ok=True)
-        units = ("greenlight-auto.service", "greenlight-auto.timer")
-        prev = {u: (d / u).read_text() if (d / u).exists() else None for u in units}
-        (d / "greenlight-auto.service").write_text(
-            UNIT.format(exe=_sd_quote(sys.executable), path=_sd_quote(update.stable_script("auto.py", __file__)),
-                        env_path=" ".join(_sd_quote(v) for v in (f"PATH={os.environ.get('PATH', '')}", own_home and f"GREENLIGHT_HOME={own_home}") if v))
-        )
-        (d / "greenlight-auto.timer").write_text(TIMER)
-        reloaded = False
-        try:
-            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-            reloaded = True
-            subprocess.run(["systemctl", "--user", "enable", "--now", "greenlight-auto.timer"], check=True)
-        except (OSError, subprocess.CalledProcessError):  # a container, or WSL without systemd
-            for unit, old in prev.items():
-                if old is None:
-                    (d / unit).unlink(missing_ok=True)
-                else:
-                    (d / unit).write_text(old)
-            if reloaded:
-                with contextlib.suppress(OSError):
-                    subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
-            sys.exit("The timer needs systemd's user services, and `systemctl --user` doesn't work here. Turn systemd on (WSL: "
-                     "systemd=true under [boot] in /etc/wsl.conf), or have cron run `auto.py tick` every minute.")
-        print("greenlight-auto.timer enabled")
-        if not Path("/var/lib/systemd/linger", getpass.getuser()).exists():
-            print("It stops when you log out of this machine. To keep it running: loginctl enable-linger")
+        _install_timer("--if-missing" in args)
     elif cmd == "uninstall" and sys.platform == "darwin":
         f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
         if f.exists():
+            unit_home = _unit_state_dir(_plist_home(f))
             subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
             f.unlink(missing_ok=True)
+            if unit_home is not None:
+                with contextlib.suppress(OSError):
+                    (unit_home / "auto/last_tick").unlink(missing_ok=True)
             print(f"greenlight-auto launch agent removed ({f})")
         else:
             print("greenlight-auto launch agent not installed")
     elif cmd == "uninstall":
         d = Path.home() / ".config/systemd/user"
+        svc = d / "greenlight-auto.service"
+        unit_home = _unit_state_dir(_systemd_home(svc)) if svc.exists() else None
         with contextlib.suppress(OSError):  # no systemd: only the files are left to remove
             subprocess.run(["systemctl", "--user", "disable", "--now", "greenlight-auto.timer"], capture_output=True)
         removed = False
@@ -742,6 +894,9 @@ def main():
                 p.unlink(missing_ok=True)
                 removed = True
         if removed:
+            if unit_home is not None:
+                with contextlib.suppress(OSError):
+                    (unit_home / "auto/last_tick").unlink(missing_ok=True)
             with contextlib.suppress(OSError):
                 subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
             print("greenlight-auto.timer removed")

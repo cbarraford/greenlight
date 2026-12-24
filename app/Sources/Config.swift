@@ -356,6 +356,22 @@ func warmSshHostsAsync(configPath: String = NSHomeDirectory() + "/.ssh/config", 
         if let onChange, prev != cur { onChange(cur) }
     }
 }
+
+/// ~/.ssh/config's path, made first (empty, for this user only, as ssh wants it) on a Mac that has none: `open` can't open a missing file.
+func ensureSshConfig(home: String = NSHomeDirectory()) -> String {
+    let dir = home + "/.ssh", f = dir + "/config", fm = FileManager.default
+    if !fm.fileExists(atPath: dir) { try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+    let fd = open(f, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+    if fd >= 0 {
+        fchmod(fd, 0o600)
+        close(fd)
+    }
+    return f
+}
+
+/// Greenlight's page in System Settings › Notifications.
+let notificationSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(Bundle.main.bundleIdentifier ?? "")")!
+
 /// Whether a Basement tab's home runs greenlight's scripts (dash.py turn can read its pane there): a workspace or the home on
 /// the scripts' host (also as @<host>, a tab saved before GREENLIGHT_HOST moved there), and @local (this Mac). Another @host has none. terminal.html's scriptsOn is the same rule.
 func runsScripts(_ ws: String) -> Bool { !ws.hasPrefix("@") || ws == "@local" || ws == "@" + host }
