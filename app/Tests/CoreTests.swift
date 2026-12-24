@@ -1893,11 +1893,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                 try? FileManager.default.removeItem(at: outboxC.questionsURL)
             }
             let startLine = TestBox("")
-            let startRealTail: () -> (Process, Pipe) = {
+            func startRealTail(_ prefix: String = "", home: String? = nil) -> (Process, Pipe) {
                 startLine.v = ""
                 var started: (Process, Pipe)?
                 sshOverride = { remote, _, _, onLine, _ in
-                    let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", remote]
+                    let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", prefix + remote]
                     let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
                     let tb = TailBuf()
                     pipe.fileHandleForReading.readabilityHandler = { fh in
@@ -1914,7 +1914,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                         tb.lock.unlock()
                         if !lines.isEmpty { DispatchQueue.main.async {
                             for l in lines {
-                                if l.hasPrefix("#start ") { startLine.v = l }
+                                if Core.parseStartMarker(l) != nil { startLine.v = l }
                                 onLine(l)
                             }
                         } }
@@ -1923,7 +1923,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                     started = (p, pipe)
                     return p
                 }
-                outboxC.tailOutbox(on: testH, home: outboxDir.path)
+                outboxC.tailOutbox(on: testH, home: home ?? outboxDir.path)
                 return started!
             }
             let stopTail: (Process, Pipe) -> Void = { p, pipe in
@@ -1977,8 +1977,100 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                 return spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["fresh3"] })
             }()
 
+            // 5. Shell startup printing a title escape (and/or banner) before #start: two reconnects on an unchanged 6-line outbox
+            //    must keep seen at 6 and never reopen answered questions; a new 7th line still arrives cleanly.
+            let sixLines = (1...6).map { #"{"text":"Q\#($0)?","key":"p\#($0)"}"# }.joined(separator: "\n") + "\n"
+            try sixLines.write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.questions = (1...6).map { i in
+                var q = Question(text: "Q\(i)?", options: [], ping: true, key: "p\(i)")
+                q.host = testH; q.answer = "Yes"
+                return q
+            }
+            outboxC.setSeen(6, testH)
+            let titlePrefix = #"printf '\033]0;devbox\007'; "#
+            let expectedPrefixedStart = "\u{1b}]0;devbox\u{07}#start 6 6"
+            let (p5a, pipe5a) = startRealTail(titlePrefix)
+            let reconn1Ok = spin(until: { startLine.v == expectedPrefixedStart && outboxC.outboxEnd[hostNorm(testH)] == 6 })
+                && outboxC.seen(testH) == 6 && outboxC.waiting.isEmpty
+            stopTail(p5a, pipe5a)
+
+            let bannerAndTitlePrefix = #"printf 'Welcome to devbox\n\033]0;devbox\007'; "#
+            let (p5b, pipe5b) = startRealTail(bannerAndTitlePrefix)
+            let reconn2StartOk = spin(until: { startLine.v == expectedPrefixedStart && outboxC.outboxEnd[hostNorm(testH)] == 6 })
+                && outboxC.seen(testH) == 6 && outboxC.waiting.isEmpty
+            let reconn2NewOnly: Bool = try { defer { stopTail(p5b, pipe5b) }
+                try appendLine(#"{"text":"Q7?","key":"p7"}"#)
+                return spin(until: { outboxC.waiting.contains { $0.key == "p7" } })
+                    && outboxC.seen(testH) == 7
+                    && outboxC.waiting.map(\.key) == ["p7"]
+                    && outboxC.questions.filter { $0.key != "p7" }.allSatisfy { $0.answer == "Yes" }
+            }()
+
+            // 6. Premature disconnect after startup lines before #start must not drift seen (neither from 6 nor from fresh -1)
+            let preDropBanner: (Int?) -> Int = { initial in
+                if let initial { outboxC.setSeen(initial, testH) } else { ud.removeObject(forKey: "seen-\(hostNorm(testH))") }
+                sshOverride = { _, _, _, onLine, _ in
+                    onLine("Welcome to devbox")
+                    onLine("\u{1b}]0;devbox\u{07}")
+                    return Process()
+                }
+                outboxC.tailOutbox(on: testH, home: outboxDir.path)
+                return outboxC.seen(testH)
+            }
+            let preDropKeptSeen = preDropBanner(6) == 6 && preDropBanner(nil) == -1
+
+            // 7. parseStartMarker handles title/brace prefixes and rejects JSON pings mentioning "#start "
+            let m0 = Core.parseStartMarker("#start 0")
+            let m2 = Core.parseStartMarker("#start 5 7")
+            let mEsc = Core.parseStartMarker("\u{1b}]0;devbox\u{07}#start 6 6")
+            let mNested = Core.parseStartMarker("\u{1b}]0;#start title\u{07}#start 6 6")
+            let mBrace = Core.parseStartMarker("{devbox}#start 0 2")
+            let mBad = Core.parseStartMarker("Welcome to devbox") == nil
+                && Core.parseStartMarker("#start ") == nil
+                && Core.parseStartMarker(#"{"text":"Check #start 1 2","key":"k-start"}"#) == nil
+            outboxC.questions = []; outboxC.setSeen(6, testH)
+            outboxC.ping(#"{"text":"Check #start 1 2","key":"k-start"}"#, from: testH)
+            let jsonMentionedStartOk = outboxC.seen(testH) == 7 && outboxC.waiting.map(\.key) == ["k-start"]
+            let markerChecks = m0?.from == 0 && m0?.end == 0 && m2?.from == 5 && m2?.end == 7
+                && mEsc?.from == 6 && mEsc?.end == 6 && mNested?.from == 6 && mNested?.end == 6
+                && mBrace?.from == 0 && mBrace?.end == 2 && mBad && jsonMentionedStartOk
+
+            // 8. Missing Greenlight home directory at launch with seen unset: still emits #start 0 0 and delivers pings once created
+            let missingDir = outboxDir.appendingPathComponent("fresh-host-home")
+            outboxC.questions = []; ud.removeObject(forKey: "seen-\(hostNorm(testH))")
+            let (p8, pipe8) = startRealTail(home: missingDir.path)
+            let missingStartOk = spin(until: { startLine.v == "#start 0 0" && outboxC.seen(testH) == 0 && outboxC.outboxEnd[hostNorm(testH)] == 0 })
+            let missingGotPing: Bool = try { defer { stopTail(p8, pipe8) }
+                try FileManager.default.createDirectory(at: missingDir, withIntermediateDirectories: true)
+                try (#"{"text":"First on fresh host?","key":"fresh-dir-1"}"# + "\n")
+                    .write(to: missingDir.appendingPathComponent("outbox.jsonl"), atomically: true, encoding: .utf8)
+                return spin(until: { outboxC.seen(testH) == 1 && outboxC.waiting.map(\.key) == ["fresh-dir-1"] })
+            }()
+
+            // 9. After #start, a truncated/garbled outbox line ending in "#start 0 0" or "#start <Int.max>" must advance seen by 1,
+            //    never reset the cursor or overflow, and the next real ping still arrives cleanly.
+            outboxC.questions = []; outboxC.setSeen(6, testH)
+            sshOverride = { _, _, _, onLine, _ in
+                onLine("\u{1b}]0;devbox\u{07}#start 6 6")
+                onLine(#"{"ts":1,"text":"truncated #start 0 0"#)
+                onLine(#"{"ts":2,"text":"truncated #start 9223372036854775807"#)
+                onLine(#"{"text":"After garble?","key":"after-garble"}"#)
+                return Process()
+            }
+            outboxC.tailOutbox(on: testH, home: outboxDir.path)
+            let postStartGarbleOk = outboxC.seen(testH) == 9 && outboxC.waiting.map(\.key) == ["after-garble"]
+                && Core.parseStartMarker("#start 9223372036854775807") == nil
+
             check("core: tailOutbox resets to 0 on a shorter or empty replacement outbox and skips seen lines when unchanged or fresh",
                   replayedBoth && gotThird && resetEmpty && gotAfterEmpty && startedSame && gotOnlyNew && startedFresh && gotOnlyFresh)
+            check("core: tailOutbox survives title-escape and banner prefixes before #start across two reconnects without reopening answered questions",
+                  reconn1Ok && reconn2StartOk && reconn2NewOnly)
+            check("core: tailOutbox ignores startup output before #start on premature disconnect", preDropKeptSeen)
+            check("core: parseStartMarker strips prefixes and rejects JSON pings mentioning #start", markerChecks)
+            check("core: tailOutbox with a missing home directory and unset seen emits #start 0 0 and delivers pings once created",
+                  missingStartOk && missingGotPing)
+            check("core: tailOutbox ignores marker-like suffixes after #start so garbled lines advance seen without reset or overflow",
+                  postStartGarbleOk)
         } catch {
             check("core: tailOutbox real-shell setup (\(error))", false)
         }
