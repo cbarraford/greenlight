@@ -716,6 +716,8 @@ struct TerminalJS {
     func runPaletteActionIfRestored(_ args: [Any], done: @escaping (Any?, Error?) -> Void) {
         web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args, done: done)
     }
+    func chiefTabs(done: @escaping (Any?, Error?) -> Void) { web.callJS("window.term && term.chiefTabs", [], done: done) }
+    func chiefAct(_ args: [String], done: @escaping (Any?, Error?) -> Void) { web.callJS("window.term && term.chiefAct", args, done: done) }
     func isRestored(done: @escaping (Any?, Error?) -> Void) {
         web.callJS("() => window.term?.isRestored?.() ? 1 : 0", done: done)
     }

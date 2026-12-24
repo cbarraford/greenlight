@@ -402,6 +402,31 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("core: [open: URL] opens once a reply finishes, even from a block a later one replaced; a failed reply opens nothing",
           carried == [URL(string: "https://github.com/acme/widgets/pull/7")!] && openMsg == "It's open." && browsed == carried)
 
+    // Chief's `pane.py app …`, mid-reply: claimed on the host, done here, answered there
+    var asks: [ChiefAsk] = [], replies: [(remote: String, stdin: String)] = []
+    let uiWas = mainC.basementUI, uid = String(repeating: "a", count: 32)
+    mainC.basementUI = { q, done in asks.append(q); done(["ok": true, "now": ["tab": "0:2"]]) }
+    var claims = 0
+    responder = { r, _, s in
+        if r.contains("pane.py _ui claim \(uid)") { claims += 1; return claims == 1 ? ([#"{"op":"show","arg":"0:2","opt":""}"#], 0) : ([], 3) }
+        if r.contains("pane.py _ui reply") { replies.append((r, s)); return ([], 0) }
+        guard r.contains("chat.py send") else { return ([], 0) }
+        return ([#"{"e":"ui","id":"\#(uid)"}"#, #"{"e":"ui","id":"\#(uid)"}"#, #"{"e":"ui","id":"$(x)"}"#, #"{"e":"done","ok":true,"text":"It's in front."}"#], 0)
+    }
+    mainC.send("Show the logs tab")
+    check("core: a ui event is claimed by its id, done once however often it's read, and answered; a bad id reaches no host",
+          asks.map { $0.arg } == ["0:2"] && asks.first?.looksOnly == false && replies.count == 1 && replies[0].remote.hasSuffix("reply \(uid)")
+          && replies[0].stdin.contains(#""ok":true"#) && claims == 2 && !sshLog.contains { $0.remote.contains("$(x)") })
+    mainC.basementUI = uiWas
+    let uiNo = { (q: [String: Any], looks: Bool, stay: Bool) in ChiefAsk(q, id: uid, looksOnly: looks, stay: stay).refusal(hosts: ["local", "box"]) }
+    let uiOn = { (h: String, a: [String]) -> [String: Any] in ["op": "on", "host": h, "argv": a] }
+    check("chief ui: a watch only looks, a typing user's display stays put, and another host gets only ls, capture, send and key on a session",
+          uiNo(["op": "ls"], true, true) == nil && uiNo(["op": "show"], false, false) == nil && uiNo(["op": "close"], true, false) != nil
+          && uiNo(["op": "show"], false, true) != nil && uiNo(["op": "rename"], false, true) == nil && uiNo(["op": "quit"], false, false) != nil
+          && uiNo(uiOn("box", ["capture", "mc-1"]), true, false) == nil && uiNo(uiOn("box", ["send", "mc-1", "--text", "x"]), true, false) != nil
+          && uiNo(uiOn("box", ["send", "mc-1", "--text", "x"]), false, true) == nil && uiNo(uiOn("evil", ["ls"]), false, false) != nil
+          && uiNo(uiOn("box", ["split", "mc-1"]), false, false) != nil && uiNo(uiOn("box", ["key", "--socket", "x"]), false, false) != nil)
+
     // Chief's [console: …] on a waiting agent: the user answers it in its terminal, the board sees it work, Chief carries on, once
     var consoled: [String] = [], carryOns = 0
     mainC.openConsole = { consoled.append($0) }

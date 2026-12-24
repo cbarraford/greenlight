@@ -225,3 +225,29 @@ def test_start_turn_passes_the_conversation_generation_to_its_runner(turns):
          mock.patch.object(chat.auto, "process_start", return_value="b1"):
         _, child = chat.start_turn(["send"], "m")
     assert popen.call_args.kwargs["env"][chat.TURN_GEN] == chat.generation_unlocked() and child is proc
+
+
+def test_a_running_reply_can_find_its_own_log_for_app_requests(turns, monkeypatch, capsys):
+    """What Chief's `pane.py app …` runs with: the env the harness gets, and turn.active naming the turn the runner started."""
+    import app_ui
+    logs = []
+    Path(chat.turn_paths(TID)[2]).write_text("hi")
+
+    def run(cmd, engine, text, norm, **kw):
+        with mock.patch.dict(os.environ, chat.TURN["run_env"]):
+            logs.append(app_ui._turn_log())
+        norm.reply, norm.pending_done = "ok", {"e": "done", "ok": True, "text": "ok"}
+        return "s1", None
+
+    monkeypatch.setattr(chat, "run", run)
+    monkeypatch.setattr(chat, "RUN_TID", None)
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setattr(chat, "dispatch", lambda args: chat.turn("hi", "codex", None, fallbacks=[]))
+    monkeypatch.setattr(chat.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(sys, "stdin", sys.stdin)
+    chat.run_turn(TID, [])
+    capsys.readouterr()
+    assert [os.path.realpath(x) for x in logs] == [os.path.realpath(chat.turn_paths(TID)[0])]
+    monkeypatch.setenv("GREENLIGHT_CHAT_DIR", chat.DIR)
+    with pytest.raises(RuntimeError, match="only Chief"):
+        app_ui._turn_log()  # the reply is over

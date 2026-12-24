@@ -2195,9 +2195,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func toPane(wid: Int, windowNumber: Int, pane: Int, ws: String, session: String) {
         guard let w = termWins[wid], w.windowNumber == windowNumber, let web = w.contentView as? WKWebView else { return show() }
         web.terminalJS.showPaneOrFollow(pane: pane, ws: ws, session: session)
+        bringTerm(wid, from: nil)
+    }
+    /// Terminal window `wid` in front. `c`: the Center it was asked from, for the main Basement (down).
+    func bringTerm(_ wid: Int, from c: NSWindow?) {
         if let l = basementOwner(wid) { return l1Down(l, to: nil, follow: false) }  // a second Center's Basement: in that Center's place
-        if wid != 0 { return presentWindow(w) }
-        down(from: nil)
+        if wid != 0, let w = termWins[wid] { return presentWindow(w) }
+        down(from: c)
     }
     /// The Basement in front. `from`: the window it replaces (default: Center when it's up), whose frame it takes.
     func basement(from: NSWindow? = nil) {

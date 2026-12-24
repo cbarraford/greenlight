@@ -39,6 +39,10 @@ gl_pane status --state blocked --kind question --app claude --msg "Need API key 
 gl_pane status --state done --app claude --msg "Tests passing"
 ```
 
+## Chief only
+
+`pane app …` (list, show, open, split, close and rename tabs on the user's screen) and `pane on HOST …` (terminals on another host) go through the Mac app and work only inside a Chief reply. From any other agent they fail.
+
 ## Guidelines
 
 - Prefer `split` / `run` over hidden `&` background processes for dev servers and test runners so the user can inspect logs live.

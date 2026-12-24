@@ -5893,6 +5893,70 @@ test("command palette bridge: term.paletteSnapshot() and term.runPaletteAction()
   assert.equal(await page.evaluate(() => term.runPaletteAction("unknownAction")), false, "unknown action returns false");
 });
 
+test("Chief's app requests: chiefTabs lists what's open; chiefAct does each once and answers only when the page shows it", async page => {
+  await page.evaluate(() => { openWs("/w/sidebar"); newTab("/w/fix-login") });
+  const act = (id, op, arg, opt) => page.evaluate(a => term.chiefAct(...a), [id, op, arg, opt].filter(x => x !== undefined));
+  const list = () => page.evaluate(() => term.chiefTabs());
+  const tabs0 = await list(), side = tabs0.find(t => t.ws === "/w/sidebar");
+  assert.equal(tabs0.filter(t => t.current).length, 1);
+  assert.ok(side.tab && side.panes.length === 1 && side.panes[0].focused);
+
+  const shown = await act("a1", "show", side.tab);
+  assert.ok(shown.ok && shown.now.tab === side.tab, "show answers with the tab now in front");
+  assert.equal((await act("a2", "show", "999")).ok, false);
+
+  assert.ok((await act("b1", "split", "", "down")).ok);
+  await act("b1", "split", "", "down");
+  assert.equal(await page.evaluate(() => paneOf(cur).length), 2, "the same request asked again splits once");
+
+  const behind = await page.evaluate(() => { const t = tabs.find(t => t !== cur); t.focus.session ||= "mc-behind"; return t.focus.session });
+  const beside = await act("b2", "split", behind);
+  assert.ok(beside.ok && beside.now.panes.some(p => p.session === behind), "a split in a tab behind brings that tab up");
+
+  const n = (await list()).length;
+  assert.ok((await act("c1", "new", "fix-login")).ok);
+  assert.equal((await list()).length, n + 1);
+  assert.equal(await page.evaluate(() => curWs), "/w/fix-login");
+  assert.equal((await act("c2", "new", "no-such-place")).ok, false);
+  assert.equal((await list()).length, n + 1, "an unknown workspace opens nothing");
+
+  assert.ok((await act("d1", "open", "sidebar")).ok, "a workspace by its last part");
+  assert.equal(await page.evaluate(() => curWs), "/w/sidebar");
+  assert.notEqual((await act("d2", "open", "no-such-place"))?.ok, true, "opening something unknown is never confirmed");
+
+  const cur = (await list()).find(t => t.current);
+  assert.equal((await act("e1", "rename", cur.tab, "  logs ")).now.name, "logs");
+  assert.ok((await act("e2", "close", cur.tab)).ok);
+  assert.ok(!(await list()).some(t => t.tab === cur.tab));
+  assert.equal((await act("e3", "close", "")).ok, false, "close needs to be told which");
+  assert.equal((await act("f1", "quit")).ok, false);
+
+  assert.ok((await act("h0", "split", "")).ok);  // zoom and balance need two panes
+  await act("h1", "show", (await list()).find(t => !t.current).tab);  // and back needs somewhere to go
+  assert.ok((await act("h2", "back")).ok);
+  assert.ok((await act("h3", "forward")).ok);
+  assert.ok((await act("h4", "back")).ok);
+  for (const op of ["zoom", "zoom", "balance", "clear", "sidebar", "sidebar"]) assert.ok((await act("i" + Math.random(), op)).ok, op);
+  assert.ok((await act("j1", "open", "/w/fix-login")).ok);
+  assert.ok((await act("j2", "diff")).ok, "diff");
+  await page.keyboard.press("Escape");
+
+  assert.ok((await act("k1", "open", "mc-live-ag")) === null, "an agent this page can't place yet: not confirmed");
+  const m = (await list()).length;
+  assert.ok((await act("k2", "new", "sidebar")).ok);
+  await act("k1", "open", "mc-live-ag"); await act("k2", "new", "sidebar"); await act("k1", "open", "mc-live-ag");
+  assert.equal((await list()).length, m + 1, "two requests asked in turn each act once");
+  await page.evaluate(() => term.workspaces({...window.__T, trees: [...trees, {ade: "orca", project: "p", name: "live-ag", path: "/w/live-ag", branch: "ag", resume: {session: "mc-live-ag"}}]}));
+  let live = null;
+  for (let i = 0; i < 20 && !live; i++) { live = await act("k3", "open", "mc-live-ag"); if (!live) await page.waitForTimeout(100) }
+  assert.ok(live?.ok && live.now.panes.some(p => p.session === "mc-live-ag"), "an agent's session not in a pane yet opens and is confirmed");
+
+  await page.evaluate(() => { window.__fp = focusPane; focusPane = () => { window.__threw = (window.__threw || 0) + 1; throw new Error("x") } });
+  const s = (await list()).flatMap(t => t.panes).find(p => p.session)?.session;
+  if (s) { await act("g1", "open", s).catch(() => {}); assert.equal((await act("g1", "open", s)).ok, false); assert.equal(await page.evaluate(() => window.__threw), 1, "one that throws isn't tried again") }
+  await page.evaluate(() => { focusPane = window.__fp });
+});
+
 test("⌥⌘[ / ⌥⌘] (#294): Back and Forward through the terminals you've shown, across workspaces; a new visit drops Forward; a closed tab drops out", async page => {
   const row = n => page.click(`#tree .ws:has(.wn:text-is('${n}'))`);
   const at = () => page.evaluate(() => cur.key);
