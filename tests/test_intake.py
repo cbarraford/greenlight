@@ -518,6 +518,27 @@ def test_sync_closed_gone_unscanned_and_no_source(posts, monkeypatch):
     assert not posts
 
 
+def test_a_removed_source_frees_its_places(posts, monkeypatch):
+    def status(rows, rows_ts=5000, dry_run=False):
+        intake.save_state({"links": {"k": _link(source="github:other/x")}})
+        assert intake.sync(rows=rows, rows_ts=rows_ts, dry_run=dry_run)[0]["did"] == "no_source"
+        return intake.load_state()["links"]["k"]["status"]
+
+    assert status([_row()]) == "active"  # its workspace still runs
+    assert (status([_row("merged")]), status([_row("closed")]), status([])) == ("done", "closed", "gone")
+    assert (status([], rows_ts=1010), status([], dry_run=True)) == ("active", "active")
+    _cfg(monkeypatch, sources=[GH, {"kind": "github", "repo": "other/x"}])  # still there, only half set up
+    assert status([]) == "active"
+    assert not posts
+
+
+def test_a_repo_named_in_another_case(home, monkeypatch):
+    _cfg(monkeypatch, sources=[GH | {"repo": REPO.upper()}])
+    monkeypatch.setitem(intake.FETCHERS, "github", lambda src: [_issue(1), _issue(2)])
+    p = intake.plan(rows=[{"project": REPO, "branch": "issue-2-old"}])
+    assert [(c["id"], c["repo"]) for c in p["create"]] == [("1", REPO)], p["items"]
+
+
 def test_sync_merged_after_workspace_deleted(posts, monkeypatch):
     intake.sync(rows=[_row()], rows_ts=5000)
     monkeypatch.setattr(greenlight, "gh", lambda *a: {"state": "MERGED", "url": f"https://github.com/{REPO}/pull/8"})
