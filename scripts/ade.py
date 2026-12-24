@@ -123,11 +123,15 @@ class Usage(ValueError):
     """A call missing a flag its verb needs: the caller's mistake, not a crash."""
 
 
-NEEDS = {("terminal", "read"): ("terminal",), ("terminal", "send"): ("terminal",), ("worktree", "create"): ("repo", "name")}
+NEEDS = {("terminal", "read"): ("terminal",), ("terminal", "send"): ("terminal",), ("worktree", "create"): ("repo", "name"),
+         ("worktree", "set"): ("worktree",), ("worktree", "rm"): ("worktree",), ("agent", "launch"): ("worktree",)}
+CALLS = "worktree ps|list|show|create|set|rm, terminal list|read|send, agent launch, repo list"
 
 
 def dispatch(b, *args):
     """An `orca <noun> <verb> --flag v …` call answered through backend b's contract, in Orca's JSON shape."""
+    if len(args) < 2:
+        raise Usage(f"say what to do: {CALLS}")
     noun, verb, f = *args[:2], ade_common.flags(args[2:])
     if missing := [k for k in NEEDS.get((noun, verb), ()) if f.get(k) in (None, True, "")]:  # True: no value after it; "": --k= or --k ''
         raise Usage(f"{noun} {verb} needs " + " and ".join(f"--{k} <value>" for k in missing))
@@ -166,7 +170,7 @@ def dispatch(b, *args):
                         comment if isinstance(comment, str) else "", f.get("agent") or None, f.get("prompt") or "", **off, **launch_kw)
     if noun == "repo" and verb == "list":
         return b.repos()
-    raise RuntimeError(f"orca {noun} {verb} has no {getattr(b, 'NAME', 'backend')} equivalent")
+    raise RuntimeError(f"{noun} {verb} has no {getattr(b, 'NAME', 'backend')} equivalent; there is: {CALLS}")
 
 
 def call(*args, n=None):
