@@ -1014,6 +1014,7 @@ test("card actions: errors keep their end, join, and time out at 5s; a late repl
     document.body.append(hoverCard(puckOf("plan-a"))) }, snap);
   await page.click("#hcard .mg .go");
   assert.equal((await posts(page, "signoff")).pop().path, "/w/My Projects/a");
+  assert.equal(await page.evaluate(() => badTreePath("/w/app.fix-#123-a=b-50%")), false);  // a branch name's own characters
 });
 
 // The open card's Next step label. Missing: say whose card is open (or that none is) rather than wait out a bare 30 s timeout (#453).

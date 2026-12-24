@@ -6064,7 +6064,7 @@ function renderPage(main){
    with dash.py tree feedback, which types them into its live pane, or starts one with them when it's idle. */
 const HOLD_RE = /(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])/i;  // greenlight.HOLD_RE: a merge hold in the goal
 const pageGoal = p => String(typeof p.goal_live === "string" ? p.goal_live : p.goal || "");
-const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d ./@+~(),-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
+const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d ./@+~(),#=%-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
 // In-memory only. A display name can belong to two hosts, even with identical paths.
 const reviews = new Map(), sends = new Map(), removals = new Map(), goalEdits = new Map();  // goalEdits: a page's open goal box, kept while another page shows
 let reviewReq = Date.now(), visibleDiff = null;
