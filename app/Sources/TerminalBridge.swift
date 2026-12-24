@@ -158,6 +158,9 @@ extension App {
         case .rescan:
             rescan()  // the Basement footer's ↻, as Greenlight Center's
 
+        case .bug:
+            appReportBug()  // the Basement footer's Report a bug, as Greenlight Center's
+
         case .usageReset(let raw):
             runUsageReset(raw, from: web, forTerminal: true, fallbackHost: greenlight.chatHost)
 

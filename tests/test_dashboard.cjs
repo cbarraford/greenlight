@@ -1429,6 +1429,24 @@ const loftSnap = () => {
     idle("quiet", "Quiet one"), idle("rev", "", {goal: "Review", step: "review", mr: mr(9, "x", "main", {role: "review"})}),
     idle("parked", "Later", {hidden: true})]};
 };
+test("Loft: only the picked projects' goals, questions, merges and decisions, and a new pick shows at once", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(), other = s.pucks.map(q => ({...q, name: "o-" + q.name, path: "/o/" + q.name, project: "acme/other", repo: "other", goal: q.goal && "Other " + q.goal,
+      mr: q.mr && {...q.mr, title: `Other part ${q.mr.iid}`}, activity: (q.activity || []).map(e => ({...e, summary: "Other " + e.summary}))}));
+    s.pucks = [...s.pucks.map(q => ({...q, repo: "widgets"})), ...other];
+    const ask = (id, ws) => ({id, text: `Question ${id}?`, options: ["A", "B"], ws, ts: 1}), text = () => p.textContent("#main");
+    await p.evaluate(([s, pings]) => { mc.update(s); mc.decisions({pings}) }, [s, [ask("mine", ["base"]), ask("theirs", ["o-base"])]]);
+    assert.match(await text(), /Other/, "every project: both");
+    await p.evaluate(() => mc.paths(["/w/base"], ["widgets"]));
+    assert.doesNotMatch(await text(), /Other|theirs/, "one picked: nothing of the other's");
+    assert.match(await text(), /Part 1/);
+    await p.evaluate(() => mc.paths(["/o/base"], ["other"]));
+    assert.match(await text(), /Other/);
+    assert.doesNotMatch(await text(), /Question mine|Pick a store(?!.*Other)/, "the other picked: only its own");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Loft: a row is a goal: stacked parts are one, reviews and quiet goals are counted, parked work is left out", async page => {
   const p = await boot(page.context().browser(), {view: "loft"});
   try {

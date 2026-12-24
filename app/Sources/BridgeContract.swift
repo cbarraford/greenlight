@@ -436,6 +436,7 @@ enum TerminalCommand {
     case band(color: String)
     case trees
     case rescan
+    case bug
     case usageReset(raw: [String: Any])
     case turn(tid: Int, session: String, ws: String)
     case history(tid: Int, session: String, ws: String)
@@ -531,6 +532,8 @@ enum TerminalCommand {
             return .trees
         case "rescan":
             return .rescan
+        case "bug":
+            return .bug
         case "usageReset":
             return .usageReset(raw: body)
         case "turn":
