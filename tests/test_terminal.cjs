@@ -4379,6 +4379,9 @@ test("sidebar states: a skeleton until the workspaces come, then none; no worksp
   await fresh.evaluate(() => term.workspaces({trees: [], scanned: 0}));  // a new install: its first scan is still running
   assert.match(await fresh.textContent("#tree .nows"), /Looking for your workspaces/);
   assert.equal(await fresh.textContent("#tree .nows button"), "New workspace…");
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 100, hostsPending: true}));  // local scan finished, remote host still answering
+  assert.match(await fresh.textContent("#tree .nows"), /Looking for your workspaces/);
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 100, hostsPending: false}));
   await fresh.evaluate(() => term.workspaces({trees: []}));
   await fresh.click("#tree .nows button");
   assert.equal(await fresh.textContent("#dlg button.pri"), "Add repository…");
@@ -4392,6 +4395,34 @@ test("sidebar states: a skeleton until the workspaces come, then none; no worksp
   await fresh.evaluate(t => term.workspaces(t), TREES);
   assert.equal(await fresh.$("#tree .nows"), null, "gone once there are some");
   await fresh.close();
+});
+
+test("palette footer and stuck workspace card follow each workspace's forge even via mr.ref", async page => {
+  // All-GitHub fleet where forge is known only via mr.ref (e.g. older remote host), plus a main worktree with no forge
+  await page.evaluate(() => term.workspaces({trees: [
+    {ade: "orca", project: "octo/greenlight", name: "main", path: "/w/main", branch: "main", main: true},
+    {ade: "orca", project: "octo/greenlight", name: "gh-stuck", path: "/w/gh-stuck", branch: "gh-stuck",
+      state: "needs", step: "mr_open", steps: ["mr_open", "merge"], step_index: 0, owner: "me",
+      attempts: {stuck: true, count: 3, reason: "3 tries"}, mr: {ref: "#51", state: "opened", title: "Fix MR copy"}},
+  ]}));
+  await page.keyboard.press("Meta+j");
+  await page.fill("#pq", "gh");
+  assert.match(await page.textContent("#pft"), /then PR, title/, "all-GitHub palette says PR even when only mr.ref carries forge");
+  await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+  // Stuck card on GitHub workspace at mr_open says "Implement & open PR"
+  await page.click("#tree .ws[data-k='w/w/gh-stuck']", {button: "right"});
+  assert.match(await page.textContent("#card .rv.stuck small"), /Implement & open PR/);
+  await page.keyboard.press("Escape");
+  // Mixed fleet (local GitHub with top-level forge + older remote GitLab with only mr.ref): palette keeps MR
+  await page.evaluate(() => term.workspaces({trees: [
+    {ade: "orca", project: "octo/greenlight", name: "gh-only", path: "/w/gh-only", branch: "gh-only", forge: "github"},
+    {ade: "orca", project: "acme/core", name: "gl-old", path: "/w/gl-old", branch: "gl-old", mr: {ref: "!7", state: "opened"}},
+  ]}));
+  await page.keyboard.press("Meta+j");
+  await page.fill("#pq", "g");
+  assert.match(await page.textContent("#pft"), /then MR, title/, "mixed list with mr.ref-only GitLab row keeps MR");
+  await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+  await page.evaluate(t => term.workspaces(t), TREES);
 });
 
 test("sidebar states: a failed scan can retry in the empty tree and recovers on the same revision", async page => {

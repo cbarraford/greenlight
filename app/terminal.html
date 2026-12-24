@@ -3285,7 +3285,7 @@ function wsMenu(e, ws, w, into){
       return suggFor(pk, w.suggest_key);
     };
     if (stuck) {
-      const go = btn("go", [ico("terminal", 20), h("span", null, h("b", null, "Inspect workspace"), h("small", null, `${stepName(w.step || "step")} · ${att.reason}`))], act(() => openWs(ws)));
+      const go = btn("go", [ico("terminal", 20), h("span", null, h("b", null, "Inspect workspace"), h("small", null, `${stepName(w.step || "step", w)} · ${att.reason}`))], act(() => openWs(ws)));
       go.title = `Inspect workspace (${att.reason})`;
       const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = currentSuggestion(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
         ...(s?.prompt && (!failedCI || !w.suggest_key || s.keyed) ? [["Retry next step anyway", "", () => {
@@ -3348,7 +3348,7 @@ const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", co
 const needYou = n => n === 1 ? "needs you" : "need you";
 // GitHub calls it a PR, GitLab an MR: our own words, said the way the workspace's forge does. A list is GitHub's only when every row is; never pass it a title or a goal
 const onGithub = p => Array.isArray(p) ? p.length > 0 && p.every(onGithub) : (p?.forge || p?.mr?.forge || (String(p?.mr?.ref || "")[0] === "#" ? "github" : "")) === "github";
-const forgeSay = (p, text) => text && onGithub(p) ? String(text).replace(/\bMR\b/g, "PR").replace(/\bMerge request/g, "Pull request").replace(/\bmerge request/g, "pull request") : text;
+const forgeSay = (p, text) => text && onGithub(p) ? String(text).replace(/\bMR(s?)\b/g, "PR$1").replace(/\bMerge request/g, "Pull request").replace(/\bmerge request/g, "pull request") : text;
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // lifecycle-shared:end
 // footer-fit:start
@@ -3370,7 +3370,7 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 let stepsOpen = store("stepsOpen") === "1";
 const stepName = (k, w) => forgeSay(w, STEP_DONE[k]) || k.replace(/_/g, " ").replace(/^./, m => m.toUpperCase());
 // the step it's on, in Center's words (STEP_NAMES, "Fix CI"); the card's checklist says what each one is once done
-const stepHere = w => w.state === "done" ? "Done" : w.step === "ci_green" && w.mr?.pipeline === "failed" ? "Fix CI" : forgeSay(w, STEP_NAMES[w.step]) || stepName(w.step || "");
+const stepHere = w => w.state === "done" ? "Done" : w.step === "ci_green" && w.mr?.pipeline === "failed" ? "Fix CI" : forgeSay(w, STEP_NAMES[w.step]) || stepName(w.step || "", w);
 function lifeEls(w){
   const out = [];
   if (w.advice === null || w.advice) {  // "" or absent: not on you; null: no rule, the model writes it
@@ -5645,7 +5645,7 @@ function palDraw(){
   $("pscope").replaceChildren(...SCOPES.map(([k, label]) => { const b = el("button", "", label); b.type = "button"; b.tabIndex = -1; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", pal.scope === k);
     b.onmousedown = e => e.preventDefault(); b.onclick = () => { pal.scope = k; palRender() }; return b }));
   if (pal.act) setPftAct(pal.items[pal.sel]?.side);
-  else if (qs) $("pft").replaceChildren(h("span", null, kbd("↵", "amb"), "Jump"), h("span", null, kbd("⌥↵"), "Split right"), h("span", null, forgeSay(trees.filter(w => w.forge), "Matches the name, then MR, title, branch, people…")), h("span", {class: "end"}, "Esc clears · Esc again closes"));
+  else if (qs) $("pft").replaceChildren(h("span", null, kbd("↵", "amb"), "Jump"), h("span", null, kbd("⌥↵"), "Split right"), h("span", null, forgeSay(trees.filter(w => w.forge || w.mr?.forge || w.mr?.ref), "Matches the name, then MR, title, branch, people…")), h("span", {class: "end"}, "Esc clears · Esc again closes"));
   else $("pft").replaceChildren(h("span", null, kbd("↵", "amb"), "Jump"), h("span", null, kbd("⌘↵"), "New set of tabs"), h("span", null, kbd("⌥↵"), "Split right"), h("span", null, kbd("⇥"), "Scope"), h("span", {class: "end"}, "Type ", kbd(">"), " for actions"));
   palPv(pal.items[pal.sel]);
 }

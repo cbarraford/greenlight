@@ -1593,16 +1593,95 @@ test("Loft: a board that hasn't loaded says so, never that nothing needs you", a
     assert.equal(await head(), "Looking for your workspaces");
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "devbox couldn’t load its workspaces", why: "Greenlight needs Python 3.12", ts: now}});
     assert.equal(await head(), "Couldn’t load your workspaces");
+    assert.equal(await p.locator("#lft-first").count(), 0, "error state doesn't prompt New goal inside the failure card");
+    // Python first-scan failure (msg + fix, no `why`): still says couldn't check, never "Nothing needs you"
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: 0, pucks: [], trees: [], scan_error: {msg: "GitLab login expired", fix: "run glab auth login, then ↻", ts: now}});
+    assert.equal(await head(), "Couldn’t check your workspaces");
+    assert.equal(await p.textContent(".lftnone p"), "The last scan failed: GitLab login expired · run glab auth login, then ↻");
+    assert.equal(await p.locator("#lft-first").count(), 0, "failed scan doesn't prompt New goal inside the failure card");
+    // Error with only msg (no `why`, no `fix`) after a prior scan still avoids a false all-clear
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "Host unavailable", ts: now}});
+    assert.equal(await head(), "Couldn’t check your workspaces");
+    assert.equal(await p.textContent(".lftnone p"), "The last scan failed: Host unavailable");
+    // Same error in Center Overview shows Couldn't check rather than No workspaces yet
+    await p.evaluate(() => mc.floor("center"));
+    assert.equal(await p.textContent("#main .empty h2"), "Couldn’t check your workspaces");
+    assert.equal(await p.textContent("#main .empty .ep"), "The last scan failed: Host unavailable");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
 test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, and a title is never rewritten", async page => {
   const p = await boot(page.context().browser(), {});
   try {
+    const now = Math.floor(Date.now() / 1000);
+    const ghPre = {...puck("gh-pre", "Open MR for billing", "working"), forge: "github", project: "octo/repo",
+      state: "queued", step: "mr_open", steps: ["mr_open", "ci_green", "merge"], step_index: 0, owner: "agent",
+      agent: {state: "idle", type: "claude", last: "", since: 0, task: "", tool: "", input: ""}};
+    const ghOpen = {...puck("gh-open", "Ship billing", "working"), forge: "github", project: "octo/repo",
+      state: "queued", step: "mr_open", steps: ["mr_open", "ci_green", "ready", "merge"], step_index: 0, owner: "dependency",
+      mr: {iid: 42, ref: "#42", forge: "github", state: "opened", title: "Fix MR link in footer", web_url: "https://github.com/octo/repo/pull/42", sha: "abc1234", target_branch: "main"},
+      agent: {state: "idle", type: "claude", last: "", since: 0, task: "", tool: "", input: ""}};
+    const ghFs = {...ghOpen, name: "gh-fs", path: "/w/gh-fs", full_send: true, full_send_since: now - 300,
+      activity: [
+        {ts: now - 120, kind: "stage", summary: "(new) → 1.0 mr_open/agent"},
+        {ts: now - 60, kind: "stage", summary: "1.0 mr_open/agent → 2.0 ready/dependency"},
+      ]};
+    const glPre = {...puck("gl-pre", "Open MR for gitlab", "working"), forge: "gitlab", project: "acme/core",
+      state: "queued", step: "mr_open", steps: ["mr_open", "ci_green", "merge"], step_index: 0, owner: "agent",
+      agent: {state: "idle", type: "claude", last: "", since: 0, task: "", tool: "", input: ""}};
+
+    // All-GitHub board: pre-PR hex says "No PR", hover card says "Implement & open PR" and "on another PR"
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [ghPre, ghOpen, ghFs]});
+    assert.equal(await p.textContent(".cell[data-name='gh-pre'] .hin span"), "No PR");
+    await p.hover(".cell[data-name='gh-open']");
+    await p.waitForSelector("#hcard");
+    await p.click("#hcard .sbar");
+    const cardText = await p.textContent("#hcard");
+    assert.match(cardText, /Fix MR link in footer/, "hover card keeps PR title verbatim");
+    assert.match(cardText, /Implement & open PR/);
+    assert.match(cardText, /on another PR/);
+    assert.doesNotMatch(cardText, /Implement & open MR|on another MR/);
+
+    // Switch to List via real click: all-GitHub column says "Pull request", pre-PR row says "No PR yet" & "Open PR", goal & PR title keep "MR"
+    await p.click("#bar .seg button[data-view=list]");
+    assert.match(await p.textContent(".lrow.lhead"), /Pull request/);
+    assert.match(await p.textContent("article.lrow[data-name='gh-pre']"), /Open MR for billing/, "goal containing MR is never rewritten");
+    assert.match(await p.textContent("article.lrow[data-name='gh-pre']"), /No PR yet/);
+    assert.match(await p.textContent("article.lrow[data-name='gh-pre']"), /Open PR/);
+    assert.match(await p.textContent("article.lrow[data-name='gh-open']"), /Fix MR link in footer/, "PR title containing MR is never rewritten");
+
+    // Open gh-open's workspace page via real click: says "PR open" and "Pull request", title stays "Fix MR link in footer"
+    await p.click("article.lrow[data-name='gh-open']");
+    const pageText = await p.textContent("#main .wp");
+    assert.match(pageText, /Fix MR link in footer/, "workspace page keeps PR title verbatim");
+    assert.match(pageText, /PR open/);
+    assert.match(pageText, /Pull request/);
+    assert.doesNotMatch(pageText, /MR open|Merge request/);
+    await p.click("#bar .back");
+
+    // Full send view via real click: stage bar and tooltip say "Open PR" and "with another PR" (never "another MR")
+    await p.click("#fsbox");
+    await p.click(".fsfl[data-fs='gh-fs'] .fsfn");
+    const stageBar = p.locator(".fsl[data-lane='stage'] .fsbar").first();
+    assert.match(await stageBar.textContent(), /Open PR/);
+    await stageBar.hover();
+    const tipText = await p.textContent("#fstip");
+    assert.match(tipText, /with another PR/, `expected dependency owner in tooltip to say PR, got: ${tipText}`);
+    assert.doesNotMatch(tipText, /another MR/);
+
+    // Mixed board (GitHub + GitLab): GitLab keeps "No MR", GitHub keeps "No PR", mixed List header reverts to "Merge request"
+    await p.click("#bar .seg button[data-view=overview]");
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [ghPre, ghOpen, glPre]});
+    assert.equal(await p.textContent(".cell[data-name='gh-pre'] .hin span"), "No PR");
+    assert.equal(await p.textContent(".cell[data-name='gl-pre'] .hin span"), "No MR");
+    await p.click("#bar .seg button[data-view=list]");
+    assert.match(await p.textContent(".lrow.lhead"), /Merge request/);
+    assert.match(await p.textContent("article.lrow[data-name='gl-pre']"), /No MR yet/);
+    assert.match(await p.textContent("article.lrow[data-name='gh-pre']"), /No PR yet/);
+
+    // Helper edge cases including plural MRs
     const say = (a, b) => p.evaluate(([a, b]) => forgeSay(a, b), [a, b]);
-    assert.equal(await say({forge: "github"}, "Open MR"), "Open PR");
-    assert.equal(await say({forge: "gitlab"}, "Open MR"), "Open MR");
-    assert.equal(await say({mr: {ref: "#4"}}, "Merge request merged"), "Pull request merged");
+    assert.equal(await say({forge: "github"}, "2 MRs · MR"), "2 PRs · PR");
     assert.equal(await say([{forge: "github"}, {forge: "gitlab"}], "2 MRs · MR"), "2 MRs · MR", "a mixed list keeps MR");
     assert.equal(await say(null, "MR"), "MR");
     assert.equal(await say({forge: "github"}, undefined), undefined);

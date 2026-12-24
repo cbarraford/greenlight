@@ -477,7 +477,19 @@ with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName":
     _sn = dash.snapshot()
     pk = _sn["pucks"][0]
 assert _sn["scan_started"] is None, "a last.json from before scans kept their start: the page falls back to scanned"
-assert (pk["mr"]["ref"], pk["mr"]["forge"], pk["state"], pk["steps"][0]) == ("#23", "github", "queued", "mr_open")
+assert (pk["forge"], pk["mr"]["ref"], pk["mr"]["forge"], pk["state"], pk["steps"][0]) == ("github", "#23", "github", "queued", "mr_open")
+# pre-PR GitHub workspace: puck still carries top-level forge before any PR exists
+(dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [
+    {"id": "w1", "name": "ws-gh-pre", "path": "/nonexistent", "project": "octo/greenlight", "forge": "github", "goal": "Open PR",
+     "mr": None, "next": {"step": "mr_open", "owner": "agent", "action": "open PR"}, "agent": {"state": "none", "type": None, "last": ""}}]}))
+with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName": "ws-gh-pre", "worktreeId": "w1", "path": "/nonexistent", "comment": "Open PR",
+                                                                  "branch": "refs/heads/b"}, {})}):
+    _sn_pre = dash.snapshot()
+assert _sn_pre["pucks"][0]["forge"] == "github" and not _sn_pre["pucks"][0]["mr"], "pre-PR puck carries forge"
+(dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [
+    {"id": "w1", "name": "ws-gh", "path": "/nonexistent", "project": "octo/greenlight", "forge": "github", "goal": "Merge MR for #20",
+     "mr": {"iid": 23, "ref": "#23", "forge": "github", "web_url": "u", "state": "opened", "role": "author"},
+     "next": {"step": "ready", "owner": "greenlight", "action": "mark ready for review"}, "agent": {"state": "none", "type": None, "last": ""}}]}))
 # a workspace the scan hasn't seen yet (just created) is a puck at once, with its working agent; every puck carries the ADE's repo name,
 # which the dashboard matches against the picked projects (a window's paths are older than the workspace)
 with mock.patch.object(dash, "live_agents", return_value={
@@ -515,10 +527,10 @@ assert dash.scan_facts()["scanned"] == 0 and dash.scan_facts()["scan_error"]["ts
 (dash.greenlight.STATE / "scan_error.json").write_text(json.dumps({"ts": 2000000000, "started": 1999999990, "msg": "GitLab login expired", "fix": "run glab auth login --hostname gitlab.com, then ↻"}))
 with mock.patch.object(dash, "live_agents", return_value={}):
     _sn_err = dash.snapshot()
-assert _sn_err["scan_error"]["msg"] == "GitLab login expired"
-_last_bak = (dash.greenlight.STATE / "last.json").read_text()
-(dash.greenlight.STATE / "last.json").unlink()
-_sn_first = dash.snapshot()
+    assert _sn_err["scan_error"]["msg"] == "GitLab login expired"
+    _last_bak = (dash.greenlight.STATE / "last.json").read_text()
+    (dash.greenlight.STATE / "last.json").unlink()
+    _sn_first = dash.snapshot()
 assert _sn_first["scanned"] == 0 and _sn_first["pucks"] == [] and _sn_first["scan_error"]["msg"] == "GitLab login expired"
 (dash.greenlight.STATE / "last.json").write_text(_last_bak)
 (dash.greenlight.STATE / "scan_error.json").write_text("{not json")
@@ -651,6 +663,13 @@ assert _t[-1] == {"ade": "native", "project": "r", "name": "a", "path": "/r/a", 
                   "goal": "", "pinned": False, "active": None, "since": None, "created": None,
                   "puck": "r-a", "state": "working", "why": "agent working",
                   "steps": [], "step_index": None, "step": "ci_green", "owner": "agent", "advice": "", "life": {"stage_name": "Review", "sub_name": "Respond"}}, _t[-1]
+# pre-PR GitHub tree item carries forge from scan row before any PR exists
+(dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [{"path": "/r/a", "name": "r-a", "project": "octo/r", "forge": "github",
+    "agent": {"state": "idle"}, "next": {"step": "mr_open", "owner": "agent", "action": ""}}]}))
+with mock.patch.object(dash.ade.get("native"), "call", return_value=_wt):
+    _t_gh = dash.trees()
+(dash.greenlight.STATE / "last.json").write_text(_last)
+assert _t_gh[-1]["forge"] == "github" and "mr" not in _t_gh[-1], _t_gh[-1]
 
 # the workspace menu's Delete: by path, the worktree only; a dirty or unpushed tree (or a pinned one) needs --force, main never goes
 import subprocess as _sp
