@@ -400,7 +400,9 @@ class Norm:
             self.cost = (self.cost or 0) + d["total_cost_usd"]
         raw_denials = d.get("permission_denials")
         self.denials = raw_denials if isinstance(raw_denials, list) else []
-        return [{"e": "done", "ok": not d.get("is_error"), "text": d.get("result") or self.text,
+        errors = d.get("errors") if d.get("is_error") else None  # one that never started has no result, only these
+        said = "\n".join(x for x in errors if isinstance(x, str)) if isinstance(errors, list) else ""
+        return [{"e": "done", "ok": not d.get("is_error"), "text": d.get("result") or said or self.text,
                  "context": self.context, "window": self.window, "ms": d.get("duration_ms")}]
 
     def claude(self, d):
