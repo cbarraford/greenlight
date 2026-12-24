@@ -2120,7 +2120,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             waitForPort(port, every: 0.02, while: { true }) { got["late"] = $0 }
             waitForPort(port, tries: 2, every: 0.02, while: { true }) { got["never"] = $0 }
             waitForPort(port, every: 0.02, while: { false }) { got["dead"] = $0 }
-            RunLoop.main.run(until: Date() + 0.2)
+            spin(until: { got["never"] != nil && got["dead"] != nil })
+            RunLoop.main.run(until: Date() + 0.1)  // "late" keeps trying meanwhile
             let before = got
             listen(fd, 4)
             spin(until: { got["late"] != nil }, secs: 3)
