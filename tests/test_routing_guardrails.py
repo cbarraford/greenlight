@@ -556,6 +556,16 @@ def test_watchdog_escalates_a_stall_once(watch):
     assert resolved == ["@watchdog:ws"] and r["next"]["owner"] == "working"
 
 
+def test_time_the_computer_slept_is_not_a_stall(watch, monkeypatch):
+    _, pings, _, _ = watch
+    monkeypatch.setattr(guardrails, "_asleep", lambda: 1000)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=0)
+    monkeypatch.setattr(guardrails, "_asleep", lambda: 1000 + 8 * 3600)
+    woke = 8 * 3600 + 600  # 10 minutes awake, 8 hours asleep
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=woke) == [] and not pings
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=woke + 1260) == ["escalated stalled agent on ws"]  # 31 minutes awake
+
+
 def test_partial_scans_preserve_other_stall_timers_and_open_alerts(watch):
     _, pings, resolved, _ = watch
     idle = row("other")
