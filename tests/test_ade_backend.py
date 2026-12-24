@@ -292,6 +292,9 @@ def test_native_registry_and_create_launches_agent(home, repo, monkeypatch):
     assert not (repo.parent / "gadgets.feat-q").exists() and str(gadgets.resolve()) not in ade_basement.saved()
     with pytest.raises(RuntimeError, match="not a git checkout"):
         ade_basement.create(str(home / "nowhere"), "feat-q")
+    git("branch", "kept", cwd=repo)
+    with pytest.raises(RuntimeError, match="^widgets already has a branch named kept: pick another name$"):
+        ade_basement.create(str(repo), "kept")
     other = home / "b" / "widgets"
     other.mkdir(parents=True)
     git("init", "-q", "-b", "main", cwd=other)

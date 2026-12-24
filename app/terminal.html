@@ -3578,7 +3578,8 @@ async function treeDone(o){
     return toast(o.via === "launch" ? `Started ${agentLabel(o.agent || defAgent)} in ${wsName(o.path)} with your notes` : o.queued ? `Queued your notes for ${wsName(o.path)}'s agent` : `Sent your notes to ${wsName(o.path)}'s agent`);
   }
   if (o.op === "new") {
-    if (o.error) return ask({icon: "warn", title: "Couldn't make the workspace", text: o.error, cancel: false});
+    if (o.error) return newAsk?.path === o.path && trees.some(w => w.path === o.path && w.main && w.ade) ? newWsDialog({...newAsk, error: o.error})
+      : ask({icon: "warn", title: "Couldn't make the workspace", text: o.error, cancel: false});
     if (o.paused) return newWsAsk(o);
     newAsk = null;
     if (o.warn) toast(o.warn);
@@ -6030,13 +6031,13 @@ function newWsAsk(o){
   $("dlg").querySelector("button.pri").replaceChildren("Start with answers", h("kbd", null, "↩"));
   body.querySelector(".opts button")?.focus();
 }
-function newWsDialog(){
-  const repos = trees.filter(w => w.main && w.ade), here = mainOf(curWs) || (activeOnly() && repos.find(inView));  // this workspace's repo, else (a project window) one of its own
+function newWsDialog(again){  // again: the last ask, with the error that stopped it (as a click handler, its event: neither)
+  const redo = again?.error && again.o, repos = trees.filter(w => w.main && w.ade), here = mainOf(curWs) || (activeOnly() && repos.find(inView));  // this workspace's repo, else (a project window) one of its own
   if (!repos.length) return ask({title: "No repos yet", text: "A repo shows up here once its main checkout is in an ADE, or, with the native engine, once you register it (greenlight.py repos add <path>) or a Basement shell has been in it.", cancel: false});
   const body = el("div", "nwb nws"), two = el("div", "two"), fld = (label, inp, into = body) => { const l = el("label", "fld"); l.append(Object.assign(el("span"), {textContent: label}), inp); into.append(l); return inp };
   body.append(two);
   const sel = fld("Repo", el("select"), two);
-  repos.forEach(w => sel.append(Object.assign(el("option"), {value: w.path, textContent: `${w.project} · ${tilde(w.path)}`, selected: w === here})));
+  repos.forEach(w => sel.append(Object.assign(el("option"), {value: w.path, textContent: `${w.project} · ${tilde(w.path)}`, selected: redo ? w.path === again.path : w === here})));
   const base = fld("From", Object.assign(el("input"), {type: "text", placeholder: "the default branch", maxLength: 100}), two);
   const goal = fld("Goal", Object.assign(el("textarea"), {rows: 3, maxLength: 500, placeholder: "What does done look like?"}));
   const tiles = el("div", "tiles"); body.append(tiles);
@@ -6058,11 +6059,15 @@ function newWsDialog(){
     if (b) foot.replaceChildren("Creates ", h("code", null, b), " in ", h("b", null, w?.project || "the repo"), ` from ${base.value.trim() || "the default branch"}`);
     else foot.textContent = "Write a goal, or name the branch";
   };
+  if (redo) {
+    base.value = redo.base; goal.value = redo.goal; name.value = redo.name; ag.checked = redo.agent; su.checked = !!redo.setup || !repo()?.cfg?.setup;
+    err.textContent = `Couldn't make it: ${again.error}`; adv.open = true;
+  }
   sel.onchange = goal.oninput = name.oninput = base.oninput = sync; sync();
   const host = HOST === "local" ? "this Mac" : HOST;
   dlgForm("New workspace", body, "Create workspace", () => {
     const n = br(), b = base.value.trim(), ok = v => /^\w[\w./-]{0,99}$/.test(v) && !v.includes("..");
-    const bad = m => { err.textContent = m; adv.open = true; name.focus(); return false };
+    const bad = m => { err.textContent = m; adv.open = true; name.focus(); err.scrollIntoView({block: "nearest"}); return false };
     if (!n) return bad("Name the branch, or write a goal");
     if (!ok(n)) return bad("Branch: letters, digits, and . _ - /");
     if (trees.some(w => w.project === repo()?.project && w.branch === n)) return bad(`${repo().project} already has a workspace on ${n}`);
@@ -6072,7 +6077,7 @@ function newWsDialog(){
     toast(`Making ${n} in ${repo()?.project || "the repo"}…`); return true;
   }, null, {cls: "big nw", sub: `A worktree on a new branch, on ${host}`, left: [foot]});
   $("dlg").querySelector("button.pri").replaceChildren("Create workspace", h("kbd", null, "↩"));
-  goal.focus();
+  if (redo) { name.select(); err.scrollIntoView({block: "nearest"}) } else goal.focus();
 }
 const diffs = new Set(), dmode = new Map(), dnotes = new Map();  // worktrees with a Diff open; each one's last mode; its notes ({f, at, text}), kept until sent
 function diffOpen(ws, mode = dmode.get(ws) || "branch"){ diffs.add(ws); dmode.set(ws, mode); post({cmd: "tree", op: "diff", path: ws, text: mode}) }

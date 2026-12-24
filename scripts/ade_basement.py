@@ -2263,8 +2263,9 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     main = _resolve_create_main(repo)
     # An untrusted verdict goes on the branch before it exists: a create that fails partway (Worktrunk under a held
     # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
-    pre = not ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}") \
-        and harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
+    if ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):  # wt's own error is a command line to type
+        raise RuntimeError(f"{Path(main).name} already has a branch named {name}: pick another name")
+    pre = harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
     if pre:
         harness.flag_untrusted_branch(main, name)
     try:
