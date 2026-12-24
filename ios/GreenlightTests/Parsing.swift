@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Security
+import struct SwiftUI.AppStorage
 import Testing
 import UserNotifications
 @testable import Greenlight
@@ -460,7 +461,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
     /// The one that went to the background ends while the next waits for the same host, which must not be asked a second time for it.
     @Test @MainActor func followingAgainAsksASlowHostOnce() async throws {
         let gate = AsyncGate()
-        let slow = try LocalHTTP { _ in gate.blockRequest(); return .json(200, #"{"questions":[]}"#) }
+        let slow = try LocalHTTP { if $0.path == "/v1/questions" { gate.blockRequest() }; return .json(200, #"{"questions":[]}"#) }
         defer { slow.stop() }
         let store = Store(vault: StubVault(.success([Host(url: slow.url, name: "slow", token: "t", device: "s")])), known: Known(name: "test-" + UUID().uuidString), every: .milliseconds(50))
         let asked = { slow.requests.filter { $0.path == "/v1/questions" }.count }
@@ -503,8 +504,16 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let a = Host(url: URL(string: "https://a.ts.net")!, name: "a", token: "t", device: "a"), b = Host(url: URL(string: "https://b.ts.net")!, name: "b", token: "t", device: "b")
         let store = testStore(StubVault(.success([a, b])))
         #expect(store.chiefHost("https://b.ts.net")?.host == b && store.chiefHost(nil)?.host == a && store.chiefHost("https://gone.ts.net")?.host == a)
+        @AppStorage(Chief.chosenKey) var picked = ""
+        defer { picked = "" }
+        (picked, store.floor) = ("https://b.ts.net", .loft)
+        #expect(Push().shown(store) == nil)
+        store.floor = .chief
+        #expect(Push().shown(store) == "b")
+        picked = "https://a.ts.net"
+        #expect(Push().shown(store) == "a")
         store.lookAtChief(b.url)  // its alert was tapped, and the tab hasn't been drawn yet
-        #expect(store.chiefHost("https://a.ts.net")?.host == b)
+        #expect(store.chiefHost("https://a.ts.net")?.host == b && Push().shown(store) == "b")
     }
 
     /// The badge counts what's open. With the sender out of reach, what it said last time was before this question.

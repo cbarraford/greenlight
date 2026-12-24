@@ -22,7 +22,8 @@ def phone(gl_home, monkeypatch):
     "gh pr create --title x --body y", "gh run rerun 5 | head -3", "glab mr note 5 -m x", "echo PR#12", "gh pr list --search merge",
     f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", "git -C /w fetch origin main", "git -C /w log -3",
     f"python3 {S}/dash.py run fix-merge-conflicts", f"python3 {S}/dash.py transcript 'merge it'", "git -C /w log -1 && gh pr list", "gh pr comment 5 --body 'see /etc/hosts'",
-    f"python3 {S}/dash.py run merge-fix 'carry on'", "grep 'foo$' /tmp/x", "gh pr comment 5 --body 'costs 5$'", 'gh pr comment 5 --body "it\'s 5$"',
+    f"python3 {S}/dash.py run merge-fix 'carry on'", "grep 'foo$' /tmp/x", f"python3 {S}/dash.py run merge-held 'carry on'", f"python3 {S}/dash.py run foo 'Merge the main branch in and fix the conflicts'",
+    r"gh pr comment 5 --body $\ 'foo'", "gh pr view 5 --jq '{a: .b}'", r'gh pr comment 5 --body "costs \$5"', "gh pr comment 5 --body 'costs 5$'", 'gh pr comment 5 --body "it\'s 5$"',
 ])
 def test_the_phone_may_approve(cmd):
     assert phone_origin.held_command(cmd) is None
@@ -48,7 +49,8 @@ def test_the_phone_may_approve(cmd):
     f"python3 {S}/dash.py tree new a b 'push it to main'", "uniq /tmp/a /tmp/b",
     f"python3 {S}/dash.py run foo 'land the changes'", "gh pr comment 5 --body $'ok\\n/merge'", r"printf '/%s' merge | glab mr note 5", r"echo -e 'ok\n/merge\nbye' | gh pr comment 5",
     "gh pr comment 5 --body $'/merge'", r"gh pr comment 5 --body $'ok\x0a/merge'", r"gh pr comment 5 --body=$'\x2fmerge'", r"glab mr note 5 -m$'ok\n/merge\r'",
-    'glab mr note 5 -m $"/approve"', rf"python3 {S}/dash.py run foo $'m\x65rge PR 5'",
+    'glab mr note 5 -m $"/approve"', 'gh pr comment 5 --body "${X:-/merge}"', "gh pr comment 5 --body ${x:-/merge}", "gh pr comment 5 --body={/merge,/merge}",
+    f"python3 {S}/dash.py run foo mer{{g,}}e PR 5", f"echo $'m\\x65rge it' | python3 {S}/dash.py run foo", rf"python3 {S}/dash.py run foo $'m\x65rge PR 5'",
     # every script whose words reach an agent or Chief
     *(f"python3 {S}/{does} 'merge PR 5'" for does in ("dash.py ask foo", "greenlight.py ade worktree create --prompt", "greenlight.py note foo", "tasks.py add", "tasks.py note 1",
                                                      "tasks.py close 1 --note", "tasks.py reopen 1 --note", "tasks.py drop 1 --note")),

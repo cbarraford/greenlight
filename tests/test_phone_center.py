@@ -146,7 +146,7 @@ def test_words_never_press_enter_on_a_prompt_the_last_scan_missed(agent, tail):
 
 
 @pytest.mark.parametrize("text", ["!rm -rf build", "/clear", "merge it", "run gh pr merge 7", "sign off on it", "merge PR 5", "please merge", "ok, land it", "push it to main",
-                                  "squash and merge", "land the changes", "Enable merge-when-pipeline-succeeds for MR 7", "merge the main PR", "merge main-fix"])
+                                  "squash and merge", "land the changes", "Enable merge-when-pipeline-succeeds for MR 7", "merge the main PR", "merge main-fix", "merge-it", "merge main to production"])
 def test_words_that_do_the_macs_part_arent_typed(agent, text):
     agent |= {"state": "done", "tail": ["❯ "]}
     assert say(None, text=text)["did"] == "held" and agent["typed"] == []
@@ -173,6 +173,13 @@ def test_words_that_do_the_macs_part_arent_typed(agent, text):
     ("Next step: merge PR 7. It is small. Proceed?", "yes", "held"),
     ("I merged main into the branch. Should I go ahead with the docs?", "yes", "sent"), ("Should I merge main into the branch?", "yes", "sent"),
     ("The PR can merge later. Want me to add a test for the empty menu too?", "yes", "sent"),
+    ("Next step: merge PR 7. Proceed? Reply yes or no.", "yes", "held"), ("Next step: merge PR 7. Proceed?\n• Yes\n• No", "yes", "held"),
+    ("Next step: merge PR 7. **Proceed?**", "yes", "held"), ("Next step: merge PR 7. Proceed?\n\nAll 42 tests passed.", "yes", "held"),
+    *((f"Next step: merge PR 7. {q}", "yes", "held") for q in (
+        "So should I go for it?", "Do you want me to proceed?", "Would you like me to continue?", "Do you want me to start?", "Do you want me to begin now?", "Would you like me to do that?",
+        "Does that look okay to you?", "So does this sound good?", "Is this all fine with you?", "Is everything all right with that?", "Are you happy with this?", "So are you ready to go?")),
+    *((f"The PR can merge later. {q}", "yes", "sent") for q in ("Should I go ahead with the docs?", "Should I start on the docs?", "Is the new title good?")),
+    ("Should I merge from main into production?", "yes", "held"), ("Should I merge the main branch into this one?", "yes", "sent"),
     ("Say go and I'll turn on extra usage.", "go", "held"), ("Reply yes and I won't stop. I'll allow all of them.", "yes", "held"),
     ("Fixed the menu. Let me know if you hit more merge conflicts.", "now update the docs", "sent"), ("I can add an approval step to the form later.", "now update the docs", "sent"),
     ("I'll always show the title now.", "make it bold", "sent")])

@@ -68,6 +68,7 @@ struct Root: View {
 
     var body: some View {
         @Bindable var store = store
+        let reachable = store.reachable(active: phase == .active)
         TabView(selection: $store.floor) {
             Tab(value: Floor.loft) { stack($loft) { Loft(path: $loft) { pairing = PairRequest() } } } label: { name("Loft", "bolt") }
                 .badge(store.asked.count)
@@ -77,8 +78,8 @@ struct Root: View {
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .task(id: store.reachable(active: phase == .active)) {  // a host that was away hears it when it's back
-            guard !store.reachable(active: phase == .active).isEmpty else { return }
+        .task(id: reachable) {  // a host that was away hears it when it's back
+            guard !reachable.isEmpty else { return }
             await push.register()
             await store.syncAway()
         }

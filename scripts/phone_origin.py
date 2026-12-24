@@ -59,8 +59,15 @@ def refuse() -> None:
 
 
 def _names(argv: list[str]) -> set[str]:
-    """What a call of one of our scripts may be listed as: "dash.py", "dash.py tree", "dash.py tree new"…"""
-    return {" ".join([os.path.basename(argv[1]), *argv[2:n]]) for n in range(2, 6)} if argv[0] == "python3" and len(argv) > 1 else set()
+    """What a call of one of our scripts may be listed as: "dash.py tree", "dash.py tree new"…"""
+    return {" ".join([os.path.basename(argv[1]), *argv[2:n]]) for n in range(3, 6)} if argv[0] == "python3" and len(argv) > 1 else set()
+
+
+def _quoted(m: re.Match[str]) -> str:
+    """A quoted stretch of a command, down to what the shell still expands in it."""
+    if m[0][0] != '"':
+        return "." if m[0][0] == "\\" else "''"
+    return '""$x' if re.search(r"(?<!\\)\$[\w{]", m[0]) else '""'
 
 
 def _part_ok(argv: list[str], scripts_dir: str) -> bool:
@@ -86,10 +93,10 @@ def held_command(cmd: str) -> str | None:
     parts = chief_perms._segments(cmd)
     if parts is None or not all(_part_ok(argv, chief_perms.SCRIPTS) for argv, _ in parts):
         return WHY
-    if re.search(r"\$['\"]", QUOTED.sub(lambda m: "''" if m[0][0] != "\\" else "", cmd)):
-        return WHY  # $'\x2fmerge': the shell spells out what can't be read here
     if any(argv[0] in FORGE and (piped or any(SLASH.search(a) for a in argv)) for argv, piped in parts):
         return WHY  # what a pipe brings can't be read here: printf can spell anything
+    if any(argv[0] in FORGE or _names(argv) & ORDERS for argv, _ in parts) and re.search(r"\$[\w{'\"]|\{", QUOTED.sub(_quoted, cmd)):
+        return WHY  # $'\x2fmerge', ${x:-/merge}, {,/merge}: the shell spells out what can't be read here
     if any(_names(argv) & ORDERS for argv, _ in parts) and asks.risky_say(" ".join(a for argv, _ in parts for a in argv), pattern=phone_answers.MAC_TOLD):
         return WHY
     return None

@@ -9,6 +9,8 @@ import WidgetKit
     private var token: String?
     @AppStorage(Chief.chosenKey) private var chief = ""  // read as it is now: the tab's own copy updates only once it's drawn
     private var store: Store { GreenlightApp.store }
+    /// The host whose Chief is on the screen, by this phone's id there.
+    func shown(_ store: Store) -> String? { store.floor == .chief ? store.chiefHost(chief)?.host.device : nil }
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
@@ -57,7 +59,7 @@ import WidgetKit
         guard Push.on, !store.hosts.isEmpty || UIApplication.shared.isProtectedDataAvailable else { return }
         let known = store.hosts.filter { $0.trouble == nil && $0.fresh }
         await Alerts.clear(open: Dictionary(known.map { ($0.host.device, Set($0.questions.map(\.id))) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)),
-                           chief: store.floor == .chief && UIApplication.shared.applicationState == .active ? store.chiefHost(chief)?.host.device : nil)
+                           chief: UIApplication.shared.applicationState == .active ? shown(store) : nil)
         if !store.loading { try? await UNUserNotificationCenter.current().setBadgeCount(store.asked.count) }
         WidgetCenter.shared.reloadAllTimelines()
     }
