@@ -9,8 +9,9 @@ struct Workspace: View {
     @State private var page: SpacePage?
     @State private var etag: String?
     @State private var trouble: Trouble?
-    @State private var updated: Date?
+    @State private var fetch = 0               // goes up on each refresh, so an older one ending last is dropped
     @State private var words = ""
+    @State private var about: String?          // the question on screen when the words were begun: they answer that one, not a later one
     @State private var note: String?           // why the last message didn't go, or that it did
     @State private var going: Message?         // on its way
     @State private var unsure: Message?        // sent, with no word back: the same again keeps its id
@@ -20,15 +21,23 @@ struct Workspace: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
-                if let trouble, let host { problem(trouble, host) }
-                if let p = page { content(p) } else if trouble == nil { Skeleton(); Skeleton() }
+                if let host {
+                    if let trouble { problem(trouble, host) }
+                    if let p = page { content(p) } else if trouble == nil { Skeleton(); Skeleton() }
+                } else {
+                    Note(words: "This host is no longer paired.")
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, DS.Space.s16)
             .padding(.bottom, DS.Space.s16)
         }
         .background(Color.canvas)
-        .safeAreaInset(edge: .bottom) { if let p = page, p.terminal { line(p) } }
+        .safeAreaInset(edge: .bottom) { if let p = page, p.terminal, host != nil { line(p) } }
+        .onChange(of: words) { old, new in
+            if old.isEmpty { about = page?.ask?.seen }
+            if new.isEmpty, unsure?.text != nil { unsure = nil }  // typed afresh, it's another message
+        }
         .navigationTitle(page?.name ?? "")
         .toolbarTitleDisplayMode(.inline)
         .toolbar {
@@ -48,13 +57,15 @@ struct Workspace: View {
 
     private func refresh() async {
         guard let h = host?.host else { return trouble = .unpaired }
+        fetch += 1
+        let mine = fetch
         do throws(Trouble) {
             let new = try await API.space(h, place.id, etag: etag)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, mine == fetch else { return }
             if let new { (page, etag) = (new.0, new.etag) }
-            (trouble, updated) = (nil, .now)
+            trouble = nil
         } catch {
-            if !Task.isCancelled { trouble = error }
+            if !Task.isCancelled, mine == fetch { trouble = error }
         }
     }
 
@@ -77,7 +88,7 @@ struct Workspace: View {
             if !p.goal_text.isEmpty, p.goal_text != p.title { Text(p.goal_text).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted).lineLimit(6) }
             if store.hosts.count > 1, let host { Text("On \(host.host.name)").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
         }
-        if let stage = p.stage { Stages(names: p.stages, now: stage, at: p.at, state: p.state) }
+        if !p.stages.isEmpty, let stage = p.stage { Stages(names: p.stages, now: stage, at: p.at, state: p.state) }
         next(p)
         agent(p)
     }
@@ -94,7 +105,7 @@ struct Workspace: View {
             }
             .card()
             .accessibilityElement(children: .contain)
-        } else if let q = store.asked.first(where: { $0.host.id == place.host && $0.q.workspace == p.name }) {
+        } else if let q = store.asked.first(where: { $0.host.id == place.host && p.asks?.contains($0.q.id) == true }) {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 Text("Next: answer one question").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
                 Text(q.q.question).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
@@ -169,7 +180,7 @@ struct Workspace: View {
             if let note { Note(words: note) }
             HStack(alignment: .bottom, spacing: 0) {
                 WordsField(prompt: prompt, words: $words).disabled(held != nil)
-                Button { Task { await send(Message(seen: p.ask?.seen, key: nil, text: words), said: nil) } } label: {
+                Button { Task { await send(Message(seen: about, key: nil, text: words), said: nil) } } label: {
                     Group { if going?.text != nil { ProgressView() } else { Image(ds: "arrow-up", size: 20) } }
                         .foregroundStyle(ready ? Color.goInk : .muted).frame(width: 44, height: 44).contentShape(.rect)
                 }
@@ -192,6 +203,8 @@ struct Workspace: View {
             unsure = nil
             note = why ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
             if why == nil, m.text != nil, words == m.text { words = "" }
+            await refresh()
+            if why != nil { about = page?.ask?.seen }  // it was refused, and this is what's asked now: sending the words again answers that
         } catch {
             unsure = m
             note = switch error {
@@ -199,8 +212,9 @@ struct Workspace: View {
             case .unpaired: "\(h.name) no longer knows this iPhone. Pair it again."
             case .refused(let why): why
             }
+            await refresh()
+            if m.key != nil, trouble == nil, page?.ask?.seen != m.seen { (unsure, note) = (nil, "It isn't asking that any more, so your answer probably arrived.") }
         }
-        await refresh()
     }
 }
 
@@ -288,6 +302,8 @@ struct Terminal: View {
         } catch {
             why = switch error {
             case .refused(let w): w
+            case .unpaired: "\(h.name) no longer knows this iPhone. Pair it again."
+            case .notRunning: "Greenlight isn't running on \(h.name)."
             default: "Can't reach \(h.name). \(lines == nil ? "" : "This is what it showed last.")"
             }
         }

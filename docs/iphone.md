@@ -134,9 +134,9 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 - **Answer** one. An answer carries a fingerprint of the question the phone showed. If the question changed since (its words, its
   answers, or the commit it's about), the answer is refused and nothing is recorded. Sending the same answer again is safe: it runs once.
 - An answer on any device closes the question on the others. The first one wins.
-- **See** the board, each workspace's next step, its agent's last message and its terminal, which is only to read.
+- **See** the board (parked workspaces stay on the Mac), each workspace's next step, its agent's last message and its terminal, which is only to read.
 - **Tell** an agent something, or answer what it's asking. The words are typed into its terminal once, and only while it is asking what the phone
-  showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, and a yes that covers more than this one time, stay on the Mac.
+  showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, orders to buy or pay for something, and a yes that covers more than this one time, stay on the Mac.
 
 These stay on the Mac, and the server refuses them whatever the app asks for: merges, sign-offs, autonomy promotions, accepting a verifier's
 verdict, trusting a folder, and any kind of question that isn't on the list in `scripts/phone_answers.py`. For now that includes every answer

@@ -108,6 +108,7 @@ struct SpacePage: Codable, Hashable, Sendable {
     let stages: [String], stage: String?, at: String
     let `do`: String, by: String, said: String
     let ask: Ask?
+    var asks: [String]?  // Question.id, the ones about it
     let agent: Agent
     let terminal: Bool
     var link: URL? { URL(string: url).flatMap { $0.scheme == "https" ? $0 : nil } }
@@ -117,7 +118,8 @@ struct SpacePage: Codable, Hashable, Sendable {
 struct Message: Encodable, Sendable {
     var id = UUID().uuidString
     let seen: String?, key: String?, text: String?
-    func same(_ o: Message) -> Bool { (seen, key, text) == (o.seen, o.key, o.text) }
+    /// Words are the same whatever is asked by now: the first try may have answered it. A choice's key means something else on another question.
+    func same(_ o: Message) -> Bool { (key, text) == (o.key, o.text) && (text != nil || seen == o.seen) }
 }
 
 /// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.

@@ -76,12 +76,12 @@ def _groups(pucks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return [ps for _, ps in out]
 
 
-def _asks(p: dict[str, Any], questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def about(p: dict[str, Any], questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The open questions about this workspace. A question can be about several."""
-    def about(q: dict[str, Any]) -> bool:
+    def ours(q: dict[str, Any]) -> bool:
         return any(s.get("workspace") == p["name"] and (not s.get("repo") or not p.get("project") or s["repo"] == p["project"])
                    for s in q.get("workspaces") or [q])
-    return [q for q in questions if about(q)]
+    return [q for q in questions if ours(q)]
 
 
 def _part(p: dict[str, Any], asked: bool) -> tuple[str, str]:
@@ -134,7 +134,7 @@ def _stand(copies: list[dict[str, Any]], asked: set[int]) -> tuple[dict[str, Any
 
 
 def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[str, Any]:
-    asks = {id(p): _asks(p, questions) for p in every}
+    asks = {id(p): about(p, questions) for p in every}
     copies: dict[str, list[dict[str, Any]]] = {}
     for p in every:
         copies.setdefault(_key(p), []).append(p)
@@ -187,5 +187,9 @@ def board() -> dict[str, Any]:
         return _last[1]
 
 
+def questions() -> list[dict[str, Any]]:
+    return [r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+
+
 def current() -> dict[str, Any]:
-    return loft(board(), [r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)])
+    return loft(board(), questions())

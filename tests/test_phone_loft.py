@@ -95,6 +95,12 @@ def test_a_part_opens_the_workspace_its_state_came_from():
     assert opens(*ps, questions=[{"id": "q1", "workspaces": [{"workspace": w, "repo": "acme/shop"} for w in ("copy", "chiefs")]}]) == [chiefs]
 
 
+def test_a_goal_opens_its_workspaces_the_most_urgent_first_and_the_finished_last():
+    camp = {"id": "c1", "title": "Faster sign-in", "members": 4}
+    ps = [puck("quiet", "quiet", campaign=camp), puck("over", "done", campaign=camp), puck("stopped", "crashed", campaign=camp), puck("asks", "needs", campaign=camp)]
+    assert [p["workspace"] for p in loft(*ps)["goals"][0]["parts"]] == [phone_loft.ws_id(ps[i]) for i in (3, 2, 0, 1)]
+
+
 def test_what_isnt_a_goal_of_yours_stays_out():
     out = loft(puck("parked", hidden=True), puck("review", mr={"role": "review"}), puck("closed", mr={"state": "closed"}), puck("none", goal=""),
                puck("kept", hidden=True, full_send=True))
