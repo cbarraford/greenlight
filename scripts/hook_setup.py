@@ -42,7 +42,8 @@ def agy_path() -> Path:
 
 
 def command(event: str) -> str:
-    return MARK + shlex.join(["python3", str(stable_script("agent_hook.py", __file__)), "--relay", event])
+    # fail open: these files outlive the checkout, and python exits 2 on a missing script, which stops the agent's tool call
+    return MARK + shlex.join(["python3", str(stable_script("agent_hook.py", __file__)), "--relay", event]) + " || true"
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -141,6 +142,24 @@ def update(install: bool) -> None:
         print(f"{path}: {'installed' if install else 'removed'}")
 
 
+def _missing(hooks: Any) -> str | None:
+    """The script our entries run, when it's no longer there."""
+    if isinstance(hooks, dict):
+        hooks = list(hooks.values())
+    if isinstance(hooks, list):
+        return next((m for h in hooks if (m := _missing(h))), None)
+    if not isinstance(hooks, str) or not hooks.startswith(MARK):
+        return None
+    script = next((w for w in shlex.split(hooks) if w.endswith("agent_hook.py")), None)
+    return script if script and not os.path.exists(script) else None
+
+
+def _status(name: str, on: bool, hooks: Any) -> str:
+    gone = _missing(hooks) if on else None
+    return f"{name}: {'installed' if on else 'absent'}" + (
+        f", but {gone} is gone: run `hook_setup.py install` from the checkout you use now, or `remove`" if gone else "")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("action", choices=("install", "remove", "status"))
@@ -150,8 +169,8 @@ def main(argv: list[str] | None = None) -> int:
         active = isinstance(cd.get("hooks"), dict) and any(
             _own(g) for groups in cd["hooks"].values() if isinstance(groups, list) for g in groups
         )
-        print(f"Codex: {'installed' if active else 'absent'}")
-        print(f"Antigravity: {'installed' if AGY_NAME in ag else 'absent'}")
+        print(_status("Codex", active, cd.get("hooks")))
+        print(_status("Antigravity", AGY_NAME in ag, ag.get(AGY_NAME)))
     else:
         update(args.action == "install")
     return 0
