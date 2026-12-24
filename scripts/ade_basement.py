@@ -1603,7 +1603,9 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     non_posix = Path(os.environ.get("SHELL") or "").name.lower() in {"", "fish", "csh", "tcsh", "nu", "xonsh"}
     runner = "/bin/sh -lc" if non_posix else "$SHELL -lic"
     tail_shell = "${SHELL:-/bin/sh}" if non_posix else "$SHELL"
-    shell_cmd = (f"env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
+    # set -m: a plain zsh execs the agent in its own place, so nobody gives the terminal back when it quits and the shell
+    # after it dies, taking the tab and the agent's last words (why it couldn't start) with it
+    shell_cmd = (f"set -m; env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
                  f"{clear_launch}; exec env -u GREENLIGHT_RUN {tail_shell} -l")
     spawn_cmd = ["/bin/sh", "-c", shell_cmd] if non_posix else [shell_cmd]
     env_flags: list[str] = []
