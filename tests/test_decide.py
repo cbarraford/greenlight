@@ -24,12 +24,16 @@ from conftest import SCRIPTS
 FAKE_CLAUDE_SCRIPT = (
     "#!/usr/bin/env python3\n"
     "import json,sys,os\n"
-    "a=sys.argv; prompt=sys.stdin.read(); s=json.JSONDecoder().raw_decode(prompt[prompt.index('{'):])[0]\n"
+    "a=sys.argv; prompt=sys.stdin.read(); s=json.loads(prompt.rsplit('JSON object: ',1)[1].replace(': N',': 0').replace(': T',': 1'))\n"
     "open(os.environ['GREENLIGHT_HOME']+'/claude-args.json','w').write(json.dumps(a))\n"
-    "out={k:({'p_yes':0.9} if 'p_yes' in v['properties'] else "
-    "{o:(0.8 if o=='o1' else 0.2/(len(v['properties'])-1)) for o in v['properties']}) for k,v in s['properties'].items()}\n"
+    "out={k:({'p_yes':0.9} if 'p_yes' in v else {o:(0.8 if o=='o1' else 0.2/(len(v)-1)) for o in v}) for k,v in s.items()}\n"
     "print(json.dumps({'is_error':False,'subtype':'success','result':json.dumps(out)}))\n"
 )
+
+
+def _shape(prompt):
+    """The reply a prompt-only judge is shown: {question key: {field: 0 for a number, 1 for a text}}."""
+    return json.loads(prompt.rsplit("JSON object: ", 1)[1].replace(": N", ": 0").replace(": T", ": 1"))
 
 
 def _ins(q):
@@ -852,8 +856,7 @@ def test_haiku_provider_on_codex_and_agy(decide_env, monkeypatch):
     asked = []
     def ask(prompt, model=None, effort=None, timeout=None, cwd=None, **kw):
         asked.append((model, cwd, timeout))
-        props = json.loads(prompt.split("JSON schema, no prose and no code fence:\n", 1)[1].split("\n\n", 1)[0])["properties"]
-        return "Sure:\n" + json.dumps({k: {"p_yes": 0.8} for k in props}) + "\n"
+        return "Sure:\n" + json.dumps({k: {"p_yes": 0.8} for k in _shape(prompt)}) + "\n"
     monkeypatch.setattr(harness, "ask", ask)
     for model, want in (("gpt-6-luna", "codex:gpt-6-luna"), ("gemini-3.8-flash-low", "agy:gemini-3.8-flash-low"),
                         ("agy:claude-sonnet-5-5-low", "agy:claude-sonnet-5-5-low")):
@@ -945,8 +948,7 @@ def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monk
         if cmd[0] == "agy":
             result = {"status": "ERROR", "response": "You have exhausted your daily quota"}
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
-        schema = json.loads(input.split("no code fence:\n", 1)[1].split("\n\n", 1)[0])
-        out = {k: {"p_yes": 0.9} for k in schema["properties"]}
+        out = {k: {"p_yes": 0.9} for k in _shape(input)}
         assert "--json" in cmd and "shell_tool" in cmd  # codex exec's real tool-free controls and event stream
         events = [{"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(out)}}, {"type": "turn.completed"}]
         return subprocess.CompletedProcess(cmd, 0, "".join(json.dumps(e) + "\n" for e in events), "")
@@ -977,10 +979,7 @@ def outage(decide_env, monkeypatch):
             return subprocess.CompletedProcess(cmd, 1, *reply["out"])
         if reply["out"] != "ok":
             return subprocess.CompletedProcess(cmd, 1, reply["out"], "")
-        prompt = kw["input"]
-        props = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])[0]["properties"]
-        out = {k: {"p_yes": 0.9} if "p_yes" in v["properties"] else {o: 1 / len(v["properties"]) for o in v["properties"]}
-               for k, v in props.items()}
+        out = {k: {"p_yes": 0.9} if "p_yes" in v else {o: 1 / len(v) for o in v} for k, v in _shape(kw["input"]).items()}
         return subprocess.CompletedProcess(cmd, 0, json.dumps({"is_error": False, "result": json.dumps(out)}), "")
 
     monkeypatch.setattr(decide.subprocess, "run", run)
@@ -1085,6 +1084,16 @@ def test_haiku_cli_rejects_tool_or_invalid_text_answers(decide_env, monkeypatch,
     decide_env.configure(provider="haiku")
     decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nprint({json.dumps(reply)!r})\n")
     assert decide.bool("scratch", "Did the task finish?")["provider"] == "local"
+
+
+def test_the_prompt_shows_the_replys_shape_and_never_the_schema():
+    # with the schema in the prompt, Haiku sent it back instead of its answers a third of the time
+    qs = {"a": decide.norm_q({"question": "Is it?", "evidence": True}), "b": decide.norm_q({"question": "Which?", "options": ["x", "y"]})}
+    text, schema, _ = decide.haiku_prompt("state", qs)
+    prompt = decide._json_prompt(text, schema)
+    want = '{"q0": {"p_yes": N, "evidence": T}, "q1": {"o0": N, "o1": N}}'
+    assert prompt.endswith(want) and prompt.index(want) < prompt.index("STATE") and '"properties"' not in prompt
+    assert _shape(prompt) == {"q0": {"p_yes": 0, "evidence": 1}, "q1": {"o0": 0, "o1": 0}}
 
 
 def test_haiku_cli_asks_once_more_after_a_malformed_reply(decide_env, monkeypatch):
@@ -1301,10 +1310,10 @@ else:
     assert policy['allowNonWorkspaceAccess'] is False and '--disable-slash-commands' in args
 if name == 'agy':
     text = json.loads(text)['message']['content']
-schema = json.JSONDecoder().raw_decode(text[text.index('{'):])[0]
+shape = json.loads(text.rsplit('JSON object: ', 1)[1].replace(': N', ': 0'))
 with (exe.parent / 'paths').open('a') as f:
     print(Path.cwd(), file=f)
-assert schema['required'] == ['q0', 'q1', 'q2'] and not schema['additionalProperties']
+assert shape == {'q0': {'p_yes': 0}, 'q1': {'o0': 0, 'o1': 0}, 'q2': {'o0': 0, 'o1': 0}}, shape
 assert 'QUESTIONS' in text
 mode = os.environ['MODE']
 with (exe.parent / 'calls').open('a') as f:
