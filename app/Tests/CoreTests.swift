@@ -101,7 +101,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           syncedEffort && syncedName && mainC.look == look0 + 1 && switchedNote && mainC.context == 0
           && mainC.feed.lines.contains { $0.kind == .failed && $0.text.contains("conflict") })
 
-    // 2. testHost, loadGreenlightEvery, setGreenlightEvery
+    // 2. testHost, relaunch, loadGreenlightEvery, setGreenlightEvery
     mainC.runHost = "box"
     responder = { _, _, _ in (["ok"], 0) }; mainC.testHost(); let hOk = mainC.hostCheck
     responder = { _, _, _ in (["nopy"], 3) }; mainC.testHost(); let hNoPy = mainC.hostCheck
@@ -111,21 +111,6 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("core: testHost formats ok/nopy/ssh/missing states",
           hOk.contains("ready") && hNoPy.contains("no python3") && h255.contains("without asking anything") && hMiss.contains("Clone"))
     check("core: testHost names a python3 that's too old", hOldPy.contains("older than 3.12"))
-    // Relaunch opens the app only once the old one has quit: here a `sleep` stands in for it, and a stub for `open`
-    do {
-        let dir = NSTemporaryDirectory() + "gl-relaunch-\(getpid())", fm = FileManager.default
-        defer { try? fm.removeItem(atPath: dir) }
-        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        fm.createFile(atPath: dir + "/open", contents: Data("#!/bin/sh\nkill -0 $OLD 2>/dev/null && echo early || echo \"$1\"\n".utf8), attributes: [.posixPermissions: 0o755])
-        let old = Process(); old.executableURL = URL(fileURLWithPath: "/bin/sleep"); old.arguments = ["1.5"]; try? old.run()
-        let again = Process(), out = Pipe(), pid = old.processIdentifier
-        again.executableURL = URL(fileURLWithPath: "/bin/sh"); again.standardOutput = out
-        again.arguments = AppSettings.relaunchArgs(pid: pid, app: "/tmp/My App.app")
-        again.environment = ["PATH": dir + ":/bin:/usr/bin", "OLD": "\(pid)"]; try? again.run()
-        old.waitUntilExit(); again.waitUntilExit()
-        check("core: relaunch opens the app only after the old one has quit",
-              String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) == "/tmp/My App.app\n")
-    }
     // Exercise testHost's actual remote shell probe (nopy, oldpy, missing script, ok) through /bin/sh
     do {
         let probeRoot = FileManager.default.temporaryDirectory.appendingPathComponent("gl-testhost-\(UUID().uuidString)")
@@ -193,6 +178,46 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         check("core: testHost finds a newer python3 off PATH", [emptyBin, oldBin].allSatisfy { runProbe($0) == ("pydir \(homeBin.path)\nok", 0) } && runProbe(newBin) == ("ok", 0))
     } catch {
         check("core: testHost shell probe setup", false)
+    }
+
+    // Relaunch opens the app (-n) only once the old one has quit, and gives up without opening if it hits the poll cap
+    do {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gl-relaunch-\(UUID().uuidString)")
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let openStub = dir.appendingPathComponent("open")
+        try Data("#!/bin/sh\nkill -0 \"$OLD\" 2>/dev/null && echo early || printf '%s\\n' \"$@\"\n".utf8).write(to: openStub)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: openStub.path)
+
+        let old = Process(); old.executableURL = URL(fileURLWithPath: "/bin/sleep"); old.arguments = ["1.5"]
+        try old.run()
+        defer { if old.isRunning { old.terminate() }; old.waitUntilExit() }
+        let t0 = Date(), again = Process(), out = Pipe(), pid = old.processIdentifier
+        again.executableURL = URL(fileURLWithPath: "/bin/sh"); again.standardOutput = out
+        again.arguments = AppSettings.relaunchArgs(pid: pid, app: "/tmp/My App.app")
+        again.environment = ["PATH": dir.path + ":/bin:/usr/bin", "OLD": "\(pid)"]
+        try again.run()
+        old.waitUntilExit()
+        let waitedOut = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        again.waitUntilExit()
+        check("core: relaunch opens the app (-n) only after the old one has quit",
+              waitedOut == "-n\n/tmp/My App.app\n" && Date().timeIntervalSince(t0) < 10.0)
+
+        let stuck = Process(); stuck.executableURL = URL(fileURLWithPath: "/bin/sleep"); stuck.arguments = ["30"]
+        try stuck.run()
+        defer { if stuck.isRunning { stuck.terminate() }; stuck.waitUntilExit() }
+        let t1 = Date(), capped = Process(), capOut = Pipe(), stuckPid = stuck.processIdentifier
+        capped.executableURL = URL(fileURLWithPath: "/bin/sh"); capped.standardOutput = capOut
+        capped.arguments = AppSettings.relaunchArgs(pid: stuckPid, app: "/tmp/My App.app", maxPolls: 3)
+        capped.environment = ["PATH": dir.path + ":/bin:/usr/bin", "OLD": "\(stuckPid)"]
+        try capped.run()
+        let cappedOut = String(decoding: capOut.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        capped.waitUntilExit()
+        check("core: relaunch stops waiting at the poll cap without opening a still-running app",
+              cappedOut.isEmpty && capped.terminationStatus == 0 && Date().timeIntervalSince(t1) < 5.0)
+    } catch {
+        check("core: relaunch test setup", false)
     }
 
     responder = { _, _, _ in ([#"{"schedule":"*/15 * * * *","enabled":true}"#], 0) }
