@@ -805,6 +805,11 @@ test("footer: a scan that died says why and how to fix it until a newer scan lan
   assert.equal(await page.textContent("#main .empty h2"), "Couldn’t load your workspaces");
   assert.equal(await page.textContent("#main .empty .ep"), "Greenlight needs Python 3.12");
   assert.equal(await page.getAttribute("#foot .scanerr", "title"), "Greenlight needs Python 3.12");
+  // a new install: the first scan is still running, so the page doesn't claim there are none
+  await page.evaluate(s => window.mc.update(s), {...snap, scanned: 0, pucks: [], scan_error: null});
+  assert.equal(await page.textContent("#main .empty h2"), "Looking for your workspaces");
+  await page.evaluate(s => window.mc.update(s), {...snap, scanned: now, pucks: [], scan_error: null});
+  assert.equal(await page.textContent("#main .empty h2"), "No workspaces yet");
   await page.evaluate(s => window.mc.update(s), {...snap, scanned: 0, pucks: [], scan_error: seFresh});
   await page.click(refreshSel);
   assert.equal(await page.textContent("#foot .scan"), "Refreshing…");
