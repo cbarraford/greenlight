@@ -390,7 +390,7 @@ def _run_candidates(a, log):
         args = {**a, "_subscription": sub, **({} if primary else {"_fallback_model": model, "_fallback_effort": effort})}
         started = time.time()
         out, code, tokens = agent(args, engine, log)
-        rec = {"status": "ok" if code == 0 else "failed", "engine": engine, "subscription": sub, "summary": out.strip()[-300:], **tokens}
+        rec = {"status": "ok" if code == 0 else "failed", "engine": engine, "subscription": sub, "summary": tail(out, 300), **tokens}
         used_model = a.get("model") if primary else model
         if used_model:
             rec["model"] = used_model
@@ -439,7 +439,7 @@ def execute(name):
                         log.write(f"$ precheck: {a['precheck']}\n{p.stdout}{p.stderr}[exit {p.returncode}]\n")
                         if p.returncode:  # 1: nothing to do; anything else: the precheck itself broke
                             rec |= {"status": "skipped" if p.returncode == 1 else "failed",
-                                    "summary": (p.stdout or p.stderr).strip()[-200:] or f"precheck exited {p.returncode}"}
+                                    "summary": tail(p.stdout or p.stderr, 200) or f"precheck exited {p.returncode}"}
                     except subprocess.TimeoutExpired:
                         log.write(f"$ precheck: {a['precheck']}\n[timed out]\n")
                         rec |= {"status": "failed", "summary": "precheck timed out"}
@@ -448,7 +448,7 @@ def execute(name):
                         rec |= {"status": "failed", "summary": f"precheck didn't finish: {e}"}
                 if "status" not in rec and a.get("kind") == "orchestrator":
                     out, code = orchestrator(a, log)
-                    rec |= {"status": "ok" if code == 0 else "failed", "engine": "orchestrator", "summary": out.strip()[-300:]}
+                    rec |= {"status": "ok" if code == 0 else "failed", "engine": "orchestrator", "summary": tail(out, 300)}
                 if "status" not in rec:
                     rec.update(_run_candidates(a, log))
             rec["secs"] = int(time.time() - start)
@@ -464,7 +464,7 @@ def execute(name):
             fail_key = f"@auto-fail:{name}"
             if rec["status"] == "failed":
                 ping(
-                    f"Automation {name} failed: {rec['summary'][-150:]}\nLog: {logf}\nOptions: look into it | ignore",
+                    f"Automation {name} failed: {tail(rec['summary'], 200)}\nLog: {logf}\nOptions: look into it | ignore",
                     key=fail_key,
                     kind="automation-failed",
                     dedupe=False,
@@ -474,6 +474,16 @@ def execute(name):
                 resolve(fail_key, f"automation {name} succeeded")
         finally:
             pid_file.unlink(missing_ok=True)
+
+
+def tail(text, n):
+    """The last `n` characters of a run's output, from the start of a line or a word: it goes to a person."""
+    text = text.strip()
+    if len(text) <= n:
+        return text
+    cut = text[-n:]
+    line = cut.find("\n")
+    return cut[line:].strip() if 0 <= line < n // 2 else "…" + (cut.partition(" ")[2] or cut)
 
 
 def spawn(name):

@@ -54,6 +54,12 @@ def test_execute_precheck_skip_and_claude_fallback(signed_in_agents, gl_home, mo
     assert not auto.alive("x")
 
 
+def test_a_run_s_summary_starts_at_a_line_or_a_word():
+    assert auto.tail(" all of it \n", 20) == "all of it"
+    assert auto.tail("first line is cut\ndispatch failed\n4 new cards", 32) == "dispatch failed\n4 new cards"
+    assert auto.tail("the reason, a long line that matters\nok", 24) == "…line that matters\nok"
+
+
 def test_execute_precheck_failure_is_failed_not_skipped(gl_home, monkeypatch):
     # exit 1 is "nothing to do"; any other code means the precheck broke (greenlight.py precheck's 2: its scan died)
     pings = []
