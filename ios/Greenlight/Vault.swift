@@ -38,6 +38,11 @@ struct Vault: HostVault {
     /// Whether they were kept.
     func save(_ hosts: [Host]) -> Bool {
         guard let data = try? JSONEncoder().encode(hosts) else { return false }
+        return write(data)
+    }
+
+    /// Writes raw bytes to this vault's Keychain item (also used by Debug test seeding).
+    func write(_ data: Data) -> Bool {
         let new: [CFString: Any] = [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
         let code = SecItemUpdate(item as CFDictionary, new as CFDictionary)
         return code == errSecSuccess || code == errSecItemNotFound && SecItemAdd(item.merging(new) { $1 } as CFDictionary, nil) == errSecSuccess

@@ -10,11 +10,12 @@ struct Hosts: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 Text("Hosts").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
-                ForEach(store.hostNotices.sorted(by: { $0.key.absoluteString < $1.key.absoluteString }), id: \.key) { url, notice in
+                ForEach(store.hostNotices.sorted(by: { ($0.key.url.absoluteString, $0.key.token) < ($1.key.url.absoluteString, $1.key.token) }), id: \.key) { host, notice in
                     VStack(alignment: .leading, spacing: DS.Space.s8) {
                         Note(words: notice)
-                        Button("Dismiss") { store.dismissHostNotice(url) }
+                        Button("Dismiss") { store.dismissHostNotice(host) }
                             .buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).padding(.vertical, -DS.Space.s8)
+                            .accessibilityLabel("Dismiss notice for \(host.name)")
                     }
                 }
                 ForEach(store.hosts) { row($0) }

@@ -61,6 +61,8 @@ struct Draft: Equatable { let host: URL, text: String }
         let text: String
     }
 
+    private static let changedLoadedNote = "The question changed, so your answer wasn't sent. This is what it asks now."
+
     private(set) var hosts: [HostState] = []
     private(set) var vaultError: Vault.LoadError?
     private(set) var sending: [String: InFlight] = [:]  // Asked.id → host + answer on its way
@@ -68,7 +70,7 @@ struct Draft: Equatable { let host: URL, text: String }
     private(set) var staleSeen: [String: String] = [:]  // Asked.id → q.seen known to be outdated
     private(set) var unpairing: Set<Host> = []          // hosts with an unpair call in flight
     private(set) var pairing = false                    // a pair call is in flight
-    private(set) var hostNotices: [URL: String] = [:]   // host URL → unresolved host-management notice
+    private(set) var hostNotices: [Host: String] = [:]  // Host (incl. token) → unresolved host-management notice
     var done: Notice?                                   // the last answer's result, shown for a few seconds
     var opened: String?                                 // the Asked.id of a notification that was tapped
     var floor = Floor.loft
@@ -77,7 +79,7 @@ struct Draft: Equatable { let host: URL, text: String }
     private(set) var held: [Held] = [] { didSet { known.held = held } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them; nil until one has said
     private let vault: any HostVault
-    @ObservationIgnored private var refreshing: Set<URL> = []  // hosts `follow` waits for
+    @ObservationIgnored private var refreshing: Set<Host> = []  // hosts `follow` waits for
     let known: Known
     let every: Duration  // between refreshes
 
@@ -100,7 +102,7 @@ struct Draft: Equatable { let host: URL, text: String }
 
     /// Explicitly deletes the stored Keychain item (after user confirmation) to recover from a corrupt vault.
     @discardableResult func resetVault() -> Bool {
-        guard vault.clear() else { return false }
+        guard vaultError == .corrupt, vault.clear() else { return false }
         vaultError = nil
         (hosts, held) = ([], [])
         known.clear()  // whose pages these were can't be read either
@@ -109,7 +111,7 @@ struct Draft: Equatable { let host: URL, text: String }
         return true
     }
 
-    func dismissHostNotice(_ url: URL) { hostNotices[url] = nil }
+    func dismissHostNotice(_ host: Host) { hostNotices[host] = nil }
 
     /// Every open question you haven't answered, the longest-waiting first.
     var asked: [Asked] {
@@ -201,17 +203,18 @@ struct Draft: Equatable { let host: URL, text: String }
         }
         for old in hosts where old.id == host.id { known.forget(old.host) }
         hosts = kept
-        hostNotices[host.id] = nil
         pruneQuestionState()
         for old in replaced where old.token != host.token {
             if (try? await API.unpair(old)) == nil {
-                hostNotices[host.id] = "\(old.name) still lists an older pairing for this iPhone. Check it with phone_api.py devices."
+                hostNotices[old] = "\(old.name) still lists an older pairing for this iPhone. Check it with phone_api.py devices."
+            } else {
+                hostNotices[old] = nil
             }
         }
-        await refresh(host.id, expecting: host)
+        await refresh(host)
     }
 
-    /// Takes the host off this phone, recording a per-host notice if saving or remote revocation failed.
+    /// Takes the host off this phone, recording a per-pairing notice if saving or remote revocation failed.
     func unpair(_ host: Host) async {
         guard !unpairing.contains(host) else { return }
         unpairing.insert(host)
@@ -220,16 +223,16 @@ struct Draft: Equatable { let host: URL, text: String }
         let remaining = hosts.filter { $0.host != host }
         if remaining.count == hosts.count { return }  // already removed or replaced while waiting
         guard vault.save(remaining.map(\.host)) else {
-            hostNotices[host.id] = "Your iPhone couldn't remove \(host.name) from its saved pairings. Try again."
+            hostNotices[host] = "Your iPhone couldn't remove \(host.name) from its saved pairings. Try again."
             return
         }
         hosts = remaining
         forget(host)
         pruneQuestionState()
         if !told {
-            hostNotices[host.id] = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
+            hostNotices[host] = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
         } else {
-            hostNotices[host.id] = nil
+            hostNotices[host] = nil
         }
     }
 
@@ -247,14 +250,14 @@ struct Draft: Equatable { let host: URL, text: String }
         await withDiscardingTaskGroup { group in
             while !Task.isCancelled {
                 if vaultError == .unavailable { reloadVault() }
-                for id in hosts.map(\.id) where refreshing.insert(id).inserted {  // one that takes long to say nothing holds up no other
-                    group.addTask { await self.refresh(id); await self.refreshed(id) }
+                for host in hosts.map(\.host) where refreshing.insert(host).inserted {  // one that takes long to say nothing holds up no other
+                    group.addTask { await self.refresh(host); await self.refreshed(host) }
                 }
                 try? await Task.sleep(for: every)
             }
         }
     }
-    private func refreshed(_ id: URL) { refreshing.remove(id) }
+    private func refreshed(_ host: Host) { refreshing.remove(host) }
 
     /// Nothing here counts as current until its host has been asked again.
     func rest() { for i in hosts.indices { hosts[i].fresh = false } }
@@ -268,14 +271,14 @@ struct Draft: Equatable { let host: URL, text: String }
     func refresh() async {
         if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
         await withTaskGroup { group in
-            for id in hosts.map(\.id) { group.addTask { await self.refresh(id) } }
+            for host in hosts.map(\.host) { group.addTask { await self.refresh(host) } }
         }
     }
 
-    private func refresh(_ id: URL, expecting host: Host? = nil) async {
-        async let goals: Void = refreshLoft(id)
-        async let board: Void = refreshBoard(id)
-        await refreshHost(id, expecting: host)
+    private func refresh(_ host: Host) async {
+        async let goals: Void = refreshLoft(host.id)
+        async let board: Void = refreshBoard(host.id)
+        await refreshHost(host)
         _ = await (goals, board)
     }
 
@@ -297,8 +300,8 @@ struct Draft: Equatable { let host: URL, text: String }
     }
 
     /// Returns true if this refresh was superseded by another refresh, settle, or host change.
-    @discardableResult private func refreshHost(_ id: URL, expecting expectedHost: Host? = nil) async -> Bool {
-        guard let idx = hosts.firstIndex(where: { state in expectedHost.map { state.host == $0 } ?? (state.id == id) }) else { return true }
+    @discardableResult private func refreshHost(_ host: Host) async -> Bool {
+        guard let idx = hosts.firstIndex(where: { $0.host == host }) else { return true }
         hosts[idx].fetchSeq += 1
         let was = hosts[idx]
         let got: Result<(questions: [Question], etag: String?)?, Trouble>
@@ -321,9 +324,7 @@ struct Draft: Equatable { let host: URL, text: String }
             for q in hosts[i].questions {
                 let aid = Asked(host: hosts[i].host, q: q).id
                 if let oldSeen = staleSeen.removeValue(forKey: aid) {
-                    notes[aid] = q.seen != oldSeen
-                        ? "The question changed, so your answer wasn't sent. This is what it asks now."
-                        : nil
+                    notes[aid] = q.seen != oldSeen ? Self.changedLoadedNote : nil
                 }
             }
             pruneQuestionState()
@@ -388,9 +389,9 @@ struct Draft: Equatable { let host: URL, text: String }
         case .closed: settle(a, "That was already settled.")
         case .changed:
             staleSeen[a.id] = a.q.seen
-            let superseded = await refreshHost(a.host.id, expecting: a.host)
+            let superseded = await refreshHost(a.host)
             if superseded, hosts.contains(where: { $0.host == a.host }) {
-                _ = await refreshHost(a.host.id, expecting: a.host)
+                _ = await refreshHost(a.host)
             }
             guard let hostState = hosts.first(where: { $0.host == a.host }) else { return false }
             if hostState.trouble == .unpaired { return false }
@@ -401,9 +402,11 @@ struct Draft: Equatable { let host: URL, text: String }
             }
             if now.q.seen != a.q.seen {
                 staleSeen[a.id] = nil
-                notes[a.id] = "The question changed, so your answer wasn't sent. This is what it asks now."
+                notes[a.id] = Self.changedLoadedNote
             } else if staleSeen[a.id] != nil {
                 notes[a.id] = "The question changed, so your answer wasn't sent. Couldn't load the updated question yet."
+            } else {
+                notes[a.id] = "The question changed, so your answer wasn't sent. Try again."
             }
             return false
         case .held(let why):
