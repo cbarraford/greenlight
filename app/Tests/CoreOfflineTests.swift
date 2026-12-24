@@ -1296,13 +1296,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             raw.append(Data(bytes: &le, count: 2))
         }
         let unalignedSlice = raw[1..<raw.count]
-        let buf = Speech.shared.floatBuf24k(unalignedSlice, format: fmt24)
+        let buf = floatBuf24k(unalignedSlice, format: fmt24)
         let ch = buf?.floatChannelData?[0]
         check("chief latency: floatBuf24k converts Int16 PCM safely including unaligned slices and rejects empty/1-byte input",
               buf?.frameLength == 3
               && ch != nil && abs(ch![0]) < 1e-6 && abs(ch![1] - Float(32767) / 32768.0) < 1e-5 && abs(ch![2] + 1.0) < 1e-6
-              && Speech.shared.floatBuf24k(Data(), format: fmt24) == nil
-              && Speech.shared.floatBuf24k(Data([0x01]), format: fmt24) == nil)
+              && floatBuf24k(Data(), format: fmt24) == nil
+              && floatBuf24k(Data([0x01]), format: fmt24) == nil)
         let mdEmpty = mdStreaming("")
         let mdSingle = mdStreaming("Hello **world**")
         let mdMulti = mdStreaming("Para one\n\nPara **two**")

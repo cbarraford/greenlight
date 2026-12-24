@@ -73,6 +73,21 @@ func audible(_ pcm: Data) -> Bool {
     let sum = pcm.withUnsafeBytes { p in (0..<n).reduce(0.0) { let v = Double(Int16(littleEndian: p.loadUnaligned(fromByteOffset: $1 * 2, as: Int16.self))); return $0 + v * v } }
     return (sum / Double(n)).squareRoot() > 150
 }
+/// Direct 24 kHz Int16 mono -> Float32 mono conversion (zero AVAudioConverter/resampler latency).
+func floatBuf24k(_ d: Data, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+    let frames = d.count / 2
+    guard frames > 0, let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+          let dst = out.floatChannelData?[0] else { return nil }
+    out.frameLength = AVAudioFrameCount(frames)
+    d.withUnsafeBytes { raw in
+        let scale: Float = 1.0 / 32768.0
+        for i in 0..<frames {
+            let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))
+            dst[i] = Float(sample) * scale
+        }
+    }
+    return out
+}
 
 // The socket is our own RFC 6455 client on an NWConnection, not URLSessionWebSocketTask. Measured 2026-11-20: api.openai.com
 // upgrades over HTTP/1.1 only. Carried over HTTP/2 as an extended CONNECT (RFC 8441), the same request gets Cloudflare's
@@ -383,7 +398,7 @@ final class LiveVoice {
                         enum Dispatched { case event(LiveEvent), audio(Int, Bool, AVAudioPCMBuffer?) }
                         let batch: [Dispatched] = es.map { e in
                             if case .audio(let pcm) = e {
-                                return .audio(pcm.count, audible(pcm), Speech.shared.floatBuf24k(pcm, format: fmt))
+                                return .audio(pcm.count, audible(pcm), floatBuf24k(pcm, format: fmt))
                             }
                             return .event(e)
                         }

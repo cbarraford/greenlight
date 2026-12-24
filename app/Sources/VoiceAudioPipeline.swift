@@ -274,7 +274,7 @@ extension Voice {
         Speech.shared.q.async { [weak self] in  // serial: lines play in order
             guard let self, self.gen == g else { return }
             let raw = Speech.shared.data(t)
-            let out: AVAudioPCMBuffer? = raw.flatMap { Speech.shared.floatBuf24k($0, format: self.speechFormat) }
+            let out: AVAudioPCMBuffer? = raw.flatMap { floatBuf24k($0, format: self.speechFormat) }
             guard let out else {
                 let why = raw == nil ? Speech.shared.status : "Couldn't convert the voice's audio"
                 return DispatchQueue.main.async { [weak self] in
@@ -345,7 +345,7 @@ extension Voice {
     /// Live backend audio: GPT-Live's streams all the time, silence between turns; Gemini Live's only while it speaks.
     /// Play from the first loud piece until 0.8 s of quiet or (Gemini Live) the turn's end has played.
     func liveAudio(_ d: Data) {
-        liveAudioReady(byteCount: d.count, isAudible: audible(d), buf: Speech.shared.floatBuf24k(d, format: speechFormat))
+        liveAudioReady(byteCount: d.count, isAudible: audible(d), buf: floatBuf24k(d, format: speechFormat))
     }
 
     /// Pre-decoded Live audio path (audible RMS + 24 kHz Float32 conversion already completed off the main thread on `live.q`).

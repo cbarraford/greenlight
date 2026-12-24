@@ -53,6 +53,17 @@ func openAIKey() -> String? { settingsOpenAIKey() ?? openAIEnv.get() }
 func settingsOpenAIKey() -> String? { keychain("openai")?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
 /// Where openAIKey() finds its key, for Settings. Never waits: before the shell has answered, it says it's looking.
 func openAIKeySource() -> String { keySource(settingsOpenAIKey() != nil, openAIEnv) }
+/// The Gemini key: Settings' (Keychain) first, else GEMINI_API_KEY from the app's environment or the login shell's (EnvKey).
+/// It may wait on the shell: call it off the main thread.
+func geminiKey() -> String? { settingsGeminiKey() ?? geminiEnv.get() }
+func settingsGeminiKey() -> String? { keychain("gemini")?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+/// Where geminiKey() finds its key, for Settings. Never waits on the shell.
+func geminiKeySource() -> String { keySource(settingsGeminiKey() != nil, geminiEnv) }
+extension LiveAPI {
+    var env: EnvKey { kind == "gemini" ? geminiEnv : openAIEnv }  // the variable the key comes from without one in Settings
+    func key() -> String? { kind == "gemini" ? geminiKey() : openAIKey() }
+    var voice: String { ud.string(forKey: voiceKey).flatMap { voices.contains($0) ? $0 : nil } ?? defaultVoice }
+}
 /// Settings' line for a key: the Keychain's, else the environment's (once the shell has answered), else how to set one.
 func keySource(_ stored: Bool, _ e: EnvKey) -> String {
     if stored { return "Stored in your Keychain." }
