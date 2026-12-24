@@ -295,7 +295,7 @@ extension SettingsView {
                 }
             } }
             if Speech.shared.kind == "eleven" { dependent(off: false) {
-                row("ElevenLabs key", "Stored in your Keychain.") { Button("Set key…") { actions.askKey("elevenlabs", "ElevenLabs API key", "voice mode's speaking voice") } }
+                row("ElevenLabs key", keychain("elevenlabs")?.isEmpty == false ? "Stored in your Keychain." : "No key: set one here.") { Button("Set key…") { actions.askKey("elevenlabs", "ElevenLabs API key", "voice mode's speaking voice") } }
                 row("ElevenLabs voice ID", "From elevenlabs.io → Voices. Empty: Sarah.") {
                     TextField("EXAVITQu4vr4xnSDxMaL", text: Binding(get: { ud.string(forKey: "elevenVoice") ?? "" }, set: { ud.set($0.trimmingCharacters(in: .whitespaces), forKey: "elevenVoice"); Speech.shared.warm() })).frame(width: 216)
                 }

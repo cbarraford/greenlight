@@ -99,6 +99,11 @@ extension SettingsView {
         let past = k.n.map { n in "\(k.right ?? 0) of \(n) guesses matched your answer." }  // none checked yet: no hint, the section says it once
         return k.eligible ? past : "A human gate: Greenlight never answers this for you, nor preselects it."
     }
+    /// §10.4 Invalid: a caption under the field in status.crashed.fg, the words carrying it
+    private func fieldError(_ why: String) -> some View {
+        Text(why).font(ds(DS.TypeRole.caption)).foregroundColor(Color(DS.Palette.statusCrashedFg, dark: isDark))
+            .frame(width: 220, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+    }
     @ViewBuilder var autonomyPane: some View {
         note("Greenlight learns from past answers and asks when it’s unsure.")
         if let r = c.autonomy, let bars = r.writtenBar { fullSendBarBox(r, bars) }  // first, above The Desk: its (?) and rows are the form's first controls
@@ -110,10 +115,7 @@ extension SettingsView {
                         .accessibilityLabel("Round times")
                         .accessibilityValue(c.roundTimesError.map { "\(c.roundTimesDraft). Invalid: \($0)" } ?? c.roundTimesDraft)
                         .onSubmit(c.commitRoundTimes)
-                    if let err = c.roundTimesError {  // §10.4 Invalid: a caption under the field in status.crashed.fg, the words carrying it
-                        Text(err).font(ds(DS.TypeRole.caption)).foregroundColor(Color(DS.Palette.statusCrashedFg, dark: isDark))
-                            .frame(width: 220, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                    }
+                    if let err = c.roundTimesError { fieldError(err) }
                 }
             }
             row("Daily banner budget", "Banners allowed per day outside rounds before pings wait for the next round.") {
@@ -128,10 +130,14 @@ extension SettingsView {
                 }.labelsHidden().fixedSize()
             }
             row("Always interrupt", "Ping kinds exempt from the daily banner budget (comma-separated).") {
-                TextField("ci-outage, forge-outage, automation-failed", text: $c.alwaysInterruptDraft)
-                    .textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 220)
-                    .accessibilityLabel("Always interrupt kinds")
-                    .onSubmit(c.commitAlwaysInterrupt)
+                VStack(alignment: .leading, spacing: DS.Space.s4) {
+                    TextField("ci-outage, forge-outage, automation-failed", text: $c.alwaysInterruptDraft)
+                        .textFieldStyle(DSField(invalid: c.alwaysInterruptError != nil)).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 220)
+                        .accessibilityLabel("Always interrupt kinds")
+                        .accessibilityValue(c.alwaysInterruptError.map { "\(c.alwaysInterruptDraft). Invalid: \($0)" } ?? c.alwaysInterruptDraft)
+                        .onSubmit(c.commitAlwaysInterrupt)
+                    if let err = c.alwaysInterruptError { fieldError(err) }
+                }
             }
             row("Morning brief & handoff", "Post Chief's morning brief at the first day round and end-of-day handoff at the last, in Center's chat and as one notification.") {
                 Toggle("Morning brief & handoff", isOn: $c.briefsEnabled).labelsHidden().toggleStyle(.switch)
