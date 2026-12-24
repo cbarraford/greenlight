@@ -41,6 +41,7 @@ from harnesses.claude import (
 from harnesses.codex import (
     CODEX_HINT_RE as CODEX_HINT_RE,
     CODEX_QUESTION_RE as CODEX_QUESTION_RE,
+    CODEX_SETUP_TEXT as CODEX_SETUP_TEXT,
     CODEX_STATUS_RE as CODEX_STATUS_RE,
     CODEX_TIMER_RE as CODEX_TIMER_RE,
     CODEX_WAIT_RE as CODEX_WAIT_RE,
@@ -49,10 +50,12 @@ from harnesses.codex import (
     codex_footer as _codex_footer,
     codex_question_menu as _codex_question_menu,
     codex_scan as codex_scan,
+    codex_setup as codex_setup,
     codex_turns as _codex_turns,
     hook_menu as _hook_menu,
     join_codex_timer as _join_codex_timer,
 )
+from harnesses.generic import GEMINI_SETUP_TEXT as GEMINI_SETUP_TEXT, gemini_setup as gemini_setup
 from harnesses.screen_parse import (
     ANSI_RE as ANSI_RE,
     ANSWERED_RE as ANSWERED_RE,
@@ -233,12 +236,24 @@ def flags(args):
     return out
 
 
+SETUP_TEXTS = (SETUP_TEXT, CODEX_SETUP_TEXT, GEMINI_SETUP_TEXT)
+
+
+def first_run(lines):
+    """(agent, what to tell you) while an agent sits on its own first-run screen, its first message waiting behind it, else None."""
+    if claude_setup(lines):
+        return "claude", SETUP_TEXT
+    if codex_setup(lines):
+        return "codex", CODEX_SETUP_TEXT
+    return ("gemini", GEMINI_SETUP_TEXT) if gemini_setup(lines) else None
+
+
 def draft(lines, *, capture=None):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
     if q := agy_question(lines):
         return q["typed"]
-    if claude_setup(lines):
+    if first_run(lines):
         return ""  # its menu's highlighted row, not typed text
     box, open_ = [], False
     for i, x in enumerate(lines):
@@ -489,8 +504,8 @@ def prompt_ask(lines):
     {agent, kind, text (its question), cmd (the command it asks to run, when it shows one)}."""
     if q := agy_question(lines):
         return {"agent": "agy", "kind": "question", "text": clean_prompt_str(q["question"])[:200], "cmd": ""}
-    if claude_setup(lines):  # answered in the terminal, like a trust prompt: nothing may be typed into it from here
-        return {"agent": "claude", "kind": "trust", "text": SETUP_TEXT, "cmd": ""}
+    if setup := first_run(lines):  # answered in the terminal, like a trust prompt: nothing may be typed into it from here
+        return {"agent": setup[0], "kind": "trust", "text": setup[1], "cmd": ""}
     rows = _prompt_rows(lines)
     last = max((i for i, x in enumerate(rows) if OPTION_RE.match(x)), default=-1)
     last = max(last, _unnumbered_trust_last(rows))
