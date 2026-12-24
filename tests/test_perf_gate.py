@@ -43,6 +43,29 @@ def test_counts_do_not_depend_on_how_deep_the_temp_folder_is(tmp_path, monkeypat
     assert perf_gate.measure(args)["files"] == here["files"]
 
 
+def test_counts_do_not_depend_on_how_long_path_is(tmp_path, monkeypatch):
+    import os
+    args = perf_gate.CASES["one workspace's details"]
+    here = perf_gate.measure(args)
+    extra = [str(tmp_path / f"bin{i}") for i in range(25)]
+    monkeypatch.setenv("PATH", os.pathsep.join([*extra, os.environ.get("PATH", "")]))
+    assert perf_gate.measure(args)["files"] == here["files"]
+
+
+def test_measure_never_adds_trailing_colon_when_path_is_unset(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["PATH"] = kw["env"].get("PATH", "")
+        return subprocess.CompletedProcess(cmd, 0, '{"warm_counts": {"lines": 1}}', "")
+
+    monkeypatch.delenv("PATH", raising=False)
+    monkeypatch.setattr(perf_gate.shutil, "which", lambda name: "/usr/bin/tmux" if name == "tmux" else None)
+    monkeypatch.setattr(perf_gate.subprocess, "run", fake_run)
+    perf_gate.measure(("bench_panes.py",))
+    assert seen["PATH"] == "/usr/bin"
+
+
 def test_committed_baseline_covers_every_case():
     saved = json.loads(perf_gate.BASELINE.read_text())
     assert saved["cases"].keys() == perf_gate.CASES.keys()

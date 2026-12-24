@@ -363,18 +363,130 @@ def test_scrub_never_fails_a_launch(monkeypatch):
     REAL_SCRUB("/bin/tmux", "gl-none")
 
 
-@pytest.mark.parametrize(("sessions", "rc", "ends"), [("", 0, True), ("$1\n", 0, False), ("", 1, False)])
-def test_uninstall_ends_an_idle_server_and_never_one_with_terminals(monkeypatch, tmp_path, sessions, rc, ends):
+def _fake_launchctl(monkeypatch, *, print_res, bootout_res=None):
+    """Intercept only `launchctl` through `_run`, letting real `tmux` commands execute untouched."""
+    real_run = ts._run
     calls = []
+
+    def run(*a, **k):
+        if a and a[0] == "launchctl":
+            calls.append(a)
+            res = print_res if a[1] == "print" else bootout_res
+            if isinstance(res, Exception):
+                raise res
+            return res if res is not None else subprocess.CompletedProcess(a, 0, "", "")
+        return real_run(*a, **k)
+
+    monkeypatch.setattr(ts, "_run", run)
+    return calls
+
+
+def test_uninstall_real_tmux_idle_and_busy_and_pid_mismatch(monkeypatch, tmp_path):
+    """Exercise real `tmux -D` (idle and busy) with only `launchctl` faked, plus server-PID mismatch."""
+    tmux = shutil.which("tmux")
+    if not tmux:
+        pytest.skip("needs tmux")
+    sock = f"gl-uninst-{os.getpid()}"
+    srv = subprocess.Popen([tmux, "-L", sock, "-f", "/dev/null", "-D"])
+    try:
+        end = time.monotonic() + 5
+        while ts.server_pid(tmux, sock) != srv.pid and time.monotonic() < end:
+            time.sleep(0.05)
+        assert ts.server_pid(tmux, sock) == srv.pid
+
+        # 1) Mismatched server PID (another server owns the socket): fail closed, never bootout.
+        f = tmp_path / f"{ts.LABEL}.plist"
+        f.write_text("x")
+        calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 0, f"state = running\n\tpid = {srv.pid + 1}\n", ""))
+        said = ts.uninstall(tmp_path, socket=sock)
+        assert not f.exists() and not any("bootout" in c for c in calls) and "still run" in said
+
+        # 2) Busy real tmux server (one live session): remove plist, skip bootout, report manual command.
+        subprocess.run([tmux, "-L", sock, "new-session", "-d", "-s", "agent"], check=True, timeout=10)
+        f.write_text("x")
+        calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 0, f"state = running\n\tpid = {srv.pid}\n", ""))
+        said = ts.uninstall(tmp_path, socket=sock)
+        assert not f.exists() and not any("bootout" in c for c in calls) and "still run" in said and "launchctl bootout" in said
+
+        # 3) Idle real tmux -D server (session killed, server stays alive): bootout runs and reports removed.
+        subprocess.run([tmux, "-L", sock, "kill-session", "-t", "agent"], check=True, timeout=10)
+        f.write_text("x")
+        calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 0, f"state = running\n\tpid = {srv.pid}\n", ""))
+        said = ts.uninstall(tmp_path, socket=sock)
+        assert not f.exists() and any("bootout" in c for c in calls) and said == f"{ts.LABEL} launch agent removed"
+    finally:
+        srv.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            srv.wait(timeout=5)
+        if srv.poll() is None:
+            srv.kill()
+
+
+@pytest.mark.parametrize("print_res", [
+    subprocess.TimeoutExpired("launchctl", 10),
+    OSError("transient"),
+    subprocess.CompletedProcess([], 5, "", "input/output error"),
+])
+def test_uninstall_fails_closed_when_launchctl_print_fails(monkeypatch, tmp_path, print_res):
     f = tmp_path / f"{ts.LABEL}.plist"
     f.write_text("x")
-    monkeypatch.setattr(ts, "launchd_pid", lambda: 42)
-    monkeypatch.setattr(ts, "_run", lambda *a, **k: calls.append(a) or subprocess.CompletedProcess(a, rc, sessions, ""))
-    said = ts.uninstall(tmp_path)
-    assert not f.exists() and any("bootout" in c for c in calls) is ends and ("still run" in said) is not ends
+    calls = _fake_launchctl(monkeypatch, print_res=print_res)
+    said = ts.uninstall(tmp_path, socket="gl-unused")
+    assert not f.exists() and not any("bootout" in c for c in calls) and "could not check" in said and "launchctl bootout" in said
 
 
-def test_uninstall_with_nothing_installed_says_nothing(monkeypatch, tmp_path):
-    monkeypatch.setattr(ts, "launchd_pid", lambda: None)
-    monkeypatch.setattr(ts, "_run", lambda *a, **k: pytest.fail("ran something"))
-    assert ts.uninstall(tmp_path) == ""
+@pytest.mark.parametrize("tmux_err", [
+    subprocess.CompletedProcess([], 1, "", "error"),
+    subprocess.TimeoutExpired("tmux", 5),
+    OSError("no tmux"),
+])
+def test_uninstall_fails_closed_when_tmux_list_sessions_fails(monkeypatch, tmp_path, tmux_err):
+    f = tmp_path / f"{ts.LABEL}.plist"
+    f.write_text("x")
+    calls = []
+
+    def run(*a, **k):
+        calls.append(a)
+        if a[0] == "launchctl" and a[1] == "print":
+            return subprocess.CompletedProcess(a, 0, "state = running\n\tpid = 42\n", "")
+        if "display" in a:
+            return subprocess.CompletedProcess(a, 0, "42\n", "")
+        if isinstance(tmux_err, Exception):
+            raise tmux_err
+        return tmux_err
+
+    monkeypatch.setattr(ts, "_run", run)
+    said = ts.uninstall(tmp_path, socket="gl-unused")
+    assert not f.exists() and not any("bootout" in c for c in calls) and "still run" in said
+
+
+def test_uninstall_handles_stopped_loaded_stale_plist_nothing_and_bootout_outcomes(monkeypatch, tmp_path):
+    # 1) Nothing installed (not loaded, no plist): says nothing, no bootout.
+    calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 113, "", "Could not find service"))
+    assert ts.uninstall(tmp_path, socket="gl-unused") == ""
+    assert [c[1] for c in calls] == ["print"]
+
+    # 2) Stale plist only (not loaded): removes plist, skips bootout.
+    f = tmp_path / f"{ts.LABEL}.plist"
+    f.write_text("x")
+    calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 113, "", "Could not find service"))
+    assert ts.uninstall(tmp_path, socket="gl-unused") == f"{ts.LABEL} launch agent removed"
+    assert not f.exists() and [c[1] for c in calls] == ["print"]
+
+    # 3) Loaded-but-stopped job after plist already removed (follow-up uninstall once terminals exited): boots out.
+    calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 0, "state = not running\n", ""))
+    assert ts.uninstall(tmp_path, socket="gl-unused") == f"{ts.LABEL} launch agent removed"
+    assert [c[1] for c in calls] == ["print", "bootout"]
+
+    # 4) Bootout raced with exit (rc 3 or 113): still counts as removed.
+    for rc in (3, 113):
+        calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 0, "state = not running\n", ""),
+                                bootout_res=subprocess.CompletedProcess([], rc, "", ""))
+        assert ts.uninstall(tmp_path, socket="gl-unused") == f"{ts.LABEL} launch agent removed"
+
+    # 5) Bootout genuinely fails (error rc or TimeoutExpired/OSError): reports incomplete cleanup + manual command.
+    for err in (subprocess.CompletedProcess([], 5, "", "EIO"), subprocess.TimeoutExpired("launchctl", 10), OSError("fail")):
+        calls = _fake_launchctl(monkeypatch, print_res=subprocess.CompletedProcess([], 0, "state = not running\n", ""),
+                                bootout_res=err)
+        said = ts.uninstall(tmp_path, socket="gl-unused")
+        assert "could not be unloaded" in said and "launchctl bootout" in said
