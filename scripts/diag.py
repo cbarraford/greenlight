@@ -1451,6 +1451,26 @@ def _maybe_run_other(raw_args):
     return True
 
 
+BAD_LEAK_RE = "a line in ~/.greenlight/leak.re isn't a valid pattern, so nothing was exported: fix that line and try again"
+
+
+def _bundle_command(a):
+    try:
+        bd = bundle(since(a.since))
+    except re.error:
+        sys.exit(f"diag: {BAD_LEAK_RE}")
+    if a.out == "-":
+        print(json.dumps(bd, indent=1))
+        return
+    out = a.out and Path(a.out).expanduser()
+    if out and out.is_dir():
+        out /= time.strftime("bundle-%Y%m%d-%H%M%S.json")
+    try:
+        print(save(bd, out))
+    except OSError as e:
+        sys.exit(f"diag: can't write the bundle to {out or home() / 'diag'}: {e.strerror or type(e).__name__}")
+
+
 def main(argv=None):
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if _maybe_run_other(raw_args):
@@ -1502,13 +1522,7 @@ def main(argv=None):
         print(json.dumps(d, indent=1))
         sys.exit(0 if d["ok"] else 1)
     elif a.cmd == "bundle":
-        bd = bundle(since(a.since))
-        if a.out == "-":
-            print(json.dumps(bd, indent=1))
-        elif a.out:
-            print(save(bd, a.out))
-        else:
-            print(save(bd))
+        _bundle_command(a)
     elif a.cmd == "attach":
         attach(a.token, a.name, a.size, sys.stdin.buffer)
     elif a.cmd == "report":
@@ -1520,6 +1534,8 @@ def main(argv=None):
                 res = report(a.title, text, execute=a.execute)
         except OSError as e:
             res = {"ok": False, "reason": f"can't read the description: {e.strerror or type(e).__name__}"}
+        except re.error:
+            res = {"ok": False, "reason": BAD_LEAK_RE}
         except ImportError:  # failed closed: say why, as JSON, so the app can show it
             res = {"ok": False, "reason": "the privacy check (audit.py) couldn't load, so nothing was exported"}
         except SystemExit as e:

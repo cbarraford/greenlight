@@ -404,7 +404,10 @@ def adopt(wait: float = 120.0) -> dict[str, Any]:
 
 
 def _git(src: Path, *args: str, out: bool = True) -> str:
-    p = subprocess.run(["git", "-C", str(src), *args], capture_output=True, text=True, timeout=120)
+    try:
+        p = subprocess.run(["git", "-C", str(src), *args], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise UpdateError("git", f"git {args[0]} took over 2 minutes: check the network, or git {args[0]} by hand in {src}") from None
     if p.returncode:
         raise UpdateError("git", p.stderr.strip()[-200:])
     return p.stdout.strip() if out else ""
