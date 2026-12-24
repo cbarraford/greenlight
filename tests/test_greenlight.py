@@ -323,7 +323,7 @@ with _cl.redirect_stdout(_out), _cl.redirect_stderr(_io.StringIO()):
     code, snapshot = precheck("ci", scan=RuntimeError('glab api projects/acme%2Fx/merge_requests: ERROR\n  Oauth2: "invalid_grant" "grant expired"'))
 assert (code, snapshot) == (2, "old")
 assert _out.getvalue().strip().splitlines()[-1] == \
-    'scan failed (GitLab login expired; run glab auth login --hostname gitlab.com, then ↻): Oauth2: "invalid_grant" "grant expired"', _out.getvalue()
+    'scan failed (GitLab sign-in needed; run glab auth login --hostname gitlab.com, then ↻): Oauth2: "invalid_grant" "grant expired"', _out.getvalue()
 assert json.loads((greenlight.STATE / "scan_error.json").read_text())["class"] == "auth"
 assert precheck("ci")[0] == 1 and not (greenlight.STATE / "scan_error.json").exists(), "a good precheck scan clears the error"
 with _cl.redirect_stdout(_out), _cl.redirect_stderr(_io.StringIO()):
@@ -331,7 +331,7 @@ with _cl.redirect_stdout(_out), _cl.redirect_stderr(_io.StringIO()):
 assert _out.getvalue().strip().splitlines()[-1] == "scan failed (crashed): 'rows'"
 _gl_err = RuntimeError("glab api projects/acme%2Fsecret/merge_requests: ERROR: Oauth2: invalid_grant")
 _gl_err._gl_tool, _gl_err._gl_class = "glab", "auth"  # as run() raises it: the argv before ": " stays out of the line
-assert greenlight.scan_cause(_gl_err, {"msg": "GitLab login expired"}) == "scan failed (GitLab login expired): ERROR: Oauth2: invalid_grant"
+assert greenlight.scan_cause(_gl_err, {"msg": "GitLab sign-in needed"}) == "scan failed (GitLab sign-in needed): ERROR: Oauth2: invalid_grant"
 (greenlight.STATE / "scan_error.json").unlink()
 # a scan that dies says why in scan_error.json (the dashboard footer shows it): tool, class and fix only, never the argv; a good scan clears it
 def scan_dies(exc):
@@ -342,7 +342,7 @@ def scan_dies(exc):
             pass
     return json.loads((greenlight.STATE / "scan_error.json").read_text())
 e = scan_dies(RuntimeError('glab api projects/acme%2Fsecret/merge_requests?state=opened: ERROR\n  Oauth2: "invalid_grant" "The provided authorization grant is invalid, expired"'))
-assert (e["msg"], e["class"], e["fix"]) == ("GitLab login expired", "auth", "run glab auth login --hostname gitlab.com, then ↻") and "secret" not in json.dumps(e)
+assert (e["msg"], e["class"], e["fix"]) == ("GitLab sign-in needed", "auth", "run glab auth login --hostname gitlab.com, then ↻") and "secret" not in json.dumps(e)
 # run() attaches _gl_tool + _gl_class directly on RuntimeError, so argv containing ": " or "login" (GraphQL queries) never misclassifies
 with mock.patch.object(greenlight.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502 Bad Gateway")):
     try:

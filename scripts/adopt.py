@@ -623,7 +623,7 @@ def main():
     try:
         p = plan(cap=a.cap)
     except Exception as e:
-        print(f"adopt plan failed: {e}", file=sys.stderr)
+        print(greenlight.scan_cause(e, greenlight.scan_failure(e), "adopt plan failed"), file=sys.stderr)  # {e} has argv
         sys.exit(1 if a.cmd == "precheck" else 2)
     finally:
         _SAVE_SCAN = prev_save

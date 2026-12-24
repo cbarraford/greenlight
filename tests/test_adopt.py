@@ -735,3 +735,15 @@ def test_current_rows_grace_window_and_apply_scan_reuse(gl_home, monkeypatch):
     monkeypatch.setattr(greenlight, "note", lambda *_a: None)
     adopt.apply(plan_create)
     assert not (gl_home / "scan.done").exists(), "creating a workspace invalidates scan.done"
+
+
+def test_signed_out_says_how_to_sign_in_without_the_query(monkeypatch, capsys):
+    import sys
+    e = greenlight._cmd_error("gh api graphql -f query=query($o:String!){repository}: To get started with GitHub CLI, please run:  gh auth login",
+                              tool="gh", msg_class="auth", rc=4)
+    monkeypatch.setattr(adopt, "plan", mock.Mock(side_effect=e))
+    monkeypatch.setattr(sys, "argv", ["adopt.py", "scan"])
+    with pytest.raises(SystemExit) as x:
+        adopt.main()
+    err = capsys.readouterr().err
+    assert x.value.code == 2 and "GitHub sign-in needed; run gh auth login" in err and "graphql" not in err, err

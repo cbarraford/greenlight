@@ -4400,13 +4400,30 @@ def flag_value(argv, name):
     return _orch_ctx.flag_value(argv, name)
 
 
+def scanned():
+    """last.json for `plan`, with a note on stderr when a newer scan failed; with no scan yet, why, and exit."""
+    from dash_rpc.snapshot import scan_error  # noqa: PLC0415
+    try:
+        res = json.loads((greenlight.STATE / "last.json").read_text())
+    except FileNotFoundError:
+        res = None
+    err = scan_error((res or {}).get("ts"), (res or {}).get("started"))
+    why = f"the last scan failed: {err['msg']}{'; ' + err['fix'] if err['fix'] else ''}" if err else ""
+    if res is None:
+        sys.exit(f"no scan yet: {why or 'run greenlight.py scan first'}")
+    if why:
+        print(why, file=sys.stderr)
+    return res
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
     if cmd == "plan":
         workspace = flag_value(sys.argv, "--workspace")
         if workspace == "":
             sys.exit("usage: orchestrate.py plan [--json] [--workspace <path>]")
-        peers = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
+        res = scanned()
+        peers = res["rows"]
         if workspace:
             keyed(peers, migrate=False)
         rows = target_rows(peers, workspace)

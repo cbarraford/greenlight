@@ -4552,7 +4552,7 @@ def note(name, text):
 
 SCAN_TOOLS = {"glab": "GitLab", "gh": "GitHub", "wt": "Worktrunk", "orca": "Orca", "orca-ide": "Orca",
               "tmux": "tmux", "cmux": "cmux", "herdr": "herdr", "t3": "t3"}
-SCAN_WHY = {"auth": "login expired", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
+SCAN_WHY = {"auth": "sign-in needed", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
             "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
             "transient": "server error", "permission": "permission denied"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
@@ -4576,20 +4576,8 @@ def _scan_error_newer(f, started_ns):
     return isinstance(pst, (int, float)) and not isinstance(pst, bool) and pst > started_ns / 1_000_000_000
 
 
-def scan_failed(e, started_ns=None):
-    """Why the last scan died, for the dashboard footer (scan_error.json); a newer scan that finishes removes it.
-    Only the tool, the error's class and the fix go in it: the message has argv (project paths)."""
-    f = STATE / "scan_error.json"
-    st_ns = started_ns if started_ns is not None else time.time_ns()
-    if e is None:
-        with contextlib.suppress(OSError):
-            _ensure_state_dir()
-            with (STATE / "scan_error.lock").open("a+") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                if started_ns is not None and _scan_error_newer(f, st_ns):
-                    return
-                f.unlink(missing_ok=True)
-        return
+def scan_failure(e):
+    """A failure as scan_error.json holds it: {class, tool, msg, fix}, never the message (it has argv: project paths)."""
     if isinstance(e, subprocess.TimeoutExpired):
         cmd0 = getattr(e, "_gl_tool", None) or (e.cmd[0] if isinstance(e.cmd, (list, tuple)) and e.cmd else str(e.cmd or "").split(" ", 1)[0])
         cand = str(cmd0).rsplit("/", 1)[-1]
@@ -4612,9 +4600,25 @@ def scan_failed(e, started_ns=None):
         fix = "check Orca is running, then ↻"
     else:
         fix = SCAN_FIX_CLASS.get(cls, "")
-    out = {"ts": int(time.time()), "started": st_ns // 1_000_000_000, "started_ns": st_ns, "class": cls, "tool": tool,
-           "msg": f"{SCAN_TOOLS[tool]} {why}" if tool else why if why != "failed" else "crashed",
-           "fix": fix}
+    msg = f"{SCAN_TOOLS[tool]} {why}" if tool else why if why != "failed" else "crashed"
+    return {"class": cls, "tool": tool, "msg": msg, "fix": fix}
+
+
+def scan_failed(e, started_ns=None):
+    """Why the last scan died, for the dashboard footer (scan_error.json); a newer scan that finishes removes it.
+    Only the tool, the error's class and the fix go in it: the message has argv (project paths)."""
+    f = STATE / "scan_error.json"
+    st_ns = started_ns if started_ns is not None else time.time_ns()
+    if e is None:
+        with contextlib.suppress(OSError):
+            _ensure_state_dir()
+            with (STATE / "scan_error.lock").open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if started_ns is not None and _scan_error_newer(f, st_ns):
+                    return
+                f.unlink(missing_ok=True)
+        return
+    out = {"ts": int(time.time()), "started": st_ns // 1_000_000_000, "started_ns": st_ns, **scan_failure(e)}
     with contextlib.suppress(OSError):  # the traceback still reaches stderr
         _ensure_state_dir()
         with (STATE / "scan_error.lock").open("a+") as lock:
@@ -4627,14 +4631,14 @@ def scan_failed(e, started_ns=None):
     return out
 
 
-def scan_cause(e, info):
+def scan_cause(e, info, what="scan failed"):
     """One line for a precheck whose scan died: scan_failed()'s summary and fix, then the error's last line
     (without run()'s argv prefix: it has project paths, and it pushed the summary out of auto.py's 200 chars)."""
     text = str(e).partition(": ")[2] if getattr(e, "_gl_tool", None) is not None else str(e)
     tail = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()), type(e).__name__)
     head = (info or {}).get("msg") or "crashed"
     fix = (info or {}).get("fix")
-    return f"scan failed ({head}{f'; {fix}' if fix else ''}): {tail[:200]}"
+    return f"{what} ({head}{f'; {fix}' if fix else ''}): {tail[:200]}"
 
 
 def scan_cli(cmd, workspace=None, reuse=True):
@@ -4796,7 +4800,7 @@ def precheck_cli(res):
         import adopt
         n += len(adopt.plan(res["rows"], res.get("ts"))["create"])
     except Exception as e:
-        print(f"adopt plan failed: {e}", file=sys.stderr)
+        print(scan_cause(e, scan_failure(e), "adopt plan failed"), file=sys.stderr)
     if not n and keep(res):  # no run follows its scan, so this is the freshest snapshot the dashboard will get
         _mark_scan_done(res)
     suffix = f" ({held} held awaiting user)" if held else ""
