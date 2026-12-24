@@ -802,9 +802,12 @@ final class Core: ObservableObject {
     @Published var barHelpOpen = false  // Settings › Autonomy › Full send answers: the (?) popover
     @Published var barDraftRepo = ""    // ...its add row's scope: "" all repos / all questions
     @Published var barDraftKind = ""
+    private var autonomyReads = 0
     func loadAutonomy() {
+        autonomyReads &+= 1
+        let read = autonomyReads
         executor.run("\(py)/autonomy.py settings --json") { [weak self] result in
-            guard let self else { return }
+            guard let self, read == self.autonomyReads else { return }  // a newer read is out: this reply may predate the last save
             if result.succeeded, let r = result.decode(AutonomyReport.self) {
                 self.autonomy = r; self.autonomyNote = ""
                 let key = self.roundTimesSyncKey()

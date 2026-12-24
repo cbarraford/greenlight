@@ -210,6 +210,20 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           mainC.autonomy?.gate == 0.4 && mainC.questions.first?.auto == nil
           && mainC.questions.first?.answer?.hasPrefix("Reconsidering:") == true
           && gateHeld == true && gateAllowed == true && gateDelivery == "desk")
+    // Two saves in a row read the settings twice: the first read's reply lands after the second's, then again as a failure
+    var lateOK = [Bool]()
+    for lateRC in [0, 1] {
+        var reads = 0
+        responder = { r, _, _ in
+            guard r.contains("autonomy.py settings") else { return ([], 0) }
+            reads += 1
+            if reads == 1 { mainC.loadAutonomy(); return ([autJSON], Int32(lateRC)) }
+            return ([autJSON.replacingOccurrences(of: "\"gate\":0.4", with: "\"gate\":0.7")], 0)
+        }
+        mainC.loadAutonomy()
+        lateOK.append(reads == 2 && mainC.autonomy?.gate == 0.7 && mainC.autonomyNote.isEmpty)
+    }
+    check("core: a late reply to an older autonomy read changes nothing", lateOK == [true, true])
     var qOther = qAuto; qOther.id = UUID(); qOther.auto = "aud-2"; qOther.host = isLocalHost(host) ? "other-host" : "local"
     mainC.questions = [qOther]
     let undoFrom = sshLog.count
