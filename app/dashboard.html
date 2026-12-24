@@ -4625,7 +4625,7 @@ function fsGroup(g, prevSec){  // one stage's rows. One lifecycle among them: it
   const steps = arr(xs[0].steps), at = steps.map(() => 0), shut = ui.fsFold.has(g.key), id = cssId(g.key), c = xs.length;
   if (one) for (const p of xs) { const q = fsCur(p); if (!q.done && !q.off && n) at[q.cur]++ }  // a dot off the lifecycle is a guess: it counts nowhere
   const cls = "fssec" + (n ? "" : " fs0") + (one && n ? " mx" : "") + (shut ? " shut" : "");
-  const ghSig = JSON.stringify([g.key, g.title, shut, one, n, steps.join(" "), at.join(","), c]);
+  const ghSig = JSON.stringify([g.key, g.title, shut, one, n, steps.join(" "), at.join(","), c, onGithub(xs)]);
   const makeGh = () => h("div", {class: "fsgh"}, h("h3", {}, h("button", {type: "button", id: "fsgt-" + id, class: "fsgt", "aria-expanded": String(!shut), "aria-controls": "fsgb-" + id,
       title: `${shut ? "Show" : "Hide"} ${g.title}`, onclick: () => fsFold(g.key)},
     icon(shut ? "chevron-right" : "chevron-down", 14), h("b", {}, g.title), h("span", {class: "fsgc" + (g.key === "needs" ? " asks" : ""), title: `${c} workspace${c === 1 ? "" : "s"}`}, String(c)))),
@@ -4633,6 +4633,7 @@ function fsGroup(g, prevSec){  // one stage's rows. One lifecycle among them: it
     shut ? null : h("span", {class: "fsghn", "aria-hidden": "true"}, "Now"));
   if (prevSec && prevSec._fsGroupKey === g.key) {
     if (prevSec.className !== cls) prevSec.className = cls;
+    prevSec.setAttribute("aria-label", g.title);  // the forge's word can change under it
     prevSec.style.setProperty("--fsn", String(n));
     const oldGh = prevSec.querySelector(":scope > .fsgh");
     if (!oldGh || prevSec._fsGhSig !== ghSig) {
@@ -4827,8 +4828,8 @@ function fsUsual(all, now){  // step → its median time across every workspace 
   }));
 }
 function fsBefore(a, b, steps){ const o = steps.includes(a) && steps.includes(b) ? steps : FS_CANON; return o.includes(a) && o.includes(b) && o.indexOf(a) < o.indexOf(b) }  // step a comes before b in this lifecycle
-function fsOff(acts, sp, usual, steps = [], done = false){  // what's off, worst first: [{rank, lane, at, title, ev, act, es}]. Pure, so tests can replay a log. steps: its lifecycle, in order
-  const out = [], name = fsStepName;
+function fsOff(acts, sp, usual, steps = [], done = false, p = null){  // what's off, worst first: [{rank, lane, at, title, ev, act, es}]. Pure, so tests can replay a log. steps: its lifecycle, in order; p: whose log it is, for its forge's words
+  const out = [], name = k => fsStepName(k, p);
   for (const r of sp.runs) {  // 1. sent a different agent than the out-of-tokens handoff routed
     const m = FS_OOT.exec(String(r.e.detail || ""));
     const from = r.e.handoff_from || m?.[1], to = r.e.routed || m?.[2];
@@ -5199,7 +5200,7 @@ document.addEventListener("pointerdown", e => {
 const fsRunAt = (sp, s) => sp.runs.find(r => r.t0 <= s.at + 1 && r.t1 > s.at);  // the launch a working spell belongs to
 function fsSwimData(p, acts, all){
   const b = fsRangeBounds(p, acts, Date.now() / 1000), now = b.r1;
-  const sp = fsSpans(acts, now), usual = fsUsual(all, now), offs = fsOff(acts, sp, usual, arr(p.steps), p.state === "done" || fsAsks(p));
+  const sp = fsSpans(acts, now), usual = fsUsual(all, now), offs = fsOff(acts, sp, usual, arr(p.steps), p.state === "done" || fsAsks(p), p);
   // Keep older bars before observation began. Inside it a pause for input splits an agent's run into working spells.
   const timing = fsTiming(p, now), spans = timing?.spans || [], first = spans[0]?.t0 ?? Infinity;
   const earlier = bars => bars.filter(s => s.t0 < first).map(s => s.t1 > first ? {...s, t1: first, whole: s} : s);
@@ -5439,7 +5440,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const now = Date.now() / 1000, usual = fsUsual(all, now), win = FS_FWIN.find(w => w[0] === ui.fsFWin) || FS_FWIN[1], w0 = now - win[1];
   const pos = t => Math.max(0, Math.min(100, (t - w0) / (now - w0) * 100)), box = (a, b) => `left:${pos(a)}%;width:${pos(b) - pos(a)}%`;
   const rows = all.map(p => { const acts = fsAsc(arr(p.activity).filter(e => e && typeof e === "object")), sp = fsSpans(acts, now);
-    return {p, acts, sp, wait: fsAsks(p) ? fsAskSecs(p, sp, acts, now) : null, offs: fsOff(acts, sp, usual, arr(p.steps), p.state === "done" || fsAsks(p)).filter(o => o.at >= w0)} });
+    return {p, acts, sp, wait: fsAsks(p) ? fsAskSecs(p, sp, acts, now) : null, offs: fsOff(acts, sp, usual, arr(p.steps), p.state === "done" || fsAsks(p), p).filter(o => o.at >= w0)} });
   const grp = r => fsAsks(r.p) ? 0 : r.p.state === "done" ? 3 : r.offs.length ? 1 : 2;
   rows.sort((a, b) => grp(a) - grp(b) || fsRank(a.p) - fsRank(b.p) || (grp(a) === 0 ? (b.wait ?? -1) - (a.wait ?? -1) : 0));  // stable: asks before crashes, longest-waiting first in Needs you, then snapshot order
   const offs = rows.flatMap(r => r.offs.map(o => ({o, r}))).sort((a, b) => a.o.rank - b.o.rank || b.o.at - a.o.at), pin = new Map(offs.map((x, i) => [x.o, i + 1]));
@@ -5528,13 +5529,13 @@ function fsPanelSig(all){
     return JSON.stringify(["fleet", min, !!ui.fsLogOpen, ui.fsFWin || "", searching(), !!ui.answering, ui.snap?.max_concurrent_agents ?? null,
       all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0,
         x.agent?.state || "", x.agent?.type || "", x.agent?.since || 0, x.agent?.run_since || 0, x.agent?.idle_h ?? null,
-        x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "",
+        x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "", onGithub(x),
         arr(x.steps), arr(x.activity)])]);
   }
   const askSt = ui.ask[p.name], pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
   const wpCopied = ui.copiedSid && ui.copiedSid.key === `wp:${p.name}` ? [ui.copiedSid.text, ui.copiedSid.kind] : null;
   return JSON.stringify(["ws", min, !!ui.fsLogOpen, fsId(p), p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
-    fsWhere(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? agentAsk(p) : "",
+    fsWhere(p), onGithub(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? agentAsk(p) : "",
     !!ui.answering, !!ui.afull, ui.fsFilter, ui.fsWin || "", ui.fsRanges[fsId(p)] || null, ui.fsCardWin || null, wpCopied,
     askSt ? [!!askSt.loading, !!askSt.suggesting, !!askSt.sending, !!askSt.sent, !!askSt.failed, askSt.err || "", askSt.draft || "", askSt.resp || null, askSt.chat || null, askSt.b || null] : null,
     pa ? [!!pa.sending, pa.draft || ""] : null,
@@ -5661,7 +5662,7 @@ function goalSets(ps){  // rows that are one goal: the same campaign, the same M
 function goalOff(live, usual, now){  // what's off right now, in plain words, or null. Center's log has the evidence
   if (live.some(p => p.state === "crashed")) return "Its agent stopped unexpectedly";
   for (const p of live.filter(isFS)) {
-    const o = fsOff(arr(p.activity), fsSpans(fsAsc(arr(p.activity)), now), usual, arr(p.steps), fsAsks(p)).find(o => o.rank === 3 ? o.span?.open : o.rank < 3 && num(o.at) >= now - 21600);
+    const o = fsOff(arr(p.activity), fsSpans(fsAsc(arr(p.activity)), now), usual, arr(p.steps), fsAsks(p), p).find(o => o.rank === 3 ? o.span?.open : o.rank < 3 && num(o.at) >= now - 21600);
     if (o) return o.rank === 1 ? "A different agent than planned was sent" : o.rank === 2 ? "It keeps going back to an earlier step" : "This is taking much longer than usual";
   }
   return null;
@@ -5788,9 +5789,10 @@ function renderLoft(main, keep){  // returns where to leave the scroll
   if (searching()) SEARCH.top = rows[0]?.id || null;
   const n = asks.length, driven = goals.filter(g => g.chief.length).length, calls = loftCalls(all), shipped = loftShipped(ps), rest = [quiet && `${quiet} quiet goal${quiet > 1 ? "s" : ""} of yours`, reviews && !searching() && `${reviews} review${reviews > 1 ? "s" : ""}`].filter(Boolean);
   const count = (k, one, many) => { const c = goals.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
+  const {empty, part, bad, say} = boardGap(), noGoals = empty || part && !goals.length;  // no board to judge by: say that, never "Nothing needs you"
   const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
-    || count("needs", "goal needs you", "goals need you") || (more ? "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
-  const goalOf = it => goals.find(g => g.items.includes(it)), {lost, died, first} = boardGap(), gap = lost || died;  // no board to judge by: say that, never "Nothing needs you"
+    || count("needs", "goal needs you", "goals need you") || part || (more ? "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
+  const goalOf = it => goals.find(g => g.items.includes(it));
   const row = g => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openGoal(g.id) }},
     h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "lftname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "lftsay"}, g.say)),
     h("td", {}, goalPill(g.kind)), h("td", {class: "lftc-done"}, goalBar(g)), h("td", {class: "lftc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "lftc-at"}, g.at ? ago(Math.max(0, Date.now() / 1000 - g.at) / 3600) : ""));
@@ -5798,15 +5800,14 @@ function renderLoft(main, keep){  // returns where to leave the scroll
     const newBtn = () => h("button", {type: "button", id: "lft-first", class: "btn", onclick: newGoal}, "New goal…");
     const [ic, h2, body, btn] = searching()
       ? ["search", "No goals match", "Center's search looks through every workspace.", h("button", {type: "button", id: "lft-center", class: "btn", onclick: () => toView("overview")}, "Search in Center")]
-      : gap ? ["bolt", "No goals to show", short(gap, 300), null]
-      : first ? ["bolt", "Your goals appear here", "The first scan takes about a minute.", newBtn()]
+      : noGoals ? (bad ? ["bolt", "No goals to show", say, null] : ["bolt", "Your goals appear here", say, newBtn()])
       : goals.length ? ["bolt", "Nothing is moving", "Hand one of your quiet goals to Chief from Center.", null]
       : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", newBtn()];
     return h("div", {class: "lftnone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
   };
   main.append(h("div", {class: "lft"},
-    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, lost ? GAP_SAY.lost : died ? GAP_SAY.died : first ? GAP_SAY.first : head),
-      gap || first ? null : h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), loftConf()),
+    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, empty || head),
+      noGoals ? null : h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), loftConf()),
     n && !searching() ? h("div", {class: "lftcards"}, asks.slice(0, 2).map((it, i) => loftDecision(it, goalOf(it), !i))) : null,
     n > 2 && !searching() ? h("button", {type: "button", id: "lft-queue", class: "btn quiet sm lftall", onclick: () => window.mc.queue(true)}, `${n - 2} more waiting…`) : null,
     rows.length ? h("table", {class: "lftt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "lftc-done"}, "Done"), h("th", {scope: "col", class: "lftc-by"}, "Driven by"), h("th", {scope: "col", class: "lftc-at"}, "Moved"))),
@@ -7733,11 +7734,13 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out); flushDashSave() });
-const GAP_SAY = {lost: "Couldn’t load your workspaces", died: "Couldn’t check your workspaces", first: "Looking for your workspaces"};
-const boardGap = () => { const none = !ui.snap.pucks.length, err = ui.snap.scan_error, lost = none && err?.why || "";  // an empty board that isn't an answer yet
-  return {lost,  // the selected host never sent its board: the Mac's empty one isn't the whole story
-    died: none && !lost && err ? `The last scan failed: ${err.msg || "unknown error"}${err.fix ? ` · ${err.fix}` : ""}` : "",  // the newest scan failed: there may be workspaces it never got to
-    first: none && !ui.snap.scanned && !err} };  // a new install: "none" isn't known until its first scan ends
+const boardGap = () => {  // the board isn't the whole answer yet: {empty | part: the heading that says so, say: why, bad: it failed}
+  const none = !ui.snap.pucks.length, err = ui.snap.scan_error, hs = arr(ui.snap.halves), silent = hs.length > 0 && hs.every(x => x.host === "local");  // the merge has only the Mac's half: the host has yet to send its board
+  const partial = silent || (hs.length ? hs.some(x => !x.scanned) : !ui.snap.scanned);  // "none" isn't known until every machine's first scan ends, and the merged time is the newest one's
+  return {bad: !!err, lost: none && !!err?.why,  // lost: the selected host never sent its board, so the Mac's empty one isn't the whole story
+    say: err ? short(err.why || `The last scan failed: ${err.msg || "unknown error"}${err.fix ? ` · ${err.fix}` : ""}`, 300) : silent ? "A host has yet to answer." : "The first scan takes about a minute.",
+    empty: !none ? "" : err ? (err.why ? "Couldn’t load your workspaces" : "Couldn’t check your workspaces") : partial ? "Looking for your workspaces" : "",
+    part: none || !partial ? "" : err ? "Couldn’t load all your workspaces" : "Looking for the rest of your workspaces"} };
 function renderNone(main){  // no workspaces at all: Chief starts one; all hidden by the project or parked filter: clear them
   const none = !ui.snap.pucks.length, busy = !none && ui.snap.pucks.some(p => p.name in ui.acting && inView(p));
   main.classList.add("ov");
@@ -7747,12 +7750,12 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
     h("button", {class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
-  const {lost, died, first} = boardGap();
+  const {empty, lost, bad, say} = boardGap();
   const left = none && !lost && ui.snap.scanned ? arr(ui.snap.trees).filter(t => t.noforge).length : 0;  // no remote and no goal: the scan skips these
   main.append(h("div", {class:"empty"},
     icon("hex", 56, "ehx"),
-    h("h2", {class:"eh"}, lost ? GAP_SAY.lost : died ? GAP_SAY.died : first ? GAP_SAY.first : none ? "No workspaces yet" : "No workspaces in this view"),
-    lost ? h("p", {class:"ep"}, short(lost, 300)) : died ? h("p", {class:"ep"}, died) : first ? h("p", {class:"ep"}, "The first scan takes about a minute. Workspaces it finds appear here as hexes.") : none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
+    h("h2", {class:"eh"}, empty || (none ? "No workspaces yet" : "No workspaces in this view")),
+    empty ? h("p", {class:"ep"}, bad ? say : `${say} Workspaces it finds appear here as hexes.`) : none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
       : h("p", {class:"ep"}, "The project or parked filter hides every workspace."),
     left ? h("p", {class:"ep"}, `${left} worktree${left === 1 ? " isn’t shown: it has" : "s aren’t shown: they have"} no GitHub or GitLab remote and no goal. Set a goal in the Basement and ${left === 1 ? "it appears" : "they appear"} here after the next scan.`) : null,
     none ? null : h("button", {class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
@@ -9670,12 +9673,12 @@ function reconcilePending(snap, fromHeartbeat = false){
 }
 function boardSignature(snap){
   // rev = "<stream process>:<n>", bumped when the board changes (a string only: an older host's integer rev restarts at 1
-  // with its stream, so it can't stand for the board); halves: each host's own rev
+  // with its stream, so it can't stand for the board); halves: each host's own rev, and the app's own word on a host that sent no board
   const halvesRev = Array.isArray(snap.halves) && snap.halves.length > 0 && snap.halves.every(x => x && typeof x.rev === "string");
   return typeof snap.rev === "string" && !snap.halves
     ? `rev:${snap.rev}`
-    : halvesRev ? "halves:" + snap.halves.map(x => `${x.host || ""}:${x.rev}`).join(",")
-    : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
+    : halvesRev ? "halves:" + snap.halves.map(x => `${x.host || ""}:${x.rev}`).join(",") + (snap.scan_error ? JSON.stringify([snap.scan_error.msg, snap.scan_error.why]) : "")
+    : JSON.stringify({...snap, ts: 0, usage: null, halves: arr(snap.halves).map(x => [x?.host || "", !x?.scanned]), rev: 0});  // halves: their ts moves every frame and only the footer reads it; which hosts have answered, and ever scanned, counts
 }
 function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   if (snap && snap.error && !ui.snap) {

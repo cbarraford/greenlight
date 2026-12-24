@@ -1610,6 +1610,107 @@ test("Loft: a board that hasn't loaded says so, never that nothing needs you", a
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("a host yet to answer: the Mac's own scanned board never passes for all of them", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const now = Math.floor(Date.now() / 1000), head = () => p.textContent(".lfthead h1");
+    const mac = {host: "local", label: "Mac", ts: now, scanned: now}, box = {host: "devbox", label: "devbox", ts: now, scanned: now};
+    const board = (halves, extra = {}) => ({ts: now, scanned: now, pucks: [], trees: [], halves, ...extra});  // the app's merge: only hosts that sent a board have a half
+    const update = s => p.evaluate(s => mc.update(s), s);
+    await update(board([mac]));
+    assert.equal(await head(), "Looking for your workspaces");
+    assert.equal(await p.textContent(".lftnone p"), "A host has yet to answer.");
+    await p.evaluate(() => mc.floor("center"));
+    assert.equal(await p.textContent("#main .empty h2"), "Looking for your workspaces");
+    assert.equal(await p.textContent("#main .empty .ep"), "A host has yet to answer. Workspaces it finds appear here as hexes.");
+    // the host answers with an empty board too, from a dash.py that sends no rev: only the halves differ
+    await update(board([box, mac]));
+    assert.equal(await p.textContent("#main .empty h2"), "No workspaces yet");
+    await p.evaluate(() => mc.floor("loft"));
+    assert.equal(await head(), "Nothing needs you");
+    // the Mac has a workspace of its own: still not an all-clear for the host's
+    const own = {...puck("own", "Tidy the docs", "idle"), _runHost: "local"};
+    await update(board([mac], {pucks: [own]}));
+    assert.equal(await head(), "Looking for the rest of your workspaces");
+    await update(board([box, mac], {pucks: [own]}));
+    assert.equal(await head(), "Nothing needs you");
+    // it answered, but has never scanned: the Mac's scan time doesn't stand for its own
+    await update(board([{...box, scanned: 0}, mac], {pucks: [own]}));
+    assert.equal(await head(), "Looking for the rest of your workspaces");
+    await update(board([{...box, scanned: 0}, mac]));
+    assert.equal(await head(), "Looking for your workspaces");
+    assert.equal(await p.textContent(".lftnone p"), "The first scan takes about a minute.");
+    await update(board([box, {...mac, scanned: 0}]));  // nor the host's for a new Mac
+    assert.equal(await head(), "Looking for your workspaces");
+    await update({ts: now, scanned: 0, pucks: [own], trees: []});  // one machine: a goal shows before its first scan ends
+    assert.equal(await head(), "Looking for the rest of your workspaces");
+    // the host fails: its reason wins, though the Mac's own rev is the same as before (the app adds the error itself)
+    const down = {scan_error: {msg: "devbox couldn’t load its workspaces", why: "Connection refused", ts: now}}, rev = {...mac, rev: "a:1"};
+    await update(board([rev]));
+    assert.equal(await head(), "Looking for your workspaces");
+    await update(board([rev], down));
+    assert.equal(await head(), "Couldn’t load your workspaces");
+    await update(board([mac], {pucks: [own], ...down}));
+    assert.equal(await head(), "Couldn’t load all your workspaces");
+    // rows but no goal among them, and a note in the queue: neither makes it an all-clear
+    await p.evaluate(ts => mc.decisions({pings: [{id: "note", tier: "info", kind: "info", text: "The nightly run passed", ws: [], ts}]}), now);
+    const review = {...own, name: "rev", goal: "", mr: {iid: 7, ref: "!7", role: "review", state: "opened", title: "Theirs"}};
+    await update(board([mac], {pucks: [review]}));
+    assert.equal(await head(), "Looking for the rest of your workspaces");
+    assert.equal(await p.textContent(".lftnone h2"), "Your goals appear here");
+    assert.equal(await p.textContent(".lftnone p"), "A host has yet to answer.");
+    assert.equal(await p.locator(".lfthead > div:first-child p").count(), 0);
+    await update(board([mac], {pucks: [review], ...down}));
+    assert.equal(await head(), "Couldn’t load all your workspaces");
+    assert.equal(await p.textContent(".lftnone h2"), "No goals to show");
+    assert.equal(await p.textContent(".lftnone p"), "Connection refused");
+    assert.equal(await p.locator("#lft-first").count(), 0);
+    await update(board([box, mac], {pucks: [review]}));
+    assert.equal(await head(), "No goal needs you");  // the note was in the queue
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("full send: what's off and the column heads say the forge's word, also after the forge changes", async page => {
+  const p = await boot(page.context().browser(), {});
+  try {
+    const now = Math.floor(Date.now() / 1000), steps = ["mr_open", "ci_green", "merge"];
+    const activity = [{ts: now - 20000, kind: "stage", step: "mr_open", summary: "(new) → 1.0 mr_open/agent"}];
+    const titles = forge => p.evaluate(([activity, steps, now, forge]) =>
+      fsOff(activity, fsSpans(activity, now), {mr_open: 600}, steps, false, {forge}).map(o => o.title), [activity, steps, now, forge]);
+    assert.match((await titles("github")).join(), /^Open PR taking /);
+    assert.match((await titles("gitlab")).join(), /^Open MR taking /);
+    const slow = forge => ({...puck("slow", "Ship it", "working"), path: "/w/slow", state: "working", step: "mr_open", steps, step_index: 0, forge,
+      owner: "agent", full_send: true, full_send_since: now - 20000, activity});
+    // five finished rows give the step its usual time
+    const done = [1, 2, 3, 4, 5].map(i => ({...puck("d" + i, "Done " + i, "idle"), path: "/w/d" + i, state: "working", step: "ci_green", steps, step_index: 1, forge: "github", owner: "agent", full_send: true, full_send_since: now - 9000,
+      activity: [{ts: now - 9000, kind: "stage", step: "mr_open", summary: "(new) → 1.0 mr_open/agent"}, {ts: now - 8400, kind: "stage", step: "ci_green", summary: "1.0 mr_open/agent → 2.0 ci_green/agent"}]}));
+    await p.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, {ts: now, scanned: now, pucks: [slow("github"), ...done]});
+    const main = () => p.textContent("#main");
+    assert.match(await main(), /Open PR taking /);
+    assert.doesNotMatch(await main(), /Open MR taking /);
+    // the same stage, steps and counts on another forge: its column heads follow
+    const heads = () => p.locator(".fssec:has([id='fs-d1']) .fscols").textContent();
+    const github = await heads();
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [slow("github"), ...done.map(d => ({...d, forge: "gitlab"}))]});
+    assert.match(github, /PR/);
+    assert.doesNotMatch(github, /MR/);
+    assert.equal(await heads(), github.replace(/PR/g, "MR"));
+    // the fleet log and the group's name follow a change of forge alone
+    const forge = f => p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [slow(f), ...done]});
+    const group = () => p.locator(".fssec:has([id='fs-slow'])").getAttribute("aria-label");
+    await forge("gitlab");
+    assert.match(await main(), /Open MR taking /);
+    assert.equal(await group(), "Open MR");
+    await forge("github");
+    assert.equal(await group(), "Open PR");
+    // its own log names it too, and follows a change of forge without waiting for the next minute
+    await p.click(".fsfl[data-fs='slow'] .fsfn");
+    assert.match(await p.textContent(".fsoffs"), /Open PR taking /);
+    await forge("gitlab");
+    assert.match(await p.textContent(".fsoffs"), /Open MR taking /);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, and a title is never rewritten", async page => {
   const p = await boot(page.context().browser(), {});
   try {
