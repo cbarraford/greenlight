@@ -68,8 +68,8 @@ extension App {
         switch command {
         case .ready:
             for k in Set(Array(ptys.keys) + termBridge.paneIds(prefix: "\(wid):")) where k.hasPrefix("\(wid):") { stopPty(k); ptySession[k] = nil }  // a (re)loaded page starts with no tabs: detach, restore reattaches
-            // ponytail: a reattach shows tmux's current screen only (older scrollback stays in tmux), and sessions a crash
-            // orphaned before a save stay on the socket; reap ones not in the saved layout here if they pile up
+            // A reattach draws tmux's current screen; the wheel and ⌘F reach the rest in tmux's history.
+            // ponytail: sessions a crash orphaned before a save stay on the socket; reap ones not in the saved layout here if they pile up
             if let web {
                 bootTerm(wid: wid, web: web, only: termOnly(wid))
             } else {

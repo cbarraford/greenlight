@@ -768,22 +768,30 @@ extension App {
         var fsHosts = [NSWindow]()
         var toMinimize = [NSWindow]()
         var prevWin: NSWindow? = nil
+        /// macOS pulls a window that hangs off the screen onto it as it first shows: put it back where it was left.
+        func show(_ w: NSWindow, _ order: () -> Void) {
+            let f = w.frame
+            order()
+            if w.frame != f { w.setFrame(f, display: false) }
+        }
 
         for id in frontToBack.reversed() {
             guard let w = liveWindows[id], let ws = byId[id] else { continue }
             if uitest { w.ignoresMouseEvents = true }
             if ws.miniaturized {
-                w.orderBack(nil)
+                show(w) { w.orderBack(nil) }
                 if ws.zoomed && !w.isZoomed { w.zoom(nil) }
                 toMinimize.append(w)
                 continue
             }
-            if let prev = prevWin {
-                w.order(.above, relativeTo: prev.windowNumber)
-            } else if uitest {
-                w.orderBack(nil)
-            } else {
-                w.orderFront(nil)
+            show(w) {
+                if let prev = prevWin {
+                    w.order(.above, relativeTo: prev.windowNumber)
+                } else if uitest {
+                    w.orderBack(nil)
+                } else {
+                    w.orderFront(nil)
+                }
             }
             prevWin = w
             if ws.fullScreen {
