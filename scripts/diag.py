@@ -707,6 +707,8 @@ _LOGIN = {"claude": "run claude once, to sign in and answer its setup questions"
 _FIX = {  # what to run or do about a failed setup check; fixed text only, never anything read from this machine
     "gh_auth": "gh auth login",
     "glab_auth": "glab auth login (not needed if you don't use GitLab)",
+    "gh_version": "install gh 2.48 or newer from https://cli.github.com (Ubuntu 24.04's own package is older)",
+    "glab_version": "install glab 1.37 or newer: https://gitlab.com/gitlab-org/cli#installation",
     "python": "install Python 3.12 or newer (macOS: brew install python)",
     "config_json": "fix the JSON in ~/.greenlight/config.json, or move the file aside to start from the defaults",
     "agent_cli": "install a coding agent (claude, codex, agy, opencode, pi or gemini) and run it once to sign in",
@@ -836,6 +838,18 @@ def automation_on(entry):
     return isinstance(entry, dict) and entry.get("enabled", True) in (True, "true")
 
 
+_OLDEST = {"gh": (2, 48), "glab": (1, 37)}  # `gh api --slurp`; `glab mr view -F json`
+
+
+def _doctor_tool_version(add, tool, exe):
+    """Fail on a gh or glab too old for flags Greenlight passes; say nothing when it's new enough or won't tell."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).stdout
+        m = re.search(r"(\d+)\.(\d+)", out)
+        if m and (int(m[1]), int(m[2])) < _OLDEST[tool]:
+            add(f"{tool}_version", False, state="old", version=m[0])
+
+
 def doctor(quick=False):
     """Setup checks an AI can read: each {check, ok, ...}, numbers and enums only.
     quick: no network (skips glab/gh auth), for update.py's smoke test of a new version."""
@@ -853,6 +867,8 @@ def doctor(quick=False):
                 cls = classify(p.stderr + p.stdout) if p.returncode else None
                 d.update(rc=p.returncode, msg_class=cls, ok=p.returncode == 0)
             add(f"{tool}_auth", p.returncode == 0, rc=p.returncode, msg_class=cls)
+            if p.returncode == 0:
+                _doctor_tool_version(add, tool, exe)
         except (OSError, subprocess.SubprocessError) as e:
             add(f"{tool}_auth", False, **{k: v for k, v in failure(e).items() if k != "ok"})
     add("python", sys.version_info >= (3, 12), version=f"{sys.version_info.major}.{sys.version_info.minor}")
