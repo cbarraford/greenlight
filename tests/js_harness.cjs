@@ -45,10 +45,61 @@ function browserPath() {
 
 let covSeq = 0;
 
+function emulatedMediaQueries(opts) {
+  if (!opts || typeof opts !== "object") return [];
+  const qs = [];
+  if (opts.media === "screen" || opts.media === "print") qs.push(opts.media);
+  if (opts.colorScheme === "light" || opts.colorScheme === "dark") qs.push(`(prefers-color-scheme: ${opts.colorScheme})`);
+  if (opts.reducedMotion === "reduce" || opts.reducedMotion === "no-preference") qs.push(`(prefers-reduced-motion: ${opts.reducedMotion})`);
+  if (opts.forcedColors === "active" || opts.forcedColors === "none") qs.push(`(forced-colors: ${opts.forcedColors})`);
+  if (opts.contrast === "more" || opts.contrast === "no-preference") qs.push(`(prefers-contrast: ${opts.contrast})`);
+  return qs;
+}
+
+function wrapContextPages(ctx) {
+  if (!ctx || ctx._glEmulateMediaWrapped) return ctx;
+  ctx._glEmulateMediaWrapped = true;
+  const origNewPage = ctx.newPage.bind(ctx);
+  ctx.newPage = async (...args) => wrapEmulateMedia(await origNewPage(...args));
+  return ctx;
+}
+
+function wrapEmulateMedia(page) {
+  if (!page || page._glEmulateMediaWrapped) return page;
+  page._glEmulateMediaWrapped = true;
+  if (typeof page.context === "function") wrapContextPages(page.context());
+  const orig = page.emulateMedia.bind(page);
+  page.emulateMedia = async (opts, ...rest) => {
+    const res = await orig(opts, ...rest);
+    if (!opts || typeof opts !== "object" || page.isClosed()) return res;
+    const queries = emulatedMediaQueries(opts);
+    // WebKit's Page.overrideUserPreference resolves before its WebProcess finishes
+    // RenderingUpdateStep::MediaQueryEvaluation and Style::Scope invalidation, so an
+    // immediate getComputedStyle() can read stale @media rules. Wait for matchMedia
+    // plus two animation frames whenever stylesheets are loaded.
+    if (queries.length) {
+      await page.waitForFunction(qs => qs.every(q => matchMedia(q).matches), queries);
+    }
+    await page.evaluate(() => document.styleSheets.length
+      ? new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+      : undefined);
+    return res;
+  };
+  return page;
+}
+
 async function launchBrowser() {
   const browser = ENGINE === "webkit"
     ? await webkit.launch()
     : await chromium.launch({ executablePath: browserPath() });
+
+  if (ENGINE === "webkit") {
+    const origNewPage = browser.newPage.bind(browser);
+    const origNewContext = browser.newContext.bind(browser);
+    browser.newPage = async (...args) => wrapEmulateMedia(await origNewPage(...args));
+    browser.newContext = async (...args) => wrapContextPages(await origNewContext(...args));
+    return browser;
+  }
 
   const covDir = process.env.JS_COV_DIR;
   if (!covDir || ENGINE !== "chromium") return browser;
@@ -112,4 +163,15 @@ function strayNull() {
   }
 }
 
-module.exports = { strayNull, pw, chromium, webkit, ENGINE, browserPath, launchBrowser, shard };
+module.exports = {
+  strayNull,
+  pw,
+  chromium,
+  webkit,
+  ENGINE,
+  browserPath,
+  launchBrowser,
+  shard,
+  emulatedMediaQueries,
+  wrapEmulateMedia,
+};
