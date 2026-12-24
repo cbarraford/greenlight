@@ -132,6 +132,30 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         e.children.map(texts).reduce(e.elementType == .staticText ? [e.label: e.frame.size] : [:]) { $0.merging($1) { a, _ in a } }
     }
 
+    /// `audit`, where words lie partly under what's fixed to the bottom of the screen (the tab bar, or Send above it). Their contrast can't be
+    /// told until they're clear of it, so they're scrolled up and checked there: nothing found in the open is let off.
+    func auditScrolled(_ screen: String, _ look: String) throws -> [String] {
+        let edge = [app.tabBars.firstMatch, app.buttons["send"]].filter(\.exists).map(\.frame.minY).min() ?? .infinity
+        var under: Set<String> = []
+        var found = try audit(screen, look) { i in
+            guard i.auditType == .contrast, let e = i.element, e.frame.maxY > edge else { return false }
+            under.insert(e.label)
+            return true
+        }
+        guard !under.isEmpty else { return found }
+        app.swipeUp()
+        for w in under {
+            let e = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", w)).firstMatch
+            if e.frame.maxY > edge { found.append("\(screen)-\(look): never clear of the bar [\(w)] \(e.frame)") }
+        }
+        try app.performAccessibilityAudit(for: .contrast) { i in
+            if let e = i.element, under.contains(e.label) { found.append("\(screen)-\(look): \(i.compactDescription) [\(e.label)] \(e.frame)") }
+            return true
+        }
+        app.swipeDown()
+        return found
+    }
+
     /// For the screens that scroll under the tab bar. Apple's audit takes the bar's colours for the words', so what it says about
     /// contrast is measured again in the picture; words that are wholly under a bar are looked at once they're scrolled into view.
     func readable() -> (XCUIAccessibilityAuditIssue) -> Bool {
