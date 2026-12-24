@@ -1162,6 +1162,22 @@ CLAUDE_REAL_WT_TRUST = """\
  Enter to confirm · Esc to cancel
 """.splitlines()
 
+# Claude Code 2.1.357 in a linked worktree, captured live at 80 columns: reworded, and the options say "repository"
+CLAUDE_REAL_REPO_TRUST = """\
+────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ /work/repo
+ Opened from /work/wt-feat
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ enter to confirm · esc to cancel
+""".splitlines()
+
 # Gemini CLI 0.72.1 in a linked worktree, captured live through ade_basement.launch: its question is word for word Claude's
 GEMINI_REAL_WT_TRUST = """\
  ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
@@ -1204,8 +1220,9 @@ def test_worktree_trust_prompts_read_as_trust_never_a_draft():
     """The trust dialogs a workspace's agent meets (a linked worktree's): a trust ask, never an unsent draft (the
     board would call the agent done, and a chat's text + Enter would pick the dialog's default)."""
     claude = {"agent": "claude", "kind": "trust", "text": "Quick safety check: Is this a project you created or one you trust?", "cmd": ""}
-    yes = [x.replace("❯ No", "  No").replace("  Yes, I", "❯ Yes, I") for x in CLAUDE_REAL_WT_TRUST]
-    for screen, ask in ((CLAUDE_REAL_WT_TRUST, claude), (yes, claude),
+    repo = {**claude, "text": "Trust this repository?"}
+    yes, repo_yes = ([x.replace("❯ No", "  No").replace("  Yes, I", "❯ Yes, I") for x in s] for s in (CLAUDE_REAL_WT_TRUST, CLAUDE_REAL_REPO_TRUST))
+    for screen, ask in ((CLAUDE_REAL_WT_TRUST, claude), (yes, claude), (CLAUDE_REAL_REPO_TRUST, repo), (repo_yes, repo),
                         (CODEX_REAL_WT_TRUST, {"agent": "codex", "kind": "trust", "text": "Trust this folder?", "cmd": ""})):
         assert ade_common.prompt_ask(screen) == ask, (screen[-3], ade_common.prompt_ask(screen))
         assert ade_common.draft(screen) == "", ade_common.draft(screen)
