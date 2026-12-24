@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -86,6 +87,40 @@ final class RulesStore: ObservableObject {
     @Published var notesError = ""
     /// A new note under a name in use would replace that note. Case apart too: a Mac's disk holds one file for both.
     var noteTaken: Bool { noteNew && notes.contains { $0.name.lowercased() == note.lowercased() } }
+    /// What's typed but not saved. Another repo, prompt or note in its place drops it, so those ask first (mayDrop).
+    private var savedLifecycle = NSDictionary(), savedPrompt = [String](), savedNote = "", savedInstructions = ""
+    private var lifecycleNow: NSDictionary {  // but for the host: its picker saves by itself
+        var d = lifecycleDoc(); d["options"] = options.filter { $0.key != "host" }
+        return d as NSDictionary
+    }
+    private var promptNow: [String] { [reviewOwn ? "own" : "", reviewOwn ? review : "", promptModel, promptEffort] }
+    var lifecycleEdited: Bool { lifecycleLoaded && lifecycleNow != savedLifecycle }
+    var promptEdited: Bool { promptLoaded && promptNow != savedPrompt }
+    var noteEdited: Bool { noteText != savedNote || (noteNew && !note.isEmpty) }
+    var repoEdits: [String] {
+        (lifecycleEdited ? ["lifecycle and rules"] : []) + (promptEdited ? ["prompt"] : [])
+            + (cfgKeys.contains { k in cfgDraft[k.key].map { $0 != k.editable } ?? false } ? ["config"] : [])
+    }
+    var instructionsEdited: Bool { instructions != savedInstructions }
+    /// Closing Settings drops its page, so a store with edits waits here for the next open, while it's still for the same host.
+    private static var kept: RulesStore?
+    static func reopened() -> RulesStore {
+        defer { kept = nil }
+        return kept.flatMap { $0.targetHost == host ? $0 : nil } ?? RulesStore()
+    }
+    func closed() { Self.kept = !repoEdits.isEmpty || noteEdited || instructionsEdited ? self : nil }
+    var askDrop: (String) -> Bool = { what in
+        if uitest || selftest { return true }
+        let a = NSAlert(); a.messageText = "Discard your unsaved changes?"
+        a.informativeText = "Not saved yet: \(what)."
+        a.addButton(withTitle: "Discard changes").hasDestructiveAction = true; a.addButton(withTitle: "Cancel")
+        return a.runModal() == .alertFirstButtonReturn
+    }
+    private func mayDrop(_ edits: [String], of owner: String = "") -> Bool {
+        if edits.isEmpty || askDrop(edits.joined(separator: ", ") + (owner.isEmpty ? "" : " of \(owner)")) { return true }
+        objectWillChange.send()  // a picker already shows the choice you just took back
+        return false
+    }
     @Published var projs = [[String: Any]]()  // the Basement's projects (projects.json): Settings › Projects edits them
     @Published var projNote = ""
     @Published var review = ""  // your own prompt for repo's kind (review, verify, threads, ci, conflicts); reviewOwn false = the default
@@ -319,9 +354,11 @@ final class RulesStore: ObservableObject {
     func loadInstructions() {
         instructionsError = ""
         call("instructions-get", "-", report: { self.instructionsError = $0 }) {
-            self.instructions = $0["text"] as? String ?? ""; self.instructionsLoaded = true
+            if !self.instructionsEdited { self.gotInstructions($0) }
+            self.instructionsLoaded = true
         }
     }
+    private func gotInstructions(_ j: [String: Any]) { instructions = j["text"] as? String ?? ""; savedInstructions = instructions }
     func loadNotes() {
         notesError = ""
         call("memory-list", "-", report: { self.notesError = $0 }) { self.gotNotes($0) }
@@ -352,6 +389,17 @@ final class RulesStore: ObservableObject {
         if !lifecycleLoaded { getLifecycle(repo, nextHostSeq(for: repo)) }
         if !promptLoaded { getPrompt() }
         if autoKinds.isEmpty { getAuto(repo) }
+    }
+    func pickKind(_ k: String) {
+        guard k != kind, mayDrop(promptEdited ? ["prompt"] : [], of: repo) else { return }
+        kind = k; getPrompt()
+    }
+    /// pick, for a click: never over edits without asking.
+    func open(_ r: String, kind k: String? = nil) {
+        if repo == r && !repoEdits.isEmpty { if let k { pickKind(k) }; return }  // already open: a reload would drop the edits
+        guard mayDrop(repoEdits, of: repo) else { return }
+        if let k { kind = k }
+        pick(r)
     }
     func pick(_ r: String) {
         if repo != r { clearRepo() }
@@ -492,7 +540,7 @@ final class RulesStore: ObservableObject {
         review = j["text"] as? String ?? ""; reviewDefault = j["default"] as? String ?? ""; reviewOwn = j["own"] as? Bool ?? false
         reviewVars = (j["vars"] as? [String] ?? []).map { "{\($0)}" } + ["{default}"]
         promptModel = j["model"] as? String ?? ""; promptEffort = j["effort"] as? String ?? ""
-        promptFor = "\(repo)/\(kind)"
+        promptFor = "\(repo)/\(kind)"; savedPrompt = promptNow
     }
     func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
         guard promptLoaded else { status = "This prompt hasn't loaded yet."; return }
@@ -531,7 +579,7 @@ final class RulesStore: ObservableObject {
             var shown = lifecycleDoc()
             shown["options"] = served  // the host's, not a host pick in flight
             loadedDoc = shown.filter { tracks.contains($0.key) }
-            lifecycleRepo = r
+            lifecycleRepo = r; savedLifecycle = lifecycleNow
             loadedDoc["src"] = j["tracks_src"] as? String  // their base's kind: a save treats them as unsent only while it's the same kind
         }
         if applyHost { applyHostInfo(j["host_info"] as? [String: Any], for: r, clearOnChange: clearOnChange) }
@@ -583,24 +631,31 @@ final class RulesStore: ObservableObject {
     func removeChatAllow(_ rule: String) { call("chat-allow-rm", rule) { self.chatAllow = $0["rules"] as? [String] ?? [] } }
     func saveInstructions() {  // empty: dash.py deletes the file, so never before it loaded
         guard instructionsLoaded else { status = "Your instructions haven't loaded yet."; return }
-        call("instructions-set", "-", instructions) { self.instructions = $0["text"] as? String ?? ""; self.status = "Saved." }
+        call("instructions-set", "-", instructions) { self.gotInstructions($0); self.status = "Saved." }
     }
     func gotNotes(_ j: [String: Any]) {
         notes = ((j["notes"] as? [[String: String]]) ?? []).map { (name: $0["name"] ?? "", text: $0["text"] ?? "") }
         notesLoaded = true
-        if !noteNew && !notes.contains(where: { $0.name == note }) { note = ""; noteText = "" }
+        if !noteNew && !noteEdited && !notes.contains(where: { $0.name == note }) { note = ""; noteText = ""; savedNote = "" }
     }
-    func newNote() { note = ""; noteText = "---\nname: \ndescription: \nmetadata:\n  type: project\n---\n\n"; noteNew = true; status = "" }
-    func openNote(_ n: (name: String, text: String)) { note = n.name; noteText = n.text; noteNew = false; status = "" }
+    private func showNote(_ name: String, _ text: String, new: Bool) {
+        guard mayDrop(noteEdited ? [note.isEmpty ? "new note" : "note \(note)"] : []) else { return }
+        note = name; noteText = text; savedNote = text; noteNew = new; status = ""
+    }
+    func newNote() { showNote("", "---\nname: \ndescription: \nmetadata:\n  type: project\n---\n\n", new: true) }
+    func openNote(_ n: (name: String, text: String)) {
+        if !noteNew && note == n.name && noteEdited { return }  // already open: its text as saved would drop the edits
+        showNote(n.name, n.text, new: false)
+    }
     func saveNote() {
         if noteNew && !notesLoaded { status = "Your notes haven't loaded yet."; return }
         if noteTaken { status = "A note named \(note) already exists. Pick another name."; return }
-        let n = note
-        call("memory-set", n, noteText) {
-            if self.note == n { self.noteNew = false }
+        let n = note, text = noteText
+        call("memory-set", n, text) {
+            if self.note == n { self.noteNew = false; self.savedNote = text }
             self.gotNotes($0); self.status = "Saved \(n)."
         }
     }
-    func deleteNote() { let n = note; call("memory-delete", n) { self.gotNotes($0); self.status = "Deleted \(n)." } }
+    func deleteNote() { let n = note; call("memory-delete", n) { if self.note == n { self.savedNote = self.noteText }; self.gotNotes($0); self.status = "Deleted \(n)." } }
 }
 

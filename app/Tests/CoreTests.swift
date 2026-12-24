@@ -1275,6 +1275,31 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     late.forEach { $0(answer) }
     safe.save()
     check("settings: once it's loaded, it saves", safe.lifecycleLoaded && wrote.count == 1 && wrote[0].contains("gadgets"))
+    // Edits: another repo, prompt or note asks before it drops them
+    var asked = [String](), yes = false
+    let itsHost = safe.targetHost
+    safe.askDrop = { asked.append($0); return yes }
+    safe.open("widgets")
+    let clean = safe.repo == "widgets" && asked.isEmpty && safe.repoEdits.isEmpty
+    safe.rules = "Typed"; safe.review = "Mine too"
+    safe.open("gizmos"); safe.pickKind("ci"); safe.open("widgets")
+    let stayed = safe.repo == "widgets" && safe.kind == "review" && safe.rules == "Typed" && safe.review == "Mine too"
+        && asked == ["lifecycle and rules, prompt of widgets", "prompt of widgets"]
+    yes = true; safe.open("gizmos")
+    check("settings: a repo or prompt switch asks before it drops edits, and Cancel keeps both; no edits, no question",
+          clean && stayed && safe.repo == "gizmos" && safe.repoEdits.isEmpty && safe.rules == "Widgets only")
+    asked = []; yes = false
+    safe.openNote((name: "n2", text: "new")); safe.noteText = "typed"
+    safe.newNote(); safe.openNote((name: "n1", text: "hello")); safe.openNote((name: "n2", text: "new")); safe.loadNotes()
+    let noteStayed = safe.note == "n2" && safe.noteText == "typed" && asked == ["note n2", "note n2"]
+    safe.saveNote(); safe.openNote((name: "n1", text: "hello"))
+    check("settings: so does another note; saved, it doesn't", noteStayed && safe.note == "n1" && asked.count == 2)
+    safe.targetHost = host; safe.instructions = "Typed too"; safe.closed()
+    let back = RulesStore.reopened(); back.loadInstructions()
+    let keptIt = back === safe && back.instructions == "Typed too"
+    back.saveInstructions(); back.closed()
+    check("settings: closed with edits, it opens with them again; saved, it starts over", keptIt && !back.instructionsEdited && RulesStore.reopened() !== safe)
+    safe.targetHost = itsHost; safe.askDrop = { _ in true }; safe.pick("gadgets")  // as it was
     down = true; safe.pick("gizmos"); wrote = []; safe.save(); safe.saveReview()
     let whyShown = safe.repoError == "host is down" && safe.repoUnloaded && wrote.isEmpty
     down = false; safe.retryRepo()
