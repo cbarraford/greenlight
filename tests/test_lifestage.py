@@ -563,3 +563,11 @@ def test_checks_use_canonical_path_and_then_name_without_leaking_self_test(gl_ho
     lifestage._file("preflight", str(link)).write_text("{")
     assert lifestage.checks(row)["done_condition"]["ok"]
     assert lifestage.checks({**row, "goal": "different"})["done_condition"] is None
+
+
+def test_a_pr_in_the_merge_queue_waits_on_github():
+    """It has been sent to merge already: the scan must not offer or run the merge again."""
+    owner, why, cmd = greenlight._evaluator.blocked_merge({"detailed_merge_status": "in_merge_queue"}, {})
+    assert (owner, cmd) == ("ci", None)
+    spot = lifestage._place_merge({"ref": "#70", "target_branch": "main"}, owner, why)
+    assert spot["sub"] == "queued" and "merge queue" in spot["do"]

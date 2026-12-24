@@ -1867,8 +1867,10 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
         with contextlib.suppress(Exception):
             import ws_state
             ref = f"#{iid}" if forge == "github" else f"!{iid}"
+            # a repo with a merge queue only lines the PR up: the command still exits 0
+            did = "Merged" if getattr(forge_refs(project, iid, forge), "closed", True) else "Queued to merge:"
             for card_key, _ in ws_state.cards_for_mr(forge, project, iid):
-                ws_state.record_activity(card_key, f"Merged {ref} into {target} at {sha[:8]}",
+                ws_state.record_activity(card_key, f"{did} {ref} into {target} at {sha[:8]}",
                                          kind="merge", step="merge", sha=sha, target=target, ok=True)
     return rc
 

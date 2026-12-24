@@ -506,6 +506,8 @@ def _place_merge(mr, owner, why):
     if owner == "reviewers":  # mergeable, but no human has approved
         return spot("review", "approved", "reviewers", "others", do=f"{subject} could merge, but no person has approved it. Waiting for a reviewer.", why=why)
     if owner == "ci":
+        if "merge queue" in why:
+            return spot("land", "queued", "ci", "others", do=f"{subject} is in the merge queue. GitHub merges it when its turn comes.", why=why)
         if "semantic audit" in why:
             return spot("land", "merge-gate", "ci", "others", do=f"Waiting for the semantic audit before {ref} can merge.", why=why)
         return spot("land", "merge-gate", "ci", "others", do=f"Waiting for the pipeline before {ref} can merge.", why=why)

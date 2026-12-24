@@ -24,7 +24,7 @@ from .lifecycle import opt_val
 MR_CACHE = "mr_cache.json"
 GITHUB_CACHE_TTL = 120
 LIVE_PIPELINE: frozenset[str] = frozenset({"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"})
-LIVE_MERGE_STATUS: frozenset[str] = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing"})
+LIVE_MERGE_STATUS: frozenset[str] = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing", "in_merge_queue"})
 
 GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
   viewer { login }
@@ -32,7 +32,7 @@ GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
     defaultBranchRef { name }
     pullRequest(number: $n) {
       number url title body state isDraft createdAt updatedAt mergedAt closedAt author { login avatarUrl }
-      headRefName headRefOid isCrossRepository baseRefName baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus reviewDecision
+      headRefName headRefOid isCrossRepository baseRefName baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus isInMergeQueue reviewDecision
       labels(first: 30) { nodes { name } }
       milestone { title }
       assignees(first: 20) { nodes { login avatarUrl } }
@@ -501,6 +501,8 @@ def _gh_detailed_status(p: dict[str, Any], conflicts: bool | None, pipeline: str
     mss, decision = p["mergeStateStatus"], p["reviewDecision"]
     if p["state"] != "OPEN":
         return None, bool(conflicts)
+    if p.get("isInMergeQueue"):
+        return "in_merge_queue", conflicts
     if conflicts is None:
         return "checking", conflicts
     if p["isDraft"]:
