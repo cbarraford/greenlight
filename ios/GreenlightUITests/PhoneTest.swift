@@ -141,7 +141,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     /// told until they're clear of it, so they're scrolled up and checked there: nothing found in the open is let off.
     /// `bar`: the screen has a title and a button in its navigation bar. iOS sets the title's size, and the button's words are measured on its glass.
     func auditScrolled(_ screen: String, _ look: String, bar: Bool = false) throws -> [String] {
-        let measured = readable(), top = app.navigationBars.firstMatch.frame.maxY
+        let measured = readable(), top = bar ? app.navigationBars.firstMatch.frame.maxY : 0
         let edge = [app.tabBars.firstMatch, app.buttons["send"]].filter(\.exists).map(\.frame.minY).min() ?? .infinity
         var under: Set<String> = []
         var found = try audit(screen, look, bar: bar) { i in
