@@ -129,9 +129,13 @@ def repo_map():
         key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey")
         if not key and r.get("path"):  # cmux/herdr/T3 shims, or an Orca repo without the field
             key = git(r["path"], "remote", "get-url", "origin", check=False)
+            key = (greenlight.ade_common.project_id(key) or "").removeprefix("git:") or key
         host, proj = parse_remote(key)
         if host and proj and (forge := greenlight.forge_for_host(host)):
-            out.setdefault(proj, {"id": r["id"], "path": r["path"], "forge": forge})
+            host = greenlight.ade_common.SSH_HOST_ALIASES.get(host.lower(), host.lower())
+            own = {} if host in ("github.com", "gitlab.com") else {"host": host}  # config.json's `forges`: a self-hosted one
+            if out.setdefault(proj, {"id": r["id"], "path": r["path"], "forge": forge, **own}).get("host") == host:
+                greenlight.PROJECT_HOST[proj] = host
     return out
 
 
@@ -204,10 +208,10 @@ def _gh_cand_extra(p, viewer_login):
     return extra
 
 
-def gh_cands(role):
+def gh_cands(role, host=""):
     """Open PRs I wrote or was asked to review, in cand()'s shape. The key keeps `!` like GitLab's (adopt.json,
     dismissed.json and greenlight's rows all use <project>!<n>)."""
-    d = greenlight.gh("api", "graphql", "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}", "-f", f"query={GH_SEARCH}")
+    d = greenlight.gh("api", *(["--hostname", host] if host else []), "graphql", "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}", "-f", f"query={GH_SEARCH}")
     data = d.get("data") or {}
     viewer_login = (data.get("viewer") or {}).get("login")
     return [{"key": f"{p['repository']['nameWithOwner']}!{p['number']}", "project": p["repository"]["nameWithOwner"],
@@ -240,12 +244,12 @@ def gh_renamed(repos, *, now=None):
             name = ent["full_name"]
         else:
             try:
-                name = greenlight.gh("api", f"repos/{proj}")["full_name"]
+                name = greenlight.gh("api", *(["--hostname", r["host"]] if r.get("host") else []), f"repos/{proj}")["full_name"]
             except Exception:  # noqa: BLE001 - gone or no access: its PRs stay unmatched, as before
                 continue
             cache[proj] = {"full_name": name, "at": now}
             dirty = True
-        if name.lower() != proj.lower():
+        if name != proj:  # another letter case too: GitHub ignores it, but the rows are matched by exact name
             out[name] = proj
     if dirty and ttl > 0:
         with contextlib.suppress(OSError):
@@ -253,15 +257,41 @@ def gh_renamed(repos, *, now=None):
     return out
 
 
-def candidates(forges=("gitlab", "github")):
+def _roles():
+    """config.json's adopt.roles: one name or a list; a name that isn't a role is ignored."""
+    want = greenlight.CONFIG["adopt"].get("roles", ROLES)
+    return [r for r in ROLES if r in ([want] if isinstance(want, str) else want or ())]
+
+
+def _hosted(forge, host, role):
+    """One self-hosted server's candidates, or None when it didn't answer (a VPN that's down mustn't stop the others)."""
+    try:
+        out = gh_cands(role, host) if forge == "github" else [
+            cand(m) for m in greenlight.gl_all(f"merge_requests?scope=all&state=opened&{ROLES[role]}={ME}", host=host)]
+    except Exception as e:  # noqa: BLE001
+        print(f"adopt: {host} didn't answer: {str(e)[:200]}", file=sys.stderr)
+        return None
+    for c in out:
+        greenlight.PROJECT_HOST[c["project"]] = c["host"] = host
+    return out
+
+
+def candidates(forges=("gitlab", "github"), hosts=()):
     """-> (open MRs/PRs I wrote, was asked to review, or am blocking, deduped, newest activity first; whether the
-    blocking scan answered). Each MR I'm blocking carries c["block"] = its reason. Only the forges the ADE has
-    repos on are asked, so a GitHub-only setup never needs glab (and vice versa)."""
+    blocking scan and every self-hosted server answered). Each MR I'm blocking carries c["block"] = its reason. Only the
+    forges the ADE has repos on are asked, so a GitHub-only setup never needs glab (and vice versa). `hosts`: (forge, host)
+    of each self-hosted server."""
     seen: dict = {}
-    for r in greenlight.CONFIG["adopt"].get("roles", ROLES):
+    answered = True
+    for r in _roles():
         for c in ([cand(m) for m in greenlight.gl_all(f"merge_requests?scope=all&state=opened&{ROLES[r]}={ME}")]
                   if "gitlab" in forges else []) + (gh_cands(r) if "github" in forges else []):
             seen.setdefault(c["key"], c)
+        for forge, host in hosts:
+            got = _hosted(forge, host, r)
+            answered = answered and got is not None
+            for c in got or ():
+                seen.setdefault(c["key"], c)
     blocks = blocking.blocks() if "gitlab" in forges else {}
     for key, b in sorted((blocks or {}).items()):
         if key not in seen:
@@ -274,11 +304,16 @@ def candidates(forges=("gitlab", "github")):
                 continue
             seen[key] = cand(m)
         seen[key]["block"] = b["reason"]
-    return sorted(seen.values(), key=lambda c: c["updated_at"], reverse=True), blocks is not None
+    return sorted(seen.values(), key=lambda c: c["updated_at"], reverse=True), blocks is not None and answered
 
 
 def iso_ts(s):
     return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")) if s else 0
+
+
+def _mr_path(c):
+    """The MR's API path. On a self-hosted server by project name, which is what greenlight.gl() finds the host from."""
+    return f"projects/{greenlight.pid(c['project']) if c.get('host') else c['project_id']}/merge_requests/{c['iid']}"
 
 
 def review_done(c):
@@ -286,9 +321,9 @@ def review_done(c):
     if c["forge"] == "github":  # GitHub never blocks approving a PR with your commits in it
         me = c.get("_gh_login") or gh_login()
         revs = c["_latest_reviews"] if "_latest_reviews" in c else greenlight.gh(
-            "pr", "view", str(c["iid"]), "-R", c["project"], "--json", "latestReviews")["latestReviews"]
+            "pr", "view", str(c["iid"]), "-R", greenlight.forge_repo(c["project"]), "--json", "latestReviews")["latestReviews"]
         return "approved by me" if any((r.get("author") or {}).get("login") == me and r["state"] == "APPROVED" for r in revs) else None
-    ap = greenlight.gl(f"projects/{c['project_id']}/merge_requests/{c['iid']}/approvals")
+    ap = greenlight.gl(f"{_mr_path(c)}/approvals")
     if any(a["user"]["username"] == ME for a in ap.get("approved_by", [])):
         return "approved by me"
     if not ap.get("user_can_approve", True):
@@ -307,9 +342,9 @@ def rerequested(c, tomb):
     if c["forge"] == "github":
         me = c.get("_gh_login") or gh_login()
         rr = c["_review_requests"] if "_review_requests" in c else greenlight.gh(
-            "pr", "view", str(c["iid"]), "-R", c["project"], "--json", "reviewRequests")["reviewRequests"]
+            "pr", "view", str(c["iid"]), "-R", greenlight.forge_repo(c["project"]), "--json", "reviewRequests")["reviewRequests"]
         return any(r.get("login") == me for r in rr)
-    revs = greenlight.gl(f"projects/{c['project_id']}/merge_requests/{c['iid']}/reviewers")
+    revs = greenlight.gl(f"{_mr_path(c)}/reviewers")
     return any(r["user"]["username"] == ME and r.get("state") == "unreviewed" for r in revs)
 
 
@@ -369,7 +404,8 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     covered_branch = {(r["project"], r["branch"]) for r in rows}
     repos, busy_cache, items = repo_map(), {}, []
     create: list = []
-    cands, blocks_ok = candidates({r["forge"] for r in repos.values()})
+    cands, blocks_ok = candidates({r["forge"] for r in repos.values() if not r.get("host")},
+                                  *([hosts] if (hosts := sorted({(r["forge"], r["host"]) for r in repos.values() if r.get("host")})) else ()))
     if renamed := (gh_renamed(repos, now=now) if any(c["forge"] == "github" and c["project"] not in repos for c in cands) else {}):
         for c in cands:  # back to the ADE's name, the one greenlight's rows use, so a renamed repo's PR still reads as covered
             if c["forge"] == "github" and c["project"] in renamed:

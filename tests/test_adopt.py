@@ -501,6 +501,51 @@ def test_github_adopt_and_renamed_repo(gl_home):
     assert p["create"][0]["repo"]["path"] == "/w/r" and not p["pings"]
 
 
+def test_repo_cloned_in_another_letter_case(gl_home):
+    with mock.patch.object(greenlight, "gh", side_effect=lambda *_a: {"full_name": "Acme/Kapp"}):
+        assert adopt.gh_renamed({"acme/kapp": {"forge": "github"}}, now=NOW) == {"Acme/Kapp": "acme/kapp"}
+
+
+def test_roles_setting(monkeypatch):
+    for value, want in (("author", ["author"]), (["reviewer", "typo"], ["reviewer"]), (None, []), (["reviewer", "author"], ["author", "reviewer"])):
+        monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": value})
+        assert adopt._roles() == want, value
+    monkeypatch.setitem(greenlight.CONFIG, "adopt", {})
+    assert adopt._roles() == ["author", "reviewer"]
+
+
+def test_self_hosted_server(gl_home, monkeypatch):
+    """A repo on a server from config.json's `forges`: that server is asked, not gitlab.com, and one that doesn't answer
+    keeps its tombstones and doesn't stop the plan."""
+    host = "git.corp.example"
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "gitlab"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
+    monkeypatch.setattr(greenlight, "orca", lambda *_a: {"repos": [
+        {"id": "r-svc", "path": "/w/svc", "gitRemoteIdentity": {"canonicalKey": f"{host}/team/svc"}}]})
+    monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+    calls = []
+
+    def run(cmd, **_kw):
+        calls.append(cmd)
+        url = cmd[-1]
+        if "/approvals" in url:
+            return json.dumps({"approved_by": [], "user_can_approve": True})
+        return json.dumps([_mr(1, proj="team/svc")] if "author_username" in url else [_mr(2, author="ann", proj="team/svc")])
+
+    monkeypatch.setattr(greenlight, "run", run)
+    adopt.save(adopt.DISMISSED, {"team/svc!9": {"ts": NOW, "why": "manual"}})
+    p = adopt.plan([], NOW - 60, now=NOW)
+    assert _verdicts(p) == {"1": ("create", "author MR with no workspace"), "2": ("create", "review MR with no workspace")}
+    assert calls and all(c[:4] == ["glab", "api", "--hostname", host] for c in calls), calls
+    assert any("projects/team%2Fsvc/merge_requests/2/approvals" in c[-1] for c in calls), calls
+    assert p["dismissed"] == {}
+
+    monkeypatch.setattr(greenlight, "run", mock.Mock(side_effect=RuntimeError("no route to host")))
+    p = adopt.plan([], NOW - 60, now=NOW)
+    assert p["items"] == [] and "team/svc!9" in p["dismissed"]
+
+
 def test_sec1_branch_validation_and_ensure_branch_rejection(gl_home):
     bad_branches = ["-flag", "--upload-pack=id", "a..b", "bad space", "bad\x00nul", "bad\nline", "a//b", "a/.hidden", "a.lock", "@", "a@{0}", "a:b", ""]
     for bad in bad_branches:
