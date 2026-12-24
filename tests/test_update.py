@@ -540,6 +540,8 @@ def test_doctor_self_update_copy_errors_and_other_install_modes(env):
     (env["gl"] / "code" / "current").symlink_to(v1)
     env["skill"].symlink_to(env["gl"] / "code" / "current")
     assert update.self_update_status() == "versions"
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": "~no-such-user-here/skill"}}))
+    assert update.self_update_status() == "versions"  # the install's kind comes first, whatever the source says
 
 
 def test_doctor_self_update_records_unexpected_errors(monkeypatch):
@@ -589,3 +591,34 @@ def test_doctor_names_a_ref_with_no_remote_and_a_source_it_cannot_resolve(git_sk
                                ("a\0b", "origin/main", "git")):
         (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": source, "ref": ref}}))
         assert update.self_update_status() == state, source
+
+
+def test_a_skipped_deploy_keeps_an_earlier_failure(git_skill):
+    origin, skill = git_skill
+    _commit(origin, "theirs\n", "incoming")
+    (skill / "incoming").write_text("mine\n")
+    with pytest.raises(update.UpdateError):
+        update.deploy(wait=1)
+    skill_md = (skill / "SKILL.md").read_text()
+    (skill / "SKILL.md").write_text("an edit\n")
+    assert update.deploy(wait=1)["did"] == "skip" and update.self_update_status() == "dirty"
+    (skill / "SKILL.md").write_text(skill_md)  # the edit is gone; the untracked file still blocks every update
+    assert update.self_update_status() == "deploy_failed"
+
+
+def test_doctor_reports_a_copy_whose_deploy_fails(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    env["skill"].mkdir(parents=True)
+    (env["skill"] / "VERSION").write_text("0ld0ld0\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    real = shutil.copytree
+
+    def full(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(update.shutil, "copytree", full)
+    with pytest.raises(OSError, match="No space"):
+        update.deploy(wait=1)
+    assert update.self_update_status() == "deploy_failed"
+    monkeypatch.setattr(update.shutil, "copytree", real)
+    assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"

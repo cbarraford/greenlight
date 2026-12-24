@@ -413,7 +413,7 @@ def _git(src: Path, *args: str, out: bool = True) -> str:
     return p.stdout.strip() if out else ""
 
 
-def self_update_config() -> tuple[Path, str] | None:
+def _self_update_config() -> tuple[Path, str] | None:
     """config.json's self_update as (source, ref), source with its ~ as written; None when it's off."""
     conf = read_json(diag.home() / "config.json", {})
     conf = conf.get("self_update") if isinstance(conf, dict) else None
@@ -440,8 +440,8 @@ def _record_deploy(cfg: tuple[Path, str], failed: str | None) -> None:
 
 
 def deploy(wait: float = 600.0) -> dict[str, Any]:
-    """_deploy(), with its outcome kept for doctor. A busy tick says nothing about the checkout: the last outcome stands."""
-    cfg = self_update_config()
+    """_deploy(), with its outcome kept for doctor. A busy tick or a skip tried nothing, so the last outcome stands."""
+    cfg = _self_update_config()
     if cfg is None:
         return {"ok": True, "did": "off"}
     try:
@@ -451,7 +451,8 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
         if reason != "busy":
             _record_deploy(cfg, reason)
         raise
-    _record_deploy(cfg, None)
+    if out["did"] != "skip":
+        _record_deploy(cfg, None)
     return out
 
 
@@ -492,10 +493,12 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
 
 def self_update_status() -> str | None:
     """For diag.py doctor: None when self_update is off, "ok", or why deploy() leaves this install as it is."""
-    cfg = self_update_config()
+    cfg = _self_update_config()
     if cfg is None:
         return None
     how = managed()
+    if how not in ("git", "copy"):
+        return how
     try:
         src, ref = cfg[0].expanduser(), cfg[1]
         if how == "git":
@@ -506,10 +509,8 @@ def self_update_status() -> str | None:
                 return "no_remote"
             if why := _git_blocked(src, branch, target):
                 return why
-        elif how == "copy":
-            _git(src, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
         else:
-            return how
+            _git(src, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
     except (UpdateError, OSError, RuntimeError, ValueError):  # RuntimeError: ~nobody; ValueError: a NUL in the path
         return "git"
     last = read_json(_last_deploy(), {})  # what only trying shows: a failed fetch, an untracked file in the way, a bad version

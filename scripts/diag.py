@@ -936,12 +936,8 @@ def dead_pid_files():
     return dead
 
 
-def _doctor_timer(add):
+def _doctor_timer(add, self_update):
     """The automations, and whether the timer that runs them (and self_update) still ticks."""
-    self_update = None
-    with contextlib.suppress(ImportError):  # diag.py runs alone too (update.py's smoke test)
-        import update
-        self_update = update.self_update_config()
     try:
         autos = json.loads((home() / "automations.json").read_text())
     except FileNotFoundError:
@@ -951,9 +947,11 @@ def _doctor_timer(add):
     if not isinstance(autos, dict):  # the tick can't read it either: nothing on a schedule runs
         add("automations_json", False, state="invalid")
         autos = {}
-    if any(automation_on(a) for a in autos.values()) or self_update:
-        tick = home() / "auto" / "last_tick"
-        age = time.time() - tick.stat().st_mtime if tick.exists() else None
+    updates = isinstance(self_update, dict) and self_update.get("source")  # as auto.deploy_copy asks
+    if any(automation_on(a) for a in autos.values()) or updates:
+        age = None
+        with contextlib.suppress(OSError):
+            age = time.time() - (home() / "auto" / "last_tick").stat().st_mtime
         add("auto_timer", age is not None and age < 600, state="missing" if age is None else "stale" if age >= 600 else "fresh",
             age_secs=round(age) if age is not None else None)
     return autos
@@ -1017,7 +1015,7 @@ def doctor(quick=False):
         free = shutil.disk_usage(home() if home().exists() else Path.home()).free / 1e9
         add("disk", free > 1, free_gb=round(free, 1))
     add("home_writable", os.access(home(), os.W_OK) if home().exists() else os.access(home().parent, os.W_OK))
-    autos = _doctor_timer(add)
+    autos = _doctor_timer(add, cfg_raw.get("self_update"))
     if not quick:
         _doctor_self_update(add)
     dead = len(dead_pid_files())
