@@ -1753,12 +1753,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         appLocal.dashStream.replayInitialBoard(to: localBoardWeb)
         let localReplayBoard = (recordedJS[ObjectIdentifier(localBoardWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("\"pucks\"") && !$0.contains("Greenlight needs Python 3.12") }
 
-        // a stream that can't start says why, on a cloned build in words it can act on
-        let why2 = { (h: String, rc: Int32, b: Bool) in DashboardStreamCoordinator.streamFailure(h, rc, bundled: b) ?? "" }
+        // a stream that can't start says why, on a cloned build in words it can act on (quoting spaced/metacharacter paths)
+        let why2 = { (h: String, rc: Int32, b: Bool, c: String?) in DashboardStreamCoordinator.streamFailure(h, rc, bundled: b, code: c) ?? "" }
         check("stream: no scripts, another version, no python3 and no ssh each say so and what to do; an ordinary end says nothing",
-              why2("devbox", 2, false).contains("README") && why2("devbox", 2, true).contains("Set Up Greenlight") && why2("devbox", misfit, false).contains("pull")
-              && why2("local", 127, false).contains("python3") && why2("devbox", 255, false).contains("ssh") && why2("local", 255, false).isEmpty
-              && why2("devbox", 0, false).isEmpty && why2("devbox", 1, false).isEmpty)
+              why2("devbox", 2, false, nil).contains("README") && why2("devbox", 2, true, nil).contains("Set Up Greenlight")
+              && why2("devbox", misfit, false, "~/.claude/skills/greenlight").contains("git -C ~/.claude/skills/greenlight pull")
+              && why2("devbox", misfit, false, "~/my's dir/greenlight").contains(#"git -C "$HOME"/'my'\''s dir/greenlight' pull"#)
+              && why2("local", 127, false, nil).contains("python3") && why2("devbox", 255, false, nil).contains("ssh")
+              && why2("local", 255, false, nil).isEmpty && why2("devbox", 0, false, nil).isEmpty && why2("devbox", 1, false, nil).isEmpty)
 
         // primaryHost didSet syncs initialLocalTreesDone only when the host changes
         let hostApp = App()
@@ -2012,16 +2014,17 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
           attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ") + shellQuote("exec $SHELL -l"))
           && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#))
-    do {  // a login shell that isn't POSIX (or is unset) still runs paneCmd's plain-shell command (goNoTmux)
+    do {  // a login shell that isn't POSIX (or is empty) still runs paneCmd's plain-shell command (goNoTmux) cleanly
         let runNoTmux = delegate.paneCmd(session: "mc-odd", cwd: NSTemporaryDirectory(), on: "local", run: "X='a b'; echo \"got $X $GREENLIGHT_SESSION\" 2>/dev/null")
             .replacingOccurrences(of: App.fastPathPrefix, with: "")
-            .replacingOccurrences(of: "command -v tmux", with: "false")
-        let tcshPane = Subprocess.runBounded(exe: "/usr/bin/env",
-            args: ["-i", "SHELL=/bin/tcsh", "PATH=/usr/bin:/bin", "HOME=\(NSTemporaryDirectory())", "TMPDIR=\(NSTemporaryDirectory())", "/bin/sh", "-c", runNoTmux], timeout: 10)
-        let unsetPane = Subprocess.runBounded(exe: "/usr/bin/env",
-            args: ["-i", "PATH=/usr/bin:/bin", "HOME=\(NSTemporaryDirectory())", "TMPDIR=\(NSTemporaryDirectory())", "/bin/sh", "-c", runNoTmux], timeout: 10)
-        check("pane: a tcsh/fish or unset-SHELL pane runs paneCmd's agent command via goNoTmux",
-              tcshPane.stdout.contains("got a b mc-odd") && unsetPane.stdout.contains("got a b mc-odd"))
+        let runWith = { (shell: String) in
+            Subprocess.runBounded(exe: "/usr/bin/env",
+                args: ["-i", "SHELL=\(shell)", "PATH=/usr/bin:/bin", "HOME=\(NSTemporaryDirectory())", "TMPDIR=\(NSTemporaryDirectory())", "/bin/sh", "-c", runNoTmux], timeout: 10)
+        }
+        let tcshPane = runWith("/bin/tcsh"), emptyPane = runWith("")
+        check("pane: a tcsh or empty-SHELL pane runs paneCmd's agent command via goNoTmux and exits 0",
+              tcshPane.exitCode == 0 && tcshPane.stdout.contains("got a b mc-odd")
+              && emptyPane.exitCode == 0 && emptyPane.stdout.contains("got a b mc-odd"))
     }
     let beside = delegate.paneCmd(session: "mc-new", cwd: "/w/agent", on: "local", from: "mc-src")
     let ask = beside.range(of: "d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null && printf x)")

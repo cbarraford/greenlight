@@ -296,6 +296,7 @@ func remoteShWrap(_ cmd: String) -> String {
     remoteShBootstrap + Data(cmd.utf8).base64EncodedString() + "'"
 }
 
+#if GREENLIGHT_TESTS
 /// Decodes a `remoteShWrap` command back to its original POSIX sh text (used by tests).
 func remoteShUnwrap(_ wrapped: String) -> String? {
     guard wrapped.hasPrefix(remoteShBootstrap), wrapped.hasSuffix("'") else { return nil }
@@ -303,6 +304,7 @@ func remoteShUnwrap(_ wrapped: String) -> String? {
     guard let data = Data(base64Encoded: b64) else { return nil }
     return String(data: data, encoding: .utf8)
 }
+#endif
 
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
     if host.isEmpty || host == "local" {

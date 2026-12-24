@@ -412,19 +412,19 @@ private func checkProtocolGate(dir: String, check: (String, Bool) -> Void) {
     }
     check("ssh: remote wrap carries only plain single-quoted ASCII (safe for fish, nu, xonsh, csh/tcsh) even with protocolGate and tricky chars",
           shellSafe(gated) && shellSafe(odd) && remoteShUnwrap(odd) == tricky)
-    let tcsh = Subprocess.runBounded(exe: "/bin/tcsh", args: ["-f", "-c", odd], stdin: "stdin-ok", timeout: 10)
-    check("ssh: tcsh login shell runs multiline sh commands with quotes, backslashes, bang and stdin intact",
-          tcsh.exitCode == 0 && tcsh.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "it's|a\\\\b !foo|stdin-ok")
-    // Also exercise a real protocolGate-bearing command through tcsh (and fish when installed)
+    // Exercise both the tricky multiline/quote/bang/stdin payload and a real protocolGate command through tcsh (and fish when installed)
     appProtocol = 1
     let gateCmd = "python3 \(shellPath(dir))/scripts/dash.py x"
     let gateRun = remoteShWrap(protocolGate(gateCmd, on: "box", code: dir) + "exit 0; " + gateCmd)
-    let gateTcsh = Subprocess.runBounded(exe: "/bin/tcsh", args: ["-f", "-c", gateRun], timeout: 10)
-    check("ssh: tcsh runs a protocolGate-bearing command and preserves misfit exit code", gateTcsh.exitCode == misfit)
+    var shells: [(String, String, [String])] = [("tcsh", "/bin/tcsh", ["-f"])]
     if let fish = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"].first(where: { fm.isExecutableFile(atPath: $0) }) {
-        let fOdd = Subprocess.runBounded(exe: fish, args: ["--no-config", "-c", odd], stdin: "stdin-ok", timeout: 10)
-        let fGate = Subprocess.runBounded(exe: fish, args: ["--no-config", "-c", gateRun], timeout: 10)
-        check("ssh: fish login shell runs tricky sh commands and protocolGate intact",
-              fOdd.exitCode == 0 && fOdd.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "it's|a\\\\b !foo|stdin-ok" && fGate.exitCode == misfit)
+        shells.append(("fish", fish, ["--no-config"]))
+    }
+    for (label, exe, flags) in shells {
+        let oddRes = Subprocess.runBounded(exe: exe, args: flags + ["-c", odd], stdin: "stdin-ok", timeout: 10)
+        let gateRes = Subprocess.runBounded(exe: exe, args: flags + ["-c", gateRun], timeout: 10)
+        check("ssh: \(label) login shell runs tricky multiline sh commands and protocolGate intact",
+              oddRes.exitCode == 0 && oddRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "it's|a\\\\b !foo|stdin-ok"
+              && gateRes.exitCode == misfit)
     }
 }

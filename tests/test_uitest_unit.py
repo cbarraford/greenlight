@@ -3,6 +3,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -697,16 +698,22 @@ def test_dual_host_ssh_shim_toggles_and_host_allowlist(tmp_path):
     ok_l = subprocess.run([ssh_bin, "@local", "printf '%s' \"$GREENLIGHT_HOME\""], capture_output=True, text=True)
     assert ok_l.returncode == 0 and ok_l.stdout == str(home)
 
-    # Wrapped remoteShWrap (base64) and legacy `exec sh -c` forms unwrap and rewrite local GREENLIGHT_HOME; malformed wrapper doesn't crash shim
-    inner_cmd = f"GREENLIGHT_HOME={uitest.shlex.quote(str(home))} printf '%s' \"$GREENLIGHT_HOME\""
+    # Wrapped remoteShWrap (base64, read straight from Config.swift so drift fails here) unwraps and rewrites local GREENLIGHT_HOME;
+    # the child `sh -c` reads its own assigned env so bypassing unwrap/rewrite would print `home` instead of `remote_home`.
+    cfg_src = (ROOT / "app/Sources/Config.swift").read_text()
+    m_boot = re.search(r'private let remoteShBootstrap = #"(.*?)"#', cfg_src)
+    assert m_boot, "remoteShBootstrap missing from Config.swift"
+    inner_cmd = f"GREENLIGHT_HOME={uitest.shlex.quote(str(home))} /bin/sh -c 'printf %s \"$GREENLIGHT_HOME\"'"
     b64_payload = base64.b64encode(inner_cmd.encode()).decode()
-    wrapped_b64 = f"exec /bin/sh -c '_gl=$(printf %s \"$1\" | base64 -d 2>/dev/null || printf %s \"$1\" | base64 -D) && {{ shift; eval \"$_gl\"; }}' gl '{b64_payload}'"
+    wrapped_b64 = m_boot.group(1) + b64_payload + "'"
     ok_b64 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, wrapped_b64], capture_output=True, text=True)
     assert ok_b64.returncode == 0 and ok_b64.stdout == remote_home, (ok_b64.stdout, ok_b64.stderr)
-    wrapped_plain = f"exec sh -c {uitest.shlex.quote(inner_cmd)}"
-    ok_plain = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, wrapped_plain], capture_output=True, text=True)
-    assert ok_plain.returncode == 0 and ok_plain.stdout == remote_home, (ok_plain.stdout, ok_plain.stderr)
-    bad_wrap = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "exec sh -c 'oops"], capture_output=True, text=True)
+    # Invalid base64 and non-bootstrap 6-word commands must not crash or mis-decode
+    bad_b64 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, m_boot.group(1) + "!!!'"], capture_output=True, text=True)
+    assert bad_b64.returncode != 0 and "Traceback" not in bad_b64.stderr
+    other_6 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "exec /bin/sh -c 'echo base64' gl 'ZXhpdCA3'"], capture_output=True, text=True)
+    assert other_6.returncode == 0 and other_6.stdout.strip() == "base64", (other_6.returncode, other_6.stdout, other_6.stderr)
+    bad_wrap = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "exec /bin/sh -c 'oops"], capture_output=True, text=True)
     assert bad_wrap.returncode != 0 and "Traceback" not in bad_wrap.stderr
 
     # Non-fixture host is refused offline (never touches real SSH or network)
