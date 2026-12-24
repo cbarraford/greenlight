@@ -104,7 +104,7 @@ final class LocalTmux: Sendable {
         return [
             "-N", "-L", socket, "-f", "/dev/null",
             "new-session", "-A", "-s", session,
-            "-c", dir,
+            "-c", App.tmuxFormatEscape(dir),  // tmux expands it as a format: a "#(…)" in a folder's name would run
             "-e", "GREENLIGHT_SESSION=\(session)",
             "-e", "GREENLIGHT_TMUX_SOCKET=\(socket)",
             paneShellCmd,

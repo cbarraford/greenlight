@@ -571,7 +571,7 @@ class StandbyPool:
             "-s",
             name,
             "-c",
-            target,
+            target.replace("#", "##"),  # a format: ade_basement._spawn
             "-x",
             str(cols),
             "-y",
@@ -929,7 +929,7 @@ class TermBridge:
         base = [self.tmux_bin, "-L", self.socket, "-f", "/dev/null"]
         prefix_fn = getattr(self.pool, "ensure_opts_prefix", None)
         prefix = prefix_fn() if callable(prefix_fn) else ["start-server", *self.pool.opts_argv, ";"]
-        argv = [*base, *prefix, "new-session", "-A", "-s", session, "-c", cwd]
+        argv = [*base, *prefix, "new-session", "-A", "-s", session, "-c", cwd.replace("#", "##")]  # a format: ade_basement._spawn
         argv.append(_in_dir(cwd, run_cmd or f"exec {shlex.quote(shell)} -l"))  # -A onto a live session: tmux ignores it
         return argv, False, marks, tmp_file
 

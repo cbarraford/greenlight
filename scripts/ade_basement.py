@@ -1645,6 +1645,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     # cd guard: if the worktree vanishes between check and tmux spawn, fail instead of launching in $HOME
     abs_path = os.path.abspath(path)
+    start_dir = str(path).replace("#", "##")  # tmux expands a -c folder as a format: a "#(…)" in its name would run
     unset_vars = [var for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var)]
     env_unsets = "".join(f" -u {var}" for var in unset_vars)
     unsets = "".join(f"unset {var}; " for var in unset_vars)
@@ -1689,9 +1690,9 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
         persist += [";", "set-environment", "-t", f"={s}", "GREENLIGHT_LAUNCH", "1"]
         persist += [a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]
         persist += [";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
-        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, *spawn_cmd, *persist)
+        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", start_dir, *env_flags, *spawn_cmd, *persist)
         return
-    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, *spawn_cmd,
+    tmux_args = ["new-session", "-d", "-s", s, "-c", start_dir, *env_flags, *spawn_cmd,
                  *[a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)],
                  ";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
     try:

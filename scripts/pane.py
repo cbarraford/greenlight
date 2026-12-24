@@ -249,7 +249,7 @@ def _spawn_session(
         shell_cmd = '/bin/sh -c ' + shlex.quote('exec "${SHELL:-/bin/sh}" -l')
     shell_cmd = f"cd {shlex.quote(work_str)} 2>/dev/null || cd; {shell_cmd}"  # -c alone: term_bridge._in_dir
     tmux_args = [
-        "new-session", "-d", "-s", session, "-c", work_str,
+        "new-session", "-d", "-s", session, "-c", work_str.replace("#", "##"),  # a format: ade_basement._spawn
         "-e", f"GREENLIGHT_SESSION={session}", "-e", f"GREENLIGHT_TMUX_SOCKET={ade_basement.TMUX_SOCKET}",
         shell_cmd,
     ]
