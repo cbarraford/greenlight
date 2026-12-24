@@ -5,7 +5,7 @@ import Foundation
 // MARK: Settings: repo lifecycles, instructions, memory
 
 /// One lifecycle stage as dash.py's lifecycle-get gives it: a built-in check, or the user's own (done: "signoff" | "label=x" | "check=x").
-struct Stage: Identifiable, Equatable { let id = UUID(); var key: String, req: String, done: String, run = "", owner = "", phase = "" }
+struct Stage: Identifiable, Equatable { let id = UUID(); var key: String, req: String, done: String, run = "", owner = "", phase = "", own = false }  // own: yours, even while its key reads like a built-in's
 
 /// One key of a repo's checked-in config (.greenlight/config.json over .greenlight.json) as dash.py's repo-config-get gives it:
 /// its effective value, where that came from (built-in, repo, global, lifecycle, you), the repo's value and your override.
@@ -569,8 +569,10 @@ final class RulesStore: ObservableObject {
         let r = targetRepo ?? repo
         let keptHostOpt = options["host"]
         if repo == r {
+            builtins = j["builtins"] as? [String: String] ?? [:]
             stages = ((j["stages"] as? [[String: String]]) ?? []).map {
-                Stage(key: $0["key"] ?? "", req: $0["req"] ?? "", done: $0["done"] ?? "", run: $0["run"] ?? "", owner: $0["owner"] ?? "", phase: $0["phase"] ?? "")
+                Stage(key: $0["key"] ?? "", req: $0["req"] ?? "", done: $0["done"] ?? "", run: $0["run"] ?? "", owner: $0["owner"] ?? "", phase: $0["phase"] ?? "",
+                      own: builtins[$0["key"] ?? ""] == nil)
             }
             let served = j["options"] as? [String: String] ?? [:]
             var newOpts = served
@@ -578,7 +580,6 @@ final class RulesStore: ObservableObject {
             options = newOpts
             rules = j["rules"] as? String ?? ""; checklist = j["checklist"] as? String ?? ""
             intro = j["intro"] as? String ?? ""; source = j["source"] as? String ?? ""
-            builtins = j["builtins"] as? [String: String] ?? [:]
             let tracks = Set(j["tracks_base"] as? [String] ?? [])  // an older host sends none: a save writes every part, as it did
             var shown = lifecycleDoc()
             shown["options"] = served  // the host's, not a host pick in flight
@@ -590,7 +591,8 @@ final class RulesStore: ObservableObject {
     }
     func save() {
         guard lifecycleLoaded else { status = "This lifecycle hasn't loaded yet."; return }
-        for s in stages where builtins[s.key] == nil {
+        for s in stages where s.own {
+            if builtins[s.key] != nil { status = "\(s.key) is a built-in stage’s key. Give yours another."; return }
             if s.done.hasPrefix("label="), s.done.dropFirst(6).trimmingCharacters(in: .whitespaces).isEmpty {
                 status = "Enter a label name for stage \(s.key)."; return
             }
@@ -619,6 +621,11 @@ final class RulesStore: ObservableObject {
             }
             if self.repo == r { self.status = "Saved." }
         }
+    }
+    /// A stage of your own goes in before the last one, under the first free key: a stage taken out leaves a gap, and keys can't repeat.
+    func addOwnStage() {
+        let key = (stages.count + 1 ... 2 * stages.count + 1).lazy.map { "stage\($0)" }.first { k in !self.stages.contains { $0.key == k } } ?? "stage"
+        stages.insert(Stage(key: key, req: "", done: "signoff", own: true), at: max(0, stages.count - 1))
     }
     /// The page's lifecycle as lifecycle-set takes it.
     func lifecycleDoc() -> [String: Any] {

@@ -263,6 +263,7 @@ extension App {
                 greenlight.settingsTab = "Repositories"; greenlight.settingsRepo = r + kind; appSettings()
             } else {
                 if tab == "Projects" { greenlight.settingsTab = "Projects" }
+                if tab == "Add repository" { greenlight.settingsTab = "Repositories"; greenlight.settingsRepo = "+" }  // New workspace… with no repository yet
                 appSettings()  // Jump › Settings; Edit projects… (Settings › Projects)
             }
 

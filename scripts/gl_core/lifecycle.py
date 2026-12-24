@@ -526,7 +526,8 @@ def format_options(opts: dict[str, Any]) -> str:
 def _validate_stages(stages: list[dict[str, Any]]) -> None:
     keys = [s["key"] for s in stages]
     if not keys or len(set(keys)) != len(keys) or not all(re.fullmatch(r"\w+", k) for k in keys):
-        raise ValueError(f"stage keys must be unique words: {keys}")
+        bad = [k for i, k in enumerate(keys) if k in keys[:i] or not re.fullmatch(r"\w+", k)]
+        raise ValueError("each stage needs its own key, of letters, digits and _ only" + (f": {', '.join(bad)}" if any(bad) else ""))
     if late := [k for k in split_merge(keys)[1] if k in BUILTIN]:
         raise ValueError(f"only your own steps can come after merge: {late}")
     by_key = {s["key"]: s for s in stages}

@@ -3255,6 +3255,8 @@ test("workspace card: facts, agent actions, inline goal, delete asks once (or ne
   // the goal edits in place: Enter saves, Escape only leaves the edit
   await page.click("#card .goal"); await page.fill("#card textarea", "Popover card");
   assert.match(await page.$eval("#card .hint", d => d.textContent), /12 \/ 500/);
+  await page.$eval("#card textarea", t => t.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", keyCode: 229, bubbles: true, cancelable: true})));
+  assert.equal(await page.$$eval("#card textarea", x => x.length), 1, "WebKit's Enter that ends an IME word doesn't save");
   await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "goal", path: "/w/sidebar", text: "Popover card"});
   await page.click("#card .goal"); await page.keyboard.press("Escape");
@@ -4368,10 +4370,19 @@ test("sidebar states: a skeleton until the workspaces come, then none; no worksp
   await fresh.goto(PAGE); await fresh.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
   await fresh.evaluate(() => { term.restore(null); if (document.body.classList.contains("noside")) toggleSide() });
   assert.equal(await fresh.$$eval("#tree .skel i", x => x.length), 6, "3 rows a section, 2 sections");
+  await fresh.evaluate(() => { newWsDialog() });
+  assert.equal(await fresh.textContent("#dlg h3"), "Your repositories haven't loaded yet", "not \"none\" before the first list");
+  await fresh.keyboard.press("Escape");
   await fresh.evaluate(() => term.workspaces({trees: [], scanned: 0}));  // a new install: its first scan is still running
   assert.match(await fresh.textContent("#tree .nows"), /Looking for your workspaces/);
   assert.equal(await fresh.textContent("#tree .nows button"), "New workspace…");
   await fresh.evaluate(() => term.workspaces({trees: []}));
+  await fresh.click("#tree .nows button");
+  assert.equal(await fresh.textContent("#dlg button.pri"), "Add repository…");
+  await fresh.keyboard.press("Escape");
+  assert.equal(await fresh.evaluate(() => window.__posts.filter(m => m.cmd === "settings").length), 0, "Escape opens nothing");
+  await fresh.click("#tree .nows button"); await fresh.keyboard.press("Enter");
+  assert.deepEqual(await fresh.evaluate(() => window.__posts.filter(m => m.cmd === "settings")), [{cmd: "settings", tab: "Add repository"}], "Settings opens on its form");
   assert.equal(await fresh.$("#tree .skel"), null);
   assert.match(await fresh.textContent("#tree .nows"), /No workspaces yet/);
   assert.equal(await fresh.textContent("#tree .nows button"), "New workspace…");
@@ -4442,7 +4453,7 @@ test("sidebar states: the empty tree keeps its action and keyboard focus across 
   await page.click("#bfoot .rescan");
   await button.focus();
   await page.keyboard.press("Enter");
-  assert.equal(await page.textContent("#dlg h3"), "No repos yet");
+  assert.equal(await page.textContent("#dlg h3"), "No repositories yet");
   await page.evaluate(() => term.rescanned(255));
   assert.ok(await page.locator("#dlg").evaluate(d => d.contains(document.activeElement)), "refresh left the dialog focused");
   await page.keyboard.press("Escape");
