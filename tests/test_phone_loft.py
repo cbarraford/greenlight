@@ -1,0 +1,95 @@
+"""The phone's Loft (phone_loft.py): one host's goals, what shipped and what Chief decided."""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import phone_loft
+
+NOW = 1_800_000_000
+PAGE = (Path(__file__).resolve().parent.parent / "app/dashboard.html").read_text()
+
+
+def puck(name, state="working", mr=None, **more):
+    return {"name": name, "project": "acme/shop", "repo": "shop", "goal": f"Do {name}", "state": state, "step": "verified", "steps": ["a", "b", "c"],
+            "step_index": 1, "agent": {"state": "none"}, "mr": {"ref": f"#{len(name)}", "iid": len(name), "state": "opened", **mr} if mr is not None else None,
+            "activity": [], **more}
+
+
+def loft(*pucks, questions=()):
+    return phone_loft.loft({"pucks": list(pucks), "scanned": NOW - 60}, list(questions), NOW)
+
+
+def test_the_most_urgent_goal_comes_first_and_says_why():
+    goals = loft(puck("quiet", "quiet"), puck("track", full_send=True), puck("stopped", "crashed"), puck("move", "raised", action="merge it yourself"),
+                 puck("asked"), questions=[{"id": "q1", "workspace": "asked", "repo": "acme/shop"}])["goals"]
+    assert [(g["title"], g["kind"], g["say"]) for g in goals] == [
+        ("Do asked", "needs", "Waiting on your answer"), ("Do stopped", "off", "Its agent stopped unexpectedly"),
+        ("Do move", "move", "Merge it yourself"), ("Do track", "track", "Being tested"), ("Do quiet", "quiet", "Nobody is on it")]
+    assert goals[0]["asks"] == ["q1"] and goals[1]["asks"] == []
+    assert goals[3]["progress"] == {"done": 1, "of": 3, "unit": "steps"} and goals[3]["driven"] == 1
+
+
+def test_a_question_belongs_only_to_its_own_repo_and_every_workspace_it_names():
+    goals = loft(puck("a"), puck("bb"), questions=[
+        {"id": "other", "workspace": "a", "repo": "acme/else"},
+        {"id": "both", "workspace": None, "workspaces": [{"workspace": "a", "repo": "acme/shop"}, {"workspace": "bb", "repo": "acme/shop"}]}])["goals"]
+    assert [g["asks"] for g in goals] == [["both"], ["both"]]
+
+
+def test_stacked_requests_and_a_campaign_are_one_goal():
+    camp = {"id": "c1", "title": "Faster sign-in", "members": 4}
+    goals = loft(puck("a", mr={"source_branch": "one", "target_branch": "main"}), puck("bb", mr={"source_branch": "two", "target_branch": "one"}),
+                 puck("ccc", campaign=camp), puck("dddd", "done", campaign=camp), puck("eeeee", mr={"source_branch": "solo", "target_branch": "main"}))["goals"]
+    assert sorted((g["title"], g["progress"]["done"], g["progress"]["of"]) for g in goals) == [("Do a", 0, 2), ("Do eeeee", 1, 3), ("Faster sign-in", 1, 4)]
+
+
+def test_what_isnt_a_goal_of_yours_stays_out():
+    out = loft(puck("parked", hidden=True), puck("review", mr={"role": "review"}), puck("closed", mr={"state": "closed"}), puck("none", goal=""),
+               puck("kept", hidden=True, full_send=True))
+    assert [g["title"] for g in out["goals"]] == ["Do kept"]
+
+
+def test_shipped_and_decided_hold_only_whats_recent():
+    said = [{"kind": "decided", "ts": NOW - 60, "summary": "Chief chose: Use the database", "detail": "Two agents need it."},
+            {"kind": "decided", "ts": NOW - 90000, "summary": "Chief chose: too old"}, {"kind": "decided", "ts": NOW - 5, "summary": "You chose: Retry it"},
+            {"kind": "decided", "ts": NOW - 5, "summary": "Deadline default: Leave it"}, {"kind": "decided", "ts": NOW - 5, "summary": "Chief chose: failed", "ok": False}]
+    out = loft(puck("merged", "done", mr={"state": "merged", "title": "feat(cart): keep the cart (#7)"}, activity=[{"kind": "merge", "ts": NOW - 3600}]),
+               puck("ages", "done", mr={"state": "merged", "merged_at": "2020-01-01T00:00:00Z"}), puck("live", activity=said))
+    assert [(s["title"], s["at"]) for s in out["shipped"]] == [("Keep the cart", NOW - 3600)]
+    assert [(d["what"], d["why"], d["goal"]) for d in out["decided"]] == [("Chose: Use the database", "Two agents need it.", "Do live")]
+
+
+def test_the_board_is_read_once_for_requests_close_together(monkeypatch):
+    reads = []
+    monkeypatch.setattr(phone_loft, "_last", (0, {}))
+    monkeypatch.setattr(phone_loft, "snapshot", lambda: reads.append(1) or {"pucks": []})
+    assert phone_loft.board() is phone_loft.board() and len(reads) == 1
+    monkeypatch.setattr(phone_loft, "FRESH_SECS", -1)
+    phone_loft.board()
+    assert len(reads) == 2
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_titles_and_groups_match_the_macs():
+    """The page's own functions, run on the same workspaces."""
+    pucks = [puck("a", mr={"title": "Draft: feat(x)!: add y (#7)", "source_branch": "one", "target_branch": "main"}),
+             puck("bb", mr={"title": "Merge PR #12: fix: the thing (parked: later)", "source_branch": "two", "target_branch": "one"}),
+             puck("ccc", mr={"title": "WIP: draft: api, docs: tidy up", "source_branch": "main", "target_branch": "one"}), puck("dddd", goal="note: call Ada\nmore"),
+             puck("eeeee", mr={"title": "Note 4: keep this", "source_branch": "solo", "target_branch": "main"}), puck("f" * 6, campaign={"id": "z", "title": "Big one"}),
+             puck("g" * 7, campaign={"id": "z", "title": "Big one"}, mr={"source_branch": "x", "target_branch": "solo"})]
+    def source(start):
+        i = PAGE.index(start)
+        return PAGE[i:i + re.search(r"^(\};?|.*;)$" if start.startswith("const goalTitle") else r"^\}", PAGE[i:], re.M).end()]
+    js = "\n".join(["const cap = s => s.charAt(0).toUpperCase() + s.slice(1), mrRef = m => m.ref;", re.search(r"^const mrKey = .*$", PAGE, re.M)[0],
+                    re.search(r"^const TRUNK = .*$", PAGE, re.M)[0], re.search(r"^const goalTitle = .*?^\};", PAGE, re.M | re.S)[0], source("function goalSets("),
+                    f"const ps = {json.dumps(pucks)};",
+                    "console.log(JSON.stringify([ps.map(goalTitle), goalSets(ps).map(g => g.map(p => p.name).sort()).sort()]))"])
+    p = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20, check=False)
+    assert p.returncode == 0, p.stderr[-600:]
+    assert json.loads(p.stdout) == [[phone_loft.title(x) for x in pucks], sorted(sorted(p["name"] for p in g) for g in phone_loft._groups(pucks))]

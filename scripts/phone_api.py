@@ -42,6 +42,7 @@ import away
 import bins
 import diag
 import phone_answers
+import phone_loft
 import phone_push
 import update
 import _gl.paths as paths
@@ -276,8 +277,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._reply(200, {"api": API, "name": host_name(), "version": diag.version()})
         if path == "/v1/away":
             return self._reply(200, away.load())
-        if path == "/v1/questions":
-            doc = {"questions": phone_answers.questions()}
+        if path in ("/v1/questions", "/v1/loft"):
+            doc = {"questions": phone_answers.questions()} if path == "/v1/questions" else phone_loft.current()
             etag = f'"{hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:32]}"'
             return self._reply(304 if self.headers.get("If-None-Match") == etag else 200, doc, etag)
         return self._refuse(404, "not_found", "No such page.")

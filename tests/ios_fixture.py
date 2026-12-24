@@ -32,6 +32,21 @@ ASKS = {
 }
 
 
+def pucks(now):
+    """Workspaces as the board has them: one of each kind of goal, one merged, and one decision of Chief's."""
+    def puck(name, goal, state="waiting", step="reviewed", at=3, agent="working", drive=True, **more):
+        return {"name": name, "project": "shop", "goal": goal, "state": state, "step": step, "steps": ["s"] * 9, "step_index": at, "full_send": drive,
+                "agent": {"state": agent}, "activity": [{"ts": now - 600 * at, "kind": "note"}], "mr": {}, **more}
+    chose = {"ts": now - 7200, "kind": "decided", "ok": True, "summary": "Chief kept the old address book format", "detail": "Two other apps still read it, and changing it later is easy."}
+    return [puck("sign-in", "Make sign-in faster", state="needs", activity=[chose]),
+            puck("search", "Search finds words with typos in them, in every language the shop sells in", step="ci_green", at=5),
+            puck("receipts", "Print receipts on the new paper", state="crashed", at=2),
+            puck("import", "Import last year's orders", state="raised", at=8, action="Read the result and approve it"),
+            puck("notes", "Tidy the release notes", agent="idle", drive=False, step="threads", at=1),
+            puck("docs", "Explain refunds in the help pages", state="done", mr={"state": "merged", "ref": "#7"},
+                 activity=[{"ts": now - 60, "kind": "merge", "ok": True}])]
+
+
 def _make_owned_home(root: Path, name: str) -> Path:
     """Create a fixture-owned throwaway home directory marked so reset/cleanup can never wipe an unowned path."""
     home = root / name
@@ -111,7 +126,7 @@ class Control:
         self.decisions = decisions_mod
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
-        self.srv, self.port, self.pushed = None, 0, []
+        self.srv, self.port, self.pushed, self.pucks = None, 0, [], ""
         self.start()
 
     def start(self, **_):
@@ -133,7 +148,7 @@ class Control:
         """An empty host with no phones, and a pairing code."""
         _assert_owned(self.home)
         self.stop()
-        self.pushed = []
+        self.pushed, self.pucks = [], ""
         self.handler_cls.cut = False
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
@@ -148,12 +163,23 @@ class Control:
     def code(self, **_):
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
 
-    def ask(self, name, mins="12", id="", **_):  # noqa: A002
+    def board(self, name="", **_):
+        """The host's workspaces: "busy", "quiet" or none; "broken" can't be read."""
+        self.pucks, self.set_at = name, time.time()  # one time for all its answers: a decision made at another time is another decision
+
+    def snapshot(self):
+        if self.pucks == "broken":
+            raise OSError("the board can't be read")
+        return {"pucks": pucks(self.set_at) if self.pucks == "busy" else [p for p in pucks(self.set_at) if p["name"] in ("notes", "docs")] if self.pucks else [], "scanned": 1}
+
+    def ask(self, name, mins="12", id="", workspace="", **_):  # noqa: A002
         kind, question, acts = ASKS[name]
         with self.decisions.book() as recs:
             rec = self.decisions.record(f"{question}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}", [], kind)
             qid = id or f"{len(recs) + 0xabc:x}-1"
             rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": rec["ts"] - 60 * int(mins)}
+            if workspace:
+                rec |= {"workspace": workspace, "proposal": {"tier": 2, "choice": acts[0]["label"], "agree": 8, "count": 9}}
             recs.append(rec)
         return {"id": rec["id"]}
 
@@ -231,8 +257,10 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     """Serve one isolated phone host + control server in its own process until stdin closes."""
     decisions_mod, phone_api_mod = _load_backend(home, host_label)
     ctrl = Control(home, decisions_mod, phone_api_mod)
+    import phone_loft  # noqa: PLC0415
     import phone_push  # noqa: PLC0415
     phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
+    phone_loft.snapshot, phone_loft.FRESH_SECS = ctrl.snapshot, 0
     print(control_server(ctrl), flush=True)
     with contextlib.suppress(KeyboardInterrupt):
         sys.stdin.read()
