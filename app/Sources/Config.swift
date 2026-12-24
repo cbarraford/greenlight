@@ -271,7 +271,7 @@ let misfit: Int32 = 96
 /// What goes before a command that runs the backend's scripts: exit `misfit` unless that backend serves this app's protocol. It
 /// travels with the command, so there's no round trip and no answer to go stale when a host is updated under a running app. A
 /// backend from before the file serves 1. No scripts there at all is the command's own to report. `diag.py` and `update.py`
-/// run whatever the versions are: they say what's wrong and fix it. Plain enough for a fish or csh login shell.
+/// run whatever the versions are: they say what's wrong and fix it.
 func protocolGate(_ remote: String, on h: String, code: String? = nil) -> String {
     let code = shellPath(code ?? hostPaths(for: h).code)
     guard remote.components(separatedBy: "python3 \(code)/scripts/").dropFirst().contains(where: { !$0.hasPrefix("diag.py") && !$0.hasPrefix("update.py") }) else { return "" }
@@ -285,7 +285,7 @@ func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = n
         if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
         return (posixLoginShell(), ["-lc", localBackendPrefix() + protocolGate(remote, on: host) + remote])
     }
-    let remote = protocolGate(remote, on: host) + remote
+    let remote = shLine(protocolGate(remote, on: host) + remote)
     if let muxSocket {
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }
