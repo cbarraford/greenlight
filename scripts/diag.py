@@ -589,9 +589,18 @@ def _cli(name):
     return bool(p) and (_is_exec(p) if os.sep in p else bool(shutil.which(p)))
 
 
+def _claude_set_up(env):
+    """Claude's own first-run questions are answered. `claude auth login` doesn't ask them: the first agent would stop there."""
+    try:
+        with open(Path(env.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json") as f:
+            return json.load(f).get("hasCompletedOnboarding") is True
+    except FileNotFoundError:
+        return False
+
+
 def _agent_state(name, quick=False):
-    """ready, signed_out or missing for one agent CLI; unchecked when greenlight can't tell if that CLI is signed in.
-    quick runs no commands: installed is ready."""
+    """ready, signed_out, setup_unfinished or missing for one agent CLI; unchecked when greenlight can't tell if that CLI
+    is signed in. quick runs no commands: installed is ready."""
     if not _cli(name):
         return "missing"
     if quick:
@@ -601,8 +610,12 @@ def _agent_state(name, quick=False):
         import subscriptions  # noqa: PLC0415
         if name not in harness.LOGIN_CHECKED:
             return "unchecked"
-        subs = [sub["id"] for sub in subscriptions.for_harness(name)]
-        return "ready" if any(harness.unavailable(name, sub) is None for sub in subs) else "signed_out"
+        subs = [sub["id"] for sub in subscriptions.for_harness(name) if harness.unavailable(name, sub["id"]) is None]
+        if not subs:
+            return "signed_out"
+        if name == "claude" and not any(_claude_set_up(subscriptions.child_env(os.environ, name, sub)) for sub in subs):
+            return "setup_unfinished"
+        return "ready"
     except Exception:  # noqa: BLE001 - an incomplete install or a bad config.json never stops the other checks
         return "unchecked"
 
@@ -616,15 +629,16 @@ def _doctor_agents(add, agents, quick=False):
             add(f"agent_{a}", st in ("ready", "unchecked"), state=None if st == "ready" else st)
         return
     found = {a: st for a, st in states.items() if st != "missing"}
-    usable = [st for st in found.values() if st != "signed_out"]
+    usable = [st for st in found.values() if st not in _NEEDS_LOGIN]
     add("agent_cli", bool(usable), n=len(found),
-        state="missing" if not found else "signed_out" if not usable else None if "ready" in usable else "unchecked")
+        state="missing" if not found else next(st for st in _NEEDS_LOGIN if st in found.values()) if not usable else None if "ready" in usable else "unchecked")
     for a, st in found.items():
-        if st == "signed_out":  # only a note: another agent may do, and agent_cli fails when none does
+        if st in _NEEDS_LOGIN:  # only a note: another agent may do, and agent_cli fails when none does
             add(f"agent_{a}", None, state=st)
 
 
-_LOGIN = {"claude": "claude auth login", "codex": "codex login", "agy": "agy"}
+_NEEDS_LOGIN = ("signed_out", "setup_unfinished")
+_LOGIN = {"claude": "run claude once, to sign in and answer its setup questions", "codex": "codex login", "agy": "agy"}
 _FIX = {  # what to run or do about a failed setup check; fixed text only, never anything read from this machine
     "gh_auth": "gh auth login",
     "glab_auth": "glab auth login (not needed if you don't use GitLab)",
@@ -640,6 +654,13 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
 }
 
 
+def _login_fix(agent):
+    fix = _LOGIN.get(agent)
+    if agent == "claude" and sys.platform == "darwin" and os.environ.get("SSH_CONNECTION"):  # the sign-in is in the Keychain
+        fix = f"{fix} (over ssh a Mac hides a sign-in: run doctor in its own Terminal to be sure)"
+    return fix
+
+
 def with_fixes(d):
     """doctor()'s result for a person: `fixes` says what to do about each failed check. Only the command prints it: a
     bundle carries doctor()'s tokens and nothing else."""
@@ -647,15 +668,15 @@ def with_fixes(d):
     for c in d["checks"]:
         if c.get("ok") is not False:  # a note has no ok: clean() drops a None
             continue
-        name, agent, signed_out = c["check"], c["check"].removeprefix("agent_"), c.get("state") == "signed_out"
+        name, agent, signed_out = c["check"], c["check"].removeprefix("agent_"), c.get("state") in _NEEDS_LOGIN
         fix = _FIX.get(name)
         if name in ("gh_auth", "glab_auth") and c.get("msg_class") != "auth":  # offline, a timeout: signing in won't help
             fix = f"run {name.removesuffix('_auth')} auth status to see what's wrong"
         elif name == "agent_cli" and signed_out:
-            out = {x["check"] for x in d["checks"] if x.get("state") == "signed_out"}
-            fix = "sign in to one: " + " or ".join(cmd for a, cmd in _LOGIN.items() if f"agent_{a}" in out)
+            out = {x["check"] for x in d["checks"] if x.get("state") in _NEEDS_LOGIN}
+            fix = "do one: " + "; or ".join(filter(None, (_login_fix(a) for a in _LOGIN if f"agent_{a}" in out)))
         elif agent in _AGENT_CLIS:
-            fix = _LOGIN.get(agent) if signed_out else f"install {agent}, or take it out of \"agents\" in ~/.greenlight/config.json"
+            fix = _login_fix(agent) if signed_out else f"install {agent}, or take it out of \"agents\" in ~/.greenlight/config.json"
         if fix:
             fixes[name] = fix
     return {"ok": d["ok"], **({"fixes": fixes} if fixes else {}), "checks": d["checks"]}

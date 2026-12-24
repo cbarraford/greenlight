@@ -169,6 +169,7 @@ def _agents(diag_env, monkeypatch, states, config=None, quick=False):
     import harness
     monkeypatch.setattr(diag, "_cli", lambda name: name in states)
     monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": states[name])
+    monkeypatch.setattr(diag, "_claude_set_up", lambda env: True)
     out = []
     diag._doctor_agents(lambda check, ok, **kw: out.append(diag.clean({"check": check, "ok": ok, **kw})), config, quick)
     d = diag.with_fixes({"ok": True, "checks": out})
@@ -178,7 +179,7 @@ def _agents(diag_env, monkeypatch, states, config=None, quick=False):
 def test_doctor_agent_sign_in(diag_env, monkeypatch):
     both = _agents(diag_env, monkeypatch, {"claude": "auth", "codex": "auth"})
     assert both["agent_cli"] == {"check": "agent_cli", "ok": False, "n": 2, "state": "signed_out"}
-    assert both["fixes"] == {"agent_cli": "sign in to one: claude auth login or codex login"}
+    assert both["fixes"] == {"agent_cli": "do one: run claude once, to sign in and answer its setup questions; or codex login"}
     one = _agents(diag_env, monkeypatch, {"claude": None, "codex": "auth"})  # one is enough; the other is a note
     assert one["agent_cli"] == {"check": "agent_cli", "ok": True, "n": 2} and "ok" not in one["agent_codex"] and "fixes" not in one
     none = _agents(diag_env, monkeypatch, {})
@@ -203,10 +204,38 @@ def test_doctor_agent_signed_in_through_a_subscription(diag_env, monkeypatch):
     import subscriptions
     monkeypatch.setattr(subscriptions, "for_harness", lambda name: [{"id": "work"}, {"id": "home"}])
     monkeypatch.setattr(diag, "_cli", lambda name: name == "claude")
+    monkeypatch.setattr(diag, "_claude_set_up", lambda env: True)
     monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": None if sub == "home" else "auth")
     assert diag._agent_state("claude") == "ready"
     monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": "auth")
     assert diag._agent_state("claude") == "signed_out"
+
+
+def test_doctor_claude_signed_in_but_never_set_up(tmp_path, monkeypatch):
+    """After `claude auth login` alone, the first agent stops on Claude's "Choose the text style"."""
+    import harness
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(diag, "_cli", lambda name: name in ("claude", "codex"))
+    monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": None if name == "claude" else "auth")
+    def cli():
+        out = []
+        diag._doctor_agents(lambda check, ok, **kw: out.append(diag.clean({"check": check, "ok": ok, **kw})), None)
+        return diag.with_fixes({"ok": True, "checks": out})
+    d = cli()
+    assert d["checks"][0] == {"check": "agent_cli", "ok": False, "n": 2, "state": "signed_out"}
+    assert {"check": "agent_claude", "state": "setup_unfinished"} in d["checks"] and "run claude once" in d["fixes"]["agent_cli"]
+    (tmp_path / ".claude.json").write_text('{"hasCompletedOnboarding": true}')
+    assert cli()["checks"][0]["ok"] is True
+    (tmp_path / ".claude.json").write_text("{")
+    assert diag._agent_state("claude") == "unchecked"
+
+
+def test_doctor_says_a_mac_hides_the_sign_in_from_ssh(monkeypatch):
+    monkeypatch.setattr(diag.sys, "platform", "darwin")
+    monkeypatch.setenv("SSH_CONNECTION", "x")
+    assert "Terminal" in diag._login_fix("claude") and diag._login_fix("codex") == "codex login"
+    monkeypatch.delenv("SSH_CONNECTION")
+    assert "Terminal" not in diag._login_fix("claude")
 
 
 def test_doctor_fixes_match_the_failure():
