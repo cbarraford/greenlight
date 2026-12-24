@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Sequence
 from functools import cached_property
 from typing import Any
 
@@ -474,15 +475,16 @@ def gh_item(n: dict[str, Any], role: str) -> dict[str, Any]:
     return {"role": role, "ref": ref, "title": n["title"], "url": n["url"], "updated": n.get("updatedAt") or "", "status": st}
 
 
-def gh_work(*searches: tuple[str, str]) -> list[dict[str, Any]]:
-    """Batch GitHub searches in one request, keeping each role's result limit and search filters."""
+def gh_work(*searches: tuple[str, str], host: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """Batch GitHub searches in one request, keeping each role's result limit and search filters. `host`: a self-hosted
+    repo's `--hostname` flags."""
     import greenlight  # noqa: PLC0415
 
     keys = [f"q{i}" for i in range(len(searches))]
     variables = ", ".join(f"${k}: String!" for k in keys)
     fields = " ".join(f"{k}: search(type: ISSUE, first: 50, query: ${k}) {{ ...ForgeItems }}" for k in keys)
     args = [arg for k, (q, _) in zip(keys, searches, strict=True) for arg in ("-f", f"{k}={q} is:open archived:false")]
-    data = greenlight.gh("api", "graphql", "-f", f"query=query({variables}) {{ {fields} }} {GH_WORK}", *args)["data"]
+    data = greenlight.gh("api", *host, "graphql", "-f", f"query=query({variables}) {{ {fields} }} {GH_WORK}", *args)["data"]
     return [gh_item(n, role) for k, (_, role) in zip(keys, searches, strict=True) for n in data[k]["nodes"] if n]
 
 
@@ -523,7 +525,7 @@ def forge(repo: str | None = None, only: Any = None) -> str:
         forge_of = next((r.get("forge") or (r.get("mr") or {}).get("forge") for r in rows if r["project"] == repo), None)
         try:
             if forge_of != "gitlab":
-                items = gh_work((f"repo:{repo} is:pr", "open"), (f"repo:{repo} is:issue", "open"))
+                items = gh_work((f"repo:{repo} is:pr", "open"), (f"repo:{repo} is:issue", "open"), host=greenlight._gh_host_flags(repo))
         except Exception as e:  # noqa: BLE001
             errs.append(f"github: {str(e)[:120]}")
         if not items and forge_of != "github":

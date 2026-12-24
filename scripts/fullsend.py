@@ -687,7 +687,7 @@ def _github_integration_policy(project, target):
     owner, _, name = project.partition("/")
     query = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){"
              "viewerPermission mergeCommitAllowed squashMergeAllowed defaultBranchRef{name branchProtectionRule{requiresLinearHistory}}}}")
-    data = greenlight.gh("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
+    data = greenlight.gh("api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
     repo = (data.get("data") or {}).get("repository") or {}
     ref = repo.get("defaultBranchRef") or {}
     if data.get("errors") or not ref.get("name"):

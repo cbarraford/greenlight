@@ -101,7 +101,7 @@ def with_host(cmd: list[str], *, gl: Any) -> list[str]:
         found = next((m for a in cmd[2:] if (m := _API_PROJECT_RE.match(a))), None)
         h = gl.forge_host(urllib.parse.unquote(found[1] or found[2])) if found and "--hostname" not in cmd else ""
         return [*cmd[:2], "--hostname", h, *cmd[2:]] if h else cmd
-    i = cmd.index("-R") + 1 if "-R" in cmd else len(cmd)
+    i = next((n + 1 for n, a in enumerate(cmd) if a in ("-R", "--repo")), len(cmd))
     return [*cmd[:i], forge_repo(cmd[i], gl=gl), *cmd[i + 1:]] if i < len(cmd) else cmd
 
 
