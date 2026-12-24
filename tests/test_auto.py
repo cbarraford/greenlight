@@ -1,6 +1,8 @@
 """Tests for scripts/auto.py: cron matching, precheck/fallback execution, process tree kill, and launchd plist."""
 import json
+import os
 import plistlib
+import subprocess
 import time
 from unittest import mock
 
@@ -186,7 +188,7 @@ def test_kill_process_tree_and_process_start(gl_home):
 
 def test_launchd_plist_format():
     # the macOS timer's plist parses and runs `tick`
-    pl = plistlib.loads(auto.PLIST.format(exe="/py", path="/a.py", env_path="/bin").encode())
+    pl = plistlib.loads(auto.PLIST.format(exe="/py", path="/a.py", env_path="/bin", home="").encode())
     assert pl["ProgramArguments"] == ["/py", "/a.py", "tick"]
     assert pl["StartInterval"] == 60
 
@@ -409,3 +411,22 @@ def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
         assert "greenlight-auto.timer removed" in run_cli("uninstall")
         assert not list(unit_dir.glob("greenlight-auto.*"))
         assert "not installed" in run_cli("uninstall")
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(platform, tmp_path, monkeypatch, capsys):
+    state = tmp_path / "my state & more"
+    state.mkdir()
+    (state / "automations.json").write_text("{")
+    monkeypatch.setenv("GREENLIGHT_HOME", str(state))
+    monkeypatch.setattr(auto.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+    monkeypatch.setattr(auto.sys, "platform", platform)
+    monkeypatch.setattr(auto.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(auto.sys, "argv", ["auto.py", "install"])
+    auto.main()
+    if platform == "darwin":
+        pl = plistlib.loads((tmp_path / "user/Library/LaunchAgents/greenlight-auto.plist").read_bytes())
+        assert pl["EnvironmentVariables"] == {"PATH": os.environ["PATH"], "GREENLIGHT_HOME": str(state)}
+    else:
+        assert f'"GREENLIGHT_HOME={state}"' in (tmp_path / "user/.config/systemd/user/greenlight-auto.service").read_text()
+        assert "loginctl enable-linger" in capsys.readouterr().out
