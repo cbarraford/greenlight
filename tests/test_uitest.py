@@ -992,6 +992,12 @@ def verify_repo_subviews(ui: uitest.UITestSession, left: float, shot_dir: Path |
                 p.write_text(prev)
 
 
+def reflowed() -> None:
+    """A change that moves a window's rows shows in its state a moment before SwiftUI takes clicks at the new places: a click in between
+    is lost (7 failed CI jobs, 2026-12). Nobody clicks that fast."""
+    time.sleep(0.5)
+
+
 def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     """Drive the native choices, links, disclosures and search by their actual hit targets and keyboard commands."""
     def wait_for_settings(why, predicate):
@@ -1045,6 +1051,7 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     wait_for_settings("Use the theme's colours clears overrides", lambda s: not s["custom"] and not s.get("contrastWarning"))
     click_form(6)  # and closed again
     wait_for_settings("Advanced colours closed", lambda s: s["formHeight"] == picked["formHeight"] and s["formKeys"] == picked["formKeys"])
+    reflowed()
     click_form(-3)  # Fonts, immediately before Terminal theme and Dashboard
     expanded = wait_for_settings("both font menus open", lambda s: s["formKeys"] >= picked["formKeys"] + 2)
     click_form(10)  # Show preview
@@ -1054,6 +1061,7 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui.action("textSize", to=17)["ok"]
     assert ui.action("restyle", colors=json.dumps({"dark": {"canvas": "102030"}}))["ok"]
     wait_for_settings("custom colour populated before reset", lambda s: s["custom"] == {"dark": {"canvas": "102030"}})
+    reflowed()
     press(ui, "click:SettingsWindowView~0@settings")  # Reset appearance stays pinned while scrolling
     wait_for_settings("reset appearance", lambda s: s["accent"] == "signal" and s["appearance"] == "auto" and s["size"] == 13
                       and s["theme"] == "forest" and not s["custom"])
@@ -1351,6 +1359,7 @@ def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     assert r["chain"][0] == ["claude-opus-5-5", "high"] and len(r["chain"]) == 3 and not r["automatic"], r
     assert ui1.action("modelPicker", favorites=[])["ok"]  # a favorite of a model in the chain draws its own check or number
     picker_draws(ui1, opus, haiku, sonnet)
+    reflowed()
     clicked("drop:claude-haiku-5.5")
     picker_draws(ui1, opus, sonnet)
     assert ui1.action("models", fallbacks=[["claude", haiku, "low"]])["ok"]  # changed elsewhere while the picker is open
