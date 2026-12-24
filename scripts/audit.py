@@ -1487,6 +1487,7 @@ def forge_refs(project, iid, forge):
 
 def live_thread_snapshot(project, iid, forge, tid):
     """One unresolved discussion: text and note IDs, bound to this MR."""
+    import greenlight  # noqa: PLC0415
     if not isinstance(tid, str) or not tid:
         raise ValueError("reply needs a nonempty thread_id")
     if forge == "github":
@@ -1495,7 +1496,7 @@ def live_thread_snapshot(project, iid, forge, tid):
         query = ("query($id:ID!){node(id:$id){... on PullRequestReviewThread{"
                  "id isResolved pullRequest{number repository{nameWithOwner}} "
                  "comments(first:100){pageInfo{hasNextPage}nodes{id body}}}}}")
-        out = _run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"id={tid}"], timeout=90)
+        out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={query}", "-f", f"id={tid}"], timeout=90)
         d = json.loads(out or "null")
         thread = ((d or {}).get("data") or {}).get("node") or {}
         comments = thread.get("comments") or {}
@@ -1543,6 +1544,7 @@ def live_threads(project, iid, forge, ids):
 
 def post_reply(project, iid, forge, thread_id, body, baseline_text):
     """Post the audited reply to its verified thread, then resolve only that thread."""
+    import greenlight  # noqa: PLC0415
     before = live_thread_snapshot(project, iid, forge, thread_id)
     if before["text"] != baseline_text:
         raise RuntimeError("review thread changed before reply publication")
@@ -1558,7 +1560,7 @@ def post_reply(project, iid, forge, thread_id, body, baseline_text):
         add = ("mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:"
                "{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}")
         resolve = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}"
-        out = _run(["gh", "api", "graphql", "-f", f"query={add}", "-f", f"id={thread_id}", "-f", f"body={body}"], timeout=90)
+        out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={add}", "-f", f"id={thread_id}", "-f", f"body={body}"], timeout=90)
         d = json.loads(out or "null") or {}
         note_id = (((d.get("data") or {}).get("addPullRequestReviewThreadReply") or {}).get("comment") or {}).get("id")
         if d.get("errors") or not note_id:
@@ -1566,7 +1568,7 @@ def post_reply(project, iid, forge, thread_id, body, baseline_text):
         after = live_thread_snapshot(project, iid, forge, thread_id)
         if after["ids"] != before["ids"] + [str(note_id)] or after["text"] != baseline_text + "\n\n" + body:
             raise RuntimeError("reply posted but new reviewer feedback arrived; thread left unresolved")
-        out = _run(["gh", "api", "graphql", "-f", f"query={resolve}", "-f", f"id={thread_id}"], timeout=90)
+        out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={resolve}", "-f", f"id={thread_id}"], timeout=90)
         d = json.loads(out or "null") or {}
         thread = ((d.get("data") or {}).get("resolveReviewThread") or {}).get("thread") or {}
         if d.get("errors") or thread.get("id") != thread_id or thread.get("isResolved") is not True:
