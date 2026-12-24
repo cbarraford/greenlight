@@ -509,7 +509,7 @@ def _minutes(last, now):
     # ponytail: a longer gap (asleep, off) isn't caught up: nobody expects the night's agents to start when a lid opens
     cur = int(now // 60)
     first = int(last // 60) + 1 if last else cur
-    return [time.localtime(m * 60) for m in range(first if 0 <= cur + 1 - first <= CATCH_UP else cur, cur + 1)]
+    return [time.localtime(m * 60) for m in range(first if 0 < cur + 1 - first <= CATCH_UP else cur, cur + 1)]
 
 
 def tick(now=None):

@@ -621,7 +621,8 @@ def test_a_minute_the_timer_steps_over_still_runs(gl_home):
         return spawn.call_count
     assert started(-1, 60) == 1  # 08:59:59, then 09:01:00: 09:00 got no tick
     assert started(-60, 0, 60) == 1  # the usual case
-    assert started(-30, 1, 58, 118) == 1  # two ticks within 09:00
+    assert started(-30, 1, 118) == 1
+    assert started(1, 40) == 2  # a second tick in one minute (by hand) starts what's due, so one just switched on runs
     assert started(5) == 1  # the very first tick
     assert started(-60, 4 * 60 + 59) == 1  # a busy machine held it back for five minutes
     assert started(-3600, 1800) == 0  # asleep from 08:00 to 09:30: not started late
