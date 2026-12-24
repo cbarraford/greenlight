@@ -1396,8 +1396,8 @@ def test_gemini_sign_in_words_in_a_session_are_not_the_menu():
 │   3. No, suggest changes (esc)                                                               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 """.splitlines()  # captured live from 0.74.1, narrowed
-    both = "rg -e '(Use Enter to select)' -e 'Terms of Services and Privacy Notice for Gemini CLI'"
-    for screen in (approval, [*approval[:3], f"│ │ {both} │ │", *approval[4:]]):
+    both = "rg '(Use Enter to select) Terms of Services and Privacy Notice for Gemini CLI https://geminicli.com/'"
+    for screen in (approval, [*approval[:3], f"│ │ {both} │ │", *approval[4:]], [*approval[:3], *GEMINI_SIGN_IN, *approval[4:]]):
         assert ade_common.prompt_ask(screen)["kind"] == "command"
 
 

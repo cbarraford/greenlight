@@ -16,6 +16,8 @@ GEMINI_PROMPTS: tuple[tuple[str, str, str], ...] = (
 # Gemini's own sign-in menu (0.74.1). Enter picks "Sign in with Google", which opens a browser.
 GEMINI_SETUP_TEXT = "Gemini isn't signed in: choose how to sign in in the terminal, then the agent starts on its task"
 
+_GEMINI_SETUP_END_RE = re.compile(
+    r"\(Use Enter to select\) Terms of Services and Privacy Notice for Gemini CLI https://[\w./ -]+[╰─╯ ]*$")
 GEMINI_CMD_RE = re.compile(r"Allow execution of:?\s*(.+?)\??$", re.I)
 
 
@@ -26,8 +28,7 @@ def gemini_setup(lines: Sequence[object]) -> bool:
     rows = [t for x in lines if (t := plain(str(x)).strip())]
     top = max((i for i, x in enumerate(rows) if x.startswith("╭")), default=0)
     box = " ".join(" ".join(BOX_UNI_RE.sub("", x) for x in rows[top:]).split())  # joined: a narrow pane wraps them
-    return bool(rows) and rows[-1].startswith("╰") and (
-        "(Use Enter to select) Terms of Services and Privacy Notice for Gemini CLI" in box)
+    return bool(rows) and rows[-1].startswith("╰") and bool(_GEMINI_SETUP_END_RE.search(box))
 
 
 class GeminiAdapter(BaseAdapter):
