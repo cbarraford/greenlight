@@ -31,7 +31,7 @@ GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
     pullRequest(number: $n) {
-      number url title body state isDraft createdAt updatedAt mergedAt author { login avatarUrl }
+      number url title body state isDraft createdAt updatedAt mergedAt closedAt author { login avatarUrl }
       headRefName headRefOid isCrossRepository baseRefName baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus reviewDecision
       labels(first: 30) { nodes { name } }
       milestone { title }
@@ -388,7 +388,7 @@ def gh_api(*args: Any, gl: Any) -> Any:
 
 
 def gh_open_prs(project: str, *, gl: Any) -> Any:
-    fields = "number,headRefName,baseRefName,updatedAt,headRefOid,isDraft,reviewDecision"
+    fields = "number,headRefName,baseRefName,updatedAt,headRefOid,isDraft,reviewDecision,isCrossRepository,author"
     args = ("pr", "list", "-R", gl.forge_repo(project), "--state", "open", "--limit", "500", "--json")
     try:
         return gl.gh(*args, f"{fields},closingIssuesReferences")
@@ -568,7 +568,7 @@ def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
         "head_pipeline": pipeline and {"status": pipeline, "web_url": p["url"] + "/checks"},
         "detailed_merge_status": status, "blocking_discussions_resolved": all(t["isResolved"] for t in p["reviewThreads"]["nodes"]),
         "source_branch": p["headRefName"], "target_branch": p["baseRefName"], "sha": p["headRefOid"], "updated_at": p["updatedAt"],
-        "created_at": p.get("createdAt"), "merged_at": p.get("mergedAt"), "fork": bool(p.get("isCrossRepository")),
+        "created_at": p.get("createdAt"), "merged_at": p.get("mergedAt"), "closed_at": p.get("closedAt"), "fork": bool(p.get("isCrossRepository")),
         "target_oid": ((p.get("baseRef") or {}).get("target") or {}).get("oid"),
         "_discussions": threads, "_approved_by": [u for s, u in reviews if s == "APPROVED"],
         "_approvals_required": max(

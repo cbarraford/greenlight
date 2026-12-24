@@ -38,6 +38,7 @@ normalised into the GitLab MR shape (gh_pr), so the lifecycle steps, report and 
 State and config live in $GREENLIGHT_HOME (default ~/.greenlight). config.json there overrides DEFAULTS below.
 """
 
+import datetime
 import fcntl
 import functools
 import json
@@ -1680,9 +1681,13 @@ def upstream_gone(r):
     return p.stdout.strip() == "[gone]"
 
 
+BASE_NAMES = frozenset(("main", "master", "develop", "development", "dev", "trunk", "staging", "next"))
+# ponytail: long-lived branches known by name; ask the forge for its protected ones if a repo's own (release/1.x) gets confused
+
+
 def lookup_branch(r):
     """(head branch to find r's MR/PR by, whether a finished one found by that name is trusted). The branch it pushes to
-    (branch.<b>.merge) unless that's the default branch: a worktree made from origin/main tracks main, and a PR whose head
+    (branch.<b>.merge) unless that's the default branch or another base (BASE_NAMES): a worktree made from origin/main tracks main, and a PR whose head
     is main is never this workspace's (a fork's main could be one), so its own name, untrusted (holds_tip checks the
     commits). No upstream, or not local: its own name, trusted as always."""
     if not os.path.isdir(r.get("path") or ""):
@@ -1692,9 +1697,35 @@ def lookup_branch(r):
         upstream = entry[0].get(r["branch"], "")
     else:
         upstream = ade_common.git(r["path"], "config", f"branch.{r['branch']}.merge").removeprefix("refs/heads/")
-    if upstream and upstream in (r.get("_base_branch") or _repo_default_branch(r["path"]), "main", "master"):
+    if upstream and upstream in (r.get("_base_branch") or _repo_default_branch(r["path"]), *BASE_NAMES):
         return r["branch"], upstream == r["branch"]
     return upstream or r["branch"], True  # no upstream (or not a checkout git can read): its own name, as always
+
+
+def born_after(path, branch, ended, base=""):
+    """This checkout made `branch` after `ended` (ISO time, or unix ms), when an MR/PR found only by its name was merged or
+    closed: a reused name, not that change's branch. Never for one that pushes to its own remote branch (a merged PR checked
+    out later), nor when the time or the reflog entry that made the branch isn't known."""
+    pushes_to = ade_common.git(path, "config", f"branch.{branch}.merge").removeprefix("refs/heads/")
+    if not ended or pushes_to == branch or pushes_to and pushes_to not in (base, *BASE_NAMES):
+        return False
+    try:
+        at = ended / 1000 if isinstance(ended, int | float) else datetime.datetime.fromisoformat(ended).timestamp()
+    except ValueError:
+        return False
+    for ln in (ade_common.git(path, "reflog", "--date=unix", "--format=%gd%x09%gs", f"refs/heads/{branch}") or "").splitlines():
+        when, _, gs = ln.partition("\t")
+        if gs.startswith(("branch: Created", "branch: Reset")):  # newest first: when it was last (re)made
+            return int(when.rpartition("{")[2].rstrip("}")) > at
+    return False
+
+
+def strangers_fork(mr):
+    """Someone else's MR/PR from their fork: a branch name it shares with a workspace proves nothing."""
+    src = mr.get("source_project_id")
+    fork = mr.get("isCrossRepository") or mr.get("fork") or src and src != mr.get("target_project_id")
+    who = mr.get("author") or {}
+    return bool(fork) and (who.get("login") or who.get("username")) != _me()
 
 
 def holds_tip(r, mr):
@@ -2637,13 +2668,15 @@ def _list_one_project(pair):
     try:
         if forge == "github":
             for pr in gh_open_prs(proj):
-                open_by_branch[(proj, pr["headRefName"])] = pr["number"]
+                if not strangers_fork(pr):
+                    open_by_branch[(proj, pr["headRefName"])] = pr["number"]
                 listed[(proj, pr["number"])] = pr
                 for i in pr.get("closingIssuesReferences") or []:
                     closes.setdefault((proj, i["number"]), pr["number"])
         else:
             for m in gl_all(f"projects/{pid(proj)}/merge_requests?state=opened"):
-                open_by_branch[(proj, m["source_branch"])] = m["iid"]
+                if not strangers_fork(m):
+                    open_by_branch[(proj, m["source_branch"])] = m["iid"]
                 listed[(proj, m["iid"])] = m
     except Exception as e:  # noqa: BLE001 - one project's outage must not blank every other project's rows
         cls = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else
@@ -3283,6 +3316,16 @@ class RowScanner:
             self.cache.put_branch(r["forge"], r["project"], branch, head_sha, iid)
         return iid
 
+    def is_ours(self, r, mr, tracked):
+        """An MR/PR found only by its branch's name is this workspace's work: not a stranger's from their fork, nor an older
+        finished one whose name was reused."""
+        if strangers_fork(mr) and not holds_tip(r, mr):
+            return False
+        if mr.get("state") == "opened":
+            return True
+        return (tracked or holds_tip(r, mr)) and not born_after(
+            r["path"], r["branch"], mr.get("merged_at") or mr.get("closed_at"), r.get("_base_branch") or "")
+
     def find_mr(self, r):
         upstream, tracked = lookup_branch(r)
         gitlab = r["forge"] == "gitlab"
@@ -3305,8 +3348,8 @@ class RowScanner:
         if not iid:
             return None
         mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)
-        if by_name and not tracked and mr.get("state") != "opened" and not holds_tip(r, mr):
-            return None  # an older finished PR from a reused branch name, not this workspace's work
+        if by_name and not self.is_ours(r, mr, tracked):
+            return None
         if mr.get("_default_branch") and mr.get("target_branch") != mr["_default_branch"]:
             mr["_base_mr"] = self.open_by_branch.get((r["project"], mr["target_branch"]))  # stacked: the PR its base comes from
         if self.stack_ctx and mr.get("state") == "opened" and mr["author"]["username"] == _me():
