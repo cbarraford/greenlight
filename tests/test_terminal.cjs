@@ -2282,6 +2282,33 @@ test("ssh couldn't connect (255): the pane and layout stay, a key reconnects to 
   assert.equal((await posts(page, "close")).pop().session, o.session);
 });
 
+test("keys stay where you were typing: a shell ending in another tab, a workspace made behind a dialog, ⌘W over a dialog or the palette", async page => {
+  const go = ws => page.click(`#tree .ws[data-k$="${ws}"]`), keys = async () => (await posts(page, "in")).filter(m => /^[a-z]$/.test(m.d)).map(m => m.id);
+  const cards = () => page.evaluate(() => tabs.length);
+  await go("/w/sidebar"); await page.evaluate(() => split(cur.focus));
+  const a = await page.evaluate(() => cur.focus.id);
+  await go("/w/review"); const here = await page.evaluate(() => cur.focus.id);
+  await page.evaluate(id => term.exited(id, 0), a); await page.keyboard.type("ab");
+  assert.deepEqual([await page.evaluate(() => cur.ws), (await keys()).slice(-2)], ["/w/review", [here, here]], "a split pane that ends in another tab leaves you where you are");
+  await go("/w/sidebar"); assert.ok(await page.evaluate(() => panes.has(cur.focus.id)), "that tab's focus moved to the pane it has left");
+  // a dialog keeps the keys when a workspace asked for earlier opens behind it
+  await page.click("#shead button[aria-label='New workspace']"); await page.waitForSelector("#dlg:not([hidden]) textarea:focus");
+  await page.keyboard.type("fix the "); const n = (await keys()).length, had = await cards();
+  await page.evaluate(() => term.tree({op: "new", path: "/w/made", repo: "/w/widgets", ok: true})); await page.waitForTimeout(100);
+  await page.keyboard.type("login");
+  assert.equal(await page.$eval("#dlg textarea", x => x.value), "fix the login"); assert.equal((await keys()).length, n, "nothing went to a shell");
+  assert.equal(await cards(), had + 1, "the new workspace did open");
+  // ⌘W
+  await page.evaluate(() => term.closeTab()); assert.equal(await cards(), had + 1, "⌘W with a dialog open closes no terminal");
+  await page.keyboard.press("Escape"); await page.waitForFunction(() => cur.focus.box.contains(document.activeElement));
+  await page.evaluate(() => { palette(true); term.closeTab() }); assert.equal(await cards(), had + 1, "nor with the palette open");
+  await page.keyboard.press("Escape"); await page.evaluate(() => term.closeTab()); assert.equal(await cards(), had, "⌘W closes the tab once they're gone");
+  // a renamed tab whose shell ends
+  await page.evaluate(() => { newTab(cur.ws); term.runPaletteAction("renameTab") }); await page.waitForFunction(() => document.activeElement?.tagName === "INPUT");
+  await page.evaluate(() => term.exited(cur.focus.id, 0)); await page.waitForTimeout(50);
+  assert.ok(await page.evaluate(() => !editing && cur.focus.box.contains(document.activeElement)), "the next tab has the keys");
+});
+
 test("a terminal's deferred refocus doesn't take focus back from what took it next (⌘J, then Find… from the palette)", async page => {
   const after = js => page.evaluate(js => { eval(js); return new Promise(r => setTimeout(() => r(document.activeElement.id), 20)) }, js);
   assert.equal(await after("cur.focus.t.focus(); palette(true)"), "pq", "⌘J right after a pane took focus keeps the palette's input");
