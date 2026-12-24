@@ -4734,19 +4734,17 @@ def scan_cause(e, info=None, what="scan failed"):
     """One line for a precheck whose scan died: scan_failed()'s summary and fix, then the error's last line
     (without run()'s argv prefix: it has project paths, and it pushed the summary out of auto.py's 200 chars)."""
     info = scan_failure(e) if info is None else info
-    if getattr(e, "_gl_err", None) is not None:
-        text = str(e._gl_err)
+    if (err := getattr(e, "_gl_err", None)) is not None:
+        text = err
     elif isinstance(e, subprocess.TimeoutExpired):
-        text = f"timed out after {e.timeout}s" if e.timeout is not None else "timed out"
-    elif getattr(e, "_gl_tool", None) is not None:
-        text = str(e).partition(": ")[2]
+        text = f"timed out after {e.timeout}s"
     else:
         text = str(e)
     fallback = f"exit {rc}" if (rc := getattr(e, "_gl_rc", None)) is not None else type(e).__name__
     tail = next((ln.strip() for ln in reversed(text.splitlines())  # gh's own last line is a second way to sign in
                  if ln.strip() and not ln.startswith("Alternatively,")), fallback)
-    head = (info or {}).get("msg") or "crashed"
-    fix = (info or {}).get("fix")
+    head = info.get("msg") or "crashed"
+    fix = info.get("fix")
     return f"{what} ({head}{f'; {fix}' if fix else ''}): {tail[:200]}"
 
 

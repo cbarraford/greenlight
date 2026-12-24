@@ -307,7 +307,7 @@ def run_with_retries(
             cls = _classify_os_error(e, tool, cwd, exc_cls)
             span_d.update(msg_class=cls)
             err_msg = e.strerror or type(e).__name__
-            raise cmd_error(f"{cmd[0]}: {err_msg}", tool=tool, msg_class=cls, err=err_msg) from None
+            raise cmd_error(f"{cmd[0]}: {err_msg}", tool=tool, msg_class=cls, err=f"{tool}: {err_msg}") from None
 
         if p.returncode == 0:
             return p.stdout
