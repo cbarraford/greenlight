@@ -73,6 +73,22 @@ def test_waiting_term_fast_native_path(tmp_path: Path, monkeypatch: pytest.Monke
     assert dash._waiting_term_fast_native("ws-missing", None) is None
 
 
+def test_waiting_term_refuses_a_name_two_workspaces_share(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ade_basement
+    import dash
+
+    rows = [{"name": "fix", "path": str(tmp_path / d), "id": str(tmp_path / d)} for d in ("api", "web", "gone")]
+    for r in rows[:2]:
+        Path(r["path"]).mkdir()
+    monkeypatch.setattr(dash.greenlight, "STATE", tmp_path)
+    (tmp_path / "last.json").write_text(json.dumps({"rows": rows}))
+    monkeypatch.setattr(ade_basement, "scan_worktrees", lambda p: ([{"worktreeId": p, "path": p, "agents": []}], []))
+    assert "more than one workspace here is named fix" in str(dash.waiting_term("fix"))
+    assert dash.waiting_term("fix", wid=rows[1]["id"]) == "its agent isn't waiting on you any more"  # an id says which
+    Path(rows[0]["path"]).rmdir()
+    assert dash.waiting_term("fix") == "its agent isn't waiting on you any more"  # one was removed: the name is the other's
+
+
 def test_codex_day_entries_caches_quiescent_past_day(tmp_path: Path) -> None:
     import agent_sessions
 
