@@ -86,6 +86,8 @@ app/build.sh                           # optional: ~/Applications/Greenlight.app
 `launchctl bootout gui/$(id -u)/dev.greenlight.tmux` and delete `~/Library/LaunchAgents/dev.greenlight.tmux.plist` on a Mac. `tmux -L greenlight kill-server` ends
 every agent still running. Your repos and workspaces stay; settings and history are in `~/.greenlight`.
 **Linux without systemd** (some WSL2 setups, containers): `auto.py install` can't set the timer, so have cron run `auto.py tick` every minute.
+**Before you delete a checkout**, take out what you added from it: `python3 scripts/hook_setup.py remove` (the Codex and Antigravity hooks) and
+`python3 scripts/phone_api.py uninstall` (the phone service).
 
 For Claude Code, Antigravity or Codex, [set up the harness on each agent host](#set-up-a-workspace-agent).
 You can also run `/greenlight` in Claude Code, or add a scheduled run with `auto.py add` (see `SKILL.md`). For a scheduled run

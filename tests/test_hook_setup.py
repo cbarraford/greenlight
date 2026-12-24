@@ -44,6 +44,26 @@ def test_install_is_idempotent_preserves_other_hooks_and_remove_restores_them(tm
     assert json.loads(agy.read_text()) == original_agy
 
 
+def test_hooks_left_behind_by_a_deleted_checkout_never_stop_the_agent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    gone = tmp_path / "old checkout" / "agent_hook.py"
+    monkeypatch.setattr(hook_setup, "stable_script", lambda *_: gone)
+    hook_setup.main(["install"])
+    codex, agy = json.loads(hook_setup.codex_path().read_text()), json.loads(hook_setup.agy_path().read_text())
+    for handler in (codex["hooks"]["PreToolUse"][-1]["hooks"][0], agy[hook_setup.AGY_NAME]["PreToolUse"][0]["hooks"][0]):
+        assert subprocess.run(["sh", "-c", handler["command"]], capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
+    capsys.readouterr()
+    hook_setup.main(["status"])
+    out = capsys.readouterr().out
+    assert out.count(f"installed, but {gone} is gone") == 2
+
+    gone.parent.mkdir()
+    gone.touch()
+    hook_setup.main(["status"])
+    assert capsys.readouterr().out == "Codex: installed\nAntigravity: installed\n"
+
+
 def test_invalid_hook_file_is_not_overwritten(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
