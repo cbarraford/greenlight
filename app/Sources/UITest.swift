@@ -732,10 +732,11 @@ final class UITestServer {
                 done(["ok": true, "visible": app.bugReportWindow.isVisible, "stage": stage, "busy": ui.busy, "error": ui.error, "titleError": ui.titleError, "wordsError": ui.wordsError,
                       "title": ui.title, "files": ui.files.map(\.name), "looked": ui.looked, "can": ui.can, "sheet": app.bugReportWindow.attachedSheet != nil, "drawn": drawn])
             case "setup":  // --open true: Help › Set Up Greenlight…; --facts "os Darwin\n…": what the host answers (Setup.swift), "" for no answer;
-                // --installs JSON: what an install answers; --secs N: after how long; --stage move|check; --archive PATH. Always: where it is, and `drawn`
+                // --installs JSON: what an install answers; --secs N: after how long; --stage move|check; --archive PATH; --protocol N: the one this app speaks. Always: where it is, and `drawn`
                 let ui = SetupState.shared
                 if let f = req["facts"] as? String { ui.executor = SetupStub(facts: f, installs: req["installs"] as? String ?? "", secs: (req["secs"] as? NSNumber)?.doubleValue ?? 0) }
                 if let a = req["archive"] as? String { ui.archive = URL(fileURLWithPath: a) }
+                if let n = (req["protocol"] as? NSNumber)?.intValue { appProtocol = n }
                 if let s = req["stage"] as? String { ui.stage = s == "move" ? .move : .check }
                 if req["open"] as? Bool == true { app.appSetup() }
                 var drawn = [String]()

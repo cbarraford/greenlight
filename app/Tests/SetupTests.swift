@@ -91,9 +91,14 @@ func checkSetup(check: (String, Bool) -> Void) {
                  code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: home + "/.greenlight/code/current") },
                  code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: "/private" + home + "/.greenlight/code/current") },
                  code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: "/other/project/code/current") },
-                 code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: home + "/gone") }]
-    check("setup: tells a copy, a checkout, something else, unrelated /code/current links, and its own unfinished install apart: \(kinds)",
-          kinds == ["copy", "git", "other", "", "", "other", "other"])
+                 code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: home + "/gone") },
+                 code { tool(home + "/mine/scripts/greenlight.py", ""); try? fm.createSymbolicLink(atPath: skill, withDestinationPath: home + "/mine") },
+                 code { tool(home + "/theirs/code/current/scripts/greenlight.py", ""); try? fm.createSymbolicLink(atPath: skill, withDestinationPath: home + "/theirs/code/current") },
+                 code { tool(home + "/.greenlight/code/versions/1/scripts/greenlight.py", ""); try? fm.createSymbolicLink(atPath: home + "/.greenlight/code/current", withDestinationPath: "versions/1")
+                        try? fm.createSymbolicLink(atPath: skill, withDestinationPath: home + "/.greenlight/code/current") }]
+    check("setup: tells a copy, a checkout, something else, unrelated /code/current links, your own link, and its own install, finished or not, apart: \(kinds)",
+          kinds == ["copy", "git", "other", "", "", "other", "other", "link", "link", "versions"])
+    try? fm.removeItem(atPath: home + "/.greenlight/code/current")
     // On Linux, a dangling /private-prefixed link is NOT treated as Greenlight's unfinished install
     tool("\(dir)/first/uname", "if [ \"$1\" = -s ]; then echo Linux; else echo x86_64; fi")
     let linuxPriv = code { try? fm.createSymbolicLink(atPath: skill, withDestinationPath: "/private" + home + "/.greenlight/code/current") }
@@ -317,4 +322,60 @@ func checkSetup(check: (String, Bool) -> Void) {
         check("setup: App.tmuxOpts opens a session when allow-passthrough is absent (and fails without -q): okRc=\(okRes.rc) sessions=\(sessions.stdout) mode=\(modeStyle.stdout) ctrlRc=\(ctrlRes.rc)",
               okRes.rc == 0 && sessions.stdout.contains("mc-compat") && modeStyle.stdout.contains("reverse") && ctrlRes.rc != 0)
     }
+
+    checkFit(ui, ex, answer: { reply = $0 }, check: check)
+    checkProtocolGate(dir: dir + "/gate", check: check)
+}
+
+/// Which side is older, who may update it, and that a refused command brings the screen up once.
+private func checkFit(_ ui: SetupState, _ ex: MockExecutor, answer: (RPCResult) -> Void, check: (String, Bool) -> Void) {
+    let was = appProtocol
+    defer { appProtocol = was }
+    func found(_ code: String, _ speaks: String) -> RPCResult {
+        RPCResult(stdout: ["os Linux", "code \(code)", "python3 /usr/bin/python3", "bare yes", "speaks \(speaks)", "end yes"].map { SetupFacts.tag + $0 }.joined(separator: "\n"), exitCode: 0)
+    }
+    func fit(_ app: Int, _ speaks: String) -> SetupFacts.Fit? { appProtocol = app; return SetupFacts(found("versions", speaks).stdout)?.fit }
+    let both = "{\"protocol\": 3, \"serves\": [2, 3], \"compat\": [1, 2], \"state\": 2}"
+    check("compat: a backend serves its own app and the one before; past that the older side updates",
+          fit(1, both) == .appOld && fit(2, both) == .fits && fit(3, both) == .fits && fit(4, both) == .backendOld)
+    check("compat: a backend from before the list serves its own, and one that doesn't answer the first",
+          fit(1, "{\"protocol\": 1}") == .fits && fit(2, "{\"protocol\": 1}") == .backendOld && fit(1, "") == .fits && fit(2, "") == .backendOld)
+    check("compat: scripts that can't read the state saved there are the older side", fit(3, both.replacingOccurrences(of: "\"state\": 2", with: "\"state\": 3")) == .backendOld)
+
+    func can(_ code: String, app: Int) -> Bool { appProtocol = app; answer(found(code, both)); ui.stage = .check; ui.check(on: "box"); return ui.canInstall }
+    check("compat: the app updates only an older install of its own, never a checkout, a copy or a link, or a newer one",
+          can("versions", app: 4) && !can("git", app: 4) && !can("copy", app: 4) && !can("link", app: 4) && !can("versions", app: 3) && !can("versions", app: 1))
+    let archive = ui.archive; ui.archive = nil
+    check("compat: an app you built yourself updates nothing", !can("versions", app: 4))
+    ui.archive = archive
+
+    var shown = 0
+    appProtocol = 4; answer(found("versions", both))
+    ui.misfit(on: "box") { shown += 1 }; ui.misfit(on: "box") { shown += 1 }
+    check("compat: a refused command shows why, once", shown == 1 && ui.facts?.fit == .backendOld)
+    appProtocol = 3; ui.check(on: "box"); ui.misfit(on: "box") { shown += 1 }
+    check("compat: nothing to show once they fit", shown == 1)
+    appProtocol = 4; ui.misfit(on: "box") { shown += 1 }
+    check("compat: and again if they stop fitting", shown == 2)
+    check("compat: a chat says which screen explains it", Core.lostText("box", misfit).contains("Set Up Greenlight") && Core.lostText("box", 1).contains("exit 1"))
+}
+
+/// The gate for real, in sh: which commands run, against backends that serve this app, another, or don't say.
+private func checkProtocolGate(dir: String, check: (String, Bool) -> Void) {
+    let fm = FileManager.default, was = appProtocol
+    defer { appProtocol = was }
+    func rc(_ app: Int, _ script: String = "dash.py") -> Int32 {
+        appProtocol = app
+        let cmd = "python3 \(shellPath(dir))/scripts/\(script) x"
+        return Subprocess.runBounded(exe: "/bin/sh", args: ["-c", protocolGate(cmd, on: "box", code: dir) + "exit 0; " + cmd], timeout: 10).exitCode
+    }
+    check("compat: with no scripts there, the command itself says so", rc(1) == 0 && rc(2) == 0)
+    try? fm.createDirectory(atPath: dir + "/scripts", withIntermediateDirectories: true)
+    fm.createFile(atPath: dir + "/scripts/greenlight.py", contents: Data())
+    check("compat: a backend from before the list runs the first app's commands only", rc(1) == 0 && rc(2) == misfit)
+    try? Data("# 4\n2\n3\n".utf8).write(to: URL(fileURLWithPath: dir + "/PROTOCOLS"))
+    check("compat: a backend runs the commands of the apps it lists", rc(1) == misfit && rc(2) == 0 && rc(3) == 0 && rc(4) == misfit)
+    check("compat: what reports on a backend or updates it always runs", rc(4, "diag.py") == 0 && rc(4, "update.py") == 0 && protocolGate("echo hi", on: "box").isEmpty)
+    let args = remoteArgv("python3 \(shellPath(greenlightCode))/scripts/dash.py x", on: "box").1
+    check("compat: every command over ssh carries it", args.last?.hasPrefix("[ ! -f ") == true)
 }

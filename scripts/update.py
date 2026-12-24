@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Versioned backend installs for over-the-air updates (docs/UPDATES.md, step 1). JSON on stdout.
 
-    update.py version                   this copy's {version, schema, compat, protocol}
+    update.py version                   this copy's {version, protocol, serves, schema, compat, state}
     update.py status                    how the skill is installed (versions, git, copy, none) and what's there
     update.py install SRC [--version V] unpack a backend (a folder or a .tar.gz) into versions/V; doesn't switch
     update.py swap V [--wait SECS]      switch `current` to V under the tick lock, smoke-test it, switch back on failure
@@ -43,9 +43,8 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import diag  # noqa: E402
 
-PROTOCOL = 1  # the app <-> backend command contract; bump when a command's input or output changes incompatibly
-SCHEMA = 1  # the $GREENLIGHT_HOME state layout this version writes
-COMPAT = (1, 1)  # the state schemas this version can read
+from diag import COMPAT, SCHEMA, state_schema  # noqa: E402
+
 ESSENTIAL = ("scripts/greenlight.py", "scripts/update.py", "scripts/diag.py", "SKILL.md")
 SKIP = {".git", "memory", "__pycache__", "app", "node_modules", ".pytest_cache"}
 VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
@@ -60,6 +59,18 @@ class UpdateError(Exception):
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(detail or reason)
         self.reason = reason
+
+
+def serves(root: Path) -> list[int]:
+    """The app protocols the backend at root serves, from its PROTOCOLS file; [1] for one from before the file."""
+    try:
+        return sorted(int(ln) for ln in (root / "PROTOCOLS").read_text().splitlines() if ln.strip().isdigit()) or [1]
+    except OSError:
+        return [1]
+
+
+SERVES = serves(Path(__file__).resolve().parent.parent)
+PROTOCOL = SERVES[-1]  # the newest: what this version's own app speaks
 
 
 def code_dir() -> Path:
@@ -105,16 +116,11 @@ def version_info(root: Path | None = None) -> dict[str, Any]:
             ver = (root / "VERSION").read_text().strip()
         except OSError:
             ver = "unknown"
-    return {"version": ver, "schema": SCHEMA, "compat": list(COMPAT), "protocol": PROTOCOL}
-
-
-def state_schema() -> int:
-    s = read_json(diag.home() / "schema.json", {})
-    return s.get("schema", 1) if isinstance(s, dict) and isinstance(s.get("schema"), int) else 1
+    return {"version": ver, "protocol": PROTOCOL, "serves": SERVES, "schema": SCHEMA, "compat": list(COMPAT), "state": state_schema()}
 
 
 def stable_script(name: str, here: str | None = None) -> Path:
-    """The path a scheduler unit should run: through `current` when this copy is a versioned install (so the next
+    """The path to write down for later (a scheduler unit, an agent's hook, a brief): through `current` when this copy is a versioned install (so the next
     swap is picked up), else this file's real path (a git checkout or a copy)."""
     p = Path(os.path.realpath(here or __file__)).parent / name
     with contextlib.suppress(OSError, ValueError):
@@ -290,7 +296,7 @@ def _check_swap(ver: str) -> Path:
         raise UpdateError("not_installed")
     lo, hi = _target_info(root)["compat"]
     if not lo <= state_schema() <= hi:
-        raise UpdateError("schema")
+        raise UpdateError("schema", "a newer Greenlight saved the data here, and this version can't read it")
     return root
 
 

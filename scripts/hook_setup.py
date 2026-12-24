@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import diag
+from update import stable_script
 
 MARK = "GREENLIGHT_RELAY=1 "
 AGY_NAME = "greenlight-lifecycle-relay"
@@ -41,7 +42,7 @@ def agy_path() -> Path:
 
 
 def command(event: str) -> str:
-    return MARK + shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--relay", event])
+    return MARK + shlex.join(["python3", str(stable_script("agent_hook.py", __file__)), "--relay", event])
 
 
 def _read(path: Path) -> dict[str, Any]:

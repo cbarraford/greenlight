@@ -9,7 +9,7 @@
     diag.py bug                                             the app's error reports: JSON on stdin, status | file | skip (error_reports.py)
     diag.py doctor                                          setup checks: forge auth, agent CLIs, disk, the automations timer
     diag.py doctor --quick                                  the same without network checks (update.py's smoke test)
-    diag.py version                                         {version, schema, compat, protocol}: the app checks it matches
+    diag.py version                                         {version, protocol, serves, schema, compat, state}: what the app checks it against
     diag.py bench [--since 30d] [--json]                    the outcome scorecard per harness, model, step and repo, decision outcome rates (bench.py)
     diag.py review [--since 7d] [--no-desk] [--json]        weekly fleet review page + one Desk item with up to 3 proposals (fleet_review.py)
 
@@ -49,6 +49,13 @@ except ImportError:  # diag.py runs alone too: update.py smoke-tests a new versi
     bins = None  # type: ignore[assignment]
 
 HERE = Path(__file__).resolve().parent
+SCHEMA = 1  # the $GREENLIGHT_HOME state layout this version writes. Raise it only with code that still reads the old one
+COMPAT = (1, 1)  # the state layouts this version can read
+MISFIT = 96  # exit code: this version and the app, or the saved state, don't fit each other (Config.swift's `misfit`)
+# These run whatever the saved state is: what repairs an install or reports on it, the terminals agents live in, and the repo's own tools.
+STATELESS = frozenset({
+    "diag", "update", "hook_setup", "term_bridge", "tmux_server", "pane_log",
+    "contracts", "design_system", "icons", "macos_app", "perf_gate", "prof", "release", "run_js_tests", "tokens", "tryout"})
 MAX = 5 << 20  # ponytail: size rotation, no compression; enough for a local trail
 KEEP = 3
 # <generated:telemetry>
@@ -378,10 +385,37 @@ def span(kind, **fields):
     event(kind, **{**fields, "ok": True, **extra, "secs": time.monotonic() - t})
 
 
+def state_schema():
+    """The layout of the state in $GREENLIGHT_HOME: what schema.json says, or 1, the layout from before it was stamped."""
+    try:
+        n = json.loads((home() / "schema.json").read_text())["schema"]
+        return n if type(n) is int else 1
+    except (OSError, ValueError, KeyError, TypeError):
+        return 1
+
+
+def check_state(rc=MISFIT):
+    """Exit before touching state this version can't read (a newer one wrote it), and stamp the layout when this one's is newer."""
+    have, (lo, hi) = state_schema(), COMPAT
+    if not lo <= have <= hi:
+        if rc:
+            print(f"This Greenlight ({version()}) can't read its saved state: it has layout {have}, and this version reads "
+                  f"{lo} to {hi}. Update Greenlight.", file=sys.stderr)
+        raise SystemExit(rc)
+    if have < SCHEMA:
+        tmp = home() / f".schema.json.{os.getpid()}.tmp"
+        home().mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps({"schema": SCHEMA}))
+        os.replace(tmp, home() / "schema.json")
+
+
 def install(comp):
-    """Call once from a script's __main__: names the component, starts or joins a run id, records uncaught exceptions."""
+    """Call once from a script's __main__: names the component, starts or joins a run id, records uncaught exceptions,
+    and refuses saved state this version can't read (check_state)."""
     global _comp
     _comp = comp
+    if comp not in STATELESS:
+        check_state()
     os.environ.setdefault("GREENLIGHT_RUN", secrets.token_hex(4))  # children inherit it: one run id across processes
     if bins:
         bins.ensure_path()  # ssh, launchd and systemd start us without the profile's PATH (~/.local/bin's wt, claude, …)

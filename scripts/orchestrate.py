@@ -499,7 +499,7 @@ def brief(r, card, handoff=""):
     prebake_ctx = _tryout_prebake_context(r)
     if nxt["step"] == "freeform":
         body += ("\n\nIf the goal is already met and needs no change, say why in one line and record it, so greenlight retires "
-                 f"the workspace instead of sending another agent: `python3 {shlex.quote(str(Path(greenlight.__file__).resolve()))} "
+                 f"the workspace instead of sending another agent: `python3 {shlex.quote(str(update.stable_script("greenlight.py", greenlight.__file__)))} "
                  f"ade worktree set --worktree id:{r.get('id')} --comment \"Goal met: <why>\"`.")
     return (body + _lost_question(r) + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
@@ -513,7 +513,7 @@ def _review_round(r, mr):
     if not (sha and target and iid and r.get("project")):
         return ""
     scope = lifestage.review_scope(target, sha, lifestage.record("reviewed", {"name": f"{r['project']}#{iid}"}))
-    cmd = shlex.join(["python3", str(Path(lifestage.__file__).resolve()), "reviewed", r["project"], str(iid), sha, target])
+    cmd = shlex.join(["python3", str(update.stable_script("lifestage.py", lifestage.__file__)), "reviewed", r["project"], str(iid), sha, target])
     return (f"\nReview scope (it wins over the step's \"whole diff\" for a later round): `git fetch origin {target} && git merge-base "
             f"origin/{target} {sha}` (it prints the base they read: keep it; if it prints nothing, stop and don't review), then give the "
             f"reviewers the step calls for {scope}, with that base in place of `<base>`, and the goal. "

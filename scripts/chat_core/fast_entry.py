@@ -202,6 +202,11 @@ def _emit_ended() -> int:
 def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
     """Handle `_warm`, `send`, `compact`, and `follow` without importing full `chat.py`."""
     cmd = argv[0] if argv else "send"
+    # No stamp means the first layout, which every version reads, so diag's import is only paid once there is one.
+    if os.path.exists(os.path.join(os.environ.get("GREENLIGHT_HOME") or os.path.expanduser("~/.greenlight"), "schema.json")):
+        import diag  # noqa: PLC0415
+
+        diag.check_state()
     if cmd == "_warm":
         from chat_core import warm_pool  # noqa: PLC0415
 

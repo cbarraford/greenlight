@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag  # noqa: E402
 import greenlight  # noqa: E402
 
 ROSTER = greenlight.CONFIG["blocking"] or {}
@@ -233,4 +234,5 @@ def main():
 
 
 if __name__ == "__main__":
+    diag.check_state()
     main()

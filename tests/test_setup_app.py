@@ -45,14 +45,14 @@ def _make_archive(version: str = "1.0.0", *, include_update: bool = True, broken
     return buf.getvalue()
 
 
-def _run_boot(tmp_path: Path, payload: bytes, extra_env: dict[str, str] | None = None) -> dict:
+def _run_boot(tmp_path: Path, payload: bytes, extra_env: dict[str, str] | None = None, *args: str) -> dict:
     env = os.environ | {
         "GREENLIGHT_HOME": str(tmp_path / "gl"),
         "GREENLIGHT_SKILL": str(tmp_path / "skill"),
         **(extra_env or {}),
     }
     p = subprocess.run(
-        [sys.executable, "-I", "-c", _extract_boot()],
+        [sys.executable, "-I", "-c", _extract_boot(), *args],
         input=base64.b64encode(payload).decode(),
         capture_output=True,
         text=True,
@@ -204,3 +204,18 @@ def test_boot_fresh_install_refuses_active_versions_and_recovers_interrupted(tmp
     r3 = _run_boot(tmp_path, _make_archive("1.1.0"))
     assert r3["ok"] is True and r3["current"] == "1.1.0"
     assert (skill / "VERSION").read_text().strip() == "1.1.0"
+
+
+def test_boot_update_replaces_an_active_install_but_nothing_else(tmp_path: Path):
+    assert _run_boot(tmp_path, _make_archive("1.0.0"))["ok"] is True
+    skill, scanned = tmp_path / "skill", tmp_path / "scanned"
+    scan = f"import pathlib\npathlib.Path({str(scanned)!r}).write_text('')\n"
+    r = _run_boot(tmp_path, _make_archive("1.1.0", broken_scan=scan), None, "update")
+    assert r["ok"] is True and r["previous"] == "1.0.0" and not scanned.exists()
+    assert (skill / "VERSION").read_text().strip() == "1.1.0"
+
+    theirs = tmp_path / "copy" / "skill"
+    theirs.mkdir(parents=True)
+    (theirs / "keep.txt").write_text("mine\n")
+    r = _run_boot(tmp_path / "copy", _make_archive("1.1.0"), None, "update")
+    assert r["ok"] is False and r["reason"] == "managed" and [p.name for p in theirs.iterdir()] == ["keep.txt"]

@@ -1919,4 +1919,5 @@ def main():
 
 
 if __name__ == "__main__":
+    diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
     main()

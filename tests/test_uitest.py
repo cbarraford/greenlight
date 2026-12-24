@@ -1506,6 +1506,33 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     shot("installing")
     until("installed", lambda r: r["stage"] == "done" and "setup:reopen" in r["drawn"])
     shot("done")
+
+    speaks = 'code {}\nspeaks {{"protocol": {}, "serves": [{}], "compat": [1, 1], "state": 1}}\n'
+    r = found(ready + speaks.format("versions", 1, 1), protocol=2, installs='{"ok": true}', secs=2)
+    assert r["canInstall"], r
+    until("Update", lambda r: "setup:install" in r["drawn"])
+    shot("older-there")
+    click("setup:install")
+    until("updating", lambda r: r["busy"])
+    shot("updating")
+    until("updated", lambda r: r["stage"] == "done")
+    shot("updated")
+    found(ready + speaks.format("versions", 1, 1), protocol=2, installs='{"ok": false, "reason": "smoke_failed", "detail": "doctor gave no answer"}')
+    until("Update again", lambda r: "setup:install" in r["drawn"])
+    click("setup:install")
+    until("not updated", lambda r: r["detail"] == "smoke_failed: doctor gave no answer" and "setup:install" in r["drawn"])
+    shot("update-failed")
+    r = found(ready + speaks.format("git", 1, 1), protocol=2)
+    assert not r["canInstall"], r
+    until("only its owner updates a checkout", lambda r: "setup:close" in r["drawn"] and "setup:install" not in r["drawn"])
+    shot("older-checkout")
+    r = found(ready + speaks.format("versions", 3, "2, 3"), protocol=1)
+    assert not r["canInstall"], r
+    until("an older app never replaces a newer install", lambda r: "setup:releases" in r["drawn"] and "setup:install" not in r["drawn"])
+    shot("older-app")
+    assert found(ready + speaks.format("versions", 2, "1, 2"), protocol=1)["visible"]
+    until("one that serves both fits", lambda r: "setup:close" in r["drawn"])
+
     ui1.action("setup", stage="move")
     until("move it", lambda r: "setup:quit" in r["drawn"])
     shot("move")
