@@ -60,7 +60,7 @@ jobs:
 
   python-and-lint:
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
-    timeout-minutes: 15
+    timeout-minutes: 25  # 9-14 min on a busy runner; 15 cancelled a run whose tests had all passed
     env:
       # Name the slowest tests, and dump the stack of any test stuck past 60 s, in the log.
       PYTEST_ADDOPTS: --durations=10 -o faulthandler_timeout=60
