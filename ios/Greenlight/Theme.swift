@@ -72,8 +72,12 @@ extension ButtonStyle where Self == DSButton {
     static func ds(_ kind: DSButton.Kind) -> DSButton { DSButton(kind: kind) }
 }
 
-/// "12m ago", as the Mac app writes it.
+/// "12m ago", as the Mac app writes it. Safe on extreme or non-finite timestamps.
 func ago(_ then: Date, now: Date = .now) -> String {
-    let s = Int(now.timeIntervalSince(then))
-    return s < 60 ? "just now" : s < 3600 ? "\(s / 60)m ago" : s < 86400 ? "\(s / 3600)h ago" : "\(s / 86400)d ago"
+    let delta = now.timeIntervalSince(then)
+    guard delta.isFinite, delta >= 60 else { return "just now" }
+    if delta < 3600 { return "\(Int(delta / 60))m ago" }
+    if delta < 86400 { return "\(Int(delta / 3600))h ago" }
+    let days = delta / 86400
+    return days < 36500 ? "\(Int(days))d ago" : "long ago"
 }

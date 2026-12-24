@@ -3,65 +3,79 @@ import SwiftUI
 /// One question in full: what each answer does, chosen first and then sent.
 struct Answer: View {
     @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
     let id: String
-    let close: () -> Void
     @State private var chosen: String?
+    @State private var visible = false
 
     var body: some View {
         let asked = store.asked.first { $0.id == id }
+        let stale = asked.map(store.isStale) ?? false
         Group {
-            if let a = asked { question(a) } else { gone }
+            if let a = asked { question(a, stale: stale) } else { gone }
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
         .onChange(of: asked?.q.seen) { was, now in
             if was != nil, now != nil { chosen = nil }  // its answers may mean something else now
+        }
+        .onChange(of: stale) { _, now in
+            if now { chosen = nil }
         }
     }
 
     private var gone: some View {
-        VStack(spacing: DS.Space.s8) {
-            Icon("done", 20).foregroundStyle(Color.muted)
-            Text("This one is settled").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
-            Text("It was answered somewhere else, or it no longer matters.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-            Button("Back to Loft", action: close).buttonStyle(.ds(.quiet))
+        let unpaired = store.hostState(forAskedID: id)?.trouble == .unpaired
+        return VStack(spacing: DS.Space.s8) {
+            Icon(unpaired ? "alert" : "done", 20).foregroundStyle(Color.muted)
+            Text(unpaired ? "This host no longer knows this iPhone" : "This one is settled").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+            Text(unpaired ? "Pair it again from Loft to see its questions." : "It was answered somewhere else, or it no longer matters.")
+                .type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            Button("Back to Loft") { dismiss() }.buttonStyle(.ds(.quiet))
         }
         .multilineTextAlignment(.center)
         .padding(DS.Space.s32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func question(_ a: Store.Asked) -> some View {
-        ScrollView {
+    private func question(_ a: Store.Asked, stale: Bool) -> some View {
+        let busy = store.sending[a.id] != nil
+        return ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 About(asked: a)
                 Text(a.q.question).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).textSelection(.enabled)
                 Text("Asked \(ago(a.q.askedAt)) on \(a.host.name).").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
                 if let note = store.notes[a.id] { Note(words: note) }
-                ForEach(a.q.options, id: \.self) { o in choice(o) }
+                if stale {
+                    Button("Try again") { Task { await store.refresh() } }.buttonStyle(.ds(.secondary))
+                }
+                ForEach(a.q.options, id: \.self) { o in choice(o, disabled: busy || stale) }
             }
             .padding(DS.Space.s16)
         }
         .safeAreaInset(edge: .bottom) {
-            if a.q.options.contains(where: { $0.held == nil }) { send(a) }
+            if a.q.options.contains(where: { $0.held == nil }) { send(a, stale: stale) }
         }
     }
 
-    @ViewBuilder private func choice(_ o: Question.Option) -> some View {
+    @ViewBuilder private func choice(_ o: Question.Option, disabled: Bool) -> some View {
         let on = chosen == o.label
         if o.held != nil {
-            card(o, "lock").accessibilityElement(children: .combine)  // nothing to press, so its reason isn't dimmed like a button that's off
+            card(o, Icon("lock")).accessibilityElement(children: .combine)  // nothing to press, so its reason isn't dimmed like a button that's off
         } else {
-            Button { chosen = o.label } label: { card(o, on ? "done-fill" : "ring", on) }
+            Button { chosen = o.label } label: { card(o, Icon(on ? "done-fill" : "ring"), on) }
                 .buttonStyle(.plain)
+                .disabled(disabled)
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
         }
     }
 
-    private func card(_ o: Question.Option, _ icon: String, _ on: Bool = false) -> some View {
+    private func card(_ o: Question.Option, _ icon: Icon, _ on: Bool = false) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: DS.Space.s12) {
-            Icon(icon).foregroundStyle(on ? Color.goInk : .muted)
+            icon.foregroundStyle(on ? Color.goInk : .muted)
             VStack(alignment: .leading, spacing: DS.Space.s4) {
                 Text(o.label).type(DS.TypeRole.titleSm).foregroundStyle(o.held == nil ? Color.ink : .muted)
                 if let more = o.held ?? (o.does.isEmpty ? nil : o.does) { Text(more).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
@@ -75,18 +89,19 @@ struct Answer: View {
         .contentShape(.rect)
     }
 
-    private func send(_ a: Store.Asked) -> some View {
-        Button {
+    private func send(_ a: Store.Asked, stale: Bool) -> some View {
+        let going = store.sending[a.id]?.text
+        return Button {
             guard let chosen else { return }
-            Task { if await store.answer(a, chosen) { close() } }
+            Task { if await store.answer(a, chosen), visible { dismiss() } }
         } label: {
             HStack(spacing: DS.Space.s8) {
-                if store.sending[a.id] != nil { ProgressView() }
-                Text(chosen ?? "Choose an answer").lineLimit(2)
+                if going != nil { ProgressView() }
+                Text(going ?? chosen ?? "Choose an answer").lineLimit(2)
             }
         }
         .buttonStyle(.ds(.primary))
-        .disabled(chosen == nil || store.sending[a.id] != nil)
+        .disabled(chosen == nil || going != nil || stale)
         .accessibilityIdentifier("send")
         .padding(DS.Space.s16)
         .background(Color.canvas)

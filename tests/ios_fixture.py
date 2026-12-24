@@ -2,8 +2,9 @@
 
     python3 tests/ios_fixture.py [--keep] [--shots DIR] [--only GreenlightUITests/PairAndAnswer/testX] [--device NAME]
 
-The tests drive the host through a second server on 127.0.0.1, whose address they get in GL_CONTROL: `Control` below, one method per
-path. It has no part in the product. `--keep` leaves the simulator and its build for the next run; without it both are deleted."""
+The tests drive each host through a control server on 127.0.0.1, whose address they get in GL_CONTROL (and GL_CONTROL2 for a second
+isolated host): `Control` below, one method per path. It has no part in the product. `--keep` leaves the simulator and its build for
+the next run; without it both are deleted."""
 import argparse
 import contextlib
 import http.server
@@ -18,16 +19,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-REAL_ENV = dict(os.environ)  # what ios.py runs with: its simulators and builds live in the real home
-if __name__ == "__main__":
-    os.environ["GREENLIGHT_HOME"] = tempfile.mkdtemp(prefix="gl-phone-")
-HOME = Path(os.environ["GREENLIGHT_HOME"])
-sys.path.insert(0, str(ROOT / "scripts"))
-
-import auto  # noqa: E402
-import decisions  # noqa: E402
-import microtick  # noqa: E402
-import phone_api  # noqa: E402
+OWNED_MARKER = ".gl-ios-fixture-owned"
 
 ACTS = [{"id": "tell", "label": "Retry it", "say": "Run the job again.", "does": "The agent runs the same job once more"},
         {"id": "leave", "label": "Leave it", "say": "", "does": "Nothing happens"}]
@@ -40,34 +32,92 @@ ASKS = {
 }
 
 
-class Handler(phone_api.Handler):
-    """The real one, except that `cut` drops the connection after an answer is recorded and before its reply leaves."""
-    cut = False
+def _make_owned_home(root: Path, name: str) -> Path:
+    """Create a fixture-owned throwaway home directory marked so reset/cleanup can never wipe an unowned path."""
+    home = root / name
+    home.mkdir(parents=True, exist_ok=True)
+    (home / OWNED_MARKER).write_text("1", encoding="utf-8")
+    return home
 
-    def parse_request(self):
-        """A host that is down answers nothing, on a connection it already had either."""
-        up = self.server.fileno() != -1
-        if not up:
-            self.close_connection = True
-        return up and super().parse_request()
 
-    def _reply(self, code, obj, etag=""):
-        if Handler.cut and self.command == "POST" and self.path.endswith("/answer"):
-            Handler.cut = False
-            raise ConnectionResetError
-        super()._reply(code, obj, etag)
+def _assert_owned(home: Path) -> None:
+    if not (home / OWNED_MARKER).is_file():
+        raise RuntimeError(f"refusing to wipe unowned GREENLIGHT_HOME: {home}")
+
+
+def _load_backend(home: Path, host_label: str):
+    """Bind GREENLIGHT_HOME to an owned tempdir before importing greenlight scripts."""
+    _assert_owned(home)
+    os.environ["GREENLIGHT_HOME"] = str(home)
+    if str(ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(ROOT / "scripts"))
+    import auto  # noqa: PLC0415
+    import decisions  # noqa: PLC0415
+    import microtick  # noqa: PLC0415
+    import phone_api  # noqa: PLC0415
+
+    microtick.orchestrator_enabled = lambda *_, **__: True
+    microtick.queue = auto.drain_microticks = lambda *_, **__: None  # nothing here carries an answer out
+    phone_api.host_name = lambda: host_label
+    return decisions, phone_api
+
+
+def _make_handler(phone_api):
+    class Handler(phone_api.Handler):
+        """The real one, except that `cut` drops the connection after an answer is recorded and `delay` slows one request."""
+        cut = False
+        delay_path = ""
+        delay_secs = 0.0
+
+        def parse_request(self):
+            """A host that is down answers nothing, on a connection it already had either."""
+            up = self.server.fileno() != -1
+            if not up:
+                self.close_connection = True
+            return up and super().parse_request()
+
+        def _maybe_delay(self):
+            if Handler.delay_secs > 0 and (not Handler.delay_path or Handler.delay_path in self.path):
+                wait = Handler.delay_secs
+                Handler.delay_secs, Handler.delay_path = 0.0, ""
+                time.sleep(wait)
+
+        def do_GET(self):  # noqa: N802
+            self._maybe_delay()
+            super().do_GET()
+
+        def do_POST(self):  # noqa: N802
+            self._maybe_delay()
+            super().do_POST()
+
+        def do_DELETE(self):  # noqa: N802
+            self._maybe_delay()
+            super().do_DELETE()
+
+        def _reply(self, code, obj, etag=""):
+            if Handler.cut and self.command == "POST" and self.path.endswith("/answer"):
+                Handler.cut = False
+                raise ConnectionResetError
+            super()._reply(code, obj, etag)
+
+    return Handler
 
 
 class Control:
-    """The host, as a test moves it."""
-    def __init__(self):
+    """One host, as a test moves it."""
+    def __init__(self, home: Path, decisions_mod, phone_api_mod):
+        _assert_owned(home)
+        self.home = home
+        self.decisions = decisions_mod
+        self.phone_api = phone_api_mod
+        self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port = None, 0
         self.start()
 
     def start(self, **_):
         if not self.srv:
-            self.srv = phone_api.Server(self.port)
-            self.srv.RequestHandlerClass = Handler
+            self.srv = self.phone_api.Server(self.port)
+            self.srv.RequestHandlerClass = self.handler_cls
             self.port = self.srv.server_address[1]
             threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
 
@@ -79,48 +129,58 @@ class Control:
 
     def reset(self, **_):
         """An empty host with no phones, and a pairing code."""
+        _assert_owned(self.home)
         self.stop()
-        Handler.cut = False
-        for f in HOME.iterdir():
+        self.handler_cls.cut = False
+        self.handler_cls.delay_secs = 0.0
+        self.handler_cls.delay_path = ""
+        for f in self.home.iterdir():
+            if f.name == OWNED_MARKER:
+                continue
             shutil.rmtree(f) if f.is_dir() else f.unlink()
-        (HOME / "config.json").write_text(json.dumps({"phone": {"enabled": True}}))
+        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}}), encoding="utf-8")
         self.start()
         return self.code()
 
     def code(self, **_):
-        return {"url": f"http://127.0.0.1:{self.port}", "code": phone_api.new_code()}
+        return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
 
-    def ask(self, name, mins="12", **_):
+    def ask(self, name, mins="12", id="", **_):  # noqa: A002
         kind, question, acts = ASKS[name]
-        with decisions.book() as recs:
-            rec = decisions.record(f"{question}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}", [], kind)
-            rec |= {"id": f"{len(recs) + 0xabc:x}-1", "shown": [a["label"] for a in acts], "acts": acts, "ts": rec["ts"] - 60 * int(mins)}
+        with self.decisions.book() as recs:
+            rec = self.decisions.record(f"{question}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}", [], kind)
+            qid = id or f"{len(recs) + 0xabc:x}-1"
+            rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": rec["ts"] - 60 * int(mins)}
             recs.append(rec)
         return {"id": rec["id"]}
 
     def change(self, id, **_):  # noqa: A002
         """The same question, now with other words."""
-        with decisions.book() as recs:
+        with self.decisions.book() as recs:
             rec = next(r for r in recs if r["id"] == id)
             rec["question"] = rec["question"].replace("failed twice", "failed three times")
 
     def answer(self, id, text, **_):  # noqa: A002
         """An answer from the Mac app."""
-        rec = next(r for r in decisions.load() if r["id"] == id)
-        return decisions.deliver(f'{decisions.REPLY["notification"]}{rec["question"]}")\n{text}')
+        rec = next(r for r in self.decisions.load() if r["id"] == id)
+        return self.decisions.deliver(f'{self.decisions.REPLY["notification"]}{rec["question"]}")\n{text}')
 
     def cut(self, **_):
-        Handler.cut = True
+        self.handler_cls.cut = True
+
+    def delay(self, secs="1.5", path="", **_):
+        self.handler_cls.delay_secs = float(secs)
+        self.handler_cls.delay_path = path
 
     def revoke(self, **_):
-        for d in json.loads((HOME / "phone.json").read_text())["devices"]:
-            phone_api.revoke(d["id"])
+        for d in json.loads((self.home / "phone.json").read_text(encoding="utf-8"))["devices"]:
+            self.phone_api.revoke(d["id"])
 
     def state(self, **_):
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows."""
-        f = HOME / "phone.json"
-        phones = json.loads(f.read_text())["devices"] if f.exists() else []
-        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in decisions.load() if r.get("answer")], "phones": len(phones)}
+        f = self.home / "phone.json"
+        phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
+        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones)}
 
 
 def control_server(control):
@@ -149,8 +209,32 @@ def control_server(control):
     return f"http://127.0.0.1:{s.server_address[1]}"
 
 
-def ios(*args):
-    p = subprocess.run([sys.executable, str(ROOT / "scripts/ios.py"), *args, "--json"], cwd=ROOT, env=REAL_ENV, capture_output=True, text=True, check=False)
+def _run_host_worker(host_label: str, home: Path) -> int:
+    """Serve one isolated phone host + control server in its own process until stdin closes."""
+    decisions_mod, phone_api_mod = _load_backend(home, host_label)
+    ctrl = Control(home, decisions_mod, phone_api_mod)
+    print(control_server(ctrl), flush=True)
+    with contextlib.suppress(KeyboardInterrupt):
+        sys.stdin.read()
+    ctrl.stop()
+    return 0
+
+
+def _spawn_host_worker(host_label: str, home: Path) -> tuple[subprocess.Popen[str], str]:
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "--host-worker", host_label, str(home)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    assert proc.stdout is not None
+    url = proc.stdout.readline().strip()
+    if not url:
+        proc.kill()
+        raise RuntimeError(f"host worker {host_label!r} exited before printing its control URL")
+    return proc, url
+
+
+def ios(env, *args):
+    p = subprocess.run([sys.executable, str(ROOT / "scripts/ios.py"), *args, "--json"], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
     try:
         return json.loads(p.stdout)
     except ValueError:
@@ -169,27 +253,46 @@ def export_shots(bundle, out):
                     shutil.copy(Path(tmp) / a["exportedFileName"], out / (name.removeprefix("shot-").split("_")[0] + ".png"))
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--shots", type=Path)
     ap.add_argument("--only", default="")
     ap.add_argument("--device", default="")
-    a = ap.parse_args()
-    microtick.orchestrator_enabled = lambda *_, **__: True
-    microtick.queue = auto.drain_microticks = lambda *_, **__: None  # nothing here carries an answer out
-    phone_api.host_name = lambda: "studio"
-    REAL_ENV["TEST_RUNNER_GL_CONTROL"] = control_server(Control())
+    ap.add_argument("--host-worker", nargs=2, metavar=("NAME", "HOME"), help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.host_worker:
+        return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
+
+    real_env = dict(os.environ)  # what ios.py runs with: its simulators and builds live in the real home
+    owned_root = Path(tempfile.mkdtemp(prefix="gl-phone-"))
+    workers: list[subprocess.Popen[str]] = []
     project, t0 = str(ROOT / "ios"), time.monotonic()
-    subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
+    r: dict = {"ok": False}
     try:
-        r = ios("test", "--cwd", project, *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
+        studio_home = _make_owned_home(owned_root, "studio")
+        mini_home = _make_owned_home(owned_root, "mini")
+        w1, url1 = _spawn_host_worker("studio", studio_home)
+        workers.append(w1)
+        w2, url2 = _spawn_host_worker("mini", mini_home)
+        workers.append(w2)
+        real_env["TEST_RUNNER_GL_CONTROL"] = url1
+        real_env["TEST_RUNNER_GL_CONTROL2"] = url2
+        subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
+        r = ios(real_env, "test", "--cwd", project, *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
         if a.shots and r.get("result_bundle"):
             export_shots(r["result_bundle"], a.shots)
     finally:
+        for w in workers:
+            with contextlib.suppress(OSError):
+                if w.stdin:
+                    w.stdin.close()
+                w.wait(timeout=3)
+            if w.poll() is None:
+                w.kill()
         if not a.keep:
-            ios("cleanup", project)
-        shutil.rmtree(HOME, ignore_errors=True)
+            ios(real_env, "cleanup", project)
+        shutil.rmtree(owned_root, ignore_errors=True)
     if r.get("ok") and r.get("result_bundle"):
         with contextlib.suppress(OSError):
             shutil.rmtree(r["result_bundle"])  # a passing run's is only disk

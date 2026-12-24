@@ -25,7 +25,7 @@ struct Pair: View {
                         Text("Then open the link it prints on this iPhone, or type in the address and code.").type(DS.TypeRole.titleSm, 400)
                     }
                     .foregroundStyle(Color.muted)
-                    PasteButton(payloadType: String.self) { paste($0.first ?? "") }.tint(.go).accessibilityLabel("Paste link")
+                    PasteButton(payloadType: String.self) { paste($0.first ?? "") }.tint(.go).accessibilityLabel("Paste link").disabled(busy)
                     field("Address", "https://host.your-tailnet.ts.net:8443", $address, .URL)
                     field("Code", "ABCDE-FGHJK", $code, .asciiCapable)
                     Text("Only pair with a computer that's yours. This iPhone will show its questions and send it your answers.")
@@ -36,7 +36,7 @@ struct Pair: View {
             .scrollDismissesKeyboard(.interactively)
             .background(Color.canvas)
             .safeAreaInset(edge: .bottom) { confirm }
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) } }
         }
         .interactiveDismissDisabled(busy)
     }
@@ -58,7 +58,7 @@ struct Pair: View {
             }
         }
         .buttonStyle(.ds(.primary))
-        .disabled(busy || address.isEmpty || code.isEmpty)
+        .disabled(busy || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         .accessibilityIdentifier("pair")
     }
 
@@ -70,6 +70,7 @@ struct Pair: View {
                 .type(DS.TypeRole.titleSm, 400)
                 .foregroundStyle(Color.ink)
                 .keyboardType(keyboard).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .disabled(busy)
                 .padding(.horizontal, DS.Space.s12)
                 .frame(minHeight: 44)
                 .background(Color.sunken, in: .rect(cornerRadius: DS.Radius.md))
@@ -86,8 +87,12 @@ struct Pair: View {
     }
 
     private func pair() async {
-        guard let url = HostAddress.parse(address), let link = PairLink(url: url, code: code) else {
+        guard let url = HostAddress.parse(address) else {
             problem = "That address won't work. It starts with https://, like the one the host prints."
+            return
+        }
+        guard let link = PairLink(url: url, code: code) else {
+            problem = "Enter the pairing code the host printed."
             return
         }
         (busy, problem) = (true, nil)

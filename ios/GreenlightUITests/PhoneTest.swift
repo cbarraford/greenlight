@@ -2,7 +2,10 @@ import XCTest
 
 /// The host's side of a test: tests/ios_fixture.py's `Control`.
 struct HostControl {
-    let base = URL(string: ProcessInfo.processInfo.environment["GL_CONTROL"] ?? "http://127.0.0.1:1")!
+    let base: URL
+    init(envKey: String = "GL_CONTROL") {
+        base = URL(string: ProcessInfo.processInfo.environment[envKey] ?? "http://127.0.0.1:1")!
+    }
 
     @discardableResult func callAsFunction(_ path: String, _ args: [String: String] = [:]) throws -> [String: Any] {
         var r = URLRequest(url: base.appending(path: path))
@@ -18,14 +21,19 @@ struct HostControl {
         return try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] ?? [:]
     }
 
-    @discardableResult func ask(_ name: String) throws -> String { try XCTUnwrap(self("ask", ["name": name])["id"] as? String) }
+    @discardableResult func ask(_ name: String, mins: Int = 12, id: String = "") throws -> String {
+        var args = ["name": name, "mins": "\(mins)"]
+        if !id.isEmpty { args["id"] = id }
+        return try XCTUnwrap(self("ask", args)["id"] as? String)
+    }
     var answers: [String] { get throws { try self("state")["answers"] as? [String] ?? [] } }
     var phones: Int { get throws { try self("state")["phones"] as? Int ?? -1 } }
 }
 
-/// What the tests of every screen share: an empty host for each test, and an app that has never been paired.
+/// What the tests of every screen share: empty hosts for each test, and an app that has never been paired.
 @MainActor class PhoneTest: XCTestCase {
-    let host = HostControl()
+    let host = HostControl(envKey: "GL_CONTROL")
+    let host2 = HostControl(envKey: "GL_CONTROL2")
     let app = XCUIApplication()
     var vault = ""
 
@@ -33,6 +41,9 @@ struct HostControl {
         continueAfterFailure = false
         vault = UUID().uuidString
         try host("reset")
+        if ProcessInfo.processInfo.environment["GL_CONTROL2"] != nil {
+            try host2("reset")
+        }
     }
 
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
@@ -51,14 +62,16 @@ struct HostControl {
         app.launch()
     }
 
-    func pair() throws {
-        let c = try host("code")
+    func pair(_ target: HostControl? = nil) throws {
+        let h = target ?? host
+        let before = try h.phones
+        let c = try h("code")
         var link = URLComponents(string: "greenlight://pair")!
         link.queryItems = [.init(name: "url", value: c["url"] as? String), .init(name: "code", value: c["code"] as? String)]
         app.open(link.url!)
         see(app.staticTexts["Pair a host"])
         XCTAssertEqual(app.textFields["Address"].value as? String, c["url"] as? String)
-        XCTAssertEqual(try host.phones, 0, "a link alone pairs nothing")
+        XCTAssertEqual(try h.phones, before, "a link alone pairs nothing")
         app.buttons["pair"].tap()
     }
 

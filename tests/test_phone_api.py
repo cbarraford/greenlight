@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import http.client
+import importlib.util
 import json
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -521,3 +525,31 @@ def test_the_background_service(home, monkeypatch, platform, name):
     with pytest.raises(ValueError):
         phone_api._unit_text(["a\nb"], {})
     assert 'ExecStart="a b" "100%%" "$$x"' in phone_api._unit_text(["a b", "100%", "$x"], {})
+
+
+def test_ios_fixture_is_safe_to_import_and_never_wipes_unowned_home(tmp_path):
+    """Importing ios_fixture or running --help never touches an existing GREENLIGHT_HOME or leaks temp dirs."""
+    sentinel_home = tmp_path / "real-home"
+    sentinel_home.mkdir()
+    sentinel = sentinel_home / "phone.json"
+    sentinel.write_text('{"devices": [{"id": "keep"}]}', encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_HOME"}
+    # importing without GREENLIGHT_HOME succeeds and creates no temp dir
+    p = subprocess.run([sys.executable, "-c", "import importlib.util, pathlib; "
+                        "s = importlib.util.spec_from_file_location('ios_fixture', 'tests/ios_fixture.py'); "
+                        "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                        "assert m.OWNED_MARKER"], env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == 0, p.stderr
+    # --help exits 0 and leaves an existing GREENLIGHT_HOME completely untouched
+    env_with_home = env | {"GREENLIGHT_HOME": str(sentinel_home), "TMPDIR": str(tmp_path)}
+    p_help = subprocess.run([sys.executable, "tests/ios_fixture.py", "--help"], env=env_with_home, capture_output=True, text=True, check=False)
+    assert p_help.returncode == 0
+    assert sentinel.read_text(encoding="utf-8") == '{"devices": [{"id": "keep"}]}'
+    assert not list(tmp_path.glob("gl-phone-*"))
+    # _assert_owned refuses any directory missing the fixture ownership marker
+    spec = importlib.util.spec_from_file_location("ios_fixture_test", Path(__file__).resolve().parent / "ios_fixture.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with pytest.raises(RuntimeError, match="unowned"):
+        mod._assert_owned(sentinel_home)
