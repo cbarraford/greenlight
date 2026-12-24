@@ -161,6 +161,39 @@ test("Merge needs a second press: the first arms it, Esc disarms, Enter again co
   assert.equal((await sel(page)).key, "q:p-i", "on to the next");
 });
 
+test("one held key or a double-click acts once: it never confirms a merge or answers the question that comes next", async page => {
+  const ask = (id, ts) => ({id, text: id + "?", options: ["Yes", "No"], ts, ws: [], ping: true});
+  await page.evaluate(ps => window.mc.decisions({busy: false, pings: ps, approvals: []}), [ask("one", 1), ask("two", 2), ask("three", 3)]);
+  await open(page);
+  const answers = async () => (await posts(page, "answerPing")).map(m => m.id);
+  for (let i = 0; i < 4; i++) await page.keyboard.down("1");  // the first press, then three repeats
+  await page.keyboard.up("1");
+  assert.deepEqual(await answers(), ["one"], "a held 1 answers one question");
+  const b = await page.locator("#dq .dqsel .btn[data-i='0']").boundingBox();
+  await page.mouse.dblclick(b.x + b.width / 2, b.y + b.height / 2);
+  assert.deepEqual(await answers(), ["one", "two"], "a double-click answers one question");
+  while ((await sel(page)).key !== "m:land-ws") await page.keyboard.press("j");
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.deepEqual(await posts(page, "merge"), [], "a held Enter arms the merge and leaves it armed");
+  assert.match(await page.textContent("#dq .dqarm"), /again to confirm/);
+  await page.keyboard.press("Escape");
+  await page.locator("#dq .dqsel .btn[data-i='0']").dblclick();
+  assert.deepEqual(await posts(page, "merge"), [], "a double-click arms it too");
+  await page.locator("#dq .dqsel .btn[data-i='0']").click();
+  assert.equal((await posts(page, "merge")).length, 1, "a separate click confirms");
+});
+
+test("holding j still walks down the queue; / stays out of the search behind an open dialog", async page => {
+  await open(page);
+  const n = (await rows(page)).findIndex(r => r.sel);
+  await page.keyboard.down("j"); await page.keyboard.down("j"); await page.keyboard.up("j");
+  assert.equal((await rows(page)).findIndex(r => r.sel), n + 2);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("?"); await page.keyboard.press("/");
+  assert.notEqual(await page.evaluate(() => document.activeElement.id), "q");
+});
+
 test("an armed merge drains back after 5s", async page => {
   await page.clock.install();
   await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [SNAP, DEC]);

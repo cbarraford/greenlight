@@ -191,6 +191,12 @@ test("lifecycle bar: Merge arms then merges (Cancel and 5s disarm); Mark ready a
   assert.equal((await posts(page, "merge")).length, 0, "the first click only arms it");
   await page.click("#wp-mergeno");
   assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Merge !7");
+  await page.locator("#wp-merge").dblclick();
+  await page.click("#wp-mergeno"); await page.focus("#wp-merge");
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "a double-click or a held Enter only arms it");
+  await page.click("#wp-mergeno");
   await page.click("#wp-merge"); await page.click("#wp-merge");
   assert.deepEqual(await lastPost(page, "merge"), {cmd: "merge", path: "/w/feat-x"});
   assert.equal(await page.$eval("#wp-merge", b => b.disabled), true, "busy while it merges");

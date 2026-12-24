@@ -2012,6 +2012,10 @@ function h(tag, attrs, ...kids){
   for (const k of kids.flat()) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
   return e;
 }
+// One press is one answer. Enter held on a button must not press what comes next in its place, nor may a double-click's
+// second click on a [data-once] button: that one confirms, or answers a question that then makes way for another.
+addEventListener("keydown", e => { if (e.repeat && e.key === "Enter" && e.target.closest?.("button")) e.preventDefault() }, true);
+addEventListener("click", e => { if (e.detail > 1 && e.target.closest?.("[data-once]")) { e.preventDefault(); e.stopImmediatePropagation() } }, true);
 // dom-shared:end
 // format-shared:start
 // Shared time, duration, count, and text formatters (Center + Basement).
@@ -6085,7 +6089,7 @@ function pageBar(p){
   const tog = (id, on, ic, label, title, onclick, dis) => h("button", {type:"button", id, class:"btn sm tog" + (on ? " on" : ""), "aria-pressed": String(!!on), title, disabled: !!dis, onclick}, icon(ic, 13), label);
   return h("div", {class:"wbar", role:"toolbar", "aria-label":"Workspace actions"},
     h("div", {class:"wgrp"},
-      h("button", {type:"button", id:"wp-merge", class:"btn sm" + (armed ? " danger" : merge ? " go" : ""), disabled: !!(busy || !merge),
+      h("button", {type:"button", id:"wp-merge", "data-once": "", class:"btn sm" + (armed ? " danger" : merge ? " go" : ""), disabled: !!(busy || !merge),
         title: no(merge, mr.iid ? "Greenlight doesn't say it can merge yet" : "No MR yet") || (armed ? "Can't be undone: click again within 5s" : `${merge.how} into ${merge.target || "its target"}`),
         onclick: mergeGo}, icon("merge", 13), armed ? `Confirm merge ${ref}` : ref ? `Merge ${ref}` : "Merge"),
       armed ? h("button", {type:"button", class:"btn sm", id:"wp-mergeno", onclick: () => { disarm(); render() }}, "Cancel") : null,
@@ -8366,7 +8370,7 @@ function mergeEl(p, x){
   let t = 0;
   const idle = () => { clearTimeout(t); box.className = "mg"; box.replaceChildren(h("button", {class: "go", onclick: arm}, h("b", {}, `Merge ${ref}`), h("small", {}, `${x.how} into ${x.target || "its target"}`))) };
   const arm = () => { box.className = "mg arm"; t = setTimeout(idle, 5000);
-    box.replaceChildren(h("button", {class: "go", onclick: go}, h("b", {}, `Confirm merge ${ref}`), h("small", {}, "Can't be undone · click again within 5s"), h("i", {})),
+    box.replaceChildren(h("button", {class: "go", "data-once": "", onclick: go}, h("b", {}, `Confirm merge ${ref}`), h("small", {}, "Can't be undone · click again within 5s"), h("i", {})),
       h("button", {class: "lnk", onclick: idle}, "Cancel")) };
   const go = () => { clearTimeout(t); act(p, `Didn't merge ${ref}`, {cmd: "merge", path: p.path}) };
   idle(); return box;
@@ -9314,7 +9318,7 @@ function dqRow(it, on, inRound){
     const a = it.actions[i], isDraft = inRound && i === draftIdx;
     return h("button", {type: "button", class: "btn sm" + (armed === i ? " danger" : isDraft ? " draft" : a.suggested ? " sug" : ""), disabled: a.disabled || null, title: a.detail || null,
       "aria-label": a.suggested ? `${a.label}, suggested` : isDraft ? `${a.label}, drafted` : a.deadline ? `${a.label}, default at ${it.deadline.label}` : null,
-      "data-i": String(i), "data-draft": isDraft ? "true" : null, "data-deadline": a.deadline ? "true" : null, onclick: () => dqPick(i)},
+      "data-i": String(i), "data-once": "", "data-draft": isDraft ? "true" : null, "data-deadline": a.deadline ? "true" : null, onclick: () => dqPick(i)},
       i < 9 ? KBD(String(i + 1)) : null, a.suggested && armed !== i ? icon("sparkles", 12, "") : null, h("span", {class: "dql"}, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : "")), isDraft && armed !== i ? KBD("↵") : null);
   });
   const armedA = armed >= 0 && it.actions[armed];
@@ -9423,7 +9427,7 @@ function dqKeys(e){
   if (!ui.dq.open) return;
   const t = e.target, items = dqItems(), it = dqCur(items);
   if (t && t.id === "dq-reply") {  // typing: only Enter and Escape are the queue's
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply) dqSend(it, t.value) }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply && !e.repeat) dqSend(it, t.value) }
     else if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); ui.dq.reply = false; dqFocus() }
     return;
   }
@@ -9438,7 +9442,7 @@ function dqKeys(e){
     },
     r: dqReply, s: dqSkip, z: dqSnoozeCur, b: dqBasement};
   if (/^[1-9]$/.test(k)) keys[k] = () => dqPick(Number(k) - 1);
-  if (keys[k]) { e.preventDefault(); e.stopImmediatePropagation(); keys[k]() }
+  if (keys[k]) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat || /^(j|k|Arrow(Up|Down))$/.test(k)) keys[k]() }  // held: only moving repeats, never an answer or its confirm
   else if (k !== "Tab") e.stopImmediatePropagation();  // a modal list: the board's own keys wait until it closes
 }
 document.addEventListener("keydown", dqKeys, true);
@@ -10116,7 +10120,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.view === "loft" && ui.goal && !ui.page) openGoal(null);
   else if (e.key === "Escape" && ui.drill && onBoard()) drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
-  else if (e.key === "/" && !ui.page && !ui.stats && !ui.fsConfPop && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
+  else if (e.key === "/" && !ui.page && !inDialog() && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
 document.addEventListener("pointerdown", e => {
   if (!ui.fsConfPop) return;

@@ -1228,6 +1228,10 @@ function h(tag, attrs, ...kids){
   for (const k of kids.flat()) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
   return e;
 }
+// One press is one answer. Enter held on a button must not press what comes next in its place, nor may a double-click's
+// second click on a [data-once] button: that one confirms, or answers a question that then makes way for another.
+addEventListener("keydown", e => { if (e.repeat && e.key === "Enter" && e.target.closest?.("button")) e.preventDefault() }, true);
+addEventListener("click", e => { if (e.detail > 1 && e.target.closest?.("[data-once]")) { e.preventDefault(); e.stopImmediatePropagation() } }, true);
 // dom-shared:end
 // format-shared:start
 // Shared time, duration, count, and text formatters (Center + Basement).
@@ -3417,7 +3421,7 @@ const MOVE = {
 const TONE = {review: "or", verify: "bl", threads: "pu", ci: "rd", conflicts: "rd"};  // a class per kind: the move's glyph (MI) says which, and it's the one primary
 // Merge: green, only when greenlight says it can merge now. The first click arms it for 5s; the second merges, pinned to the head greenlight saw.
 function mergeBtn(ws, m, x){
-  const box = el("div", "mg"), b = el("button", "go"); b.type = "button";
+  const box = el("div", "mg"), b = el("button", "go"); b.type = "button"; b.dataset.once = "";
   const cancel = Object.assign(el("button", "lnk", "Cancel"), {type: "button"});
   let t = 0;
   const idle = () => { clearTimeout(t); box.classList.remove("arm"); cancel.remove(); b.replaceChildren(I.merge(), h("span", null, h("b", null, `Merge ${m.ref}`), h("small", null, `${x.how} into ${x.target || "its target"}`))) };

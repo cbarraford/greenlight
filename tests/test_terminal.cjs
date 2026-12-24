@@ -3679,6 +3679,12 @@ test("workspace card: Merge asks once more, then merges; the forge's refusal sho
   assert.equal((await posts(page, "tree")).filter(p => p.op === "merge").length, 0, "one click doesn't merge");
   await page.click("#card .mg .lnk");
   assert.match(await page.$eval("#card .mg .go", b => b.textContent), /^Merge !61/, "Cancel puts it back");
+  await page.locator("#card .mg .go").dblclick();
+  await page.click("#card .mg .lnk"); await page.focus("#card .mg .go");
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.equal((await posts(page, "tree")).filter(p => p.op === "merge").length, 0, "a double-click or a held Enter only arms it");
+  await page.click("#card .mg .lnk");
   await page.click("#card .mg .go"); await page.click("#card .mg .go");
   assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "merge", path: "/w/mg"});
   assert.match(await page.$eval("#card .mg", b => b.textContent), /Merging !61/);
