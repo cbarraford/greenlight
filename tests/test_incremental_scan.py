@@ -567,7 +567,7 @@ with fake_forge():
             raise AssertionError("must raise")
         except RuntimeError as e:
             assert e._gl_class == "auth", e._gl_class
-    assert "login expired" in pinged.call_args.args[0], pinged.call_args
+    assert "sign-in needed" in pinged.call_args.args[0], pinged.call_args
     DOWN.clear(), DOWN_CLASS.clear()
 # an open @gitlab-down resolves only once GitLab answered (a listing, or a 404): busy local slots prove nothing
 _pairs = [("gitlab", "acme/widgets"), ("gitlab", "acme/gadgets")]
