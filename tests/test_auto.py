@@ -421,6 +421,18 @@ def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
         assert "not installed" in run_cli("uninstall")
 
 
+def test_tick_removes_pid_files_of_killed_runs(gl_home):
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    (gl_home / "auto").mkdir(exist_ok=True)
+    gone = [gl_home / "auto" / "nightly.pid", gl_home / f"orchestrator-phase-{dead.pid}.pid"]
+    kept = [gl_home / "auto" / "live.pid", gl_home / f"orchestrator-phase-{os.getpid()}.pid"]  # the second: that tick's next phase writes to it
+    for f, pid in zip(gone + kept, (dead.pid, dead.pid, os.getpid(), dead.pid), strict=True):
+        f.write_text(json.dumps({"phase": pid}) if "phase" in f.name else str(pid))
+    auto.tick()
+    assert not any(f.exists() for f in gone) and all(f.exists() for f in kept)
+
+
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(platform, tmp_path, monkeypatch, capsys):
     state = tmp_path / "my state & more"

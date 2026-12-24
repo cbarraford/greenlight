@@ -1438,3 +1438,12 @@ def test_bundle_into_a_folder_and_with_a_broken_leak_file(diag_env, capsys, monk
     with pytest.raises(SystemExit):
         diag.main(["report", "--title", "x"])
     assert "leak.re" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_doctor_names_an_automations_file_nothing_can_read(diag_env):
+    for bad in ("{", "[]"):
+        (diag_env / "automations.json").write_text(bad)
+        d = diag.with_fixes(diag.doctor(quick=True))
+        assert {"check": "automations_json", "ok": False, "state": "invalid"} in d["checks"] and "automations.json" in d["fixes"]["automations_json"]
+    (diag_env / "automations.json").unlink()
+    assert not [c for c in diag.doctor(quick=True)["checks"] if c["check"] == "automations_json"]

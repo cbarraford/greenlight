@@ -512,6 +512,15 @@ def _minutes(last, now):
     return [time.localtime(m * 60) for m in range(first if 0 < cur + 1 - first <= CATCH_UP else cur, cur + 1)]
 
 
+def sweep_pids():
+    """A killed run leaves its pid file. One of a tick that's still alive stays: its next phase writes to it."""
+    for f in diag.dead_pid_files():
+        root = f.stem.removeprefix("orchestrator-phase-")
+        if root == f.stem or not state_io.pid_alive(int(root) if root.isdigit() else 0):
+            with contextlib.suppress(OSError):
+                f.unlink()
+
+
 def tick(now=None):
     at, last = time.time() if now is None else now, 0.0
     try:
@@ -525,6 +534,7 @@ def tick(now=None):
     except OSError:
         pass  # a heartbeat never stops the tick
     minutes = _minutes(last, at)
+    sweep_pids()
     try:
         autos = load()
     except (OSError, ValueError) as e:  # micro-ticks and self-update below don't need it
@@ -549,6 +559,8 @@ DEPLOY_EVERY = 600  # s between self-update checks (a git fetch each)
 def deploy_copy(now=None):
     """config.json "self_update": {"source": <checkout>}: every DEPLOY_EVERY s, `update.py deploy` in the background, so a
     copied skill runs what merged instead of whatever was rsynced last (Full send once ran 9 h on code from before its fixes)."""
+    if not (_state() / "config.json").exists():
+        return False
     try:
         conf = json.loads((_state() / "config.json").read_text()).get("self_update")
         if not (isinstance(conf, dict) and conf.get("source")):
