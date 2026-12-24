@@ -50,13 +50,17 @@ def _read(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
+        try:
+            data = json.load(fh)
+        except ValueError as e:
+            raise ValueError(f"{path} isn't valid JSON ({e}): fix or move it, then run this again. Nothing was changed.") from None
     if not isinstance(data, dict):
         raise ValueError(f"{path} must contain a JSON object")
     return data
 
 
 def _write(path: Path, data: dict[str, Any]) -> None:
+    path = path.resolve()  # a link into a dotfiles repo stays a link
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
     fd, name = tempfile.mkstemp(prefix=".hooks-", dir=path.parent)
@@ -178,4 +182,7 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     diag.install("hook_setup")
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError) as e:  # their file, not our bug: no traceback
+        raise SystemExit(f"hook_setup.py: {e}") from None

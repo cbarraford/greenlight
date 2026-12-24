@@ -132,3 +132,19 @@ def test_installed_codex_hook_survives_delayed_startup(tmp_path, monkeypatch):
             assert [event["event"] for event in hook_relay.receive(sock)] == ["permission"]
         finally:
             hook_relay.close(sock)
+
+
+def test_a_broken_hook_file_is_named_without_a_traceback_and_a_linked_one_stays_a_link(tmp_path):
+    env = {**os.environ, "HOME": str(tmp_path), "CODEX_HOME": str(tmp_path / "codex"), "GREENLIGHT_HOME": str(tmp_path / "gl")}
+    run = lambda *a: subprocess.run([sys.executable, hook_setup.__file__, *a], capture_output=True, text=True, env=env)  # noqa: E731
+    dotfile, link = tmp_path / "dotfiles.json", tmp_path / "codex" / "hooks.json"
+    link.parent.mkdir()
+    link.symlink_to(dotfile)
+    dotfile.write_text('{"hooks": {},}')
+    for action in ("install", "status", "remove"):
+        r = run(action)
+        assert r.returncode == 1 and "Traceback" not in r.stderr and f"{link} isn't valid JSON" in r.stderr
+    assert dotfile.read_text() == '{"hooks": {},}'
+    dotfile.write_text("{}")
+    assert run("install").returncode == 0
+    assert link.is_symlink() and "Stop" in json.loads(dotfile.read_text())["hooks"]
