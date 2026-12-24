@@ -411,7 +411,8 @@ final class PalettePanel: NSPanel {
 
     override func resignKey() {
         super.resignKey()
-        if isVisible { onDismiss?() }
+        // --uitest runs in the background: another app on that Mac taking the keys must not close the palette mid-test
+        if isVisible, !uitest || NSApp.isActive { onDismiss?() }
     }
 
     override func cancelOperation(_ sender: Any?) {
