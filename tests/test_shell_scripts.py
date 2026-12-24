@@ -248,8 +248,9 @@ def test_ios_testflight_uploads_only_when_asked_and_signed(tmp_path):
         tool.write_text(f'#!/usr/bin/env bash\necho "{name} $*" >> "{log}"\n')
         tool.chmod(0o755)
     env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
-    typo = subprocess.run(["bash", str(script), "--chek"], env=env, capture_output=True, text=True, check=False)
-    assert typo.returncode == 2 and "usage" in typo.stderr and not log.exists()
+    for args in (["--chek"], ["", "--check"], ["--check", "x"]):
+        typo = subprocess.run(["bash", str(script), *args], env=env, capture_output=True, text=True, check=False)
+        assert typo.returncode == 2 and "usage" in typo.stderr and not log.exists()
     unsigned = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
     assert unsigned.returncode == 1 and "DEVELOPMENT_TEAM" in unsigned.stderr
-    assert "archive" not in log.read_text().replace("-showBuildSettings", "")
+    assert "archive" not in log.read_text()

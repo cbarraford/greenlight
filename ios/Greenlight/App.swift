@@ -77,13 +77,12 @@ struct Root: View {
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .task(id: phase == .active ? store.hosts.filter { $0.fresh && $0.trouble == nil }.map(\.host.device) : []) {  // a host that was away hears it when it's back
-            guard phase == .active, store.hosts.contains(where: { $0.fresh && $0.trouble == nil }) else { return }
+        .task(id: store.reachable(active: phase == .active)) {  // a host that was away hears it when it's back
+            guard !store.reachable(active: phase == .active).isEmpty else { return }
             await push.register()
             await store.syncAway()
         }
         .onChange(of: store.asked.map(\.id) + (store.loading ? ["loading"] : [])) { Task { await push.tidy() } }
-        .onChange(of: chiefHost, initial: true) { push.chief = chiefHost }
         .onChange(of: "\(store.floor) \(chiefHost)") { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }

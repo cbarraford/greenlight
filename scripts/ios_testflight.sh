@@ -3,7 +3,7 @@
 #   scripts/ios_testflight.sh            build and upload
 #   scripts/ios_testflight.sh --check    build an unsigned archive and look for what Apple refuses, uploading nothing
 set -euo pipefail
-case "${1:-}" in "" | --check) ;; *) echo "usage: ios_testflight.sh [--check]" >&2; exit 2 ;; esac  # never upload on a typo
+case "$#:${1:-}" in 0: | 1:--check) ;; *) echo "usage: ios_testflight.sh [--check]" >&2; exit 2 ;; esac  # never upload on a typo
 cd "$(dirname "$0")/../ios"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT

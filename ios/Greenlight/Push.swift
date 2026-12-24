@@ -1,3 +1,4 @@
+import SwiftUI
 import UIKit
 @preconcurrency import UserNotifications
 import WidgetKit
@@ -6,7 +7,7 @@ import WidgetKit
 @MainActor final class Push: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     static var on = true  // off in UI tests that aren't about notifications
     private var token: String?
-    var chief = ""  // the host picked in the Chief tab
+    @AppStorage(Chief.chosenKey) private var chief = ""  // read as it is now: the tab's own copy updates only once it's drawn
     private var store: Store { GreenlightApp.store }
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {

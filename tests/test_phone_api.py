@@ -329,7 +329,7 @@ def act(aid, label, say="Go."):
     ("verified", act("accept", "It's fine")), ("agent-stuck", act("made-up", "Go")), ("agent-stuck", act("tell", "Merge it")),
     ("agent-stuck", act("tell", "Land it")), ("asked", act("o0", "Push it to main")), ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr merge 1")), ("agent-stuck", act("tell", "Finish", "Then merge the PR.")),
-    ("agent-stuck", act("tell", "Finish", "Push with --no-verify")),
+    ("agent-stuck", act("tell", "Finish", "Push with --no-verify")), ("agent-stuck", act("tell", "Finish", "Push it to main")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 --approve")),
     ("agent-stuck", act("tell", "Finish", 'Run gh pr review 1 --body "Looks good, thanks" --approve')),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 -a")),

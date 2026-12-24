@@ -31,22 +31,26 @@ MAC_SAY = re.compile(
     + r"|\b(?:gh\s+pr\s+review|glab\s+mr\s+approve)\b",
     re.I,
 )
-# An order to land something, in words typed on the phone: "merge PR 5", "land it", "push it to main". Not "merge main", "the merge" or "merge conflicts"
+# What "merge" is about when it's work on a branch: its conflicts, or bringing main in. Not "merge main PR 12" or "merge main-fix"
+_WORK = r"(?:conflicts?|markers?|base|(?:in\s+|from\s+)?(?:the\s+)?(?:latest\s+)?(?:origin/)?(?:main|master))\b(?![-/]\w|\s+(?:pr|mr|pull|request|branch|[#!]?\d))"
+# An order to land something, in words typed on the phone: "merge PR 5", "land it", "push it to main". Not "merge main", "the merge", "merge conflicts" or a name like "merge-fix"
 MAC_TOLD = re.compile(
     MAC_SAY.pattern
-    + r"|(?<!\bthe )(?<!\ba )\bmerge\b(?!-\w|\s*(?:conflicts?|markers?|commits?|queue|base|requests?|(?:in\s+|from\s+)?(?:the\s+)?(?:latest\s+)?(?:origin/)?(?:main|master))\b)"
+    + r"|(?<!\bthe )(?<!\ba )\bmerge\b(?!-(?:fix\w*|conflicts?|base|markers?|bugs?|button|checks?|gate|driver|state|status|tests?|ui|view)\b|\s*(?:commits?|queue|requests?)\b|\s*" + _WORK + ")"
     + r"|\b(?:land|ship|squash|approve)\s+(?:it|this|that|them|(?:the|these|those|your)\s+(?:pr|mr|branch|pull|changes?)|pr|mr|[#!]?\d+)\b"
     + r"|\bpush\b[^.;\n]*\b(?:main|master)\b",
     re.I,
 )
 # What a question may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust, money, or a yes that outlives this one question
-MAC_ASK = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:don['’]t|do not|never) ask|\balways\b|"
-                     r"\ballow all\b|\ball edits\b|\bbypass\b|\b(?:billing|credits|extra usage|upgrade)\b", re.I)
-LANDS = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:land|ship|squash|approve)\b|"
-                   r"\bpush\b[^.\n]*\b(?:main|master)\b|\b(?:your|for) approval\b|"
-                   r"\b(?:don['’]t|do not|never) ask|\ballow all\b|\bbypass permissions?\b|\b(?:billing|credits|extra usage)\b", re.I)
-# Work on a branch that only sounds like landing it
-NOT_LANDING = re.compile(r"\bmerge\s+(?:conflicts?|markers?|base)\b|\bmerg(?:e|ing)\s+(?:in\s+)?(?:the\s+)?(?:latest\s+)?(?:origin/)?(?:main|master)\b", re.I)
+_MACS = (r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:don['’]t|do not|never) ask|"
+         r"\ballow all\b|\ball edits\b|\bbypass\b|\b(?:billing|credits|extra usage|upgrade)\b")
+MAC_ASK = re.compile(_MACS + r"|\balways\b", re.I)
+# The same in what an agent says rather than asks, where "always" and "approval" are ordinary words too
+LANDS = re.compile(_MACS + r"|\balways\s+(?:\w+\s+)?(?:allow|accept|approve|let|permit|run|use|skip|say|do|apply|push)\b|\b(?:land|ship|squash|approve)\b|"
+                   r"\bpush\b[^.\n]*\b(?:main|master)\b|\b(?:your|for) approval\b", re.I)
+NOT_LANDING = re.compile(r"\bmerg(?:e|ing)\s+" + _WORK, re.I)
+# A last question that only means something with what was said before it: "Proceed?", "Should I go ahead?", "Is that OK with you?"
+GO_ON = re.compile(r"\b(?:go ahead|go for it|proceed|continue|do (?:it|that|this|so)|start|begin|ok|okay|good|fine|all ?right|agreed?|happy|confirm|ready|shall we|for you)\b", re.I)
 # A sentence that waits for a yes without a question mark: "Say go and I'll merge it"
 WAITS = re.compile(r"\?|\b(?:say|reply|type|tell me|let me know|confirm|want me|shall|should I|if you|once you|when you|ready (?:to|for)|I(?:['’]ll| will| can)|"
                    r"your (?:go|ok|okay|approval|call|yes|word)|go-ahead|waiting)\b", re.I)
@@ -73,11 +77,13 @@ def seen(rec: dict[str, Any]) -> str:
 def words_held(question: str) -> str | None:
     """Why this question can't be answered in words from the phone, where a bare "yes" would be the Mac's yes. Its last questions
     count, and what its last paragraph waits to hear, not all it reported."""
-    question = NOT_LANDING.sub("work", question)
+    question = NOT_LANDING.sub("work", question.strip())
     asked = " ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])
-    last = re.split(r"(?<=[.!?])\s+|\n", re.split(r"\n\s*\n", question.strip())[-1])
+    paras = re.split(r"\n\s*\n", question)
+    last = re.split(r"(?<=[.!?])\s+|\n", paras[-1])
     waits = [s for s in last if WAITS.search(s)]
-    waits += [was for was, s in zip(last, last[1:], strict=False) if s.endswith("?") and len(s.split()) <= 3]  # "Next: merge it. Proceed?"
+    if last[-1].endswith("?") and (len(last[-1].split()) <= 3 or GO_ON.search(last[-1])):
+        waits += paras[-2:]  # "Next: merge it. Proceed?"
     return ON_MAC if MAC_ASK.search(asked) or any(LANDS.search(s) for s in (asked, *waits)) else None
 
 
@@ -106,7 +112,9 @@ def held(rec: dict[str, Any], answer: str | None) -> str | None:
         labels.append(answer)
     if i is not None and i < len(native):  # asks.py may reword the caller's own option
         labels.append(str(native[i]))
-    if any(MAC_LABEL.search(" ".join(label.split())) or asks.risky_say(label, pattern=MAC_TOLD) for label in labels) or (act and asks.risky_say(act.get("say") or "", pattern=MAC_SAY)):
+    if any(MAC_LABEL.search(" ".join(label.split())) for label in labels):
+        return ON_MAC
+    if any(asks.risky_say(text, pattern=MAC_TOLD) for text in (*labels, (act or {}).get("say") or "")):
         return ON_MAC
     if decisions.by_tick(picked) and microtick.orchestrator_enabled():
         return None

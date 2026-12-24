@@ -42,7 +42,9 @@ GIT = frozenset({"diff", "log", "rev-parse", "show", "status"})
 PLAIN = frozenset({"cat", "cut", "column", "date", "df", "du", "echo", "egrep", "fgrep", "grep", "head", "jq", "ls", "printf", "ps", "pwd",
                    "stat", "tail", "tr", "uname", "wc", "whoami"})
 SLASH = re.compile(r"(?:^|=|^-\w|\\n)\s*/\w+(?:\s|\\n|$)")  # "/merge" on a line of a comment is an order to the forge
-ORDERS = frozenset({"dash.py run", "dash.py ask", "dash.py tree new", "greenlight.py ade worktree create", "tasks.py add", "tasks.py note"})  # their words reach an agent
+QUOTED = re.compile(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"", re.S)
+ORDERS = frozenset({"dash.py run", "dash.py ask", "dash.py tree new", "greenlight.py ade worktree create", "greenlight.py note",
+                    "tasks.py add", "tasks.py note", "tasks.py close", "tasks.py reopen", "tasks.py drop"})  # their words reach an agent, or Chief
 MERGES = re.compile(r"--?[\w-]*(?:merge|approve|admin|auto\b)", re.I)  # a forge flag that merges or approves
 
 
@@ -56,6 +58,11 @@ def refuse() -> None:
         raise SystemExit(WHY)
 
 
+def _names(argv: list[str]) -> set[str]:
+    """What a call of one of our scripts may be listed as: "dash.py", "dash.py tree", "dash.py tree new"…"""
+    return {" ".join([os.path.basename(argv[1]), *argv[2:n]]) for n in range(2, 6)} if argv[0] == "python3" and len(argv) > 1 else set()
+
+
 def _part_ok(argv: list[str], scripts_dir: str) -> bool:
     head, rest = argv[0], argv[1:]
     if head in PLAIN:
@@ -67,8 +74,7 @@ def _part_ok(argv: list[str], scripts_dir: str) -> bool:
             return all(re.fullmatch(r"[\w./-]+", a) and (not a.startswith("-") or a in ("--prune", "--all", "--tags")) for a in rest[3:])
         return rest[2] in GIT and not any(a.startswith(("--o", "--e", "--te")) for a in rest[3:])  # git takes shortened flags
     if head == "python3" and rest and os.path.dirname(rest[0]) == scripts_dir:
-        mine = [os.path.basename(rest[0]), *rest[1:]]
-        return any(" ".join(mine[:n]) in known for n, known in ((2, SCRIPTS), (3, SCRIPT_DEEPER), (4, SCRIPT_DEEPER)))
+        return bool(_names(argv) & (SCRIPTS | SCRIPT_DEEPER))
     return False
 
 
@@ -80,10 +86,11 @@ def held_command(cmd: str) -> str | None:
     parts = chief_perms._segments(cmd)
     if parts is None or not all(_part_ok(argv, chief_perms.SCRIPTS) for argv, _ in parts):
         return WHY
+    if re.search(r"\$['\"]", QUOTED.sub(lambda m: "''" if m[0][0] != "\\" else "", cmd)):
+        return WHY  # $'\x2fmerge': the shell spells out what can't be read here
     if any(argv[0] in FORGE and (piped or any(SLASH.search(a) for a in argv)) for argv, piped in parts):
         return WHY  # what a pipe brings can't be read here: printf can spell anything
-    if any(argv[0] == "python3" and any(" ".join([os.path.basename(argv[1]), *argv[2:n]]) in ORDERS for n in (3, 4, 5)) for argv, _ in parts) and \
-            asks.risky_say(" ".join(a for argv, _ in parts for a in argv), pattern=phone_answers.MAC_TOLD):
+    if any(_names(argv) & ORDERS for argv, _ in parts) and asks.risky_say(" ".join(a for argv, _ in parts for a in argv), pattern=phone_answers.MAC_TOLD):
         return WHY
     return None
 

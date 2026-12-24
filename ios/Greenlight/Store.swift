@@ -149,8 +149,14 @@ struct Draft: Equatable { let host: URL, text: String }
     func askChief(_ host: URL, _ text: String) { (draft, floor) = (Draft(host: host, text: text), .chief) }
     func lookAtChief(_ host: URL) { askChief(host, "") }
 
-    /// The host whose Chief the Chief tab shows: the one picked there, else the first.
-    func chiefHost(_ chosen: String?) -> HostState? { hosts.first { $0.id.absoluteString == chosen } ?? hosts.first }
+    /// The host whose Chief the Chief tab shows: the one just asked for, else the one picked there, else the first.
+    func chiefHost(_ chosen: String?) -> HostState? {
+        let at = draft?.host.absoluteString ?? chosen
+        return hosts.first { $0.id.absoluteString == at } ?? hosts.first
+    }
+
+    /// The hosts to register with and send away hours to, by this phone's id there. None in the background, so coming back is a change.
+    func reachable(active: Bool) -> [String] { active ? hosts.filter { $0.fresh && $0.trouble == nil }.map(\.host.device) : [] }
 
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {

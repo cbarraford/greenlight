@@ -165,6 +165,13 @@ private final class Counter: @unchecked Sendable {
     func next() -> Int { lock.withLock { n += 1; return n } }
 }
 
+/// How long since it was first asked.
+private final class First: @unchecked Sendable {
+    private let lock = NSLock()
+    private var at: Date?
+    func age() -> TimeInterval { lock.withLock { let was = at ?? .now; at = was; return Date.now.timeIntervalSince(was) } }
+}
+
 private func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run it?") -> String {
     #"{"id":"\#(id)","seen":"\#(seen)","question":"\#(text)","asked":1700000000,"workspace":"fix","goal":"","options":[{"label":"Retry it","does":"Runs again","held":null}]}"#
 }
@@ -408,10 +415,9 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
 
     /// A connection from before the phone moved networks is found dead on its next use. An answer is never sent twice for it.
     @Test func aReadWhoseConnectionWasLostIsTriedAgain() async throws {
-        let began = Counter(), start = Date.now
+        let first = First()
         let srv = try LocalHTTP { req in
-            _ = began.next()
-            if req.method == "POST" || Date.now.timeIntervalSince(start) < 0.3 { return .init(status: 0, headers: [], body: Data()) }
+            if req.method == "POST" || first.age() < 0.3 { return .init(status: 0, headers: [], body: Data()) }
             return .json(200, #"{"questions":[\#(questionJSON())]}"#)
         }
         defer { srv.stop() }
@@ -419,6 +425,7 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let got = try await API.questions(host, etag: nil)
         #expect(got?.questions.map(\.id) == ["q-1"])
         await #expect(throws: Trouble.unreachable) { try await API.answer(host, try #require(got?.questions.first), "Retry it") }
+        #expect(srv.requests.filter { $0.method == "GET" }.count > 1 && srv.requests.filter { $0.method == "POST" }.count == 1)
     }
 
     /// A notification waits for the host that sent it, and only briefly for the others.
@@ -450,6 +457,36 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(store.hosts.allSatisfy { !$0.fresh }, "in the background nothing counts as current")
     }
 
+    /// The one that went to the background ends while the next waits for the same host, which must not be asked a second time for it.
+    @Test @MainActor func followingAgainAsksASlowHostOnce() async throws {
+        let gate = AsyncGate()
+        let slow = try LocalHTTP { _ in gate.blockRequest(); return .json(200, #"{"questions":[]}"#) }
+        defer { slow.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: slow.url, name: "slow", token: "t", device: "s")])), known: Known(name: "test-" + UUID().uuidString), every: .milliseconds(50))
+        let asked = { slow.requests.filter { $0.path == "/v1/questions" }.count }
+        let before = Task { await store.follow() }
+        await gate.waitEntered()
+        before.cancel()
+        let after = Task { await store.follow() }
+        await gate.waitEntered()
+        await before.value
+        let now = asked()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(now == 2 && asked() == 2)
+        after.cancel()
+        for _ in 0..<asked() { await gate.open() }
+        await after.value
+    }
+
+    @Test @MainActor func comingBackReachesTheSameHostsAgain() async throws {
+        let srv = try LocalHTTP { _ in .json(200, #"{"questions":[]}"#) }
+        defer { srv.stop() }
+        let store = testStore(StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])))
+        #expect(store.reachable(active: true) == [])
+        await store.refresh()
+        #expect(store.reachable(active: true) == ["d"] && store.reachable(active: false) == [])
+    }
+
     /// A push can name a question before its host's list does.
     @Test @MainActor func aQuestionOnItsWayIsNotSettled() async throws {
         let srv = try LocalHTTP { _ in .json(200, #"{"questions":[\#(questionJSON())]}"#) }
@@ -466,6 +503,8 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let a = Host(url: URL(string: "https://a.ts.net")!, name: "a", token: "t", device: "a"), b = Host(url: URL(string: "https://b.ts.net")!, name: "b", token: "t", device: "b")
         let store = testStore(StubVault(.success([a, b])))
         #expect(store.chiefHost("https://b.ts.net")?.host == b && store.chiefHost(nil)?.host == a && store.chiefHost("https://gone.ts.net")?.host == a)
+        store.lookAtChief(b.url)  // its alert was tapped, and the tab hasn't been drawn yet
+        #expect(store.chiefHost("https://a.ts.net")?.host == b)
     }
 
     /// The badge counts what's open. With the sender out of reach, what it said last time was before this question.
