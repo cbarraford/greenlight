@@ -850,6 +850,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let beforeThemeCreated = cache.cachedGhosttyLook(home: tmp.path)
         let missingThemeOk = beforeThemeCreated["background"] == nil && beforeThemeCreated["font"] == "Menlo"
 
+        // Ghostty takes a value quoted or not
+        let quotedHome = tmp.appendingPathComponent("quoted"), quotedDir = quotedHome.appendingPathComponent(".config/ghostty")
+        try? FileManager.default.createDirectory(at: quotedDir, withIntermediateDirectories: true)
+        try? "font-family = \"JetBrains Mono\"\nbackground = \"#0a0b0c\"\n".write(to: quotedDir.appendingPathComponent("config"), atomically: true, encoding: .utf8)
+        let quoted = TermMetadataCache.parseGhosttyLook(home: quotedHome.path, builtinThemesDir: builtinDir.path).val
+        check("ghostty: quoted values are read without their quotes", quoted["font"] == "JetBrains Mono" && quoted["background"] == "#0a0b0c")
+
         // Creating a bundled theme first resolves from builtinDir
         usleep(20_000)
         try? "background = #010203\nforeground = #abcdef\n".write(to: builtinDir.appendingPathComponent("MyTheme"), atomically: true, encoding: .utf8)

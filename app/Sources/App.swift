@@ -937,7 +937,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let fs = view.addItem(withTitle: "Enter Full Screen", action: #selector(toggleFullScreen(_:)), keyEquivalent: "f")  // in place of AppKit's, which would send a guest's to itself
         fs.keyEquivalentModifierMask = [.control, .command]; fs.target = self
         bar.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = view
-        NSApp.windowsMenu = menu("Window", [("Minimize", "performMiniaturize:", "m"), ("Zoom", "performZoom:", ""), ("Close", "performClose:", "w"),
+        NSApp.windowsMenu = menu("Window", [("Minimize", "performMiniaturize:", "m"), ("Zoom", "performZoom:", ""), ("Close", "appCloseWindow", "w"),
                                             ("-", "", ""), ("Show/Hide Chat", "appToggleChat", "C"), ("Live Chat", "appLive", "L"), (micMenuTitle(muted: false), "appMuteMic", "M"),
                                             ("Up to Greenlight Center", "appGoUp", "G"), ("Basement (Terminal)", "appToggleTerm", "T"),
                                             ("Command Palette…", "appJumpTerm", "j"), ("Actions…", "appPaletteActions", "P"),
@@ -1445,11 +1445,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             item.title = w?.styleMask.contains(.fullScreen) == true ? "Exit Full Screen" : "Enter Full Screen"
             return w.map { $0.styleMask.contains(.resizable) && !$0.collectionBehavior.contains(.fullScreenAuxiliary) || $0.styleMask.contains(.fullScreen) } ?? false
         }
+        if item.action == #selector(appCloseWindow) { return (NSApp.keyWindow ?? NSApp.mainWindow)?.styleMask.contains(.closable) == true }
         if item.action == #selector(appTermBack) || item.action == #selector(appTermForward) { return keyTermWindow != nil }
         if item.action == #selector(appAppearanceMenu(_:)) { item.state = Self.appearances.indices.contains(item.tag) && Self.appearances[item.tag].0 == appearanceMode ? .on : .off; return true }
         guard item.action == #selector(appMuteMic) else { return true }
         item.title = micMenuTitle(muted: liveVoice.micMuted)
         return liveVoice.on
+    }
+    /// Window › Close: in a terminal window a click closes one tab, as ⌘W does (windowShouldClose reads a click as the red button, which ends every shell in it).
+    @objc func appCloseWindow() {
+        if let w = keyTermWindow { (w.contentView as? WKWebView)?.terminalJS.closeTab(); return }
+        (NSApp.keyWindow ?? NSApp.mainWindow)?.performClose(nil)
     }
     @objc func appToggleChat() { toggleChat(in: centerL1(keyCenterWindow), active: NSApp.isActive) }  // the chat of the Center you're in
     /// The window a menu key acts in: the key one (--uitest's menuItem: the one it names), or the one the palette opened over while

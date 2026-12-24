@@ -291,10 +291,11 @@ extension App {
             let n = termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
 
         case .file(let tid, let ws, let name, let data):  // a dropped or pasted file: written where the pane's shell runs (uid-private 0700 dir, 0600 file), its path goes back to be pasted
-            guard let at = paneTarget(ws) else { return }
+            let failed: () -> Void = { [weak web] in web?.terminalJS.filed(tid: tid, path: "") }  // the page says so
+            guard let at = paneTarget(ws) else { return failed() }
             let fname = droppedFileName(name)
             DispatchQueue.global(qos: .userInitiated).async { [weak web] in
-                guard TermBridgePool.isBase64(data) else { return }
+                guard data.isEmpty || TermBridgePool.isBase64(data) else { return DispatchQueue.main.async { failed() } }  // "": an empty file
                 DispatchQueue.main.async {
                     var writtenPath = ""
                     ssh("umask 077; d=\"${XDG_RUNTIME_DIR:-/tmp}/greenlight-$(id -u)\"; [ ! -L \"$d\" ] && mkdir -p \"$d\" && chmod 700 \"$d\" && [ -O \"$d\" ] && p=\"$d/\"\(shellQuote(fname)) && base64 -d > \"$p\" && printf '%s\\n' \"$p\"",
@@ -308,18 +309,22 @@ extension App {
             guard let at = paneTarget(ws), let u = URL(string: "http://localhost:\(port)") else { return }
             if at.host.isEmpty || at.host == "local" { NSWorkspace.shared.open(u); return }
             let key = "\(at.host):\(port)"
-            if tunnels[key]?.isRunning == true { NSWorkspace.shared.open(u); return tunnelState(key, "open") }
+            if tunnels[key]?.isRunning == true {  // still opening: it opens the page itself once it's up
+                if localPortAccepts(port) { NSWorkspace.shared.open(u); tunnelState(key, "open") }
+                return
+            }
+            if localPortAccepts(port) { return tunnelState(key, "failed") }  // something here has the port: ssh couldn't take it, and the wait below would take that for the tunnel
             let p = Process(); p.executableURL = URL(fileURLWithPath: sshBin)
-            p.arguments = ["-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-L", "\(port):localhost:\(port)"] + devSsh(at.host) + ["--", at.host]
+            p.arguments = ["-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes",
+                           "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-L", "\(port):localhost:\(port)"] + devSsh(at.host) + ["--", at.host]
             p.standardError = FileHandle.nullDevice
             // ControlPath=none: through a ControlMaster the forward lands on the shared master and this ssh exits at once, so it would outlive the app
             p.terminationHandler = { [weak self] q in DispatchQueue.main.async { if self?.tunnels[key] === q { self?.tunnels[key] = nil; self?.tunnelState(key, q.terminationStatus == 0 ? "closed" : "failed") } } }  // ssh exiting on its own (port taken, host down, dropped): failed; Cancel removes it first
             guard (try? p.run()) != nil else { return tunnelState(key, "failed") }
             tunnels[key] = p; tunnelState(key, "opening")
-            // ponytail: 1.5s for ssh to bind; a local port already in use makes ssh exit (ExitOnForwardFailure), which reads as failed
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            waitForPort(port, while: { p.isRunning }) { [weak self] up in
                 guard self?.tunnels[key] === p else { return }
-                if p.isRunning { NSWorkspace.shared.open(u); self?.tunnelState(key, "open") } else { self?.tunnelState(key, "failed") }
+                if up { NSWorkspace.shared.open(u); self?.tunnelState(key, "open") } else { p.terminate() }  // its terminationHandler says "failed"
             }
 
         case .untunnel(let port, let ws):  // Cancel / Close on a port row: ends that tunnel
@@ -342,4 +347,27 @@ extension App {
             Diag.event("js_error", ["page": "terminal", "name": name, "line": line, "col": col])
         }
     }
+}
+
+/// Something on this Mac answers on 127.0.0.1:`port`, within 50 ms.
+func localPortAccepts(_ port: Int) -> Bool {
+    guard let p = UInt16(exactly: port) else { return false }
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var a = sockaddr_in()
+    a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); a.sin_family = sa_family_t(AF_INET)
+    a.sin_port = p.bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
+    _ = fcntl(fd, F_SETFL, O_NONBLOCK)  // a port bound but not listening (or with a full queue) drops the call without a word: a plain connect would hold the app for over a minute
+    if withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 { return true }
+    guard errno == EINPROGRESS else { return false }
+    var w = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0), err: Int32 = 0, len = socklen_t(MemoryLayout<Int32>.size)
+    return poll(&w, 1, 50) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0
+}
+
+/// Calls `done(true)` once `port` answers here, `done(false)` when `alive` stops or the tries run out (15 s). On the main queue.
+func waitForPort(_ port: Int, tries: Int = 75, every: TimeInterval = 0.2, while alive: @escaping () -> Bool, done: @escaping (Bool) -> Void) {
+    guard alive(), tries > 0 else { return done(false) }
+    if localPortAccepts(port) { return done(true) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + every) { waitForPort(port, tries: tries - 1, every: every, while: alive, done: done) }
 }

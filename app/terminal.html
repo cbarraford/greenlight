@@ -6142,6 +6142,7 @@ function sendFile(p, f, name = f.name){
   if (f.size > 10e6) return toast(`${f.name || "That file"} is over 10 MB`);
   const r = new FileReader();
   r.onload = () => post({cmd: "file", id: p.id, ws: p.tab.ws, name, data: String(r.result).split(",")[1] || ""});
+  r.onerror = () => toast(`Couldn’t read ${f.name || "that file"}. If it’s a folder, drop its files instead.`);
   r.readAsDataURL(f);
 }
 let dropT;
@@ -6620,7 +6621,7 @@ window.term = {
     if (autoKeys.delete(key)) { naming--; setTimeout(pump, 0) }  // an auto run is done, even for a tab since closed
     if (!x) return;
     // an auto name landing after you typed one loses
-    if (x.autoBusy) { x.autoBusy = false; if (name && !x.manual) x.name = name } else { x.naming = false; if (name) { x.name = name; x.manual = false; x.sig = sigOf(x) } }
+    if (x.autoBusy) { x.autoBusy = false; if (name && !x.manual) x.name = name } else { x.naming = false; if (name) { x.name = name; x.manual = false; x.sig = sigOf(x) } else toast("Couldn’t name the tab with AI. Double-click it to type a name.") }
     render();
   },
   focus: () => { if (!ready || !restored || editing || !$("find").hidden || !$("dlg").hidden || !$("pal").hidden || !$("adopt").hidden || !$("menu").hidden) return; if (!tabs.length) { if (!pendingWs) newTab(acctHome()) } else cur.focus.t.focus() },  // a waiting request opens the first tab; never steal focus from open Find/dialogs/rename

@@ -2064,6 +2064,23 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         check("termBridge: isBase64 accepts valid base64 and rejects empty strings and trailing newlines",
               TermBridgePool.isBase64("YWJjZA==") && !TermBridgePool.isBase64("")
               && !TermBridgePool.isBase64("YWJjZA==\n") && !TermBridgePool.isBase64("bad'quote"))
+        do {  // a port tunnel is "open" only once its port answers here, however long ssh takes
+            let fd = socket(AF_INET, SOCK_STREAM, 0); defer { close(fd) }
+            var a = sockaddr_in(), len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            a.sin_len = UInt8(len); a.sin_family = sa_family_t(AF_INET); a.sin_addr.s_addr = inet_addr("127.0.0.1")
+            _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len); return getsockname(fd, $0, &len) } }
+            let port = Int(UInt16(bigEndian: a.sin_port))
+            var got: [String: Bool] = [:]
+            waitForPort(port, every: 0.02, while: { true }) { got["late"] = $0 }
+            waitForPort(port, tries: 2, every: 0.02, while: { true }) { got["never"] = $0 }
+            waitForPort(port, every: 0.02, while: { false }) { got["dead"] = $0 }
+            RunLoop.main.run(until: Date() + 0.2)
+            let before = got
+            listen(fd, 4)
+            spin(until: { got["late"] != nil }, secs: 3)
+            check("port tunnel: up only once the port answers; false when ssh ended or it never does",
+                  before == ["never": false, "dead": false] && got["late"] == true)
+        }
         let sArgs = SshMux.slaveArgs(host: "box", sockPath: s1, devArgs: ["-o", "ProxyCommand=nc -U x"], remoteCmd: "exec sh -c true")
         check("sshMux: slaveArgs keeps devArgs and ServerAlive keepalives for direct-fallback safety",
               sArgs.contains("ProxyCommand=nc -U x") && sArgs.contains("ServerAliveInterval=15") && sArgs.contains("ServerAliveCountMax=3"))
