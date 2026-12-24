@@ -125,7 +125,7 @@ def _make_handler(phone_api):
             super().do_DELETE()
 
         def _reply(self, code, obj, etag=""):
-            if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell")):
+            if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell", "/send", "/decide")):
                 Handler.cut = False
                 raise ConnectionResetError
             super()._reply(code, obj, etag)
@@ -137,7 +137,8 @@ class Control:
     """One host, as a test moves it."""
     def __init__(self, home: Path, decisions_mod, phone_api_mod):
         _assert_owned(home)
-        self.home = home
+        self.home, self.claude = home, home.parent / f"{home.name}-claude"  # the stand-in for the claude CLI, beside the home it works for
+        self.claude.mkdir(exist_ok=True)
         self.decisions = decisions_mod
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
@@ -152,6 +153,7 @@ class Control:
             self.port = self.srv.server_address[1]
             threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
             threading.Thread(target=self.phone_api._push, args=(self.srv,), daemon=True).start()
+            threading.Thread(target=self.phone_api._relay, args=(self.srv,), daemon=True).start()
 
     def stop(self, **_):
         if self.srv:
@@ -164,6 +166,7 @@ class Control:
         """An empty host with no phones, and a pairing code."""
         _assert_owned(self.home)
         self.stop()
+        self.quiet()
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
         self.handler_cls.cut = False
         self.handler_cls.delay_secs = 0.0
@@ -173,8 +176,24 @@ class Control:
                 continue
             shutil.rmtree(f) if f.is_dir() else f.unlink()
         (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}}), encoding="utf-8")
+        (self.home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}), encoding="utf-8")  # Chief checks its questions against a board
         self.start()
         return self.code()
+
+    def quiet(self):
+        """End what Chief is doing: it writes in the folder about to be emptied."""
+        import phone_chief  # noqa: PLC0415
+        self.go()
+        phone_chief.stop()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and any(phone_chief._alive(f.stem) for f in phone_chief.folder().glob("turns/*.json")):
+            time.sleep(0.05)
+        for f in ("go", "heard"):
+            (self.claude / f).unlink(missing_ok=True)
+
+    def go(self, **_):
+        """Let a reply told to "please wait" finish."""
+        (self.claude / "go").touch()
 
     def code(self, **_):
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
@@ -255,9 +274,10 @@ class Control:
 
     def state(self, **_):
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
-        f = self.home / "phone.json"
+        f, heard = self.home / "phone.json", self.claude / "heard"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
         return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed,
+                "heard": len(heard.read_text(encoding="utf-8").splitlines()) if heard.exists() else 0,
                 "pushes": sum(1 for d in phones if d.get("push"))}
 
 
@@ -290,12 +310,15 @@ def control_server(control):
 def _run_host_worker(host_label: str, home: Path) -> int:
     """Serve one isolated phone host + control server in its own process until stdin closes."""
     decisions_mod, phone_api_mod = _load_backend(home, host_label)
+    phone_api_mod.RELAY_SECS = 0.3
     ctrl = Control(home, decisions_mod, phone_api_mod)
+    import chief_standin  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import phone_center  # noqa: PLC0415
     import phone_loft  # noqa: PLC0415
     import phone_push  # noqa: PLC0415
     from dash_rpc import pane_ask  # noqa: PLC0415
+    os.environ |= {"PATH": chief_standin.install(ctrl.claude), "GREENLIGHT_WARM_CHIEF": "0"}
     phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
     phone_loft.snapshot, phone_loft.FRESH_SECS = ctrl.snapshot, 0
     greenlight.orca, pane_ask.waiting_term = ctrl.orca, ctrl.term  # no Orca and no tmux: the agents here are lists of lines
@@ -306,6 +329,7 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     with contextlib.suppress(KeyboardInterrupt):
         sys.stdin.read()
     ctrl.stop()
+    ctrl.quiet()
     return 0
 
 
@@ -373,10 +397,10 @@ def main(argv: list[str] | None = None) -> int:
             export_shots(r["result_bundle"], a.shots)
     finally:
         for w in workers:
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 if w.stdin:
                     w.stdin.close()
-                w.wait(timeout=3)
+                w.wait(timeout=12)  # it lets Chief finish
             if w.poll() is None:
                 w.kill()
         if not a.keep:

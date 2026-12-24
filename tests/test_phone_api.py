@@ -395,26 +395,14 @@ def test_merge_step_and_expired_fleet_review_stay_on_mac(srv, monkeypatch):
     assert (r.code, r.doc["did"]) == (403, "held") and not ran
 
 
-def test_an_answer_chief_must_act_on_is_held_for_now(srv, monkeypatch):
+def test_a_retry_after_the_orchestrator_is_turned_off_gets_the_first_result(srv, monkeypatch):
     q, token = ask(), paired(srv)
     shown = listed(srv, token)[0]
-    assert shown["typed_held"] == phone_answers.NEEDS_CHIEF
-    assert send(srv, token, shown, "Do something else").code == 403
-    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
-    assert send(srv, token, shown, "Retry it").doc["why"] == phone_answers.NEEDS_CHIEF
-    assert rec_of(q["id"])["answer"] is None
-    # If orchestrator flips off between held() and land(), refuse without settling
-    flips = iter([True, False])
-    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: next(flips, False))
-    r_race = send(srv, token, shown, "Retry it")
-    assert (r_race.code, r_race.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
-    # Answering while enabled, then retrying after orchestrator is disabled, still returns the 200 tick result
-    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
     first = send(srv, token, shown, "Retry it")
     assert (first.code, first.doc["did"]) == (200, "tick")
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
     retry = send(srv, token, shown, "Retry it")
-    assert (retry.code, retry.doc) == (first.code, first.doc)
+    assert (retry.code, retry.doc) == (first.code, first.doc) and "chief" not in rec_of(q["id"])
 
 
 # ---- off by default, and setup

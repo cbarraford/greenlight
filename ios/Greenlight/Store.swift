@@ -4,6 +4,9 @@ import Observation
 /// Where a workspace is: its host's id there, and its own.
 struct Place: Hashable, Sendable { let host: URL, id: String }
 
+/// Words put in Chief's field for you to finish.
+struct Draft: Equatable { let host: URL, text: String }
+
 /// Everything the screens show: each paired host, its open questions, and the answers on their way.
 @Observable @MainActor final class Store {
     struct HostState: Identifiable {
@@ -66,6 +69,8 @@ struct Place: Hashable, Sendable { let host: URL, id: String }
     var hostNotice: String?                             // host-management warning kept across navigation
     var done: Notice?                                   // the last answer's result, shown for a few seconds
     var opened: String?                                 // the Asked.id of a notification that was tapped
+    var floor = Floor.loft
+    var draft: Draft?                                   // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     private(set) var away: Away?                        // as the hosts keep them; nil until one has said
     private let vault: any HostVault
@@ -113,7 +118,14 @@ struct Place: Hashable, Sendable { let host: URL, id: String }
         return hosts.flatMap { $0.loft?.shipped ?? [] }.sorted { $0.at > $1.at }.filter { seen.insert($0.id).inserted }
     }
 
-    var decided: [LoftPage.Decided] { hosts.flatMap { $0.loft?.decided ?? [] }.sorted { $0.at > $1.at } }
+    /// What Chief decided, and the host it did that on.
+    struct Decided: Identifiable, Hashable {
+        let host: URL, what: LoftPage.Decided
+        var id: Self { self }
+    }
+    var decided: [Decided] { hosts.flatMap { h in (h.loft?.decided ?? []).map { Decided(host: h.id, what: $0) } }.sorted { $0.what.at > $1.what.at } }
+
+    func askChief(_ host: URL, _ text: String) { (draft, floor) = (Draft(host: host, text: text), .chief) }
 
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
@@ -285,6 +297,7 @@ struct Place: Hashable, Sendable { let host: URL, id: String }
         }
         switch outcome {
         case .recorded: settle(a, "Answered: \(text)")
+        case .passed: settle(a, "Chief has your answer: \(text)")
         case .closed: settle(a, "That was already settled.")
         case .changed:
             staleSeen[a.id] = a.q.seen

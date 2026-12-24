@@ -24,15 +24,17 @@ PHONE_KINDS = frozenset({
     "task-due", "task-stalled", "verified", "watch",
 })
 PHONE_ACTS = frozenset({"tell", "fix", "verify", "fresh", "park", "leave", "narrow", "hint"})  # not accept: a verifier's verdict is accepted on the Mac
-MAC_LABEL = re.compile(r"\b(?:merg\w*|sign\w*[\s-]*off|approv\w*|accept\w*|promot\w*|trust\w*|allow\w*)\b", re.I)
+MAC_LABEL = re.compile(r"\b(?:merg\w*|sign\w*(?:\s+\S+){0,3}?[\s-]*off|approv\w*|accept\w*|promot\w*|trust\w*|allow\w*)\b", re.I)
 MAC_SAY = re.compile(
     asks.RISKY_SAY_RE.pattern
-    + r"|\b(?:merge|approve)\s+(?:it|(?:this|the|its)\s+(?:pr|mr|pull|merge))\b|\bchecked-merge\b|\bsign(?:s|ed)?[\s-]*off\b"
+    + r"|\b(?:merge|approve)\s+(?:it|(?:this|the|its)\s+(?:pr|mr|pull|merge))\b|\bchecked-merge\b|\bsign(?:s|ed)?(?:\s+\S+){0,3}?[\s-]*off\b"
     + r"|\b(?:gh\s+pr\s+review|glab\s+mr\s+approve)\b",
     re.I,
 )
+# What a question may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust, money, or a yes that outlives this one question
+MAC_ASK = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:don['’]t|do not|never) ask|\balways\b|"
+                     r"\ballow all\b|\ball edits\b|\bbypass\b|\b(?:billing|credits|extra usage|upgrade)\b", re.I)
 ON_MAC = "This one is answered on your Mac."
-NEEDS_CHIEF = "Chief acts on this answer, and Chief isn't on the phone yet. Answer it on your Mac."
 MAX_TEXT = 4000
 SEEN_FIELDS = (
     "id", "question", "options", "shown", "acts", "key", "kind", "fs_generation",
@@ -52,12 +54,18 @@ def seen(rec: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
+def words_held(question: str) -> str | None:
+    """Why this question can't be answered in words from the phone: only its last questions count, not all it reported."""
+    return ON_MAC if MAC_ASK.search(" ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])) else None
+
+
 def held(rec: dict[str, Any], answer: str | None) -> str | None:
-    """Why the phone may not give this answer, or None. Asked of every answer, whatever the app offered."""
+    """Why the phone may not give this answer, or None. Asked of every answer, whatever the app offered. None: your own words."""
     if rec.get("kind") not in PHONE_KINDS or _is_merge_step(rec):
         return ON_MAC
-    if answer is None:
-        return NEEDS_CHIEF
+    if answer is None:  # a yes in words is the same yes
+        offered = rec.get("shown") or rec.get("options") or ()
+        return words_held(rec["question"]) or next((why for o in offered if (why := held(rec, str(o)))), None)
     picked = decisions._pick(dict(rec, picked=None), answer)
     act = decisions.chosen(picked)
     if act and not (act["id"] in PHONE_ACTS or re.fullmatch(r"o\d+", act["id"])):
@@ -72,13 +80,17 @@ def held(rec: dict[str, Any], answer: str | None) -> str | None:
             labels.append(str(act["label"]))
         if (p := picked.get("picked")) is not None and p < len(shown):
             labels.append(str(shown[p]))
+    elif answer in (*shown, *native):
+        labels.append(answer)
     if i is not None and i < len(native):  # asks.py may reword the caller's own option
         labels.append(str(native[i]))
     if any(MAC_LABEL.search(" ".join(label.split())) for label in labels) or (act and asks.risky_say(act.get("say") or "", pattern=MAC_SAY)):
         return ON_MAC
-    if not decisions.by_tick(picked) or not microtick.orchestrator_enabled():
-        return NEEDS_CHIEF
-    return None
+    if decisions.by_tick(picked) and microtick.orchestrator_enabled():
+        return None
+    if not labels and (why := held(rec, None)):
+        return why
+    return ON_MAC if asks.risky_say(answer, pattern=MAC_SAY) else words_held(rec["question"])  # Chief acts on it: it reads the question too
 
 
 def view(rec: dict[str, Any]) -> dict[str, Any]:
@@ -101,7 +113,8 @@ def questions() -> list[dict[str, Any]]:
 
 
 def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
-    """Record a phone's answer. {"did": "tick", "said"}: recorded, and carried out by the next tick; "stale" / "gone": too late;
+    """Record a phone's answer. {"did": "tick", "said"}: recorded, and carried out by the next tick; "chief": recorded, and Chief acts
+    on it next, in the phone's conversation (phone_chief.relay); "stale" / "gone": too late;
     "changed": not the question it showed, so nothing was recorded; "held": the Mac's to answer. The same answer again from the
     same phone gets the same result and runs once."""
     def find(recs: list[dict[str, Any]]) -> Any:
@@ -116,8 +129,8 @@ def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
             if why := held(r, text):
                 return {"did": "held", "why": why}
         return r, text
-    res = decisions.land(find, "inbox", device, tick_only=True, held_why=NEEDS_CHIEF)  # "inbox": the push gate and full send act on an answer you gave, and only on that
-    if res["did"] == "tick":  # on a retry too: the first try may have died before this line, and a second one changes nothing
+    res = decisions.land(find, "inbox", device, relay=True)  # "inbox": the push gate and full send act on an answer you gave, and only on that
+    if res["did"] in ("tick", "chief"):  # on a retry too: the first try may have died before this line, and a second one changes nothing
         import greenlight  # noqa: PLC0415
         greenlight.outbox({"resolve_record": rec_id, "reason": "answered on your phone"})
     return res

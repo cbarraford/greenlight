@@ -1027,7 +1027,7 @@ def run_answers(rows, now=None, *, full=True):
                 _ask_again(rec, row, recs)
             continue
         via = rec.get("answer_via")
-        if rec.get("did") or rec.get("undone"):
+        if rec.get("did") or rec.get("undone") or rec.get("chief"):  # chief: Chief acts on it (phone_chief.relay)
             continue
         if act and act["id"] in OWN and row and not row.get("_stale_forge") and (fullsend.is_member(row) or rec.get("loop_breaker") or via == "deadline"):
             if msg := _run_one_answer(rec, row, act, now_ts):

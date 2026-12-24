@@ -201,6 +201,24 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(q.options.map(\.held) == [nil, "On the Mac."])
     }
 
+    @Test func chiefsRepliesReadWhatTheHostSends() throws {
+        let page = try JSONDecoder().decode(API.Chat.self, from: Data("""
+            {"messages":[{"id":"d:1","kind":"you","text":"Hi","at":1700000000,"about":"","lost":null,"decided":null,"reply":
+              {"turn":"0a","rev":4,"state":"running","text":"Looking","status":"Reading","steps":[{"title":"Read the board","ok":null}],"options":["Yes"],
+               "approvals":[{"id":"b1","tool":"Bash","what":"ls","held":false}]}},
+             {"id":"d:2","kind":"you","text":"Hi","at":1700000001,"about":"","lost":"unsure","decided":null,"reply":null}]}
+            """.utf8))
+        #expect(page.messages[0].reply?.over == false && page.messages[0].reply?.approvals.first?.what == "ls")
+        #expect(page.messages[1].lost == "unsure" && page.messages[1].reply == nil)
+    }
+
+    @Test func chiefsWordsKeepTheirShape() {
+        #expect(Prose.blocks("# Now\nOne\ntwo\n\n- a\n2. b\n```sh\nls -l\n\nx\n```\nend") ==
+            [.heading("Now"), .words("One\ntwo"), .item("•", "a"), .item("2.", "b"), .code("ls -l\n\nx"), .words("end")])
+        #expect(Prose.blocks("still ```\n```\nhalf") == [.words("still ```"), .code("half")])
+        #expect(Prose.inline("[a](https://example.com) [b](javascript:x)").runs.compactMap(\.link?.scheme) == ["https"])
+    }
+
     @Test func theLoftReadsWhatTheHostSends() throws {
         let page = try JSONDecoder().decode(LoftPage.self, from: Data("""
             {"goals":[{"id":"shop #1","title":"Make it fast","kind":"needs","say":"Waiting on your answer","progress":{"done":2,"of":5,"unit":"parts"},"driven":1,"live":3,"moved":5,"asks":["a-1"]},

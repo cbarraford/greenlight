@@ -1,0 +1,415 @@
+import SwiftUI
+
+/// Chief: this phone's own conversation, one per host. A reply streams in, with its choices as buttons and what needs your OK to allow or deny.
+struct Chief: View {
+    @Environment(Store.self) private var store
+    let pair: () -> Void
+    @AppStorage("chief-host") private var chosen = ""
+    @State private var words = ""
+
+    var body: some View {
+        let host = store.hosts.first { $0.id.absoluteString == chosen } ?? store.hosts.first
+        Group {
+            if let host { Talk(host: host, words: $words, chosen: $chosen, pair: pair).id(host.id) } else { none }
+        }
+        .background(Color.canvas)
+        .toolbarTitleDisplayMode(.inline)
+        .onChange(of: store.draft, initial: true) {
+            guard let d = store.draft else { return }
+            (chosen, words, store.draft) = (d.host.absoluteString, words.isEmpty ? d.text : words + "\n\n" + d.text, nil)
+        }
+    }
+
+    private var none: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            Text("Chief").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
+            Text("Pair a host to talk to the Chief that runs there.").type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+            Button("Pair a host…", action: pair).buttonStyle(.ds(.primary))
+        }
+        .padding(DS.Space.s16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+/// The conversation on one host.
+private struct Talk: View {
+    @Environment(Store.self) private var store
+    @Environment(\.scenePhase) private var phase
+    let host: Store.HostState
+    @Binding var words: String
+    @Binding var chosen: String
+    let pair: () -> Void
+    @State private var lines: [ChatLine]?
+    @State private var etag: String?
+    @State private var note: String?
+    @State private var going: Saying?       // on its way
+    @State private var unsure: Saying?      // sent, with no word back: the same again keeps its id
+    @State private var deciding = false
+    @State private var clearing = false
+    @State private var beat = 0             // goes up to look at once, not at the next refresh
+
+    /// What `.task` runs for: a new one starts over.
+    private struct Beat: Hashable { let phase: ScenePhase, beat: Int }
+    private var running: Turn? { lines?.last?.reply.flatMap { $0.over ? nil : $0 } }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.s24) {
+                if let t = host.trouble { TroubleRow(host: host, trouble: t, pair: pair) }
+                if let lines {
+                    if lines.isEmpty { empty }
+                    ForEach(lines) { l in line(l, last: l.id == lines.last?.id) }
+                } else if host.trouble == nil { Skeleton() }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(DS.Space.s16)
+        }
+        .defaultScrollAnchor(lines?.isEmpty == false ? .bottom : .top)
+        .defaultScrollAnchor(.top, for: .alignment)  // a short conversation starts under the title
+        .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom) {
+            if host.trouble != .unpaired {
+                Composer(prompt: "Ask Chief", words: $words, note: note, going: going != nil, stop: running == nil ? nil : { act("Couldn't stop it. Try again.") { h throws(Trouble) in try await API.chief(h, "stop") } }) {
+                    Task { await send(words) }
+                }
+            }
+        }
+        .safeAreaInset(edge: .top) { head }
+        .toolbar(.hidden, for: .navigationBar)
+        .confirmationDialog("Start over with Chief?", isPresented: $clearing, titleVisibility: .visible) {
+            Button("Start over", role: .destructive) { act("Couldn't start over. Try again.") { h throws(Trouble) in try await API.chief(h, "clear") } }
+        } message: { Text("This conversation is forgotten on \(host.host.name). Your goals and workspaces stay as they are.") }
+        .task(id: Beat(phase: phase, beat: beat)) {
+            guard phase == .active else { return }
+            while !Task.isCancelled {
+                await refresh()
+                if running != nil { await follow() } else { try? await Task.sleep(for: store.every) }
+            }
+        }
+        .onChange(of: running == nil) { was, over in
+            if !was, over, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
+        }
+    }
+
+    private var head: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s2) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: DS.Space.s8) { name; Spacer(minLength: 0); actions }
+                VStack(alignment: .leading, spacing: DS.Space.s8) { name; actions }
+            }
+            if store.hosts.count > 1 {
+                Menu {
+                    Picker("Host", selection: $chosen) { ForEach(store.hosts) { Text($0.host.name).tag($0.id.absoluteString) } }
+                } label: {
+                    HStack(spacing: DS.Space.s4) {
+                        Text("On \(host.host.name)").type(DS.TypeRole.titleSm, 400)
+                        Icon("chevron-down", 12)
+                    }
+                    .foregroundStyle(Color.muted).frame(minHeight: 44).contentShape(.rect)
+                }
+                .accessibilityLabel("Host: \(host.host.name)")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s8)
+        .background(Color.canvas)
+    }
+
+    private var name: some View {
+        Text("Chief").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).fixedSize().frame(minHeight: 44).accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
+    }
+
+    private var actions: some View {
+        HStack(spacing: DS.Space.s8) {
+            if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil) }
+        }
+    }
+
+    private var empty: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s4) {
+            Icon("chat", 20).foregroundStyle(Color.muted).padding(.bottom, DS.Space.s4)
+            Text("Ask about your goals, or say what you want done").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+            Text("This conversation is your phone's own. Chief asks here before it does anything that needs your OK. Merges and sign-offs stay on your Mac.")
+                .type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+        }
+        .padding(.top, DS.Space.s32)
+        .accessibilityElement(children: .combine)
+    }
+
+    // ---- one message and its reply
+
+    private func line(_ l: ChatLine, last: Bool) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            if l.kind == "allowed" {
+                Fact(icon: "check", words: "You allowed \(l.text)")
+            } else {
+                VStack(alignment: .leading, spacing: DS.Space.s4) {
+                    if !l.about.isEmpty { Text("Your answer to “\(l.about)”").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
+                    Text(l.text).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.ink).textSelection(.enabled)
+                }
+                .padding(DS.Space.s12)
+                .background(Color(DS.Palette.elementRest), in: .rect(cornerRadius: DS.Radius.lg))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.leading, DS.Space.s48)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("You: \(l.text)")
+            }
+            if let lost = l.lost { missing(l, sure: lost == "failed", last: last) }
+            if let r = l.reply { reply(r, l, last: last) }
+        }
+    }
+
+    private func missing(_ l: ChatLine, sure: Bool, last: Bool) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            Fact(icon: "alert", words: sure ? "Chief couldn't be started for this." : "\(host.host.name) restarted before Chief got this, so it may not have.")
+            if last, l.kind == "you" { Button("Send again") { Task { await send(l.text) } }.buttonStyle(.ds(.secondary)).disabled(going != nil) }
+        }
+    }
+
+    @ViewBuilder private func reply(_ r: Turn, _ l: ChatLine, last: Bool) -> some View {
+        if !r.steps.isEmpty { Steps(steps: r.steps, live: !r.over) }
+        if !r.text.isEmpty { Prose(text: r.text).accessibilityIdentifier("reply") }
+        if !r.over {
+            HStack(spacing: DS.Space.s8) {
+                ProgressView()
+                Text(r.status.isEmpty ? "Thinking" : r.status).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        if !r.approvals.isEmpty { approvals(r.approvals, l, last: last) }
+        if last, r.over {
+            ForEach(r.options, id: \.self) { o in
+                Button { Task { await send(o) } } label: {
+                    HStack(spacing: DS.Space.s8) {
+                        if going?.text == o { ProgressView() }
+                        Text(o)
+                    }
+                }
+                .buttonStyle(.ds(.secondary)).disabled(going != nil)
+            }
+        }
+    }
+
+    /// What Chief was refused. Allowing covers exactly what's shown, once.
+    @ViewBuilder private func approvals(_ all: [Turn.Approval], _ l: ChatLine, last: Bool) -> some View {
+        let open = all.filter { !$0.held }
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            Text(open.isEmpty ? "Chief can't do this from your phone" : "Chief needs your OK").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+            ForEach(all, id: \.id) { a in
+                VStack(alignment: .leading, spacing: DS.Space.s4) {
+                    Text(a.what).type(DS.TypeRole.code).monospaced().foregroundStyle(Color.ink).textSelection(.enabled)
+                        .padding(DS.Space.s8).frame(maxWidth: .infinity, alignment: .leading).background(Color.sunken, in: .rect(cornerRadius: DS.Radius.sm))
+                    if a.held { Text("This stays on your Mac: ask Chief there.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
+                }
+            }
+            if let d = l.decided {
+                Fact(icon: d == "allowed" ? "check" : "close", words: d == "allowed" ? "Allowed once" : "Denied")
+            } else if last, !open.isEmpty {
+                HStack(spacing: DS.Space.s8) {
+                    Button("Deny") { decide(l, open, false) }.buttonStyle(.ds(.secondary))
+                    Button(open.count == 1 ? "Allow once" : "Allow all \(open.count) once") { decide(l, open, true) }.buttonStyle(.ds(.secondary))
+                }
+                .disabled(deciding)
+            }
+        }
+        .card()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("approval")
+    }
+
+    // ---- talking to the host
+
+    private func refresh() async {
+        guard let new = try? await API.chief(host.host, etag: etag), !Task.isCancelled else { return }
+        (lines, etag) = (new.0.messages, new.etag)
+    }
+
+    /// The reply as it's written: the host answers each time there's more.
+    private func follow() async {
+        while let r = running, !Task.isCancelled {
+            let got: Turn?
+            do throws(Trouble) { got = try await API.turn(host.host, r.turn, after: r.rev) } catch {
+                try? await Task.sleep(for: .seconds(1))
+                return
+            }
+            guard let got, !Task.isCancelled, let i = lines?.lastIndex(where: { $0.reply?.turn == got.turn }) else { return }
+            lines?[i].reply = got
+            etag = nil
+        }
+    }
+
+    private func send(_ text: String) async {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard going == nil, !text.isEmpty else { return }
+        let m = unsure.flatMap { $0.text == text ? $0 : nil } ?? Saying(text: text)
+        (going, note) = (m, nil)
+        defer { going = nil }
+        do throws(Trouble) {
+            note = try await API.chief(host.host, "send", m)
+            unsure = nil
+            if note == nil, words.trimmingCharacters(in: .whitespacesAndNewlines) == text { words = "" }
+        } catch {
+            unsure = m
+            note = said(error, "this may not have arrived. Send it again: Chief gets it once.")
+        }
+        beat += 1
+    }
+
+    private func decide(_ l: ChatLine, _ open: [Turn.Approval], _ yes: Bool) {
+        deciding = true
+        Task {
+            do throws(Trouble) { note = try await API.chief(host.host, "decide", Decision(asked: l.id, ids: open.map(\.id), allow: yes)) } catch {
+                note = said(error, "your answer may not have arrived. This shows it once it has.")
+            }
+            await refresh()
+            deciding = false
+            beat += 1
+        }
+    }
+
+    private func act(_ otherwise: String, _ what: @escaping (Host) async throws(Trouble) -> String?) {
+        Task {
+            do throws(Trouble) { note = try await what(host.host) } catch { note = otherwise }
+            etag = nil
+            beat += 1
+        }
+    }
+
+    private func said(_ t: Trouble, _ after: String) -> String {
+        switch t {
+        case .unreachable, .notRunning: "Couldn't reach \(host.host.name), so \(after)"
+        case .unpaired: "\(host.host.name) no longer knows this iPhone. Pair it again."
+        case .refused(let why): why
+        }
+    }
+}
+
+/// One line about what happened, with its glyph.
+private struct Fact: View {
+    let icon: String, words: String
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+            Icon(icon, 12)
+            Text(words).type(DS.TypeRole.bodyCopy)
+        }
+        .foregroundStyle(Color.muted)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// What Chief did on the way to its reply: the last few while it works, then folded away.
+private struct Steps: View {
+    let steps: [Turn.Step], live: Bool
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s4) {
+            if live || open {
+                ForEach(Array((live ? steps.suffix(3) : steps[...]).enumerated()), id: \.offset) { _, s in
+                    Fact(icon: s.ok == nil ? "ring" : s.ok == true ? "check" : "close", words: s.title)
+                }
+            }
+            if !live {
+                Button { open.toggle() } label: {
+                    HStack(spacing: DS.Space.s4) {
+                        Text(open ? "Hide steps" : steps.count == 1 ? "1 step" : "\(steps.count) steps")
+                        Icon(open ? "chevron-up" : "chevron-down", 12)
+                    }
+                }
+                .buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).padding(.vertical, -DS.Space.s8)
+            }
+        }
+    }
+}
+
+/// Chief's words. Markdown is read for its structure: paragraphs, headings, lists and code.
+struct Prose: View {
+    let text: String
+
+    enum Block: Hashable { case words(String), heading(String), item(String, String), code(String) }
+
+    /// Line by line, as Chief writes it. Anything else is a paragraph.
+    static func blocks(_ text: String) -> [Block] {
+        var out: [Block] = [], para: [String] = [], code: [String]?
+        func flush() { if !para.isEmpty { out.append(.words(para.joined(separator: "\n"))) }; para = [] }
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") {
+                if let c = code { out.append(.code(c.joined(separator: "\n"))); code = nil } else { flush(); code = [] }
+            } else if code != nil {
+                code?.append(raw)
+            } else if line.isEmpty {
+                flush()
+            } else if let m = line.wholeMatch(of: /#{1,6}\s+(.+)/) {
+                flush(); out.append(.heading(String(m.1)))
+            } else if let m = line.wholeMatch(of: /([-*•]|\d{1,3}[.)])\s+(.+)/) {
+                flush(); out.append(.item(m.1.first?.isNumber == true ? String(m.1) : "•", String(m.2)))
+            } else {
+                para.append(line)
+            }
+        }
+        if let c = code { out.append(.code(c.joined(separator: "\n"))) }
+        flush()
+        return out
+    }
+
+    /// Bold, code and links inside a line. Only a web link stays one.
+    static func inline(_ s: String) -> AttributedString {
+        guard var a = try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return AttributedString(s) }
+        for run in a.runs where run.link != nil && run.link?.scheme != "https" { a[run.range].link = nil }
+        return a
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            ForEach(Array(Prose.blocks(text).enumerated()), id: \.offset) { _, b in
+                switch b {
+                case .words(let s): Text(Prose.inline(s)).type(DS.TypeRole.titleSm, 400)
+                case .heading(let s): Text(Prose.inline(s)).type(DS.TypeRole.titleSm).accessibilityAddTraits(.isHeader)
+                case .item(let mark, let s):
+                    HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+                        Text(mark).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+                        Text(Prose.inline(s)).type(DS.TypeRole.titleSm, 400)
+                    }
+                    .accessibilityElement(children: .combine)
+                case .code(let s):
+                    Text(s).type(DS.TypeRole.code).monospaced().padding(DS.Space.s8).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.sunken, in: .rect(cornerRadius: DS.Radius.sm))
+                }
+            }
+        }
+        .foregroundStyle(Color.ink)
+        .tint(.goInk)
+        .textSelection(.enabled)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// The field at the bottom of a screen that talks to someone. With `stop`, it stops what's running instead of sending.
+struct Composer: View {
+    let prompt: String
+    @Binding var words: String
+    let note: String?, going: Bool
+    var held = false
+    var stop: (() -> Void)?
+    let send: () -> Void
+
+    var body: some View {
+        let ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !going && !held
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            if let note { Note(words: note) }
+            HStack(alignment: .bottom, spacing: 0) {
+                WordsField(prompt: prompt, words: $words).disabled(held)
+                Button(action: stop ?? send) {
+                    Group { if going { ProgressView() } else { Image(ds: stop == nil ? "arrow-up" : "stop", size: 20) } }
+                        .foregroundStyle(stop != nil ? Color.ink : ready ? .goInk : .muted).frame(width: 44, height: 44).contentShape(.rect)
+                }
+                .buttonStyle(.plain).disabled(stop == nil && !ready).accessibilityLabel(stop == nil ? "Send" : "Stop")
+            }
+            .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
+            .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
+        }
+        .padding(DS.Space.s16)
+        .background(Color.canvas)
+    }
+}

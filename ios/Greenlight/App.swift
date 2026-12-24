@@ -40,7 +40,7 @@ enum Screen: Hashable {
     case space(Place), terminal(Place)
 }
 
-enum Floor: Hashable { case loft, center }
+enum Floor: Hashable { case loft, center, chief }
 
 /// A pairing to confirm: from a link, or empty to type one in.
 struct PairRequest: Identifiable {
@@ -52,16 +52,17 @@ struct Root: View {
     @Environment(Store.self) private var store
     @Environment(\.scenePhase) private var phase
     let push: Push
-    @State private var floor = Floor.loft
     @State private var loft: [Screen] = []
     @State private var center: [Screen] = []
     @State private var pairing: PairRequest?
 
     var body: some View {
-        TabView(selection: $floor) {
+        @Bindable var store = store
+        TabView(selection: $store.floor) {
             Tab(value: Floor.loft) { stack($loft) { Loft(path: $loft) { pairing = PairRequest() } } } label: { name("Loft", "bolt") }
                 .badge(store.asked.count)
             Tab(value: Floor.center) { stack($center) { Center(path: $center) { pairing = PairRequest() } } } label: { name("Center", "hex") }
+            Tab(value: Floor.chief) { NavigationStack { Chief { pairing = PairRequest() } } } label: { name("Chief", "chat") }
         }
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
@@ -74,7 +75,7 @@ struct Root: View {
         .onChange(of: store.asked.map(\.id) + (store.loading ? ["loading"] : [])) { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }
-            (floor, loft, store.opened) = (.loft, [.answer(id)], nil)
+            (store.floor, loft, store.opened) = (.loft, [.answer(id)], nil)
         }
         .onOpenURL { url in if !store.pairing, let link = PairLink(url) { pairing = PairRequest(link: link) } }  // never pairs by itself: any web page can open a link
     }

@@ -163,23 +163,11 @@ struct Workspace: View {
     }
 
     private func line(_ p: SpacePage) -> some View {
-        let held = p.ask?.typed_held, ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && going == nil && held == nil
-        let prompt = held != nil ? "Answered on your Mac" : p.ask == nil ? "Tell this agent something" : "Answer in your own words"
-        return VStack(alignment: .leading, spacing: DS.Space.s8) {
-            if let note { Note(words: note) }
-            HStack(alignment: .bottom, spacing: 0) {
-                WordsField(prompt: prompt, words: $words).disabled(held != nil)
-                Button { Task { await send(Message(seen: p.ask?.seen, key: nil, text: words), said: nil) } } label: {
-                    Group { if going?.text != nil { ProgressView() } else { Image(ds: "arrow-up", size: 20) } }
-                        .foregroundStyle(ready ? Color.goInk : .muted).frame(width: 44, height: 44).contentShape(.rect)
-                }
-                .buttonStyle(.plain).disabled(!ready).accessibilityLabel("Send")
-            }
-            .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
-            .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
+        let held = p.ask?.typed_held != nil
+        let prompt = held ? "Answered on your Mac" : p.ask == nil ? "Tell this agent something" : "Answer in your own words"
+        return Composer(prompt: prompt, words: $words, note: note, going: going?.text != nil, held: held || going != nil) {
+            Task { await send(Message(seen: p.ask?.seen, key: nil, text: words), said: nil) }
         }
-        .padding(DS.Space.s16)
-        .background(Color.canvas)
     }
 
     private func send(_ new: Message, said: String?) async {

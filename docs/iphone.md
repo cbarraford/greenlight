@@ -137,10 +137,22 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 - **See** the board, each workspace's next step, its agent's last message and its terminal, which is only to read.
 - **Tell** an agent something, or answer what it's asking. The words are typed into its terminal once, and only while it is asking what the phone
   showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, and a yes that covers more than this one time, stay on the Mac.
+- **Talk to Chief.** Your phones share a conversation of their own on each host, apart from the Mac's. An answer in your own words goes there too, for
+  Chief to carry out.
 
 These stay on the Mac, and the server refuses them whatever the app asks for: merges, sign-offs, autonomy promotions, accepting a verifier's
-verdict, trusting a folder, and any kind of question that isn't on the list in `scripts/phone_answers.py`. For now that includes every answer
-Chief has to act on, such as one in your own words.
+verdict, trusting a folder, and any kind of question that isn't on the list in `scripts/phone_answers.py`.
+
+## What Chief may do from your phone
+
+Chief can look things up, keep your tasks, and start or message agents. Anything else it wants to run shows on the phone with **Allow once** and
+**Deny**. Allowing covers exactly the command shown, one time. There is no "always allow" on the phone.
+
+What stays on the Mac stays there when Chief is asked too: Greenlight's own commands refuse a merge, a sign-off, a promotion or a verdict from a
+phone's conversation, and Chief runs without your Claude settings, so nothing you allowed on the Mac is allowed here. An agent Chief starts or messages
+for you works with that agent's usual permissions.
+
+Chief runs on Claude or Codex here. Codex can only read: it can't ask you for a permission from the phone.
 
 ## How it's protected
 

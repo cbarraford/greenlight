@@ -180,13 +180,13 @@ struct QuestionCard: View {
 
     var body: some View {
         let q = asked.q, open = q.options.filter { $0.held == nil }
-        let showAnswer = !open.isEmpty && (open.count < q.options.count || open.count > 3)  // never half the choices (DESIGN.md §10.19a)
+        let showAnswer = open.isEmpty ? q.typed_held == nil : open.count < q.options.count || open.count > 3  // never half the choices (DESIGN.md §10.19a)
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             About(asked: asked)
             Text(q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink).lineLimit(textSize.isAccessibilitySize ? nil : 6)
             if let s = q.suggest, open.contains(where: { $0.label == s.choice }) { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
             if let note = store.notes[asked.id] { Note(words: note) }
-            if open.isEmpty {
+            if open.isEmpty, q.typed_held != nil {
                 Text(q.options.first?.held ?? "This one is answered on your Mac.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             } else if showAnswer {
                 Button("Answer…", action: details).buttonStyle(.ds(.secondary)).accessibilityLabel("Answer \(q.question)")

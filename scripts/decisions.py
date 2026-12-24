@@ -43,6 +43,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
+import phone_origin  # noqa: E402
 
 from _gl import paths as _paths
 
@@ -596,6 +597,7 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
     r.update(answer=text, answered=ns // 1_000_000_000, answered_ns=ns, answer_via=via, choice=choice(r["options"], text),
              closed=None)
     r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
+    r.pop("chief", None)
     _pick(r, text)
     if not enqueue:
         return
@@ -774,6 +776,8 @@ def deliver(message):
     {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
     acts on it, so the app sends it to the chat as well (recorded already unless it isn't a ping's); {"did": "stale", "why"}: not
     recorded, that question no longer stands. Its head and goal are checked again when the tick carries it out (asks.run_answers)."""
+    if phone_origin.here():  # the phone's answers come through phone_answers.py, which holds what the Mac must answer
+        return {"did": "held", "why": phone_origin.WHY}
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
 
@@ -794,28 +798,32 @@ def _too_late(r, answer, device):
     return "it was closed before you answered" if r.get("did") == "late" else None
 
 
-def _settle_or_hold(r, answer, via, device, tick_only, held_why):
+def _settle_open(r, answer, via, device, relay):
     """Under book() lock: settle an open record (or accept a retry) and return (early_result, act, tick, drain)."""
     import microtick  # noqa: PLC0415
     enabled = microtick.orchestrator_enabled()
     can_tick = by_tick(_pick(dict(r), answer))
-    tick = can_tick and (enabled or (tick_only and r["answer"] is not None))
-    if tick_only and not tick:
-        return {"did": "held", "why": held_why or "Chief acts on this answer."}, None, False, False
+    if relay and r["answer"] is not None:
+        tick = can_tick and not r.get("chief")  # a retry: what the first try decided stands, whatever was turned on or off since
+    else:
+        tick = can_tick and enabled
     if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
         return {"did": "stale", "why": why}, None, False, False
     if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
         settle(r, answer, via, now=tick)
         if device:
             r["device"] = device
+        if relay and not tick:
+            r["chief"] = {"state": "waiting"}
     return None, chosen(r), tick, tick and enabled
 
 
-def land(find, via, device=None, *, tick_only=False, held_why=None):
+def land(find, via, device=None, *, relay=False):
     """Record an answer and say what became of it (deliver's results). find(records) -> (record, answer), or the result itself when
     there's nothing to record; it runs under the lock, so what it checks still holds when the answer is written.
     device: the paired phone it came from (phone_answers.py), None for the Mac app: the same words from another device are
-    late, not a retry, or both would have Chief act on them. tick_only: refuse instead of settling when no tick can carry it out."""
+    late, not a retry, or both would have Chief act on them. relay: nobody sends this answer to a chat, so one for Chief is marked
+    `chief` for phone_chief.relay to hand over; and it never applies a promotion or a fleet review, which are answered on the Mac."""
     claimed_review = None
     promo_done = None
     act, tick, drain = None, False, False
@@ -824,18 +832,18 @@ def land(find, via, device=None, *, tick_only=False, held_why=None):
         if isinstance(found, dict):
             return found
         r, answer = found
-        if not tick_only:
+        if not relay:
             _clear_stale_review_claim(r)
         if why := _too_late(r, answer, device):
             return {"did": "stale", "why": why}
-        if not tick_only:
+        if not relay:
             claimed_review, early = _claim_review_act(r, answer, via)
             if early is not None:
                 return early
             if claimed_review is None and (promo := _apply_promotion_reply(r, answer, via)) is not None:
                 promo_done = (r["id"], promo[0], promo[1])
         if claimed_review is None and promo_done is None:
-            early, act, tick, drain = _settle_or_hold(r, answer, via, device, tick_only, held_why)
+            early, act, tick, drain = _settle_open(r, answer, via, device, relay)
             if early is not None:
                 return early
     if claimed_review is not None:
@@ -858,7 +866,7 @@ def tick_answer(message):
     import microtick  # noqa: PLC0415
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
-    if not via:
+    if not via or phone_origin.here():
         return None
     promo_done = None
     with book() as recs:
@@ -892,6 +900,8 @@ def heard(message, chat=None):
     for via, prefix in REPLY.items():
         if not message.startswith(prefix):
             continue
+        if phone_origin.here():  # typed into the phone's chat, or one phone_answers.py recorded already
+            return None
         with book() as recs:
             if hit := _quoted(message, prefix, recs):
                 if _stale_diagnostic(hit[0]):

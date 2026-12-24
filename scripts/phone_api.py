@@ -43,6 +43,7 @@ import bins
 import diag
 import phone_answers
 import phone_center
+import phone_chief
 import phone_loft
 import phone_push
 import update
@@ -60,11 +61,15 @@ CODE_LEN = 10
 SEEN_EVERY = 60  # how often a phone's "last seen" is written
 WATCH_SECS = 15
 PUSH_SECS = 5
+RELAY_SECS = 2
+RELAY_RETRY = 30
 UPDATED = 75  # the service's exit code for "start me again on the new code"; 0 is "turned off"
 UNIT = "greenlight-phone"
 ANSWER_PATH = re.compile(r"/v1/questions/([0-9a-f]{1,32}-[0-9a-f]{1,16})/answer")
 CENTER_PATH = re.compile(r"/v1/center/([0-9a-f]{16})(/terminal|/tell)?")
-STATUS = {"tick": 200, "sent": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409}
+CHIEF_PATH = re.compile(r"/v1/chief/(send|decide|stop|clear)")
+TURN_PATH = re.compile(r"/v1/chief/turns/([0-9a-f]{32})")
+STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409, "failed": 503}
 
 
 def _is_enabled() -> bool:
@@ -279,6 +284,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._reply(200, {"api": API, "name": host_name(), "version": diag.version()})
         if path == "/v1/away":
             return self._reply(200, away.load())
+        if m := TURN_PATH.fullmatch(path):
+            return self._turn(m[1])
         if (doc := self._page(path)) is not None:
             etag = f'"{hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:32]}"'
             return self._reply(304 if self.headers.get("If-None-Match") == etag else 200, doc, etag)
@@ -292,6 +299,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return phone_loft.current()
         if path == "/v1/center":
             return phone_center.board()
+        if path == "/v1/chief":
+            return phone_chief.thread()
         m = CENTER_PATH.fullmatch(path)
         return None if not m or m[2] == "/tell" else (phone_center.terminal if m[2] else phone_center.workspace)(m[1])
 
@@ -303,6 +312,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         if (m := CENTER_PATH.fullmatch(path)) and m[2] == "/tell":
             return self._tell(m[1], device)
+        if m := CHIEF_PATH.fullmatch(path):
+            return self._chief(m[1], device)
         m = ANSWER_PATH.fullmatch(path)
         if not m and path not in ("/v1/away", "/v1/device/push"):
             return self._refuse(404, "not_found", "No such page.")
@@ -328,6 +339,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._refuse(400, "bad_request", "A message needs its id and up to 4,000 characters, or one of the choices shown.")
         with diag.span("phone", op="tell", name_h=diag.h(device)) as sp:
             res = phone_center.tell(ws, {"id": f"{device}:{doc['id']}", "seen": doc.get("seen"), "key": key, "text": text.strip() if isinstance(text, str) else ""})
+            sp["did"] = res["did"]
+        return self._reply(STATUS.get(res["did"], 500), res)
+
+    def _turn(self, tid: str) -> None:
+        """Chief's reply so far, once there's more than `after` (its `rev`): the phone asks again until it's over."""
+        after = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("after", ["0"])[0]
+        got = phone_chief.wait(tid, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0, self.server.stopped)
+        if not self._device():  # revoked while it waited
+            return None
+        return self._reply(200, got) if got else self._refuse(404, "not_found", "That reply is no longer there.")
+
+    def _chief(self, op: str, device: str) -> None:
+        if (doc := self._body()) is None:
+            return None
+        text, ids, yes = doc.get("text"), doc.get("ids"), doc.get("allow")
+        if op in ("send", "decide") and not re.fullmatch(r"[\w-]{8,64}", str(doc.get("id") or "")):
+            return self._refuse(400, "bad_request", "A message needs its id.")
+        if op == "send" and not (isinstance(text, str) and 0 < len(text.strip()) <= phone_answers.MAX_TEXT):
+            return self._refuse(400, "bad_request", "A message can be up to 4,000 characters.")
+        if op == "decide" and not (isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids) and isinstance(yes, bool)):
+            return self._refuse(400, "bad_request", "Say which requests, and whether to allow them.")
+        with diag.span("phone", op=f"chief_{op}", name_h=diag.h(device)) as sp:
+            mid = f"{device}:{doc.get('id')}"
+            if op == "send":
+                res = phone_chief.send(mid, str(text).strip())
+            elif op == "decide":
+                res = phone_chief.decide(mid, str(doc.get("asked") or ""), ids or [], yes is True)
+            else:
+                res = phone_chief.stop() if op == "stop" else phone_chief.clear()
             sp["did"] = res["did"]
         return self._reply(STATUS.get(res["did"], 500), res)
 
@@ -414,6 +454,19 @@ def _push(srv: Server) -> None:
                 diag.event("phone", op="push", **diag.failure(e))
 
 
+def _relay(srv: Server) -> None:
+    """Hand Chief the answers it acts on, one at a time, for as long as the server runs."""
+    pause: float = RELAY_SECS
+    while not srv.stopped.wait(pause):
+        try:
+            phone_chief.relay()
+            pause = RELAY_SECS
+        except Exception as e:  # noqa: BLE001 - it must not end the thread
+            if pause == RELAY_SECS:
+                diag.event("phone", op="relay", **diag.failure(e))
+            pause = RELAY_RETRY
+
+
 def serve(service: bool = False) -> int:
     cfg = settings()
     if not cfg["enabled"]:
@@ -422,6 +475,7 @@ def serve(service: bool = False) -> int:
     srv = Server(cfg["port"])
     threading.Thread(target=_watch, args=(srv, service), daemon=True).start()
     threading.Thread(target=_push, args=(srv,), daemon=True).start()
+    threading.Thread(target=_relay, args=(srv,), daemon=True).start()
     diag.event("phone", op="serve", outcome="listening")
     print(f"Greenlight's phone server is listening on 127.0.0.1:{srv.server_address[1]}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):

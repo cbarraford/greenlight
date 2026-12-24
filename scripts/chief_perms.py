@@ -21,6 +21,7 @@ import time
 import urllib.parse
 import uuid
 
+import phone_origin
 import subscriptions
 from _gl import paths as _gl_paths
 from window_scope import in_window, window_only
@@ -122,7 +123,8 @@ def profile(wts=None):
     # Pin the configured transcript destinations at launch. The reader refuses links below a root.
     logs = [os.path.realpath(d) for d in logs if _safe_dir(d) and os.path.isdir(d) and _safe_dir(os.path.realpath(d))]
     dirs = list(dict.fromkeys(d for d in (SKILL, home(), *wts, *logs) if _safe_dir(d) and os.path.isdir(d)))
-    allow = [r for r in (*_read_rules(wts), *load_always()) if valid_rule(r)]
+    always = () if phone_origin.here() else load_always()  # "Always" was said on the Mac, about the Mac
+    allow = [r for r in (*_read_rules(wts), *always) if valid_rule(r)]
     deny = _deny_rules(wts, logs) + [f"Read(/{wt}/**)" for wt in excluded]
     return {"permissions": {"allow": list(dict.fromkeys(allow)), "deny": deny, "additionalDirectories": dirs}}
 
@@ -226,7 +228,19 @@ def short_json(inp, n):
 
 
 def denial_item(tool, inp, dirs=()):
-    """One denied call → {"kind", "what", ...}: exec (command, always), rule (rule, prefix) or blocked."""
+    """One denied call → {"kind", "what", ...}: exec (command, always), rule (rule, prefix) or blocked. From a phone, what it may
+    not approve is blocked too, so it's never stored to approve."""
+    item = _denial_item(tool, inp, dirs)
+    if not phone_origin.here() or item["kind"] == "blocked":
+        return item
+    if item["kind"] == "exec" and not phone_origin.held_command(item["command"]):
+        return item | {"always": []}
+    if item["kind"] == "rule" and not MCP_TOOL_RE.fullmatch(item["rule"]):
+        return item
+    return {"kind": "blocked", "what": item["what"][:600]}
+
+
+def _denial_item(tool, inp, dirs):
     inp = inp if isinstance(inp, dict) else {}
     item = None
     if tool == "Bash":
