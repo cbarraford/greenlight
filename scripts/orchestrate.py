@@ -4430,8 +4430,7 @@ def main():
         workspace = flag_value(sys.argv, "--workspace")
         if workspace == "":
             sys.exit("usage: orchestrate.py plan [--json] [--workspace <path>]")
-        res = scanned()
-        peers = res["rows"]
+        peers = scanned()["rows"]
         if workspace:
             keyed(peers, migrate=False)
         rows = target_rows(peers, workspace)
