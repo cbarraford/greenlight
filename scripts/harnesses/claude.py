@@ -12,6 +12,7 @@ from harnesses.screen_parse import OPTION_RE, OUTPUT_RE, RULE_RE
 CLAUDE_PROMPTS: tuple[tuple[str, str, str], ...] = (
     ("claude", "trust", r"Do you trust the files in this folder\?"),
     ("claude", "trust", r"(?:Quick safety check:\s*)?Is this a project you created or one you trust\?"),
+    ("claude", "trust", r"Trust this repository\?"),  # 2.1.357, in a git checkout
     # the one-time bypass-mode warning (Enter picks "No, exit"): answered in the terminal like a trust prompt
     ("claude", "trust", r"WARNING:\s*Claude Code running in Bypass Permissions mode"),
     ("claude", "permission", r"Do you want to (?:proceed|make this edit|create|allow|run)\b.*\?"),

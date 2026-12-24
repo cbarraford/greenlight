@@ -304,11 +304,11 @@ PROMPT_P = 0.9  # a known harness prompt with its options on the bottom rows: th
 PROMPTS = harnesses.all_prompts()
 PROMPT_RES = [(h, k, re.compile(r"^\s*(?:[^\w\s]{1,3}\s*)?" + rx, re.I)) for h, k, rx in PROMPTS]
 _TRUST_OPT_BODY = (
-    r"(?:Yes(?:,\s*(?:I\s+accept|I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
-    r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory)|proceed))?"
-    r"|No(?:,\s*(?:exit|don't trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory))?|do not trust|cancel|quit))?"
-    r"|Trust(?:\s+(?:this|parent))?\s+(?:folder|project|workspace|directory|and continue)"
-    r"|(?:Don't|Do not)\s+trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory))?"
+    r"(?:Yes(?:,\s*(?:I\s+accept|I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory|repository)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
+    r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory|repository)|proceed))?"
+    r"|No(?:,\s*(?:exit|don't trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory|repository))?|do not trust|cancel|quit))?"
+    r"|Trust(?:\s+(?:this|parent))?\s+(?:folder|project|workspace|directory|repository|and continue)"
+    r"|(?:Don't|Do not)\s+trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory|repository))?"
     r"|Exit)"
 )
 _UNNUM_TRUST_OPT_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?" + _TRUST_OPT_BODY + r"\s*$", re.I)
