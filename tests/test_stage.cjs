@@ -46,6 +46,21 @@ const { launchBrowser, ENGINE } = require("./js_harness.cjs");
   assert.match(await p.textContent(".foot"), /total 9 · avg 4\.5 · peak tue/);
   await p.evaluate(() => stage.chart({ chart: "line", labels: ["a", "b", "c"], series: [{ name: "x", values: [1, 3, 2] }] }));
   assert.equal(await p.locator("svg.chart polyline").count(), 1);
+  // a crowded chart: no text runs into other text or under a bar, and the last column keeps its name
+  const crowded = Array.from({ length: 30 }, (_, i) => i);
+  for (const [w, labels, series, stacked] of [[700, crowded.map(i => "Dec " + (i + 1)), [crowded.map(i => 300 + i * 40)]],
+    [420, crowded.map(i => "Dec " + (i + 1)), [crowded.map(i => 900 - i), crowded], true], [420, ["a-long-workspace-name", "another-long-name", "third-long-name", "last"], [[1, 2, 3, 4], [4, 3, 2, 1]]]]) {
+    await p.setViewportSize({ width: w, height: 560 });
+    await p.evaluate(o => stage.chart(o), { chart: "bar", stacked, title: "t", labels, series: series.map((values, i) => ({ name: "s" + i, values })) });
+    assert.deepEqual(await p.$$eval("svg.chart", ([g]) => {
+      const box = e => [e.firstChild?.textContent || e.tagName, e.getBoundingClientRect()], ts = [...g.querySelectorAll("text")].map(box), rs = [...g.querySelectorAll("rect")].map(box);
+      const hit = ([, a], [, b]) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+      return ts.flatMap((t, i) => [...ts.slice(i + 1), ...rs].filter(o => hit(t, o)).map(o => t[0] + " over " + o[0]));
+    }), []);
+    assert.ok((await p.locator("svg.chart text").allTextContents()).includes(labels.at(-1)));
+  }
+  assert.ok((await p.locator("svg.chart title").allTextContents()).includes("a-long-workspace-name"));  // a cut name is whole on hover
+  await p.setViewportSize({ width: 1280, height: 720 });
   await p.evaluate(() => stage.chart({ chart: "pie", labels: ["a", "b"], series: [{ values: [3, 1] }] }));
   assert.equal(await p.locator("svg.chart path").count(), 2);
   // the native templates: facts in, text only out, in every look
