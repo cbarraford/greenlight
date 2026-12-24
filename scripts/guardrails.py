@@ -339,6 +339,17 @@ def _observe(rec, r, card, fp, now):
     return rec
 
 
+def _asleep():
+    """Wall time minus the monotonic clock, which stops while the computer sleeps: it grows by exactly the time slept."""
+    return time.time() - time.monotonic()
+
+
+def _skip_sleep(rec, asleep):
+    """The watch record with the time slept since its last observation taken off the stall clock."""
+    slept = asleep - rec.get("asleep", asleep) if rec else 0
+    return {**rec, "since": rec["since"] + slept, "changed": rec["changed"] + slept} if slept > 0 else rec
+
+
 def _kill(term):
     session = str(term.get("session") or "")
     if not re.fullmatch(r"mc-[0-9a-f]{8}", session):
@@ -387,7 +398,7 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
     mins = _minutes(opts)
     if mins is None:
         return []
-    t = time.time() if now is None else now
+    t, asleep = time.time() if now is None else now, _asleep()
     state, terms = _load_watch(), None
     seen: set[str] = set()
     skip_ids = set(skip)
@@ -410,7 +421,8 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
             continue
         key = r.get("card")
         card = cards.get(key) or (ws_state.load(key) if key else {})
-        rec = _observe(state.get(r["id"]), r, card, fp, t)
+        rec = _observe(_skip_sleep(state.get(r["id"]), asleep), r, card, fp, t)
+        rec["asleep"] = asleep
         if t - rec["since"] >= mins * 60 and t - rec["changed"] >= mins * 60:
             out += _escalate(r, rec, term, opts, mins)
         state[r["id"]] = rec
