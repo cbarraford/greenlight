@@ -300,6 +300,19 @@ def test_spawn_tick_alive_and_auto_candidates(gl_home, monkeypatch, capsys):
     assert "still running, skipped" in capsys.readouterr().out
 
 
+def test_cli_says_when_theres_nothing_to_show_and_what_a_command_takes(gl_home, monkeypatch, capsys):
+    def cli(*args):
+        monkeypatch.setattr("sys.argv", ["auto.py", *args])
+        auto.main()
+        return capsys.readouterr().out
+
+    assert "auto.py add" in cli("list") and cli("runs") == "no runs yet\n" and cli("runs", "x") == "no runs of x yet\n"
+    assert "auto.py install" in cli("--help")
+    for cmd in ("add", "edit", "show", "run", "rm"):
+        with pytest.raises(SystemExit, match=f"usage: auto.py {cmd} <name>"):
+            cli(cmd)
+
+
 def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
     import stat
     import sys

@@ -4428,7 +4428,7 @@ def main():
             keyed(peers, migrate=False)
         rows = target_rows(peers, workspace)
         acts = plan_tick(rows, {}, judge=False, peers=peers)
-        print(json.dumps(acts, indent=1) if "--json" in sys.argv else "\n".join(
+        print(json.dumps(acts, indent=1) if "--json" in sys.argv else "nothing to do" if not acts else "\n".join(
             f"{a['do']:8} {a['ws']}: " + (a.get("goal") or " ".join(a.get("cmd") or []) or a.get("why") or a.get("sig") or "") for a in acts))
     elif cmd == "tick":
         global TICK_LOCK_FD

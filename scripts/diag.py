@@ -427,6 +427,9 @@ def install(comp):
         if t.__name__ == "ConfigError":  # subscriptions.py's: a config.json mistake, and the message says which
             print(e, file=sys.stderr)
             return
+        if cause := getattr(e, "_gl_cause", None):  # a scan glab or gh refused (greenlight.scan_cli)
+            print(cause, file=sys.stderr)
+            return
         prev(t, e, tb)
     sys.excepthook = hook
 
