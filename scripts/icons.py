@@ -225,16 +225,19 @@ def _arc(x1: float, y1: float, v: list[float], x2: float, y2: float) -> list[tup
 
 def _as_path(tag, a):
     """A shape's `d`. Only the shapes the set uses."""
-    f = {k: float(v) for k, v in a.items() if k in ("cx", "cy", "r", "rx", "x", "y", "width", "height")}
+    f = {k: float(v) for k, v in a.items() if k in ("cx", "cy", "r", "rx", "ry", "x", "y", "width", "height")}
     if tag == "path":
         return a["d"]
     if tag == "circle":
         r = f["r"]
         return f"M{f['cx'] + r} {f['cy']}a{r} {r} 0 1 1 {-2 * r} 0a{r} {r} 0 1 1 {2 * r} 0z"  # from 3 o'clock, where SVG starts its dashes
     if tag == "rect":
-        r, w, h = f.get("rx", 0.0), f["width"], f["height"]
+        x, y, w, h = f.get("x", 0.0), f.get("y", 0.0), f["width"], f["height"]
+        r = min(max(0.0, f.get("rx", f.get("ry", 0.0))), w / 2, h / 2)
+        if r == 0.0:
+            return f"M{x} {y}h{w}v{h}h{-w}z"
         c = f"a{r} {r} 0 0 1"
-        return (f"M{f['x'] + r} {f['y']}h{w - 2 * r}{c} {r} {r}v{h - 2 * r}{c} {-r} {r}h{2 * r - w}{c} {-r} {-r}v{2 * r - h}{c} {r} {-r}z")
+        return f"M{x + r} {y}h{w - 2 * r}{c} {r} {r}v{h - 2 * r}{c} {-r} {r}h{2 * r - w}{c} {-r} {-r}v{2 * r - h}{c} {r} {-r}z"
     raise ValueError(f"<{tag}> isn't drawn on iOS yet: use a path, or add it to _as_path")
 
 
@@ -294,7 +297,8 @@ def ios_source(icons):
             a = root | attrs
             d = "".join(seg[0] + " ".join(f"{round(n, 3) + 0.0:g}" for n in seg[1:]) for seg in flatten(_as_path(tag, a)))
             how = ("f" if a["fill"] != "none" else "") + ("e" if a.get("fill-rule") == "evenodd" else "") + ("s" if a["stroke"] != "none" else "")
-            out.append(f'("{how}", "{d}", [{a.get("stroke-dasharray", "").strip().replace(" ", ", ")}])')
+            dashes = ", ".join(re.findall(r"[\d.]+", a.get("stroke-dasharray", "")))
+            out.append(f'("{how}", "{d}", [{dashes}])')
         return ", ".join(out)
     rows = "\n".join(f'        "{n}": ({g}, [{paths(k, els)}]),' for n, (g, k, els) in sorted(icons.items()))
     return f"""// {NOTE}.

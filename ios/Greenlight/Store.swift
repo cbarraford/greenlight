@@ -9,7 +9,8 @@ import Observation
         var etag: String?
         var updated: Date?      // when the questions were last known to be right
         var trouble: Trouble?
-        var round = 0           // goes up with each answer, so a list asked for before it is dropped
+        var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
+        var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
     }
 
@@ -19,39 +20,108 @@ import Observation
         var id: String { host.url.absoluteString + "#" + q.id }
     }
 
-    private(set) var hosts: [HostState]
-    private(set) var sending: [String: String] = [:]    // Asked.id → the answer on its way
-    private(set) var notes: [String: String] = [:]      // Asked.id → why its answer wasn't recorded
-    var done: String?                                   // the last answer's result, shown for a few seconds
-    private let vault: Vault, every: Duration
+    /// One settled-answer banner, with its own id so repeated identical labels re-announce and reset the timer.
+    struct Notice: Equatable, Identifiable {
+        let id = UUID()
+        let words: String
+    }
 
-    init(vault: Vault = Vault(), every: Duration = .seconds(4)) {
+    enum UnpairOutcome: Equatable {
+        case done
+        case untold
+        case notSaved
+    }
+
+    private enum RefreshResult { case applied, superseded, failed }
+
+    struct InFlight: Equatable {
+        let host: Host
+        let text: String
+    }
+
+    private(set) var hosts: [HostState] = []
+    private(set) var vaultError: Vault.LoadError?
+    private(set) var sending: [String: InFlight] = [:]  // Asked.id → host + answer on its way
+    private(set) var notes: [String: String] = [:]      // Asked.id → why its answer wasn't recorded
+    private(set) var staleSeen: [String: String] = [:]  // Asked.id → q.seen known to be outdated
+    private(set) var unpairing: Set<Host> = []          // hosts with an unpair call in flight
+    private(set) var pairing = false                    // a pair call is in flight
+    var hostNotice: String?                             // host-management warning kept across navigation
+    var done: Notice?                                   // the last answer's result, shown for a few seconds
+    private let vault: any HostVault, every: Duration
+
+    init(vault: any HostVault = Vault(), every: Duration = .seconds(4)) {
         (self.vault, self.every) = (vault, every)
-        hosts = vault.load().map { HostState(host: $0) }
+        reloadVault()
+    }
+
+    @discardableResult func reloadVault() -> Bool {
+        switch vault.load() {
+        case .success(let loaded):
+            vaultError = nil
+            if hosts.isEmpty { hosts = loaded.map { HostState(host: $0) } }
+            return true
+        case .failure(let err):
+            vaultError = err
+            return false
+        }
     }
 
     /// Every open question, the longest-waiting first.
     var asked: [Asked] { hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.sorted { $0.q.asked < $1.q.asked } }
     var loading: Bool { hosts.contains { $0.updated == nil && $0.trouble == nil } }
+    func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
+    func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix($0.host.url.absoluteString + "#") } }
 
     // ---- hosts
 
     func pair(_ link: PairLink, phone: String) async throws(Trouble) {
+        guard !pairing else { throw .refused("Already pairing a host. Wait a moment and try again.") }
+        if vaultError != nil && !reloadVault() {
+            throw .refused(vaultError == .corrupt
+                ? "Your iPhone couldn't read its saved pairings, so nothing was overwritten. Restart or reinstall the app to reset."
+                : "Your iPhone couldn't read its saved pairings right now. Unlock it and try again.")
+        }
+        pairing = true
+        defer { pairing = false }
         let host = try await API.pair(link, phone: phone)
+        let replaced = hosts.filter { $0.id == host.id }.map(\.host)
         let kept = hosts.filter { $0.id != host.id } + [HostState(host: host)]
         guard vault.save(kept.map(\.host)) else {
             try? await API.unpair(host)
             throw .refused("Your iPhone couldn't save the pairing. Restart it and pair again.")
         }
         hosts = kept
-        await refresh(host.id)
+        hostNotice = nil
+        pruneQuestionState(droppingHostURL: host.id)
+        for old in replaced where old.token != host.token {
+            if (try? await API.unpair(old)) == nil {
+                hostNotice = "\(old.name) still lists an older pairing for this iPhone. Check it with phone_api.py devices."
+            }
+        }
+        await refreshHost(host.id)
     }
 
-    /// Takes the host off this phone. False when the host couldn't be told, so it still lists the phone.
-    func unpair(_ host: Host) async -> Bool {
+    /// Takes the host off this phone, distinguishing local save failure from remote revocation failure.
+    @discardableResult func unpair(_ host: Host) async -> UnpairOutcome {
+        guard !unpairing.contains(host) else { return .done }
+        unpairing.insert(host)
+        defer { unpairing.remove(host) }
         let told = (try? await API.unpair(host)) != nil
-        hosts.removeAll { $0.id == host.id }
-        return vault.save(hosts.map(\.host)) && told
+        let remaining = hosts.filter { $0.host != host }
+        if remaining.count == hosts.count { return told ? .done : .untold }  // already removed or replaced while waiting
+        guard vault.save(remaining.map(\.host)) else {
+            hostNotice = "Your iPhone couldn't remove \(host.name) from its saved pairings. Try again."
+            return .notSaved
+        }
+        hosts = remaining
+        pruneQuestionState()
+        if !told {
+            hostNotice = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
+            return .untold
+        }
+        hostNotice = nil
+        return .done
     }
 
     // ---- questions
@@ -59,6 +129,7 @@ import Observation
     /// Keeps the list current while the app is open.
     func follow() async {
         while !Task.isCancelled {
+            if vaultError == .unavailable { reloadVault() }
             await refresh()
             try? await Task.sleep(for: every)
         }
@@ -66,41 +137,56 @@ import Observation
 
     func refresh() async {
         await withTaskGroup { group in
-            for id in hosts.map(\.id) { group.addTask { await self.refresh(id) } }
+            for id in hosts.map(\.id) { group.addTask { _ = await self.refreshHost(id) } }
         }
     }
 
-    private func refresh(_ id: URL) async {
-        guard let was = hosts.first(where: { $0.id == id }) else { return }
+    @discardableResult private func refreshHost(_ id: URL) async -> RefreshResult {
+        guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return .superseded }
+        hosts[idx].fetchSeq += 1
+        let was = hosts[idx]
         let got: Result<(questions: [Question], etag: String?)?, Trouble>
         do throws(Trouble) { got = .success(try await API.questions(was.host, etag: was.etag)) } catch { got = .failure(error) }
-        // it may have been unpaired, paired again or answered meanwhile
-        guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }), hosts[i].round == was.round else { return }
+        // it may have been unpaired, paired again, answered, revoked or superseded by a newer refresh meanwhile
+        guard !Task.isCancelled,
+              let i = hosts.firstIndex(where: { $0.host == was.host }),
+              hosts[i].round == was.round,
+              hosts[i].fetchSeq == was.fetchSeq else { return .superseded }
         switch got {
         case .success(let new):
             if let new { (hosts[i].questions, hosts[i].etag) = (new.questions, new.etag) }
             hosts[i].updated = .now
             hosts[i].trouble = nil
+            pruneQuestionState()
+            return .applied
         case .failure(let t):
-            hosts[i].trouble = t
-            if t == .unpaired { (hosts[i].questions, hosts[i].etag) = ([], nil) }
+            if t == .unpaired {
+                markUnpaired(was.host)
+            } else {
+                hosts[i].trouble = t
+                pruneQuestionState()
+            }
+            return .failed
         }
-        let open = Set(asked.map(\.id))
-        notes = notes.filter { open.contains($0.key) }
     }
 
     /// Sends one answer. True once the question is settled, by this answer or another.
     @discardableResult func answer(_ a: Asked, _ text: String) async -> Bool {
-        guard sending[a.id] == nil else { return false }
-        sending[a.id] = text
+        guard sending[a.id] == nil, !isStale(a) else { return false }
+        let flight = InFlight(host: a.host, text: text)
+        sending[a.id] = flight
         notes[a.id] = nil
-        defer { sending[a.id] = nil }
+        defer { if sending[a.id] == flight { sending[a.id] = nil } }
         let outcome: Outcome
         do throws(Trouble) { outcome = try await API.answer(a.host, a.q, text) } catch {
-            notes[a.id] = switch error {
-            case .unreachable, .notRunning: "Couldn't reach \(a.host.name), so your answer may not have arrived. Send it again: it counts once."
-            case .unpaired: "\(a.host.name) no longer knows this iPhone. Pair it again."
-            case .refused(let why): why
+            if error == .unpaired {
+                markUnpaired(a.host)
+            } else if asked.contains(where: { $0.id == a.id && $0.host == a.host }) {
+                notes[a.id] = switch error {
+                case .unreachable, .notRunning: "Couldn't reach \(a.host.name), so your answer may not have arrived. Send it again: it counts once."
+                case .unpaired: "\(a.host.name) no longer knows this iPhone. Pair it again."
+                case .refused(let why): why
+                }
             }
             return false
         }
@@ -108,22 +194,67 @@ import Observation
         case .recorded: settle(a, "Answered: \(text)")
         case .closed: settle(a, "That was already settled.")
         case .changed:
-            await refresh(a.host.id)
-            notes[a.id] = "The question changed, so your answer wasn't sent. This is what it asks now."
+            staleSeen[a.id] = a.q.seen
+            var res = await refreshHost(a.host.id)
+            if res == .superseded, hosts.contains(where: { $0.host == a.host }) {
+                res = await refreshHost(a.host.id)
+            }
+            guard let hostState = hosts.first(where: { $0.host == a.host }) else { return false }
+            if hostState.trouble == .unpaired { return false }
+            guard let now = asked.first(where: { $0.id == a.id && $0.host == a.host }) else {
+                staleSeen[a.id] = nil
+                done = Notice(words: "That was already settled.")
+                return true
+            }
+            if res == .applied, now.q.seen != a.q.seen {
+                staleSeen[a.id] = nil
+                notes[a.id] = "The question changed, so your answer wasn't sent. This is what it asks now."
+            } else {
+                notes[a.id] = "The question changed, so your answer wasn't sent. Couldn't load the updated question yet."
+            }
             return false
         case .held(let why):
-            notes[a.id] = why
+            if asked.contains(where: { $0.id == a.id && $0.host == a.host }) { notes[a.id] = why }
             return false
         }
         return true
     }
 
-    private func settle(_ a: Asked, _ words: String) {
-        if let i = hosts.firstIndex(where: { $0.id == a.host.id }) {
-            hosts[i].questions.removeAll { $0.id == a.q.id }
+    private func markUnpaired(_ host: Host) {
+        if let i = hosts.firstIndex(where: { $0.host == host }) {
+            hosts[i].trouble = .unpaired
+            hosts[i].questions = []
             hosts[i].etag = nil
             hosts[i].round += 1
         }
-        done = words
+        pruneQuestionState()
+    }
+
+    private func settle(_ a: Asked, _ words: String) {
+        guard let i = hosts.firstIndex(where: { $0.host == a.host }) else { return }
+        hosts[i].questions.removeAll { $0.id == a.q.id }
+        hosts[i].etag = nil
+        hosts[i].round += 1
+        pruneQuestionState()
+        done = Notice(words: words)
+    }
+
+    private func pruneQuestionState(droppingHostURL: URL? = nil) {
+        let prefix = droppingHostURL.map { $0.absoluteString + "#" }
+        let open = Dictionary(uniqueKeysWithValues: asked.map { ($0.id, $0.q.seen) })
+        if let prefix {
+            sending = sending.filter { !$0.key.hasPrefix(prefix) }
+        } else {
+            let active = Set(hosts.map(\.host))
+            sending = sending.filter { active.contains($0.value.host) }
+        }
+        notes = notes.filter { key, _ in
+            if let prefix, key.hasPrefix(prefix) { return false }
+            return open[key] != nil
+        }
+        staleSeen = staleSeen.filter { key, seen in
+            if let prefix, key.hasPrefix(prefix) { return false }
+            return open[key] == seen
+        }
     }
 }

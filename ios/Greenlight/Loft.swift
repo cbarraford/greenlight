@@ -9,7 +9,13 @@ struct Loft: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
-                if store.hosts.isEmpty { Welcome(pair: pair) } else { content }
+                if let err = store.vaultError, store.hosts.isEmpty {
+                    VaultTrouble(error: err)
+                } else if store.hosts.isEmpty {
+                    Welcome(pair: pair)
+                } else {
+                    content
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, DS.Space.s16)
@@ -33,7 +39,7 @@ struct Loft: View {
         Text(title(asked.count)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
             .accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
             .padding(.bottom, DS.Space.s4)
-        if let done = store.done { Done(words: done) }
+        if let done = store.done { Done(notice: done) }
         ForEach(store.hosts) { h in
             if let t = h.trouble { TroubleRow(host: h, trouble: t, pair: pair) }
         }
@@ -68,19 +74,39 @@ private struct Welcome: View {
     }
 }
 
+private struct VaultTrouble: View {
+    @Environment(Store.self) private var store
+    let error: Vault.LoadError
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            Text("Couldn't read saved hosts").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
+            Text(error == .corrupt
+                 ? "Your iPhone's saved pairings couldn't be read, so nothing was overwritten. Restart or reinstall the app to reset."
+                 : "Your iPhone couldn't read its saved pairings right now. Unlock it and try again.")
+                .type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+            if error == .unavailable {
+                Button("Try again") {
+                    if store.reloadVault() { Task { await store.refresh() } }
+                }.buttonStyle(.ds(.primary)).padding(.top, DS.Space.s8)
+            }
+        }
+        .padding(.top, DS.Space.s48)
+    }
+}
+
 private struct Done: View {
     @Environment(Store.self) private var store
-    let words: String
+    let notice: Store.Notice
     var body: some View {
         HStack(spacing: DS.Space.s8) {
             Icon("check").foregroundStyle(Color.goInk)
-            Text(words).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.ink)
+            Text(notice.words).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.ink)
         }
         .accessibilityElement(children: .combine)
-        .task(id: words) {
-            AccessibilityNotification.Announcement(words).post()
+        .task(id: notice.id) {
+            AccessibilityNotification.Announcement(notice.words).post()
             try? await Task.sleep(for: .seconds(6))
-            if !Task.isCancelled { store.done = nil }
+            if !Task.isCancelled && store.done?.id == notice.id { store.done = nil }
         }
     }
 }
@@ -113,10 +139,10 @@ private struct TroubleRow: View {
     }
 
     private var detail: String {
-        let known = host.updated.map { "Showing what it knew \(ago($0))." } ?? ""
+        let suffix = host.updated.map { " Showing what it knew \(ago($0))." } ?? ""
         return switch trouble {
-        case .unreachable: "Check that Tailscale is on here and on the host. \(known)"
-        case .notRunning: "On the host, run phone_api.py check to see what's missing. \(known)"
+        case .unreachable: "Check that Tailscale is on here and on the host." + suffix
+        case .notRunning: "On the host, run phone_api.py check to see what's missing." + suffix
         case .unpaired: "It was taken off on the host."
         case .refused(let why): why
         }
@@ -143,13 +169,14 @@ struct QuestionCard: View {
 
     var body: some View {
         let q = asked.q, open = q.options.filter { $0.held == nil }
+        let showAnswer = !open.isEmpty && (open.count < q.options.count || open.count > 3)  // never half the choices (DESIGN.md §10.19a)
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             About(asked: asked)
             Text(q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink).lineLimit(textSize.isAccessibilitySize ? nil : 6)
             if let note = store.notes[asked.id] { Note(words: note) }
             if open.isEmpty {
                 Text(q.options.first?.held ?? "This one is answered on your Mac.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-            } else if open.count < q.options.count || open.count > 3 {  // never half the choices (DESIGN.md §10.19a)
+            } else if showAnswer {
                 Button("Answer…", action: details).buttonStyle(.ds(.secondary)).accessibilityLabel("Answer \(q.question)")
             } else {
                 ViewThatFits(in: .horizontal) {  // side by side when every answer fits on one line
@@ -157,7 +184,7 @@ struct QuestionCard: View {
                     VStack(spacing: DS.Space.s8) { answers(open, lines: nil) }
                 }
             }
-            if open.isEmpty || open.count == q.options.count && open.count <= 3 {
+            if !showAnswer {
                 Button("Details…", action: details).buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).padding(.vertical, -DS.Space.s8)
                     .accessibilityLabel("Details for \(q.question)")
             }
@@ -168,7 +195,7 @@ struct QuestionCard: View {
     }
 
     @ViewBuilder private func answers(_ options: [Question.Option], lines: Int?) -> some View {
-        let going = store.sending[asked.id]
+        let going = store.sending[asked.id]?.text, stale = store.isStale(asked)
         ForEach(options, id: \.self) { o in
             Button { Task { await store.answer(asked, o.label) } } label: {
                 HStack(spacing: DS.Space.s8) {
@@ -179,7 +206,7 @@ struct QuestionCard: View {
             .buttonStyle(.ds(.secondary))
             .accessibilityHint(o.does)
         }
-        .disabled(going != nil)
+        .disabled(going != nil || stale)
     }
 }
 

@@ -46,7 +46,7 @@ struct Root: View {
             Loft(path: $path) { pairing = PairRequest() }
                 .navigationDestination(for: Screen.self) { screen in
                     switch screen {
-                    case .answer(let id): Answer(id: id) { path.removeAll() }
+                    case .answer(let id): Answer(id: id)
                     case .hosts: Hosts { pairing = PairRequest() }
                     }
                 }
@@ -54,6 +54,6 @@ struct Root: View {
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .onOpenURL { url in pairing = PairRequest(link: PairLink(url)) }  // never pairs by itself: any web page can open a link
+        .onOpenURL { url in if !store.pairing, let link = PairLink(url) { pairing = PairRequest(link: link) } }  // never pairs by itself: any web page can open a link
     }
 }
