@@ -111,6 +111,8 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done",
         mock.patch.object(dash.greenlight, "history_file", return_value=hist), mock.patch.object(dash.greenlight, "orca") as o:
     assert dash.answer("ws", "Drop it.", chat=True) == {"ok": True, "since": 9}  # at its prompt, a numbered list in its reply isn't a picker
     assert o.call_args.args[-3:] == ("--text", "Drop it.", "--enter")
+    assert dash.answer("ws", " Do both:\r\n- keep the cache  \n\n- log misses\n", chat=True)["ok"]
+    assert o.call_args.args[-2] == "Do both:\n- keep the cache\n\n- log misses"  # at its prompt, a reply keeps its lines
 with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "x" * 5000}, "t1", {"tail": ["❯"]})):
     assert dash.ask_user("ws") == {"name": "ws", "question": "x" * 4000, "kind": "prompt", "options": []}  # a chat's reply, in full and with no suggestions
 # a chat's reply ends the agent's turn at its prompt ("done"): only a chat message may go to it, never a plain answer
@@ -1527,8 +1529,11 @@ with mock.patch.object(dash, "answer_batch", return_value={"ok": True, "via": "k
     assert _cli(["answer", "ws", "--batch"], "not json") == {"name": "ws", "error": "no answers to send"}
     assert _cli(["answer", "ws", "--batch"], "[1]") == {"name": "ws", "error": "no answers to send"}
     assert _cli(["answer", "ws", "--batch"], "") == {"name": "ws", "error": "empty answer"}
+    for how in (["--batch"], ["--chat"], []):  # too long is an error, never half an answer
+        assert "too long" in _cli(["answer", "ws", *how], "x" * 200_001)["error"]
 with mock.patch.object(dash, "answer", return_value={"ok": True}) as _an:
     assert _cli(["answer", "ws", "--chat"], "why?") == {"name": "ws", "ok": True} and _an.call_args.kwargs["chat"] is True
+    assert _cli(["answer", "ws"], "y" * 9000)["ok"] and _an.call_args.args[1] == "y" * 9000
 print("ask/answer cli ok")
 
 # `dash.py trees` includes live Basement tmux agent pane states (`panes`) and configured agents, tolerating tmux failures

@@ -1131,7 +1131,8 @@ def answer(
     if handled:
         return handled
     question, opts = _answer_menu(w, ag, asking, tail, source=source)
-    text = " ".join(_strip_ctrl(text).split())
+    lines = [x.rstrip() for x in _strip_ctrl(text).strip().splitlines()]
+    text = " ".join(" ".join(lines).split()) if opts else "\n".join(lines)  # at its input box a reply keeps its lines (ade_basement.send pastes it)
     if pick and MENU_KEY_RE.fullmatch(text) and text not in {k for k, _ in opts}:
         return {"error": "its agent isn't showing that menu any more; answer it in words"}
     key = chat_key(opts) if chat else None

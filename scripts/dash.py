@@ -589,10 +589,12 @@ def _cli_ask_answer(a: list[str]) -> None:
 
         batch, chat, pick = "--batch" in a[2:], "--chat" in a[2:], "--pick" in a[2:]
         back = None if chat else parking.asking(a[1])
-        text = sys.stdin.read().strip()[: 200000 if batch else 4000]
+        text = sys.stdin.read().strip()
         with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
             if not text:
                 r = {"error": "empty answer"}
+            elif len(text) > 200_000:  # never cut: the agent would act on half a reply
+                r = {"error": "that reply is too long to send (over 200,000 characters): put it in a file and tell the agent where it is"}
             elif batch:
                 try:
                     r = _resolve("answer_batch", _answer_batch)(a[1], (json.loads(text) or {}).get("answers"))
