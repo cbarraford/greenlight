@@ -226,7 +226,7 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
         folder = nil; files = []; title = ""; words = ""; report = [:]; stage = .edit
     }
 }
-private extension String {
+extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
     var upperFirst: String { prefix(1).uppercased() + dropFirst() }
 }

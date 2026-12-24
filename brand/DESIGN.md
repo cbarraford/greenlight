@@ -833,6 +833,11 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - One block of commands in a `bg.sunken` well installs everything missing, with Copy. Coming back to the window checks again.
   - One primary: Install, or Done when the host already has Greenlight. An install ends in one result (§10.21's empty state) that reopens the app.
   - When the app and the host's Greenlight are too far apart to work together, the window opens by itself and §10.21's empty state replaces the rows. The title is what to update; the line says which side is older and that they can't work together. The primary does it (Update Greenlight, Get the latest Greenlight). When only you can, for a checkout or a copy of your own, the primary is Check again, beside Close. While it updates the title says Updating.
+- **Update** (a newer Greenlight is downloaded and checked): a window of its own (520 × 400). It opens behind the window you're in and never takes the keyboard, so a Return you were typing can't restart the app.
+  - Title: the version and "is ready". Under it, one promise: restarting is safe, and what comes back. Say what doesn't (open port forwards) in the same line, only when there is some.
+  - The release notes sit in a `bg.sunken` well. The primary is Restart now, and it keeps `accent.solid` while the window is inactive, which is how it opens. When idle and Later are secondary, their tooltips say when it asks or restarts, and closing the window is Later.
+  - Waiting, updating and a failure each replace the whole body with §10.21's empty state. Waiting has the still `waiting` glyph and says what for, with Don't restart. Updating has the spinner and no button. A failure has Check again (primary) and Close.
+  - Settings › Updates has the same states in one row, whose title is the state and whose caption is the version you have.
 - **Ask, New workspace, Projects, Colours, Diff, Delete** are all this recipe.
   - The Colours dialog edits theme inputs (§2.5): neutral hue slider, accent picker, contrast. A live mini-preview shows the dashboard and sidebar in light and dark side by side.
   - Delete lists what will be lost, then a two-step danger confirm.

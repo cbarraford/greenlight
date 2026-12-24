@@ -863,7 +863,7 @@ def verify_live_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
 GEMINI_ROWS_Y = 1250  # points down the Chat & voice pane to Voice mode's Speaking voice row (at 900pt it wraps less, so sits higher)
 SETTINGS_MIN_W = 820  # app/Sources/App.swift settingsWindow.minSize: Repositories' three columns (#372)
-SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal", "Hosts",
+SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal", "Hosts", "Updates",
                   "Automation", "Autonomy", "Projects", "Repositories", "Instructions", "Import", "Memory")
 LONG_MODEL = ("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Extended Beta", "opencode:openrouter/anthropic/claude-sonnet-5-5-thinking-extended-beta")
 PICKER_MODELS = (("Claude Opus 5.5 (High) · agy", "agy:claude-opus-5-5-high"), ("Claude Opus 5.5 (Low) · agy", "agy:claude-opus-5-5-low"),
@@ -1579,6 +1579,71 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     until("checks here instead", lambda r: r["stage"] == "check" and not r["busy"])
     assert ui1.action("press", steps=["key:escape@setup"])["ok"]
     until("closed", lambda r: not r["visible"])
+
+
+def verify_update(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """The update prompt and Settings › Updates, every state in light and dark, with an updater that checks nothing here
+    (app/Tests/UpdaterTests.swift runs it for real, tests/test_app_update.py swaps real apps)."""
+    def until(what: str, ok) -> dict:
+        deadline = time.time() + 20
+        while not ok(r := ui1.action("update")):
+            assert time.time() < deadline, (what, r)
+            time.sleep(0.15)
+        return r
+
+    def click(tag: str) -> None:
+        until(tag, lambda r: tag in r["drawn"])
+        r = ui1.action("press", steps=[f"click:id:{tag}@update"])
+        assert r["ok"], (tag, r)
+
+    def shot(name: str, window: str = "update") -> None:
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            time.sleep(0.4)
+            p = shot_dir / f"{window}-{name}-{theme}.png"
+            assert ui1.screenshot(p, window=window)["ok"], p.name
+            assert_png(p)
+
+    notes = "\n".join(["Changes since v0.1.0:", "", "- Greenlight updates itself, and asks first.", "- Terminals reopen faster (#812)."] + [f"- Fixed: a thing that went wrong, number {n}." for n in range(1, 16)])
+    asking = {"update:later", "update:idle", "update:now"}
+    r = ui1.action("update", stage="ready", version="0.2.0", notes=notes)
+    assert r["visible"], r
+    until("asks", lambda r: asking | {"update:notes"} <= set(r["drawn"]))
+    shot("ready")
+    ui1.action("update", stage="ready", version="main-1234-abcdef0", forwards=1,
+               notes="A build of main at abcdef0: Terminals reopen faster (#812)\n\nCommit: https://github.com/cbarraford/greenlight/commit/abcdef0\n")
+    until("asks for a main build", lambda r: asking | {"update:notes"} <= set(r["drawn"]))
+    shot("ready-main")
+    click("update:later")
+    until("Later closes it and keeps the update", lambda r: not r["visible"] and r["stage"] == "ready")
+    ui1.action("update", stage="ready", version="0.2.0", notes=notes, forwards=2)
+    shot("ready-forwards")
+    click("update:idle")
+    until("When idle waits for you to go", lambda r: "inUse" in r["stage"] and "update:cancel" in r["drawn"])
+    shot("waiting")
+    click("update:cancel")
+    until("called off", lambda r: not r["visible"] and r["stage"] == "ready")
+    ui1.action("update", stage="applying", version="0.2.0")
+    until("no way out halfway", lambda r: not [t for t in r["drawn"] if t.startswith("update:")])
+    shot("applying")
+    ui1.action("update", stage="ready", version="0.2.0")
+    click("update:now")  # there's no download behind it: the check just before the swap turns it down
+    until("turned down", lambda r: "changed after it was checked" in r["stage"] and {"update:close", "update:again"} <= set(r["drawn"]))
+    shot("failed")
+    click("update:close")
+    until("closed", lambda r: not r["visible"])
+
+    assert ui1.action("openSettings", tab="Updates")["ok"]
+    for name, more in (("current", {"stage": "idle"}), ("downloading", {"stage": "idle", "version": "0.2.0", "busy": "Downloading Greenlight 0.2.0…"}),
+                       ("offline", {"stage": "idle", "title": "Couldn’t check for updates", "note": "GitHub didn’t answer. Greenlight tries again later."}),
+                       ("ready", {"stage": "ready", "version": "0.2.0"}), ("waiting", {"stage": "voice", "version": "0.2.0"}), ("applying", {"stage": "applying", "version": "0.2.0"}),
+                       ("failed", {"stage": "failed", "version": "0.2.0", "note": "Couldn’t update Greenlight’s scripts on mybox (no space left on the disk)."})):
+        ui1.action("update", **more)
+        time.sleep(0.2)
+        shot(f"updates-{name}", "settings")
+    ui1.action("update", stage="idle")
+    assert ui1.action("closeSettings")["ok"]
+    print("ok  Update: the prompt's buttons, every state of it and of Settings › Updates")
 
 
 def verify_bug_report(ui1: uitest.UITestSession, shot_dir: Path) -> None:
@@ -4057,6 +4122,7 @@ def main() -> None:
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_bug_report(ui1, shot_dir)
         verify_setup(ui1, shot_dir)
+        verify_update(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
         verify_repo_config_typing(ui1, shot_dir)
         verify_repo_config_layered_edit(ui1, shot_dir)

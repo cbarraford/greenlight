@@ -148,7 +148,8 @@ struct SettingsView: View {
                       ("Chat & voice", "chat", "model effort dictation voice whisper engine shortcut microphone mic input output speakers headphones audio device speak daily briefs morning handoff"),
                       ("Keyboard", "keyboard", "vim shortcuts keys"),
                       ("Terminal", "terminal", "tab names model effort basement orbs floors sidebar slide ride animation up button"),
-                      ("Hosts", "server", "ssh host state code relaunch connection")]
+                      ("Hosts", "server", "ssh host state code relaunch connection"),
+                      ("Updates", "refresh", "version check for updates channel stable main release restart new")]
     static let gl = [("Automation", "bolt", "subscriptions usage sign in scan interval background agents pages suggestions model effort system one jev haiku typesafe decisions full send opus neon"),
                      ("Autonomy", "wand", "confidence auto answer preselect likely calibration graduate ping gate check-in watch dismiss undo notifications delivery banner desk board pings rounds round budget away hours overnight interrupt quiet full send answers bar written confidence sure strict balanced lenient deadline defaults countdown morning brief handoff daily briefs"),
                      ("Projects", "folder", "folders default folder new terminals open edit projects choose"),
@@ -307,6 +308,7 @@ struct SettingsView: View {
         case "Keyboard": keyboard
         case "Terminal": terminal
         case "Hosts": hosts
+        case "Updates": updates
         case "Automation": automation
         case "Autonomy": autonomyPane
         case "Instructions": instructions

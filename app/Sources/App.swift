@@ -445,7 +445,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.scheduleSessionSave() }
         }
         if !uitest && !selftest && !unittest {
-            onMisfit = { [weak self] h in SetupState.shared.misfit(on: h) { self?.showSetup() } }
+            onMisfit = { [weak self] h in if Updater.shared.stage != .applying { SetupState.shared.misfit(on: h) { self?.showSetup() } } }
+            wireUpdater(); Updater.shared.begin()
             offerSetup()
         }  // after the windows above, or they cover it
         if uitest, let sock = uitestSocketPath {
@@ -511,6 +512,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         SetupState.shared.reopen = { [weak self] in self?.show(); self?.greenlight.settings.relaunch() }  // the session it saves opens on the dashboard
         return w
     }()
+    lazy var updateWindow: NSWindow = {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 400), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        w.title = "Update Greenlight"; w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.collectionBehavior.insert(.fullScreenNone)
+        let host = NSHostingView(rootView: UpdateView(settings: greenlight.settings)); host.sizingOptions = []
+        w.contentView = host; w.contentMinSize = NSSize(width: 440, height: 260)
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in DispatchQueue.main.async { Updater.shared.closed() } }
+        return w
+    }()
+    func wireUpdater() {
+        let u = Updater.shared
+        u.held = { [weak self] in Updater.hold(voice: self?.allCenters.contains { !$0.core.voice.idle } == true, clicked: $0, away: $1) }
+        u.forwards = { [weak self] in self?.tunnels.count ?? 0 }
+        u.close = { [weak self] in if let w = self?.updateWindow, w.isVisible { w.performClose(nil) } }
+        u.show = { [weak self] in self?.showUpdate(key: $0) }
+    }
+    /// Unasked, it comes up behind what you're doing and takes no keys: a Return you were typing must not restart the app.
+    func showUpdate(key: Bool) {
+        let w = updateWindow
+        if !w.isVisible && !w.isMiniaturized { w.center() }
+        w.backgroundColor = NSColor(bg)
+        if key || uitest { presentWindow(w) } else { w.orderFront(nil) }
+    }
+    /// Check for Updates…: Settings says how it goes.
+    @objc func appUpdates() {
+        greenlight.settingsTab = "Updates"; appSettings()
+        Updater.shared.check(asked: true)
+    }
     func openModelPicker(_ request: ModelPickerRequest) {
         let w = modelPickerWindow, over = settingsWindow.frame
         ModelPickerState.shared.open(request)
@@ -895,7 +923,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = m
             return m
         }
-        _ = menu("Greenlight", [("Settings…", "appSettings", ","), ("-", "", ""),
+        _ = menu("Greenlight", [("Check for Updates…", "appUpdates", ""), ("Settings…", "appSettings", ","), ("-", "", ""),
                                  ("Hide Greenlight", "hide:", "h"), ("Quit Greenlight", "terminate:", "q")], target: self)
         _ = menu("File", [("New Window", "appNewWindow", "n"), ("New Greenlight Center Window", "appNewL1", ""), ("Open Projects…", "appOpenProjects", "N")], target: self)
         _ = menu("Edit", [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"), ("-", "", ""), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
@@ -3166,6 +3194,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        Updater.shared.cameUp()
         emitCheckIn(checkIn.end())
         flushSessionState()  // capture full-screen share & window state before dropShare tears it down
         dropShare()  // a guest's autosaved frame: the floors' own, not the screen's

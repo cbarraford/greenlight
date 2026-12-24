@@ -39,7 +39,7 @@ lint: ## ruff bug/security lint, static safety checks, design tokens, JS static 
 	$(PY) scripts/contracts.py check
 	$(PY) scripts/web_build.py check
 	$(PY) scripts/js_lint.py
-	shellcheck -S warning app/build.sh app/bundle.sh app/release.sh app/sdk.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
+	shellcheck -S warning app/build.sh app/bundle.sh app/release.sh app/sdk.sh app/update.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
 
 # The Swift typecheck (below, or on tryout.host off a Mac) runs after the whole-tree mypy ratchet, here on any host
 typecheck: typecheck-py
