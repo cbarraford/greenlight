@@ -75,7 +75,8 @@ import WidgetKit
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         try JSONEncoder().encode(Glance.look([(try host("a"), [try question("Export", asked: 10)])], was: [:], at: t0).known).write(to: file)
         let locked = await Glance.ask(nil, file: file)
-        #expect((locked.glance.words, locked.glance.detail, locked.glance.asOf) == ("1 answer needed", "Export is waiting", t0))
+        #expect((locked.glance.words, locked.glance.about, locked.glance.asOf) == ("1 answer needed", "Export", t0))
+        #expect(locked.glance.detail?.hasPrefix("As of ") == true)
         #expect(!locked.whole, "no badge from a count nobody gave")
         #expect(!(await Glance.ask([], file: file)).whole)
     }
