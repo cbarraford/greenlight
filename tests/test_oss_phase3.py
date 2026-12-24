@@ -244,3 +244,35 @@ def test_every_forge_command_names_the_self_hosted_server(monkeypatch):
     for cmd in (["gh", "pr", "view", "1", "-R", "acme/oss"], ["gh", "api", "user"], ["git", "log", "-R", "team/web"], ["gh", "pr", "list", "-R"]):
         greenlight.run(cmd)
         assert seen.pop() == cmd
+
+
+def test_opening_a_pr_names_the_self_hosted_server(tmp_path, monkeypatch):
+    """`--repo org/svc` alone would open the PR on github.com / gitlab.com."""
+    import audit
+    import greenlight
+
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"gitlab.corp.com": "gitlab", "github.corp.com": "github"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {"org/svc": "github.corp.com", "team/app": "gitlab.corp.com", "octo/hub": ""})
+    ran = []
+    monkeypatch.setattr(greenlight._proc, "run_with_retries", lambda cmd, **kw: (ran.append(cmd), "")[1])
+    for project, forge in (("org/svc", "github"), ("team/app", "gitlab"), ("octo/hub", "github")):
+        assert audit.create_draft_pr(tmp_path, project, forge, "feat", "main", "T", "B") == 0
+    assert [c[c.index("--repo") + 1] for c in ran] == ["github.corp.com/org/svc", "gitlab.corp.com/team/app", "octo/hub"]
+
+
+def test_graphql_lookups_ask_the_self_hosted_server(monkeypatch):
+    import dash
+    import fullsend
+    import greenlight
+
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"github.corp.com": "github"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {"org/svc": "github.corp.com", "octo/hub": ""})
+    monkeypatch.setattr(greenlight, "gh_branch_rules", lambda *a: [])
+    monkeypatch.setattr(greenlight, "gl", lambda *a: [])
+    ran = []
+    repo = {"defaultBranchRef": {"name": "main"}}
+    monkeypatch.setattr(greenlight, "gh", lambda *a: (ran.append(a), {"data": {"repository": repo, "q0": {"nodes": []}, "q1": {"nodes": []}}})[1])
+    for project in ("org/svc", "octo/hub"):
+        fullsend._github_integration_policy(project, "main")
+        dash.forge(project)
+    assert [a[1:3] for a in ran] == [("--hostname", "github.corp.com")] * 2 + [("graphql", "-f")] * 2
