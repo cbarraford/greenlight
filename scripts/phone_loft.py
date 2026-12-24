@@ -6,6 +6,7 @@ move them into Python if the phone and the Mac disagree often enough to notice."
 from __future__ import annotations
 
 import datetime
+import hashlib
 import re
 import threading
 import time
@@ -45,6 +46,11 @@ def title(p: dict[str, Any], campaign: bool = True) -> str:
 
 def _gone(p: dict[str, Any]) -> bool:
     return p["state"] == "done" or (p.get("mr") or {}).get("state") in ("merged", "closed")
+
+
+def ws_id(p: dict[str, Any]) -> str:
+    """A workspace's name in this server's addresses. Its path stays on the host."""
+    return hashlib.sha256(str(p.get("path") or p["name"]).encode()).hexdigest()[:16]
 
 
 def _key(p: dict[str, Any]) -> str:
@@ -120,9 +126,9 @@ def _goal(ps: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[str
     asks = {id(p): _asks(p, questions) for p in ps}
     kind, say = min((_part(p, bool(asks[id(p)])) for p in ps), key=lambda x: KINDS.index(x[0]))
     lead = next((p for p in ps if TRUNK.fullmatch((p.get("mr") or {}).get("target_branch") or "")), ps[0])
-    live = [p for p in ps if not _gone(p)]
+    live = sorted((p for p in ps if not _gone(p)), key=lambda p: KINDS.index(_part(p, bool(asks[id(p)]))[0]))
     return {"id": _key(lead), "title": title(next((p for p in ps if p.get("campaign")), lead)), "kind": kind, "say": say, "progress": _progress(ps),
-            "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, ps))),
+            "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, ps))), "workspaces": [ws_id(p) for p in live],
             "asks": list(dict.fromkeys(q["id"] for p in ps for q in asks[id(p)]))}
 
 

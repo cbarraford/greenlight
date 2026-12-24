@@ -90,7 +90,7 @@ private final class LocalHTTP: @unchecked Sendable {
         }
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
-        let resp = req.path.hasPrefix("/v1/loft") ? .json(404, "{}") : handler(req)  // these hosts only have questions
+        let resp = ["/v1/loft", "/v1/center"].contains(req.path) ? .json(404, "{}") : handler(req)  // these hosts only have questions
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
         head += "\r\n"
@@ -209,6 +209,32 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             """.utf8))
         #expect(page.goals.map(\.kind) == [.needs, .quiet])
         #expect(page.goals.map(\.detail) == ["Waiting on your answer. 2 of 5 parts done", "Nobody is on it"])
+    }
+
+    @Test func centerReadsWhatTheHostSends() throws {
+        let hex = #"{"id":"x","name":"x","title":"X","project":"shop","ref":"","url":"","state":"%","agent":"idle","next":""}"#
+        let board = try JSONDecoder().decode(BoardPage.self, from: Data(#"{"scanned":1,"workspaces":[\#(["done", "a later word", "needs"].map { hex.replacing("%", with: $0) }.joined(separator: ","))]}"#.utf8))
+        #expect(board.workspaces.map(\.state) == [.done, .quiet, .needs])
+        #expect(board.workspaces.map(\.state.rank).sorted() == [Space.State.needs, .quiet, .done].map(\.rank))
+
+        func page(_ url: String) throws -> SpacePage {
+            try JSONDecoder().decode(SpacePage.self, from: Data("""
+                {"id":"x","name":"x","title":"X","project":"shop","ref":"#1","url":"\(url)","state":"needs","next":"","goal_text":"G","stages":["Define","Build"],"stage":null,"at":"","do":"D","by":"you","said":"",
+                 "ask":{"seen":"f","question":"Q?","typed_held":null,"options":[{"key":"1","label":"Yes","does":"","held":null},{"key":"2","label":"Always","does":"","held":"On the Mac."}]},
+                 "agent":{"state":"waiting","type":"claude","since":null},"terminal":true}
+                """.utf8))
+        }
+        let p = try page("https://example.com/pull/1")
+        #expect(p.ask?.options.map(\.held) == [nil, "On the Mac."])
+        #expect(p.link != nil)
+        #expect(try page("javascript:alert(1)").link == nil && page("tel:1").link == nil, "a host can only link to a web page")
+    }
+
+    /// The host types an id once: the same words sent again must keep it, other words must not.
+    @Test func aMessageIsTheSameOnlyWhenItSaysTheSame() {
+        let m = Message(seen: "f", key: nil, text: "go")
+        #expect(m.same(Message(seen: "f", key: nil, text: "go")))
+        for other in [Message(seen: "g", key: nil, text: "go"), Message(seen: "f", key: "1", text: nil), Message(seen: "f", key: nil, text: "stop")] { #expect(!m.same(other)) }
     }
 
     @Test func aSuggestionSaysHowOftenYouPickedIt() {
