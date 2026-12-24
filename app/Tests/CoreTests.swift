@@ -1818,27 +1818,165 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         appLocal.dashStream.replayInitialBoard(to: localBoardWeb)
         let localReplayBoard = (recordedJS[ObjectIdentifier(localBoardWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("\"pucks\"") && !$0.contains("Greenlight needs Python 3.12") }
 
-        // a lost frame ends the stream so a new one sends the whole board: it has to start again
-        let appR = App(); appR.dashStream.primaryHost = "devbox"; appR.dashStream.retryAfter = 0.05
-        var starts = 0
-        sshOverride = { remote, _, _, _, onExit in
+        // a lost frame restarts both server and local streams immediately, and the dying process's exit leaves the replacement alone
+        final class TestBox<T>: @unchecked Sendable { var v: T; init(_ v: T) { self.v = v } }
+        let appR = App(); appR.dashStream.primaryHost = "devbox"; appR.dashStream.macSideOverride = true
+        var serverStarts = 0, localStarts = 0
+        let oldServerExited = TestBox(false), oldLocalExited = TestBox(false)
+        sshOverride = { remote, h, _, _, onExit in
             guard remote.contains("dash.py stream") else { return Process() }
-            starts += 1
+            let isServer = !isLocalHost(h)
+            if isServer { serverStarts += 1 } else { localStarts += 1 }
+            let idx = isServer ? serverStarts : localStarts
             let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sleep"); p.arguments = ["30"]
-            p.terminationHandler = { _ in DispatchQueue.main.async { onExit(15) } }
+            p.standardInput = Pipe()
+            p.terminationHandler = { _ in DispatchQueue.main.async {
+                onExit(15)
+                if idx == 1 { if isServer { oldServerExited.v = true } else { oldLocalExited.v = true } }
+            } }
             try? p.run(); return p
         }
         appR.dashStream.streamDash()
+        let firstServerProc = appR.dashStream.dashProc
         appR.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: true)
         appR.dashFrame(#"{"kind":"delta","seq":5,"rev":5,"base_seq":4,"ts":11}"#, server: true)
-        let restartBy = Date() + 5
-        while starts < 2 && Date() < restartBy { RunLoop.main.run(until: Date() + 0.02) }
+        let secondServerProc = appR.dashStream.dashProc
+        _ = spin(until: { oldServerExited.v })
+        let serverReplacedClean = serverStarts == 2 && secondServerProc !== firstServerProc && secondServerProc?.isRunning == true
+            && ((try? (secondServerProc?.standardInput as? Pipe)?.fileHandleForWriting.write(contentsOf: Data("\n".utf8))) != nil)
+
+        appR.dashStream.streamLocalDash()
+        let firstLocalProc = appR.dashStream.localDashProc
+        appR.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: false)
+        appR.dashFrame(#"{"kind":"delta","seq":5,"rev":5,"base_seq":4,"ts":11}"#, server: false)
+        let secondLocalProc = appR.dashStream.localDashProc
+        _ = spin(until: { oldLocalExited.v })
+        let localReplacedClean = localStarts == 2 && secondLocalProc !== firstLocalProc && appR.dashStream.localDashProc === secondLocalProc
+            && secondLocalProc?.isRunning == true
+            && ((try? (secondLocalProc?.standardInput as? Pipe)?.fileHandleForWriting.write(contentsOf: Data("\n".utf8))) != nil)
         appR.dashStream.stopAll(); sshOverride = savedSshB
-        check("stream: a missed frame restarts the stream (\(starts) starts)", starts == 2)
-        check("stream: a frame survives a title escape before it and half an emoji inside it",
-              DashboardStreamCoordinator.frameText("\u{1b}]0;host\u{07}{\"seq\":1}") == "{\"seq\":1}" && DashboardStreamCoordinator.frameText("Welcome to devbox") == nil
-              && DashboardStreamCoordinator.frameObject(#"{"goal":"ship \ud83d now","n":"\ud83d\ude80"}"#)?["goal"] as? String == "ship \u{fffd} now"
+        check("stream: a missed frame restarts server and local streams without the old exit breaking the new one (server=\(serverStarts), local=\(localStarts))",
+              serverReplacedClean && localReplacedClean)
+
+        let mixedFrame = DashboardStreamCoordinator.frameObject(
+            #"{"goal":"ship \ud83d now","low":"bad \ude80 end","n":"\ud83d\ude80","hh":"\ud83d\ud83d\ude80","lh":"\ude80\ud83d\ude80","lit":"\\ud83d","odd":"\\\ud83d"}"#
+        )
+        check("stream: a frame survives a title escape before it and repairs only lone surrogates while keeping valid pairs and literal backslashes",
+              DashboardStreamCoordinator.frameText("\u{1b}]0;host\u{07}{\"seq\":1}") == "{\"seq\":1}"
+              && DashboardStreamCoordinator.frameText("{ \"seq\": 1 }") == "{ \"seq\": 1 }"
+              && DashboardStreamCoordinator.frameText("Welcome to devbox") == nil
+              && mixedFrame?["goal"] as? String == "ship \u{fffd} now"
+              && mixedFrame?["low"] as? String == "bad \u{fffd} end"
+              && mixedFrame?["n"] as? String == "🚀"
+              && mixedFrame?["hh"] as? String == "\u{fffd}🚀"
+              && mixedFrame?["lh"] as? String == "\u{fffd}🚀"
+              && mixedFrame?["lit"] as? String == #"\ud83d"#
+              && mixedFrame?["odd"] as? String == "\\\u{fffd}"
               && DashboardStreamCoordinator.frameObject(#"{"n":"\ud83d\ude80"}"#)?["n"] as? String == "🚀")
+
+        // tailOutbox real-shell check: rebuilt shorter/empty outbox resets to 0 and replays, unchanged and first-run skip seen lines
+        do {
+            final class TailBuf: @unchecked Sendable { let lock = NSLock(); var data = Data() }
+            let outboxDir = FileManager.default.temporaryDirectory.appendingPathComponent("gl-outbox-test-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true)
+            let boxURL = outboxDir.appendingPathComponent("outbox.jsonl")
+            let testH = "rebuilt-box"
+            defer {
+                try? FileManager.default.removeItem(at: outboxDir)
+                ud.removeObject(forKey: "seen-\(hostNorm(testH))")
+                sshOverride = savedSshB
+            }
+            let outboxC = Core(session: -9015)
+            defer {
+                try? FileManager.default.removeItem(at: outboxC.transcriptFile)
+                try? FileManager.default.removeItem(at: outboxC.questionsURL)
+            }
+            let startLine = TestBox("")
+            let startRealTail: () -> (Process, Pipe) = {
+                startLine.v = ""
+                var started: (Process, Pipe)?
+                sshOverride = { remote, _, _, onLine, _ in
+                    let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", remote]
+                    let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+                    let tb = TailBuf()
+                    pipe.fileHandleForReading.readabilityHandler = { fh in
+                        let chunk = fh.availableData
+                        guard !chunk.isEmpty else { fh.readabilityHandler = nil; return }
+                        var lines = [String]()
+                        tb.lock.lock()
+                        tb.data.append(chunk)
+                        while let nl = tb.data.firstIndex(of: 10) {
+                            let lineData = tb.data.prefix(upTo: nl)
+                            tb.data.removeSubrange(...nl)
+                            if let s = String(data: lineData, encoding: .utf8) { lines.append(s) }
+                        }
+                        tb.lock.unlock()
+                        if !lines.isEmpty { DispatchQueue.main.async {
+                            for l in lines {
+                                if l.hasPrefix("#start ") { startLine.v = l }
+                                onLine(l)
+                            }
+                        } }
+                    }
+                    try? p.run()
+                    started = (p, pipe)
+                    return p
+                }
+                outboxC.tailOutbox(on: testH, home: outboxDir.path)
+                return started!
+            }
+            let stopTail: (Process, Pipe) -> Void = { p, pipe in
+                pipe.fileHandleForReading.readabilityHandler = nil
+                if p.isRunning { p.terminate(); p.waitUntilExit() }
+            }
+            let appendLine: (String) throws -> Void = { line in
+                let fh = try FileHandle(forWritingTo: boxURL)
+                defer { try? fh.close() }
+                try fh.seekToEnd()
+                try fh.write(contentsOf: Data((line + "\n").utf8))
+            }
+
+            // 1. Rebuilt host (seen=50, file has 2 lines): replays both from start and receives newly appended 3rd
+            try (#"{"text":"First?","key":"rb1"}"# + "\n" + #"{"text":"Second?","key":"rb2"}"# + "\n").write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.questions = []; outboxC.setSeen(50, testH)
+            let (p1, pipe1) = startRealTail()
+            let replayedBoth = spin(until: { startLine.v == "#start 0 2" && outboxC.seen(testH) == 2 && outboxC.waiting.map(\.key) == ["rb1", "rb2"] })
+            try appendLine(#"{"text":"Third?","key":"rb3"}"#)
+            let gotThird = spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.contains { $0.key == "rb3" } })
+            stopTail(p1, pipe1)
+
+            // 2. Rebuilt empty host (seen=50, file has 0 lines): resets seen to 0 and receives next append
+            try "".write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.questions = []; outboxC.setSeen(50, testH)
+            let (p2, pipe2) = startRealTail()
+            let resetEmpty = spin(until: { startLine.v == "#start 0 0" && outboxC.seen(testH) == 0 })
+            try appendLine(#"{"text":"After empty?","key":"rb4"}"#)
+            let gotAfterEmpty = spin(until: { outboxC.seen(testH) == 1 && outboxC.waiting.map(\.key) == ["rb4"] })
+            stopTail(p2, pipe2)
+
+            // 3. Unchanged outbox (seen=2, file has 2 lines): skips existing 2 and delivers only newly appended 3rd
+            try (#"{"text":"Old1?","key":"old1"}"# + "\n" + #"{"text":"Old2?","key":"old2"}"# + "\n").write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.questions = []; outboxC.setSeen(2, testH)
+            let (p3, pipe3) = startRealTail()
+            let startedSame = spin(until: { startLine.v == "#start 2 2" })
+            try appendLine(#"{"text":"New3?","key":"new3"}"#)
+            let gotOnlyNew = spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["new3"] })
+            stopTail(p3, pipe3)
+
+            // 4. First run (seen=-1, file has 2 lines): starts at end, skips existing 2, delivers newly appended 3rd
+            try (#"{"text":"Init1?","key":"init1"}"# + "\n" + #"{"text":"Init2?","key":"init2"}"# + "\n").write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.questions = []; ud.removeObject(forKey: "seen-\(hostNorm(testH))")
+            let (p4, pipe4) = startRealTail()
+            let startedFresh = spin(until: { startLine.v == "#start 2 2" && outboxC.seen(testH) == 2 })
+            try appendLine(#"{"text":"Fresh3?","key":"fresh3"}"#)
+            let gotOnlyFresh = spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["fresh3"] })
+            stopTail(p4, pipe4)
+
+            check("core: tailOutbox resets to 0 on a shorter or empty replacement outbox and skips seen lines when unchanged or fresh",
+                  replayedBoth && gotThird && resetEmpty && gotAfterEmpty && startedSame && gotOnlyNew && startedFresh && gotOnlyFresh)
+        } catch {
+            check("core: tailOutbox real-shell setup (\(error))", false)
+        }
 
         // primaryHost didSet syncs initialLocalTreesDone only when the host changes
         let hostApp = App()

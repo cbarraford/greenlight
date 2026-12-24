@@ -36,13 +36,15 @@ final class DashboardStreamCoordinator {
     /// Optional test seam for screen-on state (defaults to `Diag.isScreenOn`).
     var screenOnOverride: Bool?
     var isScreenOn: Bool { screenOnOverride ?? Diag.isScreenOn }
+    /// Optional test seam for Mac-side streaming (defaults to `macSide`).
+    var macSideOverride: Bool?
+    private var hasMacSide: Bool { macSideOverride ?? macSide }
     var dirtyDashWebs = Set<ObjectIdentifier>()
     var dirtyTermWebs = Set<ObjectIdentifier>()
     var webPaused = [ObjectIdentifier: Bool]()
     var lastTreesObj: [String: Any]?
     var lastTreesJSON: ValidatedJSON?
     private var lastTermMetricsSig = ""
-    var retryAfter = 10.0  // seconds before an ended stream starts again; tests shorten it
     private var serverStreamGen: UInt64 = 0
     private var localStreamGen: UInt64 = 0
     private var dashPublishGen: UInt64 = 0
@@ -270,12 +272,12 @@ final class DashboardStreamCoordinator {
         dashProc = ssh("\(pyCmd(on: primaryHost, env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees", on: primaryHost, mux: false, keepStdin: true,
                        onLine: { [weak self] l in self?.enqueueDashFrame(l, server: true, gen: gen) },
                        onExit: { [weak self] code in
-            guard let self else { return }
+            guard let self, self.serverStreamGen == gen else { return }
             self.closeStdin(self.dashProc)
             if code == 255, !isLocalHost(self.primaryHost) {
                 self.noServerBoard("Can’t reach \(hostDisplayName(self.primaryHost)) over ssh. Check that it’s on, and that ssh connects in a terminal without asking anything.")
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + retryAfter) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
                 guard let self, self.serverStreamGen == gen else { return }
                 self.streamDash()
             }
@@ -286,7 +288,7 @@ final class DashboardStreamCoordinator {
     private func closeStdin(_ p: Process?) { try? (p?.standardInput as? Pipe)?.fileHandleForWriting.close() }
 
     func ensureLocalDashIfNeeded() {
-        guard macSide, localDashProc == nil else { return }
+        guard hasMacSide, localDashProc == nil else { return }
         if !localScanned {
             localScanned = true
             scanThenCleanUpLocal()
@@ -295,16 +297,16 @@ final class DashboardStreamCoordinator {
     }
 
     func streamLocalDash() {
-        guard macSide else { return }
+        guard hasMacSide else { return }
         localFrameAt = Date()
         localStreamState.reset()
         localStreamGen &+= 1
         let gen = localStreamGen
         localDashProc = ssh("\(pyCmd(on: "local", env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees", on: "local", mux: false, keepStdin: true,
                             onLine: { [weak self] l in self?.enqueueDashFrame(l, server: false, gen: gen) }, onExit: { [weak self] _ in
-            guard let self else { return }
+            guard let self, self.localStreamGen == gen else { return }
             self.closeStdin(self.localDashProc)
-            if self.localStreamGen == gen { self.localDashProc = nil }
+            self.localDashProc = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
                 guard let self, self.localStreamGen == gen else { return }
                 self.ensureLocalDashIfNeeded()
@@ -313,13 +315,61 @@ final class DashboardStreamCoordinator {
     }
 
     /// A frame without what a startup file on the host printed before it on the same line (a title escape has no newline).
-    static func frameText(_ l: String) -> String? { l.range(of: "{\"").map { String(l[$0.lowerBound...]) } }
+    static func frameText(_ l: String) -> String? {
+        if l.hasPrefix("{") { return l }
+        return l.range(of: "{\"").map { String(l[$0.lowerBound...]) }
+    }
+
+    /// Replaces only unescaped unpaired UTF-16 surrogate escapes (`\ud800`–`\udfff`) with `\ufffd`,
+    /// preserving valid surrogate pairs (`\ud83d\ude80`) and escaped literal backslashes (`\\ud83d`).
+    private static func repairLoneSurrogates(_ s: String) -> String {
+        let bytes = Array(s.utf8), n = bytes.count
+        let rep = Array(#"\ufffd"#.utf8)
+        func hex(_ b: UInt8) -> UInt16? {
+            switch b {
+            case 48...57: return UInt16(b - 48)
+            case 65...70: return UInt16(b - 55)
+            case 97...102: return UInt16(b - 87)
+            default: return nil
+            }
+        }
+        func uEscape(at i: Int) -> UInt16? {
+            guard i + 5 < n, bytes[i] == 92, bytes[i + 1] == 117,
+                  let a = hex(bytes[i + 2]), let b = hex(bytes[i + 3]),
+                  let c = hex(bytes[i + 4]), let d = hex(bytes[i + 5]) else { return nil }
+            return (a << 12) | (b << 8) | (c << 4) | d
+        }
+        var out = [UInt8]()
+        out.reserveCapacity(n)
+        var i = 0
+        while i < n {
+            if bytes[i] == 92 {
+                if let u = uEscape(at: i), (0xD800...0xDFFF).contains(u) {
+                    if u <= 0xDBFF, let low = uEscape(at: i + 6), (0xDC00...0xDFFF).contains(low) {
+                        out.append(contentsOf: bytes[i..<(i + 12)])
+                        i += 12
+                    } else {
+                        out.append(contentsOf: rep)
+                        i += 6
+                    }
+                    continue
+                }
+                let end = min(i + 2, n)
+                out.append(contentsOf: bytes[i..<end])
+                i = end
+                continue
+            }
+            out.append(bytes[i])
+            i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
 
     /// Python writes half an emoji (`\ud83d`) as it is and JSONSerialization refuses the whole line: a frame that doesn't
-    /// parse is read once more with its surrogate escapes replaced.
+    /// parse is read once more with only its unpaired surrogate escapes replaced.
     static func frameObject(_ l: String) -> [String: Any]? {
-        let parse = { (s: String) in s.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
-        return parse(l) ?? parse(l.replacingOccurrences(of: #"\\u[dD][89a-fA-F][0-9a-fA-F]{2}"#, with: #"\\ufffd"#, options: .regularExpression))
+        let parse = { (s: String) in try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] }
+        return parse(l) ?? parse(repairLoneSurrogates(l))
     }
 
     private func enqueueDashFrame(_ l: String, server: Bool, gen: UInt64) {
@@ -358,13 +408,23 @@ final class DashboardStreamCoordinator {
             if server {
                 guard now.timeIntervalSince(lastServerResyncAt) > 5 else { return }
                 lastServerResyncAt = now
-                serverStreamState.reset()  // same generation: its exit handler starts the next one
-                if let p = dashProc, p.isRunning { p.terminate() } else { pushTrees(server: true, local: false) }
+                if let p = dashProc, p.isRunning {
+                    closeStdin(p); p.terminate()
+                    streamDash()
+                } else {
+                    serverStreamState.reset()
+                    pushTrees(server: true, local: false)
+                }
             } else {
                 guard now.timeIntervalSince(lastLocalResyncAt) > 5 else { return }
                 lastLocalResyncAt = now
-                localStreamState.reset()
-                if let p = localDashProc, p.isRunning { p.terminate() } else { pushTrees(server: false, local: true) }
+                if let p = localDashProc, p.isRunning {
+                    closeStdin(p); p.terminate()
+                    streamLocalDash()
+                } else {
+                    localStreamState.reset()
+                    pushTrees(server: false, local: true)
+                }
             }
         case let .update(snap, basement, _, basementChanged, fresh, paneEvents):
             noteFrame(server: server, listingFresh: fresh && !basementChanged, listedAt: obj["listedAt"])
@@ -1064,6 +1124,7 @@ final class DashboardStreamCoordinator {
     func stopAll() {
         serverStreamGen &+= 1
         localStreamGen &+= 1
+        closeStdin(dashProc); closeStdin(localDashProc)
         for p in [dashProc, localDashProc, treesProc, localTreesProc] where p?.isRunning == true { p?.terminate() }
         dashProc = nil; localDashProc = nil; treesProc = nil; localTreesProc = nil
     }

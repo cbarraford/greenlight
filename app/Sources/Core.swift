@@ -2276,15 +2276,16 @@ final class Core: ObservableObject {
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     /// `exec`: bash would keep tail as a child, and ending the shell (a quit) left it running until the next line.
     /// Fewer lines there than were seen: another file (the host was rebuilt), read from its start.
-    func tailOutbox(on h: String = host) {
-        let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
-        let p = executor.stream("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); t=$(wc -l < \"$f\" | tr -d ' '); [ $n -le $t ] || n=0; echo \"#start $n $t\"; exec tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
+    func tailOutbox(on h: String = host, home: String? = nil) {
+        let n = seen(h), main = sameHost(h, host)
+        let dir = home ?? hostPaths(for: h).home
+        let p = executor.stream("f=\(shellPath(dir))/outbox.jsonl; touch \"$f\"; t=$(wc -l < \"$f\" | tr -d ' '); n=\(n < 0 ? "$t" : "\(n)"); [ $n -le $t ] || n=0; echo \"#start $n $t\"; exec tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
             on: h, mux: false,
             onLine: { [weak self] l in self?.ping(l, from: h) },
             onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
                 self?.outboxExited(h)
                 if main { self?.serverConnected = false; self?.syncConnected() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h, home: home) }
             })
         if main { outboxProc = p } else { localOutboxProc = p }
     }
