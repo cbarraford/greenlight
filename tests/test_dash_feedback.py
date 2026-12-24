@@ -1,4 +1,5 @@
 """The Diff's review notes (dash.py feedback) and the page's Hold toggle (dash.py tree_hold): python3 tests/test_dash_feedback.py."""
+import json
 import os
 import sys
 import tempfile
@@ -142,6 +143,26 @@ with tempfile.TemporaryDirectory() as d:
     assert branch["comparison"] != dash.tree_diff(d, "head")["comparison"]
     g("update-ref", "refs/remotes/origin/main", "HEAD")
     assert dash.review_feedback(d, NOTES, branch["comparison"])["stale"]
+    # a stacked MR is compared with the branch it targets, not with main plus everything its parent changed
+    with open(os.path.join(d, "parent.txt"), "w") as fh:
+        fh.write("parent\n")
+    g("add", "parent.txt")
+    g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "parent")
+    g("update-ref", "refs/remotes/origin/feat/parent", "HEAD")
+    with open(os.path.join(d, "child.txt"), "w") as fh:
+        fh.write("child\n")
+    g("add", "child.txt")
+    g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "child")
+    names = lambda o: (o["base"], [f for f, _, _ in o["files"]])  # noqa: E731
+    assert names(dash.tree_diff(d, "branch")) == ("main", ["child.txt", "parent.txt"])
+    last = dash.greenlight.STATE / "last.json"
+    row = {"id": "w1", "name": "child", "path": d, "project": "acme/app", "mr": {"iid": 2, "target_branch": "feat/parent"}}
+    last.write_text(json.dumps({"rows": [row]}))
+    assert names(dash.tree_diff(d, "branch")) == ("feat/parent", ["child.txt"])
+    row["mr"]["target_branch"] = "gone"  # merged and deleted, or never fetched
+    last.write_text(json.dumps({"rows": [row]}))
+    assert names(dash.tree_diff(d, "branch")) == ("main", ["child.txt", "parent.txt"])
+    last.unlink()
     head = dash.tree_diff(d, "head")
     g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "--allow-empty", "-qm", "move")
     assert dash.review_feedback(d, NOTES, head["comparison"])["stale"]

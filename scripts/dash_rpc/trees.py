@@ -710,9 +710,19 @@ def tree(path: str, every: bool = False) -> Any:
     raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
-def _tree_info_shortstat(git_fn: Any) -> str:
-    base = git_fn("merge-base", "HEAD", "origin/HEAD").stdout.strip() or "HEAD"
-    return git_fn("diff", "--shortstat", base).stdout
+def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
+    """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
+    remote's default branch. ("", "") when there's no such ref here."""
+    mr = _scanned_row_for(path=path).get("mr") or {}
+    target = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else []
+    for ref in (*target, "origin/HEAD", "origin/main", "origin/master", "origin/develop"):
+        if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
+            return base, ref
+    return "", ""
+
+
+def _tree_info_shortstat(path: str, git_fn: Any) -> str:
+    return git_fn("diff", "--shortstat", _branch_base(path, git_fn)[0] or "HEAD").stdout
 
 
 def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
@@ -733,7 +743,7 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
         f_st = pool.submit(git, "status", "--porcelain", "--untracked-files=normal")
         f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
         f_ahead = pool.submit(lambda: git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines())
-        f_sh = pool.submit(_tree_info_shortstat, git)
+        f_sh = pool.submit(_tree_info_shortstat, path, git)
         f_ports = pool.submit(contextvars.copy_context().run, _safe_ports)
         f_out = pool.submit(contextvars.copy_context().run, out_fn, path)
         f_cmd = pool.submit(lambda: (cfg_fn(main_fn(path)) or {}).get("teardown"))
@@ -1345,12 +1355,10 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
     git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=30)
     base, label = "HEAD", "HEAD"
     if mode == "branch":
-        for r in ("origin/HEAD", "origin/main", "origin/master", "origin/develop"):
-            if b := git("merge-base", "HEAD", r).stdout.strip():
-                base, label = b, git("rev-parse", "--abbrev-ref", r).stdout.strip().removeprefix("origin/") or r
-                break
-        else:
+        base, ref = _branch_base(path, git)
+        if not base:
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
+        label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix("origin/") or ref
     num = git("diff", "--numstat", base)
     if num.returncode:
         return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
