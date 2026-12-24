@@ -23,22 +23,17 @@ struct Loft: View {
         }
         .background(Color.canvas)
         .refreshable { await store.refresh() }
-        .toolbar {
-            if !store.hosts.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { path.append(.hosts) } label: { Image(ds: "server", size: 20).foregroundStyle(Color.ink) }
-                        .accessibilityLabel("Hosts")
-                }
-            }
-        }
         .toolbarTitleDisplayMode(.inline)
     }
 
     @ViewBuilder private var content: some View {
         let asked = store.asked
-        Text(title(asked.count)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
-            .accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
-            .padding(.bottom, DS.Space.s4)
+        HStack(alignment: .top, spacing: DS.Space.s8) {
+            heading(asked.count).frame(maxWidth: .infinity, alignment: .leading)
+            Button { path.append(.hosts) } label: { Image(ds: "server", size: 20).foregroundStyle(Color.ink).frame(width: 44, height: 44).contentShape(.rect) }
+                .buttonStyle(.plain).accessibilityLabel("Hosts").padding(.trailing, -DS.Space.s12).padding(.top, -DS.Space.s8)
+        }
+        .padding(.bottom, DS.Space.s4)
         if let done = store.done { Done(notice: done) }
         ForEach(store.hosts) { h in
             if let t = h.trouble { TroubleRow(host: h, trouble: t, pair: pair) }
@@ -47,12 +42,33 @@ struct Loft: View {
             ForEach(0..<2, id: \.self) { _ in Skeleton() }
         }
         ForEach(asked) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
+        Goals()
+    }
+
+    private func heading(_ n: Int) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s2) {
+            Text(title(n)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
+                .accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
+            if let driving { Text(driving).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
+        }
+    }
+
+    private var driving: String? {
+        let goals = store.goals, n = goals.count { $0.driven > 0 }
+        guard n > 0 else { return nil }
+        let zones = Set(store.hosts.compactMap { $0.loft?.confidence })
+        let zone = zones.count == 1 ? zones.first.map { ", " + ($0 == "yolo" ? "YOLO" : $0.capitalized) } ?? "" : ""  // set on the Mac
+        return (n == goals.count ? "Chief is driving \(n == 1 ? "your goal" : "all \(n) goals")" : "Chief is driving \(n) of \(goals.count) goals") + zone
     }
 
     private func title(_ n: Int) -> String {
         if n > 0 { return Question.count(n) }
         if store.loading { return "Checking your hosts" }
-        return store.hosts.contains { $0.trouble != nil } ? "No questions that it knows of" : "Nothing needs you"
+        if store.hosts.contains(where: { $0.trouble != nil }) { return "No questions that it knows of" }
+        let move = store.goals.count { $0.kind == .move }, off = store.goals.count { $0.kind == .off }
+        if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
+        if off > 0 { return off == 1 ? "One goal off track" : "\(off) goals off track" }
+        return "Nothing needs you"
     }
 }
 
@@ -177,6 +193,7 @@ struct QuestionCard: View {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             About(asked: asked)
             Text(q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink).lineLimit(textSize.isAccessibilitySize ? nil : 6)
+            if let s = q.suggest, open.contains(where: { $0.label == s.choice }) { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
             if let note = store.notes[asked.id] { Note(words: note) }
             if open.isEmpty {
                 Text(q.options.first?.held ?? "This one is answered on your Mac.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
@@ -227,7 +244,7 @@ struct About: View {
         .accessibilityElement(children: .combine)
     }
     private var words: String {
-        store.hosts.count > 1 ? "\(asked.q.headline), on \(asked.host.name)" : asked.q.headline
+        store.hosts.count > 1 ? "\(store.headline(asked)), on \(asked.host.name)" : store.headline(asked)
     }
 }
 

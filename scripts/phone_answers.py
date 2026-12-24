@@ -85,10 +85,12 @@ def view(rec: dict[str, Any]) -> dict[str, Any]:
     """One question as the phone shows it."""
     acts = rec.get("acts") or []
     labels = rec.get("shown") or rec.get("options") or []
+    guess: dict[str, Any] = rec.get("proposal") or {}  # Chief's own, from autonomy.py; only its tier 2 is sure enough to suggest
     return {
         "id": rec["id"], "seen": seen(rec), "kind": rec.get("kind"), "question": rec["question"], "asked": rec["ts"],
         "workspace": rec.get("workspace"), "worktree_id": rec.get("worktree_id"), "goal": rec.get("goal"), "step": rec.get("step"), "mr": rec.get("mr"),
         "options": [{"label": label, "does": acts[i].get("does") or "" if i < len(acts) else "", "held": held(rec, label)} for i, label in enumerate(labels)],
+        "suggest": {k: guess.get(k) for k in ("choice", "agree", "count")} if guess.get("tier") == 2 and guess.get("choice") in labels else None,
         "typed_held": held(rec, None),  # why it can't be answered in your own words, or null
     }
 

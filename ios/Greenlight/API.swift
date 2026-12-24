@@ -19,6 +19,16 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
     let asked: Double
     let workspace: String?, goal: String?
     let options: [Option]
+    var suggest: Suggestion?
+
+    /// What Chief would pick, and how often you picked the same: `agree` of the last `count` like it.
+    struct Suggestion: Codable, Hashable, Sendable {
+        let choice: String, agree: Int?, count: Int?
+        var words: String {
+            let past = agree.flatMap { a in count.map { n in n > 0 ? " You chose this \(a) of \(n) times." : "" } } ?? ""
+            return "Chief suggests “\(choice)”.\(past)"
+        }
+    }
 
     var askedAt: Date { Date(timeIntervalSince1970: asked) }
     var about: String? { [goal, workspace].compactMap { $0 }.first { !$0.isEmpty } }
@@ -28,6 +38,35 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
         let words = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
         return (n < words.count ? words[n] : "\(n)") + (n == 1 ? " answer needed" : " answers needed")
     }
+}
+
+/// One host's goals, what shipped and what Chief decided there (scripts/phone_loft.py).
+struct LoftPage: Codable, Hashable, Sendable {
+    struct Shipped: Codable, Identifiable, Hashable, Sendable { let id: String, title: String, at: Double }
+    struct Decided: Codable, Identifiable, Hashable, Sendable {
+        let what: String, why: String, goal: String, workspace: String, at: Double
+        var id: Self { self }
+    }
+    let goals: [Goal], shipped: [Shipped], decided: [Decided], confidence: String
+}
+
+struct Goal: Codable, Identifiable, Hashable, Sendable {
+    /// Most urgent first. A word this app doesn't know yet counts as quiet.
+    enum Kind: String, Codable, CaseIterable, Sendable {
+        case needs, off, move, track, quiet
+        init(from d: any Decoder) throws { self = Kind(rawValue: try d.singleValueContainer().decode(String.self)) ?? .quiet }
+        var rank: Int { Kind.allCases.firstIndex(of: self) ?? 0 }
+    }
+    struct Progress: Codable, Hashable, Sendable { let done: Int, of: Int, unit: String }
+    let id: String, title: String
+    let kind: Kind
+    let say: String
+    let progress: Progress
+    let driven: Int, live: Int  // workspaces Chief drives, of those still going
+    let moved: Double
+    let asks: [String]          // Question.id
+
+    var detail: String { progress.of > 1 ? "\(say). \(progress.done) of \(progress.of) \(progress.unit) done" : say }
 }
 
 /// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.
@@ -154,10 +193,16 @@ enum API {
     /// The host's open questions, or nil when they're the ones `etag` came with.
     static func questions(_ h: Host, etag: String?) async throws(Trouble) -> (questions: [Question], etag: String?)? {
         struct Page: Decodable { let questions: [Question] }
-        let (code, data, tag) = try await call("GET", h.url.appending(path: "v1/questions"), token: h.token, etag: etag)
+        return try await page(Page.self, h, "v1/questions", etag).map { ($0.0.questions, $0.1) }
+    }
+
+    static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }
+
+    private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?) async throws(Trouble) -> (T, etag: String?)? {
+        let (code, data, tag) = try await call("GET", h.url.appending(path: path), token: h.token, etag: etag)
         if code == 304 { return nil }
         guard code == 200 else { throw fault(code, data) }
-        return (try decode(Page.self, data).questions, tag)
+        return (try decode(T.self, data), tag)
     }
 
     /// Safe to send again: the same answer from this phone is recorded once.

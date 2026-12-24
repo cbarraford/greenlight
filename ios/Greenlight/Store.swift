@@ -9,6 +9,9 @@ import Observation
         var etag: String?
         var updated: Date?      // when the questions were last known to be right
         var trouble: Trouble?
+        var loft: LoftPage?
+        var loftEtag: String?
+        var loftFailed = false  // the host answers, but not with its goals
         var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
@@ -81,6 +84,32 @@ import Observation
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
     func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix(Asked.id($0.host, "")) } }
 
+    // ---- the Loft, across hosts
+
+    var loadingGoals: Bool { hosts.contains { $0.loft == nil && !$0.loftFailed && $0.trouble == nil } }
+
+    /// One goal per id. The same PR open on two hosts is one goal: the copy Chief drives, else the more urgent.
+    var goals: [Goal] {
+        var best: [String: Goal] = [:]
+        for g in hosts.flatMap({ $0.loft?.goals ?? [] }) {
+            if let b = best[g.id], (b.driven > 0 ? 0 : 1, b.kind.rank) <= (g.driven > 0 ? 0 : 1, g.kind.rank) { continue }
+            best[g.id] = g
+        }
+        return best.values.sorted { ($0.kind.rank, -$0.moved, $0.id) < ($1.kind.rank, -$1.moved, $1.id) }
+    }
+
+    var shipped: [LoftPage.Shipped] {
+        var seen: Set<String> = []
+        return hosts.flatMap { $0.loft?.shipped ?? [] }.sorted { $0.at > $1.at }.filter { seen.insert($0.id).inserted }
+    }
+
+    var decided: [LoftPage.Decided] { hosts.flatMap { $0.loft?.decided ?? [] }.sorted { $0.at > $1.at } }
+
+    /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
+    func headline(_ a: Asked) -> String {
+        hosts.first { $0.id == a.host.id }?.loft?.goals.first { $0.asks.contains(a.q.id) }.map { "Holds up \($0.title)" } ?? a.q.headline
+    }
+
     // ---- hosts
 
     func pair(_ link: PairLink, phone: String) async throws(Trouble) {
@@ -105,7 +134,7 @@ import Observation
                 hostNotices[host.id] = "\(old.name) still lists an older pairing for this iPhone. Check it with phone_api.py devices."
             }
         }
-        await refreshHost(host.id, expecting: host)
+        await refresh(host.id, expecting: host)
     }
 
     /// Takes the host off this phone, recording a per-host notice if saving or remote revocation failed.
@@ -142,7 +171,27 @@ import Observation
     func refresh() async {
         if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
         await withTaskGroup { group in
-            for id in hosts.map(\.id) { group.addTask { _ = await self.refreshHost(id) } }
+            for id in hosts.map(\.id) { group.addTask { await self.refresh(id) } }
+        }
+    }
+
+    private func refresh(_ id: URL, expecting host: Host? = nil) async {
+        async let goals: Void = refreshLoft(id)
+        await refreshHost(id, expecting: host)
+        await goals
+    }
+
+    private func refreshLoft(_ id: URL) async {
+        guard let was = hosts.first(where: { $0.id == id }) else { return }
+        let got: Result<(LoftPage, etag: String?)?, Trouble>
+        do throws(Trouble) { got = .success(try await API.loft(was.host, etag: was.loftEtag)) } catch { got = .failure(error) }
+        guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }) else { return }
+        switch got {
+        case .success(let new):
+            if let new { (hosts[i].loft, hosts[i].loftEtag) = (new.0, new.etag) }
+            hosts[i].loftFailed = false
+        case .failure(.unpaired): markUnpaired(was.host)
+        case .failure: hosts[i].loftFailed = true
         }
     }
 
@@ -246,6 +295,7 @@ import Observation
             hosts[i].trouble = .unpaired
             hosts[i].questions = []
             hosts[i].etag = nil
+            (hosts[i].loft, hosts[i].loftEtag) = (nil, nil)
             hosts[i].round += 1
         }
         pruneQuestionState()

@@ -54,7 +54,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         app.launch()
     }
 
-    private var normal: [String: [String: CGFloat]] = [:]  // each screen's words, and how tall they stand at the usual size
+    private var normal: [String: [String: CGSize]] = [:]  // each screen's words, and their size at the usual text size
     /// Dark, light, and an accessibility text size: what every screen is looked at in.
     static let looks = [("dark", ["-look", "dark"]), ("light", ["-look", "light"]), ("large", ["-look", "dark", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])]
 
@@ -106,7 +106,8 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     }
 
     /// What Apple's accessibility audit finds on this screen, all of it. `known`: what a new screen's own test says is right as it is, and why.
-    func audit(_ screen: String, _ look: String, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
+    /// `wide`: one line may grow in width alone, as in a button with a fixed height, and a navigation bar's title keeps its size.
+    func audit(_ screen: String, _ look: String, wide: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
         var found: [String] = []
         try app.performAccessibilityAudit(for: [.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
             let e = issue.element
@@ -120,14 +121,38 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             return true
         }
         // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
-        let heights = texts(try app.snapshot())
-        if look == "large" { found += heights.filter { $0.value < (normal[screen]?[$0.key] ?? 0) * 1.3 }.map { "\(screen): doesn't grow with the text size [\($0.key)]" } }
-        if look == "dark" { normal[screen] = heights }
+        let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
+        if look == "large" {
+            found += sizes.filter { let was = normal[screen]?[$0.key] ?? .zero; return $0.value.height < was.height * 1.3 && !(wide && $0.value.width >= was.width * 1.3) }
+                .map { "\(screen): doesn't grow with the text size [\($0.key)]" }
+        }
+        if look == "dark" { normal[screen] = sizes }
         return found
     }
 
-    private func texts(_ e: XCUIElementSnapshot) -> [String: CGFloat] {
-        e.children.map(texts).reduce(e.elementType == .staticText ? [e.label: e.frame.height] : [:]) { $0.merging($1) { a, _ in a } }
+    private func texts(_ e: XCUIElementSnapshot) -> [String: CGSize] {
+        e.children.map(texts).reduce(e.elementType == .staticText ? [e.label: e.frame.size] : [:]) { $0.merging($1) { a, _ in a } }
+    }
+
+    /// For the screens that scroll under the tab bar. Apple's audit takes the bar's colours for the words', so what it says about
+    /// contrast is measured again in the picture; words that are wholly under a bar are looked at once they're scrolled into view.
+    func readable() -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let shot = app.screenshot().image
+        return { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(shot, $0.frame) >= 4.5 } ?? false }
+    }
+
+    /// The contrast between the commonest colour in this part of the picture and the one furthest from it, as WCAG counts it.
+    private func contrast(_ shot: UIImage, _ part: CGRect) -> Double {
+        let r = part.applying(.init(scaleX: shot.scale, y: shot.scale)).integral
+        guard let cut = shot.cgImage?.cropping(to: r) else { return 0 }
+        var px = [UInt8](repeating: 0, count: cut.width * cut.height * 4)
+        guard let c = CGContext(data: &px, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return 0 }
+        c.draw(cut, in: CGRect(x: 0, y: 0, width: cut.width, height: cut.height))
+        func linear(_ v: UInt8) -> Double { let s = Double(v) / 255; return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4) }
+        let light = stride(from: 0, to: px.count, by: 4).map { 0.2126 * linear(px[$0]) + 0.7152 * linear(px[$0 + 1]) + 0.0722 * linear(px[$0 + 2]) }
+        guard let back = Dictionary(grouping: light, by: { ($0 * 500).rounded() }).max(by: { $0.value.count < $1.value.count })?.value.first else { return 0 }
+        let ratios = light.map { (max($0, back) + 0.05) / (min($0, back) + 0.05) }.sorted()
+        return ratios[ratios.count * 99 / 100]  // not the last few: one stray pixel isn't a letter
     }
 
     /// Asks the host, or anything else that takes a moment, until it's so.

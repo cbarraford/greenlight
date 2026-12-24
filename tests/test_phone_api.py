@@ -572,3 +572,20 @@ def test_away_hours_and_push_tokens_through_the_server(srv, home):
     assert call(srv, "POST", "/v1/device/push", push, token).code == 200
     assert call(srv, "POST", "/v1/device/push", push | {"token": "no"}, token).code == 400
     assert json.loads((home / "phone.json").read_text())["devices"][0]["push"] == push | {"told": []}
+
+
+def test_the_loft_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch):
+    monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
+    monkeypatch.setattr(phone_api.phone_loft, "snapshot", lambda: {"pucks": [], "scanned": 5})
+    assert call(srv, "GET", "/v1/loft").code == 401
+    token = paired(srv)
+    r = call(srv, "GET", "/v1/loft", token=token)
+    assert r.code == 200 and r.doc["goals"] == [] and r.doc["scanned"] == 5
+    assert call(srv, "GET", "/v1/loft", token=token, headers={"If-None-Match": r.etag}).code == 304
+
+
+def test_only_a_fairly_sure_guess_of_chiefs_is_a_suggestion(home):
+    rec = ask()
+    for proposal, shown in (({"choice": "Retry it", "tier": 2, "agree": 8, "count": 9}, {"choice": "Retry it", "agree": 8, "count": 9}),
+                            ({"choice": "Retry it", "tier": 3}, None), ({"choice": "Not an option", "tier": 2}, None), (None, None)):
+        assert phone_answers.view(rec | {"proposal": proposal})["suggest"] == shown
