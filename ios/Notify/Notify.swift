@@ -12,7 +12,7 @@ final class Notify: UNNotificationServiceExtension {
         (self.show, content) = (show, c)
         nonisolated(unsafe) let me = self
         work = Task {
-            await Alerts.fill(c, hosts: (try? Vault().load().get()) ?? [])
+            await Alerts.fill(c, hosts: try? Vault().load().get())
             WidgetCenter.shared.reloadAllTimelines()
             me.finish()
         }

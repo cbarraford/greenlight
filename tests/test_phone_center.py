@@ -66,6 +66,13 @@ def test_the_board_says_what_a_hex_needs_and_never_a_path(agent):
     assert "/w/cache" not in json.dumps([row, phone_center.workspace(WS)])
 
 
+def test_a_workspace_names_the_questions_about_it(agent, monkeypatch):
+    qs = [{"id": "mine", "workspace": "cache", "repo": "acme/shop"}, {"id": "a-namesakes", "workspace": "cache", "repo": "acme/blog"},
+          {"id": "both", "workspaces": [{"workspace": "other"}, {"workspace": "cache"}]}, {"id": "nobodys"}]
+    monkeypatch.setattr(phone_loft, "questions", lambda: qs)
+    assert phone_center.workspace(WS)["asks"] == ["mine", "both"]
+
+
 @pytest.mark.parametrize(("puck", "state"), [
     ({"state": "queued", "agent": {"state": "none"}, "mr": {"pipeline": "running"}}, "ci"), ({"state": "queued", "agent": {"state": "working"}, "mr": {"pipeline": "running"}}, "queued"),
     ({"state": "quiet", "agent": {"state": "waiting"}}, "needs"), ({"state": "done", "agent": {"state": "working"}}, "working"), ({"state": "crashed", "agent": {}}, "crashed")])

@@ -5,9 +5,11 @@ struct Answer: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     let id: String
+    @Binding var path: [Screen]
     @State private var chosen: String?
     @State private var visible = false
     @State private var words = ""
+    @State private var typedFor: String?  // the question's `seen` when you started typing
 
     var body: some View {
         let asked = store.asked.first { $0.id == id }
@@ -25,6 +27,17 @@ struct Answer: View {
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
+        .navigationTitle(place.map { "\($0 + 1) of \(store.asked.count)" } ?? "")
+        .toolbar {
+            if let place {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Later") {
+                        let rest = store.asked.dropFirst(place + 1)
+                        if let next = rest.first, !path.isEmpty { path[path.count - 1] = .answer(next.id) } else { dismiss() }
+                    }
+                }
+            }
+        }
         .onAppear { visible = true }
         .onDisappear { visible = false }
         .onChange(of: asked?.q.seen) { was, now in
@@ -34,6 +47,12 @@ struct Answer: View {
             if now { chosen = nil }
         }
     }
+
+    /// Where it stands among the open questions, when there's more than one.
+    private var place: Int? { store.asked.count > 1 ? store.asked.firstIndex { $0.id == id } : nil }
+
+    /// Your words are for what it asked before.
+    private func moved(_ a: Store.Asked) -> Bool { !words.isEmpty && typedFor != nil && typedFor != a.q.seen }
 
     /// Opened from a notification before its host has answered.
     private func unknown(_ h: Store.HostState) -> some View {
@@ -71,7 +90,10 @@ struct Answer: View {
                     Button("Try again") { Task { await store.refresh() } }.buttonStyle(.ds(.secondary))
                 }
                 ForEach(a.q.options, id: \.self) { o in choice(o, disabled: busy || stale) }
-                if a.q.typed_held == nil { own.disabled(busy || stale) }
+                if a.q.typed_held == nil {
+                    own(a).disabled(busy || stale)
+                    if moved(a), !stale { Moved(words: "The question changed after you started typing.") { typedFor = a.q.seen } }
+                }
                 Button("Ask Chief about this…") { store.askChief(a.host.id, "About “\(a.q.question)”: ") }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
             }
             .padding(DS.Space.s16)
@@ -82,11 +104,14 @@ struct Answer: View {
         }
     }
 
-    private var own: some View {
+    private func own(_ a: Store.Asked) -> some View {
         WordsField(prompt: "Or answer in your own words", words: $words)
             .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
             .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
-            .onChange(of: words) { if !words.isEmpty { chosen = nil } }
+            .onChange(of: words) { was, now in
+                if !now.isEmpty { chosen = nil }
+                if now.isEmpty { typedFor = nil } else if was.isEmpty || typedFor == nil { typedFor = a.q.seen }
+            }
     }
 
     @ViewBuilder private func choice(_ o: Question.Option, disabled: Bool) -> some View {
@@ -130,9 +155,20 @@ struct Answer: View {
             }
         }
         .buttonStyle(.ds(.primary))
-        .disabled(text == nil || going != nil || stale)
+        .disabled(text == nil || going != nil || stale || chosen == nil && moved(a))
         .accessibilityIdentifier("send")
         .padding(DS.Space.s16)
         .background(Color.canvas)
+    }
+}
+
+/// Words typed for one question while it turned into another: they stay, and go only once you say they still fit.
+struct Moved: View {
+    let words: String, fits: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            Note(words: words)
+            Button("My words still fit", action: fits).buttonStyle(.ds(.secondary))
+        }
     }
 }

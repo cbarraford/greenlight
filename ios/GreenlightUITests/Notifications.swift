@@ -84,6 +84,27 @@ import XCTest
         XCTAssertFalse(app.buttons["send"].exists)
     }
 
+    func testChiefWaitingForYourOKOpensChief() throws {
+        try start()
+        app.tabBars.buttons["Chief"].tap()
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        see(field)
+        field.tap()
+        field.typeText("Please add a task, please wait")
+        app.buttons["Send"].tap()
+        see(app.buttons["Stop"])
+        app.tabBars.buttons["Loft"].tap()
+        XCUIDevice.shared.press(.home)
+        try host("go")
+        let n = notification("Chief needs your OK")
+        see(n, 30)
+        attach("push-chief")
+        n.tap()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        title("Chief")
+        see(app.buttons["Allow once"])
+    }
+
     // ----
 
     private func lock() {

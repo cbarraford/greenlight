@@ -69,7 +69,7 @@ targets:
   Notify:  # puts the question's words on a push
     type: app-extension
     platform: iOS
-    sources: [Notify, Greenlight/Alerts.swift, Greenlight/API.swift, Greenlight/Vault.swift]
+    sources: [Notify, Greenlight/Alerts.swift, Greenlight/API.swift, Greenlight/Glance.swift, Greenlight/Vault.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID).notify
@@ -95,6 +95,7 @@ targets:
       - Widget
       - Greenlight/API.swift
       - Greenlight/Face.swift
+      - Greenlight/Glance.swift
       - Greenlight/Icons.swift
       - Greenlight/Theme.swift
       - Greenlight/Vault.swift

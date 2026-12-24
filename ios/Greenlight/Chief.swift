@@ -17,7 +17,7 @@ struct Chief: View {
         .toolbarTitleDisplayMode(.inline)
         .onChange(of: store.draft, initial: true) {
             guard let d = store.draft else { return }
-            (chosen, words, store.draft) = (d.host.absoluteString, words.isEmpty ? d.text : words + "\n\n" + d.text, nil)
+            (chosen, words, store.draft) = (d.host.absoluteString, [words, d.text].filter { !$0.isEmpty }.joined(separator: "\n\n"), nil)
         }
     }
 
@@ -73,12 +73,12 @@ private struct Talk: View {
         }
         .task(id: Beat(phase: phase, beat: beat)) {
             guard phase == .active else { return }
-            if voice == nil { voice = try? await API.voice(host.host) }
             while !Task.isCancelled {
                 await refresh()
                 if running != nil { await follow() } else { try? await Task.sleep(for: store.every) }
             }
         }
+        .task(id: "\(phase) \(host.trouble == nil)") { if phase == .active, voice == nil { voice = try? await API.voice(host.host) } }
         .onChange(of: running == nil) { was, over in
             if !was, over, call == nil, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
         }
@@ -480,11 +480,12 @@ struct Composer: View {
     @Binding var words: String
     let note: String?, going: Bool
     var held = false
+    var wait = false  // the words stay and can be changed, but can't be sent yet
     var stop: (() -> Void)?
     let send: () -> Void
 
     var body: some View {
-        let ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !going && !held
+        let ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !going && !held && !wait
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             if let note { Note(words: note) }
             HStack(alignment: .bottom, spacing: 0) {

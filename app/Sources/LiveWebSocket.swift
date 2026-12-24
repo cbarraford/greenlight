@@ -303,8 +303,10 @@ final class LiveVoice {
         let tls = NWProtocolTLS.Options()
         for p in liveALPN { sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, p) }
         let e = endpoint ?? (api.host, 443, true)
+        let tcp = NWProtocolTCP.Options()  // a connection whose network went away says nothing by itself: ask, and it ends within about 25 s
+        (tcp.enableKeepalive, tcp.keepaliveIdle, tcp.keepaliveInterval, tcp.keepaliveCount) = (true, 10, 5, 3)
         genLock.lock(); liveGen += 1; let g = liveGen; genLock.unlock()
-        let s = Sock(NWConnection(host: .init(e.host), port: .init(rawValue: e.port)!, using: e.tls ? NWParameters(tls: tls) : .tcp), key, g, api)
+        let s = Sock(NWConnection(host: .init(e.host), port: .init(rawValue: e.port)!, using: NWParameters(tls: e.tls ? tls : nil, tcp: tcp)), key, g, api)
         // Queue the hello frame before starting the connection so a fast loopback 101 upgrade
         // can never run flush(s) before hello is enqueued (which would leave Gemini setup stuck).
         if let d = try? JSONSerialization.data(withJSONObject: api.hello(voice, preview, h)),

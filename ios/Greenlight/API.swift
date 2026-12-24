@@ -104,6 +104,7 @@ struct SpacePage: Codable, Hashable, Sendable {
     let ask: Ask?
     let agent: Agent
     let terminal: Bool
+    var asks: [String]?  // Question.id
     var link: URL? { URL(string: url).flatMap { $0.scheme == "https" ? $0 : nil } }
 }
 
@@ -111,7 +112,8 @@ struct SpacePage: Codable, Hashable, Sendable {
 struct Message: Encodable, Sendable {
     var id = UUID().uuidString
     let seen: String?, key: String?, text: String?
-    func same(_ o: Message) -> Bool { (seen, key, text) == (o.seen, o.key, o.text) }
+    /// A pressed choice belongs to its menu; words are the same words, though what's on the agent's screen has moved on since.
+    func same(_ o: Message) -> Bool { key == nil ? o.key == nil && text == o.text : (seen, key) == (o.seen, o.key) }
 }
 
 /// One of your messages to Chief and its reply (scripts/phone_chief.py). kind: "you", "answer" (to a question) or "allowed".
@@ -233,8 +235,15 @@ enum API {
             r.httpBody = try? JSONEncoder().encode(body)
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        guard let (data, reply) = try? await session.data(for: r), let http = reply as? HTTPURLResponse else { throw .unreachable }
+        var got = await load(r)
+        // a connection kept from before the phone moved networks is found dead on its next use; reading again is always safe
+        if case .failure(let e) = got, method == "GET", (e as? URLError)?.code == .networkConnectionLost, (try? await Task.sleep(for: .milliseconds(500))) != nil { got = await load(r) }
+        guard case .success(let (data, reply)) = got, let http = reply as? HTTPURLResponse else { throw .unreachable }
         return (http.statusCode, data, http.value(forHTTPHeaderField: "ETag"))
+    }
+
+    private static func load(_ r: URLRequest) async -> Result<(Data, URLResponse), any Error> {
+        do { return .success(try await session.data(for: r)) } catch { return .failure(error) }
     }
 
     private static func fault(_ code: Int, _ data: Data) -> Trouble {
@@ -258,9 +267,9 @@ enum API {
     }
 
     /// The host's open questions, or nil when they're the ones `etag` came with.
-    static func questions(_ h: Host, etag: String?) async throws(Trouble) -> (questions: [Question], etag: String?)? {
+    static func questions(_ h: Host, etag: String?, secs: TimeInterval = 10) async throws(Trouble) -> (questions: [Question], etag: String?)? {
         struct Page: Decodable { let questions: [Question] }
-        return try await page(Page.self, h, "v1/questions", etag).map { ($0.0.questions, $0.1) }
+        return try await page(Page.self, h, "v1/questions", etag, secs).map { ($0.0.questions, $0.1) }
     }
 
     static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }
@@ -306,8 +315,8 @@ enum API {
         return f.why ?? "Chief didn't take that."
     }
 
-    private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?) async throws(Trouble) -> (T, etag: String?)? {
-        let (code, data, tag) = try await call("GET", h.url.appending(path: path), token: h.token, etag: etag)
+    private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?, _ secs: TimeInterval = 10) async throws(Trouble) -> (T, etag: String?)? {
+        let (code, data, tag) = try await call("GET", h.url.appending(path: path), token: h.token, etag: etag, secs: secs)
         if code == 304 { return nil }
         guard code == 200 else { throw fault(code, data) }
         return (try decode(T.self, data), tag)
@@ -327,10 +336,11 @@ enum API {
         }
     }
 
-    /// Each host's open questions, asked all at once; nil for one that didn't answer.
-    static func questions(_ hosts: [Host]) async -> [(host: Host, questions: [Question]?)] {
+    /// Each host's open questions, asked all at once; nil for one that didn't answer. `first`: the host that matters here, by this
+    /// phone's id there. The others get 3 seconds, so one that's off doesn't hold it up.
+    static func questions(_ hosts: [Host], first: String? = nil) async -> [(host: Host, questions: [Question]?)] {
         await withTaskGroup(of: (Host, [Question]?).self) { group in
-            for h in hosts { group.addTask { (h, (try? await questions(h, etag: nil))?.questions) } }
+            for h in hosts { group.addTask { (h, (try? await questions(h, etag: nil, secs: first == nil || first == h.device ? 10 : 3))?.questions) } }
             return await group.reduce(into: []) { $0.append(($1.0, $1.1)) }
         }
     }

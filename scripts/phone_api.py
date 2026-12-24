@@ -75,9 +75,10 @@ STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200
 
 def _is_enabled() -> bool:
     """Raises while config.json is missing or half written: that isn't somebody turning it off."""
-    if not isinstance(json.loads(config_path().read_text()), dict):
+    whole = json.loads(config_path().read_text())  # read once: a second read could meet a half-written file and call it "off"
+    if not isinstance(whole, dict):
         raise ValueError("config.json isn't an object")
-    cfg = get_section("phone")
+    cfg = whole.get("phone")
     return isinstance(cfg, dict) and cfg.get("enabled") is True
 
 

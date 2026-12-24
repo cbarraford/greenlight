@@ -77,6 +77,7 @@ struct Draft: Equatable { let host: URL, text: String }
     private(set) var held: [Held] = [] { didSet { known.held = held } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them; nil until one has said
     private let vault: any HostVault
+    @ObservationIgnored private var refreshing: Set<URL> = []  // hosts `follow` waits for
     let known: Known
     let every: Duration  // between refreshes
 
@@ -152,6 +153,7 @@ struct Draft: Equatable { let host: URL, text: String }
     var decided: [Decided] { hosts.flatMap { h in (h.loft?.decided ?? []).map { Decided(host: h.id, what: $0) } }.sorted { $0.what.at > $1.what.at } }
 
     func askChief(_ host: URL, _ text: String) { (draft, floor) = (Draft(host: host, text: text), .chief) }
+    func lookAtChief(_ host: URL) { askChief(host, "") }
 
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
@@ -240,11 +242,27 @@ struct Draft: Equatable { let host: URL, text: String }
 
     /// Keeps the list current while the app is open.
     func follow() async {
-        defer { for i in hosts.indices { hosts[i].fresh = false } }  // it's in the background now, and time passes
-        while !Task.isCancelled {
-            await refresh()
-            try? await Task.sleep(for: every)
+        defer { rest() }  // it's in the background now, and time passes
+        refreshing = []
+        await withDiscardingTaskGroup { group in
+            while !Task.isCancelled {
+                if vaultError == .unavailable { reloadVault() }
+                for id in hosts.map(\.id) where refreshing.insert(id).inserted {  // one that takes long to say nothing holds up no other
+                    group.addTask { await self.refresh(id); await self.refreshed(id) }
+                }
+                try? await Task.sleep(for: every)
+            }
         }
+    }
+    private func refreshed(_ id: URL) { refreshing.remove(id) }
+
+    /// Nothing here counts as current until its host has been asked again.
+    func rest() { for i in hosts.indices { hosts[i].fresh = false } }
+
+    /// A push names a question this phone hasn't got from its host yet: it's on its way, not settled.
+    func doubt(_ host: URL, unlessKnown id: String) {
+        guard let i = hosts.firstIndex(where: { $0.id == host }), !hosts[i].questions.contains(where: { $0.id == id }) else { return }
+        hosts[i].fresh = false
     }
 
     func refresh() async {
