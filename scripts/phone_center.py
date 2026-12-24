@@ -29,7 +29,7 @@ MAC_ASK = phone_answers.MAC_ASK
 # The commands that do it, looked for in the prompt's whole block with the spaces out: a terminal wraps a command anywhere
 MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff|"
                      r"prreview(?:.{0,200}?--approve|.{0,40}?-a(?!c))|mrapprove|greenlight\.py(?:signoff|verify)|(?<!_)autonomy\.py(?:set|promote|demote)|"
-                     r"fullsend\.py(?:on|config)|ws_state\.pysteward|gitpush.{0,80}?(?:origin|upstream|[:+/])(?:main|master)(?!ten|tain)", re.I)
+                     r"fullsend\.py(?:on|config)|ws_state\.pysteward|git(?:-C.{1,200}?)?push.{0,80}?(?:origin|upstream|[:+/])(?:main|master)(?!ten|tain)", re.I)
 ON_MAC = phone_answers.ON_MAC
 COMMANDS = "Commands are typed on your Mac. Say what you want in words."
 

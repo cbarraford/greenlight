@@ -73,17 +73,21 @@ TURN_PATH = re.compile(r"/v1/chief/turns/([0-9a-f]{32})")
 STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409, "failed": 503}
 
 
-def _is_enabled() -> bool:
-    """Raises while config.json is missing or half written: that isn't somebody turning it off."""
+def _section() -> dict[str, Any]:
+    """config.json's "phone". Raises while the file is missing or half written: that isn't somebody turning it off."""
     whole = json.loads(config_path().read_text())  # read once: a second read could meet a half-written file and call it "off"
     if not isinstance(whole, dict):
         raise ValueError("config.json isn't an object")
     cfg = whole.get("phone")
-    return isinstance(cfg, dict) and cfg.get("enabled") is True
+    return cfg if isinstance(cfg, dict) else {}
 
 
-def settings() -> dict[str, Any]:
-    cfg = get_section("phone")
+def _is_enabled() -> bool:
+    return _section().get("enabled") is True
+
+
+def settings(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = get_section("phone") if cfg is None else cfg
     cfg = cfg if isinstance(cfg, dict) else {}
     port = cfg.get("port", PORT)
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
@@ -513,17 +517,14 @@ def _relay(srv: Server) -> None:
             pause = RELAY_RETRY
 
 
-def _config_reads() -> bool:
-    with contextlib.suppress(OSError, ValueError):
-        _is_enabled()
-        return True
-    return False
-
-
 def serve(service: bool = False) -> int:
-    while service and not _config_reads():  # stopping here would look like "turned off", and nothing would start it again
-        time.sleep(WATCH_SECS)
-    cfg = settings()
+    section = None
+    while service and section is None:  # stopping here would look like "turned off", and nothing would start it again
+        try:
+            section = _section()
+        except (OSError, ValueError):
+            time.sleep(WATCH_SECS)
+    cfg = settings(section)
     if not cfg["enabled"]:
         print('The phone server is off. Turn it on with `"phone": {"enabled": true}` in config.json.', file=sys.stderr)
         return 0 if service else 2

@@ -17,13 +17,21 @@ enum Alerts {
             id = (info["question"] ?? info["chief"]) as? String
             question = (info["ask"] as? String).flatMap { try? JSONDecoder().decode(Question.self, from: Data($0.utf8)) }
         }
+
+        /// Whether there's nothing left to do about it (`clear`).
+        func settled(open: [String: Set<String>], closed: Set<String>, paired: Set<String>, chief at: String?) -> Bool {
+            guard paired.contains(device) else { return true }
+            guard let id else { return open[device]?.isEmpty ?? false }
+            if chief { return at == device || closed.contains(id) }
+            return closed.contains(id) || !(open[device]?.contains(id) ?? true)
+        }
     }
 
     /// Fills in a push. Left as it came, "Something needs your answer", when its host can't be reached.
     static func fill(_ c: UNMutableNotificationContent, hosts: [Host]?) async {
         let about = About(c.userInfo), (glance, lists, whole) = await Glance.ask(hosts, first: about.device)
-        if whole, let n = glance.count { c.badge = n as NSNumber }
         guard let (host, found) = lists.first(where: { $0.host.device == about.device }), let open = found else { return }
+        if whole, let n = glance.count { c.badge = n as NSNumber }  // not without the host that sent this: what it said before is the count from before this
         if lists.count > 1 { c.subtitle = host.name }
         if about.chief { return }  // its words are already all there is to say
         guard let id = about.id else {
@@ -83,15 +91,9 @@ enum Alerts {
     }
 
     /// Takes down what's settled, or from a host no longer `paired`. `open`: the ids still open on each host that answered, by this phone's id there.
-    /// `chief`: you're looking at Chief, so what it waits for is on the screen.
-    static func clear(open: [String: Set<String>], closed: Set<String> = [], paired: Set<String>, chief: Bool = false) async {
-        func settled(_ r: UNNotificationRequest) -> Bool {
-            let a = About(r.content.userInfo)
-            guard paired.contains(a.device) else { return true }
-            guard let id = a.id else { return open[a.device]?.isEmpty ?? false }
-            if a.chief { return chief || closed.contains(id) }
-            return closed.contains(id) || !(open[a.device]?.contains(id) ?? true)
-        }
+    /// `chief`: the host whose Chief you're looking at, so what that one waits for is on the screen.
+    static func clear(open: [String: Set<String>], closed: Set<String> = [], paired: Set<String>, chief: String? = nil) async {
+        func settled(_ r: UNNotificationRequest) -> Bool { About(r.content.userInfo).settled(open: open, closed: closed, paired: paired, chief: chief) }
         center.removeDeliveredNotifications(withIdentifiers: await center.deliveredNotifications().map(\.request).filter(settled).map(\.identifier))
         center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter(settled).map(\.identifier))
     }

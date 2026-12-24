@@ -110,6 +110,8 @@ def test_two_phones_at_once_press_one_answer(agent, monkeypatch):
     command("gh pr merge 7 --squash"), command("gh -R acme/shop pr me") [:4] + ["   rge 7"] + command("x")[4:], command("python3 scripts/audit.py checked-merge github"),
     command("gh api -X PUT repos/acme/shop/pulls/7/merge"),
     command("gh pr review 7 --approve"), command("glab mr approve 7"), command("python3 scripts/greenlight.py signoff 7"), command("git push origin HEAD:main"),
+    command("gh pr review 7 -a"), command("git -C /w/cache push origin main"), command("python3 scripts/greenlight.py verify 7"), command("python3 scripts/ws_state.py steward x on"),
+    *(command(f"python3 scripts/autonomy.py {x} build") for x in ("set", "promote", "demote")), *(command(f"python3 scripts/fullsend.py {x} x") for x in ("on", "config")),
     [RULE, " Do you trust the files in this folder?", "", " /w/cache", "", " ❯ 1. Yes, proceed", "   2. No, exit", ""],
     [x.replace("Where should the menu be kept?", "Should I merge the PR now?") for x in PICK]])
 def test_a_merge_and_trust_stay_on_the_mac(agent, tail):
@@ -144,7 +146,7 @@ def test_words_never_press_enter_on_a_prompt_the_last_scan_missed(agent, tail):
 
 
 @pytest.mark.parametrize("text", ["!rm -rf build", "/clear", "merge it", "run gh pr merge 7", "sign off on it", "merge PR 5", "please merge", "ok, land it", "push it to main",
-                                  "squash and merge"])
+                                  "squash and merge", "land the changes"])
 def test_words_that_do_the_macs_part_arent_typed(agent, text):
     agent |= {"state": "done", "tail": ["❯ "]}
     assert say(None, text=text)["did"] == "held" and agent["typed"] == []
@@ -153,7 +155,13 @@ def test_words_that_do_the_macs_part_arent_typed(agent, text):
 @pytest.mark.parametrize(("said", "text", "did"), [
     ("Tests pass.\n\nSay go and I'll merge it.", "go", "held"), ("Want me to land it?", "yes", "held"), ("Reply yes to push to main.", "yes", "held"),
     ("I resolved the merge conflicts. Tests pass.", "now update the docs", "sent"), ("I can merge it later.\n\nWhat should the title be?", "Faster menu", "sent"),
-    ("The menu loads faster.", "merge main into the branch. Don't merge the PR", "sent")])
+    ("The menu loads faster.", "merge main into the branch. Don't merge the PR", "sent"),
+    ("Want me to ship it?\n\nAll 42 tests passed.", "yes", "held"), ("Next step: merge PR 7. Proceed?", "yes", "held"), ("It's ready. Should I approve it?", "yes", "held"),
+    ("I can land it now.", "ok", "held"), ("Tell me when to merge.", "now", "held"), ("I'm waiting for your approval.", "ok", "held"), ("Shall I add it to the merge queue?", "yes", "held"), ("The merge needs your ok.", "ok", "held"),
+    ("The merge needs a go-ahead.", "ok", "held"), ("The merge is waiting.", "ok", "held"),
+    ("Say go and I'll turn on extra usage.", "go", "held"), ("Reply yes and I won't stop. I'll allow all of them.", "yes", "held"),
+    ("Fixed the menu. Let me know if you hit more merge conflicts.", "now update the docs", "sent"), ("I can add an approval step to the form later.", "now update the docs", "sent"),
+    ("I'll always show the title now.", "make it bold", "sent")])
 def test_a_bare_yes_is_not_the_macs_yes(agent, monkeypatch, said, text, did):
     """A finished turn has no prompt on the screen, so what it said last is what the phone's words answer."""
     monkeypatch.setattr(phone_center, "last_said", lambda path: said)

@@ -76,6 +76,18 @@ import XCTest
         XCTAssertEqual(try read.count, 1, "only the last answer is read out")
     }
 
+    func testLiveChatIsOfferedOnceItsHostIsBack() throws {
+        launch()
+        try pair()
+        title("Nothing needs you")
+        try host("stop")
+        app.tabBars.buttons["Chief"].tap()
+        title("Chief")
+        XCTAssertFalse(app.buttons["Live Chat"].waitForExistence(timeout: 3))
+        try host("start")
+        see(app.buttons["Live Chat"])
+    }
+
     func testACallThatDropsSaysWhy() throws {
         try call()
         try state("Listening")

@@ -122,7 +122,7 @@ def blocking(rec: dict[str, Any]) -> bool:
 
 def payload(device: str, ids: list[str]) -> dict[str, Any]:
     """`host`: this phone's own id here, so it knows which of its hosts is asking. Never a word of the question."""
-    if ids[0].startswith(CHIEF) and len(ids) == 1:
+    if ids[0].startswith(CHIEF):
         return {"aps": {"alert": {"title": "Greenlight", "body": "Chief needs your OK to go on."}, "sound": "default", "mutable-content": 1, "thread-id": "chief"},
                 "host": device, "chief": ids[0]}
     body = "Something needs your answer." if len(ids) == 1 else f"{len(ids)} things need your answer."
@@ -157,9 +157,11 @@ def tick(devices: Any, now: float | None = None) -> None:
                 if closed:
                     send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed[-50:]}, "closed", now)
                     _note(devices, d, told := [i for i in told if i in still])
-                if new:
-                    send(cfg, d["push"], payload(d["id"], new), new[0] if len(new) == 1 else "several", now)
-                    _note(devices, d, told + new)
+                # Chief's is a push of its own: the phone finds the others' words among the questions, and would drop it
+                for ids in ([i for i in new if not i.startswith(CHIEF)], [i for i in new if i.startswith(CHIEF)]):
+                    if ids:
+                        send(cfg, d["push"], payload(d["id"], ids), ids[0] if len(ids) == 1 else "several", now)
+                        _note(devices, d, told := told + ids)
             except NotSent as e:
                 sp["did"] = "gone" if e.gone else "retry"
                 if e.gone:

@@ -85,7 +85,6 @@ struct Draft: Equatable { let host: URL, text: String }
     private(set) var held: [Held] = [] { didSet { known.held = held } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them; nil until one has said
     private let vault: any HostVault
-    @ObservationIgnored private var refreshing: Set<URL> = []  // hosts `follow` waits for
     let known: Known
     let every: Duration  // between refreshes
 
@@ -149,6 +148,9 @@ struct Draft: Equatable { let host: URL, text: String }
 
     func askChief(_ host: URL, _ text: String) { (draft, floor) = (Draft(host: host, text: text), .chief) }
     func lookAtChief(_ host: URL) { askChief(host, "") }
+
+    /// The host whose Chief the Chief tab shows: the one picked there, else the first.
+    func chiefHost(_ chosen: String?) -> HostState? { hosts.first { $0.id.absoluteString == chosen } ?? hosts.first }
 
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
@@ -241,18 +243,22 @@ struct Draft: Equatable { let host: URL, text: String }
     /// Keeps the list current while the app is open.
     func follow() async {
         defer { rest() }  // it's in the background now, and time passes
-        refreshing = []
+        let asking = Asking()
         await withDiscardingTaskGroup { group in
             while !Task.isCancelled {
                 if vaultError == .unavailable { reloadVault() }
-                for id in hosts.map(\.id) where refreshing.insert(id).inserted {  // one that takes long to say nothing holds up no other
-                    group.addTask { await self.refresh(id); await self.refreshed(id) }
+                for id in hosts.map(\.id) where asking.hosts.insert(id).inserted {  // one that takes long to say nothing holds up no other
+                    group.addTask { await self.refresh(id); await asking.over(id) }
                 }
                 try? await Task.sleep(for: every)
             }
         }
     }
-    private func refreshed(_ id: URL) { refreshing.remove(id) }
+    /// The hosts one `follow` waits for. Its own: one that ends late says nothing about the next one's.
+    @MainActor private final class Asking {
+        var hosts: Set<URL> = []
+        func over(_ id: URL) { hosts.remove(id) }
+    }
 
     /// Nothing here counts as current until its host has been asked again.
     func rest() { for i in hosts.indices { hosts[i].fresh = false } }

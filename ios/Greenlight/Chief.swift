@@ -5,11 +5,12 @@ import SwiftUI
 struct Chief: View {
     @Environment(Store.self) private var store
     let pair: () -> Void
-    @AppStorage("chief-host") private var chosen = ""
+    static let chosenKey = "chief-host"
+    @AppStorage(chosenKey) private var chosen = ""
     @State private var words = ""
 
     var body: some View {
-        let host = store.hosts.first { $0.id.absoluteString == chosen } ?? store.hosts.first
+        let host = store.chiefHost(chosen)
         Group {
             if let host { Talk(host: host, words: $words, chosen: $chosen, pair: pair).id(host.id) } else { none }
         }

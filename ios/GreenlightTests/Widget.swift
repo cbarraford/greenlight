@@ -68,6 +68,17 @@ import WidgetKit
         #expect((chief.device, chief.id, chief.chief) == ("a", "chief:d:1", true))
     }
 
+    /// Looking at one host's Chief takes down what that one waits for, and no other's.
+    @Test func chiefsNotificationGoesOnlyWhenItsOwnChiefIsOnScreen() {
+        let a = Alerts.About(["host": "a", "chief": "chief:1"]), q = Alerts.About(["host": "a", "question": "q"])
+        func gone(_ n: Alerts.About, closed: Set<String> = [], paired: Set<String> = ["a", "b"], at: String? = nil) -> Bool {
+            n.settled(open: ["a": ["q"], "b": []], closed: closed, paired: paired, chief: at)
+        }
+        #expect(gone(a, at: "a") && gone(a, closed: ["chief:1"]) && gone(a, paired: ["b"]))
+        #expect(!gone(a) && !gone(a, at: "b"))
+        #expect(!gone(q, at: "a") && gone(q, closed: ["q"]))
+    }
+
     /// Before the first unlock the Keychain can't be read. That isn't having no hosts: what was known stands, with its date.
     @Test func aLockedKeychainForgetsNothing() async throws {
         let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -75,7 +86,8 @@ import WidgetKit
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         try JSONEncoder().encode(Glance.look([(try host("a"), [try question("Export", asked: 10)])], was: [:], at: t0).known).write(to: file)
         let locked = await Glance.ask(nil, file: file)
-        #expect((locked.glance.words, locked.glance.detail, locked.glance.asOf) == ("1 answer needed", "Export is waiting", t0))
+        #expect((locked.glance.words, locked.glance.about, locked.glance.asOf) == ("1 answer needed", "Export", t0))
+        #expect(locked.glance.detail?.hasPrefix("As of ") == true)
         #expect(!locked.whole, "no badge from a count nobody gave")
         #expect(!(await Glance.ask([], file: file)).whole)
     }

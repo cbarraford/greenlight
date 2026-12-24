@@ -160,6 +160,24 @@ def test_chief_waiting_for_your_ok_is_pushed_once_and_taken_down(host, monkeypat
     assert last["closed"] == ["chief:m1"]
 
 
+def test_chief_waiting_and_a_question_due_together_are_two_pushes(host, monkeypatch):
+    monkeypatch.setattr(phone_push.phone_chief, "waiting", lambda: "m1")
+    ask(1)
+    ask(2)
+    tick()
+    tick()
+    both, chief = (b for _, _, b in host.sent)
+    assert both["aps"]["alert"]["body"] == "2 things need your answer." and "chief" not in both
+    assert chief["chief"] == "chief:m1" and "Chief" in chief["aps"]["alert"]["body"]
+
+
+def test_what_chief_waits_for_when_a_phone_registers_is_on_its_screen_already(host, monkeypatch):
+    monkeypatch.setattr(phone_push.phone_chief, "waiting", lambda: "m1")
+    phone_push.register(phone_api._devices, "phone1", {"token": "ef" * 32, "topic": "a.b", "sandbox": False})
+    tick()
+    assert host.sent == []
+
+
 def test_registering(host):
     ask(1)
     reg = lambda **d: phone_push.register(phone_api._devices, "phone1", {"token": TOKEN, "topic": "a.b", "sandbox": False} | d)  # noqa: E731

@@ -238,3 +238,18 @@ def test_sdk_sh_keeps_a_working_default_an_explicit_sdkroot_and_warns_with_none(
     r = _sdk_sh(bad)
     assert r.returncode == 0 and r.stdout.strip() == str(bad / "SDKs/MacOSX.sdk")
     assert "warning: no installed SDK" in r.stderr
+
+
+def test_ios_testflight_uploads_only_when_asked_and_signed(tmp_path):
+    """A typo must not upload, and without a team it stops before it builds. The tools are stand-ins that note how they were called."""
+    log, script = tmp_path / "calls", Path(__file__).resolve().parents[1] / "scripts" / "ios_testflight.sh"
+    for name in ("xcodegen", "xcodebuild"):
+        tool = tmp_path / name
+        tool.write_text(f'#!/usr/bin/env bash\necho "{name} $*" >> "{log}"\n')
+        tool.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    typo = subprocess.run(["bash", str(script), "--chek"], env=env, capture_output=True, text=True, check=False)
+    assert typo.returncode == 2 and "usage" in typo.stderr and not log.exists()
+    unsigned = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+    assert unsigned.returncode == 1 and "DEVELOPMENT_TEAM" in unsigned.stderr
+    assert "archive" not in log.read_text().replace("-showBuildSettings", "")

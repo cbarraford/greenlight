@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Security
 import Testing
+import UserNotifications
 @testable import Greenlight
 
 /// Minimal real HTTP/1.1 listener on 127.0.0.1 for testing API and Store against real sockets.
@@ -91,6 +92,7 @@ private final class LocalHTTP: @unchecked Sendable {
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
         let resp = ["/v1/loft", "/v1/center"].contains(req.path) ? .json(404, "{}") : handler(req)  // these hosts only have questions
+        if resp.status == 0 { return }  // the connection ends with no answer
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
         head += "\r\n"
@@ -402,6 +404,81 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(!settled)
         #expect(store.hosts.first?.trouble == .unpaired)
         #expect(store.asked.isEmpty)
+    }
+
+    /// A connection from before the phone moved networks is found dead on its next use. An answer is never sent twice for it.
+    @Test func aReadWhoseConnectionWasLostIsTriedAgain() async throws {
+        let began = Counter(), start = Date.now
+        let srv = try LocalHTTP { req in
+            _ = began.next()
+            if req.method == "POST" || Date.now.timeIntervalSince(start) < 0.3 { return .init(status: 0, headers: [], body: Data()) }
+            return .json(200, #"{"questions":[\#(questionJSON())]}"#)
+        }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d")
+        let got = try await API.questions(host, etag: nil)
+        #expect(got?.questions.map(\.id) == ["q-1"])
+        await #expect(throws: Trouble.unreachable) { try await API.answer(host, try #require(got?.questions.first), "Retry it") }
+    }
+
+    /// A notification waits for the host that sent it, and only briefly for the others.
+    @Test func theHostThatMattersGetsLongerThanTheRest() async throws {
+        let slow: @Sendable (LocalHTTP.Req) -> LocalHTTP.Resp = { _ in Thread.sleep(forTimeInterval: 4.5); return .json(200, #"{"questions":[]}"#) }
+        let one = try LocalHTTP(slow), two = try LocalHTTP(slow)
+        defer { one.stop(); two.stop() }
+        let lists = await API.questions([Host(url: one.url, name: "a", token: "t", device: "a"), Host(url: two.url, name: "b", token: "t", device: "b")], first: "a")
+        #expect(lists.first { $0.host.device == "a" }?.questions != nil)
+        #expect(lists.contains { $0.host.device == "b" && $0.questions == nil })
+    }
+
+    @Test @MainActor func aHostThatTakesLongHoldsUpNoOther() async throws {
+        let gate = AsyncGate(), quick = Counter()
+        let slow = try LocalHTTP { _ in gate.blockRequest(); return .json(200, #"{"questions":[]}"#) }
+        let fast = try LocalHTTP { _ in .json(200, #"{"questions":[\#(questionJSON(id: "q-\(quick.next())"))]}"#) }
+        defer { slow.stop(); fast.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: slow.url, name: "slow", token: "t", device: "s"), Host(url: fast.url, name: "fast", token: "t", device: "f")])),
+                          known: Known(name: "test-" + UUID().uuidString), every: .milliseconds(50))
+        let following = Task { await store.follow() }
+        await gate.waitEntered()
+        for _ in 0..<100 where fast.requests.filter({ $0.path == "/v1/questions" }).count < 4 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(fast.requests.filter { $0.path == "/v1/questions" }.count >= 4, "the fast host is asked again and again")
+        #expect(slow.requests.filter { $0.path == "/v1/questions" }.count == 1, "the slow one once, until it answers")
+        #expect(store.hosts.map(\.fresh) == [false, true])
+        await gate.open()
+        following.cancel()
+        await following.value
+        #expect(store.hosts.allSatisfy { !$0.fresh }, "in the background nothing counts as current")
+    }
+
+    /// A push can name a question before its host's list does.
+    @Test @MainActor func aQuestionOnItsWayIsNotSettled() async throws {
+        let srv = try LocalHTTP { _ in .json(200, #"{"questions":[\#(questionJSON())]}"#) }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d"), store = testStore(StubVault(.success([host])))
+        await store.refresh()
+        store.doubt(host.id, unlessKnown: "q-1")
+        #expect(store.hosts.first?.fresh == true)
+        store.doubt(host.id, unlessKnown: "q-2")
+        #expect(store.hosts.first?.fresh == false && store.loading)
+    }
+
+    @Test @MainActor func theChiefTabShowsThePickedHostElseTheFirst() {
+        let a = Host(url: URL(string: "https://a.ts.net")!, name: "a", token: "t", device: "a"), b = Host(url: URL(string: "https://b.ts.net")!, name: "b", token: "t", device: "b")
+        let store = testStore(StubVault(.success([a, b])))
+        #expect(store.chiefHost("https://b.ts.net")?.host == b && store.chiefHost(nil)?.host == a && store.chiefHost("https://gone.ts.net")?.host == a)
+    }
+
+    /// The badge counts what's open. With the sender out of reach, what it said last time was before this question.
+    @Test @MainActor func aPushFromAHostOutOfReachLeavesTheBadge() async throws {
+        let srv = try LocalHTTP { _ in .json(200, #"{"questions":[]}"#) }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "badge-" + UUID().uuidString)
+        let push = { let c = UNMutableNotificationContent(); c.userInfo = ["host": host.device, "question": "q-1"]; return c }
+        let reached = push(), not = push()
+        await Alerts.fill(reached, hosts: [host])
+        #expect(reached.badge == 0)
+        srv.stop()
+        await Alerts.fill(not, hosts: [host])
+        #expect(not.badge == nil)
     }
 
     @Test @MainActor func storeChangedHandlesFailedRefreshAndClosedQuestion() async throws {

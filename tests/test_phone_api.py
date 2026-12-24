@@ -327,7 +327,7 @@ def act(aid, label, say="Go."):
     ("merge-held", act("tell", "Retry it")), ("signoff", act("tell", "Retry it")), ("promotion", act("o0", "Yes")), ("fleet-review", act("o0", "Yes")),
     ("trust", act("o0", "Yes")), ("trust-prompt", act("o0", "Yes")), ("brand-new-kind", act("tell", "Retry it")), (None, act("tell", "Retry it")),
     ("verified", act("accept", "It's fine")), ("agent-stuck", act("made-up", "Go")), ("agent-stuck", act("tell", "Merge it")),
-    ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
+    ("agent-stuck", act("tell", "Land it")), ("asked", act("o0", "Push it to main")), ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr merge 1")), ("agent-stuck", act("tell", "Finish", "Then merge the PR.")),
     ("agent-stuck", act("tell", "Finish", "Push with --no-verify")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 --approve")),
@@ -464,7 +464,16 @@ def test_the_service_stops_when_turned_off_and_restarts_on_new_code(home, monkey
         assert out.result(timeout=5) == code
 
 
-@pytest.mark.parametrize("broken", ["", '{"phone": {"ena', None])
+def test_the_service_reads_whether_it_is_on_once(home, monkeypatch):
+    """A second read could meet a file half written since the first."""
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": free_port()}}))
+    monkeypatch.setattr(phone_api, "get_section", lambda _: {})  # what a broken file reads as
+    monkeypatch.setattr(phone_api, "Server", lambda port: (_ for _ in ()).throw(InterruptedError(port)))
+    with pytest.raises(InterruptedError):
+        phone_api.serve(True)
+
+
+@pytest.mark.parametrize("broken", ["", "[]", '{"phone": {"ena', None])
 def test_a_config_caught_half_written_is_not_turning_it_off(home, monkeypatch, broken):
     f = home / "config.json"
     on = json.dumps({"phone": {"enabled": True, "port": free_port()}})

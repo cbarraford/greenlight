@@ -21,6 +21,7 @@ def phone(gl_home, monkeypatch):
     f"echo 'fix it' | python3 {S}/dash.py run foo", f"python3 {S}/tasks.py add 'a thing'", "gh pr comment 5 --body 'about the merge'",
     "gh pr create --title x --body y", "gh run rerun 5 | head -3", "glab mr note 5 -m x", "echo PR#12", "gh pr list --search merge",
     f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", "git -C /w fetch origin main", "git -C /w log -3",
+    f"python3 {S}/dash.py run fix-merge-conflicts", f"python3 {S}/dash.py transcript 'merge it'", "git -C /w log -1 && gh pr list", "gh pr comment 5 --body 'see /etc/hosts'",
 ])
 def test_the_phone_may_approve(cmd):
     assert phone_origin.held_command(cmd) is None
@@ -44,6 +45,7 @@ def test_the_phone_may_approve(cmd):
     "echo PR#12 && gh pr merge 12 --squash", "glab mr note 5 -m /merge", "glab mr note 5 -m/approve", "gh pr comment 5 --body='/merge squash'",
     "echo /merge | gh pr comment 5 -F -", f"python3 {S}/dash.py run foo 'merge PR 5'", f"echo 'then land it' | python3 {S}/dash.py run foo",
     f"python3 {S}/dash.py tree new a b 'push it to main'", "uniq /tmp/a /tmp/b",
+    f"python3 {S}/dash.py run foo 'land the changes'", "gh pr comment 5 --body $'ok\\n/merge'", r"printf '/%s' merge | glab mr note 5", r"echo -e 'ok\n/merge\nbye' | gh pr comment 5",
     # files and git
     "gh pr view 5 > /tmp/x", "git -C /w push origin main", "git -C /w fetch origin main:main", "git -C /w fetch --upload-pa=x origin",
     "git -C /w fetch ext::sh", "git -C /w diff --output=/tmp/x", "git -C /w -c core.sshCommand=x fetch", "rm -rf /w", "", "echo 'open",

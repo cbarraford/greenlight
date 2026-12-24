@@ -41,7 +41,8 @@ FORGE = {
 GIT = frozenset({"diff", "log", "rev-parse", "show", "status"})
 PLAIN = frozenset({"cat", "cut", "column", "date", "df", "du", "echo", "egrep", "fgrep", "grep", "head", "jq", "ls", "printf", "ps", "pwd",
                    "stat", "tail", "tr", "uname", "wc", "whoami"})
-SLASH = re.compile(r"(?:^|=|^-\w)\s*/\w+(?:\s|$)")  # "/merge" in a comment is an order to the forge
+SLASH = re.compile(r"(?:^|=|^-\w|\\n)\s*/\w+(?:\s|\\n|$)")  # "/merge" on a line of a comment is an order to the forge
+ORDERS = frozenset({"dash.py run", "dash.py ask", "dash.py tree new", "greenlight.py ade worktree create", "tasks.py add", "tasks.py note"})  # their words reach an agent
 MERGES = re.compile(r"--?[\w-]*(?:merge|approve|admin|auto\b)", re.I)  # a forge flag that merges or approves
 
 
@@ -79,11 +80,11 @@ def held_command(cmd: str) -> str | None:
     parts = chief_perms._segments(cmd)
     if parts is None or not all(_part_ok(argv, chief_perms.SCRIPTS) for argv, _ in parts):
         return WHY
-    words = [a for argv, _ in parts for a in argv]
-    if any(argv[0] in FORGE for argv, _ in parts) and any(SLASH.search(a) for a in words):
+    if any(argv[0] in FORGE and (piped or any(SLASH.search(a) for a in argv)) for argv, piped in parts):
+        return WHY  # what a pipe brings can't be read here: printf can spell anything
+    if any(argv[0] == "python3" and any(" ".join([os.path.basename(argv[1]), *argv[2:n]]) in ORDERS for n in (3, 4, 5)) for argv, _ in parts) and \
+            asks.risky_say(" ".join(a for argv, _ in parts for a in argv), pattern=phone_answers.MAC_TOLD):
         return WHY
-    if any(argv[0] == "python3" for argv, _ in parts) and asks.risky_say(" ".join(words), pattern=phone_answers.MAC_TOLD):
-        return WHY  # what an agent it starts would be told
     return None
 
 

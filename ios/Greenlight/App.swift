@@ -64,6 +64,7 @@ struct Root: View {
     @State private var loft: [Screen] = []
     @State private var center: [Screen] = []
     @State private var pairing: PairRequest?
+    @AppStorage(Chief.chosenKey) private var chiefHost = ""
 
     var body: some View {
         @Bindable var store = store
@@ -76,13 +77,14 @@ struct Root: View {
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .task(id: store.hosts.filter { $0.fresh && $0.trouble == nil }.map(\.host.device)) {  // a host that was away hears it when it's back
+        .task(id: phase == .active ? store.hosts.filter { $0.fresh && $0.trouble == nil }.map(\.host.device) : []) {  // a host that was away hears it when it's back
             guard phase == .active, store.hosts.contains(where: { $0.fresh && $0.trouble == nil }) else { return }
             await push.register()
             await store.syncAway()
         }
         .onChange(of: store.asked.map(\.id) + (store.loading ? ["loading"] : [])) { Task { await push.tidy() } }
-        .onChange(of: store.floor) { Task { await push.tidy() } }
+        .onChange(of: chiefHost, initial: true) { push.chief = chiefHost }
+        .onChange(of: "\(store.floor) \(chiefHost)") { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }
             (store.floor, loft, store.opened) = (.loft, [.answer(id)], nil)

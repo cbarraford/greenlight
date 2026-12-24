@@ -34,4 +34,20 @@ import XCTest
         // the time inside Apple's own picker has no element of its own; the lines above check it's read out
         XCTAssertEqual(try audit("away", "dark") { $0.auditType == .elementDetection && $0.element == nil }, [])  // last: Apple's audit leaves the time pickers deformed and the switch deaf
     }
+
+    /// The hours save once a picker has been still for a while. Here that's a minute, so only leaving can have saved them.
+    func testLeavingSavesAnEditStillWaiting() throws {
+        try host("away", ["start": "1200"])
+        launch(poll: 1, "-settle", "60000")
+        try pair()
+        title("Nothing needs you")
+        app.buttons["Hosts"].tap()
+        let on = app.switches["Away hours"]
+        see(on)
+        let was = try host("away")["enabled"] as? Bool
+        on.switches.firstMatch.tap()
+        app.navigationBars.buttons.firstMatch.tap()
+        title("Nothing needs you")
+        try until("the host has the edit") { try host("away")["enabled"] as? Bool == !(was ?? false) }
+    }
 }
