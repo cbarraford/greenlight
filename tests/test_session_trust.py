@@ -973,7 +973,7 @@ class SessionTrustTests(unittest.TestCase):
         board_cache.write_text(json.dumps({"observed": 1e12, "socket": "greenlight", "rows": {}}))
         (self.home / "config.json").write_text("{}")  # external hook_relay disabled; internal dispatch poke still wakes stream
 
-        captures = [[], AGY_REAL_TRUST]  # empty on first capture while shell starts, trust prompt on second
+        captures = [[], [""] * 40, AGY_REAL_TRUST]  # nothing, then the blank rows tmux gives while the shell starts, then the prompt
         seen_cmds: list[tuple[str, ...]] = []
 
         def fake_tmux(*args: str) -> str:

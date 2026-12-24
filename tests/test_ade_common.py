@@ -1229,6 +1229,87 @@ def test_worktree_trust_prompts_read_as_trust_never_a_draft():
         assert ade_common.screen_state(screen)["state"] == "waiting_for_user"  # ask_user and answer: the dash trust test's loops
 
 
+# Claude Code 2.1.358's first-run setup screens, captured live (the last three at 60 columns; the art under the banner is cut)
+CLAUDE_SETUP_SCREENS = [f"Welcome to Claude Code v2.1.358\n......................\n     *              █████▓▓░\n.......█ █   █ █......\n\n{x}".splitlines() for x in ("""\
+ Let's get started.
+
+ Choose the text style that looks best with your terminal
+ To change this later, run /theme
+
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+     Light mode
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hello, World!");
+  2 +  console.log("Hello, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
+""", """\
+ Security notes:
+
+ 1. Claude can make mistakes.
+    You're responsible for Claude's actions and should always
+    review them, especially when running code.
+
+ 2. Due to prompt injection risks, only use it with code you trust
+    Learn more: https://code.claude.com/docs/en/security
+
+ Press Enter to continue
+""", """\
+ Claude Code can be used with your Claude subscription or
+ billed based on API usage through your Console account.
+
+ Select login method:
+
+ ❯ 1. Claude account with subscription · Individual, Team,
+      or Enterprise
+
+   2. Anthropic Console account · API usage billing
+
+   3. 3rd-party platform · Bedrock, Microsoft Foundry,
+      Google Vertex AI
+""", """\
+ Browser didn't open? Use the URL below to sign in (c to
+ copy)
+
+https://example.com/authorize
+
+ Paste code here if prompted
+ >
+
+ esc to go back
+""", """\
+ ✔ Login successful. Press Enter to continue
+""")]
+
+
+def test_claude_setup_screens_wait_on_the_user():
+    """A first launch of Claude stops on its own setup (#852). The board read the style menu as an unsent draft and the
+    others as a finished turn, so the agent looked idle and its task never ran."""
+    ask = {"agent": "claude", "kind": "trust", "text": ade_common.SETUP_TEXT, "cmd": ""}
+    for screen in CLAUDE_SETUP_SCREENS:
+        assert ade_common.prompt_ask(screen) == ask, screen[5:8]
+        assert ade_common.draft(screen) == "", ade_common.draft(screen)
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("host.local", screen, "claude") == "waiting"  # its pane title is still the host's name
+
+
+def test_claude_setup_words_in_a_session_are_not_the_setup():
+    """Setup is over once a trust question, an input box or a reply follows it, and a session may quote its words."""
+    rule = "─" * 60
+    for screen in CLAUDE_SETUP_SCREENS:
+        typed = [*screen, rule, "❯ fix the bug", rule, "  ⏵⏵ auto mode on (shift+tab to cycle)"]
+        assert ade_common.prompt_ask(typed) is None
+        assert ade_common.draft(typed) == "fix the bug"
+        assert (ade_common.prompt_ask([*screen, *CLAUDE_REAL_REPO_TRUST]) or {}).get("text") == "Trust this repository?"
+        assert not ade_common.claude_setup(["⏺ Bash(cat setup.txt)", *(f"     {x}" for x in screen)])
+    assert not ade_common.claude_setup(CLAUDE_SETUP_SCREENS[0][:4])  # the banner alone
+
+
 # Claude Code 2.1.341's one-time warning for `--permission-mode bypassPermissions` (until settings.json has
 # skipDangerousModePermissionPrompt), captured live at 160 columns: unnumbered, and the cursor starts on "No, exit".
 CLAUDE_REAL_BYPASS_WARNING = """\
