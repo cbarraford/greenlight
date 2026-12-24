@@ -1401,6 +1401,17 @@ def test_eligible_records_a_fallback_when_the_first_choice_is_skipped(gl_home, m
     assert harness.eligible(chain, record=True)[0] == [] and not events  # nothing launches: nothing to fall back to
 
 
+def test_none_ready_names_who_to_sign_in(gl_home, monkeypatch):
+    """A new host's first launch: "claude (auth), codex (auth), agy (missing)" said nothing to act on."""
+    why = {"claude": "auth", "codex": "auth", "agy": "missing"}
+    monkeypatch.setattr(harness, "unavailable", lambda h: why[h])
+    ready, skips = harness.eligible([("claude", "opus", None), ("claude", "sonnet", None), ("codex", None, None), ("agy", None, None)])
+    assert not ready
+    assert harness.none_ready(skips) == "No agent can start. claude, codex: not signed in (run it once in a terminal on that machine)"
+    assert harness.none_ready(["agy (missing)", "codex (missing)"]) == "No agent can start. agy, codex: not installed"
+    assert harness.none_ready(["codex:gpt (cooldown)", "agy (missing)"]) == "No agent can start. codex: out of quota"
+
+
 def test_eligible_on_another_host_skips_local_checks_but_keeps_quota(gl_home, monkeypatch):
     monkeypatch.setattr(harness, "unavailable", lambda h: "missing")
     chain = [("claude", "opus", None), ("codex", "gpt-test", None)]

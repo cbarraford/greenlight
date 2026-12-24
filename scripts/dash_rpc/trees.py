@@ -1151,7 +1151,7 @@ def _launch_with_login(
     if verifier is not None and not chain:
         return None, {"error": "Choose a verifier model different from the Full send model."}, None
     ready, skips = harness.subscription_eligible(chain, record=True, local=local)
-    error = "No eligible workspace models: " + ", ".join(skips)
+    error = harness.none_ready(skips)
     for i, (keyed, model, effort) in enumerate(ready):
         engine, sub = subscriptions.split(keyed)
         try:
