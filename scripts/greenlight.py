@@ -5056,9 +5056,7 @@ def _run_ade_cli(raw_args):
         except ade.Usage as e:  # a mistyped call (an agent's, usually): say what's missing, not a traceback
             print(f"greenlight.py ade: {e}", file=sys.stderr)
             sys.exit(2)
-        except RuntimeError as e:  # expected ADE refusal/failure on remove/launch: JSON error, not uncaught traceback
-            if cleaned[:2] not in (["worktree", "remove"], ["agent", "launch"]):
-                raise
+        except RuntimeError as e:  # an expected refusal or failure: a JSON error, not an uncaught traceback
             out = {"error": str(e) or type(e).__name__}
         if isinstance(out, dict):
             if blocked and not out.get("error"):

@@ -337,6 +337,10 @@ def test_cli_ade_native_end_to_end(home, repo):
         assert bad.returncode == 2 and need in bad.stderr and "Traceback" not in bad.stderr, bad.stderr
     bad = run("ade", "terminal", "read")
     assert bad.returncode == 2 and "--terminal" in bad.stderr and "Traceback" not in bad.stderr, bad.stderr
+    for args, says in ((("worktree", "rm", "--worktree", "id:/nope"), "/nope"), (("terminal", "create"), "terminal list|read|send"),
+                       (("worktree", "create", "--repo", "nope", "--name", "x", "--change", "test"), "nope")):  # a refusal is an answer
+        bad = run("ade", *args)
+        assert bad.returncode == 1 and says in json.loads(bad.stdout)["error"] and "Traceback" not in bad.stderr, (bad.stdout, bad.stderr)
 
 
 def test_ade_missing_flag_is_a_usage_error(home, monkeypatch, capsys):
@@ -344,7 +348,8 @@ def test_ade_missing_flag_is_a_usage_error(home, monkeypatch, capsys):
     for args, need in ((("worktree", "create", "--repo", "r"), "--name"), (("worktree", "create", "--name", "n", "--repo"), "--repo"),
                        (("terminal", "read"), "--terminal"), (("terminal", "send", "--text", "hi"), "--terminal"),
                        (("terminal", "read", "--terminal="), "--terminal"), (("terminal", "send", "--terminal", ""), "--terminal"),
-                       (("worktree", "create", "--repo", "", "--name", "n"), "--repo")):  # empty: tmux reads "" as its current pane
+                       (("worktree", "create", "--repo", "", "--name", "n"), "--repo"), (("worktree", "set", "--comment", "x"), "--worktree"),
+                       (("worktree", "rm"), "--worktree"), (("agent", "launch"), "--worktree"), ((), "worktree ps"), (("worktree",), "terminal list")):  # empty: tmux reads "" as its current pane
         with pytest.raises(ade.Usage, match=need):
             ade.dispatch(object(), *args)  # a bare object: any backend call would fail with AttributeError instead
     monkeypatch.setattr(greenlight.sys, "argv", ["greenlight.py", "ade", "worktree", "create", "--repo", "r", "--change", "test"])

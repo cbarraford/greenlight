@@ -189,13 +189,15 @@ def test_live_create_never_calls_orca(monkeypatch):
     assert native == [("worktree", "create", "--repo", "/r", "--name", "x")]
 
 
-def test_ade_cli_rejects_legacy_backend(monkeypatch):
+def test_ade_cli_rejects_legacy_backend(monkeypatch, capsys):
     monkeypatch.setattr(greenlight, "orca_cli", lambda *a, **k: pytest.fail("orca_cli called"))
     monkeypatch.setenv("GREENLIGHT_ADE", "orca")
     monkeypatch.setattr("sys.argv", ["greenlight.py", "ade", "worktree", "create", "--repo", "id:r1", "--name", "x", "--change", "fix"])
     monkeypatch.setenv("GREENLIGHT_REQUEST", "Fix the flaky test")
-    with pytest.raises(RuntimeError, match="live ADE backends are retired"):
+    with pytest.raises(SystemExit) as stopped:
         greenlight.main()
+    assert stopped.value.code == 1
+    assert "live ADE backends are retired" in json.loads(capsys.readouterr().out)["error"]
 
 
 def test_ade_cli_creates_natively(monkeypatch, capsys):
