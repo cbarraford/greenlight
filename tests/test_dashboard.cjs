@@ -810,6 +810,10 @@ test("footer: a scan that died says why and how to fix it until a newer scan lan
   assert.equal(await page.textContent("#main .empty h2"), "Looking for your workspaces");
   await page.evaluate(s => window.mc.update(s), {...snap, scanned: now, pucks: [], scan_error: null});
   assert.equal(await page.textContent("#main .empty h2"), "No workspaces yet");
+  assert.equal(await page.locator("#main .empty .ep").count(), 1);
+  // worktrees the scan can't track: the page says why they aren't here
+  await page.evaluate(s => window.mc.update(s), {...snap, scanned: now, pucks: [], scan_error: null, trees: [{path: "/w/a", branch: "a", noforge: true}, {path: "/w/b", branch: "b", noforge: true}, {path: "/w/c", branch: "c"}]});
+  assert.match(await page.locator("#main .empty .ep").nth(1).textContent(), /^2 worktrees aren’t shown: they have no GitHub or GitLab remote and no goal\./);
   await page.evaluate(s => window.mc.update(s), {...snap, scanned: 0, pucks: [], scan_error: seFresh});
   await page.click(refreshSel);
   assert.equal(await page.textContent("#foot .scan"), "Refreshing…");

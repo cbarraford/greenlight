@@ -6142,7 +6142,8 @@ function showEmptyWorkspaces(panel, failure){
   const busy = scanFoot.rescanning, failed = !trees.length && !busy && failure;
   // Keep Create available during a refresh. A retry keeps its own focus until the result arrives.
   const retrying = busy && (panel.dataset.mode === "failed" || panel.dataset.mode === "retrying");
-  const mode = retrying ? "retrying" : busy ? "busy" : failed ? "failed" : "empty";
+  const first = scanFoot.scanned === 0 && !busy && !failed;  // a new install: "none" isn't known until its first scan ends
+  const mode = retrying ? "retrying" : busy ? "busy" : failed ? "failed" : first ? "first" : "empty";
   const reason = failed && failure.msg || "";
   if (panel.dataset.mode === mode && panel._reason === reason) return;
   const focused = panel.contains(document.activeElement);
@@ -6152,7 +6153,7 @@ function showEmptyWorkspaces(panel, failure){
   const label = el("span", failed ? "failed" : "");
   label.setAttribute("role", "status");
   if (failed) label.append(dsIcon("crashed", 12));
-  label.append(busy ? "Refreshing…" : failed ? "Scan failed" : "No workspaces yet");
+  label.append(busy ? "Refreshing…" : failed ? "Scan failed" : first ? "Looking for your workspaces…" : "No workspaces yet");
   panel.replaceChildren(label);
   if (reason) panel.append(Object.assign(el("span", "reason"), {textContent: reason}));
   if (button) {
@@ -6638,7 +6639,7 @@ window.term = {
     basementFoot(o?.usage); const hmChanged = o?.hostMetrics ? applyHostMetrics(o.hostMetrics, false) : false;
     const rev = Number.isInteger(o?.rev) ? o.rev : null;
     const sameRev = !pendingWs && stale === (o?._stale === true) && rev !== null && rev === lastWsRev && treesIn && !o?.hostsPending && !hostsPending && !made.size && !o?.pane_events?.length && !o?.panes && (o?.listOk !== false) === listOk;
-    Object.assign(scanFoot, {at: Date.now(), scanned: +o?.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {});
+    Object.assign(scanFoot, {at: Date.now(), scanned: o?.scanned == null ? null : +o.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {});
     const lastError = scanFoot.rescanErr;
     if (lastError && (scanFoot.err?.ts >= lastError.ts || scanFoot.scanned > lastError.prevScanned)) scanFoot.rescanErr = null;
     if (sameRev) {

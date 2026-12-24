@@ -640,7 +640,7 @@ extension SettingsView {
     }
 
     @ViewBuilder var lifecycle: some View {
-        box("Stages", aside: "In order. The first unmet stage is the MR's next step.") {
+        box("Stages", aside: "In order. The first unmet stage is the \(rs.mrWord)'s next step.") {
             ForEach(rs.stages.indices, id: \.self) { i in stageRow(i) }
             ruled(HStack {
                 Menu("Add stage…") {
@@ -654,9 +654,9 @@ extension SettingsView {
             }.padding(.horizontal, DS.Space.s16).padding(.vertical, 10))
         }
         box("Options") {
-            toggleRow("Solo", "Nobody else reviews this repo: a mergeable MR with no other approval comes to you to review and merge.", optBinding("solo"))
+            toggleRow("Solo", "Nobody else reviews this repo: a mergeable \(rs.mrWord) with no other approval comes to you to review and merge.", optBinding("solo"))
             toggleRow("Merge by itself", "Once every step before the merge passes (an agent's reviews and try-out, say), Greenlight merges without waiting on an approval or asking you.", optBinding("automerge"))
-            toggleRow("Merge into any branch", "Greenlight may merge an MR whose target isn't the default branch.", optBinding("merge_any_base"))
+            toggleRow("Merge into any branch", "Greenlight may merge \(rs.mrWord)s whose target isn't the default branch.", optBinding("merge_any_base"))
             toggleRow("Auto-rebase", "Dispatch an agent to rebase when the forge reports the branch needs a rebase with no conflicts.", optBinding("auto_rebase"))
             row("Merge method", "Overrides your global config.json merge_method for this repository.") {
                 Picker("Merge method", selection: optChoice("merge_method")) {
@@ -681,14 +681,15 @@ extension SettingsView {
     /// Show the order at a glance. Opening a built-in stage reveals the original
     /// key, the complete requirement and its edit actions together.
     private static let stageLabels = [
-        "mr_open": ("mr", "Open MR"), "ci_green": ("ci", "CI checks"), "no_conflicts": ("conflict", "Resolve conflicts"),
+        "mr_open": ("mr", "Open"), "ci_green": ("ci", "CI checks"), "no_conflicts": ("conflict", "Resolve conflicts"),
         "verified": ("verify", "Verify"), "review_bot": ("review", "Assign review bot"), "milestone": ("flag", "Set milestone"),
         "ready": ("check", "Mark ready"), "threads": ("threads", "Resolve threads"), "approved": ("review", "Approval"),
         "merge": ("merge", "Merge"),
     ]
 
     @ViewBuilder private func builtinStage(_ stage: Stage, moves: some View) -> some View {
-        let (icon, title) = Self.stageLabels[stage.key] ?? ("check", stage.key)
+        let (icon, label) = Self.stageLabels[stage.key] ?? ("check", stage.key)
+        let title = stage.key == "mr_open" ? "\(label) \(rs.mrWord)" : label
         let open = rs.openStages.contains(stage.key)
         Button { rs.openStages.formSymmetricDifference([stage.key]) } label: {
             HStack(spacing: DS.Space.s8) {
@@ -772,7 +773,7 @@ extension SettingsView {
     }
 
     @ViewBuilder var autoRun: some View {
-        banner("bolt", "Runs in the MR's workspace in a background tab, once per head commit, one job at a time. Never on goals marked hold, parked or automation. You're notified when it finishes or needs you. Saved as you change it.")
+        banner("bolt", "Runs in the \(rs.mrWord)'s workspace in a background tab, once per head commit, one job at a time. Never on goals marked hold, parked or automation. You're notified when it finishes or needs you. Saved as you change it.")
         box {
             ForEach(rs.autoKinds, id: \.kind) { k in
                 toggleRow(RulesStore.kinds.first { $0.0 == k.kind }?.1 ?? k.kind.capitalized, k.when, Binding(get: { rs.autoOn[k.kind] != nil }, set: { rs.setAuto(k.kind, $0 ? 0 : nil) }))

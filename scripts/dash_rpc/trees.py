@@ -473,9 +473,24 @@ def trees(
             item = _sidebar_tree("native", w, ag, choice, default_agent, source=source)
             if not item["main"] and not greenlight.on_base(w, bases) and (row := scan.get(path)):
                 _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source)
+            elif _unscannable(w, bases):
+                item["noforge"] = True
             out.append(item)
         resolve("mark_external", mark_external, source=source)(out)
         return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
+
+
+def _unscannable(w: dict[str, Any], bases: dict[str, str]) -> bool:
+    """A branch worktree no scan will put on the board: no GitHub or GitLab remote, and no goal to track it by."""
+    import greenlight  # noqa: PLC0415
+
+    return bool(
+        w.get("branch")
+        and not w.get("isMainWorktree")
+        and not (w.get("comment") or "").strip()
+        and not greenlight.on_base(w, bases)
+        and not greenlight.forge_project(w.get("projectId"))
+    )
 
 
 def _sidebar_scan(frame: Any) -> tuple[dict[str, Any], Any]:

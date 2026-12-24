@@ -151,7 +151,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let runProbe: (URL) -> (String, Int32) = { binDir in
             var captured = ""
             responder = { remote, _, _ in captured = remote; return ([], 0) }
-            mainC.testHost()
+            mainC.settings.testHost(executor: mainC.executor, dirs: ["~/.local/bin"])  // under probeRoot: this Mac's own Homebrew stays out
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
             p.arguments = ["-c", captured]
@@ -172,6 +172,10 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let rOk = runProbe(newBin)
         check("core: testHost shell probe detects missing/old/new python3 and greenlight.py",
               rNoPy == ("nopy", 3) && rOldPy == ("oldpy", 3) && rMiss.0.isEmpty && rMiss.1 != 0 && rOk == ("ok", 0))
+        let homeBin = probeRoot.appendingPathComponent(".local/bin")
+        try FileManager.default.createDirectory(at: homeBin, withIntermediateDirectories: true)
+        try makePyStub(homeBin, "(3, 12, 0)")
+        check("core: testHost finds a newer python3 off PATH", [emptyBin, oldBin].allSatisfy { runProbe($0) == ("pydir \(homeBin.path)\nok", 0) } && runProbe(newBin) == ("ok", 0))
     } catch {
         check("core: testHost shell probe setup", false)
     }

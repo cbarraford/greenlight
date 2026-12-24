@@ -633,6 +633,17 @@ def test_trees_payload_honors_source_and_dash_monkeypatch(monkeypatch):
     assert out4["repoHosts"] == {"legacy": "ok"} and out4["scanned"] == 42
 
 
+def test_trees_mark_worktrees_no_scan_can_track():
+    """No GitHub or GitLab remote and no goal: the board says so instead of only being empty."""
+    from dash_rpc import trees as trees_mod
+
+    w = {"repoId": "r", "branch": "refs/heads/feat", "comment": "", "projectId": None}
+    bases = {"r": "main"}
+    assert trees_mod._unscannable(w, bases)
+    for kept in ({"comment": "fix it"}, {"projectId": "github:o/r"}, {"branch": "refs/heads/main"}, {"branch": ""}, {"isMainWorktree": True}):
+        assert not trees_mod._unscannable({**w, **kept}, bases), kept
+
+
 def test_stream_and_trees_propagate_explicit_source(capsys):
     """_stream/_stream_tick/_frame and trees() propagate explicit DashDataSource without live state fallback."""
     from dash_rpc import source as src_mod, stream as stream_mod, trees as trees_mod
