@@ -105,6 +105,7 @@ def __getattr__(name: str):
 
 def default_agent():
     import greenlight  # here, not at the top: greenlight imports the adapters
+    import harness  # noqa: F401 - loading it puts an installed agent first
     return greenlight.CONFIG["agents"][0]
 
 

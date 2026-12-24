@@ -670,6 +670,19 @@ def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypa
     assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) == "usage_cap"
 
 
+@pytest.mark.parametrize(("have", "agents", "want"), [
+    ({"codex"}, ["claude", "codex", "agy"], ["codex", "claude", "agy"]),
+    ({"claude", "agy"}, ["claude", "codex", "agy"], ["claude", "codex", "agy"]),
+    (set(), ["claude", "codex", "agy"], ["claude", "codex", "agy"]),
+    ({"codex"}, ["claude", "codex"], ["claude", "codex"]),  # another list keeps its order
+])
+def test_default_agents_start_with_an_installed_one(harness_env, monkeypatch, have, agents, want):
+    monkeypatch.setattr(harness, "installed", lambda n: n in have)
+    cfg = {"agents": agents}
+    harness._lead_with_installed(cfg)
+    assert cfg["agents"] == want
+
+
 def test_ask_never_reads_model_prose_or_events_as_provider_errors(harness_env, gl_home, monkeypatch):
     """A tool-free run discarded for a tool step, and a Claude progress event, hold no provider: only output that is no
     reply at all gets the quota and sign-in handling."""

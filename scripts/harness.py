@@ -498,6 +498,16 @@ def installed(name):
     return bins.is_executable(b) if os.sep in b else bool(shutil.which(b))
 
 
+def _lead_with_installed(cfg: dict[str, Any]) -> None:
+    """The default `agents` start with one this host has, so someone with only Codex isn't given Claude; any other list you set stays."""
+    agents = cfg.get("agents")
+    if agents == list(DEFAULT_AGENTS) and not installed(agents[0]):
+        cfg["agents"] = sorted(agents, key=lambda a: not installed(a))
+
+
+_lead_with_installed(CONFIG)  # once per process: the lists the pages and dispatch read need no lookup of their own
+
+
 def _probe_login(name: str, env: Mapping[str, str] | None = None) -> bool:
     # A fallback probe also runs before the primary starts. Bound its cost, and
     # keep all output private (login status can print part of an API key).
