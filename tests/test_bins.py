@@ -51,6 +51,22 @@ def test_find_falls_back_to_well_known_dirs(bare):
     assert "~/" in bins.searched()
 
 
+def test_find_sees_agents_installed_with_a_node_version_manager(bare, monkeypatch):
+    """`npm i -g @openai/codex` under nvm: ssh's PATH has neither codex nor the node its first line asks env for."""
+    monkeypatch.setattr(bins, "DIRS", bins.NODE_DIRS)
+    nvm = bare / ".nvm" / "versions" / "node"
+    old, new = (_exe(nvm / v / "bin" / "codex") for v in ("v9.11.2", "v22.4.0"))
+    assert bins.find("codex") == new  # newest, by number
+    env = {"PATH": "/usr/bin"}
+    assert bins.ensure_path(env) == f"/usr/bin:{nvm}/v22.4.0/bin:{nvm}/v9.11.2/bin"
+    (bare / ".nvm" / "alias").mkdir()
+    for alias, want in (("v9\n", old), ("9.11\n", old), ("22\n", new), ("2\n", new), ("lts/*\n", new)):
+        (bare / ".nvm" / "alias" / "default").write_text(alias)
+        assert bins.find("codex") == want, alias
+    volta = _exe(bare / ".volta" / "bin" / "codex")
+    assert bins.find("codex") == volta
+
+
 def test_find_prefers_path_then_overrides(bare, tmp_path, monkeypatch):
     _exe(bare / ".local" / "bin" / "wt")
     on_path = _exe(tmp_path / "pathbin" / "wt")

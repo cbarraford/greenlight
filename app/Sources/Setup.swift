@@ -19,11 +19,16 @@ struct SetupFacts: Equatable {
     static let dirs = ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.cargo/bin", "/opt/local/bin", "~/.nix-profile/bin",
                        "/nix/var/nix/profiles/default/bin", "~/bin"]
 
+    /// bins.py's NODE_DIRS: agents that npm installed. Its own list, so no Node folder is searched for a Python.
+    static let nodeDirs = ["~/.npm-global/bin", "~/.volta/bin", "~/.bun/bin", "~/.local/share/fnm/aliases/default/bin",
+                           "~/.nvm/versions/node/*/bin"]
+
     /// A Mac without Apple's Command Line Tools has stand-ins at /usr/bin/python3 and /usr/bin/git that only ask you to install
     /// them, so there they count as missing and are never run. Each `gh`/`glab auth status` runs last under a portable POSIX
     /// watchdog so a slow or rate-limited forge never starves the Python check or blows the outer probe deadline.
     static func script(code: String, home: String = "~/.greenlight", authTimeout: Int = 5) -> String {
-        let folders = dirs.map(shellPath).joined(separator: " "), c = shellPath(code), h = shellPath(home), lim = max(1, authTimeout)
+        // the Node folders stay unquoted: sh expands their `*`, one folder per version
+        let folders = (dirs.map(shellPath) + nodeDirs.map { "\"$HOME\"" + $0.dropFirst() }).joined(separator: " "), c = shellPath(code), h = shellPath(home), lim = max(1, authTimeout)
         let sh = """
         exec 2>/dev/null </dev/null
         p() { printf '\(tag)%s %s\\n' "$1" "$2"; }

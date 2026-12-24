@@ -66,7 +66,10 @@ def _run_boot(tmp_path: Path, payload: bytes, extra_env: dict[str, str] | None =
 def test_setup_looks_where_the_scripts_look():
     m = re.search(r"static let dirs = \[(.*?)\]", SWIFT, re.S)
     assert m
-    assert tuple(re.findall(r'"([^"]+)"', m.group(1))) == bins.DIRS
+    node = re.search(r"static let nodeDirs = \[(.*?)\]", SWIFT, re.S)
+    assert node
+    assert tuple(re.findall(r'"([^"]+)"', node.group(1))) == bins.NODE_DIRS
+    assert tuple(re.findall(r'"([^"]+)"', m.group(1))) + bins.NODE_DIRS == bins.DIRS
 
 
 def test_boot_is_python():

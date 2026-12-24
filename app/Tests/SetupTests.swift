@@ -25,12 +25,14 @@ func checkSetup(check: (String, Bool) -> Void) {
     }
     tool("\(dir)/first/python3", "exit 1"); tool("\(home)/.local/bin/python3", "exit 0")
     tool("\(home)/.local/bin/gh", "exit 0"); tool("\(dir)/first/glab", "exit 1"); tool("\(home)/.local/bin/wt", "exit 0"); tool("\(dir)/first/claude", "exit 0")
+    tool("\(home)/.nvm/versions/node/v22.4.0/bin/codex", "exit 0")
     let a = probe()
     check("setup: an old python3 first on the PATH is passed over for a newer one in a folder we know: \(String(describing: a))",
           a?.at["python3"] == "\(home)/.local/bin/python3" && a?.oldPython == "\(dir)/first/python3" && a?.pythonDir == "\(home)/.local/bin")
     check("setup: finds tools on the PATH and in those folders, ignores noisy MOTD lines, and checks sign-in",
           a?.at["wt"] == "\(home)/.local/bin/wt" && a?.at["claude"] == "\(dir)/first/claude" && a?.at["glab"] == "\(dir)/first/glab"
           && a?.auth == ["gh"] && a?.slowAuth == [] && a?.code == "" && a?.at["brew"] != "/fake/brew" && !(a?.arch ?? "").isEmpty)
+    check("setup: finds an agent npm installed under nvm", a?.at["codex"] == "\(home)/.nvm/versions/node/v22.4.0/bin/codex")
     // A hanging glab (normal sleep) is cut off by authTimeout while gh and python3 still report cleanly, and its child sleep exits
     let childPidFile = "\(dir)/glab-child.pid"
     tool("\(dir)/first/glab", "sleep 30 & echo $! > \(shellQuote(childPidFile)); wait")
