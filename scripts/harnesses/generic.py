@@ -20,11 +20,14 @@ GEMINI_CMD_RE = re.compile(r"Allow execution of:?\s*(.+?)\??$", re.I)
 
 
 def gemini_setup(lines: Sequence[object]) -> bool:
-    """Whether the screen ends in Gemini's sign-in box: a session that quotes its words has an input box under them."""
+    """Whether the screen ends in Gemini's sign-in box: a session that quotes its words has an input box under them, and an
+    approval that quotes its question lacks the box's last lines. Those are matched because a short pane cuts the box's top.
+    ponytail: a pane too short for "(Use Enter to select)" (under about 8 rows) isn't recognised."""
     rows = [t for x in lines if (t := plain(str(x)).strip())]
-    top = max((i for i, x in enumerate(rows) if x.startswith("╭")), default=-1)
-    return top >= 0 and rows[-1].startswith("╰") and "How would you like to authenticate for this project?" in " ".join(
-        BOX_UNI_RE.sub("", x) for x in rows[top:])  # joined: a narrow pane wraps it
+    top = max((i for i, x in enumerate(rows) if x.startswith("╭")), default=0)
+    box = " ".join(" ".join(BOX_UNI_RE.sub("", x) for x in rows[top:]).split())  # joined: a narrow pane wraps them
+    return bool(rows) and rows[-1].startswith("╰") and all(
+        x in box for x in ("(Use Enter to select)", "Terms of Services and Privacy Notice for Gemini CLI"))
 
 
 class GeminiAdapter(BaseAdapter):

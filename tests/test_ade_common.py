@@ -1365,23 +1365,73 @@ a better visual experience.
 
 def test_gemini_sign_in_menu_waits_on_the_user():
     """The same for Gemini: Enter there picks "Sign in with Google"."""
-    wrapped = [*GEMINI_SIGN_IN[:5], "│   How would you like to authenticate for │", "│   this project?   │", *GEMINI_SIGN_IN[7:]]
-    for screen in (GEMINI_SIGN_IN, wrapped):
+    wrapped = [*GEMINI_SIGN_IN[:-6], "│ Terms of Services and Privacy │", "│ Notice for Gemini CLI │", *GEMINI_SIGN_IN[-5:]]
+    second = [x.replace("● 1.", "1.").replace("│ 2.", "│ ● 2.") for x in GEMINI_SIGN_IN]
+    short = [GEMINI_SIGN_IN[-n:] for n in (18, 12, 8)]  # a short pane shows the end of the box, without its top border
+    for screen in (GEMINI_SIGN_IN, wrapped, second, *short):
         assert ade_common.prompt_ask(screen) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
         assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
         assert ade_basement.state("host.local", screen, "gemini") == "waiting"
+    assert ade_common.draft(["✦ ok", "", " > /auth", "", *GEMINI_SIGN_IN[2:]]) == ""  # /auth opens it under the session
+
+
+def test_gemini_sign_in_words_in_a_session_are_not_the_menu():
+    """A session may quote the menu above its input box, or its question in a command it asks to run."""
     box = ["╭" + "─" * 40 + "╮", "│ > fix the bug" + " " * 26 + "│", "╰" + "─" * 40 + "╯"]
-    assert not ade_common.gemini_setup([*GEMINI_SIGN_IN, *box]) and ade_common.draft([*GEMINI_SIGN_IN, *box]) == "fix the bug"
+    ruled = ["✦ That is the sign-in menu.", "─" * 70, " > fix the bug", "─" * 70, "~/app   no sandbox   gemini-3-pro"]
+    for under in (box, ruled):
+        quoted = [*GEMINI_SIGN_IN, *under]
+        assert not ade_common.gemini_setup(quoted) and ade_common.draft(quoted) == "fix the bug"
+    approval = """\
+╭──────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ? Shell  touch x; grep -rn 'How would you like to authenticate for this project?' scripts    │
+│ ╭──────────────────────────────────────────────────────────────────────────────────────────╮ │
+│ │ touch x; grep -rn 'How would you like to authenticate for this project?' scripts         │ │
+│ ╰──────────────────────────────────────────────────────────────────────────────────────────╯ │
+│ Allow execution of [Shell]?                                                                  │
+│                                                                                              │
+│ ● 1. Allow once                                                                              │
+│   2. Allow for this session                                                                  │
+│   3. No, suggest changes (esc)                                                               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+""".splitlines()  # captured live from 0.74.1, narrowed
+    assert ade_common.prompt_ask(approval)["kind"] == "command"
 
 
 def test_codex_sign_in_menu_waits_on_the_user():
     """Read as a finished turn, its agent looked idle, and a message sent to it pressed Enter on "Sign in with ChatGPT"."""
-    assert ade_common.prompt_ask(CODEX_SIGN_IN) == {"agent": "codex", "kind": "trust", "text": ade_common.CODEX_SETUP_TEXT, "cmd": ""}
-    assert ade_common.draft(CODEX_SIGN_IN) == ""
-    assert ade_common.screen_state(CODEX_SIGN_IN)["state"] == "waiting_for_user"
-    assert ade_basement.state("host.local", CODEX_SIGN_IN, "codex") == "waiting"
-    quoted = ["• Ran cat signin.txt", *(f"  └ {x}" for x in CODEX_SIGN_IN), "", "› fix the bug", "", "  gpt-6-luna · ~/app"]
-    assert not ade_common.codex_setup(quoted) and ade_common.draft(quoted) == "fix the bug"
+    dim = [x.replace("> 1. ", "\x1b[2m\x1b[38;5;6m> 1. \x1b[0m\x1b[38;5;6m") for x in CODEX_SIGN_IN]  # as tmux captures it with -e
+    read = [ade_common.screen_line(x) for x in dim]
+    assert "Sign in with ChatGPT" in read  # the scan's read of the pane drops dim text on an input row
+    second = [x.replace("> 1.", "  1.").replace("  2.", "> 2.") for x in CODEX_SIGN_IN]
+    failed = [*CODEX_SIGN_IN, "", "  failed to start login server: Address already in use"]
+    narrow = ["  Welcome to Codex,", "OpenAI's command-line", "coding agent", *CODEX_SIGN_IN[1:]]
+    short = [x for x in CODEX_SIGN_IN if x and not x.startswith("     ")][:5]  # a short pane drops the descriptions, then the end
+    for screen in (CODEX_SIGN_IN, read, second, failed, narrow, short):
+        assert ade_common.prompt_ask(screen) == {"agent": "codex", "kind": "trust", "text": ade_common.CODEX_SETUP_TEXT, "cmd": ""}
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("host.local", screen, "codex") == "waiting"
+
+
+def test_codex_sign_in_words_in_a_session_are_not_the_menu():
+    quote = ["  └ # saved screen", *(f"    {x}" for x in CODEX_SIGN_IN)]
+    codex = ["• Ran cat signin.txt", *quote, "", "› fix the bug", "", "  gpt-6-luna · ~/app"]
+    claude = ["⏺ Bash(cat signin.txt)", *quote, "", "─" * 60, "❯ fix the bug", "─" * 60, "  ? for shortcuts"]
+    for screen in (codex, claude):
+        assert not ade_common.codex_setup(screen) and ade_common.draft(screen) == "fix the bug"
+        assert ade_common.prompt_ask(screen) is None
+
+
+def test_the_notification_says_which_agent_is_not_signed_in(tmp_path):
+    for agent, screen in (("codex", CODEX_SIGN_IN), ("gemini", GEMINI_SIGN_IN)):
+        ws = str(tmp_path / agent)
+        with mock.patch.object(ade_basement, "tmux", return_value="\n".join(screen)):
+            ask = ade_basement._wait_trust_prompt("%9", agent, ws)
+        ade_basement.surface_trust_prompt(ws, agent, ask)
+        texts = [e["text"] for e in greenlight.outbox_events() if e.get("key") == f"@trust:{ws}"]
+        assert texts == [f"{agent}: {ask['text']}."] and f"{agent.capitalize()} isn't signed in" in texts[0]
 
 
 def test_claude_setup_words_in_a_session_are_not_the_setup():
