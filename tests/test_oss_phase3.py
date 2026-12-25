@@ -36,6 +36,7 @@ def test_a_remote_through_an_ssh_config_alias_is_its_real_forge(monkeypatch):
         "github-work": "ssh.github.com",
         "GitHub-Work": "github.com",
         "gl443": "altssh.gitlab.com",
+        "github+work": "github.com",
         "Corp-Git": "git.corp.example",
         "buildbox": "10.0.0.7",
     }
@@ -61,7 +62,9 @@ def test_a_remote_through_an_ssh_config_alias_is_its_real_forge(monkeypatch):
         assert ade_common.parse_remote_url(f"git{at}Corp-Git:team/app.git") == ("git.corp.example", "team/app")
         assert ade_common.parse_remote_url(f"git{at}buildbox:srv/app.git") == ("buildbox", "srv/app"), "no forge: as written"
         assert ade_common.parse_remote_url(f"git{at}broken-alias:octo/repo.git") == ("broken-alias", "octo/repo")
-        assert asked == ["github-work", "GitHub-Work", "Corp-Git", "gl443", "buildbox", "broken-alias"]
+        assert ade_common.parse_remote_url(f"git{at}github+work:octo/repo.git") == ("github.com", "octo/repo")
+        assert ade_common.parse_remote_url(f"ssh://git{at}github+work/octo/repo.git") == ("github.com", "octo/repo")
+        assert asked == ["github-work", "GitHub-Work", "Corp-Git", "gl443", "buildbox", "broken-alias", "github+work"]
         asked.clear()  # nothing to look up: a known server, option-like host, or not ssh
         assert ade_common.parse_remote_url(f"git{at}github.com:octo/repo.git") == ("github.com", "octo/repo")
         assert ade_common.parse_remote_url(f"git{at}git.corp.example:team/app.git") == ("git.corp.example", "team/app")

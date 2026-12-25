@@ -129,7 +129,7 @@ def _ssh_server(name):
     host = SSH_HOST_ALIASES.get(name.lower(), name.lower())
     forges = repo_config.global_config().get("forges")
     known = {*SSH_HOST_ALIASES.values(), *(str(k).strip().lower() for k in (forges if isinstance(forges, dict) else ()))}
-    if host in known or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
+    if host in known or name.startswith("-") or ":" in name:  # never an option for ssh, and an IPv6 address is no alias
         return host
     real = ssh_util.ssh_hostname(name).lower()
     real = SSH_HOST_ALIASES.get(real, real)
