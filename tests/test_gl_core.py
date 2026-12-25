@@ -509,7 +509,7 @@ def test_a_merge_uses_a_method_the_repository_allows() -> None:
     base = {"iid": 1, "title": "Fix", "state": "opened", "detailed_merge_status": "mergeable", "target_branch": "main", "_default_branch": "main"}
 
     def flag(allowed: list[str] | None, opts: dict[str, str]) -> str:
-        gl = _fake_eval_gl(lifecycle_opts=lambda _p: opts, repo_merge_method=lambda _p, o=None: (o or {}).get("merge_method") or "merge")
+        gl = _fake_eval_gl(lifecycle_opts=lambda _p: opts, repo_merge_method=lambda _p, o=None: lifecycle.repo_merge_method(o or {}, default_method="merge"))
         owner, _, cmd = evaluator.check_merge({**base, **({} if allowed is None else {"_merge_methods": allowed})}, ws, gl=gl)
         assert owner == "me"
         return str(cmd[-1])
@@ -518,6 +518,7 @@ def test_a_merge_uses_a_method_the_repository_allows() -> None:
     assert flag(["rebase", "merge"], {}) == "--merge"  # allowed: the configured method stays
     assert flag([], {}) == flag(None, {}) == "--merge"  # GitHub didn't say, or data from before this field
     assert flag(["squash"], {"merge_method": "rebase"}) == "--rebase"  # set for this repository: left as it is
+    assert flag(["squash"], {"merge_method": "bogus"}) == "--squash"  # not a method: the same as not set
 
 
 def test_evaluator_intents_and_threads() -> None:

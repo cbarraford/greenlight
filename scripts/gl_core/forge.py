@@ -569,7 +569,7 @@ def _gh_detailed_status(p: dict[str, Any], conflicts: bool | None, pipeline: str
 
 
 def gh_merge_methods(repo: dict[str, Any]) -> list[str]:
-    """The merge methods a GitHub repository allows, its own default first ([]: it didn't say)."""
+    """The merge methods a GitHub repository allows, your default there first ([]: it didn't say)."""
     default = str(repo.get("viewerDefaultMergeMethod") or "").lower()
     allowed = [m for m, k in (("merge", "mergeCommitAllowed"), ("squash", "squashMergeAllowed"), ("rebase", "rebaseMergeAllowed")) if repo.get(k)]
     return sorted(allowed, key=lambda m: m != default)
