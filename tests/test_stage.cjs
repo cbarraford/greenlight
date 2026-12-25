@@ -52,6 +52,8 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   assert.deepEqual(await p.$$eval(".bar b", bs => bs.map(b => b.textContent)), ["-3", "6"]);  // below zero keeps its number
   assert.equal(await p.$eval(".bar .track i", e => e.style.width), "50%");  // its bar is as long as its size
   assert.match(await p.textContent(".foot"), /total 3 · avg 1\.5 · peak tue/);
+  await p.evaluate(() => stage.chart({ chart: "bar", title: "net", labels: ["mon", "tue"], series: [{ name: "n", values: [-0.04, -1.2] }] }));
+  assert.deepEqual(await p.$$eval(".bar b", bs => bs.map(b => b.textContent)), ["0", "-1.2"]);  // never "-0"
   await p.evaluate(() => stage.chart({ chart: "line", labels: ["a", "b", "c"], series: [{ name: "x", values: [1, 3, 2] }] }));
   assert.equal(await p.locator("svg.chart polyline").count(), 1);
   // a crowded chart: no text runs into other text or under a bar, and the last column keeps its name

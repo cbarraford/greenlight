@@ -7453,6 +7453,35 @@ test("full send: a timeline that starts on another day says which, and time in f
   assert.ok(ticks.length > 0 && [day.wk35, day.wk29].some(w => ticks[0].startsWith(w + " ")), `axis ticks name the prior day: ${JSON.stringify(ticks)}`);
 });
 
+test("full send: every time on another day names it: the range's end, its handles, the strip, the fleet and a merge", async page => {
+  const noon = new Date(2026, 11, 23, 12).getTime() / 1000, s = fsSnap(), p = s.pucks.at(-1);
+  await page.clock.setFixedTime(noon * 1000);
+  s.ts = s.scanned = noon;
+  p.full_send_since = noon - 35 * 3600;
+  p.activity = [{kind: "stage", ts: noon - 600, summary: "(new) → building"}, {kind: "agent_done", ts: noon - 35 * 3600, secs: 600, summary: "first draft"}];
+  s.pucks.push({...puck("plan-d", "Delta", "done"), state: "done", full_send: true, full_send_since: noon - 40 * 3600, activity: [{kind: "merge", ts: noon - 30 * 3600, summary: "Merged #99"}]});
+  const day = t => page.evaluate(t => `${new Date(t * 1000).toLocaleDateString([], {weekday: "short"})} ${fsClock(t)}`, t);
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#fsbox");
+  assert.equal(await page.textContent(".fsfl[data-fs='plan-d'] .fsfnow"), `Merged ${await day(noon - 30 * 3600)}`);
+  await page.click("#fsfw-24h");
+  const from = await day(noon - 86400);
+  assert.equal(await page.textContent(".fslanes h4"), `${from} to now`);
+  assert.equal(await page.getAttribute(".fsfleet", "aria-label"), `Every workspace from ${from} to now`);
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fsw-all");
+  await page.focus("#fs-brush-r");
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowLeft");  // the end moves back to yesterday
+  const [w0, w1, r0] = await page.$eval("#fs-brush", e => [e.dataset.w0, e.dataset.w1, e.dataset.r0].map(Number));
+  assert.ok(w1 < noon - 12 * 3600 && w1 > w0, `the window doesn't end on another day: ${noon - w1} s ago`);
+  const [start, end] = [await day(w0), await day(w1)];
+  assert.equal(await page.textContent("#fs-wrange"), `${start} to ${end}`);
+  assert.equal(await page.getAttribute("#fs-brush", "aria-valuetext"), `${start} to ${end}`);
+  assert.equal(await page.getAttribute("#fs-brush-l", "aria-valuetext"), start);
+  assert.equal(await page.getAttribute("#fs-brush-r", "aria-valuetext"), end);
+  assert.equal(await page.textContent(".fsstripc span"), await day(r0));
+});
+
 test("full send: the axis's day names never run into each other, however long or old the range, and a long one keeps two or more", async page => {
   const now = 1798000000;  // whole-day steps left 8 days back from here one label at 480
   await page.clock.setFixedTime(now * 1000 + 250);
