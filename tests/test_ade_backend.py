@@ -15,6 +15,7 @@ import ade
 import ade_basement
 import ade_orca
 import greenlight
+import worktrunk
 
 
 @pytest.fixture
@@ -429,6 +430,36 @@ def test_native_without_tmux(home, monkeypatch):
         ade_basement.tmux("new-session", "-d")  # starting an agent says why it can't
 
 
+def test_a_failing_post_checkout_hook_keeps_the_new_workspace(home, repo, monkeypatch):
+    """git makes the worktree, then exits with the hook's status (Git LFS's is 2 without git-lfs): made, with a warning.
+    A checkout that failed itself is still a failure."""
+    def missing(*a, **k):
+        raise worktrunk._WtMissing("wt")
+
+    monkeypatch.setenv("GREENLIGHT_WORKTREES", str(home / "wt"))
+    monkeypatch.setattr(worktrunk, "run", missing)
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho git-lfs is not here >&2\nexit 2\n")
+    hook.chmod(0o755)
+    out = ade_basement.create(str(repo), "feat-h", None, "Ship H")
+    path = out["worktree"]["path"]
+    assert os.path.isdir(path) and ade_basement.ade_common.goals()[path] == "Ship H"
+    assert out["warn"] == "The workspace was made, but the repo's post-checkout git hook failed: git-lfs is not here"
+
+    subprocess.run(["git", "-C", str(repo), "worktree", "lock", "--reason", "initializing", path], check=True)
+    assert worktrunk.made_despite_hook(str(repo), "feat-h") is None  # git was stopped before it had all its files
+    for a in (["config", "filter.big.smudge", "exit 1"], ["config", "filter.big.required", "true"],
+              ["config", "filter.big.clean", "cat"], ["add", "."],
+              ["-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "big"]):
+        if a == ["add", "."]:
+            (repo / ".gitattributes").write_text("*.bin filter=big\n")
+            (repo / "a.bin").write_text("x")
+        subprocess.run(["git", "-C", str(repo), *a], check=True)
+    with pytest.raises(RuntimeError, match="smudge filter big failed"):
+        ade_basement.create(str(repo), "feat-s")
+
+
 def test_dash_writes_goals_and_creates_natively(home, repo, monkeypatch):
     import dash
     monkeypatch.setenv("GREENLIGHT_ADE", "native")
@@ -438,7 +469,7 @@ def test_dash_writes_goals_and_creates_natively(home, repo, monkeypatch):
         if a[:2] == ("worktree", "ps"):
             return {"worktrees": [{"worktreeId": str(repo), "repoId": str(repo), "path": str(repo), "isMainWorktree": True}]}
         if a[:2] == ("worktree", "create"):
-            return {"worktree": {"path": "/srv/new", "id": "/srv/new"}}
+            return {"worktree": {"path": "/srv/new", "id": "/srv/new"}, **({"warn": "a hook failed"} if "feat-w" in a else {})}
         return {}
     monkeypatch.setattr(ade_basement, "call", fake_call)
     monkeypatch.setattr(dash, "repo_cfg", lambda p: None)
@@ -447,6 +478,7 @@ def test_dash_writes_goals_and_creates_natively(home, repo, monkeypatch):
     out = dash.tree_new(str(repo), {"name": "feat-n", "goal": "G"})
     assert out == {"ok": True, "path": "/srv/new", "repo": str(repo)}
     assert native[-1] == ("worktree", "create", "--repo", f"id:{repo}", "--name", "feat-n", "--comment", "G", "--hooks", "off")
+    assert dash.tree_new(str(repo), {"name": "feat-w"})["warn"] == "a hook failed"
 
 
 def test_native_refuses_beside_an_outside_agent(home, tmp_path, monkeypatch):

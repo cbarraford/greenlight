@@ -2325,15 +2325,19 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
     if ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):  # wt's own error is a command line to type
         raise RuntimeError(f"{_repo_config.repo_name(main)} already has a branch named {name}: pick another name")
+    hook_said = None
     pre = harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
     if pre:
         harness.flag_untrusted_branch(main, name)
     try:
         path = worktrunk.create(main, name, base)
-    except Exception:
-        if pre:
-            harness.unflag_missing_branch(main, name)
-        raise
+    except Exception as e:
+        path = worktrunk.made_despite_hook(main, name)
+        if not path:
+            if pre:
+                harness.unflag_missing_branch(main, name)
+            raise
+        hook_said = " ".join(ln.strip() for ln in str(e).split("HEAD is now at")[-1].splitlines()[1:] if ln.strip()).split(" ↳")[0][:200]
     remember(main)
     if harness.is_untrusted_create(main, path, name=name, base=base, comment=comment):
         try:
@@ -2352,9 +2356,11 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
                 ios.bootstrap_worktree(path)
     ade_common.set_goal(path, comment)  # none too: a deleted workspace's goal may still be stored under this path
     out: dict = {"worktree": {"id": path, "path": path}}
+    if hook_said is not None:
+        out["warn"] = f"The workspace was made, but the repo's post-checkout git hook failed{': ' + hook_said if hook_said else ''}"
     ran, err = trust.repo_hook("setup", path, main) if hooks else (False, None)
     if not ran and err == "untrusted":
-        out["warn"] = "the repo's setup isn't approved (trust.py status), so it didn't run"
+        out["warn"] = (f"{out['warn']}; " if "warn" in out else "") + "the repo's setup isn't approved (trust.py status), so it didn't run"
     elif err:
         out["error"] = f"the workspace was made, but the repo's setup failed ({err}): no agent started"
         return out

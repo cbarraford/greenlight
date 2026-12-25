@@ -1297,7 +1297,7 @@ def tree_new(path: str, o: dict[str, Any], *, source: DashDataSource | None = No
     cmd = (resolve("repo_cfg", repo_cfg, source=source)(resolve("main_of", main_of, source=source)(path)) or {}).get("setup")
     if isinstance(cmd, str) and o.get("setup") and o["setup"] == cmd and (err := hook(cmd, new)):
         return {"ok": True, "path": new, "repo": path, "warn": f"Setup failed ({err}); no agent started"}
-    out: dict[str, Any] = {"ok": True, "path": new, "repo": path}
+    out: dict[str, Any] = {"ok": True, "path": new, "repo": path, **({"warn": res["warn"]} if res.get("warn") else {})}
     if o.get("agent"):
         return _finish_tree_new_agent(call, w, new, wid, goal, gate, out, source=source)
     return out

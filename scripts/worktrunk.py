@@ -154,6 +154,20 @@ def create(repo, branch, base=None):
         return dest
 
 
+def made_despite_hook(repo, branch):
+    """The path of branch's worktree when only a post-checkout hook made its creation fail (Git LFS's exits 2 without git-lfs), else
+    None. git runs that hook last, and unlocks the worktree just before: one still locked never got all its files."""
+    try:
+        rows = _git_worktree(repo, "list", "--porcelain", timeout=30).split("\n\n")
+        row = next(lines for r in rows if f"branch refs/heads/{branch}" in (lines := r.strip().splitlines()))
+        path = row[0].removeprefix("worktree ")
+        hook = subprocess.run([bins.find("git") or "git", "-C", path, "rev-parse", "--git-path", "hooks/post-checkout"],
+                              capture_output=True, text=True, timeout=30, check=True).stdout.rstrip("\n")
+    except (StopIteration, OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    return path if os.access(os.path.join(path, hook), os.X_OK) and not any(x.split(" ")[0] == "locked" for x in row) else None
+
+
 def attach(repo, branch):
     """Attach a worktree to an existing local branch without modifying its commits."""
     if not _valid_ref(branch):
