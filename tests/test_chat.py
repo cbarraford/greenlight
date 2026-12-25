@@ -5782,14 +5782,14 @@ def _warm_mode(tmp_path, monkeypatch, warm):
                 daemon.wait(timeout=5)
 
 
-def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdin=True, message="tell fix-login to rebase", warm=False):
+def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdin=True, message="tell fix-login to rebase", warm=False, fallbacks=()):
     """One real turn against a fake CLI: `script` is its body, `text` its prompt. Returns the events and how often it ran."""
     binary = tmp_path / engine
     stdin_line = ("text = sys.stdin.readline()\n" if warm else "text = sys.stdin.read()\n") if read_stdin else "text = ''\n"
     binary.write_text("#!/usr/bin/env python3\nimport json, os, signal, sys\nif '--help' in sys.argv:\n    sys.exit()\n" + stdin_line +
                       f"with open({str(binary)!r} + '.runs', 'a') as log:\n"
                       "    log.write(('warm ' if 'GREENLIGHT_REQUEST_FILE' in os.environ else 'cold '))\n"
-                      "resumed = '--resume' in sys.argv or 'resume' in sys.argv or '--conversation' in sys.argv\n"
+                      "resumed = '--resume' in sys.argv or 'resume' in sys.argv or '--conversation' in sys.argv or '-s' in sys.argv\n"
                       "def emit(**d):\n    print(json.dumps(d), flush=True)\n" + script)
     binary.chmod(0o755)
     events = []
@@ -5801,7 +5801,7 @@ def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdi
     with _warm_mode(tmp_path, monkeypatch, warm):
         if session:
             chat.session(engine, session)
-        chat.turn(message, engine, None, fallbacks=[])
+        chat.turn(message, engine, None, fallbacks=list(fallbacks))
     modes = (tmp_path / f"{engine}.runs").read_text().split()
     assert modes and all(m == ("warm" if warm else "cold") for m in modes), modes
     return events, len(modes)
@@ -5828,6 +5828,16 @@ AGY_LOST = 'conversation "mine" not found'
      "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
     ("agy", True, f"emit(event='ping')\n    print({AGY_LOST!r}, file=sys.stderr)\n    sys.exit()",
      "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    *((engine, warm, f"emit({event})\n    print({lost!r})\n    sys.exit({rc})", answer)  # said on stdout, after an event
+      for engine, event, lost, answer in (
+          ("claude", "type='system', subtype='status'", LOST, "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+          ("agy", "event='ping'", AGY_LOST, "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"))
+      for warm in (False, True) for rc in (0, 1)),
+    # no known words for these: any failure before a reply, whatever they printed, may be a lost session
+    ("opencode", False, "print('Error: session mine not found')\n    sys.exit(1)",
+     "emit(type='text', sessionID='new', part=dict(type='text', text='Told it.'))"),
+    ("gemini", False, "print('Loaded cached credentials.')\n    sys.exit('Session not found: mine')",
+     "emit(type='init', session_id='new')\nemit(type='message', role='assistant', content='Told it.')\nemit(type='result', status='success')"),
     ("agy", True, f"print({AGY_LOST!r})\n    sys.exit(1)",
      "emit(event='init', init=dict(conversation_id='new'))\nemit(event='step_update', step_update=dict(step_type='agent_response', text_delta='Told it.'))"),
 ])
@@ -5868,6 +5878,9 @@ def test_claude_error_result_uses_errors_list_without_stderr(tmp_path, monkeypat
     ("claude", False, "emit(type='assistant', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
      "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
     ("codex", False, "", "sys.exit('Error: thread/resume failed: no rollout found for thread id other (code -32600)')", "thread id other"),
+    *(("claude", warm, "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+       f"print({said!r}, file=sys.{out})\nsys.exit(1)", expect) for warm in (False, True) for said, out, expect in (
+           ("retry", "stderr", "claude failed: retry"), ("retry", "stdout", "exit 1"), ("Invalid API key", "stdout", "exit 1"))),
     ("agy", True, "emit(event='init', init=dict(conversation_id='mine'))",
      "emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error='conversation \"other\" not found'))\nsys.exit(1)",
      'conversation "other" not found'),
@@ -5876,8 +5889,8 @@ def test_claude_error_result_uses_errors_list_without_stderr(tmp_path, monkeypat
      f"emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error={AGY_LOST!r}))\nsys.exit(1)", AGY_LOST),
 ])
 def test_a_reply_cut_off_partway_never_runs_twice(tmp_path, monkeypatch, engine, warm, did, tail, expect):
-    events, runs = cli_turn(tmp_path, monkeypatch, engine, f"{did}\n{tail}\n", warm=warm)
-    assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"], events
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, f"{did}\n{tail}\n", warm=warm, fallbacks=["codex"] if engine == "claude" else ())
+    assert runs == 1 and sum(e["e"] == "start" for e in events) == 1 and not events[-1]["ok"] and expect in events[-1]["text"], events
     assert chat.session(engine) == "mine"
 
 
@@ -5896,8 +5909,13 @@ AGY_INIT = "emit(event='init', init=dict(conversation_id='mine'))\n"
     ("claude", "emit(type='system', subtype='status')\nprint('API Error: Connection closed', file=sys.stderr)\n", "API Error: Connection closed"),
     ("agy", "emit(event='ping')\n", chat.NO_REPLY_ERR),
     ("agy", "emit(event='ping')\nprint('stream closed', file=sys.stderr)\n", "stream closed"),
+    ("claude", "emit(type='system', subtype='status')\nprint('Please update Claude Code')\n", "Please update Claude Code"),
+    # the same, exiting with an error
+    ("claude", "emit(type='system', subtype='status')\nprint('Please update Claude Code')\nsys.exit(1)\n", "Please update Claude Code"),
+    ("claude", "emit(type='system', subtype='status')\nsys.exit('API Error: Connection closed')\n", "API Error: Connection closed"),
+    ("agy", "emit(event='step_update', step_update=dict(step_type='planner', state='ACTIVE'))\nsys.exit('stream closed')\n", "stream closed"),
 ])
-def test_a_clean_exit_with_no_reply_is_a_failure_and_runs_once(tmp_path, monkeypatch, engine, body, expect, warm):
+def test_an_exit_with_no_reply_is_a_failure_and_runs_once(tmp_path, monkeypatch, engine, body, expect, warm):
     events, runs = cli_turn(tmp_path, monkeypatch, engine, body, warm=warm)
     assert runs == 1 and events[-1]["e"] == "done" and not events[-1]["ok"] and events[-1]["text"] == expect, events
     assert not any(e.get("text", "").startswith("Session lost") for e in events) and chat.session(engine) == "mine", events

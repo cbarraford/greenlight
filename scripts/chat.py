@@ -1565,10 +1565,17 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     if not done and p.returncode in (-15, 143):  # SIGTERM from `chat.py stop`
         return sid, "Stopped"
     norm.plain_exit = False
-    if not done and not state.get("heard"):
+    heard = state.get("heard")
+    cut_off = heard and engine in LOST_SESSION_RES and not norm.images and not _turn_progressed(norm)
+    if not done and (cut_off or not heard):
         plain = str(state.get("plain") or "").strip()
         cli_error = "\n".join(filter(None, (cli_error, plain)))
-        norm.plain_exit = bool(plain or (not p.returncode and cli_error))
+        if not heard:
+            norm.plain_exit = bool((plain and engine in LOST_SESSION_RES) or (not p.returncode and cli_error))
+        elif p.returncode:
+            norm.plain_exit = True  # these say so when the session is gone: anything else isn't that
+    if cli_error == "retry":  # the CLI's word, not run()'s signal to ask again
+        cli_error = f"{engine} failed: retry"
     norm.unfinished = bool(not done and norm.images and not p.returncode)
     if not done and harness.fallback_reason(cli_error):  # some harnesses omit the final event or exit 0 after a provider error
         return sid, cli_error
