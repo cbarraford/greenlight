@@ -4912,7 +4912,7 @@ def _unknown_server(path):
     host, _ = ade_common.parse_remote_url(ade_common._primary_remote_url(path))
     if not host or forge_for_host(host):
         return None
-    return (f"  {host} isn't a server Greenlight knows, so its pull or merge requests won't show. If it's your own GitLab or "
+    return (f"{host} isn't a server Greenlight knows, so its pull or merge requests won't show. If it's your own GitLab or "
             f'GitHub, add "forges": {{"{host}": "gitlab"}} (or "github") to {STATE / "config.json"}')
 
 
@@ -4924,6 +4924,11 @@ def no_origin(path):
     called = f"its remote is called {names[0]}" if len(names) == 1 else f"none of its remotes ({', '.join(names)}) is called origin"
     return (f"{called}, but Greenlight pushes, fetches and cleans up through origin: rename the one you push to with "
             f"`git remote rename {names[0] if len(names) == 1 else '<name>'} origin`")
+
+
+def repo_hints(path):
+    """What a repo just added still needs before all of greenlight works in it."""
+    return [h for h in (_unknown_server(path), no_origin(path)) if h]
 
 
 def repos_cli(argv):
@@ -4941,9 +4946,7 @@ def repos_cli(argv):
         try:
             if op == "add":
                 print(f"added {(repo := ade_basement.register(p))}")
-                if hint := _unknown_server(repo):
-                    print(hint)
-                if hint := no_origin(repo):
+                for hint in repo_hints(repo):
                     print(f"  {hint}")
             else:
                 print(f"removed {ade_basement.unregister(p)}")

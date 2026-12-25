@@ -9,6 +9,7 @@ import pytest
 import ade_basement
 import ade_common
 import dash
+import greenlight
 import importers
 
 
@@ -295,6 +296,28 @@ def test_naming_a_linked_worktree_adds_its_repository_and_a_folder_inside_one_sa
     assert add(linked)["existing"] == [main]
     (home / "empty").mkdir()
     assert add(home / "empty")["repos"] == [] and "error" not in add(home / "empty")["sources"]["folder"]
+
+
+def test_apply_passes_on_what_repos_add_would_say(home, monkeypatch):
+    """The app's Add repository form showed neither hint: a repo on an unknown server, or with no origin, just looked empty."""
+    folder = home / "workspace"
+    for name, remote, url in (("one", "origin", "https://git.example.org/a/one.git"), ("two", "origin", "https://git.example.org/a/two.git"),
+                              ("three", "github", "https://github.com/a/three.git"), ("four", "origin", "https://github.com/a/four.git")):
+        subprocess.run(["git", "-C", str(git_init(folder / name)), "remote", "add", remote, url], check=True)
+
+    def add(path):
+        return dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(path)]}))
+    server, origin = sorted(add(folder)["hints"], key=lambda h: h.startswith("three: "))
+    assert " and 1 more: git.example.org isn't a server Greenlight knows" in server
+    assert origin.startswith("three: its remote is called github") and "git remote rename github origin" in origin
+    assert add(folder / "four")["hints"] == []
+    assert len(add(folder / "three")["hints"]) == 1, "added before: the hint still holds"
+
+    def slow(path):
+        raise subprocess.TimeoutExpired("git", 30)
+    monkeypatch.setattr(greenlight, "repo_hints", slow)
+    again = add(folder / "three")
+    assert again["hints"] == [] and "error" not in again and again["existing"], "a slow git must not say the add failed"
 
 
 def test_apply_rejects_invalid_folder_names_before_writing_and_reports_existing(home):
