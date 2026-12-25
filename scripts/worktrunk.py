@@ -107,7 +107,7 @@ def run(repo, *args, timeout=120):
         raise RuntimeError(f"Worktrunk at {binary} can't run ({type(e).__name__}){detail}: check WORKTRUNK_BIN or bins.wt in config.json") from None
     if p.returncode:
         said = (p.stderr or p.stdout).strip()
-        if "unexpected argument" in said:  # --no-hooks and switch's --format came with 0.35
+        if "unexpected argument" in said and not _CHECKED_OUT.search(said) and "(new branch '" not in said:  # --no-hooks and switch's --format came with 0.35
             raise RuntimeError(f"{label}: Greenlight needs Worktrunk 0.35 or newer, and {binary} doesn't know an option it uses. "
                                f"Update it (brew upgrade worktrunk, or https://worktrunk.dev). It said: {said.splitlines()[0][:120]}")
         raise _Failed(label, said)

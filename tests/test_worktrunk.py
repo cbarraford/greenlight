@@ -49,6 +49,21 @@ def test_a_worktrunk_too_old_for_the_options_says_so(monkeypatch):
         worktrunk.create("/repo", "fix/ui")
 
 
+def test_a_hook_saying_unexpected_argument_is_not_blamed_on_old_worktrunk(monkeypatch):
+    for said, after_checkout in (
+        ("Preparing worktree (new branch 'fix/ui')\nHEAD is now at 1234567 init\nerror: unexpected argument '--foo' found\n", True),
+        ("Preparing worktree (new branch 'fix/ui')\nerror: unexpected argument '--foo' found\n", False),
+    ):
+        monkeypatch.setattr(worktrunk.subprocess, "run", lambda argv, out=said, **k: subprocess.CompletedProcess(argv, 1, "", out))
+        with pytest.raises(worktrunk._Failed) as e:
+            worktrunk.create("/repo", "fix/ui")
+        assert worktrunk.made_branch(e.value, "fix/ui")
+        if after_checkout:
+            assert "unexpected argument '--foo' found" in worktrunk.hook_said(e.value)
+        else:
+            assert worktrunk.made_despite_hook("/repo", "fix/ui", e.value) is None
+
+
 def test_create_falls_back_to_items_when_stdout_lacks_path(monkeypatch):
     monkeypatch.delenv("WORKTRUNK_BIN", raising=False)
     for switch_stdout in ('{"branch":"fix/ui"}', ""):
