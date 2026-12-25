@@ -17,7 +17,7 @@ struct SetupFacts: Equatable {
     static let agents = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "gemini": "Gemini", "agy": "Antigravity"]
     /// bins.py's DIRS, in its order (tests/test_setup_app.py keeps them the same).
     static let dirs = ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.cargo/bin", "/opt/local/bin", "~/.nix-profile/bin",
-                       "/nix/var/nix/profiles/default/bin", "~/bin"]
+                       "/nix/var/nix/profiles/default/bin", "~/bin", "~/.claude/local"]
 
     /// bins.py's NODE_DIRS: agents that npm, pnpm, mise or asdf installed. Its own list, so no Node folder is searched for a Python.
     static let nodeDirs = ["~/.npm-global/bin", "~/.volta/bin", "~/.bun/bin", "~/.local/share/fnm/aliases/default/bin",
