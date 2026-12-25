@@ -110,8 +110,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     /// What Apple's accessibility audit finds on this screen, all of it. `known`: what a new screen's own test says is right as it is, and why.
     /// `wide`: one line may grow in width alone, as in a button with a fixed height, and a navigation bar's title keeps its size.
     func audit(_ screen: String, _ look: String, wide: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
-        var found: [String] = []
-        try app.performAccessibilityAudit(for: [.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
+        var found = try issues([.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
             let e = issue.element
             let fine = switch issue.auditType {
             case .contrast: e?.isEnabled == false || e?.label == "Cancel"  // a control that's off, and the system's own glass button
@@ -119,8 +118,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             case .sufficientElementDescription: e?.label == "127.0.0.1"  // the test host's address
             default: false
             }
-            if !fine && !known(issue) { found.append("\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")") }
-            return true
+            return fine || known(issue) ? nil : "\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")"
         }
         // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
         let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
@@ -130,6 +128,21 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         }
         if look == "dark" { normal[screen] = sizes }
         return found
+    }
+
+    /// Apple's audit, with what `say` makes of each issue (nil: nothing wrong). On a busy machine it gives up; it's asked three times.
+    private func issues(_ types: XCUIAccessibilityAuditType, _ say: @escaping (XCUIAccessibilityAuditIssue) -> String?) throws -> [String] {
+        for left in [2, 1, 0] {
+            var found: [String] = []
+            do {
+                try app.performAccessibilityAudit(for: types) { i in
+                    if let s = say(i) { found.append(s) }
+                    return true
+                }
+                return found
+            } catch let e as NSError where e.code == -56 && left > 0 {}  // "Audit failed to complete in time"
+        }
+        return []
     }
 
     private func texts(_ e: XCUIElementSnapshot) -> [String: CGSize] {
@@ -154,9 +167,8 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             while e.frame.maxY > edge, .now < settled {}
             if e.frame.maxY > edge { found.append("\(screen)-\(look): never clear of the bar [\(w)] \(e.frame)") }
         }
-        try app.performAccessibilityAudit(for: .contrast) { i in
-            if let e = i.element, under.contains(e.label) { found.append("\(screen)-\(look): \(i.compactDescription) [\(e.label)] \(e.frame)") }
-            return true
+        found += try issues(.contrast) { i in
+            i.element.flatMap { under.contains($0.label) ? "\(screen)-\(look): \(i.compactDescription) [\($0.label)] \($0.frame)" : nil }
         }
         app.swipeDown()
         return found
