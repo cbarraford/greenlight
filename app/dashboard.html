@@ -9410,7 +9410,7 @@ function queueEl(){
       !dqN ? [" ", h("button", {type: "button", class: "btn sm", onclick: () => { dqFinishRound(); dqOpenRound({settled: 0, slot: r.slot}) }}, `Start next ${Math.min(rollover, r.limit)}`)] : null) : null)  // only sends left: this round logs once they land
     : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${gapHead ? "var(--text3)" : ink("--green")};display:flex`}, icon(!gapHead ? "done-fill" : gap.bad ? "alert" : "waiting", 20, "")), h("b", {}, gapHead || (inRound ? "Round complete" : "Inbox zero")),
       h("p", {}, zeroCopy),
-      inRound && rollover ? h("button", {type: "button", class: "btn sm", onclick: () => dqOpenRound({settled: 0, slot: r.slot})}, `Start next ${Math.min(rollover, r.limit)}`) : null,
+      inRound && rollover && !gapHead ? h("button", {type: "button", class: "btn sm", onclick: () => dqOpenRound({settled: 0, slot: r.slot})}, `Start next ${Math.min(rollover, r.limit)}`) : null,
       !inRound && snzN ? h("button", {type: "button", class: "btn sm", onclick: dqUnsnooze}, `Show ${snzN} snoozed`) : null);
   // the footer says what Return and Esc do now: confirm and cancel an armed pick, else accept a draft only where there is one
   const armedAct = cur && ui.dq.armed && ui.dq.armed.key === cur.key ? cur.actions[ui.dq.armed.i] : null;

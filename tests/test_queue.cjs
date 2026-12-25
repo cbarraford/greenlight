@@ -264,6 +264,11 @@ test("the queue opened before any board came says it's loading, then why it coul
     await p.evaluate(() => { mc.decisions({pings: [], approvals: [], busy: false}); mc.queue(true) });
     const zero = () => p.locator("#dq .dqzero").innerText();
     assert.match(await zero(), /Looking for your workspaces\s+Loading your workspaces and agent activity\./);
+    // a round started now, with a question already in: nothing to press until the board says what's in it
+    await p.evaluate(() => { mc.decisions({pings: [{id: "p1", text: "Deploy?", options: ["Yes", "No"], ts: 1, ws: [], ping: true, delivery: "desk", kind: "goal"}], approvals: [], busy: false}); mc.round({slot: "", settled: 0}) });
+    assert.match(await zero(), /Looking for your workspaces/);
+    assert.equal(await p.locator("#dq .dqzero button").count(), 0, "no Start next while the round loads");
+    await p.evaluate(() => { mc.queue(false); mc.decisions({pings: [], approvals: [], busy: false}); dqExitRound(); if (!ui.dq.open) mc.queue(true) });
     await p.evaluate(() => mc.update({error: "devbox: Connection refused"}));
     await p.clock.fastForward(16000);
     assert.match(await zero(), /Couldn’t load your workspaces\s+devbox: Connection refused/);
