@@ -1570,9 +1570,11 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     if not done and (cut_off or not heard):
         plain = str(state.get("plain") or "").strip()
         cli_error = "\n".join(filter(None, (cli_error, plain)))
+        if norm.notice and not LOST_SESSION_RES["agy"].search(cli_error):  # a lost session it ended on outranks an earlier error
+            cli_error = "\n".join(filter(None, (norm.notice, cli_error)))
         if not heard:
             norm.plain_exit = bool((plain and engine in LOST_SESSION_RES) or (not p.returncode and cli_error))
-        elif p.returncode:
+        elif p.returncode or cli_error:
             norm.plain_exit = True  # these say so when the session is gone: anything else isn't that
     if cli_error == "retry":  # the CLI's word, not run()'s signal to ask again
         cli_error = f"{engine} failed: retry"
@@ -1585,7 +1587,7 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
         return sid, INPUT_CLOSED_ERR
     if norm.unfinished:
         return sid, cli_error or attach.IMAGE_ERROR
-    if not done and not p.returncode and engine in _cc_warm.WARM_ENGINES and state.get("heard") and not norm.text.strip():
+    if not done and not p.returncode and engine in LOST_SESSION_RES and heard and not norm.text.strip():
         norm.plain_exit = True
         return sid, cli_error or NO_REPLY_ERR  # these end with a result event: a clean exit after others, with no reply, was cut off
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
@@ -2647,6 +2649,7 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     TURN["norm"], norm.base = norm, codex_base(sid) if engine == "codex" and sid else (0, 0)
 
     def invoke(session_id, message, *, first=False):
+        norm.notice = ""
         if norm.images:  # nothing a failed run said, or failed on, belongs to the next one
             if norm.text:  # it's on screen
                 emit(e="text_reset")

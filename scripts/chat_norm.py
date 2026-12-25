@@ -264,6 +264,7 @@ class Norm:
         self.agy_finished: set[int] = set()
         self.agy_ambiguous = False
         self.error: Any = None
+        self.notice = ""  # agy's last error event: it may go on after one, so only a run that ends with no reply failed by it
 
     def more(self, e, **kw):
         if self.verbose:
@@ -701,7 +702,10 @@ class Norm:
             out.append({"e": "done", "ok": ok, "text": reply if ok else reason or reply or "agy failed",
                         "context": self.context, "window": None, "ms": round(duration * 1000) if isinstance(duration, int | float) else None})
         elif event == "error":
-            out.append({"e": "status", "text": short(str(d.get("message") or d.get("error") or "agy error"), 80)})
+            words = (str((v.get("message") if isinstance(v, dict) else v) or v or "").strip() for v in (d.get("message"), d.get("error")))
+            said = next(filter(None, words), "")
+            self.notice = said or self.notice
+            out.append({"e": "status", "text": short(said or "agy error", 80)})
         return out
 
     def pi(self, d):
