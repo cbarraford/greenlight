@@ -187,7 +187,8 @@ def made_despite_hook(repo, branch, e):
     if not made_branch(e, branch) or not _CHECKED_OUT.search(e.said):
         return None
     path = ade_common.git(repo, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{branch}")
-    if not path or os.path.exists(ade_common.git(path, "rev-parse", "--git-path", "locked")):  # git's own lock, until its files are there
+    lock = Path(ade_common.git(path, "rev-parse", "--git-path", "locked")) if path else None
+    if not lock or (lock.is_file() and lock.read_text(errors="replace").strip() == "initializing"):  # git's own lock, until its files are there
         return None
     return path
 

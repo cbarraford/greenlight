@@ -454,7 +454,7 @@ def test_a_failing_post_checkout_hook_keeps_the_new_workspace(home, repo, no_wt,
     la.assert_called_once_with(path, "codex", "go")  # its agent starts
     assert os.path.isdir(path) and ade_basement.ade_common.goals()[path] == "Ship H"
     assert out["warn"] == "The workspace was made, but the repo's post-checkout git hook failed: git-lfs is not here"
-    hook.write_text("#!/bin/sh\necho HEAD is now at the hook\necho ↳ no lfs\nexit 2\n")
+    hook.write_text("#!/bin/sh\ngit worktree lock --reason mine .\necho HEAD is now at the hook\necho ↳ no lfs\nexit 2\n")
     assert ade_basement.create(str(repo), "feat-q")["warn"].endswith("failed: HEAD is now at the hook ↳ no lfs")
 
     hook.write_text('#!/bin/sh\ngit branch "$(git branch --show-current)"\n')  # git's words for a rival's branch, from the hook
