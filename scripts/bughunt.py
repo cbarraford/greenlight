@@ -794,8 +794,8 @@ def _is_test_file(path: str) -> bool:
     return path.startswith("tests/") or (path.startswith("app/Tests/") and path.endswith(".swift"))
 
 
-# Roughly three times what each suite takes: a limit it can hit on a busy Mac reads as a broken main.
-SUITE_SECS = {"test-py": 1200, "test-js": 900, "test-webkit": 900, "typecheck": 600, "test-swift": 900, "test-ui": 900}
+# Well above what each suite takes (test-py: about 13 min), as a busy Mac runs slower and queues test runs.
+SUITE_SECS = {"test-py": 2400, "test-js": 900, "test-webkit": 900, "typecheck": 600, "test-swift": 900, "test-ui": 900}
 # uv couldn't download: a Mac that wakes at 2:30 often has no network yet.
 _NO_NETWORK = re.compile(r"Request failed after \d+ retries|network was disabled")
 
