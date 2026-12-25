@@ -5503,8 +5503,8 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   return [
     ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
       askRow.wait != null ? [" · ", h("span", {class: "fsfwait"}, askRow.wait < 60 ? "just now" : `waited ${dur(askRow.wait)}`)] : null,
-      asks.length > 1 ? [" · ", h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(fsId(asks[1].p))}, `+${asks.length - 1} more waiting`)] : null),
-      h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => fsAnswer(ask)}, "Answer…")) : null,
+      asks.length > 1 ? [" · ", Object.assign(h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(fsId(asks[1].p))}, `+${asks.length - 1} more waiting`), {_focusKey: reviewKey(asks[1].p)})] : null),
+      Object.assign(h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => fsAnswer(ask)}, "Answer…"), {_focusKey: reviewKey(ask)})) : null,
     h("p", {class: "fsfsum", id: "fs-fsum"}, [`${asks.length} need${asks.length === 1 ? "s" : ""} you`, `${offs.length} off` + (offs.length ? ` in ${fsN(new Set(offs.map(x => fsId(x.r.p))).size, "workspace")}` : ""),
       busyEl, `${mac} waiting for the test Mac`, `${fsN(moves, "move")} in ${win[0]}`].flatMap((x, i) => i ? [" · ", x] : [x])),
     h("section", {class: "fslanes"},
@@ -5756,19 +5756,20 @@ function loftDecision(it, goal, primary, alone){  // one decision, answered here
   const s = can.findIndex(a => a.suggested), safe = s > 2 ? [...can.slice(0, 2), can[s]] : can.slice(0, 3), sug = Math.min(s, 2), left = can.length - safe.length;
   const run = a => { ui.loftAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.key); else dqResolve(it) };
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, ""), land = it.tier === "land";
+  const who = p || puckOf(it.ws);
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
-  return h("section", {class: "lftcard", "aria-label": it.title},
+  return Object.assign(h("section", {class: "lftcard", "aria-label": it.title},
     h("div", {class: "lfthold" + (land ? " land" : "")}, icon(land ? "your-move" : "needs", 14), h("span", {}, alone ? land ? "Ready for you" : p ? goalTitle({...p, campaign: null}) : it.meta : goal ? `Holds up ${goal.title}` : it.meta)),
     h("h3", {}, (land || it.tier === "drift") && p ? goalTitle({...p, campaign: null}) : short(plain(it.tier === "agent" ? it.text : it.title), 160)), why ? h("p", {}, short(plain(why), 220)) : null,
     it.deadline ? h("p", {class: "lftdue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
     h("div", {class: "lftacts"}, it.sending ? h("span", {class: "muted"}, "Sending…")
-      : [...(safe.length ? safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "btn sm" + (primary && i === sug ? " primary" : ""), title: a.detail || null, onclick: () => run(a)}, a.label))
+      : [...(safe.length ? safe.map((a, i) => Object.assign(h("button", {type: "button", id: `${id}-${i}`, class: "btn sm" + (primary && i === sug ? " primary" : ""), title: a.detail || null, onclick: () => run(a)}, a.label), {_focusKey: JSON.stringify([a.label, a.detail])}))
         : [h("button", {type: "button", id: id + "-open", class: "btn sm" + (primary ? " primary" : ""), onclick: open}, land ? "Review…" : "Answer…")]),
       safe.length ? h("button", {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open}, left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…") : null,
       it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
         : h("button", {type: "button", id: id + "-ask", class: "btn quiet sm", onclick: () => goalAsk(p, `Help me decide: ${it.title}`,
           `I have to decide something${it.ws ? ` for workspace ${it.ws}` : ""}. Explain what each choice means and what you recommend. Don't act on it.`,
-          `Options: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nThe decision: "${it.title}". ${it.text || ""}`)}, "Ask Chief…")]));
+          `Options: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nThe decision: "${it.title}". ${it.text || ""}`)}, "Ask Chief…")])), {_own: JSON.stringify(it.tier === "agent" ? [askerOf(who), askKey(who)] : [who && reviewKey(who), it.tier === "land" || it.sig])});
 }
 const goalPill = k => h("span", {class: "pill lft-" + k}, icon(GOAL_KINDS[k][0], 12, "pg"), GOAL_KINDS[k][1]);
 const goalBar = g => !g.cur.of ? null : h("div", {class: "lftdone", title: `${g.cur.n} of ${g.cur.of} ${g.cur.unit} done`}, h("span", {class: "lftbar", "aria-hidden": "true"}, Array.from({length: g.cur.of}, (_, i) => h("i", {class: i < g.cur.n ? "d" : i === g.cur.n && g.kind === "needs" ? "c" : null}))),
@@ -5832,9 +5833,9 @@ function renderLoft(main, keep){  // returns where to leave the scroll
     calls.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Decided for you in the last day", h("span", {class: "muted"}, String(calls.length)),
         calls.length > 3 ? h("button", {type: "button", id: "lft-calls", class: "btn quiet sm", "aria-expanded": String(ui.loftAll), onclick: () => { ui.loftAll = !ui.loftAll; renderMain() }}, ui.loftAll ? "Show fewer" : "Show all") : null),
       h("ul", {class: "lftcalls"}, (ui.loftAll ? calls : calls.slice(0, 3)).map(({g, p, e}, i) => h("li", {title: e.detail || null}, h("div", {}, h("b", {}, cap(short(String(e.summary || "").replace(/^Chief\s+/, ""), 160))), h("span", {class: "muted"}, g.title)),
-        h("button", {type: "button", id: "lft-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
+        Object.assign(h("button", {type: "button", id: "lft-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
           `I may want to change something you decided on your own for workspace ${p.name}. Tell me what the other choices were and what changing it would undo, then ask me which one I want. Don't change anything yet.`,
-          `What you decided: "${e.summary}". ${e.detail || ""}`)}, "Change…"))))) : null));
+          `What you decided: "${e.summary}". ${e.detail || ""}`)}, "Change…"), {_focusKey: `${reviewKey(p)}\0${e.ts}\0${e.summary}`}))))) : null));
   return keep;
 }
 function renderGoal(main, g){
@@ -5848,7 +5849,7 @@ function renderGoal(main, g){
     asks.length ? h("div", {class: "lftcards"}, asks.map((it, i) => loftDecision(it, g, !i, true))) : null,
     h("section", {class: "lftsec"}, h("h2", {}, "Parts", goalBar(g)),
       h("table", {class: "lftt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
-        h("tbody", {}, g.ps.map(p => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "lftname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null}))),
+        h("tbody", {}, g.ps.map(p => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openPuck(p) }}, h("td", {}, Object.assign(h("button", {type: "button", id: "tp-" + cssId(p.name), class: "lftname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null})), {_focusKey: reviewKey(p)})),
           h("td", {class: "lftsay"}, g.part.get(p).say), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
       more > 0 ? h("p", {class: "lftrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
 }
@@ -6494,15 +6495,15 @@ function batchQuestion(st, qs, i, busy){
     h("p", {class: "aq", id: "aq", tabindex:"-1"}, String(q.question)),
     h("span", {class: "ahint", id: "ahint"}, multi ? "Pick any that apply" : i < qs.length - 1 ? "Pick one, and the next question opens" : "Pick one, then send"),
     h("div", {class: "aopts pick", role: "group", "aria-describedby": "ahint"}, os.map((o, j) => { const on = mine.includes(j);
-      return h("button", {type: "button", id: `aopt-${i}-${j}`, class: on ? "on" : null, "aria-pressed": String(on), disabled: busy, onclick: () => bPick(st, qs, i, j)},
+      return Object.assign(h("button", {type: "button", id: `aopt-${i}-${j}`, class: on ? "on" : null, "aria-pressed": String(on), disabled: busy, onclick: () => bPick(st, qs, i, j)},
         h("kbd", {}, String(j + 1)),
         h("span", {class: "ot"}, h("span", {class: "lt"}, h("b", {class: "lbl"}, o.label.replace(REC, "")), REC.test(o.label) ? h("span", {class: "tag"}, "Recommended") : null),
           o.detail ? h("span", {class: "det"}, o.detail) : null),
-        h("span", {class: "mark" + (multi ? " box" : ""), "aria-hidden": "true"}, on ? (multi ? icon("check", 12) : h("i")) : null)) })),
+        h("span", {class: "mark" + (multi ? " box" : ""), "aria-hidden": "true"}, on ? (multi ? icon("check", 12) : h("i")) : null)), {_focusKey: JSON.stringify([q.header, q.question, multi, o.label, o.detail])}) })),
     h("label", {class: "aother"}, h("kbd", {}, String(os.length + 1)),
-      h("input", {id: "aother", type: "text", maxlength: "1000", placeholder: "Something else…", "aria-label": `${qHead(q, i)}: something else`, value: b.other[i] || "", disabled: busy,
+      Object.assign(h("input", {id: "aother", type: "text", maxlength: "1000", placeholder: "Something else…", "aria-label": `${qHead(q, i)}: something else`, value: b.other[i] || "", disabled: busy,
         oninput: e => { const was = !!bOther(b, i); b.other[i] = e.target.value; if (!multi && e.target.value.trim()) b.picks[i] = []; if (was !== !!bOther(b, i)) render() },
-        onkeydown: e => { if (e.key === "Enter" && !imeKey(e) && !e.metaKey && !e.ctrlKey && bDone(b, i)) { e.preventDefault(); b.step = i + 1; bNext() } }})));
+        onkeydown: e => { if (e.key === "Enter" && !imeKey(e) && !e.metaKey && !e.ctrlKey && bDone(b, i)) { e.preventDefault(); b.step = i + 1; bNext() } }}), {_focusKey: askSigs(st.resp)[i]})));
 }
 function batchReview(st, qs, busy){
   const b = bState(st);
@@ -6628,7 +6629,7 @@ function pingBox(q, name){
   }, err = ui.ansd[name]?.id === q.id && ui.ansd[name].state === "failed" ? ui.ansd[name] : null;
   const pSig = `${q.id || ""}\0${head}`, pk = h32(pSig), seenOpt = new Set();
   const optId = o => uniqId(seenOpt, `ap-opt-${pk}-${h32(String(o))}`);
-  return h("div", {class:"abox"},
+  return Object.assign(h("div", {class:"abox"},
     h("div", {class:"shd"}, statusPill("orange", "Needs you"),
       h("small", {style:"flex-grow:1"}, "greenlight asked" + (q.ts ? ((a) => a === "now" ? " just now" : ` ${a} ago`)(ago(Math.max(0, Date.now() / 1000 - q.ts) / 3600)) : "") + (others.length ? ` · also about ${others.join(", ")}` : "")),
       h("span", {style:`color:${ink("--orange")};display:flex`}, bellSvg(15, true)),
@@ -6645,7 +6646,7 @@ function pingBox(q, name){
       h("input", {id:"preply", type:"text", placeholder: opts.length ? "Or tell greenlight what to do…" : "Reply to greenlight…", value: st.draft || "", "aria-label":"Reply to greenlight", disabled: st.sending,
         oninput: e => { st.draft = e.target.value }}),
       Object.assign(h("button", {type:"submit", id:"ap-send-" + pk, class:"btn", disabled: st.sending}, "Send"), {_focusKey: pSig + "\0send"})),
-    st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
+    st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null), {_own: pSig});  // a question of its own, whatever the workspace's agent does meanwhile
 }
 function openAnswer(name){ fsForget(name); ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
 /* a Full send workspace that needs you with no question open (answered, dismissed, or held back as a repeat): dash.py ask has
@@ -7924,7 +7925,7 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
     if (!fi && wasLoft && ui.view === "loft" && !ui.page) fi = loftKeys(fid);
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
     // an answer that went or was just sent: its question's text, never an option Enter would send
-    if ((!fi || fi.disabled) && /^(aopt-|arev-|aendchat$|afull$)/.test(fid)) fi = document.getElementById("aq");
+    if ((!fi || fi.disabled) && /^(aopt-|arev-|(aendchat|afull|areply|asend|aother)$)/.test(fid)) fi = document.getElementById("aq");
     if ((!fi || fi.disabled) && fid.startsWith("ap-")) fi = main.querySelector("[id^='ap-q-']");
     if (!fi && fid === "wp-lastmsg") fi = document.getElementById("wp-viewlog");
     if ((!fi || fi.disabled) && (fid.startsWith("wp-dmode-") || fid === "wp-dreload" || fid === "wp-dretry")) fi = main.querySelector(".wtabs [aria-selected='true']");
@@ -9350,9 +9351,17 @@ function dqLogRound(r){
   const again = r.answeredKeys.size - new Set([...r.answeredKeys].map(k => k.split("\n")[0])).size;  // a drift answered, changed and answered again: two decisions
   post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size + again, r.answeredKeys.size), settled, answered: r.answeredKeys.size, secs});
 }
-const dqScreen = () => [document.getElementById("main")._screen, ui.fsSel, ui.answering].join("|");  // whose controls are on show: the page or view, Full send's open log, the answer sheet
-const dqAt = () => { const e = document.activeElement; return e.closest("#bar, #foot") && !e.id.startsWith("pb-") ? null : dqScreen() };  // the bell and the footer are no workspace's; any other id may be another's on another screen
-function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backAt: dqAt(), backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
+// Whose control this is, so closing the queue never hands it to another's of the same id: null for the bell and the footer (no workspace's), else
+// Loft's open goal, the workspace (its host, repo and path, not just its name) and, in an answer box or a Loft card, who asks what
+const askerOf = p => p && [reviewKey(p), fsTwin(p), p.agent?.type, p.agent?.session_id || p.agent?.sid];
+const dqOwner = e => {
+  if (e.closest("#bar, #foot") && !e.id.startsWith("pb-")) return null;
+  const w = e.closest(".fsrow, [data-name]"), box = e.closest(".abox, .lftcard");
+  const p = e.closest(".sheetbg") ? ui.answering && puckOf(ui.answering) : ui.page ? pagePuck() : w ? w._p || puckOf(w.dataset.name) : e.closest(".fslog") ? fsFind(ui.fsSel) : null;
+  return JSON.stringify([ui.goal, w?._key || w?._cardKey || p && [reviewKey(p), fsTwin(p)], box && (box._own || p && [askerOf(p), askKey(p)])]);
+};
+const dqBack = () => { const e = document.activeElement, ring = e.matches(NAV) || e === document.body; return {back: e, backAt: dqOwner(e), backName: ring && ringNow(), backKey: ring ? e._key || (e === document.body && ringKeyLater) || null : null} };  // backName: the ring, by name and key (a control inside a row goes back by element)
+function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, ...dqBack()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }
 ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
 ui.dqSlotSettled = {};  // slot -> the settled count its first log carries (0 once logged)
 function dqOpenRound(opts){
@@ -9370,7 +9379,7 @@ function dqOpenRound(opts){
   if (!wasOpen) hideCard();
   ui.dq = {
     ...ui.dq, open: true, sel: null, idx: 0, armed: null, reply: false,
-    ...(wasOpen ? {} : {back: document.activeElement, backAt: dqAt(), backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
+    ...(wasOpen ? {} : dqBack()),
     round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), shown: new Set(), sent: {}, logged: false},
   };
   render(); dqFocus();
@@ -9383,14 +9392,24 @@ function dqExitRound(){
 function dqClose(fromToggle){
   if (!ui.dq.open) return;
   dqFinishRound();
-  clearTimeout(ui.dq.armT); const {back, backName, backAt} = ui.dq;
+  clearTimeout(ui.dq.armT); const {back, backName, backKey, backAt} = ui.dq;
   ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
-  const again = back?.id && (!backAt || backAt === dqScreen()) && document.getElementById(back.id);
-  if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
-  else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
-  else if (again && !again.disabled && again._focusKey === back._focusKey) again.focus({preventScroll: true});  // drawn again under the queue
-  else if (back && !back.isConnected && ui.view === "loft" && !ui.page) loftKeys(back.id)?.focus({preventScroll: true});  // a Loft card's button, drawn again under the queue
+  if (!back || back === document.body && !backName) return;
+  const go = () => {  // the ring by name and key, else the control itself, as a render may have drawn it again under the queue
+    const same = backName ? navEl(backName, backKey) : back.isConnected ? back : back.id && document.getElementById(back.id);
+    const ok = same && !same.disabled && same.checkVisibility() && (backName || same._focusKey === back._focusKey && dqOwner(same) === backAt);
+    let el = ok ? same : dqRest(back.id || "");
+    if (focusBlocked() && !el?.closest(MODAL)) { const m = [...document.querySelectorAll(MODAL)].at(-1); el = document.getElementById("ahead") || (m?.matches("[tabindex]") ? m : m?.querySelector("[tabindex], button:not(:disabled)")) }  // never behind a sheet
+    ui.cardBack = true; el?.focus({preventScroll: true}); ui.cardBack = false;  // no hover card replayed
+  };
+  if (backName || back.isConnected) go(); else keysHere(go);
 }
+const MODAL = "#aout, .sheetbg, .kdlg, .vzoom, #pp:not([hidden])";
+// What the queue was opened from is gone, or is another workspace's or question's now: its goal's name, or the first control on show here that is no workspace's
+// and that a second Enter can safely press. The agents' own window has none
+const dqRest = id => [...(ui.page ? [document.querySelector("#main .wtabs [aria-selected='true']"), document.getElementById("pb-back")]
+  : [id.startsWith("th-") && document.getElementById(id.replace(/^th-/, "tg-")), document.getElementById("lft-back"), ui.view === "fullsend" && (document.getElementById("fs-close") || document.getElementById("fs-conf-info")),
+    document.querySelector("#bar .seg [aria-pressed='true']"), document.getElementById("lft-new"), document.getElementById("bar-chat")])].find(e => e && !e.disabled && e.checkVisibility());
 function dqToggle(force){
   const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press
   if (force || !ui.dq.open) dqOpen(); else dqClose(true);
