@@ -20,7 +20,7 @@ struct Workspace: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
-                if let trouble, let host { problem(trouble, host) }
+                if let trouble, let host { problem(trouble, host) } else if trouble == nil { Aged(at: updated) }
                 if let p = page { content(p) } else if trouble == nil { Skeleton(); Skeleton() }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -38,8 +38,8 @@ struct Workspace: View {
                 }
             }
         }
-        .onChange(of: host?.host) { etag = nil }  // paired again: what was stored went with the old pairing
-        .task {
+        .task(id: host?.host) {
+            etag = nil  // paired again: what was stored went with the old pairing
             while !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: store.every)

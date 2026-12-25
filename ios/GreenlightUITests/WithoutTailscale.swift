@@ -104,6 +104,13 @@ import XCTest
         see(app.buttons["Leave it"], 30)
         RunLoop.current.run(until: .now + 3)  // the finished reply is read once more
 
+        try host("delay", ["secs": "8", "path": "/v1/questions"])  // it's there, and hasn't answered yet
+        relaunch([])
+        app.tabBars.buttons["Center"].tap()
+        see(hex)
+        XCTAssertFalse(text("Connected over Tailscale").exists)
+        see(text("Connected over Tailscale"))
+
         try host("stop")
         relaunch(["-tailscale", "off"])
         title("Can't reach your host")
@@ -112,7 +119,6 @@ import XCTest
         see(text("Showing what it knew"))
         shot("offline-chief")
         app.tabBars.buttons["Center"].tap()
-        XCTAssertFalse(text("Connected over Tailscale").exists)
         see(hex)
         hex.tap()
         title("Make sign-in faster")

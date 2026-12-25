@@ -12,7 +12,6 @@ struct Known: Sendable {
 
     /// The folder, in no backup. Asked before each write too: a push can start the app while the disk is still locked.
     private func ready() {
-        guard !FileManager.default.fileExists(atPath: root.path) else { return }
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var (r, no) = (root, URLResourceValues())
         no.isExcludedFromBackup = true
@@ -54,14 +53,12 @@ struct Known: Sendable {
     // ---- answers that couldn't be sent
 
     private var waiting: URL { root.appending(path: "held") }
-    var held: [Held] {
-        get { (try? JSONDecoder().decode([Held].self, from: Data(contentsOf: waiting))) ?? [] }
-        nonmutating set {
-            ready()
-            do { try JSONEncoder().encode(newValue).write(to: waiting, options: .atomic) } catch {
-                try? FileManager.default.removeItem(at: waiting)  // no room, say: an answer you took back must not go after a restart
-            }
-        }
+    var held: [Held] { (try? JSONDecoder().decode([Held].self, from: Data(contentsOf: waiting))) ?? [] }
+    func hold(_ now: [Held], was: [Held]) {
+        ready()
+        if (try? JSONEncoder().encode(now).write(to: waiting, options: .atomic)) != nil { return }
+        // no room, say: one you took back must not go after a restart, and those saved before stay when none was
+        if !Set(now).isSuperset(of: was) { try? FileManager.default.removeItem(at: waiting) }
     }
 }
 

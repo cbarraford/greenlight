@@ -10,7 +10,7 @@ import WidgetKit
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
-        store.watched = { UIApplication.shared.applicationState != .background }
+        store.watched = { UIApplication.shared.applicationState == .active }
         #if DEBUG && targetEnvironment(simulator)
         if let from = GreenlightApp.argument("pushes").flatMap(URL.init) { Task { await collect(from) } }
         #endif

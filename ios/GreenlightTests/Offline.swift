@@ -34,6 +34,11 @@ import Testing
         known.forget(h)
         #expect(known.last([Question].self, "questions", h) == nil)
         #expect(try URL(filePath: known.root.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true, "made again, it's still in no backup")
+        var (root, yes) = (URL(filePath: known.root.path), URLResourceValues())
+        yes.isExcludedFromBackup = false
+        try root.setResourceValues(yes)
+        known.keep(["x"], "loft", h)
+        #expect(try URL(filePath: known.root.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
     }
 
     @Test func oldWorkspacesGoAndTheRestStays() throws {
@@ -49,7 +54,7 @@ import Testing
         let known = Known(name: "test-" + UUID().uuidString), h = try host("a"), q = try question("q", seen: "f")
         defer { try? FileManager.default.removeItem(at: known.root) }
         let held = Held(host: h.id, q: q, answer: "Database")
-        known.held = [held]
+        known.hold([held], was: [])
         #expect(known.held == [held])
         #expect(held.id == Store.Asked(host: h, q: q).id)
         #expect(held.now([try question("other", seen: "f"), q]) == .same)
@@ -58,11 +63,25 @@ import Testing
     }
 
     @Test func anAnswerTakenBackStaysBackWhenThatCantBeSaved() throws {
-        let known = Known(name: "test-" + UUID().uuidString), file = known.root.appending(path: "held")
+        let known = Known(name: "test-" + UUID().uuidString), file = known.root.appending(path: "held"), h = try host("a")
         defer { try? FileManager.default.removeItem(at: known.root) }
+        let one = Held(host: h.id, q: try question("q", seen: "f"), answer: "Database"), two = Held(host: h.id, q: try question("r", seen: "f"), answer: "Memory")
         try FileManager.default.createDirectory(at: file.appending(path: "in the way"), withIntermediateDirectories: true)  // nothing can be written over it
-        known.held = []
-        #expect(!FileManager.default.fileExists(atPath: file.path), "what was stored before is gone, so it can't be sent after a restart")
+        known.hold([one, two], was: [one])
+        #expect(FileManager.default.fileExists(atPath: file.path), "what was saved before stays")
+        known.hold([two], was: [one, two])
+        #expect(!FileManager.default.fileExists(atPath: file.path), "it can't be sent after a restart")
+    }
+
+    /// The "isn't sent yet" notification is up for as long as its answer waits, whatever else is known of its question.
+    @Test func aWaitingAnswersNotification() {
+        let about = Alerts.About(["host": "a", "question": "q"]), id = Alerts.waitingID("a", "q")
+        func gone(_ identifier: String, open: [String: Set<String>] = ["a": []], closed: Set<String> = [], held: Set<String> = []) -> Bool {
+            Alerts.settled(identifier, about, open: open, closed: closed, paired: ["a"], held: held)
+        }
+        #expect(!gone(id, held: [id]) && !gone(id, closed: ["q"], held: [id]), "opening the app says why it wasn't sent")
+        #expect(gone(id, open: ["a": ["q"]]), "taken back, with the question still open")
+        #expect(gone("push") && !gone("push", open: ["a": ["q"]], held: [id]))
     }
 
     @Test func aTerminalsWordsAreNotStored() throws {

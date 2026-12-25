@@ -64,33 +64,34 @@ enum Alerts {
     }
 
     /// An answer given on a notification that didn't count.
-    static func notSent(_ about: About, why: String) async { await tell("not sent", about, "Your answer wasn't recorded", why) }
+    static func notSent(_ about: About, why: String) async { await tell("not sent \(about.device) \(about.id ?? "")", about, "Your answer wasn't recorded", why) }
 
     /// One that's held because its host can't be reached. It stays up only while the answer waits (`clear`).
     static func waiting(_ about: About, host: String) async {
-        await tell("waiting", about, "Your answer isn't sent yet", "Greenlight can't reach \(host). Open it when you're back, and the answer goes if the question is still open.")
+        await tell(waitingID(about.device, about.id ?? ""), about, "Your answer isn't sent yet", "Greenlight can't reach \(host). Open it when you're back, and the answer goes if the question is still open.")
     }
 
     static func waitingID(_ device: String, _ question: String) -> String { "waiting \(device) \(question)" }
 
-    private static func tell(_ kind: String, _ about: About, _ title: String, _ body: String) async {
+    private static func tell(_ identifier: String, _ about: About, _ title: String, _ body: String) async {
         let c = UNMutableNotificationContent()
         c.userInfo = ["host": about.device, "question": about.id ?? ""]
         (c.title, c.body, c.sound) = (title, body, .default)
-        try? await center.add(UNNotificationRequest(identifier: "\(kind) \(about.device) \(about.id ?? "")", content: c, trigger: nil))
+        try? await center.add(UNNotificationRequest(identifier: identifier, content: c, trigger: nil))
     }
 
     /// Takes down what's settled, or from a host no longer `paired`. `open`: the ids still open on each host that answered, by this phone's id there.
     /// `held`: the `waitingID` of each answer that still waits.
     static func clear(open: [String: Set<String>], closed: Set<String> = [], paired: Set<String>, held: Set<String>) async {
-        func settled(_ r: UNNotificationRequest) -> Bool {
-            let a = About(r.content.userInfo)
-            guard paired.contains(a.device) else { return true }
-            if r.identifier.hasPrefix("waiting ") { return !held.contains(r.identifier) || closed.contains(a.id ?? "") }
-            guard let id = a.id else { return open[a.device]?.isEmpty ?? false }
-            return closed.contains(id) || !(open[a.device]?.contains(id) ?? true)
-        }
+        func settled(_ r: UNNotificationRequest) -> Bool { Self.settled(r.identifier, About(r.content.userInfo), open: open, closed: closed, paired: paired, held: held) }
         center.removeDeliveredNotifications(withIdentifiers: await center.deliveredNotifications().map(\.request).filter(settled).map(\.identifier))
         center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter(settled).map(\.identifier))
+    }
+
+    static func settled(_ identifier: String, _ a: About, open: [String: Set<String>], closed: Set<String>, paired: Set<String>, held: Set<String>) -> Bool {
+        guard paired.contains(a.device) else { return true }
+        if identifier.hasPrefix("waiting ") { return !held.contains(identifier) }
+        guard let id = a.id else { return open[a.device]?.isEmpty ?? false }
+        return closed.contains(id) || !(open[a.device]?.contains(id) ?? true)
     }
 }

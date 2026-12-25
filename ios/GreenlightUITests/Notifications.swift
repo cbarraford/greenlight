@@ -66,8 +66,9 @@ import XCTest
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
         see(app.staticTexts["Not sent yet"])
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Take back your answer'")).firstMatch.tap()
-        see(app.buttons["Retry it"])
+        XCTAssertTrue(app.staticTexts["Not sent yet"].waitForNonExistence(timeout: 15))
         lock()
+        phone.swipeUp()  // the ones it has shown before are below
         XCTAssertTrue(notification("Your answer isn't sent yet").waitForNonExistence(timeout: 30))
         XCTAssertEqual(try host.answers, [])
     }

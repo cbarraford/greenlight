@@ -130,12 +130,13 @@ private struct Done: View {
 /// Each host that isn't answering. With Tailscale off that's one thing to put right, not one for each host.
 struct Troubles: View {
     @Environment(Store.self) private var store
+    var from: KeyPath<Store.HostState, Date?> = \.since
     let pair: () -> Void
     var body: some View {
         let off = store.hosts.contains { $0.trouble == .unreachable } && !Tailscale.on
         if off { TailscaleOff() }
         ForEach(store.hosts) { h in
-            if let t = h.trouble, !(off && t == .unreachable) { TroubleRow(host: h, trouble: t, from: h.since, pair: pair) }
+            if let t = h.trouble, !(off && t == .unreachable) { TroubleRow(host: h, trouble: t, from: h[keyPath: from], pair: pair) }
         }
     }
 }
@@ -185,6 +186,15 @@ struct NotSent: View {
         .card()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("held")
+    }
+}
+
+/// Says that a page is an old one, until its host has sent it again.
+struct Aged: View {
+    @Environment(Store.self) private var store
+    let at: Date?
+    var body: some View {
+        if let old = store.oldest([at]) { Text("This is from \(ago(old)). Checking now.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
     }
 }
 

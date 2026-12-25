@@ -22,8 +22,8 @@ struct Draft: Equatable { let host: URL, text: String }
         var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
-        /// When all that's shown of it was last known to be right.
-        var since: Date? { [updated, loftPage.at, boardPage.at].compactMap(\.self).min() }
+        /// When all that the Loft shows of it was last known to be right.
+        var since: Date? { [updated, loftPage.at].compactMap(\.self).min() }
 
         /// As this phone last knew it.
         init(host: Host, known: Known) {
@@ -56,6 +56,7 @@ struct Draft: Equatable { let host: URL, text: String }
     struct Notice: Equatable, Identifiable {
         let id = UUID()
         let words: String
+        var dropped = false  // says why an answer wasn't sent: what comes next is added to it
     }
 
     enum UnpairOutcome: Equatable {
@@ -84,7 +85,7 @@ struct Draft: Equatable { let host: URL, text: String }
     var floor = Floor.loft
     var draft: Draft?                                   // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
-    private(set) var held: [Held] = [] { didSet { known.held = held } }  // answers waiting for their host
+    private(set) var held: [Held] = [] { didSet { known.hold(held, was: oldValue) } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them; nil until one has said
     private let vault: any HostVault
     let known: Known
@@ -117,6 +118,8 @@ struct Draft: Equatable { let host: URL, text: String }
         let answered = Dictionary(held.map { ($0.id, $0.q.seen) }) { $1 }
         return hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.filter { answered[$0.id] != $0.q.seen }.sorted { $0.q.asked < $1.q.asked }
     }
+    /// What the badge and the notifications go by. Two lists: an answer that starts or stops waiting moves from one to the other.
+    var counted: [[String]] { [asked.map(\.id), held.map(\.id), loading ? ["loading"] : []] }
     var loading: Bool { hosts.contains { !$0.fresh && $0.trouble == nil } }
     /// A host this phone knows nothing of yet.
     var unheard: Bool { hosts.contains { $0.updated == nil && $0.trouble == nil } }
@@ -130,11 +133,10 @@ struct Draft: Equatable { let host: URL, text: String }
     /// No host can be reached.
     var offline: Bool { !hosts.isEmpty && hosts.allSatisfy { $0.trouble == .unreachable || $0.trouble == .notRunning } }
 
-    /// How old the oldest part of what's shown is, when that isn't simply now.
-    var asOf: Date? { asOf(hosts) }
-    func asOf(_ some: [HostState]) -> Date? {
-        some.filter { $0.trouble != nil || !$0.fresh }.compactMap(\.since).min()
-            .flatMap { !offline && Date.now.timeIntervalSince($0) < 60 ? nil : $0 }
+    /// How old the oldest part of the Loft is, when that isn't simply now.
+    var asOf: Date? { oldest(hosts.map(\.since)) }
+    func oldest(_ dates: [Date?]) -> Date? {
+        dates.compactMap(\.self).min().flatMap { !offline && Date.now.timeIntervalSince($0) < 60 ? nil : $0 }
     }
 
     // ---- the Loft, across hosts
@@ -310,7 +312,7 @@ struct Draft: Equatable { let host: URL, text: String }
             known.keep(new?.questions, "questions", was.host)
             (hosts[i].updated, hosts[i].trouble, hosts[i].fresh) = (.now, nil, true)
             pruneQuestionState()
-            await deliver(id)
+            await deliver(was.host)
             return .applied
         case .failure(let t):
             if t == .unpaired {
@@ -324,25 +326,27 @@ struct Draft: Equatable { let host: URL, text: String }
     }
 
     /// Sends the answers that waited for this host, each only if its question is still the one that was answered.
-    private func deliver(_ id: URL) async {
-        var settled: [String] = []
-        for h in held where h.host == id && sending[h.id] == nil && held.contains(h) {
-            guard let host = hosts.first(where: { $0.id == id }) else { return }
+    private func deliver(_ to: Host) async {
+        for h in held where h.host == to.id && sending[h.id] == nil && held.contains(h) {
+            // while the last one went, the host may have been paired again or lost: then its list says nothing about this one
+            guard let host = hosts.first(where: { $0.host == to && $0.fresh && $0.trouble == nil }) else { return }
             switch h.now(host.questions) {
-            case .same: await answer(Asked(host: host.host, q: h.q), h.answer)
+            case .same: await answer(Asked(host: to, q: h.q), h.answer)
             case _ where !watched(): break  // it says why once you can read it
             case .changed:
                 takeBack(h)
                 notes[h.id] = "The question changed before your answer could be sent, so it wasn't. This is what it asks now."
             case .closed:
                 takeBack(h)
-                settled.append("“\(h.q.question)”")
+                say("“\(h.q.question)” is settled. Your answer arrived, or another came first.", dropped: true)
             }
         }
-        if let one = settled.first {
-            done = Notice(words: settled.count == 1 ? "\(one) is settled. Your answer arrived, or another came first."
-                : "\(settled.formatted(.list(type: .and))) are settled. Your answers arrived, or others came first.")
-        }
+    }
+
+    /// Shows how an answer ended. Why one was dropped is said only here, so nothing replaces that before you've read it.
+    private func say(_ words: String, dropped: Bool = false) {
+        let more = dropped || done?.dropped == true
+        done = Notice(words: more ? [done?.words, words].compactMap(\.self).joined(separator: "\n") : words, dropped: more)
     }
 
     func takeBack(_ h: Held) { held.removeAll { $0.id == h.id } }
@@ -365,6 +369,7 @@ struct Draft: Equatable { let host: URL, text: String }
                     if asked.contains(where: { $0.id == a.id }) { notes[a.id] = why }
                 } else {  // it may have arrived all the same: the host counts the same answer once
                     held = rest + [Held(host: a.host.id, q: a.q, answer: text)]
+                    if let i = hosts.firstIndex(where: { $0.host == a.host }) { hosts[i].fresh = false }  // its list may be older than this question
                     return true
                 }
             }
@@ -421,7 +426,7 @@ struct Draft: Equatable { let host: URL, text: String }
         hosts[i].round += 1
         if let at = hosts[i].updated { known.keep(hosts[i].questions, "questions", a.host, at: at) }  // the others are no newer for it
         pruneQuestionState()
-        done = Notice(words: words)
+        say(words)
     }
 
     private func pruneQuestionState(droppingHostURL: URL? = nil) {
