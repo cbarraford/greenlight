@@ -638,13 +638,13 @@ def candidates(cal=None, s=None):
 
 def resolve_row(ws=(), text=""):
     """Single scan row matching `ws` (ids or names) or inferred from `text`, else None."""
-    scanned = decisions.rows()
+    scanned, whole = decisions.scan()
     ws_list = [w for w in ([ws] if isinstance(ws, str) else (ws or ())) if isinstance(w, str) and w]
     hit = [r for r in scanned if r.get("id") and r["id"] in ws_list]
     # An ID disambiguates its own display name, but a different name still makes this a group.
     names = set(ws_list) - {v for r in hit for v in (r["id"], r.get("name")) if v}
     hit.extend(r for r in scanned if r.get("name") and r["name"] in names)
-    if not hit and text:
+    if not hit and text and whole:  # as decisions.situations
         hit = [r for r in scanned if r.get("name") and len(r["name"]) > 3
                and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
     uniq = list({(r.get("id") or id(r)): r for r in hit}.values())

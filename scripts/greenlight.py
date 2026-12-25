@@ -4383,7 +4383,7 @@ def scanned_names():
 
 
 def ping_cli(args):
-    """greenlight.py ping [--key K] [--kind KIND] [--ws W]... [--proactive] <text>: --ws takes a workspace name or id; an unknown one sends nothing."""
+    """greenlight.py ping [--key K] [--kind KIND] [--ws W]... [--proactive] <text>: --ws takes a workspace name or id; an unknown one sends nothing, unless the last scan is damaged."""
     key, kind, ws, proactive = None, None, [], False
     while len(args) > 1 and args[0] in ("--key", "--kind", "--ws", "--proactive"):
         if args[0] == "--proactive":
@@ -4399,7 +4399,7 @@ def ping_cli(args):
     if not re.search(r"\nOptions: *\S.*\|", " ".join(args)):  # no buttons, only "Reply", in the app
         sys.exit("greenlight.py ping: end the text with a line `Options: first | second`; nothing sent")
     names = scanned_names()
-    if unknown := [w for w in ws if w not in names]:
+    if (unknown := [w for w in ws if w not in names]) and _mod("decisions").scan()[1]:  # a damaged scan can't tell a typo: ask
         sys.exit(f"greenlight.py ping: unknown workspace {', '.join(unknown)} (not in the last scan); nothing sent")
     ping(" ".join(args), key, ws, kind, proactive)
 

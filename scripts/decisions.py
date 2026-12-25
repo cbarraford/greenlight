@@ -308,14 +308,22 @@ def clean_row(r):
     return out
 
 
-def rows():
+def scan():
+    """(rows, whole) of the last scan. whole is False when some of it can't be read, so a workspace not in rows may still be there."""
     f = _state() / "last.json"
     try:
-        raw = json.loads(f.read_text()) if f.exists() else {}
-    except (OSError, ValueError):
-        return []
+        raw = json.loads(f.read_text()) if f.exists() else {"rows": []}
+    except (OSError, ValueError, RecursionError):
+        return [], False
     raw_rows = raw.get("rows") if isinstance(raw, dict) else None
-    return [clean_row(r) for r in raw_rows if isinstance(r, dict)] if isinstance(raw_rows, list) else []
+    if not isinstance(raw_rows, list):
+        return [], False
+    cleaned = [clean_row(r) for r in raw_rows if isinstance(r, dict)]
+    return cleaned, len(cleaned) == len(raw_rows) and all(r.get("id") and r.get("name") for r in cleaned)
+
+
+def rows():
+    return scan()[0]
 
 
 def situation(r):
@@ -335,10 +343,10 @@ def situation(r):
 
 def situations(names=(), text="", infer_ws=True):
     """The scanned workspaces a question is about: the ones named (name or id), else the ones its text names."""
-    scanned = rows()
+    scanned, whole = scan()
     by = {r["id"]: r for r in scanned if r.get("id")} | {r["name"]: r for r in scanned if r.get("name")}
     hit = [by[n] for n in names if isinstance(n, str) and n in by]
-    if not hit and infer_ws and text:
+    if not hit and infer_ws and text and whole:  # a damaged scan may have lost the one meant and kept another repo's of its name
         # ponytail: a name counts when it stands alone in the text; a 3-letter workspace called "fix" would over-match
         hit = [r for r in scanned if r.get("name") and len(r["name"]) > 3
                and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]

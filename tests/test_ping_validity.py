@@ -1175,7 +1175,8 @@ def test_damaged_rows_direct_readers_and_cli_ws(isolated_home: Path, monkeypatch
     ]}))
     assert autonomy.resolve_row(["dark-mode"]) is None
     last_file.write_text(json.dumps({"rows": [{"id": "", "name": ""}, _damaged_row_fixture("widgets")]}))
-    resolved = autonomy.resolve_row("", "dark-mode: check?")
+    assert autonomy.resolve_row("") is None and autonomy.resolve_row([""], "dark-mode: check?") is None
+    resolved = autonomy.resolve_row(["", "widgets-id"])
     assert resolved and resolved["id"] == "widgets-id"
 
     # build_for_row: non-dict sections, non-finite threads, and non-text sha / asking.kind
@@ -1242,3 +1243,44 @@ def test_damaged_rows_direct_readers_and_cli_ws(isolated_home: Path, monkeypatch
         assert ev["text"].startswith("dark-mode: reply?")
         if "--ws" in flags:
             assert ev["ws"] == ["widgets-id"]
+
+
+@pytest.mark.parametrize("damage", ["row", "id", "name"])
+@pytest.mark.parametrize("ws", [[], ["widgets-id"]])
+def test_question_about_a_damaged_row_never_lands_on_the_other_repos_twin(isolated_home: Path, damage: str, ws: list[str]) -> None:
+    import autonomy
+
+    widgets = None if damage == "row" else {**_damaged_row_fixture("widgets"), "id": None, damage: None}
+    (isolated_home / "last.json").write_text(json.dumps({"rows": [widgets, _damaged_row_fixture("gadgets")]}))
+    res = greenlight.ping("dark-mode: merge it?\nOptions: Merge | Leave it", "widgets-id", ws, "merge-held", dedupe=False)
+    assert res and res.get("asked")
+    rec = decisions.load()[-1]
+    assert (rec["worktree_id"], rec["repo"], rec["mr"]) == (None, None, None), "an answer would act on the other repo's workspace"
+    assert autonomy.resolve_row(["widgets-id"], "dark-mode: merge it?") is None
+
+    # A readable scan still finds the workspace its text names, by the same call
+    (isolated_home / "last.json").write_text(json.dumps({"rows": [_damaged_row_fixture("widgets")]}))
+    greenlight.ping("dark-mode: merge it now?\nOptions: Merge | Leave it", "@held", [], "merge-held", dedupe=False)
+    assert decisions.load()[-1]["worktree_id"] == "widgets-id"
+    found = autonomy.resolve_row([], "dark-mode: merge it?")
+    assert found and found["id"] == "widgets-id"
+
+
+def test_ping_ws_is_refused_as_unknown_only_when_the_scan_is_readable(isolated_home: Path) -> None:
+    last_file, args = isolated_home / "last.json", ["--ws", "widgets-id", "--kind", "threads", "dark-mode: reply?\nOptions: Reply | Skip"]
+    gadgets = _damaged_row_fixture("gadgets")
+    for payload in ("{not json", "[" * 200_000, "null", "{}", '{"rows": null}', '{"rows": {}}',
+                    json.dumps({"rows": [None, gadgets]}), json.dumps({"rows": [{**gadgets, "id": ["x"]}]})):
+        _reset_ping_state(isolated_home)
+        last_file.write_text(payload)
+        greenlight.ping_cli(args)
+        assert [e["ws"] for e in greenlight.outbox_events()] == [["widgets-id"]], payload[:40]
+    for readable in ({"rows": []}, {"rows": [gadgets]}, None):  # None: never scanned
+        _reset_ping_state(isolated_home)
+        last_file.unlink()
+        if readable:
+            last_file.write_text(json.dumps(readable))
+        with pytest.raises(SystemExit, match="unknown workspace widgets-id"):
+            greenlight.ping_cli(args)
+        assert not greenlight.outbox_events()
+        last_file.touch()
