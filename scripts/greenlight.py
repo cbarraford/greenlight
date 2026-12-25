@@ -64,6 +64,7 @@ import ade  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
 from _gl import config_store as _config_store, proc as _proc, repo_config as _repo_config  # noqa: E402
+from _gl import forge_limit  # noqa: E402
 from gl_core import (  # noqa: E402
     evaluator as _evaluator,
     forge as _forge,
@@ -4657,6 +4658,8 @@ SCAN_FIX_CLASS = {"sso": "open github.com/orgs/<your organization>/sso, run gh a
 
 def _class_fix(cls, tool):
     """What to do about a failed scan of this class; GitHub's rate limit is hourly, GitLab's clears in minutes."""
+    if cls == "rate_limit" and tool == "gh" and (hold := forge_limit.held()):
+        return f"its hourly limit resets at {forge_limit.clock(hold['reset'])}, and Greenlight tries again then"
     return (SCAN_FIX_LIMIT.get(tool) if cls == "rate_limit" else None) or SCAN_FIX_CLASS.get(cls, "")
 
 

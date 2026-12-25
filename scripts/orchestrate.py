@@ -110,6 +110,7 @@ from orch.briefs import (  # noqa: E402
 )
 
 HERE = Path(__file__).resolve().parent
+from _gl import forge_limit
 from _gl import paths as _paths
 from _gl import config_store as _config_store
 
@@ -4190,6 +4191,11 @@ def _scan_tick(out, workspace, generation):
         code, text = script("greenlight.py", *scan_args(workspace))
     out["phases"]["scan"] = {"ok": code == 0, "out": text[-300:]}
     if code:
+        if hold := diag.classify(text[-500:]) == "rate_limit" and forge_limit.held():
+            # nothing here can work before the reset: a wait, not a failure (a failed run asks the user to look into it)
+            out["skipped"] = f"GitHub's hourly limit is used up until {forge_limit.clock(hold['reset'])}: nothing dispatched"
+            out["limited"] = True
+            return [], []
         out["error"] = "scan failed: nothing dispatched"
         return [], []
     if intake_on:  # before cleanup can delete a merged workspace: its ticket hears about the merge first
@@ -4458,7 +4464,8 @@ def main():
         print(json.dumps(out, indent=1) if "--json" in sys.argv else "", end="")
         if "--json" not in sys.argv:
             show(out)
-        sys.exit(1 if out.get("error") else 0)
+        # a micro-tick that never got to look asks to be kept; the scheduled one comes round again by itself
+        sys.exit(LOCK_BUSY if workspace and out.get("limited") else 1 if out.get("error") else 0)
     else:
         sys.exit(__doc__)
 

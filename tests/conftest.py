@@ -41,6 +41,10 @@ os.environ["GREENLIGHT_ADE"] = "native"
 os.environ["GREENLIGHT_TMUX_SOCKET"] = f"gl-pytest-{os.getpid()}"  # dash.snapshot lists the app's tmux panes: never the real Basement's
 os.environ.pop("GREENLIGHT_RUN", None)
 os.environ["GREENLIGHT_USAGE"] = "off"  # usage.py: never the agents' usage APIs with your real sign-ins
+os.environ["GREENLIGHT_NO_MICROTICK"] = "1"  # no real background tick: it would scan this machine's real repos
+os.environ["GH_CONFIG_DIR"] = str(_BOOT_HOME / "gh")  # gh is signed out: a call a test didn't stub fails here, never on your account
+for _token in ("GH_TOKEN", "GITHUB_TOKEN"):
+    os.environ.pop(_token, None)
 os.environ.setdefault("GREENLIGHT_WARM_CHIEF", "0")  # warm_pool: tests opt in explicitly
 os.environ["GREENLIGHT_TEST_LOCK"] = "held"  # a runner a test starts never waits on the host's real test lock
 

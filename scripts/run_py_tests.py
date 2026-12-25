@@ -516,6 +516,10 @@ def _child_env(env, n):
     child_env = dict(os.environ) if env is None else dict(env)
     child_env.setdefault("GREENLIGHT_ME", "octo")
     child_env.setdefault("GREENLIGHT_NO_MICROTICK", "1")
+    # gh is signed out (nothing makes this folder): a call a test didn't stub never spends your account's hourly limit
+    child_env["GH_CONFIG_DIR"] = os.path.join(tempfile.gettempdir(), f"gl-pytests-no-gh-{os.getpid()}")
+    for token in ("GH_TOKEN", "GITHUB_TOKEN"):
+        child_env.pop(token, None)
     if env is None or "GREENLIGHT_ADE" not in env:
         child_env["GREENLIGHT_ADE"] = "native"
     if env is None or "GREENLIGHT_TMUX_SOCKET" not in env:
