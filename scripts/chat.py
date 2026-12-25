@@ -1508,7 +1508,7 @@ def _apply_warm_sentinel(p, d, stderr_buf):
 
 def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None, on_pid=None):
     sid, private = None, set[str]()
-    state = {"done": False, "failed_done": None, "heard": False, "plain": ""}
+    state = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": ""}
     for sid_, _ in norm.running:  # a rerun is a new process: steps the last one left open ended with it
         emit(e="step_done", id=sid_, ok=False, out="interrupted")
     if norm.plan_keys is not None:  # …and its plan and pace aren't this one's
@@ -1534,6 +1534,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
             d = None
         if not isinstance(d, dict):
             state["plain"] = (state["plain"] + line)[-2000:]  # words instead of events: often why it can't run
+            state["lost"] = state["lost"] or _names_lost(engine, line, norm.resumed)  # kept however much it prints after
             continue
         wpid = d.get("_warm_pid")
         if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
@@ -1569,8 +1570,10 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     cut_off = heard and engine in LOST_SESSION_RES and not norm.images and not _turn_progressed(norm)
     if not done and (cut_off or not heard):
         plain = str(state.get("plain") or "").strip()
+        if (lost := str(state.get("lost") or "")) and not _names_lost(engine, plain, norm.resumed):
+            plain = f"{lost}\n{plain}"
         cli_error = "\n".join(filter(None, (cli_error, plain)))
-        if norm.notice and not LOST_SESSION_RES["agy"].search(cli_error):  # a lost session it ended on outranks an earlier error
+        if norm.notice and not _names_lost(engine, cli_error, norm.resumed):  # a lost session it ended on outranks an earlier error
             cli_error = "\n".join(filter(None, (norm.notice, cli_error)))
         if not heard:
             norm.plain_exit = bool((plain and engine in LOST_SESSION_RES) or (not p.returncode and cli_error))
@@ -1734,7 +1737,7 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
         )
         if early:
             return sid, early
-        if not state["done"] and not state["heard"] and not state["plain"].strip():
+        if not state["done"] and not state["heard"] and not state["plain"].strip() and not state["lost"]:
             with scope_lock():
                 stale = not scope_current_unlocked()
             if stale or wp.returncode in (-15, 143):
@@ -2619,6 +2622,12 @@ def _turn_progressed(norm):
     return bool(norm.acted or norm.text or norm.chars)
 
 
+def _names_lost(engine, text, sid):
+    """The CLI's words in `text` that say session `sid` is gone, or ""."""
+    rx = LOST_SESSION_RES.get(engine)
+    return next((m.group(0) for m in rx.finditer(text) if m.group(1).strip(".,;:'\"()[]{}") == sid), "") if rx and sid else ""
+
+
 def _session_lost(result, sid):
     """Whether the CLI couldn't resume conversation `sid`. One that named it or already made progress had resumed
     it, whatever broke later: a new session would forget the conversation and could do the work twice."""
@@ -2629,8 +2638,8 @@ def _session_lost(result, sid):
         return False
     progressed = _turn_progressed(result.norm)
     rx = LOST_SESSION_RES.get(result.engine)
-    if rx and (matches := list(rx.finditer(text))):
-        return not progressed and any(m.group(1).strip(".,;:'\"()[]{}") == sid for m in matches)
+    if rx and rx.search(text):
+        return not progressed and bool(_names_lost(result.engine, text, sid))
     if progressed and not result.norm.images:
         return False
     return not result.norm.plain_exit and result.err != "model failed" and result.new_sid != sid
@@ -2649,7 +2658,7 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     TURN["norm"], norm.base = norm, codex_base(sid) if engine == "codex" and sid else (0, 0)
 
     def invoke(session_id, message, *, first=False):
-        norm.notice = ""
+        norm.notice, norm.resumed = "", session_id or ""
         if norm.images:  # nothing a failed run said, or failed on, belongs to the next one
             if norm.text:  # it's on screen
                 emit(e="text_reset")

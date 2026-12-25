@@ -5843,13 +5843,31 @@ AGY_LOST = 'conversation "mine" not found'
     *(("codex", False, f"emit(type='turn.started')\n    print('no rollout found for thread id mine')\n    sys.exit({rc})",
        "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})")
       for rc in (0, 1)),
-    # no known words for these: any failure before a reply, whatever they printed, may be a lost session
+    # it printed so much after that the words kept to show no longer reach back to it
+    *((engine, warm, f"{event}print({lost!r})\n    print('x' * 2100)\n    sys.exit({rc})", answer)
+      for engine, modes, events, lost, answer in (
+          ("claude", (False, True), ("", "emit(type='system', subtype='status')\n    "), LOST, "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+          ("agy", (False, True), ("", "emit(event='ping')\n    "), AGY_LOST, "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+          ("codex", (False,), ("", "emit(type='turn.started')\n    "), "no rollout found for thread id mine",
+           "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"))
+      for warm in modes for event in events for rc in (0, 1)),
+    # words about another session hide neither the one that's gone nor what the run ended on
+    *(("agy", warm, f"print('conversation \"other\" not found')\n    print('x' * {n})\n    emit(event='error', message={AGY_LOST!r})\n    sys.exit(1)",
+       "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))") for warm in (False, True) for n in (1, 2100)),
+    *(("claude", warm, f"print({LOST!r})\n    print('x' * 2100)\n    print('No conversation found with session ID: {other}')\n    sys.exit(1)",
+       "emit(type='result', result='Told it.', is_error=False, session_id='new')") for warm in (False, True) for other in ("other", "mine2")),
+    ("claude", True, f"print({LOST!r})\n    print(' ' * 2100)\n    sys.exit(1)", "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+    ("agy", True, f"print({AGY_LOST!r})\n    sys.exit(1)",
+     "emit(event='init', init=dict(conversation_id='new'))\nemit(event='step_update', step_update=dict(step_type='agent_response', text_delta='Told it.'))"),
+    # no known words for these: any failure before a reply, whatever they printed or sent, may be a lost session
+    ("opencode", False, "emit(type='step_start')\n    print('Error: session mine not found')\n    sys.exit(1)",
+     "emit(type='text', sessionID='new', part=dict(type='text', text='Told it.'))"),
+    ("gemini", False, "emit(type='error', message='Session not found: mine')\n    sys.exit(1)",
+     "emit(type='init', session_id='new')\nemit(type='message', role='assistant', content='Told it.')\nemit(type='result', status='success')"),
     ("opencode", False, "print('Error: session mine not found')\n    sys.exit(1)",
      "emit(type='text', sessionID='new', part=dict(type='text', text='Told it.'))"),
     ("gemini", False, "print('Loaded cached credentials.')\n    sys.exit('Session not found: mine')",
      "emit(type='init', session_id='new')\nemit(type='message', role='assistant', content='Told it.')\nemit(type='result', status='success')"),
-    ("agy", True, f"print({AGY_LOST!r})\n    sys.exit(1)",
-     "emit(event='init', init=dict(conversation_id='new'))\nemit(event='step_update', step_update=dict(step_type='agent_response', text_delta='Told it.'))"),
 ])
 def test_a_session_the_cli_lost_starts_a_new_one(tmp_path, monkeypatch, engine, warm, gone, answer):
     events, runs = cli_turn(tmp_path, monkeypatch, engine, f"if resumed:\n    {gone}\n{answer}\n", warm=warm)
@@ -5867,6 +5885,13 @@ def test_a_lost_session_said_before_a_long_prompt_is_read_starts_a_new_one(tmp_p
     script = f"if resumed:\n    {body}\n    sys.exit()\nsys.stdin.read()\n{answer}\n"
     events, runs = cli_turn(tmp_path, monkeypatch, engine, script, read_stdin=False, message="x" * 200_000)
     assert runs == 2 and events[-1]["ok"] and events[-1]["text"] == "Told it." and chat.session(engine) == "new", events
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_words_about_another_session_do_not_hide_agys_error(tmp_path, monkeypatch, warm):
+    body = "print('conversation \"other\" not found')\nprint('x' * 2100)\nemit(event='error', message='stream closed')\nsys.exit(1)\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, "agy", body, warm=warm)
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"].startswith("stream closed") and chat.session("agy") == "mine", events
 
 
 def test_a_lost_sessions_words_are_not_the_new_runs_failure(tmp_path, monkeypatch):
@@ -5951,6 +5976,8 @@ AGY_INIT = "emit(event='init', init=dict(conversation_id='mine'))\n"
     ("agy", "emit(event='error', message=' ', error=dict(message='stream closed'))\nsys.exit(1)\n", "stream closed"),
     ("agy", "emit(event='error', message=' ')\nsys.exit(1)\n", "exit 1"),
     ("agy", "emit(event='error', error={})\nsys.exit(1)\n", "exit 1"),
+    ("agy", "emit(event='error', error=dict(message=''))\nsys.exit(1)\n", "exit 1"),
+    ("agy", "emit(event='error', error=dict(code=5, detail='quota page broke'))\nsys.exit(1)\n", "quota page broke"),
     ("agy", "emit(event='error', message=' ')\n", chat.NO_REPLY_ERR),
 ])
 def test_an_exit_with_no_reply_is_a_failure_and_runs_once(tmp_path, monkeypatch, engine, body, expect, warm):

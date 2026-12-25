@@ -13,6 +13,8 @@ import sys
 import time
 from typing import Any
 
+from chat_core.runner import said_text
+
 CODEX_SESSIONS = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")
 
 THINKING = (
@@ -264,7 +266,8 @@ class Norm:
         self.agy_finished: set[int] = set()
         self.agy_ambiguous = False
         self.error: Any = None
-        self.notice = ""  # agy's last error event: it may go on after one, so only a run that ends with no reply failed by it
+        self.resumed = ""  # the session this run was asked to resume
+        self.notice = ""  # agy's last error event: it may go on after one, so only a run that ends with no reply and no work done failed by it
 
     def more(self, e, **kw):
         if self.verbose:
@@ -702,8 +705,7 @@ class Norm:
             out.append({"e": "done", "ok": ok, "text": reply if ok else reason or reply or "agy failed",
                         "context": self.context, "window": None, "ms": round(duration * 1000) if isinstance(duration, int | float) else None})
         elif event == "error":
-            words = (str((v.get("message") if isinstance(v, dict) else v) or v or "").strip() for v in (d.get("message"), d.get("error")))
-            said = next(filter(None, words), "")
+            said = next(filter(None, (said_text(d.get(k)).strip() for k in ("message", "error"))), "")
             self.notice = said or self.notice
             out.append({"e": "status", "text": short(said or "agy error", 80)})
         return out
