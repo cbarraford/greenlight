@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -76,8 +77,11 @@ SCHEMA: dict[str, tuple[type[Any], ...]] = {
     "auto": (dict,),
     "autonomy": (dict,),
     "bughunt": (dict,),
+    "by_branch_cache_ttl": (int, float),
     "chat_context": (dict, int, _NONE_TYPE),
     "ci_intel": (dict,),
+    "conflict_radar": (dict,),
+    "context_k": (int,),
     "finish_first": (bool, dict),
     "full_send": (dict,),
     "host_metrics": (dict,),
@@ -85,11 +89,14 @@ SCHEMA: dict[str, tuple[type[Any], ...]] = {
     "ios": (dict,),
     "local_gates": (dict,),
     "macos": (dict,),
+    "microticks": (dict,),
     "orchestrator": (dict,),
+    "peers": (list,),
     "phone": (dict,),
     "routing": (dict,),
     "scrollback_lines": (int,),
     "self_update": (dict,),
+    "stale_forge_max_secs": (int, float),
     "subscriptions": (dict,),
     "system_one": (str, dict, _NONE_TYPE),
     "tryout": (dict,),
@@ -117,6 +124,7 @@ def _format_types(expected: tuple[type[Any], ...]) -> str:
     return " | ".join(names)
 
 
+PEER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # an ssh alias: never an option (-o…), a user@ or a path
 _CAPS = ("max_dispatch", "max_forge_actions", "max_concurrent_agents")  # orchestrator's whole numbers
 
 
@@ -159,6 +167,9 @@ def validate_config(cfg: Any) -> list[str]:
             warnings += [f"key 'harnesses': {name!r} must hold an object" for name, entry in val.items() if not isinstance(entry, dict)]
         elif key == "agents":
             warnings += [f"key 'agents': no agent called {a!r}" for a in val if a not in (*HARNESS_IDS, *ALIASES)]
+        elif key == "peers":
+            warnings += [f"key 'peers': {p!r} isn't an ssh host alias, so it's ignored (a user or a port goes in ~/.ssh/config)"
+                         for p in val if not (isinstance(p, str) and PEER_RE.fullmatch(p))]
     return warnings
 
 

@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 import window_scope
+from _gl.config_store import PEER_RE
 
 PEERS_TTL = 120  # seconds a listing is reused; dash.board refreshes it in the background past that
 HINT_MAX_AGE = 86400  # a day-old listing still says where a workspace lives; older ones say nothing
@@ -34,7 +35,6 @@ REMOTE_SCRIPTS = '"$HOME/.claude/skills/greenlight/scripts"'  # the skill checko
 # ssh's non-login shell finds /usr/bin/python3 on a Mac peer (3.9: can't parse the scripts) and no Homebrew tools. tryout.py's
 # dirs, through `env` so a fish login shell runs the line too (it rejects `PATH=…;`)
 REMOTE_PATH = 'env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" '
-HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # an ssh alias: never an option (-o…), a user@ or a path
 # What `run` may start on a peer: script -> allowed leading arguments (an empty tuple allows any). Workspace actions
 # only: Chief creates workspaces where it runs (greenlight.ELSEWHERE), so `ade worktree create` isn't here.
 RUN_OK = {
@@ -62,6 +62,13 @@ def _short(h):
     return str(h).split(".")[0].lower()
 
 
+def _twin(a, b):
+    """Two aliases for one host: the same name, or a bare one and its full one (buildbox, buildbox.lan). Two full names, or two IP
+    addresses, that only start alike are two hosts."""
+    a, b = a.lower(), b.lower()
+    return a == b or (_short(a) == _short(b) and not ("." in a and "." in b))
+
+
 def peers():
     """The configured peers, valid ssh aliases only, this host left out, each once."""
     try:
@@ -71,8 +78,8 @@ def peers():
     env = [p.strip() for p in os.environ.get("GREENLIGHT_PEERS", "").split(",")]
     out: list[str] = []
     for p in [*(conf if isinstance(conf, list) else []), *env]:
-        if isinstance(p, str) and HOST_RE.fullmatch(p) and p != "local" and _short(p) != here() \
-                and _short(p) not in map(_short, out):
+        if isinstance(p, str) and PEER_RE.fullmatch(p) and p != "local" and _short(p) != here() \
+                and not any(_twin(p, o) for o in out):
             out.append(p)
     return out
 

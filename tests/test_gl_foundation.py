@@ -279,6 +279,12 @@ def test_config_store_validate_config() -> None:
     warns = config_store.validate_config({"agents": ["codx"], "harnesses": {"codex": True}})
     assert len(warns) == 2 and "'codx'" in warns[0] and "'codex' must hold an object" in warns[1]
 
+    assert config_store.validate_config({"microticks": {"poll": False}, "conflict_radar": {"buffer": 3}, "context_k": 5,
+                                         "by_branch_cache_ttl": 60, "stale_forge_max_secs": 900.5}) == []  # each is read somewhere
+
+    warns = config_store.validate_config({"peers": ["buildbox", "192.0.2.10", "dev@buildbox", 3]})
+    assert len(warns) == 2 and "'dev@buildbox' isn't an ssh host alias" in warns[0]
+
 
 def test_doctor_names_the_misspelled_setting_on_stderr_only(gl_home: Path) -> None:
     (gl_home / "config.json").write_text(json.dumps({"auto_merg": True}), encoding="utf-8")
