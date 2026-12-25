@@ -68,10 +68,10 @@ def local_record(w, forge, save):
     if rec.get("state") == "forge" or (not rec.get("state") and (forge or not goal)):
         return None
     if not save:
-        return {"state": "active", **rec}
+        return {"state": "active", **rec, "remote": forge}
     if not rec.get("state") or (goal and goal != rec.get("goal")):
         rec = update(path, initialize=True, state="active", goal=goal)
-    return rec if rec.get("state") != "forge" else None
+    return {**rec, "remote": forge} if rec.get("state") != "forge" else None
 
 
 def local_step(rec):
@@ -81,6 +81,9 @@ def local_step(rec):
         action += f" · {last['profile']} {last['result']}"
     if rec.get("outcome"):
         action += f" · {rec['outcome']}"
+    if rec.get("remote"):  # it stays local until its owner says otherwise, and nothing else on the board says how
+        mr, name = ("MR", "GitLab") if rec["remote"] == "gitlab" else ("PR", "GitHub")
+        action += f" · on {name} now: `greenlight.py workbench promote` tracks its {mr}"
     return {"step": "done" if state == "complete" else "freeform",
             "owner": "local", "hidden": state == "archived", "action": action}
 
