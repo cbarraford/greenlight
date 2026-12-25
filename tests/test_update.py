@@ -1,4 +1,5 @@
 """Tests for scripts/update.py: versioned backend installs, the locked swap, smoke rollback, adopt, and the scheduler path."""
+import contextlib
 import fcntl
 import io
 import json
@@ -696,3 +697,22 @@ def test_doctor_reports_a_copy_left_partial_with_no_failure_recorded(env, monkey
         update.adopt(wait=1)
     assert update.managed() == "copy" and not update.versions_dir().exists()
     assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
+
+
+def test_adopt_reads_the_version_a_deploy_left_while_it_waited(env, monkeypatch):
+    backend(env["skill"], "0.9.0")
+    shutil.rmtree(env["skill"] / ".git")
+    ver, real, left = env["skill"] / "VERSION", update.drained, "partial-abc"
+
+    @contextlib.contextmanager
+    def after_a_deploy(wait):
+        ver.write_text(left)  # what the deploy that held the lock left behind
+        with real(wait):
+            yield
+
+    monkeypatch.setattr(update, "drained", after_a_deploy)
+    with pytest.raises(update.UpdateError, match="partial"):
+        update.adopt(wait=1)
+    assert update.managed() == "copy" and not update.versions_dir().exists()
+    left = "0.9.1"  # one that finished: its files go under its own version
+    assert update.adopt(wait=1)["current"] == "0.9.1"

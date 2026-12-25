@@ -397,15 +397,15 @@ def adopt(wait: float = 120.0) -> dict[str, Any]:
     if managed() != "copy":
         raise UpdateError(f"managed_{managed()}")
     s = skill_path()
-    ver = (s / "VERSION").read_text().strip() if (s / "VERSION").exists() else "legacy"
-    if ver.startswith(PARTIAL):  # half old, half new: as a version it would go live, and self_update no longer mend it
-        raise UpdateError("partial")
-    ver = ver if VERSION_RE.fullmatch(ver) else "legacy"
-    dest = versions_dir() / ver
-    if dest.exists():
-        raise UpdateError("exists")
-    versions_dir().mkdir(parents=True, exist_ok=True)
-    with drained(wait):
+    with drained(wait):  # the version is read under the lock: a deploy may be changing this copy, or have died doing it
+        ver = (s / "VERSION").read_text().strip() if (s / "VERSION").exists() else "legacy"
+        if ver.startswith(PARTIAL):  # half old, half new: as a version it would go live, and self_update no longer mend it
+            raise UpdateError("partial")
+        ver = ver if VERSION_RE.fullmatch(ver) else "legacy"
+        dest = versions_dir() / ver
+        if dest.exists():
+            raise UpdateError("exists")
+        versions_dir().mkdir(parents=True, exist_ok=True)
         if (s / "memory").is_dir() and not (s / "memory").is_symlink():
             _merge_memory(s / "memory")
         shutil.move(str(s), dest)
