@@ -2390,7 +2390,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// DISABLE_AUTO_UPDATE: as ade_basement._spawn, and not for the shell you get after the run
     static func goCmd(_ arg: String, env: String = "") -> String {
         let sh = #""${SHELL:-/bin/sh}""#, body = "trap : INT; eval \"\(arg)\"; exec env -u DISABLE_AUTO_UPDATE \(sh) -l"
-        let odd = (nonPosixShells + [#""""#]).joined(separator: "|")
+        let odd = (nonPosixShells + ["\"\""]).joined(separator: "|")
         let prefix = env.isEmpty ? "exec " : "exec env \(env) "
         return "\(prefix)/bin/sh -c " + shellQuote("case \"${SHELL##*/}\" in \(odd)) \(body);; *) exec env DISABLE_AUTO_UPDATE=true \(sh) -lic \(shellQuote(body)) greenlight \"$1\";; esac") + " greenlight "
     }

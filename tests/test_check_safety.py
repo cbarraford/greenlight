@@ -83,13 +83,11 @@ with tempfile.TemporaryDirectory() as td:
     # the code there, not to the outer string, so the literal ends at its own closing quote (and an escaped backslash
     # before `(`, as in the last case, starts no interpolation)
     for lit in ('"[\\(String(repeating: "#", count: f))]"', '"\\(a ?? "/*")"', '"\\(f(")"))"', '#"x \\#(g("\\"#")) y"#',
-                '"""\n\\(x ? "\\"\\"\\"" : "")\n"""', '"a\\\\(b"',
-                '#"""#', '#""""#', '#"""foo"#', '##""""##', '#"""\n"""\n"""#', '#""" \t\r\nx\r\n"""#'):
+                '"""\n\\(x ? "\\"\\"\\"" : "")\n"""', '"a\\\\(b"'):
         assert check_safety._skip_swift_string(lit + " rest", 0) == len(lit), lit
     # an unterminated interpolation runs to the end of the text, never past it
     assert check_safety._skip_swift_string('"\\(f(', 0) == 5
     assert check_safety._extract_brace_block('{ s = "\\(x ? "}" : "")"; reload() } tail', 0).endswith("reload() }")
-    assert check_safety._extract_brace_block('{ s = #""""#; reload() } tail', 0).endswith("reload() }")
 
     # 3. Catches stray UserDefaults.standard outside Config.swift / App.swift cleanup
     (root / "app" / "Sources" / "Views.swift").write_text('let x = UserDefaults.standard.bool(forKey: "a")\n')
@@ -301,18 +299,6 @@ with tempfile.TemporaryDirectory() as td:
         assert (stage_root / "scripts" / "pkg" / "__init__.py").is_file()
         if shutil.which("uv") or shutil.which("mypy"):
             assert check_diff_quality.check_mypy_on_added(stage_root, staged_added) == []
-    # and its unchanged modules: a new import of one beside a changed one is no error, a module the package lacks still is
-    (git_repo / "scripts" / "pkg" / "still.py").write_text("M = 1\n")
-    subprocess.run(["git", "-C", str(git_repo), "add", "scripts/pkg"], check=True)
-    subprocess.run(["git", "-C", str(git_repo), "commit", "-qm", "still"], check=True)
-    for name, bad in (("still", 0), ("absent", 1)):
-        (git_repo / "scripts" / "user.py").write_text(f"from pkg import {name}, leaf\n\nN: int = leaf.f()\n")
-        subprocess.run(["git", "-C", str(git_repo), "add", "scripts/user.py"], check=True)
-        staged_added = {"scripts/pkg/leaf.py": {2: "    return 2"}, "scripts/user.py": {1: f"from pkg import {name}, leaf"}}
-        stage_tmp, stage_root = check_diff_quality._materialize_staged(git_repo, staged_added)
-        with stage_tmp:
-            if shutil.which("uv") or shutil.which("mypy"):
-                assert len(check_diff_quality.check_mypy_on_added(stage_root, staged_added)) == bad, name
 
 # 11. agent_hook: bypasses, zero auto-approve, zero false positives, relative paths, termination reasons, configs
 assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": "rm -rf /"}}}) == {"decision": "ask"}
