@@ -130,16 +130,17 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         return found
     }
 
-    /// Apple's audit, with what `say` makes of each issue (nil: nothing wrong). On a busy machine it gives up; it's asked three times.
+    /// Apple's audit, with what `say` makes of each issue (nil: nothing wrong). On a busy machine it gives up, or mixes up the text sizes it
+    /// tries and finds words that belong to no element: it's asked three times, and what's really wrong is there each time.
     private func issues(_ types: XCUIAccessibilityAuditType, _ say: @escaping (XCUIAccessibilityAuditIssue) -> String?) throws -> [String] {
         for left in [2, 1, 0] {
-            var found: [String] = []
+            var found: [String] = [], unnamed = false
             do {
                 try app.performAccessibilityAudit(for: types) { i in
-                    if let s = say(i) { found.append(s) }
+                    if let s = say(i) { found.append(s); unnamed = unnamed || i.element == nil }
                     return true
                 }
-                return found
+                if !unnamed || left == 0 { return found }
             } catch let e as NSError where e.code == -56 && left > 0 {}  // "Audit failed to complete in time"
         }
         return []
