@@ -546,10 +546,12 @@ def test_doctor_names_a_worktrunk_too_old_for_greenlight(diag_env, monkeypatch):
     def version(said):
         wt.write_text(f"#!/bin/sh\necho '{said}' >&2\n")  # Worktrunk 0.35 and earlier print it on stderr
         wt.chmod(0o755)
-        d = diag.with_fixes(diag.doctor(quick=True))
+        d = diag.with_fixes(diag.doctor())
         return [c for c in d["checks"] if c["check"] == "worktrunk_version"], d.get("fixes", {})
+    monkeypatch.setattr(diag, "bins", mock.Mock(find=lambda name, **kw: str(wt) if name == "wt" else None))  # no gh or glab to ask
     old, fixes = version("wt v0.34.2")
     assert old == [{"check": "worktrunk_version", "ok": False, "state": "old", "version": "0.34"}] and "0.35" in fixes["worktrunk_version"]
+    assert not [c for c in diag.doctor(quick=True)["checks"] if c["check"] == "worktrunk_version"], "quick runs no program"
     assert version("wt v0.35.0")[0] == []
 
 
