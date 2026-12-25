@@ -823,7 +823,7 @@ def _settle_open(r, answer, via, device, relay):
         settle(r, answer, via, now=tick)
         if device:
             r["device"] = device
-        if relay and not tick:
+        if relay and not tick and r.get("kind") != "goal":  # phone_answers.py has set that itself
             r["chief"] = {"state": "waiting"}
     return None, chosen(r), tick, tick and enabled
 

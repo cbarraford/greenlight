@@ -68,7 +68,7 @@ def say(seen, n=[0], **doc):  # noqa: B006 - a counter: every message its own id
 def test_the_board_says_what_a_hex_needs_and_never_a_path(agent):
     row = phone_center.board()["workspaces"][0]
     assert row == {"id": WS, "name": "cache", "title": "Cache the menu", "project": "acme/shop", "ref": "#7", "url": "https://example.com/7", "state": "needs",
-                   "agent": "waiting", "next": "answer its agent"}
+                   "agent": "waiting", "next": "answer its agent", "asks": []}
     assert "/w/cache" not in json.dumps([row, phone_center.workspace(WS)])
 
 

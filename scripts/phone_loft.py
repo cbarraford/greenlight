@@ -60,6 +60,10 @@ def _key(p: dict[str, Any]) -> str:
     return f"{p.get('project') or p.get('repo') or ''} {mr.get('ref') or mr.get('iid') or p['name']}"
 
 
+def _project(p: dict[str, Any]) -> str:
+    return str(p.get("project") or p.get("repo") or "")
+
+
 def _groups(pucks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """Workspaces that are one goal: the same campaign, the same PR, or PRs stacked on each other's branch."""
     def branches(p: dict[str, Any]) -> list[str]:
@@ -130,6 +134,7 @@ def _goal(ps: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[str
     live = sorted((p for p in ps if not _gone(p)), key=lambda p: KINDS.index(_part(p, bool(asks[id(p)]))[0]))
     return {"id": _key(lead), "title": title(next((p for p in ps if p.get("campaign")), lead)), "kind": kind, "say": say, "progress": _progress(ps),
             "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, ps))), "workspaces": [ws_id(p) for p in live],
+            "projects": list(dict.fromkeys(filter(None, map(_project, ps)))),  # a campaign can span several
             "asks": list(dict.fromkeys(q["id"] for p in ps for q in asks[id(p)]))}
 
 
@@ -140,10 +145,10 @@ def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | Non
     mine = [p for p in pucks if (p.get("goal") or p.get("campaign") or p.get("full_send")) and p.get("step") not in ("review", "automation")
             and (p.get("mr") or {}).get("role") != "review" and (p.get("mr") or {}).get("state") != "closed"]
     goals = [_goal(ps, questions) for ps in _groups(mine)]
-    shipped: dict[str, dict[str, Any]] = {_key(p): {"id": _key(p), "title": title(p, campaign=False), "at": int(at)}
+    shipped: dict[str, dict[str, Any]] = {_key(p): {"id": _key(p), "title": title(p, campaign=False), "at": int(at), "project": _project(p)}
                for p in mine if _gone(p) and (at := _merged(p)) >= now - 7 * 86400}
     decided = [{"what": _cap(re.sub(r"^Chief\s+", "", str(e.get("summary") or "")))[:MAX_TEXT], "why": str(e.get("detail") or "")[:600],
-                "goal": title(p), "workspace": p["name"], "at": int(e["ts"])}
+                "goal": title(p), "workspace": p["name"], "at": int(e["ts"]), "project": _project(p)}
                for p in mine for e in p.get("activity") or []
                if e.get("kind") == "decided" and e.get("ok") is not False and (e.get("ts") or 0) >= now - 86400 and not NOT_CHIEF.match(str(e.get("summary") or ""))]
     return {"goals": sorted((g for g in goals if g["live"]), key=lambda g: (KINDS.index(g["kind"]), -g["moved"])),

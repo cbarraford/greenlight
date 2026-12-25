@@ -28,6 +28,7 @@ ASKS = {
     "long": ("agent-stuck", "The import finished with 14 rows it couldn't read. Keep the rows it did read, or throw the import away and start again?",
              [{**ACTS[0], "label": "Keep the rows it could read and list the others"}, {**ACTS[1], "label": "Throw it away and start again"}]),
     "merge": ("merge", "Merge the search index rewrite?", [{"id": "merge", "label": "Merge it", "say": "", "does": "Merges the pull request"}]),
+    "goal": ("goal", "returns: no MR and no goal: what's this workspace for?", []),
     "part": ("agent-stuck", "The release notes are ready. What next?", [*ACTS, {"id": "tell", "label": "Merge it", "say": "Merge it.", "does": "Merges the pull request"}]),
 }
 
@@ -47,6 +48,12 @@ def pucks(now):
             puck("notes", "Tidy the release notes", state="quiet", agent="idle", drive=False, step="threads", at=1, do="Two comments are waiting for a reply.", by="reviewers"),
             puck("docs", "Explain refunds in the help pages", state="done", mr={"state": "merged", "ref": "#7"},
                  activity=[{"ts": now - 60, "kind": "merge", "ok": True}])]
+
+
+
+def depot(now):
+    """A second project's one workspace."""
+    return {**pucks(now)[1], "name": "labels", "path": "/work/labels", "project": "depot", "goal": "Labels print in the right order", "mr": {"ref": "#40", "web_url": "https://example.com/40", "state": "opened"}}
 
 
 RULE = "─" * 60
@@ -224,6 +231,13 @@ class Control:
     def hangup(self, **_):
         self.voice.hang_up()
 
+    def nokey(self, **_):
+        """No voice key on the host."""
+        f = self.home / "config.json"
+        cfg = json.loads(f.read_text(encoding="utf-8"))
+        cfg["phone"].pop("live")
+        f.write_text(json.dumps(cfg), encoding="utf-8")
+
     def novoice(self, **_):
         self.voice.refuse = True
 
@@ -243,12 +257,14 @@ class Control:
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
 
     def board(self, name="", **_):
-        """The host's workspaces: "busy", "quiet" or none; "broken" can't be read."""
+        """The host's workspaces: "busy", "two" (busy, and a second project), "quiet" or none; "broken" can't be read."""
         self.pucks, self.set_at = name, time.time()  # one time for all its answers: a decision made at another time is another decision
 
     def snapshot(self):
         if self.pucks == "broken":
             raise OSError("the board can't be read")
+        if self.pucks == "two":
+            return {"pucks": [*pucks(self.set_at), depot(self.set_at)], "scanned": 1}
         return {"pucks": pucks(self.set_at) if self.pucks == "busy" else [p for p in pucks(self.set_at) if p["name"] in ("notes", "docs")] if self.pucks else [], "scanned": 1}
 
     def agent(self, asks="", **_):
@@ -275,8 +291,11 @@ class Control:
             rec = self.decisions.record(f"{question}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}", [], kind)
             qid = id or f"{len(recs) + 0xabc:x}-1"
             rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": rec["ts"] - 60 * int(mins)}
-            if workspace:
-                rec |= {"workspace": workspace, "proposal": {"tier": 2, "choice": acts[0]["label"], "agree": 8, "count": 9}}
+            if name == "goal":  # what orchestrate.py asks about a workspace nobody gave a goal
+                del rec["shown"], rec["acts"]
+                rec |= {"options": ["set a goal", "leave it"], "step": "goal", "workspace": "returns", "worktree_id": "/work/returns", "repo": "depot"}
+            elif workspace:
+                rec |= {"workspace": workspace, "repo": "shop", "proposal": {"tier": 2, "choice": acts[0]["label"], "agree": 8, "count": 9}}
             recs.append(rec)
         return {"id": rec["id"]}
 
@@ -373,12 +392,13 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     import phone_center  # noqa: PLC0415
     import phone_loft  # noqa: PLC0415
     import phone_push  # noqa: PLC0415
-    from dash_rpc import pane_ask  # noqa: PLC0415
+    from dash_rpc import pane_ask, trees  # noqa: PLC0415
     os.environ |= {"PATH": chief_standin.install(ctrl.claude), "GREENLIGHT_WARM_CHIEF": "0"}
     phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
     phone_loft.snapshot, phone_loft.FRESH_SECS = ctrl.snapshot, 0
     greenlight.orca, pane_ask.waiting_term = ctrl.orca, ctrl.term  # no Orca and no tmux: the agents here are lists of lines
     greenlight.remember_ask = pane_ask._note_answer = pane_ask.pending_questions = lambda *_, **__: None
+    trees.tree, trees.tree_goal = (lambda *_, **__: (None, {"comment": ""})), (lambda *_, **__: {"ok": True})  # no worktree tool either
     pane_ask._picker_closed = lambda *_, **__: True
     phone_center.last_said = lambda _path: "The slow part is reading the session on every page. I can keep it in memory or in the database."
     print(control_server(ctrl), flush=True)

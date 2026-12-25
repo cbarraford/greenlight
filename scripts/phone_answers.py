@@ -8,6 +8,7 @@ What stays on the Mac is decided here, never by the app: PHONE_KINDS and PHONE_A
 action is refused until someone adds it."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -15,12 +16,13 @@ from typing import Any
 
 import asks
 import decisions
+import diag
 import microtick
 
 # Not here, so held: merge-held and any merge step, signoff, promotion, demotion, fleet-review, trust, trust-prompt, and a kind nobody listed.
 PHONE_KINDS = frozenset({
     "agent-stalled", "agent-stuck", "agent-waiting", "asked", "auth-outage", "automation-failed", "bughunt-summary", "check-in", "ci-outage",
-    "cleanup", "delete-workspace", "forge-outage", "keep-draft", "milestone", "review-request", "review-verdict", "rereview",
+    "cleanup", "delete-workspace", "forge-outage", "goal", "keep-draft", "milestone", "review-request", "review-verdict", "rereview",
     "task-due", "task-stalled", "verified", "watch",
 })
 PHONE_ACTS = frozenset({"tell", "fix", "verify", "fresh", "park", "leave", "narrow", "hint"})  # not accept: a verifier's verdict is accepted on the Mac
@@ -41,7 +43,7 @@ MAC_TOLD = re.compile(
     re.I,
 )
 # What a question may ask that is decided on the Mac: a merge, a sign-off, a promotion, trust or money (MAC_ACT), or a yes that outlives this one question (LASTING)
-MAC_ACT = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[\s-]*off\b|\bpromot\w*|\btrust\w*|\b(?:bill(?:ed|ing)|invoices?|credits?|extra usage|upgrad(?:e|es|ing)|"
+MAC_ACT = re.compile(r"\bmerg(?:e|es|ing)\b(?!\s+conflicts?\b(?!-))|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[\s-]*off\b|\bpromot\w*|\btrust\w*|\b(?:bill(?:ed|ing)|invoices?|credits?|extra usage|upgrad(?:e|es|ing)|"
                      r"pay(?:s|ing|ments?)?|purchas(?:e|es|ing)|buy(?:s|ing)?|spend(?:s|ing)?|(?:add|more) funds|subscri(?:be|ptions?)|charg(?:e|es|ing))\b|"
                      r"[$€£]\s?\d|\d\s?(?:usd|eur|gbp|dollars|euros)\b", re.I)
 LASTING = re.compile(r"\b(?:don['’]t|do not|never) (?:ask|show|prompt)|\balways\b|\ballow all\b|\ball edits\b|\bbypass\b|\bauto[ -]?(?:accept|mode)\b|"
@@ -49,13 +51,14 @@ LASTING = re.compile(r"\b(?:don['’]t|do not|never) (?:ask|show|prompt)|\balway
 ASKS = re.compile(r"\?|\b(?:confirm|approve|approval|(?:say|type|reply|answer)\s+(?:with\s+)?[\"'“‘`]?(?:yes|ok|the word)|want me to|"
                   r"waiting for you|your (?:ok|okay|call|go-ahead))\b", re.I)
 # The same, as our own questions put it
-MAC_ASK = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:don['’]t|do not|never) ask|\balways\b|"
+MAC_ASK = re.compile(r"\bmerg(?:e|es|ing)\b(?!\s+conflicts?\b(?!-))|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[ -]?off\b|\bpromot\w*|\btrust\w*|\b(?:don['’]t|do not|never) ask|\balways\b|"
                      r"\ballow all\b|\ball edits\b|\bbypass\b|\b(?:billing|credits|extra usage|upgrade)\b", re.I)
 LANDS = re.compile(MAC_ASK.pattern + r"|\b(?:land|ship|squash)\b|\bpush\b[^.\n]*\b(?:main|master)\b|\bapprov(?:e|al)\b", re.I)
 # A sentence that waits for a yes without a question mark: "Say go and I'll merge it"
 WAITS = re.compile(r"\?|\b(?:say|reply|type|tell me|let me know|confirm|want me|shall|should I|if you|once you|when you|ready (?:to|for)|I(?:['’]ll| will| can)|"
                    r"your (?:go|ok|okay|approval|call|yes|word)|go-ahead|waiting)\b", re.I)
 ON_MAC = "This one is answered on your Mac."
+SET_GOAL, MAX_GOAL = "set a goal", 500  # the choice that means "type one", and how much of it a workspace keeps (dash_rpc.trees.tree_goal)
 MAX_TEXT = 4000
 SEEN_FIELDS = (
     "id", "question", "options", "shown", "acts", "key", "kind", "fs_generation",
@@ -88,10 +91,46 @@ def words_held(question: str, waiting: bool = True) -> str | None:
     return ON_MAC if any(r.search(asked) for r in (MAC_ACT, LASTING, MAC_ASK)) or any(LANDS.search(s) for s in waits[-3:]) else None
 
 
+def _goal_held(answer: str | None) -> str | None:
+    """The same for "what's this workspace for?". Our own question, so only the goal is read: a workspace can be called merge-queue."""
+    if answer is not None and answer.strip().casefold() == SET_GOAL:
+        return "Type what it should get done."
+    if len(answer or "") > MAX_GOAL:
+        return f"A goal can be up to {MAX_GOAL} characters."
+    return ON_MAC if answer and asks.risky_say(answer, pattern=MAC_TOLD) else None  # an agent works toward it
+
+
+def _leaves(rec: dict[str, Any], answer: str) -> bool:
+    return answer.strip().casefold() in {str(o).casefold() for o in rec.get("options") or ()}
+
+
+def _set_goal(rec: dict[str, Any], goal: str) -> dict[str, Any] | None:
+    """Give its workspace the goal, as the Mac app does. Not recorded unless it's set: then what stopped it is the result."""
+    from dash_rpc import source, trees  # noqa: PLC0415
+    wid = rec.get("worktree_id") or rec.get("key")
+    rows: list[dict[str, Any]] = []
+    with contextlib.suppress(OSError, ValueError):  # no scan saved yet
+        rows = (source._load_last_json(copy_data=False) or {}).get("rows") or []
+    path = next((str(r["path"]) for r in rows if r.get("id") == wid and r.get("path")), str(wid))
+    try:
+        was = " ".join(str(trees.tree(path)[1].get("comment") or "").split())
+        if was and was != " ".join(goal.split()):  # the same one: the first try died before it was recorded
+            return {"did": "changed", "why": "it was given a goal since you saw this"}
+        trees.tree_goal(path, goal)
+    except LookupError:
+        return {"did": "gone", "why": "that workspace is no longer there"}
+    except Exception as e:  # noqa: BLE001 - whatever its worktree tool raised: say so, and the question stays open
+        diag.event("phone", op="goal", ok=False, err=type(e).__name__)
+        return {"did": "failed", "why": "The goal couldn't be set. Try again."}
+    return None
+
+
 def held(rec: dict[str, Any], answer: str | None) -> str | None:
     """Why the phone may not give this answer, or None. Asked of every answer, whatever the app offered. None: your own words."""
     if rec.get("kind") not in PHONE_KINDS or _is_merge_step(rec):
         return ON_MAC
+    if rec.get("kind") == "goal":
+        return _goal_held(answer)
     if answer is None:  # a yes in words is the same yes
         offered = rec.get("shown") or rec.get("options") or ()
         return words_held(rec["question"]) or next((why for o in offered if (why := held(rec, str(o)))), None)
@@ -126,10 +165,12 @@ def view(rec: dict[str, Any]) -> dict[str, Any]:
     """One question as the phone shows it."""
     acts = rec.get("acts") or []
     labels = rec.get("shown") or rec.get("options") or []
+    if rec.get("kind") == "goal":
+        labels = [x for x in labels if x.casefold() != SET_GOAL]  # typing one is how you do that
     guess: dict[str, Any] = rec.get("proposal") or {}  # Chief's own, from autonomy.py; only its tier 2 is sure enough to suggest
     return {
         "id": rec["id"], "seen": seen(rec), "kind": rec.get("kind"), "question": rec["question"], "asked": rec["ts"],
-        "workspace": rec.get("workspace"), "worktree_id": rec.get("worktree_id"), "goal": rec.get("goal"), "step": rec.get("step"), "mr": rec.get("mr"),
+        "workspace": rec.get("workspace"), "project": rec.get("repo"), "worktree_id": rec.get("worktree_id"), "goal": rec.get("goal"), "step": rec.get("step"), "mr": rec.get("mr"),
         "options": [{"label": label, "does": acts[i].get("does") or "" if i < len(acts) else "", "held": held(rec, label)} for i, label in enumerate(labels)],
         "suggest": {k: guess.get(k) for k in ("choice", "agree", "count")} if guess.get("tier") == 2 and guess.get("choice") in labels else None,
         "typed_held": held(rec, None),  # why it can't be answered in your own words, or null
@@ -157,8 +198,14 @@ def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
                 return {"did": "changed", "why": "the question changed since you saw it"}
             if why := held(r, text):
                 return {"did": "held", "why": why}
+            if r.get("kind") == "goal" and not _leaves(r, text) and (stopped := _set_goal(r, text)):
+                return stopped
+        goal[0] = r.get("kind") == "goal"
         return r, text
+    goal = [False]
     res = decisions.land(find, "inbox", device, relay=True)  # "inbox": the push gate and full send act on an answer you gave, and only on that
+    if goal[0] and res["did"] == "chief":  # it's done already: nothing for Chief to do
+        res = {"did": "tick", "id": res["id"], "said": "Left as it is." if _leaves({"options": ["leave it"]}, text) else "Goal set.", "agent": False}
     if res["did"] in ("tick", "chief"):  # on a retry too: the first try may have died before this line, and a second one changes nothing
         import greenlight  # noqa: PLC0415
         greenlight.outbox({"resolve_record": rec_id, "reason": "answered on your phone"})

@@ -64,16 +64,18 @@ def _state(p: dict[str, Any]) -> str:
     return "ci" if alone and agent not in ("working", "waiting") and (p.get("mr") or {}).get("pipeline") in greenlight.LIVE_PIPELINE else state
 
 
-def _row(p: dict[str, Any]) -> dict[str, Any]:
+def _row(p: dict[str, Any], questions: list[dict[str, Any]]) -> dict[str, Any]:
     mr = p.get("mr") or {}
     return {"id": phone_loft.ws_id(p), "name": p["name"], "title": phone_loft.title(p, campaign=False), "project": p.get("project") or p.get("repo") or "",
             "ref": str(mr.get("ref") or ""), "url": str(mr.get("web_url") or ""), "state": _state(p), "agent": str(_agent(p).get("state") or "none"),
-            "next": str(p.get("action") or p.get("why") or "")[:300]}
+            "next": str(p.get("action") or p.get("why") or "")[:300],
+            "asks": [q["id"] for q in phone_loft.about(p, questions)]}
 
 
 def board() -> dict[str, Any]:
     """Every workspace but the parked ones, as the Mac's board."""
-    return {"workspaces": [_row(p) for p in phone_loft.board()["pucks"] if p.get("full_send") or not p.get("hidden")]}
+    questions = phone_loft.questions()
+    return {"workspaces": [_row(p, questions) for p in phone_loft.board()["pucks"] if p.get("full_send") or not p.get("hidden")]}
 
 
 def _find(ws: str) -> dict[str, Any] | None:
@@ -203,7 +205,7 @@ def workspace(ws: str) -> dict[str, Any] | None:
     ask = _ask(p, t) if t else None
     life = p.get("life") or {}
     said = "" if ask and not ask["options"] else last_said(p["path"])  # an open question is its last message
-    return {**_row(p), "goal_text": str(p.get("goal") or "")[:MAX_TEXT], "stages": list(STAGES), "stage": life.get("stage"), "at": str(life.get("sub_name") or ""),
+    return {**_row(p, []), "goal_text": str(p.get("goal") or "")[:MAX_TEXT], "stages": list(STAGES), "stage": life.get("stage"), "at": str(life.get("sub_name") or ""),
             "do": str(life.get("do") or p.get("action") or "")[:600], "by": str(life.get("holder") or ""), "said": said, "ask": ask,
             "asks": [q["id"] for q in phone_loft.about(p, phone_loft.questions())],
             "agent": {"state": (t[1].get("state") if t else None) or ag.get("state") or "none", "type": str((t[1].get("agentType") if t else None) or ag.get("type") or ""),

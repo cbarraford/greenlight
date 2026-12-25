@@ -675,3 +675,96 @@ def test_check_and_push_say_what_the_key_needs(home, capsys):
     key({"key": str(home / "k.p8"), "key_id": "KEY1234567", "team_id": "TEAM123456"})
     assert phone_api.check()["push"] == "on"
     assert phone_api.main(["push"]) == 1 and "No phones are paired" in capsys.readouterr().out
+
+
+# ---- "what's this workspace for?"
+
+def goal_ask(name="merge-queue"):
+    q = ask(kind="goal", question=f"{name}: no MR and no goal: what's this workspace for?", acts=[], key=f"/work/{name}")
+    with decisions.book() as recs:
+        recs[-1].pop("acts")
+        recs[-1].pop("shown")
+        recs[-1].update(options=["set a goal", "leave it"], step="goal", workspace=name, worktree_id=f"/work/{name}", repo="shop")
+    return q
+
+
+@pytest.fixture
+def trees_(monkeypatch):
+    from dash_rpc import trees
+    ws = SimpleNamespace(comment="", sets=[], fail=None)
+
+    def set_goal(path, goal, **_):
+        if ws.fail:
+            raise ws.fail
+        ws.sets.append((path, goal))
+        ws.comment = goal
+    monkeypatch.setattr(trees, "tree", lambda path, every=False: (None, {"comment": ws.comment}))
+    monkeypatch.setattr(trees, "tree_goal", set_goal)
+    return ws
+
+
+def test_a_goal_typed_on_the_phone_is_set_once(srv, trees_):
+    q, token = goal_ask(), paired(srv)
+    shown = listed(srv, token)[0]
+    assert (shown["kind"], shown["project"], shown["typed_held"]) == ("goal", "shop", None)
+    assert [(o["label"], o.get("held")) for o in shown["options"]] == [("leave it", None)]
+    assert send(srv, token, shown, "Set a goal").code == 403
+    assert send(srv, token, shown, "Merge the PR").code == 403
+    assert send(srv, token, shown, "x" * 501).code == 403
+    assert not trees_.sets
+    r = send(srv, token, shown, "Print receipts on the new paper")
+    assert (r.code, r.doc["did"]) == (200, "tick")
+    assert trees_.sets == [("/work/merge-queue", "Print receipts on the new paper")]
+    rec = rec_of(q["id"])
+    assert rec["answer"] == "Print receipts on the new paper"
+    assert not rec.get("chief")
+    assert send(srv, token, shown, "Another goal").code == 409
+    assert len(trees_.sets) == 1
+
+
+def test_leaving_a_workspace_without_a_goal_sets_nothing(srv, trees_):
+    q, token = goal_ask(), paired(srv)
+    r = send(srv, token, listed(srv, token)[0], "leave it")
+    assert (r.code, r.doc["did"]) == (200, "tick")
+    assert not trees_.sets
+    assert rec_of(q["id"])["answer"] == "leave it"
+    assert not rec_of(q["id"]).get("chief")
+
+
+def test_a_goal_that_cannot_be_set_leaves_its_question_open(srv, trees_):
+    q, token = goal_ask(), paired(srv)
+    shown = listed(srv, token)[0]
+    trees_.fail = OSError("disk")
+    assert send(srv, token, shown, "Print receipts").code == 503
+    assert rec_of(q["id"])["answer"] is None
+    trees_.fail, trees_.comment = None, "Set on the Mac"
+    r = send(srv, token, shown, "Print receipts")
+    assert (r.code, r.doc["did"]) == (409, "changed")
+    assert trees_.comment == "Set on the Mac"
+    trees_.comment = "Print receipts"  # the first try set it and died before it was recorded
+    assert send(srv, token, shown, "Print receipts").code == 200
+    assert rec_of(q["id"])["answer"] == "Print receipts"
+
+
+def test_a_parked_goal_is_set_through_the_real_path(srv, monkeypatch):
+    """Parking looks at the open questions while this one is being settled: it must not wait for itself."""
+    from dash_rpc import trees
+
+    import parking
+    sets = []
+    monkeypatch.setattr(trees, "tree", lambda path, every=False, **_: (lambda *a: sets.append(a[-1]), {"id": path, "comment": ""}))
+    monkeypatch.setattr(parking, "_live", list)
+    goal_ask()
+    token = paired(srv)
+    assert send(srv, token, listed(srv, token)[0], "Print receipts (parked)").code == 200
+    assert sets == ["Print receipts (parked)"]
+
+
+def test_merge_conflicts_are_not_a_merge(srv):
+    token = paired(srv)
+    ask(question="search: Rebase Branch (merge conflicts), and its agent isn't getting on with it", acts=ACTS, key="@t:conflicts")
+    shown = listed(srv, token)[0]
+    assert shown["typed_held"] is None
+    assert send(srv, token, shown, "Retry it").code == 200
+    ask(question="Fix the merge conflicts, then merge it?", acts=ACTS, key="@t:both")
+    assert listed(srv, token)[0]["typed_held"] == phone_answers.ON_MAC
