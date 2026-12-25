@@ -813,8 +813,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
 
         // Cost order: Claude by list price, other providers by codename tier, a harness's own default last.
         let costRaw: [(String, String)] = [
-            ("Haiku 5.5", "claude-haiku-5-5"), ("Sonnet 5.5", "claude-sonnet-5-5"), ("Opus 5.5", "claude-opus-5-5"),
-            ("Fable 5.2", "claude-fable-5-2"), ("Fable 5.1", "claude-fable-5-1"),
+            ("Haiku 5.5", "claude-haiku-5-5"), ("Sonnet 5.6", "claude-sonnet-5-6"), ("Sonnet 5.5", "claude-sonnet-5-5"),
+            ("Opus 5.6", "claude-opus-5-6"), ("Opus 5.5", "claude-opus-5-5"), ("Fable 5.2", "claude-fable-5-2"), ("Fable 5.1", "claude-fable-5-1"),
             ("Codex default", "codex"), ("GPT-6-Luna", "gpt-6-luna"), ("GPT-6.2-Astra", "gpt-6.2-astra"),
             ("GPT-6.2-Sol", "gpt-6.2-sol"), ("GPT-6.1-Sol", "gpt-6.1-sol"), ("GPT-OSS 120B (Medium) · agy", "gpt-oss-120b-medium"),
             ("Gemini 3.8 Flash (Medium)", "gemini-3.8-flash-medium"), ("Gemini 4 Argon (Medium)", "gemini-4-argon-medium"),
@@ -823,7 +823,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let costCat = buildModelCatalog(from: costRaw, current: "claude-opus-5-5")
         let ids = { (m: ModelManufacturer) in costCat.first { $0.manufacturer == m }?.choices.map(\.id) ?? [] }
         check("config: ModelSelector lists each provider's models most expensive first",
-              ids(.anthropic) == ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+              ids(.anthropic) == ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-6", "claude-opus-5-5",
+                                  "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"]
               && ids(.openai) == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-oss-120b", "codex"]
               && ids(.google) == ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash", "agy"]
               && modelCostRank("agy:claude-opus-5-5") == modelCostRank("claude-opus-5-5")

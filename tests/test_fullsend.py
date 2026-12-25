@@ -1538,6 +1538,8 @@ def test_basement_omits_verify_when_only_full_send_model_remains(gl_home, tmp_pa
     ("gemini-4-neon-medium", "agy", "gemini-4-neon-high"),
     ("claude-opus-5-5", "agy", "claude-opus-5-5-high"),
     ("claude-opus-5-5", "claude", "opus"),
+    ("claude-opus-5-6", "claude", "opus"),
+    ("claude-opus-5", "claude", "opus"),
     ("claude:sonnet", "agy", "agy:claude-sonnet-5-5-max"),
     ("claude-opus-5-5", "agy", "agy: claude-opus-5-5-high"),
 ])
@@ -1556,6 +1558,13 @@ def test_verifier_ignores_effort_and_aliases(gl_home, tmp_path, monkeypatch, bui
     assert prompt_store.move_launch(row, pick, order=agents)[0] == "codex"
     assert dash._launch_available(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex")
     assert dash._launch_with_login(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex", "default")
+
+
+def test_only_a_bare_alias_matches_other_versions_of_its_family():
+    same = fullsend._same_model
+    assert same("opus", "claude-opus-5-6") and same("claude-opus-5-5", "opus") and same("opus", "opus")
+    assert not same("claude-opus-5-6", "claude-opus-5-5") and not same("opus", "claude-sonnet-5-6")
+    assert not same("gemini-4-neon", "gemini-4-argon")
 
 
 def test_codex_max_is_a_distinct_verifier(gl_home, tmp_path, monkeypatch):

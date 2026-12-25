@@ -35,6 +35,8 @@ def test_price_matches_the_longest_known_prefix():
     assert log_view.price("claude-opus-5-5") == (4.0, 20.0, 0.20)
     assert log_view.price("claude-opus-5") == (5.0, 25.0, 0.50)
     assert log_view.price("claude-fable-5-1") == log_view.price("claude-mythos-5-1") == (10.0, 50.0, 0.25)
+    assert log_view.price("claude-opus-5-6") == (4.0, 20.0, 0.20)
+    assert log_view.price("claude-sonnet-5-6") == (2.0, 10.0, 0.10)
     assert log_view.price("claude-sonnet-4-6") == (3.0, 15.0, 0.30)
     assert log_view.price("gpt-5-codex") is None
     assert log_view.price("") is None

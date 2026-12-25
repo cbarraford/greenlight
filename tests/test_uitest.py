@@ -1347,7 +1347,9 @@ def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     # Each click shows at once, in the same open window
     opus, sonnet, haiku = "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"
     picker_draws(ui1, opus)
+    ui1.action("modelPicker", more=True)  # an older version than the family's newest is under "Show more models"
     clicked("add:claude-sonnet-5.5")
+    ui1.action("modelPicker", more=False)  # in the chain, its row stays
     picker_draws(ui1, opus, sonnet)
     r = clicked("add:claude-haiku-5.5")
     picker_draws(ui1, opus, sonnet, haiku)
@@ -1429,7 +1431,9 @@ def verify_picker_effort(ui1: uitest.UITestSession) -> None:
     if was != "medium":  # as the checks before left it
         step(f"segment:{medium}", (opus, "medium"))
     reopen((opus, "medium"))
+    ui1.action("modelPicker", more=True)
     step("id:add:claude-sonnet-5.5", (opus, "medium"), (sonnet, "medium"))
+    ui1.action("modelPicker", more=False)
     step(f"id:entry:2:{sonnet}", (opus, "medium"), (sonnet, "medium"))  # opens its effort
     step(f"segment:{high}", (opus, "medium"), (sonnet, "high"))
     reopen((opus, "medium"), (sonnet, "high"))
