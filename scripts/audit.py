@@ -1018,7 +1018,8 @@ def score_outbound(state, comments, *, kind="review", diff="", goal=""):
 def git(path, *args, timeout=60):
     try:
         # Capture raw bytes and decode without universal newlines so CR (\r) is never converted to LF (\n).
-        p = subprocess.run(["git", "--no-replace-objects", "-C", str(path), *args], capture_output=True, timeout=timeout)
+        p = subprocess.run(["git", "--no-replace-objects", "-C", str(path), "-c", "log.showSignature=false", *args],
+                           capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
