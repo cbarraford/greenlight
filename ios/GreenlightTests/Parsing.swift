@@ -710,6 +710,24 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(store.held.count == 1 && store.loading)
     }
 
+    /// Tried again out of sight, right after a new list came in: that list still counts, so the badge and the notifications can go by it.
+    @Test @MainActor func aHeldAnswerTriedAgainOutOfSightKeepsTheNewList() async throws {
+        let lists = Counter(), sent = Counter()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { _ = sent.next(); return .json(503, "{}") }
+            let other = lists.next() == 1 ? "," + questionJSON(id: "q-2") : ""  // answered elsewhere by the second list
+            return .json(200, #"{"questions":[\#(questionJSON(id: "q-1"))\#(other)]}"#)
+        }
+        defer { srv.stop() }
+        let (store, _) = await heard(srv)
+        await store.answer(try #require(store.asked.first { $0.q.id == "q-1" }), "Retry it")
+        #expect(store.held.count == 1 && store.asked.count == 1)
+        store.watched = { false }
+        await store.refresh()
+        #expect(sent.next() == 3, "it was tried again")
+        #expect(store.held.count == 1 && store.asked.isEmpty && !store.loading)
+    }
+
     /// A list that's no longer wanted still says when the host has forgotten this phone.
     @Test @MainActor func aRevokedPhoneForgetsWhateverElseHappened() async throws {
         let lists = Counter(), gate = AsyncGate()

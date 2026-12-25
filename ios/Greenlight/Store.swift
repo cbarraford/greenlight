@@ -331,7 +331,7 @@ struct Draft: Equatable { let host: URL, text: String }
             guard let host = hosts.first(where: { $0.host == to && $0.fresh && $0.trouble == nil }) else { return }
             switch h.now(host.questions) {
             case .same:
-                await answer(Asked(host: to, q: h.q), h.answer)
+                await answer(Asked(host: to, q: h.q), h.answer, again: true)
                 if held.contains(h) { return }  // out of reach again: the rest would each wait as long to find that out
             case _ where !watched(): break  // it says why once you can read it
             case .changed:
@@ -353,7 +353,8 @@ struct Draft: Equatable { let host: URL, text: String }
     func takeBack(_ h: Held) { held.removeAll { $0.id == h.id } }
 
     /// Sends one answer, or holds it until its host can be reached. True once there's nothing left to do here: it's settled or held.
-    @discardableResult func answer(_ a: Asked, _ text: String) async -> Bool {
+    /// `again`: it was held, and its host's list has just come in.
+    @discardableResult func answer(_ a: Asked, _ text: String, again: Bool = false) async -> Bool {
         guard sending[a.id] == nil, !isStale(a) else { return false }
         let flight = InFlight(host: a.host, text: text)
         sending[a.id] = flight
@@ -371,7 +372,7 @@ struct Draft: Equatable { let host: URL, text: String }
                 } else {  // it may have arrived all the same: the host counts the same answer once
                     held = rest + [Held(host: a.host.id, q: a.q, answer: text)]
                     // answered on a notification, a question can be newer than its host's list, and than one that's on its way
-                    if let i = hosts.firstIndex(where: { $0.host == a.host }), !watched() || !hosts[i].questions.contains(where: { $0.id == a.q.id && $0.seen == a.q.seen }) {
+                    if let i = hosts.firstIndex(where: { $0.host == a.host }), (!again && !watched()) || !hosts[i].questions.contains(where: { $0.id == a.q.id && $0.seen == a.q.seen }) {
                         hosts[i].fresh = false
                         hosts[i].round += 1
                     }

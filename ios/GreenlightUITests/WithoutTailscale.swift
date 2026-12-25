@@ -127,7 +127,7 @@ import XCTest
         XCTAssertTrue(text("Checking now").exists)
         XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
 
-        try host("delay", ["secs": "10", "path": "/v1/questions"])  // it's there, and hasn't answered yet
+        try host("delay", ["secs": "8", "path": "/v1/questions"])  // it's there, and hasn't answered yet
         relaunch([])
         app.tabBars.buttons["Center"].tap()
         see(hex)
