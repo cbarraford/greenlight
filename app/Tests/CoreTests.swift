@@ -2031,11 +2031,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let gaveUp = spin(until: { !p5c.isRunning }) && startLine.v.isEmpty  // a running tail would print all of it once it could
             stopTail(p5c, pipe5c)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: boxURL.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: outboxDir.path)  // its folder, likewise
+            let (p5c1, pipe5c1) = startRealTail()
+            let gaveUpFolder = spin(until: { !p5c1.isRunning }) && startLine.v.isEmpty
+            stopTail(p5c1, pipe5c1)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: outboxDir.path)
             let (p5c2, pipe5c2) = startRealTail()
             let backAt2 = spin(until: { startLine.v == "#start 2 2" })
             let unreadableKept: Bool = try { defer { stopTail(p5c2, pipe5c2) }
                 try appendLine(line("c3"))
-                return spin(until: { outboxC.waiting.map(\.key) == ["c3"] }) && outboxC.seen(testH) == 3 && gaveUp && backAt2
+                return spin(until: { outboxC.waiting.map(\.key) == ["c3"] }) && outboxC.seen(testH) == 3 && gaveUp && gaveUpFolder && backAt2
             }()
             // d. a blank line among the others is one of the file's lines, the first one in too
             try "\(line("d1"))\n\n\(line("d3"))\n".write(to: boxURL, atomically: true, encoding: .utf8)
