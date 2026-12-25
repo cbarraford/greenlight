@@ -432,7 +432,7 @@ def test_native_without_tmux(home, monkeypatch):
 
 def test_a_failing_post_checkout_hook_keeps_the_new_workspace(home, repo, monkeypatch):
     """git makes the worktree, then exits with the hook's status (Git LFS's is 2 without git-lfs): made, with a warning.
-    A checkout that failed itself is still a failure."""
+    A checkout that failed itself is still a failure, and leaves no branch behind."""
     def missing(*a, **k):
         raise worktrunk._WtMissing("wt")
 
@@ -458,6 +458,9 @@ def test_a_failing_post_checkout_hook_keeps_the_new_workspace(home, repo, monkey
         subprocess.run(["git", "-C", str(repo), *a], check=True)
     with pytest.raises(RuntimeError, match="smudge filter big failed"):
         ade_basement.create(str(repo), "feat-s")
+    assert ade_basement.ade_common.git(str(repo), "branch", "--list", "feat-s") == ""  # so the same name works once it's fixed
+    subprocess.run(["git", "-C", str(repo), "config", "filter.big.smudge", "cat"], check=True)
+    assert os.path.isfile(ade_basement.create(str(repo), "feat-s")["worktree"]["path"] + "/a.bin")
 
 
 def test_dash_writes_goals_and_creates_natively(home, repo, monkeypatch):

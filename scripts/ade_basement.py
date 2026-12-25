@@ -2334,6 +2334,8 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     except Exception as e:
         path = worktrunk.made_despite_hook(main, name)
         if not path:
+            if not pre and "already exists" not in str(e):  # git made the branch, then lost the checkout: free its name
+                ade_common.git(main, "branch", "-D", name)  # refused while any worktree is on it
             if pre:
                 harness.unflag_missing_branch(main, name)
             raise

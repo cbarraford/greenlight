@@ -39,6 +39,8 @@ def _git_worktree(repo, *args, timeout=120):
     return p.stdout
 
 
+CHECKOUT_SECS = 600  # a big repo's files, or its Git LFS downloads; stopped sooner, git finishes alone: a workspace with no goal
+
 _VALUE_FLAGS = frozenset({"-C", "--config", "--config-set"})
 _SHORTCUTS = frozenset({"@", "^", "-"})
 
@@ -144,13 +146,13 @@ def create(repo, branch, base=None):
     if base is not None:
         args.extend(["--base", base])
     try:
-        return _switch_path(repo, branch, run(repo, *args))
+        return _switch_path(repo, branch, run(repo, *args, timeout=CHECKOUT_SECS))
     except _WtMissing:
         dest = _git_wt_dest(repo, branch)
         git_args = ["add", "--no-track", "-b", branch, dest]  # as wt: the base isn't where it pushes
         if base := base or _default_base(repo):
             git_args.append(base)
-        _git_worktree(repo, *git_args)
+        _git_worktree(repo, *git_args, timeout=CHECKOUT_SECS)
         return dest
 
 
@@ -173,10 +175,10 @@ def attach(repo, branch):
     if not _valid_ref(branch):
         raise RuntimeError("wt switch: invalid branch or base ref")
     try:
-        return _switch_path(repo, branch, run(repo, "switch", "--no-cd", "--no-hooks", "--format=json", branch))
+        return _switch_path(repo, branch, run(repo, "switch", "--no-cd", "--no-hooks", "--format=json", branch, timeout=CHECKOUT_SECS))
     except _WtMissing:
         dest = _git_wt_dest(repo, branch)
-        _git_worktree(repo, "add", dest, branch)
+        _git_worktree(repo, "add", dest, branch, timeout=CHECKOUT_SECS)
         return dest
 
 
