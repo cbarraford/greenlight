@@ -16,19 +16,30 @@ GEMINI_PROMPTS: tuple[tuple[str, str, str], ...] = (
 # Gemini's own sign-in menu (0.74.1). Enter picks "Sign in with Google", which opens a browser.
 GEMINI_SETUP_TEXT = "Gemini isn't signed in: choose how to sign in in the terminal, then the agent starts on its task"
 
-_GEMINI_SETUP_END_RE = re.compile(
-    r"\(Use Enter to select\) Terms of Services and Privacy Notice for Gemini CLI https://[\w./ -]+[╰─╯ ]*$")
+# The menu's first and last words, without spaces: a narrow pane wraps them anywhere.
+_SETUP_HEAD = "?GetstartedHowwouldyouliketoauthenticateforthisproject?"
+_SETUP_END = "(UseEntertoselect)TermsofServicesandPrivacyNoticeforGeminiCLI"
 GEMINI_CMD_RE = re.compile(r"Allow execution of:?\s*(.+?)\??$", re.I)
 
 
 def gemini_setup(lines: Sequence[object]) -> bool:
     """Whether the screen ends in Gemini's sign-in box: a session that quotes its words has an input box under them, and an
-    approval that quotes its question lacks the box's last lines. Those are matched because a short pane cuts the box's top.
-    ponytail: a pane too short for "(Use Enter to select)" (under about 8 rows) isn't recognised."""
-    rows = [t for x in lines if (t := plain(str(x)).strip())]
-    top = max((i for i, x in enumerate(rows) if x.startswith("╭")), default=0)
-    box = " ".join(" ".join(BOX_UNI_RE.sub("", x) for x in rows[top:]).split())  # joined: a narrow pane wraps them
-    return bool(rows) and rows[-1].startswith("╰") and bool(_GEMINI_SETUP_END_RE.search(box))
+    approval that quotes them has its own first and last lines. A short pane cuts the box: its end with Gemini's alternate
+    screen, else its top.
+    ponytail: a pane too short for "? Get started" or for "for Gemini CLI" (about 6 rows, more when a warning sits above
+    the box) isn't recognised."""
+    rows = [t for x in lines if (t := plain(str(x)).rstrip())]
+    closed = bool(rows) and rows[-1].lstrip().startswith("╰")
+    top = end = len(rows) - closed
+    while top and rows[top - 1].lstrip().startswith("│"):
+        top -= 1
+    text = "".join("".join(BOX_UNI_RE.sub("", x.strip()) for x in rows[top:end]).split())
+    above = rows[top - 1] if top else ""
+    if not closed:  # a quoted box is indented
+        return above.startswith("╭") and text.startswith("?Getstarted") and _SETUP_HEAD.startswith(text[:len(_SETUP_HEAD)])
+    words, _, url = text.rpartition("https://")
+    cut = not above.lstrip().startswith("╭") and words.endswith("forGeminiCLI") and _SETUP_END.endswith(words)
+    return bool(re.fullmatch(r"[\w./-]+", url)) and (cut or words.endswith(_SETUP_END))
 
 
 class GeminiAdapter(BaseAdapter):

@@ -1382,6 +1382,79 @@ def test_gemini_sign_in_menu_waits_on_the_user():
     assert ade_common.draft(["✦ ok", "", " > /auth", "", *GEMINI_SIGN_IN[2:]]) == ""  # /auth opens it under the session
 
 
+# Live 0.74.1 screens after `seq 1 50`. Its alternate screen cuts the end of the menu, the normal one cuts the top.
+GEMINI_CUT_80X12 = """\
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│                                                                              │
+│ ? Get started                                                                │
+│                                                                              │
+│   How would you like to authenticate for this project?                       │
+│                                                                              │
+│   ● 1. Sign in with Google                                                   │
+│     2. Use Gemini API Key                                                    │
+│     3. Vertex AI                                                             │
+│                                                                              │
+│   No authentication method selected.                                         │
+""".splitlines()
+GEMINI_CUT_26X12 = """\
+
+╭────────────────────────╮
+│                        │
+│ ? Get started          │
+│                        │
+│   How would you like   │
+│   to authenticate for  │
+│   this project?        │
+│                        │
+│   ● 1. Sign in with G… │
+│     2. Use Gemini API… │
+│     3. Vertex AI       │
+""".splitlines()
+GEMINI_END_26X12 = """\
+│   select)              │
+│                        │
+│   Terms of Services    │
+│   and Privacy Notice   │
+│   for Gemini CLI       │
+│                        │
+│   https://geminicli.co │
+│   m/docs/resources/tos │
+│   -privacy/            │
+│                        │
+╰────────────────────────╯
+
+""".splitlines()
+
+
+def test_gemini_sign_in_menu_cut_by_a_short_pane_waits_on_the_user():
+    """Neither half has the other's words, and each read as a finished turn."""
+    warned = ["", "⚠  Warning: True color (24-bit) support not detected. Using a terminal with true", "   color enabled will result in a better visual experience.",
+              "", *GEMINI_CUT_80X12[:9]]
+    history = ["49", "50", "", " Gemini CLI v0.74.1", "4. Be specific for the", "best results"]  # the scan reads 60 lines back
+    for screen in (GEMINI_CUT_80X12, GEMINI_CUT_80X12[:6], warned, warned[:8], GEMINI_CUT_26X12, GEMINI_CUT_26X12[:8],
+                   GEMINI_END_26X12, GEMINI_END_26X12[4:], [*history, *GEMINI_END_26X12]):
+        assert ade_common.prompt_ask(screen) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("host.local", screen, "gemini") == "waiting"
+
+
+def test_half_of_gemini_sign_in_menu_in_a_session_is_not_the_menu():
+    composer = ["─" * 80, " Shift+Tab to accept edits", "▄" * 80, " > fix the bug", "▀" * 80, " ~/proj     no sandbox     Auto"]
+    side = "│" + " " * 78 + "│"
+    for half in (GEMINI_CUT_80X12, GEMINI_CUT_26X12, GEMINI_END_26X12):
+        assert not ade_common.gemini_setup([*half, *composer])  # under it
+        assert not ade_common.gemini_setup(["✦ It shows:", *(f"  {x}" for x in half if x and not x.startswith("╰"))])  # a reply being written
+        nested = ["╭" + "─" * 78 + "╮", "│ ? Shell  cat menu.txt", side, *(f"│ {x} │" for x in half if x)]
+        assert not ade_common.gemini_setup(nested)  # an approval, cut the same way
+        assert not ade_common.gemini_setup([*nested, "│ Allow execution of [Shell]?", "│ ● 1. Allow once", "╰" + "─" * 78 + "╯"])
+    other = ["╭" + "─" * 78 + "╮", side, "│ ? Get started with the release", side, "│ How would you like to ship it?"]
+    assert not ade_common.gemini_setup(other) and not ade_common.gemini_setup(other[:2])
+    notice = ["╭" + "─" * 60 + "╮", "│ Terms of Services and Privacy Notice for Gemini CLI", "│ https://geminicli.com/docs/", "╰" + "─" * 60 + "╯"]
+    assert not ade_common.gemini_setup(notice)  # the whole box is there, without the menu
+
+
 def test_gemini_sign_in_words_in_a_session_are_not_the_menu():
     """A session may quote the menu above its input box, or its question in a command it asks to run."""
     box = ["╭" + "─" * 40 + "╮", "│ > fix the bug" + " " * 26 + "│", "╰" + "─" * 40 + "╯"]
