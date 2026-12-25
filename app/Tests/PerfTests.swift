@@ -753,13 +753,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
               semiCount == allCmds.count && splitToks.contains("allow-passthrough") && splitToks.contains("mode-style"))
 
         // directSessionArgs execs tmux directly with -N (no /bin/sh, no repeated opts, never spawns rogue server) + tmux 3.7 cwd resilience
-        let dirWithQuote = "/tmp/o'brien/ws"
+        let dirWithQuote = "/tmp/o'brien/ws#(x)"
         let dArgs = LocalTmux.directSessionArgs(socket: "gl-sock", session: "mc-abc123", cwd: dirWithQuote, shell: "/bin/zsh")
         let hasDirectFlags = Array(dArgs.prefix(8)) == ["-N", "-L", "gl-sock", "-f", "/dev/null", "new-session", "-A", "-s"]
             && dArgs.contains("GREENLIGHT_SESSION=mc-abc123")
             && dArgs.contains("GREENLIGHT_TMUX_SOCKET=gl-sock")
             && !dArgs.contains("start-server") && !dArgs.contains("status")
-            && (dArgs.last?.contains("cd '/tmp/o'\\''brien/ws'") == true)
+            && (dArgs.last?.contains("cd '/tmp/o'\\''brien/ws#(x)'") == true) && dArgs.contains("/tmp/o'brien/ws##(x)")
             && (dArgs.last?.contains("exec '/bin/zsh' -l") == true)
         check("perf: LocalTmux.directSessionArgs builds direct tmux -N argv without shell wrapper or repeated server opts", hasDirectFlags)
 

@@ -60,7 +60,9 @@ def load():
         data = json.loads(_file().read_text())
     except (OSError, ValueError):
         return {"edges": {}}
-    return data if isinstance(data, dict) and isinstance(data.get("edges"), dict) else {"edges": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("edges"), dict):
+        return {"edges": {}}
+    return data | {"edges": {k: e for k, e in data["edges"].items() if isinstance(e, dict)}}
 
 
 @contextlib.contextmanager

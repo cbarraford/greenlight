@@ -152,6 +152,8 @@ def test_lifecycle_parse_format_options_and_validation(tmp_path: Path) -> None:
 
     # Validation errors
     assert not lifecycle.writes("acme", {"stages": []})
+    with pytest.raises(ValueError, match=r"digits and _ only: qa, my stage$"):
+        lifecycle.lifecycle_md("acme", {"stages": [{"key": "qa"}, {"key": "qa"}, {"key": "my stage"}, {"key": "merge"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "ci_green"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "post", "done": "check=x"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "early", "done": "label=x"}, {"key": "mr_open"}]})
@@ -509,6 +511,9 @@ def test_evaluator_intents_and_threads() -> None:
     assert evaluator.awaiting_me(ds[0], me="alice") is True
     assert evaluator.thread_line(ds[0]) == 'bob, a.py:10: "fix this"'
     assert evaluator.publish_stop({"goal": "Merge !1: Fix hold bug (hold)"}, mr) is True
+    for n, words in ((1, "1 thread answered"), (2, "2 threads answered")):
+        gl = SimpleNamespace(unresolved=lambda _m, n=n: ds * n, awaiting_me=lambda _d: False)
+        assert evaluator.check_threads(mr, gl=gl) == ("reviewers", f"{words}, waiting on reviewer re-review", None)
 
     # Model-assisted intents with confirmation and resolved pause/builds_on
     decide_mod = SimpleNamespace(

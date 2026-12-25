@@ -1105,7 +1105,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         if r.contains("dwim.py undo") { return ([#"{"ok":true,"undone":["v"],"kept":[]}"#], 0) }
         return ([], 0)
     }
+    var hostBack = 0
+    mainC.onHostBack = { hostBack += 1 }
     mainC.tailOutbox()
+    mainC.ping("#start 5 5", from: "another-host")
+    check("core: the main host answering a new connection is told once, another host's isn't (its lost terminals reconnect)", hostBack == 1)
+    mainC.onHostBack = {}
     mainC.voice.on = true; mainC.voice.isLive = false
     mainC.dwim("park v", source: "voice") { _ in }
     mainC.undoToast()
@@ -1513,6 +1518,17 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let answer = RPCResult(stdout: answers[op] ?? "{}", exitCode: 0)
         if op.hasSuffix("-get") && cmd.contains("gadgets") { late.append { _ in done(answer) } } else { done(answer) }
     }
+    let keyed = RulesStore(executor: CfgExec { _, _, _, _ in })
+    keyed.repo = "widgets"
+    keyed.got(["stages": [["key": "stage2", "done": "signoff"], ["key": "merge"]], "builtins": ["merge": "Merged", "ci_green": "CI passes"]])
+    keyed.addOwnStage()
+    let freeKey = keyed.stages.map(\.key) == ["stage2", "stage3", "merge"] && keyed.stages.map(\.own) == [true, true, false]
+    keyed.stages.remove(at: 0); keyed.addOwnStage()
+    let gapKey = Set(keyed.stages.map(\.key)).count == 3
+    keyed.stages[0].key = "merge"
+    keyed.save()
+    check("settings: a new stage gets a key no other has, and stays yours while its key reads like a built-in's",
+          freeKey && gapKey && keyed.stages[0].own && keyed.status.contains("built-in stage"))
     let safe = RulesStore(executor: safeExec)
     safe.targetHost = "devbox.example"
     down = true; safe.loadInstructions(); safe.loadNotes()
@@ -1848,6 +1864,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let uBoth = mergeSnapshots(["usage": srvUsage], ["usage": macUsage], primaryHost: "devbox", secondaryHost: "local")?["usage"] as? [[String: Any]]
     let uMac = mergeTreesPayload(["usage": [[String: Any]]()], ["usage": macUsage], primaryHost: "devbox", secondaryHost: "local")?["usage"] as? [[String: Any]]
     let uNone = mergeTreesPayload(["trees": [[String: Any]]()], nil, primaryHost: "devbox", secondaryHost: "local")?["usage"]
+    let agentTrees = mergeTreesPayload(
+        ["trees": [["path": "/srv/a"], ["path": "/srv/b", "launch_agent": "gemini"]], "agents": ["codex", "claude"]],
+        ["trees": [["path": "/mac/a"]], "agents": ["claude"]], primaryHost: "devbox", secondaryHost: "local")
+    let agentRows = (agentTrees?["trees"] as? [[String: Any]] ?? []).map { $0["launch_agent"] as? String ?? "" }
+    let agentsMacOnly = mergeTreesPayload(nil, ["agents": ["agy"]], primaryHost: "devbox", secondaryHost: "local")?["agents"] as? [String]
+    check("merged trees keep the server's default agent, and each row its own host's",
+          agentTrees?["agents"] as? [String] == ["codex", "claude"] && agentRows == ["codex", "gemini", "claude"] && agentsMacOnly == ["agy"])
     let listOf: ([String: Any]?, [String: Any]?) -> Bool? = { mergeTreesPayload($0, $1, primaryHost: "devbox", secondaryHost: "local")?["listOk"] as? Bool }
     check("trees merge: listOk is false when either host's listing was incomplete (tmux or an ADE), true when both were complete or said nothing",
           listOf(["listOk": true], ["listOk": true]) == true && listOf(["listOk": false], ["listOk": true]) == false
@@ -1980,7 +2003,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           attach.contains("unset TMUX; printf") && attach.contains("new-session -A -s 'mc-agent'")
           && attach.contains("set -g status off") && !attach.contains("attach -r"))
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
-          attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ") + shellQuote("exec $SHELL -l"))
+          attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ") + shellQuote("exec $SHELL -l"))
           && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#))
     let beside = delegate.paneCmd(session: "mc-new", cwd: "/w/agent", on: "local", from: "mc-src")
     let ask = beside.range(of: "d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null && printf x)")
@@ -2007,7 +2030,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     // pane's interactive zsh reads an empty ZDOTDIR (a $SHELL that isn't zsh still reads its own rc), not the runner's dotfiles: on the CI Mac oh-my-zsh's due update
     // (prompt mode) took its lock and waited on "update? [Y/n]" in the pane's silent tty, so the run never ran (2026-12-10).
     do {
-        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())-it's", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"  // the pane's own cd must escape the quote
+        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())-it's-#H", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"  // the pane's own cd must escape the quote, and tmux's -c the #
         let sock = "tmux -L \(shellQuote("gl-unit-run-\(getpid())")) -f /dev/null"
         let login = { (cmd: String) -> Int32 in
             let p = Process(); p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
@@ -2049,22 +2072,25 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let again = launch { $0.contains(tmuxMark) }  // tmux, not this shell, has it: a broken live branch would exec the brief here
             check("pane: a run onto its live session (a reconnect that raced the mark) is marked, not run again, and saves no file",
                   again.contains(mark) && again.contains(tmuxMark) && !FileManager.default.fileExists(atPath: out) && leftovers() == 0)
+            _ = login("\(sock) display-message -p -t '=gl-unit-run:' '#{pane_start_path}' > \(shellQuote(dir + "/start"))")
+            let start = (try? String(contentsOfFile: dir + "/start", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            check("pane: tmux takes a # in the folder's name as it is, never as a format to expand (got \((start as NSString).lastPathComponent))", start.hasSuffix("-it's-#H"))
             // the server this pane started has tmux_server.NOFILE open files, not the app's 256 (it never lowers a higher one)
             _ = login("\(sock) run-shell 'ulimit -n' > \(shellQuote(dir + "/lim"))")
             let lim = (try? String(contentsOfFile: dir + "/lim", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             check("pane: the tmux server a pane starts gets at least 8192 open files (got \(lim))", lim == "unlimited" || (Int(lim) ?? 0) >= 8192)
             // ⌘T / ⌘D beside a pane that cd'd away: the new shell starts in that pane's live folder; an unknown session, the workspace's
             let deep = dir + "/deep"; try? FileManager.default.createDirectory(atPath: deep, withIntermediateDirectories: true)
-            _ = login("\(sock) new-session -d -s mc-unit-src -c \(shellQuote(deep))")
+            _ = login("\(sock) new-session -d -s mc-unit-src -c \(shellQuote(App.tmuxFormatEscape(deep)))")
             let at = { (from: String) -> String in
                 _ = login("cd \(shellQuote(dir)); " + App.inheritCd(from: from).replacingOccurrences(of: App.tmux, with: sock) + "pwd > \(shellQuote(dir + "/at"))")
                 return (try? String(contentsOfFile: dir + "/at", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
             let inherited = at("mc-unit-src"), fallback = at("mc-unit-gone")
             check("pane: beside a pane in another folder the new shell starts there (\(inherited)); beside a session this host lacks, in the workspace's (\(fallback))",
-                  inherited.hasSuffix("/gl-unit-run-\(getpid())-it's/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())-it's"))
+                  inherited.hasSuffix("/gl-unit-run-\(getpid())-it's-#H/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())-it's-#H"))
             let lineDir = dir + "/line\n"; try? FileManager.default.createDirectory(atPath: lineDir, withIntermediateDirectories: true)
-            _ = login("\(sock) new-session -d -s mc-unit-line -c \(shellQuote(lineDir))")
+            _ = login("\(sock) new-session -d -s mc-unit-line -c \(shellQuote(App.tmuxFormatEscape(lineDir)))")
             _ = login("cd \(shellQuote(dir)); " + App.inheritCd(from: "mc-unit-line").replacingOccurrences(of: App.tmux, with: sock) + "pwd > \(shellQuote(dir + "/at"))")
             let rawAt = (try? String(contentsOfFile: dir + "/at", encoding: .utf8)) ?? ""
             check("pane: inherited live folder preserves a trailing newline", rawAt.hasSuffix("/line\n\n"))

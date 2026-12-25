@@ -2742,6 +2742,7 @@ def test_recorded_rebase_and_detached_scan(gl_home, git_repo, monkeypatch):
     assert not skipped and rows[0]["rebase"]["files"] == ["shared"]
     assert rows[0]["next"]["owner"] == "me"
     assert "Rebase interrupted" in dash._full_send_status(rows[0], {}, {})
+    assert "1 unresolved file ·" in dash._full_send_status(rows[0], {}, {})
     scan.write_text(json.dumps({"rows": rows}))
     (root / "shared").write_text("main\nwork\n")
     git("add", "shared")
@@ -2826,6 +2827,23 @@ def test_rebase_apply_is_only_visible_for_matching_member(gl_home, git_repo):
     assert not fullsend.interrupted(str(root), "w")
     (folder / "head-name").write_text("refs/heads/b7")
     assert fullsend.interrupted(str(root), "w") == {"branch": "b7", "files": []}
+
+
+def test_a_workspace_outside_full_send_stays_listed_during_its_rebase(gl_home, git_repo):
+    root = git_repo(branch="b7")
+    w = {"path": str(root), "worktreeId": "w", "repoId": "repo", "displayName": "w", "branch": "", "comment": "g"}
+    main = {"path": str(root), "worktreeId": "m", "repoId": "repo", "displayName": "m", "branch": "trunk", "isMainWorktree": True}
+    scan = lambda: greenlight._scan_rows([main, w], {"repo": ("github", "octo/app")}, {})[0]
+    assert scan() == []  # a detached checkout with no rebase is still nobody's workspace
+    folder = root / ".git/rebase-merge"
+    folder.mkdir()
+    (folder / "head-name").write_text("refs/heads/b7\n")
+    row, = scan()
+    assert (row["branch"], row["rebase"]["branch"], row["next"]["action"]) == ("b7", "b7", "Resume interrupted rebase")
+    (folder / "head-name").write_text("detached HEAD\n")
+    assert scan() == []
+    (folder / "head-name").write_text(f"refs/heads/{greenlight.base_branches([main])['repo']}\n")
+    assert scan() == []  # a copy of the base branch
 
 
 def test_scope_review_evidence_and_cache(gl_home, monkeypatch):

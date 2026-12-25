@@ -115,6 +115,12 @@ with mock.patch.object(greenlight.subprocess, "run", side_effect=[
     clock.return_value = _now + 10 * greenlight.ME_RETRY
     assert greenlight.whoami() == "octo-gl" and ran.call_count == 5
 (STATE / "me.json").unlink()
+# a me.json of the wrong shape is asked again, never a crash
+for _kept in ('["octo"]', '{"me": "octo", "until": null}'):
+    (STATE / "me.json").write_text(_kept)
+    with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out='{"username": "octo-gl"}')) as ran:
+        assert greenlight.whoami() == "octo-gl" and ran.call_count == 1, _kept
+(STATE / "me.json").unlink()
 
 # not a forge, not retried on a 429 unless the caller asked for tries; a 5xx with tries=1 isn't retried either
 with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="429")) as ran, mock.patch.object(greenlight.time, "sleep"), \

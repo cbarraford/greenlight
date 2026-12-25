@@ -139,7 +139,8 @@ def tmux(*args):
         except Exception:  # noqa: BLE001, S110 - anything else: start it here as before
             pass
     try:
-        p = subprocess.run([exe, "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20, env=_tmux_env())
+        # -u: in a C locale tmux prints SEP as "_", and every session would be missing
+        p = subprocess.run([exe, "-u", "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20, env=_tmux_env())
     except FileNotFoundError:  # no tmux: nothing of ours runs (a listing goes on); starting an agent can't
         if override:
             raise RuntimeError(f"tmux not found at {exe} (bins.tmux in config.json)") from None
@@ -1220,9 +1221,14 @@ def _leave_copy_mode(handle):
         tmux("if", "-F", "-t", pid, "#{||:#{==:#{pane_mode},copy-mode},#{==:#{pane_mode},view-mode}}", f"send -X -t {pid} cancel")
 
 
+def _typed(text):
+    """`text` as a tmux argument: a `;` at an argument's end separates commands, so tmux drops it and runs what follows."""
+    return text[:-1] + "\\;" if text.endswith(";") else text
+
+
 def send_keys(handle, keys):
     _leave_copy_mode(handle)
-    tmux("send-keys", "-t", handle, "--", *keys)
+    tmux("send-keys", "-t", handle, "--", *map(_typed, keys))
 
 
 def send(handle, text, enter):
@@ -1247,7 +1253,7 @@ def send(handle, text, enter):
         time.sleep(0.2)
         tmux("send-keys", "-t", handle, "Enter")
     else:  # a menu pick
-        tmux("send-keys", "-t", handle, "-l", "--", text)
+        tmux("send-keys", "-t", handle, "-l", "--", _typed(text))
 
 
 def _load_recs():
@@ -1639,6 +1645,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     # cd guard: if the worktree vanishes between check and tmux spawn, fail instead of launching in $HOME
     abs_path = os.path.abspath(path)
+    start_dir = str(path).replace("#", "##")  # tmux expands a -c folder as a format: a "#(…)" in its name would run
     unset_vars = [var for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var)]
     env_unsets = "".join(f" -u {var}" for var in unset_vars)
     unsets = "".join(f"unset {var}; " for var in unset_vars)
@@ -1683,9 +1690,9 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
         persist += [";", "set-environment", "-t", f"={s}", "GREENLIGHT_LAUNCH", "1"]
         persist += [a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]
         persist += [";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
-        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, *spawn_cmd, *persist)
+        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", start_dir, *env_flags, *spawn_cmd, *persist)
         return
-    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, *spawn_cmd,
+    tmux_args = ["new-session", "-d", "-s", s, "-c", start_dir, *env_flags, *spawn_cmd,
                  *[a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)],
                  ";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
     try:
@@ -2334,8 +2341,7 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
 
         if ios.is_ios_project(path):
             ios.bootstrap_worktree(path)
-    if comment:
-        ade_common.set_goal(path, comment)
+    ade_common.set_goal(path, comment)  # none too: a deleted workspace's goal may still be stored under this path
     out: dict = {"worktree": {"id": path, "path": path}}
     ran, err = trust.repo_hook("setup", path, main) if hooks else (False, None)
     if not ran and err == "untrusted":

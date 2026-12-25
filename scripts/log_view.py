@@ -34,6 +34,8 @@ import diag  # noqa: E402
 PRICES = (  # the first prefix that matches a model id wins: keep the longer ids first
     ("claude-fable-5-2", (8.0, 40.0, 0.20)),
     ("claude-mythos-5-2", (8.0, 40.0, 0.20)),
+    ("claude-fable-5-1", (10.0, 50.0, 0.25)),
+    ("claude-mythos-5-1", (10.0, 50.0, 0.25)),
     ("claude-fable-5", (10.0, 50.0, 1.00)),
     ("claude-mythos-5", (10.0, 50.0, 1.00)),
     ("claude-opus-5-5", (4.0, 20.0, 0.20)),
@@ -45,6 +47,8 @@ PRICES = (  # the first prefix that matches a model id wins: keep the longer ids
     ("claude-haiku-5-5", (0.10, 0.50, 0.01)),
     ("claude-haiku-4", (1.0, 5.0, 0.10)),
 )
+LONG_PROMPT = 100_000  # a Haiku 5.5 request with more prompt tokens than this (cache included) is billed at HAIKU_LONG
+HAIKU_LONG = (0.50, 2.50, 0.05)
 CACHE_WRITE = 1.25
 CACHE_VERSION = 4  # request-blob lines no longer read as replies missing their usage
 CACHE_DAYS = 14  # a transcript nobody polled this long leaves the usage cache
@@ -52,8 +56,10 @@ CACHE_TOUCH = 86400  # an unchanged entry's last-seen time is refreshed (and the
 TAIL = 512 << 20  # a first read of a transcript past this size starts this far from its end; later reads go on from there
 
 
-def price(model: str) -> tuple[float, float, float] | None:
+def price(model: str, prompt: int = 0) -> tuple[float, float, float] | None:
     m = (model or "").lower()
+    if prompt > LONG_PROMPT and m.startswith("claude-haiku-5-5"):
+        return HAIKU_LONG
     return next((p for k, p in PRICES if m.startswith(k)), None)
 
 
@@ -92,7 +98,7 @@ def _read(path: Path, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
 def _contrib(model: str, u: dict[str, Any]) -> tuple[int, int, int, int, float | None]:
     i, o = _num(u.get("input_tokens")), _num(u.get("output_tokens"))
     cr, cw = _num(u.get("cache_read_input_tokens")), _num(u.get("cache_creation_input_tokens"))
-    p = price(model)
+    p = price(model, i + cr + cw)
     cost = None if p is None else (i * p[0] + cw * p[0] * CACHE_WRITE + cr * p[2] + o * p[1]) / 1e6 * 100
     return i + cr + cw, o, cr, cw, cost
 
@@ -166,7 +172,7 @@ def _claude_total(msgs: dict[str, list[Any]], seen: set[str] | None = None) -> d
         out["cache_write"] += cw
         if model and not model.startswith("<"):
             out["models"].add(model)
-        p = price(model)
+        p = price(model, tin)
         if p is None:
             if tin or tout:
                 out["cost_cents"] = None

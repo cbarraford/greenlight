@@ -110,8 +110,10 @@ from orch.briefs import (  # noqa: E402
 )
 
 HERE = Path(__file__).resolve().parent
-OPTS = dict(_orch_ctx.DEFAULT_OPTS) | (greenlight.CONFIG.get("orchestrator") or {})
 from _gl import paths as _paths
+from _gl import config_store as _config_store
+
+OPTS = dict(_orch_ctx.DEFAULT_OPTS) | _config_store.orchestrator_opts(greenlight.CONFIG.get("orchestrator"))
 
 _CTX = TickContext.from_opts(OPTS)
 
@@ -1008,6 +1010,7 @@ def _dispatch_candidates(r, card, first, exhausted, pick):
         label_fn=_label,
         sub_label_fn=subscriptions.label,
         until_text_fn=harness.until_text,
+        none_ready_fn=harness.none_ready,
     )
 
 
@@ -1985,7 +1988,8 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
         cached = {**cached, "choice": FORK[0], "provider": provider, "done": False, "why": f"{provider} chose dispatch again"}
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
-        why = f"greenlight's judged '{cached['choice']}' didn't move it either"
+        why = (f"your '{cached['choice']}' didn't move it either" if cached.get("provider") == "user" else
+               f"greenlight's judged '{cached['choice']}' didn't move it either")
         cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "human_only": bool(generation),
                   "ts": int(time.time()), **ci_mark(r)}
     if cached and (cached.get("rejudged") or cached.get("dial_released")) and not cached.get("done") and answered and answered.get("choice") != 0:
@@ -2796,7 +2800,10 @@ def _open_question_matches(r, question_text, generated_file, decisions):
             cur.get("sha") == (r.get("mr") or {}).get("sha") and
             cur.get("target_branch") == (r.get("mr") or {}).get("target_branch")):
         return False
-    asked = decisions_raw(cur)
+    # ping() puts the repo after a name two repos share (greenlight.with_repo); this row's own wording has none
+    asked, project = decisions_raw(cur) or "", r.get("project") or ""
+    for repo in (project, project.rpartition("/")[2]):
+        asked = asked.replace(f"{r['name']} ({repo})", r["name"], 1)
     if cur.get("step") != r["next"]["step"]:
         # CI going green under an agent that waits on you moves the step, not its question. A deadline default is for the step
         # it was offered at (asks._deadline_stale), so that one is asked afresh.
@@ -4405,8 +4412,9 @@ def scanned():
     from dash_rpc.snapshot import scan_error  # noqa: PLC0415
     try:
         res = json.loads((greenlight.STATE / "last.json").read_text())
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):  # a damaged one: the next scan writes it again
         res = None
+    res = res if isinstance(res, dict) and isinstance(res.get("rows"), list) else None
     err = scan_error((res or {}).get("ts"), (res or {}).get("started"))
     why = f"the last scan failed: {err['msg']}{'; ' + err['fix'] if err['fix'] else ''}" if err else ""
     if res is None:

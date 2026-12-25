@@ -3,7 +3,9 @@ import json
 import os
 import plistlib
 import subprocess
+import sys
 import time
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -603,3 +605,38 @@ def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
         assert (default_gl / "auto/last_tick").exists()
         m_run.side_effect = FileNotFoundError("systemctl")
         assert "already ticking" in run_for(default_gl, "install", "--if-missing")
+
+
+def test_a_minute_the_timer_steps_over_still_runs(gl_home):
+    """launchd counts 60 s from start to start, so the ticks drift and one minute in a few days gets none."""
+    auto.save({"daily": {"schedule": "0 9 * * *", "prompt": "check", "enabled": True}})
+    nine = int(time.mktime((2026, 10, 23, 9, 0, 0, 0, 0, -1)))
+
+    def started(*ticks):
+        (gl_home / "auto" / "last_tick").unlink(missing_ok=True)
+        with mock.patch.object(auto, "spawn") as spawn, mock.patch.object(auto, "poll_microticks", return_value=True), \
+                mock.patch.object(auto, "deploy_copy"):
+            for t in ticks:
+                auto.tick(now=nine + t)
+        return spawn.call_count
+    assert started(-1, 60) == 1  # 08:59:59, then 09:01:00: 09:00 got no tick
+    assert started(-60, 0, 60) == 1  # the usual case
+    assert started(-30, 1, 118) == 1
+    assert started(1, 40) == 2  # a second tick in one minute (by hand) starts what's due, so one just switched on runs
+    assert started(5) == 1  # the very first tick
+    assert started(-60, 4 * 60 + 59) == 1  # a busy machine held it back for five minutes
+    assert started(-3600, 1800) == 0  # asleep from 08:00 to 09:30: not started late
+    assert started(7200, 0) == 1  # the clock was set back
+
+
+def test_automations_added_together_are_all_kept(gl_home):
+    """Each command reads the file, changes it and writes it back: without a lock the last one wins."""
+    env = {**os.environ, "GREENLIGHT_HOME": str(gl_home)}
+    script = Path(auto.__file__)
+    # every reader is slow, so the commands overlap on any machine
+    slow = "import time, auto; load = auto.load; auto.load = lambda: (load(), time.sleep(.3))[0]; auto.main()"
+    names = [f"job{i}" for i in range(4)]
+    procs = [subprocess.Popen([sys.executable, "-c", slow, "add", n, "--schedule", "0 9 * * *", "--prompt", "x"],
+                              cwd=script.parent, env=env, stdout=subprocess.DEVNULL) for n in names]
+    assert [p.wait(timeout=60) for p in procs] == [0] * len(names)
+    assert sorted(json.loads((gl_home / "automations.json").read_text())) == names

@@ -46,6 +46,7 @@ import diag  # noqa: E402
 import harness  # noqa: E402
 import update  # noqa: E402
 from _gl import paths as _paths  # noqa: E402
+from _gl import state_io  # noqa: E402
 from greenlight import CONFIG, ping, pinged, resolve  # noqa: E402
 
 
@@ -499,26 +500,41 @@ def spawn(name):
     print(f"{name}: started")
 
 
+CATCH_UP = 5  # minutes
+
+
+def _minutes(last, now):
+    """The minutes this tick answers for: each one since the last tick. launchd counts 60 s from start to start, so its ticks
+    drift through the minute and step over one now and then, and a busy machine can hold one back."""
+    # ponytail: a longer gap (asleep, off) isn't caught up: nobody expects the night's agents to start when a lid opens
+    cur = int(now // 60)
+    first = int(last // 60) + 1 if last else cur
+    return [time.localtime(m * 60) for m in range(first if 0 < cur + 1 - first <= CATCH_UP else cur, cur + 1)]
+
+
 def tick(now=None):
-    t = time.localtime(now)
+    at, last = time.time() if now is None else now, 0.0
     try:
         _ensure_private_dir(_state())
         d = _dir()
         _ensure_private_dir(d)
-        (d / "last_tick").touch()  # diag.py doctor: a timer that stopped firing shows as a stale file
+        beat = d / "last_tick"  # diag.py doctor: a timer that stopped firing shows as a stale file
+        last = beat.stat().st_mtime if beat.exists() else 0.0
+        beat.touch()
+        os.utime(beat, (at, at))
     except OSError:
         pass  # a heartbeat never stops the tick
+    minutes = _minutes(last, at)
     try:
         autos = load()
     except (OSError, ValueError) as e:  # micro-ticks and self-update below don't need it
         diag.event("automation", status="failed", **diag.failure(e))
         autos = {}
-    # ponytail: a minute the timer misses (machine down) is skipped, not caught up; add a last-run check if that matters
     for name, a in autos.items():
         try:
             if not NAME_RE.fullmatch(name) or not runnable(a):
                 continue
-            if diag.automation_on(a) and due(a["schedule"], t):
+            if diag.automation_on(a) and any(due(a["schedule"], t) for t in minutes):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
@@ -568,6 +584,8 @@ def poll_microticks():
 def drain_microticks(now=None):
     """A micro-tick already due (and no watcher to run it) is drained in the background: minute latency, no watcher needed."""
     try:
+        if os.environ.get("GREENLIGHT_NO_MICROTICK") or os.environ.get("PYTEST_CURRENT_TEST"):
+            return False  # a test that answers a question must not leave a real tick running behind it
         import microtick
         nd = microtick.next_due()
         if nd is None or nd > (time.time() if now is None else now):
@@ -794,6 +812,16 @@ def _install_timer(if_missing: bool) -> None:
     (_install_launchd if sys.platform == "darwin" else _install_systemd)(if_missing)
 
 
+def _one_editor(fn):
+    """Two changes saved together (two switches in Settings, the app and the chat) both stay."""
+    def run():
+        edits = sys.argv[1:2] in (["add"], ["edit"], ["rm"])
+        with state_io.file_lock(_file().with_suffix(".lock"), mode=0o600) if edits else contextlib.nullcontext():
+            fn()
+    return run
+
+
+@_one_editor
 def main():
     args = sys.argv[1:]
     cmd, name = (args or ["list"])[0], (args[1] if len(args) > 1 else None)

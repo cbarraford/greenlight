@@ -316,9 +316,12 @@ struct UsageResetGate {
 func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String) -> [String: Any]? {
     guard primary != nil || secondary != nil else { return nil }
     // Keep each row's own session lookup separate from the aggregate listOk used for cleanup.
+    // A row names its agent only when it isn't its own host's default, so each gets that default here: the page knows one default.
     func tag(_ source: [String: Any]?, _ host: String) -> [[String: Any]] {
-        (source?["trees"] as? [[String: Any]] ?? []).map { tree in
+        let hostAgent = (source?["agents"] as? [String])?.first
+        return (source?["trees"] as? [[String: Any]] ?? []).map { tree in
             var row = tree
+            if let hostAgent, row["launch_agent"] == nil { row["launch_agent"] = hostAgent }
             row["_runHost"] = host
             row["_listOk"] = source?["listOk"] as? Bool != false
             row["_stale"] = source?["_stale"] as? Bool == true
@@ -362,6 +365,7 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
     }
     let scan = primary?["scanned"] != nil || primary?["scan_error"] != nil ? primary : secondary  // the Basement footer's scan facts, all from one host: greenlight's, else the Mac's
     for k in ["ts", "scanned", "scan_error"] { out[k] = scan?[k] }
+    out["agents"] = primary?["agents"] ?? secondary?["agents"]  // the page's default agent (terminal.html defAgent): greenlight's host's
     // whether each host's listing was complete (dash.py trees: tmux and every ADE answered): unknown on either is unknown, as a
     // pane's worktree and session may be on either;
     // no server trees at all (a merge always has the Mac's) knows nothing of its sessions either

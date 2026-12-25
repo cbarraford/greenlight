@@ -368,15 +368,22 @@ def interrupted(path, wid=None, snapshot=None, *, include_merge=False):
         return None
     if include_merge and (Path(gitdir.strip()) / "MERGE_HEAD").exists():
         return {"merge": True}  # a resolved merge can have an empty index
-    for backend in ("rebase-merge", "rebase-apply"):
-        folder = Path(gitdir.strip()) / backend
+    found = rebasing(path, gitdir)
+    return found if found and found["branch"] == m["branch"] else None
+
+
+def rebasing(path, gitdir=None):
+    """The branch a stopped rebase in this checkout will come back to, and its conflicted files; None without one."""
+    import local_gates  # noqa: PLC0415
+    gitdir = gitdir or (local_gates._git(path, "rev-parse", "--absolute-git-dir") if path else None)
+    for backend in ("rebase-merge", "rebase-apply") if gitdir else ():
         try:
-            ref = (folder / "head-name").read_text().strip()
-        except OSError:
+            ref = (Path(gitdir.strip()) / backend / "head-name").read_text().strip()
+        except (OSError, ValueError):
             continue
-        if ref == "refs/heads/" + m["branch"]:
+        if ref.startswith("refs/heads/"):  # else it started on a detached HEAD
             files = local_gates._git(path, "diff", "--name-only", "--diff-filter=U", "-z")
-            return {"branch": m["branch"], "files": [f for f in (files or "").split("\0") if f]}
+            return {"branch": ref.removeprefix("refs/heads/"), "files": [f for f in (files or "").split("\0") if f]}
     return None
 
 
@@ -636,7 +643,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
                  f"Git still has a merge open for {ref}. Inspect the resolution, run the checks and commit the merge before publishing."]
         options = f"I'll finish it | {LEAVE_IT}"
     elif status == "dirty":
-        files = [x[3:] for x in git("status", "--porcelain")]
+        files = [x[3:] for x in git("-c", "core.quotepath=false", "status", "--porcelain")]
         parts = [f"{name}: commit or undo the changes left in its worktree?",
                  f"{ref} can't move: Greenlight won't push, or send another agent, over uncommitted changes.{_listed(files)}"]
         options = f"I'll commit or undo them | {LEAVE_IT}"

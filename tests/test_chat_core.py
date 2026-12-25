@@ -152,6 +152,19 @@ def test_context_board_formatting_and_reconcile():
     note = context.reconcile_board_lines(prev, {line2}, line2, [], digest_fn=lambda s: f"d:{len(s)}")
     assert f"BOARD update: {line2}" in note and "no longer on this board" in note
 
+    # A PR that opens, closes or is replaced changes the row, not whether the workspace is on the board.
+    for before, after in (("no MR", "[#7](https://x.test/7)"), ("#7", "no MR"), ("#7", "#8")):
+        was, now_is, other = f"- ws1 ({before}, o/r): step 1", f"- ws1 ({after}, o/r): step 2", "- ws1 (#9, o/other): step 1"
+        prev = {was: "h1"}
+        note = context.reconcile_board_lines(prev, {now_is, other}, other, [other], digest_fn=str)
+        assert note == f"BOARD update: {now_is}\n\n" and list(prev) == [now_is], note
+    # Two clones share a name until one's PR opens; a third row nobody has seen isn't taken for the one that left.
+    twins = {"- ws1 (no MR, o/r, /a): step 1": "h", "- ws1 (no MR, o/r, /b): step 1": "h"}
+    note = context.reconcile_board_lines(dict(twins), {"- ws1 (no MR, o/r): step 1", "- ws1 (#7, o/r): step 2"}, "", [], digest_fn=str)
+    assert note.count("BOARD update: ") == 2 and "no longer on this board" not in note, note
+    note = context.reconcile_board_lines(dict(twins), {"- ws1 (#7, o/r): step 2"}, "", [], digest_fn=str)
+    assert "no longer on this board" in note, note
+
     seen2 = {"board": None, "lines": {}, "heads": {}}
     full = f"{line1}\n(2 more finished)"
     ch = context.board_changes(full, line1, {}, "", seen2, digest_fn=lambda s: f"d:{len(s)}", board_name_fn=lambda ln: ln.startswith("- "))

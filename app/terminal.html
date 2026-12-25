@@ -667,7 +667,7 @@ const GLDiff = (() => {
         f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: "", _parts: []}; files.push(f); by.set(path, f) }
         hk = null; continue;
       }
-      if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
+      if (!f || !l || l[0] === "\\" || !hk && SKIP.test(l)) continue;  // inside a hunk "--- x" is a removed "-- x"
       const m = l.match(HUNK);
       if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f._parts.push(l); continue }
       if (!hk || !" +-".includes(l[0])) { f.note = (f.note ? f.note + " " : "") + l; continue }  // "(file exceeds diff size limit)"
@@ -1238,7 +1238,7 @@ addEventListener("click", e => { if (e.detail > 1 && e.target.closest?.("[data-o
 function fmtAgoHours(hours){
   if (hours == null) return "";
   const m = hours * 60;
-  return m < 1 ? "now" : m < 60 ? `${Math.round(m)}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`;
+  return m < 1 ? "now" : m < 59.5 ? `${Math.round(m)}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`;
 }
 function fmtDurSecs(secs){  // 45s, 4m, 1h 12m
   const n = Number(secs), s = Math.max(0, Math.round(isFinite(n) ? n : 0));
@@ -3208,7 +3208,8 @@ function wsMenu(e, ws, w, into){
     const done = () => { box.replaceWith(g = goal()); hint.remove(); g.focus() };
     box.onkeydown = e => {
       if (e.key === "Escape") { e.stopPropagation(); done() }
-      else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); const v = box.value.trim(), prev = curGoal(); if (v !== prev) sendGoal(ws, v, prev); done() }
+      else if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); const v = box.value.trim(), prev = curGoal();  // 229: WebKit's Enter that ends an IME word
+        if (v !== prev) sendGoal(ws, v, prev); done() }
     };
     g.replaceWith(box); box.after(hint); box.focus(); box.select();
   }
@@ -3277,7 +3278,7 @@ function wsMenu(e, ws, w, into){
   if (also.length) { const a = el("div", "also", h("span", null, "Also")); also.forEach(x => a.append(tagK(btn("", [ico(MI[x.kind], 12), MOVE[x.kind](m, x)[2]], run(x), busy), x.kind))); a._sig = JSON.stringify(also.map(mvSig)); top.push(a) }
   land.forEach(x => top.push(x.kind === "merge" ? mergeBtn(ws, m, x) : x.kind === "signoff" ? signoffBtn(ws, m, x) : readyBtn(ws, m)));  // under a review it still waits on: merge when you're happy
   const pk = !all.length && ["needs", "raised"].includes(w.state) && (w.puck || w.name);  // only when it waits on you: you block its MR, or the next move is yours
-  if (pk && /^[\p{L}\p{M}\p{Nd}_ .@+~(),/-]{1,200}$/u.test(pk)) {  // greenlight's next step toward the goal, as a prompt (dash.py suggest: the Next model, Haiku by default)
+  if (pk && /^[\p{L}\p{M}\p{Nd}_ .@+~(),/#=%-]{1,200}$/u.test(pk)) {  // greenlight's next step toward the goal, as a prompt (dash.py suggest: the Next model, Haiku by default)
     const currentSuggestion = () => {
       const live = wsInfo(ws);
       if (!live || live.suggest_key !== w.suggest_key || ["working", "waiting"].includes(live.agent)) return;
@@ -3407,7 +3408,7 @@ const goalSent = new Map();  // ws → the goal on its way: goalHold's lapses af
 const sendGoal = (ws, v, prev) => { goalSent.set(ws, v); goalHold.set(ws, {from: new Set([...goalHold.get(ws)?.from || [], prev]), v, at: Date.now()}); post({cmd: "tree", op: "goal", path: ws, text: v}) };
 const goalOf = (ws, w) => { const h = goalHold.get(ws); if (h) { if (Date.now() - h.at <= 15e3) return h.v; goalHold.delete(ws) } return (wsInfo(ws) || w)?.goal || "" };
 function askSugg(pk, refresh, key){  // refresh: card open re-asks after 60 s; cardSync asks once when pk has never been suggested (or not for this state)
-  if (!/^[\p{L}\p{M}\p{Nd}_ .@+~(),/-]{1,200}$/u.test(pk)) return;
+  if (!/^[\p{L}\p{M}\p{Nd}_ .@+~(),/#=%-]{1,200}$/u.test(pk)) return;
   const now = Date.now(), had = suggFor(pk, key), a = suggAsked.get(pk);
   if (refresh ? now - (had?.at || 0) < 60e3 : had) return;
   // one ask per row key: in flight for 60 s, or answered under another key (asking again for this one gets the same answer)
@@ -6119,7 +6120,8 @@ function newWsAsk(o, pend){
 }
 function newWsDialog(again){  // again: the last ask, with the error that stopped it (as a click handler, its event: neither)
   const redo = again?.error && again.o, repos = trees.filter(w => w.main && w.ade), here = mainOf(curWs) || (activeOnly() && repos.find(inView));  // this workspace's repo, else (a project window) one of its own
-  if (!repos.length) return ask({title: "No repos yet", text: "A repo shows up here once its main checkout is in an ADE, or, with the native engine, once you register it (greenlight.py repos add <path>) or a Basement shell has been in it.", cancel: false});
+  if (!repos.length && (!treesIn || !listOk || hostsPending)) return ask({title: "Your repositories haven't loaded yet", text: "Try again in a moment.", cancel: false});
+  if (!repos.length) return ask({title: "No repositories yet", text: "Add a repository you've cloned, then make a workspace in it for each piece of work.", ok: "Add repository…"}).then(yes => { if (yes) post({cmd: "settings", tab: "Add repository"}) });
   const body = el("div", "nwb nws"), two = el("div", "two"), fld = (label, inp, into = body) => { const l = el("label", "fld"); l.append(Object.assign(el("span"), {textContent: label}), inp); into.append(l); return inp };
   body.append(two);
   const sel = fld("Repo", el("select"), two);

@@ -290,6 +290,10 @@ def mr_reusable(mr: Any, forge: str | None = None) -> bool:
     )
 
 
+def _count(v: Any) -> int:
+    return v if isinstance(v, int) else 0  # a damaged cache counts from zero
+
+
 class MrCache:
     """Per-MR forge details cache keyed by `(forge, project, iid)` and listing fingerprint."""
 
@@ -317,7 +321,7 @@ class MrCache:
         data = data if isinstance(data, dict) else {}
         mrs = data.get("mrs")
         self.entries: dict[str, Any] = mrs if isinstance(mrs, dict) else {}
-        self.scans = int(data.get("scans") or 0) + (1 if full_scan else 0)
+        self.scans = _count(data.get("scans")) + (1 if full_scan else 0)
         self.refresh = bool(force_refresh) or self.ttl <= 0 or bool(full_scan and every_n > 0 and self.scans % every_n == 0)
         self.seen: set[str] = set()
         self.written: dict[str, Any] = {}
@@ -333,7 +337,9 @@ class MrCache:
             self.seen.add(k)
             e = self.entries.get(k)
             limit = min(self.ttl, GITHUB_CACHE_TTL) if forge == "github" else self.ttl
-            if self.refresh or not fp or not isinstance(e, dict) or e.get("fp") != fp or time.time() - float(e.get("at") or 0) > limit:
+            if not (isinstance(e, dict) and isinstance(e.get("mr"), dict) and isinstance(e.get("at"), int | float)):
+                e = {"at": 0}  # none yet, or a damaged one
+            if self.refresh or not fp or e.get("fp") != fp or time.time() - e["at"] > limit:
                 self.misses += 1
                 return None
             self.hits += 1
@@ -364,7 +370,7 @@ class MrCache:
         for k in snap_deleted:
             merged.pop(k, None)
         merged.update(snap_written)
-        disk_scans = int(disk.get("scans") or 0)
+        disk_scans = _count(disk.get("scans"))
         return {"scans": max(disk_scans, scans) if self.full_scan else disk_scans, "mrs": merged}
 
     def save(self, prune: bool = True, spare: Any = ()) -> None:

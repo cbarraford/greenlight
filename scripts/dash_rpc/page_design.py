@@ -135,7 +135,7 @@ def history(name: str, *, source: DashDataSource | None = None) -> list[dict[str
 def git_facts(path: str) -> dict[str, Any]:
     try:
         out = subprocess.run(
-            ["git", "-C", path, "log", "-15", "--format=@%h\t%cI\t%s", "--numstat"],
+            ["git", "-C", path, "-c", "core.quotepath=false", "log", "-15", "--format=@%h\t%cI\t%s", "--numstat"],
             capture_output=True,
             text=True,
             timeout=10,

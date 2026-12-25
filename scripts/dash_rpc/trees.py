@@ -728,7 +728,7 @@ def _tree_info_shortstat(path: str, git_fn: Any) -> str:
 def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
     import external  # noqa: PLC0415
 
-    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=20)
+    git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", *a], capture_output=True, text=True, timeout=20)
     out_fn = resolve("outside_agent", outside_agent, source=source)
 
     def _safe_ports() -> list[tuple[int, str]]:
@@ -1352,7 +1352,7 @@ def _untracked_diff(root: Path, rel: str, want_patch: bool) -> tuple[str, str, s
 
 
 def tree_diff(path: str, mode: str) -> dict[str, Any]:
-    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=30)
+    git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", *a], capture_output=True, text=True, timeout=30)
     base, label = "HEAD", "HEAD"
     if mode == "branch":
         base, ref = _branch_base(path, git)

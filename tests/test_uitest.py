@@ -1104,14 +1104,14 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui.action("setAppearance", to="auto")["ok"]
 
     assert ui.action("openSettings", path="+")["ok"]
-    wait_for_settings("first repository without a project", lambda s: s["fields"] == 2 and s["formKeys"] == 2)
+    wait_for_settings("first repository without a project", lambda s: s["fields"] == 2 and s["formKeys"] == 3)
     press(ui, "find@settings", *[f"key:{c}@settings" for c in "repositories"])
     wait_for_settings("only Repositories matches", lambda s: s["paneKeys"] == 1)
     press(ui, "key:return@settings")
-    wait_for_settings("reselecting keeps Add repository open", lambda s: s["paneKeys"] == len(SETTINGS_PANES) and s["fields"] == 2 and s["formKeys"] == 2)
+    wait_for_settings("reselecting keeps Add repository open", lambda s: s["paneKeys"] == len(SETTINGS_PANES) and s["fields"] == 2 and s["formKeys"] == 3)
     capture("first-repository")
-    click_form(0)  # New project, the first control before a project picker is available
-    wait_for_settings("new project appears in the picker", lambda s: s["formKeys"] == 3)
+    click_form(1)  # New project: after Choose…, which opens the system's folder picker and would block here
+    wait_for_settings("new project appears in the picker", lambda s: s["formKeys"] == 4)
     assert ui.home
     projects = json.loads((ui.home / "app-support" / "projects.json").read_text())
     assert len(projects) == 1 and projects[0]["name"] == "New project", projects

@@ -162,7 +162,7 @@ class Repo:
             self.base = head  # e.g. origin/develop
             self.default = head.split("/", 1)[1]
         except Exception as e:  # no origin, offline, ...
-            self.error = str(e)
+            self.error = greenlight.no_origin(path) or str(e)
             return
         host, proj = greenlight.ade_common.parse_remote_url(url)
         self.host, self.project, self._gh_me = host or "", proj or "", None
@@ -428,7 +428,7 @@ def last_turn_ms(path):
     """When an agent session in path last wrote a turn to its transcript (Claude, with its subagents; Codex; agy), else None."""
     import dash  # noqa: PLC0415 - heavy, and only a workspace with a busy terminal needs it
     files = [f for f, _ in dash.transcript_files(path)]
-    folder = re.sub(r"[^A-Za-z0-9]", "-", path)
+    folder = ade_common.project_folder(path)
     files += [f for root in ade_common.claude_projects() for f in (root / folder).glob("*/subagents/**/*.jsonl")]  # Workflow agents: subagents/workflows/<run>/
     times = []
     for f in files:

@@ -280,7 +280,7 @@ def whoami():
         me = kept["me"]
         if time.time() < kept.get("until", float("inf")):
             return me
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         pass
     bins.ensure_path()  # ssh/launchd/systemd PATHs lack ~/.local/bin's glab/gh
     limited = False
@@ -374,7 +374,8 @@ def orca_agent(args):
     i = args.index("--agent") + 1
     name = canonical_agent(args[i])
     args[i] = ORCA_AGENTS.get(name, name)
-    model = ((CONFIG.get("harnesses") or {}).get(name) or {}).get("model")
+    entry = (CONFIG.get("harnesses") or {}).get(name)
+    model = entry.get("model") if isinstance(entry, dict) else None
     return args + ["--model", model] if model and "--model" not in args else args
 
 
@@ -2536,8 +2537,8 @@ def agent_overlay(ws, terminals):
 
 def backfills_load():
     try:
-        return json.loads((STATE / "goal_backfill.json").read_text())
-    except (OSError, ValueError):
+        return {k: v for k, v in json.loads((STATE / "goal_backfill.json").read_text()).items() if isinstance(v, dict)}
+    except (OSError, ValueError, AttributeError):
         return {}
 
 
@@ -3168,6 +3169,14 @@ def workspace_row(w, branch, forge, project, backfills):
     return row, superseded
 
 
+def _stopped_rebase(w, members):
+    """The rebase a branchless checkout is in the middle of. Full send's own workspaces only count on the branch they joined with."""
+    import fullsend  # noqa: PLC0415
+    path, wid = w.get("path"), w.get("worktreeId")
+    found = fullsend.interrupted(path, wid, members)
+    return found if found or fullsend.member(path, wid=wid, snapshot=members) else fullsend.rebasing(path)
+
+
 def _scan_rows(wts, projects, backfills, save=False):
     """-> (rows, skipped, superseded_backfills) for every trackable worktree."""
     import workbench
@@ -3177,10 +3186,10 @@ def _scan_rows(wts, projects, backfills, save=False):
     members = fullsend.members()
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")
-        rebase = None if branch else fullsend.interrupted(w.get("path"), w.get("worktreeId"), members)
+        rebase = None if branch or w.get("isMainWorktree") else _stopped_rebase(w, members)
         if rebase:
             branch = rebase["branch"]
-        if w.get("isMainWorktree") or not branch or on_base(w, bases):
+        if w.get("isMainWorktree") or not branch or on_base({**w, "branch": branch}, bases):
             skipped += 1  # main checkouts, detached HEADs (cache trees), base-branch copies
             continue
         forge, project = projects.get(w["repoId"], ("", ""))
@@ -3757,8 +3766,8 @@ def pinged(update=None):
     f = STATE / "pinged.json"
     if update is None:
         try:
-            return json.loads(f.read_text()) if f.exists() else {}
-        except (OSError, ValueError):
+            return dict(json.loads(f.read_text())) if f.exists() else {}
+        except (OSError, ValueError, TypeError):
             return {}
     _ensure_state_dir()
     tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
@@ -3781,6 +3790,26 @@ def _publication_changed(key, binding, reuse, started):
     return bool(stuck_moot(key, {"ts": started} | binding, row, {}))
 
 
+def with_repo(text, name, project, others):
+    """A question that starts with its workspace's name, with the repo after the name when other repos (`others`) have a workspace
+    of that name too: the app's answer quotes the question, so two alike would both be answered as the newest."""
+    if not others or not re.match(rf"{re.escape(name)}(?![\w/.-]| \()", text):
+        return text
+    short = project.rpartition("/")[2]
+    return f"{name} ({project if short in [o.rpartition('/')[2] for o in others] else short}){text[len(name):]}"
+
+
+def _which_repo(key, ws):
+    """with_repo() for the one scanned workspace a ping is about; any other ping's text stays as it is."""
+    try:
+        rows = json.loads((STATE / "last.json").read_text()).get("rows") or []
+        r, = [r for r in rows if r["id"] in {key, *ws}]
+        others = [o.get("project") or "" for o in rows if o["name"] == r["name"] and o["id"] != r["id"]]
+        return lambda text: with_repo(text, r["name"], r.get("project") or "", others) if r.get("project") else text
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return lambda text: text
+
+
 def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
@@ -3792,6 +3821,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     dedupe = False if (key or "").startswith("@undo:") else dedupe
     started = int(time.time())
     _ensure_state_dir()
+    named = _which_repo(key, ws)
+    text = named(text)
     q = None
     if reuse and reuse.get("acts"):
         q = ({f: reuse[f] for f in ("options", "shown", "acts")}
@@ -3812,6 +3843,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
             diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
             meta = {**(meta or {}), "asked_why": {"reason": "compose_error", "bar": None, "tree": ""}}
+    if q:
+        q["text"] = named(q["text"])
     if q and never_auto:
         raw_why = q.get("asked_why")
         why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
@@ -4895,6 +4928,16 @@ def _unknown_server(path):
             f'GitHub, add "forges": {{"{host}": "gitlab"}} (or "github") to {STATE / "config.json"}')
 
 
+def no_origin(path):
+    """What to do when a clone has remotes but none called origin, else None: its MRs show, but push, cleanup and adopt use origin."""
+    names = ade_common.git(path, "remote").split()
+    if not names or "origin" in names:
+        return None
+    called = f"its remote is called {names[0]}" if len(names) == 1 else f"none of its remotes ({', '.join(names)}) is called origin"
+    return (f"{called}, but Greenlight pushes, fetches and cleans up through origin: rename the one you push to with "
+            f"`git remote rename {names[0] if len(names) == 1 else '<name>'} origin`")
+
+
 def repos_cli(argv):
     """The native engine's repo registry (repos.json): list it, add by path, or rm by path or registered name. Exit code."""
     import ade_basement
@@ -4912,6 +4955,8 @@ def repos_cli(argv):
                 print(f"added {(repo := ade_basement.register(p))}")
                 if hint := _unknown_server(repo):
                     print(hint)
+                if hint := no_origin(repo):
+                    print(f"  {hint}")
             else:
                 print(f"removed {ade_basement.unregister(p)}")
         except RuntimeError as e:

@@ -450,7 +450,7 @@ def check_threads(mr: dict[str, Any], *, gl: Any) -> tuple[str, str, Any] | None
     ds = gl.unresolved(mr)
     todo = [d for d in ds if gl.awaiting_me(d)]
     if ds and not todo:
-        return "reviewers", f"{len(ds)} threads answered, waiting on reviewer re-review", None
+        return "reviewers", f"{len(ds)} thread{'s' * (len(ds) != 1)} answered, waiting on reviewer re-review", None
     if todo or mr.get("blocking_discussions_resolved") is False:
         return "agent", f"Resolve MR Threads ({len(todo) or 'GitLab says some'} unresolved)", None
     return None

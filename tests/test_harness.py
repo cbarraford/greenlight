@@ -1234,10 +1234,11 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
     import shutil
     import tempfile
     import threading
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler
 
     import bughunt
     import decide
+    from _gl.quick_http import QuickHTTPServer
 
     binary = shutil.which("claude")
     # Exercise the missing binary path on every host, including those without an installed CLI.
@@ -1273,7 +1274,7 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
             self.wfile.write(b'{"type":"error","error":{"type":"invalid_request_error","message":"offline"}}')
 
     monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bin": binary, "bypass": True}})
-    with HTTPServer(("127.0.0.1", 0), Capture) as server:
+    with QuickHTTPServer(("127.0.0.1", 0), Capture) as server:
         for key in list(os.environ):
             if key.startswith(("ANTHROPIC_", "CLAUDE_")):
                 monkeypatch.delenv(key)

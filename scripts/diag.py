@@ -711,6 +711,7 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "glab_version": "install glab 1.37 or newer: https://gitlab.com/gitlab-org/cli#installation",
     "python": "install Python 3.12 or newer (macOS: brew install python)",
     "config_json": "fix the JSON in ~/.greenlight/config.json, or move the file aside to start from the defaults",
+    "state_files": "a damaged file reads as empty: restore the ones named below the report, or move them aside to start those over",
     "agent_cli": "install a coding agent (claude, codex, agy, opencode, pi or gemini) and run it once to sign in",
     "disk": "free up some disk space",
     "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
@@ -819,6 +820,19 @@ def _config_warnings():
     return config_store.validate_config(raw) if isinstance(raw, dict) else []  # config_json says the rest
 
 
+def _torn_state():
+    """State files that don't parse (torn by a crash, or by a hand edit): Greenlight reads each as empty."""
+    torn = []
+    for f in sorted([*home().glob("*.json"), *(home() / "state").glob("*.json")]):
+        try:
+            json.loads(f.read_text())
+        except ValueError:
+            torn.append(f)
+        except OSError:
+            continue
+    return [f for f in torn if f.name != "config.json"]  # config_json reports that one
+
+
 def _doctor_config_schema(add, cfg_raw):
     """Warn on unknown or mistyped top-level config.json keys without breaking standalone diag.py."""
     try:
@@ -885,6 +899,7 @@ def doctor(quick=False):
                 add("config_json", False, state="invalid")
         except (OSError, ValueError):
             add("config_json", False, state="invalid")
+    add("state_files", not (torn := _torn_state()), n=len(torn))
     _doctor_agents(add, cfg_raw.get("agents"), quick)
     s1 = cfg_raw.get("system_one")
     s1_prov = s1 if isinstance(s1, str) else s1.get("provider", "local") if isinstance(s1, dict) else "local"
@@ -1548,6 +1563,8 @@ def main(argv=None):
         print(json.dumps(d, indent=1))
         for w in _config_warnings():  # on stderr: the JSON gets pasted into bug reports, so it only counts them
             print(f"config.json: {w}", file=sys.stderr)
+        for f in _torn_state():
+            print(f"damaged state file: {f}", file=sys.stderr)
         sys.exit(0 if d["ok"] else 1)
     elif a.cmd == "bundle":
         _bundle_command(a)

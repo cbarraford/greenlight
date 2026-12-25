@@ -1346,6 +1346,7 @@ class FakeGh:
 def _report(monkeypatch, gh, execute=False, **j):
     monkeypatch.setattr(diag, "doctor", lambda quick=False: {"ok": True, "checks": []})
     monkeypatch.setattr(diag, "find_gh", lambda: "/bin/gh")
+    diag.version()  # asks git once per process: before gh stands in for every command
     monkeypatch.setattr(diag.subprocess, "run", gh)
     return diag.report_json(json.dumps({"title": "Blank sidebar", "body": "It went blank.", **j}), execute)
 
