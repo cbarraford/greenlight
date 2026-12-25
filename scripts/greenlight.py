@@ -4370,10 +4370,10 @@ def outbox_events():
     return events
 
 
-def scanned_names():
-    """{name or id: name} for every workspace in the last scan (~/.greenlight/last.json)."""
+def scanned_names(rows=None):
+    """{name or id: name} for every workspace in the last scan (~/.greenlight/last.json), or in rows."""
     by_id, by_name = {}, {}
-    for r in _mod("decisions").rows():
+    for r in _mod("decisions").rows() if rows is None else rows:
         rid, name = r.get("id"), r.get("name")
         if name:
             by_name[name] = name
@@ -4398,8 +4398,9 @@ def ping_cli(args):
             ws.append(val)
     if not re.search(r"\nOptions: *\S.*\|", " ".join(args)):  # no buttons, only "Reply", in the app
         sys.exit("greenlight.py ping: end the text with a line `Options: first | second`; nothing sent")
-    names = scanned_names()
-    if (unknown := [w for w in ws if w not in names]) and _mod("decisions").scan()[1]:  # a damaged scan can't tell a typo: ask
+    rows, whole = _mod("decisions").scan()  # one read: a scan saved in between must not vouch for the damaged one before it
+    names = scanned_names(rows)
+    if whole and (unknown := [w for w in ws if w not in names]):  # a damaged scan can't tell a typo: ask
         sys.exit(f"greenlight.py ping: unknown workspace {', '.join(unknown)} (not in the last scan); nothing sent")
     ping(" ".join(args), key, ws, kind, proactive)
 

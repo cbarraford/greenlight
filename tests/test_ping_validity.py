@@ -1245,12 +1245,14 @@ def test_damaged_rows_direct_readers_and_cli_ws(isolated_home: Path, monkeypatch
             assert ev["ws"] == ["widgets-id"]
 
 
-@pytest.mark.parametrize("damage", ["row", "id", "name"])
+@pytest.mark.parametrize("damage", ["row", "id", "name", "repeated id"])
 @pytest.mark.parametrize("ws", [[], ["widgets-id"]])
 def test_question_about_a_damaged_row_never_lands_on_the_other_repos_twin(isolated_home: Path, damage: str, ws: list[str]) -> None:
     import autonomy
 
     widgets = None if damage == "row" else {**_damaged_row_fixture("widgets"), "id": None, damage: None}
+    if damage == "repeated id":
+        widgets = {**_damaged_row_fixture("widgets"), "id": "gadgets-id"}
     (isolated_home / "last.json").write_text(json.dumps({"rows": [widgets, _damaged_row_fixture("gadgets")]}))
     res = greenlight.ping("dark-mode: merge it?\nOptions: Merge | Leave it", "widgets-id", ws, "merge-held", dedupe=False)
     assert res and res.get("asked")
@@ -1270,7 +1272,8 @@ def test_ping_ws_is_refused_as_unknown_only_when_the_scan_is_readable(isolated_h
     last_file, args = isolated_home / "last.json", ["--ws", "widgets-id", "--kind", "threads", "dark-mode: reply?\nOptions: Reply | Skip"]
     gadgets = _damaged_row_fixture("gadgets")
     for payload in ("{not json", "[" * 200_000, "null", "{}", '{"rows": null}', '{"rows": {}}',
-                    json.dumps({"rows": [None, gadgets]}), json.dumps({"rows": [{**gadgets, "id": ["x"]}]})):
+                    json.dumps({"rows": [None, gadgets]}), json.dumps({"rows": [{**gadgets, "id": ["x"]}]}),
+                    json.dumps({"rows": [gadgets, gadgets]})):
         _reset_ping_state(isolated_home)
         last_file.write_text(payload)
         greenlight.ping_cli(args)
@@ -1284,3 +1287,17 @@ def test_ping_ws_is_refused_as_unknown_only_when_the_scan_is_readable(isolated_h
             greenlight.ping_cli(args)
         assert not greenlight.outbox_events()
         last_file.touch()
+
+
+def test_ping_ws_judges_the_scan_it_read_not_one_saved_right_after(isolated_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    last_file, real = isolated_home / "last.json", decisions.scan
+    last_file.write_text("{not json")
+
+    def scan():
+        got = real()  # the damaged one; a real scan replaces it before anything reads again
+        last_file.write_text(json.dumps({"rows": [_damaged_row_fixture("widgets")]}))
+        return got
+
+    monkeypatch.setattr(decisions, "scan", scan)
+    greenlight.ping_cli(["--ws", "widgets-id", "--kind", "threads", "dark-mode: reply?\nOptions: Reply | Skip"])
+    assert decisions.load()[-1]["worktree_id"] == "widgets-id"

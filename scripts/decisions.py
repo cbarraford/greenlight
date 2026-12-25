@@ -309,7 +309,8 @@ def clean_row(r):
 
 
 def scan():
-    """(rows, whole) of the last scan. whole is False when some of it can't be read, so a workspace not in rows may still be there."""
+    """(rows, whole) of the last scan. whole is False when some of it can't be read or an id repeats,
+    so a workspace not in rows may still be there."""
     f = _state() / "last.json"
     try:
         raw = json.loads(f.read_text()) if f.exists() else {"rows": []}
@@ -319,7 +320,8 @@ def scan():
     if not isinstance(raw_rows, list):
         return [], False
     cleaned = [clean_row(r) for r in raw_rows if isinstance(r, dict)]
-    return cleaned, len(cleaned) == len(raw_rows) and all(r.get("id") and r.get("name") for r in cleaned)
+    ids = {r["id"] for r in cleaned if r.get("id") and r.get("name")}
+    return cleaned, len(ids) == len(raw_rows)
 
 
 def rows():
