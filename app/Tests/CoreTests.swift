@@ -2963,6 +2963,11 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         app.desktopAnswer("Restyle", chain: [agy, codex]) { signedOut = $0 }
         check("desktop helpers move on from a signed-out Antigravity", spin(until: { signedOut != nil })
               && signedOut?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette" && !app.greenlight.isLocallyCapped("agy"))
+        try install("agy", "exit 127")
+        var noNode: String?
+        app.desktopAnswer("Restyle", chain: [agy, codex]) { noNode = $0 }
+        check("desktop helpers move on from a CLI whose interpreter is missing", spin(until: { noNode != nil })
+              && noNode?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette")
     } catch { check("desktop helper CLI setup", false) }
 }
 

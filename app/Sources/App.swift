@@ -2296,7 +2296,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     errReader.cancel()
                     missing = true
                 }
-                let finalRc = rc, finalOut = rawOut, finalErr = rawErr, finalMissing = missing
+                let finalRc = rc, finalOut = rawOut, finalErr = rawErr, finalMissing = missing || rc == 127  // 127: its `env node` found no node
                 DispatchQueue.main.async { handle(finalRc, finalOut, finalErr, finalMissing) }
             }
         }
