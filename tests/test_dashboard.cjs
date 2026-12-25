@@ -2704,6 +2704,66 @@ test("a narrow page wraps the lifecycle's steps and keeps every word whole", asy
     assert.equal(r.tops, rows, `at ${width}px`);
   }
 });
+test("footer: with the map in its own window, a narrow footer says 1 needs you and 2 need you, in readable colours", async page => {
+  const snap = structuredClone(SNAP), muted = await page.evaluate(() => { const e = document.createElement("i"); e.style.color = "var(--ds-fg-muted)"; document.body.append(e); const v = getComputedStyle(e).color; e.remove(); return v });
+  await page.setViewportSize({width: 620, height: 700});
+  for (const [n, want] of [[1, "1 needs you"], [2, "2 need you"]]) {
+    snap.pucks.forEach((p, i) => { p.state = i < n ? "needs" : "quiet"; if (i >= n) p.agent = {...p.agent, state: "idle"} });
+    await page.evaluate(s => { ui.away = ["hex"]; mc.update(s); render() }, snap);
+    assert.equal(await page.$eval("#foot .fst.ask", e => e.querySelector(".sh").parentElement.innerText.replace(/\s+/g, " ").trim()), want);
+  }
+  assert.equal(await page.$eval("#foot .rescan", e => getComputedStyle(e).opacity), "1");
+  assert.equal(await page.evaluate(() => { const u = document.createElement("span"), l = document.createElement("span"); u.className = "um"; l.className = "uleft"; u.append(l); document.getElementById("foot").append(u); return getComputedStyle(l).color }), muted, "the time left");
+});
+test("a step that needs an open MR says not yet before there is one", async page => {
+  for (const mr of [null, {}]) {
+    const snap = structuredClone(SNAP);
+    Object.assign(snap.pucks[1], {mr, step: "mr_open", steps: ["mr_open", "no_conflicts", "ready", "threads", "approved"], step_index: 0});
+    await page.evaluate(s => { ui.page = null; mc.update(s); render() }, snap);
+    await page.click(".cell[data-name='plan-b']");
+    await page.waitForSelector(".rail li");
+    assert.deepEqual((await page.locator(".rail .n").allTextContents()).slice(1), ["not yet", "not yet", "not yet", "not yet"], JSON.stringify(mr));
+  }
+});
+test("a failed pipeline reads Fix CI on the agent card and the list row; open threads are counted one way", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  p.agent.state = "working"; Object.assign(p.mr, {threads: 2, threads_total: 5});
+  await page.evaluate(s => mc.update(s), snap);
+  const card = ".acard[data-name='plan-a'] ", row = "article.lrow[data-name='plan-a'] ";
+  assert.equal(await page.textContent(card + ".astep b"), "Fix CI");
+  assert.equal(await page.getAttribute(card + ".prog", "aria-label"), "Step 1 of 2: Fix CI");
+  assert.match(await page.textContent(card), /2 unresolved/);
+  await page.click(".seg [data-view=list]");
+  assert.equal(await page.textContent(row + ".lcyc div:last-child span"), "Fix CI");
+  assert.match(await page.textContent(row + ".lsig"), /2 unresolved threads/);
+  p.mr.threads = 0; p.mr.pipeline = "running"; snap.ts = 2;
+  await page.evaluate(s => mc.update(s), snap);
+  assert.match(await page.textContent(row + ".lsig"), /No open threads/);
+  assert.notEqual(await page.textContent(row + ".lcyc div:last-child span"), "Fix CI");
+});
+test("workspace page: an MR you review is headed as one, your own isn't", async page => {
+  for (const [role, want] of [["review", "Merge request you review"], ["author", "Merge request"]]) {
+    const snap = failedSnapshot(); snap.pucks[0].mr.role = role;
+    await page.evaluate(s => { ui.page = null; mc.update(s); render() }, snap);
+    await page.click(".cell[data-name='plan-a']");
+    await page.waitForSelector(".facts");
+    assert.ok((await page.locator("h2.sect").allTextContents()).includes(want), role);
+  }
+});
+test("Tab shows the focus ring on the view switch and the workspace card's tabs, the pressed one too", async page => {
+  const back = ENGINE === "webkit" && process.platform === "darwin" ? "Shift+Alt+Tab" : "Shift+Tab", fwd = back.replace("Shift+", "");
+  const at = () => page.evaluate(() => { const e = document.activeElement, c = getComputedStyle(e), probe = document.createElement("i");
+    probe.style.boxShadow = "var(--ring)"; document.body.append(probe); const ring = getComputedStyle(probe).boxShadow; probe.remove();
+    return {text: e.textContent, on: e.getAttribute("aria-pressed") || e.getAttribute("aria-selected"), ring: c.boxShadow === ring, z: c.zIndex} });
+  await page.focus("#q");
+  await page.keyboard.press(back); assert.deepEqual(await at(), {text: "List", on: "false", ring: true, z: "1"});
+  await page.keyboard.press(back); assert.deepEqual(await at(), {text: "Overview", on: "true", ring: true, z: "1"});
+  await page.hover(".cell[data-name='plan-b']");
+  await page.waitForSelector("#hcard [role=tab]");
+  await page.focus("#hcard [role=tab] >> nth=1");
+  await page.keyboard.press(back); const sel = await at(); assert.deepEqual([sel.text, sel.on, sel.ring], ["Overview", "true", true]);
+  await page.keyboard.press(fwd); const log = await at(); assert.deepEqual([log.text, log.on, log.ring], ["Log", "false", true]);
+});
 test("conflict details show a pending check until live facts confirm a clean head", async page => {
   const snap = failedSnapshot(), p = snap.pucks[0];
   Object.assign(p, {step: "no_conflicts", steps: ["no_conflicts"], owner: "ci", state: "working"});

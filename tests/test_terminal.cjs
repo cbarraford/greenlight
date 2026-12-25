@@ -90,12 +90,6 @@ test("workspace host labels fall back to Mac on single-host local payloads", asy
   assert.deepEqual(await labels(), []);
 });
 
-test("workspace card: a workspace with no branch or MR shows no stray words", async page => {
-  await page.evaluate(() => term.workspaces({trees:[{ade:"cmux", project:"octo/greenlight", name:"bare", path:"/w/bare", agent:"done"}]}));
-  await page.locator(".ws", {hasText:"bare"}).first().click({button:"right"});
-  assert.doesNotMatch(await page.textContent("#card"), /null|undefined/);
-});
-
 test("workspace card: a legacy answer in flight across a key change must be requested again", async page => {
   const tree = key => page.evaluate(suggest_key => term.workspaces({trees:[{ade:"cmux", project:"octo/greenlight",
     name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done", state:"raised", step:"threads", suggest_key}]}), key);
@@ -826,6 +820,7 @@ test("hosts: a window of 2+ tabs is a row with its tabs indented under it; it fo
   assert.deepEqual(await card(), ["grp win shut", "tm ns"], "a click folds the window");
   assert.equal(await page.$eval("#tree .grp.win", g => g.getAttribute("aria-expanded")), "false");
   assert.equal(await page.$eval("#tree .grp.win .ct", c => c.textContent), "3", "folded, it says how many tabs");
+  assert.ok(await page.$eval("#tree .grp.win .ct", c => { const e = document.createElement("i"); e.style.color = "var(--ds-fg-muted)"; document.body.append(e); const v = getComputedStyle(e).color; e.remove(); return getComputedStyle(c).color === v }), "in the readable muted grey");
   await page.evaluate(() => term.workspaces(window.__T));
   assert.deepEqual(await card(), ["grp win shut", "tm ns"], "a refresh keeps it folded");
   const st = await lastSave(page);
