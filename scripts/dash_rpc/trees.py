@@ -728,7 +728,8 @@ def _tree_info_shortstat(path: str, git_fn: Any) -> str:
 def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
     import external  # noqa: PLC0415
 
-    git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", *a], capture_output=True, text=True, errors="replace", timeout=20)
+    git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", "-c", "log.showSignature=false", *a],
+                                    capture_output=True, text=True, errors="replace", timeout=20)
     out_fn = resolve("outside_agent", outside_agent, source=source)
 
     def _safe_ports() -> list[tuple[int, str]]:

@@ -783,7 +783,7 @@ def _head_commit(r):
         return None
     if (path, sha) not in _COMMIT_TRAILERS:
         try:
-            out = greenlight.run(["git", "-C", path, "log", "-1", "--no-merges", "--first-parent",
+            out = greenlight.run(["git", "-C", path, "log", "--no-show-signature", "-1", "--no-merges", "--first-parent",
                                   "--format=%ct%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1f)", sha, "--"], timeout=10)
         except (RuntimeError, OSError):
             return None
