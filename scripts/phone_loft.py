@@ -13,6 +13,8 @@ from typing import Any
 
 import decisions
 import fullsend
+import greenlight
+import usage
 from dash_rpc.snapshot import snapshot
 
 KINDS = ("needs", "off", "move", "track", "quiet", "done")  # most urgent first
@@ -108,22 +110,36 @@ def _merged(p: dict[str, Any]) -> float:
 
 
 def _progress(ps: list[dict[str, Any]]) -> dict[str, Any]:
-    """How far along: of its parts, or for a single workspace of its own steps."""
-    members = int(((next((p for p in ps if p.get("campaign")), None) or {}).get("campaign") or {}).get("members") or 0)
-    if (parts := max(len(ps), members)) > 1:
-        return {"done": sum(map(_gone, ps)), "of": parts, "unit": "parts"}
+    """How far along: of its parts, or for a single one of its own steps."""
+    camp: dict[str, Any] = next((p["campaign"] for p in ps if p.get("campaign")), {})
+    if (parts := max(len(ps), int(camp.get("members") or 0))) > 1:  # merged: cleanup removes a merged member's workspace, never its merge
+        return {"done": min(max(sum(map(_gone, ps)), int(camp.get("merged") or 0)), parts), "of": parts, "unit": "parts"}
     steps = len(ps[0].get("steps") or [])
     return {"done": steps if ps[0]["state"] == "done" else min(int(ps[0].get("step_index") or 0), max(steps - 1, 0)), "of": steps, "unit": "steps"}
 
 
-def _goal(ps: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[str, Any]:
-    asks = {id(p): _asks(p, questions) for p in ps}
-    kind, say = min((_part(p, bool(asks[id(p)])) for p in ps), key=lambda x: KINDS.index(x[0]))
+def _stand(copies: list[dict[str, Any]], asked: set[int]) -> tuple[dict[str, Any], tuple[str, str]]:
+    """One PR open in several workspaces is one part: (the copy that stands for it, its (kind, say)). Chief's copy does, and then another
+    one counts only when it needs you."""
+    p = next((c for c in copies if c.get("full_send")), None) or next((c for c in copies if not _gone(c)), copies[0])
+    says = [(c, _part(c, id(c) in asked)) for c in copies]
+    return p, min((s for c, s in says if c is p or not p.get("full_send") or s[0] == "needs"), key=lambda s: KINDS.index(s[0]))
+
+
+def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[str, Any]:
+    asks = {id(p): _asks(p, questions) for p in every}
+    copies: dict[str, list[dict[str, Any]]] = {}
+    for p in every:
+        copies.setdefault(_key(p), []).append(p)
+    stand = [_stand(cs, {i for i, qs in asks.items() if qs}) for cs in copies.values()]
+    ps, parts = [p for p, _ in stand], sorted(stand, key=lambda x: KINDS.index(x[1][0]))
+    kind, say = parts[0][1]
     lead = next((p for p in ps if TRUNK.fullmatch((p.get("mr") or {}).get("target_branch") or "")), ps[0])
     live = [p for p in ps if not _gone(p)]
     return {"id": _key(lead), "title": title(next((p for p in ps if p.get("campaign")), lead)), "kind": kind, "say": say, "progress": _progress(ps),
-            "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, ps))),
-            "asks": list(dict.fromkeys(q["id"] for p in ps for q in asks[id(p)]))}
+            "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, every))),
+            "asks": list(dict.fromkeys(q["id"] for p in every for q in asks[id(p)])),
+            "parts": [{"id": _key(p), "name": p["name"], "title": title(p, campaign=False), "kind": k, "say": s} for p, (k, s) in parts]}
 
 
 def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | None = None) -> dict[str, Any]:
@@ -153,7 +169,13 @@ def board() -> dict[str, Any]:
     global _last  # noqa: PLW0603
     with _lock:
         if not _last[1] or time.monotonic() - _last[0] > FRESH_SECS:
-            snap = snapshot()
+            try:
+                with usage.nonblocking():  # an agent's usage is fetched beside it, never waited for
+                    snap = snapshot()
+            except FileNotFoundError:
+                if (greenlight.STATE / "last.json").exists():
+                    raise
+                snap = {"pucks": [], "scanned": None}  # never scanned yet: an empty board, not a fault
             _last = (time.monotonic(), snap)
         return _last[1]
 

@@ -3,6 +3,7 @@ import SwiftUI
 /// The Loft under its questions: your goals, what shipped lately and what Chief decided. An empty section isn't drawn (DESIGN.md §10.19a).
 struct Goals: View {
     @Environment(Store.self) private var store
+    let open: (Goal) -> Void
     @State private var quiet = false
     @State private var all = false
 
@@ -10,12 +11,14 @@ struct Goals: View {
         let goals = store.goals, loud = goals.filter { $0.kind != .quiet }, still = goals.filter { $0.kind == .quiet }
         let shipped = store.shipped, decided = store.decided
         if store.loadingGoals {
-            section("Your goals") { Skeleton() }
+            Section("Your goals") { Skeleton() }
         } else if goals.isEmpty && shipped.isEmpty && store.hosts.contains(where: { $0.loft != nil }) {
             Empty()
         } else if !goals.isEmpty {
-            section("Your goals") {
-                rows(quiet ? loud + still : loud) { GoalRow(goal: $0) }
+            Section("Your goals") {
+                Rows(quiet ? loud + still : loud) { goal in
+                    Button { open(goal) } label: { StatusRow(title: goal.title, detail: goal.detail, kind: goal.kind).contentShape(.rect) }.buttonStyle(.plain)
+                }
                 if !still.isEmpty {
                     Button { quiet.toggle() } label: {
                         HStack(spacing: DS.Space.s4) {
@@ -31,32 +34,90 @@ struct Goals: View {
             Text("The goals on \(h.host.name) didn't load. Greenlight keeps trying.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
         }
         if !shipped.isEmpty {
-            section("Shipped lately") { rows(shipped) { ShippedRow(shipped: $0) } }
+            Section("Shipped lately") { Rows(shipped) { ShippedRow(shipped: $0) } }
         }
         if !decided.isEmpty {
-            section("Decided for you in the last day") {
-                rows(all ? decided : Array(decided.prefix(3))) { DecidedRow(decided: $0) }
+            Section("Decided for you in the last day") {
+                Rows(all ? decided : Array(decided.prefix(3))) { DecidedRow(decided: $0) }
                 if decided.count > 3 {
                     Button(all ? "Show fewer" : "Show all \(decided.count)") { all.toggle() }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
                 }
             }
         }
     }
+}
 
-    private func section(_ name: String, @ViewBuilder _ body: () -> some View) -> some View {
+private struct Section<Content: View>: View {
+    let name: String
+    @ViewBuilder let content: Content
+    init(_ name: String, @ViewBuilder _ content: () -> Content) { (self.name, self.content) = (name, content()) }
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(name).type(DS.TypeRole.bodyCopy, 500).foregroundStyle(Color.muted).accessibilityAddTraits(.isHeader)
                 .padding(.bottom, DS.Space.s4)
-            body()
+            content
         }
         .padding(.top, DS.Space.s12)
     }
+}
 
-    private func rows<T: Identifiable>(_ all: [T], _ row: @escaping (T) -> some View) -> some View {
+private struct Rows<T: Identifiable, Row: View>: View {
+    let all: [T]
+    @ViewBuilder let row: (T) -> Row
+    init(_ all: [T], @ViewBuilder _ row: @escaping (T) -> Row) { (self.all, self.row) = (all, row) }
+    var body: some View {
         ForEach(all) { one in
             row(one).padding(.vertical, DS.Space.s12)
             if one.id != all.last?.id { Rectangle().fill(Color.hairline).frame(height: 1) }
         }
+    }
+}
+
+/// One goal: the questions it waits on, answered here too, and its workspaces.
+struct GoalPage: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let id: String
+    @Binding var path: [Screen]
+
+    var body: some View {
+        Group {
+            if let goal = store.goals.first(where: { $0.id == id }) { page(goal) } else { gone }
+        }
+        .background(Color.canvas)
+        .toolbarTitleDisplayMode(.inline)
+    }
+
+    private func page(_ goal: Goal) -> some View {
+        let parts = store.parts(id)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.s12) {
+                VStack(alignment: .leading, spacing: DS.Space.s8) {
+                    Text(goal.title).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
+                    Pill(kind: goal.kind)
+                    Text(goal.detail).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+                }
+                if let done = store.done { Done(notice: done) }
+                ForEach(store.asked(about: id)) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
+                if !parts.isEmpty { Section("Workspaces") { Rows(parts) { StatusRow(title: $0.title, detail: $0.say, kind: $0.kind) } } }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, DS.Space.s16)
+            .padding(.bottom, DS.Space.s32)
+        }
+        .refreshable { await store.refresh() }
+    }
+
+    private var gone: some View {
+        VStack(spacing: DS.Space.s8) {
+            Icon("done", 20).foregroundStyle(Color.muted)
+            Text("This goal isn't on your Loft any more").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+            Text("It may be finished, or its host may no longer know this iPhone.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            Button("Back to Loft") { dismiss() }.buttonStyle(.ds(.quiet))
+        }
+        .multilineTextAlignment(.center)
+        .padding(DS.Space.s32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -71,19 +132,20 @@ private struct Empty: View {
     }
 }
 
-private struct GoalRow: View {
+/// A goal, or one of its workspaces, and how it stands.
+private struct StatusRow: View {
     @Environment(\.dynamicTypeSize) private var size
-    let goal: Goal
+    let title: String, detail: String, kind: Goal.Kind
 
     var body: some View {
         let stack = size.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: DS.Space.s8)) : AnyLayout(HStackLayout(alignment: .top, spacing: DS.Space.s12))
         stack {
             VStack(alignment: .leading, spacing: DS.Space.s2) {
-                Text(goal.title).type(DS.TypeRole.titleSm, 500).foregroundStyle(Color.ink)
-                Text(goal.detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+                Text(title).type(DS.TypeRole.titleSm, 500).foregroundStyle(Color.ink)
+                Text(detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Pill(kind: goal.kind)
+            Pill(kind: kind)
         }
         .accessibilityElement(children: .combine)
     }
@@ -113,6 +175,7 @@ private extension Goal.Kind {
         case .move: ("your-move", "Your move", Color(DS.Palette.statusYourMoveFg), Color(DS.Palette.statusYourMoveBg))
         case .track: ("working", "On track", .muted, Color(DS.Palette.elementRest))
         case .quiet: ("waiting", "Quiet", .muted, Color(DS.Palette.elementRest))
+        case .done: ("done", "Done", .muted, Color(DS.Palette.elementRest))
         }
     }
 }

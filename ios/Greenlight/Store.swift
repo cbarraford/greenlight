@@ -14,6 +14,7 @@ import Observation
         var loftFailed = false  // the host answers, but not with its goals
         var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
+        var loftSeq = 0         // the same, for its goals
         var id: URL { host.id }
     }
 
@@ -82,7 +83,8 @@ import Observation
 
     // ---- the Loft, across hosts
 
-    var loadingGoals: Bool { hosts.contains { $0.loft == nil && !$0.loftFailed && $0.trouble == nil } }
+    /// Nothing to show yet, and a host still to answer. The goals of one that has aren't kept back for the others.
+    var loadingGoals: Bool { goals.isEmpty && hosts.contains { $0.loft == nil && !$0.loftFailed && $0.trouble == nil } }
 
     /// One goal per id. The same PR open on two hosts is one goal: the copy Chief drives, else the more urgent.
     var goals: [Goal] {
@@ -92,6 +94,18 @@ import Observation
             best[g.id] = g
         }
         return best.values.sorted { ($0.kind.rank, -$0.moved, $0.id) < ($1.kind.rank, -$1.moved, $1.id) }
+    }
+
+    /// A goal's workspaces on every host that has it, the most urgent first.
+    func parts(_ goal: String) -> [Goal.Part] {
+        var best: [String: Goal.Part] = [:]
+        for p in hosts.flatMap({ $0.loft?.goals ?? [] }).filter({ $0.id == goal }).flatMap({ $0.parts ?? [] }) where p.kind.rank < best[p.id]?.kind.rank ?? .max { best[p.id] = p }
+        return best.values.sorted { ($0.kind.rank, $0.id) < ($1.kind.rank, $1.id) }
+    }
+
+    /// The open questions a goal waits on, on any host.
+    func asked(about goal: String) -> [Asked] {
+        asked.filter { a in hosts.first { $0.host == a.host }?.loft?.goals.contains { $0.id == goal && $0.asks.contains(a.q.id) } ?? false }
     }
 
     var shipped: [LoftPage.Shipped] {
@@ -132,7 +146,8 @@ import Observation
                 hostNotice = "\(old.name) still lists an older pairing for this iPhone. Check it with phone_api.py devices."
             }
         }
-        await refresh(host.id)
+        Task { await refreshLoft(host.id) }  // the sheet closes on the questions, however long the board takes
+        await refreshHost(host.id)
     }
 
     /// Takes the host off this phone, distinguishing local save failure from remote revocation failure.
@@ -159,8 +174,14 @@ import Observation
 
     // ---- questions
 
-    /// Keeps the list current while the app is open.
+    /// Keeps the lists current while the app is open. Each at its own pace: a slow board never holds up a new question.
     func follow() async {
+        async let goals: Void = poll { await self.refreshGoals() }
+        await poll { await self.refreshQuestions() }
+        await goals
+    }
+
+    private func poll(_ refresh: () async -> Void) async {
         while !Task.isCancelled {
             await refresh()
             try? await Task.sleep(for: every)
@@ -168,23 +189,30 @@ import Observation
     }
 
     func refresh() async {
-        if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
-        await withTaskGroup { group in
-            for id in hosts.map(\.id) { group.addTask { await self.refresh(id) } }
-        }
-    }
-
-    private func refresh(_ id: URL) async {
-        async let goals: Void = refreshLoft(id)
-        await refreshHost(id)
+        async let goals: Void = refreshGoals()
+        await refreshQuestions()
         await goals
     }
 
+    private func refreshQuestions() async { await eachHost { await self.refreshHost($0) } }
+    private func refreshGoals() async { await eachHost { await self.refreshLoft($0) } }
+
+    private func eachHost(_ refresh: @escaping @MainActor (URL) async -> Void) async {
+        if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
+        await withTaskGroup { group in
+            for id in hosts.map(\.id) { group.addTask { await refresh(id) } }
+        }
+    }
+
     private func refreshLoft(_ id: URL) async {
-        guard let was = hosts.first(where: { $0.id == id }) else { return }
+        guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return }
+        hosts[idx].loftSeq += 1
+        let was = hosts[idx]
         let got: Result<(LoftPage, etag: String?)?, Trouble>
         do throws(Trouble) { got = .success(try await API.loft(was.host, etag: was.loftEtag)) } catch { got = .failure(error) }
-        guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }) else { return }
+        // as in refreshHost: revoked, answered or superseded meanwhile
+        guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }),
+              hosts[i].round == was.round, hosts[i].loftSeq == was.loftSeq else { return }
         switch got {
         case .success(let new):
             if let new { (hosts[i].loft, hosts[i].loftEtag) = (new.0, new.etag) }

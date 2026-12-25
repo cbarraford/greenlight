@@ -38,7 +38,9 @@ def pucks(now):
         return {"name": name, "project": "shop", "goal": goal, "state": state, "step": step, "steps": ["s"] * 9, "step_index": at, "full_send": drive,
                 "agent": {"state": agent}, "activity": [{"ts": now - 600 * at, "kind": "note"}], "mr": {}, **more}
     chose = {"ts": now - 7200, "kind": "decided", "ok": True, "summary": "Chief kept the old address book format", "detail": "Two other apps still read it, and changing it later is easy."}
-    return [puck("sign-in", "Make sign-in faster", state="needs", activity=[chose]),
+    camp = {"campaign": {"id": "c1", "title": "Make sign-in faster", "members": 3, "merged": 1}}  # its first part merged and its workspace is gone
+    return [puck("sign-in", "Remember who signed in", state="needs", activity=[chose], **camp),
+            puck("sign-in-form", "Load the sign-in form at once", step="verified", at=4, **camp),
             puck("search", "Search finds words with typos in them, in every language the shop sells in", step="ci_green", at=5),
             puck("receipts", "Print receipts on the new paper", state="crashed", at=2),
             puck("import", "Import last year's orders", state="raised", at=8, action="Read the result and approve it"),
@@ -164,13 +166,14 @@ class Control:
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
 
     def board(self, name="", **_):
-        """The host's workspaces: "busy", "quiet" or none; "broken" can't be read."""
+        """The host's workspaces: "busy", "quiet", "asking" (an agent waits, with no question sent) or none; "broken" can't be read."""
         self.pucks, self.set_at = name, time.time()  # one time for all its answers: a decision made at another time is another decision
 
     def snapshot(self):
         if self.pucks == "broken":
             raise OSError("the board can't be read")
-        return {"pucks": pucks(self.set_at) if self.pucks == "busy" else [p for p in pucks(self.set_at) if p["name"] in ("notes", "docs")] if self.pucks else [], "scanned": 1}
+        shown = {"quiet": ("notes", "docs"), "asking": ("sign-in", "search")}
+        return {"pucks": [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else [], "scanned": 1}
 
     def ask(self, name, mins="12", id="", workspace="", **_):  # noqa: A002
         kind, question, acts = ASKS[name]

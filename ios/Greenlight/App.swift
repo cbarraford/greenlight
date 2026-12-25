@@ -31,6 +31,7 @@ import SwiftUI
 
 enum Screen: Hashable {
     case answer(String)  // Store.Asked.id
+    case goal(String)    // Goal.id
     case hosts
 }
 
@@ -53,6 +54,7 @@ struct Root: View {
                 .navigationDestination(for: Screen.self) { screen in
                     switch screen {
                     case .answer(let id): Answer(id: id)
+                    case .goal(let id): GoalPage(id: id, path: $path)
                     case .hosts: Hosts { pairing = PairRequest() }
                     }
                 }

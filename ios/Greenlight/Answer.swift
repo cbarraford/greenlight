@@ -62,7 +62,7 @@ struct Answer: View {
                 About(asked: a)
                 Text(a.q.question).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).textSelection(.enabled)
                 Text("Asked \(ago(a.q.askedAt)) on \(a.host.name).").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-                if let s = a.q.suggest { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
+                if let s = a.q.offered { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
                 if let note = store.notes[a.id] { Note(words: note) }
                 if stale {
                     Button("Try again") { Task { await store.refresh() } }.buttonStyle(.ds(.secondary))

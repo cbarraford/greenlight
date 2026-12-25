@@ -29,7 +29,7 @@ struct Loft: View {
     @ViewBuilder private var content: some View {
         let asked = store.asked
         HStack(alignment: .top, spacing: DS.Space.s8) {
-            heading(asked.count).frame(maxWidth: .infinity, alignment: .leading)
+            heading.frame(maxWidth: .infinity, alignment: .leading)
             Button { path.append(.hosts) } label: { Image(ds: "server", size: 20).foregroundStyle(Color.ink).frame(width: 44, height: 44).contentShape(.rect) }
                 .buttonStyle(.plain).accessibilityLabel("Hosts").padding(.trailing, -DS.Space.s12).padding(.top, -DS.Space.s8)
         }
@@ -42,12 +42,12 @@ struct Loft: View {
             ForEach(0..<2, id: \.self) { _ in Skeleton() }
         }
         ForEach(asked) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
-        Goals()
+        Goals { path.append(.goal($0.id)) }
     }
 
-    private func heading(_ n: Int) -> some View {
+    private var heading: some View {
         VStack(alignment: .leading, spacing: DS.Space.s2) {
-            Text(title(n)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
+            Text(Loft.title(store)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
                 .accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
             if let driving { Text(driving).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
         }
@@ -61,14 +61,15 @@ struct Loft: View {
         return (n == goals.count ? "Chief is driving \(n == 1 ? "your goal" : "all \(n) goals")" : "Chief is driving \(n) of \(goals.count) goals") + zone
     }
 
-    private func title(_ n: Int) -> String {
-        if n > 0 { return Question.count(n) }
+    /// What the page comes to (DESIGN.md §10.19a). It never says less than a goal under it does, so a host in trouble comes after them.
+    static func title(_ store: Store) -> String {
+        if !store.asked.isEmpty { return Question.count(store.asked.count) }
         if store.loading { return "Checking your hosts" }
-        if store.hosts.contains(where: { $0.trouble != nil }) { return "No questions that it knows of" }
-        let move = store.goals.count { $0.kind == .move }, off = store.goals.count { $0.kind == .off }
+        let goals = store.goals, move = goals.count { $0.kind == .move }, off = goals.count { $0.kind == .off }, needs = goals.count { $0.kind == .needs }
         if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
         if off > 0 { return off == 1 ? "One goal off track" : "\(off) goals off track" }
-        return "Nothing needs you"
+        if needs > 0 { return needs == 1 ? "One goal needs you" : "\(needs) goals need you" }  // with no question here: its agent waits, say
+        return store.hosts.contains { $0.trouble != nil } ? "No questions that it knows of" : "Nothing needs you"
     }
 }
 
@@ -105,7 +106,7 @@ private struct VaultTrouble: View {
     }
 }
 
-private struct Done: View {
+struct Done: View {
     @Environment(Store.self) private var store
     let notice: Store.Notice
     var body: some View {
@@ -184,7 +185,7 @@ struct QuestionCard: View {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             About(asked: asked)
             Text(q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink).lineLimit(textSize.isAccessibilitySize ? nil : 6)
-            if let s = q.suggest, open.contains(where: { $0.label == s.choice }) { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
+            if let s = q.offered { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
             if let note = store.notes[asked.id] { Note(words: note) }
             if open.isEmpty {
                 Text(q.options.first?.held ?? "This one is answered on your Mac.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)

@@ -31,6 +31,47 @@ import XCTest
         XCTAssertEqual(try host.answers, ["Retry it, phone"])
     }
 
+    func testAGoalOpensItsQuestionsAndWorkspaces() throws {
+        try host("board", ["name": "busy"])
+        try host("ask", ["name": "job", "workspace": "sign-in"])
+        launch()
+        try pair()
+        title("One answer needed")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Make sign-in faster'")).firstMatch.tap()
+        title("Make sign-in faster")
+        see(text("1 of 3 parts done"))
+        see(text("Remember who signed in"))
+        see(text("Load the sign-in form at once"))
+        XCTAssertFalse(text("Print receipts on the new paper").exists)
+        shot("goal")
+        app.buttons["Retry it"].tap()
+        see(app.staticTexts["Answered: Retry it"])
+        XCTAssertEqual(try host.answers, ["Retry it, phone"])
+        try host("board", ["name": "quiet"])
+        see(text("This goal isn't on your Loft any more"))
+        app.buttons["Back to Loft"].tap()
+        title("Nothing needs you")
+    }
+
+    func testAGoalThatNeedsYouWithNoQuestionIsInTheHeading() throws {
+        try host("board", ["name": "asking"])
+        launch()
+        try pair()
+        title("One goal needs you")
+        shot("loft-needs")
+    }
+
+    func testAHostThatIsSlowKeepsNoGoalsBack() throws {
+        try host("board", ["name": "busy"])
+        launch()
+        try pair()
+        try pair(host2)
+        app.terminate()
+        try host2("delay", ["secs": "9", "path": "/v1/loft"])
+        launch()
+        see(text("Make sign-in faster"), 7)
+    }
+
     func testNothingToDoAndNothingYet() throws {
         launch()
         try pair()
@@ -72,6 +113,14 @@ import XCTest
             app.swipeUp()
             shot("loft-goals-lower-" + look)
             found += try audit("loft-goals-lower", look, wide: true, known: readable())
+            app.swipeDown(velocity: .fast)
+            app.swipeDown(velocity: .fast)
+            let goal = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Make sign-in faster'")).firstMatch
+            for _ in 0..<6 where !goal.isHittable { app.swipeUp(velocity: .slow) }
+            goal.tap()
+            see(text("Remember who signed in"))
+            shot("goal-" + look)
+            found += try audit("goal", look, wide: true, known: readable())
         }
         XCTAssertEqual(found, [])
     }

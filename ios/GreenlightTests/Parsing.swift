@@ -18,12 +18,13 @@ private final class LocalHTTP: @unchecked Sendable {
     let port: Int
     private let lock = NSLock()
     private var _requests: [Req] = []
-    private let handler: @Sendable (Req) -> Resp
+    private let handler: @Sendable (Req) -> Resp, loft: @Sendable (Req) -> Resp
     var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var requests: [Req] { lock.withLock { _requests } }
 
-    init(_ handler: @escaping @Sendable (Req) -> Resp) throws {
-        self.handler = handler
+    /// loft: what it says of its goals. Most of these hosts only have questions.
+    init(loft: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, _ handler: @escaping @Sendable (Req) -> Resp) throws {
+        (self.handler, self.loft) = (handler, loft)
         let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         precondition(s >= 0)
         var one: Int32 = 1
@@ -90,7 +91,7 @@ private final class LocalHTTP: @unchecked Sendable {
         }
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
-        let resp = req.path.hasPrefix("/v1/loft") ? .json(404, "{}") : handler(req)  // these hosts only have questions
+        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : handler(req)
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
         head += "\r\n"
@@ -160,6 +161,15 @@ private final class Counter: @unchecked Sendable {
     func next() -> Int { lock.withLock { n += 1; return n } }
 }
 
+private func goalJSON(_ id: String, _ kind: String, asks: [String] = [], parts: [String]? = nil) -> String {
+    let more = parts.map { #","parts":[\#($0.joined(separator: ","))]"# } ?? ""
+    return #"{"id":"\#(id)","title":"\#(id)","kind":"\#(kind)","say":"S","progress":{"done":0,"of":0,"unit":"steps"},"driven":0,"live":1,"moved":0,"asks":[\#(asks.map { "\"\($0)\"" }.joined(separator: ","))]\#(more)}"#
+}
+
+private func loftJSON(_ goals: [String]) -> LocalHTTP.Resp {
+    .json(200, #"{"goals":[\#(goals.joined(separator: ","))],"shipped":[],"decided":[],"confidence":"bold","scanned":1}"#)
+}
+
 private func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run it?") -> String {
     #"{"id":"\#(id)","seen":"\#(seen)","question":"\#(text)","asked":1700000000,"workspace":"fix","goal":"","options":[{"label":"Retry it","does":"Runs again","held":null}]}"#
 }
@@ -209,6 +219,111 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
             """.utf8))
         #expect(page.goals.map(\.kind) == [.needs, .quiet])
         #expect(page.goals.map(\.detail) == ["Waiting on your answer. 2 of 5 parts done", "Nobody is on it"])
+    }
+
+    @Test func aSuggestionOnlyTheMacMayGiveIsNotOffered() throws {
+        func question(_ held: String) throws -> Question {
+            try JSONDecoder().decode(Question.self, from: Data("""
+                {"id":"a-1","seen":"f","question":"Which?","asked":1,"options":[{"label":"Retry it","does":"","held":null},{"label":"Merge it","does":"","held":\(held)}],
+                 "suggest":{"choice":"Merge it","agree":8,"count":9}}
+                """.utf8))
+        }
+        #expect(try question("null").offered?.choice == "Merge it")
+        #expect(try question(#""On the Mac.""#).offered == nil)
+    }
+
+    @Test @MainActor func theHeadingNeverSaysLessThanTheGoalsUnderIt() async throws {
+        func heading(_ kinds: [String], down: Bool = false, asked: String = "") async throws -> String {
+            let goals = kinds.enumerated().map { goalJSON("g\($0)", $1) }
+            let srv = try LocalHTTP(loft: { _ in loftJSON(goals) }) { _ in down ? .json(503, "{}") : .json(200, #"{"questions":[\#(asked)]}"#) }
+            defer { srv.stop() }
+            let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])), every: .seconds(600))
+            await store.refresh()
+            return Loft.title(store)
+        }
+        #expect(try await heading(["needs", "track"]) == "One goal needs you")  // with no question of its own
+        #expect(try await heading(["needs", "needs"]) == "2 goals need you")
+        #expect(try await heading(["needs", "off", "move"]) == "One goal ready for you")
+        #expect(try await heading(["needs"], down: true) == "One goal needs you")
+        #expect(try await heading(["needs"], asked: questionJSON()) == "One answer needed")
+        #expect(try await heading(["track"], down: true) == "No questions that it knows of")
+        #expect(try await heading(["track", "quiet"]) == "Nothing needs you")
+    }
+
+    @Test @MainActor func aSlowBoardNeverHoldsUpAQuestion() async throws {
+        let gate = AsyncGate(), polls = Counter()
+        let srv = try LocalHTTP(loft: { _ in gate.blockRequest(); return loftJSON([goalJSON("g", "track")]) }) { _ in
+            .json(200, #"{"questions":[\#(questionJSON(id: "q-\(polls.next())"))]}"#)
+        }
+        defer { srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])), every: .milliseconds(20))
+        let follow = Task { await store.follow() }
+        await gate.waitEntered()
+        for _ in 0..<500 where store.asked.first.map({ $0.q.id == "q-1" }) ?? true { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!store.asked.isEmpty && store.asked.first?.q.id != "q-1", "questions stopped while the board was being read")
+        #expect(store.goals.isEmpty)
+        await gate.open()
+        for _ in 0..<500 where store.goals.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.goals.map(\.id) == ["g"])
+        follow.cancel()
+        for _ in 0..<5 { await gate.open() }  // the next poll may be waiting
+        await follow.value
+    }
+
+    @Test @MainActor func oneSilentHostKeepsNoGoalsBack() async throws {
+        let gate = AsyncGate()
+        let fast = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "track")]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        let slow = try LocalHTTP(loft: { _ in gate.blockRequest(); return loftJSON([]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { fast.stop(); slow.stop() }
+        let store = Store(vault: StubVault(.success([fast, slow].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        #expect(store.loadingGoals)
+        let t = Task { await store.refresh() }
+        await gate.waitEntered()
+        for _ in 0..<500 where store.goals.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.goals.map(\.id) == ["g"] && !store.loadingGoals)
+        await gate.open()
+        await t.value
+    }
+
+    @Test @MainActor func lateGoalsNeverComeBackForARevokedHostNorOverNewerOnes() async throws {
+        let gate = AsyncGate(), loads = Counter()
+        let srv = try LocalHTTP(loft: { _ in
+            let n = loads.next()
+            if n != 2 { gate.blockRequest() }  // the first and the third are slow
+            return loftJSON([goalJSON("g\(n)", "track")])
+        }) { req in req.path.hasSuffix("/answer") ? .json(401, "{}") : .json(200, #"{"questions":[\#(questionJSON())]}"#) }
+        defer { srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])), every: .seconds(600))
+        let first = Task { await store.refresh() }
+        await gate.waitEntered()
+        await store.refresh()
+        await gate.open()
+        await first.value
+        #expect(store.goals.map(\.id) == ["g2"], "an older reply came last")
+
+        let third = Task { await store.refresh() }
+        await gate.waitEntered()
+        await store.answer(try #require(store.asked.first), "Retry it")  // the host answers 401: it was revoked
+        #expect(store.hosts[0].trouble == .unpaired && store.goals.isEmpty)
+        await gate.open()
+        await third.value
+        #expect(store.goals.isEmpty, "a revoked host's goals came back")
+    }
+
+    @Test @MainActor func aGoalHasTheQuestionsAndWorkspacesOfEveryHost() async throws {
+        @Sendable func part(_ id: String, _ kind: String) -> String { #"{"id":"\#(id)","name":"n","title":"T","kind":"\#(kind)","say":"S"}"# }
+        let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "track", asks: ["q-1"], parts: [part("a", "track"), part("b", "done")]), goalJSON("other", "track")]) }) { _ in
+            .json(200, #"{"questions":[\#(questionJSON(id: "q-1")),\#(questionJSON(id: "q-2"))]}"#)
+        }
+        let two = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "off", parts: [part("a", "off")])]) }) { _ in
+            .json(200, #"{"questions":[\#(questionJSON(id: "q-1"))]}"#)  // the same id, about something else
+        }
+        defer { one.stop(); two.stop() }
+        let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        await store.refresh()
+        #expect(store.parts("g").map(\.id) == ["a", "b"] && store.parts("g").map(\.kind) == [.off, .done])
+        #expect(store.asked(about: "g").map(\.id) == [one.url.absoluteString + "#q-1"])
+        #expect(store.parts("other").isEmpty && store.asked(about: "other").isEmpty)  // an older host sends no parts
     }
 
     @Test func aSuggestionSaysHowOftenYouPickedIt() {

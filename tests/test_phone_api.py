@@ -579,6 +579,13 @@ def test_the_loft_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch):
     assert call(srv, "GET", "/v1/loft", token=token, headers={"If-None-Match": r.etag}).code == 304
 
 
+def test_the_loft_of_a_host_never_scanned_is_empty_not_an_error(srv, home, monkeypatch):
+    monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
+    assert not (home / "last.json").exists()
+    r = call(srv, "GET", "/v1/loft", token=paired(srv))
+    assert r.code == 200 and r.doc["goals"] == [] and r.doc["scanned"] is None
+
+
 def test_only_a_fairly_sure_guess_of_chiefs_is_a_suggestion(home):
     rec = ask()
     for proposal, shown in (({"choice": "Retry it", "tier": 2, "agree": 8, "count": 9}, {"choice": "Retry it", "agree": 8, "count": 9}),

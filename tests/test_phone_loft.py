@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import phone_loft
+import usage
 
 NOW = 1_800_000_000
 PAGE = (Path(__file__).resolve().parent.parent / "app/dashboard.html").read_text()
@@ -49,6 +50,39 @@ def test_stacked_requests_and_a_campaign_are_one_goal():
     assert sorted((g["title"], g["progress"]["done"], g["progress"]["of"]) for g in goals) == [("Do a", 0, 2), ("Do eeeee", 1, 3), ("Faster sign-in", 1, 4)]
 
 
+def test_a_campaign_counts_merges_whose_workspaces_are_gone():
+    camp = {"id": "c1", "title": "Faster sign-in", "members": 4, "merged": 3}
+    [g] = loft(puck("last", campaign=camp))["goals"]
+    assert g["progress"] == {"done": 3, "of": 4, "unit": "parts"} and g["live"] == 1
+    [g] = loft(puck("last", campaign=camp | {"merged": 0}), puck("first", "done", campaign=camp | {"merged": 0}))["goals"]
+    assert g["progress"]["done"] == 1  # merged since the last scan
+
+
+def test_one_request_in_two_workspaces_is_one_part():
+    same = {"ref": "#7", "target_branch": "main"}
+    [g] = loft(puck("copy", "crashed", mr=same), puck("chiefs", mr=same, full_send=True))["goals"]
+    assert (g["progress"], g["live"], g["driven"]) == ({"done": 1, "of": 3, "unit": "steps"}, 1, 1)
+    assert (g["kind"], g["say"]) == ("track", "Being tested")  # the copy Chief drives stands for it
+    assert [(p["name"], p["kind"]) for p in g["parts"]] == [("chiefs", "track")]
+
+    asked = [{"id": "q1", "workspace": "copy", "repo": "acme/shop"}]
+    [g] = loft(puck("copy", mr=same), puck("chiefs", mr=same, full_send=True), questions=asked)["goals"]
+    assert (g["kind"], g["asks"], len(g["parts"])) == ("needs", ["q1"], 1)  # a question about either copy still shows
+    [g] = loft(puck("copy", "crashed", mr=same), puck("chiefs", "crashed", mr=same, full_send=True))["goals"]
+    assert g["kind"] == "off"
+    [g] = loft(puck("copy", mr=same), puck("other", "crashed", mr=same))["goals"]  # Chief drives neither: the most urgent one counts
+    assert (g["kind"], g["progress"]["unit"], g["driven"]) == ("off", "steps", 0)
+
+
+def test_a_goal_lists_its_parts_the_most_urgent_first():
+    camp = {"id": "c1", "title": "Faster sign-in", "members": 3, "merged": 1}
+    [g] = loft(puck("a", "done", campaign=camp), puck("bb", full_send=True, campaign=camp), puck("ccc", "crashed", campaign=camp))["goals"]
+    assert g["title"] == "Faster sign-in" and g["parts"] == [
+        {"id": "acme/shop ccc", "name": "ccc", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly"},
+        {"id": "acme/shop bb", "name": "bb", "title": "Do bb", "kind": "track", "say": "Being tested"},
+        {"id": "acme/shop a", "name": "a", "title": "Do a", "kind": "done", "say": "Done"}]
+
+
 def test_what_isnt_a_goal_of_yours_stays_out():
     out = loft(puck("parked", hidden=True), puck("review", mr={"role": "review"}), puck("closed", mr={"state": "closed"}), puck("none", goal=""),
                puck("kept", hidden=True, full_send=True))
@@ -73,6 +107,27 @@ def test_the_board_is_read_once_for_requests_close_together(monkeypatch):
     monkeypatch.setattr(phone_loft, "FRESH_SECS", -1)
     phone_loft.board()
     assert len(reads) == 2
+
+
+def test_a_host_never_scanned_has_an_empty_board(monkeypatch, tmp_path):
+    def missing():
+        raise FileNotFoundError("last.json")
+    monkeypatch.setattr(phone_loft.greenlight, "STATE", tmp_path)
+    monkeypatch.setattr(phone_loft, "_last", (0, {}))
+    monkeypatch.setattr(phone_loft, "snapshot", missing)
+    assert phone_loft.board() == {"pucks": [], "scanned": None}
+    monkeypatch.setattr(phone_loft, "_last", (0, {}))
+    (tmp_path / "last.json").write_text("{}")
+    with pytest.raises(FileNotFoundError):  # something else is missing: still a fault
+        phone_loft.board()
+
+
+def test_the_board_never_waits_for_an_agents_usage(monkeypatch):
+    waits = []
+    monkeypatch.setattr(phone_loft, "_last", (0, {}))
+    monkeypatch.setattr(phone_loft, "snapshot", lambda: waits.append(not usage._NONBLOCKING.get()) or {"pucks": []})
+    phone_loft.board()
+    assert waits == [False]
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")

@@ -30,6 +30,8 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
         }
     }
 
+    /// Chief's suggestion, when that answer can be given from here.
+    var offered: Suggestion? { suggest.flatMap { s in options.contains { $0.label == s.choice && $0.held == nil } ? s : nil } }
     var askedAt: Date { Date(timeIntervalSince1970: asked) }
     var about: String? { [goal, workspace].compactMap { $0 }.first { !$0.isEmpty } }
     var headline: String { about.map { "Holds up \($0)" } ?? "Needs you" }
@@ -51,13 +53,15 @@ struct LoftPage: Codable, Hashable, Sendable {
 }
 
 struct Goal: Codable, Identifiable, Hashable, Sendable {
-    /// Most urgent first. A word this app doesn't know yet counts as quiet.
+    /// Most urgent first; `done` is only ever a part's. A word this app doesn't know yet counts as quiet.
     enum Kind: String, Codable, CaseIterable, Sendable {
-        case needs, off, move, track, quiet
+        case needs, off, move, track, quiet, done
         init(from d: any Decoder) throws { self = Kind(rawValue: try d.singleValueContainer().decode(String.self)) ?? .quiet }
         var rank: Int { Kind.allCases.firstIndex(of: self) ?? 0 }
     }
     struct Progress: Codable, Hashable, Sendable { let done: Int, of: Int, unit: String }
+    /// One of its workspaces. A PR open in two is one part.
+    struct Part: Codable, Identifiable, Hashable, Sendable { let id: String, name: String, title: String, kind: Kind, say: String }
     let id: String, title: String
     let kind: Kind
     let say: String
@@ -65,6 +69,7 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
     let driven: Int, live: Int  // workspaces Chief drives, of those still going
     let moved: Double
     let asks: [String]          // Question.id
+    var parts: [Part]?          // most urgent first; an older host sends none
 
     var detail: String { progress.of > 1 ? "\(say). \(progress.done) of \(progress.of) \(progress.unit) done" : say }
 }
