@@ -100,7 +100,7 @@ final class LocalTmux: Sendable {
     static func directSessionArgs(socket: String, session: String, cwd: String, shell: String) -> [String] {
         let dir = cwd.isEmpty ? NSHomeDirectory() : cwd
         let resolvedShell = shell.isEmpty ? "/bin/zsh" : shell
-        let paneShellCmd = "cd \(shellQuote(dir)) 2>/dev/null || cd; exec \(shellQuote(resolvedShell)) -l"
+        let paneShellCmd = "cd \(shellQuote(dir)) || cd; exec \(shellQuote(resolvedShell)) -l"
         return [
             "-N", "-L", socket, "-f", "/dev/null",
             "new-session", "-A", "-s", session,
