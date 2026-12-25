@@ -1250,7 +1250,7 @@ def cascade_of(r, mr, ctx):
         got, change = stacks_mod.stranded(mr, edge, parent, hit, target or default)
         if got:
             got["branch_alive"] = alive is not False
-    if got and got["phase"] == "rebase" and not stacks_mod.needs_rebase(mr, repo_merge_method(proj)):
+    if got and got["phase"] == "rebase" and not stacks_mod.needs_rebase(mr, _lifecycle.mr_merge_method(repo_merge_method(proj), mr)):
         got, change = None, None  # a plain merge kept the parent's commits: nothing to drop
     if change is not False:
         ctx["changes"].append((k, change))

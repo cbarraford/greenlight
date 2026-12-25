@@ -186,7 +186,7 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). Start fro
 | `harnesses` | `{}` | per agent: `{"bypass": true}` for full access, `{"bin": "/path"}`, or `subscriptions` for separate Claude/Codex logins |
 | `llm_harness` | `"claude"` | runs the dashboard's own LLM calls (page design, suggestions) |
 | `forges` | `{}` | your own GitLab or GitHub servers, e.g. `{"git.example.com": "gitlab"}`; without it Greenlight knows only github.com and gitlab.com. Sign in with `glab auth login --hostname git.example.com` (or `gh`) |
-| `merge_method` | `"merge"` | `merge`, `squash` or `rebase` |
+| `merge_method` | `"merge"` | `merge`, `squash` or `rebase`; where a GitHub repository doesn't allow it, the method you last used there or that repository's default |
 | `auto_ready` | `false` | automatically mark draft MRs/PRs ready once CI & conflicts are green (`false` asks you first; per-repo `Options: auto_ready` or `automerge` opts in) |
 | `auto_merge` | `false` | automatically merge approved MRs/PRs after semantic audit (`false` asks you first; per-repo `Options: auto_merge` or `automerge` opts in) |
 | `system_one` | `{"provider": "local"}` | fast decision/audit model (`decide.py config --provider haiku` or `jev`; required when `audit.require_model` is `true`) |
