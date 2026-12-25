@@ -70,6 +70,9 @@ def test_peers_config_env_and_bad_aliases(gl_home, monkeypatch):
     assert peers.peers() == []
     (gl_home / "config.json").write_text("{bad")
     assert peers.peers() == []
+    hosts = ["192.0.2.10", "192.0.2.20", "build.a.example", "build.b.example"]  # alike up to the first dot, and four hosts
+    (gl_home / "config.json").write_text(json.dumps({"peers": [*hosts, "BUILD.a.example"]}))
+    assert peers.peers() == hosts
 
 
 def test_boards_cache_ttl_and_failures(net, gl_home):
