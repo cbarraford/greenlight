@@ -2276,23 +2276,28 @@ final class Core: ObservableObject {
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     /// `exec`: bash would keep tail as a child, and ending the shell (a quit) left it running until the next line.
     /// Fewer lines there than were seen: another file (the host was rebuilt), read from its start, or from after the last line
-    /// taken when that's in it (tail -F had moved on to the new file). One that's there but can't be read keeps the count.
+    /// taken when that's in it (tail -F had moved on to the new file). One that's there but can't be read ends this, to try
+    /// again: tail would print all of it once it could.
     /// awk, not wc: a last line without its newline (a killed append) counts, as it does here once the connection drops.
+    /// The backlog's end in #start is wc's: that line only comes with its newline.
     func tailOutbox(on h: String = host, home: String? = nil) {
         let n = seen(h), main = sameHost(h, host)
         let dir = home ?? hostPaths(for: h).home
-        var started = false
+        var prev: String?  // the line before, from #start on
         let tail = [
             "f=\(shellPath(dir))/outbox.jsonl; IFS= read -r last; touch \"$f\" 2>/dev/null; n=\(n < 0 ? "" : String(n)); t=0",
-            #"if [ -e "$f" ]; then t=$([ -r "$f" ] && LC_ALL=C awk 'END{print NR}' "$f" 2>/dev/null); t=${t:-${n:-0}}; fi; n=${n:-$t}"#,
-            #"if [ "$n" -gt "$t" ]; then n=; [ -z "$last" ] || n=$(LC_ALL=C grep -nxF -e "$last" "$f" 2>/dev/null | tail -n 1 | cut -d: -f1); n=${n:-0}; fi"#,
-            ##"echo "#start $n $t"; exec tail -n +$((n+1)) -F "$f" 2>/dev/null"##,
+            #"if [ -e "$f" ]; then [ -r "$f" ] && t=$(LC_ALL=C awk 'END{print NR}' "$f" 2>/dev/null) && [ -n "$t" ] || exit 1; fi; n=${n:-$t}"#,
+            #"if [ "$n" -gt "$t" ]; then n=; [ -z "$last" ] || n=$(LC_ALL=C grep -nxF -e "$last" "$f" 2>/dev/null | tail -n 1 | cut -d: -f1 | grep -x '[0-9]*'); n=${n:-0}; fi"#,
+            ##"c=$(wc -l 2>/dev/null < "$f" | tr -d ' '); echo "#start $n ${c:-0}"; exec tail -n +$((n+1)) -F "$f" 2>/dev/null"##,
         ].joined(separator: "; ")
         let p = executor.stream(tail,
             on: h, stdin: (ud.string(forKey: Self.lastLineKey(h)) ?? "") + "\n", mux: false,
             onLine: { [weak self] l in
-                started = started || l.hasPrefix("#start ")
-                if started { self?.ping(l, from: h) }  // before it: what a startup file printed when the command never ran
+                guard let self, prev != nil || l.hasPrefix("#start ") else { return }  // what a startup file printed when the command never ran
+                // counted past the last full line: the first thing in is the newline a killed append lacked
+                let owed = l.isEmpty && prev?.hasPrefix("#start ") == true && self.seen(h) > self.outboxEnd[hostNorm(h)] ?? 0
+                prev = l
+                if !owed { self.ping(l, from: h) }
             },
             onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
                 self?.outboxExited(h)
@@ -2301,7 +2306,7 @@ final class Core: ObservableObject {
             })
         if main { outboxProc = p } else { localOutboxProc = p }
     }
-    static func lastLineKey(_ h: String) -> String { "seen-line-\(hostNorm(h))" }
+    static func lastLineKey(_ h: String) -> String { "outbox-last-\(hostNorm(h))" }
 
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
@@ -2313,9 +2318,8 @@ final class Core: ObservableObject {
             reconcileSending(on: h)  // an answer the last run quit while sending
             return
         }
-        guard !l.isEmpty else { return }  // the newline a killed append lacked: its line was counted already
         setSeen(seen(h) + 1, h)
-        ud.set(l, forKey: Self.lastLineKey(h))  // where a replaced outbox was read to (tailOutbox)
+        if !l.isEmpty { ud.set(l, forKey: Self.lastLineKey(h)) }  // where a replaced outbox was read to (tailOutbox)
         guard let d = l.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly

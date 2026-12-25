@@ -1191,7 +1191,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let tailSh = Process(), tailName = Pipe(), tailPs = Process()
     tailSh.executableURL = URL(fileURLWithPath: "/bin/bash")
     tailSh.arguments = ["-c", "f=\(shellQuote(quiet.path)); " + (tailCmd.range(of: "outbox.jsonl; ").map { String(tailCmd[$0.upperBound...]) } ?? "")]
-    let tailOut = Pipe(); tailSh.standardOutput = tailOut
+    let tailOut = Pipe(); tailSh.standardOutput = tailOut; tailSh.standardInput = FileHandle.nullDevice
     try? tailSh.run()
     _ = tailOut.fileHandleForReading.availableData  // "#start": tail comes next
     Thread.sleep(forTimeInterval: 0.5)
@@ -1884,6 +1884,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let beatIn = spin(until: { appF.dashStream.serverStreamState.lastSeq == 2 })
         check("stream: a frame with half an emoji reaches the board, and a log line holding JSON doesn't replace it",
               halfEmojiIn && beatIn && streamedMsg() == "half \u{fffd} here")
+        // a gap once the process has ended leaves its pending restart alone: the stream is still the current one
+        frameLine?(#"{"kind":"delta","seq":7,"rev":7,"base_seq":6,"ts":12}"#)
+        let gapSeen = spin(until: { appF.dashStream.serverStreamState.lastSnap == nil })
+        frameLine?(#"{"kind":"full","seq":8,"rev":8,"ts":13,"pucks":[]}"#)
+        check("stream: a missed frame with no process running doesn't call off its restart",
+              gapSeen && spin(until: { appF.dashStream.serverStreamState.lastSeq == 8 }))
         appF.dashStream.stopAll(); sshOverride = savedSshB
 
         // tailOutbox real-shell check: rebuilt shorter/empty outbox resets to 0 and replays, unchanged and first-run skip seen lines
@@ -2003,7 +2009,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             try "\(line("a1"))\n\(line("a2"))\n{\"text\":\"cut".write(to: boxURL, atomically: true, encoding: .utf8)
             answered(["a1", "a2"]); outboxC.setSeen(3, testH)
             let (p5a, pipe5a) = startRealTail()
-            let partialKept = spin(until: { startLine.v == "#start 3 3" })
+            let partialKept = spin(until: { startLine.v == "#start 3 2" })
             let partialNext: Bool = try { defer { stopTail(p5a, pipe5a) }
                 try appendLine("\n" + line("a4"))  // what outbox() writes after a killed append: the newline first
                 return spin(until: { outboxC.waiting.map(\.key) == ["a4"] }) && outboxC.seen(testH) == 4
@@ -2022,9 +2028,21 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: boxURL.path)
             answered(["c1", "c2"]); outboxC.setSeen(2, testH)
             let (p5c, pipe5c) = startRealTail()
-            let unreadableKept = spin(until: { startLine.v == "#start 2 2" }) && outboxC.seen(testH) == 2 && outboxC.waiting.isEmpty
+            let gaveUp = spin(until: { !p5c.isRunning }) && startLine.v.isEmpty  // a running tail would print all of it once it could
             stopTail(p5c, pipe5c)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: boxURL.path)
+            let (p5c2, pipe5c2) = startRealTail()
+            let backAt2 = spin(until: { startLine.v == "#start 2 2" })
+            let unreadableKept: Bool = try { defer { stopTail(p5c2, pipe5c2) }
+                try appendLine(line("c3"))
+                return spin(until: { outboxC.waiting.map(\.key) == ["c3"] }) && outboxC.seen(testH) == 3 && gaveUp && backAt2
+            }()
+            // d. a blank line among the others is one of the file's lines, the first one in too
+            try "\(line("d1"))\n\n\(line("d3"))\n".write(to: boxURL, atomically: true, encoding: .utf8)
+            answered(["d1"]); outboxC.setSeen(1, testH)
+            let (p5d, pipe5d) = startRealTail()
+            let blankCounted = spin(until: { outboxC.waiting.map(\.key) == ["d3"] }) && outboxC.seen(testH) == 3
+            stopTail(p5d, pipe5d)
 
             // 6. Premature disconnect after startup lines before #start must not drift seen (neither from 6 nor from fresh -1)
             let preDropBanner: (Int?) -> Int = { initial in
@@ -2055,7 +2073,10 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                   replayedBoth && gotThird && resetEmpty && gotAfterEmpty && startedSame && gotOnlyNew && startedFresh && gotOnlyFresh)
             check("core: a reconnect keeps its place past a last line without its newline", partialKept && partialNext)
             check("core: a reconnect after the outbox was replaced under a running tail takes only what's new", replacedKept)
-            check("core: a reconnect keeps its place while the outbox can't be read", unreadableKept)
+            check("core: an outbox that can't be read is tried again, from the same place", unreadableKept)
+            check("core: a blank line in an outbox counts as one of its lines", blankCounted)
+            check("core: a host's last outbox line is never kept where another host's count is",
+                  !Core.lastLineKey(testH).hasPrefix("seen-"))
             check("core: tailOutbox ignores startup output before #start on premature disconnect", preDropKeptSeen)
             check("core: tailOutbox with a missing home directory and unset seen emits #start 0 0 and delivers pings once created",
                   missingStartOk && missingGotPing)
