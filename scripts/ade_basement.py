@@ -78,7 +78,7 @@ SEP = tmux_screen.SEP
 EXTERNAL_BUSY_S = 30  # an outside agent whose terminal printed within this is at work: a spinner redraws every second (Linux
 # keeps the time to 8 s). Short, so an idle session's occasional redraw shows as working no longer than this
 NAME = "native"
-CLAUDE_SESSIONS = Path.home() / ".claude" / "sessions"  # Claude's own record per process: {sessionId, kind, tmux: "session:@w.%p", …}
+CLAUDE_SESSIONS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"  # Claude's own record per process: {sessionId, kind, tmux: "session:@w.%p", …}
 LAUNCHED_RE = re.compile(r"mc-[0-9a-f]{8}")  # fullmatch: launch()'s own sessions (session_reaper's); a tab you open is mc-<base36>
 
 
