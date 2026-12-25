@@ -245,8 +245,10 @@ private struct SpaceRow: View {
         stack {
             VStack(alignment: .leading, spacing: DS.Space.s2) {
                 Text(s.title).type(DS.TypeRole.titleSm, 500).foregroundStyle(Color.ink).lineLimit(size.isAccessibilitySize ? nil : 2)
-                Text([s.ref, s.next, host ? "on \(spot.host.name)" : ""].filter { !$0.isEmpty }.joined(separator: " · ")).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-                    .lineLimit(size.isAccessibilitySize ? nil : 2)
+                let more = [s.ref, s.next, host ? "on \(spot.host.name)" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !more.isEmpty {
+                    Text(more).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted).lineLimit(size.isAccessibilitySize ? nil : 2)
+                }
             }
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)

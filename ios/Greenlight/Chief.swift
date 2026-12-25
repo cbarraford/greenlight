@@ -167,7 +167,7 @@ private struct Talk: View {
 
     private var actions: some View {
         HStack(spacing: DS.Space.s8) {
-            if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
+            if lines?.isEmpty == false, running == nil { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(busy) }
             if let voice, host.trouble == nil {
                 Button { dial(voice) } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize()
             }

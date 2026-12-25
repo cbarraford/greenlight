@@ -25,6 +25,7 @@ import XCTest
         write("Where are we? please wait")
         see(text("Looking at"))
         see(app.buttons["Stop"])
+        XCTAssertFalse(app.buttons["Start over"].exists, "not while Chief is answering")
         shot("chief-running")
         try host("go")
         see(app.buttons["Start it again"])
@@ -34,8 +35,12 @@ import XCTest
         app.buttons["Leave it"].tap()
         see(text("You: Leave it"))
         try until("Chief heard the choice") { try host.heard == 2 }
+        try until("Chief has finished") { app.buttons["Start over"].exists && app.buttons["Start over"].isEnabled }
         app.buttons["Start over"].tap()
-        app.buttons.matching(NSPredicate(format: "label == 'Start over'")).element(boundBy: 1).tap()
+        see(text("This conversation is forgotten"))
+        let sure = app.buttons.matching(NSPredicate(format: "label == 'Start over'"))  // the one behind the question can't be tapped
+        try until("the question has slid in") { sure.allElementsBoundByIndex.contains { $0.isHittable } }
+        sure.allElementsBoundByIndex.first { $0.isHittable }?.tap()
         see(text("Ask about your goals"))
     }
 

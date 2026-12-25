@@ -45,6 +45,7 @@ import XCTest
         see(phone.buttons["Reply…"])
         phone.buttons["Reply…"].tap()
         phone.typeText("Only the lint job")
+        try until("Send can be tapped") { phone.buttons["Send"].isHittable }  // the keyboard is still sliding in
         phone.buttons["Send"].tap()
         try until("the answer is on the host") { try host.answers == ["Only the lint job, phone"] }
     }

@@ -174,10 +174,13 @@ struct Workspace: View {
         let moved = !words.isEmpty && typedFor != nil && typedFor != asking && unsure?.text != words && going == nil
         return VStack(alignment: .leading, spacing: 0) {
             if moved && !held {
-                Moved(words: p.ask == nil ? "Its agent no longer asks what it did when you started typing." : "Its agent asks something else than when you started typing.") { typedFor = asking }
-                    .padding([.horizontal, .top], DS.Space.s16)
+                VStack(alignment: .leading, spacing: DS.Space.s8) {
+                    if let note { Note(words: note) }  // what came of a choice tapped meanwhile
+                    Moved(words: p.ask == nil ? "Its agent no longer asks what it did when you started typing." : "Its agent asks something else than when you started typing.") { typedFor = asking }
+                }
+                .padding([.horizontal, .top], DS.Space.s16)
             }
-            Composer(prompt: prompt, words: $words, note: moved ? nil : note, going: going?.text != nil, held: held, busy: going != nil || moved) {
+            Composer(prompt: prompt, words: $words, note: moved && !held ? nil : note, going: going?.text != nil, held: held, busy: going != nil || moved) {
                 Task { await send(Message(seen: p.ask?.seen, key: nil, text: words), said: nil) }
             }
         }

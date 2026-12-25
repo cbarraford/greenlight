@@ -106,6 +106,9 @@ import XCTest
         let send = app.buttons["Send"]
         let off = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == false"), object: send)
         XCTAssertEqual(XCTWaiter.wait(for: [off], timeout: 5), .completed)
+        see(text("Answered: Memory"))
+        see(text("Its agent no longer asks what it did when you started typing"))
+        app.buttons["My words still fit"].tap()
         let on = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: send)
         XCTAssertEqual(XCTWaiter.wait(for: [on], timeout: 20), .completed, "the words are still there to send")
     }
@@ -170,15 +173,20 @@ import XCTest
 
     func testWordsBegunForOneQuestionDontAnswerTheNext() throws {
         try center()
+        app.terminate()
+        launch(poll: 600)  // the phone hasn't heard of the new question when you send
+        app.tabBars.buttons["Center"].tap()
         hex("sign-in").tap()
         see(text("Where should sessions be kept?"))
         type("Keep it in memory")
         try host("agent", ["asks": "changed"])
-        see(text("Where should carts be kept?"))
         app.buttons["Send"].tap()
         see(text("Its question changed since you saw it"))
+        see(text("Where should carts be kept?"))
         XCTAssertEqual(try host.typed, [])
-        app.buttons["Send"].tap()  // now they've been read against it
+        XCTAssertFalse(app.buttons["Send"].isEnabled)
+        app.buttons["My words still fit"].tap()  // now they've been read against it
+        app.buttons["Send"].tap()
         see(text("Sent to its agent"))
         XCTAssertEqual(try host.typed.last, "Keep it in memory")
     }
