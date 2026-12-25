@@ -56,6 +56,16 @@ func sshTest() -> Never {
     check("ssh mux: commands run over one shared connection", warmed && one.out == ["one"] && two.out == ["two"] && logins() == n0,
           "warmed \(warmed) \(said(one)) \(said(two)) logins \(n0)→\(logins())")
 
+    // A host whose .bashrc prints, its last line left open: none of it reaches the command's reader, streamed or whole
+    _ = rpc("printf 'Welcome back\\n{\"motd\":1}\\nAgent pid 7' > ~/.startup-prints")
+    let split = rpc("echo one; echo two"), quiet = rpc("true")
+    var whole: RPCResult?
+    ex.run("echo '{\"ok\":1}'", on: host) { whole = $0 }
+    spin(until: { whole != nil })
+    _ = rpc("rm ~/.startup-prints")
+    check("ssh: what a host's startup files print is no part of an answer",
+          split.out == ["one", "two"] && quiet.out.isEmpty && whole?.stdout == "{\"ok\":1}\n", "\(said(split)) | \(said(quiet)) | \(whole?.stdout ?? "none")")
+
     machine("drop")  // nobody was using it: the next command must not notice
     let after = rpc("echo after")
     check("ssh mux: the first command after a dropped connection still runs, once", after.out == ["after"] && after.finishes == 1, said(after))

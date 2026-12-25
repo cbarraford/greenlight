@@ -55,9 +55,14 @@
   --c1:var(--ds-signal-11); --c2:var(--ds-signal-8); --c3:var(--ds-signal-12); --c4:var(--ds-signal-6); --c-rest:var(--ds-signal-5); --bar:var(--ds-signal-8);
 }
 *{box-sizing:border-box}
-html,body{height:100%;margin:0}
-body{background:var(--bg);color:var(--text);font:var(--ds-type-body-copy);font-family:var(--font);letter-spacing:var(--ds-type-body-copy-track);-webkit-font-smoothing:antialiased;overflow:auto}
-#s{min-height:100%;padding:var(--ds-space-24);display:flex;flex-direction:column;justify-content:flex-start;gap:var(--ds-space-8);  /* top-aligned (issue 208): text grows down, never jumps */
+/* html scrolls and body clips, so a card that moves as it enters never overflows the stage: an always-on scrollbar would flash
+   and shift its links under a click. Sized from html's inner height (min-height:100%), not 100vh: a wide card's sideways
+   scrollbar takes height, and 100vh would then bring up a vertical one. Wide text can still be scrolled to, except while a
+   card slides in from the right. */
+html{height:100%;overflow:auto}
+body:has(#s[data-anim=slide-fwd]){overflow:clip}
+body{display:flex;flex-direction:column;min-height:100%;background:var(--bg);color:var(--text);font:var(--ds-type-body-copy);font-family:var(--font);letter-spacing:var(--ds-type-body-copy-track);-webkit-font-smoothing:antialiased;margin:0;overflow:visible clip}
+#s{flex:1 0 auto;min-height:0;padding:var(--ds-space-24);display:flex;flex-direction:column;justify-content:flex-start;gap:var(--ds-space-8);  /* top-aligned (issue 208): text grows down, never jumps */
   animation:in var(--ds-duration-base) var(--ds-easing-out)}
 @keyframes in{from{opacity:0;transform:translateY(4px)}}
 .eyebrow{font:var(--ds-type-label);font-family:var(--font);color:var(--dim)}
@@ -68,7 +73,7 @@ h1{margin:0 0 var(--ds-space-8);font:var(--ds-type-title-lg);font-family:var(--f
 .sub{font:var(--ds-type-body-copy);font-family:var(--font);color:var(--dim);max-width:var(--ds-layout-measure)}
 .stat{font:var(--ds-type-display);font-family:var(--font);letter-spacing:var(--ds-type-display-track);font-variant-numeric:tabular-nums;margin-bottom:var(--ds-space-8)}
 .items{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;counter-reset:n}
-.items li{padding:var(--ds-space-8) 0;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:var(--ds-space-2);counter-increment:n}
+.items li{overflow-wrap:anywhere;padding:var(--ds-space-8) 0;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:var(--ds-space-2);counter-increment:n}
 .items li:last-child{border-bottom:0}
 .items b{font:var(--ds-type-strong);font-family:var(--font)}
 .items span{color:var(--dim)}
@@ -96,8 +101,8 @@ h1{margin:0 0 var(--ds-space-8);font:var(--ds-type-title-lg);font-family:var(--f
 .track i.peak{background:var(--c1)}
 .bar b{font:var(--ds-type-strong);font-family:var(--font);text-align:right;font-variant-numeric:tabular-nums}
 .foot{margin-top:var(--ds-space-16);padding-top:var(--ds-space-8);border-top:1px solid var(--line);font:var(--ds-type-caption);font-family:var(--font);color:var(--dim);font-variant-numeric:tabular-nums}
-iframe{border:0;width:100%;height:100%;flex:1;min-height:0;display:block;background:var(--bg)}
-#s.frame{padding:0;height:100%}
+iframe{border:0;width:100%;height:0;flex:1 1 0px;min-height:0;display:block;background:var(--bg)}
+#s.frame{padding:0}
 svg.chart{width:100%;height:auto;max-height:62vh;overflow:visible;font:var(--ds-type-caption);font-family:var(--font);font-variant-numeric:tabular-nums}
 svg.chart text{fill:var(--dim)}
 svg.chart text.v{fill:var(--text);font:var(--ds-type-label);font-family:var(--font)}
@@ -267,14 +272,14 @@ body.past #s.frame::before{padding:var(--ds-space-8) var(--ds-space-24) 0}
 @keyframes spin{to{transform:rotate(360deg)}}
 body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 body.status #s{padding-bottom:calc(var(--ds-space-24) + var(--ds-space-32))}
-body.status #s.frame,[data-look] body.status #s.frame{height:calc(100% - var(--ds-space-32) - 1px);min-height:0;padding-bottom:0}  /* Chief's own page ends above it */
+body.status #s.frame,[data-look] body.status #s.frame{margin-bottom:calc(var(--ds-space-32) + 1px);min-height:0;padding-bottom:0}  /* Chief's own page ends above it */
 [data-look=phosphor] #status{border-top-style:dashed}
 [data-look=phosphor] #status svg.tone{display:none}
 [data-look=phosphor] #status span::before{content:"$ ";color:var(--faint)}
 [data-look=phosphor] #status span{color:inherit}
 @media (prefers-reduced-motion: reduce){ #status{animation:fade var(--ds-duration-fast) linear} .now svg.tone,#status svg.tone,svg[data-icon="working"]{animation:none} }
 /* Chief's own page fills the stage in every look. */
-[data-look] #s.frame{margin:0;padding:0;border:0;background:none;min-height:0;height:100%}
+[data-look] #s.frame{margin:0;padding:0;border:0;background:none;min-height:0}
 /* The thinking field (DESIGN.md §10.18): needles scatter from outgoing displays, drift while Chief works, form a rolling
    frontier for streaming text, land in place for cards, and breathe subtly in open canvas while listening or speaking. */
 #fx{position:fixed;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none}
@@ -284,6 +289,7 @@ body.status #s.frame,[data-look] body.status #s.frame{height:calc(100% - var(--d
 #s[data-anim=cross]{animation:fade var(--ds-duration-fast) var(--ds-easing-out)}
 #s[data-anim=slide-back]{animation:slideBack var(--ds-duration-fast) var(--ds-easing-out)}
 #s[data-anim=slide-fwd]{animation:slideFwd var(--ds-duration-fast) var(--ds-easing-out)}
+#s[data-anim=done]{animation:none}  /* entered: without this the base rise would play again */
 #s.thinking{animation:none;pointer-events:none}
 @media (prefers-reduced-motion: reduce){ #fx{display:none} }
 /* Settings' preview of one thinking visual (stage.html#preview=<id>): the visual alone, a still frame under reduced motion. */
@@ -366,9 +372,8 @@ const ghost = (() => {
   return { leave, clear };
 })();
 function animEl(el, name){
-  if (!name) { delete el.dataset.anim; return; }
   el.dataset.anim = name;
-  el.addEventListener("animationend", () => { if (el.dataset.anim === name) delete el.dataset.anim; }, { once: true });
+  el.onanimationend = e => { if (e.target === el) el.dataset.anim = "done"; };  // the card's own, not a line's inside it
 }
 function show(node, cls, keep = !/\b(wait|skeleton|thinking)\b/.test(cls || ""), anim = ""){
   if (streamEl) { streamEl.classList.remove("streaming"); caret(streamEl, false); streamEl = null; }  // anything drawn ends the stream, its card as it got
@@ -1362,7 +1367,6 @@ window.stage = {
     }
     const now = wasStreaming ? s : document.getElementById("s");
     now.classList.toggle("streaming", live); streamEl = live ? now : null;
-    if (!live) animEl(now, "");
     caret(now, live);
     if (wasStreaming && now === document.getElementById("s")) {
       if (live) fx.frontier(now); else fx.settle(now);
@@ -1383,7 +1387,7 @@ window.stage = {
       const cur = document.getElementById("s"), next = liveEl;
       ghost.leave(cur, "fwd");
       next.classList.remove("born");
-      animEl(next, next.classList.contains("thinking") ? "" : "slide-fwd");
+      if (!next.classList.contains("thinking")) animEl(next, "slide-fwd");
       cur.replaceWith(next); liveEl = null;
       freeze(next);
       next.querySelectorAll(".chip").forEach(c => Object.hasOwn(REFS, c.dataset.ref) ? c.replaceWith(chipFor(c.dataset.ref, REFS[c.dataset.ref])) : c.remove());

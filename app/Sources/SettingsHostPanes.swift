@@ -475,8 +475,9 @@ extension SettingsView {
         let assignExisting = existingPairs.compactMap { pair -> String? in
             (!hasProject(pair.name) || (added.isEmpty && existingPairs.count == 1 && isDirect(pair.full))) ? pair.name : nil
         }
-        let note = invalid.isEmpty ? nil : "Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."
-        return .apply(assign: added + assignExisting, pick: first, note: note)
+        let skipped = invalid.isEmpty ? [] : ["Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."]
+        let notes = skipped + strList("hints")
+        return .apply(assign: added + assignExisting, pick: first, note: notes.isEmpty ? nil : notes.joined(separator: "\n"))
     }
 
     @ViewBuilder var addRepoForm: some View {

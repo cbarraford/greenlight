@@ -9,6 +9,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -101,7 +102,7 @@ def test_validation_env_and_tmux_cmd_splitting(tmp_path):
     assert term_bridge.default_shell({"SHELL": "/usr/bin/fish"}) == "/usr/bin/fish"
     assert term_bridge.default_shell({}) in ("/bin/zsh", "/bin/sh")
     assert term_bridge._run_shell_cmd("/usr/bin/fish", "$1", "echo hi").startswith("exec /bin/sh -c ")
-    assert term_bridge._run_shell_cmd("/bin/zsh", "$1", "echo hi").startswith("exec /bin/zsh -lic ")
+    assert term_bridge._run_shell_cmd("/bin/zsh", "$1", "echo hi").startswith("exec env DISABLE_AUTO_UPDATE=true /bin/zsh -lic ")
 
     env = term_bridge.build_env({"PATH": "/usr/bin:/bin", "GREENLIGHT_RUN": "leaked-run-id", "TMUX": "outer-client"})
     assert "GREENLIGHT_RUN" not in env and "TMUX" not in env
@@ -1079,7 +1080,8 @@ def test_a_pane_command_moves_into_its_folder_in_every_shell(tmp_path, shell):
     work.mkdir()
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
     for target, lands in ((work, work), (tmp_path / "gone", home)):
-        p = subprocess.run([exe, "-c", term_bridge._in_dir(str(target), "pwd")], env=env, cwd="/", capture_output=True, text=True, timeout=30)
+        p = subprocess.run([exe, "-c", term_bridge._in_dir(str(target), "pwd")], env=env, cwd="/", capture_output=True, text=True, timeout=30,
+                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # as tmux does: with it ignored, csh loops
         assert os.path.realpath(p.stdout.strip()) == os.path.realpath(lands), p.stderr
 
 

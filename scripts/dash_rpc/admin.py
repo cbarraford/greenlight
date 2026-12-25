@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -253,9 +254,22 @@ def import_op(verb: str, stdin: str) -> dict[str, Any]:
         return {"error": "pick a source"}
     try:
         argv = [verb, *(x for s in picked for x in ("--from", s)), *(x for p in paths for x in ("--path", p))]
-        return importers.run(argv)
+        out = importers.run(argv)
     except (SystemExit, RuntimeError) as e:
         return {"error": str(e)}
+    return {**out, "hints": _import_hints(out["repos"] or out["existing"])} if verb == "apply" else out
+
+
+def _import_hints(repos: list[str]) -> list[str]:
+    """What `greenlight.py repos add` says under a repo that needs something, for the app's note: a few, each once."""
+    import greenlight  # noqa: PLC0415
+
+    found: dict[str, list[str]] = {}
+    for path in repos[:20]:  # ponytail: the first 20, a few git calls each; `greenlight.py repos add` checks every one
+        with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):  # it's added already: a hint that can't be read must not say it failed
+            for hint in greenlight.repo_hints(path):
+                found.setdefault(hint, []).append(os.path.basename(path))
+    return [f"{names[0]}{f' and {len(names) - 1} more' if len(names) > 1 else ''}: {hint}" for hint, names in found.items()][:3]
 
 
 def _remote_matches_remove(rpath: str, arg: str, forge_path: str | None) -> bool:

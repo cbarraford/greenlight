@@ -5,4 +5,5 @@ const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conf
   ready: "Ready for review", threads: "Threads resolved", approved: "Approved", merge: "Merged", review: "Your review"};
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
 const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
+const needYou = n => n === 1 ? "needs you" : "need you";
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());

@@ -511,6 +511,9 @@ def test_evaluator_intents_and_threads() -> None:
     assert evaluator.awaiting_me(ds[0], me="alice") is True
     assert evaluator.thread_line(ds[0]) == 'bob, a.py:10: "fix this"'
     assert evaluator.publish_stop({"goal": "Merge !1: Fix hold bug (hold)"}, mr) is True
+    for n, words in ((1, "1 thread answered"), (2, "2 threads answered")):
+        gl = SimpleNamespace(unresolved=lambda _m, n=n: ds * n, awaiting_me=lambda _d: False)
+        assert evaluator.check_threads(mr, gl=gl) == ("reviewers", f"{words}, waiting on reviewer re-review", None)
 
     # Model-assisted intents with confirmation and resolved pause/builds_on
     decide_mod = SimpleNamespace(
@@ -664,6 +667,9 @@ def test_report_html_text_and_history(tmp_path: Path) -> None:
     assert "file:///tmp/ev.html" in html_out
     assert "overlap: ws-2" in html_out
     assert "old-ws" in html_out
+    assert "1 workspace tracked" in html_out
+    two = {**res, "rows": [res["rows"][0], {**res["rows"][0], "name": "ws-2"}]}
+    assert "2 workspaces tracked" in report.render_report(two, overlap_short_fn=lambda o: "")
 
     txt = report.format_text_summary(res)
     assert txt == "ws-1 [me/merge]: merge it?"

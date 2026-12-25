@@ -123,7 +123,7 @@ table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;padding:6px 8
 th{{color:var(--mut);font-weight:500;border-top:0}}.sub{{color:var(--mut);font-size:12px}}.warn{{color:var(--me)}}
 a{{color:var(--reviewers)}}code{{font-size:12px}}ul.changes{{margin:0;padding-left:18px}}
 </style></head><body><main><h1>Greenlight</h1>
-<div class=meta>{when_s} · {len(rows)} workspaces tracked · {res.get('skipped') or 0} skipped (main checkouts / detached / not on GitLab or GitHub)</div>
+<div class=meta>{when_s} · {len(rows)} workspace{'' if len(rows) == 1 else 's'} tracked · {res.get('skipped') or 0} skipped (main checkouts / detached / not on GitLab or GitHub)</div>
 <div class=bar>{bar}</div><ul class=legend>{legend}</ul>{''.join(sections)}</main></body></html>"""
 
 

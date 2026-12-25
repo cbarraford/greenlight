@@ -1408,6 +1408,7 @@ test("connecting: after 15s with no update it says so, and Retry says hello to t
   await page.evaluate(() => window.mc.update({error: "Greenlight needs Python 3.12 or later"}));
   await page.clock.fastForward(15000);
   assert.match(await page.textContent("#main"), /Couldn’t load your workspaces.*needs Python 3\.12/, "the host's own reason is shown");
+  assert.match(await page.textContent("body"), /Couldn’t load(?! your)/, "the footer names the same failure, not a timeout");
   // a late error arriving after the 15s timeout replaces the generic timeout screen and keeps focus
   await page.click("#retry");
   await page.clock.fastForward(15000);
@@ -1415,6 +1416,7 @@ test("connecting: after 15s with no update it says so, and Retry says hello to t
   assert.equal(await page.evaluate(() => document.activeElement.id), "retry");
   await page.evaluate(() => window.mc.update({error: "Can’t reach devbox over ssh."}));
   assert.match(await page.textContent("#main"), /Couldn’t load your workspaces.*Can’t reach devbox over ssh/, "a late error updates the failed screen");
+  assert.equal(await page.textContent("#foot .live"), "Couldn’t load", "and the footer with it");
   assert.equal(await page.evaluate(() => document.activeElement.id), "retry", "rerendering on a late error keeps focus on Retry");
 });
 
@@ -2703,6 +2705,99 @@ test("a narrow page wraps the lifecycle's steps and keeps every word whole", asy
     assert.deepEqual(r.cut, [], `at ${width}px these step names break inside a word`);
     assert.equal(r.tops, rows, `at ${width}px`);
   }
+});
+test("footer: with the map in its own window, a narrow footer says 1 needs you and 2 need you, in readable colours", async page => {
+  const snap = {...structuredClone(SNAP), usage: USAGE()}, muted = await page.evaluate(() => { const e = document.createElement("i"); e.style.color = "var(--ds-fg-muted)"; document.body.append(e); const v = getComputedStyle(e).color; e.remove(); return v });
+  for (const [n, want] of [[1, "1 needs you"], [2, "2 need you"]]) {
+    snap.pucks.forEach((p, i) => { p.state = i < n ? "needs" : "quiet"; if (i >= n) p.agent = {...p.agent, state: "idle"} });
+    await page.evaluate(s => { ui.away = ["hex"]; mc.update(s); render() }, snap);
+    for (const width of [620, 1600]) {  // short words, then the full ones
+      await page.setViewportSize({width, height: 700}); await page.evaluate(() => { delete document.getElementById("foot")._footSig; footer() });
+      assert.equal(await page.$eval("#foot .fst.ask", e => e.innerText.replace(/\s+/g, " ").trim()), want, `${width} px`);
+    }
+  }
+  assert.equal(await page.$eval("#foot .rescan", e => getComputedStyle(e).opacity), "1");
+  assert.equal(await page.$eval("#foot .um .uleft", e => getComputedStyle(e).color), muted, "the time left");
+});
+test("a step that needs an open MR says not yet before there is one", async page => {
+  for (const mr of [null, {}]) {
+    const snap = structuredClone(SNAP);
+    Object.assign(snap.pucks[1], {mr, step: "mr_open", steps: ["mr_open", "no_conflicts", "ready", "threads", "approved"], step_index: 0});
+    await page.evaluate(s => { ui.page = null; mc.update(s); render() }, snap);
+    await page.click(".cell[data-name='plan-b']");
+    await page.waitForSelector(".rail li");
+    assert.deepEqual((await page.locator(".rail .n").allTextContents()).slice(1), ["not yet", "not yet", "not yet", "not yet"], JSON.stringify(mr));
+  }
+});
+test("a failed pipeline reads Fix CI on the agent card and the list row; open threads are counted one way", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  p.agent.state = "working"; Object.assign(p.mr, {threads: 2, threads_total: 5});
+  await page.evaluate(s => mc.update(s), snap);
+  const card = ".acard[data-name='plan-a'] ", row = "article.lrow[data-name='plan-a'] ";
+  assert.equal(await page.textContent(card + ".astep b"), "Fix CI");
+  assert.equal(await page.getAttribute(card + ".prog", "aria-label"), "Step 1 of 2: Fix CI");
+  await page.focus(card + ".prog");
+  assert.deepEqual([await page.innerText(card + ".stagepop .sph span"), await page.innerText(card + ".stagepop li.cur span:nth-child(2)")], ["Fix CI", "Fix CI"], "the step list says what the card does");
+  assert.match(await page.textContent(card), /2 unresolved/);
+  await page.click(".seg [data-view=list]");
+  assert.equal(await page.textContent(row + ".lcyc div:last-child span"), "Fix CI");
+  assert.match(await page.textContent(row + ".lsig"), /2 unresolved threads/);
+  p.mr.threads = 0; p.mr.pipeline = "running"; snap.ts = 2;
+  await page.evaluate(s => mc.update(s), snap);
+  assert.match(await page.textContent(row + ".lsig"), /No open threads/);
+  assert.notEqual(await page.textContent(row + ".lcyc div:last-child span"), "Fix CI");
+});
+test("agent card: a new failed pipeline reads Fix CI again after the page saw the last one pass", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0], step = () => page.textContent(".acard[data-name='plan-a'] .astep b");
+  p.agent.state = "working"; p.mr.pipeline_url = "https://gitlab.com/o/p/-/pipelines/1";
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal(await step(), "Fix CI");
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(([req, puck]) => mc.page({name: "plan-a", req, facts: {history: [], puck, mr_live: {pipeline: "success"}}}), [req, p]);
+  await page.keyboard.press("Escape");
+  assert.equal(await step(), "CI green");
+  p.mr.pipeline_url = "https://gitlab.com/o/p/-/pipelines/2"; snap.ts = 2;
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal(await step(), "Fix CI");
+});
+test("list: a row reads Fix CI again once the board has the new failure its page saw first", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0], row = "article.lrow[data-name='plan-a']", step = () => page.textContent(row + " .lcyc div:last-child span");
+  p.mr.pipeline_url = "https://gitlab.com/o/p/-/pipelines/1";
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".seg [data-view=list]");
+  assert.equal(await step(), "Fix CI");
+  await page.click(row);
+  const url = "https://gitlab.com/o/p/-/pipelines/2", req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(([req, puck, url]) => mc.page({name: "plan-a", req, facts: {history: [], puck, mr_live: {pipeline: "failed", pipeline_url: url}}}), [req, p, url]);
+  await page.keyboard.press("Escape");
+  assert.notEqual(await step(), "Fix CI", "the board still has the old pipeline");
+  p.mr.pipeline_url = url; snap.ts = 2;
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal(await step(), "Fix CI");
+});
+test("workspace page: an MR you review is headed as one, your own isn't", async page => {
+  for (const [role, want] of [["review", "Merge request you review"], ["author", "Merge request"]]) {
+    const snap = failedSnapshot(); snap.pucks[0].mr.role = role;
+    await page.evaluate(s => { ui.page = null; mc.update(s); render() }, snap);
+    await page.click(".cell[data-name='plan-a']");
+    await page.waitForSelector(".facts");
+    assert.ok((await page.locator("h2.sect").allTextContents()).includes(want), role);
+  }
+});
+test("Tab shows the focus ring on the view switch and the workspace card's tabs, the pressed one too", async page => {
+  const back = ENGINE === "webkit" && process.platform === "darwin" ? "Shift+Alt+Tab" : "Shift+Tab", fwd = back.replace("Shift+", "");
+  const at = () => page.evaluate(() => { const e = document.activeElement, c = getComputedStyle(e), probe = document.createElement("i");
+    probe.style.boxShadow = "var(--ring)"; document.body.append(probe); const ring = getComputedStyle(probe).boxShadow; probe.remove();
+    return {text: e.textContent, on: e.getAttribute("aria-pressed") || e.getAttribute("aria-selected"), ring: c.boxShadow === ring, z: c.zIndex} });
+  await page.focus("#q");
+  await page.keyboard.press(back); assert.deepEqual(await at(), {text: "List", on: "false", ring: true, z: "1"});
+  await page.keyboard.press(back); assert.deepEqual(await at(), {text: "Overview", on: "true", ring: true, z: "1"});
+  await page.hover(".cell[data-name='plan-b']");
+  await page.waitForSelector("#hcard [role=tab]");
+  await page.focus("#hcard [role=tab] >> nth=1");
+  await page.keyboard.press(back); const sel = await at(); assert.deepEqual([sel.text, sel.on, sel.ring], ["Overview", "true", true]);
+  await page.keyboard.press(fwd); const log = await at(); assert.deepEqual([log.text, log.on, log.ring], ["Log", "false", true]);
 });
 test("conflict details show a pending check until live facts confirm a clean head", async page => {
   const snap = failedSnapshot(), p = snap.pucks[0];

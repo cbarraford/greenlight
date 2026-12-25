@@ -1,6 +1,9 @@
 """Cross-layer contract tests between Swift, HTML/JS, and Python backends."""
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from conftest import ROOT
@@ -563,3 +566,18 @@ def test_settings_keychain_accounts_have_readers():
     assert "Spoof" not in p_asked
     p2_asked, p2_read = _keychain_accounts(src + "\n" + probe + '_ = keychain("Orphan.Key")\n')
     assert p2_asked - p2_read == set()
+
+
+def test_every_script_starts_with_pythonsafepath():
+    """PYTHONSAFEPATH=1 in a shell profile leaves a script's own folder off sys.path: each one adds it before its first import from there."""
+    probe = ("import runpy, sys\n"
+             "for f in sys.argv[1:]:\n"
+             "    path, mods = list(sys.path), set(sys.modules)\n"
+             "    try: runpy.run_path(f, run_name='probe')\n"
+             "    except ModuleNotFoundError as e: print(f, e)\n"
+             "    sys.path[:] = path\n"
+             "    for m in set(sys.modules) - mods:\n"
+             "        if (getattr(sys.modules[m], '__file__', '') or '').startswith(sys.argv[1].rpartition('/')[0]): del sys.modules[m]\n")
+    scripts = [str(p) for p in sorted((ROOT / "scripts").glob("*.py")) if "__main__" in p.read_text()]
+    p = subprocess.run([sys.executable, "-c", probe, *scripts], capture_output=True, text=True, env=os.environ | {"PYTHONSAFEPATH": "1"}, timeout=120)
+    assert len(scripts) > 50 and (p.returncode, p.stdout) == (0, ""), p.stdout + p.stderr[-1500:]

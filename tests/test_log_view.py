@@ -35,6 +35,8 @@ def test_price_matches_the_longest_known_prefix():
     assert log_view.price("claude-opus-5-5") == (4.0, 20.0, 0.20)
     assert log_view.price("claude-opus-5") == (5.0, 25.0, 0.50)
     assert log_view.price("claude-fable-5-1") == log_view.price("claude-mythos-5-1") == (10.0, 50.0, 0.25)
+    assert log_view.price("claude-opus-5-6") == (4.0, 20.0, 0.20)
+    assert log_view.price("claude-sonnet-5-6") == (2.0, 10.0, 0.10)
     assert log_view.price("claude-sonnet-4-6") == (3.0, 15.0, 0.30)
     assert log_view.price("gpt-5-codex") is None
     assert log_view.price("") is None
@@ -213,15 +215,15 @@ def test_redact_takes_paths_with_spaces_trailing_slashes_and_bracketed_secrets()
                  "-KEY" * 25000, "--api-key-" * 10000, (BEGIN + "\n") * 3600, "eyJ-" * 25000,
                  BEGIN * 3700 + "-" * 5 + "END ", "password: |\n" + " \n" * 40, " password: |\n" + " \n" * 40 + " next: 1\n",
                  "password:" + " " * 100000, "Authorization:" + " " * 100000 + "\n", "http://" + ")" * 99990):
-        t = time.time(); log_view.redact(slow)
-        assert time.time() - t < 1.5, slow[:20]  # bounded patterns: a pathological 100 KB line, about a second
+        t = time.process_time(); log_view.redact(slow)  # CPU time: a busy machine doesn't count
+        assert time.process_time() - t < 1.5, slow[:20]  # bounded patterns: a pathological 100 KB line, about a second
     for kept in ("DB_PASSWORD=\nAPI_URL=x", "password:\nnext: 1", "$ export TOKEN=\n$ ls"):
         assert log_view.redact(kept)[0].split("\n")[1] == kept.split("\n")[1], kept
     out, _ = log_view.redact("password:\n  - hunter2\n  - swordfish\nnext: 1")
     assert "hunter2" not in out and "swordfish" not in out and out.endswith("next: 1"), out
     for bad in ("/tmp/x " + "A " * 24999 + "A/", "/tmp/x " + "Ab " * 16666 + "Ab'", "/a/b" + " Ab" * 20000):
-        t = time.time(); log_view.redact(bad)
-        assert time.time() - t < 0.5, len(bad)
+        t = time.process_time(); log_view.redact(bad)
+        assert time.process_time() - t < 0.5, len(bad)
     assert log_view.redact("cp /acme/a.txt docs/b.txt")[0] == "cp [path]", "so a relative path after one goes with it: privacy first"
     assert log_view.redact("cat /srv/app/x.py Then I fixed it.")[0] == "cat [path] Then I fixed it.", "a sentence after a path stays"
     assert "def456" not in log_view.redact("API_KEYS=[abc123, def456]")[0]

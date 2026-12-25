@@ -109,7 +109,8 @@ def default_agent():
 
 
 def git(path, *args):
-    p = subprocess.run(bins.argv(["git", "-C", path, *args]), capture_output=True, text=True, timeout=30)
+    # log.showSignature prints a line about each commit's signature into the output read here
+    p = subprocess.run(bins.argv(["git", "-C", path, "-c", "log.showSignature=false", *args]), capture_output=True, text=True, errors="replace", timeout=30)
     return p.stdout.strip() if p.returncode == 0 else ""
 
 

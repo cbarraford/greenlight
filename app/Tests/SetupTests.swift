@@ -411,7 +411,7 @@ private func checkProtocolGate(dir: String, check: (String, Bool) -> Void) {
         !s.contains("\\") && !s.contains("!") && !s.contains("\n") && s.filter { $0 == "'" }.count == 4
     }
     check("ssh: remote wrap carries only plain single-quoted ASCII (safe for fish, nu, xonsh, csh/tcsh) even with protocolGate and tricky chars",
-          shellSafe(gated) && shellSafe(odd) && remoteShUnwrap(odd) == tricky)
+          shellSafe(gated) && shellSafe(odd) && remoteShUnwrap(odd) == "echo \(replyMark); " + tricky)
     // Exercise both the tricky multiline/quote/bang/stdin payload and a real protocolGate command through tcsh (and fish when installed)
     appProtocol = 1
     let gateCmd = "python3 \(shellPath(dir))/scripts/dash.py x"
@@ -424,7 +424,7 @@ private func checkProtocolGate(dir: String, check: (String, Bool) -> Void) {
         let oddRes = Subprocess.runBounded(exe: exe, args: flags + ["-c", odd], stdin: "stdin-ok", timeout: 10)
         let gateRes = Subprocess.runBounded(exe: exe, args: flags + ["-c", gateRun], timeout: 10)
         check("ssh: \(label) login shell runs tricky multiline sh commands and protocolGate intact",
-              oddRes.exitCode == 0 && oddRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "it's|a\\\\b !foo|stdin-ok"
+              oddRes.exitCode == 0 && oddRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "\(replyMark)\nit's|a\\\\b !foo|stdin-ok"
               && gateRes.exitCode == misfit)
     }
 }

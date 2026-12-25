@@ -987,8 +987,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.importProbe = nil
             let found = (j["sources"] as? [String: Bool]) ?? [:]
             guard j["native"] as? Bool == true else { return }  // Orca's own users: nothing to import into yet
+            let offer = (j["repos"] as? Int ?? 0) == 0 && RulesStore.importSources.contains(where: { found[$0.0] == true })
+            if offer && self.greenlight.settingsOpen { return }  // never over the pane you're in: it asks again next launch
             ud.set(true, forKey: "importOffered")
-            guard (j["repos"] as? Int ?? 0) == 0, RulesStore.importSources.contains(where: { found[$0.0] == true }) else { return }
+            guard offer else { return }
             self.greenlight.settingsTab = "Import"; self.appSettings()
         }
     }
@@ -2385,11 +2387,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     static let freshMark = "\\033]6973;greenlight-fresh\\007"
     /// Runs `arg` (which reads $1, the text that follows) in the user's login shell, then leaves them in it. fish has no $1 and
     /// tcsh no `trap : INT`: sh runs it there (as term_bridge._run_shell_cmd).
+    /// DISABLE_AUTO_UPDATE: as ade_basement._spawn, and not for the shell you get after the run
     static func goCmd(_ arg: String, env: String = "") -> String {
-        let sh = #""${SHELL:-/bin/sh}""#, body = "trap : INT; eval \"\(arg)\"; exec \(sh) -l"
+        let sh = #""${SHELL:-/bin/sh}""#, body = "trap : INT; eval \"\(arg)\"; exec env -u DISABLE_AUTO_UPDATE \(sh) -l"
         let odd = (nonPosixShells + [#""""#]).joined(separator: "|")
         let prefix = env.isEmpty ? "exec " : "exec env \(env) "
-        return "\(prefix)/bin/sh -c " + shellQuote("case \"${SHELL##*/}\" in \(odd)) \(body);; *) exec \(sh) -lic \(shellQuote(body)) greenlight \"$1\";; esac") + " greenlight "
+        return "\(prefix)/bin/sh -c " + shellQuote("case \"${SHELL##*/}\" in \(odd)) \(body);; *) exec env DISABLE_AUTO_UPDATE=true \(sh) -lic \(shellQuote(body)) greenlight \"$1\";; esac") + " greenlight "
     }
     func paneCmd(session: String, cwd: String, on host: String, run: String = "", from: String = "", hooksHost: String? = nil) -> String {
         let envArgs = "GREENLIGHT_SESSION=\(shellQuote(session)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName))"

@@ -306,13 +306,18 @@ func remoteShUnwrap(_ wrapped: String) -> String? {
 }
 #endif
 
+/// Printed right before a command's own output: whatever a login profile or a host's .bashrc printed comes before it ("Agent pid 123",
+/// a welcome), and is no part of the answer.
+let replyMark = "greenlight-reply-starts"
+
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
+    let marked = "echo \(replyMark); " + remote
     if host.isEmpty || host == "local" {
-        if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
+        if uitest || selftest { return ("/bin/sh", ["-c", marked]) }
         if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
-        return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + remote])
+        return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + marked])
     }
-    let remote = remoteShWrap(protocolGate(remote, on: host) + remote)
+    let remote = remoteShWrap(protocolGate(remote, on: host) + marked)
     if let muxSocket {
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }

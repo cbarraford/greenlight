@@ -798,7 +798,7 @@ def card_diff(text, pucks, one):
     base = (one.get("mr") or {}).get("target_branch") or "main"
     try:
         out = subprocess.run(["git", "-C", one["path"], "-c", "core.quotePath=off", "diff", "--numstat", "--merge-base", f"origin/{base}"],
-                             capture_output=True, text=True, timeout=0.5).stdout
+                             capture_output=True, text=True, errors="replace", timeout=0.5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     files: list[dict[str, Any]] = []

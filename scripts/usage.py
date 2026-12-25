@@ -49,6 +49,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeGuard
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import config_store as _config_store
 from _gl import harnesses_gen as _harnesses_gen
 from _gl import paths as _paths

@@ -1018,7 +1018,8 @@ def score_outbound(state, comments, *, kind="review", diff="", goal=""):
 def git(path, *args, timeout=60):
     try:
         # Capture raw bytes and decode without universal newlines so CR (\r) is never converted to LF (\n).
-        p = subprocess.run(["git", "--no-replace-objects", "-C", str(path), *args], capture_output=True, timeout=timeout)
+        p = subprocess.run(["git", "--no-replace-objects", "-C", str(path), "-c", "log.showSignature=false", *args],
+                           capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
@@ -1191,7 +1192,7 @@ def baseline_fixes(path, target, sha):
     out: set[str] = set()
     for ln in (log or "").splitlines():
         h, _, why = ln.partition("\t")
-        files = (git(path, "diff-tree", "--no-commit-id", "--name-only", "-r", h) or "").split() if why.strip() else []
+        files = (git(path, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", h) or "").splitlines() if why.strip() else []
         if files and all(f.startswith("tests/") for f in files):
             out.update(files)
     return sorted(out)
@@ -1312,11 +1313,15 @@ def default_target(path):
     return None
 
 
+# every reader of a patch looks for a/ and b/, which diff.noprefix, diff.mnemonicPrefix and diff.srcPrefix change
+PLAIN_PREFIX = ("--src-prefix=a/", "--dst-prefix=b/")
+
+
 def branch_diff(path, target=None, sha="HEAD"):
     """The branch's own changes: base...sha (merge-base diff), as plain text whatever the worktree's config says: no external diff
     driver or textconv, and a file marked binary (`-diff`) shown anyway. None when there's no base or git fails."""
     base = base_ref(path, target)
-    return base and git(path, "-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
+    return base and git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
 
 
 def branch_messages(path, target=None, sha="HEAD"):
@@ -1360,7 +1365,7 @@ def branch_history(path, target=None, sha="HEAD"):
         parent = history_parent(path, commit, base)
         if not parent:
             return None
-        diff = git(path, "-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color",
+        diff = git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color",
                    parent.strip(), commit)
         if diff is None:
             return None

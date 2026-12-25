@@ -132,6 +132,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .seg button:hover:not(:disabled){color:var(--text)}
 .seg button:disabled{color:var(--ds-fg-faint);cursor:default}
 .seg button[aria-pressed=true],.seg button[aria-checked=true]{background:light-dark(var(--sheet),var(--ds-element-active));color:var(--text);box-shadow:var(--shadow-sm)}
+.seg button:focus-visible{position:relative;z-index:1;box-shadow:var(--ring)}  /* over its neighbour, and after the pressed one's shadow: both hid it */
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
@@ -179,7 +180,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 .ubar i{position:absolute;inset:0 auto 0 0;border-radius:inherit;background:var(--ds-fg-muted)}
 .ubar[data-tone="near"] i{background:var(--ds-status-needs-solid)} .ubar[data-tone="full"] i{background:var(--ds-status-crashed-solid)}
 .ubar[data-tone="near"]~.upct{color:var(--ds-status-needs-fg)} .ubar[data-tone="full"]~.upct{color:var(--ds-status-crashed-fg)}
-.um .uleft{color:var(--ds-fg-faint)}
+.um .uleft{color:var(--ds-fg-muted)}
 .tight .um .uleft,.tighter .um .ubar{display:none}
 .umpop{box-sizing:border-box;position:fixed;z-index:9;width:320px;max-width:calc(100vw - var(--ds-space-16));max-height:calc(100vh - 64px);overflow:auto;display:flex;flex-direction:column;gap:var(--ds-space-12);padding:var(--ds-space-12);
   border-radius:var(--ds-radius-lg);background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-2);font:var(--ds-type-body);letter-spacing:var(--ds-type-body-track);
@@ -959,6 +960,7 @@ body.parkhot #park .dslot.target .sock polygon{fill:var(--fill-hover)}
 #hcard .hctabs{display:flex;align-items:center;gap:var(--sp-1);padding:var(--sp-1);border-radius:var(--r-1);background:var(--fill)}
 #hcard .hctabs [role="tab"]{border:0;background:transparent;color:var(--text2);font:inherit;font-size:var(--fs-2);font-weight:500;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-0);cursor:pointer}
 #hcard .hctabs [role="tab"][aria-selected="true"]{background:var(--card);color:var(--text);box-shadow:var(--shadow-sm)}
+#hcard .hctabs [role="tab"]:focus-visible{box-shadow:var(--ring)}
 #hcard .hctabs .sttog{margin-left:auto;display:inline-flex;align-items:center;gap:var(--sp-1);border:0;border-radius:var(--r-0);background:transparent;color:var(--text2);font:inherit;font-size:var(--fs-1);font-weight:500;padding:var(--sp-1) var(--sp-2);cursor:pointer}
 #hcard .hctabs .sttog:hover{background:var(--fill-hover);color:var(--text)}
 #hcard .hctabs .sttog.on{background:var(--accent-subtle);color:var(--accent-fg)}
@@ -1001,8 +1003,8 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 @keyframes spin{to{transform:rotate(360deg)}}
 svg[data-icon="working"]{animation:spin .9s linear infinite}
 body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,body.paused *::before,body.paused *::after{animation-play-state:paused !important}
-.rescan{display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;padding:0 var(--sp-1);border-radius:var(--r-0);opacity:.8}
-.rescan:hover{opacity:1;background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
+.rescan{display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;min-height:16px;padding:0 var(--sp-1);border-radius:var(--r-0)}
+.rescan:hover{background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
 
 /* shelf: waiting on others and done, neutral chips under the board */
 .shelf{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px var(--sp-3);padding:var(--sp-1) calc(16px + var(--orb-w, 0px)) var(--sp-3) var(--sp-4)}
@@ -1956,6 +1958,7 @@ const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conf
   ready: "Ready for review", threads: "Threads resolved", approved: "Approved", merge: "Merged", review: "Your review"};
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
 const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
+const needYou = n => n === 1 ? "needs you" : "need you";
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // lifecycle-shared:end
 // footer-fit:start
@@ -2815,7 +2818,7 @@ const CIWORD = {success:["passed", "--green"], failed:["failed", "--red"], runni
 const cssId = name => String(name).replace(/[^A-Za-z0-9-]/g, c => `_${c.charCodeAt(0).toString(16)}_`);  // one-to-one: "v1.2" and "v1_2" stay apart
 function stageList(p, steps, i, n){  // every step by name: done ones ticked, the current one marked "Now", the one after it "Next"
   const cur = i < n && p.state !== "done" ? steps[i] : null;
-  const name = k => STEP_GOALS[k] || STEP_NAMES[k] || String(k).replace(/_/g, " ").replace(/^./, x => x.toUpperCase());  // a lifecycle's own step: "pre_merge" reads "Pre merge"
+  const name = k => k === cur && k === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[k] || STEP_NAMES[k] || String(k).replace(/_/g, " ").replace(/^./, x => x.toUpperCase());  // a lifecycle's own step: "pre_merge" reads "Pre merge"
   return h("div", {class:"stagepop", id: `sp-${cssId(p.name)}`, role:"tooltip"},
     h("div", {class:"sph"}, h("b", {}, cur ? `Step ${i + 1} of ${n}` : `All ${n} steps done`), cur ? h("span", {}, name(cur)) : null),
     h("ol", {}, steps.map((k, j) => { const st = !cur || j < i ? "done" : j === i ? "cur" : "todo";
@@ -2942,7 +2945,7 @@ function agentCardSig(p){
     p.state, p.step || "", p.step_index ?? "", arr(p.steps), p.step_meta || null, p.why || "", p.action || "",
     asking(p), trustAsking(p), agentAsk(p), !!ui.fullAsk[p.name], askLabel(p),
     a.type || "", a.state || "", a.task || "", a.tool || "", a.input || "", a.last || "", agentSince(p),
-    mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "",
+    mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "", showFixCI(p),
     !!mr.conflicts, mr.threads || 0, mr.threads_total || 0, mr.approvals || 0, mr.approvals_required || 0,
     st, s ? [s.id, s.cmd] : null, c ? [c.live || "", c.busy || "", c.s?.cmd || ""] : null,
     copied ? ui.copiedSid.kind : "",
@@ -2956,12 +2959,12 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   const q = agentAsk(p).replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
   const ci = CIWORD[mr.pipeline], cig = CI_GLYPH[mr.pipeline];
   const curKey = steps.length && i < n && p.state !== "done" ? steps[i] : null;
-  const curName = curKey ? (STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
+  const curName = curKey ? (curKey === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
   const sig = (ic, text, cls) => h("span", {class:"asig" + (cls ? " " + cls : "")}, icon(ic, 12, ""), text);
   const metaItems = [
     ci && cig ? sig(cig[0], `CI ${ci[0]}`, cig[1]) : null,
     mr.conflicts ? sig("conflict", "Conflicts", "bad") : null,
-    mr.threads_total ? sig("threads", `${mr.threads || 0}/${mr.threads_total} threads`, mr.threads ? "hi" : "") : null,
+    mr.threads ? sig("threads", `${mr.threads} unresolved`, "hi") : null,
     mr.approvals_required ? sig("review", `${mr.approvals || 0}/${mr.approvals_required} approved`, "") : null,
   ].filter(Boolean);
   const sessEl = sessionControls(p, "ac"), br = branchOf(p);
@@ -2977,7 +2980,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working"),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
-    steps.length ? h("div", {class:"prog" + (ui.stage && ui.stage.name === p.name ? " steady" + (ui.stage.up ? " up" : "") + (ui.stage.hush ? " hush" : "") : ""), id: `pg-${cssId(p.name)}`, tabindex:"0", "aria-label": `Step ${Math.min(i + 1, n)} of ${n}: ${STEP_NAMES[steps[i]] || steps[i] || "done"}`, "aria-describedby": `sp-${cssId(p.name)}`,
+    steps.length ? h("div", {class:"prog" + (ui.stage && ui.stage.name === p.name ? " steady" + (ui.stage.up ? " up" : "") + (ui.stage.hush ? " hush" : "") : ""), id: `pg-${cssId(p.name)}`, tabindex:"0", "aria-label": `Step ${Math.min(i + 1, n)} of ${n}: ${curName || "done"}`, "aria-describedby": `sp-${cssId(p.name)}`,
         onmouseenter: e => placeStages(e, p.name), onfocus: e => placeStages(e, p.name), onmouseleave: unStages, onblur: unStages,
         onkeydown: e => { if (e.key === "Escape" && !e.currentTarget.classList.contains("hush")) { e.stopPropagation(); e.currentTarget.classList.add("hush"); if (ui.stage) ui.stage.hush = true } }},  // Esc puts the list away; Esc again backs out as usual
       h("div", {class:"segs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {}, h("i", {class: k === i ? "cur" : null, style:`width:${k < i ? 100 : k === i ? 50 : 0}%`})))),
@@ -3658,7 +3661,7 @@ function gotBug(x){  // the app's answer: {op, auto?, mode, host, …diag.py bug
   }
   footer();
 }
-const FOOT_SHORT = {needs:"need you", raised:"your move", quiet:"waiting"};
+const FOOT_SHORT = {raised:"your move", quiet:"waiting"};
 const halves = s => s.halves || [s];  // each host's own ts, scanned and scan_started (the app's merge of the server's and the Mac's); one host: the snapshot
 const oldest = (hs, k) => hs.reduce((a, x) => !a || (x[k] || 0) < (a[k] || 0) ? x : a, null);
 function footer(){
@@ -3669,7 +3672,7 @@ function footer(){
   const age = old && old.ts ? Math.round((Date.now() / 1000 - old.ts)) : NaN;
   const live = !!(ui.snap && age < 45), from = two ? ` from ${old.label}` : "";
   const stale = !!(ui.view === "fullsend" && !ui.page && !ui.rescan && (ui.snap?.scan_error || ui.rescanErr));
-  const liveText = live && stale ? "stale" : !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time";
+  const liveText = live && stale ? "stale" : !ui.snap ? (CONN.failed ? (CONN.why ? "Couldn’t load" : "Update timed out") : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time";
   const failAt = !ui.snap && CONN.failed ? "Last attempt at " + new Date(CONN.last).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}) : "";
   const todo = ui.snap ? ui.snap.pucks.filter(p => !p.built && p.state !== "done").length : 0, nb = ui.builds ? ui.builds.building.length : 0;
   const buildsTitle = ui.builds ? ui.builds.building.join("\n") : "", buildsPar = !(ui.builds && !ui.builds.parallel);
@@ -3733,7 +3736,7 @@ function footer(){
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
   kids.push(bugButton());
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
-    h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + stateWord(k)), h("span", {class:"sh"}, " " + (FOOT_SHORT[k] || stateWord(k))))));
+    h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + (k === "needs" ? needYou(fn[k]) : stateWord(k))), h("span", {class:"sh"}, " " + (k === "needs" ? needYou(fn[k]) : FOOT_SHORT[k] || stateWord(k))))));
   if (um) kids.push(um);
   const onBug = document.activeElement === bugBtn() && !!bugBtn(), had = f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
@@ -4096,7 +4099,7 @@ function fillListRow(row){
       (w => w ? h("div", {class:"lwhy", title: w, style: mine ? `color:${c("--text")}` : null}, w) : null)(p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p))),  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
     h("div", {class:"lcyc"},
       steps.length ? h("div", {class:"lsegs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {style: k < i ? `background:${c("--green")}` : k === i ? `background:${col}` : null}))) : null,
-      h("div", {}, h("span", {}, STEP_NAMES[p.step] || p.step || ""), steps.length ? h("span", {class:"muted"}, `Step ${Math.min(i + 1, n)} of ${n}`) : null)),
+      h("div", {}, h("span", {}, showFixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || p.step || ""), steps.length ? h("span", {class:"muted"}, `Step ${Math.min(i + 1, n)} of ${n}`) : null)),
     listSignals(p),
     listAgent(p),
     h("span", {class:"lage", style: mine ? `color:${ink("--orange")}` : null}, ago(p.agent.idle_h)));
@@ -4147,7 +4150,7 @@ function listRowSig(p){
   return JSON.stringify([p.name, p._runHost, p.project, p.state, faceOf(p), p.step, p.steps?.length, stepsOf(p),
     sayOf(p), p.why, inDock(p), asking(p), trustAsking(p), agentSince(p), ago(a.idle_h),
     a.state, a.type, a.tool, a.input, a.state === "waiting" && agentAsk(p),
-    mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, pipelineOf(p), mr.conflicts,
+    mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, pipelineOf(p), showFixCI(p), mr.conflicts,
     mr.threads, mr.approvals, mr.approvals_required]);
 }
 function listSummary(all, by, count){
@@ -5833,6 +5836,7 @@ function stepNote(k, i, cur, p, ml){
   const appr = ml.approved_by ? ml.approved_by.length : mr.approvals || 0, need = Math.max(mr.approvals_required || 0, appr);
   if (k === "ci_green" && p.state !== "done" && ciSay(ml, mr)[1]) return ciShort(ml, mr);  // CI tells one story: rail, facts and hover
   if (p.state === "done" || i < cur) return [k === "milestone" && ml.milestone || "done", "ok"];
+  if (!Object.keys(mr).length && ["no_conflicts", "ready", "threads", "approved"].includes(k)) return ["not yet", null];  // nothing to be clean, ready or approved yet
   switch (k) {
     case "ci_green": return ciSay(ml, mr).slice(0, 2);
     case "no_conflicts": return conflicts === null ? ["checking", "run"] : conflicts ? ["has conflicts", "warn"] : ["clean", null];
@@ -5965,7 +5969,7 @@ function mrFacts(p, ml){
   const mr = p.mr || {};
   if (!mr.iid) return h("section", {class:"panel"}, h("h2", {}, "Workspace"), h("dl", {class:"facts"},
     h("dt", {}, "Branch"), h("dd", {class:"mono"}, p.branch || p.name), h("dt", {}, "Project"), h("dd", {}, p.project || "none"),
-    p.host ? [h("dt", {}, "Host"), h("dd", {}, hostFact(p))] : null, h("dt", {}, "Goal"), h("dd", {}, pageGoal(p) || "No goal in the Orca comment.")));
+    p.host ? [h("dt", {}, "Host"), h("dd", {}, hostFact(p))] : null, h("dt", {}, "Goal"), h("dd", {}, pageGoal(p) || "No goal set.")));
   const [ci, tn, ic] = ciSay(ml, mr), run = ciRun(p), glyph = tn === "run" ? run.glyph : ic, cis = h("span", {class:"fv", style: tn ? `color:${ink({ok:"--green", run:run.tone, bad:"--red"}[tn])}` : null},
     icon(glyph, 14), (tn === "run" ? "running" : tn === "bad" ? "failed" : tn === "ok" ? "passed" : "") + (tn && arr(ml.jobs).length ? " · " : "") + (arr(ml.jobs).length || !tn ? ci : ""));
   const appr = ml.approved_by || [], need = Math.max(mr.approvals_required || 0, appr.length), un = ml.unresolved != null ? ml.unresolved : mr.threads || 0;
@@ -5981,7 +5985,7 @@ function mrFacts(p, ml){
   const v = (ui.page && ui.page.resp && ui.page.resp.facts && ui.page.resp.facts.verify) || mr.verify;  // the page's live receipt, else the scan's
   if (v) rows.push(["Verification", verifyFact(v)]);
   if (ml.error) rows.push([forgeName(mr), h("span", {style:`color:${c("--red")}`}, short(ml.error, 120))]);
-  return h("section", {class:"panel"}, h("h2", {class:"sect"}, mr.role === "reviewer" ? "Merge request you review" : "Merge request"),
+  return h("section", {class:"panel"}, h("h2", {class:"sect"}, mr.role === "review" ? "Merge request you review" : "Merge request"),
     h("dl", {class:"facts"}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])));
 }
 function activity(r){
@@ -8158,7 +8162,7 @@ function activityLogEl(p, o = {}){  // o.rich: the Full send log (o.items, newes
   if (o.rich) return items.length ? h("ol", {id: o.id || null, class: "fsfeed", role: "log", "aria-label": o.label || "Activity log"}, items.map(e => fsEntry(e, o.pins && (e._es || [e]).map(x => o.pins.get(x)).find(Boolean))))
     : h("p", {id: o.id || null, class: "fsnone"}, o.empty || "Nothing yet");
   if (!items.length) return h("div", {class: "he"}, h("b", {}, "No activity yet"), h("span", {class: "hm"}, "Stage transitions, orchestrator actions, diff re-reviews and drift pauses appear here."));
-  return h("ol", {class: "hclog", role: "log", "aria-label": "MR activity log"}, items.map(e => {
+  return h("ol", {class: "hclog", role: "log", "aria-label": "Activity log"}, items.map(e => {
     const when = e.ts ? ago(Math.max(0, Date.now() / 1000 - e.ts) / 3600) : "";
     return h("li", {class: e.ok === false ? "err" : null},
       h("i", {class: "hldot", "aria-hidden": "true"}),
@@ -8978,7 +8982,7 @@ const NOTE_MS = 5000;  // DESIGN.md §10.14: a toast with only its × lasts 5s, 
    Only the selected item opens; the rest stay one line. j/k or ↑/↓ step, 1–9 pick, R replies, Enter sends or confirms, S skips
    (to the end, this session), Z snoozes (an hour, kept in localStorage), B goes down to the workspace's Basement, Esc closes.
    Irreversible picks (Merge, a Bash or destructive Chief call) arm first: a second press within 5s runs them. */
-const DQ_TIERS = [["ask", "Questions and approvals"], ["agent", "Agents waiting"], ["drift", "Steward paused"], ["land", "Ready to merge or sign off"], ["info", "For your information"]];
+const DQ_TIERS = [["ask", "Questions and approvals"], ["agent", "Agents waiting"], ["drift", "Steward paused"], ["land", "Your move"], ["info", "For your information"]];
 const DQ_ROUND_TIERS = [["merge", "Blocks a merge"], ["agent", "Blocks an agent"], ["other", "Decisions"], ["info", "For your information"]];
 const DQ_MERGE_KINDS = new Set(["merge-held", "signoff", "audit-blocked", "review-verdict", "merge", "ready"]);
 const DQ_AGENT_KINDS = new Set(["agent-waiting", "agent-stuck", "agent-stalled", "trust-prompt", "trust"]);
@@ -9665,7 +9669,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
       CONN.why = why;
       if (CONN.failed) {
         const activeId = document.activeElement && document.activeElement.closest("#main") ? document.activeElement.id : "";
-        renderMain();
+        renderMain(); footer();
         if (activeId) document.getElementById(activeId)?.focus();
       }
     }

@@ -33,6 +33,7 @@ SBIN = os.pathsep.join(("/usr/sbin", "/usr/local/sbin", "/opt/homebrew/sbin", "/
 SHELL_SRC = """#!/bin/sh
 cmd=${SSH_ORIGINAL_COMMAND:-true}
 cd %(home)s || exit 1  # sshd starts in the account's real home
+cat .startup-prints 2>/dev/null  # what a .bashrc that prints does to every command
 ps -o pgid= -p $$ >> %(root)s/groups  # what close() ends: a command outlives its dropped connection
 if [ -e %(root)s/lose-reply ]; then  # the command runs, then the connection goes before its reply does
   rm -f %(root)s/lose-reply

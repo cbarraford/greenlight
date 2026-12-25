@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import state_io, tmux_screen
 import external
 import harness
@@ -1657,7 +1658,8 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     # set -m: a plain zsh execs the agent in its own place, so nobody gives the terminal back when it quits and the shell
     # after it dies, taking the tab and the agent's last words (why it couldn't start) with it. Only ever under /bin/sh: a
     # `zsh -c` with set -m never gives its child the terminal, so the child's -i stops it (state T) before the agent runs
-    shell_cmd = (f"set -m; env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
+    # DISABLE_AUTO_UPDATE: with an update due, oh-my-zsh asks "Would you like to update? [Y/n]" before the agent can start
+    shell_cmd = (f"set -m; DISABLE_AUTO_UPDATE=true env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
                  f"{clear_launch}; exec env -u GREENLIGHT_RUN {tail_shell} -l")
     spawn_cmd = ["/bin/sh", "-c", shell_cmd]
     env_flags: list[str] = []
@@ -2336,11 +2338,11 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
             raise
     else:
         harness.mark_own_worktree(path)
-    with contextlib.suppress(Exception):
-        import ios
+        with contextlib.suppress(Exception):  # never in others' code: xcodegen and tuist run commands the checkout names
+            import ios
 
-        if ios.is_ios_project(path):
-            ios.bootstrap_worktree(path)
+            if ios.is_ios_project(path):
+                ios.bootstrap_worktree(path)
     ade_common.set_goal(path, comment)  # none too: a deleted workspace's goal may still be stored under this path
     out: dict = {"worktree": {"id": path, "path": path}}
     ran, err = trust.repo_hook("setup", path, main) if hooks else (False, None)

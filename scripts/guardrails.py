@@ -313,7 +313,7 @@ def fingerprint(r, term):
         head = ade_common.git(path, "rev-parse", "HEAD")
         if not head:
             return None
-        diff = ade_common.git(path, "status", "--porcelain") + "\n" + ade_common.git(path, "diff", "HEAD")
+        diff = ade_common.git(path, "status", "--porcelain", "--untracked-files=normal") + "\n" + ade_common.git(path, "diff", "HEAD")
         tail = greenlight.orca("terminal", "read", "--terminal", term["handle"], "--limit", "60")["terminal"].get("tail", "")
     except Exception:  # noqa: BLE001 - an unreadable git tree or pane is no evidence of a stall
         return None
