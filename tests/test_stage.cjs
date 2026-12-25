@@ -1,7 +1,7 @@
 // Headless checks for stage.html, voice mode's card: each kind renders as text only, and Chief's own HTML can't run script.
 //   NODE_PATH=…/node_modules node tests/test_stage.cjs
 const assert = require("assert");
-const { launchBrowser, ENGINE } = require("./js_harness.cjs");
+const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.cjs");
 (async () => {
   const b = await launchBrowser(); const p = await b.newPage();
   await p.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
@@ -947,6 +947,182 @@ const { launchBrowser, ENGINE } = require("./js_harness.cjs");
       assert.equal(hf2, hf1, "preview freezes on hashchange to &still=1");
     }
     await pv.close();
+  }
+  // a card enters once, and moving in never overflows the stage: with always-on scrollbars that flashed one and moved the
+  // card's links under a click. Measured at each entrance's first frame, where it's furthest out
+  {
+    const q = await b.newPage({ viewport: { width: 391, height: 600 } });
+    await q.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
+    // finish the boot Listening card's entrance before wiring the recorder so a slow boot frame can't race the first check
+    await q.evaluate(() => { document.getElementById("s").getAnimations().forEach(x => x.finish());
+      for (const d of ["fast", "base"]) document.documentElement.style.setProperty("--ds-duration-" + d, "20s");
+      window.holdEntries = false;
+      document.addEventListener("animationstart", e => { if (e.target.id !== "s") return;
+        const a = e.target.getAnimations().find(x => x.animationName === e.animationName), d = document.scrollingElement;
+        if (a) a.currentTime = 0;
+        window.entries.push([e.animationName, d.scrollWidth - d.clientWidth, d.scrollHeight - d.clientHeight, getComputedStyle(document.body).overflowX]);
+        if (!window.holdEntries && a) a.finish(); }, true); });
+    const card = t => () => q.evaluate(title => stage.spec({ title, kind: "list", items: [{ label: "a" }] }), t);
+    const enters = async (what, want, run, wantOx = "visible") => {
+      await q.evaluate(() => { window.entries = []; });
+      await run();
+      await q.waitForFunction(() => window.entries.length);
+      await q.waitForTimeout(250);  // past a second entrance, if there were one
+      assert.deepEqual(await q.evaluate(() => window.entries), [[want, 0, 0, wantOx]], what);
+    };
+    await enters("a card", "fade", card("one"));
+    await enters("a card over a card", "fade", card("two"));
+    await enters("one-shot text over a card", "fade", () => q.evaluate(() => stage.text({ md: "One shot." })));
+    await enters("back via #hist button", "slideBack", () => q.click("#hist [data-go=back]"));
+    await enters("forward via #hist button", "slideFwd", () => q.click("#hist [data-go=forward]"), "clip");
+    assert.equal(await q.$eval("body", e => getComputedStyle(e).overflowX), "visible", "sideways clip clears once slide-fwd ends");
+    await enters("a stream, drawn cold", "in", () => q.evaluate(() => stage.text({ md: "Hello there.", live: true })));
+    await q.evaluate(() => { window.entries = []; stage.text({ md: "Hello there. Done." }); });
+    await q.waitForTimeout(300);
+    assert.deepEqual(await q.evaluate(() => window.entries), [], "a cold stream's end doesn't bring its card in again");
+    // emerging stream: child .fresh animationend never cuts the card's fade short (e.target === el), and ending mid-emerge enters once
+    await q.evaluate(() => { stage.hold("Working"); });
+    await q.waitForFunction(() => document.body.dataset.fx === "think");
+    await q.waitForTimeout(250);
+    await q.evaluate(() => { window.entries = []; window.holdEntries = true; stage.text({ md: "First line", live: true }); });
+    await q.waitForFunction(() => window.entries.length === 1);
+    await q.evaluate(() => { stage.text({ md: "First line\n\nSecond line", live: true }); });
+    const childEnded = await q.evaluate(() => new Promise(resolve => {
+      const s = document.getElementById("s"), f = s.querySelector(".fresh"), anims = f.getAnimations();
+      if (!anims.length) return resolve(false);
+      s.addEventListener("animationend", function onEnd(e) { if (e.target === f) { s.removeEventListener("animationend", onEnd); resolve(true); } });
+      anims.forEach(x => x.finish());
+    }));
+    assert.equal(childEnded, true, "child .fresh animationend bubbled to #s");
+    assert.equal(await q.evaluate(() => document.getElementById("s").dataset.anim), "emerge", "child .fresh animationend leaves card emerge running");
+    await q.evaluate(() => { stage.text({ md: "First line\n\nSecond line done." }); });  // stream ends while emerge is still running
+    await q.evaluate(() => { window.holdEntries = false; document.getElementById("s").getAnimations().forEach(x => x.finish()); });
+    await q.waitForTimeout(250);
+    assert.deepEqual(await q.evaluate(() => window.entries), [["fade", 0, 0, "visible"]], "a stream ending mid-emerge enters once");
+    // emerging stream whose fade completes (data-anim=done) before the stream ends never replays the rise
+    await q.evaluate(() => { stage.hold("Working again"); });
+    await q.waitForFunction(() => document.body.dataset.fx === "think");
+    await q.waitForTimeout(250);
+    await enters("emerging stream", "fade", () => q.evaluate(() => stage.text({ md: "Still streaming", live: true })));
+    assert.equal(await q.evaluate(() => document.getElementById("s").dataset.anim), "done");
+    await q.evaluate(() => { window.entries = []; stage.text({ md: "Finished after emerge." }); });
+    await q.waitForTimeout(250);
+    assert.deepEqual(await q.evaluate(() => window.entries), [], "a stream ending after emerge doesn't bring its card in again");
+    await q.evaluate(() => stage.status(""));
+    // frame and status cards sized by window height with zero overflow in default and phosphor looks
+    await enters("frame card", "fade", () => q.evaluate(() => stage.html("<p>embedded</p>")));
+    assert.ok(await q.evaluate(() => Math.abs(document.getElementById("s").getBoundingClientRect().height - innerHeight) <= 1
+      && Math.abs(document.querySelector("#s iframe").getBoundingClientRect().height - innerHeight) <= 1), "frame card and iframe fill window height");
+    await q.evaluate(() => { stage.status("Running checks"); document.getElementById("status").getAnimations().forEach(x => x.finish()); });
+    for (const look of [null, "phosphor"]) {
+      await q.evaluate(l => { if (l) document.documentElement.dataset.look = l; else delete document.documentElement.dataset.look; }, look);
+      assert.ok(await q.evaluate(() => {
+        const s = document.getElementById("s"), ifr = s.querySelector("iframe"), st = document.getElementById("status"), d = document.scrollingElement;
+        return s.getBoundingClientRect().bottom <= st.getBoundingClientRect().top + 1
+          && ifr.getBoundingClientRect().bottom <= st.getBoundingClientRect().top + 1
+          && ifr.getBoundingClientRect().height > 400
+          && d.scrollHeight === d.clientHeight;
+      }), `frame card and iframe fit above settled strip (${look || "default"})`);
+    }
+    // overflowing options on a frame card in a short window remain reachable by scrolling, both without and with status
+    await q.evaluate(() => { delete document.documentElement.dataset.look; stage.status(""); });
+    await q.setViewportSize({ width: 320, height: 140 });
+    await q.evaluate(() => { stage.html("<p>embedded</p>"); stage.options(Array.from({ length: 6 }, (_, i) => `Option ${i} with a longer label to wrap`)); });
+    await q.evaluate(() => document.getElementById("s").getAnimations({ subtree: true }).forEach(x => x.finish()));
+    for (const st of ["", "Running checks"]) {
+      await q.evaluate(s => { stage.status(s); if (s) document.getElementById("status").getAnimations().forEach(x => x.finish()); scrollTo(0, 99999); }, st);
+      assert.ok(await q.evaluate(hasSt => {
+        const last = [...document.querySelectorAll(".options a.option")].at(-1);
+        const r = last.getBoundingClientRect();
+        const limit = hasSt ? document.getElementById("status").getBoundingClientRect().top + 1 : innerHeight + 1;
+        return scrollY > 0 && r.bottom <= limit && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest("a") === last;
+      }, !!st), `frame options scroll into view (${st ? "with status" : "without status"})`);
+    }
+    await q.evaluate(() => stage.status(""));
+    await q.setViewportSize({ width: 391, height: 600 });
+    // held pointer press across board entrance: link stays under the pointer from frame 0 through settling
+    await q.evaluate(() => {
+      stage.targets({ "!12": 3 });
+      stage.wait("Listening", "");
+      window.clicked = [];
+      document.addEventListener("click", e => { const a = e.target.closest("a"); if (a) { e.preventDefault(); window.clicked.push(a.getAttribute("href")); } }, true);
+      window.entries = []; window.holdEntries = true;
+      stage.spec({ kind: "board", title: "", sections: [{ label: "Needs you", tone: "needs",
+        rows: [{ ref: "!12", title: "auth fix", age: "3h", why: "CI failed" }] }] });
+    });
+    await q.waitForFunction(() => window.entries.length === 1);
+    const linkSel = "a.wsa[href='greenlight-basement:3']";
+    const ptBefore = await q.$eval(linkSel, e => { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, right: r.right }; });
+    await q.mouse.move(ptBefore.x, ptBefore.y);
+    await q.mouse.down();
+    await q.evaluate(() => { window.holdEntries = false; document.getElementById("s").getAnimations().forEach(x => x.finish()); });
+    await q.waitForTimeout(250);
+    const ptAfter = await q.$eval(linkSel, e => { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, right: r.right }; });
+    await q.mouse.up();
+    assert.deepEqual(ptAfter, ptBefore, "board action link did not move during entrance");
+    assert.deepEqual(await q.evaluate(() => window.clicked), ["greenlight-basement:3"], "held press across entrance clicks board action link");
+    assert.deepEqual(await q.evaluate(() => window.entries), [["fade", 0, 0, "visible"]], "board entered once with zero overflow");
+    // text too wide for the stage is clipped sideways only while sliding forward, and can be scrolled to once settled with zero vertical overflow
+    await enters("wide card", "fade", card("wide"));
+    await q.evaluate(() => stage.options(["o".repeat(150)]));
+    await enters("back from wide card", "slideBack", () => q.click("#hist [data-go=back]"));
+    await enters("forward to wide card clips sideways while sliding", "slideFwd", () => q.click("#hist [data-go=forward]"), "clip");
+    assert.equal(await q.$eval("body", e => getComputedStyle(e).overflowX), "visible", "wide card releases sideways clip after slide-fwd");
+    assert.ok(await q.evaluate(() => { const d = document.scrollingElement; scrollTo(9999, 0); return scrollX > 300 && d.scrollHeight === d.clientHeight; }), "wide text is reachable without vertical overflow");
+    await q.evaluate(() => stage.text({ md: "line\n\n".repeat(80) }));
+    await q.evaluate(() => document.getElementById("s").getAnimations({ subtree: true }).forEach(x => x.finish()));
+    assert.ok(await q.evaluate(() => { scrollTo(0, 99999); return scrollY > 300 && document.getElementById("s").getBoundingClientRect().bottom <= innerHeight + 1; }), "a tall card scrolls to its end");
+    await q.close();
+  }
+  // always-on (space-taking) scrollbars in Chromium: a wide card gets only a horizontal scrollbar (never a vertical one that shifts it left),
+  // and a board action link stays at the same coordinates across its entrance under a held press
+  if (ENGINE === "chromium") {
+    const sb = await chromium.launch({ executablePath: browserPath(), ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      const sp = await sb.newPage({ viewport: { width: 391, height: 600 } });
+      await sp.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
+      // force space-taking scrollbars even on macOS setups with overlay scrollbars
+      await sp.addStyleTag({ content: "html::-webkit-scrollbar{width:15px;height:15px}" });
+      await sp.evaluate(() => {
+        for (const d of ["fast", "base"]) document.documentElement.style.setProperty("--ds-duration-" + d, "20s");
+        stage.targets({ "!12": 3 });
+        window.clicked = [];
+        document.addEventListener("click", e => { const a = e.target.closest("a"); if (a) { e.preventDefault(); window.clicked.push(a.getAttribute("href")); } }, true);
+        stage.spec({ kind: "board", title: "", sections: [{ label: "Needs you", tone: "needs",
+          rows: [{ ref: "!12", title: "auth fix", age: "3h", why: "CI failed" }] }] });
+      });
+      await sp.waitForFunction(() => document.getElementById("s").getAnimations().length > 0);
+      const linkSel = "a.wsa[href='greenlight-basement:3']";
+      const r0 = await sp.$eval(linkSel, e => { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, right: r.right, cw: document.documentElement.clientWidth }; });
+      await sp.mouse.move(r0.x, r0.y);
+      await sp.mouse.down();
+      await sp.evaluate(() => document.getElementById("s").getAnimations().forEach(x => x.finish()));
+      await sp.waitForTimeout(250);
+      const r1 = await sp.$eval(linkSel, e => { const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, right: r.right, cw: document.documentElement.clientWidth }; });
+      await sp.mouse.up();
+      assert.equal(r0.cw, 391, "no vertical scrollbar during board entrance");
+      assert.deepEqual(r1, r0, "board action link stays put with space-taking scrollbars");
+      assert.deepEqual(await sp.evaluate(() => window.clicked), ["greenlight-basement:3"], "held click hits link with space-taking scrollbars");
+      // wide card: horizontal bar takes height, but no vertical bar appears and the card right edge stays at 391
+      await sp.evaluate(() => { stage.spec({ title: "one", kind: "list", items: [{ label: "a" }] }); document.getElementById("s").getAnimations().forEach(x => x.finish()); });
+      await sp.evaluate(() => { stage.spec({ title: "wide", kind: "list", items: [{ label: "a" }] }); stage.options(["o".repeat(150)]); document.getElementById("s").getAnimations().forEach(x => x.finish()); });
+      await sp.click("#hist [data-go=back]");
+      await sp.evaluate(() => document.getElementById("s").getAnimations().forEach(x => x.finish()));
+      await sp.click("#hist [data-go=forward]");
+      await sp.waitForFunction(() => document.getElementById("s").dataset.anim === "slide-fwd");
+      assert.deepEqual(await sp.evaluate(() => { const d = document.scrollingElement; return [d.clientWidth, d.clientHeight, d.scrollWidth - d.clientWidth, d.scrollHeight - d.clientHeight]; }),
+        [391, 600, 0, 0], "slide-fwd to wide card spawns neither scrollbar");
+      await sp.evaluate(() => document.getElementById("s").getAnimations().forEach(x => x.finish()));
+      await sp.waitForFunction(() => document.getElementById("s").dataset.anim === "done");
+      const settledWide = await sp.evaluate(() => { const d = document.scrollingElement;
+        return { cw: d.clientWidth, ch: d.clientHeight, vOver: d.scrollHeight - d.clientHeight, hOver: d.scrollWidth - d.clientWidth, right: document.getElementById("s").getBoundingClientRect().right }; });
+      assert.ok(settledWide.ch < 600 && settledWide.hOver > 300, "horizontal space-taking scrollbar appears for wide card: " + JSON.stringify(settledWide));
+      assert.equal(settledWide.cw, 391, "wide card does not spawn a vertical scrollbar");
+      assert.equal(settledWide.vOver, 0, "wide card has zero vertical overflow with space-taking horizontal scrollbar");
+      assert.equal(settledWide.right, 391, "wide card right edge stays at 391");
+    } finally {
+      await sb.close();
+    }
   }
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });
