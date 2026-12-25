@@ -1273,6 +1273,20 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
     assert limits(["test-ui"], {"slot_wait_secs": 0})[0] == 600
     assert limits(["test-ui"], {}, 40) == (10, 40)
     assert limits(["typecheck"], {}) == (None, 1200)
+    assert limits(["test-ios"], {}) == (None, 4500)
+    assert limits(["test-ios"], {}, 40) == (10, 40)
+
+
+def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
+    """Its 13 UI tests take about eight minutes on an idle Mac, before the build."""
+    _, _, tryout, *_ = isolated_env
+    given = {}
+    with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):
+        for g in ("test-ios", "typecheck"):
+            tryout._invoke_gate(tmp_path, g, tryout.GATE_CMDS[g], None, None)
+        assert given == {"test-ios": 3900, "typecheck": None}  # None: the runner's own 600
+        tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40, deadline=time.monotonic() + 40)
+    assert given["test-ios"] == 40
 
 
 @pytest.mark.parametrize("split", [True, False])

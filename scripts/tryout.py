@@ -74,6 +74,8 @@ GATE_CMDS: dict[str, list[str]] = {
     "test-ios": ["make", "test-ios"],
     "bughunt-fuzz": ["make", "bughunt"],
 }
+DEFAULT_GATE_SECS = 600
+GATE_SECS = {"test-ios": 3900}  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
 MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
 CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift", "test-ios"})  # a simulator needs no desktop
@@ -457,7 +459,7 @@ def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, 
 
 
 def _run_gate_cmd(
-    cwd: Path, name: str, argv: list[str], timeout: int = 600,
+    cwd: Path, name: str, argv: list[str], timeout: int = DEFAULT_GATE_SECS,
     cancel_event: threading.Event | None = None, extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
@@ -745,7 +747,7 @@ def _remaining_timeout(deadline: float | None, default_to: int | None) -> int | 
 def _invoke_gate(cwd: Path, g: str, argv: list[str], cancel_event: threading.Event | None,
                  extra_env: dict[str, str] | None, gate_timeout: int | None = None,
                  deadline: float | None = None) -> dict[str, Any]:
-    eff_to = _remaining_timeout(deadline, gate_timeout)
+    eff_to = _remaining_timeout(deadline, gate_timeout or GATE_SECS.get(g))
     if eff_to is not None and eff_to <= 0:
         return {"name": g, "ok": False, "rc": 124, "secs": 0.0, "timed_out": True, "budget_clipped": True, "detail": "skipped (budget exceeded)"}
     kw: dict[str, Any] = {}
@@ -1615,7 +1617,7 @@ def _execute_pending_gates(
     eff_budget = _finite_budget(budget_secs)
     slot_wait = min(15, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
-    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200
+    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(GATE_SECS[g] - DEFAULT_GATE_SECS for g in pending if g in GATE_SECS)
     if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
         # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
         cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))
