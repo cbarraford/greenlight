@@ -4150,7 +4150,7 @@ function listRowSig(p){
   return JSON.stringify([p.name, p._runHost, p.project, p.state, faceOf(p), p.step, p.steps?.length, stepsOf(p),
     sayOf(p), p.why, inDock(p), asking(p), trustAsking(p), agentSince(p), ago(a.idle_h),
     a.state, a.type, a.tool, a.input, a.state === "waiting" && agentAsk(p),
-    mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, pipelineOf(p), mr.conflicts,
+    mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, pipelineOf(p), showFixCI(p), mr.conflicts,
     mr.threads, mr.approvals, mr.approvals_required]);
 }
 function listSummary(all, by, count){

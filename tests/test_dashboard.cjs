@@ -2760,6 +2760,21 @@ test("agent card: a new failed pipeline reads Fix CI again after the page saw th
   await page.evaluate(s => mc.update(s), snap);
   assert.equal(await step(), "Fix CI");
 });
+test("list: a row reads Fix CI again once the board has the new failure its page saw first", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0], row = "article.lrow[data-name='plan-a']", step = () => page.textContent(row + " .lcyc div:last-child span");
+  p.mr.pipeline_url = "https://gitlab.com/o/p/-/pipelines/1";
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".seg [data-view=list]");
+  assert.equal(await step(), "Fix CI");
+  await page.click(row);
+  const url = "https://gitlab.com/o/p/-/pipelines/2", req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(([req, puck, url]) => mc.page({name: "plan-a", req, facts: {history: [], puck, mr_live: {pipeline: "failed", pipeline_url: url}}}), [req, p, url]);
+  await page.keyboard.press("Escape");
+  assert.notEqual(await step(), "Fix CI", "the board still has the old pipeline");
+  p.mr.pipeline_url = url; snap.ts = 2;
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal(await step(), "Fix CI");
+});
 test("workspace page: an MR you review is headed as one, your own isn't", async page => {
   for (const [role, want] of [["review", "Merge request you review"], ["author", "Merge request"]]) {
     const snap = failedSnapshot(); snap.pucks[0].mr.role = role;
