@@ -1105,7 +1105,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         if r.contains("dwim.py undo") { return ([#"{"ok":true,"undone":["v"],"kept":[]}"#], 0) }
         return ([], 0)
     }
+    var hostBack = 0
+    mainC.onHostBack = { hostBack += 1 }
     mainC.tailOutbox()
+    mainC.ping("#start 5 5", from: "another-host")
+    check("core: the main host answering a new connection is told once, another host's isn't (its lost terminals reconnect)", hostBack == 1)
+    mainC.onHostBack = {}
     mainC.voice.on = true; mainC.voice.isLive = false
     mainC.dwim("park v", source: "voice") { _ in }
     mainC.undoToast()

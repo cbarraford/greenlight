@@ -326,6 +326,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
         greenlight.onActive = { [weak self] in self?.noteCheckInAction() }
+        greenlight.onHostBack = { [weak self] in self?.scheduleNetworkReconnect() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.targetWorkspaces

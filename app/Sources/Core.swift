@@ -776,6 +776,7 @@ final class Core: ObservableObject {
     @Published var ctxOpen = false  // the chat footer's Context popover
     @Published var hostMetricsOpen = false  // the chat header's host resource metrics popover
     var reloadFluid: () -> Void = {}
+    var onHostBack: () -> Void = {}  // App: the host answered a new connection, so terminals that gave up on it reconnect
     var onAnswer: (_ q: Question, _ text: String, _ state: String, _ why: String?) -> Void = { _, _, _, _ in }  // App: the dashboard's mc.answerState
     var customPage: Bool { get { settings.customPage } set { settings.customPage = newValue } }
     var fluidURL: String { get { settings.fluidURL } set { settings.fluidURL = newValue } }
@@ -2292,7 +2293,7 @@ final class Core: ObservableObject {
             setSeen(nums.first ?? 0, h)
             outboxEnd[hostNorm(h)] = nums.count > 1 ? nums[1] : nums.first ?? 0  // the backlog it replays ends there
             outboxStarted[hostNorm(h)] = Self.outboxNow()
-            if sameHost(h, host) { serverConnected = true; syncConnected() }
+            if sameHost(h, host) { serverConnected = true; syncConnected(); onHostBack() }
             reconcileSending(on: h)  // an answer the last run quit while sending
             return
         }
