@@ -1731,7 +1731,7 @@ test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, an
     const glPre = mk("gl-pre", "Open MR for gitlab", {forge: "gitlab", project: "acme/core"});
     const glFs = {...glPre, name: "gl-fs", path: "/w/gl-fs", full_send: true, full_send_since: now - 300, activity: fsActs};
 
-    // All-GitHub board: pre-PR hex says "No PR", hover card says "Implement & open PR", "on another PR", and "PR activity log"
+    // All-GitHub board: pre-PR hex says "No PR", hover card says "Implement & open PR", "on another PR", and its log is an "Activity log" on either forge
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [ghPre, ghOpen, ghFs]});
     assert.equal(await p.textContent(".cell[data-name='gh-pre'] .hin span"), "No PR");
     await p.hover(".cell[data-name='gh-open']");
@@ -1743,7 +1743,7 @@ test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, an
     assert.match(cardText, /on another PR/);
     assert.doesNotMatch(cardText, /Implement & open MR|on another MR/);
     await p.click("#hcard [role=tab]:has-text('Log')");
-    assert.equal(await p.getAttribute("#hcard .hclog", "aria-label"), "PR activity log");
+    assert.equal(await p.getAttribute("#hcard .hclog", "aria-label"), "Activity log");
 
     // Switch to List via real click: all-GitHub column says "Pull request", pre-PR row says "No PR yet" & "Open PR", goal & PR title keep "MR"
     await p.click("#bar .seg button[data-view=list]");
