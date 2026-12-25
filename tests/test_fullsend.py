@@ -1628,6 +1628,7 @@ def test_fullsend_push_ignores_ordinary_autorun_settings(gl_home, git_repo, monk
     message = orchestrate.brief({**row, "_publish_head": head}, {})
     assert head in message and "gate push --execute" in message and "--force" not in message
     assert "without asking" in message and "fix confirmed" in message
+    assert "in this same turn" in message and "fresh audited push turn" not in message  # a fix never ends it unpushed
     assert "--full-send-generation " + fullsend.generation(row) in message
     import audit
     (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
@@ -1746,6 +1747,27 @@ def test_a_publish_turn_launches_and_is_bounded_while_main_moves(unpublished, mo
     assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS  # a moved target gets a fresh audit, within the attempt limit
     assert len([k for k in greenlight.pinged() if k.startswith("@stuck:")]) == 1  # and one question, not one per move
     assert asked and len(asked) <= orchestrate.MAX_AUTO_ATTEMPTS and not any(others for _, others in asked)  # never two at once
+
+
+def test_the_publish_limit_spans_the_commits_its_workers_add(unpublished):
+    row, launches, tick, git, _ = unpublished
+    for _ in range(4):
+        tick()
+        row["agent"]["state"] = "done"  # it committed a fix and stopped without pushing
+        git("commit", "--allow-empty", "-qm", "another fix")
+    assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS
+    assert len([k for k in greenlight.pinged() if k.startswith("@stuck:")]) == 1  # then you're asked, once
+    card = {"dispatches": ws_state.load(row["card"])["dispatches"]}
+    row["mr"]["sha"] = git("rev-parse", "HEAD~1")  # a push landed: the count starts again
+    assert orchestrate._recover_local(row, card)["do"] == "dispatch"
+
+
+def test_older_publish_attempts_count_for_their_own_commit_only(unpublished):
+    row, _, _, git, _ = unpublished
+    target = git("rev-parse", "origin/main")
+    old = [{"sig": f"publish@{c * 40}:{row['mr']['sha']}:{target}", "ts": 1, "agent": "codex"} for c in "ab"]
+    assert orchestrate._recover_local(row, {"dispatches": old})["do"] == "dispatch"
+    assert orchestrate._recover_local(row, {"dispatches": [{**d, "one_turn": True} for d in old]})["do"] == "skip"
 
 
 @pytest.mark.parametrize(("step", "owner"), [("ci_green", "ci"), ("ready", "greenlight"), ("merge", "greenlight")])
@@ -5647,6 +5669,9 @@ def test_repair_push_settles_and_refunds_quota(rewritten, gl_home, monkeypatch):
     r["next"] = {"step": "no_conflicts", "owner": "agent", "action": "codex out of tokens; hand off to claude"}
     retry = orchestrate._blocked_push(r, card, "diverged", head, block, 0, False)
     assert retry["do"] == "dispatch" and retry["sig"] == token
+    # With no push left, what a repair commits couldn't go out: you're asked instead.
+    spent = orchestrate._blocked_push(r, card, "diverged", head, block, orchestrate.MAX_AUTO_ATTEMPTS, False)
+    assert spent["do"] == "skip" and spent["hold"]["human"]
 
 
 def test_stack_root_and_rebase_only_repo_stay_on_managed_rebase(monkeypatch):
