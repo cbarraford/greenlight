@@ -94,6 +94,13 @@ def test_boards_cache_ttl_and_failures(net, gl_home):
     assert len(net()) == 7
 
 
+def test_what_a_peers_bashrc_prints_is_not_its_board(net, tmp_path):
+    board = tmp_path / "board.json"
+    board.write_text('Welcome back\n{"motd": 1}\n' + board.read_text() + "\n")
+    got = peers.fetch("buildbox")
+    assert "err" not in got and [r["name"] for r in got["rows"]] == ["far-fix", "far-other"]
+
+
 def test_fetch_timeout_and_no_ssh(net, monkeypatch):
     with mock.patch.object(peers.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 1)):
         assert peers.fetch("buildbox")["err"] == "timeout"

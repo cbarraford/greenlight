@@ -184,7 +184,8 @@ def fetch(peer):
     if p.returncode == 255:
         return {"at": at, "err": "unreachable"}
     try:
-        data = json.loads(p.stdout)
+        # one line of JSON, the last printed: a peer's .bashrc may print its own before it
+        data = json.loads(p.stdout.rstrip().rpartition("\n")[2])
         if not isinstance(data, dict):
             return {"at": at, "err": "old"}
         has_peers = "peers" in data
