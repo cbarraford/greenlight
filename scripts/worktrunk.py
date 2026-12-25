@@ -9,7 +9,6 @@ import re
 import subprocess
 from pathlib import Path
 
-import ade_common
 import bins
 from _gl import repo_config
 
@@ -21,13 +20,14 @@ class _WtMissing(RuntimeError):
 class _Failed(RuntimeError):
     """wt or git exited non-zero, or was stopped. `said`: all it printed, where the message keeps 300 characters."""
 
-    def __init__(self, label, said, msg=""):
+    def __init__(self, label, said, why=""):
+        self.why = why
         self.said = (said.decode(errors="replace") if isinstance(said, bytes) else said or "").strip()  # bytes: a timeout's
-        super().__init__(msg or f"{label}: {self.said[:300]}")
+        super().__init__(f"{label} {why}" if why else f"{label}: {self.said[:300]}")
 
 
 def _env():
-    """git's messages in English, whatever the user's language: made_branch and hook_said read them. A hook's own locale stays."""
+    """git's messages in English, whatever the user's language: made_branch and hook_said read them."""
     return {**os.environ, "LANGUAGE": "en"}
 
 
@@ -41,10 +41,11 @@ def _git_wt_dest(repo, branch):
 
 def _git_worktree(repo, *args, timeout=120):
     git_bin = bins.find("git") or "git"
+    err = subprocess.STDOUT if args[0] == "add" else subprocess.PIPE  # all it says in order, as Worktrunk quotes it
     try:
-        p = subprocess.run([git_bin, "-C", repo, "worktree", *args], capture_output=True, text=True, timeout=timeout, env=_env())
+        p = subprocess.run([git_bin, "-C", repo, "worktree", *args], stdout=subprocess.PIPE, stderr=err, text=True, timeout=timeout, env=_env())
     except subprocess.TimeoutExpired as e:
-        raise _Failed("git worktree", e.stderr, f"git worktree timed out after {timeout}s") from e
+        raise _Failed("git worktree", e.stderr or e.stdout, f"timed out after {timeout}s") from e
     except OSError as e:
         raise RuntimeError(f"git worktree: {e}") from e
     if p.returncode:
@@ -99,7 +100,7 @@ def run(repo, *args, timeout=120):
         raise _WtMissing(f"Worktrunk (`wt`) is required to create and remove workspaces: not found on PATH or in "
                          f"{bins.searched()} (set WORKTRUNK_BIN, or bins.wt in config.json, to its path)") from None
     except subprocess.TimeoutExpired as e:
-        raise _Failed(label, e.stderr, f"{label} timed out") from None
+        raise _Failed(label, e.stderr, "timed out") from None
     except OSError as e:  # an override that isn't executable, or is a folder
         detail = f": {e.strerror}" if e.strerror else ""
         raise RuntimeError(f"Worktrunk at {binary} can't run ({type(e).__name__}){detail}: check WORKTRUNK_BIN or bins.wt in config.json") from None
@@ -169,33 +170,32 @@ def create(repo, branch, base=None):
         return dest
 
 
+_CHECKED_OUT = re.compile(r"^\s*HEAD is now at [0-9a-f]{4,}\b.*$", re.M)  # git's last words on a new worktree: after them, only its hook's
+
+
 def made_branch(e, branch):
-    """Whether the create that failed with e made branch itself: git said so, and not that someone else had made it meanwhile."""
-    said = getattr(e, "said", "")
-    return f"(new branch '{branch}')" in said and f"a branch named '{branch}' already exists" not in said
+    """Whether the create that failed with e made branch itself: git said so, and not that someone else had it, or was just making it."""
+    said = _CHECKED_OUT.split(getattr(e, "said", ""), maxsplit=1)[0]
+    return f"(new branch '{branch}')" in said and not re.search(r"^\s*fatal: (a branch named|cannot lock ref)", said, re.M)
 
 
 def made_despite_hook(repo, branch, e):
-    """The path of branch's worktree when only a post-checkout hook made its create fail with e (Git LFS's exits 2 without git-lfs),
-    else None. git runs that hook last, and unlocks the worktree just before: one still locked never got all its files."""
-    if not made_branch(e, branch):
+    """The path of branch's worktree when its create failed with e only after git had checked out all its files, else None: what
+    failed is the repo's post-checkout hook, which git runs last (Git LFS's exits 2 without git-lfs)."""
+    if not made_branch(e, branch) or not _CHECKED_OUT.search(e.said):
         return None
     try:
         rows = _git_worktree(repo, "list", "--porcelain", timeout=30).split("\n\n")
-        row = next(lines for r in rows if f"branch refs/heads/{branch}" in (lines := r.strip().splitlines()))
-        hook = ade_common.git(repo, "rev-parse", "--git-path", "hooks/post-checkout")  # git looks from repo, not the new worktree
-    except (StopIteration, OSError, RuntimeError, subprocess.SubprocessError):
+    except RuntimeError:
         return None
-    ran = hook and os.access(os.path.join(repo, hook), os.X_OK)
-    return row[0].removeprefix("worktree ") if ran and not any(x.startswith("locked") for x in row) else None
+    return next((r.strip().splitlines()[0].removeprefix("worktree ") for r in rows if f"branch refs/heads/{branch}" in r.splitlines()), None)
 
 
 def hook_said(e):
-    """What the hook printed, from a create that made_despite_hook says only it failed: "" when it was silent. Through wt, git's
-    "HEAD is now at <commit>" comes just before it and wt's own lines around it."""
-    lines = [ln.strip() for ln in e.said.split("\n↳", 1)[0].splitlines()]
-    at = next((i for i, ln in enumerate(lines) if re.match(r"HEAD is now at [0-9a-f]{4,}\b", ln)), -1)
-    return " ".join(ln for ln in lines[at + 1:] if ln and not ln.startswith(("Preparing worktree (", "✗ Failed to create worktree")))[:200]
+    """How the hook ended and what it printed, from a create that made_despite_hook says only it failed."""
+    said = _CHECKED_OUT.split(e.said, maxsplit=1)[-1].split("\n↳", 1)[0]  # then Worktrunk's own lines
+    said = " ".join(ln.strip() for ln in said.splitlines() if ln.strip() and "✗ Failed to create worktree" not in ln)[:200]
+    return (e.why or "failed") + (f": {said}" if said else "")
 
 
 def attach(repo, branch):

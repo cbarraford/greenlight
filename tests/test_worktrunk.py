@@ -80,6 +80,7 @@ def test_create_gives_a_slow_checkout_ten_minutes(monkeypatch):
             raise FileNotFoundError("wt")
         if "switch" in argv or "add" in argv:
             seen[argv[0].rsplit("/", 1)[-1]] = kwargs["timeout"]
+            assert kwargs["env"]["LANGUAGE"] == "en"  # its messages are read
         return subprocess.CompletedProcess(argv, 0, json.dumps({"path": "/custom/ui"}), "")
 
     monkeypatch.setattr(worktrunk.subprocess, "run", fake)

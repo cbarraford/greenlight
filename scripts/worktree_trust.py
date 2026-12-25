@@ -273,13 +273,16 @@ def mark_untrusted_worktree(path: str | None, *, save_fn=None) -> None:
         raise unflagged
 
 
-def flag_untrusted_branch(repo: str, branch: str) -> None:
+def flag_untrusted_branch(repo: str, branch: str) -> bool:
     """Put the untrusted verdict on `branch`'s git config (it needn't exist yet: a create flags its branch first, so
-    one that fails partway can't leave it unflagged). Raises when it didn't stick (a held .git/config.lock)."""
+    one that fails partway can't leave it unflagged). Raises when it didn't stick (a held .git/config.lock).
+    Returns whether the flag is new: only then may a failed create take it back."""
     key = f"branch.{branch}.{_UNTRUSTED_KEY}"
+    new = ade_common.git(repo, "config", "--type=bool", "--get", key) != "true"
     ade_common.git(repo, "config", key, "true")  # returns "" on success and on failure alike: read it back
     if ade_common.git(repo, "config", "--type=bool", "--get", key) != "true":
         raise OSError(f"couldn't mark branch {branch} untrusted in its git config (is .git/config.lock held?)")
+    return new
 
 
 def keep_untrusted_verdict(path: str) -> None:
