@@ -2587,7 +2587,7 @@ def goal_with_backfill(comment, worktree_id, backfills, branch=None, linked_mr=N
     return goal or remembered.get("goal") or "", False
 
 
-FORGE_ANSWERED = frozenset({"not_found", "conflict", "rejected"})  # failures only a reachable forge returns
+FORGE_ANSWERED = frozenset({"not_found", "conflict", "rejected", "sso"})  # failures only a reachable forge returns
 # Carried forward as a blip; "missing" (glab/gh not on PATH) too: the repo's facts didn't change, this machine did.
 RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network", "busy", "missing"})
 # A whole forge failing this way is down, not one repo gone; "busy" (every local forge slot taken) is this machine's queue.
@@ -2755,6 +2755,9 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
         what = "PRs" if r.get("forge") == "github" else "MRs"
         action = reason or f"greenlight couldn't list this repo's {what}" + (
             f" ({cls})" if cls not in STALE_CLOCK_CLASSES else "") + "; it tries again on the next scan"
+        if cls == "sso" and not reason:
+            host, org = forge_host(r["project"]) or "github.com", r["project"].split("/")[0]
+            action = f"{org} wants its single sign-on: open {host}/orgs/{org}/sso, then run gh auth login"
         out["next"] = {"step": "error", "owner": "me", "action": action}
         ls = _mod("lifestage")
         out["life"] = ls.now(ls.place(out), r["agent"]["state"], False, ls.block_of(out, roster or {}),
@@ -4630,11 +4633,12 @@ def note(name, text):
 SCAN_TOOLS = {"glab": "GitLab", "gh": "GitHub", "wt": "Worktrunk", "orca": "Orca", "orca-ide": "Orca",
               "tmux": "tmux", "cmux": "cmux", "herdr": "herdr", "t3": "t3"}
 SCAN_WHY = {"auth": "sign-in needed", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
-            "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
+            "sso": "wants your organization's single sign-on", "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
             "transient": "server error", "permission": "permission denied"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
 SCAN_FIX_LIMIT = {"gh": "its hourly limit can take up to an hour to reset, then ↻"}
-SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
+SCAN_FIX_CLASS = {"sso": "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻",
+                  "rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
                   "missing": "install it or put it on the scan's PATH, then ↻",
                   "transient": "try ↻ again", "network": "check your connection, then ↻"}
 
