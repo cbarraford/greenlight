@@ -457,7 +457,8 @@ def test_auto_tick_starts_a_deploy_at_most_every_ten_minutes(env, monkeypatch):
     started = []
     monkeypatch.setattr(auto, "STATE", env["gl"])
     monkeypatch.setattr(auto.subprocess, "Popen", lambda argv, **k: started.append(argv))
-    assert auto.deploy_copy(now=time.time()) is False  # off without the setting
+    assert auto.deploy_copy(now=time.time()) is False  # off without config.json, and logs no failure
+    assert not (env["gl"] / "diag" / "events.jsonl").exists()
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": "/src"}}))
     assert auto.deploy_copy(now=time.time()) is True and started[-1][-1] == "deploy"
     assert auto.deploy_copy(now=time.time()) is False  # within DEPLOY_EVERY of the last one
@@ -470,3 +471,24 @@ def test_a_git_that_hangs_is_a_refusal_not_a_crash(tmp_path, monkeypatch):
     monkeypatch.setattr(update.subprocess, "run", slow)
     with pytest.raises(update.UpdateError, match="git fetch took over 2 minutes"):
         update._git(tmp_path, "fetch", "-q", "origin")
+
+
+def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill):
+    def check():
+        out = {}
+        diag._doctor_self_update(lambda name, ok, **kw: out.update({name: (ok, kw.get("state"))}))
+        return out.get("self_update")
+    _origin, skill = git_skill
+    assert check() == (True, "ok")
+    (skill / "SKILL.md").write_text("mine\n")
+    assert check() == (False, "dirty")
+    assert "self_update" in diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "dirty"}]})["fixes"]
+    _git_at(skill, "commit", "-qam", "mine")
+    assert check() == (False, "diverged")
+    _git_at(skill, "checkout", "-q", "-b", "side")
+    assert check() == (False, "branch")
+    (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": str(_origin)}}))
+    assert check() == (False, "other_checkout")
+    assert "self_update.source" in diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "other_checkout"}]})["fixes"]["self_update"]
+    (diag.home() / "config.json").unlink()
+    assert check() is None  # self_update is off

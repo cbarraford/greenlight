@@ -720,7 +720,12 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "agent_cli": "install a coding agent (claude, codex, agy, opencode, pi or gemini) and run it once to sign in",
     "disk": "free up some disk space",
     "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
-    "auto_timer": "python3 scripts/auto.py install",
+    "auto_timer": "python3 scripts/auto.py install (on Linux also loginctl enable-linger, or the timer stops when you log out)",
+    "automations_json": "fix the JSON in ~/.greenlight/automations.json, or move the file aside: no automation runs until you do",
+    "self_update": "move your edits and commits in the skill's checkout to another branch and switch it back to the branch self_update names (main) at origin/main",
+    "tick_driver": "turn an automation on (python3 scripts/auto.py edit <name> --enabled) and run python3 scripts/auto.py install",
+    "microticks_overdue": "python3 scripts/auto.py install, so the timer runs them; python3 scripts/microtick.py drain runs them now",
+    "stray_uitest_apps": "quit the test copies of Greenlight that an earlier test run left open",
     "tmux": "install tmux (macOS: brew install tmux)",
     "git": "install git (macOS: xcode-select --install)",
     "worktrunk": "install Worktrunk (macOS: brew install worktrunk; others: https://worktrunk.dev)",
@@ -776,6 +781,8 @@ def with_fixes(d):
             fix = f"run {name.removesuffix('_auth')} auth status to see what's wrong"
         elif name == "agent_cli" or (name.startswith("agent_") and name.removeprefix("agent_") in _AGENT_CLIS):
             fix = _agent_fix(name, state, d["checks"])
+        elif name == "self_update" and state == "other_checkout":
+            fix = "point self_update.source in ~/.greenlight/config.json at the installed skill checkout, or remove self_update"
         else:
             fix = _FIX.get(name)
         if fix:
@@ -887,6 +894,65 @@ def _doctor_tool_version(add, tool, exe):
             add(f"{tool}_version", False, state="old", version=m[0])
 
 
+def dead_pid_files():
+    """Pid files whose process is gone: a killed run's. One of a tick that's still alive stays: its next phase writes to it.
+    The minute tick removes them."""
+    dead = []
+    for f in [*(home() / "auto").glob("*.pid"), *home().glob("orchestrator-phase-*.pid")]:
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, OverflowError):
+            if f.parent == home():
+                root = f.stem.removeprefix("orchestrator-phase-")
+                if root != f.stem and root.isdigit() and int(root) > 0:
+                    try:
+                        os.kill(int(root), 0)
+                        continue
+                    except PermissionError:
+                        continue
+                    except ProcessLookupError:
+                        pass
+            t = f.read_text()
+            pid = int(json.loads(t).get("phase") if t.lstrip().startswith("{") else t)
+            if pid <= 0:
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                dead.append(f)
+            except PermissionError:
+                pass
+    return dead
+
+
+def _doctor_timer(add, self_update_on=False):
+    """The automations, and whether the timer that runs them still ticks."""
+    f = home() / "automations.json"
+    autos: object = {}
+    if f.exists():
+        try:
+            autos = json.loads(f.read_text())
+        except (OSError, ValueError):
+            autos = None
+    if not isinstance(autos, dict):  # the tick can't read it either: nothing on a schedule runs
+        add("automations_json", False, state="invalid")
+        autos = {}
+    if self_update_on or any(automation_on(a) for a in autos.values()):
+        tick = home() / "auto" / "last_tick"
+        age = time.time() - tick.stat().st_mtime if tick.exists() else None
+        add("auto_timer", age is not None and age < 600, state="missing" if age is None else "stale" if age >= 600 else "fresh",
+            age_secs=round(age) if age is not None else None)
+    return autos
+
+
+def _doctor_self_update(add):
+    """config.json's self_update is on, but the checkout can't be moved forward: it stays on old code and says nothing."""
+    try:
+        import update
+        if why := update.self_update_blocked():
+            add("self_update", why == "ok", state=why)
+    except Exception as e:  # noqa: BLE001 - never stops the other checks
+        add("self_update", None, err=type(e).__name__)
+
+
 def doctor(quick=False):
     """Setup checks an AI can read: each {check, ok, ...}, numbers and enums only.
     quick: no network (skips glab/gh auth), for update.py's smoke test of a new version."""
@@ -935,30 +1001,12 @@ def doctor(quick=False):
         free = shutil.disk_usage(home() if home().exists() else Path.home()).free / 1e9
         add("disk", free > 1, free_gb=round(free, 1))
     add("home_writable", os.access(home(), os.W_OK) if home().exists() else os.access(home().parent, os.W_OK))
-    try:
-        autos = json.loads((home() / "automations.json").read_text())
-    except (OSError, ValueError):
-        autos = {}
-    if not isinstance(autos, dict):
-        autos = {}
-    if any(automation_on(a) for a in autos.values()):
-        tick = home() / "auto" / "last_tick"
-        age = time.time() - tick.stat().st_mtime if tick.exists() else None
-        add("auto_timer", age is not None and age < 600, state="missing" if age is None else "stale" if age >= 600 else "fresh",
-            age_secs=round(age) if age is not None else None)
-    dead = 0
-    for f in [*(home() / "auto").glob("*.pid"), *home().glob("orchestrator-phase-*.pid")]:
-        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
-            t = f.read_text()
-            pid = int(json.loads(t).get("phase") if t.lstrip().startswith("{") else t)
-            if pid <= 0:
-                continue
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                dead += 1
-            except PermissionError:
-                pass
+    su = cfg_raw.get("self_update")
+    su_on = isinstance(su, dict) and isinstance(su.get("source"), str) and bool(su["source"].strip())
+    autos = _doctor_timer(add, self_update_on=su_on)
+    if not quick:
+        _doctor_self_update(add)
+    dead = len(dead_pid_files())
     add("stale_pids", dead == 0, n=dead)
     _doctor_driver(add, autos, quick=quick)
     _doctor_ade(add, quick)

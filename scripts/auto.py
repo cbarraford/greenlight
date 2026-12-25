@@ -215,7 +215,7 @@ def alive(name):
             return False
         os.kill(pid, 0)
         return True
-    except (OSError, ValueError):
+    except (OSError, ValueError, OverflowError):
         return False
 
 
@@ -512,6 +512,19 @@ def _minutes(last, now):
     return [time.localtime(m * 60) for m in range(first if 0 < cur + 1 - first <= CATCH_UP else cur, cur + 1)]
 
 
+def sweep_pids():
+    """A killed run leaves its pid file. Hold an automation's lock so a concurrent run's fresh pid file isn't removed."""
+    for f in diag.dead_pid_files():
+        if f.parent == diag.home():
+            with contextlib.suppress(OSError):
+                f.unlink()
+            continue
+        with contextlib.suppress(OSError), f.with_suffix(".lock").open("a") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not alive(f.stem):
+                f.unlink()
+
+
 def tick(now=None):
     at, last = time.time() if now is None else now, 0.0
     try:
@@ -525,6 +538,7 @@ def tick(now=None):
     except OSError:
         pass  # a heartbeat never stops the tick
     minutes = _minutes(last, at)
+    sweep_pids()
     try:
         autos = load()
     except (OSError, ValueError) as e:  # micro-ticks and self-update below don't need it
@@ -549,6 +563,8 @@ DEPLOY_EVERY = 600  # s between self-update checks (a git fetch each)
 def deploy_copy(now=None):
     """config.json "self_update": {"source": <checkout>}: every DEPLOY_EVERY s, `update.py deploy` in the background, so a
     copied skill runs what merged instead of whatever was rsynced last (Full send once ran 9 h on code from before its fixes)."""
+    if not (_state() / "config.json").exists():
+        return False
     try:
         conf = json.loads((_state() / "config.json").read_text()).get("self_update")
         if not (isinstance(conf, dict) and conf.get("source")):
