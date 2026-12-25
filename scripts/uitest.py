@@ -596,6 +596,8 @@ if mode == "drop_after_first":
     proc = subprocess.Popen(["/bin/sh", "-c", rewritten], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if proc.stdout is not None:
         first = proc.stdout.readline()
+        if first == b"greenlight-reply-starts\\n":  # the app's replyMark isn't the command's first line
+            first += proc.stdout.readline()
         if first:
             sys.stdout.buffer.write(first)
             sys.stdout.buffer.flush()
