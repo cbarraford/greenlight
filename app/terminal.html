@@ -6317,7 +6317,7 @@ function foot(list = UM.list){
   bug.append(umEl("span", "bl", "Report a bug"), umEl("span", "bs", "Bug"));
   const kids = [...out, bug, ...um ? [um] : []], counts = FOOT.filter(([k]) => n[k]).map(([k, tone, label, short]) => {
     const s = h("button", {class: `fst k-${tone}` + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), type: "button", title: label},
-      g16(footIcon(k)), String(n[k]), h("span", {class: "lbl"}, ` ${label.toLowerCase()}`), h("span", {class: "sh"}, ` ${k === "needs" ? needYou(n[k]) : short || label.toLowerCase()}`));
+      g16(footIcon(k)), String(n[k]), h("span", {class: "lbl"}, ` ${k === "needs" ? needYou(n[k]) : label.toLowerCase()}`), h("span", {class: "sh"}, ` ${k === "needs" ? needYou(n[k]) : short || label.toLowerCase()}`));
     s.dataset.k = k; s.setAttribute("aria-label", `${label}: ${n[k]}`);
     s.setAttribute("aria-haspopup", "dialog"); s.setAttribute("aria-expanded", String(!!FS.pop && FS.at === k));
     // its own click closing it: the copy-mode selection again once the click has bubbled past ghostty-web's (which clears it after fsClose redrew it)

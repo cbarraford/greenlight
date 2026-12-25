@@ -403,7 +403,7 @@ def sidebar_states(ui):
     ui._seed_pane("mc-uitest-park", str(wt / "add-metrics"), "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=str(fake))
     r = scan(lambda: (x := side(ui, "add-metrics")) and x["pill"] == "Needs you" and x, "unscanned add-metrics waiting")
     assert r["sec"] == "ws" and r["state"] is None, r
-    assert "needs you" in ui.eval("terminal", "$('sfoot').textContent")["result"]
+    assert "2 need you need you" in ui.eval("terminal", "$('sfoot').textContent")["result"], "fix-auth and add-metrics, in the full label and the short one"
     print("ok  an unscanned parked workspace whose agent waits on you is listed as Needs you, not hidden as parked")
 
     shoot("needs", (200, 264, 480))

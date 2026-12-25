@@ -391,6 +391,8 @@ test("the sidebar's counts never cut one off, and a failed scan's long reason gi
     assert.ok(shown.every(([, , whole]) => whole), `${w}px: none of them cut: ${JSON.stringify(shown)}`);
     if (w === 200) assert.deepEqual([cls, shown.map(([, t]) => t)], ["tight tighter tightest bare", ["12", "10", "10"]], "the last step: their hex and number, the label in the tooltip");
   }
+  await page.evaluate(t => term.workspaces(t), {trees: asks.slice(0, 2), ts: now, scanned: now - 60});
+  assert.deepEqual((await at(264)).shown.map(([, t]) => t), ["2 need you"], "two of them need you");
   await page.evaluate(t => term.workspaces(t), {trees: asks.slice(0, 1), ts: now, scanned: now - 60});
   const one = await at(264); assert.deepEqual(one.shown.map(([, t]) => t), ["1 needs you"], `one count: its full words come back: ${JSON.stringify(one)}`);
   const usage = [{id: "claude", name: "Claude", state: "ok", at: now, windows: [{label: "5h", pct: 81, resets: now + 3600}]},

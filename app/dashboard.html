@@ -2818,7 +2818,7 @@ const CIWORD = {success:["passed", "--green"], failed:["failed", "--red"], runni
 const cssId = name => String(name).replace(/[^A-Za-z0-9-]/g, c => `_${c.charCodeAt(0).toString(16)}_`);  // one-to-one: "v1.2" and "v1_2" stay apart
 function stageList(p, steps, i, n){  // every step by name: done ones ticked, the current one marked "Now", the one after it "Next"
   const cur = i < n && p.state !== "done" ? steps[i] : null;
-  const name = k => STEP_GOALS[k] || STEP_NAMES[k] || String(k).replace(/_/g, " ").replace(/^./, x => x.toUpperCase());  // a lifecycle's own step: "pre_merge" reads "Pre merge"
+  const name = k => k === cur && k === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[k] || STEP_NAMES[k] || String(k).replace(/_/g, " ").replace(/^./, x => x.toUpperCase());  // a lifecycle's own step: "pre_merge" reads "Pre merge"
   return h("div", {class:"stagepop", id: `sp-${cssId(p.name)}`, role:"tooltip"},
     h("div", {class:"sph"}, h("b", {}, cur ? `Step ${i + 1} of ${n}` : `All ${n} steps done`), cur ? h("span", {}, name(cur)) : null),
     h("ol", {}, steps.map((k, j) => { const st = !cur || j < i ? "done" : j === i ? "cur" : "todo";
@@ -2945,7 +2945,7 @@ function agentCardSig(p){
     p.state, p.step || "", p.step_index ?? "", arr(p.steps), p.step_meta || null, p.why || "", p.action || "",
     asking(p), trustAsking(p), agentAsk(p), !!ui.fullAsk[p.name], askLabel(p),
     a.type || "", a.state || "", a.task || "", a.tool || "", a.input || "", a.last || "", agentSince(p),
-    mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "",
+    mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "", showFixCI(p),
     !!mr.conflicts, mr.threads || 0, mr.threads_total || 0, mr.approvals || 0, mr.approvals_required || 0,
     st, s ? [s.id, s.cmd] : null, c ? [c.live || "", c.busy || "", c.s?.cmd || ""] : null,
     copied ? ui.copiedSid.kind : "",
@@ -3736,7 +3736,7 @@ function footer(){
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
   kids.push(bugButton());
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
-    h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + stateWord(k)), h("span", {class:"sh"}, " " + (k === "needs" ? needYou(fn[k]) : FOOT_SHORT[k] || stateWord(k))))));
+    h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + (k === "needs" ? needYou(fn[k]) : stateWord(k))), h("span", {class:"sh"}, " " + (k === "needs" ? needYou(fn[k]) : FOOT_SHORT[k] || stateWord(k))))));
   if (um) kids.push(um);
   const onBug = document.activeElement === bugBtn() && !!bugBtn(), had = f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
@@ -9669,7 +9669,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
       CONN.why = why;
       if (CONN.failed) {
         const activeId = document.activeElement && document.activeElement.closest("#main") ? document.activeElement.id : "";
-        renderMain();
+        renderMain(); footer();
         if (activeId) document.getElementById(activeId)?.focus();
       }
     }
