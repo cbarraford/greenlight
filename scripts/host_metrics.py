@@ -365,6 +365,7 @@ def _run_cmd(argv: list[str], timeout: float = 1.0) -> str | None:
             text=True,
             timeout=timeout,
             check=False,
+            env={**os.environ, "LC_ALL": "C"},  # sysctl writes 13312,00M where the comma is the decimal point
         )
         return res.stdout if res.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
