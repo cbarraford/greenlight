@@ -178,6 +178,13 @@ func checkSetup(check: (String, Bool) -> Void) {
           toolPath("uv", home: "/h", exists: ["/h/.cargo/bin/uv", "/opt/local/bin/uv"].contains) == "/h/.cargo/bin/uv"
           && toolPath("uv", home: "/h", exists: ["/opt/homebrew/bin/uv"].contains) == "/opt/homebrew/bin/uv"
           && toolPath("uv", home: "/h", exists: ["/elsewhere/uv"].contains) == nil)
+    let savedClaudeBin = ud.object(forKey: "claudeBin")
+    ud.removeObject(forKey: "claudeBin")
+    check("setup: the app's own helper calls find Claude Code's older install, after the current one's",
+          localHarnessBin("claude", home: "/h", exists: ["/h/.claude/local/claude"].contains) == "/h/.claude/local/claude"
+          && localHarnessBin("claude", home: "/h", exists: ["/h/.claude/local/claude", "/usr/local/bin/claude"].contains) == "/usr/local/bin/claude"
+          && localHarnessBin("claude", home: "/h", exists: { _ in false }) == "/h/.local/bin/claude")
+    if let savedClaudeBin { ud.set(savedClaudeBin, forKey: "claudeBin") }
     // Persisted /usr/bin/python3 still respects appleTools() if Command Line Tools are later removed
     setLocalPythonPath(apple)
     check("setup: persisted /usr/bin/python3 is rejected once Command Line Tools are absent",

@@ -16,6 +16,8 @@ import greenlight
 import orchestrate
 import pane_log
 
+REAL_DIRS = bins.DIRS  # `bare` swaps them
+
 
 def _exe(path):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -76,12 +78,14 @@ def test_find_sees_agents_installed_with_mise_asdf_or_pnpm(bare, monkeypatch, fo
     assert bins.ensure_path({"PATH": "/usr/bin"}).startswith(f"/usr/bin:{bare / folder}")
 
 
-def test_find_sees_claudes_older_install_that_only_an_alias_reaches(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path / "gl"))
-    monkeypatch.setenv("PATH", "")
-    own = _exe(tmp_path / ".claude" / "local" / "claude")
-    assert own in [os.path.join(d, "claude") for d in bins._dirs()]  # a claude in Homebrew's folder on this computer comes first
+def test_find_sees_claudes_older_install_that_only_an_alias_reaches(bare, monkeypatch):
+    monkeypatch.setattr(bins, "DIRS", tuple(d for d in REAL_DIRS if d.startswith("~")))  # not this computer's own Homebrew claude
+    folder = bare / ".claude" / "local"
+    own = _exe(folder / "claude")
+    assert bins.find("claude") == own
+    assert bins.ensure_path({"PATH": "/usr/bin"}) == f"/usr/bin:{folder}"
+    newer = _exe(bare / ".local" / "bin" / "claude")
+    assert bins.find("claude") == newer  # the current installer's wins over what it left behind
 
 
 def test_find_prefers_path_then_overrides(bare, tmp_path, monkeypatch):
