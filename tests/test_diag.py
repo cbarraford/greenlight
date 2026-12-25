@@ -1565,4 +1565,6 @@ def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
         fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": state}]})["fixes"]["self_update"]
         assert needle in fix, (state, fix)
     diverged_fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "diverged"}]})["fixes"]["self_update"]
+    branch_fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "branch"}]})["fixes"]["self_update"]
+    assert branch_fix.index("save any commits") < branch_fix.index("switch back")  # switching away from a detached HEAD strands them
     assert "fetch" in diverged_fix and "fast-forward" in diverged_fix and "push" not in diverged_fix.lower()

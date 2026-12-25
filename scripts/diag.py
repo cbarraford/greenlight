@@ -770,7 +770,7 @@ def _agent_fix(name, state, checks):
 _SELF_UPDATE_FIX = {  # fixed text per self_update state; never anything read from this machine
     "dirty": "in the skill's checkout, stash or discard your local edits, or commit them on another branch and switch back (committing on the tracked branch leaves it diverged)",
     "diverged": "fetch and inspect the skill's checkout, save any local commits on a branch, then realign the tracked branch so it can fast-forward to self_update.ref",
-    "branch": "switch the skill's checkout back to the branch named in self_update.ref (default: main), or set self_update.ref in ~/.greenlight/config.json to origin/<your branch>",
+    "branch": "in the skill's checkout, save any commits made on a detached HEAD on a branch, then switch back to the branch named in self_update.ref (default: main), or set self_update.ref in ~/.greenlight/config.json to origin/<your branch>",
     "no_remote": "set self_update.ref in ~/.greenlight/config.json to origin/<branch>: a ref with no remote is never fetched, so the checkout never moves",
     "deploy_failed": "run python3 scripts/update.py deploy to see why the last update failed (the network, git access, an untracked file in the way, or a version that doesn't start); once it works, this clears",
     "other_checkout": "point self_update.source in ~/.greenlight/config.json at the skill checkout itself, or remove self_update",

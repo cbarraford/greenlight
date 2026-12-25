@@ -100,11 +100,20 @@ def read_json(p: Path, default: Any) -> Any:
         return default
 
 
+def _replace_text(p: Path, text: str) -> None:
+    """Write p in one step: a write that fails leaves p as it was, and nothing beside it."""
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, p)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
 def write_json(p: Path, obj: Any) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(obj, indent=1))
-    os.replace(tmp, p)
+    _replace_text(p, json.dumps(obj, indent=1))
 
 
 def version_info(root: Path | None = None) -> dict[str, Any]:
@@ -456,15 +465,12 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
     return out
 
 
+PARTIAL = "partial-"  # a copied install's VERSION starts with it while its files are being changed
+
+
 def _mark_copy(ver: str) -> None:
-    """Set a copied install's VERSION in one step: a write that fails never leaves it empty."""
-    tmp = skill_path() / f".VERSION.{os.getpid()}.tmp"
-    try:
-        tmp.write_text(ver + "\n")
-        os.replace(tmp, skill_path() / "VERSION")
-    finally:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
+    """Set a copied install's VERSION."""
+    _replace_text(skill_path() / "VERSION", ver + "\n")
 
 
 def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
@@ -495,7 +501,7 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
         with drained(wait):
             # no version until every file is in: a copy that fails partway is then never "current", and a tick that waited
             # for the lock (orch/phases.py take_tick_lock) sees the code changed under it
-            _mark_copy(f"partial-{sha}")
+            _mark_copy(PARTIAL + sha)
             for link in (p for p in root.rglob("*") if p.is_symlink()):  # copytree can't overwrite a link (EEXIST): the copy's goes first
                 with contextlib.suppress(FileNotFoundError):
                     if (old := skill_path() / link.relative_to(root)).is_symlink():
@@ -527,6 +533,8 @@ def self_update_status() -> str | None:
                 return why
         else:
             _git(src, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+            if version_info(skill_path())["version"].startswith(PARTIAL):  # killed partway, or too full a disk to say it failed
+                return "deploy_failed"
     except (UpdateError, OSError, RuntimeError, ValueError):  # RuntimeError: ~nobody; ValueError: a NUL in the path
         return "git"
     last = read_json(_last_deploy(), {})  # what only trying shows: a failed fetch, an untracked file in the way, a bad version

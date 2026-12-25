@@ -662,3 +662,33 @@ def test_a_copy_whose_version_cannot_be_written_is_tried_again(env, monkeypatch)
     assert ver.read_text() == "0ld0ld0\n" and [p.name for p in env["skill"].iterdir()] == ["VERSION"]
     ver.write_text("")  # an empty one, left by a crash, is no version at all
     assert update.deploy(wait=1)["did"] == "deployed" and ver.read_text().strip() == _git_at(src, "rev-parse", "--short=8", "HEAD")
+
+
+def test_doctor_reports_a_copy_left_partial_with_no_failure_recorded(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    env["skill"].mkdir(parents=True)
+    ver = env["skill"] / "VERSION"
+    ver.write_text("0ld0ld0\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    before = sorted(p.name for p in env["gl"].iterdir())
+    real_copy, real_write = shutil.copytree, Path.write_text
+
+    def disk_full(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    def write_text(self, *a, **k):
+        if self.parent == env["gl"]:
+            self.touch()
+            disk_full()
+        return real_write(self, *a, **k)
+
+    monkeypatch.setattr(update.shutil, "copytree", disk_full)
+    monkeypatch.setattr(Path, "write_text", write_text)  # the outcome can't be written either
+    with pytest.raises(OSError, match="No space"):  # and the reason given is the copy's own
+        update.deploy(wait=1)
+    monkeypatch.setattr(Path, "write_text", real_write)
+    monkeypatch.setattr(update.shutil, "copytree", real_copy)
+    left = [p.name for p in env["gl"].iterdir() if p.name not in before]
+    assert not [n for n in left if n.startswith(".deploy.json") or n == "deploy.json"], left
+    assert ver.read_text().startswith("partial-") and update.self_update_status() == "deploy_failed"
+    assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
