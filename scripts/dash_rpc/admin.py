@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import phone_origin
 from dash_rpc.source import DashDataSource, resolve
 
 MEMORY = Path(__file__).resolve().parents[2] / "memory"
@@ -483,6 +484,8 @@ def steward_op(op: str, arg: str) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
+    if op in ("on", "confirm") and phone_origin.here():
+        return {"error": phone_origin.WHY}
     key, row = ws_state.resolve_card_key(arg)
     ping_key = None
     if op in ("on", "off"):
@@ -555,6 +558,8 @@ def fullsend_op(op: str, arg: str, *, source: DashDataSource | None = None) -> d
     import fullsend  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
+    if op == "on" and phone_origin.here():
+        return {"ok": False, "error": phone_origin.WHY}
     key, row = ws_state.resolve_card_key(arg)
     with fullsend._lock("fullsend-toggle.lock"):
         return _toggle_fullsend(op, arg, key, row or {}, source=source)

@@ -40,7 +40,7 @@ struct Goals: View {
         }
         if !decided.isEmpty {
             section("Decided for you in the last day") {
-                rows(all ? decided : Array(decided.prefix(3))) { DecidedRow(decided: $0) }
+                rows(all ? decided : Array(decided.prefix(3))) { DecidedRow(host: $0.host, decided: $0.what) }
                 if decided.count > 3 {
                     Button(all ? "Show fewer" : "Show all \(decided.count)") { all.toggle() }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
                 }
@@ -137,9 +137,20 @@ private struct ShippedRow: View {
 }
 
 private struct DecidedRow: View {
-    let decided: LoftPage.Decided
+    @Environment(Store.self) private var store
+    let host: URL, decided: LoftPage.Decided
     @State private var open = false
     var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s4) {
+            row
+            if open {
+                Button("Change…") { store.askChief(host, "You decided “\(decided.what)” for \(decided.goal). Change that: ") }
+                    .buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).accessibilityLabel("Change “\(decided.what)”")
+            }
+        }
+    }
+
+    private var row: some View {
         Button { open.toggle() } label: {
             VStack(alignment: .leading, spacing: DS.Space.s2) {
                 Text(decided.what).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.ink)
@@ -151,8 +162,7 @@ private struct DecidedRow: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .disabled(decided.why.isEmpty)
-        .accessibilityHint(decided.why.isEmpty ? "" : open ? "Hides why" : "Shows why")
+        .accessibilityHint(open ? "Shows less" : "Shows why, and lets you change it")
     }
 }
 

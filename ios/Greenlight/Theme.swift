@@ -77,9 +77,11 @@ struct WordsField: View {
     let prompt: String
     @Binding var words: String
     @FocusState private var typing: Bool
+    @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
         TextField("", text: $words, prompt: Text(prompt).foregroundStyle(Color.muted), axis: .vertical)
+            .id(size)  // a field that grew with the text size stays that tall when the size goes back, unless it's a new one
             .type(DS.TypeRole.title, 400).lineLimit(1...6).focused($typing).accessibilityLabel(prompt)
             .padding(DS.Space.s12).contentShape(.rect).onTapGesture { typing = true }
     }

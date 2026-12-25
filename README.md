@@ -502,6 +502,8 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/away.py` | your away hours, shared by the Mac app, every host and the phone |
 | `scripts/phone_loft.py` | the phone's Loft: your goals and how each stands, what shipped, and what Chief decided |
 | `scripts/phone_center.py` | the phone's Center: the board, one workspace, its terminal to read, and what may be typed to its agent |
+| `scripts/phone_chief.py` | the phone's own conversation with Chief: messages, streamed replies, what you allow, and the answers Chief acts on |
+| `scripts/phone_origin.py` | what Chief may not do when a phone asked: merges, sign-offs, promotions, verdicts, trust, and commands off its list |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
 | `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |
 | `scripts/ci_intel.py` | CI failure & flake intelligence for the tick: fingerprints failed job logs (bounded, cached fetches), holds N Fix CI agents behind one `@ci-outage` ping when a repo's base or its CI is broken, retries an infra failure, a verified flake or a job its target branch fails too once per (sha, job), leaving an aggregate GitHub `ci-gate` job out; `summary` / `flakes` / `classify` |

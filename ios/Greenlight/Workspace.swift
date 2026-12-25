@@ -22,7 +22,7 @@ struct Workspace: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 if let host {
-                    if let trouble { problem(trouble, host) }
+                    if let trouble { Problem(host: host, trouble: trouble, pair: pair) }
                     if let p = page { content(p) } else if trouble == nil { Skeleton(); Skeleton() }
                 } else {
                     Note(words: "This host is no longer paired.")
@@ -66,15 +66,6 @@ struct Workspace: View {
             trouble = nil
         } catch {
             if !Task.isCancelled, mine == fetch { trouble = error }
-        }
-    }
-
-    /// A host that's away says so on every screen. One that answers without this workspace no longer has it.
-    @ViewBuilder private func problem(_ t: Trouble, _ h: Store.HostState) -> some View {
-        if case .refused(let why) = t {
-            Note(words: why)
-        } else {
-            TroubleRow(host: h, trouble: t, pair: pair)
         }
     }
 
@@ -174,23 +165,11 @@ struct Workspace: View {
     }
 
     private func line(_ p: SpacePage) -> some View {
-        let held = p.ask?.typed_held, ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && going == nil && held == nil
-        let prompt = held != nil ? "Answered on your Mac" : p.ask == nil ? "Tell this agent something" : "Answer in your own words"
-        return VStack(alignment: .leading, spacing: DS.Space.s8) {
-            if let note { Note(words: note) }
-            HStack(alignment: .bottom, spacing: 0) {
-                WordsField(prompt: prompt, words: $words).disabled(held != nil)
-                Button { Task { await send(Message(seen: about, key: nil, text: words), said: nil) } } label: {
-                    Group { if going?.text != nil { ProgressView() } else { Image(ds: "arrow-up", size: 20) } }
-                        .foregroundStyle(ready ? Color.goInk : .muted).frame(width: 44, height: 44).contentShape(.rect)
-                }
-                .buttonStyle(.plain).disabled(!ready).accessibilityLabel("Send")
-            }
-            .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
-            .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
+        let held = p.ask?.typed_held != nil
+        let prompt = held ? "Answered on your Mac" : p.ask == nil ? "Tell this agent something" : "Answer in your own words"
+        return Composer(prompt: prompt, words: $words, note: note, going: going?.text != nil, held: held, busy: going != nil) {
+            Task { await send(Message(seen: about, key: nil, text: words), said: nil) }
         }
-        .padding(DS.Space.s16)
-        .background(Color.canvas)
     }
 
     private func send(_ new: Message, said: String?) async {

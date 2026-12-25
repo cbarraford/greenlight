@@ -35,6 +35,20 @@ import XCTest
         try until("the answer is on the host") { try host.answers == ["Retry it, phone"] }
     }
 
+    func testReplyInYourOwnWords() throws {
+        try start()
+        lock()
+        try host.ask("job")
+        let n = notification("The nightly job failed twice")
+        see(n, 30)
+        open(n)
+        see(phone.buttons["Reply…"])
+        phone.buttons["Reply…"].tap()
+        phone.typeText("Only the lint job")
+        phone.buttons["Send"].tap()
+        try until("the answer is on the host") { try host.answers == ["Only the lint job, phone"] }
+    }
+
     func testAnAnswerOnTheMacTakesItDown() throws {
         try start()
         lock()

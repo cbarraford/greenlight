@@ -23,6 +23,7 @@ import sys
 import time
 from pathlib import Path
 
+import phone_origin
 import window_scope
 
 PEERS_TTL = 120  # seconds a listing is reused; dash.board refreshes it in the background past that
@@ -107,6 +108,8 @@ def remote(script, args):
     scopes here (SCOPED_RUNS) carries the window's pick ($GREENLIGHT_ONLY), quoted, so the peer keeps to it too."""
     only = os.environ.get("GREENLIGHT_ONLY") if (script, args[0] if args else "") in SCOPED_RUNS else None
     env = f"GREENLIGHT_ONLY={shlex.quote(only)} " if only else ""
+    if phone_origin.here():
+        env += f"{phone_origin.ENV}=phone "
     return REMOTE_PATH + env + " ".join(["python3", f"{REMOTE_SCRIPTS}/{script}", *map(shlex.quote, args)])
 
 

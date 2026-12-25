@@ -60,6 +60,7 @@ from urllib.parse import quote, urlparse
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import bins  # noqa: E402
+import phone_origin  # noqa: E402
 from _gl.redaction import (  # noqa: E402
     CLIPPED_CREDENTIAL_RE,
     EMAIL_RE as EMAIL_RE,
@@ -1827,6 +1828,9 @@ def _checked_merge_peer_hold(forge, project, iid):
 def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
     """Run the forge merge only while its head, target and target commit still match the audited pair and card baseline."""
     import greenlight  # noqa: PLC0415
+    if phone_origin.here():
+        print(f"AUDIT ERROR {phone_origin.WHY}")
+        return 4
     repo_ref = greenlight.forge_repo(project)
     valid = (["gh", "pr", "merge", str(iid), "-R", repo_ref] if forge == "github" else
              ["glab", "mr", "merge", str(iid), "-R", repo_ref, "--yes"])

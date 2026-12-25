@@ -35,6 +35,7 @@ import chief_perms  # noqa: E402
 import decisions  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
+import phone_origin  # noqa: E402
 import subscriptions  # noqa: E402
 import tasks  # noqa: E402
 from chat_core import approvals as _cc_approvals  # noqa: E402
@@ -1900,8 +1901,8 @@ def _any_rule_approval(ids):
 
 def _chief_settings(engine="claude"):
     """The permission profile for a safe-mode Chief (chief_perms.profile); None when its bypass is on."""
-    if engine not in ("claude", "codex", "agy") or harness.conf(engine).get("bypass") is True:
-        return None
+    if not phone_origin.here() and (engine not in ("claude", "codex", "agy") or harness.conf(engine).get("bypass") is True):
+        return None  # a phone's turn is always in safe mode
     return chief_perms.profile()
 
 
@@ -1912,6 +1913,8 @@ def _cap_output(out):
 def run_approved(cmd):
     """Run one command the user approved, exactly as the card showed it: (exit code or None when it couldn't run or was
     stopped, its output). Registered like a harness child, so Stop and Clear kill it."""
+    if phone_origin.here() and (why := phone_origin.held_command(cmd)):
+        return None, why
     sid = "approved-" + uuid.uuid4().hex[:8]
     emit(e="step", id=sid, title=short("Approved: " + cmd_title(cmd), 80), detail=short(cmd), call=f"Bash({short(cmd, 100)})")
     t0 = time.monotonic()
@@ -2613,6 +2616,8 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
 
 def _chat_candidates(model, effort, compact):
     primary_engine, primary_model = harness.route(model)
+    if phone_origin.here() and primary_engine not in phone_origin.ENGINES:
+        primary_engine, primary_model = "claude", None
     if compact or TURN.get("allow") or TURN.get("approved_exec"):
         one = (primary_engine, primary_model, None if compact else effort)
         if owner := TURN.get("approval_login") or session_owner(primary_engine):
@@ -2624,6 +2629,8 @@ def _chat_candidates(model, effort, compact):
             return [next(held, listed[0])], False  # an uncapped one first, a capped one as the owner would be
         return (ready[:1] or listed[:1]), False
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
+    if phone_origin.here():
+        chain = [c for c in chain if c[0] in phone_origin.ENGINES] or [("claude", None, effort)]
     ordered = harness.subscription_fallbacks(chain)
     first = subscriptions.key(chain[0][0], subscriptions.for_harness(chain[0][0])[0]["id"])
     proactive = bool(ordered and ordered[0] != (first, *chain[0][1:]))
@@ -2744,6 +2751,8 @@ def _turn_prompt(name):
     prompt = PROMPT
     if name and name.lower() != "greenlight":
         prompt += f" The user has named you {name} in the app; answer to that name."
+    if phone_origin.here():
+        prompt += phone_origin.PROMPT
     rules = os.path.expanduser(os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "instructions.md"))
     # A change in Settings takes effect on the next turn.
     with contextlib.suppress(FileNotFoundError), open(rules) as rf:

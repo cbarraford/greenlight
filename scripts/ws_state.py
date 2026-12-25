@@ -59,6 +59,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import fullsend  # noqa: E402
+import phone_origin  # noqa: E402
 
 from _gl import paths as _paths
 from _gl import state_io
@@ -2273,6 +2274,8 @@ def _cli_steward(args, opt):
         sys.exit("usage: ws_state.py steward <ws|#N|!N> on|off|confirm|status|log [--project P] [--json]")
     key, row = resolve_card_key(args[1], project=opt("--project"))
     op, as_json = args[2], "--json" in args
+    if op in ("on", "confirm"):  # it merges by itself from here on
+        phone_origin.refuse()
     c, ping_key = (set_steward(key, op == "on", row=row) if op in ("on", "off")
                    else confirm_drift(key) if op == "confirm" else (load(key), None))
     if ping_key or op == "off":

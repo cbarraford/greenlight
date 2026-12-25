@@ -122,6 +122,14 @@ private struct Done: View {
     }
 }
 
+/// Why a screen can't be brought up to date: what the host said, else that it isn't answering.
+struct Problem: View {
+    let host: Store.HostState, trouble: Trouble, pair: () -> Void
+    var body: some View {
+        if case .refused(let why) = trouble { Note(words: why) } else { TroubleRow(host: host, trouble: trouble, pair: pair) }
+    }
+}
+
 /// A host that isn't answering, and what to do about it.
 struct TroubleRow: View {
     @Environment(Store.self) private var store
@@ -180,13 +188,13 @@ struct QuestionCard: View {
 
     var body: some View {
         let q = asked.q, open = q.options.filter { $0.held == nil }
-        let showAnswer = !open.isEmpty && (open.count < q.options.count || open.count > 3)  // never half the choices (DESIGN.md §10.19a)
+        let showAnswer = open.isEmpty ? q.typed_held == nil : open.count < q.options.count || open.count > 3  // never half the choices (DESIGN.md §10.19a)
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             About(asked: asked)
             Text(q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink).lineLimit(textSize.isAccessibilitySize ? nil : 6)
             if let s = q.suggest, open.contains(where: { $0.label == s.choice }) { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
             if let note = store.notes[asked.id] { Note(words: note) }
-            if open.isEmpty {
+            if open.isEmpty, q.typed_held != nil {
                 Text(q.options.first?.held ?? "This one is answered on your Mac.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             } else if showAnswer {
                 Button("Answer…", action: details).buttonStyle(.ds(.secondary)).accessibilityLabel("Answer \(q.question)")

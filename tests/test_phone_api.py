@@ -395,26 +395,36 @@ def test_merge_step_and_expired_fleet_review_stay_on_mac(srv, monkeypatch):
     assert (r.code, r.doc["did"]) == (403, "held") and not ran
 
 
-def test_an_answer_chief_must_act_on_is_held_for_now(srv, monkeypatch):
-    q, token = ask(), paired(srv)
-    shown = listed(srv, token)[0]
-    assert shown["typed_held"] == phone_answers.NEEDS_CHIEF
-    assert send(srv, token, shown, "Do something else").code == 403
+def test_an_answer_chief_must_act_on_is_recorded_for_chief(srv, monkeypatch):
+    token = paired(srv)
+
+    def asked(n):
+        q = ask(key=f"@t:{n}", question=f"The nightly job {n} failed three times. Run it again?")
+        return q, next(s for s in listed(srv, token) if s["id"] == q["id"])
+
+    def for_chief(q, r, answer):
+        assert (r.code, r.doc["did"]) == (200, "chief")
+        assert rec_of(q["id"])["chief"] == {"state": "waiting"} and rec_of(q["id"])["answer"] == answer
+    q, shown = asked(1)
+    assert shown["typed_held"] is None
+    for_chief(q, send(srv, token, shown, "Do something else"), "Do something else")
+    q, shown = asked(2)
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
-    assert send(srv, token, shown, "Retry it").doc["why"] == phone_answers.NEEDS_CHIEF
-    assert rec_of(q["id"])["answer"] is None
-    # If orchestrator flips off between held() and land(), refuse without settling
+    for_chief(q, send(srv, token, shown, "Retry it"), "Retry it")
+    # If orchestrator flips off between held() and land(), no tick would carry it out, so Chief does
+    q, shown = asked(3)
     flips = iter([True, False])
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: next(flips, False))
-    r_race = send(srv, token, shown, "Retry it")
-    assert (r_race.code, r_race.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
+    for_chief(q, send(srv, token, shown, "Retry it"), "Retry it")
     # Answering while enabled, then retrying after orchestrator is disabled, still returns the 200 tick result
+    q, shown = asked(4)
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
     first = send(srv, token, shown, "Retry it")
     assert (first.code, first.doc["did"]) == (200, "tick")
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
     retry = send(srv, token, shown, "Retry it")
     assert (retry.code, retry.doc) == (first.code, first.doc)
+    assert "chief" not in rec_of(q["id"])
 
 
 # ---- off by default, and setup
