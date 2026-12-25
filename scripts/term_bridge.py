@@ -735,10 +735,11 @@ def _in_dir(cwd: str, cmd: str) -> str:
 
 
 def _run_shell_cmd(shell: str, arg_expr: str, value: str) -> str:
-    body = f'trap : INT; eval "{arg_expr}"; exec {shlex.quote(shell)} -l'
+    # DISABLE_AUTO_UPDATE: as ade_basement._spawn, and not for the shell you get after the run
+    body = f'trap : INT; eval "{arg_expr}"; exec env -u DISABLE_AUTO_UPDATE {shlex.quote(shell)} -l'
     if os.path.basename(shell) in NON_POSIX_SHELLS:
         return f"exec /bin/sh -c {shlex.quote(body)} greenlight {shlex.quote(value)}"
-    return f"exec {shlex.quote(shell)} -lic {shlex.quote(body)} greenlight {shlex.quote(value)}"
+    return f"exec env DISABLE_AUTO_UPDATE=true {shlex.quote(shell)} -lic {shlex.quote(body)} greenlight {shlex.quote(value)}"
 
 
 class TermBridge:

@@ -2386,7 +2386,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func paneCmd(session: String, cwd: String, on host: String, run: String = "", from: String = "", hooksHost: String? = nil) -> String {
         let envArgs = "GREENLIGHT_SESSION=\(shellQuote(session)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName))"
         // $gs: the shell the run goes through. sh for a login shell that can't read it (fish has no `$1`), as ade_basement does.
-        let go = { (arg: String) in shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
+        // DISABLE_AUTO_UPDATE: as ade_basement._spawn, and not for the shell you get after the run
+        let go = { (arg: String) in shellQuote("trap : INT; eval \"\(arg)\"; exec env -u DISABLE_AUTO_UPDATE $SHELL -l") + " greenlight " }
         let inner = App.fastPathPrefix + (cwd.isEmpty ? "cd; " : "cd \(shellQuote(cwd)) 2>/dev/null || cd; ")
             // a Mac's server starts from launchd, outside this app's coalition (a Force Quit kills the coalition): tmux_server.py.
             // rc 3: a server holds the socket but doesn't answer, and start-server would put a second one on it, orphaning every
@@ -2396,7 +2397,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 + "echo 'greenlight: the tmux server is not answering (out of open files?), so no second one was started: see diag.py doctor'; "
                 + "exec env \(envArgs) $SHELL -l; }; " : "")
             + (run.isEmpty ? "command -v tmux >/dev/null || exec env \(envArgs) $SHELL -l; "
-                : "case \"${SHELL##*/}\" in fish|csh|tcsh|nu|xonsh|'') gs='/bin/sh -lc';; *) gs=\"$SHELL -lic\";; esac; r=\(shellQuote(run)); f=; if ! command -v tmux >/dev/null; then :; "
+                : "case \"${SHELL##*/}\" in fish|csh|tcsh|nu|xonsh|'') gs='/bin/sh -lc';; *) gs=\"env DISABLE_AUTO_UPDATE=true $SHELL -lic\";; esac; r=\(shellQuote(run)); f=; if ! command -v tmux >/dev/null; then :; "
                 + "elif \(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null; then f=/dev/null/live; "
                 + "elif f=$(mktemp \"${TMPDIR:-/tmp}/greenlight-run.XXXXXX\") && printf %s \"$r\" >| \"$f\"; then :; else [ -z \"$f\" ] || rm -f \"$f\"; f=; fi; "
                 + "printf '\(App.runMark)'; [ -n \"$f\" ] || exec env \(envArgs) $gs \(go("$1"))\"$r\"; ")

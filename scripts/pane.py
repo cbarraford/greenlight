@@ -206,9 +206,10 @@ def _attach_recorder_args(session: str, cwd: str) -> list[str]:
 
 def _wrap_rc_cmd(joined: str, tmp_rc: Path, target: Path) -> str:
     # set -m: a plain zsh or bash execs its last command, so nobody gives the terminal back and the shell after it dies
+    # DISABLE_AUTO_UPDATE: as ade_basement._spawn
     inner_sh = (
         f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; '
-        f'"$sh_bin" -lic {shlex.quote(joined)}; rc=$?; '
+        f'DISABLE_AUTO_UPDATE=true "$sh_bin" -lic {shlex.quote(joined)}; rc=$?; '
         f"printf '%s\\n' \"$rc\" >| {shlex.quote(str(tmp_rc))} && mv {shlex.quote(str(tmp_rc))} {shlex.quote(str(target))}; "
         f'exec "$sh_bin" -l'
     )
@@ -244,7 +245,7 @@ def _spawn_session(
             rc_target.parent.mkdir(parents=True, exist_ok=True)
             shell_cmd = _wrap_rc_cmd(joined, rc_target.with_name(f".{rc_target.name}.{session}.tmp"), rc_target)
         else:
-            shell_cmd = '/bin/sh -c ' + shlex.quote(f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; "$sh_bin" -lic {shlex.quote(joined)}; exec "$sh_bin" -l')
+            shell_cmd = '/bin/sh -c ' + shlex.quote(f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; DISABLE_AUTO_UPDATE=true "$sh_bin" -lic {shlex.quote(joined)}; exec "$sh_bin" -l')
     else:
         shell_cmd = '/bin/sh -c ' + shlex.quote('exec "${SHELL:-/bin/sh}" -l')
     shell_cmd = f"cd {shlex.quote(work_str)} || cd; {shell_cmd}"  # -c alone: term_bridge._in_dir
