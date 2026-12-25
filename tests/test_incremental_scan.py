@@ -768,6 +768,7 @@ assert not orchestrate.me_ping_skipped({"_mr_inconclusive": True, "_stale_lastin
 with mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "precheck"]), \
         mock.patch.object(greenlight, "scan", return_value={"rows": [stale_row]}), \
         mock.patch("adopt.plan", return_value={"create": []}), mock.patch("cleanup.scan", return_value=[]), \
+        mock.patch("session_reaper.count_if_enabled", return_value=0), \
         contextlib.redirect_stdout(io.StringIO()):
     try:
         greenlight.main()
