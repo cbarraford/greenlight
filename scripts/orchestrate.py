@@ -2271,6 +2271,7 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
                                 "assignment": assignment, "pending": True, "role": role or dispatch_role(r),
                                 **({"handoff_pane": hpane} if hpane else {}),
+                                **({"one_turn": True} if s.startswith("publish@") else {}),  # fixes and pushes (publish_brief)
                                 **({"generation": generation} if generation else {}), **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
@@ -3397,11 +3398,12 @@ def _blocked_push(r, card, status, head, block, tried, ask):
         if latest and not latest.get("judged") and time.time() - latest.get("ts", 0) < 120:
             return {"do": "skip", "state": "audit", "why": f"{why} · Recent local repair still settling"}
         sent = [d["sig"] for d in repairs]
-        if token not in sent and len(sent) < MAX_AUTO_ATTEMPTS:
+        # no repair once the pushes are used up: what it commits couldn't go out
+        if token not in sent and len(sent) < MAX_AUTO_ATTEMPTS and tried < MAX_AUTO_ATTEMPTS:
             if not ask and may_push(r) and not held(r) and not open_question(r):
                 return {"do": "dispatch", "sig": token, "repair_push": head, "objection": contracts}
             return {"do": "skip", "state": "audit", "why": f"{why} · Awaiting a local repair"}
-        why += " · Inspect the failed local repair"
+        why += " · Inspect the failed local repair" if sent else " · Inspect the refused push"
     return {"do": "skip", "state": "audit", "why": why,
             "local_hold": fullsend.hold_key(r, head, status) + f":audit:{block['stamp'][:16]}",
             "hold": {"status": status, "head": head, "audit": contracts, "unavailable": block["error"], "human": True}}
@@ -3435,9 +3437,12 @@ def _recover_local(r, card, ask=False):
         return {"do": "skip", "why": "recent push still settling"}
     if fullsend.left_local(r, head, status):
         return {"do": "skip", "why": "you left this local work", "left": status}
-    # A moved target earns a fresh audit, within the attempt limit. A worker out of quota before it worked is refunded
+    # A moved target earns a fresh audit, within the attempt limit. The limit is per PR head, whatever commits the workers
+    # added since: per commit, each round's fix would start the count again. Older workers were told to stop after a fix
+    # (no `one_turn`), so theirs count for their own commit only. A worker out of quota before it worked is refunded
     # (once judged, only the quota mark failed_dispatches left on it says so).
-    spent = [d for d in card["dispatches"] if str(d.get("sig") or "").startswith(situation + ":")
+    spent = [d for d in card["dispatches"]
+             if (str(d.get("sig") or "").startswith(situation + ":") or (d.get("one_turn") and d["sig"].split(":")[1] == mr["sha"]))
              and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, r, card["dispatches"])))]
     here = any(d.get("sig") == token for d in spent)
     tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
@@ -3600,7 +3605,7 @@ def _ask_local_hold(r, a):
             return
     if objection := a["hold"].get("audit"):
         action = ("The audit still could not get a verdict after retrying. Restore provider access and rerun the push audit."
-                  if a["hold"].get("unavailable") else "A repair left the same commit. Inspect the findings, commit a correction within the goal and rerun the push audit.")
+                  if a["hold"].get("unavailable") else "Full send has no automatic tries left for it. Inspect the findings, commit a correction within the goal and rerun the push audit.")
         text = (f"{r['name']}: {objection} blocked publication of {a['hold']['head'][:12]}. {action} "
                 "The existing PR and local work are intact. Keep this commit local?\nOptions: I'll fix it locally | Leave it")
     else:

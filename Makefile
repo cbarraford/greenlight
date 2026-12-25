@@ -17,10 +17,15 @@ DARWIN := $(filter Darwin,$(shell uname -s))
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
 
-# Off a Mac, typecheck runs Python mypy locally and also delegates Swift typecheck to tryout.host when configured.
+# Off a Mac, typecheck runs Python mypy locally and also delegates Swift typecheck to tryout.host when configured. That's one
+# shared Mac, so a branch that changes nothing the Swift typecheck reads skips it. With no merge base to tell by, it runs.
+SWIFT_INPUTS = app/Sources app/Tests app/sdk.sh Makefile
 ifeq ($(DARWIN),)
 typecheck: typecheck-py
-	@if $(PY) -c 'import json, os, pathlib, sys; h=pathlib.Path(os.environ.get("GREENLIGHT_HOME") or pathlib.Path.home()/".greenlight")/"config.json"; c=json.loads(h.read_text()) if h.exists() else {}; t=c.get("tryout") or {}; sys.exit(0 if isinstance(t, dict) and t.get("host") else 1)' 2>/dev/null; then \
+	@if base=$$(git merge-base HEAD origin/main 2>/dev/null) && git diff --quiet "$$base" -- $(SWIFT_INPUTS) 2>/dev/null \
+		&& new=$$(git ls-files --others --exclude-standard -- $(SWIFT_INPUTS)) && [ -z "$$new" ]; then \
+		echo "note: skipping Swift typecheck: no Swift changes since main"; \
+	elif $(PY) -c 'import json, os, pathlib, sys; h=pathlib.Path(os.environ.get("GREENLIGHT_HOME") or pathlib.Path.home()/".greenlight")/"config.json"; c=json.loads(h.read_text()) if h.exists() else {}; t=c.get("tryout") or {}; sys.exit(0 if isinstance(t, dict) and t.get("host") else 1)' 2>/dev/null; then \
 		$(PY) scripts/tryout.py run --require --gates typecheck; \
 	else \
 		echo "note: skipping Swift typecheck on non-macOS host (configure tryout.host to run it remotely)"; \
