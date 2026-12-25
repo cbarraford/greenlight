@@ -214,23 +214,24 @@ def test_what_comes_right_after_a_reply_waits_for_its_runner(srv, chief, monkeyp
         if does == "send":
             return say(srv, token, "Hello", "message-2")
         return decide(srv, token, "approve-1", m["id"], ids, True) if does == "approve" else call(srv, "POST", "/v1/chief/clear", {}, token)
-    runner = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
-    on_file = phone_chief._log(m["reply"]["turn"]).with_suffix(".json")
-    on_file.write_text(json.dumps({"pid": runner.pid, "birth": phone_chief.auto.process_start(runner.pid)}))
-    with monkeypatch.context() as c:
-        c.setattr(phone_chief, "TIDY_SECS", 0.2)
-        assert act().doc["did"] == "busy" and len(messages(srv, token)) == 1
-    monkeypatch.setattr(phone_chief, "TIDY_SECS", 30)
-    alive, looked = phone_chief._alive, threading.Event()
-    monkeypatch.setattr(phone_chief, "_alive", lambda tid: (alive(tid), looked.set())[0])
-
-    def leave():
-        assert looked.wait(25)  # it has seen the runner there
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as runner:  # leaving this closes its input, which ends it
+        on_file = phone_chief._log(m["reply"]["turn"]).with_suffix(".json")
+        on_file.write_text(json.dumps({"pid": runner.pid, "birth": phone_chief.auto.process_start(runner.pid)}))
+        with monkeypatch.context() as c:
+            c.setattr(phone_chief, "TIDY_SECS", 0.2)
+            r = act()
+            assert r.code == 409 and r.doc["did"] == "busy" and len(messages(srv, token)) == 1
+        monkeypatch.setattr(phone_chief, "TIDY_SECS", 30)
+        alive, looked, got = phone_chief._alive, threading.Event(), []
+        monkeypatch.setattr(phone_chief, "_alive", lambda tid: (alive(tid), looked.set())[0])
+        t = threading.Thread(target=lambda: got.append(act()), daemon=True)
+        t.start()
+        assert looked.wait(5)  # it has seen the runner there
+        assert len(messages(srv, token)) == 1 and not got  # reading the conversation isn't held up meanwhile
         runner.communicate(b"\n")
-    gone = threading.Thread(target=leave)
-    gone.start()
-    assert act().code == 200 and looked.is_set()
-    gone.join()
+        t.join(10)
+    assert got[0].code == 200 and got[0].doc["did"] == ("cleared" if does == "clear" else "sent")
+    assert len(messages(srv, token)) == {"send": 2, "approve": 2, "clear": 0}[does]
 
 
 START, FAILED = {"e": "start", "engine": "claude"}, {"e": "done", "ok": False, "text": "It failed"}

@@ -32,7 +32,7 @@ MAX_STEPS = 40
 START_SECS = 20
 ANSWER_RETRY, RETRY_MAX = 30, 1800  # seconds before an answer no model took is tried again, twice as long each time
 START_GRACE = 10  # a turn whose runner isn't on file yet
-TIDY_SECS = 3  # a runner tidies up for about 0.1 s after its reply; chat.py starts nothing until it's gone
+TIDY_SECS = 3  # a runner tidies up for about 0.1 s after its reply; nothing new is started until it's gone
 OVER = frozenset({"done", "failed"})
 BUSY = {"did": "busy", "why": "Chief is still on your last message."}
 LOST = "This reply stopped before it finished."
@@ -303,17 +303,18 @@ def _start(doc: dict[str, Any], m: dict[str, Any], body: str, args: list[str]) -
     return {"did": "sent"}
 
 
-def _running(doc: dict[str, Any]) -> bool:
-    """Whether Chief is still on a message. A reply that's in shows as done before its runner is gone, so that is waited for."""
-    turns = [m for m in doc["messages"][-3:] if m.get("turn")]
-    if not all(m.get("reply") for m in turns):  # _thread has just read each reply, so one without is still going, whatever its runner did since
-        return True
+def _tidied() -> None:
+    """Give the runner of a reply that's in the moment it needs to go. Not under the lock: reading and Stop don't wait for this."""
+    with _thread() as doc:
+        turns = [m for m in doc["messages"][-3:] if m.get("turn")]
     end = time.monotonic() + TIDY_SECS
-    while any(_alive(m["turn"]) for m in turns):
-        if time.monotonic() >= end:
-            return True
+    while all(m.get("reply") for m in turns) and any(_alive(m["turn"]) for m in turns) and time.monotonic() < end:
         time.sleep(0.02)
-    return False
+
+
+def _running(doc: dict[str, Any]) -> bool:
+    # _thread has just read each reply, so one without is still going, whatever its runner did since; and after its reply the runner tidies up (_tidied)
+    return any(m.get("turn") and (not m.get("reply") or _alive(m["turn"])) for m in doc["messages"][-3:])
 
 
 def _asking(doc: dict[str, Any]) -> bool:
@@ -329,6 +330,7 @@ def _asking(doc: dict[str, Any]) -> bool:
 
 def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str | None = None) -> dict[str, Any]:
     """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed": nothing was sent."""
+    _tidied()
     with _thread() as doc:
         if mid in doc["ids"]:
             return {"did": "sent"}
@@ -339,6 +341,8 @@ def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str |
 
 def decide(mid: str, asked: str, ids: list[str], yes: bool) -> dict[str, Any]:
     """Allow or deny what Chief was refused in its reply to `asked`: exactly the calls the phone showed, once, for one more turn."""
+    if yes:
+        _tidied()
     with _thread() as doc:
         if mid in doc["ids"]:
             return {"did": "sent"}
@@ -387,6 +391,7 @@ def stop() -> dict[str, Any]:
 
 def clear() -> dict[str, Any]:
     """Start over. What was sent stays known by its id, but for an answer no model took: relay still has that to hand over."""
+    _tidied()
     with _thread() as doc:
         if _running(doc):  # its log goes, and with it whether a model has the answer it carries
             return dict(BUSY)
