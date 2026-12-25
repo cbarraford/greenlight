@@ -847,9 +847,10 @@ final class Core: ObservableObject {
         UNUserNotificationCenter.current().getNotificationSettings { s in done(s.authorizationStatus, s.alertStyle) }
     }
     func readBannersOff() {
-        readNotificationSettings { [weak self] status, style in
+        nonisolated(unsafe) let show = { [weak self] (off: Bool) in self?.bannersOff = off }  // only called on the main thread
+        readNotificationSettings { status, style in
             let off = Self.bannersBlocked(status, style)
-            DispatchQueue.main.async { self?.bannersOff = off }
+            DispatchQueue.main.async { show(off) }
         }
     }
 
