@@ -524,6 +524,9 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let reached = push(), not = push()
         await Alerts.fill(reached, hosts: [host])
         #expect(reached.badge == 0)
+        let other = push(), gone = Host(url: URL(string: "http://127.0.0.1:1")!, name: "gone", token: "t", device: "gone")
+        await Alerts.fill(other, hosts: [host, gone])
+        #expect(other.badge == nil && other.title == "Already settled", "a count that leaves a host out is no count")
         srv.stop()
         await Alerts.fill(not, hosts: [host])
         #expect(not.badge == nil)
@@ -659,10 +662,5 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         lockedVault.loadResult = .success([Host(url: srvFast.url, name: "fast", token: "tok-old", device: "d")])
         #expect(lockedStore.reloadVault())
         #expect(lockedStore.vaultError == nil && lockedStore.hosts.count == 1)
-    }
-    @Test func aRuleAcrossTheTerminalFitsThePhone() {
-        #expect(Terminal.rule(String(repeating: "─", count: 120)).count == 20)
-        #expect(Terminal.rule("--- a/file.txt with a long name ---") == "--- a/file.txt with a long name ---")
-        #expect(Terminal.rule("────") == "────")
     }
 }

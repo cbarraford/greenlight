@@ -39,6 +39,6 @@ struct Provider: TimelineProvider {
     }
 
     private func look() async -> Glance {
-        await Glance.ask(try? Vault().load().get()).glance
+        await Glance.ask(try? Vault().load().get())
     }
 }

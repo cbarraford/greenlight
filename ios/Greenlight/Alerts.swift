@@ -29,9 +29,9 @@ enum Alerts {
 
     /// Fills in a push. Left as it came, "Something needs your answer", when its host can't be reached.
     static func fill(_ c: UNMutableNotificationContent, hosts: [Host]?) async {
-        let about = About(c.userInfo), (glance, lists, whole) = await Glance.ask(hosts, first: about.device)
+        let about = About(c.userInfo), lists = await API.questions(hosts ?? [], first: about.device)
         guard let (host, found) = lists.first(where: { $0.host.device == about.device }), let open = found else { return }
-        if whole, let n = glance.count { c.badge = n as NSNumber }  // not without the host that sent this: what it said before is the count from before this
+        if lists.allSatisfy({ $0.questions != nil }) { c.badge = lists.reduce(0) { $0 + ($1.questions?.count ?? 0) } as NSNumber }  // not a count that leaves a host out
         if lists.count > 1 { c.subtitle = host.name }
         if about.chief { return }  // its words are already all there is to say
         guard let id = about.id else {
