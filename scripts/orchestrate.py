@@ -127,6 +127,7 @@ def __getattr__(name: str):
         return _paths.state_path("log.jsonl")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
+GITHUB_LIMITED = re.compile(r"its hourly limit resets at ([^,]+),")  # greenlight.py's own words (_class_fix): GitHub refused, and until when
 _gate_deadline = None  # this tick's: set by the first local_gate_failure
 
 
@@ -4190,6 +4191,11 @@ def _scan_tick(out, workspace, generation):
         code, text = script("greenlight.py", *scan_args(workspace))
     out["phases"]["scan"] = {"ok": code == 0, "out": text[-300:]}
     if code:
+        if limit := GITHUB_LIMITED.search(text):
+            # nothing here can work before the reset: a wait, not a failure (a failed run asks the user to look into it)
+            out["skipped"] = f"GitHub's hourly limit is used up until {limit[1]}: nothing dispatched"
+            out["limited"] = True
+            return [], []
         out["error"] = "scan failed: nothing dispatched"
         return [], []
     if intake_on:  # before cleanup can delete a merged workspace: its ticket hears about the merge first
@@ -4458,7 +4464,8 @@ def main():
         print(json.dumps(out, indent=1) if "--json" in sys.argv else "", end="")
         if "--json" not in sys.argv:
             show(out)
-        sys.exit(1 if out.get("error") else 0)
+        # a micro-tick that never got to look asks to be kept; the scheduled one comes round again by itself
+        sys.exit(LOCK_BUSY if workspace and out.get("limited") else 1 if out.get("error") else 0)
     else:
         sys.exit(__doc__)
 

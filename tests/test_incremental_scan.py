@@ -89,6 +89,7 @@ for err, sends in (("GraphQL: API rate limit already exceeded for user ID 1.", 1
                    ("You have exceeded a secondary rate limit. Please wait a few minutes", greenlight.RATE_LIMIT_TRIES)):
     greenlight._backoff["spent"] = 0.0
     with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err=err)) as ran, \
+            mock.patch.object(greenlight.forge_limit, "_refused_reset", return_value=None), \
             mock.patch.object(greenlight.time, "sleep") as slept:
         try:
             greenlight.run(["gh", "pr", "list"], tries=3)

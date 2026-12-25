@@ -255,6 +255,7 @@ def format_show(out: dict[str, Any], *, state_dir: Path, owners: list[str]) -> s
         f"{k} failed: {ph[k]['out'][-200:]}"
         for k in ("adopt", "intake", "scan", "intake_sync", "cleanup")
         if k in ph and not ph[k]["ok"]
+        and not (out.get("limited") and "API rate limit" in ph[k]["out"])  # `skipped` says why, and until when
     )
     created = [ln for ln in (ph.get("adopt", {}).get("out") or "").splitlines() if ln.startswith("- ✓")]
     lines += [f"adopted {ln[4:]}" for ln in created]

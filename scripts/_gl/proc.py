@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config_store, paths
+from . import forge_limit
 from .telemetry_gen import ERROR_CLASSES
 
 TRANSIENT_RE = re.compile(
@@ -246,6 +247,17 @@ def _classify_os_error(e: OSError, tool: str, cwd: Any, classify_exc: Callable[[
     return classify_exc(e)
 
 
+def _raise_if_held(cmd: Sequence[str], tool: str, span_d: dict[str, Any]) -> None:
+    """Fail a GraphQL call at once, without sending it, while GitHub's hourly allowance is known to be used up."""
+    host = forge_limit.graphql_host(cmd)
+    if hold := forge_limit.held(host):
+        err = f"API rate limit exceeded for this account until {forge_limit.clock(hold['reset'])} (not sent)"
+        span_d.update(tries=0, held=True, msg_class="rate_limit")
+        failure = cmd_error(f"{' '.join(cmd)}: {err}", tool=tool, msg_class="rate_limit", rc=1, err=err)
+        failure._gl_host = host  # type: ignore[attr-defined]
+        raise failure
+
+
 def run_with_retries(
     cmd: Sequence[str],
     timeout: float | None = 120,
@@ -269,6 +281,7 @@ def run_with_retries(
     acquire_slot = forge_slot if slot_cm is None else slot_cm
     wait_fn = retry_wait if retry_wait_fn is None else retry_wait_fn
     exc_cls = classify_error if classify_exc is None else classify_exc
+    _raise_if_held(cmd, tool, span_d)
 
     while True:
         span_d["tries"] = fails + limited + busy + 1
@@ -277,6 +290,7 @@ def run_with_retries(
         span_d.pop("http_status", None)
         try:
             with acquire_slot(tool, wait=slot_wait):
+                _raise_if_held(cmd, tool, span_d)  # another worker may have been refused while this one waited
                 argv = resolve_argv(cmd) if resolve_argv is not None else list(cmd)
                 p = subprocess.run(
                     argv,
@@ -326,6 +340,9 @@ def run_with_retries(
             if hourly or limited >= limit_tries or not spend_backoff(wait):
                 span_d["backoff_spent"] = (not hourly and limited < limit_tries) or None
                 span_d["msg_class"] = failure._gl_class = "rate_limit"  # type: ignore[attr-defined]
+                if hourly:
+                    forge_limit.note(cmd, resolve_argv)
+                    failure._gl_host = forge_limit.graphql_host(cmd)  # type: ignore[attr-defined]
                 raise failure
         else:
             fails += 1

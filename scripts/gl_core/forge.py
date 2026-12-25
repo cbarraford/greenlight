@@ -30,6 +30,8 @@ GH_THREADS = """pageInfo { hasNextPage endCursor } nodes { isResolved
         first: comments(first: 1) { nodes { author { login } body path line } } last: comments(last: 1) { nodes { author { login } } } }"""
 GH_THREADS_QUERY = """query($owner: String!, $name: String!, $n: Int!, $after: String!) { repository(owner: $owner, name: $name) {
   pullRequest(number: $n) { reviewThreads(first: 100, after: $after) { """ + GH_THREADS + """ } } } }"""
+# GitHub charges a point per 100 lists a query could open, rounded up. Each thread opens two, so 40 threads keep this at one
+# point (100 made it two), and gh_pr() pages on when a PR has more.
 GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -43,7 +45,7 @@ GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
       reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
       latestOpinionatedReviews(first: 30) { nodes { state author { login } } }
       myReviews: reviews(last: 30) { nodes { author { login } commit { oid } } }
-      reviewThreads(first: 100) { """ + GH_THREADS + """ }
+      reviewThreads(first: 40) { """ + GH_THREADS + """ }
       commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes { __typename
         ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
         ... on StatusContext { context state targetUrl } } } } } } }
