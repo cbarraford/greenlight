@@ -463,6 +463,95 @@ def verify_agent_resume(ui1: uitest.UITestSession) -> None:
     assert ui1.action("floor", to="center")["ok"]  # the steps after this one start upstairs, as before
 
 
+CHIEF_ACTS = r"""
+import json, pathlib, subprocess, sys, time
+PANE, OUT = @PANE@, @OUT@
+log = []
+
+def pane(*a):
+    r = subprocess.run([sys.executable, PANE, *a], capture_output=True, text=True)  # the env chat.py gave Chief, nothing added
+    log.append([list(a), r.returncode, r.stdout[-3000:], r.stderr[-600:]])
+    pathlib.Path(OUT + ".tmp").write_text(json.dumps(log))  # how far it got
+    return r.returncode, r.stdout
+
+def tabs():
+    return [t for w in json.loads(pane("app", "ls")[1])["windows"] for t in w["tabs"]]
+
+try:
+    before = {t["tab"] for t in tabs()}
+    pane("app", "new", @WS@)
+    for _ in range(40):  # its session has a name once the shell is attached
+        new = [t for t in tabs() if t["tab"] not in before]
+        if new and new[0]["panes"][0].get("session"):
+            break
+        time.sleep(0.25)
+    tab, ses = new[0]["tab"], new[0]["panes"][0]["session"]
+    pane("app", "rename", tab, "audit tab")
+    pane("app", "show", sorted(before)[0])
+    pane("app", "open", ses)
+    pane("app", "split", ses, "--down")
+    pane("app", "show", "0:99999")
+    pane("app", "open", "no-such-place")
+    pane("on", @HOST@, "send", ses, "--text", "echo one$((1+1));")
+    pane("on", @HOST@, "key", ses, "Enter")
+    pane("on", "nowhere", "ls")
+    for _ in range(40):
+        if "one2" in pane("on", @HOST@, "capture", ses)[1]:
+            break
+        time.sleep(0.25)
+    pane("app", "ls")
+    pane("app", "close", tab)
+    pane("app", "ls")
+except Exception as e:
+    log.append([["crashed"], 1, "", repr(e)])
+pathlib.Path(OUT + ".tmp").write_text(json.dumps(log))
+pathlib.Path(OUT + ".tmp").rename(OUT)
+"""
+
+
+def verify_chief_acts(ui1: uitest.UITestSession, ws: str = "fix-auth", host: str = "local") -> None:
+    """Chief works the Basement for real (#961): the agent chat.py started runs `pane.py app …` and `pane.py on HOST …`, the app
+    does each and answers with what its terminal page shows, and one that can't be done fails the command."""
+    bindir, out = ui1.root / "bin", ui1.root / "chief-acts.json"
+    code = CHIEF_ACTS.replace("@PANE@", repr(str(ROOT / "scripts" / "pane.py"))).replace("@OUT@", repr(str(out)))
+    code = code.replace("@WS@", repr(ws)).replace("@HOST@", repr(host))
+    (bindir / "chief-acts.py").write_text(code)
+    part = Path(f"{out}.tmp")
+    for f in (out, part):
+        f.unlink(missing_ok=True)
+    assert ui1.action("sendChat", text="uitest-chief-acts: try the Basement")["ok"]
+    moved = time.time()
+    while not out.exists() and time.time() - moved < 60:  # since its last command: a loaded Mac is slow, not stuck
+        time.sleep(0.2)
+        if part.exists():
+            moved = max(moved, part.stat().st_mtime)
+    assert out.exists(), f"Chief's commands stopped: {part.read_text()[-3000:] if part.exists() else ui1.state().get('lastChatText')!r}"
+    log = json.loads(out.read_text())
+    shown = "\n".join(f"{' '.join(a)} -> {rc} {o[-300:]} {e}" for a, rc, o, e in log)
+    print(shown, flush=True)
+
+    def of(*a: str) -> tuple[int, str, str]:
+        return next((rc, o, e) for args, rc, o, e in log if args[:len(a)] == list(a))
+
+    assert log[-1][0] == ["app", "ls"], shown
+    now = json.loads(of("app", "new")[1])["now"]
+    assert of("app", "new")[0] == 0 and now["ws"].endswith("/" + ws) and now["host"] == host, shown
+    assert json.loads(of("app", "rename")[1])["now"]["name"] == "audit tab", shown
+    assert of("app", "show")[0] == 0 and json.loads(of("app", "open")[1])["now"]["tab"] == now["tab"], shown
+    assert len(json.loads(of("app", "split")[1])["now"]["panes"]) == 2, shown
+    assert of("app", "show", "0:99999")[0] == 1 and "no tab has that id" in of("app", "show", "0:99999")[2], shown
+    assert of("app", "open", "no-such-place")[0] == 1, shown
+    assert of("on", "nowhere")[0] == 1 and "no such host" in of("on", "nowhere")[2], shown
+    typed = [o for a, _, o, _ in log if a[:3] == ["on", host, "capture"]][-1]
+    assert "one2" in typed and "$((1+1));" in typed, shown  # typed whole, its `;` too, and run
+    last = [json.loads(o) for a, _, o, _ in log if a == ["app", "ls"]][-2:]
+    ids = [[t["tab"] for w in ls["windows"] for t in w["tabs"]] for ls in last]
+    assert now["tab"] in ids[0] and now["tab"] not in ids[1] and of("app", "close")[0] == 0, shown
+    wait_state(ui1, lambda s: s["lastChatText"] == "Did it." and not s["coreBusy"], "Chief's reply ends")
+    assert ui1.action("floor", to="center")["ok"]  # the steps after this one start upstairs, as before
+    print("ok  Chief listed, opened, named, split, typed in and closed Basement terminals, and was told what failed")
+
+
 def _outside_claude(ui1: uitest.UITestSession, ws: str) -> tuple[int, int]:
     """A claude on a terminal of its own (another ADE's, a plain one), not under our tmux, idle at its prompt: its tty last
     printed 2 minutes ago (past ade_basement.EXTERNAL_BUSY_S). Only this driver holds its pty: a killed driver hangs it up."""
@@ -4062,6 +4151,8 @@ def verify_dual_host(binary: Path) -> None:
         verify_two_host_feed(ui3)
         verify_two_host_inbox(ui3)
         verify_answer_round_trip(ui3)
+        verify_chief_acts(ui3, "remote-payments", uitest.DUAL_HOST_REMOTE)  # Chief on the server, the app here
+        verify_chief_acts(ui3, "local-auth")  # and that Chief in a terminal on this Mac
 
 
 def main() -> None:
@@ -4124,6 +4215,7 @@ def main() -> None:
         # 3. Chat send -> stub reply -> clear -> toggleChat, plus Inbox ping -> confirm -> clear -> close
         verify_chat_and_inbox(ui1, shot_dir)
         verify_agent_resume(ui1)
+        verify_chief_acts(ui1)
         verify_outside_idle_agent(ui1)
         verify_dashboard_min_width(ui1)
         verify_batch_keys(ui1)
