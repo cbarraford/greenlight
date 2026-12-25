@@ -5247,7 +5247,8 @@ function fsSwimBody(p, acts, data){
     you: [...measured("human", "approval"),
       ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark("you", e, "needs-fill", "needs")),
       (asking(p) || p.asked) && atNow ? tipOn(h("span", {class: "fsmk needs", style: "left:100%"}, icon("needs-fill", 16, "")), "you-now", short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you", () => fsTipAsk(c)) : null]};
-  const span = Math.max(1, w1 - w0), step = [60, 120, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= (now - w0 > 514800 ? 5 : 6)) || Math.ceil(span / 216000) * 43200, ticks = [];  // six days back (less an hour, for clocks going forward) the labels can be dates, wider than weekdays: five at most
+  const most = new Date(w0 * 1000).toDateString() === new Date(now * 1000).toDateString() ? 6 : now - w0 > 514800 ? 4 : 5;  // labels that fit, in the widest theme: times, then weekdays; six days back (less an hour, for clocks going forward) they can be dates
+  const span = Math.max(1, w1 - w0), step = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= most) || Math.ceil(span / 172800) * 43200, ticks = [];
   for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push(t);
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), fsTrack(label, [...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)),

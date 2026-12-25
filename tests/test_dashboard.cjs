@@ -7410,6 +7410,7 @@ test("log view: the private-details check that answers after the wait gave up st
 
 test("full send: a timeline that starts on another day says which, and time in full send counts from its start, not the first move", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks.at(-1);
+  await page.clock.setFixedTime(now * 1000);
   s.ts = s.scanned = now;
   p.full_send_since = now - 3600;
   p.activity = [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - 35 * 3600, secs: 600, summary: "first draft"}];  // its first tick is 29 h back or more: another day, also after a 25 h one
@@ -7486,11 +7487,12 @@ test("full send: the axis's day names never run into each other, however long or
   const now = 1798000000;  // whole-day steps left 8 days back from here one label at 480
   await page.clock.setFixedTime(now * 1000 + 250);
   const check = async (what, least, pg = page) => {
-    for (const width of [480, 800, 1300]) {
+    for (const theme of ["", "phosphor"]) for (const width of [480, 500, 761, 800, 1300]) {  // phosphor's font is the widest
       await pg.setViewportSize({width, height: 900});
+      await pg.evaluate(t => { document.documentElement.dataset.theme = t }, theme);
       const at = await pg.$$eval(".fsl.ax .fsax", els => els.filter(e => e.getClientRects().length).map(e => { const r = e.getBoundingClientRect(); return [e.textContent, r.left, r.right] }));
-      assert.ok(at.length >= least, `${what} at ${width}: ${JSON.stringify(at)}`);
-      for (let i = 1; i < at.length; i++) assert.ok(at[i][1] > at[i - 1][2], `${what} at ${width}: "${at[i - 1][0]}" runs into "${at[i][0]}"`);
+      assert.ok(at.length >= least, `${what} at ${width} ${theme}: ${JSON.stringify(at)}`);
+      for (let i = 1; i < at.length; i++) assert.ok(at[i][1] > at[i - 1][2], `${what} at ${width} ${theme}: "${at[i - 1][0]}" runs into "${at[i][0]}"`);
     }
   };
   for (const days of [5, 6.5, 8, 10, 20, 90]) {
@@ -7504,14 +7506,28 @@ test("full send: the axis's day names never run into each other, however long or
     await page.click("#fsw-all");
     await check(`${days} days`, 2);
   }
-  for (const days of [3, 5.9]) {  // a window dragged to 20 days ago: its labels are all dates
+  for (const [secs, what] of [[5.9 * 86400, "5.9 days"], [36 * 3600, "36 hours"]]) {  // weekdays
+    await page.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0, atNow: true}; renderMain() }, now - secs);
+    await check(`${what} to now`, 1);
+  }
+  await page.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 360, atNow: false}; renderMain() }, now - 2 * 86400);
+  await check("six minutes, two days ago", 1);
+  for (const days of [3, 5, 5.9]) {  // a window dragged to 20 days ago: its labels are all dates
     await page.evaluate(([w0, w1]) => { ui.fsRanges["plan-c"] = {w0, w1, atNow: false}; renderMain() }, [now - 20 * 86400, now - (20 - days) * 86400]);
     await check(`${days} days, 20 days ago`, 1);
   }
   await page.evaluate(([w0, w1]) => { ui.fsRanges["plan-c"] = {w0, w1, atNow: false}; renderMain() }, [now - 20 * 86400 - 99, now - 20 * 86400 - 99 + 305]);
   assert.ok(await page.locator(".fsl.ax .fsax").count() > 0, "a window just over five minutes, from just past a five-minute mark, keeps a label");
+  const noon = new Date(2026, 11, 23, 12).getTime() / 1000, today = fsSnap();  // today's labels are times alone, so six fit
+  await page.clock.setFixedTime(noon * 1000);
+  today.ts = today.scanned = noon;
+  Object.assign(today.pucks.at(-1), {sig: "noon", full_send_since: noon - 7200, activity: [{kind: "stage", ts: noon - 7200, summary: "(new) → building"}]});
+  await page.evaluate(s => { delete ui.fsRanges["plan-c"]; mc.update(s) }, today);
+  await page.click("#fsw-30m");
+  await check("30 minutes today", 3);
+  assert.equal(await page.locator(".fsl.ax .fsax").count(), 6, "every five minutes");
   // seven calendar days back but only 143 h 50 m: clocks went forward in between, and the labels are dates
-  const ny = await page.context().browser().newContext({timezoneId: "America/New_York"});
+  const ny = await page.context().browser().newContext({timezoneId: "America/New_York", locale: "en-US"});
   try {
     const np = await ny.newPage(), at = Date.parse("2026-03-11T00:10:00-04:00") / 1000, s = fsSnap(), p = s.pucks.at(-1);
     await np.clock.setFixedTime(at * 1000);
