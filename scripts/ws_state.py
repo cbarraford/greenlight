@@ -1984,7 +1984,7 @@ def _git_dir_stamp(p: str) -> tuple[int, ...]:
 
 def _local_work_v2(path: str, mr_sha: str) -> dict:
     """Single-fork fast path using `git status --porcelain=v2 --branch`."""
-    out = git(path, "status", "--porcelain=v2", "--branch")
+    out = git(path, "status", "--porcelain=v2", "--branch", "--untracked-files=normal")
     if out is None:
         return {}
     dirty, head, ab_ahead = 0, "", None

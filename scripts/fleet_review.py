@@ -1505,7 +1505,7 @@ def _is_dirty_worktree(path: Any) -> bool:
     if not isinstance(path, str) or not path or not os.path.isdir(path):
         return True
     try:
-        p = subprocess.run(["git", "-C", path, "status", "--porcelain"], capture_output=True, text=True, timeout=10)
+        p = subprocess.run(["git", "-C", path, "status", "--porcelain", "--untracked-files=normal"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return True
     return p.returncode != 0 or bool(p.stdout.strip())
