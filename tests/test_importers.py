@@ -9,6 +9,7 @@ import pytest
 import ade_basement
 import ade_common
 import dash
+import greenlight
 import importers
 
 
@@ -273,6 +274,50 @@ def test_doctor_flags_a_deprecated_driver(home, monkeypatch):
     (home / "home" / "config.json").write_text(json.dumps({"ade": "basment"}))
     chk = next(c for c in diag.doctor(quick=True)["checks"] if c["check"] == "ade_config")
     assert chk["ok"] is False and chk["state"] == "invalid"  # a typo the user should fix
+
+
+def test_naming_a_linked_worktree_adds_its_repository_and_a_folder_inside_one_says_which_to_add(home):
+    repo = git_init(home / "code" / "app")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t", "-C", str(repo)]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    linked = home / "trees" / "app-fix"
+    subprocess.run([*git, "worktree", "add", "-q", str(linked), "-b", "fix"], check=True)
+    (repo / "src").mkdir()
+    main = str(repo.resolve())
+
+    def add(path):
+        return dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(path)]}))
+    inside = add(repo / "src")
+    assert inside["repos"] == [] and f"add the repository {main} instead" in inside["sources"]["folder"]["error"]
+    assert ade_basement.saved() == []
+    first = add(linked)
+    assert first["repos"] == [main] and first["resolved_paths"] == [main] and "error" not in first["sources"]["folder"]
+    assert ade_basement.saved() == [main]
+    assert add(linked)["existing"] == [main]
+    (home / "empty").mkdir()
+    assert add(home / "empty")["repos"] == [] and "error" not in add(home / "empty")["sources"]["folder"]
+
+
+def test_apply_passes_on_what_repos_add_would_say(home, monkeypatch):
+    """The app's Add repository form showed neither hint: a repo on an unknown server, or with no origin, just looked empty."""
+    folder = home / "workspace"
+    for name, remote, url in (("one", "origin", "https://git.example.org/a/one.git"), ("two", "origin", "https://git.example.org/a/two.git"),
+                              ("three", "github", "https://github.com/a/three.git"), ("four", "origin", "https://github.com/a/four.git")):
+        subprocess.run(["git", "-C", str(git_init(folder / name)), "remote", "add", remote, url], check=True)
+
+    def add(path):
+        return dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(path)]}))
+    server, origin = sorted(add(folder)["hints"], key=lambda h: h.startswith("three: "))
+    assert " and 1 more: git.example.org isn't a server Greenlight knows" in server
+    assert origin.startswith("three: its remote is called github") and "git remote rename github origin" in origin
+    assert add(folder / "four")["hints"] == []
+    assert len(add(folder / "three")["hints"]) == 1, "added before: the hint still holds"
+
+    def slow(path):
+        raise subprocess.TimeoutExpired("git", 30)
+    monkeypatch.setattr(greenlight, "repo_hints", slow)
+    again = add(folder / "three")
+    assert again["hints"] == [] and "error" not in again and again["existing"], "a slow git must not say the add failed"
 
 
 def test_apply_rejects_invalid_folder_names_before_writing_and_reports_existing(home):

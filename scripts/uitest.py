@@ -223,7 +223,9 @@ def _install_stub_harnesses(bindir: Path):
         "#!/bin/sh\n"
         "emit_stream() {\n"
         "  BODY=\"$1\"; D=''\n"
-        "  case \"$BODY\" in\n"  # a prompt asking for a table gets one (the chat canvas, #208)
+        "  case \"$BODY\" in\n"
+        "    *uitest-chief-acts*) R='Did it.'; mv \"${0%/*}/chief-acts.py\" \"${0%/*}/chief-ran.py\" && python3 \"${0%/*}/chief-ran.py\" >&2 ;;\n"  # what a test has Chief run, once, in its own process and env
+        # a prompt asking for a table gets one (the chat canvas, #208)
         "    *uitest-chat-question-one*) R='First run?\\nOptions: yes | no' ;;\n"
         "    *uitest-chat-question-two*) R='Second run?\\nOptions: yes | no' ;;\n"
         "    *uitest-table*) R='Stub Chief reply with a table.\\n\\n| MR | CI |\\n|---|---|\\n| !12 | passed |\\n| !13 | failed |' ;;\n"
@@ -546,6 +548,9 @@ def _rewrite_remote(cmd: str, target_home: str, target_tmux: str) -> str:
     # at the start, or after the app's version check (protocolGate), which goes before them
     pat = r"(^|; )(?:\\s*(?:GREENLIGHT_HOME|GREENLIGHT_TMUX_SOCKET)=(?:'[^']*'|\\"[^\\"]*\\"|\\S+))+"
     body = re.sub(pat, r"\\1", cmd).lstrip()
+    # the pane's own `tmux -L SOCKET` too, and its recorder's `--socket SOCKET`: else its session lands on the Mac's server, where the remote's scripts never look
+    was = re.escape(os.environ.get("GREENLIGHT_TMUX_SOCKET") or "gl-uitest")
+    body = re.sub(rf"(tmux -L \\W*|--socket[^\\w/]+|GREENLIGHT_TMUX_SOCKET=\\W*){was}(?![\\w-])", lambda m: m[1] + target_tmux, body)
     if target_home == REMOTE_HOME and LOCAL_HOME in body:
         body = body.replace(LOCAL_HOME, REMOTE_HOME)
     return f"GREENLIGHT_HOME={shlex.quote(target_home)} GREENLIGHT_TMUX_SOCKET={shlex.quote(target_tmux)} {body}"

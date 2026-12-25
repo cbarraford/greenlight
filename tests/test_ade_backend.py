@@ -332,6 +332,18 @@ def test_repos_add_names_a_server_greenlight_does_not_know(home, repo, monkeypat
     assert "forges" not in capsys.readouterr().out
 
 
+def test_repos_add_and_cleanup_say_what_to_do_without_an_origin(home, repo, capsys):
+    import cleanup
+    subprocess.run(["git", "-C", str(repo), "remote", "remove", "origin"], capture_output=True)
+    for add, hint in ((None, None), ("github", "git remote rename github origin"), ("fork", "(fork, github) is called origin"),
+                      ("origin", None)):
+        if add:
+            subprocess.run(["git", "-C", str(repo), "remote", "add", add, f"{repo}-nowhere"], check=True)
+        greenlight.repos_cli(["add", str(repo)])
+        out, err = capsys.readouterr().out, cleanup.Repo(str(repo)).error
+        assert (hint in out and hint in err) if hint else "origin" not in out, (add, out, err)
+
+
 def test_cli_ade_native_end_to_end(home, repo):
     """`greenlight.py ade` under GREENLIGHT_ADE=native: a real worktree, its goal, listed, removed. No tmux or host wt needed."""
     wt = str(_make_fake_wt(home))

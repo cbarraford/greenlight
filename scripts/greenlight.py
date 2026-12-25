@@ -362,7 +362,8 @@ def orca_agent(args):
     i = args.index("--agent") + 1
     name = canonical_agent(args[i])
     args[i] = ORCA_AGENTS.get(name, name)
-    model = ((CONFIG.get("harnesses") or {}).get(name) or {}).get("model")
+    entry = (CONFIG.get("harnesses") or {}).get(name)
+    model = entry.get("model") if isinstance(entry, dict) else None
     return args + ["--model", model] if model and "--model" not in args else args
 
 
@@ -3156,6 +3157,14 @@ def workspace_row(w, branch, forge, project, backfills):
     return row, superseded
 
 
+def _stopped_rebase(w, members):
+    """The rebase a branchless checkout is in the middle of. Full send's own workspaces only count on the branch they joined with."""
+    import fullsend  # noqa: PLC0415
+    path, wid = w.get("path"), w.get("worktreeId")
+    found = fullsend.interrupted(path, wid, members)
+    return found if found or fullsend.member(path, wid=wid, snapshot=members) else fullsend.rebasing(path)
+
+
 def _scan_rows(wts, projects, backfills, save=False):
     """-> (rows, skipped, superseded_backfills) for every trackable worktree."""
     import workbench
@@ -3165,10 +3174,10 @@ def _scan_rows(wts, projects, backfills, save=False):
     members = fullsend.members()
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")
-        rebase = None if branch else fullsend.interrupted(w.get("path"), w.get("worktreeId"), members)
+        rebase = None if branch or w.get("isMainWorktree") else _stopped_rebase(w, members)
         if rebase:
             branch = rebase["branch"]
-        if w.get("isMainWorktree") or not branch or on_base(w, bases):
+        if w.get("isMainWorktree") or not branch or on_base({**w, "branch": branch}, bases):
             skipped += 1  # main checkouts, detached HEADs (cache trees), base-branch copies
             continue
         forge, project = projects.get(w["repoId"], ("", ""))
@@ -4903,8 +4912,23 @@ def _unknown_server(path):
     host, _ = ade_common.parse_remote_url(ade_common._primary_remote_url(path))
     if not host or forge_for_host(host):
         return None
-    return (f"  {host} isn't a server Greenlight knows, so its pull or merge requests won't show. If it's your own GitLab or "
+    return (f"{host} isn't a server Greenlight knows, so its pull or merge requests won't show. If it's your own GitLab or "
             f'GitHub, add "forges": {{"{host}": "gitlab"}} (or "github") to {STATE / "config.json"}')
+
+
+def no_origin(path):
+    """What to do when a clone has remotes but none called origin, else None: its MRs show, but push, cleanup and adopt use origin."""
+    names = ade_common.git(path, "remote").split()
+    if not names or "origin" in names:
+        return None
+    called = f"its remote is called {names[0]}" if len(names) == 1 else f"none of its remotes ({', '.join(names)}) is called origin"
+    return (f"{called}, but Greenlight pushes, fetches and cleans up through origin: rename the one you push to with "
+            f"`git remote rename {names[0] if len(names) == 1 else '<name>'} origin`")
+
+
+def repo_hints(path):
+    """What a repo just added still needs before all of greenlight works in it."""
+    return [h for h in (_unknown_server(path), no_origin(path)) if h]
 
 
 def repos_cli(argv):
@@ -4922,8 +4946,8 @@ def repos_cli(argv):
         try:
             if op == "add":
                 print(f"added {(repo := ade_basement.register(p))}")
-                if hint := _unknown_server(repo):
-                    print(hint)
+                for hint in repo_hints(repo):
+                    print(f"  {hint}")
             else:
                 print(f"removed {ade_basement.unregister(p)}")
         except RuntimeError as e:
@@ -5150,6 +5174,8 @@ def main():
             so = signoffs()
             k = f"{sys.argv[2]}{sys.argv[3]}" if sys.argv[3].startswith("@") else f"{sys.argv[2]}#{sys.argv[3]}"
             so[k] = sorted(set(so.get(k, [])) | {sys.argv[4]})
+            from _gl import state_io  # noqa: PLC0415
+            state_io.set_aside(STATE / "signoffs.json")  # damaged, it read as empty
             tmp = (STATE / "signoffs.json").with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
             tmp.write_text(json.dumps(so, indent=1))
             os.replace(tmp, STATE / "signoffs.json")

@@ -363,7 +363,8 @@ def test_live_tmux_hooks_record_across_detach_reattach_and_remote_noop(tmp_path)
     def _open_pane():
         client = PtyClient(cmd)
         clients.append(client)
-        client.read(30, until=b"$ ")  # The pipe can be up before the interactive client takes input.
+        # The pipe can be up before the interactive client takes input.
+        client.read(30, until=b"$")  # not "$ ": tmux can draw the space by moving the cursor
         assert _wait_until(
             lambda: subprocess.run(
                 ["tmux", "-L", sock, "display-message", "-p", "-t", "=mc-live1:", "#{pane_pipe}"],

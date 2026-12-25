@@ -2414,7 +2414,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ")
             + " \\; new-session -A -s \(shellQuote(session)) -c \"$(printf %s \"$PWD\" | sed 's/#/##/g')\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
             // the pane cds itself, as `-c` is skipped once the server's own cwd is gone (term_bridge._in_dir); -A onto a live session: tmux ignores it
-            + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ")
+            + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ")
             + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote("exec ") + "\"$gs\"" + shellQuote(" " + go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$h\"" + shellQuote("'"))
         if host.isEmpty || host == "local" { return inner }
         return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote(shLine(inner)))"

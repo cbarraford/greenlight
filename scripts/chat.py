@@ -1372,7 +1372,7 @@ def _spawn_run_proc(cmd, env=None):
         with contextlib.suppress(OSError):
             os.remove(PIDFILE)
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, cwd=DIR, start_new_session=True,
+                             text=True, errors="replace", cwd=DIR, start_new_session=True,
                              **({"env": env} if env else {}))
         birth = auto.process_start(p.pid)
         if not birth:

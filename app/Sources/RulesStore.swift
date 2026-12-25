@@ -225,6 +225,7 @@ final class RulesStore: ObservableObject {
                     + (failed.isEmpty ? "" : " Couldn't read \(failed.joined(separator: ", ")): run it again once \(failed.count == 1 ? "it's" : "they're") up.")
                     + (folder.map { " Skipped \($0.contains("; ") ? "folders" : "a folder"): \($0)." } ?? "")
                     + (Self.skippedRepoNamesNote(j).map { " \($0)" } ?? "")
+                    + ((j["hints"] as? [String]) ?? []).map { "\n\($0)" }.joined()
                 self.importPlan = nil
             }
         }

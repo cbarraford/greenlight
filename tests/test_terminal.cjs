@@ -4421,7 +4421,7 @@ test("sidebar states: a failed scan can retry in the empty tree and recovers on 
 test("sidebar states: a listing that never loaded says why, and isn't Live or empty", async page => {
   const b = page.context().browser(), fresh = await b.newPage({viewport: {width: 1200, height: 800}});
   await fresh.addInitScript(() => { window.webkit = {messageHandlers: {term: {postMessage: () => {}}}} });
-  await fresh.goto(PAGE);
+  await fresh.goto(PAGE); await fresh.waitForFunction(() => ready);
   await fresh.evaluate(() => { term.restore(null); if (document.body.classList.contains("noside")) toggleSide() });
   const why = "Greenlight needs Python 3.12 or later, and this python3 is 3.9.6";
   await fresh.evaluate(msg => term.workspaces({trees: [], listOk: false, _stale: true, scan_error: {msg, ts: Math.floor(Date.now() / 1000)}}), why);
@@ -5925,6 +5925,7 @@ test("Chief's app requests: chiefTabs lists what's open; chiefAct does each once
   assert.ok((await act("b1", "split", "", "down")).ok);
   await act("b1", "split", "", "down");
   assert.equal(await page.evaluate(() => paneOf(cur).length), 2, "the same request asked again splits once");
+  assert.equal(await page.evaluate(() => cur.focus.box.matches(".split.col > .dv + .pane")), true, "`down` puts the new pane below");
 
   const behind = await page.evaluate(() => { const t = tabs.find(t => t !== cur); t.focus.session ||= "mc-behind"; return t.focus.session });
   const beside = await act("b2", "split", behind);

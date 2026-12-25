@@ -703,7 +703,7 @@ final class UITestServer {
                 let chain = ui.request?.chain()  // what's saved; `drawn` is what the window shows
                 var drawn = [String]()
                 _ = UITestServer.firstView(in: app.modelPickerWindow) { v in
-                    if v is UITestTag.TagView, let id = v.identifier?.rawValue { drawn.append(id) }
+                    if v is UITestTag.TagView, !v.isHiddenOrHasHiddenAncestor, let id = v.identifier?.rawValue { drawn.append(id) }  // SwiftUI's lazy list keeps a removed row's views, hidden
                     return false
                 }
                 done(["ok": true, "open": ui.request != nil || ui.chain != nil, "visible": app.modelPickerWindow.isVisible, "title": app.modelPickerWindow.title,

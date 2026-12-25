@@ -128,7 +128,7 @@ def run(cmd, cwd=None, timeout=60, check=True):
                 raise RuntimeError(f"{' '.join(cmd)}: {err[:300]}") from None
             return subprocess.CompletedProcess(cmd, getattr(e, "_gl_rc", None) or 1, "", err)
         return subprocess.CompletedProcess(cmd, 0, out, "")
-    p = subprocess.run(bins.argv(cmd), cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(bins.argv(cmd), cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout)
     if check and p.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)}: {(p.stderr or p.stdout).strip()[:300]}")
     return p
@@ -162,7 +162,7 @@ class Repo:
             self.base = head  # e.g. origin/develop
             self.default = head.split("/", 1)[1]
         except Exception as e:  # no origin, offline, ...
-            self.error = str(e)
+            self.error = greenlight.no_origin(path) or str(e)
             return
         host, proj = greenlight.ade_common.parse_remote_url(url)
         self.host, self.project, self._gh_me = host or "", proj or "", None
@@ -186,7 +186,7 @@ class Repo:
 
     def _gh_api_cmd(self, *args):
         cmd = ["gh", "api"]
-        if self.host and self.host != "github.com":
+        if self.host and (self.host != "github.com" or os.environ.get("GH_HOST")):
             cmd += ["--hostname", self.host]
         cmd.extend(args)
         return cmd
@@ -428,7 +428,7 @@ def last_turn_ms(path):
     """When an agent session in path last wrote a turn to its transcript (Claude, with its subagents; Codex; agy), else None."""
     import dash  # noqa: PLC0415 - heavy, and only a workspace with a busy terminal needs it
     files = [f for f, _ in dash.transcript_files(path)]
-    folder = re.sub(r"[^A-Za-z0-9]", "-", path)
+    folder = ade_common.project_folder(path)
     files += [f for root in ade_common.claude_projects() for f in (root / folder).glob("*/subagents/**/*.jsonl")]  # Workflow agents: subagents/workflows/<run>/
     times = []
     for f in files:

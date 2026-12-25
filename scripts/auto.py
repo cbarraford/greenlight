@@ -239,7 +239,7 @@ def agent(a, engine, log):
         import subscriptions  # noqa: PLC0415 - each automation attempt uses its own CLI credentials
 
         env = subscriptions.child_env({**os.environ, "GREENLIGHT_REQUEST": a["prompt"]}, engine, a.get("_subscription") or "default")
-        p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, env=env,
+        p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, errors="replace", env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=int(a.get("timeout") or 120) * 60)
         out, code = p.stdout, p.returncode
     except subprocess.TimeoutExpired as e:
@@ -584,6 +584,8 @@ def poll_microticks():
 def drain_microticks(now=None):
     """A micro-tick already due (and no watcher to run it) is drained in the background: minute latency, no watcher needed."""
     try:
+        if os.environ.get("GREENLIGHT_NO_MICROTICK") or os.environ.get("PYTEST_CURRENT_TEST"):
+            return False  # a test that answers a question must not leave a real tick running behind it
         import microtick
         nd = microtick.next_due()
         if nd is None or nd > (time.time() if now is None else now):

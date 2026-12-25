@@ -98,7 +98,18 @@ def from_folder(root, skipped=None):
                 continue
         dirs[:] = [] if depth >= MAX_DEPTH else [d for d in dirs if not d.startswith(".")  # never ~/.nvm, ~/.oh-my-zsh
                                                  and (d not in SKIP_DIRS or (Path(here) / d / ".git").is_dir())]  # a repo named build
-    return out
+    return out or _named_checkout(root)
+
+
+def _named_checkout(root):
+    """No repository under the folder the user named: when it's a linked worktree, that worktree's main checkout. Inside
+    a repository (~/code/app/src): RuntimeError naming the folder to add, never a guess (dotfiles make all of ~ one)."""
+    main = ade_basement.main_checkout(root)
+    if not main or not (Path(main) / ".git").is_dir():
+        return []  # not in a repository, or in a bare clone or submodule: no main checkout to add
+    if not (root / ".git").exists():
+        raise RuntimeError(f"add the repository {main} instead: this folder is inside it, {root}")  # gather() cuts the end
+    return [main]
 
 
 def gather(sources, paths=()):
@@ -113,8 +124,10 @@ def gather(sources, paths=()):
                 resolved_paths: list[str] = []
                 for p in paths:  # each on its own: a typo in one never drops the others
                     try:
-                        repos += from_folder(p, bad)
-                        resolved_paths.append(str(Path(p).expanduser().resolve()))
+                        got, here = from_folder(p, bad), Path(p).expanduser().resolve()
+                        repos += got
+                        # a linked worktree stands for its main checkout: that's the repo the user pointed at
+                        resolved_paths.append(got[0] if (here / ".git").is_file() and len(got) == 1 else str(here))
                     except (OSError, RuntimeError) as e:
                         bad.append(str(e)[:200])
             else:

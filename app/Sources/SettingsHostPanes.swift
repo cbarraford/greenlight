@@ -338,7 +338,7 @@ extension SettingsView {
         if here && (d == "~" || d.hasPrefix("~/")) { d = NSHomeDirectory() + d.dropFirst() }
         while d.count > 1 && d.hasSuffix("/") { d.removeLast() }
         guard isValidPosixPath(d) else {
-            rs.projNote = "\(d) isn't a full path" + (here ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) only)."; return
+            rs.projNote = "\(d) isn't a full path" + (here ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) # = % only)."; return
         }
         let id = rs.proj
         commitProjects { l in if let j = l.firstIndex(where: { pid($0) == id }), !pstrings(l[j], "dirs").contains(d) { l[j]["dirs"] = pstrings(l[j], "dirs") + [d] } }
@@ -475,8 +475,9 @@ extension SettingsView {
         let assignExisting = existingPairs.compactMap { pair -> String? in
             (!hasProject(pair.name) || (added.isEmpty && existingPairs.count == 1 && isDirect(pair.full))) ? pair.name : nil
         }
-        let note = invalid.isEmpty ? nil : "Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."
-        return .apply(assign: added + assignExisting, pick: first, note: note)
+        let skipped = invalid.isEmpty ? [] : ["Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."]
+        let notes = skipped + strList("hints")
+        return .apply(assign: added + assignExisting, pick: first, note: notes.isEmpty ? nil : notes.joined(separator: "\n"))
     }
 
     @ViewBuilder var addRepoForm: some View {

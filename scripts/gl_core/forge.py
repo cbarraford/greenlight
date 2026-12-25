@@ -85,8 +85,22 @@ def forge_repo(project: str, *, gl: Any) -> str:
     return f"{h}/{project}" if h else project
 
 
+# Variables that send `gh` or `glab` to another server than its own
+_SERVER_VARS = {"gh": ("github.com", ("GH_HOST",)), "glab": ("gitlab.com", ("GITLAB_HOST", "GITLAB_URI", "GL_HOST"))}
+
+
+def _public_host(tool: str, project: str, *, gl: Any) -> str:
+    """github.com or gitlab.com, for a command meant for it while a variable in the shell names another server; else empty."""
+    public, names = _SERVER_VARS[tool]
+    other = next((v for n in names if (v := os.environ.get(n))), public)
+    if re.sub(r"^https?://", "", other.strip().lower()).rstrip("/") == public:
+        return ""
+    # With servers of your own in `forges`, only a project whose checkout is here is surely not on one of them
+    return public if not gl.CONFIG.get("forges") or project and gl.repo_main(project) else ""
+
+
 def gh_host_flags(project: str, *, gl: Any) -> list[str]:
-    h = gl.forge_host(project)
+    h = gl.forge_host(project) or _public_host("gh", project, gl=gl)
     return ["--hostname", h] if h else []
 
 
@@ -94,15 +108,23 @@ _API_PROJECT_RE = re.compile(r"(?:repos/([^/?]+/[^/?]+)|projects/([^/?]+))(?:[/?
 
 
 def with_host(cmd: list[str], *, gl: Any) -> list[str]:
-    """A `gh`/`glab` command that names a self-hosted project but not its server, with the server added."""
-    if os.path.basename(cmd[0]) not in ("gh", "glab") or not gl.CONFIG.get("forges"):
+    """A `gh`/`glab` command with the server added when it isn't the one the CLI would ask: a self-hosted project's,
+    or the public one while GH_HOST or GITLAB_HOST is set."""
+    tool = os.path.basename(cmd[0])
+    if tool not in _SERVER_VARS:
         return cmd
     if cmd[1:2] == ["api"]:
+        if "--hostname" in cmd:
+            return cmd
         found = next((m for a in cmd[2:] if (m := _API_PROJECT_RE.match(a))), None)
-        h = gl.forge_host(urllib.parse.unquote(found[1] or found[2])) if found and "--hostname" not in cmd else ""
+        project = urllib.parse.unquote(found[1] or found[2]) if found else ""
+        h = gl.forge_host(project) or _public_host(tool, project, gl=gl)
         return [*cmd[:2], "--hostname", h, *cmd[2:]] if h else cmd
     i = next((n + 1 for n, a in enumerate(cmd) if a in ("-R", "--repo")), len(cmd))
-    return [*cmd[:i], forge_repo(cmd[i], gl=gl), *cmd[i + 1:]] if i < len(cmd) else cmd
+    if i >= len(cmd):
+        return cmd
+    h = gl.forge_host(cmd[i]) or _public_host(tool, cmd[i], gl=gl)
+    return [*cmd[:i], f"{h}/{cmd[i]}", *cmd[i + 1:]] if h else cmd
 
 
 def host_for_gl_path(path: str, *, gl: Any) -> str:

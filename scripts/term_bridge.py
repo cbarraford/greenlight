@@ -729,8 +729,9 @@ def _in_dir(cwd: str, cmd: str) -> str:
     """A tmux pane command that first moves into `cwd`. `-c` alone isn't enough: tmux 3.7 chdirs its own server into
     the pane's dir to fork, and when the server's cwd is gone (a fork that failed out of open files leaves it in that
     worktree, which is later removed) getcwd fails and it skips the chdir: every new pane started in the dead dir and its
-    shell hung (2026-12-08). A cd in the pane needs no server restart. `cwd` is absolute (resolve_cwd): no `--`, for fish."""
-    return f"cd {shlex.quote(cwd)} 2>/dev/null || cd; {cmd}"
+    shell hung (2026-12-08). A cd in the pane needs no server restart. `cwd` is absolute (resolve_cwd): no `--`, for fish.
+    No `2>/dev/null` either: csh and tcsh read the 2 as a second folder, and every pane started in the home folder."""
+    return f"cd {shlex.quote(cwd)} || cd; {cmd}"
 
 
 def _run_shell_cmd(shell: str, arg_expr: str, value: str) -> str:

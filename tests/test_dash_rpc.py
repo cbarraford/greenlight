@@ -854,7 +854,7 @@ def test_turn_normalizes_volatile_terminal_noise_for_decide_cache(tmp_path, monk
 
 
 def test_folder_with_spaces_reaches_the_tree_commands(monkeypatch, capsys):
-    for good in ("/v/My Projects/cool app.feat-a", "/v/Dropbox (Personal)/com~apple~CloudDocs/a, b"):
+    for good in ("/v/My Projects/cool app.feat-a", "/v/Dropbox (Personal)/com~apple~CloudDocs/a, b", "/w/app.fix-#123-a=b-50%"):
         assert dash.TREE_PATH_RE.match(good) and dash.NAME_RE.match(Path(good).name)
     for bad in ("'", '"', "$", "`", ";", "&", "|", "\\", "\t", "\n", "*", "<"):
         assert not dash.TREE_PATH_RE.match(f"/w/a{bad}b") and not dash.NAME_RE.match(f"a{bad}b"), bad

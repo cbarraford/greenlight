@@ -3278,7 +3278,7 @@ function wsMenu(e, ws, w, into){
   if (also.length) { const a = el("div", "also", h("span", null, "Also")); also.forEach(x => a.append(tagK(btn("", [ico(MI[x.kind], 12), MOVE[x.kind](m, x)[2]], run(x), busy), x.kind))); a._sig = JSON.stringify(also.map(mvSig)); top.push(a) }
   land.forEach(x => top.push(x.kind === "merge" ? mergeBtn(ws, m, x) : x.kind === "signoff" ? signoffBtn(ws, m, x) : readyBtn(ws, m)));  // under a review it still waits on: merge when you're happy
   const pk = !all.length && ["needs", "raised"].includes(w.state) && (w.puck || w.name);  // only when it waits on you: you block its MR, or the next move is yours
-  if (pk && /^[\p{L}\p{M}\p{Nd}_ .@+~(),/-]{1,200}$/u.test(pk)) {  // greenlight's next step toward the goal, as a prompt (dash.py suggest: the Next model, Haiku by default)
+  if (pk && /^[\p{L}\p{M}\p{Nd}_ .@+~(),/#=%-]{1,200}$/u.test(pk)) {  // greenlight's next step toward the goal, as a prompt (dash.py suggest: the Next model, Haiku by default)
     const currentSuggestion = () => {
       const live = wsInfo(ws);
       if (!live || live.suggest_key !== w.suggest_key || ["working", "waiting"].includes(live.agent)) return;
@@ -3408,7 +3408,7 @@ const goalSent = new Map();  // ws → the goal on its way: goalHold's lapses af
 const sendGoal = (ws, v, prev) => { goalSent.set(ws, v); goalHold.set(ws, {from: new Set([...goalHold.get(ws)?.from || [], prev]), v, at: Date.now()}); post({cmd: "tree", op: "goal", path: ws, text: v}) };
 const goalOf = (ws, w) => { const h = goalHold.get(ws); if (h) { if (Date.now() - h.at <= 15e3) return h.v; goalHold.delete(ws) } return (wsInfo(ws) || w)?.goal || "" };
 function askSugg(pk, refresh, key){  // refresh: card open re-asks after 60 s; cardSync asks once when pk has never been suggested (or not for this state)
-  if (!/^[\p{L}\p{M}\p{Nd}_ .@+~(),/-]{1,200}$/u.test(pk)) return;
+  if (!/^[\p{L}\p{M}\p{Nd}_ .@+~(),/#=%-]{1,200}$/u.test(pk)) return;
   const now = Date.now(), had = suggFor(pk, key), a = suggAsked.get(pk);
   if (refresh ? now - (had?.at || 0) < 60e3 : had) return;
   // one ask per row key: in flight for 60 s, or answered under another key (asking again for this one gets the same answer)
