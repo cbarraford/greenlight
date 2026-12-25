@@ -44,15 +44,15 @@ def usage_reset(provider: str, sub_id: str = "default", raw_body: str = "") -> d
 
 
 def repos() -> list[dict[str, Any]]:
-    """Orca repos with a GitHub/GitLab remote: where an MR can live."""
+    """Orca repos with a GitHub/GitLab remote, one in config.json `forges` included: where an MR can live."""
     import greenlight  # noqa: PLC0415
 
     out = []
     for r in greenlight.orca("repo", "list")["repos"]:
         key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
         host, _, path = key.partition("/")
-        if host in ("gitlab.com", "github.com") and path:
-            out.append({"id": r["id"], "name": r["displayName"], "host": host.split(".")[0], "path": path})
+        if path and (forge := greenlight.forge_for_host(host)):
+            out.append({"id": r["id"], "name": r["displayName"], "host": forge, "path": path})
     return out
 
 
