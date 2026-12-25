@@ -2286,7 +2286,8 @@ final class Core: ObservableObject {
         var prev: String?  // the line before, from #start on
         let tail = [
             "f=\(shellPath(dir))/outbox.jsonl; IFS= read -r last; touch \"$f\" 2>/dev/null; n=\(n < 0 ? "" : String(n)); t=0",
-            #"d=${f%/*}; [ ! -d "$d" ] || [ -x "$d" ] || exit 1"#,  // a folder that's there but shut would pass for no file
+            // a folder above it that's there but shut would pass for no file
+            #"d=$(dirname "$f"); while [ ! -d "$d" ]; do d=$(dirname "$d"); done; [ -x "$d" ] || exit 1"#,
             #"if [ -e "$f" ]; then [ -r "$f" ] && t=$(LC_ALL=C awk 'END{print NR}' "$f" 2>/dev/null) && [ -n "$t" ] || exit 1; fi; n=${n:-$t}"#,
             #"if [ "$n" -gt "$t" ]; then n=; [ -z "$last" ] || n=$(LC_ALL=C grep -nxF -e "$last" "$f" 2>/dev/null | tail -n 1 | cut -d: -f1 | grep -x '[0-9]*'); n=${n:-0}; fi"#,
             ##"c=$(wc -l 2>/dev/null < "$f" | tr -d ' '); echo "#start $n ${c:-0}"; exec tail -n +$((n+1)) -F "$f" 2>/dev/null"##,

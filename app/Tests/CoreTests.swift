@@ -2033,8 +2033,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: boxURL.path)
             try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: outboxDir.path)  // its folder, likewise
             let (p5c1, pipe5c1) = startRealTail()
-            let gaveUpFolder = spin(until: { !p5c1.isRunning }) && startLine.v.isEmpty
+            var gaveUpFolder = spin(until: { !p5c1.isRunning }) && startLine.v.isEmpty
             stopTail(p5c1, pipe5c1)
+            let (p5c0, pipe5c0) = startRealTail(home: outboxDir.path + "/shut/greenlight")  // and one further up
+            gaveUpFolder = spin(until: { !p5c0.isRunning }) && startLine.v.isEmpty && gaveUpFolder
+            stopTail(p5c0, pipe5c0)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: outboxDir.path)
             let (p5c2, pipe5c2) = startRealTail()
             let backAt2 = spin(until: { startLine.v == "#start 2 2" })
