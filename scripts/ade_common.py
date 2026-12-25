@@ -178,7 +178,7 @@ def git_info(path):
     common, repo = git_roots(path)
     return {"path": path, "branch": git(path, "symbolic-ref", "-q", "HEAD") if common else "",
             "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
-            "repoId": repo, "repo": Path(repo).name if repo else "",
+            "repoId": repo, "repo": repo_config.repo_name(repo) if repo else "",
             "projectId": common and project_id(_primary_remote_url(path))}
 
 
@@ -1139,6 +1139,6 @@ def repo_list(worktrees):
     out = {}
     for w in worktrees:
         if w["repoId"] and w["repoId"] not in out:
-            out[w["repoId"]] = {"id": w["repoId"], "path": w["repoId"], "displayName": Path(w["repoId"]).name,
+            out[w["repoId"]] = {"id": w["repoId"], "path": w["repoId"], "displayName": repo_config.repo_name(w["repoId"]),
                                 "gitRemoteIdentity": {"canonicalKey": (w.get("projectId") or "").removeprefix("git:")}}
     return {"repos": list(out.values())}

@@ -27,6 +27,7 @@ import ade  # noqa: E402
 import ade_basement  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
+from _gl import repo_config  # noqa: E402
 
 SOURCES = ("orca", "t3", "cmux", "herdr", "folder")
 STATUS_LINE_RE = re.compile(r"dispatched \d{4}-\d\d-\d\d")  # an old status line, not a goal (greenlight.STATUS_LINE_RE)
@@ -96,6 +97,10 @@ def from_folder(root, skipped=None):
             if depth:  # a repo's own subfolders aren't other repos (submodules are the repo's); but the folder you
                 dirs[:] = []  # named may be a repo itself (dotfiles in ~) with your checkouts below it
                 continue
+        if (Path(here) / ".git").is_file() and (Path(here) / ".bare" / "HEAD").is_file():
+            out.append(str((Path(here) / ".bare").resolve()))  # a bare clone with its worktrees beside it
+            dirs[:] = []
+            continue
         dirs[:] = [] if depth >= MAX_DEPTH else [d for d in dirs if not d.startswith(".")  # never ~/.nvm, ~/.oh-my-zsh
                                                  and (d not in SKIP_DIRS or (Path(here) / d / ".git").is_dir())]  # a repo named build
     return out or _named_checkout(root)
@@ -105,7 +110,7 @@ def _named_checkout(root):
     """No repository under the folder the user named: when it's a linked worktree, that worktree's main checkout. Inside
     a repository (~/code/app/src): RuntimeError naming the folder to add, never a guess (dotfiles make all of ~ one)."""
     main = ade_basement.main_checkout(root)
-    if not main or not (Path(main) / ".git").is_dir():
+    if not main or not ((Path(main) / ".git").is_dir() or Path(main).name == ".bare"):
         return []  # not in a repository, or in a bare clone or submodule: no main checkout to add
     if not (root / ".git").exists():
         raise RuntimeError(f"add the repository {main} instead: this folder is inside it, {root}")  # gather() cuts the end
@@ -158,7 +163,7 @@ def plan(found):
             main = ade_basement.main_checkout(r)
             if not main:
                 continue
-            if not _REPO_NAME_RE.fullmatch(Path(main).name):
+            if not _REPO_NAME_RE.fullmatch(repo_config.repo_name(main)):
                 if main not in invalid_repos:
                     invalid_repos.append(main)
                 continue

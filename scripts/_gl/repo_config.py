@@ -447,11 +447,19 @@ def _remote_host_path(url: str) -> tuple[str, str]:
     return host, re.sub(r"\.git/?$", "", u).strip("/")
 
 
+def repo_name(main: str | Path) -> str:
+    """What a repository is called: its folder, or the folder around a `.bare` clone (its worktrees sit beside it)."""
+    p = Path(main)
+    return p.parent.name if p.name == ".bare" else p.name
+
+
 def _remote_url(main: str | Path | None) -> str:
     """URL from main's origin (else upstream, else its only remote) in .git/config, without git."""
     if not main:
         return ""
     cfg = Path(main) / ".git" / "config"
+    if not cfg.parent.exists():
+        cfg = Path(main) / "config" if (Path(main) / "HEAD").is_file() else cfg  # a bare clone
     try:
         text = cfg.read_text(errors="replace")[:65536] if cfg.is_file() else ""
     except OSError:

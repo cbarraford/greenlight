@@ -1836,6 +1836,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let assigned = Set(["a", "b", "foo", "rootdir"])
         let hasProj: (String) -> Bool = { assigned.contains($0) }
         let pNew = SettingsView.resolveAddRepo(response: ["repos": ["/code/c"], "resolved_paths": ["/code/c"]], typedPath: "/code/c", hasProject: hasProj)
+        let pBare = SettingsView.resolveAddRepo(response: ["repos": ["/code/widgets/.bare"], "resolved_paths": ["/code/widgets/.bare"]], typedPath: "/code/widgets", hasProject: hasProj)
+        check("a bare clone with its worktrees beside it is added under its folder's name, not .bare", pBare == .apply(assign: ["widgets"], pick: "widgets", note: nil))
         let pUnassigned = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/code/d"], "resolved_paths": ["/code"]], typedPath: "/code", hasProject: hasProj)
         let pParent = SettingsView.resolveAddRepo(response: ["repos": ["/code/c"], "existing": ["/code/a", "/code/b"], "resolved_paths": ["/code"]], typedPath: "/code", hasProject: hasProj)
         let pSameLeafParent = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/code/foo/foo"], "resolved_paths": ["/code/foo"]], typedPath: "/code/foo", hasProject: hasProj)

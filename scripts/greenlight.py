@@ -3184,7 +3184,7 @@ def _scan_rows(wts, projects, backfills, save=False):
         forge, project = projects.get(w["repoId"], ("", ""))
         local = workbench.local_record(w, forge, save)
         if local:
-            forge, project = "", w.get("repo") or Path(w["repoId"]).name
+            forge, project = "", w.get("repo") or _repo_config.repo_name(w["repoId"])
         elif not forge:
             skipped += 1
             continue
@@ -4918,8 +4918,12 @@ def _unknown_server(path):
 
 
 def no_origin(path):
-    """What to do when a clone has remotes but none called origin, else None: its MRs show, but push, cleanup and adopt use origin."""
+    """What to do when a clone has remotes but none called origin, or one it fetches no branches from, else None: its MRs show,
+    but push, cleanup and adopt use origin's branches."""
     names = ade_common.git(path, "remote").split()
+    if "origin" in names and not ade_common.git(path, "config", "--get-all", "remote.origin.fetch"):  # `git clone --bare` sets none
+        return ("it's a clone that fetches no branches from origin, which Greenlight compares and cleans up with: run "
+                "`git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'` and `git fetch origin` in it")
     if not names or "origin" in names:
         return None
     called = f"its remote is called {names[0]}" if len(names) == 1 else f"none of its remotes ({', '.join(names)}) is called origin"

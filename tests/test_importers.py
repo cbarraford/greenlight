@@ -11,6 +11,8 @@ import ade_common
 import dash
 import greenlight
 import importers
+import worktrunk
+from _gl import repo_config
 
 
 def git_init(p):
@@ -29,6 +31,37 @@ def home(tmp_path, monkeypatch):
 def fake_backend(rows, repos=(), setups=None):
     return types.SimpleNamespace(worktrees=lambda: rows, repos=lambda: {"repos": [{"path": r} for r in repos]},
                                  project_setups=lambda tries=2: setups)
+
+
+def test_a_bare_clone_with_its_worktrees_beside_it(home, monkeypatch):
+    src, top = git_init(home / "src"), home / "code" / "widgets"
+    top.mkdir(parents=True)
+
+    def git(*a, cwd=top):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *a], cwd=cwd, check=True, capture_output=True)
+    git("commit", "-q", "--allow-empty", "-m", "one", cwd=src)
+    git("clone", "-q", "--bare", str(src), ".bare")
+    (top / ".git").write_text("gitdir: ./.bare\n")
+    git("worktree", "add", "-q", "main", "main")
+    git("config", "remote.origin.url", "https://github.com/acme/widgets.git")
+    bare = str((top / ".bare").resolve())
+    for named in (home / "code", top, top / "main"):  # the folder of all your repositories, this one's, a worktree's
+        assert importers.from_folder(str(named)) == [bare], named
+    assert ade_basement.main_checkout(top / "main") == bare
+    info = ade_common.git_info(str(top / "main"))
+    assert (info["repoId"], info["repo"]) == (bare, "widgets")
+    assert ade_common.repo_list([info])["repos"][0]["displayName"] == "widgets"
+    assert repo_config.remote_of(bare) == ("github.com", "acme/widgets")  # whose settings it takes
+    assert ade_basement.register(str(top)) == bare
+    assert "fetches no branches from origin" in greenlight.no_origin(bare)  # `git clone --bare` leaves this out
+    git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+    assert greenlight.no_origin(bare) is None
+    assert ade_basement.resolve_saved("widgets") == bare == ade_basement._resolve_create_main("widgets")
+    assert "open one of its worktrees" in dash.tree_diff(bare, "head")["error"]
+    monkeypatch.setenv("GREENLIGHT_WORKTREES", str(home / "wt"))
+    assert worktrunk._git_wt_dest(bare, "fix/x") == str((home / "wt").resolve() / "widgets" / "fix-x")
+    (top / "main" / "config").write_text('[remote "origin"]\n\turl = https://github.com/someone/else.git\n')
+    assert repo_config.remote_of(top / "main") == ("", "")  # a checkout's own file named config says nothing
 
 
 def test_folder_scan(home):
