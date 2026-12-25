@@ -262,6 +262,8 @@ class Norm:
         self.agy_finished: set[int] = set()
         self.agy_ambiguous = False
         self.error: Any = None
+        self.saw_stdout = False
+        self.never_ran_rc: int | None = None
 
     def more(self, e, **kw):
         if self.verbose:

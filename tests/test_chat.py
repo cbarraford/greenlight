@@ -5747,3 +5747,80 @@ def test_status_reply_survives_unrelated_stage_move_and_logs_exact_expiry_reason
     chat.turn("Go with option 1", "claude-haiku-5-5", None)
     assert captured and "STALE QUESTION" in captured[0]["text"]
     assert "mr-1" in captured[0]["text"] and "head commit changed" in captured[0]["text"] and "composed" in captured[0]["text"]
+
+
+def test_chat_falls_back_when_claude_never_ran(gl_home, tmp_path, monkeypatch):
+    """Chief moves on to Codex when claude fails with empty stdout, and stops on started failures or signals."""
+    claude = tmp_path / "claude"
+    codex = tmp_path / "codex"
+    codex.write_text("#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+                     "print(json.dumps({'type': 'thread.started', 'thread_id': 't1'}))\n"
+                     "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'codex reply'}}))\n"
+                     "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n")
+    codex.chmod(0o755)
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "0")
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "BGFILE", str(tmp_path / "bg.json"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(chat.harness.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setitem(chat.harness.CONFIG, "harnesses", {
+        "claude": {"bin": str(claude), "bypass": True},
+        "codex": {"bin": str(codex), "bypass": True},
+    })
+
+    def run_case(body, *, with_sid=False):
+        claude.write_text("#!/bin/sh\n" + body + "\n")
+        claude.chmod(0o755)
+        chat.session("claude", "old-sid") if with_sid else pathlib.Path(chat.session_path("claude")).unlink(missing_ok=True)
+        pathlib.Path(chat.session_path("codex")).unlink(missing_ok=True)
+        events = []
+        monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+        chat.turn("hello", "claude-haiku-5-5", None)
+        return events
+
+    for body, want_reason in (
+        ('echo "error: unknown option \'--include-partial-messages\'" >&2; exit 1', "unavailable"),
+        ("echo 'TypeError: undefined is not a function' >&2; exit 1", "unavailable"),
+        ("echo 'env: node: No such file or directory' >&2; exit 127", "missing"),
+    ):
+        evs = run_case(body)
+        fb = [e for e in evs if e.get("e") == "fallback"]
+        assert evs[-1]["ok"] is True and evs[-1]["text"] == "codex reply", evs
+        assert len(fb) == 1 and fb[0]["engine"] == "codex" and fb[0]["reason"] == want_reason, fb
+
+    # Stale claude session on disk: exit 127 skips session-lost retry; exit 1 retries once then still falls back cleanly
+    evs127 = run_case("echo 'env: node: No such file or directory' >&2; exit 127", with_sid=True)
+    assert evs127[-1]["ok"] is True and not any("Session lost" in str(e.get("text", "")) for e in evs127)
+    evs1 = run_case("echo 'TypeError: undefined is not a function' >&2; exit 1", with_sid=True)
+    assert evs1[-1]["ok"] is True and evs1[-1]["text"] == "codex reply"
+
+    # Resumed attempt that produced stdout or was killed must NOT fall back even if its session-lost retry has empty stdout
+    evs_retry = run_case('case "$*" in *--resume*) echo "partial output"; exit 1;; *) echo "boom" >&2; exit 1;; esac', with_sid=True)
+    assert evs_retry[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs_retry), evs_retry
+    evs_kill_retry = run_case('case "$*" in *--resume*) kill -KILL $$;; *) echo "boom" >&2; exit 1;; esac', with_sid=True)
+    assert evs_kill_retry[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs_kill_retry), evs_kill_retry
+
+    # Image rejection exiting 1 with empty stdout must NOT fall back to Codex (neither directly nor via resumed retry)
+    claude.write_text("#!/bin/sh\necho 'Could not process image' >&2\nexit 1\n")
+    claude.chmod(0o755)
+    pathlib.Path(chat.session_path("claude")).unlink(missing_ok=True)
+    img_evs = []
+    monkeypatch.setattr(chat, "emit", lambda **e: img_evs.append(e))
+    chat.turn("describe", "claude-haiku-5-5", None, files=[{"name": "pair.png", "data": PAIR}], fallbacks=["codex"])
+    assert img_evs[-1]["ok"] is False and img_evs[-1]["text"].startswith(attach.IMAGE_ERROR), img_evs
+    assert not any(e.get("e") == "fallback" for e in img_evs), img_evs
+    attach.clear(str(tmp_path))
+
+    claude.write_text('#!/bin/sh\ncase "$*" in *--resume*) echo "Could not process image" >&2; exit 1;; *) echo "boom" >&2; exit 1;; esac\n')
+    claude.chmod(0o755)
+    chat.session("claude", "old-sid")
+    img_retry_evs = []
+    monkeypatch.setattr(chat, "emit", lambda **e: img_retry_evs.append(e))
+    chat.turn("describe", "claude-haiku-5-5", None, files=[{"name": "pair.png", "data": PAIR}], fallbacks=["codex"])
+    assert img_retry_evs[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in img_retry_evs), img_retry_evs
+    attach.clear(str(tmp_path))
+
+    for body in ("echo 'API Error: 500'; exit 1", "kill -TERM $$", "kill -KILL $$"):
+        evs = run_case(body)
+        assert evs[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs), (body, evs)

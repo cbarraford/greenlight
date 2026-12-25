@@ -61,6 +61,7 @@ from harness_limits import (
     USAGE_STALE as USAGE_STALE,
     _window_applies as _window_applies,
     clear_limit as clear_limit,
+    cli_never_ran as cli_never_ran,
     emit_fallback as emit_fallback,
     effective_model as effective_model,
     fallback_reason as fallback_reason,
@@ -1127,7 +1128,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             clear_limit(keyed, m, started=started)
             return ans
         combined = failure_text(h, p, timed=True)
-        why = fallback_reason(combined)
+        why = fallback_reason(combined, returncode=p.returncode, stdout=p.stdout)
         if why == "rate_limit":
             record_limit(keyed, combined, model=m)
             ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
