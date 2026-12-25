@@ -71,7 +71,7 @@ def held(host: str | None = HOST, now: float | None = None) -> dict[str, float] 
         until, reset = float(rec["until"]), float(rec["reset"])  # type: ignore[index]
     except (KeyError, TypeError, ValueError):
         return None
-    return {"until": until, "reset": reset} if now < until <= now + MAX_WAIT else None
+    return {"until": until, "reset": reset} if now < until <= reset <= now + MAX_WAIT else None
 
 
 def clock(ts: float) -> str:
@@ -81,7 +81,7 @@ def clock(ts: float) -> str:
 
 def _refused_reset(host: str, resolve_argv: Callable[[Sequence[str]], Sequence[str]] | None) -> float | None:
     """When the counter that refuses us resets, from a refused reply's headers. A refused query costs nothing."""
-    cmd = ["gh", "api", *(["--hostname", host] if host != HOST else []), "graphql", "-i", "-f", "query={viewer{login}}"]
+    cmd = ["gh", "api", *(["--hostname", host] if host != HOST or os.environ.get("GH_HOST") else []), "graphql", "-i", "-f", "query={viewer{login}}"]
     argv = list(resolve_argv(cmd)) if resolve_argv is not None else cmd
     for _ in range(PROBES):
         try:
@@ -98,7 +98,7 @@ def note(cmd: Sequence[str], resolve_argv: Callable[[Sequence[str]], Sequence[st
     """Record that GitHub just refused `cmd` because the hourly allowance is used up. With no reset to be had, nothing is
     held: the next call asks GitHub again."""
     host = graphql_host(cmd)
-    if not host or (reset := _refused_reset(host, resolve_argv)) is None:
+    if not host or held(host) or (reset := _refused_reset(host, resolve_argv)) is None:
         return
     now = time.time()
     if not now < reset <= now + MAX_WAIT:

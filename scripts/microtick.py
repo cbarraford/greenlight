@@ -358,9 +358,13 @@ def _finish(k: str, rc: int, now: float, cfg: dict[str, Any]) -> None:
         _write(k, rec)
 
 
-def _on_github(path: str, rows: dict[str, dict[str, Any]]) -> bool:
+def _github_hold(path: str, rows: dict[str, dict[str, Any]], now: float | None = None) -> dict[str, float] | None:
+    """forge_limit.held() for the GitHub server this workspace's project is on; None when it isn't on GitHub."""
     r = rows.get(path) or {}
-    return ((r.get("mr") or {}).get("forge") or r.get("forge")) == "github"
+    if ((r.get("mr") or {}).get("forge") or r.get("forge")) != "github":
+        return None
+    import greenlight  # noqa: PLC0415 - heavy, as in ci_settled
+    return forge_limit.held(greenlight.forge_host(r.get("project")) or forge_limit.HOST, now)
 
 
 def _wait_for_reset(k: str, until: float) -> None:
@@ -434,7 +438,7 @@ def run_due(now: float | None = None, runner=None) -> list[dict[str, Any]]:
     with _locked("drain", blocking=False, tries=1) as got:
         if not got:
             return []
-        ordered, rows = _drain_entries(cfg), {r["path"]: r for r in scanned_rows()}
+        ordered, rows = _drain_entries(cfg), {os.path.realpath(r["path"]): r for r in scanned_rows()}
         for rec in ordered:
             t = time.time() if now is None else now
             if not rec.get("pending"):
@@ -442,7 +446,7 @@ def run_due(now: float | None = None, runner=None) -> list[dict[str, Any]]:
                 continue
             if float(rec.get("due") or 0) > t:
                 continue
-            if (hold := forge_limit.held(now=t)) and _on_github(rec["path"], rows):
+            if hold := _github_hold(rec["path"], rows, t):
                 _wait_for_reset(rec["key"], hold["until"])
                 continue
             if orchestrator_busy():  # a scheduled tick is running: everything waits for it
@@ -565,12 +569,11 @@ def _ci_edges(rows: dict[str, Any], prev: dict[str, Any], settled) -> tuple[list
     """([(path, "ci")] for each `ci`-owned row whose pipeline finished at a head not queued for yet, {path: that head})."""
     fired, out = {p: s for p, s in (prev.get("ci") or {}).items() if p in rows}, []
     ci_items: list[tuple[str, dict[str, Any]]] = []
-    held = forge_limit.held()
     for p, r in rows.items():
         nxt = r.get("next") or {}
         if nxt.get("owner") != "ci" or (nxt.get("step") == "merge" and "semantic audit" in str(nxt.get("action") or "").lower()):
             fired.pop(p, None)  # not waiting on CI now: when it is again (a retry at the same head), its finish queues
-        elif not (held and _on_github(p, rows)):  # held: GitHub can't say before its reset, so nothing is asked or changed
+        elif not _github_hold(p, rows):  # held: GitHub can't say before its reset, so nothing is asked or changed
             ci_items.append((p, r))
     if len(ci_items) > 1:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415

@@ -333,10 +333,6 @@ class Repo:
         """The commits a GitHub PR's force-push timeline names; fail closed ([]) on missing or incomplete evidence."""
         return self._gh_oids(GH_FORCE_PUSH_QUERY, "timelineItems", iid, _force_push_oids) or []
 
-    def _gh_pr_commits(self, iid):
-        """A GitHub PR's commits; fail closed ([]) on missing or incomplete evidence."""
-        return self._gh_oids(GH_PR_COMMITS_QUERY, "commits", iid, _commit_oids) or []
-
     def pushed_with(self, m, tip):
         """Whether `tip` was ever pushed to GitHub PR `m`: a head it had, or one of its commits. A merged PR's history no
         longer changes, so a complete one is read once: a merged workspace kept for its local commits asks every pass."""

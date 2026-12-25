@@ -5,6 +5,7 @@ resets, a request landing on either, and a refusal sent as HTTP 200 with an erro
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -20,6 +21,8 @@ import greenlight
 import microtick
 import orchestrate
 from _gl import forge_limit
+from _gl import proc as _proc
+from orch import briefs
 
 REFUSED = "GraphQL: API rate limit already exceeded for user ID 1."
 GH = '''#!{python}
@@ -156,6 +159,26 @@ def test_the_footer_says_when_it_resets(gl_home):
     assert forge_limit.clock(reset) in greenlight.scan_failure(e)["fix"]
 
 
+def test_the_probe_asks_the_server_that_refused(gh, monkeypatch):
+    """`GH_HOST` points gh at another server, so a probe of github.com has to name it."""
+    monkeypatch.setenv("GH_HOST", "git.acme.dev")
+    reset = int(time.time()) + 300
+    gh.plan(refuse=True, probes=[(0, reset)])
+    _refused(["gh", "api", "--hostname", "github.com", "graphql"])
+    assert gh.calls()[1][:3] == ["api", "--hostname", "github.com"] and forge_limit.held()
+
+
+def test_a_hold_that_appears_before_the_send_stops_it(gh, gl_home):
+    """A worker that waited for its turn sees what another worker learned meanwhile."""
+    def slot(*_a, **_k):
+        _hold(gl_home, time.time() + 300)
+        return contextlib.nullcontext()
+
+    with pytest.raises(RuntimeError, match="not sent"):
+        _proc.run_with_retries(["gh", "pr", "list"], slot_cm=slot)
+    assert gh.calls() == []
+
+
 # ---- what waits instead of failing
 
 
@@ -196,6 +219,21 @@ def test_micro_ticks_of_github_workspaces_wait_and_none_is_lost(gl_home, tmp_pat
     assert ran == [ws["lab"], ws["hub"]]
 
 
+def test_each_github_server_has_its_own_wait(gl_home, tmp_path, monkeypatch):
+    ws, now, ran = _rows(gl_home, tmp_path), time.time(), []
+    data = json.loads((gl_home / "last.json").read_text())
+    data["rows"][0]["mr"] = None  # no PR yet: the project says which server
+    (gl_home / "last.json").write_text(json.dumps(data))
+    monkeypatch.setitem(greenlight.PROJECT_HOST, "o/r", "git.acme.dev")
+    microtick.enqueue(ws["hub"], "ci", now=now - 60)
+    _hold(gl_home, reset=now + 600, host="git.acme.dev")
+    microtick.run_due(now, lambda path, _t: ran.append(path) or 0)
+    assert ran == []
+    _hold(gl_home, reset=now + 1200)  # only github.com is used up now: the company's server still answers
+    microtick.run_due(now + 601, lambda path, _t: ran.append(path) or 0)
+    assert ran == [ws["hub"]]
+
+
 def test_the_poll_asks_github_nothing_and_forgets_nothing(gl_home, tmp_path):
     ws, asked = _rows(gl_home, tmp_path), []
     _hold(gl_home, reset=time.time() + 600)
@@ -208,11 +246,23 @@ def test_the_poll_asks_github_nothing_and_forgets_nothing(gl_home, tmp_path):
     assert asked == [ws["lab"]] and out == [] and fired == {ws["hub"]: "sha1"}
 
 
+def test_the_summary_hides_only_githubs_refusals(gl_home):
+    phases = {"scan": {"ok": False, "out": "gh pr list: API rate limit exceeded for user ID 1"},
+              "adopt": {"ok": False, "out": "GitLab rate limited: 429 Too Many Requests"}}
+    text = briefs.format_show({"limited": True, "skipped": "GitHub", "phases": phases}, state_dir=gl_home, owners=[])
+    assert "scan failed" not in text and "adopt failed: GitLab rate limited" in text
+
+
 def test_a_scheduled_tick_waits_and_a_micro_tick_asks_to_be_kept(gl_home, monkeypatch, capsys):
     reset = time.time() + 600
-    failed = f"RuntimeError: gh pr list -R o/r: API rate limit exceeded for this account until {forge_limit.clock(reset)} (not sent)"
+
+    def scan(tool: str, err: str) -> tuple[int, str]:
+        e = greenlight._cmd_error(f"{tool} x: {err}", tool=tool, msg_class="rate_limit", err=err)
+        return 1, greenlight.scan_cause(e, greenlight.scan_failure(e))
+
+    refused = "API rate limit exceeded for this account"
     monkeypatch.setattr(orchestrate, "phase_auth", list)
-    monkeypatch.setattr(orchestrate, "script", lambda *a, **k: (1, failed))
+    monkeypatch.setattr(orchestrate, "script", lambda *a, **k: scan("gh", refused))
     monkeypatch.setattr(sys, "argv", ["orchestrate.py", "tick"])
 
     with pytest.raises(SystemExit) as e:  # no reset known: a failure, as before
@@ -230,6 +280,12 @@ def test_a_scheduled_tick_waits_and_a_micro_tick_asks_to_be_kept(gl_home, monkey
     with pytest.raises(SystemExit) as e:
         orchestrate.main()
     assert e.value.code == microtick.LOCK_BUSY
+
+    # GitLab's limit while GitHub's is used up: a failure that backs off, not a wait for GitHub
+    monkeypatch.setattr(orchestrate, "script", lambda *a, **k: scan("glab", "429 Too Many Requests"))
+    with pytest.raises(SystemExit) as e:
+        orchestrate.main()
+    assert e.value.code == 1
 
     monkeypatch.setattr(orchestrate, "script", lambda *a, **k: (1, "KeyError: 'rows'"))  # another failure is still one
     with pytest.raises(SystemExit) as e:

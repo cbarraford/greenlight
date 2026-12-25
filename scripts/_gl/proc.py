@@ -249,10 +249,13 @@ def _classify_os_error(e: OSError, tool: str, cwd: Any, classify_exc: Callable[[
 
 def _raise_if_held(cmd: Sequence[str], tool: str, span_d: dict[str, Any]) -> None:
     """Fail a GraphQL call at once, without sending it, while GitHub's hourly allowance is known to be used up."""
-    if hold := forge_limit.held(forge_limit.graphql_host(cmd)):
+    host = forge_limit.graphql_host(cmd)
+    if hold := forge_limit.held(host):
         err = f"API rate limit exceeded for this account until {forge_limit.clock(hold['reset'])} (not sent)"
         span_d.update(tries=0, held=True, msg_class="rate_limit")
-        raise cmd_error(f"{' '.join(cmd)}: {err}", tool=tool, msg_class="rate_limit", rc=1, err=err)
+        failure = cmd_error(f"{' '.join(cmd)}: {err}", tool=tool, msg_class="rate_limit", rc=1, err=err)
+        failure._gl_host = host  # type: ignore[attr-defined]
+        raise failure
 
 
 def run_with_retries(
@@ -287,6 +290,7 @@ def run_with_retries(
         span_d.pop("http_status", None)
         try:
             with acquire_slot(tool, wait=slot_wait):
+                _raise_if_held(cmd, tool, span_d)  # another worker may have been refused while this one waited
                 argv = resolve_argv(cmd) if resolve_argv is not None else list(cmd)
                 p = subprocess.run(
                     argv,
@@ -338,6 +342,7 @@ def run_with_retries(
                 span_d["msg_class"] = failure._gl_class = "rate_limit"  # type: ignore[attr-defined]
                 if hourly:
                     forge_limit.note(cmd, resolve_argv)
+                    failure._gl_host = forge_limit.graphql_host(cmd)  # type: ignore[attr-defined]
                 raise failure
         else:
             fails += 1

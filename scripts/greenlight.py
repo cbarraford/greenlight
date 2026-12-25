@@ -4656,9 +4656,9 @@ SCAN_FIX_CLASS = {"sso": "open github.com/orgs/<your organization>/sso, run gh a
                   "transient": "try ↻ again", "network": "check your connection, then ↻"}
 
 
-def _class_fix(cls, tool):
+def _class_fix(cls, tool, host=None):
     """What to do about a failed scan of this class; GitHub's rate limit is hourly, GitLab's clears in minutes."""
-    if cls == "rate_limit" and tool == "gh" and (hold := forge_limit.held()):
+    if cls == "rate_limit" and tool == "gh" and (hold := forge_limit.held(host or forge_limit.HOST)):
         return f"its hourly limit resets at {forge_limit.clock(hold['reset'])}, and Greenlight tries again then"
     return (SCAN_FIX_LIMIT.get(tool) if cls == "rate_limit" else None) or SCAN_FIX_CLASS.get(cls, "")
 
@@ -4701,7 +4701,7 @@ def scan_failure(e):
     elif tool in ("orca", "orca-ide") and cls in ("network", "timeout", "not_found", "other"):
         fix = "check Orca is running, then ↻"
     else:
-        fix = _class_fix(cls, tool)
+        fix = _class_fix(cls, tool, getattr(e, "_gl_host", None))
     msg = f"{SCAN_TOOLS[tool]} {why}" if tool else why if why != "failed" else "crashed"
     return {"class": cls, "tool": tool, "msg": msg, "fix": fix}
 

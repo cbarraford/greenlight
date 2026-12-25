@@ -110,7 +110,6 @@ from orch.briefs import (  # noqa: E402
 )
 
 HERE = Path(__file__).resolve().parent
-from _gl import forge_limit
 from _gl import paths as _paths
 from _gl import config_store as _config_store
 
@@ -128,6 +127,7 @@ def __getattr__(name: str):
         return _paths.state_path("log.jsonl")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
+GITHUB_LIMITED = re.compile(r"its hourly limit resets at ([^,]+),")  # greenlight.py's own words (_class_fix): GitHub refused, and until when
 _gate_deadline = None  # this tick's: set by the first local_gate_failure
 
 
@@ -4191,9 +4191,9 @@ def _scan_tick(out, workspace, generation):
         code, text = script("greenlight.py", *scan_args(workspace))
     out["phases"]["scan"] = {"ok": code == 0, "out": text[-300:]}
     if code:
-        if hold := diag.classify(text[-500:]) == "rate_limit" and forge_limit.held():
+        if limit := GITHUB_LIMITED.search(text):
             # nothing here can work before the reset: a wait, not a failure (a failed run asks the user to look into it)
-            out["skipped"] = f"GitHub's hourly limit is used up until {forge_limit.clock(hold['reset'])}: nothing dispatched"
+            out["skipped"] = f"GitHub's hourly limit is used up until {limit[1]}: nothing dispatched"
             out["limited"] = True
             return [], []
         out["error"] = "scan failed: nothing dispatched"
