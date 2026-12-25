@@ -1780,6 +1780,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let pDirectFallback = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/code/a"]], typedPath: "/code/a/", hasProject: hasProj)
         let pInvalidOnly = SettingsView.resolveAddRepo(response: ["repos": [], "invalid_repos": ["/code/my repo"]], typedPath: "/code/my repo", hasProject: hasProj)
         let pMixed = SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo"]], typedPath: "/code", hasProject: hasProj)
+        let pHints = SettingsView.resolveAddRepo(response: ["repos": ["/code/c"], "invalid_repos": ["/code/my repo"], "hints": ["c: rename it"]], typedPath: "/code", hasProject: hasProj)
         let pFolderErr = SettingsView.resolveAddRepo(response: ["repos": [], "sources": ["folder": ["error": "not a folder: /nope"]]], typedPath: "/nope", hasProject: hasProj)
         let pEmpty = SettingsView.resolveAddRepo(response: ["repos": []], typedPath: "/empty", hasProject: hasProj)
         check("SettingsView.resolveAddRepo uses host resolved_paths for direct match (incl. symlinks/non-standard homes), preserves parent-folder projects, and reports invalid/folder errors",
@@ -1793,6 +1794,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && pDirectFallback == .apply(assign: ["a"], pick: "a", note: nil)
               && pInvalidOnly == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
               && pMixed == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo: folder names must be letters, digits and ._- only.")
+              && pHints == .apply(assign: ["c"], pick: "c", note: "Skipped my repo: folder names must be letters, digits and ._- only.\nc: rename it")
               && pFolderErr == .failed("not a folder: /nope")
               && pEmpty == .failed("There’s no git repository at /empty."))
 
