@@ -575,18 +575,18 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         known.keep(LoftPage(goals: [], shipped: [], decided: [], confidence: "low"), "loft", host, at: hours(30))
         known.keep(BoardPage(workspaces: []), "board", host, at: hours(40))
         let store = Store(vault: StubVault(.success([host])), known: known, every: .seconds(600))
-        func age(_ d: Date?) -> Int { Int(((d.map { -$0.timeIntervalSinceNow } ?? 0) / 3600).rounded()) }
+        func age(_ d: Date?, is hours: Double) -> Bool { abs((d.map { -$0.timeIntervalSinceNow } ?? 0) / 3600 - hours) < 0.1 }
         #expect(!store.unheard && store.loading)
-        #expect(age(store.asOf) == 30 && age(store.oldest([store.hosts[0].boardPage.at])) == 40)
+        #expect(age(store.asOf, is: 30) && age(store.oldest([store.hosts[0].boardPage.at]), is: 40))
 
         #expect(await store.answer(try #require(store.asked.first), "Retry it"))
         let after = try #require(known.last([Question].self, "questions", host))
-        #expect(after.page.map(\.id) == ["q-2"] && age(after.at) == 5)
+        #expect(after.page.map(\.id) == ["q-2"] && age(after.at, is: 5))
         await store.refresh()
-        #expect(store.offline && age(store.asOf) == 30)
+        #expect(store.offline && age(store.asOf, is: 30))
         await store.refresh()  // it has questions again, and still not its goals or its board
         #expect(!store.offline && !store.loading && store.hosts[0].trouble == nil)
-        #expect(age(store.asOf) == 30 && age(store.oldest([store.hosts[0].boardPage.at])) == 40)
+        #expect(age(store.asOf, is: 30) && age(store.oldest([store.hosts[0].boardPage.at]), is: 40))
         #expect(store.oldest([store.hosts[0].updated]) == nil)
     }
 
@@ -604,9 +604,10 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         await store.refresh()
         let last = try #require(store.asked.last), before = store.counted
         await store.answer(last, "Retry it")
-        #expect(store.counted != before, "the badge has one less to count")
+        #expect(!store.loading && store.counted != before, "the badge has one less to count")
+        let holding = store.counted
         store.takeBack(try #require(store.held.first))
-        #expect(store.asked.count == 2)
+        #expect(!store.loading && store.counted != holding && store.asked.count == 2)
         for a in store.asked { await store.answer(a, "Retry it") }
         await store.refresh()
         #expect(store.held.isEmpty)
@@ -625,6 +626,55 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         await store.refresh()
         #expect(store.held.isEmpty && store.asked.isEmpty)
         #expect(store.done?.words.contains("“Run it?” is settled") == true && store.done?.words.contains("Answered: Retry it") == true)
+    }
+
+    @Test @MainActor func whyOneWasDroppedOutlivesAnotherThatSettles() async throws {
+        let asked = Counter(), sent = Counter()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return sent.next() > 2 ? .json(200, #"{"did":"changed"}"#) : .json(503, "{}") }
+            let first = questionJSON(id: "q-1", text: "Run it?"), second = questionJSON(id: "q-2", text: "Keep it?")
+            let open = switch asked.next() { case 1: [first, second]; case 2: [second]; default: [] as [String] }  // none by the time the second is answered
+            return .json(200, #"{"questions":[\#(open.joined(separator: ","))]}"#)
+        }
+        defer { srv.stop() }
+        let (store, _) = await heard(srv)
+        for a in store.asked { await store.answer(a, "Retry it") }
+        await store.refresh()
+        #expect(store.held.isEmpty && store.asked.isEmpty)
+        #expect(store.done?.words.contains("“Run it?” is settled") == true && store.done?.words.contains("That was already settled.") == true)
+    }
+
+    @Test @MainActor func aHostLostAgainIsTriedOnce() async throws {
+        let srv = try LocalHTTP { req in
+            req.path.hasSuffix("/answer") ? .json(503, "{}") : .json(200, #"{"questions":[\#(questionJSON(id: "q-1")),\#(questionJSON(id: "q-2"))]}"#)
+        }
+        defer { srv.stop() }
+        let (store, _) = await heard(srv)
+        for a in store.asked { await store.answer(a, "Retry it") }
+        await store.refresh()
+        #expect(store.held.count == 2 && srv.requests.filter { $0.path.hasSuffix("/answer") }.count == 3)
+    }
+
+    /// Answered on a notification before the app had its question: a list from before that, still on its way, doesn't settle it.
+    @Test @MainActor func aListOlderThanAHeldAnswerDoesntDropIt() async throws {
+        let lists = Counter(), gate = AsyncGate()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(503, "{}") }
+            if lists.next() == 2 { gate.blockRequest() }
+            return .json(200, #"{"questions":[]}"#)
+        }
+        defer { srv.stop() }
+        let (store, host) = await heard(srv)
+        let refresh = Task { await store.refresh() }
+        await gate.waitEntered()
+        let new = try JSONDecoder().decode(Question.self, from: Data(questionJSON().utf8))
+        #expect(await store.answer(Store.Asked(host: host, q: new), "Retry it"))
+        #expect(store.loading, "what the app has of this host isn't current")
+        await gate.open()
+        await refresh.value
+        #expect(store.held.count == 1 && store.done == nil)
+        await store.refresh()  // and one asked for after it does
+        #expect(store.held.isEmpty && store.done?.words.contains("is settled") == true)
     }
 
     /// Paired again while one held answer is on its way: the new pairing has no list yet, which says nothing about the next one.

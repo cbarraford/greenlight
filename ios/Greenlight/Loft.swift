@@ -191,10 +191,9 @@ struct NotSent: View {
 
 /// Says that a page is an old one, until its host has sent it again.
 struct Aged: View {
-    @Environment(Store.self) private var store
     let at: Date?
     var body: some View {
-        if let old = store.oldest([at]) { Text("This is from \(ago(old)). Checking now.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
+        if let at, Date.now.timeIntervalSince(at) >= 60 { Text("This is from \(ago(at)). Checking now.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
     }
 }
 

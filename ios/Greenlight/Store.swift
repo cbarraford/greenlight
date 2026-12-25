@@ -15,11 +15,11 @@ struct Draft: Equatable { let host: URL, text: String }
         var etag: String?
         var updated: Date?      // when the questions were last known to be right
         var trouble: Trouble?
-        var fresh = false       // it has answered since the app was opened: until then this is what it said last time
+        var fresh = false       // its list is from now: until it has answered since the app was opened, this is what it said last time
         var loftPage = Paged<LoftPage>()
         var boardPage = Paged<BoardPage>()
         var loft: LoftPage? { loftPage.page }
-        var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
+        var round = 0           // goes up on settle, revocation or an answer that waits, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
         /// When all that the Loft shows of it was last known to be right.
@@ -118,7 +118,7 @@ struct Draft: Equatable { let host: URL, text: String }
         let answered = Dictionary(held.map { ($0.id, $0.q.seen) }) { $1 }
         return hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.filter { answered[$0.id] != $0.q.seen }.sorted { $0.q.asked < $1.q.asked }
     }
-    /// What the badge and the notifications go by. Two lists: an answer that starts or stops waiting moves from one to the other.
+    /// What the badge and the notifications go by. Kept apart: an answer that starts or stops waiting moves from one list to the other.
     var counted: [[String]] { [asked.map(\.id), held.map(\.id), loading ? ["loading"] : []] }
     var loading: Bool { hosts.contains { !$0.fresh && $0.trouble == nil } }
     /// A host this phone knows nothing of yet.
@@ -331,7 +331,9 @@ struct Draft: Equatable { let host: URL, text: String }
             // while the last one went, the host may have been paired again or lost: then its list says nothing about this one
             guard let host = hosts.first(where: { $0.host == to && $0.fresh && $0.trouble == nil }) else { return }
             switch h.now(host.questions) {
-            case .same: await answer(Asked(host: to, q: h.q), h.answer)
+            case .same:
+                await answer(Asked(host: to, q: h.q), h.answer)
+                if held.contains(h) { return }  // out of reach again: the rest would each wait as long to find that out
             case _ where !watched(): break  // it says why once you can read it
             case .changed:
                 takeBack(h)
@@ -369,7 +371,11 @@ struct Draft: Equatable { let host: URL, text: String }
                     if asked.contains(where: { $0.id == a.id }) { notes[a.id] = why }
                 } else {  // it may have arrived all the same: the host counts the same answer once
                     held = rest + [Held(host: a.host.id, q: a.q, answer: text)]
-                    if let i = hosts.firstIndex(where: { $0.host == a.host }) { hosts[i].fresh = false }  // its list may be older than this question
+                    // from a notification, a question can be newer than its host's list, and than one that's on its way
+                    if let i = hosts.firstIndex(where: { $0.host == a.host }), !hosts[i].questions.contains(where: { $0.id == a.q.id }) {
+                        hosts[i].fresh = false
+                        hosts[i].round += 1
+                    }
                     return true
                 }
             }
@@ -390,7 +396,7 @@ struct Draft: Equatable { let host: URL, text: String }
             if hostState.trouble == .unpaired { return false }
             guard let now = asked.first(where: { $0.id == a.id && $0.host == a.host }) else {
                 staleSeen[a.id] = nil
-                done = Notice(words: "That was already settled.")
+                say("That was already settled.")
                 return true
             }
             if res == .applied, now.q.seen != a.q.seen {

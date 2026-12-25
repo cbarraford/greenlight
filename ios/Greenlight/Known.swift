@@ -10,7 +10,7 @@ struct Known: Sendable {
         ready()
     }
 
-    /// The folder, in no backup. Asked before each write too: a push can start the app while the disk is still locked.
+    /// The folder, in no backup. Asked before each write too, and sets that again: a push can start the app while the disk is still locked.
     private func ready() {
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var (r, no) = (root, URLResourceValues())

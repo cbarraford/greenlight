@@ -104,12 +104,39 @@ import XCTest
         see(app.buttons["Leave it"], 30)
         RunLoop.current.run(until: .now + 3)  // the finished reply is read once more
 
-        try host("delay", ["secs": "8", "path": "/v1/questions"])  // it's there, and hasn't answered yet
+        app.terminate()
+        RunLoop.current.run(until: .now + 61)  // long enough to say how old they are
+        try host("delay", ["secs": "10", "path": "/v1/center/"])
+        relaunch([])
+        app.tabBars.buttons["Center"].tap()
+        see(hex)
+        hex.tap()
+        see(text("Checking now"), 8)
+        XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
+        try host("delay", ["secs": "10", "path": "/v1/host"])  // the voice service: the conversation doesn't wait for it
+        app.tabBars.buttons["Chief"].tap()
+        see(text("Where are we?"), 8)
+        XCTAssertTrue(text("Checking now").exists)
+        XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
+
+        try host("delay", ["secs": "10", "path": "/v1/questions"])  // it's there, and hasn't answered yet
         relaunch([])
         app.tabBars.buttons["Center"].tap()
         see(hex)
         XCTAssertFalse(text("Connected over Tailscale").exists)
         see(text("Connected over Tailscale"))
+
+        // paired again with both open: they're stored anew, though the host has nothing new to say
+        app.tabBars.buttons["Chief"].tap()
+        see(text("Where are we?"))
+        app.tabBars.buttons["Center"].tap()
+        hex.tap()
+        title("Make sign-in faster")
+        try pair()
+        RunLoop.current.run(until: .now + 3)
+        app.tabBars.buttons["Chief"].tap()
+        see(text("Where are we?"))
+        RunLoop.current.run(until: .now + 3)
 
         try host("stop")
         relaunch(["-tailscale", "off"])
