@@ -202,6 +202,37 @@ def test_a_turn_nobody_read_yet_is_still_running(srv, chief):  # noqa: F811
         doc["messages"][-1]["reply"] = kept
 
 
+@pytest.mark.parametrize("does", ["send", "approve", "clear"])
+def test_what_comes_right_after_a_reply_waits_for_its_runner(srv, chief, monkeypatch, does):  # noqa: F811
+    """The phone shows a reply as done while its runner still tidies up. What you do then isn't refused, unless the runner stays."""
+    token = paired(srv)
+    say(srv, token, "add a task", "message-1")
+    m = settled(srv, token)
+    ids = [i["id"] for i in m["reply"]["approvals"]]
+
+    def act():
+        if does == "send":
+            return say(srv, token, "Hello", "message-2")
+        return decide(srv, token, "approve-1", m["id"], ids, True) if does == "approve" else call(srv, "POST", "/v1/chief/clear", {}, token)
+    runner = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    on_file = phone_chief._log(m["reply"]["turn"]).with_suffix(".json")
+    on_file.write_text(json.dumps({"pid": runner.pid, "birth": phone_chief.auto.process_start(runner.pid)}))
+    with monkeypatch.context() as c:
+        c.setattr(phone_chief, "TIDY_SECS", 0.2)
+        assert act().doc["did"] == "busy" and len(messages(srv, token)) == 1
+    monkeypatch.setattr(phone_chief, "TIDY_SECS", 30)
+    alive, looked = phone_chief._alive, threading.Event()
+    monkeypatch.setattr(phone_chief, "_alive", lambda tid: (alive(tid), looked.set())[0])
+
+    def leave():
+        assert looked.wait(25)  # it has seen the runner there
+        runner.communicate(b"\n")
+    gone = threading.Thread(target=leave)
+    gone.start()
+    assert act().code == 200 and looked.is_set()
+    gone.join()
+
+
 START, FAILED = {"e": "start", "engine": "claude"}, {"e": "done", "ok": False, "text": "It failed"}
 
 

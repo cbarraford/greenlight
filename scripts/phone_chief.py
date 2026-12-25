@@ -32,6 +32,7 @@ MAX_STEPS = 40
 START_SECS = 20
 ANSWER_RETRY, RETRY_MAX = 30, 1800  # seconds before an answer no model took is tried again, twice as long each time
 START_GRACE = 10  # a turn whose runner isn't on file yet
+TIDY_SECS = 3  # a runner tidies up for about 0.1 s after its reply; chat.py starts nothing until it's gone
 OVER = frozenset({"done", "failed"})
 BUSY = {"did": "busy", "why": "Chief is still on your last message."}
 LOST = "This reply stopped before it finished."
@@ -303,8 +304,16 @@ def _start(doc: dict[str, Any], m: dict[str, Any], body: str, args: list[str]) -
 
 
 def _running(doc: dict[str, Any]) -> bool:
-    # _thread has just read each reply, so one without is still going, whatever its runner did since; and after its reply the runner tidies up
-    return any(m.get("turn") and (not m.get("reply") or _alive(m["turn"])) for m in doc["messages"][-3:])
+    """Whether Chief is still on a message. A reply that's in shows as done before its runner is gone, so that is waited for."""
+    turns = [m for m in doc["messages"][-3:] if m.get("turn")]
+    if not all(m.get("reply") for m in turns):  # _thread has just read each reply, so one without is still going, whatever its runner did since
+        return True
+    end = time.monotonic() + TIDY_SECS
+    while any(_alive(m["turn"]) for m in turns):
+        if time.monotonic() >= end:
+            return True
+        time.sleep(0.02)
+    return False
 
 
 def _asking(doc: dict[str, Any]) -> bool:
