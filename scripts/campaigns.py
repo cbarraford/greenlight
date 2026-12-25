@@ -27,6 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 from _gl import paths as _paths  # noqa: E402
+from _gl import state_io  # noqa: E402
 
 
 def _state() -> Path:
@@ -77,6 +78,7 @@ def update(change):
         out = change(data)
         if json.dumps(data, sort_keys=True) != before:
             f = _file()
+            state_io.set_aside(f, lambda d: isinstance(d, dict) and isinstance(d.get("campaigns"), list))
             tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
             with tmp.open("w") as fh:
                 json.dump(data, fh, indent=1, sort_keys=True)

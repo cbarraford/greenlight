@@ -5171,6 +5171,8 @@ def main():
             so = signoffs()
             k = f"{sys.argv[2]}{sys.argv[3]}" if sys.argv[3].startswith("@") else f"{sys.argv[2]}#{sys.argv[3]}"
             so[k] = sorted(set(so.get(k, [])) | {sys.argv[4]})
+            from _gl import state_io  # noqa: PLC0415
+            state_io.set_aside(STATE / "signoffs.json")  # damaged, it read as empty
             tmp = (STATE / "signoffs.json").with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
             tmp.write_text(json.dumps(so, indent=1))
             os.replace(tmp, STATE / "signoffs.json")
