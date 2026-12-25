@@ -1578,6 +1578,9 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
         return sid, INPUT_CLOSED_ERR
     if norm.unfinished:
         return sid, cli_error or attach.IMAGE_ERROR
+    if not done and not p.returncode and engine in _cc_warm.WARM_ENGINES and state.get("heard") and not norm.text.strip():
+        norm.plain_exit = True
+        return sid, cli_error or NO_REPLY_ERR  # these end with a result event: a clean exit after others, with no reply, was cut off
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
         if sid:
             session(engine, sid)
@@ -2580,6 +2583,7 @@ class _ChatRequest:
 
 
 INPUT_CLOSED_ERR = "model closed its input before reading the prompt"
+NO_REPLY_ERR = "model stopped before it replied"
 
 # Claude, Codex, and Antigravity, when the session they're asked to resume is gone.
 LOST_SESSION_RES = {

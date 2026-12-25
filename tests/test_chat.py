@@ -5751,6 +5751,7 @@ def test_status_reply_survives_unrelated_stage_move_and_logs_exact_expiry_reason
 
 @contextlib.contextmanager
 def _warm_mode(tmp_path, monkeypatch, warm):
+    monkeypatch.delenv("GREENLIGHT_REQUEST_FILE", raising=False)  # set when a warm Chief's own shell runs the tests
     if not warm:
         monkeypatch.setattr(chat._cc_warm, "enabled", lambda *a, **k: False)
         yield
@@ -5823,6 +5824,10 @@ AGY_LOST = 'conversation "mine" not found'
      "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
     ("agy", True, f"emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error={AGY_LOST!r}))\n    sys.exit(1)",
      "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("agy", False, f"emit(event='ping')\n    print({AGY_LOST!r}, file=sys.stderr)\n    sys.exit()",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("agy", True, f"emit(event='ping')\n    print({AGY_LOST!r}, file=sys.stderr)\n    sys.exit()",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
     ("agy", True, f"print({AGY_LOST!r})\n    sys.exit(1)",
      "emit(event='init', init=dict(conversation_id='new'))\nemit(event='step_update', step_update=dict(step_type='agent_response', text_delta='Told it.'))"),
 ])
@@ -5874,6 +5879,28 @@ def test_a_reply_cut_off_partway_never_runs_twice(tmp_path, monkeypatch, engine,
     events, runs = cli_turn(tmp_path, monkeypatch, engine, f"{did}\n{tail}\n", warm=warm)
     assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"], events
     assert chat.session(engine) == "mine"
+
+
+CLAUDE_INIT = "emit(type='system', subtype='init', session_id='mine')\n"
+AGY_INIT = "emit(event='init', init=dict(conversation_id='mine'))\n"
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize(("engine", "body", "expect"), [
+    ("claude", CLAUDE_INIT, chat.NO_REPLY_ERR),
+    ("claude", CLAUDE_INIT + "print('API Error: Connection closed', file=sys.stderr)\n", "API Error: Connection closed"),
+    ("claude", CLAUDE_INIT + "emit(type='assistant', message=dict(id='m', content=[dict(type='text', text=' ')]))\n", chat.NO_REPLY_ERR),
+    ("agy", AGY_INIT, chat.NO_REPLY_ERR),
+    # events that don't name the session: still no proof it was lost
+    ("claude", "emit(type='system', subtype='status')\n", chat.NO_REPLY_ERR),
+    ("claude", "emit(type='system', subtype='status')\nprint('API Error: Connection closed', file=sys.stderr)\n", "API Error: Connection closed"),
+    ("agy", "emit(event='ping')\n", chat.NO_REPLY_ERR),
+    ("agy", "emit(event='ping')\nprint('stream closed', file=sys.stderr)\n", "stream closed"),
+])
+def test_a_clean_exit_with_no_reply_is_a_failure_and_runs_once(tmp_path, monkeypatch, engine, body, expect, warm):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, body, warm=warm)
+    assert runs == 1 and events[-1]["e"] == "done" and not events[-1]["ok"] and events[-1]["text"] == expect, events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events) and chat.session(engine) == "mine", events
 
 
 @pytest.mark.parametrize("session", [None, "mine"])
