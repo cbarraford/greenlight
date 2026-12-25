@@ -85,6 +85,42 @@ import XCTest
         XCTAssertEqual(try host.answers, [])
     }
 
+    func testAWorkspaceAndChiefAreKeptToo() throws {
+        try host("board", ["name": "busy"])
+        try host("agent", ["asks": "picker"])
+        launch()
+        try pair()
+        let hex = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sign-in")).firstMatch
+        app.tabBars.buttons["Center"].tap()
+        see(hex)
+        hex.tap()
+        see(text("Where should sessions be kept?"))
+        app.tabBars.buttons["Chief"].tap()
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        see(field)
+        field.tap()
+        field.typeText("Where are we?")
+        app.buttons["Send"].tap()
+        see(app.buttons["Leave it"], 30)
+        RunLoop.current.run(until: .now + 3)  // the finished reply is read once more
+
+        try host("stop")
+        relaunch(["-tailscale", "off"])
+        title("Can't reach your host")
+        app.tabBars.buttons["Chief"].tap()
+        see(text("Where are we?"))
+        see(text("Showing what it knew"))
+        shot("offline-chief")
+        app.tabBars.buttons["Center"].tap()
+        XCTAssertFalse(text("Connected over Tailscale").exists)
+        see(hex)
+        hex.tap()
+        title("Make sign-in faster")
+        see(text("Showing what it knew"))
+        XCTAssertFalse(text("Where should sessions be kept?").exists, "what its agent asks is read off its terminal")
+        shot("offline-workspace")
+    }
+
     func testOfflineReadsWell() throws {
         _ = try cutOff()
         var found: [String] = []

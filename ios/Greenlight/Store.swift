@@ -22,19 +22,21 @@ struct Draft: Equatable { let host: URL, text: String }
         var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
+        /// When all that's shown of it was last known to be right.
+        var since: Date? { [updated, loftPage.at, boardPage.at].compactMap(\.self).min() }
 
         /// As this phone last knew it.
         init(host: Host, known: Known) {
             self.host = host
             known.prune(host)
             if let was = known.last([Question].self, "questions", host) { (questions, updated) = was }
-            loftPage.page = known.last(LoftPage.self, "loft", host)?.page
-            boardPage.page = known.last(BoardPage.self, "board", host)?.page
+            if let was = known.last(LoftPage.self, "loft", host) { loftPage = Paged(page: was.page, at: was.at) }
+            if let was = known.last(BoardPage.self, "board", host) { boardPage = Paged(page: was.page, at: was.at) }
         }
     }
 
-    /// A page as the host last sent it. `failed`: the host answers, but not with this.
-    struct Paged<T> { var page: T?, etag: String?, failed = false }
+    /// A page as the host last sent it, and when it last said so. `failed`: the host answers, but not with this.
+    struct Paged<T> { var page: T?, etag: String?, at: Date?, failed = false }
 
     /// A workspace and the host it's on.
     struct Spot: Identifiable, Hashable {
@@ -87,6 +89,7 @@ struct Draft: Equatable { let host: URL, text: String }
     private let vault: any HostVault
     let known: Known
     let every: Duration  // between refreshes
+    @ObservationIgnored var watched: () -> Bool = { true }  // whether anyone can see what the app says now
 
     init(vault: any HostVault = Vault(), known: Known = Known(), every: Duration = .seconds(4)) {
         (self.vault, self.known, self.every) = (vault, known, every)
@@ -97,7 +100,11 @@ struct Draft: Equatable { let host: URL, text: String }
         switch vault.load() {
         case .success(let loaded):
             vaultError = nil
-            if hosts.isEmpty { (hosts, held) = (loaded.map { HostState(host: $0, known: known) }, known.held) }  // locked until the first unlock too
+            if hosts.isEmpty {  // locked until the first unlock too
+                hosts = loaded.map { HostState(host: $0, known: known) }
+                let waiting = known.held
+                if !waiting.isEmpty { held = waiting }
+            }
             return true
         case .failure(let err):
             vaultError = err
@@ -105,12 +112,18 @@ struct Draft: Equatable { let host: URL, text: String }
         }
     }
 
-    /// Every open question you haven't answered, the longest-waiting first.
+    /// Every open question you haven't answered as it stands, the longest-waiting first.
     var asked: [Asked] {
-        let answered = Set(held.map(\.id))
-        return hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.filter { !answered.contains($0.id) }.sorted { $0.q.asked < $1.q.asked }
+        let answered = Dictionary(held.map { ($0.id, $0.q.seen) }) { $1 }
+        return hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.filter { answered[$0.id] != $0.q.seen }.sorted { $0.q.asked < $1.q.asked }
     }
     var loading: Bool { hosts.contains { !$0.fresh && $0.trouble == nil } }
+    /// A host this phone knows nothing of yet.
+    var unheard: Bool { hosts.contains { $0.updated == nil && $0.trouble == nil } }
+    /// Still paired, and not known to have revoked this phone: a late reply from any other host is dropped.
+    private func paired(_ h: Host) -> Bool { hosts.contains { $0.host == h && $0.trouble != .unpaired } }
+    /// Stores a page a screen asked for itself.
+    func keep(_ page: (some Encodable)?, _ name: String, _ h: Host) { if paired(h) { known.keep(page, name, h) } }
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
     func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix(Asked.id($0.host, "")) } }
 
@@ -118,7 +131,11 @@ struct Draft: Equatable { let host: URL, text: String }
     var offline: Bool { !hosts.isEmpty && hosts.allSatisfy { $0.trouble == .unreachable || $0.trouble == .notRunning } }
 
     /// How old the oldest part of what's shown is, when that isn't simply now.
-    var asOf: Date? { hosts.filter { $0.trouble != nil || !$0.fresh }.compactMap(\.updated).min().flatMap { !offline && Date.now.timeIntervalSince($0) < 60 ? nil : $0 } }
+    var asOf: Date? { asOf(hosts) }
+    func asOf(_ some: [HostState]) -> Date? {
+        some.filter { $0.trouble != nil || !$0.fresh }.compactMap(\.since).min()
+            .flatMap { !offline && Date.now.timeIntervalSince($0) < 60 ? nil : $0 }
+    }
 
     // ---- the Loft, across hosts
 
@@ -194,7 +211,7 @@ struct Draft: Equatable { let host: URL, text: String }
             try? await API.unpair(host)
             throw .refused("Your iPhone couldn't save the pairing. Restart it and pair again.")
         }
-        for old in hosts where old.id == host.id { known.forget(old.host) }
+        replaced.forEach(known.forget)  // an answer that waits stays: it goes only to the same question
         hosts = kept
         hostNotice = nil
         pruneQuestionState(droppingHostURL: host.id)
@@ -266,11 +283,11 @@ struct Draft: Equatable { let host: URL, text: String }
         guard let was = hosts.first(where: { $0.id == id }) else { return }
         let got: Result<(T, etag: String?)?, Trouble>
         do throws(Trouble) { got = .success(try await get(was.host, was[keyPath: at].etag)) } catch { got = .failure(error) }
-        guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }) else { return }
+        guard !Task.isCancelled, paired(was.host), let i = hosts.firstIndex(where: { $0.host == was.host }) else { return }
         if case .success(let new) = got { known.keep(new?.0, name, was.host) }
         switch got {
-        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag)
-        case .success(nil): hosts[i][keyPath: at].failed = false
+        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, at: .now)
+        case .success(nil): (hosts[i][keyPath: at].at, hosts[i][keyPath: at].failed) = (.now, false)
         case .failure(.unpaired): markUnpaired(was.host)
         case .failure: hosts[i][keyPath: at].failed = true
         }
@@ -308,17 +325,23 @@ struct Draft: Equatable { let host: URL, text: String }
 
     /// Sends the answers that waited for this host, each only if its question is still the one that was answered.
     private func deliver(_ id: URL) async {
+        var settled: [String] = []
         for h in held where h.host == id && sending[h.id] == nil && held.contains(h) {
             guard let host = hosts.first(where: { $0.id == id }) else { return }
             switch h.now(host.questions) {
             case .same: await answer(Asked(host: host.host, q: h.q), h.answer)
+            case _ where !watched(): break  // it says why once you can read it
             case .changed:
                 takeBack(h)
                 notes[h.id] = "The question changed before your answer could be sent, so it wasn't. This is what it asks now."
             case .closed:
                 takeBack(h)
-                done = Notice(words: "“\(h.q.question)” is settled. Your answer arrived, or another came first.")
+                settled.append("“\(h.q.question)”")
             }
+        }
+        if let one = settled.first {
+            done = Notice(words: settled.count == 1 ? "\(one) is settled. Your answer arrived, or another came first."
+                : "\(settled.formatted(.list(type: .and))) are settled. Your answers arrived, or others came first.")
         }
     }
 
@@ -336,7 +359,7 @@ struct Draft: Equatable { let host: URL, text: String }
             let rest = held.filter { $0.id != a.id }
             if error == .unpaired {
                 markUnpaired(a.host)
-            } else if hosts.contains(where: { $0.host == a.host }) {
+            } else if paired(a.host) {
                 if case .refused(let why) = error {
                     held = rest
                     if asked.contains(where: { $0.id == a.id }) { notes[a.id] = why }
@@ -396,7 +419,7 @@ struct Draft: Equatable { let host: URL, text: String }
         hosts[i].questions.removeAll { $0.id == a.q.id }
         hosts[i].etag = nil
         hosts[i].round += 1
-        known.keep(hosts[i].questions, "questions", a.host)
+        if let at = hosts[i].updated { known.keep(hosts[i].questions, "questions", a.host, at: at) }  // the others are no newer for it
         pruneQuestionState()
         done = Notice(words: words)
     }

@@ -57,7 +57,7 @@ struct Hosts: View {
     private func state(_ h: Store.HostState) -> String {
         let when = h.updated.map { "updated \(ago($0))" } ?? "not reached yet"
         return switch h.trouble {
-        case nil: h.updated == nil ? "Connecting" : "Connected, \(when)"
+        case nil: h.fresh ? "Connected, \(when)" : "Connecting"
         case .unpaired: "It no longer knows this iPhone"
         case .notRunning: "Its phone server isn't running, \(when)"
         case .unreachable: "Can't reach it, \(when)"

@@ -37,7 +37,7 @@ struct Loft: View {
         if let done = store.done { Done(notice: done) }
         Troubles(pair: pair)
         ForEach(store.held) { NotSent(held: $0) }
-        if store.loading && asked.isEmpty {
+        if store.unheard && asked.isEmpty {
             ForEach(0..<2, id: \.self) { _ in Skeleton() }
         }
         ForEach(asked) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
@@ -66,7 +66,7 @@ struct Loft: View {
     private func title(_ n: Int) -> String {
         if store.offline { return store.hosts.count == 1 ? "Can't reach your host" : "Can't reach your hosts" }
         if n > 0 { return Question.count(n) }
-        if store.loading, store.hosts.contains(where: { $0.updated == nil }) { return "Checking your hosts" }
+        if store.unheard { return "Checking your hosts" }
         if store.hosts.contains(where: { $0.trouble != nil }) { return "No questions that it knows of" }
         let move = store.goals.count { $0.kind == .move }, off = store.goals.count { $0.kind == .off }
         if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
@@ -135,7 +135,7 @@ struct Troubles: View {
         let off = store.hosts.contains { $0.trouble == .unreachable } && !Tailscale.on
         if off { TailscaleOff() }
         ForEach(store.hosts) { h in
-            if let t = h.trouble, !(off && t == .unreachable) { TroubleRow(host: h, trouble: t, from: h.updated, pair: pair) }
+            if let t = h.trouble, !(off && t == .unreachable) { TroubleRow(host: h, trouble: t, from: h.since, pair: pair) }
         }
     }
 }

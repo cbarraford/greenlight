@@ -22,8 +22,11 @@ private final class LocalHTTP: @unchecked Sendable {
     var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var requests: [Req] { lock.withLock { _requests } }
 
-    init(_ handler: @escaping @Sendable (Req) -> Resp) throws {
-        self.handler = handler
+    private let pages: Bool
+
+    /// `pages`: it's asked for its goals and its board too. Without them it only has questions.
+    init(pages: Bool = false, _ handler: @escaping @Sendable (Req) -> Resp) throws {
+        (self.pages, self.handler) = (pages, handler)
         let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         precondition(s >= 0)
         var one: Int32 = 1
@@ -90,7 +93,7 @@ private final class LocalHTTP: @unchecked Sendable {
         }
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
-        let resp = ["/v1/loft", "/v1/center"].contains(req.path) ? .json(404, "{}") : handler(req)  // these hosts only have questions
+        let resp = !pages && ["/v1/loft", "/v1/center"].contains(req.path) ? .json(404, "{}") : handler(req)
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
         head += "\r\n"
@@ -463,6 +466,124 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(store.held.isEmpty && store.asked.map(\.id) == [second.id])
         #expect(store.notes[second.id]?.contains("changed before") == true)
         #expect(srv.requests.filter { $0.path.hasSuffix("/answer") }.count == 3)
+    }
+
+    /// A paired host with one question, and what this phone stored of it.
+    @MainActor private func heard(_ srv: LocalHTTP) async -> (Store, Host) {
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d"), store = testStore(StubVault(.success([host])))
+        await store.refresh()
+        return (store, host)
+    }
+
+    @Test @MainActor func severalAnswersSettledElsewhereAreAllNamed() async throws {
+        let asked = Counter()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(503, "{}") }
+            return .json(200, asked.next() == 1 ? #"{"questions":[\#(questionJSON(id: "q-1", text: "Run it?")),\#(questionJSON(id: "q-2", text: "Keep it?"))]}"# : #"{"questions":[]}"#)
+        }
+        defer { srv.stop() }
+        let (store, host) = await heard(srv)
+        for a in store.asked { #expect(await store.answer(a, "Retry it")) }
+        #expect(store.held.count == 2)
+
+        store.watched = { false }  // a push started the app: nobody could read why they were dropped
+        await store.refresh()
+        #expect(store.held.count == 2 && store.done == nil)
+        #expect(Store(vault: StubVault(.success([host])), known: store.known).held.count == 2)
+
+        store.watched = { true }
+        await store.refresh()
+        #expect(store.held.isEmpty && store.known.held.isEmpty)
+        #expect(store.done?.words.contains("Run it?") == true && store.done?.words.contains("Keep it?") == true)
+        #expect(srv.requests.filter { $0.path.hasSuffix("/answer") }.count == 2)
+    }
+
+    @Test @MainActor func aQuestionThatChangedUnseenIsOpenAgain() async throws {
+        let asked = Counter()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(503, "{}") }
+            return .json(200, #"{"questions":[\#(questionJSON(seen: asked.next() == 1 ? "v1" : "v2"))]}"#)
+        }
+        defer { srv.stop() }
+        let (store, _) = await heard(srv)
+        await store.answer(try #require(store.asked.first), "Retry it")
+        #expect(store.asked.isEmpty)
+        store.watched = { false }
+        await store.refresh()
+        #expect(store.asked.map(\.q.seen) == ["v2"], "it needs an answer, so the badge counts it")
+        #expect(store.held.count == 1)
+    }
+
+    /// Revoked while a board and an answer are on their way, or unpaired: nothing of the host is left, and nothing late brings it back.
+    @Test @MainActor func aHostThatIsGoneLeavesNothingBehind() async throws {
+        let board = AsyncGate(), sent = AsyncGate(), boards = Counter(), lists = Counter()
+        let srv = try LocalHTTP(pages: true) { req in
+            switch req.path {
+            case "/v1/questions": return lists.next() == 1 ? .json(200, #"{"questions":[\#(questionJSON())]}"#) : .json(401, "{}")
+            case "/v1/center":
+                if boards.next() == 2 { board.blockRequest() }
+                return .json(200, #"{"workspaces":[]}"#)
+            case "/v1/loft": return .json(200, #"{"goals":[],"shipped":[],"decided":[],"confidence":"low"}"#)
+            default:
+                sent.blockRequest()
+                return .json(503, "{}")
+            }
+        }
+        defer { srv.stop() }
+        let (store, host) = await heard(srv), known = store.known
+        func stored() -> [Bool] { [known.last([Question].self, "questions", host) != nil, known.last(LoftPage.self, "loft", host) != nil, known.last(BoardPage.self, "board", host) != nil] }
+        #expect(stored() == [true, true, true])
+
+        let first = try #require(store.asked.first), answer = Task { await store.answer(first, "Retry it") }
+        await sent.waitEntered()
+        let refresh = Task { await store.refresh() }
+        await board.waitEntered()
+        while store.hosts[0].trouble != .unpaired { try await Task.sleep(for: .milliseconds(10)) }
+        await board.open()
+        await sent.open()
+        await refresh.value
+        #expect(await answer.value == false)
+        store.keep(["late"], "chief", host)  // a screen's own page
+        #expect(stored() == [false, false, false] && known.last([String].self, "chief", host) == nil)
+        #expect(store.held.isEmpty && known.held.isEmpty && store.hosts[0].boardPage.page == nil)
+    }
+
+    @Test @MainActor func unpairingForgetsPagesAndAnswers() async throws {
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(503, "{}") }
+            return req.method == "DELETE" ? .json(200, #"{"ok":true}"#) : .json(200, #"{"questions":[\#(questionJSON())]}"#)
+        }
+        defer { srv.stop() }
+        let (store, host) = await heard(srv)
+        await store.answer(try #require(store.asked.first), "Retry it")
+        #expect(store.known.held.count == 1)
+        #expect(await store.unpair(host) == .done)
+        #expect(store.known.last([Question].self, "questions", host) == nil && store.known.held.isEmpty)
+    }
+
+    /// What's shown is as old as its oldest page, and an answer makes the other questions no newer.
+    @Test @MainActor func agesAreThoseOfThePagesShown() async throws {
+        let srv = try LocalHTTP { req in
+            req.path.hasSuffix("/answer") ? .json(200, #"{"did":"tick"}"#) : .json(503, "{}")
+        }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d"), down = Host(url: URL(string: "http://127.0.0.1:9")!, name: "mini", token: "t", device: "e")
+        let known = Known(name: "test-" + UUID().uuidString), hours = { (n: Double) in Date.now - n * 3600 }
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        let questions = try JSONDecoder().decode([Question].self, from: Data("[\(questionJSON(id: "q-1")),\(questionJSON(id: "q-2"))]".utf8))
+        known.keep(questions, "questions", host, at: hours(5))
+        known.keep(BoardPage(workspaces: []), "board", down, at: hours(30))
+        known.keep([Question](), "questions", down, at: hours(1))
+        let store = Store(vault: StubVault(.success([host, down])), known: known, every: .seconds(600))
+        func age(_ d: Date?) -> Double { (d.map { -$0.timeIntervalSinceNow } ?? 0) / 3600 }
+        #expect(!store.unheard && store.loading)
+        #expect(abs(age(store.asOf) - 30) < 0.1 && abs(age(store.asOf([store.hosts[0]])) - 5) < 0.1)
+
+        #expect(await store.answer(try #require(store.asked.first), "Retry it"))
+        let after = try #require(known.last([Question].self, "questions", host))
+        #expect(after.page.map(\.id) == ["q-2"] && abs(age(after.at) - 5) < 0.1)
+        await store.refresh()
+        #expect(store.offline && abs(age(store.asOf) - 30) < 0.1)
     }
 
     @Test @MainActor func storeUnpairProtectsSaveFailureAndSlowRepairRaceAndRevokesReplacedToken() async throws {

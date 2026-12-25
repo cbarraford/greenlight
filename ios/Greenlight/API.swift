@@ -101,10 +101,12 @@ struct SpacePage: Codable, Hashable, Sendable {
     let goal_text: String
     let stages: [String], stage: String?, at: String
     let `do`: String, by: String, said: String
-    let ask: Ask?
+    var ask: Ask?
     let agent: Agent
     let terminal: Bool
     var link: URL? { URL(string: url).flatMap { $0.scheme == "https" ? $0 : nil } }
+    /// What the phone may store: what its agent asks is read off the terminal.
+    var kept: SpacePage { var p = self; p.ask = nil; return p }
 }
 
 /// Something typed or pressed for an agent. The host types an `id` once, so sending it again after a lost reply is safe.

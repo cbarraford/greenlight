@@ -22,7 +22,7 @@ struct Center: View {
                 }
                 if !spots.isEmpty {
                     if list || size.isAccessibilitySize { rows(spots) } else { board(spots) }  // big words don't fit in a hex
-                    if let at = store.hosts.compactMap(\.updated).min() { foot(at) }
+                    if let at = store.hosts.compactMap(\.boardPage.at).min() { foot(at) }
                 } else if store.loadingBoard {
                     ForEach(0..<3, id: \.self) { _ in Skeleton() }
                 } else if store.hosts.allSatisfy({ $0.trouble == nil && !$0.boardPage.failed }) {
@@ -72,7 +72,7 @@ struct Center: View {
 
     private func working(_ spots: [Store.Spot]) -> String {
         let busy = spots.filter { $0.space.agent == "working" }, on = Set(busy.map(\.host.name))
-        let was = store.offline ? store.asOf : nil  // what it knew then, not what is
+        let was = store.asOf(busy.isEmpty ? store.hosts : store.hosts.filter { h in busy.contains { $0.host == h.host } })  // what they knew then, not what is
         guard !busy.isEmpty else { return was == nil ? "No agent is working" : "No agent was working" }
         return "\(busy.count) \(busy.count == 1 ? "agent" : "agents") \(was == nil ? "" : busy.count == 1 ? "was " : "were ")working on \(on.count == 1 ? on.first ?? "" : "\(on.count) hosts")\(was.map { " " + ago($0) } ?? "")"
     }
@@ -104,7 +104,7 @@ struct Center: View {
     }
 
     @ViewBuilder private var connected: some View {
-        if store.hosts.allSatisfy({ $0.trouble == nil }) {
+        if store.hosts.allSatisfy({ $0.trouble == nil && $0.fresh }) {
             HStack(spacing: DS.Space.s8) { Icon("host"); Text("Connected over Tailscale").fixedSize() }
         }
     }

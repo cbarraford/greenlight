@@ -10,6 +10,7 @@ import WidgetKit
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        store.watched = { UIApplication.shared.applicationState != .background }
         #if DEBUG && targetEnvironment(simulator)
         if let from = GreenlightApp.argument("pushes").flatMap(URL.init) { Task { await collect(from) } }
         #endif
@@ -54,7 +55,8 @@ import WidgetKit
         // started by a push before the iPhone's first unlock, it can't read its pairings yet: that isn't having none
         guard Push.on, !store.hosts.isEmpty || UIApplication.shared.isProtectedDataAvailable else { return }
         let known = store.hosts.filter { $0.trouble == nil && $0.fresh }
-        await Alerts.clear(open: Dictionary(known.map { ($0.host.device, Set($0.questions.map(\.id))) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)))
+        await Alerts.clear(open: Dictionary(known.map { ($0.host.device, Set($0.questions.map(\.id))) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)),
+                           held: Set(store.held.compactMap { h in store.hosts.first { $0.id == h.host }.map { Alerts.waitingID($0.host.device, h.q.id) } }))
         if !store.loading { try? await UNUserNotificationCenter.current().setBadgeCount(store.asked.count) }
         WidgetCenter.shared.reloadAllTimelines()
     }

@@ -12,6 +12,8 @@ import Testing
         let known = Known(name: "test-" + UUID().uuidString), h = try host("../../a"), other = try host("b")
         defer { try? FileManager.default.removeItem(at: known.root) }
         #expect(known.last([Question].self, "questions", h) == nil)
+        #expect(try known.root.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+        try FileManager.default.removeItem(at: known.root)  // as when a push started the app before the first unlock
         known.keep([try question("q", seen: "f")], "questions", h)
         let first = try #require(known.last([Question].self, "questions", h))
         #expect(first.page.map(\.id) == ["q"])
@@ -31,13 +33,14 @@ import Testing
 
         known.forget(h)
         #expect(known.last([Question].self, "questions", h) == nil)
+        #expect(try URL(filePath: known.root.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true, "made again, it's still in no backup")
     }
 
     @Test func oldWorkspacesGoAndTheRestStays() throws {
         let known = Known(name: "test-" + UUID().uuidString), h = try host("a")
         defer { try? FileManager.default.removeItem(at: known.root) }
         for name in ["space old", "space new", "loft"] { known.keep(["x"], name, h) }
-        for name in ["space%20old", "loft"] { try FileManager.default.setAttributes([.modificationDate: Date.now - 8 * 86400], ofItemAtPath: known.root.appending(path: "a").path + "/" + name) }
+        for name in ["space%20old", "loft"] { try FileManager.default.setAttributes([.modificationDate: Date.now - 8 * 86400], ofItemAtPath: known.root.appending(path: "host%20a").path + "/" + name) }
         known.prune(h)
         #expect(["space old", "space new", "loft"].map { known.last([String].self, $0, h) != nil } == [false, true, true])
     }
@@ -52,6 +55,23 @@ import Testing
         #expect(held.now([try question("other", seen: "f"), q]) == .same)
         #expect(held.now([try question("q", seen: "g")]) == .changed)
         #expect(held.now([]) == .closed)
+    }
+
+    @Test func anAnswerTakenBackStaysBackWhenThatCantBeSaved() throws {
+        let known = Known(name: "test-" + UUID().uuidString), file = known.root.appending(path: "held")
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        try FileManager.default.createDirectory(at: file.appending(path: "in the way"), withIntermediateDirectories: true)  // nothing can be written over it
+        known.held = []
+        #expect(!FileManager.default.fileExists(atPath: file.path), "what was stored before is gone, so it can't be sent after a restart")
+    }
+
+    @Test func aTerminalsWordsAreNotStored() throws {
+        let page = try JSONDecoder().decode(SpacePage.self, from: Data(#"""
+        {"name":"fix","title":"Fix","ref":"","url":"","state":"needs","goal_text":"","stages":[],"stage":null,"at":"","do":"","by":"","said":"Its last message",
+         "ask":{"seen":"s","question":"Run rm -rf build?","typed_held":null,"options":[{"key":"1","label":"Yes","does":"","held":null}]},
+         "agent":{"state":"waiting","type":"claude","since":null},"terminal":true}
+        """#.utf8))
+        #expect(page.ask != nil && page.kept.ask == nil && page.kept.said == "Its last message")
     }
 
     @Test func aTailnetAddress() {

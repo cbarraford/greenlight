@@ -38,6 +38,7 @@ struct Workspace: View {
                 }
             }
         }
+        .onChange(of: host?.host) { etag = nil }  // paired again: what was stored went with the old pairing
         .task {
             while !Task.isCancelled {
                 await refresh()
@@ -53,7 +54,7 @@ struct Workspace: View {
             let new = try await API.space(h, place.id, etag: etag)
             guard !Task.isCancelled else { return }
             if let new { (page, etag) = (new.0, new.etag) }
-            store.known.keep(new?.0, "space " + place.id, h)
+            store.keep(new?.0.kept, "space " + place.id, h)
             (trouble, updated) = (nil, .now)
         } catch {
             if !Task.isCancelled { trouble = error }

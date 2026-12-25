@@ -7,6 +7,12 @@ struct Known: Sendable {
 
     init(name: String = "known") {
         root = URL.applicationSupportDirectory.appending(path: name)
+        ready()
+    }
+
+    /// The folder, in no backup. Asked before each write too: a push can start the app while the disk is still locked.
+    private func ready() {
+        guard !FileManager.default.fileExists(atPath: root.path) else { return }
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var (r, no) = (root, URLResourceValues())
         no.isExcludedFromBackup = true
@@ -14,19 +20,19 @@ struct Known: Sendable {
     }
 
     /// A new pairing is a new folder. Both names come from a host, so nothing in them may be read as a path.
-    private func folder(_ h: Host) -> URL { root.appending(path: Known.plain(h.device)) }
+    private func folder(_ h: Host) -> URL { root.appending(path: Known.plain("host " + h.device)) }
     private func file(_ h: Host, _ page: String) -> URL { folder(h).appending(path: Known.plain(page)) }
     private static func plain(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "_" }
 
-    /// `page` as the host has it now, or nil when it's still the one kept before. The file's date is when that was last so.
-    func keep(_ page: (some Encodable)?, _ name: String, _ h: Host) {
+    /// `page` as the host had it `at` that time, or nil when it's still the one kept before. The file's date is when that was last so.
+    func keep(_ page: (some Encodable)?, _ name: String, _ h: Host, at was: Date = .now) {
         let at = file(h, name)
-        guard let page else {
-            try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: at.path)
-            return
+        if let page {
+            ready()
+            try? FileManager.default.createDirectory(at: folder(h), withIntermediateDirectories: true)
+            guard (try? JSONEncoder().encode(page).write(to: at, options: .atomic)) != nil else { return }  // the page before keeps its date
         }
-        try? FileManager.default.createDirectory(at: folder(h), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(page).write(to: at, options: .atomic)
+        try? FileManager.default.setAttributes([.modificationDate: was], ofItemAtPath: at.path)
     }
 
     func last<T: Decodable>(_: T.Type, _ name: String, _ h: Host) -> (page: T, at: Date)? {
@@ -50,7 +56,12 @@ struct Known: Sendable {
     private var waiting: URL { root.appending(path: "held") }
     var held: [Held] {
         get { (try? JSONDecoder().decode([Held].self, from: Data(contentsOf: waiting))) ?? [] }
-        nonmutating set { try? JSONEncoder().encode(newValue).write(to: waiting, options: .atomic) }
+        nonmutating set {
+            ready()
+            do { try JSONEncoder().encode(newValue).write(to: waiting, options: .atomic) } catch {
+                try? FileManager.default.removeItem(at: waiting)  // no room, say: an answer you took back must not go after a restart
+            }
+        }
     }
 }
 

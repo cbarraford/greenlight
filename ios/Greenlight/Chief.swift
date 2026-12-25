@@ -11,7 +11,7 @@ struct Chief: View {
     var body: some View {
         let host = store.hosts.first { $0.id.absoluteString == chosen } ?? store.hosts.first
         Group {
-            if let host { Talk(host: host, words: $words, chosen: $chosen, pair: pair).id(host.id) } else { none }
+            if let host { Talk(host: host, words: $words, chosen: $chosen, pair: pair).id(host.host) } else { none }
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
@@ -43,6 +43,7 @@ private struct Talk: View {
     @State private var lines: [ChatLine]?
     @State private var etag: String?
     @State private var updated: Date?      // when they were last known to be right
+    @State private var current = false     // they are now
     @State private var note: String?
     @State private var going: Saying?       // on its way
     @State private var unsure: Saying?      // sent, with no word back: the same again keeps its id
@@ -72,7 +73,7 @@ private struct Talk: View {
             } else { chat }
         }
         .task(id: Beat(phase: phase, beat: beat)) {
-            guard phase == .active else { return }
+            guard phase == .active else { return current = false }
             if voice == nil { voice = try? await API.voice(host.host) }
             while !Task.isCancelled {
                 await refresh()
@@ -97,6 +98,9 @@ private struct Talk: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s24) {
                 if let t = host.trouble { TroubleRow(host: host, trouble: t, from: updated, pair: pair) }
+                if let updated, host.trouble == nil, !current, Date.now.timeIntervalSince(updated) >= 60 {
+                    Text("This is from \(ago(updated)). Checking now.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+                }
                 if let lines {
                     if lines.isEmpty { empty }
                     ForEach(lines) { l in line(l, last: l.id == lines.last?.id) }
@@ -307,10 +311,10 @@ private struct Talk: View {
         do throws(Trouble) {
             let new = try await API.chief(host.host, etag: etag)
             guard !Task.isCancelled else { return }
-            store.known.keep(new?.0.messages, "chief", host.host)
+            store.keep(new?.0.messages, "chief", host.host)
             if let new { (lines, etag) = (new.0.messages, new.etag) }
-            updated = .now
-        } catch {}  // the host's own trouble is shown already
+            (updated, current) = (.now, true)
+        } catch { if !Task.isCancelled { current = false } }  // the host's own trouble is shown already
     }
 
     /// The reply as it's written: the host answers each time there's more.

@@ -75,7 +75,7 @@ struct Root: View {
             await push.register()
             await store.syncAway()
         }
-        .onChange(of: store.asked.map(\.id) + (store.loading ? ["loading"] : [])) { Task { await push.tidy() } }
+        .onChange(of: store.asked.map(\.id) + store.held.map(\.id) + (store.loading ? ["loading"] : [])) { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }
             (store.floor, loft, store.opened) = (.loft, [.answer(id)], nil)
