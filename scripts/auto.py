@@ -584,6 +584,8 @@ def poll_microticks():
 def drain_microticks(now=None):
     """A micro-tick already due (and no watcher to run it) is drained in the background: minute latency, no watcher needed."""
     try:
+        if os.environ.get("GREENLIGHT_NO_MICROTICK") or os.environ.get("PYTEST_CURRENT_TEST"):
+            return False  # a test that answers a question must not leave a real tick running behind it
         import microtick
         nd = microtick.next_due()
         if nd is None or nd > (time.time() if now is None else now):
