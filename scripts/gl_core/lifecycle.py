@@ -581,11 +581,10 @@ def repo_merge_method(opts: Any, *, default_method: str) -> str:
     return val if val in ("merge", "squash", "rebase") else default_method
 
 
-def mr_merge_method(how: str, opts: Any, mr: dict[str, Any]) -> str:
-    """`how`, or GitHub's default for you there when the repository doesn't allow `how` (a method set for this repository
-    stays: GitHub's refusal then names the setting to change)."""
+def mr_merge_method(how: str, mr: dict[str, Any]) -> str:
+    """`how`, or GitHub's default for you there when the repository doesn't allow `how`."""
     allowed = mr.get("_merge_methods") or [how]
-    return how if how in allowed or how == opt_val(opts, "merge_method").strip().lower() else str(allowed[0])
+    return how if how in allowed else str(allowed[0])
 
 
 def repo_auto_stack(opts: Any, *, config: dict[str, Any]) -> bool:

@@ -517,8 +517,9 @@ def test_a_merge_uses_a_method_the_repository_allows() -> None:
     assert flag(["squash"], {}) == "--squash"  # the configured "merge" would be refused
     assert flag(["rebase", "merge"], {}) == "--merge"  # allowed: the configured method stays
     assert flag([], {}) == flag(None, {}) == "--merge"  # GitHub didn't say, or data from before this field
-    assert flag(["squash"], {"merge_method": "rebase"}) == "--rebase"  # set for this repository: left as it is
-    assert flag(["squash"], {"merge_method": "bogus"}) == "--squash"  # not a method: the same as not set
+    assert flag(["squash"], {"merge_method": "rebase"}) == "--squash"  # also when it's set for this repository
+    assert flag(["squash", "rebase"], {"merge_method": "rebase"}) == "--rebase"
+    assert flag(["squash"], {"merge_method": "bogus"}) == "--squash"
 
 
 def test_evaluator_intents_and_threads() -> None:

@@ -269,7 +269,7 @@ def test_a_plain_merge_needs_no_cascade_rebase(home, monkeypatch):
 
 
 def test_a_squash_only_repository_needs_the_cascade_rebase_whatever_the_config_says(home, monkeypatch):
-    monkeypatch.setitem(greenlight.CONFIG, "merge_method", "merge")  # nothing set for the repository itself
+    monkeypatch.setitem(greenlight.CONFIG, "merge_method", "merge")
     k = stacks.key("github", "octo/app", 5)
 
     def phase(allowed):
@@ -279,6 +279,8 @@ def test_a_squash_only_repository_needs_the_cascade_rebase_whatever_the_config_s
 
     assert phase(["squash"]) == "rebase"  # the parent was squashed: its commits are duplicates in the child
     assert phase(["squash", "merge"]) is None
+    auto(monkeypatch, method="merge")  # set for the repository itself
+    assert phase(["squash"]) == "rebase"
 
 
 def test_a_cycle_in_the_open_listing_is_flagged(home):

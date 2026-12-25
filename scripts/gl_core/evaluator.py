@@ -572,7 +572,7 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: Any) -> tuple[str
         return blocked_merge(mr, opts)
 
     github = ws.get("forge") == "github"
-    how = mr_merge_method(gl.repo_merge_method(proj, opts), opts, mr)
+    how = mr_merge_method(gl.repo_merge_method(proj, opts), mr)
     repo_ref = gl.forge_repo(proj)
     merge = (
         ["gh", "pr", "merge", str(iid), "-R", repo_ref, f"--{how}"]
