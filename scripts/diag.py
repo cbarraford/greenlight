@@ -782,7 +782,7 @@ def with_fixes(d):
     return {"ok": d["ok"], **({"fixes": fixes} if fixes else {}), "checks": d["checks"]}
 
 
-def _doctor_ade(add):
+def _doctor_ade(add, quick=False):
     try:
         import ade
         n = ade.name(migrate=False)
@@ -793,7 +793,7 @@ def _doctor_ade(add):
             for label, cmd_name in (("tmux", "tmux"), ("git", "git"), ("worktrunk", "wt")):
                 found = _cli(cmd_name)
                 add(label, found, state=None if found else "missing")
-                if found and bins and label == "worktrunk":
+                if found and bins and label == "worktrunk" and not quick:
                     _doctor_tool_version(add, label, bins.find("wt", env="WORKTRUNK_BIN"))
     except RuntimeError:
         add("ade", False, state="invalid")
@@ -960,7 +960,7 @@ def doctor(quick=False):
                 pass
     add("stale_pids", dead == 0, n=dead)
     _doctor_driver(add, autos, quick=quick)
-    _doctor_ade(add)
+    _doctor_ade(add, quick)
     _doctor_playbooks(add)
     _doctor_ios(add, quick=quick)
     return {"ok": all(c.get("ok") is not False for c in out), "checks": out}
