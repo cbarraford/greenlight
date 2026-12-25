@@ -4382,6 +4382,7 @@ test("sidebar states: a skeleton until the workspaces come, then none; no worksp
   await fresh.evaluate(() => term.workspaces({trees: [], scanned: 100, hostsPending: true}));  // local scan finished, remote host still answering
   assert.match(await fresh.textContent("#tree .nows"), /Looking for your workspaces/);
   await fresh.evaluate(() => term.workspaces({trees: [], scanned: 100, hostsPending: false}));
+  assert.match(await fresh.textContent("#tree .nows"), /No workspaces yet/, "every host has answered");
   await fresh.evaluate(() => term.workspaces({trees: []}));
   await fresh.click("#tree .nows button");
   assert.equal(await fresh.textContent("#dlg button.pri"), "Add repository…");
