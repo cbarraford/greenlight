@@ -538,6 +538,21 @@ def test_doctor_names_a_gh_or_glab_too_old_for_greenlight(diag_env, monkeypatch)
     assert versions("gh version 2.45.0", "glab 1.36.0", signed_in=1)[0] == [], "signing in comes first"
 
 
+def test_doctor_names_a_worktrunk_too_old_for_greenlight(diag_env, monkeypatch):
+    wt = diag_env / "wt"
+    monkeypatch.setenv("WORKTRUNK_BIN", str(wt))
+    monkeypatch.setattr(diag, "_doctor_agents", lambda add, agents, quick=False: add("agent_cli", True, n=1))
+
+    def version(said):
+        wt.write_text(f"#!/bin/sh\necho '{said}' >&2\n")  # Worktrunk 0.35 and earlier print it on stderr
+        wt.chmod(0o755)
+        d = diag.with_fixes(diag.doctor(quick=True))
+        return [c for c in d["checks"] if c["check"] == "worktrunk_version"], d.get("fixes", {})
+    old, fixes = version("wt v0.34.2")
+    assert old == [{"check": "worktrunk_version", "ok": False, "state": "old", "version": "0.34"}] and "0.35" in fixes["worktrunk_version"]
+    assert version("wt v0.35.0")[0] == []
+
+
 def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
     # usage: chat turns and automation runs roll up per harness.model; orchestrator and skipped runs aren't agent runs
     for o, c in ((1200, 5.123), (800, 3.0)):

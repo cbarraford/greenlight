@@ -723,6 +723,7 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "tmux": "install tmux (macOS: brew install tmux)",
     "git": "install git (macOS: xcode-select --install)",
     "worktrunk": "install Worktrunk (macOS: brew install worktrunk; others: https://worktrunk.dev)",
+    "worktrunk_version": "update Worktrunk to 0.35 or newer (macOS: brew upgrade worktrunk; others: https://worktrunk.dev)",
 }
 
 
@@ -792,6 +793,8 @@ def _doctor_ade(add):
             for label, cmd_name in (("tmux", "tmux"), ("git", "git"), ("worktrunk", "wt")):
                 found = _cli(cmd_name)
                 add(label, found, state=None if found else "missing")
+                if found and bins and label == "worktrunk":
+                    _doctor_tool_version(add, label, bins.find("wt", env="WORKTRUNK_BIN"))
     except RuntimeError:
         add("ade", False, state="invalid")
     except ImportError:
@@ -871,14 +874,14 @@ def _doctor_saved_login(add, tool, exe):
             add(f"{tool}_saved", False, state="env_only")
 
 
-_OLDEST = {"gh": (2, 48), "glab": (1, 37)}  # `gh api --slurp`; `glab mr view -F json`
+_OLDEST = {"gh": (2, 48), "glab": (1, 37), "worktrunk": (0, 35)}  # `gh api --slurp`; `glab mr view -F json`; `wt switch --no-hooks --format`
 
 
 def _doctor_tool_version(add, tool, exe):
-    """Fail on a gh or glab too old for flags Greenlight passes; say nothing when it's new enough or won't tell."""
+    """Fail on a gh, glab or wt too old for flags Greenlight passes; say nothing when it's new enough or won't tell."""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).stdout
-        m = re.search(r"(\d+)\.(\d+)", out)
+        p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        m = re.search(r"(\d+)\.(\d+)", p.stdout + p.stderr)  # an old wt says it on stderr
         if m and (int(m[1]), int(m[2])) < _OLDEST[tool]:
             add(f"{tool}_version", False, state="old", version=m[0])
 
