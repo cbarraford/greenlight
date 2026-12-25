@@ -821,8 +821,8 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fsx>.fsleg,#fs-swim-body>.fsoffs,#fs-swim-body>.fsleg{margin-top:var(--sp-2)}
 .fsl{display:grid;grid-template-columns:112px minmax(0,1fr);align-items:center;min-height:32px;border-top:1px solid var(--ds-border-subtle)}
 .fsl>span{font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fsl.ax{min-height:16px;border:0} .fslt{position:relative;height:32px} .fsl.ax .fslt{height:16px}
-.fsax{position:absolute;top:0;transform:translateX(-50%);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.fsl.ax{min-height:16px;border:0} .fslt{position:relative;height:32px} .fsl.ax .fslt{height:16px} .fsl.ax.days .fslt{height:32px} .fsl.ax.days .fsax{top:auto;bottom:0}
+.fsax{position:absolute;top:0;transform:translateX(-50%);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:center} .fsaxd{display:block}
 .fsbar{position:absolute;top:8px;height:16px;min-width:2px;box-sizing:border-box;padding:0 var(--sp-1);border-radius:var(--ds-radius-xs);background:var(--ds-element-active);font:var(--ds-type-caption);line-height:16px;color:var(--ds-fg-default);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsbar.q{background:var(--ds-element-rest);color:var(--ds-fg-muted)}  /* held, fixing, or a wait */
 .fsbar.q:not(.off),.fsleg i.q{border-bottom:1px dashed var(--ds-fg-muted)}
@@ -4732,12 +4732,13 @@ const fsAsc = acts => acts.slice().reverse().sort((a, b) => num(a.ts) - num(b.ts
 const fsClock = t => new Date(t * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
 const fsPinAt = pct => `left:clamp(var(--sp-2),${pct}%,calc(100% - var(--sp-2)))`;  // keep both halves inside the lane at its ends
 const fsStageLabel = s => [s.at && h("span", {class: "fsordinal"}, s.at + " "), fsStepName(s.step)];
-const fsDayClock = (t, now) => {  // with the day when it isn't today
+const fsDay = (t, now) => {  // the day's name, "" for today
   const d = new Date(t * 1000), n = now == null ? new Date() : new Date(now * 1000);
-  if (d.toDateString() === n.toDateString()) return fsClock(t);
+  if (d.toDateString() === n.toDateString()) return "";
   const days = Math.round((Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()) - Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
-  return `${d.toLocaleDateString([], days > 0 && days < 7 ? {weekday: "short"} : {month: "short", day: "numeric"})} ${fsClock(t)}`;
+  return d.toLocaleDateString([], days > 0 && days < 7 ? {weekday: "short"} : {month: "short", day: "numeric"});
 };
+const fsDayClock = (t, now) => [fsDay(t, now), fsClock(t)].filter(Boolean).join(" ");
 const fsWaiting = s => FS_WAIT_OWN.has(s.own) || s.step === "no_conflicts" && s.own === "ci";
 const fsN = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const fsNorm = a => { const s = String(a || "").trim().toLowerCase(); return Object.hasOwn(HARNESS_ALIAS, s) ? HARNESS_ALIAS[s] : s };
@@ -5247,8 +5248,7 @@ function fsSwimBody(p, acts, data){
     you: [...measured("human", "approval"),
       ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark("you", e, "needs-fill", "needs")),
       (asking(p) || p.asked) && atNow ? tipOn(h("span", {class: "fsmk needs", style: "left:100%"}, icon("needs-fill", 16, "")), "you-now", short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you", () => fsTipAsk(c)) : null]};
-  const most = new Date(w0 * 1000).toDateString() === new Date(now * 1000).toDateString() ? 6 : now - w0 > 514800 ? 4 : 5;  // labels that fit, in the widest theme: times, then weekdays; six days back (less an hour, for clocks going forward) they can be dates
-  const span = Math.max(1, w1 - w0), step = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= most) || Math.ceil(span / 172800) * 43200, ticks = [];
+  const span = Math.max(1, w1 - w0), step = [60, 120, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= 6) || Math.ceil(span / 259200) * 43200, ticks = [];
   for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push(t);
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), fsTrack(label, [...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)),
@@ -5261,7 +5261,8 @@ function fsSwimBody(p, acts, data){
         h("div", {class: "seg", role: "group", "aria-label": "Window"}, FS_WIN.map(([k, , t]) =>
           h("button", {type: "button", id: "fsw-" + k, "aria-pressed": String(!custom && win[0] === k), onclick: () => { ui.fsCardWin = null; delete ui.fsRanges[fsId(p)]; ui.fsWin = k; renderMain() }}, t)))),
       h("div", {class: "fslsc"}, h("div", {class: "fslin", role: "group", "aria-label": `Timeline from ${rangeText}`},
-        h("div", {class: "fsl ax", "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, fsDayClock(t))))),
+        h("div", {class: "fsl ax" + (ticks.some(t => fsDay(t)) ? " days" : ""), "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => { const day = fsDay(t);
+          return h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, day ? h("span", {class: "fsaxd"}, day + " ") : null, fsClock(t)) }))),  // the day above its time: no wider than the time alone
         lane("stage", "Stage"), lane("chief", "Chief"), lane("agents", "Agents"), lane("ci", "CI and test Mac"), lane("you", "You")))),
     inWin.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, inWin.map(o => h("div", {class: "fsoff", id: "fsoff-" + pin.get(o), "data-off": fsOffKey(o), tabindex: "-1", role: "listitem"},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, o.ev)),

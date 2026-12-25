@@ -7490,7 +7490,8 @@ test("full send: the axis's day names never run into each other, however long or
     for (const theme of ["", "phosphor"]) for (const width of [480, 500, 761, 800, 1300]) {  // phosphor's font is the widest
       await pg.setViewportSize({width, height: 900});
       await pg.evaluate(t => { document.documentElement.dataset.theme = t }, theme);
-      const at = await pg.$$eval(".fsl.ax .fsax", els => els.filter(e => e.getClientRects().length).map(e => { const r = e.getBoundingClientRect(); return [e.textContent, r.left, r.right] }));
+      const at = await pg.$$eval(".fsl.ax .fsax", els => els.filter(e => e.getClientRects().length).map(e => { const r = e.getBoundingClientRect(); return [e.textContent, r.left, r.right, r.top - e.closest(".fslt").getBoundingClientRect().top] }));
+      assert.ok(at.every(a => a[3] >= 0), `${what} at ${width} ${theme}: a label sticks out of its row`);
       assert.ok(at.length >= least, `${what} at ${width} ${theme}: ${JSON.stringify(at)}`);
       for (let i = 1; i < at.length; i++) assert.ok(at[i][1] > at[i - 1][2], `${what} at ${width} ${theme}: "${at[i - 1][0]}" runs into "${at[i][0]}"`);
     }
@@ -7512,13 +7513,36 @@ test("full send: the axis's day names never run into each other, however long or
   }
   await page.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 360, atNow: false}; renderMain() }, now - 2 * 86400);
   await check("six minutes, two days ago", 1);
-  for (const days of [3, 5, 5.9]) {  // a window dragged to 20 days ago: its labels are all dates
+  for (const days of [3, 4.5, 5, 5.9]) {  // a window dragged to 20 days ago: its labels are all dates
     await page.evaluate(([w0, w1]) => { ui.fsRanges["plan-c"] = {w0, w1, atNow: false}; renderMain() }, [now - 20 * 86400, now - (20 - days) * 86400]);
-    await check(`${days} days, 20 days ago`, 1);
+    await check(`${days} days, 20 days ago`, days > 4 ? 2 : 1);
   }
+  await page.setViewportSize({width: 480, height: 900});
+  const few = await page.evaluate(now => {  // whatever the hour a range starts at, a long one keeps two labels at 480
+    const out = [];
+    for (const days of [5, 6.1, 6.5, 8.1, 9.1, 12.2, 20]) for (let hr = 0; hr < 72; hr += 5) {
+      const w0 = now - 80 * 86400 + hr * 3600;
+      ui.fsRanges["plan-c"] = {w0, w1: w0 + days * 86400, atNow: false}; renderMain();
+      const n = [...document.querySelectorAll(".fsl.ax .fsax")].filter(e => e.getClientRects().length).length;
+      if (n < 2) out.push([days, hr, n]);
+    }
+    return out;
+  }, now);
+  assert.deepEqual(few, []);
   await page.evaluate(([w0, w1]) => { ui.fsRanges["plan-c"] = {w0, w1, atNow: false}; renderMain() }, [now - 20 * 86400 - 99, now - 20 * 86400 - 99 + 305]);
   assert.ok(await page.locator(".fsl.ax .fsax").count() > 0, "a window just over five minutes, from just past a five-minute mark, keeps a label");
-  const noon = new Date(2026, 11, 23, 12).getTime() / 1000, today = fsSnap();  // today's labels are times alone, so six fit
+  // a parked workspace's rail takes 60 more pixels, and a label is still no wider than its time
+  const parked = fsSnap();
+  parked.ts = parked.scanned = now;
+  Object.assign(parked.pucks.at(-1), {sig: "parked", full_send_since: now - 20 * 86400, activity: [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - 20 * 86400, secs: 600, summary: "first draft"}]});
+  parked.pucks.push({...puck("plan-p", "Later", "working"), hidden: true});
+  await page.evaluate(s => { delete ui.fsRanges["plan-c"]; mc.update(s) }, parked);
+  await page.click("#fsw-all");
+  assert.ok(await page.evaluate(() => document.body.classList.contains("haspark")));
+  await check("20 days beside the parked rail", 2);
+  await page.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 360, atNow: false}; renderMain() }, now - 2 * 86400);
+  await check("six minutes beside the parked rail", 1);
+  const noon = new Date(2026, 11, 23, 12).getTime() / 1000, today = fsSnap();
   await page.clock.setFixedTime(noon * 1000);
   today.ts = today.scanned = noon;
   Object.assign(today.pucks.at(-1), {sig: "noon", full_send_since: noon - 7200, activity: [{kind: "stage", ts: noon - 7200, summary: "(new) → building"}]});
