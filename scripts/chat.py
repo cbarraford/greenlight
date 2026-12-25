@@ -2373,11 +2373,12 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         return False
 
 
-def _attempt_err_text(err, norm):
-    text = str(err or "")
+def _attempt_err_text(err, norm, final=False):
+    """What a failed attempt said, without its images' names. `final`: only its last event's words, "" when it sent none."""
+    text = "" if final else str(err or "")
     if err == "model failed" and isinstance(getattr(norm, "pending_done", None), dict):
         said = norm.pending_done.get("text") or ""
-        text = "\n".join(filter(None, (_reason_text(said) if norm.images else str(said), str(norm.error or ""))))
+        text = "\n".join(filter(None, (_reason_text(said) if norm.images else str(said), "" if final else str(norm.error or ""))))
     return attach.without_names(DIR, text, norm.stored, harness.REASON_RES) if norm.images else text
 
 
@@ -2634,12 +2635,15 @@ def _session_lost(result, sid):
     if not result.err or result.err in ("Stopped", "another turn running", "retry", INPUT_CLOSED_ERR):
         return False
     text = _attempt_err_text(result.err, result.norm)
-    if harness.fallback_reason(text):
+    lost, why = _names_lost(result.engine, text, sid), harness.fallback_reason(text)
+    # A rate limit it warned about on the way isn't why it ended, unless its last event says so.
+    warned = lost and why == "rate_limit" and not harness.fallback_reason(_attempt_err_text(result.err, result.norm, final=True))
+    if why and not warned:
         return False
     progressed = _turn_progressed(result.norm)
     rx = LOST_SESSION_RES.get(result.engine)
     if rx and rx.search(text):
-        return not progressed and bool(_names_lost(result.engine, text, sid))
+        return not progressed and bool(lost)
     if progressed and not result.norm.images:
         return False
     return not result.norm.plain_exit and result.err != "model failed" and result.new_sid != sid

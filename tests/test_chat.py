@@ -5782,7 +5782,7 @@ def _warm_mode(tmp_path, monkeypatch, warm):
                 daemon.wait(timeout=5)
 
 
-def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdin=True, message="tell fix-login to rebase", warm=False, fallbacks=()):
+def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdin=True, message="tell fix-login to rebase", warm=False, fallbacks=(), compact=False, files=None):
     """One real turn against a fake CLI: `script` is its body, `text` its prompt. Returns the events and how often it ran."""
     binary = tmp_path / engine
     stdin_line = ("text = sys.stdin.readline()\n" if warm else "text = sys.stdin.read()\n") if read_stdin else "text = ''\n"
@@ -5797,11 +5797,12 @@ def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdi
     monkeypatch.setattr(chat, "DIR", str(tmp_path))
     monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))  # a limit it records stays out of later tests
     monkeypatch.setattr(chat, "TURN", {})  # an earlier test's login would save `session` where this turn doesn't look
     with _warm_mode(tmp_path, monkeypatch, warm):
         if session:
             chat.session(engine, session)
-        chat.turn(message, engine, None, fallbacks=list(fallbacks))
+        chat.turn(message, engine, None, fallbacks=list(fallbacks), compact=compact, files=files)
     modes = (tmp_path / f"{engine}.runs").read_text().split()
     assert modes and all(m == ("warm" if warm else "cold") for m in modes), modes
     return events, len(modes)
@@ -5859,6 +5860,13 @@ AGY_LOST = 'conversation "mine" not found'
     ("claude", True, f"print({LOST!r})\n    print(' ' * 2100)\n    sys.exit(1)", "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
     ("agy", True, f"print({AGY_LOST!r})\n    sys.exit(1)",
      "emit(event='init', init=dict(conversation_id='new'))\nemit(event='step_update', step_update=dict(step_type='agent_response', text_delta='Told it.'))"),
+    # a passing limit it warned about first isn't why it ended
+    *(("claude", warm, f"{event}print('rate limit reached, retrying', file=sys.{out})\n    sys.exit({LOST!r})",
+       "emit(type='result', result='Told it.', is_error=False, session_id='new')")
+      for warm in (False, True) for event in ("", "emit(type='system', subtype='status')\n    ") for out in ("stdout", "stderr")
+      if event or out == "stdout" or not warm),
+    ("codex", False, "emit(type='turn.started')\n    print('rate limit reached, retrying')\n    sys.exit('no rollout found for thread id mine')",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
     # no known words for these: any failure before a reply, whatever they printed or sent, may be a lost session
     ("opencode", False, "emit(type='step_start')\n    print('Error: session mine not found')\n    sys.exit(1)",
      "emit(type='text', sessionID='new', part=dict(type='text', text='Told it.'))"),
@@ -5892,6 +5900,47 @@ def test_words_about_another_session_do_not_hide_agys_error(tmp_path, monkeypatc
     body = "print('conversation \"other\" not found')\nprint('x' * 2100)\nemit(event='error', message='stream closed')\nsys.exit(1)\n"
     events, runs = cli_turn(tmp_path, monkeypatch, "agy", body, warm=warm)
     assert runs == 1 and not events[-1]["ok"] and events[-1]["text"].startswith("stream closed") and chat.session("agy") == "mine", events
+
+
+def test_a_real_limit_is_not_a_lost_session(tmp_path, monkeypatch):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", "emit(type='system', subtype='status')\nsys.exit('rate limit reached')\n")
+    assert runs == 1 and not events[-1]["ok"] and "rate limit" in events[-1]["text"] and chat.session("claude") == "mine", events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+
+
+@pytest.mark.parametrize(("body", "expect"), [  # cold: a warm run drops stderr once it has a result
+    (f"print({LOST!r}, file=sys.stderr)\nemit(type='result', is_error=True, session_id='mine', result='usage_limit_reached')\n", "usage_limit_reached"),
+    (f"emit(type='result', is_error=True, session_id='mine', errors=[{LOST!r}, 'usage_limit_reached'])\n", "usage_limit_reached"),
+    (f"print({LOST!r}, file=sys.stderr)\nprint('Invalid API key', file=sys.stderr)\n", "Invalid API key"),
+])
+def test_a_run_that_ends_on_a_limit_or_a_bad_key_is_not_a_lost_session(tmp_path, monkeypatch, body, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"{body}sys.exit(1)\n")
+    assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"] and chat.session("claude") == "mine", events
+
+
+def test_an_images_name_is_not_the_limit_a_lost_session_ended_on(tmp_path, monkeypatch):
+    gone = f"print('rate limit reached, retrying', file=sys.stderr)\n    print({LOST!r}, file=sys.stderr)\n    emit(type='result', is_error=True, session_id='mine', result='Could not read rate limit reached.png')\n    sys.exit(1)"
+    script = f"if resumed:\n    {gone}\nemit(type='result', result='Told it.', is_error=False, session_id='new')\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", script, files=[{"name": "rate limit reached.png", "data": b64(PNG)}])
+    assert runs == 2 and events[-1]["ok"] and chat.session("claude") == "new", events
+
+
+def test_a_limit_warning_does_not_hide_a_final_event_that_says_the_session_is_lost(tmp_path, monkeypatch):
+    gone = f"print('rate limit reached, retrying', file=sys.stderr)\n    emit(type='result', is_error=True, session_id='mine', errors=[{LOST!r}])\n    sys.exit(1)"
+    script = f"if resumed:\n    {gone}\nemit(type='result', result='Told it.', is_error=False, session_id='new')\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", script)
+    assert runs == 2 and events[-1]["ok"] and chat.session("claude") == "new", events
+
+
+def test_opencode_ending_cleanly_with_no_text_is_not_a_failure(tmp_path, monkeypatch):
+    events, runs = cli_turn(tmp_path, monkeypatch, "opencode", "emit(type='step_start', sessionID='mine')\n")  # it has no final event
+    assert runs == 1 and events[-1]["e"] == "done" and events[-1]["ok"], events
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_compacting_a_lost_session_says_so_once(tmp_path, monkeypatch, warm):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"print({LOST!r})\nsys.exit(1)\n", message="/compact", warm=warm, compact=True)
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == LOST, events
 
 
 def test_a_lost_sessions_words_are_not_the_new_runs_failure(tmp_path, monkeypatch):
