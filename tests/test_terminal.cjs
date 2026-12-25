@@ -210,9 +210,9 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   const vis = () => page.$$eval("#sfoot .fst", es => es.filter(e => e.offsetParent).map(e => [e.title, e.innerText.replace(/\s+/g, " ").trim()]));
   const fitAt = async w => { await page.evaluate(w => { Object.assign($("side").style, {width: w + "px", minWidth: w < 200 ? "0" : ""}); foot() }, w); return page.$eval("#sfoot", e => [e.className, e.scrollWidth <= e.clientWidth]) };
   assert.deepEqual(await fitAt(264), ["tight", true], "the default sidebar: short words");
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1 waiting"], ["Done", "1 done"]], "every count, in its short words");
+  assert.deepEqual(await vis(), [["Needs you", "1 needs you"], ["Waiting on others", "1 waiting"], ["Done", "1 done"]], "every count, in its short words");
   assert.deepEqual(await fitAt(200), ["tight tighter", true], "the narrowest sidebar: words only where they ask for you");
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1"], ["Done", "1"]], "the rest: status and number, the label on hover");
+  assert.deepEqual(await vis(), [["Needs you", "1 needs you"], ["Waiting on others", "1"], ["Done", "1"]], "the rest: status and number, the label on hover");
   assert.deepEqual(await page.$$eval("#sfoot .fst svg", icons => icons.map(i => i.dataset.icon)), ["needs", "waiting", "done"]);
   const bug = await page.$eval("#bfoot .bugb", b => ({say: b.innerText.trim(), aria: b.getAttribute("aria-label"), icon: b.querySelector("svg")?.dataset.icon}));
   assert.deepEqual(bug, {say: "Report a bug", aria: "Report a bug", icon: "alert"}, "Center's button (#844)");
@@ -238,7 +238,7 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   const askW = await page.$eval("#sfoot", f => { const s = getComputedStyle(f); return Math.ceil(f.querySelector(".fst.ask").getBoundingClientRect().width + parseFloat(s.paddingLeft) + parseFloat(s.paddingRight)) + 1 });
   assert.ok(askW < 200, `the needs-you count alone fits in less than the narrowest sidebar: ${askW}px`);
   assert.deepEqual(await fitAt(askW), ["tight tighter tightest", true], `narrower than any real sidebar (${askW}px)`);
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"]], "the count that needs you stays, in its short words");
+  assert.deepEqual(await vis(), [["Needs you", "1 needs you"]], "the count that needs you stays, in its short words");
   assert.deepEqual(await fitAt(askW - 12), ["tight tighter tightest bare", true], "narrower still: the last step");
   assert.deepEqual(await vis(), [["Needs you", "1"]], "its hex and number, the label on hover");
   await page.evaluate(() => toggleSide()); await page.waitForTimeout(400);
@@ -391,6 +391,8 @@ test("the sidebar's counts never cut one off, and a failed scan's long reason gi
     assert.ok(shown.every(([, , whole]) => whole), `${w}px: none of them cut: ${JSON.stringify(shown)}`);
     if (w === 200) assert.deepEqual([cls, shown.map(([, t]) => t)], ["tight tighter tightest bare", ["12", "10", "10"]], "the last step: their hex and number, the label in the tooltip");
   }
+  await page.evaluate(t => term.workspaces(t), {trees: asks.slice(0, 2), ts: now, scanned: now - 60});
+  assert.deepEqual((await at(264)).shown.map(([, t]) => t), ["2 need you"], "two of them need you");
   await page.evaluate(t => term.workspaces(t), {trees: asks.slice(0, 1), ts: now, scanned: now - 60});
   const one = await at(264); assert.deepEqual(one.shown.map(([, t]) => t), ["1 needs you"], `one count: its full words come back: ${JSON.stringify(one)}`);
   const usage = [{id: "claude", name: "Claude", state: "ok", at: now, windows: [{label: "5h", pct: 81, resets: now + 3600}]},
@@ -820,6 +822,7 @@ test("hosts: a window of 2+ tabs is a row with its tabs indented under it; it fo
   assert.deepEqual(await card(), ["grp win shut", "tm ns"], "a click folds the window");
   assert.equal(await page.$eval("#tree .grp.win", g => g.getAttribute("aria-expanded")), "false");
   assert.equal(await page.$eval("#tree .grp.win .ct", c => c.textContent), "3", "folded, it says how many tabs");
+  assert.ok(await page.$eval("#tree .grp.win .ct", c => { const e = document.createElement("i"); e.style.color = "var(--ds-fg-muted)"; document.body.append(e); const v = getComputedStyle(e).color; e.remove(); return getComputedStyle(c).color === v }), "in the readable muted grey");
   await page.evaluate(() => term.workspaces(window.__T));
   assert.deepEqual(await card(), ["grp win shut", "tm ns"], "a refresh keeps it folded");
   const st = await lastSave(page);

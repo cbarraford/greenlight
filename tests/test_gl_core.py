@@ -667,6 +667,9 @@ def test_report_html_text_and_history(tmp_path: Path) -> None:
     assert "file:///tmp/ev.html" in html_out
     assert "overlap: ws-2" in html_out
     assert "old-ws" in html_out
+    assert "1 workspace tracked" in html_out
+    two = {**res, "rows": [res["rows"][0], {**res["rows"][0], "name": "ws-2"}]}
+    assert "2 workspaces tracked" in report.render_report(two, overlap_short_fn=lambda o: "")
 
     txt = report.format_text_summary(res)
     assert txt == "ws-1 [me/merge]: merge it?"

@@ -92,7 +92,7 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 .grp{display:flex;align-items:center;gap:4px;height:28px;padding:0 8px 0 4px;border-radius:var(--r-sm);color:var(--dim);font:500 var(--fs-lbl)/16px var(--font)}
 .grp:hover{color:var(--fg);background:var(--fill)}
 .grp .cv{transition:transform var(--t-fast) var(--ease)} .grp.shut .cv{transform:rotate(-90deg)}
-.grp .gn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .grp .ct{color:var(--faint);font-variant-numeric:tabular-nums}
+.grp .gn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .grp .ct{color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
 .grp.prj{padding-left:12px} .grp.prj:hover{color:var(--fg)}
 /* rows (§10.8): 28 tall (a workspace has a second line), inset 4, hover element.rest, selected element.active */
 .ws{position:relative;display:flex;flex-direction:column;justify-content:center;gap:2px;min-height:28px;padding:4px 8px;box-sizing:border-box;border-radius:var(--r-sm)}
@@ -231,7 +231,7 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 .ubar i{position:absolute;inset:0 auto 0 0;border-radius:inherit;background:var(--ds-fg-muted)}
 .ubar[data-tone="near"] i{background:var(--ds-status-needs-solid)} .ubar[data-tone="full"] i{background:var(--ds-status-crashed-solid)}
 .ubar[data-tone="near"]~.upct{color:var(--ds-status-needs-fg)} .ubar[data-tone="full"]~.upct{color:var(--ds-status-crashed-fg)}
-.um .uleft{color:var(--ds-fg-faint)}
+.um .uleft{color:var(--ds-fg-muted)}
 .tight .um .uleft,.tighter .um .ubar{display:none}
 .umpop{box-sizing:border-box;position:fixed;z-index:9;width:320px;max-width:calc(100vw - var(--ds-space-16));max-height:calc(100vh - 64px);overflow:auto;display:flex;flex-direction:column;gap:var(--ds-space-12);padding:var(--ds-space-12);
   border-radius:var(--ds-radius-lg);background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-2);font:var(--ds-type-body);letter-spacing:var(--ds-type-body-track);
@@ -3345,6 +3345,7 @@ const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conf
   ready: "Ready for review", threads: "Threads resolved", approved: "Approved", merge: "Merged", review: "Your review"};
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
 const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
+const needYou = n => n === 1 ? "needs you" : "need you";
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // lifecycle-shared:end
 // footer-fit:start
@@ -6253,7 +6254,7 @@ $("stage").addEventListener("drop", e => { if (WEB_RO) return; const fs = [...e.
 // (the MR, CI and "needs you" facts are only as fresh as it; amber past 45 min, red past 2 h), ↻ runs one now, and why the newest one died.
 // The usage meters end it, as in Center. The sidebar's footer: this window's workspaces by state, the words dropped first and then the
 // counts that don't need you as the sidebar narrows
-const FOOT = [["needs", "o", "Needs you", "need you"], ["crashed", "r", "Crashed"], ["raised", "y", "Your move"], ["working", "b", "Working"], ["queued", "dim", "Queued"],
+const FOOT = [["needs", "o", "Needs you"], ["crashed", "r", "Crashed"], ["raised", "y", "Your move"], ["working", "b", "Working"], ["queued", "dim", "Queued"],
   ["quiet", "p", "Waiting on others", "waiting"], ["done", "g", "Done"]];  // state, its tone, its label, the short one for a narrow window
 const scanFoot = {at: 0, scanned: 0, skew: 0, err: null, rescanning: false, rescanErr: null};  // at: when trees last came; skew: this Mac's clock less greenlight's host's
 function scanFailure(){
@@ -6316,7 +6317,7 @@ function foot(list = UM.list){
   bug.append(umEl("span", "bl", "Report a bug"), umEl("span", "bs", "Bug"));
   const kids = [...out, bug, ...um ? [um] : []], counts = FOOT.filter(([k]) => n[k]).map(([k, tone, label, short]) => {
     const s = h("button", {class: `fst k-${tone}` + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), type: "button", title: label},
-      g16(footIcon(k)), String(n[k]), h("span", {class: "lbl"}, ` ${label.toLowerCase()}`), h("span", {class: "sh"}, ` ${short || label.toLowerCase()}`));
+      g16(footIcon(k)), String(n[k]), h("span", {class: "lbl"}, ` ${k === "needs" ? needYou(n[k]) : label.toLowerCase()}`), h("span", {class: "sh"}, ` ${k === "needs" ? needYou(n[k]) : short || label.toLowerCase()}`));
     s.dataset.k = k; s.setAttribute("aria-label", `${label}: ${n[k]}`);
     s.setAttribute("aria-haspopup", "dialog"); s.setAttribute("aria-expanded", String(!!FS.pop && FS.at === k));
     // its own click closing it: the copy-mode selection again once the click has bubbled past ghostty-web's (which clears it after fsClose redrew it)

@@ -363,7 +363,7 @@ test("edge cases: renamed files don't duplicate, split context notes survive lay
   await page.click("#wp-hold");
   await page.evaluate(() => window.mc.tree({op: "hold", path: "/w/deploy-z", ok: true, goal: "", hold: false}));
   assert.equal(await page.$eval("#wp-hold", b => b.getAttribute("aria-pressed")), "false", "empty goal_live doesn't fall back to stale p.goal");
-  assert.match(await page.textContent("#main .facts"), /No goal in the Orca comment/);
+  assert.match(await page.textContent("#main .facts"), /No goal set/);
 
   // invalid workspace path fails cleanly with toast instead of hanging
   await page.evaluate(() => {
