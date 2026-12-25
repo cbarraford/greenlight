@@ -275,6 +275,28 @@ def test_doctor_flags_a_deprecated_driver(home, monkeypatch):
     assert chk["ok"] is False and chk["state"] == "invalid"  # a typo the user should fix
 
 
+def test_naming_a_linked_worktree_adds_its_repository_and_a_folder_inside_one_says_which_to_add(home):
+    repo = git_init(home / "code" / "app")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t", "-C", str(repo)]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    linked = home / "trees" / "app-fix"
+    subprocess.run([*git, "worktree", "add", "-q", str(linked), "-b", "fix"], check=True)
+    (repo / "src").mkdir()
+    main = str(repo.resolve())
+
+    def add(path):
+        return dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(path)]}))
+    inside = add(repo / "src")
+    assert inside["repos"] == [] and f"add the repository {main} instead" in inside["sources"]["folder"]["error"]
+    assert ade_basement.saved() == []
+    first = add(linked)
+    assert first["repos"] == [main] and first["resolved_paths"] == [main] and "error" not in first["sources"]["folder"]
+    assert ade_basement.saved() == [main]
+    assert add(linked)["existing"] == [main]
+    (home / "empty").mkdir()
+    assert add(home / "empty")["repos"] == [] and "error" not in add(home / "empty")["sources"]["folder"]
+
+
 def test_apply_rejects_invalid_folder_names_before_writing_and_reports_existing(home):
     folder = home / "workspace"
     bad = git_init(folder / "my repo")
