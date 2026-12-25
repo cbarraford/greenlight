@@ -77,12 +77,21 @@ import XCTest
         XCTAssertEqual(found, [])
     }
 
-    /// Scrolls on until no line is half under the status bar, where iOS blurs it.
+    /// Scrolls the least it takes for no line to be half under the status bar, where iOS blurs it: on, or back at the page's end.
     private func clearOfTheClock() {
         let bar = XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch.frame.maxY
-        for _ in 0..<12 where app.staticTexts.allElementsBoundByIndex.contains(where: { $0.frame.minY < bar && $0.frame.maxY > bar - 24 }) {
-            let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.6))
-            from.press(forDuration: 0.05, thenDragTo: from.withOffset(.init(dx: 0, dy: -24)), withVelocity: .slow, thenHoldForDuration: 0.2)
+        var last: [CGRect] = [], end = false
+        for _ in 0..<8 {
+            let lines = app.staticTexts.allElementsBoundByIndex.map(\.frame)
+            func clear(_ move: Double) -> Bool { !lines.contains { $0.minY + move < bar && $0.maxY + move > bar - 24 } }
+            if clear(0) { return }
+            end = end || lines == last
+            last = lines
+            guard let move = (1...300).flatMap({ end ? [Double($0)] : [-Double($0), Double($0)] }).first(where: clear) else { break }
+            // a drag moves the page about 10 pt less than the finger
+            let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(.init(dx: 0, dy: move + (move < 0 ? -12 : 12))), withVelocity: .slow, thenHoldForDuration: 0.2)
         }
+        XCTFail("a line stays half under the clock: \(last)")
     }
 }
