@@ -485,6 +485,36 @@ def test_doctor_forge_timeout_continues_and_suggests_status(diag_env, monkeypatc
     assert d["fixes"]["glab_auth"] == "run glab auth status to see what's wrong"
 
 
+def test_doctor_says_a_sign_in_that_only_this_shell_has(diag_env, monkeypatch):
+    bin_ = diag_env / "bin"
+    bin_.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    monkeypatch.setattr(diag.bins, "DIRS", ())
+    monkeypatch.setattr(diag, "_doctor_agents", lambda add, agents, quick=False: add("agent_cli", True, n=1))
+    for v in (v for vs in diag._TOKEN_VARS.values() for v in vs):
+        monkeypatch.delenv(v, raising=False)
+
+    def saved(signed_in):  # a gh and a glab that a token variable signs in, with or without a saved sign-in of their own
+        for tool, var in (("gh", "GITHUB_TOKEN"), ("glab", "GITLAB_TOKEN")):
+            (bin_ / tool).write_text(f"""#!/bin/sh
+[ "$1" = auth ] || {{ echo "{tool} version 9.9.9"; exit 0; }}
+[ -n "${var}" ] || {signed_in} || {{ echo "You are not logged into any GitHub hosts" >&2; exit 1; }}
+""")
+            (bin_ / tool).chmod(0o755)
+        d = diag.with_fixes(diag.doctor())
+        return {c["check"]: c for c in d["checks"] if c["check"].endswith(("_saved", "_auth"))}, d.get("fixes", {})
+    monkeypatch.setenv("GITHUB_TOKEN", "made-up")
+    monkeypatch.setenv("GITLAB_TOKEN", "made-up")
+    got, fixes = saved("false")
+    assert got["gh_auth"]["ok"] and got["glab_auth"]["ok"], got
+    assert got["gh_saved"] == {"check": "gh_saved", "ok": False, "state": "env_only"} and not got["glab_saved"]["ok"], got
+    assert "env -u GH_TOKEN -u GITHUB_TOKEN gh auth login" in fixes["gh_saved"] and "glab auth login" in fixes["glab_saved"]
+    assert not {"gh_saved", "glab_saved"} & set(saved("true")[0])  # signed in without the variable too
+    monkeypatch.delenv("GITHUB_TOKEN")
+    monkeypatch.delenv("GITLAB_TOKEN")
+    assert not {"gh_saved", "glab_saved"} & set(saved("true")[0])  # no variable: nothing to add
+
+
 def test_doctor_names_a_gh_or_glab_too_old_for_greenlight(diag_env, monkeypatch):
     bin_ = diag_env / "bin"
     bin_.mkdir()

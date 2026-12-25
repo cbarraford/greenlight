@@ -707,6 +707,10 @@ _LOGIN = {"claude": "run claude once, to sign in and answer its setup questions"
 _FIX = {  # what to run or do about a failed setup check; fixed text only, never anything read from this machine
     "gh_auth": "gh auth login",
     "glab_auth": "glab auth login (not needed if you don't use GitLab)",
+    "gh_saved": "you're signed in only through GH_TOKEN or GITHUB_TOKEN, which the app and the automations timer may not see. Save a sign-in: "
+                "env -u GH_TOKEN -u GITHUB_TOKEN gh auth login",
+    "glab_saved": "you're signed in only through a token variable, which the app and the automations timer may not see. Save a sign-in: "
+                  "env -u GITLAB_TOKEN -u GITLAB_ACCESS_TOKEN -u OAUTH_TOKEN glab auth login",
     "gh_version": "install gh 2.48 or newer from https://cli.github.com (Ubuntu 24.04's own package is older)",
     "glab_version": "install glab 1.37 or newer: https://gitlab.com/gitlab-org/cli#installation",
     "python": "install Python 3.12 or newer (macOS: brew install python)",
@@ -852,6 +856,21 @@ def automation_on(entry):
     return isinstance(entry, dict) and entry.get("enabled", True) in (True, "true")
 
 
+_TOKEN_VARS = {"gh": ("GH_TOKEN", "GITHUB_TOKEN"), "glab": ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN")}
+
+
+def _doctor_saved_login(add, tool, exe):
+    """Fail when gh or glab is signed in only by a variable of this shell: one set in ~/.zshrc or ~/.bashrc reaches
+    neither the app nor the timer, so every check here passes and Greenlight still says it's signed out."""
+    if not any(os.environ.get(v) for v in _TOKEN_VARS[tool]):
+        return
+    env = {k: v for k, v in os.environ.items() if k not in _TOKEN_VARS[tool]}
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL, env=env)
+        if p.returncode and classify(p.stderr + p.stdout) == "auth":
+            add(f"{tool}_saved", False, state="env_only")
+
+
 _OLDEST = {"gh": (2, 48), "glab": (1, 37)}  # `gh api --slurp`; `glab mr view -F json`
 
 
@@ -883,6 +902,7 @@ def doctor(quick=False):
             add(f"{tool}_auth", p.returncode == 0, rc=p.returncode, msg_class=cls)
             if p.returncode == 0:
                 _doctor_tool_version(add, tool, exe)
+                _doctor_saved_login(add, tool, exe)
         except (OSError, subprocess.SubprocessError) as e:
             add(f"{tool}_auth", False, **{k: v for k, v in failure(e).items() if k != "ok"})
     add("python", sys.version_info >= (3, 12), version=f"{sys.version_info.major}.{sys.version_info.minor}")
