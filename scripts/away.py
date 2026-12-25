@@ -13,14 +13,16 @@ import datetime as dt
 import json
 import sys
 import time
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import decisions
-import diag
-import greenlight
-from _gl import config_store
-from _gl.telemetry_gen import AWAY_DEFAULT_INTERRUPT
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import decisions  # noqa: E402
+import diag  # noqa: E402
+import greenlight  # noqa: E402
+from _gl import config_store  # noqa: E402
+from _gl.telemetry_gen import AWAY_DEFAULT_INTERRUPT  # noqa: E402
 
 DAY = 1440
 DEFAULT: dict[str, Any] = {"enabled": True, "start": 180, "end": 480, "tz": "", "interrupt": list(AWAY_DEFAULT_INTERRUPT), "at": 0}
