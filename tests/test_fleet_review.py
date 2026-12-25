@@ -442,6 +442,12 @@ def test_private_html_report_uses_brand_tokens_and_escapes_xss(home):
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body
 
 
+def test_desk_item_counts_one_as_one(home):
+    out = fleet_review.run(since="7d", now=NOW, desk=False)
+    fleet_review.post_desk_item({**out, "zombies": [{}], "loopers": [{}, {}]}, home / "r.html")
+    assert "merges), 1 zombie, 2 loopers." in decisions.load()[0]["question"].splitlines()[0]
+
+
 def test_desk_item_delivery_and_one_tap_execution(home):
     cfg_path = home / "config.json"
     cfg_path.write_text(json.dumps({"agents": ["codex", "agy"]}), encoding="utf-8")
@@ -459,6 +465,7 @@ def test_desk_item_delivery_and_one_tap_execution(home):
     recs = decisions.load()
     assert len(recs) == 1
     q = recs[0]["question"]
+    assert q.startswith("Weekly fleet review (") and "merges), 0 zombies, 0 loopers." in q.splitlines()[0]
     tap_label = out["proposals"][0]["label"]
 
     # One-tap execution via decisions.deliver applies routing immediately without Chief

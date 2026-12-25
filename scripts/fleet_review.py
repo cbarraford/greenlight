@@ -1274,7 +1274,7 @@ def post_desk_item(review: dict[str, Any], html_path: Path) -> dict[str, Any] | 
     dpm = f"{tp['dispatches_per_merge']:.1f} dispatches/merge" if tp["dispatches_per_merge"] is not None else f"{tp['dispatches']} dispatches, 0 merges"
     lines = [
         f"Weekly fleet review ({review['date']}): {mpd} merges/day ({dpm}), "
-        f"{len(review['zombies'])} zombies, {len(review['loopers'])} loopers.",
+        + ", ".join(f"{len(review[k])} {k[:-1] if len(review[k]) == 1 else k}" for k in ("zombies", "loopers")) + ".",
     ]
     proposals = review["proposals"]
     review_proposals: list[dict[str, Any]] = []

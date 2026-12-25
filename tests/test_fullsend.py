@@ -2742,6 +2742,7 @@ def test_recorded_rebase_and_detached_scan(gl_home, git_repo, monkeypatch):
     assert not skipped and rows[0]["rebase"]["files"] == ["shared"]
     assert rows[0]["next"]["owner"] == "me"
     assert "Rebase interrupted" in dash._full_send_status(rows[0], {}, {})
+    assert "1 unresolved file ·" in dash._full_send_status(rows[0], {}, {})
     scan.write_text(json.dumps({"rows": rows}))
     (root / "shared").write_text("main\nwork\n")
     git("add", "shared")
