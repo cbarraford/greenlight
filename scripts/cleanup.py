@@ -186,7 +186,7 @@ class Repo:
 
     def _gh_api_cmd(self, *args):
         cmd = ["gh", "api"]
-        if self.host and self.host != "github.com":
+        if self.host and (self.host != "github.com" or os.environ.get("GH_HOST")):
             cmd += ["--hostname", self.host]
         cmd.extend(args)
         return cmd
