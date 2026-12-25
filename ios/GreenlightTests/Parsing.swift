@@ -569,6 +569,16 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(store.asked.count == 1 && store.asked.first?.q.question == "First")
     }
 
+    @Test @MainActor func whatHoldsUpAGoalComesBeforeOlderQuestions() async throws {
+        func ask(_ id: String, _ at: Int, _ goal: String) -> String { #"{"id":"\#(id)","seen":"v","question":"?","asked":\#(at),"workspace":null,"goal":\#(goal),"options":[]}"# }
+        let page = #"{"questions":[\#(ask("old", 1, "null")),\#(ask("later", 9, #""Ship it""#)),\#(ask("goal", 5, #""Make it fast""#))]}"#
+        let srv = try LocalHTTP { _ in .json(200, page) }
+        defer { srv.stop() }
+        let store = testStore(StubVault(.success([Host(url: srv.url, name: "studio", token: "tok1", device: "d")])))
+        await store.refresh()
+        #expect(store.asked.map(\.q.id) == ["goal", "later", "old"])
+    }
+
     @Test @MainActor func storeRefreshesDiscardOutOfOrderAndApplyAnswer401Immediately() async throws {
         let gate1 = AsyncGate()
         let count = Counter()

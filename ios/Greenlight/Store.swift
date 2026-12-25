@@ -116,10 +116,11 @@ struct Draft: Equatable { let host: URL, text: String }
 
     func dismissHostNotice(_ host: Host) { hostNotices[host] = nil }
 
-    /// Every open question you haven't answered, the longest-waiting first.
+    /// Every open question you haven't answered: the ones holding something up first, then the longest-waiting.
     var asked: [Asked] {
         let answered = Set(held.map(\.id))
-        return hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.filter { !answered.contains($0.id) }.sorted { $0.q.asked < $1.q.asked }
+        return hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.filter { !answered.contains($0.id) }
+            .map { ($0, goal($0) != nil || $0.q.about != nil ? 0 : 1) }.sorted { ($0.1, $0.0.q.asked) < ($1.1, $1.0.q.asked) }.map(\.0)
     }
     var loading: Bool { hosts.contains { !$0.fresh && $0.trouble == nil } }
     /// The hosts that answered last time, by this phone's id there.
@@ -168,8 +169,9 @@ struct Draft: Equatable { let host: URL, text: String }
 
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
-        hosts.first { $0.id == a.host.id }?.loft?.goals.first { $0.asks.contains(a.q.id) }.map { "Holds up \($0.title)" } ?? a.q.headline
+        goal(a).map { "Holds up \($0.title)" } ?? a.q.headline
     }
+    private func goal(_ a: Asked) -> Goal? { hosts.first { $0.id == a.host.id }?.loft?.goals.first { $0.asks.contains(a.q.id) } }
 
     /// The workspace a goal's row opens: its most urgent one, on the host this copy came from.
     func place(_ g: Goal) -> Place? {

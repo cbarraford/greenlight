@@ -33,6 +33,7 @@ struct Center: View {
             .padding(.horizontal, DS.Space.s16)
             .padding(.bottom, DS.Space.s32)
         }
+        .safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 0).background(Color.canvas) }  // what scrolls up doesn't run under the clock
         .background(Color.canvas)
         .refreshable { await store.refresh() }
         .toolbarTitleDisplayMode(.inline)
