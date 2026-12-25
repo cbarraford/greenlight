@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 BOARD_ROW_RE = re.compile(r"(- (.+?) \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\)): ")
+_PLACE_RE = re.compile(r"(- .+?) \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), (.+?)(?:, /.*)?\)")
 
 
 def format_scan_time(scanned: Any, *, now_localtime: Any = None) -> str:
@@ -80,6 +81,24 @@ def by_workspace(lines: list[str] | set[str]) -> dict[str, list[str]]:
     return grouped
 
 
+def _renumbered(gone: list[str], came: list[str]) -> list[tuple[str, str]]:
+    """Pair rows whose PR opened, closed or changed: the same name and repo, and as many rows after as before."""
+    def places(lines: list[str]) -> dict[Any, list[str]]:
+        grouped: dict[Any, list[str]] = {}
+        for line in lines:
+            match = _PLACE_RE.fullmatch(board_prefix(line))
+            grouped.setdefault(match.groups() if match else line, []).append(line)
+        return grouped
+
+    after = places(came)
+    return [
+        pair
+        for place, lines in places(gone).items()
+        if len(lines) == len(after.get(place, []))
+        for pair in zip(lines, after[place], strict=True)
+    ]
+
+
 def reconcile_board_lines(
     previous: dict[str, str],
     current: set[str],
@@ -93,18 +112,22 @@ def reconcile_board_lines(
     if not missing:
         return ""
     old, new = by_workspace(missing), by_workspace(current)
-    changed = [
+    seen = by_workspace(set(previous))
+    gone = [line for line in missing if board_prefix(line) not in new]
+    renumbered = _renumbered(gone, sorted(line for key, lines in new.items() if key not in seen for line in lines))
+    changed = ([
         (lines[0], new[key][0])
         for key, lines in old.items()
         if len(lines) == len(new.get(key, [])) == 1
-    ][:20]
+    ] + renumbered)[:20]
     note = ""
     for before, after in changed:
         del previous[before]
         if after not in shown:
             note += f"BOARD update: {after}\n\n"
         previous[after] = digest_fn(after)
-    removed = [line for line in missing if board_prefix(line) not in new]
+    moved = {before for before, _ in renumbered}
+    removed = [line for line in gone if line not in moved]
     if len(removed) > 20:
         previous.clear()
         return note + f"BOARD reset (current workspaces in this window):\n{focused or '(no workspaces)'}\n\n"
