@@ -5925,6 +5925,7 @@ test("Chief's app requests: chiefTabs lists what's open; chiefAct does each once
   assert.ok((await act("b1", "split", "", "down")).ok);
   await act("b1", "split", "", "down");
   assert.equal(await page.evaluate(() => paneOf(cur).length), 2, "the same request asked again splits once");
+  assert.equal(await page.evaluate(() => cur.focus.box.matches(".split.col > .dv + .pane")), true, "`down` puts the new pane below");
 
   const behind = await page.evaluate(() => { const t = tabs.find(t => t !== cur); t.focus.session ||= "mc-behind"; return t.focus.session });
   const beside = await act("b2", "split", behind);

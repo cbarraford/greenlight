@@ -470,35 +470,40 @@ log = []
 
 def pane(*a):
     r = subprocess.run([sys.executable, PANE, *a], capture_output=True, text=True)  # the env chat.py gave Chief, nothing added
-    log.append([list(a), r.returncode, r.stdout[-3000:], r.stderr[-600:]])
+    log.append([list(a), r.returncode, r.stdout, r.stderr[-600:]])
     pathlib.Path(OUT + ".tmp").write_text(json.dumps(log))  # how far it got
     return r.returncode, r.stdout
 
 def tabs():
     return [t for w in json.loads(pane("app", "ls")[1])["windows"] for t in w["tabs"]]
 
-try:
-    before = {t["tab"] for t in tabs()}
-    pane("app", "new", @WS@)
-    for _ in range(40):  # its session has a name once the shell is attached
-        new = [t for t in tabs() if t["tab"] not in before]
-        if new and new[0]["panes"][0].get("session"):
+def read(ses, seen):  # the terminal's text once `seen` is in it (or after 10 s)
+    for _ in range(40):
+        rc, text = pane("on", @HOST@, "capture", ses, "--unwrap")
+        if rc == 0 and seen in text:
             break
         time.sleep(0.25)
-    tab, ses = new[0]["tab"], new[0]["panes"][0]["session"]
+
+try:
+    first = tabs()[0]["tab"]
+    new = json.loads(pane("app", "new", @WS@)[1])["now"]
+    tab, ses = new["tab"], new["panes"][0]["session"]
     pane("app", "rename", tab, "audit tab")
-    pane("app", "show", sorted(before)[0])
+    pane("app", "show", first)
     pane("app", "open", ses)
     pane("app", "split", ses, "--down")
     pane("app", "show", "0:99999")
     pane("app", "open", "no-such-place")
+    read(ses, "")  # the page names a session before tmux has it
+    pane("on", @HOST@, "send", ses, "--text", "echo up$((3+4))", "--enter")
+    read(ses, "up7")  # its shell takes commands now: a prompt can show long before that
     pane("on", @HOST@, "send", ses, "--text", "echo one$((1+1));")
+    read(ses, "$((1+1));")
+    time.sleep(1)  # a ready shell that got an Enter has run it by then
+    pane("on", @HOST@, "capture", ses, "--unwrap")
     pane("on", @HOST@, "key", ses, "Enter")
+    read(ses, "one2")
     pane("on", "nowhere", "ls")
-    for _ in range(40):
-        if "one2" in pane("on", @HOST@, "capture", ses)[1]:
-            break
-        time.sleep(0.25)
     pane("app", "ls")
     pane("app", "close", tab)
     pane("app", "ls")
@@ -520,10 +525,10 @@ def verify_chief_acts(ui1: uitest.UITestSession, ws: str = "fix-auth", host: str
     for f in (out, part):
         f.unlink(missing_ok=True)
     assert ui1.action("sendChat", text="uitest-chief-acts: try the Basement")["ok"]
-    moved = time.time()
-    while not out.exists() and time.time() - moved < 60:  # since its last command: a loaded Mac is slow, not stuck
+    began = moved = time.time()
+    while not out.exists() and time.time() - moved < 60 and time.time() - began < 600:  # 60 s since its last command: a loaded Mac is slow, not stuck
         time.sleep(0.2)
-        if part.exists():
+        with contextlib.suppress(FileNotFoundError):  # not there yet, or just renamed to `out`
             moved = max(moved, part.stat().st_mtime)
     assert out.exists(), f"Chief's commands stopped: {part.read_text()[-3000:] if part.exists() else ui1.state().get('lastChatText')!r}"
     log = json.loads(out.read_text())
@@ -534,19 +539,27 @@ def verify_chief_acts(ui1: uitest.UITestSession, ws: str = "fix-auth", host: str
         return next((rc, o, e) for args, rc, o, e in log if args[:len(a)] == list(a))
 
     assert log[-1][0] == ["app", "ls"], shown
+    assert all(of("app", op)[0] == 0 for op in ("new", "rename", "show", "open", "split", "close")), shown
     now = json.loads(of("app", "new")[1])["now"]
-    assert of("app", "new")[0] == 0 and now["ws"].endswith("/" + ws) and now["host"] == host, shown
+    assert now["ws"].endswith("/" + ws) and now["host"] == host, shown
+    assert now["tab"] not in [t["tab"] for w in json.loads(log[0][2])["windows"] for t in w["tabs"]], shown
     assert json.loads(of("app", "rename")[1])["now"]["name"] == "audit tab", shown
-    assert of("app", "show")[0] == 0 and json.loads(of("app", "open")[1])["now"]["tab"] == now["tab"], shown
-    assert len(json.loads(of("app", "split")[1])["now"]["panes"]) == 2, shown
+    asked = next(a[2] for a, *_ in log if a[:2] == ["app", "show"])
+    assert json.loads(of("app", "show")[1])["now"]["tab"] == asked != now["tab"], shown
+    assert json.loads(of("app", "open")[1])["now"]["tab"] == now["tab"], shown
+    both = json.loads(of("app", "split")[1])["now"]
+    assert both["tab"] == now["tab"] and len(both["panes"]) == 2, shown
     assert of("app", "show", "0:99999")[0] == 1 and "no tab has that id" in of("app", "show", "0:99999")[2], shown
-    assert of("app", "open", "no-such-place")[0] == 1, shown
+    assert of("app", "open", "no-such-place")[0] == 1 and "within 8 s" in of("app", "open", "no-such-place")[2], shown
     assert of("on", "nowhere")[0] == 1 and "no such host" in of("on", "nowhere")[2], shown
-    typed = [o for a, _, o, _ in log if a[:3] == ["on", host, "capture"]][-1]
-    assert "one2" in typed and "$((1+1));" in typed, shown  # typed whole, its `;` too, and run
+    assert all(rc == 0 for a, rc, _, _ in log if a[:3] in (["on", host, "send"], ["on", host, "key"])), shown
+    entered = next(i for i, (a, *_) in enumerate(log) if a[:3] == ["on", host, "key"])
+    waiting, ran = ([o for a, _, o, _ in half if a[:3] == ["on", host, "capture"]][-1] for half in (log[:entered], log[entered:]))
+    assert "up7" in waiting and "$((1+1));" in waiting and "one2" not in waiting, waiting  # typed whole, its `;` too, and left for the user to check
+    assert "$((1+1));" in ran and "one2" in ran, ran  # and run by the Enter
     last = [json.loads(o) for a, _, o, _ in log if a == ["app", "ls"]][-2:]
     ids = [[t["tab"] for w in ls["windows"] for t in w["tabs"]] for ls in last]
-    assert now["tab"] in ids[0] and now["tab"] not in ids[1] and of("app", "close")[0] == 0, shown
+    assert now["tab"] in ids[0] and now["tab"] not in ids[1], shown
     wait_state(ui1, lambda s: s["lastChatText"] == "Did it." and not s["coreBusy"], "Chief's reply ends")
     assert ui1.action("floor", to="center")["ok"]  # the steps after this one start upstairs, as before
     print("ok  Chief listed, opened, named, split, typed in and closed Basement terminals, and was told what failed")
