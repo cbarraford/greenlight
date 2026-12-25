@@ -5796,6 +5796,7 @@ def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdi
     monkeypatch.setattr(chat, "DIR", str(tmp_path))
     monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setattr(chat, "TURN", {})  # an earlier test's login would save `session` where this turn doesn't look
     with _warm_mode(tmp_path, monkeypatch, warm):
         if session:
             chat.session(engine, session)
@@ -5889,7 +5890,7 @@ def test_agy_cut_off_after_finished_tool_never_runs_twice(tmp_path, monkeypatch,
     events, runs = cli_turn(tmp_path, monkeypatch, "agy", script, session=session, warm=warm)
     assert runs == 1 and marker.read_text().splitlines() == ["ran"], (runs, events)
     assert sum(1 for e in events if e.get("e") == "step_done") == 1, events
-    assert not events[-1]["ok"], events
+    assert not events[-1]["ok"] and events[-1]["text"] == "exit -9", events
     assert not any(e.get("text", "").startswith("Session lost") for e in events), events
     if session:
         assert chat.session("agy") == session
@@ -5905,6 +5906,7 @@ def test_agy_cut_off_after_finished_tool_never_runs_twice(tmp_path, monkeypatch,
     ("claude", False, "mine", False, "x" * 200_000, "", chat.INPUT_CLOSED_ERR),
     ("claude", False, "mine", True, "hi", "print('DeprecationWarning', file=sys.stderr)\nprint('Please update Claude Code to continue')\n",
      "DeprecationWarning Please update Claude Code to continue"),
+    ("claude", False, "mine", True, "hi", "print('Please update Claude Code to continue', file=sys.stderr)\n", "Please update Claude Code to continue"),
     ("claude", False, "mine", True, "hi", "print(json.dumps('Please update Claude Code to continue'))\n", '"Please update Claude Code to continue"'),
 ])
 def test_a_cli_that_only_prints_words_fails_with_them(tmp_path, monkeypatch, engine, warm, session, read_stdin, message, body, expect):
