@@ -383,16 +383,25 @@ def _print_status(camps):
                   + (f"  after {', '.join(m['depends_on'])}" if m["depends_on"] else "") + (f"\n    holding: {m['hold']}" if m["hold"] else ""))
 
 
+def _here(path):
+    """A path as typed in a shell, whole: a scan row's path never matches a relative one, so its merges wouldn't wait."""
+    return os.path.abspath(norm(path))
+
+
 def _run(args):
     if args.cmd == "create":
         update(lambda d: create(d, args.id, args.title))
         print(f"created {args.id}")
     elif args.cmd == "add":
-        update(lambda d: add(d, args.id, args.path, args.depends_on))
-        print(f"added {norm(args.path)} to {args.id}")
+        path = _here(args.path)
+        update(lambda d: add(d, args.id, path, map(_here, args.depends_on)))
+        print(f"added {path} to {args.id}")
+        if not os.path.isdir(path):
+            print(f"campaigns.py: there is no folder {path}: check the path, or the merge order won't apply to it", file=sys.stderr)
     elif args.cmd == "remove":
-        update(lambda d: remove(d, args.id, args.path))
-        print(f"removed {norm(args.path) if args.path else args.id}")
+        path = _here(args.path) if args.path else None
+        update(lambda d: remove(d, args.id, path))
+        print(f"removed {path or args.id}")
     elif args.cmd == "list":
         camps = status(load(), _last_rows())
         if args.json:
