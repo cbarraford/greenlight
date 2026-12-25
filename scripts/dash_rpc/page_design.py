@@ -138,6 +138,7 @@ def git_facts(path: str) -> dict[str, Any]:
             ["git", "-C", path, "-c", "core.quotepath=false", "log", "-15", "--format=@%h\t%cI\t%s", "--numstat"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=10,
         ).stdout
     except (OSError, subprocess.TimeoutExpired):
