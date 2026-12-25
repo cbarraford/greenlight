@@ -92,7 +92,9 @@ def test_local_board(repo):
     assert (repo / "output").read_text() == "keep me"
     cli(repo, "workbench", "promote", ok=False)
     git(repo, "remote", "add", "origin", "https://github.com/example/sample.git")
-    assert board()["owner"] == "local"
+    now = board()
+    assert now["owner"] == "local" and now["action"].endswith("on GitHub now: `greenlight.py workbench promote` tracks its PR"), now["action"]
+    assert "remote" not in json.loads(cli(repo, "workbench", "status"))
     assert json.loads(cli(repo, "workbench", "promote"))["state"] == "forge"
     cli(repo, "workbench", "pause", ok=False)
     assert json.loads(cli(repo, "workbench", "status"))["state"] == "forge"
