@@ -91,11 +91,6 @@ private struct AwayHours: View {
             if store.awayUnsaved { Note(words: "No host could be reached, so this isn't saved. Greenlight tries again for as long as it's open.") }
         }
         .card()
-        .onDisappear {  // left before the pause below was over
-            guard hours != base else { return }
-            let new = hours
-            Task { await store.setAway(new) }
-        }
         .onChange(of: store.away) { _, now in
             guard let now, hours == base, !saving else { return }  // an edit made here is still to be sent, or on its way
             (hours, base) = (now, now)

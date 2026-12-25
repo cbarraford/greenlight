@@ -185,6 +185,18 @@ import XCTest
         XCTAssertEqual(try host.answers, ["Only the lint job, phone"])
     }
 
+    func testTheHostMenuTakesATapWhileTheAppRefreshes() throws {
+        launch(poll: 0)  // without a pause: an open menu that's redrawn each time can't be tapped
+        try pair()
+        try pair(host2)
+        app.tabBars.buttons["Chief"].tap()
+        for (from, to) in [("studio", "mini"), ("mini", "studio")] {
+            app.buttons["Host: \(from)"].tap()
+            app.buttons[to].tap()
+            see(app.buttons["Host: \(to)"])
+        }
+    }
+
     func testWhatYouWriteStaysWithItsHost() throws {
         try chief()
         try pair(host2)

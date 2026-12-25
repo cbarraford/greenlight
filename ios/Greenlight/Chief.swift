@@ -35,6 +35,27 @@ struct Chief: View {
     }
 }
 
+/// Which host's Chief this is. Its own view, equal until the hosts change: a refresh that redraws an open menu can lose the tap on it.
+private struct HostMenu: View, Equatable {
+    let host: Host, hosts: [Host]
+    @Binding var chosen: String
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.host == b.host && a.hosts == b.hosts }
+
+    var body: some View {
+        Menu {
+            Picker("Host", selection: $chosen) { ForEach(hosts) { Text($0.name).tag($0.id.absoluteString) } }
+        } label: {
+            HStack(spacing: DS.Space.s4) {
+                Text("On \(host.name)").type(DS.TypeRole.titleSm, 400)
+                Icon("chevron-down", 12)
+            }
+            .foregroundStyle(Color.muted).frame(minHeight: 44).contentShape(.rect)
+        }
+        .accessibilityLabel("Host: \(host.name)")
+    }
+}
+
 /// The conversation on one host.
 private struct Talk: View {
     @Environment(Store.self) private var store
@@ -143,18 +164,7 @@ private struct Talk: View {
                 HStack(spacing: DS.Space.s8) { name; Spacer(minLength: 0); actions }
                 VStack(alignment: .leading, spacing: DS.Space.s8) { name; actions }
             }
-            if store.hosts.count > 1 {
-                Menu {
-                    Picker("Host", selection: $chosen) { ForEach(store.hosts) { Text($0.host.name).tag($0.id.absoluteString) } }
-                } label: {
-                    HStack(spacing: DS.Space.s4) {
-                        Text("On \(host.host.name)").type(DS.TypeRole.titleSm, 400)
-                        Icon("chevron-down", 12)
-                    }
-                    .foregroundStyle(Color.muted).frame(minHeight: 44).contentShape(.rect)
-                }
-                .accessibilityLabel("Host: \(host.host.name)")
-            }
+            if store.hosts.count > 1 { HostMenu(host: host.host, hosts: store.hosts.map(\.host), chosen: $chosen).equatable() }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s8)
