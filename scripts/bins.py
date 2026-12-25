@@ -102,8 +102,11 @@ def _lookup(name):
 
 
 def ensure_path(environ=None):
-    """Append DIRS that exist and are missing to PATH (in os.environ, or the dict given); returns the new PATH."""
+    """Append DIRS that exist and are missing to PATH (in os.environ, or the dict given); returns the new PATH.
+    Also drops the variables that make `gh` colour the JSON we read."""
     environ = os.environ if environ is None else environ
+    for name in ("CLICOLOR_FORCE", "GH_FORCE_TTY"):
+        environ.pop(name, None)
     cur = [p for p in (environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin").split(os.pathsep) if p]
     seen = {p.rstrip(os.sep) or os.sep for p in cur}
     extra = [d for d in dict.fromkeys(_dirs()) if (d.rstrip(os.sep) or os.sep) not in seen and os.path.isdir(d)]
