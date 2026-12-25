@@ -18,6 +18,14 @@ class _WtMissing(RuntimeError):
     """Raised when bare `wt` is not installed on the system (eligible for git-worktree fallback)."""
 
 
+class _Failed(RuntimeError):
+    """wt or git exited non-zero. `said`: all it printed, where the message keeps 300 characters."""
+
+    def __init__(self, label, p):
+        self.said = (p.stderr or p.stdout).strip()
+        super().__init__(f"{label}: {self.said[:300]}")
+
+
 def _git_wt_dest(repo, branch):
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") or "worktree"
     base = Path(os.environ.get("GREENLIGHT_WORKTREES") or Path.home() / ".worktrees").expanduser().resolve()
@@ -35,7 +43,7 @@ def _git_worktree(repo, *args, timeout=120):
     except OSError as e:
         raise RuntimeError(f"git worktree: {e}") from e
     if p.returncode:
-        raise RuntimeError(f"git worktree: {(p.stderr or p.stdout).strip()[:300]}")
+        raise _Failed("git worktree", p)
     return p.stdout
 
 
@@ -95,7 +103,7 @@ def run(repo, *args, timeout=120):
         if "unexpected argument" in said:  # --no-hooks and switch's --format came with 0.35
             raise RuntimeError(f"{label}: Greenlight needs Worktrunk 0.35 or newer, and {binary} doesn't know an option it uses. "
                                f"Update it (brew upgrade worktrunk, or https://worktrunk.dev). It said: {said.splitlines()[0][:120]}")
-        raise RuntimeError(f"{label}: {said[:300]}")
+        raise _Failed(label, p)
     return p.stdout
 
 
@@ -168,6 +176,13 @@ def made_despite_hook(repo, branch):
     except (StopIteration, OSError, RuntimeError, subprocess.SubprocessError):
         return None
     return path if os.access(os.path.join(path, hook), os.X_OK) and not any(x.split(" ")[0] == "locked" for x in row) else None
+
+
+def hook_said(e):
+    """What the hook printed, from a create that made_despite_hook says only it failed: "" when it was silent or never ended.
+    git's own lines come first ("HEAD is now at" only through wt), and wt's "↳ Failed command" last."""
+    said = getattr(e, "said", "").split("HEAD is now at", 1)[-1].split("\n↳", 1)[0]
+    return " ".join(ln.strip() for ln in said.splitlines()[1:] if ln.strip())[:200]
 
 
 def attach(repo, branch):

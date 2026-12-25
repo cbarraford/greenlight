@@ -2334,12 +2334,14 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     except Exception as e:
         path = worktrunk.made_despite_hook(main, name)
         if not path:
-            if not pre and "already exists" not in str(e):  # git made the branch, then lost the checkout: free its name
-                ade_common.git(main, "branch", "-D", name)  # refused while any worktree is on it
+            # git made the branch, then lost the checkout: free its name. Not someone else's branch, made meanwhile, and
+            # not one flagged untrusted (adopt.py restores some): -D drops the flag too. Refused while a worktree is on it
+            if not re.search(r"\bbranch (named )?\S+ already exists", str(e), re.I) and not harness.is_untrusted_create(main, "", base=name):
+                ade_common.git(main, "branch", "-D", name)
             if pre:
                 harness.unflag_missing_branch(main, name)
             raise
-        hook_said = " ".join(ln.strip() for ln in str(e).split("HEAD is now at")[-1].splitlines()[1:] if ln.strip()).split(" ↳")[0][:200]
+        hook_said = worktrunk.hook_said(e)
     remember(main)
     if harness.is_untrusted_create(main, path, name=name, base=base, comment=comment):
         try:

@@ -442,8 +442,10 @@ def test_a_failing_post_checkout_hook_keeps_the_new_workspace(home, repo, monkey
     hook.parent.mkdir(exist_ok=True)
     hook.write_text("#!/bin/sh\necho git-lfs is not here >&2\nexit 2\n")
     hook.chmod(0o755)
-    out = ade_basement.create(str(repo), "feat-h", None, "Ship H")
+    with mock.patch.object(ade_basement, "launch", return_value={"terminal": {"handle": "%9"}}) as la:
+        out = ade_basement.create(str(repo), "feat-h", None, "Ship H", "codex", "go")
     path = out["worktree"]["path"]
+    la.assert_called_once_with(path, "codex", "go")  # its agent starts
     assert os.path.isdir(path) and ade_basement.ade_common.goals()[path] == "Ship H"
     assert out["warn"] == "The workspace was made, but the repo's post-checkout git hook failed: git-lfs is not here"
 
@@ -461,6 +463,60 @@ def test_a_failing_post_checkout_hook_keeps_the_new_workspace(home, repo, monkey
     assert ade_basement.ade_common.git(str(repo), "branch", "--list", "feat-s") == ""  # so the same name works once it's fixed
     subprocess.run(["git", "-C", str(repo), "config", "filter.big.smudge", "cat"], check=True)
     assert os.path.isfile(ade_basement.create(str(repo), "feat-s")["worktree"]["path"] + "/a.bin")
+
+    busy = home / "wt" / repo.name / "feat-b"  # a folder in the way: git makes the branch first, then refuses
+    busy.mkdir()
+    (busy / "f").write_text("")
+    with pytest.raises(RuntimeError, match="already exists"):
+        ade_basement.create(str(repo), "feat-b")
+    assert ade_basement.ade_common.git(str(repo), "branch", "--list", "feat-b") == ""
+
+
+def test_a_failed_create_keeps_a_branch_that_isnt_its_own_or_is_flagged(home, repo, monkeypatch):
+    """Freeing the name must not delete a branch someone made meanwhile, nor drop an untrusted flag (adopt.py restores that branch)."""
+    def branch(name):
+        return ade_basement.ade_common.git(str(repo), "branch", "--list", name).strip()
+
+    def fails(said):
+        def run(main, name, base=None):
+            git("branch", name, cwd=repo)
+            raise RuntimeError(said.format(name))
+        monkeypatch.setattr(worktrunk, "create", run)
+
+    for i, said in enumerate(("wt switch: ✗ Branch {} already exists", "git worktree: fatal: a branch named '{}' already exists")):
+        fails(said)
+        with pytest.raises(RuntimeError, match="already exists"):
+            ade_basement.create(str(repo), f"theirs-{i}")
+        assert branch(f"theirs-{i}")
+    fails("wt switch: error: smudge filter lfs failed")
+    git("config", "branch.fork.greenlightUntrusted", "true", cwd=repo)
+    for name in ("fork", "own"):
+        with pytest.raises(RuntimeError, match="smudge"):
+            ade_basement.create(str(repo), name)
+    assert branch("fork") and not branch("own")
+    assert ade_basement.ade_common.git(str(repo), "config", "branch.fork.greenlightUntrusted") == "true"
+
+
+def test_a_failing_hook_is_quoted_from_worktrunks_error(home, repo, monkeypatch):
+    """Worktrunk 0.83 repeats all git printed, indented, between its own lines: only the hook's are quoted, also past 300 characters."""
+    wt = home / "wt-0.83"
+    wt.write_text('#!/bin/sh\n[ "$3" = switch ] || exit 9\nb=$8; d="$2.$8"\n'
+                  'said=$(git -C "$2" worktree add -b "$b" -- "$d" 2>&1) && exit 9\n'
+                  'printf "✗ Failed to create worktree for %s from base main\\n" "$b" >&2\n'
+                  'printf "%s\\n" "$said" | sed "s/^/  /" >&2\n'
+                  'printf "↳ Failed command, exit code 2:\\n  git worktree add -b %s\\n" "$b" >&2\nexit 1\n')
+    wt.chmod(0o755)
+    monkeypatch.setenv("WORKTRUNK_BIN", str(wt))
+    git("-c", "user.name=t", "-c", "user.email=t", "commit", "-q", "--allow-empty", "-m", "A subject " + "s" * 90, cwd=repo)
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho HEAD is now at the hook\necho git-lfs is not here >&2\nexit 2\n")
+    hook.chmod(0o755)
+    out = ade_basement.create(str(repo), "issue-1234-" + "n" * 60)
+    assert os.path.isdir(out["worktree"]["path"])
+    assert out["warn"].endswith("post-checkout git hook failed: HEAD is now at the hook git-lfs is not here")
+    hook.write_text("#!/bin/sh\nexit 2\n")
+    assert ade_basement.create(str(repo), "quiet")["warn"].endswith("post-checkout git hook failed")
 
 
 def test_dash_writes_goals_and_creates_natively(home, repo, monkeypatch):
