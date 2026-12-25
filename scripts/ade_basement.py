@@ -35,7 +35,7 @@ import ade_common
 import bins
 import diag
 import worktrunk
-from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
+from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, codex_setup, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
 
 from _gl import paths as _paths
 from _gl import repo_config as _repo_config
@@ -1210,7 +1210,13 @@ def show(worktree_id):
 
 def read(handle, limit, *, join=False):
     flags = ["-J"] if join else []  # Preserve soft-wrapped words for display, keep physical rows for prompt detection.
-    lines = tmux("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}").splitlines()
+    capture = ("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}")
+    lines = tmux(*capture).splitlines()
+    if not join and any(plain(x).strip().startswith("Welcome to Codex,") for x in lines):
+        # one tmux sequence: nothing is typed or resized between the rows and the height
+        *lines, height = tmux(*capture, ";", "display-message", "-p", "-t", handle, "#{pane_height}").splitlines()
+        if codex_setup(shown := lines[-int(height):]):  # its menu has the whole screen: what's above is from before Codex started
+            lines = shown
     return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines], capture=lines)}}
 
 
