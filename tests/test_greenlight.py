@@ -290,13 +290,15 @@ assert gl_with(bad("HTTP 401 Unauthorized")) == ("RuntimeError", 1)
 # precheck keeps last.json only when no run follows (an actionable run's report diffs against the old one)
 import adopt
 import cleanup
+import session_reaper
 def precheck(owner, adoptions=0, deletable=0, scan=None):
     (greenlight.STATE / "last.json").write_text("old")
     res = {"rows": [row("ws-a", owner)]}
     with mock.patch.object(greenlight, "scan", **({"side_effect": scan} if scan else {"return_value": res})), \
             mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "precheck"]), \
             mock.patch.object(adopt, "plan", return_value={"create": [{}] * adoptions}), \
-            mock.patch.object(cleanup, "scan", return_value=[{"verdict": "candidate"}] * deletable + [{"verdict": "keep"}]):
+            mock.patch.object(cleanup, "scan", return_value=[{"verdict": "candidate"}] * deletable + [{"verdict": "keep"}]), \
+            mock.patch.object(session_reaper, "count_if_enabled", return_value=0):  # not this computer's own idle sessions
         try:
             greenlight.main()
         except SystemExit as e:
