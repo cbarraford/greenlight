@@ -3108,7 +3108,7 @@ function topBar(fsAll){
   bar.style.display = !ui.page && !shows("hex") ? "none" : "";
   if (ui.page) {
     const page = ui.page;
-    const had = bar._mode === "page" && bar._page === page && bar.contains(document.activeElement) && document.activeElement.id;
+    const had = bar._mode === "page" && samePage(bar._page, page) && bar.contains(document.activeElement) && document.activeElement.id;
     bar._mode = "page"; bar._page = page; bar._board = null;
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
@@ -3122,7 +3122,8 @@ function topBar(fsAll){
     }
     if (p) bar.append(h("button", {class:"btn", id:"pb-basement", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
     if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", id:"pb-open", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
-    refocusIn(bar, had, () => ui.page === page,
+    const screen = document.getElementById("main")._screen;
+    refocusIn(bar, had, () => document.getElementById("main")._screen === screen && samePage(ui.page, page),
       () => document.getElementById("pb-basement") || document.getElementById("pb-open") || document.getElementById("pb-back"));  // as renderMain keeps #main's
     return;
   }
@@ -3749,7 +3750,7 @@ function footer(sc){
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + (k === "needs" ? needYou(fn[k]) : stateWord(k))), h("span", {class:"sh"}, " " + (k === "needs" ? needYou(fn[k]) : FOOT_SHORT[k] || stateWord(k))))));
   if (um) kids.push(um);
   const onBug = document.activeElement === bugBtn() && !!bugBtn();
-  const fScreen = sc ? sc.screen : document.getElementById("main")?._screen;
+  const fScreen = document.getElementById("main")?._screen;
   const footFid = !fid && !onBug && (!sc || sc.same) && f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
   if (um) umRestoreFocus(f, fid);
@@ -4432,7 +4433,16 @@ function fsDial(){
 }
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
-const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
+const toView = v => {
+  const main = document.getElementById("main"), had = v !== "loft" && (main.contains(document.activeElement) || document.activeElement.id === "fsbox");
+  ui.page = null; ui.view = v; localSet("view", v); render();
+  // the control that switched the view went with the old one (WebKit leaves the focus on a hidden button): the keys go to the view's own segment, or its first control
+  const screen = main._screen;
+  const ae = document.activeElement;
+  if (had && (ae === document.body || ae.hidden) && !ringLater && !focusLater) keysHere(() => {
+    if (main._screen === screen && !focusBlocked()) (document.querySelector("#bar .seg [aria-pressed='true']") || main.querySelector("button:not(:disabled), a[href]"))?.focus({preventScroll: true});
+  });
+};
 function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
   const sent = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
   for (const [i, n] of names.entries()) {
@@ -5486,7 +5496,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const list = rows.flatMap((r, i) => { const g = grp(r), [nowT, nowC] = fsNowText(r.p, r.sp, now, r.wait), [gl, gc, gn] = fsGlyph(r.p);
     return [i && grp(rows[i - 1]) === g ? null : h("h4", {class: "fsfh"}, heads[g]),
       h("div", {class: "fsfl", "data-fs": r.p.name, onclick: e => e.target.closest("button") || fsSelect(fsId(r.p))},
-        h("button", {type: "button", class: "fsfn", id: "fsfn-" + cssId(fsId(r.p)), title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(fsId(r.p))}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
+        h("button", {type: "button", class: "fsfn", id: "fsfn-" + cssId(fsTwin(r.p)), title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(fsId(r.p))}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
           h("small", {}, [r.p.mr?.ref, fsStepNow(r.p)].filter(Boolean).join(" · ")))),
         fsTrack(r.p.name, lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
   const seenOff = new Set();
@@ -5507,7 +5517,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     offs.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, offs.slice(0, 6).map(({o, r}) => h("div", {class: "fsoff fsfc", id: "fsoff-" + pin.get(o), role: "listitem",
       onclick: e => e.target.closest("button") || fsSelect(fsId(r.p), {off: o})},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, `${r.p.name} · ${o.ev}`)),
-      h("button", {type: "button", id: uniqId(seenOff, "fsoff-go-" + h32(fsId(r.p) + "\0" + fsOffKey(o))), class: "btn sm sec", onclick: () => fsSelect(fsId(r.p), {off: o})}, "Open its lanes"))),
+      h("button", {type: "button", id: uniqId(seenOff, "fsoff-go-" + h32(fsTwin(r.p) + "\0" + fsOffKey(o))), class: "btn sm sec", onclick: () => fsSelect(fsId(r.p), {off: o})}, "Open its lanes"))),
       offs.length > 6 ? h("p", {class: "fsnoff"}, h("button", {type: "button", id: "fsf-more-off", class: "fsflink", onclick: () => fsSelect(fsId(offs[6].r.p), {off: offs[6].o})}, `+${offs.length - 6} more`), " · open a workspace to see all of its own") : null) : h("p", {class: "fsnoff"}, "Nothing off in this window"),
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
       h("span", {}, h("i", {class: "off"}), "Off from usual"), h("span", {}, "Pick a row to open its own lanes"))];
@@ -5540,7 +5550,7 @@ function fsPanelSig(all){
   const p = ui.fsSel && fsFind(ui.fsSel, all);
   if (!p) {
     return JSON.stringify(["fleet", min, !!ui.fsLogOpen, ui.fsFWin || "", searching(), !!ui.answering, ui.snap?.max_concurrent_agents ?? null,
-      all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0,
+      all.map(x => [fsTwin(x), x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0,
         x.agent?.state || "", x.agent?.type || "", x.agent?.since || 0, x.agent?.run_since || 0, x.agent?.idle_h ?? null,
         x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "",
         arr(x.steps), arr(x.activity)])]);
@@ -5954,7 +5964,7 @@ function openThumbZoom(src, alt){
   const prev = document.activeElement, prevId = prev && prev.id, prevPage = ui.page;
   const close = () => { ov.remove(); document.removeEventListener("keydown", onKey, true); if (closeThumbZoom === close) closeThumbZoom = null;
     const cand = prev && prev.isConnected ? prev : prevId && ui.page === prevPage ? document.getElementById(prevId) : null;
-    const dst = cand && (cand === prev || cand._thumbSrc === src) ? cand : null;
+    const dst = cand && (cand === prev || cand._focusKey === prev._focusKey) ? cand : null;
     if (dst && !dst.disabled) dst.focus({preventScroll: true}) };
   const onKey = e => { if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); close() } };
   const ov = h("div", {class: "vzoom", role: "dialog", tabindex: "-1", "aria-label": alt || "Screenshot preview", onclick: close},
@@ -5973,7 +5983,7 @@ function verifyThumbsEl(v){
       const tk = `${t.label || ""}\0${t.data_uri}`;
       return Object.assign(h("button", {type: "button", id: uniqId(seen, "wp-vthumb-" + h32(tk)), class: "vthumb", title: t.label || "Screenshot", onclick: e => { e.stopPropagation(); openThumbZoom(t.data_uri, t.label) }},
         h("img", {src: t.data_uri, alt: t.label || "Screenshot"}),
-        h("span", {}, t.label || "screen")), {_thumbSrc: t.data_uri, _focusKey: tk});
+        h("span", {}, t.label || "screen")), {_focusKey: tk});
     }));
 }
 // the verify step's receipt: its verdict (green pass, red fail, amber the rest), counts, its one line, and its evidence
@@ -6481,7 +6491,7 @@ function batchBox(p, st, qs, onPage){
 function batchQuestion(st, qs, i, busy){
   const b = bState(st), q = qs[i], os = qOpts(q), mine = arr(b.picks[i]), multi = !!q.multiSelect;
   return h("div", {class: "abq", role: "tabpanel"},
-    h("p", {class: "aq", id: "aq"}, String(q.question)),
+    h("p", {class: "aq", id: "aq", tabindex:"-1"}, String(q.question)),
     h("span", {class: "ahint", id: "ahint"}, multi ? "Pick any that apply" : i < qs.length - 1 ? "Pick one, and the next question opens" : "Pick one, then send"),
     h("div", {class: "aopts pick", role: "group", "aria-describedby": "ahint"}, os.map((o, j) => { const on = mine.includes(j);
       return h("button", {type: "button", id: `aopt-${i}-${j}`, class: on ? "on" : null, "aria-pressed": String(on), disabled: busy, onclick: () => bPick(st, qs, i, j)},
@@ -6497,7 +6507,7 @@ function batchQuestion(st, qs, i, busy){
 function batchReview(st, qs, busy){
   const b = bState(st);
   return h("div", {class: "abq", role: "tabpanel"},
-    h("p", {class: "aq", id: "aq"}, "Check your answers"),
+    h("p", {class: "aq", id: "aq", tabindex:"-1"}, "Check your answers"),
     h("div", {class: "arev"}, qs.map((q, i) => { const os = qOpts(q), ok = bDone(b, i);
       const val = [...arr(b.picks[i]).filter(j => os[j]).map(j => os[j].label.replace(REC, "")), ...(bOther(b, i) ? [bOther(b, i)] : [])].join(", ");
       return h("div", {class: "arow"}, h("span", {class: "ah"}, qHead(q, i)),
@@ -6553,7 +6563,7 @@ function answerBox(p, onPage){
     h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),
       agentAv(a.type, 12, "av sm"),
       h("small", {style:"flex-grow:1"}, `${ag.name} is waiting on a trust prompt`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
-    h("p", {class:"aq", id:"aq"}, q || "Trust prompt"),
+    h("p", {class:"aq", id:"aq", tabindex:"-1"}, q || "Trust prompt"),
     h("div", {class:"ast"}, "Confirm or decline this trust prompt in the workspace terminal."),
     !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); if (fsOn(p)) toBasement(p.name); else openPuck(p) }},
       fsOn(p) ? "Jump to answer it" : "Open workspace")) : null,  // Full send never leaves its view for a page: the terminal is where a trust prompt is answered  // the sheet and Full send's log (its row holds the view's primary), never its own page
@@ -6576,7 +6586,7 @@ function answerBox(p, onPage){
         disabled: st.sending, onclick: () => endChat(st)}, "End chat") : null,
       folds ? h("button", {type:"button", id:"afull", class:"afull", "aria-expanded": String(!!ui.afull), "aria-controls":"aq", onclick: () => { ui.afull = !ui.afull; render() }}, icon(ui.afull ? "chevron-down" : "chevron-right", 12), ui.afull ? "Less" : "Full message") : null),
     chatThread(st, more),
-    folds && ui.afull ? h("p", {class:"aq afq", id:"aq"}, whole) : h("p", {class:"aq", id:"aq"}, (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
+    h("p", {class: folds && ui.afull ? "aq afq" : "aq", id:"aq", tabindex:"-1"}, folds && ui.afull ? whole : (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
     !st.loading && opts.length ? h("span", {class:"ahint", id:"ahint"}, menu ? "Choosing an option sends it" : "Suggested replies · choosing one sends it") : null,
     st.loading ? h("div", {class:"askel" + (menu || !rs.kind ? " rows" : ""), "aria-label":"Reading the agent's options", role:"status"}, h("i"), h("i"), h("i"))  // the question shows already; its rows hold their place
       : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : " chips"), role:"group", "aria-describedby":"ahint"}, opts.map((o, i) => { const mine = (st.sending || sent) && st.sentText === val(o), ok = `${askSig}\0${val(o)}\0${o.label}`;
@@ -6625,7 +6635,7 @@ function pingBox(q, name){
       Object.assign(h("button", {type:"button", id:"ap-dis-" + pk, class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
         onclick: () => { st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close")), {_focusKey: pSig + "\0dis"})),  // the sheet has its own ✕, which only closes it
     err ? h("div", {class:"ast err", role:"alert"}, ansSay(err), " ", h("button", {type:"button", id:"aretry", class:"btn sm", disabled: st.sending, onclick: () => go(err.text)}, "Retry")) : null,
-    h("p", {class:"aq"}, head), parts.length ? Object.assign(h("div", {id:"ap-why-" + pk, class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(x => askPara(x, safeHttpUrl(x) && !/\s/.test(x) ? uniqId(seenOpt, `ap-lnk-${pk}-${h32(x)}`) : null, `${pSig}\0lnk\0${x}`))), {_focusKey: pSig + "\0why"}) : null,
+    h("p", {class:"aq", id:"ap-q-" + pk, tabindex:"-1"}, head), parts.length ? Object.assign(h("div", {id:"ap-why-" + pk, class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(x => askPara(x, safeHttpUrl(x) && !/\s/.test(x) ? uniqId(seenOpt, `ap-lnk-${pk}-${h32(x)}`) : null, `${pSig}\0lnk\0${x}`))), {_focusKey: pSig + "\0why"}) : null,
     opts.length && rich ? h("div", {class:"aopts menu", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
       Object.assign(h("button", {type:"button", id: optId(o), class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
         h("span", {class:"ot"}, h("span", {class:"lt"}, h("b", {class:"lbl"}, o), best && !i ? h("span", {class:"tag"}, "Recommended") : null), does[o] ? h("span", {class:"det"}, does[o]) : null, best && !i ? h("span", {class:"det"}, h("b", {}, "Why: "), best) : null)), {_focusKey: `${pSig}\0opt\0${o}`})))
@@ -7756,7 +7766,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
   const fs = !none && !busy && ui.snap.pucks.every(fsOn) && fsPucks().length;  // every workspace is Chief's (none mid-action, none filtered out): say where they went
   if (fs) return main.append(h("div", {class:"empty"}, icon("bolt", 20, "ehx"),
     h("h2", {class:"eh"}, "Everything is in full send"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
-    h("button", {type:"button", id:"none-fs", class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
+    h("button", {type:"button", id:"none-fs", class:"btn", onclick: () => toView("fullsend")}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
   const lost = none && ui.snap.scan_error?.why;  // the selected host never sent its board: the Mac's empty one isn't the whole story
@@ -7787,11 +7797,13 @@ function refocusIn(box, id, ok, fallback){
     if (okEl && el !== document.activeElement) el.focus({preventScroll: true});
   });
 }
+const samePage = (a, b) => a === b || !!(a?.key && a.key === b?.key);  // the page on show, opened again, is a new object
 function syncScreen(){
   const main = document.getElementById("main");
   const wasPage = main._page || null, wasView = main._view || null, curPage = ui.page || null, curView = curPage ? null : ui.view;
-  const same = wasPage === curPage && (curPage || wasView === curView);
-  if (!same) { main._screen = (main._screen || 0) + 1; main._page = curPage; main._view = curView }
+  const same = curPage ? samePage(wasPage, curPage) : !wasPage && wasView === curView;
+  if (!same) main._screen = (main._screen || 0) + 1;
+  main._page = curPage; main._view = curView;
   return {main, screen: main._screen, same, wasPage, curPage};
 }
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
@@ -7894,25 +7906,31 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
   if (fid) keysHere(() => {
     if (main._screen !== screen || focusBlocked()) return;
     let fi = document.getElementById(fid);
-    if (fi && (fFocusKey !== undefined || fi._focusKey !== undefined) && fi._focusKey !== fFocusKey) fi = null;
+    if (fi && fi._focusKey !== fFocusKey) fi = null;
     const back = {"wp-mergeno": "wp-merge", "wp-goalno": "wp-goal", "wp-delno": "wp-del"}[fid];
     if (!fi && back) fi = document.getElementById(back);
-    if (!fi && fid === "wp-next") fi = document.getElementById("ci-link") || document.getElementById("wp-goal");
+    if (!fi && fid === "wp-next") fi = document.getElementById("ci-link");
     if (!fi && fid.startsWith("wa-q-")) fi = main.querySelector("ol.act button.quiet") || document.getElementById("wa-" + (ui.actF || "all"));
     if (!fi && fid.startsWith("lc-")) fi = main.querySelector(".lchips button, #lg-state");
     if (!fi && fid === "lm-done") fi = [...main.querySelectorAll("article.lrow")].at(-1) || main.querySelector(".lchips button, #lg-state");
     if (!fi && fid.startsWith("hub-") && drillAct?.dir === "in") fi = document.getElementById("ov-crumb");
     if (!fi && fid === "ov-crumb" && drillAct?.dir === "out") fi = (drillAct.from && document.getElementById("hub-" + cssId(drillAct.from))) || main.querySelector(".hub, .cell, .chip");
-    if (!fi && (fid === "qn-aside" || fid === "qn-parked")) fi = main.querySelector(".lchips button, #lg-state, .cell, .hub, article.lrow, .fsrow");
-    if (!fi && fid === "ag-clear") fi = document.getElementById("ag-fold") || main.querySelector("article.acard .open, .cell, .hub");
-    if (!fi && fid === "none-clear") fi = main.querySelector(".cell, .hub, article.lrow, .lchips button, .fsrow, #none-fs");
+    if (!fi && fid.startsWith("qn-")) fi = main.querySelector(".lchips button, #lg-state, .cell, .hub, article.lrow, .fsrow");
+    if (!fi && fid === "ag-clear") fi = main.querySelector("article.acard .open");
+    if (!fi && fid === "none-clear") fi = main.querySelector(".cell, .hub, article.lrow, .lchips button, #none-fs");
     if (!fi && rowKey) fi = [...main.querySelectorAll("article.lrow")].find(el => el._key === rowKey);
-    if (!fi && cardKey) fi = [...main.querySelectorAll("article.acard")].find(el => el._cardKey === cardKey)?.querySelector(".open") || [...main.querySelectorAll(".cell")].find(el => el._key === cardKey);
+    if (!fi && cardKey) fi = [...main.querySelectorAll("article.acard")].find(el => el._cardKey === cardKey)?.querySelector(".open") || [...main.querySelectorAll(".cell")].find(el => el._key === cardKey) || document.getElementById("sh-" + cssId(cardKey));
     if (!fi && fsName) fi = fsKeysFor(fsName);
     if (!fi && wasLoft && ui.view === "loft" && !ui.page) fi = loftKeys(fid);
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
-    if (fi?.disabled && /^(aopt-|ap-(opt|dis|send)-)/.test(fid)) fi = fi.closest(".needs")?.querySelector("[tabindex='0']") || document.getElementById("wp-goal") || document.getElementById("fs-pret") || document.getElementById("fs-close");
+    // an answer that went or was just sent: its question's text, never an option Enter would send
+    if ((!fi || fi.disabled) && /^(aopt-|arev-|aendchat$|afull$)/.test(fid)) fi = document.getElementById("aq");
+    if ((!fi || fi.disabled) && fid.startsWith("ap-")) fi = main.querySelector("[id^='ap-q-']");
+    if (!fi && fid === "wp-lastmsg") fi = document.getElementById("wp-viewlog");
     if ((!fi || fi.disabled) && (fid.startsWith("wp-dmode-") || fid === "wp-dreload" || fid === "wp-dretry")) fi = main.querySelector(".wtabs [aria-selected='true']");
+    // whatever else a refresh took off a page or Full send: a control there that is always drawn and that a second Enter can safely press
+    if (!fi || fi.disabled) fi = ui.page ? !ui.page.goal && document.getElementById("wp-goal") || main.querySelector(".wtabs [aria-selected='true']")
+      : ui.view === "fullsend" ? document.getElementById("fs-close") || document.getElementById("fs-conf-info") : fi;
     if (fi && !fi.disabled && main.contains(fi) && fi !== document.activeElement) { const quiet = fi.matches?.(NAV); if (quiet) ui.cardBack = true; fi.focus({preventScroll: true}); if (quiet) ui.cardBack = false; try { fi.setSelectionRange(...fsel) } catch {} }
   });
   if (fname && keysAway && navEl(fname, fkey)) { ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back
@@ -8113,7 +8131,7 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
       const th = fresh.querySelector(".athread"); if (th && tTop) th.scrollTop = tTop;
       if (own(inside) && (inside || !focusLater) && !fresh.contains(document.activeElement)) keysHere(() => {
         const el = inside && document.getElementById(inside);
-        const okEl = el && !el.disabled && el.closest(".sheetbg") && (insideKey === undefined && el._focusKey === undefined || el._focusKey === insideKey);
+        const okEl = el && !el.disabled && el.closest(".sheetbg") && el._focusKey === insideKey;
         (okEl ? el : document.getElementById("ahead"))?.focus({preventScroll: true});
       });  // a pick rebuilt it: the keys still reach the sheet (dropped to the body with them away: a refocus already waiting knows better)
       return true;
@@ -8877,7 +8895,7 @@ function renderPark(fromRender){
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
   if (d.hidden) {
     d._parkSig = ""; d.replaceChildren();
-    if (had === "pk-more" && ui.showParked && ui.view !== "loft") refocusIn(document.getElementById("foot"), "parked-btn", () => document.getElementById("main")?._screen === pScreen,
+    if (had === "pk-more" && ui.showParked) refocusIn(document.getElementById("foot"), "parked-btn", () => document.getElementById("main")?._screen === pScreen,
       () => document.getElementById("pb-basement") || document.getElementById("pb-back") || document.getElementById("rescan-btn"));
     return;
   }
@@ -9332,7 +9350,9 @@ function dqLogRound(r){
   const again = r.answeredKeys.size - new Set([...r.answeredKeys].map(k => k.split("\n")[0])).size;  // a drift answered, changed and answered again: two decisions
   post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size + again, r.answeredKeys.size), settled, answered: r.answeredKeys.size, secs});
 }
-function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
+const dqScreen = () => [document.getElementById("main")._screen, ui.fsSel, ui.answering].join("|");  // whose controls are on show: the page or view, Full send's open log, the answer sheet
+const dqAt = () => { const e = document.activeElement; return e.closest("#bar, #foot") && !e.id.startsWith("pb-") ? null : dqScreen() };  // the bell and the footer are no workspace's; any other id may be another's on another screen
+function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backAt: dqAt(), backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
 ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
 ui.dqSlotSettled = {};  // slot -> the settled count its first log carries (0 once logged)
 function dqOpenRound(opts){
@@ -9350,7 +9370,7 @@ function dqOpenRound(opts){
   if (!wasOpen) hideCard();
   ui.dq = {
     ...ui.dq, open: true, sel: null, idx: 0, armed: null, reply: false,
-    ...(wasOpen ? {} : {back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
+    ...(wasOpen ? {} : {back: document.activeElement, backAt: dqAt(), backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
     round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), shown: new Set(), sent: {}, logged: false},
   };
   render(); dqFocus();
@@ -9363,10 +9383,12 @@ function dqExitRound(){
 function dqClose(fromToggle){
   if (!ui.dq.open) return;
   dqFinishRound();
-  clearTimeout(ui.dq.armT); const back = ui.dq.back, backName = ui.dq.backName;
+  clearTimeout(ui.dq.armT); const {back, backName, backAt} = ui.dq;
   ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
+  const again = back?.id && (!backAt || backAt === dqScreen()) && document.getElementById(back.id);
   if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
   else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
+  else if (again && !again.disabled && again._focusKey === back._focusKey) again.focus({preventScroll: true});  // drawn again under the queue
   else if (back && !back.isConnected && ui.view === "loft" && !ui.page) loftKeys(back.id)?.focus({preventScroll: true});  // a Loft card's button, drawn again under the queue
 }
 function dqToggle(force){
@@ -9589,7 +9611,7 @@ const navEl = (name, key) => {
     const exact = all.find(e => e._key === key);
     if (exact) return exact;
     const [, oldHost, oldPath] = key.split("\0");
-    return all.find(e => { const [n, host, path] = (e._key || "").split("\0"); return n === name && path === oldPath && (!oldHost || !host) }) || null;
+    return all.find(e => { const [n, host, path] = (e._key || "").split("\0"); return n === name && path === oldPath && (!oldHost || !host) && oldHost !== "local" && host !== "local" }) || null;
   }
   return (name && document.querySelector(`#main :is(${NAV})[data-name="${CSS.escape(name)}"]`)) || null;
 };
@@ -9669,7 +9691,7 @@ function navMove(d){
   return true;
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
-const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || ui.fsConfPop || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within,#bugpop:focus-within"));
+const inDialog = () => !!ui.fsConfPop || focusBlocked();
 const focusBlocked = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within,#bugpop:focus-within,#fs-conf-pop:focus-within"));
 function centerKeys(e){  // true: handled
   const k = e.key;
