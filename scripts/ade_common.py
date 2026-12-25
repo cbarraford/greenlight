@@ -105,7 +105,13 @@ def __getattr__(name: str):
 
 def default_agent():
     import greenlight  # here, not at the top: greenlight imports the adapters
-    return greenlight.CONFIG["agents"][0]
+    import harness
+    agents = greenlight.CONFIG.get("agents")
+    if isinstance(agents, list):
+        for agent in agents:
+            if isinstance(agent, str) and agent.strip():
+                return agent.strip()
+    return harness._installed_first_defaults()[0]
 
 
 def git(path, *args):
