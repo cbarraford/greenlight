@@ -508,8 +508,8 @@ def test_a_merge_uses_a_method_the_repository_allows() -> None:
     ws = {"project": "acme/app", "forge": "github", "goal": "Ship it"}
     base = {"iid": 1, "title": "Fix", "state": "opened", "detailed_merge_status": "mergeable", "target_branch": "main", "_default_branch": "main"}
 
-    def flag(allowed: list[str] | None, opts: dict[str, str]) -> str:
-        gl = _fake_eval_gl(lifecycle_opts=lambda _p: opts, repo_merge_method=lambda _p, o=None: lifecycle.repo_merge_method(o or {}, default_method="merge"))
+    def flag(allowed: list[str] | None, opts: dict[str, str], default: str = "merge") -> str:
+        gl = _fake_eval_gl(lifecycle_opts=lambda _p: opts, repo_merge_method=lambda _p, o=None: lifecycle.repo_merge_method(o or {}, default_method=default))
         owner, _, cmd = evaluator.check_merge({**base, **({} if allowed is None else {"_merge_methods": allowed})}, ws, gl=gl)
         assert owner == "me"
         return str(cmd[-1])
@@ -520,6 +520,8 @@ def test_a_merge_uses_a_method_the_repository_allows() -> None:
     assert flag(["squash"], {"merge_method": "rebase"}) == "--squash"  # also when it's set for this repository
     assert flag(["squash", "rebase"], {"merge_method": "rebase"}) == "--rebase"
     assert flag(["squash"], {"merge_method": "bogus"}) == "--squash"
+    assert flag(["merge", "squash"], {}, " SQUASH") == "--squash"  # config.json's own value isn't checked when it loads
+    assert flag(["merge", "squash"], {}, "sqaush") == "--sqaush"  # a typo fails instead of merging some other way
 
 
 def test_evaluator_intents_and_threads() -> None:

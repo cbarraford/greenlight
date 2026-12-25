@@ -576,15 +576,19 @@ def repo_bot(opts: Any, *, default_bot: str | None) -> str | None:
     return default_bot
 
 
+MERGE_METHODS = ("merge", "squash", "rebase")
+
+
 def repo_merge_method(opts: Any, *, default_method: str) -> str:
     val = opt_val(opts, "merge_method").strip().lower()
-    return val if val in ("merge", "squash", "rebase") else default_method
+    return val if val in MERGE_METHODS else default_method.strip().lower()
 
 
 def mr_merge_method(how: str, mr: dict[str, Any]) -> str:
-    """`how`, or GitHub's default for you there when the repository doesn't allow `how`."""
+    """`how`, or GitHub's default for you there when the repository doesn't allow `how`. A typo stays, so its merge fails
+    instead of using a method nobody chose."""
     allowed = mr.get("_merge_methods") or [how]
-    return how if how in allowed else str(allowed[0])
+    return how if how in allowed or how not in MERGE_METHODS else str(allowed[0])
 
 
 def repo_auto_stack(opts: Any, *, config: dict[str, Any]) -> bool:
