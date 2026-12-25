@@ -15,7 +15,7 @@ def test_local_work_strips_git_outputs_and_handles_errors(tmp_path):
 
     # BUG-CORE-1: outputs with trailing newlines/whitespace must still parse cleanly
     # (one `git status --porcelain=v2 --branch` gives HEAD, the upstream's ahead count and the dirty entries)
-    st = "status", "--porcelain=v2", "--branch"
+    st = "status", "--porcelain=v2", "--branch", "--untracked-files=normal"
 
     def fake_git(_path, *args):
         if args == st:

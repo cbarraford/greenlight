@@ -1454,6 +1454,7 @@ def _change_lines(path, sha, target):
         if not base:
             return None
         diff = subprocess.run(["git", "-C", path, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                               "--src-prefix=a/", "--dst-prefix=b/",
                                "--submodule=short", base, sha, "--"],
                               capture_output=True, text=True, timeout=60, check=True).stdout
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):

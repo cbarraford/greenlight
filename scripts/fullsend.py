@@ -398,7 +398,7 @@ def relation(row):
     counts = (local_gates._git(path, "rev-list", "--left-right", "--count", f"{sha}...HEAD") or "").split()
     if len(counts) != 2:
         return "unknown"
-    if local_gates._git(path, "status", "--porcelain") != "":
+    if local_gates._git(path, "status", "--porcelain", "--untracked-files=normal") != "":
         return "dirty"
     behind, ahead = map(int, counts)
     if behind:
@@ -643,7 +643,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
                  f"Git still has a merge open for {ref}. Inspect the resolution, run the checks and commit the merge before publishing."]
         options = f"I'll finish it | {LEAVE_IT}"
     elif status == "dirty":
-        files = [x[3:] for x in git("-c", "core.quotepath=false", "status", "--porcelain")]
+        files = [x[3:] for x in git("-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=normal")]
         parts = [f"{name}: commit or undo the changes left in its worktree?",
                  f"{ref} can't move: Greenlight won't push, or send another agent, over uncommitted changes.{_listed(files)}"]
         options = f"I'll commit or undo them | {LEAVE_IT}"

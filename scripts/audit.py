@@ -1312,11 +1312,15 @@ def default_target(path):
     return None
 
 
+# every reader of a patch looks for a/ and b/, which diff.noprefix, diff.mnemonicPrefix and diff.srcPrefix change
+PLAIN_PREFIX = ("--src-prefix=a/", "--dst-prefix=b/")
+
+
 def branch_diff(path, target=None, sha="HEAD"):
     """The branch's own changes: base...sha (merge-base diff), as plain text whatever the worktree's config says: no external diff
     driver or textconv, and a file marked binary (`-diff`) shown anyway. None when there's no base or git fails."""
     base = base_ref(path, target)
-    return base and git(path, "-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
+    return base and git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
 
 
 def branch_messages(path, target=None, sha="HEAD"):
@@ -1360,7 +1364,7 @@ def branch_history(path, target=None, sha="HEAD"):
         parent = history_parent(path, commit, base)
         if not parent:
             return None
-        diff = git(path, "-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color",
+        diff = git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color",
                    parent.strip(), commit)
         if diff is None:
             return None

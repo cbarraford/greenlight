@@ -1363,7 +1363,7 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
     if num.returncode:
         return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        f_patch = pool.submit(lambda: git("diff", "--no-color", "--no-ext-diff", base).stdout)
+        f_patch = pool.submit(lambda: git("diff", "--src-prefix=a/", "--dst-prefix=b/", "--no-color", "--no-ext-diff", base).stdout)
         f_ns = pool.submit(lambda: git("diff", "--name-status", base).stdout)
         f_ls = pool.submit(lambda: git("ls-files", "-z", "--others", "--exclude-standard").stdout)
         f_head = pool.submit(lambda: git("rev-parse", "HEAD").stdout.strip()[:40])
