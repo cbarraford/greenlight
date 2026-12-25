@@ -522,6 +522,7 @@ def test_a_merge_uses_a_method_the_repository_allows() -> None:
     assert flag(["squash"], {"merge_method": "bogus"}) == "--squash"
     assert flag(["merge", "squash"], {}, " SQUASH") == "--squash"  # config.json's own value isn't checked when it loads
     assert flag(["merge", "squash"], {}, "sqaush") == "--sqaush"  # a typo fails instead of merging some other way
+    assert flag(["squash"], {}, "HELP") == "--HELP"  # refused by gh; "--help" would exit 0 without merging
 
 
 def test_evaluator_intents_and_threads() -> None:

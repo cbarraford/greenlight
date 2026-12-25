@@ -581,7 +581,8 @@ MERGE_METHODS = ("merge", "squash", "rebase")
 
 def repo_merge_method(opts: Any, *, default_method: str) -> str:
     val = opt_val(opts, "merge_method").strip().lower()
-    return val if val in MERGE_METHODS else default_method.strip().lower()
+    default = default_method.strip().lower()
+    return val if val in MERGE_METHODS else default if default in MERGE_METHODS else default_method
 
 
 def mr_merge_method(how: str, mr: dict[str, Any]) -> str:
