@@ -162,7 +162,7 @@ class Repo:
             self.base = head  # e.g. origin/develop
             self.default = head.split("/", 1)[1]
         except Exception as e:  # no origin, offline, ...
-            self.error = str(e)
+            self.error = greenlight.no_origin(path) or str(e)
             return
         host, proj = greenlight.ade_common.parse_remote_url(url)
         self.host, self.project, self._gh_me = host or "", proj or "", None
