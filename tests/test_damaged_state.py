@@ -16,6 +16,7 @@ import adopt  # noqa: E402
 import autonomy  # noqa: E402
 import blocking  # noqa: E402
 import campaigns  # noqa: E402
+import chief_perms  # noqa: E402
 import ci_intel  # noqa: E402
 import decisions  # noqa: E402
 import diag  # noqa: E402
@@ -23,7 +24,9 @@ import greenlight  # noqa: E402
 import guardrails  # noqa: E402
 import lifestage  # noqa: E402
 import orchestrate  # noqa: E402
+import prompt_store  # noqa: E402
 import stacks  # noqa: E402
+import trust  # noqa: E402
 import ws_state  # noqa: E402
 from _gl import config_store  # noqa: E402
 from gl_core import forge  # noqa: E402
@@ -44,6 +47,34 @@ def test_every_loader_reads_a_damaged_file_as_empty(gl_home: Path, monkeypatch: 
     assert ci_intel.load() == ci_intel.blank()
     with pytest.raises(SystemExit, match="no scan yet"):
         orchestrate.scanned()
+
+
+def test_a_save_over_a_damaged_file_keeps_a_copy_of_what_it_held(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What only the user can give again: campaigns, always-allow rules, approved playbooks, signoffs, prompts' agents."""
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    (gl_home / "prompts" / "widgets").mkdir(parents=True)
+
+    def signoff(stage: str) -> None:
+        monkeypatch.setattr(sys, "argv", ["greenlight.py", "signoff", "acme/widgets", "7", stage])
+        greenlight.main()
+
+    saves = {
+        "campaigns.json": lambda n: campaigns.update(lambda d: d["campaigns"].append({"id": n, "members": []})),
+        "chat-allow.json": lambda n: chief_perms.add_always([f"Bash({n}:*)"]),
+        "trusted_playbooks.json": lambda n: trust._save({n: {"sha": n}}),
+        "signoffs.json": signoff,
+        "prompts/widgets/agents.json": lambda n: prompt_store._set_prompt_agent("widgets", n, '{"model": "claude-opus-5-5"}'),
+    }
+    for name, save in saves.items():
+        f = gl_home / name
+        save("one")
+        whole = f.read_text()
+        save("two")
+        assert not list(f.parent.glob(f"{f.name}.unreadable-*")), name  # a good file leaves nothing behind
+        f.write_text(whole[:-3])
+        save("three")
+        assert [c.read_text() for c in f.parent.glob(f"{f.name}.unreadable-*")] == [whole[:-3]], name
+        assert "three" in f.read_text(), name
 
 
 def test_a_wrong_typed_entry_is_left_out_and_the_rest_kept(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
