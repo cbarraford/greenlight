@@ -13,7 +13,7 @@ import sys
 import time
 from typing import Any
 
-from .lifecycle import BUILTIN, opt_val, split_merge
+from .lifecycle import BUILTIN, mr_merge_method, opt_val, split_merge
 
 KEEP_DRAFT_RE = re.compile(r"(?<![\w-])(stay|keep|remain)s? (?:a |as )?draft(?![\w-])", re.I)
 HOLD_RE = re.compile(r"(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])", re.I)
@@ -572,7 +572,7 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: Any) -> tuple[str
         return blocked_merge(mr, opts)
 
     github = ws.get("forge") == "github"
-    how = gl.repo_merge_method(proj, opts)
+    how = mr_merge_method(gl.repo_merge_method(proj, opts), opts, mr)
     repo_ref = gl.forge_repo(proj)
     merge = (
         ["gh", "pr", "merge", str(iid), "-R", repo_ref, f"--{how}"]

@@ -33,7 +33,7 @@ GH_THREADS_QUERY = """query($owner: String!, $name: String!, $n: Int!, $after: S
 GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
-    defaultBranchRef { name }
+    defaultBranchRef { name } viewerDefaultMergeMethod mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
     pullRequest(number: $n) {
       number url title body state isDraft createdAt updatedAt mergedAt closedAt author { login avatarUrl }
       headRefName headRefOid isCrossRepository baseRefName baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus isInMergeQueue reviewDecision
@@ -568,6 +568,13 @@ def _gh_detailed_status(p: dict[str, Any], conflicts: bool | None, pipeline: str
     return "checking", conflicts
 
 
+def gh_merge_methods(repo: dict[str, Any]) -> list[str]:
+    """The merge methods a GitHub repository allows, its own default first ([]: it didn't say)."""
+    default = str(repo.get("viewerDefaultMergeMethod") or "").lower()
+    allowed = [m for m, k in (("merge", "mergeCommitAllowed"), ("squash", "squashMergeAllowed"), ("rebase", "rebaseMergeAllowed")) if repo.get(k)]
+    return sorted(allowed, key=lambda m: m != default)
+
+
 def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
     """Fetch a GitHub PR via GraphQL and normalize it into the GitLab MR shape."""
     owner, name = project.split("/", 1)
@@ -636,7 +643,7 @@ def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
              if (r.get("author") or {}).get("login") == me and r.get("commit")),
             None,
         ),
-        "_default_branch": (repo["defaultBranchRef"] or {}).get("name"),
+        "_default_branch": (repo["defaultBranchRef"] or {}).get("name"), "_merge_methods": gh_merge_methods(repo),
         "_checks": checks, "_failed_jobs": [c for c in checks if c["status"] == "failed"],
         "_ci_phase": "ci_running" if "IN_PROGRESS" in statuses else "ci_queued" if "QUEUED" in statuses else None,
         "_forge": "github",
