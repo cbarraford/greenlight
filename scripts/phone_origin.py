@@ -43,6 +43,9 @@ PLAIN = frozenset({"cat", "cut", "column", "date", "df", "du", "echo", "egrep", 
                    "stat", "tail", "tr", "uname", "wc", "whoami"})
 SLASH = re.compile(r"(?:^|=|^-\w|\\n)\s*/\w+(?:\s|\\n|$)")  # "/merge" on a line of a comment is an order to the forge
 QUOTED = re.compile(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"", re.S)
+EXPANDS = re.compile(r"\$(?:\w+|[{\[@*!#?$-])")  # what the shell expands in double quotes, besides the $( ) and ` ` chief_perms refuses
+# What it spells out anywhere: those, $'\x2f', {a,b}. HEAD@{1}, @{u} and @{2026-01-01} are only names; @{a,b} and @{1..3} aren't
+SPELLS = re.compile(EXPANDS.pattern + r"|\$['\"]|(?<!@)\{|@\{(?!(?:(?!\.\.)[^{},])*\})")
 ORDERS = frozenset({"dash.py run", "dash.py ask", "dash.py tree new", "greenlight.py ade worktree create", "greenlight.py note",
                     "tasks.py add", "tasks.py note", "tasks.py close", "tasks.py reopen", "tasks.py drop"})  # their words reach an agent, or Chief
 MERGES = re.compile(r"--?[\w-]*(?:merge|approve|admin|auto\b)", re.I)  # a forge flag that merges or approves
@@ -67,13 +70,14 @@ def _quoted(m: re.Match[str]) -> str:
     """A quoted stretch of a command, down to what the shell still expands in it."""
     if m[0][0] != '"':
         return "." if m[0][0] == "\\" else "''"
-    return '""$x' if re.search(r"(?<!\\)\$[\w{@*!#?$-]", m[0]) else '""'
+    return '""' + "".join(f"{x} " for x in EXPANDS.findall(re.sub(r"\\.", ".", m[0], flags=re.S)))  # in pairs: in "\\$x" the $ isn't escaped
 
 
 def _part_ok(argv: list[str], scripts_dir: str) -> bool:
     head, rest = argv[0], argv[1:]
     if head in PLAIN:
-        return head != "printf" or bool(rest and re.match(r"[\w%/ ]", rest[0]))  # printf -v sets a variable, PATH too
+        # printf -v and %n set a variable, PATH too, so its format is read as it stands: nothing for the shell to spell out in it
+        return head != "printf" or bool(rest and re.fullmatch(r"[\w%/ \\(][^${}]*", rest[0]) and not re.search(r"%[-+ #0-9.*']*[hjlLtzq]*n", rest[0].replace("%%", "")))
     if head in FORGE and len(rest) > 1:
         return rest[1] in FORGE[head].get(rest[0], ()) and not any(MERGES.match(a) for a in rest[2:])
     if head == "git" and len(rest) > 2 and rest[0] == "-C":
@@ -87,17 +91,19 @@ def _part_ok(argv: list[str], scripts_dir: str) -> bool:
 
 def held_command(cmd: str) -> str | None:
     """Why the phone may not approve this command, or None. Every part must be one it may."""
-    import asks  # noqa: PLC0415 - these import this module
-    import chief_perms  # noqa: PLC0415
+    import chief_perms  # noqa: PLC0415 - these import this module
     import phone_answers  # noqa: PLC0415
     parts = chief_perms._segments(cmd)
     if parts is None or not all(_part_ok(argv, chief_perms.SCRIPTS) for argv, _ in parts):
         return WHY
     if any(argv[0] in FORGE and (piped or any(SLASH.search(a) for a in argv)) for argv, piped in parts):
         return WHY  # what a pipe brings can't be read here: printf can spell anything
-    if any(argv[0] not in PLAIN for argv, _ in parts) and re.search(r"\$[\w{'\"@*!#?$-]|(?<!@)\{", QUOTED.sub(_quoted, cmd)):
-        return WHY  # $'\x2fmerge', ${x:---output=f}, {,/merge}: the shell spells out what can't be read here. HEAD@{1} is only a name
-    if any(_names(argv) & ORDERS for argv, _ in parts) and asks.risky_say(" ".join(a for argv, _ in parts for a in argv), pattern=phone_answers.MAC_TOLD):
+    unquoted = QUOTED.sub(_quoted, cmd)
+    if re.search(r"\$[{\[]", unquoted) or re.search(r"\$'[^']*\\'", cmd):
+        return WHY  # $[GREENLIGHT_FROM=0] and ${BASH_CMDS[ls]:=sh} set a variable, whatever command they stand in; $'\'' hides what follows it
+    if any(argv[0] not in PLAIN for argv, _ in parts) and SPELLS.search(unquoted):
+        return WHY  # $'\x2fmerge', "$x", {,/merge}: what the command gets can't be read here
+    if any(_names(argv) & ORDERS for argv, _ in parts) and phone_answers.told(" ".join(a for argv, _ in parts for a in argv)):
         return WHY
     return None
 

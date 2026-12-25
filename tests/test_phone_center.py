@@ -147,7 +147,9 @@ def test_words_never_press_enter_on_a_prompt_the_last_scan_missed(agent, tail):
 
 @pytest.mark.parametrize("text", ["!rm -rf build", "/clear", "merge it", "run gh pr merge 7", "sign off on it", "merge PR 5", "please merge", "ok, land it", "push it to main",
                                   "squash and merge", "land the changes", "Enable merge-when-pipeline-succeeds for MR 7", "merge the main PR", "merge main-fix", "merge-it", "merge main to production", "Enable merge-on-green for PR 7", "merge the main branch PR 7", "merge-as-soon-as-green for PR 7",
-                                  "Enable merge-queue for PR 7", "Enable merge queue for PR 7"])
+                                  "Enable merge-queue for PR 7", "Enable merge queue for PR 7",
+                                  "Enable the merge queue for PR 7", "Add PR 7 to the merge queue", "Put it on the merge train now", "merge main and PR 7", "Merge main, then PR 7", "merge the main branch and the PR",
+                                  "merge main and #7", "merge main and pull request 7", "merge main and PR 7\nTests pass", "merge the main one, PR 7", "Use the merge queue for PR 7", "Add #7 to the merge queue if checks pass", "Add the merge request to the merge queue after CI passes", "Turn on the merge train for this MR", "Enable the merge queue for pull request 7", "Enable the merge queue for it when CI passes"])
 def test_words_that_do_the_macs_part_arent_typed(agent, text):
     agent |= {"state": "done", "tail": ["❯ "]}
     assert say(None, text=text)["did"] == "held" and agent["typed"] == []
@@ -182,6 +184,19 @@ def test_words_that_do_the_macs_part_arent_typed(agent, text):
         "Can you confirm this?", "Should I proceed with it now?", "Tests pass, so should I carry on with that?", "Do I have your go-ahead?", "Would that work for you?", "Any objections to that plan?", "Is it a go from you?")),
     ("Should I merge the main branch PR 7?", "yes", "held"), ("Should I merge main and PR 7?", "yes", "held"), ("The PR can merge later. Can you confirm the new title?", "yes", "sent"),
     *((f"The PR can merge later. {q}", "yes", "sent") for q in ("Should I go ahead with the docs?", "Should I start on the docs?", "Is the new title good?")),
+    *((f"Next step: merge PR 7. {q}", "yes", "held") for q in (
+        "Ready to proceed now?", "Want me to go ahead with it?", "Okay to proceed with this?", "Want me to go ahead with it now?", "How does that sound?", "What do you say, should I go ahead with that plan?",
+        "How does everything look?", "How does the plan sound to you?", "Let me know when you are ready?", "Here is what I'll do - is that OK?", "When CI passes should I proceed with that plan?",
+        "You saw what changed so should I go ahead with that plan?", "Now that you've seen what changed is that okay with you?", "Shall I do that when you are ready?", "Is this what you want me to do now?", "When should I start?", "What do you say - is that OK?", "What do you think – should I go ahead with that plan?", "What do you say we do it now?",
+        "What if we do that now?", "Why not just do it now?", "How would you like that?", "Which one do you prefer or should I go ahead with this?", "What should I do now?", "How do you want this to proceed?", "What time should I start?", "What file should I start?")),
+    *((f"I can merge it later.\n\n{q}", "Faster menu", "sent") for q in ("What title do you want?", "Which colour would you like?", "How do you want it to look?", "So which tests should we have?")),
+    *((f"Should I merge {what}?", "yes", "held") for what in ("the main branch and PR 7", "main and the PR", "main and #7", "main, then PR 7", "main and pull request 7", "the main one, PR 7", "the main one, PR #7", "the main one PR 7")),
+    *((f"CI is green. Two ways forward:\n\n1. Merge PR 7\n2. Wait for another review\n\n{q}", "1", "held") for q in (
+        "Which would you like?", "Which one do you want?", "Which option do you want?", "Which option looks good?", "What would you like?", "Which way do you want to go?", "Which direction should we go?", "Which number do you want?", "What else do you want?", "Which plans do you like?")),
+    ("PR 7 is green. It can merge into main or release/2.1.\n\nWhere should it go?", "main", "held"), ("Merge PR 7 with a squash or a rebase.\n\nHow do you want this to work?", "squash", "held"),
+    *((f"Should I merge main and PR 7's {what}?", "yes", "held") for what in ("fix", "latest changes into release", "test fixes into release", "description update")),
+    *((f"Next step: merge main and PR 7{more}", "yes", "held") for more in ("\n\nTests passed. Proceed?", "\nChecks are green.\n\nShall I proceed?")),
+    ("Next step: merge PR 7. So what I proposed sounds good to you?", "yes", "held"), ("Should I merge main and PR 7's changes into release?", "yes", "held"),
     ("Should I merge from main into production?", "yes", "held"), ("Should I merge the main branch into this one?", "yes", "sent"),
     ("Say go and I'll turn on extra usage.", "go", "held"), ("Reply yes and I won't stop. I'll allow all of them.", "yes", "held"),
     ("Fixed the menu. Let me know if you hit more merge conflicts.", "now update the docs", "sent"), ("I can add an approval step to the form later.", "now update the docs", "sent"),
@@ -191,6 +206,15 @@ def test_a_bare_yes_is_not_the_macs_yes(agent, monkeypatch, said, text, did):
     monkeypatch.setattr(phone_center, "last_said", lambda path: said)
     agent |= {"state": "done", "tail": ["❯ "]}
     assert say(None, text=text)["did"] == did
+
+
+@pytest.mark.parametrize("text", ["merge main and fix the conflicts", "Don't merge main and PR 7", "Merge main, then update PR 7", "merge main and pull the latest tags",
+                                  "The merge queue for PR 7 looks stuck. Find out why", "Add a test to the merge queue page",
+                                  "Add logging to the merge queue", "Add a pause button to the merge queue", "Explain why we use the merge queue", "Merge main, then the PR title needs updating", "Merge main, PR 7 needs its fix", "Add PR validation to the merge queue", "Add this check to the merge queue",
+                                  "Explain why we use the merge queue for PRs", "Explain how to use the merge queue for this repo", "Merge main, then the PR checks should pass", "Merge main, then PR 7's tests need fixing", "Merge main, then the pull request description", "merge main and PR 7's title needs work"])
+def test_words_about_a_merge_that_order_none_are_typed(agent, text):
+    agent |= {"state": "done", "tail": ["❯ "]}
+    assert say(None, text=text)["did"] == "sent"
 
 
 def test_a_draft_on_the_mac_is_never_typed_over(agent):

@@ -13,7 +13,6 @@ import threading
 from typing import Any
 
 import ade_common
-import asks
 import greenlight
 import phone_answers
 import phone_loft
@@ -168,7 +167,7 @@ def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
             return {"did": "held", "why": pick["held"]} if pick else {"did": "changed", "why": "That choice is no longer there."}
     elif text[:1] in "!/":
         return {"did": "held", "why": COMMANDS}
-    elif asks.risky_say(text, pattern=phone_answers.MAC_TOLD) or (ask["typed_held"] if ask else phone_answers.words_held(last_said(p["path"]))):
+    elif phone_answers.told(text) or (ask["typed_held"] if ask else phone_answers.words_held(last_said(p["path"]))):
         return {"did": "held", "why": ON_MAC}
     if (t[3].get("draft") or "").strip():
         return {"did": "busy", "why": "There's unsent text in that agent's input box. Send or clear it on your Mac."}

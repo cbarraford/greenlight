@@ -23,6 +23,7 @@ def phone(gl_home, monkeypatch):
     f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", "git -C /w fetch origin main", "git -C /w log -3", "git -C /w show HEAD@{1}", "echo $HOME", "printf '%s\\n' done", "git -C /w log @{u}..",
     f"python3 {S}/dash.py run fix-merge-conflicts", f"python3 {S}/dash.py transcript 'merge it'", "git -C /w log -1 && gh pr list", "gh pr comment 5 --body 'see /etc/hosts'",
     f"python3 {S}/dash.py run merge-fix 'carry on'", "grep 'foo$' /tmp/x", f"python3 {S}/dash.py run merge-held 'carry on'", f"python3 {S}/dash.py run foo 'Merge the main branch in and fix the conflicts'",
+    "git -C /w show @{-1}", "git -C /w log HEAD@{1.day.ago}", "git -C /w show HEAD@{2026-01-01}", r'gh pr comment 5 --body "costs 5$\nnext"', 'echo "$$"[1]', "printf '%s\\n' name", "printf '%d%%\\n' 50", "printf '100%% now'", "printf '%s: %s\\n' \"$USER\" ok", "ls /w && printf 'exit %s\\n' \"$?\"", "cut -d$'\\t' -f1 /tmp/x", r"printf '\n'", r"printf '(%s)\n' x", 'echo "$HOME"', r"echo '${x:=1} $[1]'", r'gh pr comment 5 --body "a \\ b"',
     r"gh pr comment 5 --body $\ 'foo'", "gh pr view 5 --jq '{a: .b}'", r'gh pr comment 5 --body "costs \$5"', "gh pr comment 5 --body 'costs 5$'", 'gh pr comment 5 --body "it\'s 5$"',
 ])
 def test_the_phone_may_approve(cmd):
@@ -61,6 +62,12 @@ def test_the_phone_may_approve(cmd):
     "printf -v x -- --output=/tmp/x; git -C /w diff $x", "printf -v PATH %s /w/evil; ls", "printf $'-v' PATH /w/evil; ls", "git -C /w diff $@--output=/tmp/x",
     "git -C $x show push origin main", "git -C {/w,-c,alias.z=!id,z} show", 'gh pr comment 5 --body "$@/merge"', "glab mr note 5 -m $*/merge", "glab mr create $@--auto-merge",
     f'python3 {S}/dash.py run foo "mer$@ge PR 7"', 'git -C /w diff "$x${y:---output=/tmp/x}"', "git -C /w -c core.sshCommand=x fetch", "rm -rf /w", "", "echo 'open",
+    # an escaped backslash before the $, the old $[ ], a brace after @, and a variable set on the way
+    r'glab mr note 5 -m "\\${IFS}/merge"', rf'python3 {S}/dash.py run foo "please land\\${{IFS}}it"', rf'python3 {S}/dash.py run foo "\\$x"',
+    f"echo $[GREENLIGHT_FROM=0] && python3 {S}/peers.py boards", rf'echo "\\${{x[GREENLIGHT_FROM=0]}}" && python3 {S}/peers.py boards', f'python3 {S}/dash.py run foo "$[GREENLIGHT_FROM=0]"',
+    "echo $[GREENLIGHT_FROM=0]", "echo ${BASH_CMDS[ls]:=/bin/sh}; ls -c id", 'echo "${BASH_CMDS[ls]:=/bin/sh}"; ls -c id',
+    rf"echo ok@{{x,\ me}}rge PR 7 | python3 {S}/dash.py run foo", "git -C /w show @{1..3}", "printf \"$x\" PATH /w/evil",
+    f"printf '\\n%n' GREENLIGHT_FROM; python3 {S}/peers.py boards", "printf 'a%-5n' PATH", "printf %ln PATH", 'printf %"$x"n PATH; ls', "printf %s%{,x}n PATH; ls", "printf %l{n..n} PATH; ls", "printf '%'$x'n' GREENLIGHT_FROM", "printf '%% %n' PATH", rf"echo $'\x6derge it' | python3 {S}/dash.py run foo", r"echo $'\'' ; id ; echo \'", r"echo $'\'' ${BASH_CMDS[ls]:=/bin/sh} \'; ls -c id",
 ])
 def test_the_phone_may_not_approve(cmd):
     assert phone_origin.held_command(cmd) == phone_origin.WHY
