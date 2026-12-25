@@ -454,8 +454,8 @@ def test_a_failing_post_checkout_hook_keeps_the_new_workspace(home, repo, no_wt,
     la.assert_called_once_with(path, "codex", "go")  # its agent starts
     assert os.path.isdir(path) and ade_basement.ade_common.goals()[path] == "Ship H"
     assert out["warn"] == "The workspace was made, but the repo's post-checkout git hook failed: git-lfs is not here"
-    hook.write_text("#!/bin/sh\necho HEAD is now at the hook\nexit 2\n")
-    assert ade_basement.create(str(repo), "feat-q")["warn"].endswith("failed: HEAD is now at the hook")
+    hook.write_text("#!/bin/sh\necho HEAD is now at the hook\necho ↳ no lfs\nexit 2\n")
+    assert ade_basement.create(str(repo), "feat-q")["warn"].endswith("failed: HEAD is now at the hook ↳ no lfs")
 
     hook.write_text('#!/bin/sh\ngit branch "$(git branch --show-current)"\n')  # git's words for a rival's branch, from the hook
     assert ade_basement.create(str(repo), "feat-r")["warn"].endswith("failed: fatal: a branch named 'feat-r' already exists")
@@ -465,13 +465,18 @@ def test_a_failing_post_checkout_hook_keeps_the_new_workspace(home, repo, no_wt,
     monkeypatch.setattr(worktrunk, "CHECKOUT_SECS", 600)
     (repo / ".gitattributes").write_text("*.bin filter=big\n")
     (repo / "a.bin").write_text("x")
-    for a in (["config", "filter.big.smudge", "exit 1"], ["config", "filter.big.required", "true"],
+    for a in (["config", "filter.big.smudge", "echo \"fatal: cannot lock ref 'refs/heads/x'\" >&2; exit 1"], ["config", "filter.big.required", "true"],
               ["config", "filter.big.clean", "cat"], ["add", "."],
               ["-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "big"]):
         subprocess.run(["git", "-C", str(repo), *a], check=True)
     with pytest.raises(RuntimeError, match="smudge filter big failed"):
         ade_basement.create(str(repo), "feat-s")
     assert ade_basement.ade_common.git(str(repo), "branch", "--list", "feat-s") == ""  # so the same name works once it's fixed
+    git("config", "filter.big.smudge", "echo HEAD is now at abcdef1 >&2; sleep 9", cwd=repo)  # git isn't done, whatever its filters say
+    monkeypatch.setattr(worktrunk, "CHECKOUT_SECS", 3)
+    with pytest.raises(RuntimeError, match="timed out after 3s"):
+        ade_basement.create(str(repo), "feat-u")
+    monkeypatch.setattr(worktrunk, "CHECKOUT_SECS", 600)
     subprocess.run(["git", "-C", str(repo), "config", "filter.big.smudge", "cat"], check=True)
     assert os.path.isfile(ade_basement.create(str(repo), "feat-s")["worktree"]["path"] + "/a.bin")
 
@@ -486,10 +491,6 @@ def test_a_failing_post_checkout_hook_keeps_the_new_workspace(home, repo, no_wt,
 def test_a_failed_create_leaves_a_rivals_branch_and_workspace(home, repo, no_wt, monkeypatch):
     """Someone else makes the name after our check: neither their commits nor their workspace is ours, however long the
     name, and whether or not git got as far as the branch."""
-    hook = repo / ".git" / "hooks" / "post-checkout"
-    hook.parent.mkdir(exist_ok=True)
-    hook.write_text("#!/bin/sh\nexit 0\n")
-    hook.chmod(0o755)
     real, sha = worktrunk.create, {}
     for name, base, checked_out in (("r" * 130, None, False), ("rival", None, True), ("early", "missing", False), ("late", "missing", True)):
         def raced(main, name, base=None, theirs=str(home / f"theirs-{name[:5]}"), checked_out=checked_out):
@@ -531,11 +532,7 @@ def test_a_failed_checkout_frees_the_name_and_keeps_the_branchs_config(home, rep
 
 def test_two_creates_of_one_name_make_one_workspace(home, repo, no_wt, monkeypatch):
     """The loser of the race meets the winner's lock on the branch, which git words unlike a branch that's there. The winner's
-    branch and workspace aren't the loser's, though a hook (one that works) is there to blame."""
-    hook = repo / ".git" / "hooks" / "post-checkout"
-    hook.parent.mkdir(exist_ok=True)
-    hook.write_text("#!/bin/sh\nexit 0\n")
-    hook.chmod(0o755)
+    branch isn't the loser's to delete, also before its worktree is made."""
     real = worktrunk._git_worktree
 
     def raced(main, *args, **kw):
@@ -547,12 +544,34 @@ def test_two_creates_of_one_name_make_one_workspace(home, repo, no_wt, monkeypat
             return real(main, *args, **kw)
         finally:
             lock.unlink()
-            git("worktree", "add", "-q", "-b", "same", str(home / "winner"), cwd=main)
+            git("branch", "same", cwd=main)
 
     monkeypatch.setattr(worktrunk, "_git_worktree", raced)
     with pytest.raises(RuntimeError, match="cannot lock ref"):
         ade_basement.create(str(repo), "same", None, "Our goal")
-    assert ade_basement.ade_common.git(str(home / "winner"), "rev-parse", "HEAD") and ade_basement.ade_common.goals() == {}
+    assert ade_basement.ade_common.git(str(repo), "branch", "--list", "same") == "same" and ade_basement.ade_common.goals() == {}
+
+
+def test_an_untrusted_branch_stays_flagged_when_the_config_is_locked(home, repo, monkeypatch):
+    """Under Worktrunk git makes the branch, then can't write its upstream: the lock would keep us from taking the flag back too."""
+    git("config", "remote.origin.url", ".", cwd=repo)
+    git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=repo)
+    git("config", "branch.autoSetupMerge", "true", cwd=repo)
+    git("update-ref", "refs/remotes/origin/fix", "HEAD", cwd=repo)
+    lock = repo / ".git" / "config.lock"
+
+    def locked(main, name, base):
+        lock.write_text("")
+        try:
+            worktrunk._git_worktree(main, "add", "-b", name, str(home / "fix"), base)
+        finally:
+            lock.unlink()
+
+    monkeypatch.setattr(worktrunk, "create", locked)
+    with pytest.raises(RuntimeError, match="could not lock config file"):
+        ade_basement.create(str(repo), "mr-14", "origin/fix")
+    assert ade_basement.ade_common.git(str(repo), "branch", "--list", "mr-14") == "mr-14"
+    assert ade_basement.ade_common.git(str(repo), "config", "branch.mr-14.greenlightUntrusted") == "true"
 
 
 def test_a_stopped_create_keeps_the_branch_its_worktree_is_on(home, repo, monkeypatch):
@@ -597,6 +616,8 @@ def test_a_failing_hook_is_quoted_from_worktrunks_error(home, repo, monkeypatch)
     assert out["warn"].endswith("post-checkout git hook failed: HEAD is now at the hook git-lfs is not here")
     hook.write_text("#!/bin/sh\nexit 2\n")
     assert ade_basement.create(str(repo), "quiet")["warn"].endswith("post-checkout git hook failed")
+    slow = "◎ Creating worktree for q...\nHEAD is now at 1a2b3c4 s\nno lfs\n✗ Failed to create worktree for q from base main\n↳ Failed command"
+    assert worktrunk.hook_said(worktrunk._Failed("wt switch", slow)) == "failed: no lfs"  # a slow hook's words come first
     monkeypatch.setattr(ade_basement.trust, "repo_hook", lambda *a: (False, "untrusted"))
     warn = ade_basement.create(str(repo), "both")["warn"]
     assert "git hook failed; the repo's setup isn't approved" in warn  # neither hides the other

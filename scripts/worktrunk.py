@@ -9,6 +9,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import ade_common
 import bins
 from _gl import repo_config
 
@@ -27,8 +28,8 @@ class _Failed(RuntimeError):
 
 
 def _env():
-    """git's messages in English, whatever the user's language: made_branch and hook_said read them."""
-    return {**os.environ, "LANGUAGE": "en"}
+    """git's messages in English and with no colors, whatever the user's settings: made_branch and hook_said read them."""
+    return {**os.environ, "LANGUAGE": "en", "NO_COLOR": "1"}
 
 
 def _git_wt_dest(repo, branch):
@@ -176,7 +177,8 @@ _CHECKED_OUT = re.compile(r"^\s*HEAD is now at [0-9a-f]{4,}\b.*$", re.M)  # git'
 def made_branch(e, branch):
     """Whether the create that failed with e made branch itself: git said so, and not that someone else had it, or was just making it."""
     said = _CHECKED_OUT.split(getattr(e, "said", ""), maxsplit=1)[0]
-    return f"(new branch '{branch}')" in said and not re.search(r"^\s*fatal: (a branch named|cannot lock ref)", said, re.M)
+    return f"(new branch '{branch}')" in said and not re.search(
+        rf"^\s*fatal: (a branch named '{re.escape(branch)}'|cannot lock ref(erences| 'refs/heads/{re.escape(branch)}'))", said, re.M)
 
 
 def made_despite_hook(repo, branch, e):
@@ -184,17 +186,16 @@ def made_despite_hook(repo, branch, e):
     failed is the repo's post-checkout hook, which git runs last (Git LFS's exits 2 without git-lfs)."""
     if not made_branch(e, branch) or not _CHECKED_OUT.search(e.said):
         return None
-    try:
-        rows = _git_worktree(repo, "list", "--porcelain", timeout=30).split("\n\n")
-    except RuntimeError:
+    path = ade_common.git(repo, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{branch}")
+    if not path or os.path.exists(ade_common.git(path, "rev-parse", "--git-path", "locked")):  # git's own lock, until its files are there
         return None
-    return next((r.strip().splitlines()[0].removeprefix("worktree ") for r in rows if f"branch refs/heads/{branch}" in r.splitlines()), None)
+    return path
 
 
 def hook_said(e):
     """How the hook ended and what it printed, from a create that made_despite_hook says only it failed."""
-    said = _CHECKED_OUT.split(e.said, maxsplit=1)[-1].split("\n↳", 1)[0]  # then Worktrunk's own lines
-    said = " ".join(ln.strip() for ln in said.splitlines() if ln.strip() and "✗ Failed to create worktree" not in ln)[:200]
+    said = _CHECKED_OUT.split(e.said, maxsplit=1)[-1].split("\n↳ Failed command", 1)[0]  # then Worktrunk's own lines
+    said = " ".join(ln.strip() for ln in said.splitlines() if ln.strip() and not ln.startswith("✗ Failed to create worktree"))[:200]
     return (e.why or "failed") + (f": {said}" if said else "")
 
 
