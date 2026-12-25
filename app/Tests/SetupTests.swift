@@ -42,11 +42,14 @@ func checkSetup(check: (String, Bool) -> Void) {
         try? fm.removeItem(atPath: "\(dir)/first/claude")
         tool("\(home)/.claude/local/claude", "exit 0")
         let older = probe()
+        tool("\(home)/.claude/bin/claude", "exit 0")
+        let current = probe()
         tool("\(home)/.npm-global/bin/claude", "exit 0")
         let newer = probe()
         check("setup: finds Claude Code's older install, and any other one before it",
-              older?.at["claude"] == "\(home)/.claude/local/claude" && newer?.at["claude"] == "\(home)/.npm-global/bin/claude")
-        try? fm.removeItem(atPath: home + "/.claude/local"); try? fm.removeItem(atPath: home + "/.npm-global")
+              older?.at["claude"] == "\(home)/.claude/local/claude" && current?.at["claude"] == "\(home)/.claude/bin/claude"
+              && newer?.at["claude"] == "\(home)/.npm-global/bin/claude")
+        try? fm.removeItem(atPath: home + "/.claude/local"); try? fm.removeItem(atPath: home + "/.claude/bin"); try? fm.removeItem(atPath: home + "/.npm-global")
         tool("\(dir)/first/claude", "exit 0")
     }
     // A hanging glab (normal sleep) is cut off by authTimeout while gh and python3 still report cleanly, and its child sleep exits

@@ -27,6 +27,7 @@ NODE_DIRS = (
     "~/Library/pnpm",
     "~/.local/share/pnpm/bin",
     "~/.local/share/pnpm",
+    "~/.claude/bin",  # harness.binary()'s own fallback: here too, or the older copy below, once on PATH, is found before it
     "~/.claude/local",  # Claude Code's older npm install, reached in a terminal only through an alias. Last: often a leftover
 )
 
