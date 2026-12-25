@@ -1246,17 +1246,15 @@ def _finish_tree_new_agent(
 ) -> dict[str, Any]:
     import lifestage  # noqa: PLC0415
 
-    hooked = out.pop("warn", None)
     r = _tree_new_launch(call, w, new, wid, goal, gate, source=source)
-    if r.get("warn"):
-        out["warn"] = r["warn"]
-    elif r.get("waiting") == "trust":
-        out["warn"] = r.get("status") or "sent, waiting on a trust prompt"
+    warn = r.get("warn")
+    if not warn and r.get("waiting") == "trust":
+        warn = r.get("status") or "sent, waiting on a trust prompt"
         out["waiting"] = "trust"
-    elif r.get("error"):
-        out["warn"] = f"The workspace was made, but its agent didn't start: {str(r['error'])[:200]}"
-    if warns := [w for w in (hooked, out.get("warn")) if w]:
-        out["warn"] = ". ".join(warns)
+    elif not warn and r.get("error"):
+        warn = f"The workspace was made, but its agent didn't start: {str(r['error'])[:200]}"
+    if warn:  # beside the create's own: a git hook that failed
+        out["warn"] = f"{out['warn']}. {warn}" if out.get("warn") else warn
     if gate:
         lifestage.save("preflight", new, gate["record"])
     if s := (r.get("terminal") or {}).get("session"):

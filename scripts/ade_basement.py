@@ -2332,12 +2332,13 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     try:
         path = worktrunk.create(main, name, base)
     except Exception as e:
-        path = worktrunk.made_despite_hook(main, name)
+        path = worktrunk.made_despite_hook(main, name, e)
         if not path:
-            # git made the branch, then lost the checkout: free its name. Not someone else's branch, made meanwhile, and
-            # not one flagged untrusted (adopt.py restores some): -D drops the flag too. Refused while a worktree is on it
-            if not re.search(r"\bbranch (named )?\S+ already exists", str(e), re.I) and not harness.is_untrusted_create(main, "", base=name):
-                ade_common.git(main, "branch", "-D", name)
+            ref = f"refs/heads/{name}"
+            # git made the branch, then lost the checkout: free its name, unless a worktree is on it. Only the ref: `branch -D`
+            # drops its config too, an untrusted flag or an upstream that adopt.py's restored branch still needs
+            if not pre and worktrunk.made_branch(e, name) and ade_common.git(main, "for-each-ref", "--format=%(refname)%(worktreepath)", ref) == ref:
+                ade_common.git(main, "update-ref", "-d", ref)
             if pre:
                 harness.unflag_missing_branch(main, name)
             raise

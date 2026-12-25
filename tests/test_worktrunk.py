@@ -71,6 +71,36 @@ def test_create_falls_back_to_items_when_stdout_lacks_path(monkeypatch):
         ]
 
 
+def test_create_gives_a_slow_checkout_ten_minutes(monkeypatch):
+    """With Worktrunk and with plain git: a big repo's files, or its Git LFS downloads, can need longer than 2."""
+    seen = {}
+
+    def fake(argv, **kwargs):
+        if argv[0] == "wt" and no_wt:
+            raise FileNotFoundError("wt")
+        if "switch" in argv or "add" in argv:
+            seen[argv[0].rsplit("/", 1)[-1]] = kwargs["timeout"]
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"path": "/custom/ui"}), "")
+
+    monkeypatch.setattr(worktrunk.subprocess, "run", fake)
+    monkeypatch.setattr(worktrunk, "_git_wt_dest", lambda _repo, _branch: "/custom/ui")
+    for no_wt in (False, True):
+        assert worktrunk.create("/repo", "fix/ui") == "/custom/ui"
+    assert seen == {"wt": 600, "git": 600}
+
+
+def test_a_stopped_create_still_says_what_git_printed(monkeypatch):
+    """subprocess keeps a timeout's output as bytes. It shows git had made the branch, so its name can be freed."""
+    def fake(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 600, stderr=b"Preparing worktree (new branch 'fix/ui')\n")
+
+    monkeypatch.setattr(worktrunk.subprocess, "run", fake)
+    for call in (lambda: worktrunk.run("/repo", "switch"), lambda: worktrunk._git_worktree("/repo", "add")):
+        with pytest.raises(RuntimeError, match="timed out") as e:
+            call()
+        assert worktrunk.made_branch(e.value, "fix/ui") and not worktrunk.made_branch(e.value, "fix")
+
+
 def test_attach_uses_switch_without_create(monkeypatch):
     monkeypatch.delenv("WORKTRUNK_BIN", raising=False)
     calls = []
