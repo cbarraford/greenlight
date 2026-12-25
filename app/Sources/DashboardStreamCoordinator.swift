@@ -314,12 +314,6 @@ final class DashboardStreamCoordinator {
         })
     }
 
-    /// A frame without what a startup file on the host printed before it on the same line (a title escape has no newline).
-    static func frameText(_ l: String) -> String? {
-        if l.hasPrefix("{\"") { return l }
-        return l.range(of: "{\"").map { String(l[$0.lowerBound...]) }
-    }
-
     /// Replaces only unescaped unpaired UTF-16 surrogate escapes (`\ud800`–`\udfff`) with `\ufffd`,
     /// preserving valid surrogate pairs (`\ud83d\ude80`) and escaped literal backslashes (`\\ud83d`).
     private static func repairLoneSurrogates(_ s: String) -> String {
@@ -373,7 +367,7 @@ final class DashboardStreamCoordinator {
     }
 
     private func enqueueDashFrame(_ l: String, server: Bool, gen: UInt64) {
-        guard let l = Self.frameText(l) else { return }
+        guard l.hasPrefix("{") else { return }
         streamParseQ.async { [weak self] in
             guard let obj = Self.frameObject(l) else { return }
             let box = UncheckedBox(value: obj)
@@ -386,7 +380,7 @@ final class DashboardStreamCoordinator {
 
     /// One `dash.py stream --trees` line (full snapshot, compact `heartbeat`, or partial `delta`), from server or local Mac.
     func dashFrame(_ l: String, server: Bool) {
-        guard l.hasPrefix("{"), let d = l.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+        guard l.hasPrefix("{"), let obj = Self.frameObject(l) else { return }
         dashFrameParsed(obj, server: server)
     }
 

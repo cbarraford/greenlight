@@ -1861,12 +1861,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let mixedFrame = DashboardStreamCoordinator.frameObject(
             #"{"goal":"ship \ud83d now","low":"bad \ude80 end","n":"\ud83d\ude80","hh":"\ud83d\ud83d\ude80","lh":"\ude80\ud83d\ude80","lit":"\\ud83d","odd":"\\\ud83d"}"#
         )
-        check("stream: a frame survives a title escape before it and repairs only lone surrogates while keeping valid pairs and literal backslashes",
-              DashboardStreamCoordinator.frameText("\u{1b}]0;host\u{07}{\"seq\":1}") == "{\"seq\":1}"
-              && DashboardStreamCoordinator.frameText("{devbox}{\"kind\":\"full\",\"seq\":1}") == "{\"kind\":\"full\",\"seq\":1}"
-              && DashboardStreamCoordinator.frameText("{devbox}") == nil
-              && DashboardStreamCoordinator.frameText("Welcome to devbox") == nil
-              && mixedFrame?["goal"] as? String == "ship \u{fffd} now"
+        check("stream: a frame has only its lone surrogates repaired, keeping valid pairs and literal backslashes",
+              mixedFrame?["goal"] as? String == "ship \u{fffd} now"
               && mixedFrame?["low"] as? String == "bad \u{fffd} end"
               && mixedFrame?["n"] as? String == "🚀"
               && mixedFrame?["hh"] as? String == "\u{fffd}🚀"
@@ -1874,6 +1870,21 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && mixedFrame?["lit"] as? String == #"\ud83d"#
               && mixedFrame?["odd"] as? String == "\\\u{fffd}"
               && DashboardStreamCoordinator.frameObject(#"{"n":"\ud83d\ude80"}"#)?["n"] as? String == "🚀")
+
+        // the same through the stream's own line callback; a log line that only holds JSON is no frame
+        let appF = App(); appF.dashStream.primaryHost = "devbox"
+        var frameLine: ((String) -> Void)?
+        sshOverride = { remote, _, _, onLine, _ in if remote.contains("dash.py stream") { frameLine = onLine }; return Process() }
+        appF.dashStream.streamDash()
+        frameLine?(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[],"scan_error":{"msg":"half \ud83d here"}}"#)
+        frameLine?(#"warning: {"status":"retrying"}"#)
+        let streamedMsg = { (appF.dashStream.serverStreamState.lastSnap?["scan_error"] as? [String: Any])?["msg"] as? String }
+        let halfEmojiIn = spin(until: { streamedMsg() == "half \u{fffd} here" })
+        frameLine?(#"{"kind":"heartbeat","seq":2,"ts":11}"#)
+        let beatIn = spin(until: { appF.dashStream.serverStreamState.lastSeq == 2 })
+        check("stream: a frame with half an emoji reaches the board, and a log line holding JSON doesn't replace it",
+              halfEmojiIn && beatIn && streamedMsg() == "half \u{fffd} here")
+        appF.dashStream.stopAll(); sshOverride = savedSshB
 
         // tailOutbox real-shell check: rebuilt shorter/empty outbox resets to 0 and replays, unchanged and first-run skip seen lines
         do {
@@ -1884,7 +1895,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let testH = "rebuilt-box"
             defer {
                 try? FileManager.default.removeItem(at: outboxDir)
-                ud.removeObject(forKey: "seen-\(hostNorm(testH))")
+                ud.removeObject(forKey: "seen-\(hostNorm(testH))"); ud.removeObject(forKey: Core.lastLineKey(testH))
                 sshOverride = savedSshB
             }
             let outboxC = Core(session: -9015)
@@ -1893,11 +1904,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                 try? FileManager.default.removeItem(at: outboxC.questionsURL)
             }
             let startLine = TestBox("")
-            func startRealTail(_ prefix: String = "", home: String? = nil) -> (Process, Pipe) {
+            func startRealTail(home: String? = nil) -> (Process, Pipe) {
                 startLine.v = ""
                 var started: (Process, Pipe)?
-                sshOverride = { remote, _, _, onLine, _ in
-                    let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", prefix + remote]
+                sshOverride = { remote, _, stdin, onLine, _ in
+                    let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", remote]
+                    let inp = Pipe(); p.standardInput = inp
                     let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
                     let tb = TailBuf()
                     pipe.fileHandleForReading.readabilityHandler = { fh in
@@ -1914,12 +1926,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                         tb.lock.unlock()
                         if !lines.isEmpty { DispatchQueue.main.async {
                             for l in lines {
-                                if Core.parseStartMarker(l) != nil { startLine.v = l }
+                                if l.hasPrefix("#start ") { startLine.v = l }
                                 onLine(l)
                             }
                         } }
                     }
                     try? p.run()
+                    try? inp.fileHandleForWriting.write(contentsOf: Data(stdin.utf8)); try? inp.fileHandleForWriting.close()
                     started = (p, pipe)
                     return p
                 }
@@ -1939,7 +1952,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
 
             // 1. Rebuilt host (seen=50, file has 2 lines): replays both from start and receives newly appended 3rd
             try (#"{"text":"First?","key":"rb1"}"# + "\n" + #"{"text":"Second?","key":"rb2"}"# + "\n").write(to: boxURL, atomically: true, encoding: .utf8)
-            outboxC.questions = []; outboxC.setSeen(50, testH)
+            outboxC.questions = []; outboxC.setSeen(50, testH); ud.set(#"{"text":"On the old host","key":"old"}"#, forKey: Core.lastLineKey(testH))
             let (p1, pipe1) = startRealTail()
             let replayedBoth = spin(until: { startLine.v == "#start 0 2" && outboxC.seen(testH) == 2 && outboxC.waiting.map(\.key) == ["rb1", "rb2"] })
             let gotThird: Bool = try { defer { stopTail(p1, pipe1) }
@@ -1977,34 +1990,41 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                 return spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["fresh3"] })
             }()
 
-            // 5. Shell startup printing a title escape (and/or banner) before #start: two reconnects on an unchanged 6-line outbox
-            //    must keep seen at 6 and never reopen answered questions; a new 7th line still arrives cleanly.
-            let sixLines = (1...6).map { #"{"text":"Q\#($0)?","key":"p\#($0)"}"# }.joined(separator: "\n") + "\n"
-            try sixLines.write(to: boxURL, atomically: true, encoding: .utf8)
-            outboxC.questions = (1...6).map { i in
-                var q = Question(text: "Q\(i)?", options: [], ping: true, key: "p\(i)")
-                q.host = testH; q.answer = "Yes"
-                return q
+            // 5. None of these is a rebuilt host, so a reconnect keeps the place and never reopens what was answered
+            let answered: ([String]) -> Void = { keys in
+                outboxC.questions = keys.map { k in
+                    var q = Question(text: "\(k)?", options: [], ping: true, key: k)
+                    q.host = testH; q.answer = "Yes"
+                    return q
+                }
             }
-            outboxC.setSeen(6, testH)
-            let titlePrefix = #"printf '\033]0;devbox\007'; "#
-            let expectedPrefixedStart = "\u{1b}]0;devbox\u{07}#start 6 6"
-            let (p5a, pipe5a) = startRealTail(titlePrefix)
-            let reconn1Ok = spin(until: { startLine.v == expectedPrefixedStart && outboxC.outboxEnd[hostNorm(testH)] == 6 })
-                && outboxC.seen(testH) == 6 && outboxC.waiting.isEmpty
-            stopTail(p5a, pipe5a)
-
-            let bannerAndTitlePrefix = #"printf 'Welcome to devbox\n\033]0;devbox\007'; "#
-            let (p5b, pipe5b) = startRealTail(bannerAndTitlePrefix)
-            let reconn2StartOk = spin(until: { startLine.v == expectedPrefixedStart && outboxC.outboxEnd[hostNorm(testH)] == 6 })
-                && outboxC.seen(testH) == 6 && outboxC.waiting.isEmpty
-            let reconn2NewOnly: Bool = try { defer { stopTail(p5b, pipe5b) }
-                try appendLine(#"{"text":"Q7?","key":"p7"}"#)
-                return spin(until: { outboxC.waiting.contains { $0.key == "p7" } })
-                    && outboxC.seen(testH) == 7
-                    && outboxC.waiting.map(\.key) == ["p7"]
-                    && outboxC.questions.filter { $0.key != "p7" }.allSatisfy { $0.answer == "Yes" }
+            let line = { (k: String) in #"{"text":"\#(k)?","key":"\#(k)"}"# }
+            // a. a last line without its newline (a killed append): it was counted when the connection dropped
+            try "\(line("a1"))\n\(line("a2"))\n{\"text\":\"cut".write(to: boxURL, atomically: true, encoding: .utf8)
+            answered(["a1", "a2"]); outboxC.setSeen(3, testH)
+            let (p5a, pipe5a) = startRealTail()
+            let partialKept = spin(until: { startLine.v == "#start 3 3" })
+            let partialNext: Bool = try { defer { stopTail(p5a, pipe5a) }
+                try appendLine("\n" + line("a4"))  // what outbox() writes after a killed append: the newline first
+                return spin(until: { outboxC.waiting.map(\.key) == ["a4"] }) && outboxC.seen(testH) == 4
             }()
+            // b. the outbox was replaced under a running tail -F, which took the new file's two lines (50 + 2)
+            try "\(line("b1"))\n".write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.setSeen(50, testH)
+            outboxC.ping(line("b1"), from: testH); outboxC.ping(line("b2 *[x]"), from: testH)
+            try appendLine(line("b2 *[x]")); try appendLine(line("b3"))  // b3 came while the connection was down
+            answered(["b1", "b2 *[x]"])
+            let (p5b, pipe5b) = startRealTail()
+            let replacedKept = spin(until: { startLine.v == "#start 2 3" && outboxC.waiting.map(\.key) == ["b3"] }) && outboxC.seen(testH) == 3
+            stopTail(p5b, pipe5b)
+            // c. an outbox that's there and can't be read right now
+            try "\(line("c1"))\n\(line("c2"))\n".write(to: boxURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: boxURL.path)
+            answered(["c1", "c2"]); outboxC.setSeen(2, testH)
+            let (p5c, pipe5c) = startRealTail()
+            let unreadableKept = spin(until: { startLine.v == "#start 2 2" }) && outboxC.seen(testH) == 2 && outboxC.waiting.isEmpty
+            stopTail(p5c, pipe5c)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: boxURL.path)
 
             // 6. Premature disconnect after startup lines before #start must not drift seen (neither from 6 nor from fresh -1)
             let preDropBanner: (Int?) -> Int = { initial in
@@ -2019,23 +2039,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             }
             let preDropKeptSeen = preDropBanner(6) == 6 && preDropBanner(nil) == -1
 
-            // 7. parseStartMarker handles title/brace prefixes and rejects JSON pings mentioning "#start "
-            let m0 = Core.parseStartMarker("#start 0")
-            let m2 = Core.parseStartMarker("#start 5 7")
-            let mEsc = Core.parseStartMarker("\u{1b}]0;devbox\u{07}#start 6 6")
-            let mNested = Core.parseStartMarker("\u{1b}]0;#start title\u{07}#start 6 6")
-            let mBrace = Core.parseStartMarker("{devbox}#start 0 2")
-            let mBad = Core.parseStartMarker("Welcome to devbox") == nil
-                && Core.parseStartMarker("#start ") == nil
-                && Core.parseStartMarker(#"{"text":"Check #start 1 2","key":"k-start"}"#) == nil
-            outboxC.questions = []; outboxC.setSeen(6, testH)
-            outboxC.ping(#"{"text":"Check #start 1 2","key":"k-start"}"#, from: testH)
-            let jsonMentionedStartOk = outboxC.seen(testH) == 7 && outboxC.waiting.map(\.key) == ["k-start"]
-            let markerChecks = m0?.from == 0 && m0?.end == 0 && m2?.from == 5 && m2?.end == 7
-                && mEsc?.from == 6 && mEsc?.end == 6 && mNested?.from == 6 && mNested?.end == 6
-                && mBrace?.from == 0 && mBrace?.end == 2 && mBad && jsonMentionedStartOk
-
-            // 8. Missing Greenlight home directory at launch with seen unset: still emits #start 0 0 and delivers pings once created
+            // 7. Missing Greenlight home directory at launch with seen unset: still emits #start 0 0 and delivers pings once created
             let missingDir = outboxDir.appendingPathComponent("fresh-host-home")
             outboxC.questions = []; ud.removeObject(forKey: "seen-\(hostNorm(testH))")
             let (p8, pipe8) = startRealTail(home: missingDir.path)
@@ -2047,30 +2051,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                 return spin(until: { outboxC.seen(testH) == 1 && outboxC.waiting.map(\.key) == ["fresh-dir-1"] })
             }()
 
-            // 9. After #start, a truncated/garbled outbox line ending in "#start 0 0" or "#start <Int.max>" must advance seen by 1,
-            //    never reset the cursor or overflow, and the next real ping still arrives cleanly.
-            outboxC.questions = []; outboxC.setSeen(6, testH)
-            sshOverride = { _, _, _, onLine, _ in
-                onLine("\u{1b}]0;devbox\u{07}#start 6 6")
-                onLine(#"{"ts":1,"text":"truncated #start 0 0"#)
-                onLine(#"{"ts":2,"text":"truncated #start 9223372036854775807"#)
-                onLine(#"{"text":"After garble?","key":"after-garble"}"#)
-                return Process()
-            }
-            outboxC.tailOutbox(on: testH, home: outboxDir.path)
-            let postStartGarbleOk = outboxC.seen(testH) == 9 && outboxC.waiting.map(\.key) == ["after-garble"]
-                && Core.parseStartMarker("#start 9223372036854775807") == nil
-
             check("core: tailOutbox resets to 0 on a shorter or empty replacement outbox and skips seen lines when unchanged or fresh",
                   replayedBoth && gotThird && resetEmpty && gotAfterEmpty && startedSame && gotOnlyNew && startedFresh && gotOnlyFresh)
-            check("core: tailOutbox survives title-escape and banner prefixes before #start across two reconnects without reopening answered questions",
-                  reconn1Ok && reconn2StartOk && reconn2NewOnly)
+            check("core: a reconnect keeps its place past a last line without its newline", partialKept && partialNext)
+            check("core: a reconnect after the outbox was replaced under a running tail takes only what's new", replacedKept)
+            check("core: a reconnect keeps its place while the outbox can't be read", unreadableKept)
             check("core: tailOutbox ignores startup output before #start on premature disconnect", preDropKeptSeen)
-            check("core: parseStartMarker strips prefixes and rejects JSON pings mentioning #start", markerChecks)
             check("core: tailOutbox with a missing home directory and unset seen emits #start 0 0 and delivers pings once created",
                   missingStartOk && missingGotPing)
-            check("core: tailOutbox ignores marker-like suffixes after #start so garbled lines advance seen without reset or overflow",
-                  postStartGarbleOk)
         } catch {
             check("core: tailOutbox real-shell setup (\(error))", false)
         }

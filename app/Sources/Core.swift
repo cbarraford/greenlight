@@ -2275,21 +2275,24 @@ final class Core: ObservableObject {
     var outboxProc: Process?, localOutboxProc: Process?
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     /// `exec`: bash would keep tail as a child, and ending the shell (a quit) left it running until the next line.
-    /// Fewer lines there than were seen: another file (the host was rebuilt), read from its start.
+    /// Fewer lines there than were seen: another file (the host was rebuilt), read from its start, or from after the last line
+    /// taken when that's in it (tail -F had moved on to the new file). One that's there but can't be read keeps the count.
+    /// awk, not wc: a last line without its newline (a killed append) counts, as it does here once the connection drops.
     func tailOutbox(on h: String = host, home: String? = nil) {
         let n = seen(h), main = sameHost(h, host)
         let dir = home ?? hostPaths(for: h).home
         var started = false
-        let p = executor.stream("f=\(shellPath(dir))/outbox.jsonl; touch \"$f\" 2>/dev/null; t=$([ -r \"$f\" ] && wc -l < \"$f\" 2>/dev/null | tr -d ' '); t=${t:-0}; n=\(n < 0 ? "$t" : "\(n)"); [ \"$n\" -le \"$t\" ] || n=0; echo \"#start $n $t\"; exec tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
-            on: h, mux: false,
+        let tail = [
+            "f=\(shellPath(dir))/outbox.jsonl; IFS= read -r last; touch \"$f\" 2>/dev/null; n=\(n < 0 ? "" : String(n)); t=0",
+            #"if [ -e "$f" ]; then t=$([ -r "$f" ] && LC_ALL=C awk 'END{print NR}' "$f" 2>/dev/null); t=${t:-${n:-0}}; fi; n=${n:-$t}"#,
+            #"if [ "$n" -gt "$t" ]; then n=; [ -z "$last" ] || n=$(LC_ALL=C grep -nxF -e "$last" "$f" 2>/dev/null | tail -n 1 | cut -d: -f1); n=${n:-0}; fi"#,
+            ##"echo "#start $n $t"; exec tail -n +$((n+1)) -F "$f" 2>/dev/null"##,
+        ].joined(separator: "; ")
+        let p = executor.stream(tail,
+            on: h, stdin: (ud.string(forKey: Self.lastLineKey(h)) ?? "") + "\n", mux: false,
             onLine: { [weak self] l in
-                if !started {
-                    guard Self.parseStartMarker(l) != nil else { return }  // ignore shell startup lines before #start
-                    started = true
-                    self?.ping(l, from: h, allowStart: true)
-                    return
-                }
-                self?.ping(l, from: h, allowStart: false)
+                started = started || l.hasPrefix("#start ")
+                if started { self?.ping(l, from: h) }  // before it: what a startup file printed when the command never ran
             },
             onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
                 self?.outboxExited(h)
@@ -2298,29 +2301,21 @@ final class Core: ObservableObject {
             })
         if main { outboxProc = p } else { localOutboxProc = p }
     }
+    static func lastLineKey(_ h: String) -> String { "seen-line-\(hostNorm(h))" }
 
-    /// Parses `#start <from> [<lines>]`, stripping any shell startup prefix on the same line (e.g. a title escape).
-    /// Requires 1 or 2 ASCII non-negative integers to end-of-line so a JSON ping mentioning `#start ` never matches.
-    static func parseStartMarker(_ l: String) -> (from: Int, end: Int)? {
-        guard let r = l.range(of: "#start ", options: .backwards) else { return nil }
-        let parts = l[r.upperBound...].split { $0 == " " || $0 == "\t" || $0 == "\r" }
-        guard (1...2).contains(parts.count),
-              parts.allSatisfy({ $0.utf8.allSatisfy { $0 >= 48 && $0 <= 57 } }) else { return nil }
-        let nums = parts.compactMap { Int($0) }
-        guard nums.count == parts.count, nums.allSatisfy({ $0 < Int.max }) else { return nil }
-        return (nums[0], nums.count > 1 ? nums[1] : nums[0])
-    }
-
-    func ping(_ l: String, from h: String = host, allowStart: Bool = true) {
-        if allowStart, let start = Self.parseStartMarker(l) {
-            setSeen(start.from, h)
-            outboxEnd[hostNorm(h)] = start.end  // the backlog it replays ends there
+    func ping(_ l: String, from h: String = host) {
+        if l.hasPrefix("#start ") {
+            let nums = l.dropFirst(7).split(separator: " ").compactMap { Int($0) }  // "#start <from> <lines then>"
+            setSeen(nums.first ?? 0, h)
+            outboxEnd[hostNorm(h)] = nums.count > 1 ? nums[1] : nums.first ?? 0  // the backlog it replays ends there
             outboxStarted[hostNorm(h)] = Self.outboxNow()
             if sameHost(h, host) { serverConnected = true; syncConnected(); onHostBack() }
             reconcileSending(on: h)  // an answer the last run quit while sending
             return
         }
+        guard !l.isEmpty else { return }  // the newline a killed append lacked: its line was counted already
         setSeen(seen(h) + 1, h)
+        ud.set(l, forKey: Self.lastLineKey(h))  // where a replaced outbox was read to (tailOutbox)
         guard let d = l.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
