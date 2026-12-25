@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import bins
+from _gl import repo_config
 
 
 class _WtMissing(RuntimeError):
@@ -19,7 +20,7 @@ class _WtMissing(RuntimeError):
 def _git_wt_dest(repo, branch):
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") or "worktree"
     base = Path(os.environ.get("GREENLIGHT_WORKTREES") or Path.home() / ".worktrees").expanduser().resolve()
-    root = base / Path(repo).resolve().name
+    root = base / repo_config.repo_name(Path(repo).resolve())
     root.mkdir(parents=True, exist_ok=True)
     return str(root / slug)
 

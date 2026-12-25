@@ -38,6 +38,7 @@ import worktrunk
 from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
 
 from _gl import paths as _paths
+from _gl import repo_config as _repo_config
 
 
 def _home() -> Path:
@@ -744,7 +745,7 @@ def resolve_saved(ref, forge_path=None, *, remotes=None):
         if len(by_forge) > 1:
             raise RuntimeError(f"repo {raw!r} matches {len(by_forge)} registered repos: pass its path")
     if "/" not in raw:
-        by_name = [r for r in have if Path(r).name == raw]
+        by_name = [r for r in have if _repo_config.repo_name(r) == raw]
         if len(by_name) == 1:
             return by_name[0]
         if len(by_name) > 1:
@@ -1064,7 +1065,7 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
             path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
             before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
         )
-        out.append({**infos[path], "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
+        out.append({**infos[path], "id": path, "worktreeId": path, "displayName": _repo_config.repo_name(path), "comment": g.get(path, ""),
                     "isPinned": False, "linkedGitLabMR": None, "agents": ags,
                     "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
     _sync_starts(before, working)
@@ -2285,7 +2286,7 @@ def remove(worktree_id, force=False, hooks=True):
 def _resolve_create_main(repo):
     """Resolve a repo path or registered folder name to its main git checkout."""
     if not Path(repo).is_absolute():
-        named = [r for r in saved() if Path(r).name == repo]
+        named = [r for r in saved() if _repo_config.repo_name(r) == repo]
         if len(named) != 1:  # never a folder relative to wherever this runs
             raise RuntimeError(f"repo {repo!r} names {len(named) or 'no'} registered repo{'s' * (len(named) != 1)}: pass its path"
                                + (" (greenlight.py repos add <path> registers one)" if not named else ""))
@@ -2317,7 +2318,7 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     # An untrusted verdict goes on the branch before it exists: a create that fails partway (Worktrunk under a held
     # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
     if ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):  # wt's own error is a command line to type
-        raise RuntimeError(f"{Path(main).name} already has a branch named {name}: pick another name")
+        raise RuntimeError(f"{_repo_config.repo_name(main)} already has a branch named {name}: pick another name")
     pre = harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
     if pre:
         harness.flag_untrusted_branch(main, name)

@@ -23,6 +23,12 @@ func isValidTranscriptCursor(_ s: String) -> Bool {
     s.range(of: #"\A[\w.-]{1,200}:\d{1,9}\z"#, options: .regularExpression) != nil
 }
 
+/// What a repository is called: its folder, or the folder around a `.bare` clone (repo_config.repo_name in Python).
+func repoFolderName(_ path: String) -> String {
+    let p = path as NSString
+    return p.lastPathComponent == ".bare" ? (p.deletingLastPathComponent as NSString).lastPathComponent : p.lastPathComponent
+}
+
 func isValidMoveKind(_ s: String) -> Bool {
     s.range(of: #"\A[a-z_]{1,32}\z"#, options: .regularExpression) != nil
 }

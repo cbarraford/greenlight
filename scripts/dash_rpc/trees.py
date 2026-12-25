@@ -1361,6 +1361,8 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
         label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix("origin/") or ref
     num = git("diff", "--numstat", base)
+    if num.returncode and git("rev-parse", "--is-bare-repository").stdout.strip() == "true":
+        return {"error": "this is a bare clone, with no files of its own: open one of its worktrees"}
     if num.returncode:
         return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
     with ThreadPoolExecutor(max_workers=4) as pool:
