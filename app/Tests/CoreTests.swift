@@ -2842,7 +2842,7 @@ func runSettingsChoiceAccessibilityTest(check: (String, Bool) -> Void) {
 /// Use real pipes, exit codes and stream framing without relying on a signed-in CLI.
 func runDesktopAnswerTests(check: (String, Bool) -> Void) {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let saved = ["codexBin", "agyBin"].map { ($0, ud.object(forKey: $0)) }
+    let saved = ["claudeBin", "codexBin", "agyBin"].map { ($0, ud.object(forKey: $0)) }
     defer {
         try? FileManager.default.removeItem(at: dir)
         for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } }
@@ -2968,6 +2968,20 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         app.desktopAnswer("Restyle", chain: [agy, codex]) { noNode = $0 }
         check("desktop helpers move on from a CLI whose interpreter is missing", spin(until: { noNode != nil })
               && noNode?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette")
+        // Claude Code 1.0.100, still in ~/.claude/local: it refuses --safe-mode, and on a newer Node it dies with a stack trace
+        let claude = ModelFallback(harness: "claude", model: "claude-haiku-5-5", effort: "low")
+        func restyle(_ body: String) throws -> String? {
+            try install("claude", body)
+            var got: String?
+            app.desktopAnswer("Restyle", chain: [claude, codex]) { got = $0 }
+            return spin(until: { got != nil }) ? got?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        }
+        let refused = try restyle("echo \"error: unknown option '--safe-mode'\" >&2; exit 1")
+        let crashed = try restyle("echo 'TypeError: undefined is not a function' >&2; exit 1")
+        check("desktop helpers move on from a Claude too old for their flags or its Node", refused == "palette" && crashed == "palette")
+        let failed = try restyle("echo 'API Error: 500'; exit 1")
+        let killed = try restyle("kill -TERM $$")
+        check("desktop helpers stop at a run that started and failed, or was killed", failed == "" && killed == "")
     } catch { check("desktop helper CLI setup", false) }
 }
 
