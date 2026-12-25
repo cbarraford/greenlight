@@ -6372,7 +6372,7 @@ function fsFill(pop = FS.pop){
   if (!pop) return;
   const f = FOOT.find(([k]) => k === FS.at), ws = trees.filter(w => inView(w) && footState(w) === FS.at);
   if (!f || !ws.length) return fsClose();
-  const sig = JSON.stringify(ws.map(w => [w.path, w.name, w.project, w.branch, w.step, w.owner, w.state, w.why, w.parked, w.agent, ASKED.has(w.puck), w.mr?.ref, w.mr?.title, w.mr?.web_url, w.mr?.pipeline]));
+  const sig = JSON.stringify(ws.map(w => [w.path, w.name, w.project, w.branch, w.step, w.owner, w.state, w.why, w.parked, w.agent, ASKED.has(w.puck), w.mr?.ref, w.mr?.title, w.mr?.web_url, w.mr?.pipeline, onGithub(w)]));
   if (sig === FS.sig) return;
   const [, tone, label] = f, at = pop.contains(document.activeElement) ? document.activeElement : null, atWs = at?.closest(".fsrow")?.dataset.ws, onUrl = !!at?.classList.contains("fsurl");
   FS.sig = sig; pop.setAttribute("aria-label", `${label}: ${ws.length} workspace${ws.length === 1 ? "" : "s"}`);

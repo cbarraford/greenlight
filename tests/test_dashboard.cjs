@@ -1799,6 +1799,67 @@ test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, an
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("a change of forge alone redraws the hex, the list row, the agent card and the output strip", async page => {
+  const p = await boot(page.context().browser(), {});
+  try {
+    const now = Math.floor(Date.now() / 1000), since = Date.now() - 600000;
+    const row = (name, state, agent, forge, extra = {}) => ({...puck(name, "Goal " + name, agent), state, project: "octo/repo", step: "mr_open",
+      steps: ["mr_open", "ci_green", "merge"], owner: "agent", agent: {...puck(name, "", agent).agent, since}, ...(forge ? {forge} : {}), ...extra});
+    const board = forge => p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [row("pre-q", "queued", "idle", forge), row("pre-w", "working", "working", forge),
+      row("pre-g", "queued", "idle", forge, {step: "freeform", steps: ["freeform"]})]});
+    const says = async (sel, was, then) => {
+      for (const from of [null, "gitlab"]) {  // an older host's row without one, and a repo that moved
+        await board(from);
+        assert.match(await p.locator(sel).innerText(), was);
+        await board("github");
+        assert.match(await p.locator(sel).innerText(), then);
+        assert.doesNotMatch(await p.locator(sel).innerText(), /\bMR\b/);
+      }
+    };
+    await says(".cell[data-name='pre-q']", /No MR/, /No PR/);
+    await says("article.acard[data-name='pre-w']", /MR/, /PR/);
+    await p.click("#bar .seg button[data-view=list]");
+    await says("article.lrow[data-name='pre-q']", /No MR yet/, /No PR yet/);
+    await p.evaluate(() => openOut("pre-g"));
+    await says("#aout-strip", /No MR/, /No PR/);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("a stack's name and a step group's heading say PR only when every workspace in them is on GitHub", async page => {
+  const p = await boot(page.context().browser(), {listBy: "step"});
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const board = last => p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: ["github", "github", last].map((forge, i) => ({...puck("s" + i, "Goal " + i, "idle"),
+      state: "queued", step: "mr_open", steps: ["mr_open", "merge"], owner: "agent", project: "octo/repo", forge}))});
+    const stack = () => p.locator(".fan [aria-label*='3 workspaces']").first().getAttribute("aria-label");
+    const group = () => p.locator("h2.lsec").innerText();
+    await board("github");
+    assert.match(await stack(), /Open PR/);
+    await p.click("#bar .seg button[data-view=list]");
+    assert.match(await group(), /Open PR/i);
+    await board("gitlab");
+    assert.match(await group(), /Open MR/i);
+    await p.click("#bar .seg button[data-view=overview]");
+    assert.match(await stack(), /Open MR/);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("a question that waits is the Loft's heading even before the board has loaded, or when it couldn't", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const now = Math.floor(Date.now() / 1000), head = () => p.textContent(".lfthead h1");
+    const boards = [[{scanned: 0}, "Looking for your workspaces"], [{scanned: 0, scan_error: {msg: "GitLab login expired", ts: now}}, "Couldn’t check your workspaces"],
+      [{scanned: now, scan_error: {msg: "devbox is down", why: "Connection refused", ts: now}}, "Couldn’t load your workspaces"]];
+    for (const [extra, gap] of boards) {
+      await p.evaluate(s => { mc.decisions({pings: []}); mc.update(s) }, {ts: now, pucks: [], trees: [], ...extra});
+      assert.equal(await head(), gap);
+      await p.evaluate(() => mc.decisions({pings: [{id: "q1", text: "Deploy now?", options: ["Yes", "No"], ws: [], ts: 1}]}));
+      assert.equal(await head(), "One answer needed", gap);
+      assert.equal(await p.locator(".lftcards > *").count(), 1);
+    }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Loft: the keys stay in the page when their control goes, and a goal's list comes back where it was", async page => {
   const p = await boot(page.context().browser(), {view: "loft"});
   try {

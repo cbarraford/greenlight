@@ -2945,7 +2945,7 @@ function agentCardSig(p){
   const sidKey = `ac:${p.name}`, copied = !!(ui.copiedSid && ui.copiedSid.key === sidKey && s && (ui.copiedSid.text === s.id || ui.copiedSid.text === s.cmd));
   const st = ui.stage && ui.stage.name === p.name ? [ui.stage.up, ui.stage.hush] : null;
   return JSON.stringify([
-    p.name, p._runHost || "", p.path || "", p.project || "", p.goal || "", p.branch || "",
+    p.name, p._runHost || "", p.path || "", p.project || "", onGithub(p), p.goal || "", p.branch || "",
     p.state, p.step || "", p.step_index ?? "", arr(p.steps), p.step_meta || null, p.why || "", p.action || "",
     asking(p), trustAsking(p), agentAsk(p), !!ui.fullAsk[p.name], askLabel(p),
     a.type || "", a.state || "", a.task || "", a.tool || "", a.input || "", a.last || "", agentSince(p),
@@ -3753,7 +3753,7 @@ function cellSig(p, R, who){
   const mr = p.mr;
   return [p.state, boardState(p), p.step || "", p.step_index ?? "", p.steps ? p.steps.length : 0, p.progress ?? "", mr ? mr.iid || "" : "", mr ? mr.ref || "" : "", mr ? mr.state || "" : "", mr ? mr.pipeline || "" : "",
     p.asked ? `${p.asked.id}:${p.why || ""}` : "", p.steward ? 1 : 0, p.steward_drift ? 1 : 0, p.agent ? p.agent.state || "" : "",
-    asking(p) ? 1 : 0, trustAsking(p) ? 1 : 0, p.action || "", p.why || "", R, who ? 1 : 0, p._runHost || ""].join("\u0000");
+    asking(p) ? 1 : 0, trustAsking(p) ? 1 : 0, p.action || "", p.why || "", R, who ? 1 : 0, p._runHost || "", onGithub(p)].join("\u0000");
 }
 /* board motion (DESIGN.md §10.9): a render places every cell at once; these play the change from where each one was.
    One-shots are el.animate(), which outlives the detach and re-insert of a refresh (a CSS animation would restart). */
@@ -4150,7 +4150,7 @@ const listKeeps = p => !ui.listOnly || (LIST_GLANCE[ui.listOnly] ? LIST_GLANCE[u
 // chat can start asking without a new snapshot. Live clocks tick separately by data-since.
 function listRowSig(p){
   const a = p.agent, mr = p.mr || {};
-  return JSON.stringify([p.name, p._runHost, p.project, p.state, faceOf(p), p.step, p.steps?.length, stepsOf(p),
+  return JSON.stringify([p.name, p._runHost, p.project, onGithub(p), p.state, faceOf(p), p.step, p.steps?.length, stepsOf(p),
     sayOf(p), p.why, inDock(p), asking(p), trustAsking(p), agentSince(p), ago(a.idle_h),
     a.state, a.type, a.tool, a.input, a.state === "waiting" && agentAsk(p),
     mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, pipelineOf(p), showFixCI(p), mr.conflicts,
@@ -5791,7 +5791,7 @@ function renderLoft(main, keep){  // returns where to leave the scroll
   const count = (k, one, many) => { const c = goals.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
   const {empty, part, bad, say} = boardGap(), noGoals = empty || part && !goals.length;  // no board to judge by: say that, never "Nothing needs you"
   const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
-    || count("needs", "goal needs you", "goals need you") || part || (more ? "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
+    || count("needs", "goal needs you", "goals need you") || empty || part || (more ? "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
   const goalOf = it => goals.find(g => g.items.includes(it));
   const row = g => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openGoal(g.id) }},
     h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "lftname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "lftsay"}, g.say)),
@@ -5806,7 +5806,7 @@ function renderLoft(main, keep){  // returns where to leave the scroll
     return h("div", {class: "lftnone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
   };
   main.append(h("div", {class: "lft"},
-    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, empty || head),
+    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, head),
       noGoals ? null : h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), loftConf()),
     n && !searching() ? h("div", {class: "lftcards"}, asks.slice(0, 2).map((it, i) => loftDecision(it, goalOf(it), !i))) : null,
     n > 2 && !searching() ? h("button", {type: "button", id: "lft-queue", class: "btn quiet sm lftall", onclick: () => window.mc.queue(true)}, `${n - 2} more waiting…`) : null,
@@ -7183,7 +7183,7 @@ function outStrip(o, p){
   const cost = outCost(o);
   const sess = p ? sessionInfo(p) : null;
   const sidState = sess && ui.copiedSid && ui.copiedSid.key === `ao:${p.name}` && (ui.copiedSid.text === sess.id || ui.copiedSid.text === sess.cmd) ? ui.copiedSid.kind : "";
-  const key = [st[0], st[1], lastTs ? Math.floor(lastTs / 1000) : "", toolText, cost ? cost.join() : "", p && p.path || "", sess ? `${sess.id}:${sess.cmd}:${sidState}:${JSON.stringify(connPlan(p))}` : "", mr.iid || "", mr.ref || "", mr.web_url || "", mr.draft || "", ciLabel, ciGlyph || "", i, n, stepLabel, p && p.state || ""].join("\u0000");
+  const key = [st[0], st[1], lastTs ? Math.floor(lastTs / 1000) : "", toolText, cost ? cost.join() : "", p && p.path || "", sess ? `${sess.id}:${sess.cmd}:${sidState}:${JSON.stringify(connPlan(p))}` : "", mr.iid || "", mr.ref || "", mr.web_url || "", mr.draft || "", ciLabel, ciGlyph || "", i, n, stepLabel, onGithub(p), p && p.state || ""].join("\u0000");
   if (strip.dataset.key === key) return;
   const focusCls = document.activeElement && strip.contains(document.activeElement)
     ? (document.activeElement.classList.contains("aos-pr") ? "a.aos-pr" : document.activeElement.classList.contains("asid") ? "button.asid" : document.activeElement.classList.contains("aconn") ? "button.aconn" : "") : "";
@@ -7735,8 +7735,8 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out); flushDashSave() });
 const boardGap = () => {  // the board isn't the whole answer yet: {empty | part: the heading that says so, say: why, bad: it failed}
-  const none = !ui.snap.pucks.length, err = ui.snap.scan_error, hs = arr(ui.snap.halves), silent = hs.length > 0 && hs.every(x => x.host === "local");  // the merge has only the Mac's half: the host has yet to send its board
-  const partial = silent || (hs.length ? hs.some(x => !x.scanned) : !ui.snap.scanned);  // "none" isn't known until every machine's first scan ends, and the merged time is the newest one's
+  const s = ui.snap || {pucks: []}, none = !s.pucks.length, err = s.scan_error, hs = arr(s.halves), silent = hs.length > 0 && hs.every(x => x.host === "local");  // the merge has only the Mac's half: the host has yet to send its board
+  const partial = silent || (hs.length ? hs.some(x => !x.scanned) : !s.scanned);  // "none" isn't known until every machine's first scan ends, and the merged time is the newest one's
   return {bad: !!err, lost: none && !!err?.why,  // lost: the selected host never sent its board, so the Mac's empty one isn't the whole story
     say: err ? short(err.why || `The last scan failed: ${err.msg || "unknown error"}${err.fix ? ` · ${err.fix}` : ""}`, 300) : silent ? "A host has yet to answer." : "The first scan takes about a minute.",
     empty: !none ? "" : err ? (err.why ? "Couldn’t load your workspaces" : "Couldn’t check your workspaces") : partial ? "Looking for your workspaces" : "",
@@ -9394,20 +9394,22 @@ function queueEl(){
   const tiers = inRound ? DQ_ROUND_TIERS : DQ_TIERS;
   const groups = [...tiers, ["skip", "Skipped"], ["sending", "Sending"]].map(([k, label]) => [k, label, items.filter(it => k === "sending" ? it.sending
     : !it.sending && (k === "skip" ? skipped(it) : (inRound ? dqCostBand(it) : it.tier) === k && !skipped(it)))]).filter(g => g[2].length);  // drawn in j/k order: sending ones last
+  const gap = !inRound && boardGap(), gapHead = gap && (gap.empty || gap.part);  // no whole board yet: an empty queue isn't an all-clear
   const metaParts = inRound
     ? (items.length
       ? [dqN ? `${dqN} ${dqN === 1 ? "decision" : "decisions"}` : null, sendN ? `${sendN} sending` : null, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} roll over` : null].filter(Boolean)
       : [`${r.answeredKeys.size} answered`, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} rolled over` : null].filter(Boolean))
-    : [n ? `${n} waiting on you` : items.length ? "Only updates" : "All clear"];
+    : [n ? `${n} waiting on you` : items.length ? "Only updates" : gapHead ? null : "All clear"].filter(Boolean);
   const headMeta = metaParts.flatMap((t, i) => [i ? " · " : null, h("span", {class: "dqmp"}, t)]).filter(Boolean);
   const zeroCopy = inRound
     ? [r.answeredKeys.size ? `${r.answeredKeys.size} answered.` : "Nothing waiting.", r.settled ? `${r.settled} settled without you since the last round.` : null, rollover ? `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.` : null].filter(Boolean).join(" ")
+    : gapHead ? gap.say
     : (snzN ? `Nothing needs you right now. ${snzN} snoozed item${snzN === 1 ? "" : "s"} will return in an hour.` : "Nothing needs you. Questions, approvals, drift pauses and merges land here as they come.");
   const body = items.length ? h("div", {class: "dqlist", role: "listbox", "aria-label": inRound ? "Desk round" : "Decisions", "aria-activedescendant": cur ? "dq-active" : null},
     groups.map(([k, label, its]) => h("section", {class: "dqgrp", "data-tier": k}, h("h3", {}, label, h("span", {class: "dqc"}, String(its.length))), its.map(it => dqRow(it, it === cur, inRound)))),
     inRound && rollover ? h("div", {class: "dqroll", role: "status"}, `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.`,
       !dqN ? [" ", h("button", {type: "button", class: "btn sm", onclick: () => { dqFinishRound(); dqOpenRound({settled: 0, slot: r.slot}) }}, `Start next ${Math.min(rollover, r.limit)}`)] : null) : null)  // only sends left: this round logs once they land
-    : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${ink("--green")};display:flex`}, icon("done-fill", 20, "")), h("b", {}, inRound ? "Round complete" : "Inbox zero"),
+    : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${gapHead ? "var(--text3)" : ink("--green")};display:flex`}, icon(!gapHead ? "done-fill" : gap.bad ? "alert" : "waiting", 20, "")), h("b", {}, inRound ? "Round complete" : gapHead || "Inbox zero"),
       h("p", {}, zeroCopy),
       inRound && rollover ? h("button", {type: "button", class: "btn sm", onclick: () => dqOpenRound({settled: 0, slot: r.slot})}, `Start next ${Math.min(rollover, r.limit)}`) : null,
       !inRound && snzN ? h("button", {type: "button", class: "btn sm", onclick: dqUnsnooze}, `Show ${snzN} snoozed`) : null);

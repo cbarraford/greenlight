@@ -4425,6 +4425,21 @@ test("palette footer and stuck workspace card follow each workspace's forge even
   await page.evaluate(t => term.workspaces(t), TREES);
 });
 
+test("the footer's open list follows a change of forge alone", async page => {
+  const show = forge => page.evaluate(f => term.workspaces({trees: [{ade: "orca", project: "octo/repo", name: "a", path: "/w/a", branch: "a", puck: "a", state: "quiet",
+    step: "mr_open", steps: ["mr_open", "merge"], step_index: 0, owner: "dependency", why: "", agent: "idle", ...(f ? {forge: f} : {})}]}), forge);
+  const text = () => page.locator("#fspop .fsrow").innerText();
+  await show(null);
+  await page.evaluate(() => fsToggle("quiet"));
+  assert.match(await text(), /Open MR[\s\S]*on another MR/);
+  await show("github");
+  assert.match(await text(), /Open PR[\s\S]*on another PR/);
+  await show("gitlab");
+  assert.match(await text(), /Open MR[\s\S]*on another MR/);
+  await page.evaluate(() => fsClose());
+  await page.evaluate(t => term.workspaces(t), TREES);
+});
+
 test("sidebar states: a failed scan can retry in the empty tree and recovers on the same revision", async page => {
   const state = scan => page.evaluate(o => term.workspaces(o), {rev: 71, trees: [], ts: 90, scanned: 10, ...scan});
   const panel = page.locator("#tree .nows");

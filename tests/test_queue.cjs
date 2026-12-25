@@ -222,6 +222,25 @@ test("a Bash approval is armed before it runs; Deny goes at once", async page =>
   assert.deepEqual((await posts(page, "deny")).map(m => m.id), ["99999999-2222-3333-4444-555555555555"]);
 });
 
+test("an empty queue is no all-clear until the whole board is in, and says so once it is", async page => {
+  await page.evaluate(() => { window.mc.decisions({pings: [], approvals: [], busy: false}); window.mc.update({ts: 2, scanned: 0, pucks: []}) });
+  await open(page);
+  const zero = () => page.locator("#dq .dqzero").innerText(), meta = () => page.textContent("#dq .dqhd .dqm");
+  assert.match(await zero(), /Looking for your workspaces\s+The first scan takes about a minute\./);
+  assert.equal(await meta(), "");
+  await page.evaluate(() => window.mc.update({ts: 3, scanned: 0, pucks: [], scan_error: {msg: "GitLab login expired", ts: 3}}));
+  assert.match(await zero(), /Couldn’t check your workspaces\s+The last scan failed: GitLab login expired/);
+  await page.evaluate(() => window.mc.update({ts: 4, scanned: 4, pucks: [], halves: [{host: "local", label: "Mac", ts: 4, scanned: 4}]}));
+  assert.match(await zero(), /Looking for your workspaces\s+A host has yet to answer\./);
+  assert.doesNotMatch(await page.textContent("#dq"), /All clear|Inbox zero|Nothing needs you/);
+  await page.evaluate(() => { ui.snap = null; syncQueue() });  // opened before any board came
+  assert.match(await zero(), /Looking for your workspaces/);
+  await page.evaluate(() => window.mc.update({ts: 5, scanned: 5, pucks: []}));
+  assert.match(await zero(), /Inbox zero\s+Nothing needs you\./);
+  assert.equal(await meta(), "All clear");
+  await page.keyboard.press("Escape");
+});
+
 test("Inbox zero: a calm empty state once everything is resolved", async page => {
   await page.evaluate(() => { window.mc.decisions({pings: [], approvals: [], busy: false}); window.mc.update({ts: 2, scanned: 2, pucks: []}) });
   assert.equal(await page.$(".dqbtn .badge"), null);
