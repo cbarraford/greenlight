@@ -5247,7 +5247,7 @@ function fsSwimBody(p, acts, data){
     you: [...measured("human", "approval"),
       ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark("you", e, "needs-fill", "needs")),
       (asking(p) || p.asked) && atNow ? tipOn(h("span", {class: "fsmk needs", style: "left:100%"}, icon("needs-fill", 16, "")), "you-now", short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you", () => fsTipAsk(c)) : null]};
-  const span = Math.max(1, w1 - w0), step = [60, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= 6) || 86400, ticks = [];
+  const span = Math.max(1, w1 - w0), step = [60, 120, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= (now - w0 > 514800 ? 5 : 6)) || Math.ceil(span / 216000) * 43200, ticks = [];  // six days back (less an hour, for clocks going forward) the labels can be dates, wider than weekdays: five at most
   for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push(t);
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), fsTrack(label, [...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)),
@@ -6678,7 +6678,7 @@ function closeAnswer(){
 const STATS_WAIT = 30000;
 const statsNum = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
 function fmtUSD(cents){ return cents == null ? "—" : "$" + (num(cents) / 100).toFixed(num(cents) < 100 ? 3 : 2).replace(/(\.\d\d)0$/, "$1") }
-function fmtSecs(x){ if (x == null) return "—"; const v = num(x); return v < 59.5 ? `${Math.round(v)}s` : ago(Math.max(60, v) / 3600) }
+function fmtSecs(x){ if (x == null) return "—"; const v = num(x), m = Math.round(v / 60), hr = Math.round(v / 3600); return v < 59.5 ? `${Math.round(v)}s` : m < 60 ? `${m}m` : hr < 48 ? `${hr}h` : `${Math.round(v / 86400)}d` }
 function fmtPct(r){ return r == null ? "—" : `${Math.round(num(r) * 100)}%` }
 const statsRepo = r => r.repo || (r.repo_h ? "Unnamed repo" : "No repo");
 const statsWho = r => r.model && r.model !== "default" ? `${r.harness} · ${r.model}` : r.harness;

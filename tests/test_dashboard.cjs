@@ -7412,19 +7412,19 @@ test("full send: a timeline that starts on another day says which, and time in f
   const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks.at(-1);
   s.ts = s.scanned = now;
   p.full_send_since = now - 3600;
-  p.activity = [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - 30 * 3600, secs: 600, summary: "first draft"}];
+  p.activity = [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - 35 * 3600, secs: 600, summary: "first draft"}];  // its first tick is 29 h back or more: another day, also after a 25 h one
   const day = await page.evaluate(n => {
-    const t30 = n - 30 * 3600, t24 = n - 24 * 3600, t20d = n - 20 * 86400, tFwd = n + 10 * 86400;
+    const t35 = n - 35 * 3600, t29 = n - 29 * 3600, t20d = n - 20 * 86400, tFwd = n + 10 * 86400;
     const fmt = (t, opt) => `${new Date(t * 1000).toLocaleDateString([], opt)} ${fsClock(t)}`;
     const wk = t => new Date(t * 1000).toLocaleDateString([], {weekday: "short"});
     return {
-      got30: fsDayClock(t30, n), exp30: fmt(t30, {weekday: "short"}), wk30: wk(t30), wk24: wk(t24),
+      got35: fsDayClock(t35, n), exp35: fmt(t35, {weekday: "short"}), wk35: wk(t35), wk29: wk(t29),
       got20d: fsDayClock(t20d, n), exp20d: fmt(t20d, {month: "short", day: "numeric"}),
       gotToday: fsDayClock(n, n), expToday: fsClock(n),
       gotFwd: fsDayClock(tFwd, n), expFwd: fmt(tFwd, {month: "short", day: "numeric"}),
     };
   }, now);
-  assert.equal(day.got30, day.exp30, "within a week: short weekday + clock");
+  assert.equal(day.got35, day.exp35, "within a week: short weekday + clock");
   assert.equal(day.got20d, day.exp20d, "older than a week: short month/day + clock");
   assert.equal(day.gotToday, day.expToday, "today: the time alone");
   assert.equal(day.gotFwd, day.expFwd, "future date uses month/day, not weekday");
@@ -7448,9 +7448,57 @@ test("full send: a timeline that starts on another day says which, and time in f
   assert.match(await page.textContent(".fswh"), /1h in full send/);
   await page.click("#fsw-all");
   assert.equal(await page.getAttribute("#fsw-all", "aria-pressed"), "true");
-  assert.equal(await page.textContent("#fs-wrange"), `${day.exp30} to now`, "the range heading names the start day");
+  assert.equal(await page.textContent("#fs-wrange"), `${day.exp35} to now`, "the range heading names the start day");
   const ticks = await page.locator(".fsl.ax .fsax").allTextContents();
-  assert.ok(ticks.length > 0 && [day.wk30, day.wk24].some(w => ticks[0].startsWith(w + " ")), `axis ticks name the prior day: ${JSON.stringify(ticks)}`);
+  assert.ok(ticks.length > 0 && [day.wk35, day.wk29].some(w => ticks[0].startsWith(w + " ")), `axis ticks name the prior day: ${JSON.stringify(ticks)}`);
+});
+
+test("full send: the axis's day names never run into each other, however long or old the range, and a long one keeps two or more", async page => {
+  const now = 1798000000;  // whole-day steps left 8 days back from here one label at 480
+  await page.clock.setFixedTime(now * 1000 + 250);
+  const check = async (what, least, pg = page) => {
+    for (const width of [480, 800, 1300]) {
+      await pg.setViewportSize({width, height: 900});
+      const at = await pg.$$eval(".fsl.ax .fsax", els => els.filter(e => e.getClientRects().length).map(e => { const r = e.getBoundingClientRect(); return [e.textContent, r.left, r.right] }));
+      assert.ok(at.length >= least, `${what} at ${width}: ${JSON.stringify(at)}`);
+      for (let i = 1; i < at.length; i++) assert.ok(at[i][1] > at[i - 1][2], `${what} at ${width}: "${at[i - 1][0]}" runs into "${at[i][0]}"`);
+    }
+  };
+  for (const days of [5, 6.5, 8, 10, 20, 90]) {
+    const s = fsSnap(), p = s.pucks.at(-1);
+    s.ts = s.scanned = now;
+    p.sig = "axis" + days;
+    p.full_send_since = now - days * 86400;
+    p.activity = [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - days * 86400, secs: 600, summary: "first draft"}];
+    await page.evaluate(s => mc.update(s), s);
+    if (days === 5) { await page.click("#fsbox"); await page.click(".fsrow[data-fs='plan-c']") }
+    await page.click("#fsw-all");
+    await check(`${days} days`, 2);
+  }
+  for (const days of [3, 5.9]) {  // a window dragged to 20 days ago: its labels are all dates
+    await page.evaluate(([w0, w1]) => { ui.fsRanges["plan-c"] = {w0, w1, atNow: false}; renderMain() }, [now - 20 * 86400, now - (20 - days) * 86400]);
+    await check(`${days} days, 20 days ago`, 1);
+  }
+  await page.evaluate(([w0, w1]) => { ui.fsRanges["plan-c"] = {w0, w1, atNow: false}; renderMain() }, [now - 20 * 86400 - 99, now - 20 * 86400 - 99 + 305]);
+  assert.ok(await page.locator(".fsl.ax .fsax").count() > 0, "a window just over five minutes, from just past a five-minute mark, keeps a label");
+  // seven calendar days back but only 143 h 50 m: clocks went forward in between, and the labels are dates
+  const ny = await page.context().browser().newContext({timezoneId: "America/New_York"});
+  try {
+    const np = await ny.newPage(), at = Date.parse("2026-03-11T00:10:00-04:00") / 1000, s = fsSnap(), p = s.pucks.at(-1);
+    await np.clock.setFixedTime(at * 1000);
+    await np.goto(PAGE);
+    s.ts = s.scanned = at;
+    p.full_send_since = at - 10 * 86400;
+    p.activity = [{kind: "stage", ts: at - 600, summary: "(new) → building"}, {kind: "agent_done", ts: at - 10 * 86400, secs: 600, summary: "first draft"}];
+    await np.evaluate(s => mc.update(s), s);
+    await np.click("#fsbox");
+    await np.click(".fsrow[data-fs='plan-c']");
+    await np.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 1800, atNow: false}; renderMain() }, at - 517800);
+    assert.match(await np.textContent("#fs-wrange"), /^Mar 4 /);
+    await check("30 minutes, across spring forward", 1, np);
+  } finally {
+    await ny.close();
+  }
 });
 
 test("counts change unit after rounding, up to billions", async page => {
@@ -7458,7 +7506,7 @@ test("counts change unit after rounding, up to billions", async page => {
     await page.evaluate(() => [999, 4200, 9960, 999600, 1.86e6, 9996000, 45e6, 999960000, 2.5e9].map(fmtTokens)),
     ["999", "4.2k", "10k", "1.00M", "1.86M", "10.0M", "45.0M", "1.00B", "2.50B"],
   );
-  assert.deepEqual(await page.evaluate(() => [59.4, 59.7].map(fmtSecs)), ["59s", "1m"]);
+  assert.deepEqual(await page.evaluate(() => [59.4, 59.7, 3569, 3570, 3600, 170999, 171000, 172800].map(fmtSecs)), ["59s", "1m", "59m", "1h", "1h", "47h", "2d", "2d"]);
 });
 
 test("All output labels unavailable and partial totals", async page => {
