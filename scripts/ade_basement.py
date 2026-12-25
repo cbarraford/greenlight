@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import state_io, tmux_screen
 import external
 import harness
