@@ -1992,7 +1992,7 @@ const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overvie
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
 function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Date.now(); CONN.failed = CONN.slow = false; CONN.why = "";
   CONN.t5 = setTimeout(() => { if (!ui.snap) { CONN.slow = true; renderMain() } }, 5000);  // 5s in: Settings is offered while it keeps waiting
-  CONN.t = setTimeout(() => { if (!ui.snap) { CONN.failed = true; renderMain(); footer(); if (CONN.refocus) { CONN.refocus = false; document.getElementById("retry").focus() } } }, 15000) }  // ponytail: fixed 15s; the stream restarts every 10s, so one missed cycle plus slack
+  CONN.t = setTimeout(() => { if (!ui.snap) { CONN.failed = true; renderMain(); footer(); syncQueue(); if (CONN.refocus) { CONN.refocus = false; document.getElementById("retry").focus() } } }, 15000) }  // ponytail: fixed 15s; the stream restarts every 10s, so one missed cycle plus slack
 
 function localGet(k){ try { const wk = winKey(k), v = localStorage.getItem(wk); return v !== null ? v : (wk !== k ? localStorage.getItem(k) : null) } catch { return null } }
 function localSet(k, v){ try { localStorage.setItem(winKey(k), v) } catch {} }
@@ -7735,10 +7735,10 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out); flushDashSave() });
 const boardGap = () => {  // the board isn't the whole answer yet: {empty | part: the heading that says so, say: why, bad: it failed}
-  const s = ui.snap || {pucks: []}, none = !s.pucks.length, err = s.scan_error, hs = arr(s.halves), silent = hs.length > 0 && hs.every(x => x.host === "local");  // the merge has only the Mac's half: the host has yet to send its board
+  const s = ui.snap || {pucks: [], scan_error: CONN.failed ? {why: CONN.why || "No update received after 15 seconds."} : null}, none = !s.pucks.length, err = s.scan_error, hs = arr(s.halves), silent = hs.length > 0 && hs.every(x => x.host === "local");  // the merge has only the Mac's half: the host has yet to send its board
   const partial = silent || (hs.length ? hs.some(x => !x.scanned) : !s.scanned);  // "none" isn't known until every machine's first scan ends, and the merged time is the newest one's
   return {bad: !!err, lost: none && !!err?.why,  // lost: the selected host never sent its board, so the Mac's empty one isn't the whole story
-    say: err ? short(err.why || `The last scan failed: ${err.msg || "unknown error"}${err.fix ? ` · ${err.fix}` : ""}`, 300) : silent ? "A host has yet to answer." : "The first scan takes about a minute.",
+    say: err ? short(err.why || `The last scan failed: ${err.msg || "unknown error"}${err.fix ? ` · ${err.fix}` : ""}`, 300) : silent ? "A host has yet to answer." : !ui.snap ? "Loading your workspaces and agent activity." : "The first scan takes about a minute.",
     empty: !none ? "" : err ? (err.why ? "Couldn’t load your workspaces" : "Couldn’t check your workspaces") : partial ? "Looking for your workspaces" : "",
     part: none || !partial ? "" : err ? "Couldn’t load all your workspaces" : "Looking for the rest of your workspaces"} };
 function renderNone(main){  // no workspaces at all: Chief starts one; all hidden by the project or parked filter: clear them
@@ -8284,7 +8284,7 @@ function agentBusy(p){
 function cardSyncSig(p){
   const busy = !!(agentBusy(p) || ui.acting[p.name]);
   const stuck = !!(p.attempts && p.attempts.stuck && !busy);
-  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}`;
+  return `${cardTarget(p)}|${busy}|${stuck}|${p.attempts?.count || 0}|${p.attempts?.reason || ""}|${onGithub(p)}`;
 }
 function syncCard(){
   const old = document.getElementById("hcard");
@@ -9394,22 +9394,21 @@ function queueEl(){
   const tiers = inRound ? DQ_ROUND_TIERS : DQ_TIERS;
   const groups = [...tiers, ["skip", "Skipped"], ["sending", "Sending"]].map(([k, label]) => [k, label, items.filter(it => k === "sending" ? it.sending
     : !it.sending && (k === "skip" ? skipped(it) : (inRound ? dqCostBand(it) : it.tier) === k && !skipped(it)))]).filter(g => g[2].length);  // drawn in j/k order: sending ones last
-  const gap = !inRound && boardGap(), gapHead = gap && (gap.empty || gap.part);  // no whole board yet: an empty queue isn't an all-clear
-  const metaParts = inRound
+  const gap = !items.length && !r?.batch?.length && boardGap(), gapHead = gap && (gap.empty || gap.part);  // no whole board yet: an empty queue, or a round still loading, isn't an all-clear
+  const metaParts = gapHead ? [] : inRound
     ? (items.length
       ? [dqN ? `${dqN} ${dqN === 1 ? "decision" : "decisions"}` : null, sendN ? `${sendN} sending` : null, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} roll over` : null].filter(Boolean)
       : [`${r.answeredKeys.size} answered`, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} rolled over` : null].filter(Boolean))
-    : [n ? `${n} waiting on you` : items.length ? "Only updates" : gapHead ? null : "All clear"].filter(Boolean);
+    : [n ? `${n} waiting on you` : items.length ? "Only updates" : "All clear"];
   const headMeta = metaParts.flatMap((t, i) => [i ? " · " : null, h("span", {class: "dqmp"}, t)]).filter(Boolean);
-  const zeroCopy = inRound
+  const zeroCopy = gapHead ? gap.say : inRound
     ? [r.answeredKeys.size ? `${r.answeredKeys.size} answered.` : "Nothing waiting.", r.settled ? `${r.settled} settled without you since the last round.` : null, rollover ? `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.` : null].filter(Boolean).join(" ")
-    : gapHead ? gap.say
     : (snzN ? `Nothing needs you right now. ${snzN} snoozed item${snzN === 1 ? "" : "s"} will return in an hour.` : "Nothing needs you. Questions, approvals, drift pauses and merges land here as they come.");
   const body = items.length ? h("div", {class: "dqlist", role: "listbox", "aria-label": inRound ? "Desk round" : "Decisions", "aria-activedescendant": cur ? "dq-active" : null},
     groups.map(([k, label, its]) => h("section", {class: "dqgrp", "data-tier": k}, h("h3", {}, label, h("span", {class: "dqc"}, String(its.length))), its.map(it => dqRow(it, it === cur, inRound)))),
     inRound && rollover ? h("div", {class: "dqroll", role: "status"}, `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.`,
       !dqN ? [" ", h("button", {type: "button", class: "btn sm", onclick: () => { dqFinishRound(); dqOpenRound({settled: 0, slot: r.slot}) }}, `Start next ${Math.min(rollover, r.limit)}`)] : null) : null)  // only sends left: this round logs once they land
-    : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${gapHead ? "var(--text3)" : ink("--green")};display:flex`}, icon(!gapHead ? "done-fill" : gap.bad ? "alert" : "waiting", 20, "")), h("b", {}, inRound ? "Round complete" : gapHead || "Inbox zero"),
+    : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${gapHead ? "var(--text3)" : ink("--green")};display:flex`}, icon(!gapHead ? "done-fill" : gap.bad ? "alert" : "waiting", 20, "")), h("b", {}, gapHead || (inRound ? "Round complete" : "Inbox zero")),
       h("p", {}, zeroCopy),
       inRound && rollover ? h("button", {type: "button", class: "btn sm", onclick: () => dqOpenRound({settled: 0, slot: r.slot})}, `Start next ${Math.min(rollover, r.limit)}`) : null,
       !inRound && snzN ? h("button", {type: "button", class: "btn sm", onclick: dqUnsnooze}, `Show ${snzN} snoozed`) : null);
@@ -9691,6 +9690,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
         const activeId = document.activeElement && document.activeElement.closest("#main") ? document.activeElement.id : "";
         renderMain(); footer();
         if (activeId) document.getElementById(activeId)?.focus();
+        syncQueue();
       }
     }
   }

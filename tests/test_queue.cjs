@@ -226,19 +226,52 @@ test("an empty queue is no all-clear until the whole board is in, and says so on
   await page.evaluate(() => { window.mc.decisions({pings: [], approvals: [], busy: false}); window.mc.update({ts: 2, scanned: 0, pucks: []}) });
   await open(page);
   const zero = () => page.locator("#dq .dqzero").innerText(), meta = () => page.textContent("#dq .dqhd .dqm");
+  const face = () => page.locator("#dq .dqzero span").first().evaluate(e => [e.innerHTML === icon("waiting", 20, "").outerHTML ? "waiting" : e.innerHTML === icon("alert", 20, "").outerHTML ? "alert" : "done", e.style.color]);
   assert.match(await zero(), /Looking for your workspaces\s+The first scan takes about a minute\./);
+  assert.deepEqual(await face(), ["waiting", "var(--text3)"]);
   assert.equal(await meta(), "");
   await page.evaluate(() => window.mc.update({ts: 3, scanned: 0, pucks: [], scan_error: {msg: "GitLab login expired", ts: 3}}));
   assert.match(await zero(), /Couldn’t check your workspaces\s+The last scan failed: GitLab login expired/);
+  assert.deepEqual(await face(), ["alert", "var(--text3)"], "a failure is never drawn as a success");
   await page.evaluate(() => window.mc.update({ts: 4, scanned: 4, pucks: [], halves: [{host: "local", label: "Mac", ts: 4, scanned: 4}]}));
   assert.match(await zero(), /Looking for your workspaces\s+A host has yet to answer\./);
   assert.doesNotMatch(await page.textContent("#dq"), /All clear|Inbox zero|Nothing needs you/);
-  await page.evaluate(() => { ui.snap = null; syncQueue() });  // opened before any board came
-  assert.match(await zero(), /Looking for your workspaces/);
+  // some workspaces are in, but not every machine's: still no all-clear
+  await page.evaluate(p => window.mc.update({ts: 4.5, scanned: 0, pucks: [p]}), SNAP.pucks.find(p => p.state === "working"));
+  assert.match(await zero(), /Looking for the rest of your workspaces/);
+  assert.equal(await meta(), "");
   await page.evaluate(() => window.mc.update({ts: 5, scanned: 5, pucks: []}));
   assert.match(await zero(), /Inbox zero\s+Nothing needs you\./);
   assert.equal(await meta(), "All clear");
   await page.keyboard.press("Escape");
+});
+
+test("a Desk round opened before the board is in never says it's complete", async page => {
+  await page.evaluate(() => { window.mc.decisions({pings: [], approvals: [], busy: false, round: {slot: "09:00", settled: 0}}); window.mc.update({ts: 2, scanned: 0, pucks: []}); window.mc.round({slot: "09:00", settled: 0}) });
+  assert.match(await page.locator("#dq .dqzero").innerText(), /Looking for your workspaces/);
+  assert.doesNotMatch(await page.textContent("#dq"), /Round complete|Nothing waiting|0 answered/);
+  await page.evaluate(() => window.mc.update({ts: 3, scanned: 3, pucks: []}));
+  assert.match(await page.locator("#dq .dqzero").innerText(), /Round complete\s+Nothing waiting\./);
+  await page.keyboard.press("Escape");
+});
+
+test("the queue opened before any board came says it's loading, then why it couldn't", async page => {
+  const p = await page.context().newPage();
+  try {
+    await p.clock.install();
+    await p.addInitScript(() => { window.webkit = {messageHandlers: {mc: {postMessage(){}}}} });
+    await p.goto(page.url());
+    await p.evaluate(() => { mc.decisions({pings: [], approvals: [], busy: false}); mc.queue(true) });
+    const zero = () => p.locator("#dq .dqzero").innerText();
+    assert.match(await zero(), /Looking for your workspaces\s+Loading your workspaces and agent activity\./);
+    await p.evaluate(() => mc.update({error: "devbox: Connection refused"}));
+    await p.clock.fastForward(16000);
+    assert.match(await zero(), /Couldn’t load your workspaces\s+devbox: Connection refused/);
+    await p.evaluate(() => mc.update({error: "devbox: Permission denied"}));
+    assert.match(await zero(), /devbox: Permission denied/);
+    await p.evaluate(() => mc.update({ts: 1, scanned: 1, pucks: []}));
+    assert.match(await zero(), /Inbox zero/);
+  } finally { await p.close() }
 });
 
 test("Inbox zero: a calm empty state once everything is resolved", async page => {

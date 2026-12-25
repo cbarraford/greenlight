@@ -4427,13 +4427,14 @@ test("palette footer and stuck workspace card follow each workspace's forge even
 
 test("the footer's open list follows a change of forge alone", async page => {
   const show = forge => page.evaluate(f => term.workspaces({trees: [{ade: "orca", project: "octo/repo", name: "a", path: "/w/a", branch: "a", puck: "a", state: "quiet",
-    step: "mr_open", steps: ["mr_open", "merge"], step_index: 0, owner: "dependency", why: "", agent: "idle", ...(f ? {forge: f} : {})}]}), forge);
+    step: "mr_open", steps: ["mr_open", "merge"], step_index: 0, owner: "dependency", why: "", agent: "idle", mr: {web_url: "https://forge.example/1"}, ...(f ? {forge: f} : {})}]}), forge);
   const text = () => page.locator("#fspop .fsrow").innerText();
   await show(null);
   await page.evaluate(() => fsToggle("quiet"));
   assert.match(await text(), /Open MR[\s\S]*on another MR/);
   await show("github");
   assert.match(await text(), /Open PR[\s\S]*on another PR/);
+  assert.equal(await page.getAttribute("#fspop .fsurl", "aria-label"), "Open PR");
   await show("gitlab");
   assert.match(await text(), /Open MR[\s\S]*on another MR/);
   await page.evaluate(() => fsClose());

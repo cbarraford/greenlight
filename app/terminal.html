@@ -6363,7 +6363,7 @@ function fsRow(w){
   go.addEventListener("click", () => { fsClose(); openWs(w.path) });
   r.append(go);
   if (m.web_url) {
-    const u = umEl("button", "fsurl", dsIcon("external", 12)); u.type = "button"; u.title = `Open ${m.ref || "MR"}`; u.setAttribute("aria-label", u.title);
+    const u = umEl("button", "fsurl", dsIcon("external", 12)); u.type = "button"; u.title = `Open ${m.ref || forgeSay(w, "MR")}`; u.setAttribute("aria-label", u.title);
     u.addEventListener("click", () => post({cmd: "url", url: m.web_url})); r.append(u);
   }
   return r;

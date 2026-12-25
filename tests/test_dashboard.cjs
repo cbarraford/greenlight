@@ -1818,6 +1818,12 @@ test("a change of forge alone redraws the hex, the list row, the agent card and 
     };
     await says(".cell[data-name='pre-q']", /No MR/, /No PR/);
     await says("article.acard[data-name='pre-w']", /MR/, /PR/);
+    await board("gitlab");
+    await p.hover(".cell[data-name='pre-q']");
+    await p.waitForSelector("#hcard");
+    await p.click("#hcard .sbar");
+    await says("#hcard", /MR/, /PR/);
+    await p.keyboard.press("Escape");
     await p.click("#bar .seg button[data-view=list]");
     await says("article.lrow[data-name='pre-q']", /No MR yet/, /No PR yet/);
     await p.evaluate(() => openOut("pre-g"));
