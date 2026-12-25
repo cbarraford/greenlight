@@ -2793,7 +2793,7 @@ def pick_workspace(rows, target):
         [r for r in rows if r["id"] == t] or [r for r in rows if r["name"] == t] or \
         [r for r in rows if paths.get(r["id"]) and real.startswith(paths[r["id"]].rstrip(os.sep) + os.sep)]
     if not hits:
-        raise WorkspaceNotFound(f"no tracked workspace matches {t!r} (main checkouts, detached HEADs and untracked repos aren't scanned)")
+        raise WorkspaceNotFound(f"no tracked workspace matches {t!r} (not scanned: main checkouts, detached HEADs, untracked repos, and a worktree with no GitHub or GitLab remote and no goal)")
     if len(hits) > 1:
         raise WorkspaceNotFound(f"{t!r} matches {len(hits)} workspaces; pass its path or worktree id", ambiguous=True)
     return hits
@@ -5229,7 +5229,8 @@ def no_workspaces():
     import ade_basement  # noqa: PLC0415
     if not ade_basement.saved():
         return "no repos yet: `greenlight.py repos add <path>` registers one"
-    return "no workspaces yet: each worktree of a registered repo is one. Make one with `wt switch --create <branch>` in the repo"
+    return ("no workspaces yet: each worktree of a registered repo is one, once the repo has a GitHub or GitLab remote or the worktree has a goal. "
+            "Make one with `wt switch --create <branch>` in the repo")
 
 
 def scan_main(argv):
