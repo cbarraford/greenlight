@@ -79,9 +79,14 @@ def git(path, *args, check=True):
 
 def load(f, default):
     try:
-        return json.loads(f.read_text())
+        got = json.loads(f.read_text())
     except (OSError, ValueError):
         return default
+    return got if isinstance(got, type(default)) else default
+
+
+def _dict(v):
+    return v if isinstance(v, dict) else {}
 
 
 def save(f, data):
@@ -312,7 +317,7 @@ def rerequested(c, tomb):
 
 def interval_s():
     """The greenlight automation's period (`*/N` minutes), default 30 min."""
-    sched = load(greenlight.STATE / "automations.json", {}).get("greenlight", {}).get("schedule", "")
+    sched = _dict(load(greenlight.STATE / "automations.json", {}).get("greenlight")).get("schedule", "")
     m = re.match(r"\*/(\d+) ", sched)
     return int(m[1]) * 60 if m else 1800
 
@@ -358,7 +363,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
         rows, rows_ts = current_rows()
     rows_ts = rows_ts or now
     st = load(_state_file(), {})
-    seen_before, created = st.get("seen", {}), st.get("created", {})
+    seen_before, created = _dict(st.get("seen")), _dict(st.get("created"))
     cur = row_keys(rows)
     ids = {r["id"] for r in rows}
     covered_branch = {(r["project"], r["branch"]) for r in rows}
@@ -580,7 +585,7 @@ def apply(p):
         cur_d = {k: v for k, v in load(d_f, {}).items() if k not in cleared}
         save(d_f, cur_d | p["dismissed"])
     st = load(_state_file(), {})
-    created = {k: t for k, t in st.get("created", {}).items() if k not in p["seen"]}
+    created = {k: t for k, t in _dict(st.get("created")).items() if k not in p["seen"]}
     for c in p["create"]:
         try:
             out = create(c)

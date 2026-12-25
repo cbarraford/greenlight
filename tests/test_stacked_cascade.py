@@ -1,6 +1,7 @@
 """Stacked MR/PR cascade (stacks.py + greenlight.cascade_of / stack_step) and cross-repo campaigns (campaigns.py):
 parent-merge detection, retarget commands, cycle safety, the approval/thread guardrail, and campaign merge gating."""
 import json
+import os
 from unittest import mock
 
 import pytest
@@ -267,6 +268,21 @@ def test_a_plain_merge_needs_no_cascade_rebase(home, monkeypatch):
     assert "_cascade" not in m and c["changes"] == [(k, None)]
 
 
+def test_a_squash_only_repository_needs_the_cascade_rebase_whatever_the_config_says(home, monkeypatch):
+    monkeypatch.setitem(greenlight.CONFIG, "merge_method", "merge")
+    k = stacks.key("github", "octo/app", 5)
+
+    def phase(allowed):
+        m = mr(_merge_methods=allowed)
+        greenlight.cascade_of(row(), m, ctx({k: edge(cascade={"parent": 4, "target": "main", "sha": None})}))
+        return (m.get("_cascade") or {}).get("phase")
+
+    assert phase(["squash"]) == "rebase"  # the parent was squashed: its commits are duplicates in the child
+    assert phase(["squash", "merge"]) is None
+    auto(monkeypatch, method="merge")  # set for the repository itself
+    assert phase(["squash"]) == "rebase"
+
+
 def test_a_cycle_in_the_open_listing_is_flagged(home):
     listing = [listed(5, "child", "other"), listed(6, "other", "child")]
     c, m = ctx(listing=listing), mr(target_branch="other", _base_mr=6)
@@ -475,6 +491,19 @@ def test_orchestrate_never_runs_a_merge_a_campaign_holds(home):
          "campaign": {"id": "proto-v2", "hold": "waiting on api to merge first"}}
     acts = orchestrate.plan([r], {}, judge=False)
     assert not [a for a in acts if a["do"] == "cmd"] and any("campaign proto-v2" in a.get("why", "") for a in acts)
+
+
+def test_a_campaign_command_takes_a_path_relative_to_the_shell(home, tmp_path, monkeypatch, capsys):
+    for d in ("api", "web"):
+        (tmp_path / d).mkdir()
+    monkeypatch.chdir(tmp_path / "api")
+    api, web = os.path.abspath("."), os.path.abspath("../web")
+    assert campaigns.main(["create", "rel"]) == campaigns.main(["add", "rel", "."]) == 0
+    assert campaigns.main(["add", "rel", "../web", "--depends-on", "."]) == 0
+    assert "there is no folder" not in capsys.readouterr().err
+    assert [(m["path"], m["depends_on"]) for m in campaigns.load()["campaigns"][0]["members"]] == [(api, []), (web, [api])]
+    assert campaigns.main(["add", "rel", "../wbe"]) == 0 and "there is no folder" in capsys.readouterr().err
+    assert campaigns.main(["remove", "rel", "../web"]) == 0 and web not in str(campaigns.load())
 
 
 def test_campaign_cli_round_trip(home, capsys):

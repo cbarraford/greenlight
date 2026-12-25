@@ -13,7 +13,7 @@ import re
 import shutil
 from pathlib import Path
 
-# Where `npm i -g` puts an agent when Node isn't the system's own. A `*` is one folder per Node version. Setup.swift's nodeDirs
+# Where `npm i -g` (or mise, asdf, `pnpm add -g`) puts an agent when Node isn't the system's own. A `*` is one folder per Node version. Setup.swift's nodeDirs
 # is the same list.
 NODE_DIRS = (
     "~/.npm-global/bin",
@@ -21,6 +21,12 @@ NODE_DIRS = (
     "~/.bun/bin",
     "~/.local/share/fnm/aliases/default/bin",
     "~/.nvm/versions/node/*/bin",
+    "~/.local/share/mise/shims",
+    "~/.asdf/shims",
+    "~/Library/pnpm/bin",  # pnpm 11 and later; before that, the folder itself
+    "~/Library/pnpm",
+    "~/.local/share/pnpm/bin",
+    "~/.local/share/pnpm",
 )
 
 # Per-user and package-manager bin folders a login shell usually adds. Appended after the PATH's own entries.
@@ -96,8 +102,11 @@ def _lookup(name):
 
 
 def ensure_path(environ=None):
-    """Append DIRS that exist and are missing to PATH (in os.environ, or the dict given); returns the new PATH."""
+    """Append DIRS that exist and are missing to PATH (in os.environ, or the dict given); returns the new PATH.
+    Also drops the variables that make `gh` colour the JSON we read."""
     environ = os.environ if environ is None else environ
+    for name in ("CLICOLOR_FORCE", "GH_FORCE_TTY"):
+        environ.pop(name, None)
     cur = [p for p in (environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin").split(os.pathsep) if p]
     seen = {p.rstrip(os.sep) or os.sep for p in cur}
     extra = [d for d in dict.fromkeys(_dirs()) if (d.rstrip(os.sep) or os.sep) not in seen and os.path.isdir(d)]

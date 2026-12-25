@@ -234,7 +234,8 @@ def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool,
 
 def effective_model(name: str, model: str | None = None) -> str | None:
     name, _ = subscriptions.split(name)
-    configured = ((_gl_config_store.active_config().get("harnesses") or {}).get(name) or {}).get("model")
+    entry = (_gl_config_store.active_config().get("harnesses") or {}).get(name)
+    configured = entry.get("model") if isinstance(entry, dict) else None  # subscriptions.for_harness says what's wrong with it
     return model or (configured if isinstance(configured, str) else None)
 
 

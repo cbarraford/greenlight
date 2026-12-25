@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import types
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +19,7 @@ import ade_common
 import decide
 import greenlight
 import harness
+from _gl.quick_http import QuickHTTPServer
 from conftest import SCRIPTS
 
 FAKE_CLAUDE_SCRIPT = (
@@ -71,7 +72,7 @@ def decide_env(gl_home, monkeypatch):
         def log_message(self, *a):
             pass
 
-    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    srv = QuickHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_port}"
 

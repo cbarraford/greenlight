@@ -283,3 +283,11 @@ def test_run_cmd_handles_missing_binary() -> None:
     parsed = json.loads(res.stdout)
     assert parsed["level"] in ("ok", "warn", "critical")
     assert "disk" in parsed
+
+
+def test_commands_print_numbers_with_a_point_in_any_language(monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS's sysctl writes swap as 13312,00M on a German or French Mac, which read as no swap at all."""
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    assert host_metrics._run_cmd(["/bin/sh", "-c", 'printf %s "$LC_ALL"']) == "C"
+    if sys.platform == "darwin":
+        assert host_metrics.parse_macos_swap(host_metrics._run_cmd(["sysctl", "-n", "vm.swapusage"]) or "") is not None

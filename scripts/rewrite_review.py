@@ -114,7 +114,7 @@ def _prompt(path, binding):
         raise _Unsendable("merge_commit")
     evidence = {"goal": binding["goal"]}
     for label, rev in (("old PR", f"{target}...{old}"), ("new PR", after), ("tree diff", f"{old}..{head}")):
-        evidence[label] = audit.git(path, "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+        evidence[label] = audit.git(path, "diff", *audit.PLAIN_PREFIX, "--no-color", "--no-ext-diff", "--no-textconv",
                                     "--full-index", "--ignore-submodules=none", "--submodule=short", rev)
     if evidence["tree diff"] == "":
         evidence["tree diff"] = "Identical trees"
@@ -277,7 +277,7 @@ def _compact(path, binding):
         return [], "binary"
     if re.search(r"(?m)^CONFLICT \((?!(?:content|add/add)\))", notes):  # modify/delete, rename/delete, etc.: no markers around both sides
         return [], "unmarked_conflict"
-    changes = audit.git(path, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--ignore-submodules=none",
+    changes = audit.git(path, "diff", *audit.PLAIN_PREFIX, "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--ignore-submodules=none",
                         "--submodule=short", tree, head)
     extra = _unmatched_commits(path, target, old, head)
     evidence = {"goal": binding["goal"], "merge notes": notes or "Merged cleanly",

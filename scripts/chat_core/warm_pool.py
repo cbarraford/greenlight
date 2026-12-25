@@ -262,6 +262,7 @@ class _WarmWorker:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                errors="replace",
                 bufsize=1,
                 cwd=str(req.get("cwd") or self.chat_dir),
                 env=env,

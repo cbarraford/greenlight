@@ -556,6 +556,16 @@ def test_watchdog_escalates_a_stall_once(watch):
     assert resolved == ["@watchdog:ws"] and r["next"]["owner"] == "working"
 
 
+def test_time_the_computer_slept_is_not_a_stall(watch, monkeypatch):
+    _, pings, _, _ = watch
+    monkeypatch.setattr(guardrails, "_asleep", lambda: 1000)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=0)
+    monkeypatch.setattr(guardrails, "_asleep", lambda: 1000 + 8 * 3600)
+    woke = 8 * 3600 + 600  # 10 minutes awake, 8 hours asleep
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=woke) == [] and not pings
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=woke + 1260) == ["escalated stalled agent on ws"]  # 31 minutes awake
+
+
 def test_partial_scans_preserve_other_stall_timers_and_open_alerts(watch):
     _, pings, resolved, _ = watch
     idle = row("other")
@@ -1376,7 +1386,8 @@ def test_missing_and_signed_out_fallback_across_workflows(stock_agents, monkeypa
     assert [e["harness"] for e in json.loads(capsys.readouterr().out)] == ["agy"]
     (stock_agents / ".gemini/antigravity-cli/antigravity-oauth-token").write_text("{}")
     assert bughunt_quality.pick_cross_model_reviewer("codex") == ("none", False)
-    assert "agy (auth)" in orchestrate.dispatch(row("ws"), ws_state.load("ws"))[1]
+    assert orchestrate.dispatch(row("ws"), ws_state.load("ws"))[1] == (
+        "rejected: No agent can start. codex, agy: not signed in (run it once in a terminal on that machine)")
 
 
 def test_explicit_config_and_scoped_review_quota(stock_agents, capsys):

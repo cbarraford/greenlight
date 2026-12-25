@@ -279,6 +279,12 @@ def test_config_store_validate_config() -> None:
     warns = config_store.validate_config({"agents": ["codx"], "harnesses": {"codex": True}})
     assert len(warns) == 2 and "'codx'" in warns[0] and "'codex' must hold an object" in warns[1]
 
+    assert config_store.validate_config({"microticks": {"poll": False}, "conflict_radar": {"buffer": 3}, "context_k": 5,
+                                         "by_branch_cache_ttl": 60, "stale_forge_max_secs": 900.5}) == []  # each is read somewhere
+
+    warns = config_store.validate_config({"peers": ["buildbox", "192.0.2.10", "dev@buildbox", 3]})
+    assert len(warns) == 2 and "'dev@buildbox' isn't an ssh host alias" in warns[0]
+
 
 def test_doctor_names_the_misspelled_setting_on_stderr_only(gl_home: Path) -> None:
     (gl_home / "config.json").write_text(json.dumps({"auto_merg": True}), encoding="utf-8")
@@ -293,6 +299,25 @@ def test_a_harness_entry_that_is_no_object_is_ignored(monkeypatch: pytest.Monkey
 
     monkeypatch.setitem(harness.CONFIG, "harnesses", {"codex": True})
     assert harness.conf("codex") == {} and harness.binary("codex")
+
+
+def test_launching_an_agent_whose_harness_entry_is_no_object_says_so(gl_home: Path) -> None:
+    (gl_home / "config.json").write_text(json.dumps({"harnesses": {"codex": "gpt-5"}}), encoding="utf-8")
+    p = subprocess.run([sys.executable, str(Path(config_store.__file__).parents[1] / "greenlight.py"), "ade", "agent", "launch", "--agent", "codex",
+                        "--worktree", f"path:{gl_home}", "--prompt", "hi"], stdin=subprocess.DEVNULL,
+                       env={**os.environ, "GREENLIGHT_HOME": str(gl_home), "GREENLIGHT_TMUX_SOCKET": "gl-test-odd-harness"},
+                       capture_output=True, text=True, check=False)
+    assert p.returncode != 0 and "Traceback" not in p.stderr
+    assert "harnesses must hold an object for each agent" in p.stderr
+
+
+def test_an_odd_harness_entry_gives_no_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    import greenlight
+    import harness_limits
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": "gpt-5"})
+    assert greenlight.orca_agent(["--agent", "codex"]) == ["--agent", "codex"]
+    assert harness_limits.effective_model("codex") is None
 
 
 def test_diag_doctor_config_schema_check(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

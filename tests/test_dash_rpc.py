@@ -854,7 +854,7 @@ def test_turn_normalizes_volatile_terminal_noise_for_decide_cache(tmp_path, monk
 
 
 def test_folder_with_spaces_reaches_the_tree_commands(monkeypatch, capsys):
-    for good in ("/v/My Projects/cool app.feat-a", "/v/Dropbox (Personal)/com~apple~CloudDocs/a, b"):
+    for good in ("/v/My Projects/cool app.feat-a", "/v/Dropbox (Personal)/com~apple~CloudDocs/a, b", "/w/app.fix-#123-a=b-50%"):
         assert dash.TREE_PATH_RE.match(good) and dash.NAME_RE.match(Path(good).name)
     for bad in ("'", '"', "$", "`", ";", "&", "|", "\\", "\t", "\n", "*", "<"):
         assert not dash.TREE_PATH_RE.match(f"/w/a{bad}b") and not dash.NAME_RE.match(f"a{bad}b"), bad
@@ -911,3 +911,15 @@ def test_a_failed_usage_read_keeps_the_last_meters(monkeypatch):
 
     monkeypatch.setattr(usage, "current", broken)
     assert snap_mod.usage_now(source=src) == [{"id": "claude"}]
+
+
+def test_tree_diff_names_non_ascii_files_as_they_are(tmp_path):
+    from dash_rpc import trees as trees_mod
+
+    git = lambda *a: subprocess.run(["git", "-C", str(tmp_path), *a], capture_output=True, check=True)
+    git("init", "-q")
+    git("-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "--allow-empty", "-m", "x")
+    (tmp_path / "café.txt").write_text("hi\n")
+    git("add", ".")
+    d = trees_mod.tree_diff(str(tmp_path), "head")
+    assert d["files"] == [["café.txt", "1", "0"]] and "b/café.txt" in d["patch"]

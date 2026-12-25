@@ -548,7 +548,7 @@ def diff_files(path: str, target: Any, sha: str, *, local_gates_mod: Any) -> lis
         return []
     try:
         p = subprocess.run(
-            ["git", "-C", path, "diff", "--name-only", "--no-renames", f"{base}...{sha}"],
+            ["git", "-C", path, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", f"{base}...{sha}"],
             capture_output=True, text=True, timeout=30,
         )
     except (OSError, subprocess.SubprocessError):

@@ -767,14 +767,16 @@ def _cli_board_or_forge(a: list[str]) -> bool:
 
         only = False if "--all" in a else None
         board_fn = _resolve("board", _board)
+        try:
+            body = board_fn(only=only, with_ids=True, quick=True) if "--quick" in a else board_fn(only=only)
+        except (FileNotFoundError, json.JSONDecodeError):  # none yet, or a damaged one the next scan writes again
+            sys.exit("no scan yet: run greenlight.py scan first")
         if "--quick" in a:
-            body, source = board_fn(only=only, with_ids=True, quick=True)
+            body, source = body
             for label, ts in (("Last full scan", source.scanned), ("Local worktree sample", source.observed)):
                 if ts is not None:
                     print(f"{label} · {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(ts))}")
-            print(body)
-        else:
-            print(board_fn(only=only))
+        print(body)
         return True
     if a[:1] == ["forge"] and a[1:] == ["--all"]:
         from dash_rpc.snapshot import forge as _forge  # noqa: PLC0415

@@ -325,10 +325,10 @@ def opts():
         if _OPTS_CACHE[0] == key:
             return dict(_OPTS_CACHE[1])
     try:
-        conf = json.loads(cfg_path.read_text()).get("ci_intel") or {}
+        conf = json.loads(cfg_path.read_text()).get("ci_intel")
     except (OSError, ValueError, AttributeError):
         conf = {}
-    o: dict = DEFAULTS | {k: v for k, v in conf.items() if k in DEFAULTS and isinstance(v, int | float)}
+    o: dict = DEFAULTS | {k: v for k, v in (conf if isinstance(conf, dict) else {}).items() if k in DEFAULTS and isinstance(v, int | float)}
     o["retry_cap"] = max(1, min(2, int(o["retry_cap"])))  # never unbounded, never zero (0 turns retries off: use max_fetch 0)
     o["min_branches"] = max(2, int(o["min_branches"]))
     with _CACHE_LOCK:
@@ -343,7 +343,7 @@ def blank():
 def load():
     try:
         d = json.loads(_ledger().read_text())
-        return blank() | d if isinstance(d, dict) else blank()
+        return blank() | {k: v for k, v in d.items() if k == "v" or isinstance(v, dict)} if isinstance(d, dict) else blank()
     except (OSError, ValueError):
         return blank()
 

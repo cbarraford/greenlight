@@ -24,7 +24,7 @@ import diag
 from _gl import state_io
 
 KINDS = ("uncaught", "js_error")
-ENVIRONMENT = {"auth", "rate_limit", "timeout", "network", "transient"}  # the machine's or the forge's trouble, not our code's
+ENVIRONMENT = {"auth", "sso", "rate_limit", "timeout", "network", "transient"}  # the machine's or the forge's trouble, not our code's
 DEV_TOOLS = ("run_", "test", "probe", "fuzz_", "tryout")  # components the test suites run as
 PAGES = {"dashboard": ("dashboard.html", "The dashboard"), "terminal": ("terminal.html", "The Basement")}
 NAMES = {"greenlight": "The workspace scan", "chat": "Greenlight's chat", "dash": "The dashboard's data"}

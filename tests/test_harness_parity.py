@@ -68,7 +68,8 @@ def interrupt_result(bindir):
         (bindir / tool).write_text(f"#!{sys.executable}\nraise SystemExit(1)\n")
         (bindir / tool).chmod(0o700)
     env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"])
-    cmd = "exec " + shlex.join([sys.executable, parity.__file__, "--live", "--interactive", "--engine", "codex"])
+    # A Ctrl-C drops output nobody has read yet and echoes ^C, either of which can spoil the report line: neither here.
+    cmd = "stty -echo noflsh; exec " + shlex.join([sys.executable, parity.__file__, "--live", "--interactive", "--engine", "codex"])
     # A press while the first one unwinds used to replace the report with a traceback.
     for answer, prompt, interactive in [(b"", b"or blocker: ", "untested"), (b"wrong\n", b"[yes/no", "fail")]:
         client = PtyClient(cmd, PATH=env["PATH"])

@@ -35,7 +35,7 @@ const GLDiff = (() => {
         f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: "", _parts: []}; files.push(f); by.set(path, f) }
         hk = null; continue;
       }
-      if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
+      if (!f || !l || l[0] === "\\" || !hk && SKIP.test(l)) continue;  // inside a hunk "--- x" is a removed "-- x"
       const m = l.match(HUNK);
       if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f._parts.push(l); continue }
       if (!hk || !" +-".includes(l[0])) { f.note = (f.note ? f.note + " " : "") + l; continue }  // "(file exceeds diff size limit)"

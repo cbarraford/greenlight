@@ -820,7 +820,7 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
         if agent.get("last"):
             risks.append(agent["last"][-500:])
         detail = " · ".join([", ".join(files), *risks[-2:]])
-        return f"{prefix} · {len(files)} unresolved files · {detail}".rstrip(" ·")
+        return f"{prefix} · {len(files)} unresolved file{'s' * (len(files) != 1)} · {detail}".rstrip(" ·")
     if wait:
         return "Decision required · " + wait
     hold = card.get("rereview_hold") or {}

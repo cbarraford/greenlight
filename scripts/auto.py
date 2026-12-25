@@ -46,6 +46,7 @@ import diag  # noqa: E402
 import harness  # noqa: E402
 import update  # noqa: E402
 from _gl import paths as _paths  # noqa: E402
+from _gl import state_io  # noqa: E402
 from greenlight import CONFIG, ping, pinged, resolve  # noqa: E402
 
 
@@ -214,7 +215,7 @@ def alive(name):
             return False
         os.kill(pid, 0)
         return True
-    except (OSError, ValueError):
+    except (OSError, ValueError, OverflowError):
         return False
 
 
@@ -238,7 +239,7 @@ def agent(a, engine, log):
         import subscriptions  # noqa: PLC0415 - each automation attempt uses its own CLI credentials
 
         env = subscriptions.child_env({**os.environ, "GREENLIGHT_REQUEST": a["prompt"]}, engine, a.get("_subscription") or "default")
-        p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, env=env,
+        p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, errors="replace", env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=int(a.get("timeout") or 120) * 60)
         out, code = p.stdout, p.returncode
     except subprocess.TimeoutExpired as e:
@@ -390,7 +391,7 @@ def _run_candidates(a, log):
         args = {**a, "_subscription": sub, **({} if primary else {"_fallback_model": model, "_fallback_effort": effort})}
         started = time.time()
         out, code, tokens = agent(args, engine, log)
-        rec = {"status": "ok" if code == 0 else "failed", "engine": engine, "subscription": sub, "summary": out.strip()[-300:], **tokens}
+        rec = {"status": "ok" if code == 0 else "failed", "engine": engine, "subscription": sub, "summary": tail(out, 300), **tokens}
         used_model = a.get("model") if primary else model
         if used_model:
             rec["model"] = used_model
@@ -439,7 +440,7 @@ def execute(name):
                         log.write(f"$ precheck: {a['precheck']}\n{p.stdout}{p.stderr}[exit {p.returncode}]\n")
                         if p.returncode:  # 1: nothing to do; anything else: the precheck itself broke
                             rec |= {"status": "skipped" if p.returncode == 1 else "failed",
-                                    "summary": (p.stdout or p.stderr).strip()[-200:] or f"precheck exited {p.returncode}"}
+                                    "summary": tail(p.stdout or p.stderr, 200) or f"precheck exited {p.returncode}"}
                     except subprocess.TimeoutExpired:
                         log.write(f"$ precheck: {a['precheck']}\n[timed out]\n")
                         rec |= {"status": "failed", "summary": "precheck timed out"}
@@ -448,7 +449,7 @@ def execute(name):
                         rec |= {"status": "failed", "summary": f"precheck didn't finish: {e}"}
                 if "status" not in rec and a.get("kind") == "orchestrator":
                     out, code = orchestrator(a, log)
-                    rec |= {"status": "ok" if code == 0 else "failed", "engine": "orchestrator", "summary": out.strip()[-300:]}
+                    rec |= {"status": "ok" if code == 0 else "failed", "engine": "orchestrator", "summary": tail(out, 300)}
                 if "status" not in rec:
                     rec.update(_run_candidates(a, log))
             rec["secs"] = int(time.time() - start)
@@ -464,7 +465,7 @@ def execute(name):
             fail_key = f"@auto-fail:{name}"
             if rec["status"] == "failed":
                 ping(
-                    f"Automation {name} failed: {rec['summary'][-150:]}\nLog: {logf}\nOptions: look into it | ignore",
+                    f"Automation {name} failed: {tail(rec['summary'], 200)}\nLog: {logf}\nOptions: look into it | ignore",
                     key=fail_key,
                     kind="automation-failed",
                     dedupe=False,
@@ -474,6 +475,16 @@ def execute(name):
                 resolve(fail_key, f"automation {name} succeeded")
         finally:
             pid_file.unlink(missing_ok=True)
+
+
+def tail(text, n):
+    """The last `n` characters of a run's output, from the start of a line or a word: it goes to a person."""
+    text = text.strip()
+    if len(text) <= n:
+        return text
+    cut = text[-n:]
+    line = cut.find("\n")
+    return cut[line:].strip() if 0 <= line < n // 2 else "…" + (cut.partition(" ")[2] or cut)
 
 
 def spawn(name):
@@ -489,26 +500,55 @@ def spawn(name):
     print(f"{name}: started")
 
 
+CATCH_UP = 5  # minutes
+
+
+def _minutes(last, now):
+    """The minutes this tick answers for: each one since the last tick. launchd counts 60 s from start to start, so its ticks
+    drift through the minute and step over one now and then, and a busy machine can hold one back."""
+    # ponytail: a longer gap (asleep, off) isn't caught up: nobody expects the night's agents to start when a lid opens
+    cur = int(now // 60)
+    first = int(last // 60) + 1 if last else cur
+    return [time.localtime(m * 60) for m in range(first if 0 < cur + 1 - first <= CATCH_UP else cur, cur + 1)]
+
+
+def sweep_pids():
+    """A killed run leaves its pid file. Hold an automation's lock so a concurrent run's fresh pid file isn't removed."""
+    for f in diag.dead_pid_files():
+        if f.parent == diag.home():
+            with contextlib.suppress(OSError):
+                f.unlink()
+            continue
+        with contextlib.suppress(OSError), f.with_suffix(".lock").open("a") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not alive(f.stem):
+                f.unlink()
+
+
 def tick(now=None):
-    t = time.localtime(now)
+    at, last = time.time() if now is None else now, 0.0
     try:
         _ensure_private_dir(_state())
         d = _dir()
         _ensure_private_dir(d)
-        (d / "last_tick").touch()  # diag.py doctor: a timer that stopped firing shows as a stale file
+        beat = d / "last_tick"  # diag.py doctor: a timer that stopped firing shows as a stale file
+        last = beat.stat().st_mtime if beat.exists() else 0.0
+        beat.touch()
+        os.utime(beat, (at, at))
     except OSError:
         pass  # a heartbeat never stops the tick
+    minutes = _minutes(last, at)
+    sweep_pids()
     try:
         autos = load()
     except (OSError, ValueError) as e:  # micro-ticks and self-update below don't need it
         diag.event("automation", status="failed", **diag.failure(e))
         autos = {}
-    # ponytail: a minute the timer misses (machine down) is skipped, not caught up; add a last-run check if that matters
     for name, a in autos.items():
         try:
             if not NAME_RE.fullmatch(name) or not runnable(a):
                 continue
-            if diag.automation_on(a) and due(a["schedule"], t):
+            if diag.automation_on(a) and any(due(a["schedule"], t) for t in minutes):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
@@ -523,6 +563,8 @@ DEPLOY_EVERY = 600  # s between self-update checks (a git fetch each)
 def deploy_copy(now=None):
     """config.json "self_update": {"source": <checkout>}: every DEPLOY_EVERY s, `update.py deploy` in the background, so a
     copied skill runs what merged instead of whatever was rsynced last (Full send once ran 9 h on code from before its fixes)."""
+    if not (_state() / "config.json").exists():
+        return False
     try:
         conf = json.loads((_state() / "config.json").read_text()).get("self_update")
         if not (isinstance(conf, dict) and conf.get("source")):
@@ -558,6 +600,8 @@ def poll_microticks():
 def drain_microticks(now=None):
     """A micro-tick already due (and no watcher to run it) is drained in the background: minute latency, no watcher needed."""
     try:
+        if os.environ.get("GREENLIGHT_NO_MICROTICK") or os.environ.get("PYTEST_CURRENT_TEST"):
+            return False  # a test that answers a question must not leave a real tick running behind it
         import microtick
         nd = microtick.next_due()
         if nd is None or nd > (time.time() if now is None else now):
@@ -784,6 +828,16 @@ def _install_timer(if_missing: bool) -> None:
     (_install_launchd if sys.platform == "darwin" else _install_systemd)(if_missing)
 
 
+def _one_editor(fn):
+    """Two changes saved together (two switches in Settings, the app and the chat) both stay."""
+    def run():
+        edits = sys.argv[1:2] in (["add"], ["edit"], ["rm"])
+        with state_io.file_lock(_file().with_suffix(".lock"), mode=0o600) if edits else contextlib.nullcontext():
+            fn()
+    return run
+
+
+@_one_editor
 def main():
     args = sys.argv[1:]
     cmd, name = (args or ["list"])[0], (args[1] if len(args) > 1 else None)

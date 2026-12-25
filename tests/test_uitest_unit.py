@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -695,6 +696,14 @@ def test_dual_host_ssh_shim_toggles_and_host_allowlist(tmp_path):
     assert ok_r.returncode == 0 and ok_r.stdout == remote_home
     ok_l = subprocess.run([ssh_bin, "@local", "printf '%s' \"$GREENLIGHT_HOME\""], capture_output=True, text=True)
     assert ok_l.returncode == 0 and ok_l.stdout == str(home)
+
+    # Every place a pane's command names the app's tmux server gets the remote's own; a path or text that only looks like it doesn't
+    sock = "gl-uitest-0a"
+    said = f"tmux -L '{sock}' GREENLIGHT_TMUX_SOCKET='{sock}' --socket '{sock}' /T/{sock}-ab/home {sock}"
+    for host, want in ((uitest.DUAL_HOST_REMOTE, f"{sock}-remote"), ("@local", sock)):
+        r = subprocess.run([ssh_bin, host, f"printf %s {shlex.quote(said)}"], env={**os.environ, "GREENLIGHT_TMUX_SOCKET": sock},
+                           capture_output=True, text=True)
+        assert r.stdout == f"tmux -L '{want}' GREENLIGHT_TMUX_SOCKET='{want}' --socket '{want}' /T/{sock}-ab/home {sock}"
 
     # Non-fixture host is refused offline (never touches real SSH or network)
     denied = subprocess.run([ssh_bin, "prod.example.invalid", "echo hi"], capture_output=True, text=True)

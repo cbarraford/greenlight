@@ -70,6 +70,9 @@ def test_peers_config_env_and_bad_aliases(gl_home, monkeypatch):
     assert peers.peers() == []
     (gl_home / "config.json").write_text("{bad")
     assert peers.peers() == []
+    hosts = ["192.0.2.10", "192.0.2.20", "build.a.example", "build.b.example"]  # alike up to the first dot, and four hosts
+    (gl_home / "config.json").write_text(json.dumps({"peers": [*hosts, "BUILD.a.example"]}))
+    assert peers.peers() == hosts
 
 
 def test_boards_cache_ttl_and_failures(net, gl_home):
@@ -89,6 +92,13 @@ def test_boards_cache_ttl_and_failures(net, gl_home):
     assert [h for h, _ in net()[3:]] == ["buildbox"]  # only the stale one is asked again
     peers.boards(refresh=True)
     assert len(net()) == 7
+
+
+def test_what_a_peers_bashrc_prints_is_not_its_board(net, tmp_path):
+    board = tmp_path / "board.json"
+    board.write_text('Welcome back\n{"motd": 1}\n' + board.read_text() + "\n")
+    got = peers.fetch("buildbox")
+    assert "err" not in got and [r["name"] for r in got["rows"]] == ["far-fix", "far-other"]
 
 
 def test_fetch_timeout_and_no_ssh(net, monkeypatch):

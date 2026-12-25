@@ -19,6 +19,12 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+# A dev server for a preview's `start`. Not `python -m http.server`: it looks its own name up first, which outlasts
+# `ready_timeout` on GitHub's Macs.
+SERVE_FOLDER = [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[2]); from http.server import SimpleHTTPRequestHandler; "
+                "from _gl.quick_http import QuickHTTPServer; "
+                "QuickHTTPServer(('127.0.0.1', int(sys.argv[1])), SimpleHTTPRequestHandler).serve_forever()", "{port}", str(SCRIPTS)]
+
 # Preserve the caller's original GREENLIGHT_HOME for read-only leak.re checks (test_release.py).
 ORIG_GREENLIGHT_HOME = os.environ.get("GREENLIGHT_HOME")
 

@@ -61,6 +61,15 @@ def test_live_records_running_agents_and_claude_session_ids(home, monkeypatch):
     assert ab._live(ps, pm, {}) == {"mc-aaaa0001": {"path": "/w", "cwd": "/w/sub", "harness": "claude", "sid": "new-sid"}}
 
 
+def test_session_records_follow_a_moved_claude_folder(tmp_path):
+    """Where CLAUDE_CONFIG_DIR says, else ~/.claude: with no record found, a revived Claude gets --continue, which can pick another session."""
+    code = "import sys; sys.path.insert(0, sys.argv[1]); import ade_basement; print(ade_basement.CLAUDE_SESSIONS)"
+    for moved, want in ((str(tmp_path / "work"), tmp_path / "work" / "sessions"), ("", Path.home() / ".claude" / "sessions")):
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": moved, "GREENLIGHT_HOME": str(tmp_path / "gl")}
+        out = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts")], env=env, capture_output=True, text=True, check=True).stdout
+        assert out.strip() == str(want)
+
+
 def test_configured_claude_launch_and_revive_keep_subscription_and_sid(home, monkeypatch, tmp_path):
     worktree = tmp_path / "worktree"
     worktree.mkdir()

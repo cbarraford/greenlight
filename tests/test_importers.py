@@ -9,7 +9,10 @@ import pytest
 import ade_basement
 import ade_common
 import dash
+import greenlight
 import importers
+import worktrunk
+from _gl import repo_config
 
 
 def git_init(p):
@@ -28,6 +31,37 @@ def home(tmp_path, monkeypatch):
 def fake_backend(rows, repos=(), setups=None):
     return types.SimpleNamespace(worktrees=lambda: rows, repos=lambda: {"repos": [{"path": r} for r in repos]},
                                  project_setups=lambda tries=2: setups)
+
+
+def test_a_bare_clone_with_its_worktrees_beside_it(home, monkeypatch):
+    src, top = git_init(home / "src"), home / "code" / "widgets"
+    top.mkdir(parents=True)
+
+    def git(*a, cwd=top):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *a], cwd=cwd, check=True, capture_output=True)
+    git("commit", "-q", "--allow-empty", "-m", "one", cwd=src)
+    git("clone", "-q", "--bare", str(src), ".bare")
+    (top / ".git").write_text("gitdir: ./.bare\n")
+    git("worktree", "add", "-q", "main", "main")
+    git("config", "remote.origin.url", "https://github.com/acme/widgets.git")
+    bare = str((top / ".bare").resolve())
+    for named in (home / "code", top, top / "main"):  # the folder of all your repositories, this one's, a worktree's
+        assert importers.from_folder(str(named)) == [bare], named
+    assert ade_basement.main_checkout(top / "main") == bare
+    info = ade_common.git_info(str(top / "main"))
+    assert (info["repoId"], info["repo"]) == (bare, "widgets")
+    assert ade_common.repo_list([info])["repos"][0]["displayName"] == "widgets"
+    assert repo_config.remote_of(bare) == ("github.com", "acme/widgets")  # whose settings it takes
+    assert ade_basement.register(str(top)) == bare
+    assert "fetches no branches from origin" in greenlight.no_origin(bare)  # `git clone --bare` leaves this out
+    git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+    assert greenlight.no_origin(bare) is None
+    assert ade_basement.resolve_saved("widgets") == bare == ade_basement._resolve_create_main("widgets")
+    assert "open one of its worktrees" in dash.tree_diff(bare, "head")["error"]
+    monkeypatch.setenv("GREENLIGHT_WORKTREES", str(home / "wt"))
+    assert worktrunk._git_wt_dest(bare, "fix/x") == str((home / "wt").resolve() / "widgets" / "fix-x")
+    (top / "main" / "config").write_text('[remote "origin"]\n\turl = https://github.com/someone/else.git\n')
+    assert repo_config.remote_of(top / "main") == ("", "")  # a checkout's own file named config says nothing
 
 
 def test_folder_scan(home):
@@ -273,6 +307,50 @@ def test_doctor_flags_a_deprecated_driver(home, monkeypatch):
     (home / "home" / "config.json").write_text(json.dumps({"ade": "basment"}))
     chk = next(c for c in diag.doctor(quick=True)["checks"] if c["check"] == "ade_config")
     assert chk["ok"] is False and chk["state"] == "invalid"  # a typo the user should fix
+
+
+def test_naming_a_linked_worktree_adds_its_repository_and_a_folder_inside_one_says_which_to_add(home):
+    repo = git_init(home / "code" / "app")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t", "-C", str(repo)]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    linked = home / "trees" / "app-fix"
+    subprocess.run([*git, "worktree", "add", "-q", str(linked), "-b", "fix"], check=True)
+    (repo / "src").mkdir()
+    main = str(repo.resolve())
+
+    def add(path):
+        return dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(path)]}))
+    inside = add(repo / "src")
+    assert inside["repos"] == [] and f"add the repository {main} instead" in inside["sources"]["folder"]["error"]
+    assert ade_basement.saved() == []
+    first = add(linked)
+    assert first["repos"] == [main] and first["resolved_paths"] == [main] and "error" not in first["sources"]["folder"]
+    assert ade_basement.saved() == [main]
+    assert add(linked)["existing"] == [main]
+    (home / "empty").mkdir()
+    assert add(home / "empty")["repos"] == [] and "error" not in add(home / "empty")["sources"]["folder"]
+
+
+def test_apply_passes_on_what_repos_add_would_say(home, monkeypatch):
+    """The app's Add repository form showed neither hint: a repo on an unknown server, or with no origin, just looked empty."""
+    folder = home / "workspace"
+    for name, remote, url in (("one", "origin", "https://git.example.org/a/one.git"), ("two", "origin", "https://git.example.org/a/two.git"),
+                              ("three", "github", "https://github.com/a/three.git"), ("four", "origin", "https://github.com/a/four.git")):
+        subprocess.run(["git", "-C", str(git_init(folder / name)), "remote", "add", remote, url], check=True)
+
+    def add(path):
+        return dash.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(path)]}))
+    server, origin = sorted(add(folder)["hints"], key=lambda h: h.startswith("three: "))
+    assert " and 1 more: git.example.org isn't a server Greenlight knows" in server
+    assert origin.startswith("three: its remote is called github") and "git remote rename github origin" in origin
+    assert add(folder / "four")["hints"] == []
+    assert len(add(folder / "three")["hints"]) == 1, "added before: the hint still holds"
+
+    def slow(path):
+        raise subprocess.TimeoutExpired("git", 30)
+    monkeypatch.setattr(greenlight, "repo_hints", slow)
+    again = add(folder / "three")
+    assert again["hints"] == [] and "error" not in again and again["existing"], "a slow git must not say the add failed"
 
 
 def test_apply_rejects_invalid_folder_names_before_writing_and_reports_existing(home):

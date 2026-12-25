@@ -37,6 +37,7 @@ from harnesses.claude import (
     claude_setup as claude_setup,
     claude_turns as _claude_turns,
     on_screen as on_screen,
+    project_folder as project_folder,
 )
 from harnesses.codex import (
     CODEX_HINT_RE as CODEX_HINT_RE,
@@ -104,11 +105,18 @@ def __getattr__(name: str):
 
 def default_agent():
     import greenlight  # here, not at the top: greenlight imports the adapters
-    return greenlight.CONFIG["agents"][0]
+    import harness
+    agents = greenlight.CONFIG.get("agents")
+    if isinstance(agents, list):
+        for agent in agents:
+            if isinstance(agent, str) and agent.strip():
+                return agent.strip()
+    return harness._installed_first_defaults()[0]
 
 
 def git(path, *args):
-    p = subprocess.run(bins.argv(["git", "-C", path, *args]), capture_output=True, text=True, timeout=30)
+    # log.showSignature prints a line about each commit's signature into the output read here
+    p = subprocess.run(bins.argv(["git", "-C", path, "-c", "log.showSignature=false", *args]), capture_output=True, text=True, errors="replace", timeout=30)
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
@@ -176,7 +184,7 @@ def git_info(path):
     common, repo = git_roots(path)
     return {"path": path, "branch": git(path, "symbolic-ref", "-q", "HEAD") if common else "",
             "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
-            "repoId": repo, "repo": Path(repo).name if repo else "",
+            "repoId": repo, "repo": repo_config.repo_name(repo) if repo else "",
             "projectId": common and project_id(_primary_remote_url(path))}
 
 
@@ -559,7 +567,7 @@ def claude_transcripts(path, login=None):
     """The Claude transcripts of sessions in path: every login's, only one's (its directory), or none's ("")."""
     if login == "":
         return []
-    folder = re.sub(r"[^A-Za-z0-9]", "-", path)
+    folder = project_folder(path)
     return [f for root in ([Path(login) / "projects"] if login else claude_projects()) for f in (root / folder).glob("*.jsonl")]
 
 
@@ -1137,6 +1145,6 @@ def repo_list(worktrees):
     out = {}
     for w in worktrees:
         if w["repoId"] and w["repoId"] not in out:
-            out[w["repoId"]] = {"id": w["repoId"], "path": w["repoId"], "displayName": Path(w["repoId"]).name,
+            out[w["repoId"]] = {"id": w["repoId"], "path": w["repoId"], "displayName": repo_config.repo_name(w["repoId"]),
                                 "gitRemoteIdentity": {"canonicalKey": (w.get("projectId") or "").removeprefix("git:")}}
     return {"repos": list(out.values())}

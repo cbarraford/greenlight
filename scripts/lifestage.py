@@ -594,7 +594,10 @@ def blocks(max_age=6 * 3600):
         c = json.loads((_state() / "blocks.json").read_text())
     except (OSError, ValueError):
         return {}
-    return c.get("blocks") or {} if time.time() - c.get("ts", 0) <= max_age else {}
+    try:
+        return dict(c["blocks"]) if time.time() - c["ts"] <= max_age else {}
+    except (KeyError, TypeError, ValueError):  # damaged: the next roster scan writes it again
+        return {}
 
 
 def block_of(r, roster):

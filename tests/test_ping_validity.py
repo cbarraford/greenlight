@@ -864,3 +864,28 @@ def test_reopen_refusals_match_the_apps_wording(isolated_home: Path) -> None:
     swift = (ROOT / "app/Sources/InboxViews.swift").read_text(encoding="utf-8")
     for why in (newer["why"], gone["why"]):
         assert f'case "{why}":' in swift, why
+
+
+def test_questions_about_two_repos_workspaces_of_one_name_name_the_repo(isolated_home: Path) -> None:
+    import orchestrate
+
+    def row(repo: str, name: str = "dark-mode") -> dict:
+        return {"id": f"{repo}-id", "name": name, "path": f"/w/{repo}", "project": f"acme/{repo}", "goal": "",
+                "next": {"owner": "me", "step": "goal", "action": "what's this workspace for?"}}
+
+    rows = [row("widgets"), row("gadgets"), row("widgets2", "alone")]
+    (isolated_home / "last.json").write_text(json.dumps({"rows": rows}))
+    for r in rows:
+        greenlight.ping(f"{r['name']}: what's it for?\nOptions: a | b", r["id"], [r["id"]], "goal")
+    widgets, gadgets, alone = decisions.load()
+    assert [r["question"].split(":")[0] for r in (widgets, gadgets, alone)] == ["dark-mode (widgets)", "dark-mode (gadgets)", "alone"]
+    assert [e["text"].split(":")[0] for e in greenlight.outbox_events() if e.get("text")] == ["dark-mode (widgets)", "dark-mode (gadgets)", "alone"]
+    # the older one's answer is its own, and the next tick still knows its question is asked
+    decisions.deliver(f'(Replying to your question: "{widgets["question"]}")\na')
+    assert [r["answer"] for r in decisions.load()] == ["a", None, None]
+    assert orchestrate._open_question_matches(rows[1], "dark-mode: what's it for?", isolated_home / "none", decisions.load())
+
+    named = greenlight.with_repo
+    assert named("dark-mode (widgets): x", "dark-mode", "acme/widgets", ["acme/gadgets"]) == "dark-mode (widgets): x"  # asked again
+    assert named("dark-mode-2: x", "dark-mode", "acme/widgets", ["acme/gadgets"]) == "dark-mode-2: x"
+    assert named("dark-mode: x", "dark-mode", "acme/app", ["other/app"]) == "dark-mode (acme/app): x"

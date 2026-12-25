@@ -48,6 +48,7 @@ def dispatch_candidates(
     label_fn: Any,
     sub_label_fn: Any,
     until_text_fn: Any,
+    none_ready_fn: Any,
 ) -> tuple[list[tuple[Any, Any]], str]:
     """Filter candidate `(agent, model)` pairs through quota cap, eligibility, and throttle gates."""
     if not order:
@@ -59,7 +60,7 @@ def dispatch_candidates(
         return [], "rejected: " + out_of_quota_text(capped, label_fn=label_fn, until_text_fn=until_text_fn)
     eligible, skips = eligible_fn([(a, m, None) for a, m in order], quota_checked=True, local=is_local)
     if not eligible:
-        return [], "rejected: no eligible agents: " + ", ".join(skips)
+        return [], "rejected: " + none_ready_fn(skips)
     order = [(a, m) for a, m, _ in eligible]
     order, held_back = split_throttled_fn(order, quota_throttle_pct, step)
     if not order:

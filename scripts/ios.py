@@ -52,9 +52,12 @@ _TEST_FAIL_RE = re.compile(
 )
 _XCTEST_ASSERT_RE = re.compile(r"^(.+?):(\d+):\s*error:\s*(?:-\[([^\]]+)\]\s*:\s*)?(.+)$")
 _TEST_SUMMARY_RE = re.compile(
-    r"Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failures?\s+\((\d+)\s+unexpected\)\s+in\s+([\d.]+)"
+    r"Executed\s+(\d+)\s+tests?,\s+with\s+(?:(\d+)\s+tests?\s+skipped\s+and\s+)?(\d+)\s+failures?\s+\(\d+\s+unexpected\)\s+in\s+([\d.]+)"
 )
-_SWIFT_TESTING_PASS_RE = re.compile(r"Test run with\s+(\d+)\s+tests?\s+(passed|failed)\s+after\s+([\d.]+)\s+seconds")
+_XCTEST_SUITE_RE = re.compile(r"^Test Suite '(.+)' (?:passed|failed) at ")
+_SWIFT_TESTING_PASS_RE = re.compile(r"Test run with\s+(\d+)\s+tests?\s+(?:in\s+\d+\s+suites?\s+)?(passed|failed)\s+after\s+([\d.]+)\s+seconds")
+_SWIFT_TESTING_FAIL_RE = re.compile(r"^\S+\s+Test (?!run with )(.+?)(?: with \d+ test cases?)? failed after ")
+_SWIFT_TESTING_ISSUE_RE = re.compile(r"^\S+\s+Test (.+?) recorded an issue (?:with .+ )?at ([^:]+):(\d+):\d+: (.+)$")
 _SCHEME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,80}\Z")
 _APP_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,40}\Z")
 _BUNDLE_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,40}\Z")
@@ -1073,41 +1076,47 @@ def parse_xcodebuild_output(text: str) -> dict[str, Any]:
 def parse_xctest_output(text: str) -> dict[str, Any]:
     """Parse XCTest and Swift Testing stdout/stderr into structured pass/fail counts and failures."""
     executed = 0
-    failed = 0
+    skipped = 0
+    reported = 0  # what the summaries say: XCTest counts failed assertions, not tests
     duration = 0.0
+    suite = ""
     failures: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, int, str]] = set()
+    failed_tests: set[str] = set()
+
+    def add(test: str, file: str, line: int, message: str) -> None:
+        if (file, line, message) not in seen:
+            seen.add((file, line, message))
+            failures.append({"test": test, "file": file, "line": line, "message": message})
+
     for line in (text or "").splitlines():
-        if m := _TEST_SUMMARY_RE.search(line):
-            executed += int(m.group(1))
-            failed += int(m.group(2))
-            duration += float(m.group(4))
+        if m := _XCTEST_SUITE_RE.match(line):
+            suite = m.group(1)
+        elif m := _TEST_SUMMARY_RE.search(line):
+            if suite in ("", "All tests", "Selected tests"):  # every nested suite repeats its share
+                executed += int(m.group(1))
+                skipped += int(m.group(2) or 0)
+                reported += int(m.group(3))
+                duration += float(m.group(4))
         elif m := _SWIFT_TESTING_PASS_RE.search(line):
-            count = int(m.group(1))
-            executed += count
-            if m.group(2) == "failed":
-                failed = max(failed, 1)
+            executed += int(m.group(1))
+            reported += m.group(2) == "failed"
             duration += float(m.group(3))
+        elif m := _SWIFT_TESTING_ISSUE_RE.match(line):
+            add(m.group(1), m.group(2), int(m.group(3)), m.group(4).strip())
         elif m := _XCTEST_ASSERT_RE.match(line.strip()):
-            entry_key = f"{m.group(1)}:{m.group(2)}:{m.group(4)}"
-            if entry_key not in seen:
-                seen.add(entry_key)
-                failures.append({
-                    "test": m.group(3) or "",
-                    "file": m.group(1),
-                    "line": int(m.group(2)),
-                    "message": m.group(4).strip(),
-                })
-        elif m := _TEST_FAIL_RE.search(line):
-            name = m.group(1) or m.group(2)
-            if name and name not in seen:
-                seen.add(name)
-                failures.append({"test": name, "file": "", "line": 0, "message": line.strip()})
-    passed = max(0, executed - failed)
+            add(m.group(3) or "", m.group(1), int(m.group(2)), m.group(4).strip())
+        elif m := _TEST_FAIL_RE.search(line) or _SWIFT_TESTING_FAIL_RE.match(line):
+            if name := next(filter(None, m.groups()), ""):
+                failed_tests.add(name)
+                if not any(f["test"] == name for f in failures):
+                    add(name, "", 0, line.strip())
+    failed = len(failed_tests) or reported
     return {
         "executed": executed,
-        "passed": passed,
+        "passed": max(0, executed - failed - skipped),
         "failed": failed,
+        "skipped": skipped,
         "duration_secs": round(duration, 2),
         "failures": failures[:50],
     }

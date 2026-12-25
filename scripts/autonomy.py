@@ -489,7 +489,7 @@ def audit_log():
         if line.strip():
             with contextlib.suppress(ValueError):
                 out.append(json.loads(line))
-    return out
+    return [r for r in out if isinstance(r, dict)]
 
 
 def amend_audit(aid, **changes):

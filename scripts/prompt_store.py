@@ -132,6 +132,7 @@ def _set_prompt_agent(repo, kind, raw):
     f = _agents_file(repo)
     with state_io.file_lock(f.parent.parent / f".{repo}.agents.lock"):
         d = prompt_agents(repo)
+        state_io.set_aside(f)  # damaged, it read as empty
         if o.get("model"):
             if not pick_of(o):
                 return "bad model id"

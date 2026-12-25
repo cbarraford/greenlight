@@ -280,10 +280,10 @@ def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str
     root = str(cwd)
     out: set[str] = set()
     for argv in (
-        ["git", "-C", root, "diff", "--name-only", "--no-renames", f"{base}...HEAD"],  # a rename counts both sides
-        ["git", "-C", root, "diff", "--name-only", "--no-renames"],
-        ["git", "-C", root, "diff", "--cached", "--name-only", "--no-renames"],
-        ["git", "-C", root, "ls-files", "--others", "--exclude-standard"],
+        ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", f"{base}...HEAD"],  # a rename counts both sides
+        ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames"],
+        ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--no-renames"],
+        ["git", "-C", root, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
     ):
         p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
         if p.returncode == 0:

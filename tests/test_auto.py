@@ -3,7 +3,9 @@ import json
 import os
 import plistlib
 import subprocess
+import sys
 import time
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -52,6 +54,12 @@ def test_execute_precheck_skip_and_claude_fallback(signed_in_agents, gl_home, mo
     assert runs[1]["engine"] == "codex"
     assert calls == ["claude", "codex"], runs
     assert not auto.alive("x")
+
+
+def test_a_run_s_summary_starts_at_a_line_or_a_word():
+    assert auto.tail(" all of it \n", 20) == "all of it"
+    assert auto.tail("first line is cut\ndispatch failed\n4 new cards", 32) == "dispatch failed\n4 new cards"
+    assert auto.tail("the reason, a long line that matters\nok", 24) == "…line that matters\nok"
 
 
 def test_execute_precheck_failure_is_failed_not_skipped(gl_home, monkeypatch):
@@ -413,6 +421,26 @@ def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
         assert "not installed" in run_cli("uninstall")
 
 
+def test_tick_removes_pid_files_of_killed_runs(gl_home):
+    import fcntl
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    (gl_home / "auto").mkdir(exist_ok=True)
+    gone = [gl_home / "auto" / "nightly.pid", gl_home / f"orchestrator-phase-{dead.pid}.pid"]
+    kept = [
+        gl_home / "auto" / "live.pid",
+        gl_home / "auto" / "locked.pid",
+        gl_home / "auto" / "huge.pid",
+        gl_home / f"orchestrator-phase-{os.getpid()}.pid",  # that tick's next phase writes to it
+    ]
+    for f, val in zip(gone + kept, (str(dead.pid), json.dumps({"phase": dead.pid}), str(os.getpid()), str(dead.pid), str(10**30), json.dumps({"phase": dead.pid})), strict=True):
+        f.write_text(val)
+    with (gl_home / "auto" / "locked.lock").open("w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        auto.tick()
+    assert not any(f.exists() for f in gone) and all(f.exists() for f in kept)
+
+
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(platform, tmp_path, monkeypatch, capsys):
     state = tmp_path / "my state & more"
@@ -597,3 +625,38 @@ def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
         assert (default_gl / "auto/last_tick").exists()
         m_run.side_effect = FileNotFoundError("systemctl")
         assert "already ticking" in run_for(default_gl, "install", "--if-missing")
+
+
+def test_a_minute_the_timer_steps_over_still_runs(gl_home):
+    """launchd counts 60 s from start to start, so the ticks drift and one minute in a few days gets none."""
+    auto.save({"daily": {"schedule": "0 9 * * *", "prompt": "check", "enabled": True}})
+    nine = int(time.mktime((2026, 10, 23, 9, 0, 0, 0, 0, -1)))
+
+    def started(*ticks):
+        (gl_home / "auto" / "last_tick").unlink(missing_ok=True)
+        with mock.patch.object(auto, "spawn") as spawn, mock.patch.object(auto, "poll_microticks", return_value=True), \
+                mock.patch.object(auto, "deploy_copy"):
+            for t in ticks:
+                auto.tick(now=nine + t)
+        return spawn.call_count
+    assert started(-1, 60) == 1  # 08:59:59, then 09:01:00: 09:00 got no tick
+    assert started(-60, 0, 60) == 1  # the usual case
+    assert started(-30, 1, 118) == 1
+    assert started(1, 40) == 2  # a second tick in one minute (by hand) starts what's due, so one just switched on runs
+    assert started(5) == 1  # the very first tick
+    assert started(-60, 4 * 60 + 59) == 1  # a busy machine held it back for five minutes
+    assert started(-3600, 1800) == 0  # asleep from 08:00 to 09:30: not started late
+    assert started(7200, 0) == 1  # the clock was set back
+
+
+def test_automations_added_together_are_all_kept(gl_home):
+    """Each command reads the file, changes it and writes it back: without a lock the last one wins."""
+    env = {**os.environ, "GREENLIGHT_HOME": str(gl_home)}
+    script = Path(auto.__file__)
+    # every reader is slow, so the commands overlap on any machine
+    slow = "import time, auto; load = auto.load; auto.load = lambda: (load(), time.sleep(.3))[0]; auto.main()"
+    names = [f"job{i}" for i in range(4)]
+    procs = [subprocess.Popen([sys.executable, "-c", slow, "add", n, "--schedule", "0 9 * * *", "--prompt", "x"],
+                              cwd=script.parent, env=env, stdout=subprocess.DEVNULL) for n in names]
+    assert [p.wait(timeout=60) for p in procs] == [0] * len(names)
+    assert sorted(json.loads((gl_home / "automations.json").read_text())) == names

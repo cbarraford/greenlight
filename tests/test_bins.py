@@ -67,6 +67,15 @@ def test_find_sees_agents_installed_with_a_node_version_manager(bare, monkeypatc
     assert bins.find("codex") == volta
 
 
+@pytest.mark.parametrize("folder", [".local/share/mise/shims", ".asdf/shims", "Library/pnpm/bin", "Library/pnpm",
+                                    ".local/share/pnpm/bin", ".local/share/pnpm"])
+def test_find_sees_agents_installed_with_mise_asdf_or_pnpm(bare, monkeypatch, folder):
+    monkeypatch.setattr(bins, "DIRS", bins.NODE_DIRS)
+    codex = _exe(bare / folder / "codex")
+    assert bins.find("codex") == codex
+    assert bins.ensure_path({"PATH": "/usr/bin"}).startswith(f"/usr/bin:{bare / folder}")
+
+
 def test_find_prefers_path_then_overrides(bare, tmp_path, monkeypatch):
     _exe(bare / ".local" / "bin" / "wt")
     on_path = _exe(tmp_path / "pathbin" / "wt")

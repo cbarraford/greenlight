@@ -13,7 +13,7 @@ import sys
 import time
 from typing import Any
 
-from .lifecycle import BUILTIN, opt_val, split_merge
+from .lifecycle import BUILTIN, mr_merge_method, opt_val, split_merge
 
 KEEP_DRAFT_RE = re.compile(r"(?<![\w-])(stay|keep|remain)s? (?:a |as )?draft(?![\w-])", re.I)
 HOLD_RE = re.compile(r"(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])", re.I)
@@ -450,7 +450,7 @@ def check_threads(mr: dict[str, Any], *, gl: Any) -> tuple[str, str, Any] | None
     ds = gl.unresolved(mr)
     todo = [d for d in ds if gl.awaiting_me(d)]
     if ds and not todo:
-        return "reviewers", f"{len(ds)} threads answered, waiting on reviewer re-review", None
+        return "reviewers", f"{len(ds)} thread{'s' * (len(ds) != 1)} answered, waiting on reviewer re-review", None
     if todo or mr.get("blocking_discussions_resolved") is False:
         return "agent", f"Resolve MR Threads ({len(todo) or 'GitLab says some'} unresolved)", None
     return None
@@ -572,7 +572,7 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: Any) -> tuple[str
         return blocked_merge(mr, opts)
 
     github = ws.get("forge") == "github"
-    how = gl.repo_merge_method(proj, opts)
+    how = mr_merge_method(gl.repo_merge_method(proj, opts), mr)
     repo_ref = gl.forge_repo(proj)
     merge = (
         ["gh", "pr", "merge", str(iid), "-R", repo_ref, f"--{how}"]

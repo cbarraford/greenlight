@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from stat import S_ISCHR
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bins
 
 AGENTS = ("claude", "codex", "agy", "gemini", "opencode", "pi")

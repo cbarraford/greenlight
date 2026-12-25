@@ -151,6 +151,31 @@ def test_an_answer_that_fails_is_asked_again_and_a_stale_one_does_nothing(member
     assert asks.run_answers([moved]) == [] and len(ran) == 1
 
 
+@pytest.mark.parametrize("via, ran", [("inbox", True), ("auto", False)])
+def test_your_answer_is_carried_out_after_full_send_is_turned_off(member, monkeypatch, via, ran):
+    r, _say = member
+    prompts = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: prompts.append(prompt) or {"ok": True})
+    _ask(r)
+    _answer("Pin the footer / below")
+    with decisions.book() as recs:
+        recs[-1]["answer_via"] = via
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid="w1", branch="b7")
+    assert bool(asks.run_answers([r])) is ran and bool(prompts) is ran
+
+
+def test_an_answer_no_tick_saw_for_a_day_is_asked_again(member, monkeypatch):
+    r, say = member
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: pytest.fail("a day-old answer ran"))
+    _ask(r)
+    _answer("Pin the footer / below")
+    with decisions.book() as recs:
+        recs[-1]["answered"] -= asks.LATE_SECS + 60
+    assert asks.run_answers([r]) == []
+    old, again = decisions.load()[-2:]
+    assert old["did"] == "stale" and decisions.is_open(again) and "answered over a day ago" in say["prompts"][-1]
+
+
 def test_an_agent_that_came_and_went_unseen_is_asked_about_again(member, monkeypatch):
     r, say = member
     monkeypatch.setattr(dash, "run", lambda *a, **kw: {"ok": True})

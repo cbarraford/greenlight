@@ -56,7 +56,7 @@ test("⌘⇧U opens one queue with all five gates, grouped by urgency; the bell'
     ["ask", "a:11111111-2222-3333-4444-555555555555"], ["ask", "q:p-q"],  // oldest first within a tier
     ["agent", "w:ask-ws"], ["drift", "d:drift-ws"], ["land", "m:land-ws"], ["info", "q:p-i"]]);
   assert.deepEqual(await page.$$eval("#dq .dqgrp h3", es => es.map(e => e.firstChild.textContent)),
-    ["Questions and approvals", "Agents waiting", "Steward paused", "Ready to merge or sign off", "For your information"]);
+    ["Questions and approvals", "Agents waiting", "Steward paused", "Your move", "For your information"]);
   assert.equal(await page.locator("#dq .dqb").count(), 1, "only the selected item is expanded");
   assert.equal((await sel(page)).key, "a:11111111-2222-3333-4444-555555555555");
   assert.equal(await page.getAttribute(".dqbtn", "aria-pressed"), "true");

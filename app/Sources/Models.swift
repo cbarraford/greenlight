@@ -839,8 +839,8 @@ enum EditorOpen: Equatable { case folder(String), zedCLI(String), url(URL) }
 func editorOpen(bid: String, host: String, cwd: String) -> EditorOpen? {
     guard !cwd.isEmpty else { return nil }
     if host.isEmpty || host == "local" { return .folder(cwd) }
-    if bid == "dev.zed.Zed" { return .zedCLI("ssh://\(host)\(cwd)") }
     guard let path = cwd.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+    if bid == "dev.zed.Zed" { return .zedCLI("ssh://\(host)\(path)") }
     return URL(string: "\(bid == "com.microsoft.VSCode" ? "vscode" : "cursor")://vscode-remote/ssh-remote+\(host)\(path)").map(EditorOpen.url)
 }
 /// Lexical POSIX path normalizer (never touches the local Mac filesystem, so remote Linux paths like /tmp stay /tmp).

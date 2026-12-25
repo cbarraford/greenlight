@@ -302,7 +302,7 @@ func modelIcon(for baseID: String, harness: String) -> String {
 /// Anthropic list prices (input $ per 1M tokens), used only to order the Claude models in `ModelSelector`.
 let claudeInputPrice: [String: Double] = [
     "fable-5-1": 10, "fable-5": 10, "fable-5-2": 8, "opus-5": 5, "opus-4-8": 5, "opus-4-7": 5, "opus-4-6": 5,
-    "opus-5-5": 4, "sonnet-4-6": 3, "sonnet-5-5": 2, "sonnet-5": 2, "haiku-4-5": 1, "haiku-5-5": 0.1,
+    "opus-5-6": 4, "opus-5-5": 4, "sonnet-4-6": 3, "sonnet-5-6": 2, "sonnet-5-5": 2, "sonnet-5": 2, "haiku-4-5": 1, "haiku-5-5": 0.1,
 ]
 
 /// Where a model sorts inside its provider in `ModelSelector`: lower first, so the most capable (most expensive) leads.

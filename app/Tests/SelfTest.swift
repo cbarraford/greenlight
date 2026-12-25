@@ -40,6 +40,7 @@ private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [
             let odd = ["'", "\"", "$", "`", ";", "&", "|", "\\", "\t", "\n", "*", "<"]
             check("InputValidation takes a folder with spaces, and nothing a shell reads",
                   isValidPosixPath("/v/My Projects/Dropbox (Personal)/com~apple~CloudDocs/a, b")
+                  && isValidPosixPath("/w/app.fix-#123-a=b-50%") && isValidWorkspaceName("app.fix-#123-a=b-50%")
                   && isValidWorkspaceName("cool app.feat-a") && !isValidWorkspaceName("") && !isValidPosixPath("My Projects")
                   && odd.allSatisfy { !isValidPosixPath("/w/a\($0)b") && !isValidWorkspaceName("a\($0)b") })
             check("parseCSSColor parses rgb() and color(srgb ...)",

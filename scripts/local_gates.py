@@ -176,7 +176,8 @@ def declared(project, path):
 
 def _git(path, *a):
     try:
-        r = subprocess.run(["git", "-C", str(path), *a], capture_output=True, text=True, errors="replace", timeout=60)
+        r = subprocess.run(["git", "-C", str(path), "-c", "log.showSignature=false", *a], capture_output=True, text=True,
+                           errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None

@@ -13,6 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag
 import ios
 import ios_bridge
