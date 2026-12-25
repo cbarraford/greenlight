@@ -691,7 +691,8 @@ def prebake_tryout(r):
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None
         pure_docs = bool(plan.get("pure_docs")) and plan.get("tier") == "docs" and not (plan.get("scenarios") or ())
-        want_shots = bool(plan.get("ux_required")) and bool(tryout.configured_hosts(tryout.load_config(path))) and not pure_docs
+        shows_mac_app = bool({"web", "swift", "macos"} & set(plan.get("tiers") or ()))  # the shots are of the Mac app, never the iPhone's
+        want_shots = shows_mac_app and bool(tryout.configured_hosts(tryout.load_config(path))) and not pure_docs
         bundle = tryout.run_tryout(
             cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
             fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,

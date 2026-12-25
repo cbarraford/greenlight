@@ -71,11 +71,12 @@ GATE_CMDS: dict[str, list[str]] = {
     "typecheck": ["make", "typecheck"],
     "test-swift": ["make", "test-swift"],
     "test-ui": ["make", "test-ui"],
+    "test-ios": ["make", "test-ios"],
     "bughunt-fuzz": ["make", "bughunt"],
 }
-MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
+MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
-CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift"})
+CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift", "test-ios"})  # a simulator needs no desktop
 # Gates that drive the real app on the desktop. test-webkit is headless Playwright: it needs a Mac, not the desktop.
 GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 GATE_CACHE_PRUNE_DAYS = 14
@@ -1980,7 +1981,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--cwd", default=".")
     p_run.add_argument("--host", default="")
     p_run.add_argument("--base", default="origin/main")
-    p_run.add_argument("--tier", default="auto", choices=("auto", "python", "web", "swift", "macos", "full", "docs"))
+    p_run.add_argument("--tier", default="auto", choices=("auto", "python", "web", "ios", "swift", "macos", "full", "docs"))
     p_run.add_argument("--gates", default=None, help="Comma-separated gate names (overrides diff-inferred gates)")
     p_run.add_argument("--fuzz", action="store_true", help="Include short bughunt fuzz soak on macOS")
     p_run.add_argument("--screenshots", action="store_true", help="Capture light/dark --uitest screenshots on macOS")

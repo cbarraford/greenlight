@@ -374,6 +374,48 @@ def _make_png_filtered(path: Path, w: int, h: int, color_type: int, filter_type:
     return path
 
 
+def test_a_plan_for_every_source_tree_names_only_gates_tryout_runs(isolated_env, tmp_path):
+    """A gate tryout doesn't know fails the whole run with "unknown gate" before anything starts."""
+    _, _, tryout, *_ = isolated_env
+    repo = tmp_path / "trees"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    for f in ("app/Sources/Tokens.swift", "app/dashboard.html", "scripts/x.py", "ios/Greenlight/API.swift", "ios/GreenlightUITests/Pair.swift"):
+        (repo / f).parent.mkdir(parents=True, exist_ok=True)
+        (repo / f).write_text("x\n")
+    plan = tryout.make_plan(repo, base="HEAD")
+    assert plan["tier"] == "full" and "test-ios" in plan["required_gates"]
+    assert set(plan["required_gates"]) <= set(tryout.GATE_CMDS)
+    assert "test-ios" in tryout.MAC_ONLY_GATES and "test-ios" in tryout.CPU_REMOTE_GATES  # sent to the Mac, off its desktop
+    assert tryout._build_parser().parse_args(["run", "--tier", "ios"]).tier == "ios"
+
+
+@pytest.mark.parametrize("files,shots", [(["ios/Greenlight/API.swift"], False), (["ios/Greenlight/API.swift", "app/dashboard.html"], True),
+                                         (["app/dashboard.html"], True), (["scripts/x.py"], False)])
+def test_prebake_never_shoots_the_mac_app_for_an_iphone_change(isolated_env, tmp_path, monkeypatch, files, shots):
+    _, _, tryout, _, _, orchestrate, _ = isolated_env
+    repo = tmp_path / "phone"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (repo / "Makefile").write_text("".join(f"{g}:\n\ttrue\n" for g in ("lint", "test-py", "test-js", "test-webkit", "test-ios")))
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    for f in files:
+        (repo / f).parent.mkdir(parents=True, exist_ok=True)
+        (repo / f).write_text("x\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "change"], check=True)
+    seen = {}
+    monkeypatch.setattr(tryout, "configured_hosts", lambda _cfg: ["mini"])
+    monkeypatch.setattr(tryout, "run_tryout", lambda **kw: seen.update(kw) or {"ok": True})  # the Mac run itself
+    assert orchestrate.prebake_tryout({"path": str(repo), "mr": {"target_branch": "main"}})
+    assert seen["want_screenshots"] is shots
+
+
 def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
     _, vg, *_ = isolated_env
     # Threshold clamping and invalid config fallback
