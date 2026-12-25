@@ -84,8 +84,10 @@ def test_find_sees_claudes_older_install_that_only_an_alias_reaches(bare, monkey
     own = _exe(folder / "claude")
     assert bins.find("claude") == own
     assert bins.ensure_path({"PATH": "/usr/bin"}) == f"/usr/bin:{folder}"
-    newer = _exe(bare / ".local" / "bin" / "claude")
-    assert bins.find("claude") == newer  # the current installer's wins over what it left behind
+    for other in (".local/share/pnpm", ".nvm/versions/node/v22.4.0/bin", ".npm-global/bin", ".local/bin"):
+        newer = _exe(bare / other / "claude")
+        assert bins.find("claude") == newer, other  # any other install wins over what may be a leftover
+        assert bins.ensure_path({"PATH": "/usr/bin"}).endswith(f":{folder}")
 
 
 def test_find_prefers_path_then_overrides(bare, tmp_path, monkeypatch):

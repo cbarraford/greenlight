@@ -37,6 +37,18 @@ func checkSetup(check: (String, Bool) -> Void) {
     if let viaNvm {
         check("setup: finds an agent npm installed under nvm (\(viaNvm))", a?.at[viaNvm] == "\(home)/.nvm/versions/node/v22.4.0/bin/\(viaNvm)")
     }
+    // no other claude in reach of the probe, so only where this machine has none in a system folder
+    if !SetupFacts.dirs.contains(where: { $0.hasPrefix("/") && fm.isExecutableFile(atPath: "\($0)/claude") }) {
+        try? fm.removeItem(atPath: "\(dir)/first/claude")
+        tool("\(home)/.claude/local/claude", "exit 0")
+        let older = probe()
+        tool("\(home)/.npm-global/bin/claude", "exit 0")
+        let newer = probe()
+        check("setup: finds Claude Code's older install, and any other one before it",
+              older?.at["claude"] == "\(home)/.claude/local/claude" && newer?.at["claude"] == "\(home)/.npm-global/bin/claude")
+        try? fm.removeItem(atPath: home + "/.claude/local"); try? fm.removeItem(atPath: home + "/.npm-global")
+        tool("\(dir)/first/claude", "exit 0")
+    }
     // A hanging glab (normal sleep) is cut off by authTimeout while gh and python3 still report cleanly, and its child sleep exits
     let childPidFile = "\(dir)/glab-child.pid"
     tool("\(dir)/first/glab", "sleep 30 & echo $! > \(shellQuote(childPidFile)); wait")

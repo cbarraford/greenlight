@@ -182,7 +182,7 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). Start fro
 | `me` | asked from `glab`/`gh` once | your forge username |
 | `review_bot` | `null` | a bot the `review_bot` lifecycle step assigns; `null` skips the step |
 | `agents` | `["claude", "codex", "agy"]` | dispatch order for Claude Code, Codex and Antigravity; left unset, it starts with one that is installed |
-| `bins` | `{}` | paths for CLIs the backend can't find on its PATH, e.g. `{"wt": "~/tools/wt"}`; it already looks in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/opt/local/bin`, Nix profiles, `~/bin`, `~/.claude/local`, and where npm, pnpm, mise or asdf puts an agent (nvm, fnm, Volta, Bun and `~/.npm-global` too) |
+| `bins` | `{}` | paths for CLIs the backend can't find on its PATH, e.g. `{"wt": "~/tools/wt"}`; it already looks in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/opt/local/bin`, Nix profiles, `~/bin`, and where npm, pnpm, mise or asdf puts an agent (nvm, fnm, Volta, Bun and `~/.npm-global` too), then Claude Code's older `~/.claude/local` |
 | `harnesses` | `{}` | per agent: `{"bypass": true}` for full access, `{"bin": "/path"}`, or `subscriptions` for separate Claude/Codex logins |
 | `llm_harness` | `"claude"` | runs the dashboard's own LLM calls (page design, suggestions) |
 | `forges` | `{}` | your own GitLab or GitHub servers, e.g. `{"git.example.com": "gitlab"}`; without it Greenlight knows only github.com and gitlab.com. Sign in with `glab auth login --hostname git.example.com` (or `gh`) |

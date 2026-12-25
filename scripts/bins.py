@@ -27,6 +27,7 @@ NODE_DIRS = (
     "~/Library/pnpm",
     "~/.local/share/pnpm/bin",
     "~/.local/share/pnpm",
+    "~/.claude/local",  # Claude Code's older npm install, reached in a terminal only through an alias. Last: often a leftover
 )
 
 # Per-user and package-manager bin folders a login shell usually adds. Appended after the PATH's own entries.
@@ -39,7 +40,6 @@ DIRS = (
     "~/.nix-profile/bin",
     "/nix/var/nix/profiles/default/bin",
     "~/bin",
-    "~/.claude/local",  # Claude Code's older per-user install, which a terminal reaches only through an alias
     *NODE_DIRS,
 )
 
