@@ -3837,14 +3837,15 @@ def without_repo(text, name, project):
 
 def _which_repo(key, ws):
     """(with_repo, without_repo) for the one scanned workspace a ping is about; any other ping's text stays as it is."""
-    try:
-        rows = json.loads((STATE / "last.json").read_text()).get("rows") or []
-        r, = [r for r in rows if r["id"] in {key, *ws}]
-        name, project = r.get("name"), r.get("project")
-        others = [o.get("project") for o in rows if o["name"] == name and o["id"] != r["id"]]
-        return (lambda text: with_repo(text, name, project, others)), (lambda text: without_repo(text, name, project))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    rows = _mod("decisions").rows()
+    targets = {x for x in (key, *ws) if isinstance(x, str) and x}
+    matches = [r for r in rows if r.get("id") in targets]
+    if len(matches) != 1:
         return _same_text, _same_text
+    r = matches[0]
+    rid, name, project = r["id"], r.get("name"), r.get("project")
+    others = [o.get("project") for o in rows if o.get("name") == name and o.get("id") != rid]
+    return (lambda text: with_repo(text, name, project, others)), (lambda text: without_repo(text, name, project))
 
 
 def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
@@ -4306,7 +4307,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
             return None
     names, raw_ws = scanned_names(), list(ws)
     own = [key] if key and not key.startswith("@") else []
-    display_ws = list(dict.fromkeys([names.get(w, w) for w in own + raw_ws]))
+    display_ws = list(dict.fromkeys([names.get(w) or w for w in own + raw_ws]))
     decision_ws = list(dict.fromkeys(own + raw_ws))
     slug = decisions_mod.slug(kind) if kind else None
     if proactive and not slug:
@@ -4371,12 +4372,14 @@ def outbox_events():
 
 def scanned_names():
     """{name or id: name} for every workspace in the last scan (~/.greenlight/last.json)."""
-    f = STATE / "last.json"
-    try:
-        rows = json.loads(f.read_text()).get("rows", []) if f.exists() else []
-    except (OSError, ValueError):
-        rows = []
-    return {r["id"]: r["name"] for r in rows} | {r["name"]: r["name"] for r in rows}
+    by_id, by_name = {}, {}
+    for r in _mod("decisions").rows():
+        rid, name = r.get("id"), r.get("name")
+        if name:
+            by_name[name] = name
+        if rid:
+            by_id[rid] = name or ""
+    return by_id | by_name
 
 
 def ping_cli(args):

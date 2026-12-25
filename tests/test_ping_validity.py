@@ -960,3 +960,285 @@ def test_auto_recovery_and_asked_lately_survive_repo_qualifier_flip(isolated_hom
     assert greenlight.ping(q_text, "widgets-id", ["widgets-id"], "merge") is None
     (isolated_home / "last.json").write_text(json.dumps({"rows": [widgets_row]}))
     assert greenlight.ping(q_text, "widgets-id", ["widgets-id"], "merge") is None
+
+
+def _damaged_row_fixture(repo: str, name: str = "dark-mode") -> dict:
+    return {
+        "id": f"{repo}-id", "name": name, "path": f"/w/{repo}",
+        "project": f"acme/{repo}", "forge": "github", "branch": "feat/x",
+        "goal": "ship it", "card": f"{name}-{repo}",
+        "mr": {"iid": 1, "ref": "#1", "state": "open", "sha": "abc123", "title": "t", "role": "author",
+               "source_branch": "feat/x", "target_branch": "main",
+               "web_url": f"https://github.com/acme/{repo}/pull/1",
+               "threads": 1, "threads_fingerprint": "fp1",
+               "verify": {"phase": "review", "verdict": "fail", "sha": "abc123", "ts": 1700000000,
+                          "checked": [["abc123", 1700000000]]}},
+        "next": {"owner": "me", "step": "threads", "action": "reply"},
+        "agent": {"state": "idle", "type": "claude", "asking": {"kind": "question"}},
+    }
+
+
+def _reset_ping_state(home: Path) -> None:
+    for fname in ("outbox.jsonl", "decisions.jsonl", "pinged.json"):
+        (home / fname).unlink(missing_ok=True)
+    (home / "diag" / "events.jsonl").unlink(missing_ok=True)
+    decisions.clear_cache()
+
+
+def test_ping_survives_damaged_last_json_field_by_type_sweep(isolated_home: Path) -> None:
+    import copy
+
+    base = {"ts": 1700000000, "scan_id": "s1", "rows": [_damaged_row_fixture("widgets"), _damaged_row_fixture("gadgets")]}
+    mutations = [
+        ("del", None), ("null", None), ("num", 123), ("big_int", 10**400), ("str", "bad"),
+        ("list", ["x"]), ("nlist", [["x"]]), ("obj", {"x": 1}),
+        ("elist", []), ("eobj", {}), ("bool", True),
+    ]
+
+    def iter_paths(obj: object, prefix: tuple = ()):
+        yield prefix
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                yield from iter_paths(v, (*prefix, k))
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                yield from iter_paths(v, (*prefix, i))
+
+    def mutate(doc: dict, path: tuple, kind: str, val: object) -> object:
+        if not path:
+            return val
+        out = copy.deepcopy(doc)
+        cur: object = out
+        for step in path[:-1]:
+            cur = cur[step]  # type: ignore[index]
+        if kind == "del":
+            del cur[path[-1]]  # type: ignore[index]
+        else:
+            cur[path[-1]] = val  # type: ignore[index]
+        return out
+
+    last_file = isolated_home / "last.json"
+    for path in iter_paths(base):
+        for mname, mval in mutations:
+            _reset_ping_state(isolated_home)
+            payload = "{not json" if (path == () and mname == "del") else json.dumps(mutate(base, path, mname, mval))
+            last_file.write_text(payload)
+            res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", (), "threads", dedupe=False)
+            assert res and res.get("asked"), f"ping failed on {path} -> {mname}: {res}"
+            assert greenlight.outbox_events(), f"empty outbox on {path} -> {mname}"
+            build_errs = [e for e in _diag_events(isolated_home) if e.get("kind") == "ping_validity" and e.get("op") == "build" and e.get("err")]
+            assert not build_errs, f"ping_validity build error on {path} -> {mname}: {build_errs}"
+
+
+def test_damaged_last_json_ignores_non_text_project_and_keeps_healthy_twins(isolated_home: Path) -> None:
+    last_file = isolated_home / "last.json"
+    for bad_project in (["acme/widgets"], {"repo": "widgets"}, 123):
+        _reset_ping_state(isolated_home)
+        last_file.write_text(json.dumps({"rows": [{**_damaged_row_fixture("widgets"), "project": bad_project}, _damaged_row_fixture("gadgets")]}))
+        res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", ["widgets-id"], "threads", dedupe=False)
+        assert res and res.get("asked")
+        rec = decisions.load()[-1]
+        assert rec["question"] == "dark-mode: reply?"
+        assert rec["repo"] is None
+
+    _reset_ping_state(isolated_home)
+    last_file.write_text(json.dumps({"rows": [_damaged_row_fixture("widgets"), _damaged_row_fixture("gadgets"), None, {"id": ["bad"], "name": 99}]}))
+    res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", ["widgets-id"], "threads", dedupe=False)
+    assert res and res.get("asked")
+    assert decisions.load()[-1]["question"] == "dark-mode (widgets): reply?"
+
+
+def test_damaged_rows_real_loop_state_diagnostic_ask_and_deadline(isolated_home: Path) -> None:
+    import asks
+    import autonomy
+    import ws_state
+
+    # Real loop_state + real _restucks/eligible_dispatch/died_on_quota/moved_on + real diagnostic_ask/fresh_candidate
+    now = int(time.time())
+    card = ws_state.load("dark-mode-widgets")
+    card["id"] = "widgets-id"
+    card["dispatches"] = [
+        {"ts": now - 240, "step": "ci_green", "sig": "ci_green@abc123", "agent": "claude"},
+        {"ts": now - 180, "step": "ci_green", "sig": "ci_green@abc123", "agent": "claude"},
+        {"ts": now - 120, "step": "ci_green", "sig": "ci_green@abc123", "agent": "claude"},
+        {"ts": now - 60, "step": "ci_green", "sig": "ci_green@abc123", "agent": "claude"},
+    ]
+    ws_state.save(card)
+
+    # Damaged next.action (int), mr (list), agent (list): real ping() triggers loop_state() + diagnostic_ask()
+    damaged_step_row = {**_damaged_row_fixture("widgets"), "next": {"owner": "me", "step": "ci_green", "action": 123},
+                        "mr": ["bad"], "agent": ["bad"]}
+    _reset_ping_state(isolated_home)
+    (isolated_home / "last.json").write_text(json.dumps({"rows": [damaged_step_row, _damaged_row_fixture("gadgets")]}))
+    info = autonomy.loop_state("agent-stuck", ws=["widgets-id"])
+    assert info and info["count"] >= 3
+    res = greenlight.ping("dark-mode: agent stuck\nOptions: Dispatch again | Leave it", "@stuck:widgets:1", ["widgets-id"], "agent-stuck", dedupe=False)
+    assert res and res.get("asked")
+    rec = decisions.load()[-1]
+    assert rec.get("loop_breaker") and rec["question"].startswith("dark-mode (widgets): Stuck in a loop")
+
+    # Non-dict next (123) and mr.verify (123): real loop_state() and real diagnostic_ask() -> dash.fresh_candidate() survive
+    damaged_next_row = {**_damaged_row_fixture("widgets"), "next": 123, "mr": {"verify": 123}, "card": "dark-mode-widgets"}
+    _reset_ping_state(isolated_home)
+    (isolated_home / "last.json").write_text(json.dumps({"rows": [damaged_next_row, _damaged_row_fixture("gadgets")]}))
+    info2 = autonomy.loop_state("agent-stuck", ws=["widgets-id"], step="ci_green")
+    assert info2 and info2["count"] >= 3
+    diag_q = asks.diagnostic_ask(raw="dark-mode: agent stuck", loop=info2, ws=["widgets-id"])
+    assert diag_q and diag_q["text"].startswith("dark-mode: Stuck in a loop")
+
+    # _stages() with valid string project and damaged non-str next.step, and _plain_deadline_mode() with ready + non-str path
+    assert asks._stages({**_damaged_row_fixture("widgets"), "next": {"step": 123}})[0] == ""
+    assert asks.deadline_executable("Mark ready", "ready", row={**_damaged_row_fixture("widgets"), "next": {"step": "ready"}, "path": ["bad"]}) is False
+    assert asks.deadline_executable("Mark ready", "ready", row={**_damaged_row_fixture("widgets"), "next": {"step": "ready"}, "path": "/w/widgets"}) is True
+
+
+def test_agent_stuck_verified_loop_survives_damaged_verify_and_source_branch(isolated_home: Path) -> None:
+    import copy
+    import ws_state
+
+    now = int(time.time())
+    card = ws_state.load("dark-mode-widgets")
+    card["id"] = "widgets-id"
+    card["dispatches"] = [
+        {"ts": now - 240, "step": "verified", "sig": "verified@abc123", "agent": "claude"},
+        {"ts": now - 180, "step": "verified", "sig": "verified@abc123", "agent": "claude"},
+        {"ts": now - 120, "step": "verified", "sig": "verified@abc123", "agent": "claude"},
+        {"ts": now - 60, "step": "verified", "sig": "verified@abc123", "agent": "claude"},
+    ]
+    ws_state.save(card)
+
+    base_row = {**_damaged_row_fixture("widgets"), "next": {"owner": "me", "step": "verified", "action": "verify"}}
+    base_row["mr"] = {**base_row["mr"], "verify": {"phase": "review", "verdict": "fail", "sha": "abc123",
+                                                   "ts": now - 300, "checked": [["abc123", now - 300]]}}
+    target_paths = [
+        ("mr", "source_branch"), ("mr", "threads"), ("mr", "sha"), ("mr", "verify"),
+        ("mr", "verify", "phase"), ("mr", "verify", "sha"), ("mr", "verify", "ts"),
+        ("mr", "verify", "checked"), ("mr", "verify", "checked", 0),
+        ("mr", "verify", "checked", 0, 0), ("mr", "verify", "checked", 0, 1), ("next", "action"),
+    ]
+    mutations = [
+        ("del", None), ("null", None), ("num", 123), ("big_int", 10**400),
+        ("str", "bad"), ("list", ["x"]), ("obj", {"x": 1}), ("bool", True),
+    ]
+    last_file = isolated_home / "last.json"
+    for path in target_paths:
+        for mname, mval in mutations:
+            _reset_ping_state(isolated_home)
+            row_mut = copy.deepcopy(base_row)
+            cur: object = row_mut
+            for step in path[:-1]:
+                cur = cur[step]  # type: ignore[index]
+            if mname == "del":
+                del cur[path[-1]]  # type: ignore[index]
+            else:
+                cur[path[-1]] = mval  # type: ignore[index]
+            last_file.write_text(json.dumps({"rows": [row_mut, _damaged_row_fixture("gadgets")]}))
+            res = greenlight.ping("dark-mode: agent stuck\nOptions: Dispatch again | Leave it",
+                                  "@stuck:widgets:1", ["widgets-id"], "agent-stuck", dedupe=False)
+            assert res and res.get("asked"), f"verified loop ping failed on {path} -> {mname}: {res}"
+            assert greenlight.outbox_events(), f"empty outbox on {path} -> {mname}"
+
+    # Non-finite timestamps and malformed checked pairs are filtered while valid entries survive
+    cleaned = decisions.clean_row({
+        **base_row,
+        "mr": {**base_row["mr"], "verify": {
+            "sha": "abc123", "ts": float("nan"),
+            "checked": [
+                ["abc123", now - 300],
+                ["def456", None],
+                [123, now - 200],
+                ["abc123", "bad"],
+                ["abc123", float("nan")],
+                ["abc123", float("inf")],
+                ["abc123", True],
+                ["only-one"],
+                123,
+            ],
+        }},
+    })
+    assert cleaned["mr"]["verify"]["ts"] is None
+    assert cleaned["mr"]["verify"]["checked"] == [["abc123", now - 300], ["def456", None]]
+
+
+def test_damaged_rows_direct_readers_and_cli_ws(isolated_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    import autonomy
+    import microtick
+
+    last_file = isolated_home / "last.json"
+
+    # resolve_row: two same-named rows with damaged IDs stay ambiguous (None); bare "" never matches an empty id
+    last_file.write_text(json.dumps({"rows": [
+        {**_damaged_row_fixture("widgets"), "id": ["bad-1"]},
+        {**_damaged_row_fixture("gadgets"), "id": ["bad-2"]},
+        {"id": "", "name": ""},
+    ]}))
+    assert autonomy.resolve_row(["dark-mode"]) is None
+    last_file.write_text(json.dumps({"rows": [{"id": "", "name": ""}, _damaged_row_fixture("widgets")]}))
+    resolved = autonomy.resolve_row("", "dark-mode: check?")
+    assert resolved and resolved["id"] == "widgets-id"
+
+    # build_for_row: non-dict sections, non-finite threads, and non-text sha / asking.kind
+    pred = ping_validity.build_for_row(
+        {"id": "widgets-id", "name": "dark-mode", "path": ["bad"], "next": 123,
+         "mr": {"sha": 123, "threads_fingerprint": "fp", "threads": float("nan")},
+         "agent": {"asking": {"kind": 456}}},
+        kind="threads", include_asking=True,
+    )
+    assert pred["threads_count"] == 0
+    assert "head_sha" not in pred and "asking_kind" not in pred and "local_head_sha" not in pred
+    pred_inf = ping_validity.build_for_row(
+        {"id": "widgets-id", "mr": {"threads_fingerprint": "fp", "threads": float("inf")}},
+        kind="threads",
+    )
+    assert pred_inf["threads_count"] == 0
+    pred_big = ping_validity.build_for_row(
+        {"id": "widgets-id", "mr": {"threads_fingerprint": "fp", "threads": 10**400}},
+        kind="threads",
+    )
+    assert pred_big["threads_count"] == 10**400
+
+    # decisions.asked() must not read `held` from an unrelated id-less row when worktree_id is None
+    _reset_ping_state(isolated_home)
+    last_file.write_text(json.dumps({"rows": [{"id": None, "name": "ghost", "next": {"asked": "@stuck:ghost"}}]}))
+    rid_no_wid = decisions.asked("orphan: stuck?\nOptions: a | b", "ping", "@stuck:orphan", (), "agent-stuck",
+                                 extra={"loop_snapshot": {"step": "ci_green", "count": 2, "limit": 2}})
+    assert any(r["id"] == rid_no_wid for r in decisions.load())
+
+    # decisions.settle() skips a damaged earlier row (unhashable id / non-str path) and still enqueues the target row
+    enqueued: list[str] = []
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(microtick, "enqueue", lambda path, *_a, **_kw: enqueued.append(path))
+    last_file.write_text(json.dumps({"rows": [{"id": ["bad"], "path": 123}, _damaged_row_fixture("widgets")]}))
+    decisions.settle({"worktree_id": "widgets-id", "options": ["Reply", "Skip"]}, "Reply", "inbox", enqueue=True)
+    assert enqueued == ["/w/widgets"]
+
+    # scanned_names() keeps valid id with damaged name (falsy display value so ade_basement falls back to Path.name)
+    last_file.write_text(json.dumps({"rows": [{"id": "widgets-id", "name": None}]}))
+    names = greenlight.scanned_names()
+    assert "widgets-id" in names and not names["widgets-id"]
+
+    # Real CLI: both `--key` and `--ws` succeed when another row or the asked row's name/project is damaged
+    cli_script = str(Path(__file__).resolve().parent.parent / "scripts" / "greenlight.py")
+    env = os.environ | {"GREENLIGHT_HOME": str(isolated_home)}
+    cli_cases = [
+        (["--key", "widgets-id", "--kind", "threads"], json.dumps({"rows": None})),
+        (["--key", "widgets-id", "--kind", "threads"], json.dumps({"rows": [_damaged_row_fixture("widgets"), None]})),
+        (["--key", "widgets-id", "--kind", "threads"], json.dumps({"rows": [_damaged_row_fixture("widgets"), {k: v for k, v in _damaged_row_fixture("gadgets").items() if k != "name"}]})),
+        (["--key", "widgets-id", "--kind", "threads"], json.dumps({"rows": [{**_damaged_row_fixture("widgets"), "project": ["acme/widgets"]}, _damaged_row_fixture("gadgets")]})),
+        (["--ws", "widgets-id", "--kind", "threads"], json.dumps({"rows": [{"id": "widgets-id", "name": None}]})),
+        (["--ws", "widgets-id", "--kind", "threads"], json.dumps({"rows": [{"id": "widgets-id", "name": 123}]})),
+        (["--ws", "widgets-id", "--kind", "threads"], json.dumps({"rows": [{"id": "widgets-id"}]})),
+    ]
+    for flags, payload in cli_cases:
+        _reset_ping_state(isolated_home)
+        last_file.write_text(payload)
+        proc = subprocess.run(
+            [sys.executable, cli_script, "ping", *flags, "dark-mode: reply?\nOptions: Reply | Skip"],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        assert proc.returncode == 0, f"CLI {flags} failed ({proc.returncode}): {proc.stderr}"
+        ev = json.loads((isolated_home / "outbox.jsonl").read_text().splitlines()[-1])
+        assert ev["text"].startswith("dark-mode: reply?")
+        if "--ws" in flags:
+            assert ev["ws"] == ["widgets-id"]
