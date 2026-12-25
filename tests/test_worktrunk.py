@@ -42,6 +42,13 @@ def test_create_resolves_worktrunk_path_from_json_stdout(monkeypatch):
     ]
 
 
+def test_a_worktrunk_too_old_for_the_options_says_so(monkeypatch):
+    said = "error: unexpected argument '--no-hooks' found\n\n  tip: to pass '--no-hooks' as a value, use '-- --no-hooks'"
+    monkeypatch.setattr(worktrunk.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(argv, 2, "", said))
+    with pytest.raises(RuntimeError, match=r"needs Worktrunk 0\.35 or newer.*brew upgrade worktrunk.*'--no-hooks' found$"):
+        worktrunk.create("/repo", "fix/ui")
+
+
 def test_create_falls_back_to_items_when_stdout_lacks_path(monkeypatch):
     monkeypatch.delenv("WORKTRUNK_BIN", raising=False)
     for switch_stdout in ('{"branch":"fix/ui"}', ""):

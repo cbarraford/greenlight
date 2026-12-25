@@ -56,7 +56,7 @@ test("⌘⇧U opens one queue with all five gates, grouped by urgency; the bell'
     ["ask", "a:11111111-2222-3333-4444-555555555555"], ["ask", "q:p-q"],  // oldest first within a tier
     ["agent", "w:ask-ws"], ["drift", "d:drift-ws"], ["land", "m:land-ws"], ["info", "q:p-i"]]);
   assert.deepEqual(await page.$$eval("#dq .dqgrp h3", es => es.map(e => e.firstChild.textContent)),
-    ["Questions and approvals", "Agents waiting", "Steward paused", "Ready to merge or sign off", "For your information"]);
+    ["Questions and approvals", "Agents waiting", "Steward paused", "Your move", "For your information"]);
   assert.equal(await page.locator("#dq .dqb").count(), 1, "only the selected item is expanded");
   assert.equal((await sel(page)).key, "a:11111111-2222-3333-4444-555555555555");
   assert.equal(await page.getAttribute(".dqbtn", "aria-pressed"), "true");
@@ -159,6 +159,39 @@ test("Merge needs a second press: the first arms it, Esc disarms, Enter again co
   await page.keyboard.press("1"); await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "merge")).map(m => m.path), ["/w/land-ws"]);
   assert.equal((await sel(page)).key, "q:p-i", "on to the next");
+});
+
+test("one held key or a double-click acts once: it never confirms a merge or answers the question that comes next", async page => {
+  const ask = (id, ts) => ({id, text: id + "?", options: ["Yes", "No"], ts, ws: [], ping: true});
+  await page.evaluate(ps => window.mc.decisions({busy: false, pings: ps, approvals: []}), [ask("one", 1), ask("two", 2), ask("three", 3)]);
+  await open(page);
+  const answers = async () => (await posts(page, "answerPing")).map(m => m.id);
+  for (let i = 0; i < 4; i++) await page.keyboard.down("1");  // the first press, then three repeats
+  await page.keyboard.up("1");
+  assert.deepEqual(await answers(), ["one"], "a held 1 answers one question");
+  const b = await page.locator("#dq .dqsel .btn[data-i='0']").boundingBox();
+  await page.mouse.dblclick(b.x + b.width / 2, b.y + b.height / 2);
+  assert.deepEqual(await answers(), ["one", "two"], "a double-click answers one question");
+  while ((await sel(page)).key !== "m:land-ws") await page.keyboard.press("j");
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.deepEqual(await posts(page, "merge"), [], "a held Enter arms the merge and leaves it armed");
+  assert.match(await page.textContent("#dq .dqarm"), /again to confirm/);
+  await page.keyboard.press("Escape");
+  await page.locator("#dq .dqsel .btn[data-i='0']").dblclick();
+  assert.deepEqual(await posts(page, "merge"), [], "a double-click arms it too");
+  await page.locator("#dq .dqsel .btn[data-i='0']").click();
+  assert.equal((await posts(page, "merge")).length, 1, "a separate click confirms");
+});
+
+test("holding j still walks down the queue; / stays out of the search behind an open dialog", async page => {
+  await open(page);
+  const n = (await rows(page)).findIndex(r => r.sel);
+  await page.keyboard.down("j"); await page.keyboard.down("j"); await page.keyboard.up("j");
+  assert.equal((await rows(page)).findIndex(r => r.sel), n + 2);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("?"); await page.keyboard.press("/");
+  assert.notEqual(await page.evaluate(() => document.activeElement.id), "q");
 });
 
 test("an armed merge drains back after 5s", async page => {
@@ -1011,6 +1044,22 @@ test("Desk round: a failed send (first of three, on a workspace) comes back to r
   assert.deepEqual(await rounds(page), [["fail-first", 3, 0], ["next", 3, 3]]);
 });
 
+test("a typed reply that doesn't go is back in its box, with why", async page => {
+  await open(page);
+  const put = async (key, text) => { await page.evaluate(k => { ui.dq.sel = k; syncQueue() }, key); await page.click("#dq-reply"); await page.keyboard.type(text); await page.keyboard.press("Enter") };
+  await page.evaluate(() => { window.__ack = false });
+  await put("q:p-q", "Hold until the tests pass");
+  await page.evaluate(() => window.mc.answerState({id: "p-q", ws: [], q: "", text: "Hold until the tests pass", state: "failed", why: "host unreachable"}));
+  await page.evaluate(() => { ui.dq.sel = "q:p-q"; syncQueue() });
+  assert.equal(await page.inputValue("#dq-reply"), "Hold until the tests pass");
+  assert.match(await page.textContent("#dq-active"), /Your reply didn't send: host unreachable/);
+  await put("w:ask-ws", "Postgres, on the shared box");
+  await page.evaluate(() => window.mc.answered({name: "ask-ws", error: "no agent there"}));
+  await page.evaluate(() => { ui.dq.sel = "w:ask-ws"; syncQueue() });
+  assert.equal(await page.inputValue("#dq-reply"), "Postgres, on the shared box");
+  assert.match(await page.textContent("#dq-active"), /didn't send: no agent there/);
+  await page.keyboard.press("Escape");
+});
 test("Desk round: a failed final send isn't logged as complete; Escape while it's sending logs once it lands, with no answer when it failed", async page => {
   await page.evaluate(ps => {
     localStorage.clear(); window.__ack = false;

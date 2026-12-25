@@ -527,9 +527,9 @@ def test_google_summary_with_several_groups():
 
 
 def _routing_reads(entries):
-    """usage.json where harness_limits reads it (greenlight.STATE now: another test file may have moved it after usage imported it)."""
+    """usage.json where harness_limits reads it, whatever another test file imported first."""
     import harness_limits
-    (harness_limits.greenlight.STATE / "usage.json").write_text(json.dumps({"p": entries}))
+    harness_limits._gl_paths.state_path("usage.json").write_text(json.dumps({"p": entries}))
 
 
 def test_agy_summary_group_scope_routes_and_stays_off_the_page(provider_home, monkeypatch):
@@ -682,6 +682,25 @@ def test_claude_keychain_fallback_even_with_other_credentials_json(provider_home
     with mock.patch.object(usage.subprocess, "run", return_value=mock.Mock(returncode=128, stdout="")):
         kd = usage.fetch("claude")
         assert kd["state"] == "failed" and kd["wait"] == usage.KEYCHAIN_WAIT and kd["next"] - kd["tried"] == usage.KEYCHAIN_WAIT
+
+
+def test_claude_keychain_wins_over_an_expired_file(provider_home, monkeypatch):
+    def login(token, expires):
+        return {"claudeAiOauth": {"accessToken": token, "expiresAt": expires, "subscriptionType": "max"}}
+
+    (provider_home / ".claude" / ".credentials.json").write_text(json.dumps(login("tok-old", 1000)))
+    get, calls = _answers({usage.CLAUDE_URL: CLAUDE_REC})
+    monkeypatch.setattr(usage, "_get", get)
+    monkeypatch.setattr(usage, "_keychain", lambda service=usage.CLAUDE_ITEM: login("tok-kc", int((time.time() + 3600) * 1000)))
+    assert usage.fetch("claude")["state"] == "ok" and calls[-1][1]["Authorization"] == "Bearer tok-kc"
+    monkeypatch.setattr(usage, "_keychain", lambda service=usage.CLAUDE_ITEM: None)
+    assert "token expired" in usage.fetch("claude")["note"]  # no Keychain login: the file's own state
+
+
+def test_codex_api_key_has_no_quota_but_is_signed_in(provider_home):
+    (provider_home / ".codex" / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "x", "tokens": None}))
+    r = usage.fetch("codex")
+    assert r["state"] == "na" and "API key" in r["note"], r
 
 
 def test_codex_rollout_fallback_and_merge_does_not_regress(provider_home, monkeypatch):
@@ -879,7 +898,7 @@ def test_current_cache_self_healing_and_save_errors(monkeypatch):
     monkeypatch.setattr(usage, "fetch", fake_fetch)
     monkeypatch.setattr(usage.harness, "installed", lambda n: n != "gemini")
 
-    (usage.STATE / "usage.json").unlink(missing_ok=True)
+    (usage._state() / "usage.json").unlink(missing_ok=True)
     assert [p["id"] for p in usage.current(["pi", "codex", "claude", "gemini", "claude", "", "  "])] == ["pi", "claude"]
     assert sorted(fetched) == ["claude", "codex", "pi"]
 
@@ -889,10 +908,10 @@ def test_current_cache_self_healing_and_save_errors(monkeypatch):
     usage.current(["pi", "claude"], since=time.time() + 30)
     assert not fetched
 
-    e = json.loads((usage.STATE / "usage.json").read_text())
+    e = json.loads((usage._state() / "usage.json").read_text())
     for v in e["p"].values():
         v["tried"] -= 20
-    (usage.STATE / "usage.json").write_text(json.dumps(e))
+    (usage._state() / "usage.json").write_text(json.dumps(e))
     usage.current(["pi", "claude"], since=time.time())
     assert sorted(fetched) == ["claude", "pi"]
 
@@ -909,20 +928,20 @@ def test_current_cache_self_healing_and_save_errors(monkeypatch):
 
     # Corrupt cache entries in usage.json self-heal instead of bricking meters
     fetched.clear()
-    (usage.STATE / "usage.json").write_text(json.dumps({"p": {"claude": "bad", "pi": {"next": None, "tried": "x"}}}))
+    (usage._state() / "usage.json").write_text(json.dumps({"p": {"claude": "bad", "pi": {"next": None, "tried": "x"}}}))
     assert [p["id"] for p in usage.current(["claude", "pi"])] == ["claude", "pi"]
     assert sorted(fetched) == ["claude", "pi"]
 
     # TOCTOU: another process writing usage.json before we acquire _lock() is seen after reloading inside the lock
     fetched.clear()
-    (usage.STATE / "usage.json").unlink(missing_ok=True)
+    (usage._state() / "usage.json").unlink(missing_ok=True)
     orig_lock = usage._lock
 
     @usage.contextlib.contextmanager
     def racing_lock():
         with orig_lock() as mine:
             now = int(time.time())
-            (usage.STATE / "usage.json").write_text(
+            (usage._state() / "usage.json").write_text(
                 json.dumps({"p": {"claude": {"id": "claude", "name": "Claude", "state": "ok", "tried": now, "at": now, "windows": [], "next": now + 60}}})
             )
             yield mine
@@ -934,7 +953,7 @@ def test_current_cache_self_healing_and_save_errors(monkeypatch):
     fetched.clear()
     with mock.patch.object(usage.os, "replace", side_effect=OSError("rofs")):
         assert usage.current(["claude"], force=True)[0]["state"] == "ok"
-    assert not list(usage.STATE.glob("usage.json.*"))
+    assert not list(usage._state().glob("usage.json.*"))
 
     # _lock OSError falls back to cached data rather than crashing
     with mock.patch.object(usage, "_lock", side_effect=OSError("rofs")):
@@ -957,7 +976,7 @@ def test_current_groups_configured_subscriptions_from_cache(monkeypatch):
         {"id": "b", "label": "Personal", "config_dir": "/tmp/claude-b"},
     ]}})
     now = int(time.time())
-    (usage.STATE / "usage.json").write_text(json.dumps({"p": {
+    (usage._state() / "usage.json").write_text(json.dumps({"p": {
         "claude#a": {"id": "claude#a", "name": "Claude", "state": "ok", "at": now,
                      "windows": [{"label": "5h", "pct": 100, "resets": now + 3600}]},
         "claude#b": {"id": "claude#b", "name": "Claude", "state": "out"},
@@ -1373,11 +1392,11 @@ def test_refresh_single_waits_for_held_usage_lock_and_persists(provider_home, mo
     }
     monkeypatch.setattr(usage, "_get", lambda *a, **kw: fresh_rec)
 
-    usage.STATE.mkdir(parents=True, exist_ok=True)
+    usage._state().mkdir(parents=True, exist_ok=True)
     lock_held = threading.Event()
 
     def hold_lock():
-        with open(usage.STATE / "usage.lock", "w") as lf:
+        with open(usage._state() / "usage.lock", "w") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
             lock_held.set()
             time.sleep(2.2)  # exceeds the old 1.9s retry limit

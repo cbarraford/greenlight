@@ -1019,7 +1019,8 @@ def score_outbound(state, comments, *, kind="review", diff="", goal=""):
 def git(path, *args, timeout=60):
     try:
         # Capture raw bytes and decode without universal newlines so CR (\r) is never converted to LF (\n).
-        p = subprocess.run(["git", "--no-replace-objects", "-C", str(path), *args], capture_output=True, timeout=timeout)
+        p = subprocess.run(["git", "--no-replace-objects", "-C", str(path), "-c", "log.showSignature=false", *args],
+                           capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
@@ -1059,7 +1060,7 @@ def create_draft_pr(path, project, forge, branch, target, title, body):
                    "--title", title, "--body-file", str(body_file)]
         elif forge == "gitlab":
             cmd = ["glab", "mr", "create", "--repo", project, "--source-branch", branch, "--target-branch", target,
-                   "--draft", "--title", title, "--description-file", str(body_file)]
+                   "--draft", "--title", title, "--description", body, "--yes"]  # glab has no flag for a file
         else:
             raise ValueError(f"unsupported forge: {forge}")
         import greenlight
@@ -1126,10 +1127,17 @@ def fetch_mr_refs(path, row):
 
 def rescan(path=None):
     """Refresh last.json: just this worktree's row (`scan --workspace`, a few forge calls) when path is given, else one
-    full scan. A failure leaves the old scan, which the gate then refuses as before."""
+    full scan. A failure leaves the old scan, which the gate then refuses as before; it's printed, since the gate's own
+    refusal ("no principal goal") can only speak for the old scan."""
     one = ["--workspace", os.path.realpath(path)] if path else []
-    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run([sys.executable, str(HERE / "greenlight.py"), "scan", *one], capture_output=True, timeout=600)
+    try:
+        p = subprocess.run([sys.executable, str(HERE / "greenlight.py"), "scan", *one], capture_output=True, text=True,
+                           errors="replace", timeout=600)
+        why = (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1] if p.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        why = type(e).__name__
+    if why:
+        print(f"audit: the rescan failed, so the older scan still stands: {redact_diff_pii(redact_secrets(why))}")
 
 
 def refresh_stale_scan(path, execute=False):
@@ -1185,7 +1193,7 @@ def baseline_fixes(path, target, sha):
     out: set[str] = set()
     for ln in (log or "").splitlines():
         h, _, why = ln.partition("\t")
-        files = (git(path, "diff-tree", "--no-commit-id", "--name-only", "-r", h) or "").split() if why.strip() else []
+        files = (git(path, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", h) or "").splitlines() if why.strip() else []
         if files and all(f.startswith("tests/") for f in files):
             out.update(files)
     return sorted(out)
@@ -1306,11 +1314,15 @@ def default_target(path):
     return None
 
 
+# every reader of a patch looks for a/ and b/, which diff.noprefix, diff.mnemonicPrefix and diff.srcPrefix change
+PLAIN_PREFIX = ("--src-prefix=a/", "--dst-prefix=b/")
+
+
 def branch_diff(path, target=None, sha="HEAD"):
     """The branch's own changes: base...sha (merge-base diff), as plain text whatever the worktree's config says: no external diff
     driver or textconv, and a file marked binary (`-diff`) shown anyway. None when there's no base or git fails."""
     base = base_ref(path, target)
-    return base and git(path, "-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
+    return base and git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
 
 
 def branch_messages(path, target=None, sha="HEAD"):
@@ -1354,7 +1366,7 @@ def branch_history(path, target=None, sha="HEAD"):
         parent = history_parent(path, commit, base)
         if not parent:
             return None
-        diff = git(path, "-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color",
+        diff = git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color",
                    parent.strip(), commit)
         if diff is None:
             return None
@@ -1699,17 +1711,18 @@ def post_review_comment(project, iid, forge, sha, cm, expected_refs=None, review
             raise RuntimeError("forge did not confirm the exact review comment; inspect before retrying")
     elif forge == "gitlab":
         endpoint = f"projects/{quote(project, safe='')}/merge_requests/{iid}"
-        args = ["glab", "api", "-X", "POST", endpoint + "/discussions", "-f", f"body={body}"]
+        post: dict = {"body": body}
         if path:
             if gl_refs is None or position is None:
                 raise RuntimeError("GitLab inline review comment requires diff refs and position")
-            args += ["-f", "position[position_type]=text", "-f", f"position[base_sha]={gl_refs['base_sha']}",
-                     "-f", f"position[start_sha]={gl_refs['start_sha']}", "-f", f"position[head_sha]={sha}",
-                     "-f", f"position[old_path]={position['old_path']}", "-f", f"position[new_path]={position['new_path']}"]
-            for kind in ("old_line", "new_line"):
-                if position[kind] is not None:
-                    args += ["-F", f"position[{kind}]={position[kind]}"]
-        out = _run(args, timeout=90)
+            post["position"] = {"position_type": "text", "base_sha": gl_refs["base_sha"], "start_sha": gl_refs["start_sha"],
+                                "head_sha": sha, **{k: v for k, v in position.items() if v is not None}}
+        # A JSON body: `-f position[x]=…` sends a key by that literal name, and GitLab then drops the line without an error
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as f:
+            json.dump(post, f)
+            f.flush()
+            out = _run(["glab", "api", "-X", "POST", endpoint + "/discussions", "-H", "Content-Type: application/json",
+                        "--input", f.name], timeout=90)
         result = json.loads(out or "null") or {}
         if not result.get("id") or not any(n.get("body") == body for n in result.get("notes") or []):
             raise RuntimeError("forge did not confirm the exact review discussion; inspect before retrying")
@@ -1913,7 +1926,9 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
 def forge_diff(project, iid, forge, sha=None):
     """The MR's diff from the forge; with sha, only if the MR's head is still that commit after the fetch (the forge diffs
     its current head, so a push in between would be audited under the wrong commit)."""
-    out = _run(["gh", "pr", "diff", str(iid), "-R", project] if forge == "github" else ["glab", "mr", "diff", str(iid), "-R", project])
+    # not `glab mr diff`: it prints bare paths with no `diff --git` line, so no comment could be placed on a line
+    out = _run(["gh", "pr", "diff", str(iid), "-R", project] if forge == "github" else
+               ["glab", "api", f"projects/{quote(project, safe='')}/merge_requests/{iid}/raw_diffs"])
     if out is not None and sha and (head := forge_head(project, iid, forge)) != sha:
         raise RuntimeError(f"the MR's head moved ({(head or '?')[:12]}, not {sha[:12]}) while it was audited")
     return out

@@ -326,6 +326,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
         greenlight.onActive = { [weak self] in self?.noteCheckInAction() }
+        greenlight.onHostBack = { [weak self] in self?.scheduleNetworkReconnect() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.targetWorkspaces
@@ -986,8 +987,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.importProbe = nil
             let found = (j["sources"] as? [String: Bool]) ?? [:]
             guard j["native"] as? Bool == true else { return }  // Orca's own users: nothing to import into yet
+            let offer = (j["repos"] as? Int ?? 0) == 0 && RulesStore.importSources.contains(where: { found[$0.0] == true })
+            if offer && self.greenlight.settingsOpen { return }  // never over the pane you're in: it asks again next launch
             ud.set(true, forKey: "importOffered")
-            guard (j["repos"] as? Int ?? 0) == 0, RulesStore.importSources.contains(where: { found[$0.0] == true }) else { return }
+            guard offer else { return }
             self.greenlight.settingsTab = "Import"; self.appSettings()
         }
     }
@@ -2113,7 +2116,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Chief's [console: …]: a tmux session (mc-…), a worktree path or the end of one, or a tab's name; terminal.html's term.ws finds the tab.
     /// ponytail: the key window's tabs only; a tab in another Basement window isn't found
-    func toConsole(_ w: String) { toWorkspace(w, from: window) }  // the main Center's Chief (a second one's has its own)
+    /// `[console: @center]` goes back up. `c`: the Center whose Chief said it (the main one's, or a second one's, with its own floors).
+    func toConsole(_ w: String) { toConsole(w, from: window) }
+    func toConsole(_ w: String, from c: NSWindow?) { w == centerMark ? goUp(in: c) : toWorkspace(w, from: c) }
     var wantWs: String?, wantResume: [String: String] = [:]  // the worktree a dashboard Basement button asked for, if the terminal page wasn't loaded yet
     /// A puck's `resume` (dash.py add_resume / connectSession) as the page may get it: a harness greenlight knows, a tmux session's name, an agent session ID, and plain absolute binary and login-directory paths, nothing else.
     func resumeOf(_ o: Any?) -> [String: String] {
@@ -2193,9 +2198,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func toPane(wid: Int, windowNumber: Int, pane: Int, ws: String, session: String) {
         guard let w = termWins[wid], w.windowNumber == windowNumber, let web = w.contentView as? WKWebView else { return show() }
         web.terminalJS.showPaneOrFollow(pane: pane, ws: ws, session: session)
+        bringTerm(wid, from: nil)
+    }
+    /// Terminal window `wid` in front. `c`: the Center it was asked from, for the main Basement (down).
+    func bringTerm(_ wid: Int, from c: NSWindow?) {
         if let l = basementOwner(wid) { return l1Down(l, to: nil, follow: false) }  // a second Center's Basement: in that Center's place
-        if wid != 0 { return presentWindow(w) }
-        down(from: nil)
+        if wid != 0, let w = termWins[wid] { return presentWindow(w) }
+        down(from: c)
     }
     /// The Basement in front. `from`: the window it replaces (default: Center when it's up), whose frame it takes.
     func basement(from: NSWindow? = nil) {
@@ -2341,7 +2350,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "$", with: "\\$") + "\""
     }
-    /// Escape literal `#` as `##` for tmux commands that run status-left format expansion (`pipe-pane`).
+    /// Escape literal `#` as `##` for tmux commands that expand formats (`pipe-pane`, and `-c` of new-session).
     static func tmuxFormatEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "#", with: "##")
     }
@@ -2379,7 +2388,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func paneCmd(session: String, cwd: String, on host: String, run: String = "", from: String = "", hooksHost: String? = nil) -> String {
         let envArgs = "GREENLIGHT_SESSION=\(shellQuote(session)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName))"
         // $gs: the shell the run goes through. sh for a login shell that can't read it (fish has no `$1`), as ade_basement does.
-        let go = { (arg: String) in shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
+        // DISABLE_AUTO_UPDATE: as ade_basement._spawn, and not for the shell you get after the run
+        let go = { (arg: String) in shellQuote("trap : INT; eval \"\(arg)\"; exec env -u DISABLE_AUTO_UPDATE $SHELL -l") + " greenlight " }
         let inner = App.fastPathPrefix + (cwd.isEmpty ? "cd; " : "cd \(shellQuote(cwd)) 2>/dev/null || cd; ")
             // a Mac's server starts from launchd, outside this app's coalition (a Force Quit kills the coalition): tmux_server.py.
             // rc 3: a server holds the socket but doesn't answer, and start-server would put a second one on it, orphaning every
@@ -2389,7 +2399,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 + "echo 'greenlight: the tmux server is not answering (out of open files?), so no second one was started: see diag.py doctor'; "
                 + "exec env \(envArgs) $SHELL -l; }; " : "")
             + (run.isEmpty ? "command -v tmux >/dev/null || exec env \(envArgs) $SHELL -l; "
-                : "case \"${SHELL##*/}\" in fish|csh|tcsh|nu|xonsh|'') gs='/bin/sh -lc';; *) gs=\"$SHELL -lic\";; esac; r=\(shellQuote(run)); f=; if ! command -v tmux >/dev/null; then :; "
+                : "case \"${SHELL##*/}\" in fish|csh|tcsh|nu|xonsh|'') gs='/bin/sh -lc';; *) gs=\"env DISABLE_AUTO_UPDATE=true $SHELL -lic\";; esac; r=\(shellQuote(run)); f=; if ! command -v tmux >/dev/null; then :; "
                 + "elif \(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null; then f=/dev/null/live; "
                 + "elif f=$(mktemp \"${TMPDIR:-/tmp}/greenlight-run.XXXXXX\") && printf %s \"$r\" >| \"$f\"; then :; else [ -z \"$f\" ] || rm -f \"$f\"; f=; fi; "
                 + "printf '\(App.runMark)'; [ -n \"$f\" ] || exec env \(envArgs) $gs \(go("$1"))\"$r\"; ")
@@ -2403,9 +2413,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             + #"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#
             + "exec \(App.tmux) start-server \\; "
             + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ")
-            + " \\; new-session -A -s \(shellQuote(session)) -c \"$PWD\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
+            + " \\; new-session -A -s \(shellQuote(session)) -c \"$(printf %s \"$PWD\" | sed 's/#/##/g')\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
             // the pane cds itself, as `-c` is skipped once the server's own cwd is gone (term_bridge._in_dir); -A onto a live session: tmux ignores it
-            + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ")
+            + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ")
             + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote("exec ") + "\"$gs\"" + shellQuote(" " + go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$h\"" + shellQuote("'"))
         if host.isEmpty || host == "local" { return inner }
         return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote(shLine(inner)))"

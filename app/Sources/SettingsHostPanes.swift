@@ -21,17 +21,20 @@ extension SettingsView {
             }
         }
         let failed = !c.greenlightEveryNote.isEmpty && !c.greenlightEveryLoading
+        let intervals = [10, 15, 30, 60]
         box("Workspace scan") {
             row("Scan every", c.greenlightEveryLoading ? "Checking \(hostLabel)…" : c.greenlightEvery == 0 ? "Off: nothing scans or starts agents on a schedule."
                 : "Scans every workspace on \(hostLabel), starts agents when work is waiting, and refreshes the dashboard.") {
                 Picker("Scan interval", selection: Binding(get: { c.greenlightEvery }, set: c.setGreenlightEvery)) {
                     Text("Off").tag(0)
-                    ForEach([10, 15, 30, 60], id: \.self) { Text($0 == 60 ? "1 hour" : "\($0) min").tag($0) }
+                    ForEach(intervals, id: \.self) { Text($0 == 60 ? "1 hour" : "\($0) min").tag($0) }
+                    if c.greenlightEvery != 0 && !intervals.contains(c.greenlightEvery) { Text(c.greenlightEvery < 0 ? "Custom" : "\(c.greenlightEvery) min").tag(c.greenlightEvery) }
                 }.labelsHidden().fixedSize().onAppear(perform: c.loadGreenlightEvery).disabled(c.greenlightEveryLoading)
             }
         }
         if failed {
-            banner("crashed", c.greenlightEveryNote + " The schedule shown may be out of date.", failed: true) { Button("Retry", action: c.loadGreenlightEvery) }
+            let msg = c.greenlightEveryFail == nil ? c.greenlightEveryNote : c.greenlightEveryNote + " The schedule shown may be out of date."
+            banner("crashed", msg, failed: true) { Button("Retry", action: c.retryGreenlightEvery) }
                 .padding(.top, -DS.Space.s16)
         }
         box("Background agents") {
@@ -107,6 +110,11 @@ extension SettingsView {
     @ViewBuilder var autonomyPane: some View {
         note("Greenlight learns from past answers and asks when it’s unsure.")
         if let r = c.autonomy, let bars = r.writtenBar { fullSendBarBox(r, bars) }  // first, above The Desk: its (?) and rows are the form's first controls
+        if c.bannersOff {
+            banner("bell", "macOS isn't showing Greenlight's banners: they're off in System Settings.") {
+                Button("Open System Settings") { NSWorkspace.shared.open(notificationSettingsURL) }
+            }
+        }
         box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round banner. Past the daily budget, non-exempt banner pings wait for the next round.") {
             row("Round times", "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
                 VStack(alignment: .leading, spacing: DS.Space.s4) {
@@ -142,7 +150,9 @@ extension SettingsView {
             row("Morning brief & handoff", "Post Chief's morning brief at the first day round and end-of-day handoff at the last, in Center's chat and as one notification.") {
                 Toggle("Morning brief & handoff", isOn: $c.briefsEnabled).labelsHidden().toggleStyle(.switch)
             }
-        }.onAppear(perform: c.syncDeskDrafts).onDisappear { c.commitRoundTimes(); c.commitAlwaysInterrupt() }
+        }.onAppear { c.syncDeskDrafts(); c.readBannersOff() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in c.readBannersOff() }
+            .onDisappear { c.commitRoundTimes(); c.commitAlwaysInterrupt() }
         Group {
             if let r = c.autonomy {
                 ForEach(r.candidates, id: \.kind) { cand in
@@ -316,9 +326,11 @@ extension SettingsView {
     }
     /// Choose folder…: the system's picker, for folders on this Mac (a remote host's: type the path).
     func chooseDir() {
-        let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = "Add folder"
-        guard p.runModal() == .OK, let u = p.url else { return }
-        rs.draftDir = u.path; addDir()
+        if let p = pickFolder("Add folder") { rs.draftDir = p; addDir() }
+    }
+    private func pickFolder(_ prompt: String) -> String? {
+        let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = prompt
+        return p.runModal() == .OK ? p.url?.path : nil
     }
     func addDir() {
         var d = rs.draftDir.trimmingCharacters(in: .whitespaces)
@@ -326,7 +338,7 @@ extension SettingsView {
         if here && (d == "~" || d.hasPrefix("~/")) { d = NSHomeDirectory() + d.dropFirst() }
         while d.count > 1 && d.hasSuffix("/") { d.removeLast() }
         guard isValidPosixPath(d) else {
-            rs.projNote = "\(d) isn't a full path" + (here ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) only)."; return
+            rs.projNote = "\(d) isn't a full path" + (here ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) # = % only)."; return
         }
         let id = rs.proj
         commitProjects { l in if let j = l.firstIndex(where: { pid($0) == id }), !pstrings(l[j], "dirs").contains(d) { l[j]["dirs"] = pstrings(l[j], "dirs") + [d] } }
@@ -442,12 +454,12 @@ extension SettingsView {
         let validName: (String) -> Bool = { $0.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil }
         var seen = Set<String>()
         let strList: (String) -> [String] = { (j[$0] as? [String]) ?? [] }
-        let added = strList("repos").map { ($0 as NSString).lastPathComponent }.filter { validName($0) && seen.insert($0).inserted }
+        let added = strList("repos").map(repoFolderName).filter { validName($0) && seen.insert($0).inserted }
         let existingPairs: [(full: String, name: String)] = strList("existing").compactMap { full in
-            let name = (full as NSString).lastPathComponent
+            let name = repoFolderName(full)
             return validName(name) && seen.insert(name).inserted ? (full, name) : nil
         }
-        let invalid = strList("invalid_repos").map { ($0 as NSString).lastPathComponent }
+        let invalid = strList("invalid_repos").map(repoFolderName)
         let folderErr = ((j["sources"] as? [String: Any])?["folder"] as? [String: Any])?["error"] as? String
         guard let first = added.first ?? existingPairs.first?.name else {
             let err = !invalid.isEmpty ? "Greenlight needs a folder name of letters, digits and ._- only."
@@ -463,14 +475,16 @@ extension SettingsView {
         let assignExisting = existingPairs.compactMap { pair -> String? in
             (!hasProject(pair.name) || (added.isEmpty && existingPairs.count == 1 && isDirect(pair.full))) ? pair.name : nil
         }
-        let note = invalid.isEmpty ? nil : "Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."
-        return .apply(assign: added + assignExisting, pick: first, note: note)
+        let skipped = invalid.isEmpty ? [] : ["Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."]
+        let notes = skipped + strList("hints")
+        return .apply(assign: added + assignExisting, pick: first, note: notes.isEmpty ? nil : notes.joined(separator: "\n"))
     }
 
     @ViewBuilder var addRepoForm: some View {
         box("Add a repository") {
             row("Folder", "Its full path where Greenlight runs, like ~/code/repo. A folder of repositories adds each one.") {
-                TextField("~/code/repo", text: $rs.draftRepo).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 240).onSubmit(addRepo)
+                TextField("~/code/repo", text: $rs.draftRepo).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(minWidth: 120, maxWidth: 240).onSubmit(addRepo)
+                if isLocalHost(host) { Button("Choose…") { if let p = pickFolder("Choose") { rs.draftRepo = p } }.fixedSize() }
             }
             row("Project", rs.projs.isEmpty ? "Create a project to add this repository." : nil) {
                 if !rs.projs.isEmpty {
@@ -666,7 +680,7 @@ extension SettingsView {
                         Button("\(k) (built-in)") { rs.stages.insert(Stage(key: k, req: rs.builtins[k] ?? "", done: ""), at: max(0, rs.stages.count - 1)) }
                     }
                     Divider()
-                    Button("Your own (sign-off, label or check)…") { rs.stages.insert(Stage(key: "stage\(rs.stages.count + 1)", req: "", done: "signoff"), at: max(0, rs.stages.count - 1)) }
+                    Button("Your own (sign-off, label or check)…") { rs.addOwnStage() }
                 }.fixedSize()
                 Spacer()
             }.padding(.horizontal, DS.Space.s16).padding(.vertical, 10))
@@ -736,7 +750,7 @@ extension SettingsView {
         let runBind = Binding(get: { safeStage().run }, set: { if i < rs.stages.count { rs.stages[i].run = $0 } })
         let ownerBind = Binding(get: { safeStage().owner }, set: { if i < rs.stages.count { rs.stages[i].owner = $0 } })
         let phaseBind = Binding(get: { safeStage().phase }, set: { if i < rs.stages.count { rs.stages[i].phase = $0 } })
-        let cur = safeStage(), builtin = rs.builtins[cur.key] != nil
+        let cur = safeStage(), builtin = !cur.own
         let badge = cur.done.hasPrefix("label=") ? "Label" : cur.done.hasPrefix("check=") ? "CI check" : "Your sign-off"
         let moves = HStack(spacing: 0) {
             Button { if i > 0 && i < rs.stages.count { rs.stages.swapAt(i, i - 1) } } label: { Image(ds: "chevron-up").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(i == 0).accessibilityLabel("Move stage \(i + 1) up")
@@ -811,6 +825,7 @@ extension SettingsView {
             }
             if rs.autoKinds.isEmpty { note(rs.busy ? "Loading…" : "No auto-run jobs from \(hostLabel).").padding(DS.Space.s16) }
         }
+        if !rs.status.isEmpty { note(rs.status) }
     }
 
     /// Settings › Repositories › Config: what the repo checks in (.greenlight/config.json over .greenlight.json), key by

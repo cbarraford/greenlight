@@ -363,7 +363,8 @@ def test_live_tmux_hooks_record_across_detach_reattach_and_remote_noop(tmp_path)
     def _open_pane():
         client = PtyClient(cmd)
         clients.append(client)
-        client.read(30, until=b"$ ")  # The pipe can be up before the interactive client takes input.
+        # The pipe can be up before the interactive client takes input.
+        client.read(30, until=b"$")  # not "$ ": tmux can draw the space by moving the cursor
         assert _wait_until(
             lambda: subprocess.run(
                 ["tmux", "-L", sock, "display-message", "-p", "-t", "=mc-live1:", "#{pane_pipe}"],
@@ -679,3 +680,26 @@ def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
         pane_log.last_visible_output_ts("mc-dir1", log_dir=log_dir)
 
 
+
+
+def test_a_half_written_line_does_not_swallow_the_next_chunk(tmp_path):
+    log_dir = tmp_path / "pane-logs"
+    log_dir.mkdir()
+    (log_dir / "mc-half.jsonl").write_text(json.dumps({"ts": 1, "d": "before\r\n"}) + '\n{"ts": 2, "d": "cut o')
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b"after\r\n")
+    os.close(w_fd)
+    try:
+        pane_log.record(session="mc-half", cwd="/w/proj", log_dir=log_dir, in_fd=r_fd)
+    finally:
+        os.close(r_fd)
+    text = "\n".join(e["text"] for e in pane_log.read_session("mc-half", log_dir=log_dir)["entries"])
+    assert "before" in text and "after" in text
+
+
+def test_a_long_clipboard_copy_cut_by_a_read_stays_out_of_the_log():
+    copy = "\x1b]52;c;" + "QUJD" * 400
+    for cut in (copy, copy + "\x1b"):
+        assert pane_log._split_incomplete_esc("shown" + cut) == ("shown", cut)
+    done = copy + "\x07later"
+    assert pane_log._split_incomplete_esc(done) == (done, "")

@@ -393,6 +393,27 @@ def test_tryouts_own_diff_counts_both_sides_of_a_rename(tmp_path):
     assert not vg.is_pure_docs_diff(files)  # no docs fast-track for a deleted script
 
 
+def test_a_file_name_with_an_accent_is_read_as_it_is_written(tmp_path):
+    """git quotes one as "src/\\303\\234ber.tsx" by default: no rule on endings or folders matches that, and no one can read it."""
+    import audit  # noqa: PLC0415
+    import dash  # noqa: PLC0415
+    import local_gates  # noqa: PLC0415
+    from gl_core import verify_store  # noqa: PLC0415
+    wt, git, commit = _repo(tmp_path)
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    sha = commit("src/Über.tsx", "code")
+    assert vg.diff_files_git(wt, "origin/main") == ["src/Über.tsx"]
+    assert verify_store.diff_files(str(wt), "main", sha, local_gates_mod=local_gates) == ["src/Über.tsx"]
+    assert vg.classify_diff(["src/Über.tsx"])["tier"] == "web"
+    assert "src/Über.tsx" in [f["path"] for f in dash.git_facts(str(wt))["files"]]
+    (wt / "tests").mkdir(exist_ok=True)
+    (wt / "tests/test_é b.py").write_text("x")
+    git("add", "-A")
+    assert dash.tree_info(str(wt))["files"] == [["A", '"tests/test_é b.py"']]  # quoted for its space only
+    git("commit", "-qm", "fix a test\n\nBaseline-fix: main fails")
+    assert audit.baseline_fixes(str(wt), "main", "HEAD") == ["tests/test_é b.py"]
+
+
 def test_a_web_repo_with_only_a_lint_target_needs_lint_and_its_web_checks(gl_home, tmp_path):
     wt, git, commit = _repo(tmp_path)
     (wt / "Makefile").write_text("lint:\n\ttrue\n")

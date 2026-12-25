@@ -477,7 +477,8 @@ extension App {
             l?.web.dashboardJS.openPage(name)
         }
         let downHere: (String) -> Void = { [weak self, weak w] p in self?.toWorkspace(p, from: w) }  // up comes back to this window, as its floor bar
-        c.openBasement = downHere; c.openConsole = downHere  // its voice stage's board links (the canvas draws no board), and its Chief's [console: …]
+        c.openBasement = downHere; c.openConsole = { [weak self, weak w] p in self?.toConsole(p, from: w) }  // its voice stage's board links (the canvas draws no board), and its Chief's [console: …]
+        c.basementUI = { [weak self, weak w] q, done in self?.chiefUI(q, from: w, done: done) }
         c.dockWorkspace = { [weak l] name in
             guard isValidWorkspaceName(name) else { return }
             l?.web.dashboardJS.dock(name)

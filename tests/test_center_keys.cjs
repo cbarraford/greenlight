@@ -210,6 +210,13 @@ test("single keys act on the focused workspace: b Basement, a Answer, g goal (sa
   await page.evaluate(() => mc.goaled({op: "goal", path: "/w/auth-login", ok: true}));
   assert.equal(await page.$(".kdlg"), null, "a saved goal left the dialog up");
   assert.equal((await active(page)).name, "auth-login", "the focus didn't go back to the row");
+  await page.keyboard.press("g");
+  assert.equal(await page.inputValue("#kgoal"), "Fix the login flow (hold)", "the goal just saved, before the next scan has it");
+  await page.fill("#kgoal", "Fix the login flow, carefully"); await page.keyboard.press("Enter"); await page.keyboard.press("Escape");
+  await page.evaluate(() => mc.goaled({path: "/w/auth-login", error: "host unreachable"}));
+  assert.match(await page.evaluate(() => document.body.innerText), /Couldn't save auth-login's goal[^]*host unreachable/, "its dialog was closed: a note says it");
+  await page.evaluate(() => document.querySelector("[data-name='auth-login']").focus()); await page.keyboard.press("g");
+  assert.equal(await page.inputValue("#kgoal"), "Fix the login flow, carefully", "what you typed is back");
 });
 
 test("shortcuts stay out of inputs, textareas, contenteditable and open dialogs", async page => {

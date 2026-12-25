@@ -132,6 +132,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .seg button:hover:not(:disabled){color:var(--text)}
 .seg button:disabled{color:var(--ds-fg-faint);cursor:default}
 .seg button[aria-pressed=true],.seg button[aria-checked=true]{background:light-dark(var(--sheet),var(--ds-element-active));color:var(--text);box-shadow:var(--shadow-sm)}
+.seg button:focus-visible{position:relative;z-index:1;box-shadow:var(--ring)}  /* over its neighbour, and after the pressed one's shadow: both hid it */
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
@@ -179,7 +180,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 .ubar i{position:absolute;inset:0 auto 0 0;border-radius:inherit;background:var(--ds-fg-muted)}
 .ubar[data-tone="near"] i{background:var(--ds-status-needs-solid)} .ubar[data-tone="full"] i{background:var(--ds-status-crashed-solid)}
 .ubar[data-tone="near"]~.upct{color:var(--ds-status-needs-fg)} .ubar[data-tone="full"]~.upct{color:var(--ds-status-crashed-fg)}
-.um .uleft{color:var(--ds-fg-faint)}
+.um .uleft{color:var(--ds-fg-muted)}
 .tight .um .uleft,.tighter .um .ubar{display:none}
 .umpop{box-sizing:border-box;position:fixed;z-index:9;width:320px;max-width:calc(100vw - var(--ds-space-16));max-height:calc(100vh - 64px);overflow:auto;display:flex;flex-direction:column;gap:var(--ds-space-12);padding:var(--ds-space-12);
   border-radius:var(--ds-radius-lg);background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-2);font:var(--ds-type-body);letter-spacing:var(--ds-type-body-track);
@@ -214,7 +215,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 .urow .uconfirm-acts{display:flex;align-items:center;justify-content:flex-end;gap:var(--ds-space-8)}
 .urow .uconfirm .ubtn:not(.danger){background:var(--ds-bg-raised);border:1px solid var(--ds-border-subtle)}
 .urow .uconfirm .ubtn:not(.danger):hover:not(:disabled){background:var(--ds-element-hover)}
-.umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
+.umpop .ufoot{color:var(--ds-fg-muted);font:var(--ds-type-caption)}
 /* usage-meters:end */
 #umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow-x:auto;scrollbar-width:none}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
 /* bug-report (issue 777): the footer button (§10.11) and its popover (§10.13), on the usage popover's recipe */
@@ -875,11 +876,11 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fsflink{border:0;padding:0;background:none;font:inherit;color:var(--ds-status-needs-fg);text-decoration:underline;text-underline-offset:2px;cursor:pointer;border-radius:var(--ds-radius-xs)} .fsflink:hover{color:var(--ds-fg-default)} .fsflink:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .fsnoff .fsflink{color:var(--ds-fg-default)}
 .fsfsum{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
-.fsfleet{min-width:720px} .fsfh{margin:var(--sp-2) 0 0;font:var(--ds-type-caption);font-weight:600;color:var(--ds-fg-faint)}
+.fsfleet{min-width:720px} .fsfh{margin:var(--sp-2) 0 0;font:var(--ds-type-caption);font-weight:600;color:var(--ds-fg-muted)}
 .fsfl{display:grid;grid-template-columns:200px minmax(0,1fr) 160px;align-items:center;min-height:36px;border-top:1px solid var(--ds-border-subtle);cursor:pointer} .fsfl:hover{background:var(--ds-element-hover)}
 .fsfl.ax{min-height:16px;border:0;cursor:default;background:none} .fsfl.ax .fslt{height:16px}
 .fsfn{display:flex;align-items:center;gap:var(--sp-2);min-width:0;padding:var(--sp-1) var(--sp-2) var(--sp-1) 0;border:0;background:none;text-align:left;color:var(--ds-fg-default);border-radius:var(--ds-radius-xs)} .fsfn:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.fsfn>span{display:flex;flex-direction:column;min-width:0} .fsfn>.fsgl{flex-shrink:0} .fsfn b{font:var(--ds-type-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .fsfn small{font:var(--ds-type-caption);color:var(--ds-fg-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fsfn>span{display:flex;flex-direction:column;min-width:0} .fsfn>.fsgl{flex-shrink:0} .fsfn b{font:var(--ds-type-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .fsfn small{font:var(--ds-type-caption);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsfnow{padding-left:var(--sp-3);font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums} .fsfnow.ask{color:var(--ds-status-needs-fg)}
 .fsfl.ax .fsfnow{font:var(--ds-type-caption);color:var(--ds-fg-muted)}
 @media (max-width:760px){ .fslin{min-width:0} .fsl.ax .fsax:nth-child(even),.fsordinal{display:none} .fsfl{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"n w" "t t";padding-bottom:var(--sp-1)} .fsfl>.fsfn{grid-area:n} .fsfl>.fslt{grid-area:t} .fsfl>.fsfnow{grid-area:w} .fsfl.ax .fsfnow{display:none} }  /* narrow: each lane under its name, full width */
@@ -959,6 +960,7 @@ body.parkhot #park .dslot.target .sock polygon{fill:var(--fill-hover)}
 #hcard .hctabs{display:flex;align-items:center;gap:var(--sp-1);padding:var(--sp-1);border-radius:var(--r-1);background:var(--fill)}
 #hcard .hctabs [role="tab"]{border:0;background:transparent;color:var(--text2);font:inherit;font-size:var(--fs-2);font-weight:500;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-0);cursor:pointer}
 #hcard .hctabs [role="tab"][aria-selected="true"]{background:var(--card);color:var(--text);box-shadow:var(--shadow-sm)}
+#hcard .hctabs [role="tab"]:focus-visible{box-shadow:var(--ring)}
 #hcard .hctabs .sttog{margin-left:auto;display:inline-flex;align-items:center;gap:var(--sp-1);border:0;border-radius:var(--r-0);background:transparent;color:var(--text2);font:inherit;font-size:var(--fs-1);font-weight:500;padding:var(--sp-1) var(--sp-2);cursor:pointer}
 #hcard .hctabs .sttog:hover{background:var(--fill-hover);color:var(--text)}
 #hcard .hctabs .sttog.on{background:var(--accent-subtle);color:var(--accent-fg)}
@@ -1001,8 +1003,8 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 @keyframes spin{to{transform:rotate(360deg)}}
 svg[data-icon="working"]{animation:spin .9s linear infinite}
 body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,body.paused *::before,body.paused *::after{animation-play-state:paused !important}
-.rescan{display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;padding:0 var(--sp-1);border-radius:var(--r-0);opacity:.8}
-.rescan:hover{opacity:1;background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
+.rescan{display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;min-height:16px;padding:0 var(--sp-1);border-radius:var(--r-0)}
+.rescan:hover{background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
 
 /* shelf: waiting on others and done, neutral chips under the board */
 .shelf{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px var(--sp-3);padding:var(--sp-1) calc(16px + var(--orb-w, 0px)) var(--sp-3) var(--sp-4)}
@@ -1123,7 +1125,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .btn.nact{flex:none;flex-direction:row;height:28px;gap:6px;text-decoration:none}.btn.nact.yellow{background:var(--accent-solid);color:var(--on-accent);font-weight:600}
 .btn.nact.yellow:hover:not(:disabled){background:var(--accent-hover)}
 .rail{overflow-x:auto}
-.rail ol{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr))}
+.rail ol{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(76px,1fr));row-gap:var(--sp-3);overflow:hidden}  /* a narrow page wraps the steps, never a word */
 .rail li{position:relative;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;text-align:center}
 .rail li+li::before{content:"";position:absolute;top:9px;left:calc(-50% + 12px);right:calc(50% + 12px);height:1.5px;border-radius:var(--r-full);background:var(--lc,var(--track))}
 .rail .rb{width:20px;height:20px;margin-bottom:var(--sp-1);border-radius:var(--r-full);border:1.5px solid var(--track);display:grid;place-items:center}
@@ -1496,7 +1498,7 @@ const GLDiff = (() => {
         f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: "", _parts: []}; files.push(f); by.set(path, f) }
         hk = null; continue;
       }
-      if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
+      if (!f || !l || l[0] === "\\" || !hk && SKIP.test(l)) continue;  // inside a hunk "--- x" is a removed "-- x"
       const m = l.match(HUNK);
       if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f._parts.push(l); continue }
       if (!hk || !" +-".includes(l[0])) { f.note = (f.note ? f.note + " " : "") + l; continue }  // "(file exceeds diff size limit)"
@@ -1956,6 +1958,7 @@ const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conf
   ready: "Ready for review", threads: "Threads resolved", approved: "Approved", merge: "Merged", review: "Your review"};
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
 const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
+const needYou = n => n === 1 ? "needs you" : "need you";
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // lifecycle-shared:end
 // footer-fit:start
@@ -1981,7 +1984,7 @@ const SEGS = ["overview", "list"], VIEWS = ["loft", "fullsend", ...SEGS];  // SE
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
   goal: null, goalAway: null, loftAll: false, seg: VIEWS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Loft: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
-  goaling: null,  // a goal edit on its way (g)
+  goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
 function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Date.now(); CONN.failed = CONN.slow = false; CONN.why = "";
@@ -2012,13 +2015,17 @@ function h(tag, attrs, ...kids){
   for (const k of kids.flat()) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
   return e;
 }
+// One press is one answer. Enter held on a button must not press what comes next in its place, nor may a double-click's
+// second click on a [data-once] button: that one confirms, or answers a question that then makes way for another.
+addEventListener("keydown", e => { if (e.repeat && e.key === "Enter" && e.target.closest?.("button")) e.preventDefault() }, true);
+addEventListener("click", e => { if (e.detail > 1 && e.target.closest?.("[data-once]")) { e.preventDefault(); e.stopImmediatePropagation() } }, true);
 // dom-shared:end
 // format-shared:start
 // Shared time, duration, count, and text formatters (Center + Basement).
 function fmtAgoHours(hours){
   if (hours == null) return "";
   const m = hours * 60;
-  return m < 1 ? "now" : m < 60 ? `${Math.round(m)}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`;
+  return m < 1 ? "now" : m < 59.5 ? `${Math.round(m)}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`;
 }
 function fmtDurSecs(secs){  // 45s, 4m, 1h 12m
   const n = Number(secs), s = Math.max(0, Math.round(isFinite(n) ? n : 0));
@@ -2172,6 +2179,7 @@ function buildProjectPicker({list, only, here = true, onEdit}){
 }
 // project-picker:end
 const ago = fmtAgoHours, dur = fmtDurSecs, short = fmtShort;
+const imeKey = e => e.isComposing || e.keyCode === 229;  // 229: WebKit's Enter that ends an IME composition
 const svgNS = "http://www.w3.org/2000/svg";
 function s(tag, attrs, ...kids){
   const e = document.createElementNS(svgNS, tag);
@@ -2370,11 +2378,11 @@ function relift(){
   const questions = questionsByWorkspace(ui.bell.asked || []);
   ansSettle(questions);
   ui.snap = {...ui.raw, pucks: ui.raw.pucks.map(p => lift(p, questions))};
-  const rm = new Map(), sm = new Map(), tm = new Map();
+  const rm = new Map(), sm = new Map(), tm = new Map(), dup = new Set();
   for (const p of ui.raw.pucks) if (!rm.has(p.name)) rm.set(p.name, p);
-  for (const p of ui.snap.pucks) { const q = sm.get(p.name); if (!q || fsTwin(p) === fsTwin(q) && fsStand(p) > fsStand(q)) sm.set(p.name, p) }  // a name is its workspace's best copy: the one its row shows
+  for (const p of ui.snap.pucks) { const q = sm.get(p.name); if (q && fsTwin(p) !== fsTwin(q)) dup.add(p.name); else if (!q || fsStand(p) > fsStand(q)) sm.set(p.name, p) }  // a name is its workspace's best copy: the one its row shows
   for (const w of arr(ui.raw.trees)) if (w && w.path && !tm.has(w.path)) tm.set(w.path, w.project || "");
-  ui.rawPuckMap = rm; ui.puckMap = sm; ui.treeRepoByPath = tm;
+  ui.rawPuckMap = rm; ui.puckMap = sm; ui.treeRepoByPath = tm; ui.dupNames = dup;
 }
 function sayOf(p){ return p.asked ? p.why : p.action || p.why }
 function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  // the inbox bell; filled while questions wait
@@ -2393,6 +2401,8 @@ function shown(){  // the workspaces in the picked project (all of them when non
 const MINE = ["needs", "raised", "crashed"];  // the board's "needs attention": the title's count, the list's rows
 const fsNeeds = p => asking(p) || MINE.includes(p.state);  // a full-send workspace that waits on you: its agent asks, or Chief does (a ping lifts it to needs)
 const fsTwin = p => `${p.project || p.repo || ""}\n${p.name}`;  // the same workspace on both hosts (the server's checkout and the Mac's): one row
+const fsId = p => ui.dupNames?.has(p.name) ? fsTwin(p) : p.name;  // a Full send row's own id: its name, with its repo when two repos share the name
+const fsFind = (id, all = fsPucks()) => all.find(p => fsTwin(p) === id) || all.find(p => p.name === id);
 function fsHold(p){  // the full send this puck is held at until a snapshot agrees, or undefined. By name, or (fsTwinOf) only the row's twins, each host's own
   if (!(p.name in ui.fsing)) return undefined;
   const t = ui.fsTwinOf[p.name];
@@ -2566,7 +2576,7 @@ function searchKey(e){  // Esc clears the search, then leaves the field; Enter o
   if (e.key === "Escape") {
     e.preventDefault(); e.stopPropagation();  // the field's own: never also backs out of a stack or a page
     if (e.target.value) setSearch(""); else e.target.blur();
-  } else if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && searching() && SEARCH.top) {  // 229: WebKit's Enter that ends an IME composition
+  } else if (e.key === "Enter" && !imeKey(e) && searching() && SEARCH.top) {
     e.preventDefault(); ui.view === "fullsend" ? fsSelect(SEARCH.top) : ui.view === "loft" ? openGoal(SEARCH.top) : openPage(SEARCH.top);
   }
 }
@@ -2808,7 +2818,7 @@ const CIWORD = {success:["passed", "--green"], failed:["failed", "--red"], runni
 const cssId = name => String(name).replace(/[^A-Za-z0-9-]/g, c => `_${c.charCodeAt(0).toString(16)}_`);  // one-to-one: "v1.2" and "v1_2" stay apart
 function stageList(p, steps, i, n){  // every step by name: done ones ticked, the current one marked "Now", the one after it "Next"
   const cur = i < n && p.state !== "done" ? steps[i] : null;
-  const name = k => STEP_GOALS[k] || STEP_NAMES[k] || String(k).replace(/_/g, " ").replace(/^./, x => x.toUpperCase());  // a lifecycle's own step: "pre_merge" reads "Pre merge"
+  const name = k => k === cur && k === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[k] || STEP_NAMES[k] || String(k).replace(/_/g, " ").replace(/^./, x => x.toUpperCase());  // a lifecycle's own step: "pre_merge" reads "Pre merge"
   return h("div", {class:"stagepop", id: `sp-${cssId(p.name)}`, role:"tooltip"},
     h("div", {class:"sph"}, h("b", {}, cur ? `Step ${i + 1} of ${n}` : `All ${n} steps done`), cur ? h("span", {}, name(cur)) : null),
     h("ol", {}, steps.map((k, j) => { const st = !cur || j < i ? "done" : j === i ? "cur" : "todo";
@@ -2935,7 +2945,7 @@ function agentCardSig(p){
     p.state, p.step || "", p.step_index ?? "", arr(p.steps), p.step_meta || null, p.why || "", p.action || "",
     asking(p), trustAsking(p), agentAsk(p), !!ui.fullAsk[p.name], askLabel(p),
     a.type || "", a.state || "", a.task || "", a.tool || "", a.input || "", a.last || "", agentSince(p),
-    mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "",
+    mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "", showFixCI(p),
     !!mr.conflicts, mr.threads || 0, mr.threads_total || 0, mr.approvals || 0, mr.approvals_required || 0,
     st, s ? [s.id, s.cmd] : null, c ? [c.live || "", c.busy || "", c.s?.cmd || ""] : null,
     copied ? ui.copiedSid.kind : "",
@@ -2949,12 +2959,12 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   const q = agentAsk(p).replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
   const ci = CIWORD[mr.pipeline], cig = CI_GLYPH[mr.pipeline];
   const curKey = steps.length && i < n && p.state !== "done" ? steps[i] : null;
-  const curName = curKey ? (STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
+  const curName = curKey ? (curKey === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
   const sig = (ic, text, cls) => h("span", {class:"asig" + (cls ? " " + cls : "")}, icon(ic, 12, ""), text);
   const metaItems = [
     ci && cig ? sig(cig[0], `CI ${ci[0]}`, cig[1]) : null,
     mr.conflicts ? sig("conflict", "Conflicts", "bad") : null,
-    mr.threads_total ? sig("threads", `${mr.threads || 0}/${mr.threads_total} threads`, mr.threads ? "hi" : "") : null,
+    mr.threads ? sig("threads", `${mr.threads} unresolved`, "hi") : null,
     mr.approvals_required ? sig("review", `${mr.approvals || 0}/${mr.approvals_required} approved`, "") : null,
   ].filter(Boolean);
   const sessEl = sessionControls(p, "ac"), br = branchOf(p);
@@ -2970,7 +2980,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working"),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
-    steps.length ? h("div", {class:"prog" + (ui.stage && ui.stage.name === p.name ? " steady" + (ui.stage.up ? " up" : "") + (ui.stage.hush ? " hush" : "") : ""), id: `pg-${cssId(p.name)}`, tabindex:"0", "aria-label": `Step ${Math.min(i + 1, n)} of ${n}: ${STEP_NAMES[steps[i]] || steps[i] || "done"}`, "aria-describedby": `sp-${cssId(p.name)}`,
+    steps.length ? h("div", {class:"prog" + (ui.stage && ui.stage.name === p.name ? " steady" + (ui.stage.up ? " up" : "") + (ui.stage.hush ? " hush" : "") : ""), id: `pg-${cssId(p.name)}`, tabindex:"0", "aria-label": `Step ${Math.min(i + 1, n)} of ${n}: ${curName || "done"}`, "aria-describedby": `sp-${cssId(p.name)}`,
         onmouseenter: e => placeStages(e, p.name), onfocus: e => placeStages(e, p.name), onmouseleave: unStages, onblur: unStages,
         onkeydown: e => { if (e.key === "Escape" && !e.currentTarget.classList.contains("hush")) { e.stopPropagation(); e.currentTarget.classList.add("hush"); if (ui.stage) ui.stage.hush = true } }},  // Esc puts the list away; Esc again backs out as usual
       h("div", {class:"segs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {}, h("i", {class: k === i ? "cur" : null, style:`width:${k < i ? 100 : k === i ? 50 : 0}%`})))),
@@ -3651,7 +3661,7 @@ function gotBug(x){  // the app's answer: {op, auto?, mode, host, …diag.py bug
   }
   footer();
 }
-const FOOT_SHORT = {needs:"need you", raised:"your move", quiet:"waiting"};
+const FOOT_SHORT = {raised:"your move", quiet:"waiting"};
 const halves = s => s.halves || [s];  // each host's own ts, scanned and scan_started (the app's merge of the server's and the Mac's); one host: the snapshot
 const oldest = (hs, k) => hs.reduce((a, x) => !a || (x[k] || 0) < (a[k] || 0) ? x : a, null);
 function footer(){
@@ -3662,7 +3672,7 @@ function footer(){
   const age = old && old.ts ? Math.round((Date.now() / 1000 - old.ts)) : NaN;
   const live = !!(ui.snap && age < 45), from = two ? ` from ${old.label}` : "";
   const stale = !!(ui.view === "fullsend" && !ui.page && !ui.rescan && (ui.snap?.scan_error || ui.rescanErr));
-  const liveText = live && stale ? "stale" : !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time";
+  const liveText = live && stale ? "stale" : !ui.snap ? (CONN.failed ? (CONN.why ? "Couldn’t load" : "Update timed out") : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time";
   const failAt = !ui.snap && CONN.failed ? "Last attempt at " + new Date(CONN.last).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}) : "";
   const todo = ui.snap ? ui.snap.pucks.filter(p => !p.built && p.state !== "done").length : 0, nb = ui.builds ? ui.builds.building.length : 0;
   const buildsTitle = ui.builds ? ui.builds.building.join("\n") : "", buildsPar = !(ui.builds && !ui.builds.parallel);
@@ -3712,7 +3722,7 @@ function footer(){
   if (ui.snap) {
     kids.push(h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
       title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText),
-      h("button", {class: "rescan" + (ui.rescan ? " on" : ""), title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
+      h("button", {class: "rescan" + (ui.rescan ? " on" : ""), id: "rescan-btn", title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
         onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
     if (se) {
       const lead = se.why ? se.why : ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
@@ -3720,18 +3730,19 @@ function footer(){
         `Scan failed: ${se.msg || "unknown error"}`, se.fix ? h("span", {class: "scanfix"}, ` · ${se.fix}`) : null));
     }
   }
-  if (showParked) kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
+  if (showParked) kids.push(h("button", {class: "rescan", id: "parked-btn", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
   if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
   kids.push(bugButton());
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
-    h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + stateWord(k)), h("span", {class:"sh"}, " " + (FOOT_SHORT[k] || stateWord(k))))));
+    h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + (k === "needs" ? needYou(fn[k]) : stateWord(k))), h("span", {class:"sh"}, " " + (k === "needs" ? needYou(fn[k]) : FOOT_SHORT[k] || stateWord(k))))));
   if (um) kids.push(um);
-  const onBug = document.activeElement === bugBtn() && !!bugBtn();
+  const onBug = document.activeElement === bugBtn() && !!bugBtn(), had = f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
   if (um) umRestoreFocus(f, fid);
   if (onBug) bugBtn().focus({preventScroll: true});
+  else if (had) document.getElementById(had)?.focus({preventScroll: true});  // Refresh, parked, Stats
   footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
   umPlace(); bugPlace();
 }
@@ -4049,7 +4060,7 @@ function listAgent(p){
 // and stop propagation. Only the row itself handles Space and Enter.
 function workspaceList(){
   const selector = "article.lrow[data-name]";
-  const open = row => openPage(row.dataset.name, {host: reviewHost({_runHost: row.dataset.host})});
+  const open = row => openPage(row.dataset.name, {host: reviewHost({_runHost: row.dataset.host}), path: row.dataset.path});
   const highlight = e => {
     const row = e.target.closest(selector);
     if (row && !row.contains(e.relatedTarget)) hl(row.dataset.name, e.type === "mouseover");
@@ -4067,7 +4078,7 @@ function workspaceList(){
 // are built once, when a long list brings the row near the viewport or the user focuses it.
 function listRow(p){
   return h("article", {class:"lrow" + (p.state === "needs" || asking(p) ? " needs" : "") + (inDock(p) ? " indock" : ""),
-    "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, role:"button", tabindex:"0"});
+    "data-name": p.name, "data-path": p.path, "data-dock": dockable(p), "data-host": p._runHost || null, role:"button", tabindex:"0"});
 }
 function fillListRow(row){
   const p = row._pending;
@@ -4088,7 +4099,7 @@ function fillListRow(row){
       (w => w ? h("div", {class:"lwhy", title: w, style: mine ? `color:${c("--text")}` : null}, w) : null)(p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p))),  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
     h("div", {class:"lcyc"},
       steps.length ? h("div", {class:"lsegs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {style: k < i ? `background:${c("--green")}` : k === i ? `background:${col}` : null}))) : null,
-      h("div", {}, h("span", {}, STEP_NAMES[p.step] || p.step || ""), steps.length ? h("span", {class:"muted"}, `Step ${Math.min(i + 1, n)} of ${n}`) : null)),
+      h("div", {}, h("span", {}, showFixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || p.step || ""), steps.length ? h("span", {class:"muted"}, `Step ${Math.min(i + 1, n)} of ${n}`) : null)),
     listSignals(p),
     listAgent(p),
     h("span", {class:"lage", style: mine ? `color:${ink("--orange")}` : null}, ago(p.agent.idle_h)));
@@ -4139,7 +4150,7 @@ function listRowSig(p){
   return JSON.stringify([p.name, p._runHost, p.project, p.state, faceOf(p), p.step, p.steps?.length, stepsOf(p),
     sayOf(p), p.why, inDock(p), asking(p), trustAsking(p), agentSince(p), ago(a.idle_h),
     a.state, a.type, a.tool, a.input, a.state === "waiting" && agentAsk(p),
-    mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, pipelineOf(p), mr.conflicts,
+    mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, pipelineOf(p), showFixCI(p), mr.conflicts,
     mr.threads, mr.approvals, mr.approvals_required]);
 }
 function listSummary(all, by, count){
@@ -4426,10 +4437,11 @@ function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the b
     if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host});
     else post({cmd: "fullsend", op: on ? "on" : "off", name: n});
   }
-  if (!on) { for (const n of names) delete ui.fsRanges[n]; if (names.includes(ui.fsSel)) ui.fsSel = null }
+  if (!on) for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k);
   hideCard(); render();
   return sent;
 }
+function fsDrop(...ids){ for (const id of ids) { delete ui.fsRanges[id]; if (id && ui.fsSel === id) ui.fsSel = null } }  // back on the board: its log closes, its range goes
 function fsMergedToday(ps){
   const t = Date.now() / 1000 - 86400;
   return ps.reduce((n, p) => n + arr(p.activity).filter(e => e && e.kind === "merge" && e.ok !== false && num(e.ts) >= t).length, 0);
@@ -4494,7 +4506,7 @@ function fsSelect(name, opts = {}){  // open a workspace's log (from the top, or
   if (!ui.fsSel) fsSaveFleetScroll();
   ui.fsCardWin = null;
   if (opts.off) {
-    const p = fsPucks().find(x => x.name === name), now = Date.now() / 1000, rng = ui.fsRanges[name];
+    const p = fsFind(name), now = Date.now() / 1000, rng = ui.fsRanges[name];
     if (rng && (num(opts.off.at) < rng.w0 || (!rng.atNow && num(opts.off.at) > rng.w1))) delete ui.fsRanges[name];
     const autoWin = arr(p?.activity).some(e => num(e?.ts) >= now - FS_WIN[1][1]) ? "2h" : "all";
     const age = Math.max(0, now - num(opts.off.at)), cur = FS_WIN.find(w => w[0] === (ui.fsWin || autoWin)) || FS_WIN[1];
@@ -4529,14 +4541,16 @@ function fsNow(p){  // what it's on: your answer on its way, its agent's questio
   const e = newest(arr(p.activity))[0];
   return e ? fsSay(e) : short(sayOf(p), 200);
 }
+const fsByName = p => !ui.dupNames?.has(p.name);  // the answer sheet and dash.py answer know a workspace by its name: one that shares it is answered in its own terminal
+function fsAnswer(p){ if (fsByName(p)) openAnswer(p.name); else if (pingAsks(p) || !p.path) fsSelect(fsId(p)); else toBasement(p) }
 function fsGo(p, primary){  // a Full send row that needs you always reads Answer and opens its question over the view, Jump inside it; one that doesn't
   // reads Jump (issue 421): down to its session in the Basement (toBasement: attach, continue, or a shell in its worktree)
   const ask = fsNeeds(p) || !!p.asked, l = ask ? "Answer" : "Jump", e = p.answerErr;
-  if (e) return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${e.state === "stale" ? "Ask again about" : "Retry your answer on"} ${p.name}`,
-    "aria-haspopup": e.state === "stale" ? "dialog" : null, title: ansSay(e), onclick: ev => { ev.stopPropagation(); if (e.state === "stale") openAnswer(p.name); else ansPost(p.asked, e.text) }}, e.state === "stale" ? "Ask again" : "Retry");
+  if (e) return h("button", {type: "button", id: "fsans-" + cssId(fsId(p)), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${e.state === "stale" ? "Ask again about" : "Retry your answer on"} ${p.name}`,
+    "aria-haspopup": e.state === "stale" && fsByName(p) ? "dialog" : null, title: ansSay(e), onclick: ev => { ev.stopPropagation(); if (e.state === "stale") fsAnswer(p); else ansPost(p.asked, e.text) }}, e.state === "stale" ? "Ask again" : "Retry");
   if (!ask && !p.path) return null;  // no worktree: toBasement would do nothing
-  return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`, "aria-haspopup": ask ? "dialog" : null,
-    title: ask ? "See what it needs and answer it" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) openAnswer(p.name); else toBasement(p.name) }}, l);
+  return h("button", {type: "button", id: "fsans-" + cssId(fsId(p)), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`, "aria-haspopup": ask && fsByName(p) ? "dialog" : null,
+    title: ask && fsByName(p) ? "See what it needs and answer it" : ask && pingAsks(p) ? "Open its log and answer there" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) fsAnswer(p); else toBasement(p) }}, l);
 }
 function fsCur(p){  // where it is on its own lifecycle, never all done unless it is. Off it, its dot is a guess, so the row says its step itself: dash.py's progress() sends
   // no step_index for a step it doesn't list, and one past the end for a goal reached whose row isn't done yet (its agent works, waits, or crashed)
@@ -4582,7 +4596,7 @@ function fsStages(ps){  // [{key, title, rows}]: needs you on top, then the life
     key === "step:" ? "Other" : key.startsWith("flow:") ? FS_PHASE[key.slice(5)] : fsStepName(key.slice(5))}))
     .sort((a, b) => rank(a.key) - rank(b.key) || (a.key < b.key ? -1 : 1));  // steps nobody lists by name: the snapshot's order never moves a group
 }
-function fsStageOf(name){ const p = fsPucks().find(q => q.name === name); return p ? fsStage(p) : "" }
+function fsStageOf(name){ const p = fsFind(name); return p ? fsStage(p) : "" }
 function fsKeysFor(name){ const r = document.getElementById("fs-" + cssId(name)); if (r) return r; const k = fsStageOf(name); return k ? document.getElementById("fsgt-" + cssId(k)) : null }  // its row, else (a fold or the search hides it) its group's header
 const fsFoldSave = () => localSet("fsFold", JSON.stringify([...ui.fsFold]));
 function fsFold(key){  // fold a group shut, or open it again: kept through refreshes and relaunches
@@ -4594,11 +4608,11 @@ function fsFold(key){  // fold a group shut, or open it again: kept through refr
   keysHere(() => document.getElementById("fsgt-" + cssId(key))?.focus({preventScroll: true}));
 }
 function fsRowSig(p, primary){
-  const sel = ui.fsSel === p.name, {n, done, cur, off} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
+  const sel = ui.fsSel === fsId(p), {n, done, cur, off} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const ask = fsNeeds(p) || !!p.asked, e = p.answerErr;
   return JSON.stringify([
-    p.name, p._runHost || "", p.path || "", sel, fsNeeds(p), !!primary, g, fsWhere(p), now, p.why || "",
+    fsId(p), p._runHost || "", p.path || "", sel, fsNeeds(p), !!primary, g, fsWhere(p), now, p.why || "",
     !!(p.full_send_status || fsChecking(p)), n, done, cur, off, fsStepNow(p), since,
     ask, p.asked?.id || "", e ? [e.state, ansSay(e), e.text] : null, !ask && p.path ? basementTip(p) : "",
   ]);
@@ -4630,7 +4644,7 @@ function fsGroup(g, prevSec){  // one stage's rows. One lifecycle among them: it
       else {
         const oldRows = new Map([...body.querySelectorAll(":scope > .fsrow")].map(r => [r._fsKey, r]));
         const nextRows = xs.map((p, i) => {
-          const primary = !i && g.key === "needs", sig = fsRowSig(p, primary), hit = oldRows.get(p.name);
+          const primary = !i && g.key === "needs", sig = fsRowSig(p, primary), hit = oldRows.get(fsId(p));
           if (hit && hit._fsSig === sig) { hit._p = p; return hit }
           return fsRow(p, primary, sig);
         });
@@ -4646,16 +4660,16 @@ function fsGroup(g, prevSec){  // one stage's rows. One lifecycle among them: it
   return sec;
 }
 function fsRow(p, primary, preSig){
-  const sel = ui.fsSel === p.name, {steps, n, done, cur, off} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
+  const sel = ui.fsSel === fsId(p), {steps, n, done, cur, off} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
   const step = done ? "Done" : fsStepNow(p);
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const nav = e => {  // ↑/↓ between rows (across the sections), Return or Space opens its log
     if (e.target !== e.currentTarget) return;
-    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fsSelect(p.name) }
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fsSelect(fsId(p)) }
     else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); const rs = [...document.querySelectorAll(".fsrow")], k = rs.indexOf(e.currentTarget); const r = rs[k + (e.key === "ArrowDown" ? 1 : -1)]; if (r) { r.focus({preventScroll: true}); r.scrollIntoView({block: "nearest"}) } }  // focus() alone may center it; nearest moves it the least, and .fstw's scroll-padding keeps it below a sticky head
   };
-  const row = h("div", {id: "fs-" + cssId(p.name), class: "fsrow" + (sel ? " sel" : "") + (fsNeeds(p) ? " asks" : ""), tabindex: "0", "aria-current": sel ? "true" : null, "data-fs": p.name,
-      onclick: () => fsSelect(p.name), onkeydown: nav},
+  const row = h("div", {id: "fs-" + cssId(fsId(p)), class: "fsrow" + (sel ? " sel" : "") + (fsNeeds(p) ? " asks" : ""), tabindex: "0", "aria-current": sel ? "true" : null, "data-fs": p.name,
+      onclick: () => fsSelect(fsId(p)), onkeydown: nav},
     h("span", {class: "fsgl s-" + g[1], role: "img", "aria-label": g[2], title: g[2]}, icon(g[0], 16, "")),
     h("div", {class: "fsws"}, h("b", {title: p.name}, p.name), fsWhere(p) ? h("span", {class: "muted"}, fsWhere(p)) : null),
     h("span", {class: p.full_send_status || fsChecking(p) ? "fsnow recovery" : "fsnow", title: now}, now),
@@ -4663,9 +4677,9 @@ function fsRow(p, primary, preSig){
       (t => h("small", {title: t, class: off ? "off" : null}, t))(n && !done ? `${step} · ${cur + 1} of ${n}` : step)),
     h("span", {class: "fsage", title: since ? `In full send for ${since}` : null}, since),
     h("div", {class: "fsact"}, fsGo(p, primary),
-      h("button", {type: "button", id: "fsret-" + cssId(p.name), class: "btn ico fsret", "aria-label": `Return ${p.name} to the board`, title: "Return to the board",
+      h("button", {type: "button", id: "fsret-" + cssId(fsId(p)), class: "btn ico fsret", "aria-label": `Return ${p.name} to the board`, title: "Return to the board",
         onclick: e => { e.stopPropagation(); fullSend([p.name], false, [row._p]) }}, icon("undo", 16))));
-  row._p = p; row._fsKey = p.name; row._fsSig = preSig || fsRowSig(p, primary);
+  row._p = p; row._fsKey = fsId(p); row._fsSig = preSig || fsRowSig(p, primary);
   return row;
 }
 function fsTip(name, open){ return `${name} · ${open ? "Hide" : "Show"} the log` }
@@ -4923,10 +4937,10 @@ function fsMinSpan(r0, r1, stripW = 600, dur0 = Infinity){
   return Math.min(total, Math.max(60, Math.min(dur0, total * (FS_BR_MIN_PX / Math.max(stripW, 100)))));
 }
 function fsRangeBounds(p, acts, now){
-  const drag = ui.fsDrag?.ws === p.name ? ui.fsDrag : null, r1 = drag ? drag.r1 : now;
+  const drag = ui.fsDrag?.ws === fsId(p) ? ui.fsDrag : null, r1 = drag ? drag.r1 : now;
   const full = arr(p.activity).length >= FS_KEPT, since = num(p.full_send_since);
   const r0 = drag ? drag.r0 : Math.min(r1 - 60, full || !since ? num(acts[0]?.ts) || r1 - 60 : Math.min(since, num(acts[0]?.ts) || since));
-  const rng = ui.fsRanges[p.name];
+  const rng = ui.fsRanges[fsId(p)];
   if (rng && (rng.atNow || rng.w1 > r0)) {
     const atNow = !!rng.atNow;
     const w1 = atNow ? r1 : Math.max(r0, Math.min(r1, rng.w1));
@@ -5238,7 +5252,7 @@ function fsSwimBody(p, acts, data){
       h("div", {class: "fslh"}, h("h4", {id: "fs-wrange"}, rangeText),
         h("span", {class: "muted", id: "fs-wsum"}, [fsN(wa.length, "move"), fsN(wa.filter(fsStart).length, "agent run"), fsN(wa.filter(e => e.kind === "decided").length, "Chief's call")].join(" · ")),
         h("div", {class: "seg", role: "group", "aria-label": "Window"}, FS_WIN.map(([k, , t]) =>
-          h("button", {type: "button", id: "fsw-" + k, "aria-pressed": String(!custom && win[0] === k), onclick: () => { ui.fsCardWin = null; delete ui.fsRanges[p.name]; ui.fsWin = k; renderMain() }}, t)))),
+          h("button", {type: "button", id: "fsw-" + k, "aria-pressed": String(!custom && win[0] === k), onclick: () => { ui.fsCardWin = null; delete ui.fsRanges[fsId(p)]; ui.fsWin = k; renderMain() }}, t)))),
       h("div", {class: "fslsc"}, h("div", {class: "fslin", role: "group", "aria-label": `Timeline from ${rangeText}`},
         h("div", {class: "fsl ax", "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, fsClock(t))))),
         lane("stage", "Stage"), lane("chief", "Chief"), lane("agents", "Agents"), lane("ci", "CI and test Mac"), lane("you", "You")))),
@@ -5277,7 +5291,7 @@ function fsBrushSync(b, strip = document.getElementById("fs-strip"), br = docume
   }
 }
 function fsApplyRange(ws){
-  const all = fsPucks(), p = all.find(x => x.name === ws);
+  const all = fsPucks(), p = fsFind(ws, all);
   const body = document.getElementById("fs-swim-body"), actEl = document.getElementById("fs-actlog");
   if (!p || ui.fsSel !== ws || !body || !actEl) { renderMain(); return }
   const pb = document.getElementById("fslog-b"), keepTop = pb ? pb.scrollTop : 0;
@@ -5309,7 +5323,7 @@ function fsStripDrag(e, ws, mode){  // drag the strip selection or either edge: 
   ui.fsDrag?.cancel?.();
   const strip = document.getElementById("fs-strip"), rect = strip?.getBoundingClientRect();
   if (!rect || rect.width <= 0) return;
-  const p = fsPucks().find(x => x.name === ws);
+  const p = fsFind(ws);
   if (!p) return;
   const acts = fsAsc(arr(p.activity).filter(x => x && typeof x === "object"));
   const b0 = fsRangeBounds(p, acts, Date.now() / 1000);
@@ -5354,7 +5368,7 @@ function fsStripKey(e, ws, mode){  // ← → scrub or resize the selected time 
   const dir = {ArrowLeft: -1, ArrowRight: 1}[e.key];
   if (!dir) return;
   e.preventDefault(); e.stopPropagation();
-  const p = fsPucks().find(x => x.name === ws);
+  const p = fsFind(ws);
   if (!p) return;
   const acts = fsAsc(arr(p.activity).filter(x => x && typeof x === "object"));
   const b = fsRangeBounds(p, acts, Date.now() / 1000);
@@ -5371,14 +5385,14 @@ function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a wor
   const runs = acts.filter(fsStart).length, working = timing?.working ?? fsLegacyWork(acts, since || r0, now);
   const br = h("div", {id: "fs-brush", class: "br", role: "slider", tabindex: "0", "aria-label": "Visible time range",
     title: "Drag to move the visible time range; drag either edge to resize",
-    onpointerdown: e => fsStripDrag(e, p.name, "move"), onkeydown: e => fsStripKey(e, p.name, "move")});
+    onpointerdown: e => fsStripDrag(e, fsId(p), "move"), onkeydown: e => fsStripKey(e, fsId(p), "move")});
   const bl = h("span", {id: "fs-brush-l", class: "fsh l", role: "slider", tabindex: "0", "aria-label": "Start of visible time range",
     title: "Drag or use ← → to resize the start edge",
-    onpointerdown: e => fsStripDrag(e, p.name, "left"), onkeydown: e => fsStripKey(e, p.name, "left")});
+    onpointerdown: e => fsStripDrag(e, fsId(p), "left"), onkeydown: e => fsStripKey(e, fsId(p), "left")});
   const bh = h("span", {id: "fs-brush-r", class: "fsh r", role: "slider", tabindex: "0", "aria-label": "End of visible time range",
     title: "Drag or use ← → to resize the end edge",
-    onpointerdown: e => fsStripDrag(e, p.name, "right"), onkeydown: e => fsStripKey(e, p.name, "right")});
-  const strip = h("div", {id: "fs-strip", class: "fsstrip", role: "group", "aria-label": "Visible time range", onpointerdown: e => fsStripDrag(e, p.name, "track")},
+    onpointerdown: e => fsStripDrag(e, fsId(p), "right"), onkeydown: e => fsStripKey(e, fsId(p), "right")});
+  const strip = h("div", {id: "fs-strip", class: "fsstrip", role: "group", "aria-label": "Visible time range", onpointerdown: e => fsStripDrag(e, fsId(p), "track")},
     h("div", {class: "fsstrip-tr", "aria-hidden": "true"},
       ...work.map(s => h("span", {class: "on", style: fsBox(s.t0, s.t1, r0, r1)})),
       ...offs.map(o => h("span", {class: "tk", style: `left:${fsPos(o.at, r0, r1)}%`}))),
@@ -5434,7 +5448,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const tipOn = fsTipper("fsft", "button"), span = now - w0, step = [600, 1800, 3600, 7200, 10800, 21600].find(x => span / x <= 6) || 21600, ticks = [];
   for (let t = Math.ceil((w0 + span * .08) / step) * step; t < now - span * .08; t += step) ticks.push(t);
   const lane = r => {  // each off rides in the bar it happened in (its own span, else the stage it fell in), so a pin never lands on another bar's label
-    const spans = fsObserved(r.p, now)?.spans || [], start = spans[0]?.t0 ?? Infinity, c = {p: r.p, acts: r.acts, sp: r.sp, usual, now, spans}, id = cssId(r.p.name);
+    const spans = fsObserved(r.p, now)?.spans || [], start = spans[0]?.t0 ?? Infinity, c = {p: r.p, acts: r.acts, sp: r.sp, usual, now, spans}, id = cssId(fsId(r.p));
     const prior = r.sp.stages.filter(s => s.t0 < start).map(s => s.t1 > start ? {...s, t1: start, open: false, whole: s} : s);
     const shown = prior.concat(spans.filter(s => s.t1 > s.t0 && Object.hasOwn(FS_PHASE, s.state))).filter(s => s.t1 >= w0), at = new Map(), loose = [];
     for (const o of r.offs) { const s = o.span && shown.includes(o.span) ? o.span : shown.find(x => o.at >= x.t0 && o.at <= x.t1); s ? at.set(s, [...(at.get(s) || []), o]) : loose.push(o) }
@@ -5455,16 +5469,16 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const heads = ["Needs you", "Off", "Moving", "Done"];
   const list = rows.flatMap((r, i) => { const g = grp(r), [nowT, nowC] = fsNowText(r.p, r.sp, now, r.wait), [gl, gc, gn] = fsGlyph(r.p);
     return [i && grp(rows[i - 1]) === g ? null : h("h4", {class: "fsfh"}, heads[g]),
-      h("div", {class: "fsfl", "data-fs": r.p.name, onclick: e => e.target.closest("button") || fsSelect(r.p.name)},
-        h("button", {type: "button", class: "fsfn", title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(r.p.name)}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
+      h("div", {class: "fsfl", "data-fs": r.p.name, onclick: e => e.target.closest("button") || fsSelect(fsId(r.p))},
+        h("button", {type: "button", class: "fsfn", title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(fsId(r.p))}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
           h("small", {}, [r.p.mr?.ref, fsStepNow(r.p)].filter(Boolean).join(" · ")))),
         fsTrack(r.p.name, lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
   return [
     ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
       askRow.wait != null ? [" · ", h("span", {class: "fsfwait"}, askRow.wait < 60 ? "just now" : `waited ${dur(askRow.wait)}`)] : null,
-      asks.length > 1 ? [" · ", h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(asks[1].p.name)}, `+${asks.length - 1} more waiting`)] : null),
-      h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => openAnswer(ask.name)}, "Answer…")) : null,
-    h("p", {class: "fsfsum", id: "fs-fsum"}, [`${asks.length} need${asks.length === 1 ? "s" : ""} you`, `${offs.length} off` + (offs.length ? ` in ${fsN(new Set(offs.map(x => x.r.p.name)).size, "workspace")}` : ""),
+      asks.length > 1 ? [" · ", h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(fsId(asks[1].p))}, `+${asks.length - 1} more waiting`)] : null),
+      h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => fsAnswer(ask)}, "Answer…")) : null,
+    h("p", {class: "fsfsum", id: "fs-fsum"}, [`${asks.length} need${asks.length === 1 ? "s" : ""} you`, `${offs.length} off` + (offs.length ? ` in ${fsN(new Set(offs.map(x => fsId(x.r.p))).size, "workspace")}` : ""),
       busyEl, `${mac} waiting for the test Mac`, `${fsN(moves, "move")} in ${win[0]}`].flatMap((x, i) => i ? [" · ", x] : [x])),
     h("section", {class: "fslanes"},
       h("div", {class: "fslh"}, h("h4", {}, `${fsClock(w0)} to now`), h("span", {class: "muted"}, fsN(all.length, "workspace")),
@@ -5474,15 +5488,15 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
         h("div", {class: "fsfl ax", "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => h("span", {class: "fsax", style: `left:${pos(t)}%`}, fsClock(t)))), h("span", {class: "fsfnow"}, "Now")),
         ...list))),
     offs.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, offs.slice(0, 6).map(({o, r}) => h("div", {class: "fsoff fsfc", id: "fsoff-" + pin.get(o), role: "listitem",
-      onclick: e => e.target.closest("button") || fsSelect(r.p.name, {off: o})},
+      onclick: e => e.target.closest("button") || fsSelect(fsId(r.p), {off: o})},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, `${r.p.name} · ${o.ev}`)),
-      h("button", {type: "button", class: "btn sm sec", onclick: () => fsSelect(r.p.name, {off: o})}, "Open its lanes"))),
-      offs.length > 6 ? h("p", {class: "fsnoff"}, h("button", {type: "button", id: "fsf-more-off", class: "fsflink", onclick: () => fsSelect(offs[6].r.p.name, {off: offs[6].o})}, `+${offs.length - 6} more`), " · open a workspace to see all of its own") : null) : h("p", {class: "fsnoff"}, "Nothing off in this window"),
+      h("button", {type: "button", class: "btn sm sec", onclick: () => fsSelect(fsId(r.p), {off: o})}, "Open its lanes"))),
+      offs.length > 6 ? h("p", {class: "fsnoff"}, h("button", {type: "button", id: "fsf-more-off", class: "fsflink", onclick: () => fsSelect(fsId(offs[6].r.p), {off: offs[6].o})}, `+${offs.length - 6} more`), " · open a workspace to see all of its own") : null) : h("p", {class: "fsnoff"}, "Nothing off in this window"),
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
       h("span", {}, h("i", {class: "off"}), "Off from usual"), h("span", {}, "Pick a row to open its own lanes"))];
 }
 function fsPanel(all){  // the selected workspace's log, or every workspace's lanes (fsFleet)
-  const p = ui.fsSel && all.find(x => x.name === ui.fsSel);
+  const p = ui.fsSel && fsFind(ui.fsSel, all);
   if (!p) return fsLog("Chief's moves", "Chief's moves", searching() ? [h("span", {class: "muted"}, "Every workspace in full send")] : [], fsFleet(all));
   const acts = arr(p.activity).filter(e => e && typeof e === "object");
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
@@ -5495,7 +5509,8 @@ function fsPanel(all){  // the selected workspace's log, or every workspace's la
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; ui.fsCardWin = null; renderMain() }}, icon("close", 16))], [
     p.full_send_status ? h("div", {class: "fsask" + (tone && tone !== "needs" ? " " + tone : "")}, icon(glyph, 16), h("span", {}, p.full_send_status)) : null,
     ask && ui.answering ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,  // the box below says it in full
-    (asking(p) || p.asked) && !ui.answering ? h("section", {class: "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : answerBox(p, true)) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
+    (asking(p) || p.asked) && !ui.answering ? h("section", {class: "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, short(agentAsk(p) || p.why, 400)),
+      h("button", {type: "button", id: "fs-term", class: "btn sm", onclick: () => toBasement(p)}, "Answer in its terminal")]) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
       swim,
       h("div", {class: "fsstat"},
         h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
@@ -5505,7 +5520,7 @@ function fsPanel(all){  // the selected workspace's log, or every workspace's la
 }
 function fsPanelSig(all){
   const min = Math.floor(Date.now() / 60000);
-  const p = ui.fsSel && all.find(x => x.name === ui.fsSel);
+  const p = ui.fsSel && fsFind(ui.fsSel, all);
   if (!p) {
     return JSON.stringify(["fleet", min, !!ui.fsLogOpen, ui.fsFWin || "", searching(), !!ui.answering, ui.snap?.max_concurrent_agents ?? null,
       all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0,
@@ -5515,9 +5530,9 @@ function fsPanelSig(all){
   }
   const askSt = ui.ask[p.name], pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
   const wpCopied = ui.copiedSid && ui.copiedSid.key === `wp:${p.name}` ? [ui.copiedSid.text, ui.copiedSid.kind] : null;
-  return JSON.stringify(["ws", min, !!ui.fsLogOpen, p.name, p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
+  return JSON.stringify(["ws", min, !!ui.fsLogOpen, fsId(p), p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
     fsWhere(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? agentAsk(p) : "",
-    !!ui.answering, !!ui.afull, ui.fsFilter, ui.fsWin || "", ui.fsRanges[p.name] || null, ui.fsCardWin || null, wpCopied,
+    !!ui.answering, !!ui.afull, ui.fsFilter, ui.fsWin || "", ui.fsRanges[fsId(p)] || null, ui.fsCardWin || null, wpCopied,
     askSt ? [!!askSt.loading, !!askSt.suggesting, !!askSt.sending, !!askSt.sent, !!askSt.failed, askSt.err || "", askSt.draft || "", askSt.resp || null, askSt.chat || null, askSt.b || null] : null,
     pa ? [!!pa.sending, pa.draft || ""] : null,
     fw ? [!!fw.loading, fw.err || "", fw.resp?.kind || ""] : null,
@@ -5525,9 +5540,9 @@ function fsPanelSig(all){
 }
 function renderFullSend(main, liveFs){
   const all = fsPucks(), ps = all.filter(matches), conf = fsConf(), merged = fsMergedToday(all);
-  const liveNames = new Set(all.map(p => p.name));
+  if (ui.fsSel) { const p = fsFind(ui.fsSel, all); ui.fsSel = p ? fsId(p) : null; if (!p) ui.fsCardWin = null }  // a name that came to be shared, or stopped being
+  const liveNames = new Set(all.map(fsId));
   for (const k of Object.keys(ui.fsRanges)) if (!liveNames.has(k)) delete ui.fsRanges[k];
-  if (ui.fsSel && !liveNames.has(ui.fsSel)) { ui.fsSel = null; ui.fsCardWin = null }
   main.classList.add("fsmode");
   const headSig = JSON.stringify([all.length, merged, ps.length, ui.q, String(conf.label || FS_DEFAULT.label)]);
   const makeHead = () => {
@@ -5557,7 +5572,7 @@ function renderFullSend(main, liveFs){
   const order = ps.slice().sort((a, b) => byMatch(a, b) || fsRank(a) - fsRank(b)), gs = fsStages(order);  // a stable sort: the best match first, then the snapshot's order within a rank, so asks lead crashes
   if (searching()) {  // a search: the best match's group first, and first in it (equal scores keep the groups' order); Enter's is the first row a folded group doesn't hide
     gs.sort((a, b) => byMatch(a.rows[0], b.rows[0]));
-    SEARCH.top = gs.find(g => !ui.fsFold.has(g.key))?.rows[0].name || null;
+    const g = gs.find(g => !ui.fsFold.has(g.key)); SEARCH.top = g ? fsId(g.rows[0]) : null;
   }
   const nextK = ui.fsSel ? `${ui.fsSel}\n${ui.fsFilter}` : "fleet";
   const pSig = fsPanelSig(all);
@@ -5802,7 +5817,7 @@ function renderGoal(main, g){
     h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? `Done when ${mrRef(g.ps[0].mr)} is merged` : "Done when its change is merged")),
       h("div", {class: "lftacts"}, on ? h("button", {type: "button", id: "lft-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.held.map(p => p.name), false, g.held)}, "Take back from Chief") : null,
         on < g.live.length ? goalDrive(g, "lft-hand") : null,
-        h("button", {type: "button", id: "lft-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(g.chief[0].name) }}, "Show in Center"))),
+        h("button", {type: "button", id: "lft-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(fsId(g.chief[0])) }}, "Show in Center"))),
     asks.length ? h("div", {class: "lftcards"}, asks.map((it, i) => loftDecision(it, g, !i, true))) : null,
     h("section", {class: "lftsec"}, h("h2", {}, "Parts", goalBar(g)),
       h("table", {class: "lftt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
@@ -5821,6 +5836,7 @@ function stepNote(k, i, cur, p, ml){
   const appr = ml.approved_by ? ml.approved_by.length : mr.approvals || 0, need = Math.max(mr.approvals_required || 0, appr);
   if (k === "ci_green" && p.state !== "done" && ciSay(ml, mr)[1]) return ciShort(ml, mr);  // CI tells one story: rail, facts and hover
   if (p.state === "done" || i < cur) return [k === "milestone" && ml.milestone || "done", "ok"];
+  if (!Object.keys(mr).length && ["no_conflicts", "ready", "threads", "approved"].includes(k)) return ["not yet", null];  // nothing to be clean, ready or approved yet
   switch (k) {
     case "ci_green": return ciSay(ml, mr).slice(0, 2);
     case "no_conflicts": return conflicts === null ? ["checking", "run"] : conflicts ? ["has conflicts", "warn"] : ["clean", null];
@@ -5854,7 +5870,7 @@ function stepNote(k, i, cur, p, ml){
 }
 function lifecycle(p, ml){
   const steps = p.steps || [], cur = p.step_index != null ? p.step_index : steps.length, wait = p.state === "needs";
-  return h("section", {class:"panel rail", "aria-label":"Lifecycle"}, h("ol", {style:`--n:${steps.length}`}, steps.map((k, i) => {
+  return h("section", {class:"panel rail", "aria-label":"Lifecycle"}, h("ol", {}, steps.map((k, i) => {
     const [note, t] = stepNote(k, i, cur, p, ml), now = i === cur && p.state !== "done", run = k === "ci_green" ? ciRun(p) : {tone: "--blue", glyph: "working"};  // a conflict check runs too, and isn't CI
     const tok = now && t !== "run" && t !== "bad" ? (wait ? "--orange" : p.state === "raised" ? "--yellow" : "--blue") : {ok:"--green", bad:"--red", warn:"--orange", run:run.tone}[t];
     const mark = t === "ok" && !now ? icon("check", 12) : t === "bad" ? icon("close", 12) : t === "run" ? icon(run.glyph, 12) : null;
@@ -5953,7 +5969,7 @@ function mrFacts(p, ml){
   const mr = p.mr || {};
   if (!mr.iid) return h("section", {class:"panel"}, h("h2", {}, "Workspace"), h("dl", {class:"facts"},
     h("dt", {}, "Branch"), h("dd", {class:"mono"}, p.branch || p.name), h("dt", {}, "Project"), h("dd", {}, p.project || "none"),
-    p.host ? [h("dt", {}, "Host"), h("dd", {}, hostFact(p))] : null, h("dt", {}, "Goal"), h("dd", {}, pageGoal(p) || "No goal in the Orca comment.")));
+    p.host ? [h("dt", {}, "Host"), h("dd", {}, hostFact(p))] : null, h("dt", {}, "Goal"), h("dd", {}, pageGoal(p) || "No goal set.")));
   const [ci, tn, ic] = ciSay(ml, mr), run = ciRun(p), glyph = tn === "run" ? run.glyph : ic, cis = h("span", {class:"fv", style: tn ? `color:${ink({ok:"--green", run:run.tone, bad:"--red"}[tn])}` : null},
     icon(glyph, 14), (tn === "run" ? "running" : tn === "bad" ? "failed" : tn === "ok" ? "passed" : "") + (tn && arr(ml.jobs).length ? " · " : "") + (arr(ml.jobs).length || !tn ? ci : ""));
   const appr = ml.approved_by || [], need = Math.max(mr.approvals_required || 0, appr.length), un = ml.unresolved != null ? ml.unresolved : mr.threads || 0;
@@ -5969,7 +5985,7 @@ function mrFacts(p, ml){
   const v = (ui.page && ui.page.resp && ui.page.resp.facts && ui.page.resp.facts.verify) || mr.verify;  // the page's live receipt, else the scan's
   if (v) rows.push(["Verification", verifyFact(v)]);
   if (ml.error) rows.push([forgeName(mr), h("span", {style:`color:${c("--red")}`}, short(ml.error, 120))]);
-  return h("section", {class:"panel"}, h("h2", {class:"sect"}, mr.role === "reviewer" ? "Merge request you review" : "Merge request"),
+  return h("section", {class:"panel"}, h("h2", {class:"sect"}, mr.role === "review" ? "Merge request you review" : "Merge request"),
     h("dl", {class:"facts"}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])));
 }
 function activity(r){
@@ -6021,6 +6037,7 @@ function renderPage(main){
     : p.agent.state === "working" ? [DOING[p.step] || STEP_NAMES[p.step] || p.step, "blue"] : faceOf(face) === "ci" ? [STATE.ci.label, "teal"] : [STATE[st].label, st === "raised" ? "yellow" : st === "quiet" ? "purple" : "blue"];
   const why = (p.asked ? puckOf(p.name, true) || p : p).why || "", {n, i} = stepsOf(p), you = st === "raised" || st === "needs";
   const brief = you && BRIEF[p.step] ? BRIEF[p.step](mr) : short(p.action || why, 120), fl = factsLine(p, ml) || (why !== brief ? why : "");
+  if (ui.page.goal === undefined) ui.page.goal = goalEdits.get(reviewKey(p)) || null;
   main.append(h("div", {class:"wp"},
     h("section", {class:"hero"}, hexEl(face, 34),
       h("div", {class:"ht"}, h("div", {class:"h1r"}, h("h1", {title: t}, m ? m[2] : t), statusPill(pill[1], pill[0])),
@@ -6051,12 +6068,12 @@ function renderPage(main){
    with dash.py tree feedback, which types them into its live pane, or starts one with them when it's idle. */
 const HOLD_RE = /(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])/i;  // greenlight.HOLD_RE: a merge hold in the goal
 const pageGoal = p => String(typeof p.goal_live === "string" ? p.goal_live : p.goal || "");
-const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d ./@+~(),-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
+const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d ./@+~(),#=%-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
 // In-memory only. A display name can belong to two hosts, even with identical paths.
-const reviews = new Map(), sends = new Map(), removals = new Map();
+const reviews = new Map(), sends = new Map(), removals = new Map(), goalEdits = new Map();  // goalEdits: a page's open goal box, kept while another page shows
 let reviewReq = Date.now(), visibleDiff = null;
 const reviewHost = p => p._runHost || ui.snap?.host || "";
-const openPuck = p => openPage(p.name, {host: reviewHost(p)});
+const openPuck = p => openPage(p.name, {host: reviewHost(p), path: p.path});
 const reviewKey = p => JSON.stringify([reviewHost(p), p.path, p.worktreeId || p.name]);
 function pagePuck(raw = false){
   const list = raw ? ui.raw?.pucks : ui.snap?.pucks;
@@ -6085,7 +6102,7 @@ function pageBar(p){
   const tog = (id, on, ic, label, title, onclick, dis) => h("button", {type:"button", id, class:"btn sm tog" + (on ? " on" : ""), "aria-pressed": String(!!on), title, disabled: !!dis, onclick}, icon(ic, 13), label);
   return h("div", {class:"wbar", role:"toolbar", "aria-label":"Workspace actions"},
     h("div", {class:"wgrp"},
-      h("button", {type:"button", id:"wp-merge", class:"btn sm" + (armed ? " danger" : merge ? " go" : ""), disabled: !!(busy || !merge),
+      h("button", {type:"button", id:"wp-merge", "data-once": "", class:"btn sm" + (armed ? " danger" : merge ? " go" : ""), disabled: !!(busy || !merge),
         title: no(merge, mr.iid ? "Greenlight doesn't say it can merge yet" : "No MR yet") || (armed ? "Can't be undone: click again within 5s" : `${merge.how} into ${merge.target || "its target"}`),
         onclick: mergeGo}, icon("merge", 13), armed ? `Confirm merge ${ref}` : ref ? `Merge ${ref}` : "Merge"),
       armed ? h("button", {type:"button", class:"btn sm", id:"wp-mergeno", onclick: () => { disarm(); render() }}, "Cancel") : null,
@@ -6098,7 +6115,7 @@ function pageBar(p){
     h("span", {class:"gap"}),
     h("div", {class:"wgrp"},
       h("button", {type:"button", id:"wp-goal", class:"btn sm" + (pg.goal ? " on" : ""), "aria-expanded": String(!!pg.goal), title: "Edit the workspace's goal: what greenlight steers it by",
-        onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
+        onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; if (pg.goal) goalEdits.set(reviewKey(p), pg.goal); else goalEdits.delete(reviewKey(p)); render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
       tog("wp-steward", p.steward, "flag", "Steward", open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge",
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
       tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send",
@@ -6132,9 +6149,9 @@ function goalBox(p){
   const g = ui.page.goal, save = () => {
     if (g.saving) return;
     if (badTreePath(p.path)) return note("Couldn't save the goal", "Greenlight can't act on a workspace at this path (unusual characters).", true);
-    g.saving = true; post({cmd: "tree", op: "goal", path: p.path, text: g.draft.trim()}); render();
+    Object.assign(g, {saving: true, path: p.path, name: p.name}); post({cmd: "tree", op: "goal", path: p.path, text: g.draft.trim()}); render();
   };
-  const cancel = () => { ui.page.goal = null; render() };
+  const cancel = () => { goalEdits.delete(reviewKey(p)); ui.page.goal = null; render() };
   return h("form", {class:"panel wgoal", onsubmit: e => { e.preventDefault(); save() }},
     h("label", {for:"wp-goaltext", class:"sect"}, "Goal"),
     h("textarea", {id:"wp-goaltext", rows:"3", maxlength:"500", disabled: g.saving, "aria-describedby":"wp-goalhint",
@@ -6253,10 +6270,10 @@ function sendNotes(){
   sends.set(req, {sent, name: p.name, review: d.review, path: p.path, comparison: d.comparison});
   post({cmd: "tree", op: "feedback", req, host: reviewHost(p), path: p.path, comparison: d.o.comparison, text}); render();
 }
+const setLiveGoal = (p, g) => { const raw = puckOf(p.name, true); rememberRow(raw); p.goal_live = g; if (raw) raw.goal_live = g; searchStale() };
 // dash.py tree diff|goal|hold|info|rm|feedback answered (mc.tree): each lands on the page that asked, if it's still open
 function pageTree(o){
   const pg = ui.page, p = pg && pagePuck(), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
-  const setLiveGoal = g => { const raw = puckOf(pg.name, true); rememberRow(raw); p.goal_live = g; if (raw) raw.goal_live = g; searchStale() };
   if (o.op === "diff") return diffShown(o);
   if (o.op === "edit") return o.error ? note("Didn't open the editor", o.error, true) : undefined;
   if (o.op === "feedback") {
@@ -6278,15 +6295,18 @@ function pageTree(o){
     render(); return;
   }
   if (o.op === "goal") {
-    if (mine && pg.goal) pg.goal.saving = false;
+    const [key, g] = [...goalEdits].find(([, x]) => x.saving && x.path === o.path) || [];
+    if (g) g.saving = false;
     if (o.error) { note("Couldn't save the goal", o.error, true); render(); return }
-    if (mine) { if (pg.goal) setLiveGoal(pg.goal.draft.trim()); pg.goal = null }
+    goalEdits.delete(key);
+    const at = g && puckOf(g.name); if (at && at.path === o.path) setLiveGoal(at, g.draft.trim());
+    if (mine) pg.goal = null;
     note("Goal saved", "Greenlight steers by it from its next scan"); render(); return;
   }
   if (o.op === "hold") {
     if (mine) pg.holding = false;
     if (o.error) { note("Couldn't change the hold", o.error, true); render(); return }
-    if (mine && o.goal != null) setLiveGoal(o.goal);
+    if (mine && o.goal != null) setLiveGoal(p, o.goal);
     note(o.hold ? `${who} is held` : `Released the hold on ${who}`, o.hold ? "Greenlight won't merge it" : "Greenlight may merge it when it's ready"); render(); return;
   }
   if (o.op === "info") {
@@ -6446,7 +6466,7 @@ function batchQuestion(st, qs, i, busy){
     h("label", {class: "aother"}, h("kbd", {}, String(os.length + 1)),
       h("input", {id: "aother", type: "text", maxlength: "1000", placeholder: "Something else…", "aria-label": `${qHead(q, i)}: something else`, value: b.other[i] || "", disabled: busy,
         oninput: e => { const was = !!bOther(b, i); b.other[i] = e.target.value; if (!multi && e.target.value.trim()) b.picks[i] = []; if (was !== !!bOther(b, i)) render() },
-        onkeydown: e => { if (e.key === "Enter" && !e.isComposing && !e.metaKey && !e.ctrlKey && bDone(b, i)) { e.preventDefault(); b.step = i + 1; bNext() } }})));
+        onkeydown: e => { if (e.key === "Enter" && !imeKey(e) && !e.metaKey && !e.ctrlKey && bDone(b, i)) { e.preventDefault(); b.step = i + 1; bNext() } }})));
 }
 function batchReview(st, qs, busy){
   const b = bState(st);
@@ -6545,7 +6565,7 @@ function answerBox(p, onPage){
         "aria-label": talking ? "Your message about this question" : opts.length ? "Or write a reply" : "Your reply", title:"Enter sends · Shift+Enter for a new line",
         disabled: locked, oninput: e => { st.draft = e.target.value; if (st.chat) st.chat.at = Date.now(); grow(e.target); document.getElementById("asend").disabled = !st.draft.trim() },
         onkeydown: e => {  // as the input did: Enter sends, Shift+Enter is a new line
-          if (e.key !== "Enter" || e.isComposing || e.shiftKey || e.altKey || e.ctrlKey) return;
+          if (e.key !== "Enter" || imeKey(e) || e.shiftKey || e.altKey || e.ctrlKey) return;
           e.preventDefault(); reply();
         }}, st.draft || ""),
       h("div", {class:"srow"}, h("button", {type:"submit", class:"btn primary", id:"asend", title:"Enter sends · Shift+Enter for a new line", disabled: locked || !String(st.draft || "").trim()}, talking ? "Send" : "Send reply"))),
@@ -7110,7 +7130,7 @@ function outMore(){  // the top of the log: Load earlier, or where the sessions 
   const had = el.contains(document.activeElement);  // its button is rebuilt: keep the keyboard on it (or on the log), never behind the dialog
   el.replaceChildren(!o.loaded ? h("span", {}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}), "Loading output…")
     : o.more ? h("button", {class:"btn sm", id:"aout-older", disabled: o.older, onclick: olderOut}, o.older ? "Loading…" : o.olderErr ? "Couldn't load. Try again" : "Load earlier output")
-    : (o.entries.length || o.tail) ? h("span", {}, "Start of this workspace's agent sessions") : null);
+    : (o.entries.length || o.tail) ? h("span", {}, "Start of this workspace's agent sessions") : "");
   const b = document.getElementById("aout-older");
   if (had) (b && !b.disabled ? b : document.getElementById("aout-log")).focus();  // a disabled one can't hold focus
 }
@@ -7373,7 +7393,7 @@ function outToolbar(){
     h("div", {class:"aoq"}, icon("search", 14),
       h("input", {id:"aout-q", type:"search", placeholder:"Search the log", "aria-label":"Search the log", autocomplete:"off", spellcheck:"false",
         oninput: e => { clearTimeout(outSearch.t); const v = e.currentTarget.value; outSearch.t = setTimeout(() => outSearch(v, true), 120) },
-        onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); outStep(e.shiftKey ? -1 : 1) } }}),
+        onkeydown: e => { if (e.key === "Enter" && !imeKey(e)) { e.preventDefault(); outStep(e.shiftKey ? -1 : 1) } }}),
       h("span", {class:"aoqn", id:"aout-qn"}), h("kbd", {class:"kbd", id:"aout-qk", "aria-hidden":"true"}, "⌘F"),
       h("button", {class:"btn ico sm", id:"aout-qprev", "aria-label":"Previous match", title:"Previous match (⇧Return)", hidden: true, onclick: () => outStep(-1)}, icon("chevron-up", 12)),
       h("button", {class:"btn ico sm", id:"aout-qnext", "aria-label":"Next match", title:"Next match (Return)", hidden: true, onclick: () => outStep(1)}, icon("chevron-down", 12)),
@@ -7434,10 +7454,10 @@ function outMarkEl(el, e){
   const q = o.q, cur = o.hits[o.hit] === e.id;
   if (!q || !o.hitSet || !o.hitSet.has(e.id)) { if (tx.querySelector("mark")) tx.textContent = text; delete el.dataset.mk; return }
   const mk = `${q}\u0000${cur}\u0000${text}`; if (el.dataset.mk === mk && tx.querySelector("mark")) return; el.dataset.mk = mk;  // unchanged: a selection in it survives the poll
-  const parts = [], low = text.toLowerCase(); let i = 0, first = true;
-  for (let j; (j = low.indexOf(q, i)) >= 0; i = j + q.length) {
-    if (j > i) parts.push(text.slice(i, j));
-    parts.push(h("mark", {class: cur && first ? "cur" : null}, text.slice(j, j + q.length))); first = false;
+  const parts = []; let i = 0, first = true;
+  for (const m of text.matchAll(new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"))) {  // on the text itself: lowercasing "İ" makes it longer
+    if (m.index > i) parts.push(text.slice(i, m.index));
+    parts.push(h("mark", {class: cur && first ? "cur" : null}, m[0])); first = false; i = m.index + m[0].length;
   }
   parts.push(text.slice(i)); tx.replaceChildren(...parts);
 }
@@ -7583,11 +7603,13 @@ function outFiles(open){
   if (open) { outFilesPanel(); if (!o.extras) pollExtras() }
 }
 function splitPatch(patch){  // "diff --git a/x b/y" chunks by the new path
-  const out = {}; let cur = null;
+  const out = {}; let cur = null, hunk = false;
   for (const line of String(patch || "").split("\n")) {
-    const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-    if (m) { cur = out[m[2]] = []; continue }
-    if (cur && !/^(index |--- |\+\+\+ |new file|deleted file|similarity |rename |old mode|new mode)/.test(line)) cur.push(line);
+    if (line.startsWith("diff --git ")) {
+      const m = /^diff --git (?:"a\/.*?"|a\/.*?) (?:"b\/(.*)"|b\/(.*))$/.exec(line);
+      cur = out[m ? m[1] ?? m[2] : line] = []; hunk = false; continue }
+    if (line.startsWith("@@")) hunk = true;  // from here "--- x" is a removed "-- x", not a header
+    if (cur && (hunk || !/^(index |--- |\+\+\+ |new file|deleted file|similarity |rename |old mode|new mode)/.test(line))) cur.push(line);
   }
   for (const k in out) while (out[k].length && out[k][out[k].length - 1] === "") out[k].pop();  // the patch's last newline isn't a line
   return out;
@@ -7610,7 +7632,7 @@ function outFilesPanel(){
     h("button", {class:"btn sm", id:"aout-files-retry", onclick: e => { e.currentTarget.focus(); o.extras = null; aside.dataset.key = ""; outFilesPanel(); pollExtras() }}, "Retry")));
   if (!files.length) return aside.replaceChildren(head, h("div", {class:"aofe"}, h("b", {}, "No files changed yet"), h("span", {}, "Files the agent edits show here, with their diff.")));
   if (!o.file || !files.some(f => f[0] === o.file)) o.file = files[0][0];
-  const newPath = p => String(p).replace(/\{[^{}]* => ([^{}]*)\}/, "$1").replace(/^.* => /, "").replace(/\/\//g, "/");  // git's rename form: dir/{old => new}.py
+  const newPath = p => String(p).replace(/\{[^{}]* => ([^{}]*)\}/, "$1").replace(/^.* => /, "").replace(/\/\//g, "/").replace(/^"(.*)"$/, "$1");  // git's rename form: dir/{old => new}.py
   const st = arr(d.status), chunks = splitPatch(d.patch), STN = {M: "Modified", A: "Added", D: "Deleted", R: "Renamed", U: "New, not committed", C: "Copied"};
   const rows = files.map(([path, a, r], i) => { const slash = path.lastIndexOf("/") + 1, k = (st[i] || "M")[0];
     return h("button", {class:"aofrow" + (path === o.file ? " sel" : ""), "data-path": path, "aria-pressed": String(path === o.file), title: path, onclick: () => { o.file = path; outFilesPanel() }},
@@ -7657,7 +7679,7 @@ function outShareAsk(){
   post({cmd: "logshare", name: o.name, text, req});
 }
 function gotShare(r){
-  const o = ui.out, sh = o && o.share; if (!sh || r.name !== o.name || sh.status !== "checking" || r.req !== sh.req) return;  // an older ask's answer
+  const o = ui.out, sh = o && o.share; if (!sh || r.name !== o.name || !["checking", "error"].includes(sh.status) || r.req !== sh.req) return;  // an older ask's answer; "error": this one's, after the wait gave up
   if (sh.sent !== sh.range) { outShareAsk(); outShareRender(); return }  // the range changed while it was checking: ask again
   if (r.error || typeof r.text !== "string") { sh.status = "error"; sh.err = r.error || "no text came back" }
   else { sh.status = "ready"; sh.text = r.text; sh.removed = Number(r.removed) || 0 }
@@ -7670,7 +7692,7 @@ function outShareRender(first){
   const ready = sh.status === "ready" && sh.text.length > 0, fname = `agent-log-${new Date().toISOString().slice(0, 10)}.txt`;  // not the workspace's name: it may be private
   const cut = sh.counts[sh.range] && sh.counts[sh.range].kept < sh.counts[sh.range].n ? sh.counts[sh.range].kept : 0;
   const had = box.contains(document.activeElement) && document.activeElement.id;
-  box.replaceChildren(
+  box.replaceChildren(...[
     h("div", {class:"shd"}, h("h2", {id:"aout-share-t", style:"flex-grow:1"}, "Share this log"), h("button", {class:"btn ico", "aria-label":"Close", onclick: () => outShare(false)}, icon("close", 14))),
     h("fieldset", {class:"aorange"}, h("legend", {}, "What to include"), ...ranges.map(([k, label, note]) => { const n = sh.counts[k].n;
       return h("label", {class:"aoopt"}, h("input", {type:"radio", name:"aout-range", id:`aout-r-${k}`, value: k, checked: sh.range === k, onchange: () => { sh.range = k; if (sh.status !== "checking") outShareAsk(); outShareRender() }}),
@@ -7684,7 +7706,7 @@ function outShareRender(first){
     h("div", {class:"aosf"},
       sh.status === "error" ? h("button", {class:"btn", id:"aout-share-retry", onclick: () => { outShareAsk(); outShareRender() }}, "Try again") : null,
       h("button", {class:"btn", id:"aout-share-copy", disabled: !ready, onclick: () => { post({cmd: "copyText", text: sh.text}); sh.copied = true; outShareRender() }}, icon(sh.copied ? "check" : "copy", 12), sh.copied ? "Copied" : "Copy"),
-      h("button", {class:"btn primary", id:"aout-share-save", disabled: !ready, onclick: () => post({cmd: "saveText", text: sh.text, filename: fname})}, "Save as file…")));
+      h("button", {class:"btn primary", id:"aout-share-save", disabled: !ready, onclick: () => post({cmd: "saveText", text: sh.text, filename: fname})}, "Save as file…"))].filter(Boolean));  // replaceChildren writes a null out as "null"
   const f = first ? document.getElementById(`aout-r-${sh.range}`) : had && document.getElementById(had);
   if (f) f.focus(); else if (!box.contains(document.activeElement)) document.getElementById(`aout-r-${sh.range}`)?.focus();
 }
@@ -7746,7 +7768,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   let top = keep;
   if (ui.view !== "loft" && ui.goalAway) ui.goal = ui.goalAway = null;
   const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
-  const fsName = fid && fe.closest(".fsrow")?.dataset.fs;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
+  const fsName = fid && fe.closest(".fsrow")?._fsKey;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), prevFsK = fsv?.dataset.k, fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
@@ -7946,7 +7968,7 @@ function applyPendingRestore(){
     if (p) {
       pendingRestore = null;
       const tab = pr.page.tab === "diff" ? "diff" : "overview";
-      openPage(p.name, {host: reviewHost(p), tab, ...(pr.page.mode ? {mode: pr.page.mode} : {})});
+      openPage(p.name, {host: reviewHost(p), path: p.path, tab, ...(pr.page.mode ? {mode: pr.page.mode} : {})});
       if (tab === "overview" && sc.main > 0) pendingPageScroll = sc.main;
     } else {
       // Wait for the target's host on partial dual-host launch snapshots before dropping the restored page.
@@ -8101,7 +8123,8 @@ function openPage(name, target = {}){
   if (!shows("hex")) return post({cmd: "openPage", name, target});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
-  const p = ui.snap?.pucks.find(x => x.name === name && (!target.host || reviewHost(x) === target.host));
+  const same = arr(ui.snap?.pucks).filter(x => x.name === name && (!target.host || reviewHost(x) === target.host));
+  const p = same.find(x => x.path === target.path) || same[0];  // two repos can each have a workspace of this name
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
   ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow()};
@@ -8122,7 +8145,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   if (fresh) ui.page.resp = ui.page.prev = null;
   const p = pagePuck(), host = (p && reviewHost(p)) || ui.page.host;  // a twin not in the snapshot yet: the host it was opened for
   ui.page.ciTarget = ciTarget(p); ui.page.ci = {now: ciSeen(p), of: [ciSeen(p)], left: []};
-  post({cmd: "page", name: ui.page.name, fresh, quick, req, ...(host && {host})});
+  post({cmd: "page", name: ui.page.name, ...(p?.path && {path: p.path}), fresh, quick, req, ...(host && {host})});
   render();
 }
 function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; if (ui.view === "loft") (document.getElementById("tp-" + cssId(name || "")) || loftKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
@@ -8139,7 +8162,7 @@ function activityLogEl(p, o = {}){  // o.rich: the Full send log (o.items, newes
   if (o.rich) return items.length ? h("ol", {id: o.id || null, class: "fsfeed", role: "log", "aria-label": o.label || "Activity log"}, items.map(e => fsEntry(e, o.pins && (e._es || [e]).map(x => o.pins.get(x)).find(Boolean))))
     : h("p", {id: o.id || null, class: "fsnone"}, o.empty || "Nothing yet");
   if (!items.length) return h("div", {class: "he"}, h("b", {}, "No activity yet"), h("span", {class: "hm"}, "Stage transitions, orchestrator actions, diff re-reviews and drift pauses appear here."));
-  return h("ol", {class: "hclog", role: "log", "aria-label": "MR activity log"}, items.map(e => {
+  return h("ol", {class: "hclog", role: "log", "aria-label": "Activity log"}, items.map(e => {
     const when = e.ts ? ago(Math.max(0, Date.now() / 1000 - e.ts) / 3600) : "";
     return h("li", {class: e.ok === false ? "err" : null},
       h("i", {class: "hldot", "aria-hidden": "true"}),
@@ -8366,7 +8389,7 @@ function mergeEl(p, x){
   let t = 0;
   const idle = () => { clearTimeout(t); box.className = "mg"; box.replaceChildren(h("button", {class: "go", onclick: arm}, h("b", {}, `Merge ${ref}`), h("small", {}, `${x.how} into ${x.target || "its target"}`))) };
   const arm = () => { box.className = "mg arm"; t = setTimeout(idle, 5000);
-    box.replaceChildren(h("button", {class: "go", onclick: go}, h("b", {}, `Confirm merge ${ref}`), h("small", {}, "Can't be undone · click again within 5s"), h("i", {})),
+    box.replaceChildren(h("button", {class: "go", "data-once": "", onclick: go}, h("b", {}, `Confirm merge ${ref}`), h("small", {}, "Can't be undone · click again within 5s"), h("i", {})),
       h("button", {class: "lnk", onclick: idle}, "Cancel")) };
   const go = () => { clearTimeout(t); act(p, `Didn't merge ${ref}`, {cmd: "merge", path: p.path}) };
   idle(); return box;
@@ -8462,7 +8485,7 @@ function ciActions(p, page){
     prepare ? nextBtn(p, true) : null,
     !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p.name)}, "Open terminal") : null,
     !page && !badTreePath(p.path) ? h("button", {class:"btn sm", onclick: () => {
-      openPage(p.name, {tab: "diff", host: reviewHost(p)});
+      openPage(p.name, {tab: "diff", host: reviewHost(p), path: p.path});
     }}, "View diff") : null,
     safeHttpUrl(url) ? h("a", {id:"ci-link", class:"btn sm", href:url}, "View CI") : null);
 }
@@ -8645,7 +8668,7 @@ function showCard(el, p){
     live.hoverReq = requestPage.seq = (requestPage.seq || 0) + 1;
     live.hoverTarget = cardTarget(rawPuckFor(p));
     const host = reviewHost(p);
-    post({cmd:"page", name:p.name, req:live.hoverReq, quick:true, fresh:false, ...(host && {host})});
+    post({cmd:"page", name:p.name, path:p.path, req:live.hoverReq, quick:true, fresh:false, ...(host && {host})});
     sentHoverPage = true;
   }
   const tk = hoverThumbKey(p);
@@ -8653,7 +8676,7 @@ function showCard(el, p){
     const req = requestPage.seq = (requestPage.seq || 0) + 1;
     hoverThumbReq = {req, name: p.name, key: tk};
     const host = reviewHost(p);
-    post({cmd:"page", name:p.name, req, quick:true, fresh:false, ...(host && {host})});
+    post({cmd:"page", name:p.name, path:p.path, req, quick:true, fresh:false, ...(host && {host})});
   }
   const old = cardEl(), card = hoverCard(p);
   card.addEventListener("mouseleave", leaveCard);
@@ -8853,7 +8876,7 @@ document.addEventListener("pointerdown", e => {
 // B1 opens on the workspace's worktree: its latest tab there, or a new shell in it (App.swift: basement).
 ui.sug = {}; ui.autorun = new Map();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
 // resume (dash.py add_resume, issue 157): its last agent's tmux session to attach to, or the harness to continue there (terminal.html openWs)
-function toBasement(name){ const p = ui.page?.name === name ? pagePuck() : puckOf(name), path = p?.path, r = p?.resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
+function toBasement(ws){ const p = typeof ws !== "string" ? ws : ui.page?.name === ws ? pagePuck() : puckOf(ws), path = p?.path, r = p?.resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
 const HARNESS = {claude: "Claude Code", codex: "Codex", opencode: "opencode", gemini: "Gemini CLI", pi: "pi", agy: "Antigravity"};
 function basementTip(p){
   const r = p.resume || {}, n = Object.hasOwn(HARNESS, r.harness) ? HARNESS[r.harness] : "";
@@ -8959,14 +8982,14 @@ const NOTE_MS = 5000;  // DESIGN.md §10.14: a toast with only its × lasts 5s, 
    Only the selected item opens; the rest stay one line. j/k or ↑/↓ step, 1–9 pick, R replies, Enter sends or confirms, S skips
    (to the end, this session), Z snoozes (an hour, kept in localStorage), B goes down to the workspace's Basement, Esc closes.
    Irreversible picks (Merge, a Bash or destructive Chief call) arm first: a second press within 5s runs them. */
-const DQ_TIERS = [["ask", "Questions and approvals"], ["agent", "Agents waiting"], ["drift", "Steward paused"], ["land", "Ready to merge or sign off"], ["info", "For your information"]];
+const DQ_TIERS = [["ask", "Questions and approvals"], ["agent", "Agents waiting"], ["drift", "Steward paused"], ["land", "Your move"], ["info", "For your information"]];
 const DQ_ROUND_TIERS = [["merge", "Blocks a merge"], ["agent", "Blocks an agent"], ["other", "Decisions"], ["info", "For your information"]];
 const DQ_MERGE_KINDS = new Set(["merge-held", "signoff", "audit-blocked", "review-verdict", "merge", "ready"]);
 const DQ_AGENT_KINDS = new Set(["agent-waiting", "agent-stuck", "agent-stalled", "trust-prompt", "trust"]);
 const DQ_ROUND_LIMIT = 10;
 const DQ_SNOOZE = 3600e3, DQ_ARM = 5000;
 const DQ_DESTRUCTIVE = /\b(rm|rmdir|dd|mkfs|shred|truncate|kill|pkill|killall|drop|delete|destroy|reset\s+--hard|clean\s+-\w*f|push|merge|rebase|--force)\b/i;
-ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, t: 0, round: null};
+ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, sent: {}, t: 0, round: null};
 ui.dqSeen = new Set();
 ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what, kind, always}]}], busy}; null: an older app (the bell's asked only)
 function dqSnoozed(){ let m; try { m = JSON.parse(localGet("dqSnooze") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
@@ -9294,7 +9317,10 @@ function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it || it.sending) retu
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
-function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim());
+function dqFailed(key, why){  // a typed reply that didn't go: back in its box, with why
+  const text = ui.dq.sent[key]?.text; if (!text) return;
+  ui.dq.sent[key] = {why: String(why || "")}; ui.dq.drafts[key] ||= text; }
+function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim()); ui.dq.sent[it.key] = {text: String(text).trim()};
   if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return }  // refused (its last answer is still sending): not answered, and it stays
   dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
@@ -9314,7 +9340,7 @@ function dqRow(it, on, inRound){
     const a = it.actions[i], isDraft = inRound && i === draftIdx;
     return h("button", {type: "button", class: "btn sm" + (armed === i ? " danger" : isDraft ? " draft" : a.suggested ? " sug" : ""), disabled: a.disabled || null, title: a.detail || null,
       "aria-label": a.suggested ? `${a.label}, suggested` : isDraft ? `${a.label}, drafted` : a.deadline ? `${a.label}, default at ${it.deadline.label}` : null,
-      "data-i": String(i), "data-draft": isDraft ? "true" : null, "data-deadline": a.deadline ? "true" : null, onclick: () => dqPick(i)},
+      "data-i": String(i), "data-once": "", "data-draft": isDraft ? "true" : null, "data-deadline": a.deadline ? "true" : null, onclick: () => dqPick(i)},
       i < 9 ? KBD(String(i + 1)) : null, a.suggested && armed !== i ? icon("sparkles", 12, "") : null, h("span", {class: "dql"}, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : "")), isDraft && armed !== i ? KBD("↵") : null);
   });
   const armedA = armed >= 0 && it.actions[armed];
@@ -9328,6 +9354,7 @@ function dqRow(it, on, inRound){
       brLine,
       dlLine,
       noteText ? h("p", {class: "dqn"}, noteText) : null,
+      ui.dq.sent[it.key]?.why ? h("p", {class: "dqn", role: "status"}, `Your reply didn't send: ${short(ui.dq.sent[it.key].why, 160)}`) : null,
       it.loading ? h("p", {class: "dqn"}, "Finding the answers…") : null,
       acts.length ? h("div", {class: "dqa", role: "group", "aria-label": "Choices"}, acts) : null,
       armedA ? h("div", {class: "dqarm", role: "status"}, icon("alert", 12, ""), h("span", {}, `Press Enter again to confirm ${armedA.label}`), h("i", {})) : null,
@@ -9423,7 +9450,7 @@ function dqKeys(e){
   if (!ui.dq.open) return;
   const t = e.target, items = dqItems(), it = dqCur(items);
   if (t && t.id === "dq-reply") {  // typing: only Enter and Escape are the queue's
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply) dqSend(it, t.value) }
+    if (e.key === "Enter" && !e.shiftKey && !imeKey(e)) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply && !e.repeat) dqSend(it, t.value) }
     else if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); ui.dq.reply = false; dqFocus() }
     return;
   }
@@ -9438,7 +9465,7 @@ function dqKeys(e){
     },
     r: dqReply, s: dqSkip, z: dqSnoozeCur, b: dqBasement};
   if (/^[1-9]$/.test(k)) keys[k] = () => dqPick(Number(k) - 1);
-  if (keys[k]) { e.preventDefault(); e.stopImmediatePropagation(); keys[k]() }
+  if (keys[k]) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat || /^(j|k|Arrow(Up|Down))$/.test(k)) keys[k]() }  // held: only moving repeats, never an answer or its confirm
   else if (k !== "Tab") e.stopImmediatePropagation();  // a modal list: the board's own keys wait until it closes
 }
 document.addEventListener("keydown", dqKeys, true);
@@ -9514,19 +9541,21 @@ function keysSheet(){
 }
 function goalSheet(name){
   const p = puckOf(name); if (!p || !p.path || document.querySelector(".kdlg")) return;
-  const save = () => { const t = ta.value.trim(); if (!t || go.disabled) return; go.disabled = true; go.textContent = "Saving…"; ui.goaling = {path: p.path, name, el: dlg}; post({cmd: "goal", path: p.path, text: t}) };
+  const save = () => { const t = ta.value.trim(); if (!t || go.disabled) return; go.disabled = true; go.textContent = "Saving…"; ui.goaling.set(p.path, {name, el: dlg, text: t}); post({cmd: "goal", path: p.path, text: t}) };
   const ta = h("textarea", {class: "ptext", id: "kgoal", spellcheck: "true", "aria-label": `${name}'s goal`, onkeydown: e => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); save() } }}, p.goal || "");
+    if (e.key === "Enter" && !e.shiftKey && !imeKey(e)) { e.preventDefault(); save() } }}, ui.goalKept.get(p.path) ?? pageGoal(p));
   const go = h("button", {type: "button", class: "btn primary", onclick: save}, "Save goal");
   const dlg = kdialog(`Goal · ${name}`, h("div", {class: "kbody"}, ta, h("span", {class: "phelp"}, "Enter saves · Shift+Enter adds a line. “(parked)” or “hold” in it work as on the card.")),
     [h("span", {class: "kerr", id: "kgoal-err", role: "alert"}), h("button", {type: "button", class: "btn", onclick: () => dlg._close()}, "Cancel"), go], {first: "#kgoal"});
   ta.setSelectionRange(ta.value.length, ta.value.length);
 }
 function goaled(r){  // mc.goaled: dash.py tree goal's answer
-  const g = ui.goaling; if (!g || !r || r.path !== g.path) return;
-  ui.goaling = null;
+  const g = r && ui.goaling.get(r.path); if (!g) return;
+  ui.goaling.delete(r.path); ui.goalKept.delete(r.path);
+  if (r.error && !g.el.isConnected) { ui.goalKept.set(r.path, g.text); note(`Couldn't save ${g.name}'s goal`, `${r.error}. What you typed is back when you edit the goal again (G).`, true); return }
   if (r.error) { const e = g.el.querySelector("#kgoal-err"), b = g.el.querySelector(".kfoot .btn.primary"); if (e) e.textContent = r.error; if (b) { b.disabled = false; b.textContent = "Save goal" } return }
   if (g.el.isConnected) g.el._close();
+  const p = puckOf(g.name); if (p && p.path === r.path) setLiveGoal(p, g.text);
   note("Goal saved", `${g.name}: the next scan picks it up`);
 }
 function navEls(){
@@ -9640,7 +9669,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
       CONN.why = why;
       if (CONN.failed) {
         const activeId = document.activeElement && document.activeElement.closest("#main") ? document.activeElement.id : "";
-        renderMain();
+        renderMain(); footer();
         if (activeId) document.getElementById(activeId)?.focus();
       }
     }
@@ -9885,7 +9914,7 @@ window.mc = {
       if (!t) ui.fsTwinOf[r.name] = {k: fsTwin(p), at: {[r.host]: !!r.full_send}};
       else if (t.at && fsTwin(p) === t.k) t.at[r.host] = !!r.full_send;
     }
-    if (!r.full_send) { delete ui.fsRanges[r.name]; if (ui.fsSel === r.name) ui.fsSel = null }
+    if (!r.full_send) fsDrop(r.name, p && fsTwin(p));
     relift(); render();
   },
   fullsendConf(r){  // the app's answer to a Full send confidence dial save (or authoritative peer broadcast without seq)
@@ -9975,7 +10004,7 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
-    if (r.state === "failed") delete ui.dq.done["q:" + r.id];  // it waits again: back in the Decision Queue, not only after a reload
+    if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
       const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
@@ -10020,14 +10049,14 @@ window.mc = {
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
     const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
       || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
-    if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
       st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in
       st.chat = {thread: arr(st.chat && st.chat.thread).concat(st.pend).slice(-CHAT_MAX), at: Date.now()};
     }
-    else { st.sent = true; st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { if (ui.answering === r.name) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet
+    else { st.sent = true; st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { if (ui.answering === r.name && ui.ask[r.name] === st && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
     render();
   },
   transcript(r){ gotOut(r) },  // All output's pages
@@ -10116,7 +10145,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.view === "loft" && ui.goal && !ui.page) openGoal(null);
   else if (e.key === "Escape" && ui.drill && onBoard()) drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
-  else if (e.key === "/" && !ui.page && !ui.stats && !ui.fsConfPop && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
+  else if (e.key === "/" && !ui.page && !inDialog() && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
 document.addEventListener("pointerdown", e => {
   if (!ui.fsConfPop) return;

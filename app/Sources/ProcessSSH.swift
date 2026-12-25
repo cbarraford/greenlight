@@ -311,9 +311,10 @@ final class SSHExecutor: RemoteExecutor {
         let inPipe = Pipe(), out = Pipe()
         p.standardInput = inPipe
         p.standardOutput = out
-        final class Buf { var s = Data(); var sawLine = false }  // only mutated on serial ioQ, then read after finish()
+        final class Buf { var s = Data(); var sawLine = false; var preamble = true }  // only mutated on serial ioQ, then read after finish()
         let ioQ = DispatchQueue(label: "greenlight.ssh.io", target: sharedSshIOQueue)
         let buf = Buf(), err = Pipe(), tail = Buf(), t0 = Date()
+        let mark = Data((replyMark + "\n").utf8)
         // stderr's last 4 KB, in memory only: classified into the diag trail, never written
         p.standardError = err
         let errReader = PipeReader(err.fileHandleForReading, on: ioQ) { d in
@@ -321,6 +322,13 @@ final class SSHExecutor: RemoteExecutor {
             if tail.s.count > 4096 { tail.s = Data(tail.s.suffix(4096)) }
         }
         let outReader = PipeReader(out.fileHandleForReading, on: ioQ) { d in
+            var d = d
+            if buf.preamble {  // what a login profile printed, up to the mark; without one (the command never started) it all goes out at the end
+                buf.s.append(d)
+                guard let r = buf.s.range(of: mark) else { return }
+                d = Data(buf.s[r.upperBound...]); buf.s = Data(); buf.preamble = false
+                if d.isEmpty { return }
+            }
             if captureStdout {
                 buf.s.append(d)
                 if !d.isEmpty { buf.sawLine = true }

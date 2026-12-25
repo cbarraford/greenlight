@@ -19,6 +19,12 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+# A dev server for a preview's `start`. Not `python -m http.server`: it looks its own name up first, which outlasts
+# `ready_timeout` on GitHub's Macs.
+SERVE_FOLDER = [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[2]); from http.server import SimpleHTTPRequestHandler; "
+                "from _gl.quick_http import QuickHTTPServer; "
+                "QuickHTTPServer(('127.0.0.1', int(sys.argv[1])), SimpleHTTPRequestHandler).serve_forever()", "{port}", str(SCRIPTS)]
+
 # Preserve the caller's original GREENLIGHT_HOME for read-only leak.re checks (test_release.py).
 ORIG_GREENLIGHT_HOME = os.environ.get("GREENLIGHT_HOME")
 
@@ -35,6 +41,10 @@ os.environ["GREENLIGHT_ADE"] = "native"
 os.environ["GREENLIGHT_TMUX_SOCKET"] = f"gl-pytest-{os.getpid()}"  # dash.snapshot lists the app's tmux panes: never the real Basement's
 os.environ.pop("GREENLIGHT_RUN", None)
 os.environ["GREENLIGHT_USAGE"] = "off"  # usage.py: never the agents' usage APIs with your real sign-ins
+os.environ["GREENLIGHT_NO_MICROTICK"] = "1"  # no real background tick: it would scan this machine's real repos
+os.environ["GH_CONFIG_DIR"] = str(_BOOT_HOME / "gh")  # gh is signed out: a call a test didn't stub fails here, never on your account
+for _token in ("GH_TOKEN", "GITHUB_TOKEN"):
+    os.environ.pop(_token, None)
 os.environ.setdefault("GREENLIGHT_WARM_CHIEF", "0")  # warm_pool: tests opt in explicitly
 os.environ["GREENLIGHT_TEST_LOCK"] = "held"  # a runner a test starts never waits on the host's real test lock
 

@@ -83,6 +83,7 @@ FLOW_STATES = frozenset({
     "verify", "human", "working", "parked", "done", "other",
 })
 CLASSES = (  # first match wins: classify()
+    ("sso", "\\bSAML enforcement"),
     ("rate_limit", "rate.?limit|\\b429\\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"),
     ("auth", "\\b401\\b|\\b403\\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|host key verification|invalid_grant|\\boauth"),
     ("permission", "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"),
@@ -707,15 +708,28 @@ _LOGIN = {"claude": "run claude once, to sign in and answer its setup questions"
 _FIX = {  # what to run or do about a failed setup check; fixed text only, never anything read from this machine
     "gh_auth": "gh auth login",
     "glab_auth": "glab auth login (not needed if you don't use GitLab)",
+    "gh_saved": "you're signed in only through GH_TOKEN or GITHUB_TOKEN, which the app and the automations timer may not see. Save a sign-in: "
+                "env -u GH_TOKEN -u GITHUB_TOKEN gh auth login",
+    "glab_saved": "you're signed in only through a token variable, which the app and the automations timer may not see. Save a sign-in: "
+                  "env -u GITLAB_TOKEN -u GITLAB_ACCESS_TOKEN -u OAUTH_TOKEN glab auth login",
+    "gh_version": "install gh 2.48 or newer from https://cli.github.com (Ubuntu 24.04's own package is older)",
+    "glab_version": "install glab 1.37 or newer: https://gitlab.com/gitlab-org/cli#installation",
     "python": "install Python 3.12 or newer (macOS: brew install python)",
     "config_json": "fix the JSON in ~/.greenlight/config.json, or move the file aside to start from the defaults",
+    "state_files": "a damaged file reads as empty: restore the ones named below the report, or move them aside to start those over",
     "agent_cli": "install a coding agent (claude, codex, agy, opencode, pi or gemini) and run it once to sign in",
     "disk": "free up some disk space",
     "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
-    "auto_timer": "python3 scripts/auto.py install",
+    "auto_timer": "python3 scripts/auto.py install (on Linux also loginctl enable-linger, or the timer stops when you log out)",
+    "automations_json": "fix the JSON in ~/.greenlight/automations.json, or move the file aside: no automation runs until you do",
+    "self_update": "move your edits and commits in the skill's checkout to another branch and switch it back to the branch self_update names (main) at origin/main",
+    "tick_driver": "turn an automation on (python3 scripts/auto.py edit <name> --enabled) and run python3 scripts/auto.py install",
+    "microticks_overdue": "python3 scripts/auto.py install, so the timer runs them; python3 scripts/microtick.py drain runs them now",
+    "stray_uitest_apps": "quit the test copies of Greenlight that an earlier test run left open",
     "tmux": "install tmux (macOS: brew install tmux)",
     "git": "install git (macOS: xcode-select --install)",
     "worktrunk": "install Worktrunk (macOS: brew install worktrunk; others: https://worktrunk.dev)",
+    "worktrunk_version": "update Worktrunk to 0.35 or newer (macOS: brew upgrade worktrunk; others: https://worktrunk.dev)",
 }
 
 
@@ -767,6 +781,8 @@ def with_fixes(d):
             fix = f"run {name.removesuffix('_auth')} auth status to see what's wrong"
         elif name == "agent_cli" or (name.startswith("agent_") and name.removeprefix("agent_") in _AGENT_CLIS):
             fix = _agent_fix(name, state, d["checks"])
+        elif name == "self_update" and state == "other_checkout":
+            fix = "point self_update.source in ~/.greenlight/config.json at the installed skill checkout, or remove self_update"
         else:
             fix = _FIX.get(name)
         if fix:
@@ -774,7 +790,7 @@ def with_fixes(d):
     return {"ok": d["ok"], **({"fixes": fixes} if fixes else {}), "checks": d["checks"]}
 
 
-def _doctor_ade(add):
+def _doctor_ade(add, quick=False):
     try:
         import ade
         n = ade.name(migrate=False)
@@ -785,6 +801,8 @@ def _doctor_ade(add):
             for label, cmd_name in (("tmux", "tmux"), ("git", "git"), ("worktrunk", "wt")):
                 found = _cli(cmd_name)
                 add(label, found, state=None if found else "missing")
+                if found and bins and label == "worktrunk" and not quick:
+                    _doctor_tool_version(add, label, bins.find("wt", env="WORKTRUNK_BIN"))
     except RuntimeError:
         add("ade", False, state="invalid")
     except ImportError:
@@ -817,6 +835,19 @@ def _config_warnings():
     return config_store.validate_config(raw) if isinstance(raw, dict) else []  # config_json says the rest
 
 
+def _torn_state():
+    """State files that don't parse (torn by a crash, or by a hand edit): Greenlight reads each as empty."""
+    torn = []
+    for f in sorted([*home().glob("*.json"), *(home() / "state").glob("*.json")]):
+        try:
+            json.loads(f.read_text())
+        except ValueError:
+            torn.append(f)
+        except OSError:
+            continue
+    return [f for f in torn if f.name != "config.json"]  # config_json reports that one
+
+
 def _doctor_config_schema(add, cfg_raw):
     """Warn on unknown or mistyped top-level config.json keys without breaking standalone diag.py."""
     try:
@@ -836,6 +867,92 @@ def automation_on(entry):
     return isinstance(entry, dict) and entry.get("enabled", True) in (True, "true")
 
 
+_TOKEN_VARS = {"gh": ("GH_TOKEN", "GITHUB_TOKEN"), "glab": ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN")}
+
+
+def _doctor_saved_login(add, tool, exe):
+    """Fail when gh or glab is signed in only by a variable of this shell: one set in ~/.zshrc or ~/.bashrc reaches
+    neither the app nor the timer, so every check here passes and Greenlight still says it's signed out."""
+    if not any(os.environ.get(v) for v in _TOKEN_VARS[tool]):
+        return
+    env = {k: v for k, v in os.environ.items() if k not in _TOKEN_VARS[tool]}
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL, env=env)
+        if p.returncode and classify(p.stderr + p.stdout) == "auth":
+            add(f"{tool}_saved", False, state="env_only")
+
+
+_OLDEST = {"gh": (2, 48), "glab": (1, 37), "worktrunk": (0, 35)}  # `gh api --slurp`; `glab mr view -F json`; `wt switch --no-hooks --format`
+
+
+def _doctor_tool_version(add, tool, exe):
+    """Fail on a gh, glab or wt too old for flags Greenlight passes; say nothing when it's new enough or won't tell."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        m = re.search(r"(\d+)\.(\d+)", p.stdout + p.stderr)  # an old wt says it on stderr
+        if m and (int(m[1]), int(m[2])) < _OLDEST[tool]:
+            add(f"{tool}_version", False, state="old", version=m[0])
+
+
+def dead_pid_files():
+    """Pid files whose process is gone: a killed run's. One of a tick that's still alive stays: its next phase writes to it.
+    The minute tick removes them."""
+    dead = []
+    for f in [*(home() / "auto").glob("*.pid"), *home().glob("orchestrator-phase-*.pid")]:
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, OverflowError):
+            if f.parent == home():
+                root = f.stem.removeprefix("orchestrator-phase-")
+                if root != f.stem and root.isdigit() and int(root) > 0:
+                    try:
+                        os.kill(int(root), 0)
+                        continue
+                    except PermissionError:
+                        continue
+                    except ProcessLookupError:
+                        pass
+            t = f.read_text()
+            pid = int(json.loads(t).get("phase") if t.lstrip().startswith("{") else t)
+            if pid <= 0:
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                dead.append(f)
+            except PermissionError:
+                pass
+    return dead
+
+
+def _doctor_timer(add, self_update_on=False):
+    """The automations, and whether the timer that runs them still ticks."""
+    f = home() / "automations.json"
+    autos: object = {}
+    if f.exists():
+        try:
+            autos = json.loads(f.read_text())
+        except (OSError, ValueError):
+            autos = None
+    if not isinstance(autos, dict):  # the tick can't read it either: nothing on a schedule runs
+        add("automations_json", False, state="invalid")
+        autos = {}
+    if self_update_on or any(automation_on(a) for a in autos.values()):
+        tick = home() / "auto" / "last_tick"
+        age = time.time() - tick.stat().st_mtime if tick.exists() else None
+        add("auto_timer", age is not None and age < 600, state="missing" if age is None else "stale" if age >= 600 else "fresh",
+            age_secs=round(age) if age is not None else None)
+    return autos
+
+
+def _doctor_self_update(add):
+    """config.json's self_update is on, but the checkout can't be moved forward: it stays on old code and says nothing."""
+    try:
+        import update
+        if why := update.self_update_blocked():
+            add("self_update", why == "ok", state=why)
+    except Exception as e:  # noqa: BLE001 - never stops the other checks
+        add("self_update", None, err=type(e).__name__)
+
+
 def doctor(quick=False):
     """Setup checks an AI can read: each {check, ok, ...}, numbers and enums only.
     quick: no network (skips glab/gh auth), for update.py's smoke test of a new version."""
@@ -853,6 +970,9 @@ def doctor(quick=False):
                 cls = classify(p.stderr + p.stdout) if p.returncode else None
                 d.update(rc=p.returncode, msg_class=cls, ok=p.returncode == 0)
             add(f"{tool}_auth", p.returncode == 0, rc=p.returncode, msg_class=cls)
+            if p.returncode == 0:
+                _doctor_tool_version(add, tool, exe)
+                _doctor_saved_login(add, tool, exe)
         except (OSError, subprocess.SubprocessError) as e:
             add(f"{tool}_auth", False, **{k: v for k, v in failure(e).items() if k != "ok"})
     add("python", sys.version_info >= (3, 12), version=f"{sys.version_info.major}.{sys.version_info.minor}")
@@ -869,6 +989,7 @@ def doctor(quick=False):
                 add("config_json", False, state="invalid")
         except (OSError, ValueError):
             add("config_json", False, state="invalid")
+    add("state_files", not (torn := _torn_state()), n=len(torn))
     _doctor_agents(add, cfg_raw.get("agents"), quick)
     s1 = cfg_raw.get("system_one")
     s1_prov = s1 if isinstance(s1, str) else s1.get("provider", "local") if isinstance(s1, dict) else "local"
@@ -880,33 +1001,15 @@ def doctor(quick=False):
         free = shutil.disk_usage(home() if home().exists() else Path.home()).free / 1e9
         add("disk", free > 1, free_gb=round(free, 1))
     add("home_writable", os.access(home(), os.W_OK) if home().exists() else os.access(home().parent, os.W_OK))
-    try:
-        autos = json.loads((home() / "automations.json").read_text())
-    except (OSError, ValueError):
-        autos = {}
-    if not isinstance(autos, dict):
-        autos = {}
-    if any(automation_on(a) for a in autos.values()):
-        tick = home() / "auto" / "last_tick"
-        age = time.time() - tick.stat().st_mtime if tick.exists() else None
-        add("auto_timer", age is not None and age < 600, state="missing" if age is None else "stale" if age >= 600 else "fresh",
-            age_secs=round(age) if age is not None else None)
-    dead = 0
-    for f in [*(home() / "auto").glob("*.pid"), *home().glob("orchestrator-phase-*.pid")]:
-        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
-            t = f.read_text()
-            pid = int(json.loads(t).get("phase") if t.lstrip().startswith("{") else t)
-            if pid <= 0:
-                continue
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                dead += 1
-            except PermissionError:
-                pass
+    su = cfg_raw.get("self_update")
+    su_on = isinstance(su, dict) and isinstance(su.get("source"), str) and bool(su["source"].strip())
+    autos = _doctor_timer(add, self_update_on=su_on)
+    if not quick:
+        _doctor_self_update(add)
+    dead = len(dead_pid_files())
     add("stale_pids", dead == 0, n=dead)
     _doctor_driver(add, autos, quick=quick)
-    _doctor_ade(add)
+    _doctor_ade(add, quick)
     _doctor_playbooks(add)
     _doctor_ios(add, quick=quick)
     return {"ok": all(c.get("ok") is not False for c in out), "checks": out}
@@ -1532,6 +1635,8 @@ def main(argv=None):
         print(json.dumps(d, indent=1))
         for w in _config_warnings():  # on stderr: the JSON gets pasted into bug reports, so it only counts them
             print(f"config.json: {w}", file=sys.stderr)
+        for f in _torn_state():
+            print(f"damaged state file: {f}", file=sys.stderr)
         sys.exit(0 if d["ok"] else 1)
     elif a.cmd == "bundle":
         _bundle_command(a)

@@ -970,6 +970,7 @@ def _do_plain_deadline(rec, by, choice_text, now_ts, *, full=True):
 def _run_one_answer(rec, row, act, now_ts):
     """Claim and carry out one composed answer record, returning its summary line or None."""
     import dash  # noqa: PLC0415
+    import fullsend  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     via = rec.get("answer_via")
     mr, late = row.get("mr") or {}, now_ts - (rec.get("answered") or 0) > LATE_SECS
@@ -984,8 +985,9 @@ def _run_one_answer(rec, row, act, now_ts):
             # never replay it and never grant a fresh dispatch budget without a confirmed intervention.
             claimed = "unconfirmed" if rec.get("loop_breaker") else "done"
             mine.update(did="stale" if stale else claimed, did_at=int(now_ts))
-    if mine and stale and not late:  # it moved between your answer and this tick: you hear why, and answer for where it is now
-        _say_back(rec, row, act, "its PR or goal changed since you were asked", fresh=True)
+    # it moved, or no tick ran for a day, between your answer and this one: you hear why, and answer for where it is now
+    if mine and stale and (not late or (via not in ("auto", "deadline") and fullsend.is_member(row))):
+        _say_back(rec, row, act, "it was answered over a day ago" if late else "its PR or goal changed since you were asked", fresh=True)
     if not mine or stale:
         return None
     who = "fullsend" if via == "auto" else "deadline" if via == "deadline" else "user"
@@ -1014,7 +1016,8 @@ def _run_one_answer(rec, row, act, now_ts):
 
 def run_answers(rows, now=None, *, full=True):
     """Carry out each answered question's action, once: claimed on its record before anything runs. Due deadline defaults
-    fire first (`answer_via: 'deadline'`). One that couldn't be done is asked again with the reason."""
+    fire first (`answer_via: 'deadline'`). One that couldn't be done is asked again with the reason. An answer Full send gave
+    itself stops with Full send; one you gave is carried out either way."""
     import fullsend  # noqa: PLC0415
     now_ts = time.time() if now is None else float(now)
     recover_deadline_outbox(now_ts)
@@ -1029,7 +1032,7 @@ def run_answers(rows, now=None, *, full=True):
         via = rec.get("answer_via")
         if rec.get("did") or rec.get("undone") or rec.get("chief"):  # chief: Chief acts on it (phone_chief.relay)
             continue
-        if act and act["id"] in OWN and row and not row.get("_stale_forge") and (fullsend.is_member(row) or rec.get("loop_breaker") or via == "deadline"):
+        if act and act["id"] in OWN and row and not row.get("_stale_forge") and (via != "auto" or rec.get("loop_breaker") or fullsend.is_member(row)):
             if msg := _run_one_answer(rec, row, act, now_ts):
                 done.append(msg)
         elif via == "deadline" and rec.get("answer") and (not act or act["id"] not in OWN):

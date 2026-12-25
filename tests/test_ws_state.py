@@ -15,7 +15,7 @@ def test_local_work_strips_git_outputs_and_handles_errors(tmp_path):
 
     # BUG-CORE-1: outputs with trailing newlines/whitespace must still parse cleanly
     # (one `git status --porcelain=v2 --branch` gives HEAD, the upstream's ahead count and the dirty entries)
-    st = "status", "--porcelain=v2", "--branch"
+    st = "status", "--porcelain=v2", "--branch", "--untracked-files=normal"
 
     def fake_git(_path, *args):
         if args == st:
@@ -294,3 +294,12 @@ def test_step_move_carries_the_branch_hashed(gl_home, monkeypatch):
     ws_state.emit_step_move({"name": "ws-a", "project": "acme/widgets", "branch": "beta"}, [], "4.3 threads/agent", "5.3 done/done", 1_800_000_000)
     ev = [json.loads(x) for x in diag.path().read_text().splitlines() if '"step_move"' in x][-1]
     assert ev["branch_h"] == diag.h("beta") and "beta" not in json.dumps(ev)
+
+
+def test_a_folder_name_too_long_for_a_file_name_keeps_its_card(gl_home):
+    one, two = "漢" * 40, "漢" * 39 + "字"
+    for n in (one, two):
+        ws_state.observe({"id": f"w-{n}", "name": n, "goal": f"Goal of {n}", "branch": "b", "next": {"step": "ci_green"}, "mr": None})
+        assert len(ws_state.path(n).name) <= 241
+    assert [ws_state.load(n)["goal_contract"] for n in (one, two)] == [f"Goal of {n}" for n in (one, two)]
+    assert ws_state.safe("dark mode/é") == "dark%20mode%2F%C3%A9" and ws_state.safe("a" * 236) == "a" * 236  # no other card moves

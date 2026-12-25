@@ -327,6 +327,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && focusScope(["paths": ["/w/a"]]) == #"{"paths":["\/w\/a"],"repos":[]}"# && focusScope(["view": "overview"]) == nil)
     check("focus: Chief hears which window and workspace you were in",
           focusLine(terminal: 2, project: "Platform", ["name": "mr-5339", "path": "/w/mr-5339", "mr": "!5339"]) == "a Basement terminal window showing Platform, on the tab for workspace mr-5339 (/w/mr-5339, !5339)"
+          && focusLine(terminal: 2, project: "", ["name": "w", "path": "/w", "session": "mc-1"]) == "a Basement terminal window, on the tab for workspace w (/w), in terminal mc-1"
           && focusLine(terminal: nil, project: "", ["page": "acme/mr-5339", "view": "overview"]) == "the dashboard, with workspace acme/mr-5339 open"
           && focusLine(terminal: nil, project: "", ["view": "list"]) == "the dashboard (list)")
     do {  // the Keychain cache, on a fake Keychain: what a launch reads again, and what a failed save keeps
@@ -812,8 +813,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
 
         // Cost order: Claude by list price, other providers by codename tier, a harness's own default last.
         let costRaw: [(String, String)] = [
-            ("Haiku 5.5", "claude-haiku-5-5"), ("Sonnet 5.5", "claude-sonnet-5-5"), ("Opus 5.5", "claude-opus-5-5"),
-            ("Fable 5.2", "claude-fable-5-2"), ("Fable 5.1", "claude-fable-5-1"),
+            ("Haiku 5.5", "claude-haiku-5-5"), ("Sonnet 5.6", "claude-sonnet-5-6"), ("Sonnet 5.5", "claude-sonnet-5-5"),
+            ("Opus 5.6", "claude-opus-5-6"), ("Opus 5.5", "claude-opus-5-5"), ("Fable 5.2", "claude-fable-5-2"), ("Fable 5.1", "claude-fable-5-1"),
             ("Codex default", "codex"), ("GPT-6-Luna", "gpt-6-luna"), ("GPT-6.2-Astra", "gpt-6.2-astra"),
             ("GPT-6.2-Sol", "gpt-6.2-sol"), ("GPT-6.1-Sol", "gpt-6.1-sol"), ("GPT-OSS 120B (Medium) · agy", "gpt-oss-120b-medium"),
             ("Gemini 3.8 Flash (Medium)", "gemini-3.8-flash-medium"), ("Gemini 4 Argon (Medium)", "gemini-4-argon-medium"),
@@ -822,7 +823,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let costCat = buildModelCatalog(from: costRaw, current: "claude-opus-5-5")
         let ids = { (m: ModelManufacturer) in costCat.first { $0.manufacturer == m }?.choices.map(\.id) ?? [] }
         check("config: ModelSelector lists each provider's models most expensive first",
-              ids(.anthropic) == ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+              ids(.anthropic) == ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-6", "claude-opus-5-5",
+                                  "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"]
               && ids(.openai) == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-oss-120b", "codex"]
               && ids(.google) == ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash", "agy"]
               && modelCostRank("agy:claude-opus-5-5") == modelCostRank("claude-opus-5-5")
@@ -1290,6 +1292,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && TermMetadataCache.pickEditor(installed, zed)?.bid == cursor && TermMetadataCache.pickEditor([], vs) == nil)
     check("Open in editor: a remote host is Zed's ssh:// project, else VS Code's or Cursor's vscode-remote URL, a space in the path encoded",
           editorOpen(bid: zed, host: "devbox", cwd: "/srv/u/w/a") == .zedCLI("ssh://devbox/srv/u/w/a")
+          && editorOpen(bid: zed, host: "devbox", cwd: "/srv/w/fix-#1") == .zedCLI("ssh://devbox/srv/w/fix-%231")
           && editorOpen(bid: vs, host: "devbox", cwd: "/srv/u/w/a") == URL(string: "vscode://vscode-remote/ssh-remote+devbox/srv/u/w/a").map(EditorOpen.url)
           && editorOpen(bid: cursor, host: "devbox", cwd: "/srv/u/my w") == URL(string: "cursor://vscode-remote/ssh-remote+devbox/srv/u/my%20w").map(EditorOpen.url))
     check("Open file in editor: supports line/col locally and over SSH, percent-encodes Zed ssh://, preserves remote /tmp, rejects traversal or relative paths",

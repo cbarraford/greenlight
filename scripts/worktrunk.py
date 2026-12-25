@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import bins
+from _gl import repo_config
 
 
 class _WtMissing(RuntimeError):
@@ -19,7 +20,7 @@ class _WtMissing(RuntimeError):
 def _git_wt_dest(repo, branch):
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") or "worktree"
     base = Path(os.environ.get("GREENLIGHT_WORKTREES") or Path.home() / ".worktrees").expanduser().resolve()
-    root = base / Path(repo).resolve().name
+    root = base / repo_config.repo_name(Path(repo).resolve())
     root.mkdir(parents=True, exist_ok=True)
     return str(root / slug)
 
@@ -87,7 +88,11 @@ def run(repo, *args, timeout=120):
         detail = f": {e.strerror}" if e.strerror else ""
         raise RuntimeError(f"Worktrunk at {binary} can't run ({type(e).__name__}){detail}: check WORKTRUNK_BIN or bins.wt in config.json") from None
     if p.returncode:
-        raise RuntimeError(f"{label}: {(p.stderr or p.stdout).strip()[:300]}")
+        said = (p.stderr or p.stdout).strip()
+        if "unexpected argument" in said:  # --no-hooks and switch's --format came with 0.35
+            raise RuntimeError(f"{label}: Greenlight needs Worktrunk 0.35 or newer, and {binary} doesn't know an option it uses. "
+                               f"Update it (brew upgrade worktrunk, or https://worktrunk.dev). It said: {said.splitlines()[0][:120]}")
+        raise RuntimeError(f"{label}: {said[:300]}")
     return p.stdout
 
 

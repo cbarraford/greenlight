@@ -280,7 +280,9 @@ def test_native_registry_and_create_launches_agent(home, repo, monkeypatch):
     with mock.patch.object(ade_basement, "launch", side_effect=FileNotFoundError("tmux")):
         out = ade_basement.create(str(repo), "feat-z", None, "Ship Z", "claude", "go")  # no tmux: the workspace stays
     assert "didn't start" in out["error"] and "terminal" not in out
+    ade_basement.ade_common.set_goal(path.replace("feat-x", "feat-u"), "A deleted workspace's goal")
     bad = ade_basement.create(str(repo), "feat-u", None, "", "no-such-agent", "go")  # harness.py raises ValueError
+    assert bad["worktree"]["path"] not in ade_basement.ade_common.goals()  # a new workspace never starts on it
     assert "didn't start" in bad["error"]
     assert ade_basement.ade_common.goals()[out["worktree"]["path"]] == "Ship Z"
     gadgets = repo.parent / "gadgets"  # a git repo in the cwd, never registered: a bare name is still not it
@@ -292,6 +294,9 @@ def test_native_registry_and_create_launches_agent(home, repo, monkeypatch):
     assert not (repo.parent / "gadgets.feat-q").exists() and str(gadgets.resolve()) not in ade_basement.saved()
     with pytest.raises(RuntimeError, match="not a git checkout"):
         ade_basement.create(str(home / "nowhere"), "feat-q")
+    git("branch", "kept", cwd=repo)
+    with pytest.raises(RuntimeError, match="^widgets already has a branch named kept: pick another name$"):
+        ade_basement.create(str(repo), "kept")
     other = home / "b" / "widgets"
     other.mkdir(parents=True)
     git("init", "-q", "-b", "main", cwd=other)
@@ -325,6 +330,18 @@ def test_repos_add_names_a_server_greenlight_does_not_know(home, repo, monkeypat
     monkeypatch.setitem(greenlight.CONFIG, "forges", {"git.example.com": "gitlab"})
     greenlight.repos_cli(["add", str(repo)])
     assert "forges" not in capsys.readouterr().out
+
+
+def test_repos_add_and_cleanup_say_what_to_do_without_an_origin(home, repo, capsys):
+    import cleanup
+    subprocess.run(["git", "-C", str(repo), "remote", "remove", "origin"], capture_output=True)
+    for add, hint in ((None, None), ("github", "git remote rename github origin"), ("fork", "(fork, github) is called origin"),
+                      ("origin", None)):
+        if add:
+            subprocess.run(["git", "-C", str(repo), "remote", "add", add, f"{repo}-nowhere"], check=True)
+        greenlight.repos_cli(["add", str(repo)])
+        out, err = capsys.readouterr().out, cleanup.Repo(str(repo)).error
+        assert (hint in out and hint in err) if hint else "origin" not in out, (add, out, err)
 
 
 def test_cli_ade_native_end_to_end(home, repo):

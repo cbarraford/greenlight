@@ -169,7 +169,10 @@ def _read_cached_json(p: Path, cache: dict[str, tuple[tuple[int, ...], dict]]) -
 
 
 def safe(name):
-    return quote(name, safe="")
+    """A name as a file's name. One too long for the disk (its limit is 255 bytes, and a Chinese character is 9 here)
+    is cut and told apart by a digest: 236 leaves room for `.json` and atomic_write_text's temp suffix."""
+    s = quote(name, safe="")
+    return s if len(s) <= 236 else f"{s[:200]}~{digest(name)}"
 
 
 def _card_filename(name):
@@ -358,7 +361,8 @@ def _decode_card(name, ent):
         return blank(name)
     empty = blank(name)
     card = empty | json.loads(ent[0])
-    return card | {k: v for k, v in empty.items() if card[k] is None}  # a null list in a hand-edited card reads as empty
+    return card | {k: v for k, v in empty.items() if card[k] is None or isinstance(v, list | dict) and not isinstance(card[k], type(v))}
+    # ^ a null list in a hand-edited card, or a word where a list goes, reads as empty
 
 
 @contextlib.contextmanager
@@ -1571,7 +1575,10 @@ def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
             (row.get("mr") or {}).get("iid"), sha, (row.get("mr") or {}).get("threads_fingerprint"),
             (row.get("mr") or {}).get("target_branch"),
         ]
-        old_situation = json.loads(c.get("situation_source") or "null")
+        try:
+            old_situation = json.loads(c.get("situation_source") or "null")
+        except (TypeError, ValueError):  # a damaged card compares as a new one
+            old_situation = None
         if old_situation and len(old_situation) > 3 and old_situation[3] is not None and not (row.get("mr") or {}).get("iid") and row.get("next", {}).get("step") == "error":
             row["_state_reset"], row["_mr_inconclusive"] = False, True
             return c, None
@@ -1978,7 +1985,7 @@ def _git_dir_stamp(p: str) -> tuple[int, ...]:
 
 def _local_work_v2(path: str, mr_sha: str) -> dict:
     """Single-fork fast path using `git status --porcelain=v2 --branch`."""
-    out = git(path, "status", "--porcelain=v2", "--branch")
+    out = git(path, "status", "--porcelain=v2", "--branch", "--untracked-files=normal")
     if out is None:
         return {}
     dirty, head, ab_ahead = 0, "", None

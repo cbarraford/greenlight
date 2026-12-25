@@ -452,6 +452,27 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
 
 
+def self_update_blocked() -> str | None:
+    """For diag.py doctor: None when self_update is off, "ok", or why deploy() leaves this install as it is."""
+    conf = read_json(diag.home() / "config.json", {})
+    conf = conf.get("self_update") if isinstance(conf, dict) else None
+    if not (isinstance(conf, dict) and isinstance(conf.get("source"), str) and conf["source"].strip()):
+        return None
+    src, ref, how = Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main"), managed()
+    branch = ref.partition("/")[2]
+    try:
+        if how == "git":
+            if src.resolve() == skill_path().resolve():
+                return _git_blocked(src, branch or ref, f"refs/remotes/{ref}" if branch else ref) or "ok"
+            return "other_checkout"
+        if how == "copy":
+            _git(src, "rev-parse", f"{ref}^{{commit}}")
+            return "ok"
+    except (UpdateError, OSError, subprocess.SubprocessError):
+        return "git"
+    return how
+
+
 def _git_blocked(src: Path, branch: str, rev: str) -> str | None:
     """Why the checkout can't be fast-forwarded to rev: not on branch ("" when detached), edited, or with commits of its own."""
     if _git(src, "branch", "--show-current") != branch:

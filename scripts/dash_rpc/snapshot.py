@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Sequence
 from functools import cached_property
 from typing import Any
@@ -648,6 +649,7 @@ class DisplayFrame:
         self.suggestions: dict[str, dict[str, Any]] = {}
         self.previous: dict[str, dict[str, Any]] = {}
         self.bases: dict[str, Any] | None = None
+        self.shared: set[str] = set()  # names more than one workspace has
         self.listed_panes: list[dict[str, Any]] | None = None
         self.pane_states: dict[str, dict[str, str]] | None = None
 
@@ -733,6 +735,7 @@ def snapshot(
     now = time.time() * 1000
     frame.bases = greenlight.base_branches([w for w, _ in live.values()])
     fleet = frame.cards.keyed(live_rows(snap["rows"], live, bases=frame.bases))
+    frame.shared = {n for n, k in Counter(r["name"] for r in fleet).items() if k > 1}
     rows = fleet if only_name is None else [r for r in fleet if r["name"] == only_name]
     members = fullsend.members()
     wanted = {r["project"] for r in rows if isinstance(r.get("project"), str)}
@@ -817,7 +820,7 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
         if agent.get("last"):
             risks.append(agent["last"][-500:])
         detail = " · ".join([", ".join(files), *risks[-2:]])
-        return f"{prefix} · {len(files)} unresolved files · {detail}".rstrip(" ·")
+        return f"{prefix} · {len(files)} unresolved file{'s' * (len(files) != 1)} · {detail}".rstrip(" ·")
     if wait:
         return "Decision required · " + wait
     hold = card.get("rereview_hold") or {}
@@ -888,11 +891,13 @@ def _dashboard_puck(
         for s in stages
         if s["key"] not in greenlight.BUILTIN
     }
-    page_data = resolve("cached_page", cached_page, source=source)(r["name"]) if frame.has_pages else {}
+    page_id = f"{r['name']}@{ws_state.digest(r['path'])}" if r["name"] in frame.shared else r["name"]  # two repos' workspaces of one name: a layout each
+    page_data = resolve("cached_page", cached_page, source=source)(page_id) if frame.has_pages else {}
     by_hand, auto = _parked(r, w, frame, card)
     puck: dict[str, Any] = {
         "name": r["name"],
         "path": r["path"],
+        **({"page_id": page_id} if page_id != r["name"] else {}),
         "project": r["project"],
         "repo": r["repo"],
         "goal": r["goal"],
@@ -1011,14 +1016,19 @@ def scan_error(scanned: Any, scan_started: Any = None) -> dict[str, Any] | None:
     return {k: str(e.get(k) or "") for k in ("msg", "fix")} | {"ts": ts}
 
 
+_last_usage: list[Any] = []  # a failed read shows these, so the meters and their open popover stay
+
+
 def usage_now(since: Any = 0, *, source: DashDataSource | None = None) -> list[Any]:
     import usage  # noqa: PLC0415
 
+    global _last_usage
     try:
-        return usage.current(since=since if isinstance(since, int | float) else 0)
+        _last_usage = usage.current(since=since if isinstance(since, int | float) else 0)
+        return _last_usage
     except Exception as e:
         resolve("oops", oops, source=source)(["usage"], e)
-        return []
+        return _last_usage
 
 
 def host_metrics_now(*, source: DashDataSource | None = None) -> dict[str, Any] | None:

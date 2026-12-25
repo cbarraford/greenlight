@@ -24,6 +24,7 @@ import uuid
 import phone_origin
 import subscriptions
 from _gl import paths as _gl_paths
+from _gl import state_io
 from window_scope import in_window, window_only
 
 SCRIPTS = os.path.dirname(os.path.realpath(__file__))
@@ -290,6 +291,7 @@ def _read_store():
 
 def _write_store(rules):
     path = _store_path()
+    state_io.set_aside(path, lambda d: isinstance(d, dict) and isinstance(d.get("rules"), list))
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:

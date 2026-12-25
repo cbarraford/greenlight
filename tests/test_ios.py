@@ -284,6 +284,45 @@ def test_sim_clone_reuse_actions_and_prune(gl_home, tmp_path, monkeypatch):
 # ---- Parsers, build, test, run, crashes
 
 
+def test_swift_test_output_counts_every_test_once():
+    """What `swift test` prints for two XCTest bundles, then Swift Testing: every nested suite repeats its own summary."""
+    out = """Test Suite 'All tests' started at 2026-12-24 20:42:40.165.
+Test Suite 'FooTests.xctest' started at 2026-12-24 20:42:40.169.
+Test Suite 'FooTests' started at 2026-12-24 20:42:40.171.
+/src/FooTests.swift:3: error: -[FooTests.FooTests testB] : XCTAssertEqual failed: ("1") is not equal to ("2")
+/src/FooTests.swift:4: error: -[FooTests.FooTests testB] : XCTAssertEqual failed: ("3") is not equal to ("4")
+Test Case '-[FooTests.FooTests testB]' failed (0.199 seconds).
+Test Case '-[FooTests.FooTests testC]' skipped (0.001 seconds).
+Test Suite 'FooTests' failed at 2026-12-24 20:42:40.371.
+\t Executed 3 tests, with 1 test skipped and 2 failures (0 unexpected) in 0.100 (0.200) seconds
+Test Suite 'FooTests.xctest' failed at 2026-12-24 20:42:40.371.
+\t Executed 3 tests, with 1 test skipped and 2 failures (0 unexpected) in 0.100 (0.202) seconds
+Test Suite 'All tests' failed at 2026-12-24 20:42:40.371.
+\t Executed 3 tests, with 1 test skipped and 2 failures (0 unexpected) in 0.100 (0.206) seconds
+Test Suite 'All tests' started at 2026-12-24 20:42:40.531.
+Test Suite 'BarTests' passed at 2026-12-24 20:42:40.533.
+\t Executed 1 test, with 0 failures (0 unexpected) in 0.100 (0.101) seconds
+Test Suite 'All tests' passed at 2026-12-24 20:42:40.533.
+\t Executed 1 test, with 0 failures (0 unexpected) in 0.100 (0.103) seconds
+\u25c7 Test run started.
+\u2718 Test "Named one" recorded an issue at St.swift:3:33: Expectation failed: 1 == 2
+\u2718 Test par(_:) recorded an issue with 1 argument n \u2192 2 at St.swift:4:105: Expectation failed: n == 1
+\u2718 Test par(_:) with 2 test cases failed after 0.001 seconds with 1 issue.
+\u2718 Test "Named one" failed after 0.001 seconds with 1 issue.
+\u2718 Test run with 5 tests in 1 suite failed after 0.100 seconds with 2 issues.
+"""
+    got = ios.parse_xctest_output(out)
+    assert {k: got[k] for k in ("executed", "passed", "failed", "skipped", "duration_secs")} == {
+        "executed": 9, "passed": 5, "failed": 3, "skipped": 1, "duration_secs": 0.3}
+    assert [(f["test"], f["file"], f["line"]) for f in got["failures"]] == [
+        ("FooTests.FooTests testB", "/src/FooTests.swift", 3), ("FooTests.FooTests testB", "/src/FooTests.swift", 4),
+        ('"Named one"', "St.swift", 3), ("par(_:)", "St.swift", 4)]
+    # The new Swift Testing wording alone, and one filtered run
+    assert ios.parse_xctest_output("\u2714 Test run with 4 tests in 2 suites passed after 0.001 seconds.")["passed"] == 4
+    selected = "Test Suite 'Selected tests' passed at x\n\t Executed 1 test, with 0 failures (0 unexpected) in 0.000 (0.002) seconds\n"
+    assert ios.parse_xctest_output(selected)["executed"] == 1
+
+
 def test_parsers_xcodebuild_xctest_and_xcresult(gl_home, tmp_path, monkeypatch):
     build_out = (
         "/src/App.swift:12:5: warning: unused variable 'x'\n"

@@ -526,7 +526,8 @@ def format_options(opts: dict[str, Any]) -> str:
 def _validate_stages(stages: list[dict[str, Any]]) -> None:
     keys = [s["key"] for s in stages]
     if not keys or len(set(keys)) != len(keys) or not all(re.fullmatch(r"\w+", k) for k in keys):
-        raise ValueError(f"stage keys must be unique words: {keys}")
+        bad = [k for i, k in enumerate(keys) if k in keys[:i] or not re.fullmatch(r"\w+", k)]
+        raise ValueError("each stage needs its own key, of letters, digits and _ only" + (f": {', '.join(bad)}" if any(bad) else ""))
     if late := [k for k in split_merge(keys)[1] if k in BUILTIN]:
         raise ValueError(f"only your own steps can come after merge: {late}")
     by_key = {s["key"]: s for s in stages}
@@ -575,9 +576,20 @@ def repo_bot(opts: Any, *, default_bot: str | None) -> str | None:
     return default_bot
 
 
+MERGE_METHODS = ("merge", "squash", "rebase")
+
+
 def repo_merge_method(opts: Any, *, default_method: str) -> str:
     val = opt_val(opts, "merge_method").strip().lower()
-    return val if val in ("merge", "squash", "rebase") else default_method
+    default = default_method.strip().lower()
+    return val if val in MERGE_METHODS else default if default in MERGE_METHODS else default_method
+
+
+def mr_merge_method(how: str, mr: dict[str, Any]) -> str:
+    """`how`, or GitHub's default for you there when the repository doesn't allow `how`. A typo stays, so its merge fails
+    instead of using a method nobody chose."""
+    allowed = mr.get("_merge_methods") or [how]
+    return how if how in allowed or how not in MERGE_METHODS else str(allowed[0])
 
 
 def repo_auto_stack(opts: Any, *, config: dict[str, Any]) -> bool:

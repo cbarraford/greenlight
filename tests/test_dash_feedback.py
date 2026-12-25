@@ -121,9 +121,20 @@ try:
 finally:
     dash.tree, dash.tree_goal = _tree, _goal
 
-# the Diff carries HEAD: the page keeps viewed files per workspace and commit
 import subprocess as _sp  # noqa: E402
 
+# a repo with no commit yet: its files show as added, not git's "ambiguous argument 'HEAD'"
+with tempfile.TemporaryDirectory() as d:
+    _sp.run(["git", "init", "-q", d], check=True)
+    for name in ("staged.txt", "loose.txt"):
+        with open(os.path.join(d, name), "w") as fh:
+            fh.write("hi\n")
+    _sp.run(["git", "-C", d, "add", "staged.txt"], check=True)
+    out = dash.tree_diff(d, "head")
+    assert (out.get("files"), out.get("status"), out.get("head")) == ([["staged.txt", "1", "0"], ["loose.txt", "1", "0"]], ["A", "U"], ""), out
+    assert "+hi" in out["patch"] and not dash.review_feedback(d, NOTES, out["comparison"]).get("stale"), out
+
+# the Diff carries HEAD: the page keeps viewed files per workspace and commit
 with tempfile.TemporaryDirectory() as d:
     g = lambda *a: _sp.run(["git", "-C", d, *a], capture_output=True, check=True, text=True)  # noqa: E731
     g("init", "-q"); g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x")

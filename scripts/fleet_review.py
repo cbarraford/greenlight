@@ -1274,7 +1274,7 @@ def post_desk_item(review: dict[str, Any], html_path: Path) -> dict[str, Any] | 
     dpm = f"{tp['dispatches_per_merge']:.1f} dispatches/merge" if tp["dispatches_per_merge"] is not None else f"{tp['dispatches']} dispatches, 0 merges"
     lines = [
         f"Weekly fleet review ({review['date']}): {mpd} merges/day ({dpm}), "
-        f"{len(review['zombies'])} zombies, {len(review['loopers'])} loopers.",
+        + ", ".join(f"{len(review[k])} {k[:-1] if len(review[k]) == 1 else k}" for k in ("zombies", "loopers")) + ".",
     ]
     proposals = review["proposals"]
     review_proposals: list[dict[str, Any]] = []
@@ -1505,7 +1505,7 @@ def _is_dirty_worktree(path: Any) -> bool:
     if not isinstance(path, str) or not path or not os.path.isdir(path):
         return True
     try:
-        p = subprocess.run(["git", "-C", path, "status", "--porcelain"], capture_output=True, text=True, timeout=10)
+        p = subprocess.run(["git", "-C", path, "status", "--porcelain", "--untracked-files=normal"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return True
     return p.returncode != 0 or bool(p.stdout.strip())

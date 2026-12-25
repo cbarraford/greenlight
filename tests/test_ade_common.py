@@ -4,12 +4,16 @@ The screens are captured from real tmux panes (codex, agy) and Claude's permissi
 import atexit
 import json
 import os
+import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from unittest import mock
+
+import pytest
 
 if not os.environ.get("GREENLIGHT_HOME"):
     _tmp_home = tempfile.mkdtemp(prefix="gl-prompt-tests-")
@@ -20,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import ade_basement  # noqa: E402
 import ade_common  # noqa: E402
+import agent_sessions  # noqa: E402
 import cleanup  # noqa: E402
 import dash  # noqa: E402
 import greenlight  # noqa: E402
@@ -320,6 +325,25 @@ def test_review_findings():
     assert ade_common.prompt_ask(claude_edit)["cmd"] == ""
     # opencode's bare ┃ composer under a numbered list ending in a question: an idle reply, not a prompt
     assert ade_common.prompt_ask(["Do you want to proceed with the refactor?", "1. Yes", "2. No", "┃"]) is None
+
+
+def test_claudes_folder_for_a_long_path_or_an_emoji_is_the_one_claude_makes(tmp_path, monkeypatch):
+    long = "/private/tmp/gl-folder-name/" + "fix-\U0001f680" * 18 + "/" + "b" * 90
+    made = "-private-tmp-gl-folder-name-" + "fix---" * 18 + "-" + "b" * 63 + "-j8yoxd"  # what 2.1.358 named it
+    assert ade_common.project_folder(long) == made
+    assert ade_common.project_folder("/w/fix-\U0001f680-\u00dcber.x") == "-w-fix-----ber-x"
+    assert ade_common.project_folder("/w/plain_1") == "-w-plain-1"
+    assert ade_common.project_folder("/" + "a" * 199) == "-" + "a" * 199
+    for platform, short in (("darwin", "-w-caf-"), ("linux", "-w-cafe-")):  # é as two characters: Claude composes it on a Mac only
+        monkeypatch.setattr(sys, "platform", platform)
+        assert ade_common.project_folder("/w/cafe\u0301") == short
+        composed = ade_common.project_folder(long + "/caf\u00e9")
+        assert (ade_common.project_folder(long + "/cafe\u0301") == composed) is (platform == "darwin")
+    transcript = tmp_path / "projects" / made / "s1.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("{}\n")
+    assert ade_common.claude_transcripts(long, str(tmp_path)) == [transcript]
+    assert agent_sessions._claude_latest_session(long, 0, tmp_path / "projects")[1] == "s1"
 
 
 def test_basement_state_never_done_on_a_prompt():
@@ -1345,23 +1369,205 @@ a better visual experience.
 
 def test_gemini_sign_in_menu_waits_on_the_user():
     """The same for Gemini: Enter there picks "Sign in with Google"."""
-    wrapped = [*GEMINI_SIGN_IN[:5], "│   How would you like to authenticate for │", "│   this project?   │", *GEMINI_SIGN_IN[7:]]
-    for screen in (GEMINI_SIGN_IN, wrapped):
+    end = ("(Use Enter to", "select)", "", "Terms of Services", "and Privacy Notice", "for Gemini CLI", "",
+           "https://geminicli.co", "m/docs/resources/tos", "-privacy/", "")  # as a 26-column pane wraps it
+    wrapped = [*GEMINI_SIGN_IN[:-7], *(f"│   {x:<20} │" for x in end), GEMINI_SIGN_IN[-1]]
+    second = [x.replace("● 1.", "1.").replace("│ 2.", "│ ● 2.") for x in GEMINI_SIGN_IN]
+    short = [GEMINI_SIGN_IN[-n:] for n in (18, 12, 8)]  # a short pane shows the end of the box, without its top border
+    for screen in (GEMINI_SIGN_IN, wrapped, second, *short):
         assert ade_common.prompt_ask(screen) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
         assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
         assert ade_basement.state("host.local", screen, "gemini") == "waiting"
+    assert ade_common.draft(["✦ ok", "", " > /auth", "", *GEMINI_SIGN_IN[2:]]) == ""  # /auth opens it under the session
+
+
+# Live 0.74.1 screens after `seq 1 50`. Its alternate screen cuts the end of the menu, the normal one cuts the top.
+GEMINI_CUT_80X12 = """\
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│                                                                              │
+│ ? Get started                                                                │
+│                                                                              │
+│   How would you like to authenticate for this project?                       │
+│                                                                              │
+│   ● 1. Sign in with Google                                                   │
+│     2. Use Gemini API Key                                                    │
+│     3. Vertex AI                                                             │
+│                                                                              │
+│   No authentication method selected.                                         │
+""".splitlines()
+GEMINI_CUT_26X12 = """\
+
+╭────────────────────────╮
+│                        │
+│ ? Get started          │
+│                        │
+│   How would you like   │
+│   to authenticate for  │
+│   this project?        │
+│                        │
+│   ● 1. Sign in with G… │
+│     2. Use Gemini API… │
+│     3. Vertex AI       │
+""".splitlines()
+GEMINI_END_26X12 = """\
+│   select)              │
+│                        │
+│   Terms of Services    │
+│   and Privacy Notice   │
+│   for Gemini CLI       │
+│                        │
+│   https://geminicli.co │
+│   m/docs/resources/tos │
+│   -privacy/            │
+│                        │
+╰────────────────────────╯
+
+""".splitlines()
+
+
+def test_gemini_sign_in_menu_cut_by_a_short_pane_waits_on_the_user():
+    """Neither half has the other's words, and each read as a finished turn."""
+    warned = ["", "⚠  Warning: True color (24-bit) support not detected. Using a terminal with true", "   color enabled will result in a better visual experience.",
+              "", *GEMINI_CUT_80X12[:9]]
+    history = ["49", "50", "", " Gemini CLI v0.74.1", "4. Be specific for the", "best results"]  # the scan reads 60 lines back
+    for screen in (GEMINI_CUT_80X12, GEMINI_CUT_80X12[:6], warned, warned[:8], GEMINI_CUT_26X12, GEMINI_CUT_26X12[:8],
+                   GEMINI_END_26X12, GEMINI_END_26X12[4:], [*history, *GEMINI_END_26X12]):
+        assert ade_common.prompt_ask(screen) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("host.local", screen, "gemini") == "waiting"
+
+
+def test_half_of_gemini_sign_in_menu_in_a_session_is_not_the_menu():
+    composer = ["─" * 80, " Shift+Tab to accept edits", "▄" * 80, " > fix the bug", "▀" * 80, " ~/proj     no sandbox     Auto"]
+    side = "│" + " " * 78 + "│"
+    for half in (GEMINI_CUT_80X12, GEMINI_CUT_26X12, GEMINI_END_26X12):
+        assert not ade_common.gemini_setup([*half, *composer])  # under it
+        assert not ade_common.gemini_setup(["✦ It shows:", *(f"  {x}" for x in half if x and not x.startswith("╰"))])  # a reply being written
+        nested = ["╭" + "─" * 78 + "╮", "│ ? Shell  cat menu.txt", side, *(f"│ {x} │" for x in half if x)]
+        assert not ade_common.gemini_setup(nested)  # an approval, cut the same way
+        assert not ade_common.gemini_setup([*nested, "│ Allow execution of [Shell]?", "│ ● 1. Allow once", "╰" + "─" * 78 + "╯"])
+    other = ["╭" + "─" * 78 + "╮", side, "│ ? Get started with the release", side, "│ How would you like to ship it?"]
+    assert not ade_common.gemini_setup(other) and not ade_common.gemini_setup(other[:2])
+    notice = ["╭" + "─" * 60 + "╮", "│ Terms of Services and Privacy Notice for Gemini CLI", "│ https://geminicli.com/docs/", "╰" + "─" * 60 + "╯"]
+    assert not ade_common.gemini_setup(notice)  # the whole box is there, without the menu
+
+
+def test_gemini_sign_in_words_in_a_session_are_not_the_menu():
+    """A session may quote the menu above its input box, or its question in a command it asks to run."""
     box = ["╭" + "─" * 40 + "╮", "│ > fix the bug" + " " * 26 + "│", "╰" + "─" * 40 + "╯"]
-    assert not ade_common.gemini_setup([*GEMINI_SIGN_IN, *box]) and ade_common.draft([*GEMINI_SIGN_IN, *box]) == "fix the bug"
+    ruled = ["✦ That is the sign-in menu.", "─" * 70, " > fix the bug", "─" * 70, "~/app   no sandbox   gemini-3-pro"]
+    for under in (box, ruled):
+        quoted = [*GEMINI_SIGN_IN, *under]
+        assert not ade_common.gemini_setup(quoted) and ade_common.draft(quoted) == "fix the bug"
+    approval = """\
+╭──────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ? Shell  touch x; grep -rn 'How would you like to authenticate for this project?' scripts    │
+│ ╭──────────────────────────────────────────────────────────────────────────────────────────╮ │
+│ │ touch x; grep -rn 'How would you like to authenticate for this project?' scripts         │ │
+│ ╰──────────────────────────────────────────────────────────────────────────────────────────╯ │
+│ Allow execution of [Shell]?                                                                  │
+│                                                                                              │
+│ ● 1. Allow once                                                                              │
+│   2. Allow for this session                                                                  │
+│   3. No, suggest changes (esc)                                                               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+""".splitlines()  # captured live from 0.74.1, narrowed
+    both = "rg '(Use Enter to select) Terms of Services and Privacy Notice for Gemini CLI https://geminicli.com/'"
+    for screen in (approval, [*approval[:3], f"│ │ {both} │ │", *approval[4:]], [*approval[:3], *GEMINI_SIGN_IN, *approval[4:]]):
+        assert ade_common.prompt_ask(screen)["kind"] == "command"
 
 
 def test_codex_sign_in_menu_waits_on_the_user():
     """Read as a finished turn, its agent looked idle, and a message sent to it pressed Enter on "Sign in with ChatGPT"."""
-    assert ade_common.prompt_ask(CODEX_SIGN_IN) == {"agent": "codex", "kind": "trust", "text": ade_common.CODEX_SETUP_TEXT, "cmd": ""}
-    assert ade_common.draft(CODEX_SIGN_IN) == ""
-    assert ade_common.screen_state(CODEX_SIGN_IN)["state"] == "waiting_for_user"
-    assert ade_basement.state("host.local", CODEX_SIGN_IN, "codex") == "waiting"
-    quoted = ["• Ran cat signin.txt", *(f"  └ {x}" for x in CODEX_SIGN_IN), "", "› fix the bug", "", "  gpt-6-luna · ~/app"]
-    assert not ade_common.codex_setup(quoted) and ade_common.draft(quoted) == "fix the bug"
+    dim = [x.replace("> 1. ", "\x1b[2m\x1b[38;5;6m> 1. \x1b[0m\x1b[38;5;6m") for x in CODEX_SIGN_IN]  # as tmux captures it with -e
+    read = [ade_common.screen_line(x) for x in dim]
+    assert "Sign in with ChatGPT" in read  # the scan's read of the pane drops dim text on an input row
+    second = [x.replace("> 1.", "  1.").replace("  2.", "> 2.") for x in CODEX_SIGN_IN]
+    failed = [*CODEX_SIGN_IN, "", "  failed to start login server: Address already in use"]
+    narrow = ["  Welcome to Codex,", "OpenAI's command-line", "coding agent", *CODEX_SIGN_IN[1:]]
+    short = [x for x in CODEX_SIGN_IN if x and not x.startswith("     ")][:5]  # a short pane drops the descriptions, then the end
+    for screen in (CODEX_SIGN_IN, read, second, failed, narrow, short):
+        assert ade_common.prompt_ask(screen) == {"agent": "codex", "kind": "trust", "text": ade_common.CODEX_SETUP_TEXT, "cmd": ""}
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("host.local", screen, "codex") == "waiting"
+
+
+def test_codex_sign_in_words_in_a_session_are_not_the_menu():
+    quote = ["  └ # saved screen", *(f"    {x}" for x in CODEX_SIGN_IN)]
+    codex = ["• Ran cat signin.txt", *quote, "", "› fix the bug", "", "  gpt-6-luna · ~/app"]
+    claude = ["⏺ Bash(cat signin.txt)", *quote, "", "─" * 60, "❯ fix the bug", "─" * 60, "  ? for shortcuts"]
+    for screen in (codex, claude):
+        assert not ade_common.codex_setup(screen) and ade_common.draft(screen) == "fix the bug"
+        assert ade_common.prompt_ask(screen) is None
+    pasted = ["› Why does this appear?", *(f"  {x}" for x in CODEX_SIGN_IN), "", "  gpt-6-luna · ~/app"]  # not sent yet
+    assert ade_common.prompt_ask(pasted) is None and ade_common.draft(pasted).startswith("Why does this appear?")
+
+
+def test_the_scan_sees_codex_sign_in_menu_under_scrollback():
+    """The scan reads 60 lines back, so a shell's history sat above the menu and its pane read as finished. A session that quotes the
+    menu keeps its history and its draft. Real tmux: the split between history and screen is the pane's own."""
+    if not shutil.which("tmux"):
+        pytest.skip("tmux not installed")
+    sock = f"gl-test-signin-{os.getpid()}-{secrets.token_hex(4)}"
+    menu = [*CODEX_SIGN_IN[:5], *(x for x in CODEX_SIGN_IN[5:] if x and not x.startswith("     "))]  # as an 80x12 pane shows it
+    menu = [x.replace("> 1. ", "\x1b[2m\x1b[36m> 1. \x1b[0m\x1b[36m") + "\x1b[0m" for x in menu]
+    history = [*(str(i) for i in range(50)), "› an earlier session's message", ""]
+    quoted, footer = [f"  {x}" for x in menu], ["", "  gpt-6-luna · ~/app"]
+    shown = {"menu": "\n".join([*history, "\x1b[H\x1b[2J" + menu[0], *menu[1:]]),
+             "quote": "\n".join([*history, "• Ran cat signin.txt", *quoted, "", "› fix the bug", *footer]),
+             "tall": "\n".join([*history, "› Why does this appear?", *quoted, "", "", *footer]),  # the draft's first row scrolled off
+             "busy": "\n".join([*history, "• Ran cat signin.txt", *quoted, "", "", "", "◦ Working (12s • esc to interrupt)"])}
+    show = "import sys,time;sys.stdout.write(sys.argv[1]);sys.stdout.flush();time.sleep(600)"
+
+    def seen(name, last):
+        win, pane = ade_basement.tmux("new-session", "-d", "-s", name, "-x", "80", "-y", "12", "-P", "-F", "#{window_id}:#{pane_id}",
+                                      sys.executable, "-c", show, shown[name]).strip().split(":")
+        deadline = time.monotonic() + 10
+        while last not in "\n".join(ade_basement.screen(pane)):
+            assert time.monotonic() < deadline, "the pane never drew its screen"
+            time.sleep(0.05)
+        ws = {"id": "w", "agent": {"type": "codex", "state": "waiting", "pane_key": f"{win}:{pane}"}}
+        state = greenlight.screen(ws, {"w": [{"handle": pane, "tabId": win, "leafId": pane}]})
+        return ade_basement.read(pane, 60)["terminal"], state["state"], ws["agent"].get("asking")
+
+    try:
+        with mock.patch.object(ade_basement, "TMUX_SOCKET", sock), mock.patch.object(greenlight, "orca", ade_basement.call):
+            read, state, asking = seen("menu", "Press enter to continue")
+            assert state == "waiting_for_user" and asking["text"] == ade_common.CODEX_SETUP_TEXT
+            assert read["draft"] == "" and read["tail"][0].startswith("  Welcome to Codex,")
+            read, state, asking = seen("quote", "gpt-6-luna")
+            assert state == "unsent_draft" and read["draft"] == "fix the bug" and not asking and "49" in read["tail"]
+            read, state, asking = seen("tall", "gpt-6-luna")
+            assert state == "unsent_draft" and read["draft"].startswith("Why does this appear?") and not asking and "49" in read["tail"]
+            read, state, asking = seen("busy", "Working")
+            assert state == "working" and not asking and "49" in read["tail"]
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, timeout=10, check=False)
+
+
+def test_a_draft_typed_while_the_menu_is_checked_is_read():
+    """The rows and the pane's height come from one tmux sequence, so what's typed just before it isn't lost to an older read."""
+    old = ["49", *CODEX_SIGN_IN]
+    new = ["• Ran cat signin.txt", *(f"    {x}" for x in CODEX_SIGN_IN), "", "› fix the bug", "", "  gpt-6-luna · ~/app"]
+    with mock.patch.object(ade_basement, "tmux", side_effect=["\n".join(old), "\n".join([*new, "12"])]) as tm:
+        assert ade_basement.read("%1", 60)["terminal"]["draft"] == "fix the bug"
+        assert ";" in tm.call_args.args and tm.call_args.args[-1] == "#{pane_height}"
+    with mock.patch.object(ade_basement, "tmux", return_value="\n".join(old)) as tm:  # joined rows aren't the pane's rows
+        assert ade_basement.read("%1", 60, join=True)["terminal"]["tail"][0] == "49" and tm.call_count == 1
+
+
+def test_the_notification_says_which_agent_is_not_signed_in(tmp_path):
+    for agent, screen in (("codex", CODEX_SIGN_IN), ("gemini", GEMINI_SIGN_IN)):
+        ws = str(tmp_path / agent)
+        with mock.patch.object(ade_basement, "tmux", return_value="\n".join(screen)):
+            ask = ade_basement._wait_trust_prompt("%9", agent, ws)
+        ade_basement.surface_trust_prompt(ws, agent, ask)
+        texts = [e["text"] for e in greenlight.outbox_events() if e.get("key") == f"@trust:{ws}"]
+        assert texts == [f"{agent}: {ask['text']}."] and f"{agent.capitalize()} isn't signed in" in texts[0]
 
 
 def test_claude_setup_words_in_a_session_are_not_the_setup():

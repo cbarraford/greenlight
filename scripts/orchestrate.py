@@ -110,8 +110,10 @@ from orch.briefs import (  # noqa: E402
 )
 
 HERE = Path(__file__).resolve().parent
-OPTS = dict(_orch_ctx.DEFAULT_OPTS) | (greenlight.CONFIG.get("orchestrator") or {})
 from _gl import paths as _paths
+from _gl import config_store as _config_store
+
+OPTS = dict(_orch_ctx.DEFAULT_OPTS) | _config_store.orchestrator_opts(greenlight.CONFIG.get("orchestrator"))
 
 _CTX = TickContext.from_opts(OPTS)
 
@@ -125,6 +127,7 @@ def __getattr__(name: str):
         return _paths.state_path("log.jsonl")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
+GITHUB_LIMITED = re.compile(r"its hourly limit resets at ([^,]+),")  # greenlight.py's own words (_class_fix): GitHub refused, and until when
 _gate_deadline = None  # this tick's: set by the first local_gate_failure
 
 
@@ -781,7 +784,7 @@ def _head_commit(r):
         return None
     if (path, sha) not in _COMMIT_TRAILERS:
         try:
-            out = greenlight.run(["git", "-C", path, "log", "-1", "--no-merges", "--first-parent",
+            out = greenlight.run(["git", "-C", path, "log", "--no-show-signature", "-1", "--no-merges", "--first-parent",
                                   "--format=%ct%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1f)", sha, "--"], timeout=10)
         except (RuntimeError, OSError):
             return None
@@ -1008,6 +1011,7 @@ def _dispatch_candidates(r, card, first, exhausted, pick):
         label_fn=_label,
         sub_label_fn=subscriptions.label,
         until_text_fn=harness.until_text,
+        none_ready_fn=harness.none_ready,
     )
 
 
@@ -1985,7 +1989,8 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
         cached = {**cached, "choice": FORK[0], "provider": provider, "done": False, "why": f"{provider} chose dispatch again"}
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
-        why = f"greenlight's judged '{cached['choice']}' didn't move it either"
+        why = (f"your '{cached['choice']}' didn't move it either" if cached.get("provider") == "user" else
+               f"greenlight's judged '{cached['choice']}' didn't move it either")
         cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "human_only": bool(generation),
                   "ts": int(time.time()), **ci_mark(r)}
     if cached and (cached.get("rejudged") or cached.get("dial_released")) and not cached.get("done") and answered and answered.get("choice") != 0:
@@ -2796,7 +2801,10 @@ def _open_question_matches(r, question_text, generated_file, decisions):
             cur.get("sha") == (r.get("mr") or {}).get("sha") and
             cur.get("target_branch") == (r.get("mr") or {}).get("target_branch")):
         return False
-    asked = decisions_raw(cur)
+    # ping() puts the repo after a name two repos share (greenlight.with_repo); this row's own wording has none
+    asked, project = decisions_raw(cur) or "", r.get("project") or ""
+    for repo in (project, project.rpartition("/")[2]):
+        asked = asked.replace(f"{r['name']} ({repo})", r["name"], 1)
     if cur.get("step") != r["next"]["step"]:
         # CI going green under an agent that waits on you moves the step, not its question. A deadline default is for the step
         # it was offered at (asks._deadline_stale), so that one is asked afresh.
@@ -4183,6 +4191,11 @@ def _scan_tick(out, workspace, generation):
         code, text = script("greenlight.py", *scan_args(workspace))
     out["phases"]["scan"] = {"ok": code == 0, "out": text[-300:]}
     if code:
+        if limit := GITHUB_LIMITED.search(text):
+            # nothing here can work before the reset: a wait, not a failure (a failed run asks the user to look into it)
+            out["skipped"] = f"GitHub's hourly limit is used up until {limit[1]}: nothing dispatched"
+            out["limited"] = True
+            return [], []
         out["error"] = "scan failed: nothing dispatched"
         return [], []
     if intake_on:  # before cleanup can delete a merged workspace: its ticket hears about the merge first
@@ -4405,8 +4418,9 @@ def scanned():
     from dash_rpc.snapshot import scan_error  # noqa: PLC0415
     try:
         res = json.loads((greenlight.STATE / "last.json").read_text())
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):  # a damaged one: the next scan writes it again
         res = None
+    res = res if isinstance(res, dict) and isinstance(res.get("rows"), list) else None
     err = scan_error((res or {}).get("ts"), (res or {}).get("started"))
     why = f"the last scan failed: {err['msg']}{'; ' + err['fix'] if err['fix'] else ''}" if err else ""
     if res is None:
@@ -4450,7 +4464,8 @@ def main():
         print(json.dumps(out, indent=1) if "--json" in sys.argv else "", end="")
         if "--json" not in sys.argv:
             show(out)
-        sys.exit(1 if out.get("error") else 0)
+        # a micro-tick that never got to look asks to be kept; the scheduled one comes round again by itself
+        sys.exit(LOCK_BUSY if workspace and out.get("limited") else 1 if out.get("error") else 0)
     else:
         sys.exit(__doc__)
 

@@ -124,6 +124,8 @@ final class Core: ObservableObject {
     var light: ([String], Bool) -> Void = { delegate.pick($0, open: $1) }  // the hexes a reply is about, lit in this chat's dashboard; true: open the lone one's card
     var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }  // Chief's [open: URL]: a forge page in the default browser
     var openConsole: (String) -> Void = { delegate.toConsole($0) }  // Chief's [console: …]: that terminal tab, in front
+    /// Chief's `pane.py app …` / `on HOST …`, done now, mid-reply; the answer goes back to it.
+    var basementUI: (ChiefAsk, @escaping ([String: Any]) -> Void) -> Void = { delegate.chiefUI($0, from: delegate.window, done: $1) }
     var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
@@ -515,7 +517,8 @@ final class Core: ObservableObject {
         let body = "(Greenlight, not typed by the user: after your [console: …] they typed in \(p.name)'s terminal, and its agent is now "
             + "\(st), no longer waiting on them.) Read its screen and confirm in a line that it moved on (if it's asking again, say what"
             + (st == "done" ? "; if it was interrupted and asks what to do instead, or has an unsent draft, they're still on it: say so" : "") + "). "
-            + "Then carry on to the next workspace blocked on the user, as you were; if none is left, say so."
+            + "Then carry on to the next workspace blocked on the user, as you were, opening its terminal; if none is left, say so and "
+            + "take them back up with [console: \(centerMark)]."
         let onChat = sameHost(p.host, chatHost), r = Run("Carry on: \(p.name) resumed", on: p.host)  // the Chief that pointed: it has the walk-through
         if !onChat { r.meterStale = true }
         r.carry = p
@@ -774,27 +777,81 @@ final class Core: ObservableObject {
     @Published var ctxOpen = false  // the chat footer's Context popover
     @Published var hostMetricsOpen = false  // the chat header's host resource metrics popover
     var reloadFluid: () -> Void = {}
+    var onHostBack: () -> Void = {}  // App: the host answered a new connection, so terminals that gave up on it reconnect
     var onAnswer: (_ q: Question, _ text: String, _ state: String, _ why: String?) -> Void = { _, _, _, _ in }  // App: the dashboard's mc.answerState
     var customPage: Bool { get { settings.customPage } set { settings.customPage = newValue } }
     var fluidURL: String { get { settings.fluidURL } set { settings.fluidURL = newValue } }
     var proc: Process?
-    // The greenlight automation's interval in minutes (0 = off). It lives in greenlightHome/automations.json; this is the last value read.
-    @Published var greenlightEvery = ud.object(forKey: "greenlightEvery") as? Int ?? 30
-    @Published var greenlightEveryNote = ""
+    enum EveryFail: Equatable { case read, save }
+    // The greenlight automation's interval in minutes (0 = off, -1 = a schedule that isn't "every N minutes"). It lives in greenlightHome/automations.json; this is the last value read.
+    @Published var greenlightEvery = ud.object(forKey: "greenlightEvery") as? Int ?? 0
+    @Published var greenlightEveryFail: EveryFail?
+    @Published var greenlightTimerFailed = false  // schedule saved, but auto.py install failed (Retry retries install, not edit/show)
+    var greenlightEveryNote: String {
+        switch greenlightEveryFail {
+        case .read: return "Couldn't read the schedule from \(host)."
+        case .save: return "Couldn't save the schedule on \(host)."
+        case nil: return greenlightTimerFailed ? "Saved the schedule, but couldn't start the timer on \(host)." : ""
+        }
+    }
+    private var everyGen = 0
+    private var everySaving = false
+    private var everyPending: Int?
+
+    /// "* * * * *" → 1, "*/15 * * * *" → 15, "0 * * * *" → 60; any non-uniform or other schedule → nil
+    static func everyMinutes(_ cron: String) -> Int? {
+        let fields = cron.split(whereSeparator: \.isWhitespace)
+        guard fields.count == 5, fields[1...].allSatisfy({ $0 == "*" }) else { return nil }
+        let m = fields[0]
+        if m == "*" { return 1 }
+        if m == "0" { return 60 }
+        guard m.hasPrefix("*/") else { return nil }
+        let s = m.dropFirst(2)
+        guard s.allSatisfy(\.isNumber), let n = Int(s), n > 0, 60 % n == 0 else { return nil }
+        return n
+    }
+    /// auto.py on a host where the scan was never scheduled: a fresh setup, not a failure
+    private static func noAutomation(_ r: RPCResult) -> Bool { !r.succeeded && r.stderrTail.contains("no such automation") }
 
     func loadGreenlightEvery() {
+        guard !everySaving else { return }
         greenlightEveryLoading = true
+        let gen = everyGen
         executor.run("\(py)/auto.py show greenlight") { [weak self] result in
             let a = result.jsonObject()
-            let m = (a?["schedule"] as? String).flatMap { $0.hasPrefix("*/") ? Int($0.dropFirst(2).prefix { $0.isNumber }) : nil }
+            let m = (a?["schedule"] as? String).flatMap(Self.everyMinutes)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.greenlightEveryLoading = false
-                guard result.succeeded, let a else { self.greenlightEveryNote = "Couldn't read the schedule from \(host)."; return }
-                self.greenlightEvery = (a["enabled"] as? Bool ?? true) ? m ?? self.greenlightEvery : 0
-                self.greenlightEveryNote = ""
+                guard gen == self.everyGen else { return }
+                if Self.noAutomation(result) {
+                    self.greenlightEvery = 0
+                } else if result.succeeded, let a {
+                    self.greenlightEvery = (a["enabled"] as? Bool ?? true) ? m ?? -1 : 0
+                } else {
+                    self.greenlightEveryFail = .read; return
+                }
                 ud.set(self.greenlightEvery, forKey: "greenlightEvery")
+                self.greenlightEveryFail = nil
+                if self.greenlightEvery == 0 { self.greenlightTimerFailed = false }
             }
+        }
+    }
+
+    /// The user turned Greenlight's notifications off, or set them to show no banner. Not asked yet isn't off.
+    static func bannersBlocked(_ status: UNAuthorizationStatus, _ style: UNAlertStyle) -> Bool {
+        status == .denied || (status == .authorized && style == .none)
+    }
+    @Published var bannersOff = false  // macOS shows none of our banners: Settings › Autonomy says so
+    var readNotificationSettings: (@escaping @Sendable (UNAuthorizationStatus, UNAlertStyle) -> Void) -> Void = { done in
+        guard !uitest && !unittest && !selftest else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { s in done(s.authorizationStatus, s.alertStyle) }
+    }
+    func readBannersOff() {
+        nonisolated(unsafe) let show = { [weak self] (off: Bool) in self?.bannersOff = off }  // only called on the main thread
+        readNotificationSettings { status, style in
+            let off = Self.bannersBlocked(status, style)
+            DispatchQueue.main.async { show(off) }
         }
     }
 
@@ -858,10 +915,61 @@ final class Core: ObservableObject {
     }
 
     func setGreenlightEvery(_ m: Int) {
+        guard m >= 0 else { return }  // -1 is "Custom", read-only
+        everyGen &+= 1
         greenlightEvery = m
-        ud.set(m, forKey: "greenlightEvery")
+        if everySaving { everyPending = m; return }
+        everySaving = true
+        saveGreenlightEvery(m)
+    }
+
+    func retryGreenlightEvery() {
+        if greenlightEveryFail == nil && greenlightTimerFailed {
+            guard !everySaving else { return }
+            everyGen &+= 1
+            everySaving = true
+            installGreenlightTimer()
+        } else {
+            loadGreenlightEvery()
+        }
+    }
+
+    private func finishEveryOp(saved: Int? = nil, fail: EveryFail? = nil, timerFailed: Bool? = nil) {
+        DispatchQueue.main.async {
+            if let m = saved { ud.set(m, forKey: "greenlightEvery") }
+            if let tf = timerFailed { self.greenlightTimerFailed = tf }
+            if let next = self.everyPending {
+                self.everyPending = nil
+                self.saveGreenlightEvery(next)
+                return
+            }
+            self.everySaving = false
+            self.greenlightEveryFail = fail
+            if fail == .save { self.greenlightEvery = ud.object(forKey: "greenlightEvery") as? Int ?? 0 }
+        }
+    }
+
+    private func installGreenlightTimer(saved: Int? = nil) {
+        guard !uitest else { finishEveryOp(saved: saved, fail: nil, timerFailed: false); return }  // uitest runs in a sandboxed GREENLIGHT_HOME; never touch the Mac's real LaunchAgent
+        executor.run("\(py)/auto.py install --if-missing") { [weak self] installed in
+            self?.finishEveryOp(saved: saved, fail: nil, timerFailed: !installed.succeeded)
+        }
+    }
+
+    private func saveGreenlightEvery(_ m: Int) {
         executor.run("\(py)/auto.py edit greenlight " + (m == 0 ? "--disabled" : "--enabled --schedule '*/\(m) * * * *'")) { [weak self] result in
-            DispatchQueue.main.async { self?.greenlightEveryNote = result.succeeded ? "" : "Couldn't save the schedule on \(host)." }
+            guard let self else { return }
+            guard Self.noAutomation(result) else {
+                guard result.succeeded else { self.finishEveryOp(fail: .save); return }
+                if m > 0 { self.installGreenlightTimer(saved: m) } else { self.finishEveryOp(saved: m, fail: nil, timerFailed: false) }
+                return
+            }
+            if m == 0 { self.finishEveryOp(saved: 0, fail: nil, timerFailed: false); return }
+            self.executor.run("\(py)/auto.py add greenlight --orchestrator --schedule '*/\(m) * * * *'") { [weak self] added in
+                guard let self else { return }
+                guard added.succeeded else { self.finishEveryOp(fail: .save); return }
+                self.installGreenlightTimer(saved: m)
+            }
         }
     }
 
@@ -1905,6 +2013,22 @@ final class Core: ObservableObject {
         return "Lost the connection to \(hostDisplayName(h)) (exit \(code))."
     }
 
+    /// Chief asks for something on the user's screen (scripts/app_ui.py) and waits for the answer. The claim is on the host, so a
+    /// reply followed again from its first event (a relaunch, a dropped connection) never does it twice.
+    private func answerUI(_ id: String, _ r: Run) {
+        let cmd = "\(pyCmd(on: r.runHost))/pane.py _ui", ex = executor
+        ex.run("\(cmd) claim \(id)", on: r.runHost) { [weak self] res in
+            guard res.exitCode == 0, let q = res.stdout.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) else { return }
+            let answer: ([String: Any]) -> Void = { a in
+                guard let d = try? JSONSerialization.data(withJSONObject: a) else { return }
+                ex.run("\(cmd) reply \(id)", on: r.runHost, stdin: String(decoding: d, as: UTF8.self))
+            }
+            guard let self, self.run === r, !r.stopping else { return answer(["ok": false, "error": "the user stopped this reply, so nothing was done"]) }
+            let typing = r.carry.map { self.keyAt > $0.typed ?? .distantPast } ?? false  // as the reply's own [console: …]
+            self.basementUI(ChiefAsk(q, id: id, looksOnly: r.watch || r.checkIn, stay: typing), answer)
+        }
+    }
+
     private func event(_ l: String, _ r: Run) {
         guard run === r, let j = Core.turnLine(l) else { return }
         if j["e"] as? String != "turn" { r.applied += 1 }  // the turn's own lines, as `follow` sends them again (seen)
@@ -1917,6 +2041,8 @@ final class Core: ObservableObject {
             if r.turnMs == nil { r.turnMs = Int(((ProcessInfo.processInfo.systemUptime - r.startUptime) * 1000).rounded()) }
             r.turnId = id
             savePending(r, id)
+        case "ui":
+            if let id = j["id"] as? String, id.range(of: #"^[0-9a-f]{32}\z"#, options: .regularExpression) != nil { answerUI(id, r) }
         case "fallback":
             let fromH = j["from"] as? String ?? ""
             let engine = j["engine"] as? String ?? "claude"
@@ -2100,8 +2226,9 @@ final class Core: ObservableObject {
         tps = 0
         if ok && !r.stopping && !r.watch && !r.checkIn {
             if let w = st.console {
-                if let c = r.carry, keyAt > c.typed ?? .distantPast || c.moved == "done" {
-                    msgs.append(Msg(.note, "Next: \(w), not opened: you may still be typing in \(c.name)'s terminal."))
+                let up = w == centerMark  // up leaves a draft where it is, so only keys since hold it
+                if let c = r.carry, keyAt > c.typed ?? .distantPast || (c.moved == "done" && !up) {
+                    msgs.append(Msg(.note, "Next: \(up ? "the Center view" : w), not opened: you may still be typing in \(c.name)'s terminal."))
                 } else { openConsole(w) }
                 if !r.superseded { point(w, on: r.runHost) }
             }
@@ -2168,7 +2295,7 @@ final class Core: ObservableObject {
             setSeen(nums.first ?? 0, h)
             outboxEnd[hostNorm(h)] = nums.count > 1 ? nums[1] : nums.first ?? 0  // the backlog it replays ends there
             outboxStarted[hostNorm(h)] = Self.outboxNow()
-            if sameHost(h, host) { serverConnected = true; syncConnected() }
+            if sameHost(h, host) { serverConnected = true; syncConnected(); onHostBack() }
             reconcileSending(on: h)  // an answer the last run quit while sending
             syncAway(with: h)
             return

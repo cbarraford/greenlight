@@ -129,6 +129,15 @@ def clear_cache():
         _LOAD_CACHE = (None, [])
 
 
+_BLANK = {"id": "", "ts": -1, "via": "", "workspace": None, "key": None, "kind": "", "question": "", "answer": None, "closed": None}  # what every reader expects; -1: no real time
+
+
+def _whole(rec):
+    """A record a hand edit left without a field or a real time, filled in; any other as it is (book() compares them)."""
+    odd = {k: v for k, v in _BLANK.items() if v is not None and not isinstance(rec.get(k), int | float if k == "ts" else str)}
+    return _BLANK | rec | odd if odd or not _BLANK.keys() <= rec.keys() else rec
+
+
 def _load_uncached_with_raw(f):
     if not f.exists():
         return [], []
@@ -136,8 +145,9 @@ def _load_uncached_with_raw(f):
     for line in f.read_text().splitlines():
         if line.strip():
             with contextlib.suppress(ValueError):  # an interrupted append must not hide earlier valid answers
-                if isinstance(rec := json.loads(line), dict):  # nor a stray scalar or list line
-                    records.append(rec)
+                rec = json.loads(line)
+                if isinstance(rec, dict) and (rec.get("id") or rec.get("key") or rec.get("question")):  # nor a stray scalar, list or empty line
+                    records.append(_whole(rec))
                     raw_lines.append(line)
     return records, raw_lines
 

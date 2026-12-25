@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+import unicodedata
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
@@ -24,6 +26,25 @@ SETUP_TEXT = "Claude Code's first-time setup isn't finished: answer its question
 _SETUP_BANNER_RE = re.compile(r"Welcome to Claude Code v\d")
 _SETUP_RE = re.compile(r"\s*(?:Choose the text style that looks best|Select login method:|Paste code here if prompted|Security notes:"
                        r"|Use Claude Code's terminal setup\?|\W*(?:Login successful\.\s*)?Press Enter to continue)", re.I)
+
+
+def project_folder(path: str) -> str:
+    """The folder under ~/.claude/projects where Claude Code (2.1.358) keeps a directory's transcripts. It counts as
+    JavaScript does, so an emoji is two characters, and a name over 200 is cut there and given a hash of the path."""
+    if sys.platform == "darwin":
+        path = unicodedata.normalize("NFC", path)  # as Claude does there, not on Linux: a decomposed é is one character
+    name = re.sub(r"[^A-Za-z0-9]", lambda m: "--" if m[0] > "\uffff" else "-", path)
+    if len(name) <= 200:
+        return name
+    raw, h, tail = path.encode("utf-16-le", "surrogatepass"), 0, ""
+    for i in range(0, len(raw), 2):
+        h = (h * 31 + raw[i] + (raw[i + 1] << 8)) & 0xFFFFFFFF
+    h = min(h, (1 << 32) - h)  # abs() of it as a signed 32-bit number
+    while h:
+        h, digit = divmod(h, 36)
+        tail = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + tail
+    return f"{name[:200]}-{tail or '0'}"
+
 
 TABS_RE = re.compile(r"^\s*←.*(?:☐|☒)")  # Claude Code's picker for several questions
 CLAUDE_SPIN_RE = re.compile(r"^[·✢✳✶✻✽*]\s\S.*…\s*\(\d+[hms]\b")

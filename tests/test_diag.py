@@ -485,6 +485,76 @@ def test_doctor_forge_timeout_continues_and_suggests_status(diag_env, monkeypatc
     assert d["fixes"]["glab_auth"] == "run glab auth status to see what's wrong"
 
 
+def test_doctor_says_a_sign_in_that_only_this_shell_has(diag_env, monkeypatch):
+    bin_ = diag_env / "bin"
+    bin_.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    monkeypatch.setattr(diag.bins, "DIRS", ())
+    monkeypatch.setattr(diag, "_doctor_agents", lambda add, agents, quick=False: add("agent_cli", True, n=1))
+    for v in (v for vs in diag._TOKEN_VARS.values() for v in vs):
+        monkeypatch.delenv(v, raising=False)
+
+    def saved(signed_in):  # a gh and a glab that a token variable signs in, with or without a saved sign-in of their own
+        for tool, var in (("gh", "GITHUB_TOKEN"), ("glab", "GITLAB_TOKEN")):
+            (bin_ / tool).write_text(f"""#!/bin/sh
+[ "$1" = auth ] || {{ echo "{tool} version 9.9.9"; exit 0; }}
+[ -n "${var}" ] || {signed_in} || {{ echo "You are not logged into any GitHub hosts" >&2; exit 1; }}
+""")
+            (bin_ / tool).chmod(0o755)
+        d = diag.with_fixes(diag.doctor())
+        return {c["check"]: c for c in d["checks"] if c["check"].endswith(("_saved", "_auth"))}, d.get("fixes", {})
+    monkeypatch.setenv("GITHUB_TOKEN", "made-up")
+    monkeypatch.setenv("GITLAB_TOKEN", "made-up")
+    got, fixes = saved("false")
+    assert got["gh_auth"]["ok"] and got["glab_auth"]["ok"], got
+    assert got["gh_saved"] == {"check": "gh_saved", "ok": False, "state": "env_only"} and not got["glab_saved"]["ok"], got
+    assert "env -u GH_TOKEN -u GITHUB_TOKEN gh auth login" in fixes["gh_saved"] and "glab auth login" in fixes["glab_saved"]
+    assert not {"gh_saved", "glab_saved"} & set(saved("true")[0])  # signed in without the variable too
+    monkeypatch.delenv("GITHUB_TOKEN")
+    monkeypatch.delenv("GITLAB_TOKEN")
+    assert not {"gh_saved", "glab_saved"} & set(saved("true")[0])  # no variable: nothing to add
+
+
+def test_doctor_names_a_gh_or_glab_too_old_for_greenlight(diag_env, monkeypatch):
+    bin_ = diag_env / "bin"
+    bin_.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    monkeypatch.setattr(diag.bins, "DIRS", ())
+    monkeypatch.setattr(diag, "_doctor_agents", lambda add, agents, quick=False: add("agent_cli", True, n=1))
+
+    def versions(gh, glab, signed_in=0):
+        for tool, said in (("gh", gh), ("glab", glab)):
+            (bin_ / tool).write_text(f'#!/bin/sh\n[ "$1" = auth ] && exit {signed_in}\necho "{said}"\n')
+            (bin_ / tool).chmod(0o755)
+        d = diag.with_fixes(diag.doctor())
+        return [c for c in d["checks"] if c["check"].endswith("_version")], d.get("fixes", {})
+
+    old, fixes = versions("gh version 2.45.0 (2024-03-04 Ubuntu 2.45.0-1)", "glab version 1.36.0 (2024-02-05)")
+    assert {c["check"]: (c["ok"], c["state"], c["version"]) for c in old} == {
+        "gh_version": (False, "old", "2.45"), "glab_version": (False, "old", "1.36")}, old
+    assert "2.48" in fixes["gh_version"] and "1.37" in fixes["glab_version"]
+    assert versions("gh version 2.48.0 (2024-04-17)", "glab 1.112.0 (abc)")[0] == [], "1.112 is newer than 1.37"
+    assert versions("gh version DEV", "glab DEV")[0] == [], "a build of its own: nothing to compare"
+    assert versions("gh version 2.45.0", "glab 1.36.0", signed_in=1)[0] == [], "signing in comes first"
+
+
+def test_doctor_names_a_worktrunk_too_old_for_greenlight(diag_env, monkeypatch):
+    wt = diag_env / "wt"
+    monkeypatch.setenv("WORKTRUNK_BIN", str(wt))
+    monkeypatch.setattr(diag, "_doctor_agents", lambda add, agents, quick=False: add("agent_cli", True, n=1))
+
+    def version(said):
+        wt.write_text(f"#!/bin/sh\necho '{said}' >&2\n")  # Worktrunk 0.35 and earlier print it on stderr
+        wt.chmod(0o755)
+        d = diag.with_fixes(diag.doctor())
+        return [c for c in d["checks"] if c["check"] == "worktrunk_version"], d.get("fixes", {})
+    monkeypatch.setattr(diag, "bins", mock.Mock(find=lambda name, **kw: str(wt) if name == "wt" else None))  # no gh or glab to ask
+    old, fixes = version("wt v0.34.2")
+    assert old == [{"check": "worktrunk_version", "ok": False, "state": "old", "version": "0.34"}] and "0.35" in fixes["worktrunk_version"]
+    assert not [c for c in diag.doctor(quick=True)["checks"] if c["check"] == "worktrunk_version"], "quick runs no program"
+    assert version("wt v0.35.0")[0] == []
+
+
 def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
     # usage: chat turns and automation runs roll up per harness.model; orchestrator and skipped runs aren't agent runs
     for o, c in ((1200, 5.123), (800, 3.0)):
@@ -1323,6 +1393,7 @@ class FakeGh:
 def _report(monkeypatch, gh, execute=False, **j):
     monkeypatch.setattr(diag, "doctor", lambda quick=False: {"ok": True, "checks": []})
     monkeypatch.setattr(diag, "find_gh", lambda: "/bin/gh")
+    diag.version()  # asks git once per process: before gh stands in for every command
     monkeypatch.setattr(diag.subprocess, "run", gh)
     return diag.report_json(json.dumps({"title": "Blank sidebar", "body": "It went blank.", **j}), execute)
 
@@ -1414,3 +1485,23 @@ def test_bundle_into_a_folder_and_with_a_broken_leak_file(diag_env, capsys, monk
     with pytest.raises(SystemExit):
         diag.main(["report", "--title", "x"])
     assert "leak.re" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_doctor_names_an_automations_file_nothing_can_read(diag_env):
+    for bad in ("{", "[]"):
+        (diag_env / "automations.json").write_text(bad)
+        d = diag.with_fixes(diag.doctor(quick=True))
+        assert {"check": "automations_json", "ok": False, "state": "invalid"} in d["checks"] and "automations.json" in d["fixes"]["automations_json"]
+    (diag_env / "automations.json").unlink()
+    assert not [c for c in diag.doctor(quick=True)["checks"] if c["check"] == "automations_json"]
+    # oversized pid files and live-tick phase files never crash doctor or count as stale_pids
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    (diag_env / "auto").mkdir(exist_ok=True)
+    (diag_env / "auto" / "huge.pid").write_text(str(10**30))
+    (diag_env / f"orchestrator-phase-{os.getpid()}.pid").write_text(json.dumps({"phase": dead.pid}))
+    assert diag.dead_pid_files() == []
+    assert {"check": "stale_pids", "ok": True, "n": 0} in diag.doctor(quick=True)["checks"]
+    # self_update needs the timer even with no enabled automations
+    (diag_env / "config.json").write_text(json.dumps({"self_update": {"source": "/src"}}))
+    assert {"check": "auto_timer", "ok": False, "state": "missing"} in diag.doctor(quick=True)["checks"]

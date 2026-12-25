@@ -5,7 +5,7 @@ import Foundation
 // MARK: Settings: repo lifecycles, instructions, memory
 
 /// One lifecycle stage as dash.py's lifecycle-get gives it: a built-in check, or the user's own (done: "signoff" | "label=x" | "check=x").
-struct Stage: Identifiable, Equatable { let id = UUID(); var key: String, req: String, done: String, run = "", owner = "", phase = "" }
+struct Stage: Identifiable, Equatable { let id = UUID(); var key: String, req: String, done: String, run = "", owner = "", phase = "", own = false }  // own: yours, even while its key reads like a built-in's
 
 /// One key of a repo's checked-in config (.greenlight/config.json over .greenlight.json) as dash.py's repo-config-get gives it:
 /// its effective value, where that came from (built-in, repo, global, lifecycle, you), the repo's value and your override.
@@ -205,7 +205,7 @@ final class RulesStore: ObservableObject {
         return (try? JSONSerialization.data(withJSONObject: ["from": from, "paths": paths], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
     static func skippedRepoNamesNote(_ j: [String: Any]) -> String? {
-        let names = ((j["invalid_repos"] as? [String]) ?? []).map { ($0 as NSString).lastPathComponent }
+        let names = ((j["invalid_repos"] as? [String]) ?? []).map(repoFolderName)
         guard !names.isEmpty else { return nil }
         return "Skipped \(names.count == 1 ? "a repo" : "\(names.count) repos") with unsupported folder names: \(names.joined(separator: ", "))."
     }
@@ -225,6 +225,7 @@ final class RulesStore: ObservableObject {
                     + (failed.isEmpty ? "" : " Couldn't read \(failed.joined(separator: ", ")): run it again once \(failed.count == 1 ? "it's" : "they're") up.")
                     + (folder.map { " Skipped \($0.contains("; ") ? "folders" : "a folder"): \($0)." } ?? "")
                     + (Self.skippedRepoNamesNote(j).map { " \($0)" } ?? "")
+                    + ((j["hints"] as? [String]) ?? []).map { "\n\($0)" }.joined()
                 self.importPlan = nil
             }
         }
@@ -522,11 +523,13 @@ final class RulesStore: ObservableObject {
         autoOn = j["on"] as? [String: Int] ?? [:]
     }
     func setAuto(_ k: String, _ gate: Int?) {  // saved at once; nil = off
-        let r = repo
-        autoOn[k] = gate
+        let r = repo, before = autoOn
+        autoOn[k] = gate; status = ""
         if gate != nil { ud.set(true, forKey: "autorun") }  // the app keeps the Basement's page loaded and its workspaces fresh from now on
         let s = String(decoding: (try? JSONSerialization.data(withJSONObject: autoOn)) ?? Data(), as: UTF8.self)
-        call("autorun-set", r, s) { [weak self] j in if self?.repo == r { self?.gotAuto(j) } }
+        call("autorun-set", r, s, onError: { [weak self] in if self?.repo == r { self?.autoOn = before } }) { [weak self] j in  // not saved: not on
+            if self?.repo == r { self?.gotAuto(j) }
+        }
     }
     func getPrompt() {
         let r = repo, k = kind
@@ -544,14 +547,16 @@ final class RulesStore: ObservableObject {
     }
     func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
         guard promptLoaded else { status = "This prompt hasn't loaded yet."; return }
-        let r = repo, k = kind, text = review, model = promptModel
+        let r = repo, k = kind, text = review, model = promptModel, sent = promptNow
         let own = reviewOwn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: model.isEmpty ? [:] : ["model": model, "effort": promptEffort])) ?? Data(), as: UTF8.self)
         let savePrompt: () -> Void = { [weak self] in
             guard let self else { return }
             self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
                 guard let self, self.repo == r else { return }
+                let edited = self.kind == k && self.promptNow != sent, typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
                 self.gotReview(j)
+                if edited { (self.review, self.reviewOwn, self.promptModel, self.promptEffort) = typed }  // typed while the save ran
                 if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
             }
         }
@@ -565,8 +570,10 @@ final class RulesStore: ObservableObject {
         let r = targetRepo ?? repo
         let keptHostOpt = options["host"]
         if repo == r {
+            builtins = j["builtins"] as? [String: String] ?? [:]
             stages = ((j["stages"] as? [[String: String]]) ?? []).map {
-                Stage(key: $0["key"] ?? "", req: $0["req"] ?? "", done: $0["done"] ?? "", run: $0["run"] ?? "", owner: $0["owner"] ?? "", phase: $0["phase"] ?? "")
+                Stage(key: $0["key"] ?? "", req: $0["req"] ?? "", done: $0["done"] ?? "", run: $0["run"] ?? "", owner: $0["owner"] ?? "", phase: $0["phase"] ?? "",
+                      own: builtins[$0["key"] ?? ""] == nil)
             }
             let served = j["options"] as? [String: String] ?? [:]
             var newOpts = served
@@ -574,7 +581,6 @@ final class RulesStore: ObservableObject {
             options = newOpts
             rules = j["rules"] as? String ?? ""; checklist = j["checklist"] as? String ?? ""
             intro = j["intro"] as? String ?? ""; source = j["source"] as? String ?? ""
-            builtins = j["builtins"] as? [String: String] ?? [:]
             let tracks = Set(j["tracks_base"] as? [String] ?? [])  // an older host sends none: a save writes every part, as it did
             var shown = lifecycleDoc()
             shown["options"] = served  // the host's, not a host pick in flight
@@ -586,7 +592,8 @@ final class RulesStore: ObservableObject {
     }
     func save() {
         guard lifecycleLoaded else { status = "This lifecycle hasn't loaded yet."; return }
-        for s in stages where builtins[s.key] == nil {
+        for s in stages where s.own {
+            if builtins[s.key] != nil { status = "\(s.key) is a built-in stage’s key. Give yours another."; return }
             if s.done.hasPrefix("label="), s.done.dropFirst(6).trimmingCharacters(in: .whitespaces).isEmpty {
                 status = "Enter a label name for stage \(s.key)."; return
             }
@@ -601,15 +608,25 @@ final class RulesStore: ObservableObject {
         var doc = lifecycleDoc()
         doc["loaded"] = loadedDoc
         let s = String(decoding: (try? JSONSerialization.data(withJSONObject: doc)) ?? Data(), as: UTF8.self)
-        let seq = nextHostSeq(for: r)
+        let seq = nextHostSeq(for: r), sent = lifecycleNow
         call("lifecycle-set", r, s) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-set", r), on: "local", stdin: s)
             }
+            let edited = self.repo == r && self.lifecycleNow != sent, typed = (self.stages, self.options, self.rules, self.checklist, self.intro)
             self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
+            if edited {  // typed while the save ran; the host saves by itself
+                let host = self.options["host"]
+                (self.stages, self.options, self.rules, self.checklist, self.intro) = typed; self.options["host"] = host
+            }
             if self.repo == r { self.status = "Saved." }
         }
+    }
+    /// A stage of your own goes in before the last one, under the first free key: a stage taken out leaves a gap, and keys can't repeat.
+    func addOwnStage() {
+        let key = (stages.count + 1 ... 2 * stages.count + 1).lazy.map { "stage\($0)" }.first { k in !self.stages.contains { $0.key == k } } ?? "stage"
+        stages.insert(Stage(key: key, req: "", done: "signoff", own: true), at: max(0, stages.count - 1))
     }
     /// The page's lifecycle as lifecycle-set takes it.
     func lifecycleDoc() -> [String: Any] {
@@ -631,7 +648,12 @@ final class RulesStore: ObservableObject {
     func removeChatAllow(_ rule: String) { call("chat-allow-rm", rule) { self.chatAllow = $0["rules"] as? [String] ?? [] } }
     func saveInstructions() {  // empty: dash.py deletes the file, so never before it loaded
         guard instructionsLoaded else { status = "Your instructions haven't loaded yet."; return }
-        call("instructions-set", "-", instructions) { self.gotInstructions($0); self.status = "Saved." }
+        let sent = instructions
+        call("instructions-set", "-", sent) {
+            let typed = self.instructions
+            self.gotInstructions($0); self.status = "Saved."
+            if typed != sent { self.instructions = typed }  // typed while the save ran
+        }
     }
     func gotNotes(_ j: [String: Any]) {
         notes = ((j["notes"] as? [[String: String]]) ?? []).map { (name: $0["name"] ?? "", text: $0["text"] ?? "") }

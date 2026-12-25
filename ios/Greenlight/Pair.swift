@@ -8,8 +8,10 @@ struct Pair: View {
     @State private var code: String
     @State private var busy = false
     @State private var problem: String?
+    private let fromLink: Bool
 
     init(link: PairLink?) {
+        fromLink = link != nil
         _address = State(initialValue: link?.url.absoluteString ?? "")
         _code = State(initialValue: link?.code ?? "")
     }
@@ -20,9 +22,13 @@ struct Pair: View {
                 VStack(alignment: .leading, spacing: DS.Space.s16) {
                     Text("Pair a host").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
                     VStack(alignment: .leading, spacing: DS.Space.s8) {
-                        Text("On the host, in Greenlight's folder, run:").type(DS.TypeRole.titleSm, 400)
-                        Text("python3 scripts/phone_api.py pair").type(DS.TypeRole.bodyCopy).monospaced().textSelection(.enabled)
-                        Text("Then open the link it prints on this iPhone, or type in the address and code.").type(DS.TypeRole.titleSm, 400)
+                        if fromLink, problem == nil {
+                            Text("Your link filled this in. Check the address, then tap Pair.").type(DS.TypeRole.titleSm, 400)
+                        } else {
+                            Text("On the host, in Greenlight's folder, run:").type(DS.TypeRole.titleSm, 400)
+                            Text("python3 scripts/phone_api.py pair").type(DS.TypeRole.bodyCopy).monospaced().textSelection(.enabled)
+                            Text("Then open the link it prints on this iPhone, or type in the address and code.").type(DS.TypeRole.titleSm, 400)
+                        }
                     }
                     .foregroundStyle(Color.muted)
                     PasteButton(payloadType: String.self) { paste($0.first ?? "") }.tint(.go).accessibilityLabel("Paste link").disabled(busy)

@@ -17,6 +17,7 @@ DIAG_KEYS: frozenset[str] = frozenset({
 })
 
 ERROR_CLASSES: tuple[tuple[str, str], ...] = (
+    ("sso", "\\bSAML enforcement"),
     ("rate_limit", "rate.?limit|\\b429\\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"),
     ("auth", "\\b401\\b|\\b403\\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|host key verification|invalid_grant|\\boauth"),
     ("permission", "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"),

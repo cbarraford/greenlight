@@ -288,13 +288,18 @@ func findPython(_ remote: String, dirs: [String] = SetupFacts.dirs, apple: Strin
         + "if [ -x \"$gl_p/python3\" ]; then PATH=\"$gl_p:$PATH\"; export PATH; break; fi; done;; esac; "
 }
 
+/// Printed right before a command's own output: whatever a login profile or a host's .bashrc printed comes before it ("Agent pid 123",
+/// a welcome), and is no part of the answer.
+let replyMark = "greenlight-reply-starts"
+
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
+    let marked = "echo \(replyMark); " + remote
     if host.isEmpty || host == "local" {
-        if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
+        if uitest || selftest { return ("/bin/sh", ["-c", marked]) }
         if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
-        return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + remote])
+        return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + marked])
     }
-    let remote = shLine(protocolGate(remote, on: host) + remote)
+    let remote = shLine(protocolGate(remote, on: host) + marked)
     if let muxSocket {
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }
@@ -356,6 +361,22 @@ func warmSshHostsAsync(configPath: String = NSHomeDirectory() + "/.ssh/config", 
         if let onChange, prev != cur { onChange(cur) }
     }
 }
+
+/// ~/.ssh/config's path, made first (empty, for this user only, as ssh wants it) on a Mac that has none: `open` can't open a missing file.
+func ensureSshConfig(home: String = NSHomeDirectory()) -> String {
+    let dir = home + "/.ssh", f = dir + "/config", fm = FileManager.default
+    if !fm.fileExists(atPath: dir) { try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+    let fd = open(f, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+    if fd >= 0 {
+        fchmod(fd, 0o600)
+        close(fd)
+    }
+    return f
+}
+
+/// Greenlight's page in System Settings › Notifications.
+let notificationSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(Bundle.main.bundleIdentifier ?? "")")!
+
 /// Whether a Basement tab's home runs greenlight's scripts (dash.py turn can read its pane there): a workspace or the home on
 /// the scripts' host (also as @<host>, a tab saved before GREENLIGHT_HOST moved there), and @local (this Mac). Another @host has none. terminal.html's scriptsOn is the same rule.
 func runsScripts(_ ws: String) -> Bool { !ws.hasPrefix("@") || ws == "@local" || ws == "@" + host }

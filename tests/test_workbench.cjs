@@ -63,6 +63,12 @@ test("parse and pairs: files in numstat order, hunks with old and new numbers, a
     {mode: "head"})), "Notes on the diff (uncommitted changes):\n- a:2: x\n- b:4-6: y\n- c:9 (removed): z");
 });
 
+test("parse: a removed line that starts with \"-- \" is a line, not a file header", async page => {
+  const ls = await page.evaluate(() => GLDiff.parse({files: [["a.sql", "1", "2"]], status: ["M"],
+    patch: "diff --git a/a.sql b/a.sql\nindex 1..2 100644\n--- a/a.sql\n+++ b/a.sql\n@@ -1,3 +1,2 @@\n select 1;\n--- drop old rows\n-delete from t;\n+++ x\n"})[0].hunks[0].lines.map(l => l.k + l.t));
+  assert.deepEqual(ls, [" select 1;", "--- drop old rows", "-delete from t;", "+++ x"]);
+});
+
 /* ---------- the Diff tab on Center's workspace page ---------- */
 test("Diff tab: unified by default, patch text stays text, +/− glyphs kept; Split pairs the sides and the choice is kept", async page => {
   await openDiff(page);
@@ -191,6 +197,12 @@ test("lifecycle bar: Merge arms then merges (Cancel and 5s disarm); Mark ready a
   assert.equal((await posts(page, "merge")).length, 0, "the first click only arms it");
   await page.click("#wp-mergeno");
   assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Merge !7");
+  await page.locator("#wp-merge").dblclick();
+  await page.click("#wp-mergeno"); await page.focus("#wp-merge");
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "a double-click or a held Enter only arms it");
+  await page.click("#wp-mergeno");
   await page.click("#wp-merge"); await page.click("#wp-merge");
   assert.deepEqual(await lastPost(page, "merge"), {cmd: "merge", path: "/w/feat-x"});
   assert.equal(await page.$eval("#wp-merge", b => b.disabled), true, "busy while it merges");
@@ -228,6 +240,14 @@ test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the p
   await page.click("#wp-goal"); await page.focus("#wp-goaltext"); await page.keyboard.press("Escape");
   assert.equal(await page.$("#wp-goaltext"), null, "Esc cancels the edit");
   assert.ok(await page.$("#wp-goal"), "and the page stays");
+  // a half-written goal is there again after a look at another workspace; one that saves meanwhile isn't
+  await page.click("#wp-goal"); await page.fill("#wp-goaltext", "Half a thought");
+  await page.evaluate(() => { openPage("deploy-z"); openPage("feat-x") });
+  assert.equal(await page.$eval("#wp-goaltext", t => t.value), "Half a thought");
+  await page.click("#wp-goalsave");
+  await page.evaluate(() => { openPage("deploy-z"); window.mc.tree({op: "goal", path: "/w/feat-x", ok: true}); openPage("feat-x") });
+  assert.equal(await page.$("#wp-goaltext"), null);
+  await page.click("#wp-goal"); assert.equal(await page.$eval("#wp-goaltext", t => t.value), "Half a thought", "saved from another page: the new goal"); await page.keyboard.press("Escape");
 });
 
 test("Steward, Park and Hold toggle with their state; Hold goes through tree hold and shows from the goal", async page => {
@@ -343,7 +363,7 @@ test("edge cases: renamed files don't duplicate, split context notes survive lay
   await page.click("#wp-hold");
   await page.evaluate(() => window.mc.tree({op: "hold", path: "/w/deploy-z", ok: true, goal: "", hold: false}));
   assert.equal(await page.$eval("#wp-hold", b => b.getAttribute("aria-pressed")), "false", "empty goal_live doesn't fall back to stale p.goal");
-  assert.match(await page.textContent("#main .facts"), /No goal in the Orca comment/);
+  assert.match(await page.textContent("#main .facts"), /No goal set/);
 
   // invalid workspace path fails cleanly with toast instead of hanging
   await page.evaluate(() => {
