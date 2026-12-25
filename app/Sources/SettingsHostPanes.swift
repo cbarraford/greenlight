@@ -338,7 +338,7 @@ extension SettingsView {
         if here && (d == "~" || d.hasPrefix("~/")) { d = NSHomeDirectory() + d.dropFirst() }
         while d.count > 1 && d.hasSuffix("/") { d.removeLast() }
         guard isValidPosixPath(d) else {
-            rs.projNote = "\(d) isn't a full path" + (here ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) only)."; return
+            rs.projNote = "\(d) isn't a full path" + (here ? "" : " on \(hostLabel), starting with /") + " (letters, digits, spaces and . _ - @ + ~ , ( ) # = % only)."; return
         }
         let id = rs.proj
         commitProjects { l in if let j = l.firstIndex(where: { pid($0) == id }), !pstrings(l[j], "dirs").contains(d) { l[j]["dirs"] = pstrings(l[j], "dirs") + [d] } }

@@ -1291,6 +1291,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && TermMetadataCache.pickEditor(installed, zed)?.bid == cursor && TermMetadataCache.pickEditor([], vs) == nil)
     check("Open in editor: a remote host is Zed's ssh:// project, else VS Code's or Cursor's vscode-remote URL, a space in the path encoded",
           editorOpen(bid: zed, host: "devbox", cwd: "/srv/u/w/a") == .zedCLI("ssh://devbox/srv/u/w/a")
+          && editorOpen(bid: zed, host: "devbox", cwd: "/srv/w/fix-#1") == .zedCLI("ssh://devbox/srv/w/fix-%231")
           && editorOpen(bid: vs, host: "devbox", cwd: "/srv/u/w/a") == URL(string: "vscode://vscode-remote/ssh-remote+devbox/srv/u/w/a").map(EditorOpen.url)
           && editorOpen(bid: cursor, host: "devbox", cwd: "/srv/u/my w") == URL(string: "cursor://vscode-remote/ssh-remote+devbox/srv/u/my%20w").map(EditorOpen.url))
     check("Open file in editor: supports line/col locally and over SSH, percent-encodes Zed ssh://, preserves remote /tmp, rejects traversal or relative paths",
