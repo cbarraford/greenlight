@@ -398,6 +398,8 @@ def adopt(wait: float = 120.0) -> dict[str, Any]:
         raise UpdateError(f"managed_{managed()}")
     s = skill_path()
     ver = (s / "VERSION").read_text().strip() if (s / "VERSION").exists() else "legacy"
+    if ver.startswith(PARTIAL):  # half old, half new: as a version it would go live, and self_update no longer mend it
+        raise UpdateError("partial")
     ver = ver if VERSION_RE.fullmatch(ver) else "legacy"
     dest = versions_dir() / ver
     if dest.exists():
@@ -473,6 +475,14 @@ def _mark_copy(ver: str) -> None:
     _replace_text(skill_path() / "VERSION", ver + "\n")
 
 
+def _left_partial() -> bool:
+    """A copy whose deploy died partway, or had too full a disk to record that it failed. One under a minute old may still
+    be copying. (The tick lock would tell, but trying it here could turn a real tick away.)"""
+    if not version_info(skill_path())["version"].startswith(PARTIAL):
+        return False
+    return time.time() - (skill_path() / "VERSION").stat().st_mtime > 60
+
+
 def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
     """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
     "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
@@ -533,7 +543,7 @@ def self_update_status() -> str | None:
                 return why
         else:
             _git(src, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
-            if version_info(skill_path())["version"].startswith(PARTIAL):  # killed partway, or too full a disk to say it failed
+            if _left_partial():
                 return "deploy_failed"
     except (UpdateError, OSError, RuntimeError, ValueError):  # RuntimeError: ~nobody; ValueError: a NUL in the path
         return "git"

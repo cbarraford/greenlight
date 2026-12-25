@@ -670,25 +670,29 @@ def test_doctor_reports_a_copy_left_partial_with_no_failure_recorded(env, monkey
     ver = env["skill"] / "VERSION"
     ver.write_text("0ld0ld0\n")
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
-    before = sorted(p.name for p in env["gl"].iterdir())
     real_copy, real_write = shutil.copytree, Path.write_text
 
-    def disk_full(*_a, **_k):
-        raise OSError(28, "No space left on device")
+    def copy_fails(*_a, **_k):
+        assert ver.read_text().startswith("partial-") and update.self_update_status() == "ok"  # still copying: nothing failed yet
+        raise PermissionError(13, "the copy's own error")
 
     def write_text(self, *a, **k):
         if self.parent == env["gl"]:
             self.touch()
-            disk_full()
+            raise OSError(28, "No space left on device")
         return real_write(self, *a, **k)
 
-    monkeypatch.setattr(update.shutil, "copytree", disk_full)
+    monkeypatch.setattr(update.shutil, "copytree", copy_fails)
     monkeypatch.setattr(Path, "write_text", write_text)  # the outcome can't be written either
-    with pytest.raises(OSError, match="No space"):  # and the reason given is the copy's own
+    with pytest.raises(PermissionError, match="the copy's own error"):
         update.deploy(wait=1)
     monkeypatch.setattr(Path, "write_text", real_write)
     monkeypatch.setattr(update.shutil, "copytree", real_copy)
-    left = [p.name for p in env["gl"].iterdir() if p.name not in before]
-    assert not [n for n in left if n.startswith(".deploy.json") or n == "deploy.json"], left
+    assert not [p.name for p in env["gl"].iterdir() if "deploy.json" in p.name]
+    died = time.time() - 120
+    os.utime(ver, (died, died))
     assert ver.read_text().startswith("partial-") and update.self_update_status() == "deploy_failed"
+    with pytest.raises(update.UpdateError, match="partial"):  # nor does it become a version of its own
+        update.adopt(wait=1)
+    assert update.managed() == "copy" and not update.versions_dir().exists()
     assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
