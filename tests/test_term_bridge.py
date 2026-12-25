@@ -9,6 +9,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1079,7 +1080,8 @@ def test_a_pane_command_moves_into_its_folder_in_every_shell(tmp_path, shell):
     work.mkdir()
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
     for target, lands in ((work, work), (tmp_path / "gone", home)):
-        p = subprocess.run([exe, "-c", term_bridge._in_dir(str(target), "pwd")], env=env, cwd="/", capture_output=True, text=True, timeout=30)
+        p = subprocess.run([exe, "-c", term_bridge._in_dir(str(target), "pwd")], env=env, cwd="/", capture_output=True, text=True, timeout=30,
+                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # as tmux does: with it ignored, csh loops
         assert os.path.realpath(p.stdout.strip()) == os.path.realpath(lands), p.stderr
 
 
