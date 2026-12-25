@@ -85,6 +85,9 @@ struct WordsField: View {
     }
 }
 
+/// Whether a page is old enough to say so.
+func isOld(_ then: Date, now: Date = .now) -> Bool { now.timeIntervalSince(then) >= 60 }
+
 /// "12m ago", as the Mac app writes it. Safe on extreme or non-finite timestamps.
 func ago(_ then: Date, now: Date = .now) -> String {
     let delta = now.timeIntervalSince(then)

@@ -136,7 +136,7 @@ struct Draft: Equatable { let host: URL, text: String }
     /// How old the oldest part of the Loft is, when that isn't simply now.
     var asOf: Date? { oldest(hosts.map(\.since)) }
     func oldest(_ dates: [Date?]) -> Date? {
-        dates.compactMap(\.self).min().flatMap { !offline && Date.now.timeIntervalSince($0) < 60 ? nil : $0 }
+        dates.compactMap(\.self).min().flatMap { offline || isOld($0) ? $0 : nil }
     }
 
     // ---- the Loft, across hosts
@@ -302,9 +302,12 @@ struct Draft: Equatable { let host: URL, text: String }
         let got: Result<(questions: [Question], etag: String?)?, Trouble>
         do throws(Trouble) { got = .success(try await API.questions(was.host, etag: was.etag)) } catch { got = .failure(error) }
         // it may have been unpaired, paired again, answered, revoked or superseded by a newer refresh meanwhile
-        guard !Task.isCancelled,
-              let i = hosts.firstIndex(where: { $0.host == was.host }),
-              hosts[i].round == was.round,
+        guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }) else { return .superseded }
+        if case .failure(.unpaired) = got {  // true of this pairing however old the request is
+            markUnpaired(was.host)
+            return .failed
+        }
+        guard hosts[i].round == was.round,
               hosts[i].fetchSeq == was.fetchSeq else { return .superseded }
         switch got {
         case .success(let new):
@@ -315,12 +318,8 @@ struct Draft: Equatable { let host: URL, text: String }
             await deliver(was.host)
             return .applied
         case .failure(let t):
-            if t == .unpaired {
-                markUnpaired(was.host)
-            } else {
-                hosts[i].trouble = t
-                pruneQuestionState()
-            }
+            hosts[i].trouble = t
+            pruneQuestionState()
             return .failed
         }
     }
@@ -371,8 +370,8 @@ struct Draft: Equatable { let host: URL, text: String }
                     if asked.contains(where: { $0.id == a.id }) { notes[a.id] = why }
                 } else {  // it may have arrived all the same: the host counts the same answer once
                     held = rest + [Held(host: a.host.id, q: a.q, answer: text)]
-                    // from a notification, a question can be newer than its host's list, and than one that's on its way
-                    if let i = hosts.firstIndex(where: { $0.host == a.host }), !hosts[i].questions.contains(where: { $0.id == a.q.id }) {
+                    // answered on a notification, a question can be newer than its host's list, and than one that's on its way
+                    if let i = hosts.firstIndex(where: { $0.host == a.host }), !watched() || !hosts[i].questions.contains(where: { $0.id == a.q.id && $0.seen == a.q.seen }) {
                         hosts[i].fresh = false
                         hosts[i].round += 1
                     }

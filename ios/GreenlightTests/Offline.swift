@@ -73,6 +73,11 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: file.path), "it can't be sent after a restart")
     }
 
+    @Test func aPageIsOldAfterAMinute() {
+        let now = Date.now
+        #expect(!isOld(now - 59, now: now) && isOld(now - 60, now: now))
+    }
+
     /// The "isn't sent yet" notification is up for as long as its answer waits, whatever else is known of its question.
     @Test func aWaitingAnswersNotification() {
         let about = Alerts.About(["host": "a", "question": "q"]), id = Alerts.waitingID("a", "q")

@@ -192,8 +192,9 @@ struct NotSent: View {
 /// Says that a page is an old one, until its host has sent it again.
 struct Aged: View {
     let at: Date?
+    var now = Date.now  // new each time its screen is drawn, or SwiftUI would keep what it said before
     var body: some View {
-        if let at, Date.now.timeIntervalSince(at) >= 60 { Text("This is from \(ago(at)). Checking now.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
+        if let at, isOld(at, now: now) { Text("This is from \(ago(at, now: now)). Checking now.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
     }
 }
 

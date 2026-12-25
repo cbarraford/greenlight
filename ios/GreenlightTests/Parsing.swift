@@ -677,6 +677,62 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(store.held.isEmpty && store.done?.words.contains("is settled") == true)
     }
 
+    /// The same for a question whose words are newer on the notification than in the app.
+    @Test @MainActor func anOlderVersionOfAQuestionDoesntDropItsAnswer() async throws {
+        let lists = Counter(), sent = Counter(), gate = AsyncGate()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return sent.next() == 1 ? .json(503, "{}") : .json(200, #"{"did":"tick"}"#) }
+            let n = lists.next()
+            if n == 2 { gate.blockRequest() }
+            return .json(200, #"{"questions":[\#(questionJSON(seen: n < 3 ? "v1" : "v2"))]}"#)
+        }
+        defer { srv.stop() }
+        let (store, host) = await heard(srv)
+        let refresh = Task { await store.refresh() }
+        await gate.waitEntered()
+        let new = try JSONDecoder().decode(Question.self, from: Data(questionJSON(seen: "v2").utf8))
+        #expect(await store.answer(Store.Asked(host: host, q: new), "Retry it"))
+        #expect(store.loading)
+        await gate.open()
+        await refresh.value
+        #expect(store.held.count == 1 && store.notes.isEmpty)
+        await store.refresh()
+        #expect(store.held.isEmpty && store.done?.words == "Answered: Retry it")
+    }
+
+    /// With the app out of sight its list may be from an earlier push, so it says nothing about other questions.
+    @Test @MainActor func anAnswerHeldOutOfSightDoubtsTheList() async throws {
+        let srv = try LocalHTTP { req in req.path.hasSuffix("/answer") ? .json(503, "{}") : .json(200, #"{"questions":[\#(questionJSON())]}"#) }
+        defer { srv.stop() }
+        let (store, _) = await heard(srv)
+        store.watched = { false }
+        await store.answer(try #require(store.asked.first), "Retry it")
+        #expect(store.held.count == 1 && store.loading)
+    }
+
+    /// A list that's no longer wanted still says when the host has forgotten this phone.
+    @Test @MainActor func aRevokedPhoneForgetsWhateverElseHappened() async throws {
+        let lists = Counter(), gate = AsyncGate()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(503, "{}") }
+            guard lists.next() > 1 else { return .json(200, #"{"questions":[\#(questionJSON(id: "q-1"))]}"#) }
+            gate.blockRequest()
+            return .json(401, "{}")
+        }
+        defer { srv.stop() }
+        let (store, host) = await heard(srv)
+        #expect(store.known.last([Question].self, "questions", host) != nil)
+        let refresh = Task { await store.refresh() }
+        await gate.waitEntered()
+        let new = try JSONDecoder().decode(Question.self, from: Data(questionJSON(id: "q-2").utf8))
+        await store.answer(Store.Asked(host: host, q: new), "Retry it")
+        #expect(store.held.count == 1)
+        await gate.open()
+        await refresh.value
+        #expect(store.hosts[0].trouble == .unpaired && store.held.isEmpty)
+        #expect(store.known.last([Question].self, "questions", host) == nil)
+    }
+
     /// Paired again while one held answer is on its way: the new pairing has no list yet, which says nothing about the next one.
     @Test @MainActor func pairingAgainWhileAnswersGoKeepsTheRest() async throws {
         let answers = Counter(), sent = AsyncGate(), listed = AsyncGate()
