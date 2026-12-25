@@ -7490,8 +7490,8 @@ test("full send: the axis's day names never run into each other, however long or
     for (const theme of ["", "phosphor"]) for (const width of [480, 500, 761, 800, 1300]) {  // phosphor's font is the widest
       await pg.setViewportSize({width, height: 900});
       await pg.evaluate(t => { document.documentElement.dataset.theme = t }, theme);
-      const at = await pg.$$eval(".fsl.ax .fsax", els => els.filter(e => e.getClientRects().length).map(e => { const r = e.getBoundingClientRect(); return [e.textContent, r.left, r.right, r.top - e.closest(".fslt").getBoundingClientRect().top] }));
-      assert.ok(at.every(a => a[3] >= 0), `${what} at ${width} ${theme}: a label sticks out of its row`);
+      const at = await pg.$$eval(".fsl.ax .fsax", els => els.filter(e => e.getClientRects().length).map(e => { const r = e.getBoundingClientRect(), row = e.closest(".fslt").getBoundingClientRect(); return [e.textContent, r.left, r.right, r.top >= row.top && r.bottom <= row.bottom] }));
+      assert.ok(at.every(a => a[3]), `${what} at ${width} ${theme}: a label sticks out of its row`);
       assert.ok(at.length >= least, `${what} at ${width} ${theme}: ${JSON.stringify(at)}`);
       for (let i = 1; i < at.length; i++) assert.ok(at[i][1] > at[i - 1][2], `${what} at ${width} ${theme}: "${at[i - 1][0]}" runs into "${at[i][0]}"`);
     }
@@ -7542,6 +7542,24 @@ test("full send: the axis's day names never run into each other, however long or
   await check("20 days beside the parked rail", 2);
   await page.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 360, atNow: false}; renderMain() }, now - 2 * 86400);
   await check("six minutes beside the parked rail", 1);
+  // a language whose dates are wider than its times
+  const br = await page.context().browser().newContext({timezoneId: "America/Sao_Paulo", locale: "pt-BR"});
+  try {
+    const bp = await br.newPage(), at = Date.parse("2026-10-15T12:00:00Z") / 1000;
+    await bp.clock.setFixedTime(at * 1000);
+    await bp.goto(PAGE);
+    parked.ts = parked.scanned = at;
+    Object.assign(parked.pucks.find(p => p.name === "plan-c"), {full_send_since: at - 20 * 86400, activity: [{kind: "stage", ts: at - 600, summary: "(new) → building"}, {kind: "agent_done", ts: at - 20 * 86400, secs: 600, summary: "first draft"}]});
+    await bp.evaluate(s => mc.update(s), parked);
+    await bp.click("#fsbox");
+    await bp.click(".fsrow[data-fs='plan-c']");
+    await bp.click("#fsw-all");
+    await check("20 days in Portuguese", 2, bp);
+    await bp.evaluate(w1 => { ui.fsRanges["plan-c"] = {w0: w1 - 1800, w1, atNow: false}; renderMain() }, at - 15 * 86400);
+    await check("30 minutes in Portuguese", 1, bp);
+  } finally {
+    await br.close();
+  }
   const noon = new Date(2026, 11, 23, 12).getTime() / 1000, today = fsSnap();
   await page.clock.setFixedTime(noon * 1000);
   today.ts = today.scanned = noon;

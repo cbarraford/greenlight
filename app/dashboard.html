@@ -5248,8 +5248,8 @@ function fsSwimBody(p, acts, data){
     you: [...measured("human", "approval"),
       ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark("you", e, "needs-fill", "needs")),
       (asking(p) || p.asked) && atNow ? tipOn(h("span", {class: "fsmk needs", style: "left:100%"}, icon("needs-fill", 16, "")), "you-now", short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you", () => fsTipAsk(c)) : null]};
-  const span = Math.max(1, w1 - w0), step = [60, 120, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= 6) || Math.ceil(span / 259200) * 43200, ticks = [];
-  for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push(t);
+  const span = Math.max(1, w1 - w0), step = [60, 120, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= (now - w0 > 514800 ? 5 : 6)) || Math.ceil(span / 216000) * 43200, ticks = [];  // six days back (less an hour, for clocks going forward) the labels can be dates, wider than a time in some languages: five at most
+  for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push([t, fsDay(t)]);
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), fsTrack(label, [...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)),
     atNow ? h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"}) : null]));
@@ -5261,8 +5261,8 @@ function fsSwimBody(p, acts, data){
         h("div", {class: "seg", role: "group", "aria-label": "Window"}, FS_WIN.map(([k, , t]) =>
           h("button", {type: "button", id: "fsw-" + k, "aria-pressed": String(!custom && win[0] === k), onclick: () => { ui.fsCardWin = null; delete ui.fsRanges[fsId(p)]; ui.fsWin = k; renderMain() }}, t)))),
       h("div", {class: "fslsc"}, h("div", {class: "fslin", role: "group", "aria-label": `Timeline from ${rangeText}`},
-        h("div", {class: "fsl ax" + (ticks.some(t => fsDay(t)) ? " days" : ""), "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => { const day = fsDay(t);
-          return h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, day ? h("span", {class: "fsaxd"}, day + " ") : null, fsClock(t)) }))),  // the day above its time: no wider than the time alone
+        h("div", {class: "fsl ax" + (ticks.some(([, day]) => day) ? " days" : ""), "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(([t, day]) =>
+          h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, day ? h("span", {class: "fsaxd"}, day + " ") : null, fsClock(t))))),  // the day above its time takes no more width
         lane("stage", "Stage"), lane("chief", "Chief"), lane("agents", "Agents"), lane("ci", "CI and test Mac"), lane("you", "You")))),
     inWin.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, inWin.map(o => h("div", {class: "fsoff", id: "fsoff-" + pin.get(o), "data-off": fsOffKey(o), tabindex: "-1", role: "listitem"},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, o.ev)),
