@@ -399,6 +399,27 @@ def test_a_launched_agent_runs_and_its_tab_outlives_it(tmp_path, monkeypatch, sh
         _tmux_out(sock, "kill-server")
 
 
+def test_a_startup_file_that_asks_to_update_itself_never_holds_up_a_run(tmp_path, monkeypatch):
+    """With an update due, oh-my-zsh and oh-my-bash ask "Would you like to update? [Y/n]" in every new shell: no agent started."""
+    if not shutil.which("tmux"):
+        pytest.skip("needs tmux")
+    sock = f"gl-asks-{os.getpid()}"
+    ws = _launch_env(tmp_path, monkeypatch, sock, "/bin/bash")
+    monkeypatch.delenv("DISABLE_AUTO_UPDATE", raising=False)
+    (tmp_path / ".bash_profile").write_text('[ "$DISABLE_AUTO_UPDATE" = true ] || read -r -n 1 -p "Would you like to update? [Y/n] " x\n')
+    runs = [ws / "agent", ws / "command", ws / "tab"]
+    try:
+        ade_basement._spawn("mc-agent", str(ws), "claude", ["touch", str(runs[0])])
+        pane._spawn_session(str(ws), ["touch", str(runs[1])])
+        _tmux_out(sock, "new-session", "-d", "-s", "tab", term_bridge._run_shell_cmd("/bin/bash", "$1", f"touch {runs[2]}"))
+        deadline = time.monotonic() + 20
+        while not all(r.exists() for r in runs) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert [r.name for r in runs if not r.exists()] == []
+    finally:
+        _tmux_out(sock, "kill-server")
+
+
 def test_a_hash_in_a_folder_name_is_never_a_tmux_format(tmp_path, monkeypatch):
     """A branch can be called x#(cmd) and Worktrunk names the folder after it: tmux ran the cmd, and #H opened the home folder."""
     if not shutil.which("tmux"):

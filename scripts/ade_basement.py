@@ -1658,7 +1658,8 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     # set -m: a plain zsh execs the agent in its own place, so nobody gives the terminal back when it quits and the shell
     # after it dies, taking the tab and the agent's last words (why it couldn't start) with it. Only ever under /bin/sh: a
     # `zsh -c` with set -m never gives its child the terminal, so the child's -i stops it (state T) before the agent runs
-    shell_cmd = (f"set -m; env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
+    # DISABLE_AUTO_UPDATE: with an update due, oh-my-zsh asks "Would you like to update? [Y/n]" before the agent can start
+    shell_cmd = (f"set -m; DISABLE_AUTO_UPDATE=true env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
                  f"{clear_launch}; exec env -u GREENLIGHT_RUN {tail_shell} -l")
     spawn_cmd = ["/bin/sh", "-c", shell_cmd]
     env_flags: list[str] = []
