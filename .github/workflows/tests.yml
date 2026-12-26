@@ -78,11 +78,9 @@ jobs:
           node-version: "22"
       # Coverage costs far less on 3.14 (sys.monitoring sees branches there). nightly.yml runs the same suites on the
       # Linux hosts' own 3.12, the oldest Python Greenlight supports.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.14"
       - uses: ./.github/actions/setup-py-ci
         with:
+          python: "3.14"
           with-worktrunk: "true"
       - name: ruff lint & security
         run: ruff check scripts/ tests/ app/kokoro.py

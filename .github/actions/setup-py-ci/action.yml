@@ -9,6 +9,10 @@ inputs:
     description: Install only pytest and ruff (e.g. macOS Python suite).
     required: false
     default: "false"
+  python:
+    description: Python version for the venv, installed with uv (empty uses the runner's python3).
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -18,17 +22,25 @@ runs:
       env:
         WITH_WORKTRUNK: ${{ inputs.with-worktrunk }}
         MINIMAL: ${{ inputs.minimal }}
+        PYTHON: ${{ inputs.python }}
       run: |
         set -euo pipefail
-        # The install's path too: a venv links to its Python, and setup-python gives each runner its own copy.
-        py_ver=$(python3 -c 'import sys; print(sys.version, sys.base_prefix)')
+        py_ver=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
         req_file=".github/ci-requirements.txt"
         wt_file=".github/worktrunk.req"
+        uv_pin="uv==0.14.0"  # also decides which patch release a version like 3.14 means
 
         install_into() {
-          local venv_dir="$1"
+          local venv_dir="$1" py=python3
           rm -rf "$venv_dir"
-          python3 -m venv "$venv_dir"
+          if [ -n "$PYTHON" ]; then
+            # Not setup-python: its build needs LD_LIBRARY_PATH, which tests that run scripts in a clean environment drop.
+            python3 -m venv "$venv_dir.uv"
+            "$venv_dir.uv/bin/pip" install -q "$uv_pin"
+            "$venv_dir.uv/bin/uv" python install -q --no-bin "$PYTHON"
+            py=$("$venv_dir.uv/bin/uv" python find --managed-python --no-project "$PYTHON")
+          fi
+          "$py" -m venv "$venv_dir"
           if [ "$MINIMAL" = "true" ]; then
             "$venv_dir/bin/pip" install -q pytest==9.2.0 ruff==0.17.6
           else
@@ -40,7 +52,7 @@ runs:
         }
 
         if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && command -v flock >/dev/null 2>&1; then
-          hash_in=$(printf '%s\n%s\n%s\n' "$py_ver" "$MINIMAL" "$WITH_WORKTRUNK"; cat "$req_file"; [ "$WITH_WORKTRUNK" = "true" ] && cat "$wt_file" || true)
+          hash_in=$(printf '%s\n%s\n%s\n' "$py_ver" "$MINIMAL" "$WITH_WORKTRUNK"; [ -z "$PYTHON" ] || echo "$PYTHON $uv_pin"; cat "$req_file"; [ "$WITH_WORKTRUNK" = "true" ] && cat "$wt_file" || true)
           key=$(printf '%s' "$hash_in" | sha256sum | cut -c1-16)
           cache_root="$HOME/.cache"
           mkdir -p "$cache_root"
