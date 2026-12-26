@@ -2134,10 +2134,45 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && pBareTildeDirect == .apply(assign: ["rootdir"], pick: "rootdir", note: nil)
               && pDirectFallback == .apply(assign: ["a"], pick: "a", note: nil)
               && pInvalidOnly == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/My$Code/app"]], typedPath: "/My$Code/app", hasProject: hasProj)
+                  == .failed("Greenlight can’t open /My$Code/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/my repo/.bare"]], typedPath: "/code/my repo/.bare", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/My$Code/app/.bare"]], typedPath: "/My$Code/app/.bare", hasProject: hasProj)
+                  == .failed("Greenlight can’t open /My$Code/app/.bare: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/repos/app..v2"]], typedPath: "/repos/app..v2", hasProject: hasProj)
+                  == .failed("Greenlight can’t open /repos/app..v2: paths with “..” aren’t supported.")
+              && {
+                  let longPath = "/" + String(repeating: "a/", count: 150) + "app"
+                  return SettingsView.resolveAddRepo(response: ["invalid_repos": [longPath]], typedPath: longPath, hasProject: hasProj)
+                      == .failed("Greenlight can’t open \(longPath): the path is over 301 characters.")
+              }()
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/cafe\u{0301}"]], typedPath: "/code/cafe\u{0301}", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/my\u{ff3f}repo"]], typedPath: "/code/my\u{ff3f}repo", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/app\n"]], typedPath: "/code/app\n", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/"]], typedPath: "/", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
               && pMixed == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo: folder names must be letters, digits and ._- only.")
               && pHints == .apply(assign: ["c"], pick: "c", note: "Skipped my repo: folder names must be letters, digits and ._- only.\nc: rename it")
               && pFolderErr == .failed("not a folder: /nope")
               && pEmpty == .failed("There’s no git repository at /empty."))
+        let longName = String(repeating: "a", count: 101)
+        check("SettingsView.resolveAddRepo gives each skipped invalid repo its exact reason instead of lumping names with paths",
+              SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/\(longName)"]], typedPath: "/code/\(longName)", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of 100 characters or fewer.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo", "/code/\(longName)"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo (folder names must be letters, digits and ._- only); \(longName) (the folder name is over 100 characters).")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/My$Sub/a", "/code/My$Sub/b"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/a, /code/My$Sub/b: a folder above them has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo", "/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo (folder names must be letters, digits and ._- only); /code/My$Sub/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-).")
+              && SettingsView.resolveAddRepo(response: ["repos": [], "invalid_repos": ["/code/my repo", "/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
+                  == .failed("Skipped my repo (folder names must be letters, digits and ._- only); /code/My$Sub/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-)."))
 
         // Exercise SettingsView.assigningProject: valid move, unassign (""), and missing/deleted target project (nil, preserves assignments)
         let projFixture: [[String: Any]] = [
@@ -2159,8 +2194,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let impStore = RulesStore(executor: impMock)
         impStore.importPaths = "/code"
         impStore.importRun(apply: true)
+        let longA = "/" + String(repeating: "a/", count: 150) + "app1"
+        let longB = "/" + String(repeating: "a/", count: 150) + "app2"
         check("RulesStore.importRun surfaces invalid_repos in importDone",
-              impStore.importDone.contains("Imported 1 repo") && impStore.importDone.contains("Skipped a repo with unsupported folder names: my repo"))
+              impStore.importDone.contains("Imported 1 repo") && impStore.importDone.contains("Skipped my repo: folder names must be letters, digits and ._- only.")
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/My$Projects/app"]]) == "Skipped /My$Projects/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-."
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/code/my repo", "/My$Projects/app"]]) == "Skipped my repo (folder names must be letters, digits and ._- only); /My$Projects/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-)."
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/repos/app..v2", longA]]) == "Skipped /repos/app..v2 (paths with “..” aren’t supported); \(longA) (the path is over 301 characters)."
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": [longA, longB]]) == "Skipped \(longA), \(longB): paths over 301 characters aren’t supported.")
     }
     check("mergeSnapshots preserves scan_error across dual-host merges, picks the newer error, and omits scan_started",
           (mergedSnapPrimaryErr?["scan_error"] as? [String: Any])?["msg"] as? String == "GitLab login expired"
