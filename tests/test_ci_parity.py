@@ -203,7 +203,7 @@ def _gate_env(api_url="", **overrides):
         "GITHUB_REF_NAME": "main",
         "GITHUB_API_URL": api_url,
         "GH_TOKEN": "test-token" if api_url else "",
-        **dict.fromkeys(("APP", "PAGE", "PERF"), "true"),
+        **dict.fromkeys(("APP", "NATIVE", "PAGE", "PERF"), "true"),
         **dict.fromkeys(("CHANGES", "PY", "JS", "PERF_GATE", "SWIFT", "NATIVE_UI"), "success"),
     }
     env.update(overrides)
@@ -307,12 +307,12 @@ def test_superseded_mac_job_names_match_workflow_definitions():
     shards = re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)
     assert swift_name and native_name and shards
     prefix = native_name.group(1).split("${{", 1)[0]
-    mac_jobs = re.search(r"mac_jobs = (\{[^}]+\})", job("changes"))
-    assert mac_jobs and set(re.findall(r'"([^"]+)"', mac_jobs.group(1))) == {swift_name.group(1), *(f"{prefix}{s})" for s in shards)}
+    named = {k: set(re.findall(r'"([^"]+)"', v)) for k, v in re.findall(r"^ +(swift|native) = (\{[^}]+\})$", job("changes"), re.M)}
+    assert named == {"swift": {swift_name.group(1)}, "native": {f"{prefix}{s})" for s in shards}}
     assert f'"{swift_name.group(1)}"' in job("ci-gate") and f'"{prefix}"' in job("ci-gate")
 
 
-def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_every_mac_job(tmp_path):
+def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_the_same_mac_jobs(tmp_path):
     flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
 
     def run_filter(jobs_by_run, *, attempt="1", runs_status=200, error_runs=()):
@@ -336,19 +336,22 @@ def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_ev
             subprocess.run(["bash", "-ec", flt], cwd=tmp_path, env=env, check=True)
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
-    every = {"app": "true", "page": "true", "perf": "true"}
-    no_mac = {**every, "app": "false"}
+    every = {"app": "true", "native": "true", "page": "true", "perf": "true"}
+    no_mac = {**every, "app": "false", "native": "false"}
     swift, core, multi = "macos-swift (swift)", "macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"
     ok = {"changes": "success"}
     waiting = {**ok, swift: None, core: None, multi: None}
 
-    # No newer run ([skip ci]), an older one, or a newer one that didn't schedule every Mac job: this push runs them all.
+    # No newer run ([skip ci]), an older one, or a newer one that scheduled no Mac job: this push runs them all.
     for jobs_by_run in (
         {}, {100: waiting}, {102: {"changes": None}}, {102: {**waiting, "changes": "failure"}},
         {102: {**ok, swift: "skipped", "macos-swift (native-ui-${{ matrix.name }})": "skipped"}},
-        {102: {**waiting, swift: "cancelled"}}, {102: {**waiting, swift: "action_required"}}, {102: {**ok, swift: None, core: None}},
     ):
         assert run_filter(jobs_by_run) == every, jobs_by_run
+    # One that scheduled only some: this push must not replace those, and runs the rest.
+    for conclusion in ("cancelled", "action_required"):
+        assert run_filter({102: {**waiting, swift: conclusion}}) == {**every, "native": "false"}, conclusion
+    assert run_filter({102: {**ok, swift: None, core: None}}) == {**every, "app": "false"}
     assert run_filter({102: waiting}, runs_status=500) == every
     assert run_filter({}, error_runs=(102,)) == every
 
