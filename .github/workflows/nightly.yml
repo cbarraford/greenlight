@@ -41,7 +41,7 @@ jobs:
     # PRs run the Python suites on Linux only; Mac-only failures (#348, #280) surfaced only in the local bug hunt.
     # No coverage gate here: macOS-only skips would skew it, and Linux already gates it.
     runs-on: xcode-27
-    timeout-minutes: 25
+    timeout-minutes: 40  # ~21 min of tests, two jobs at a time, and one that hangs takes 13 (run_py_tests.py's JOB_TIMEOUT)
     env:
       PYTEST_ADDOPTS: --durations=10 -o faulthandler_timeout=60
       GIT_AUTHOR_NAME: ci
@@ -117,7 +117,7 @@ jobs:
   macos-swift-coverage:
     if: github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true'
     runs-on: [self-hosted, macOS]
-    timeout-minutes: 60  # 30 min queue, 17 for UI, 13 for the build, core suites and coverage
+    timeout-minutes: 100  # 30 min queue, 45 for UI (tryout.py's CI_UI_SECS), 25 for the build, core suites and coverage
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path); install it on the host, CI does not"; exit 1; }
