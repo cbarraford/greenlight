@@ -301,12 +301,18 @@ def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
         assert p2.returncode != 0, p2.stdout + p2.stderr
 
 
-def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_every_mac_job(tmp_path):
-    shards = {f"macos-swift (native-ui-{s})"
-              for s in re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)}
+def test_superseded_mac_job_names_match_workflow_definitions():
+    swift_name = re.search(r"^    name: (.+)$", job("macos-swift"), re.M)
+    native_name = re.search(r"^    name: (.+)$", job("macos-native-ui"), re.M)
+    shards = re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)
+    assert swift_name and native_name and shards
+    prefix = native_name.group(1).split("${{", 1)[0]
     mac_jobs = re.search(r"mac_jobs = (\{[^}]+\})", job("changes"))
-    assert mac_jobs and set(re.findall(r'"([^"]+)"', mac_jobs.group(1))) == {"macos-swift (swift)", *shards}
+    assert mac_jobs and set(re.findall(r'"([^"]+)"', mac_jobs.group(1))) == {swift_name.group(1), *(f"{prefix}{s})" for s in shards)}
+    assert f'"{swift_name.group(1)}"' in job("ci-gate") and f'"{prefix}"' in job("ci-gate")
 
+
+def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_every_mac_job(tmp_path):
     flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
 
     def run_filter(jobs_by_run, *, attempt="1", runs_status=200, error_runs=()):
