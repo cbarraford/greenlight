@@ -13,9 +13,11 @@ import datetime as dt
 import json
 import sys
 import time
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions
 import diag
 import greenlight
