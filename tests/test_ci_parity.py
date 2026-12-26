@@ -1,5 +1,6 @@
 """CI runs what the Makefile runs: a check in `make lint`, `typecheck-py` or `test-ui` can't be missing from tests.yml."""
 from contextlib import contextmanager
+import fnmatch
 import http.server
 import json
 import os
@@ -68,11 +69,12 @@ def test_native_shards_run_every_make_test_ui_suite():
     parts = [f"tests/test_uitest.py:{part}" for part in test_uitest.PARTS]
     assert sorted(sharded) == sorted([*parts, *(s for s in suites if s != "tests/test_uitest.py")])  # each in one shard, once
     # A change to a suite alone must start the job.
-    shared = re.search(r"^ +(shared=\(.+\))$", job("changes"), re.M)
-    assert shared
-    out = subprocess.run(["bash", "-c", f'{shared.group(1)}; printf "%s\\n" "${{shared[@]}}"'],
-                         capture_output=True, text=True, check=True).stdout
-    assert set(suites) <= set(out.split())
+    paths = re.search(r"^ +(app_paths=\(.+?\))$", job("changes"), re.M | re.S)
+    assert paths
+    out = subprocess.run(["bash", "-c", f'set -f; {paths.group(1)}; printf "%s\\n" "${{app_paths[@]}}"'],
+                         capture_output=True, text=True, check=True).stdout.split()
+    assert all(any(fnmatch.fnmatch(s, p) for p in out) for s in suites)
+    assert all((ROOT / p).exists() for p in out if "*" not in p)  # a renamed file can't drop out of the filter
 
 
 def test_green_native_shards_stand_in_for_make_test_ui():
@@ -122,6 +124,44 @@ def test_cached_tmux_keeps_homebrew_link_state_and_recovery():
     assert "brew link --overwrite tmux" in swift
 
 
+@pytest.mark.parametrize("start, fixed_by, runner, calls", [
+    ("ok", "", "github-hosted", []),  # a good cached copy
+    ("missing", "install", "github-hosted", ["install tmux"]),
+    ("broken", "reinstall", "github-hosted", ["install tmux", "reinstall tmux"]),  # a cached copy that lacks a dependency
+    ("missing", "link", "github-hosted", ["install tmux", "reinstall tmux", "link --overwrite tmux"]),
+    ("missing", "", "github-hosted", ["install tmux", "reinstall tmux", "link --overwrite tmux"]),  # nothing helps: fails
+    ("missing", "", "self-hosted", []),  # never installs on our own Mac
+])
+def test_the_tmux_step_repairs_a_bad_cached_copy(tmp_path, start, fixed_by, runner, calls):
+    step = textwrap.dedent(job("macos-swift").split("        name: Ensure tmux\n        run: |\n", 1)[1].split("\n      - ", 1)[0])
+    brew_bin, log = tmp_path / "homebrew/bin", tmp_path / "calls"
+    brew_bin.mkdir(parents=True)
+    step = step.replace("/opt/homebrew", str(tmp_path / "homebrew"))
+    assert "/opt/" not in step  # the real step deletes Homebrew's tmux: never run it on this machine
+    log.write_text("")
+    tmux = brew_bin / "tmux"
+    good = "#!/bin/bash\necho tmux 3.7b\n"
+    if start != "missing":
+        tmux.write_text(good if start == "ok" else "#!/bin/bash\nexit 134\n")
+        tmux.chmod(0o755)
+    brew = brew_bin / "brew"
+    brew.write_text(f'''#!/bin/bash
+echo "$*" >> "{log}"
+[ "$1" = "{fixed_by}" ] || exit 0
+printf '{good.encode("unicode_escape").decode()}' > "{tmux}"
+chmod 755 "{tmux}"
+''')
+    brew.chmod(0o755)
+    tools = tmp_path / "tools"  # not /usr/bin: a system tmux there would hide the missing one
+    tools.mkdir()
+    for tool in ("rm", "chmod"):
+        (tools / tool).symlink_to(shutil.which(tool))
+    env = {"PATH": f"{brew_bin}:{tools}", "RUNNER_ENVIRONMENT": runner}
+    p = subprocess.run([shutil.which("bash"), "-e", "-c", step], env=env, capture_output=True, text=True)
+    assert log.read_text().splitlines() == calls
+    assert (p.returncode == 0) is (start == "ok" or bool(fixed_by)), p.stdout + p.stderr
+
+
 def test_gate_requires_both_jobs():
     gate = job("ci-gate")
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
@@ -166,7 +206,7 @@ def _gate_env(api_url="", **overrides):
         "GITHUB_REF_NAME": "main",
         "GITHUB_API_URL": api_url,
         "GH_TOKEN": "test-token" if api_url else "",
-        **dict.fromkeys(("APP", "NATIVE", "PERF"), "true"),
+        **dict.fromkeys(("APP", "NATIVE", "PAGE", "PERF"), "true"),
         **dict.fromkeys(("CHANGES", "PY", "JS", "PERF_GATE", "SWIFT", "NATIVE_UI"), "success"),
     }
     env.update(overrides)
@@ -238,9 +278,9 @@ def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, sce
     assert p.returncode != 0, p.stdout + p.stderr
 
 
-def test_gate_handles_chained_cancellations_and_many_doc_pushes_after_replacement():
+def test_gate_finds_the_replacement_behind_a_cancelled_run_and_many_that_skipped_the_mac_jobs():
     script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
-    # Run 102 cancelled, run 103 succeeded, followed by 20 newer doc-only (skipped) runs (newest-first, like GitHub API).
+    # Run 102 cancelled, run 103 succeeded, then 20 newer runs skipped their Mac jobs (newest first, like GitHub's API).
     newer = [(2023 - i, 123 - i, "skipped") for i in range(20)] + [(2003, 103, "success"), (2002, 102, "cancelled")]
     with _fake_github_api(_superseded_routes(["macos-swift (swift)"], newer_runs=newer)) as api_url:
         p = subprocess.run(["bash", "-e", "-c", script], env=_gate_env(api_url, SWIFT="cancelled"),
@@ -264,118 +304,69 @@ def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
         assert p2.returncode != 0, p2.stdout + p2.stderr
 
 
-def test_changes_filter_skips_stale_main_push_only_when_newer_run_scheduled_mac_jobs(tmp_path):
-    changes_job = job("changes")
-    # Keep changes's native shard list in exact parity with macos-native-ui's matrix.
-    matrix_shards = {
-        f"macos-swift (native-ui-{s})"
-        for s in re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)
-    }
-    m = re.search(r"native_shards = (\{[^}]+\})", changes_job)
-    assert m and set(re.findall(r'"([^"]+)"', m.group(1))) == matrix_shards
+def test_superseded_mac_job_names_match_workflow_definitions():
+    swift_name = re.search(r"^    name: (.+)$", job("macos-swift"), re.M)
+    native_name = re.search(r"^    name: (.+)$", job("macos-native-ui"), re.M)
+    shards = re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)
+    assert swift_name and native_name and shards
+    prefix = native_name.group(1).split("${{", 1)[0]
+    named = {k: set(re.findall(r'"([^"]+)"', v)) for k, v in re.findall(r"^ +(swift|native) = (\{[^}]+\})$", job("changes"), re.M)}
+    assert named == {"swift": {swift_name.group(1)}, "native": {f"{prefix}{s})" for s in shards}}
+    assert f'"{swift_name.group(1)}"' in job("ci-gate") and f'"{prefix}"' in job("ci-gate")
 
+
+def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_the_same_mac_jobs(tmp_path):
     flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
-    work = tmp_path / "work"
-    work.mkdir()
-    base_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
 
-    def git(*args):
-        return subprocess.run(
-            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
-            cwd=work, env=base_env, capture_output=True, text=True, check=True,
-        ).stdout.strip()
-
-    git("init", "-q", "-b", "main")
-    git("commit", "--allow-empty", "-qm", "base")
-    sha_a = git("rev-parse", "HEAD")
-    (work / "app/Sources").mkdir(parents=True)
-    (work / "app/Sources/App.swift").write_text("v1\n")
-    git("add", ".")
-    git("commit", "-qm", "B touches app and native")
-    sha_b = git("rev-parse", "HEAD")
-
-    def run_filter(runs_payload, jobs_by_run=None, *, attempt="1", runs_status=200, error_runs=()):
-        routes = {
-            "/repos/cbarraford/greenlight/actions/workflows/tests.yml/runs?branch=main&event=push&per_page=100": (
-                runs_status,
-                runs_payload,
-            ),
-        }
-        for rid, jobs in (jobs_by_run or {}).items():
-            routes[f"/repos/cbarraford/greenlight/actions/runs/{rid}/jobs?per_page=100"] = (200, {"jobs": jobs})
-        for rid in error_runs:
-            routes[f"/repos/cbarraford/greenlight/actions/runs/{rid}/jobs?per_page=100"] = (500, {"message": "boom"})
+    def run_filter(jobs_by_run, *, attempt="1", runs_status=200, error_runs=()):
+        # Newest first, like GitHub's API. Run N has id 2000+N; this push is run 101.
+        numbers = sorted({*jobs_by_run, *error_runs}, reverse=True)
+        repo = "/repos/cbarraford/greenlight/actions"
+        routes = {f"{repo}/workflows/tests.yml/runs?branch=main&event=push&per_page=100":
+                  (runs_status, {"workflow_runs": [{"id": 2000 + n, "run_number": n} for n in numbers]})}
+        for n, jobs in jobs_by_run.items():
+            listed = [{"name": name, "conclusion": conclusion} for name, conclusion in jobs.items()]
+            routes[f"{repo}/runs/{2000 + n}/jobs?per_page=100"] = (200, {"jobs": listed})
+        for n in error_runs:
+            routes[f"{repo}/runs/{2000 + n}/jobs?per_page=100"] = (500, {"message": "boom"})
         out = tmp_path / "out"
         out.write_text("")
         with _fake_github_api(routes) as api_url:
-            env = {**base_env, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": attempt,
-                   "GITHUB_REF_NAME": "main", "GITHUB_REPOSITORY": "cbarraford/greenlight", "GITHUB_RUN_NUMBER": "101",
-                   "GITHUB_API_URL": api_url, "GH_TOKEN": "test-token", "GITHUB_SHA": sha_b, "BEFORE": sha_a}
-            subprocess.run(["bash", "-ec", flt], cwd=work, env=env, check=True)
-        return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+            env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GITHUB_OUTPUT": str(out),
+                   "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": attempt, "GITHUB_REF_NAME": "main",
+                   "GITHUB_REPOSITORY": "cbarraford/greenlight", "GITHUB_RUN_NUMBER": "101",
+                   "GITHUB_API_URL": api_url, "GH_TOKEN": "test-token"}
+            subprocess.run(["bash", "-ec", flt], cwd=tmp_path, env=env, check=True)
+        return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
-    chg_ok = {"name": "changes", "status": "completed", "conclusion": "success"}
-    chg_fail = {"name": "changes", "status": "completed", "conclusion": "failure"}
-    chg_running = {"name": "changes", "status": "in_progress", "conclusion": None}
+    every = {"app": "true", "native": "true", "page": "true", "perf": "true"}
+    no_mac = {**every, "app": "false", "native": "false"}
+    swift, (floors, settings, multi) = "macos-swift (swift)", NATIVE_SHARDS
+    ok = {"changes": "success"}
+    waiting = {**ok, **dict.fromkeys([swift, *NATIVE_SHARDS])}
 
-    # [skip ci] (no newer run), API 500, cancelled Mac jobs, failed/in-progress changes, skipped or action_required Swift: keep both true.
-    for payload, jobs, status in [
-        ({"workflow_runs": []}, {}, 200),
-        ({"message": "boom"}, {}, 500),
-        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "cancelled"}]},
-         {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "cancelled"}]}, 200),
-        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "failure"}]}, {2002: [chg_fail]}, 200),
-        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": None}]},
-         {2002: [chg_running, {"name": "macos-swift (swift)", "conclusion": None}]}, 200),
-        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "success"}]},
-         {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "skipped"}]}, 200),
-        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "action_required"}]},
-         {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "action_required"}]}, 200),
-    ]:
-        res = run_filter(payload, jobs, runs_status=status)
-        assert res["app"] == "true" and res["native"] == "true", (payload, jobs, res)
+    # No newer run ([skip ci]), an older one, or a newer one that scheduled no Mac job: this push runs them all.
+    for jobs_by_run in (
+        {}, {100: waiting}, {102: {"changes": None}}, {102: {**waiting, "changes": "failure"}},
+        {102: {**ok, swift: "skipped", "macos-swift (native-ui-${{ matrix.name }})": "skipped"}},
+    ):
+        assert run_filter(jobs_by_run) == every, jobs_by_run
+    # One that scheduled only some: this push must not replace those, and runs the rest.
+    for conclusion in ("cancelled", "action_required"):
+        assert run_filter({102: {**waiting, swift: conclusion}}) == {**every, "native": "false"}, conclusion
+    assert run_filter({102: {**ok, swift: None, floors: None, settings: None}}) == {**every, "app": "false"}
+    assert run_filter({102: waiting}, runs_status=500) == every
+    assert run_filter({}, error_runs=(102,)) == every
 
-    # Newer run with completed changes + queued Swift (e.g. multi-commit push): attempt 1 skips Swift only; attempt 2 runs both.
-    swift_payload = {"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": None}]}
-    swift_jobs = {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": None}]}
-    r1 = run_filter(swift_payload, swift_jobs, attempt="1")
-    assert r1["app"] == "false" and r1["native"] == "true"
-    r2 = run_filter(swift_payload, swift_jobs, attempt="2")
-    assert r2["app"] == "true" and r2["native"] == "true"
+    # A newer run scheduled them all: this push skips its own. A rerun of it still runs everything.
+    for conclusion in (None, "success", "failure", "timed_out"):
+        assert run_filter({102: {**ok, **dict.fromkeys([swift, *NATIVE_SHARDS], conclusion)}}) == no_mac, conclusion
+    assert run_filter({102: waiting}, attempt="2") == every
 
-    # Partial API failure on run 103 must not discard Swift coverage already confirmed on run 102 (including partially-cancelled runs).
-    partial_err_payload = {"workflow_runs": [{"id": 2003, "run_number": 103, "conclusion": None},
-                                             {"id": 2002, "run_number": 102, "conclusion": "cancelled"}]}
-    partial_err_jobs = {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "success"},
-                               {"name": NATIVE_SHARDS[0], "conclusion": "cancelled"}]}
-    r_err = run_filter(partial_err_payload, partial_err_jobs, error_runs=(2003,))
-    assert r_err["app"] == "false" and r_err["native"] == "true"
-
-    # 26 intervening docs-only pushes before a newer Swift run must still find the replacement without truncating at 25.
-    backlog_runs = [{"id": 2028, "run_number": 128, "conclusion": None}] + [
-        {"id": 2002 + i, "run_number": 102 + i, "conclusion": "success"} for i in range(26)
-    ]
-    backlog_jobs = {2002 + i: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "skipped"}] for i in range(26)}
-    backlog_jobs[2028] = [chg_ok, {"name": "macos-swift (swift)", "conclusion": None}]
-    r_backlog = run_filter({"workflow_runs": backlog_runs}, backlog_jobs)
-    assert r_backlog["app"] == "false" and r_backlog["native"] == "true"
-
-    # Partial native shards (only one) keeps native=true; full coverage across runs skips both app and native.
-    partial_jobs = {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": None},
-                           {"name": NATIVE_SHARDS[0], "conclusion": None}]}
-    r_partial = run_filter(swift_payload, partial_jobs, attempt="1")
-    assert r_partial["app"] == "false" and r_partial["native"] == "true"
-
-    chained_payload = {"workflow_runs": [{"id": 2003, "run_number": 103, "conclusion": None},
-                                         {"id": 2002, "run_number": 102, "conclusion": None}]}
-    chained_jobs = {
-        2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "cancelled"},
-               {"name": "macos-swift (native-ui-multi)", "conclusion": "success"}],
-        2003: [chg_ok, {"name": "macos-swift (swift)", "conclusion": None},
-               *({"name": n, "conclusion": None} for n in NATIVE_SHARDS[:2])],
-    }
-    r_both = run_filter(chained_payload, chained_jobs, attempt="1")
-    assert r_both["app"] == "false" and r_both["native"] == "false"
+    # Several newer runs may cover them between them, past an unreadable run or a long backlog.
+    assert run_filter({102: {**waiting, swift: "cancelled", floors: "cancelled", settings: "cancelled"}, 104: {**waiting, multi: "cancelled"}}, error_runs=(103,)) == no_mac
+    backlog = {n: {**ok, swift: "skipped"} for n in range(102, 132)}
+    assert run_filter({**backlog, 132: waiting}) == no_mac
 
 
 def _make_fake_setup_python(bin_dir, *, managed_py, log_file, with_flock=True):
@@ -477,7 +468,7 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
     assert (venv_314.parent / "python-source").read_text().strip() == "managed-3.14"
     assert not (venv_314.parent.parent / f"{venv_314.parent.name}.uv").exists()
     calls_after_314 = log_file.read_text().splitlines()
-    assert any(line.startswith("uv python install -q --no-bin 3.14") for line in calls_after_314)
+    assert any(line.startswith("uv python install -q --no-bin --upgrade 3.14") for line in calls_after_314)
     assert any(line.startswith("uv python find --managed-python --no-project 3.14") for line in calls_after_314)
     assert any(line.startswith("managed-pip ") for line in calls_after_314)
 
