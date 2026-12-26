@@ -1015,7 +1015,7 @@ def test_builder_turns_drop_the_verifiers_agent(cfg):
 def _recorded_env(monkeypatch):
     monkeypatch.setattr(greenlight, "note", lambda *a, **k: None)
     logged = []
-    monkeypatch.setattr(orchestrate, "log", lambda e, row=None: logged.append(e))
+    monkeypatch.setattr(orchestrate, "log", lambda e, row=None: logged.append({**e, "row": row}))
     monkeypatch.setattr(orchestrate, "LAST_LAUNCH", {"model": "opus", "effort": "high"})
     return logged
 
@@ -1043,6 +1043,7 @@ def test_rereview_fix_records_its_builder_and_model(cfg, monkeypatch):
     r["card"] = "rr"
     assert orchestrate._rereview_dispatch_fix(r, "rr", "abc", "main", "a contract broke", [])[0].startswith("dispatched codex")
     assert logged[-1]["did"] == "dispatched codex (rereview)" and logged[-1]["model"] == "opus"
+    assert logged[-1]["row"] is r  # log() takes the repo from it
     c = ws_state.load("rr")
     assert c["dispatches"][0]["role"] == "build" and c["activity"][0]["agent"] == "codex"
     assert orchestrate.last_builder(r, {"activity": c["activity"]}, ["claude", "codex"]) == "codex"

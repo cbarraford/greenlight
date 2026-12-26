@@ -320,27 +320,28 @@ def _rebase_done(record, row):
     return bool(orig and mr_sha != orig)
 
 
+def is_over(key, entry, row):
+    """A member whose work is over, given the scan row at its path (None when the scan has none). See prune()."""
+    import greenlight  # noqa: PLC0415
+
+    if row is not None:
+        return (
+            (row.get("mr") or {}).get("state") in ("merged", "closed")
+            or bool(greenlight.PARKED_RE.search(row.get("goal") or row.get("comment") or ""))
+            or not _same(entry, row.get("id"), _branch(row))
+        )
+    return bool(entry.get("local", True)) and not os.path.exists(key)
+
+
 def prune(rows):
     """Drop members whose work is over: its scan row shows the MR merged or closed, another worktree or branch now at its path,
     or (a worktree on this Mac's disk) the folder gone. A member on another host is never dropped for missing from one scan
     (an offline host, a detached HEAD). Returns the dropped keys."""
-    import greenlight  # noqa: PLC0415
-
     by_path = {norm(r.get("path")): r for r in rows if r.get("path")}
-
-    def over(k, v):
-        r = by_path.get(k)
-        if r is not None:
-            return (
-                (r.get("mr") or {}).get("state") in ("merged", "closed")
-                or bool(greenlight.PARKED_RE.search(r.get("goal") or r.get("comment") or ""))
-                or not _same(v, r.get("id"), _branch(r))
-            )
-        return bool(v.get("local", True)) and not os.path.exists(k)
 
     with _lock():
         data = load()
-        gone = [k for k, v in data["members"].items() if over(k, v)]
+        gone = [k for k, v in data["members"].items() if is_over(k, v, by_path.get(k))]
         removed = [data["members"].pop(k) for k in gone]
         cleaned = False
         for k, v in data["members"].items():

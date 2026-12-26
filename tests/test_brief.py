@@ -5,8 +5,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -17,10 +19,12 @@ sys.path.insert(0, str(SCRIPTS))
 _BOOT_HOME = tempfile.mkdtemp(prefix="gl-brief-boot-")
 os.environ["GREENLIGHT_HOME"] = _BOOT_HOME
 
+import audit  # noqa: E402
 import brief  # noqa: E402
 import chief_perms  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
+import orchestrate  # noqa: E402
 
 NOW = int(datetime(2026, 12, 16, 8, 30, 0, tzinfo=UTC).timestamp())
 
@@ -733,7 +737,7 @@ def _morning(files: dict[str, object]) -> dict:
 
 
 def test_handoff_names_everything_greenlight_may_decide():
-    members = {"/w/a": {"name": "a"}, "/w/joining": {"name": "j", "joining": True}, "/w/null": None, "/w/empty": {}}
+    members = {"/w/a": {"name": "a", "local": False}, "/w/joining": {"name": "j", "joining": True, "local": False}, "/w/null": None, "/w/empty": {}}
     facts = _handoff({
         "autonomy.json": {
             "auto": [],
@@ -761,7 +765,7 @@ def test_handoff_names_everything_greenlight_may_decide():
     # only invalid/joining entries yield 0.
     at_one = _handoff({"config.json": {"orchestrator": {"min_confidence": 1.0}}, "fullsend.json": {"members": members}})
     assert at_one["will_decide"]["full_send_workspaces"] == 1
-    bad_only = _handoff({"fullsend.json": {"members": {"/w/j": {"name": "j", "joining": True}, "/w/x": None, "/w/e": {}}}})
+    bad_only = _handoff({"fullsend.json": {"members": {"/w/j": {"name": "j", "joining": True, "local": False}, "/w/x": None, "/w/e": {}}}})
     assert bad_only["will_decide"]["full_send_workspaces"] == 0
     assert bad_only["empty"] is True
 
@@ -783,7 +787,7 @@ def test_handoff_names_everything_greenlight_may_decide():
             "deadline": ["agent-stuck", "agent-waiting", "keep-draft"],
             "promotions": many_promos,
         },
-        "fullsend.json": {"members": {"/w/a": {"name": "a"}, "/w/b": {"name": "b"}}},
+        "fullsend.json": {"members": {"/w/a": {"name": "a", "local": False}, "/w/b": {"name": "b", "local": False}}},
         "last.json": {"rows": [
             {"name": f"run-{i}", "project": "acme/api", "next": {"owner": "agent", "step": "ci_green"},
              "agent": {"state": "working"}, "life": {"pile": "working"}}
@@ -813,6 +817,40 @@ def test_handoff_names_everything_greenlight_may_decide():
     bar_out = brief._render_handoff_template(bar_only)
     assert "Nothing — all decisions wait for you." in bar_out["markdown"]
     assert "I will not decide anything alone overnight." in bar_out["spoken"]
+    # and on its own it decides nothing, so the handoff has nothing to say
+    assert _handoff({"autonomy.json": {"written_bar": [{"repo": "acme/api", "kinds": ["ci"], "min": 0.9}]}})["empty"] is True
+
+
+def test_handoff_leaves_out_full_send_members_whose_work_is_over():
+    def count(row: dict | None = None, **member: object) -> int:
+        m = {"name": "fix", "id": "old", "branch": "fix", "local": False, **member}
+        rows = [{"name": "fix", "path": "/w/a", "id": "old", "branch": "fix", **row}] if row is not None else []
+        return _handoff({"fullsend.json": {"members": {"/w/a": m}}, "last.json": {"rows": rows}})["will_decide"]["full_send_workspaces"]
+
+    assert count({}) == 1
+    assert count() == 1  # another host's workspace, offline for this scan
+    assert count({"id": "new"}) == 0  # another worktree at the same path
+    assert count({"branch": "other"}) == 0
+    assert count({"mr": {"iid": 1, "state": "merged"}}) == 0
+    assert count(local=True) == 0  # its folder is gone
+
+
+def test_spoken_handoff_keeps_the_held_count_with_long_repo_names():
+    kinds = ["agent-stuck", "agent-waiting", "keep-draft", "milestone"]
+    for size in (20, 47, 60, 160):
+        facts = _handoff({
+            "autonomy.json": {"auto": kinds, "deadline": kinds, "promotions": [
+                {"kind": "agent-stuck", "repo": f"acme/{i}{'a' * size}", "risk": "low"} for i in range(7)]},
+            "fullsend.json": {"members": {"/w/a": {"name": "a", "local": False}}},
+            "tasks.json": {"tasks": [{"id": "t", "ts": NOW - 60, "status": "open", "text": "T", "due": "2026-12-17", "history": []}]},
+        })
+        facts["away_until"] = "08:00"
+        out = brief._render_handoff_template(facts)
+        assert out["spoken"].endswith("1 item is held for the morning until 08:00."), (size, out["spoken"])
+        assert len(out["spoken"]) <= brief.MAX_SPOKEN_CHARS
+        assert ("7 repo promotions" in out["spoken"]) == (size > 47), (size, out["spoken"])
+        assert "(+2 more)" in out["markdown"]
+        assert (len(facts["will_decide"]["promotions"]), facts["will_decide"]["promotions_total"]) == (5, 7)
 
 
 def test_morning_lists_answers_given_at_a_deadline():
@@ -888,13 +926,48 @@ def test_same_named_workspaces_of_two_repos_stay_apart():
         ]},
         "log.jsonl": [
             {"ts": NOW - 3600, "ws": "no-pr", "repo": "acme/api", "removed": True, "reason": "no MR/PR, branch merged"},
-            {"ts": NOW - 1800, "ws": "no-pr", "repo": "acme/web", "did": "dispatched codex for ci_green", "ok": True},
-            {"ts": NOW - 1700, "ws": "both-moved", "repo": "acme/api", "did": "dispatched codex for mr_open", "ok": True},
-            {"ts": NOW - 1600, "ws": "both-moved", "repo": "acme/web", "did": "dispatched codex for mr_open", "ok": True},
+            {"ts": NOW - 1800, "ws": "no-pr", "repo": "acme/web", "did": "dispatched codex", "step": "ci_green"},
+            {"ts": NOW - 1700, "ws": "both-moved", "repo": "acme/api", "did": "dispatched codex", "step": "mr_open"},
+            {"ts": NOW - 1600, "ws": "both-moved", "repo": "acme/web", "did": "dispatched codex", "step": "mr_open"},
         ],
     })
     assert merged_and_moved["overnight"]["merged_count"] == 2, merged_and_moved["overnight"]
     assert merged_and_moved["overnight"]["moved_count"] == 4, merged_and_moved["overnight"]
+
+
+def test_moves_the_orchestrator_logs_stay_apart_by_repo():
+    """Lines from the real writers, not hand-made ones: a move in one repo isn't its namesake's in another."""
+    def row(repo: str, ws: str) -> dict:
+        return {"name": ws, "card": f"{repo}-{ws}".replace("/", "-"), "id": f"{repo}:{ws}", "path": f"/w/{repo}/{ws}", "project": repo,
+                "forge": "github", "comment": "", "next": {"step": "mr_open", "owner": "agent", "action": "open a PR"}}
+
+    def dispatched(r: dict) -> None:
+        orchestrate._record_dispatch_success(r, r["name"], {"sig": "s"}, r["card"], "", "codex", None, "tok", None, [], [])
+
+    def backfilled(r: dict) -> None:
+        orchestrate._act_goal(r, r["name"], {"goal": "Fix it"}, "", None)
+
+    def reviewed(r: dict) -> None:
+        full = {**r, "mr": {"iid": 7, "ref": "#7", "sha": "abc12345", "target_branch": "main", "state": "opened"}}
+        orchestrate._act_rereview(full, r["name"], {"sha": "abc12345", "target": "main"})
+
+    with tempfile.TemporaryDirectory(prefix="gl-brief-moves-") as td:
+        log = Path(td) / "log.jsonl"
+        with (mock.patch.object(orchestrate, "LOG", log, create=True), mock.patch.object(orchestrate, "record_dispatch", return_value="tok"),
+              mock.patch.object(orchestrate, "live_worktree", side_effect=lambda r, *_a: dict(r)),
+              mock.patch.object(orchestrate, "branch_changed", return_value=False),
+              mock.patch.object(orchestrate, "link_changed", return_value=False),
+              mock.patch.object(orchestrate, "store_backfill"), mock.patch.object(orchestrate, "_review_current", return_value=True),
+              mock.patch.object(audit, "merge_audit", return_value={"ok": True, "failed": []})):
+            for act in (dispatched, backfilled, reviewed):
+                for repo in ("acme/api", "acme/web"):
+                    act(row(repo, act.__name__))
+        lines = [json.loads(line) for line in log.read_text().splitlines()]
+        assert [(e["ws"], e["repo"]) for e in lines] == [
+            (ws, repo) for ws in ("dispatched", "backfilled", "reviewed") for repo in ("acme/api", "acme/web")], lines
+        now = int(time.time()) + 1
+        overnight = brief.collect_morning_facts(state=Path(td), now=now, since=now - 3600, tz=UTC)["overnight"]
+        assert overnight["moved_count"] == 6, overnight
 
 
 def test_each_task_once_and_the_rest_counted():
@@ -958,3 +1031,9 @@ def test_brief_uses_the_timezone_the_app_saved():
         ]})
         h_direct = brief.collect_handoff_facts(state=home, now=now_utc)
         assert [t["due"] for t in h_direct["held_for_morning"]["tasks"]] == ["2026-12-17"]
+        # 23:00 UTC is 08:00 on the 17th in Tokyo, so its handoff holds the 18th too; a UTC host's own day would not
+        with mock.patch.dict(os.environ, {"TZ": "UTC"}):
+            time.tzset()
+            morning = brief.collect_handoff_facts(state=home, now=now_utc + 7 * 3600)
+        time.tzset()
+        assert [t["due"] for t in morning["held_for_morning"]["tasks"]] == ["2026-12-17", "2026-12-18"]
