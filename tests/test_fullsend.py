@@ -43,6 +43,28 @@ def _row(path: str, name: str = "ws-7", step: str = "ci_green") -> dict[str, Any
             "next": {"step": step, "owner": "agent", "action": "Fix CI", "cmd": None}}
 
 
+def test_switching_on_a_workspace_with_no_goal_and_no_pr_says_so(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ade_common
+    row = _row(str(tmp_path)) | {"goal": "", "comment": "", "mr": None}
+    row["next"] = {"step": "goal", "owner": "me", "action": "no MR and no goal: what's this workspace for?"}
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    live = {"worktreeId": row["id"], "branch": row["branch"], "comment": "", "agents": []}
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [live]})
+    cards, _ = orchestrate.phase_cards([row])
+    orchestrate.phase_me([row], cards)
+    asked = [d["id"] for d in decisions.load()]
+    assert len(asked) == 1  # the board's own
+    out = dash.fullsend_op("on", "ws-7")
+    assert not out["ok"] and out["error"] == "ws-7: it has no goal and no PR, so there is nothing to drive to merge. Set its goal, then turn on Full send"
+    assert not fullsend.members()
+    cards, _ = orchestrate.phase_cards([row])
+    orchestrate.phase_me([row], cards)
+    orchestrate.act([row], cards, orchestrate.plan_tick([row], cards))
+    assert [d["id"] for d in decisions.load()] == asked
+    ade_common.set_goal(str(tmp_path), "Fix the flake")  # set since the last scan
+    assert dash.fullsend_op("on", "ws-7")["ok"] and fullsend.members()
+
+
 def test_config_defaults_set_and_label(gl_home: Path) -> None:
     assert fullsend.conf() == {"model": "claude-opus-5-5", "effort": "high"}
     assert fullsend.route() == ("claude", "claude-opus-5-5", "high")
@@ -1392,7 +1414,7 @@ def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> N
     assert "When I say so" not in plain and "Then: run" not in plain and dash.DEFER + " run" in plain
     fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
     auto = orchestrate.brief(r, ws_state.load("ws-7"))
-    assert auto.startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease"), auto[:300]
+    assert auto.startswith(dash.AUTO_HEAD + "Use the audited push gate once resolved and tests pass"), auto[:300]
     assert "until I say so" not in auto and "When I say so" not in auto and "Then: run" in auto
     gate = "gate push --execute --full-send-generation " + fullsend.generation(r)
     assert gate in auto
@@ -2658,10 +2680,8 @@ def test_recurring_conflict_keeps_both_histories_and_publishes_without_a_third_r
     edit("feature\n")
     git("commit", "-qm", "feature")
     first = conflict()
-    assert "fullsend.py rebase" in first and "fullsend.py integrate" not in first
+    assert "fullsend.py integrate --full-send-generation " + fullsend.generation(row) in first
     _conflict_policy(row, monkeypatch)
-    with pytest.raises(ValueError, match="recurring conflict"):
-        fullsend.integrate(fullsend.generation(row), mr["sha"])
     assert fullsend.managed_rebase() != 0
     edit("upstream\nfeature\n")
     original = git("rev-parse", "origin/main")
@@ -2719,6 +2739,83 @@ def test_recurring_conflict_keeps_both_histories_and_publishes_without_a_third_r
     assert git("--git-dir", remote, "rev-parse", "b7") == git("rev-parse", "origin/b7") == plan["publish"]
     assert git("--git-dir", remote, "rev-parse", "main") == mr["target_oid"]
     assert audit.cached(str(root), mr["sha"], action="push")["new_sha"] == plan["publish"]
+
+
+@pytest.fixture
+def first_conflict(gl_home, git_repo, monkeypatch):
+    """A member whose branch conflicts with its target for the first time: (row, git, brief), the brief a dispatch gets."""
+    root = git_repo()
+    monkeypatch.chdir(root)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    git("checkout", "-qb", "b7")
+    (root / "shared").write_text("feature\n")
+    git("add", "shared")
+    git("commit", "-qm", "feature")
+    git("checkout", "-q", "main")
+    (root / "shared").write_text("upstream\n")
+    git("add", "shared")
+    git("commit", "-qm", "upstream")
+    git("update-ref", "refs/remotes/origin/main", "main")
+    git("update-ref", "refs/remotes/origin/b7", "b7")
+    git("checkout", "-q", "b7")
+    row = _row(str(root), step="no_conflicts")
+    row["next"]["action"] = "Rebase Branch (merge conflicts)"
+    row["mr"].update(role="author", conflicts=True, web_url="https://example.test/7", title="Merge both edits",
+                     sha=git("rev-parse", "b7"), target_oid=git("rev-parse", "main"))
+    fullsend.set_member(str(root), row["name"], row["card"], True, wid=row["id"], branch="b7")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    def dispatched():
+        ws_state.observe(row)
+        plan, = orchestrate.plan_tick([row], {}, judge=False)
+        assert (plan["do"], plan["state"]) == ("dispatch", "conflicts")
+        text = orchestrate.brief(row, ws_state.load(row["card"]))
+        assignment = orchestrate.record_dispatch(row, plan["sig"])
+        assert orchestrate.record_dispatch(row, plan["sig"], "codex", expected=assignment)
+        return text
+    return row, git, dispatched
+
+
+def test_first_conflict_merges_the_target_and_publishes_without_a_question(first_conflict, monkeypatch):
+    row, git, dispatched = first_conflict
+    mr = row["mr"]
+    text = dispatched()
+    assert f"fullsend.py integrate --full-send-generation {fullsend.generation(row)} --head {mr['sha']}" in text
+    assert "Merge origin/" not in text and "Rebase onto origin/" not in text and "recurred" not in text
+    assert "OK to git push --force" not in text and "gate push --execute --full-send-generation" in text
+    _conflict_policy(row, monkeypatch)
+    assert fullsend.main(["integrate", "--full-send-generation", fullsend.generation(row), "--head", mr["sha"]]) != 0
+    assert git("rev-parse", "MERGE_HEAD") == mr["target_oid"]
+    (Path(row["path"]) / "shared").write_text("upstream\nfeature\n")
+    git("add", "shared")
+    git("commit", "-qm", "keep both")
+    assert git("rev-parse", "HEAD^1", "HEAD^2").splitlines() == [mr["sha"], mr["target_oid"]]
+    assert fullsend.relation(row) == "ahead"
+    after = time.time() + 121  # the dispatch has settled
+    monkeypatch.setattr(time, "time", lambda: after)
+    plan, = orchestrate.plan_tick([row], {}, judge=False)
+    assert (plan["do"], plan["publish"], plan["fast_forward"]) == ("dispatch", git("rev-parse", "HEAD"), True)
+    assert not _asks()
+
+
+@pytest.mark.parametrize("why", ["stack", "linear history"])
+def test_first_conflict_still_rebases_a_stack_and_a_linear_history_repo(first_conflict, monkeypatch, gl_home, why):
+    row, git, dispatched = first_conflict
+    if why == "stack":
+        row["stack"] = {"depth": 0, "parent": None, "children": 1}
+        (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    dispatched()
+    _conflict_policy(row, monkeypatch, linear=why != "stack")
+    assert fullsend.main(["integrate", "--full-send-generation", fullsend.generation(row), "--head", row["mr"]["sha"]]) != 0
+    assert fullsend.relation(row) == "rebase"
+    (Path(row["path"]) / "shared").write_text("upstream\nfeature\n")
+    git("add", "shared")
+    assert fullsend.main(["rebase", "--continue"]) == 0
+    assert git("rev-parse", "HEAD^") == row["mr"]["target_oid"]
+    assert fullsend.rebase_matches(row, git("rev-parse", "HEAD"), row["mr"]["target_oid"])
 
 
 def test_merge_target_policy_respects_protection_stacks_and_linear_history(gl_home, monkeypatch):
@@ -4401,6 +4498,83 @@ def test_an_unanswered_question_holds_publication(unpublished, gl_home, monkeypa
     assert "Which fixture policy should I keep, A or B?" in BRIEF(repair, ws_state.load(row["card"]), "")
 
 
+def _published(row, git, **nxt):
+    """The unpublished row with its commit on the PR and at step nxt, handed over from there."""
+    row["mr"]["sha"] = git("rev-parse", "HEAD")
+    row["next"] = {"cmd": None, **nxt}
+    (greenlight.STATE / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    ws_state.observe(row)
+    dash.fullsend_op("off", "ws-7")
+    assert dash.fullsend_op("on", "ws-7")["steward"]
+
+
+def test_a_conflict_turn_asks_the_question_its_ended_session_left(unpublished):
+    """PR 885: an agent asked, its session ended, and the conflict turn waited 14.8 h for an answer to a question nobody was shown."""
+    row, launches, tick, git, _ = unpublished
+    row["mr"]["conflicts"] = True
+    _published(row, git, step="no_conflicts", owner="agent", action="Rebase Branch (merge conflicts)")
+    greenlight.remember_ask(row["id"], "Should bad agent settings also show in the doctor?")
+    tick()
+    ask, = [d for d in decisions.load() if decisions.is_open(d)]
+    assert "also show in the doctor?" in ask["question"] and ask["worktree_id"] == row["id"] and not launches
+    tick()
+    assert len(decisions.load()) == 1  # asked once
+    assert greenlight.stuck_moot(ask["key"], ask, row, {}) == ""
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "Leave it", "inbox")
+    tick()
+    assert len(decisions.load()) == 1 and not launches  # you left it: not asked again
+    # an agent sent since your answer ended without getting to it: the wait is a silent one again
+    card = ws_state.load(row["card"])
+    card["dispatches"] = [{"ts": int(time.time()) + 1, "agent": "claude", "step": "no_conflicts", "sig": "manual", "judged": True}]
+    ws_state.save(card)
+    tick(60)
+    assert len(decisions.load()) == 1  # it's only starting
+    tick()
+    assert decisions.is_open(decisions.load()[-1]) and len(decisions.load()) == 2
+    greenlight.remember_ask(row["id"], None)
+    assert greenlight.stuck_moot(ask["key"], ask, row, {}) == "its agent's question was answered"
+
+
+def test_a_merge_held_by_a_lost_question_asks_it(unpublished):
+    row, _, tick, git, _ = unpublished
+    _published(row, git, step="merge", owner="greenlight", action="Merge", cmd=["gh", "pr", "merge", "7"])
+    greenlight.remember_ask(row["id"], "Which retry limit should I keep, 5 or 10?")
+    tick()
+    ask, = [d for d in decisions.load() if decisions.is_open(d)]
+    assert "5 or 10?" in ask["question"]
+
+
+def test_a_rebase_left_halfway_is_asked_about_in_the_same_tick(first_conflict, monkeypatch):
+    row, git, _ = first_conflict
+    assert subprocess.run(["git", "rebase", "-q", "origin/main"], capture_output=True).returncode
+    w = {"path": row["path"], "worktreeId": row["id"], "repoId": "repo", "displayName": row["name"], "linkedPR": 7, "branch": "",
+         "comment": row["goal"], "agents": []}
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [w]})
+    monkeypatch.setattr(greenlight, "linked_number", lambda v: v)
+
+    def tick(state="none"):
+        w["agents"] = [{"state": state, "agentType": "claude"}] if state != "none" else []
+        rows = orchestrate.keyed(greenlight._scan_rows([w], {"repo": ("github", row["project"])}, {})[0])
+        assert rows[0]["rebase"]["files"] == ["shared"]
+        (greenlight.STATE / "last.json").write_text(json.dumps({"rows": rows}))
+        cards, _ = orchestrate.phase_cards(rows)
+        orchestrate.phase_me(rows, cards)
+        orchestrate.act(rows, cards, orchestrate.plan_tick(rows, cards))
+        return rows[0]
+
+    tick("working")
+    assert not decisions.load()  # its agent is on it
+    paused = tick()
+    ask, = [d for d in decisions.load() if decisions.is_open(d)]
+    assert "finish or abort the rebase left halfway?" in ask["question"] and "None" not in ask["question"]
+    assert ask["options"] == ["I'll finish it", "Leave it"] and ask["worktree_id"] == row["id"]
+    tick()
+    assert len(decisions.load()) == 1
+    assert greenlight.stuck_moot(ask["key"], ask, paused, {}) == ""
+    assert greenlight.stuck_moot(ask["key"], ask, row, {}) == "the rebase is over"
+
+
 def test_a_replacement_worker_never_clears_the_question_it_was_handed(unpublished):
     row, _, _, _, _ = unpublished
     q = "Should the users-table migration stay enabled?"
@@ -5480,6 +5654,49 @@ def test_rewrite_review_says_why_it_gave_up(rewrite_review_case, monkeypatch, ca
             (Path(r["path"]) / "big").write_text("line\n" * 30000)
             git("add", "big")
             git("commit", "--amend", "--no-edit")
+    calls, events = _asks_compact(monkeypatch, [YES]), []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == [reason]
+
+
+def _onto_flagged_target(r, git, name, data):
+    """The target gains `name`, and the branch is rebased onto it: (head, target)."""
+    old = r["mr"]["sha"]
+    git("checkout", "-q", "-B", "tip", "origin/main")
+    (Path(r["path"]) / name).write_bytes(data)
+    git("add", name)
+    git("commit", "-m", "The target's own")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("checkout", "-q", "-B", "b7", "origin/main")
+    git("checkout", old, "--", "feature", "flake")
+    git("commit", "-m", "Both fixes")
+    return git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+
+
+@pytest.mark.parametrize("name,data", [("cfg", _TEST_CRED.encode() + b"\n"), ("blob", b"\0\1\2")], ids=["secret", "binary"])
+def test_rewrite_review_isnt_blocked_by_the_targets_own_files(rewrite_review_case, monkeypatch, name, data):
+    """The old..head tree diff holds everything the target gained. What only it can't show is judged without it."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    head, target = _onto_flagged_target(r, git, name, data)
+    calls = _asks_compact(monkeypatch, [YES])
+    assert rewrite_review.review(r, head, target) is True and len(calls) == 1
+    seen = _evidence(calls[0])
+    assert "tree diff" not in seen and "exactly that merge" in seen["changes"] and _TEST_CRED not in calls[0]
+    assert fullsend.rebase_matches(r, head, target)
+
+
+@pytest.mark.parametrize("name,data,reason", [("own", _TEST_CRED.encode() + b"\n", "unsafe_text"), ("own", b"\0\1\2", "binary")],
+                         ids=["secret", "binary"])
+def test_rewrite_review_still_refuses_the_branchs_own_hit(rewrite_review_case, monkeypatch, name, data, reason):
+    """The target holds the same thing, so the tree diff alone would fall back: the branch's own diff still refuses."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    _, target = _onto_flagged_target(r, git, "cfg", data)
+    (Path(r["path"]) / name).write_bytes(data)
+    git("add", name)
+    git("commit", "--amend", "--no-edit")
     calls, events = _asks_compact(monkeypatch, [YES]), []
     monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
     assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) is None and not calls
