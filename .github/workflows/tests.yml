@@ -163,12 +163,37 @@ jobs:
           test -d "$developer"
           export DEVELOPER_DIR="$developer"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          xcodebuild -version
+          xcode_ver="$(xcodebuild -version)"
+          echo "$xcode_ver"
+          echo "MAC_IMAGE=${ImageVersion:-$(uname -m)-$(sw_vers -buildVersion)-$(printf '%s' "$xcode_ver" | awk 'NR==2{print $NF}')}" >> "$GITHUB_ENV"  # in the cache keys: a new image has a new toolchain
+      - &mac-tmux-cache
+        name: Cache tmux
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          key: brew-tmux-v2-${{ env.MAC_IMAGE }}
+          path: |
+            /opt/homebrew/bin/tmux
+            /opt/homebrew/var/homebrew/linked/tmux
+            /opt/homebrew/Cellar/tmux
+            /opt/homebrew/Cellar/libevent
+            /opt/homebrew/Cellar/ncurses
+            /opt/homebrew/Cellar/utf8proc
+            /opt/homebrew/Cellar/jemalloc
+            /opt/homebrew/opt/tmux
+            /opt/homebrew/opt/libevent
+            /opt/homebrew/opt/ncurses
+            /opt/homebrew/opt/utf8proc
+            /opt/homebrew/opt/jemalloc
       - &mac-tmux
         name: Ensure tmux
         run: |
-          if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] && ! command -v tmux >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install tmux
+          if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] && ! tmux -V >/dev/null 2>&1; then
+            export HOMEBREW_NO_AUTO_UPDATE=1
+            rm -f /opt/homebrew/bin/tmux
+            brew install tmux
+            tmux -V >/dev/null 2>&1 || brew reinstall tmux  # a cached copy that lacks a new dependency
+            command -v tmux >/dev/null 2>&1 || brew link --overwrite tmux
           fi
           command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path)"; exit 1; }
           tmux -V
@@ -202,9 +227,24 @@ jobs:
     steps:
       - *mac-checkout
       - *mac-xcode
+      - *mac-tmux-cache
       - *mac-tmux
+      # Most runs change no Swift. A PR reads main's builds and its own; main never reads a PR's.
+      - name: Restore the Swift test binary
+        id: build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          key: greenlight-ci-${{ env.MAC_IMAGE }}-${{ hashFiles('app/Sources/*.swift', 'app/Tests/*.swift', '.github/workflows/tests.yml') }}
+          path: ${{ runner.temp }}/Greenlight-ci
       - name: Compile the Swift test binary
+        if: steps.build.outputs.cache-hit != 'true'
         run: swiftc "-j$(sysctl -n hw.ncpu)" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
+      - name: Save the Swift test binary
+        if: steps.build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          key: ${{ steps.build.outputs.cache-primary-key }}
+          path: ${{ runner.temp }}/Greenlight-ci
       - name: Run native UI suites (${{ matrix.name }})
         env:
           SUITES: ${{ matrix.suites }}
