@@ -145,37 +145,50 @@ def _ensure_dir(d: Path) -> Path:
     return d
 
 
-class _PatientFile(io.FileIO):
-    """An append-only file whose writes wait out a full disk. tmux holds the pane's output meanwhile, and starts a dead
-    recorder again only when someone opens the pane, so a brief full disk must not end the recording."""
+def _await_space(e: OSError, give_up: float | None) -> float:
+    """After a full disk refused something: nap, then return when to stop trying. Any other error, or time up: raise it.
+    tmux holds the pane's output meanwhile, and starts a dead recorder again only when someone opens the pane, so a
+    brief full disk must not end the recording."""
+    if e.errno not in (errno.ENOSPC, errno.EDQUOT):
+        raise e
+    now = time.monotonic()
+    give_up = now + DISK_FULL_WAIT_SECS if give_up is None else give_up
+    if now >= give_up:
+        raise e
+    time.sleep(DISK_FULL_RETRY_SECS)
+    return give_up
 
-    _give_up: float | None = None  # when the current wait ends; None: the last write worked
+
+class _PatientFile(io.FileIO):
+    """An append-only file whose writes wait out a full disk."""
+
+    _broken = False  # the last write didn't finish (time up, or the recorder was stopped): the next ones don't wait
 
     def write(self, data: Any) -> int:
+        give_up = -math.inf if self._broken else None
+        self._broken = True
         while True:
             try:
                 n = os.write(self.fileno(), data)
             except OSError as e:
-                if e.errno not in (errno.ENOSPC, errno.EDQUOT):
-                    raise
-                now = time.monotonic()
-                self._give_up = self._give_up or now + DISK_FULL_WAIT_SECS
-                if now >= self._give_up:
-                    raise
+                give_up = _await_space(e, give_up)
             else:
-                self._give_up = None
+                self._broken = False
                 return n
-            try:
-                time.sleep(DISK_FULL_RETRY_SECS)
-            except BaseException:  # stopped while waiting: the flush and close that follow must not wait again
-                self._give_up = -1.0
-                raise
+
+
+def _open_patiently(path: Path, flags: int) -> int:
+    """An fd for `path`, created if need be: a full disk can refuse that too."""
+    give_up = None
+    while True:
+        try:
+            return os.open(str(path), flags | os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as e:
+            give_up = _await_space(e, give_up)
 
 
 def _open_append(path: Path):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags, 0o600)
-    return io.TextIOWrapper(io.BufferedWriter(_PatientFile(fd, "a")), encoding="utf-8")
+    return io.TextIOWrapper(io.BufferedWriter(_PatientFile(_open_patiently(path, os.O_APPEND), "a")), encoding="utf-8")
 
 
 def _acquire_session_lock(d: Path, session: str) -> int | None:
@@ -183,8 +196,7 @@ def _acquire_session_lock(d: Path, session: str) -> int | None:
     lock_path = d / f"{session}.lock"
     if lock_path.is_symlink():
         raise OSError(f"refusing symlink session lock: {lock_path}")
-    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
+    fd = _open_patiently(lock_path, 0)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -542,7 +554,7 @@ def record(
         except _StopRecord:
             pass
         tail = decoder.decode(b"", final=True)
-        if tail:
+        if tail and not fh.closed:  # closed: stopped in the middle of a rotation
             _record_osc(session, tail, osc_carry, state_home, seen)
             rec = json.dumps({"ts": int(time.time() * 1000), "d": tail}, ensure_ascii=False) + "\n"
             fh.write(rec)

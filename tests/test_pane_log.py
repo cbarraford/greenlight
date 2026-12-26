@@ -789,7 +789,69 @@ def test_record_gives_up_on_a_disk_that_stays_full(tmp_path, monkeypatch):
     assert e.value.errno == errno.ENOSPC
     waited, limit = clock[0] - 1000, pane_log.DISK_FULL_WAIT_SECS
     assert limit <= waited <= limit + 2, "closing waited again"
-    assert limit < 60 * session_reaper.DEFAULT_THRESHOLDS["superseded_minutes"]
+    assert 2 * limit < 60 * session_reaper.DEFAULT_THRESHOLDS["superseded_minutes"]  # a rotation can wait to create, then to write
+
+
+def test_each_full_disk_gets_its_own_wait(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(pane_log.time, "monotonic", lambda: clock[0])
+    log = pane_log._open_append(tmp_path / "x.jsonl")
+    for text in ("one\n", "two\n"):
+        with monkeypatch.context() as m:
+            naps = _full_disk(m, 3)
+            log.write(text)
+            log.flush()
+        assert naps, "never waited"
+        clock[0] += 2 * pane_log.DISK_FULL_WAIT_SECS
+    log.close()
+    assert (tmp_path / "x.jsonl").read_text() == "one\ntwo\n"
+
+
+def _no_new_files(monkeypatch, name, refusals):
+    """Creating `name` fails `refusals` times, as with no inode left. Returns the naps taken."""
+    real, left, naps = os.open, [refusals], []
+
+    def refuse(path, flags, *a, **kw):
+        if left[0] and str(path).endswith(name) and flags & os.O_CREAT and not os.path.exists(path):
+            left[0] -= 1
+            raise OSError(errno.ENOSPC, "full")
+        return real(path, flags, *a, **kw)
+
+    monkeypatch.setattr(pane_log.os, "open", refuse)
+    monkeypatch.setattr(pane_log.time, "sleep", naps.append)
+    return naps
+
+
+@pytest.mark.parametrize("name", ["mc-rot.jsonl", "mc-rot.lock"])
+def test_record_waits_when_a_full_disk_refuses_a_new_file(tmp_path, monkeypatch, name):
+    d = tmp_path / "logs"
+    lines = [f"line {i} {'x' * 90}" for i in range(45)]
+    if name.endswith(".jsonl"):  # the log is there already: the refused one is the rotation's
+        _record_bytes(b"old\n", "mc-rot", d)
+    naps = _no_new_files(monkeypatch, name, 2)
+    src = tmp_path / "in"
+    src.write_text("\n".join(lines) + "\n")
+    with open(src, "rb") as f:
+        pane_log.record(session="mc-rot", max_bytes=8192, log_dir=d, in_fd=f.fileno())
+    assert len(naps) == 2, naps
+    got = "".join(json.loads(x).get("d", "") for p in ("mc-rot.jsonl.1", "mc-rot.jsonl") if (d / p).exists()
+                  for x in (d / p).read_text().splitlines())
+    assert [x for x in got.splitlines() if x != "old"] == lines
+
+
+def test_stopping_mid_rotation_with_half_a_character_left_ends_quietly(tmp_path, monkeypatch):
+    d = tmp_path / "logs"
+    _record_bytes(b"x" * 3000 + b"\n", "mc-stop", d)
+    _no_new_files(monkeypatch, "mc-stop.jsonl", 10**9)
+
+    def stopped(_secs):
+        raise pane_log._StopRecord()
+
+    monkeypatch.setattr(pane_log.time, "sleep", stopped)
+    src = tmp_path / "in"
+    src.write_bytes(b"y" * 1500 + "é".encode()[:1])
+    with open(src, "rb") as f:
+        assert pane_log.record(session="mc-stop", max_bytes=8192, log_dir=d, in_fd=f.fileno()) == 0
 
 
 def test_stopping_a_recorder_that_waits_for_disk_space_is_immediate(tmp_path, monkeypatch):

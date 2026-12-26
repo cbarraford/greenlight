@@ -157,10 +157,11 @@ import errno  # noqa: E402
 
 _roots, ade_common.SCRATCH_ROOTS = ade_common.SCRATCH_ROOTS, None
 _saved_tempdir = tempfile.tempdir
+_first, _second = (os.path.realpath(tempfile.mkdtemp(dir=_tmp)) for _ in range(2))
 try:
     tempfile.tempdir = None
     with (
-        mock.patch.dict(os.environ, {"TMPDIR": "/custom-scratch-tmp", "TEMP": "", "TMP": ""}),
+        mock.patch.dict(os.environ, {"TMPDIR": _first, "TEMP": "", "TMP": ""}),
         mock.patch("os.open", side_effect=OSError(errno.ENOSPC, "No space left on device")),
     ):
         # Confirm stdlib tempfile.gettempdir() really raises FileNotFoundError under ENOSPC
@@ -170,15 +171,20 @@ try:
         except FileNotFoundError:
             pass
         roots = ade_common.scratch_roots()
-        assert "/tmp" in roots and "/custom-scratch-tmp" in roots, roots
+        assert "/tmp" in roots and _first in roots, roots
         assert ade_common.scratch_path("/tmp/x/scratchpad/wt-1")
-        assert ade_common.scratch_path("/custom-scratch-tmp/x/wt-1")
+        assert ade_common.scratch_path(_first + "/x/wt-1")
     with mock.patch.dict(os.environ, {"TMPDIR": "relative/tmp", "TEMP": "", "TMP": ""}):
         assert not any(r.endswith("relative/tmp") for r in ade_common.scratch_roots())
     # only the folder Python would use: a TMP naming where your checkouts live must not hide them
-    with mock.patch.dict(os.environ, {"TMPDIR": "/custom-scratch-tmp", "TEMP": "/srv/work", "TMP": "/srv/work"}):
-        assert not ade_common.scratch_path("/srv/work/repo/feat")
+    with mock.patch.dict(os.environ, {"TMPDIR": _first, "TEMP": _second, "TMP": _second}):
+        assert _first in ade_common.scratch_roots() and _second not in ade_common.scratch_roots()
+    # ... and like Python, past one that isn't there
+    with mock.patch.dict(os.environ, {"TMPDIR": _first + "/gone", "TEMP": _second, "TMP": ""}):
+        assert _second in ade_common.scratch_roots() and _first + "/gone" not in ade_common.scratch_roots()
 finally:
     tempfile.tempdir = _saved_tempdir
     ade_common.SCRATCH_ROOTS = _roots
+    os.rmdir(_first)
+    os.rmdir(_second)
 print("full-disk scratch_roots ok")
