@@ -13,11 +13,13 @@ import threading
 from pathlib import Path
 
 import pytest
+import test_uitest
 import tryout
 from _gl.quick_http import QuickHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (ROOT / ".github/workflows/tests.yml").read_text()
+NATIVE_SHARDS = [f"macos-swift (native-ui-{s})" for s in ("floors", "settings", "multi")]
 ACTION_SETUP_PY = (ROOT / ".github/actions/setup-py-ci/action.yml").read_text()
 MAKEFILE = (ROOT / "Makefile").read_text()
 
@@ -63,7 +65,8 @@ def test_native_shards_run_every_make_test_ui_suite():
     suites = [cmd.removeprefix("python3 ") for cmd in recipe("test-ui")]
     assert "tests/test_uitest_relaunch.py" in suites
     sharded = [s for row in re.findall(r"^ +suites: (.+)$", job("macos-native-ui"), re.M) for s in row.split()]
-    assert sorted(sharded) == sorted(suites)  # each in one shard, once
+    parts = [f"tests/test_uitest.py:{part}" for part in test_uitest.PARTS]
+    assert sorted(sharded) == sorted([*parts, *(s for s in suites if s != "tests/test_uitest.py")])  # each in one shard, once
     # A change to a suite alone must start the job.
     shared = re.search(r"^ +(shared=\(.+\))$", job("changes"), re.M)
     assert shared
@@ -191,7 +194,7 @@ def _superseded_routes(job_names, *, cur_steps=(), newer_runs=((2002, 102, None)
 
 @pytest.mark.parametrize("mac_job, job_names", [
     ("SWIFT", ["macos-swift (swift)"]),
-    ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
+    ("NATIVE_UI", NATIVE_SHARDS),
 ])
 @pytest.mark.parametrize("event, attempt, result, passes", [
     ("pull_request", "1", "success", True), ("push", "1", "success", True),
@@ -209,7 +212,7 @@ def test_gate_excuses_only_a_mac_job_a_newer_main_push_replaced(mac_job, job_nam
 
 @pytest.mark.parametrize("mac_job, job_names", [
     ("SWIFT", ["macos-swift (swift)"]),
-    ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
+    ("NATIVE_UI", NATIVE_SHARDS),
 ])
 @pytest.mark.parametrize("scenario", [
     "older_push_only", "newer_push_skipped", "newer_push_cancelled", "newer_push_action_required",
@@ -247,10 +250,10 @@ def test_gate_handles_chained_cancellations_and_many_doc_pushes_after_replacemen
 
 def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
     script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
-    routes = _superseded_routes(["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"])
+    routes = _superseded_routes(NATIVE_SHARDS)
     routes["/repos/cbarraford/greenlight/actions/runs/2002/jobs?per_page=100"] = (
         200,
-        {"jobs": [{"name": "macos-swift (native-ui-core)", "conclusion": None}]},
+        {"jobs": [{"name": NATIVE_SHARDS[0], "conclusion": None}]},
     )
     with _fake_github_api(routes) as api_url:
         p = subprocess.run(["bash", "-e", "-c", script], env=_gate_env(api_url, NATIVE_UI="cancelled"),
@@ -344,7 +347,7 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_scheduled_mac_
     partial_err_payload = {"workflow_runs": [{"id": 2003, "run_number": 103, "conclusion": None},
                                              {"id": 2002, "run_number": 102, "conclusion": "cancelled"}]}
     partial_err_jobs = {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "success"},
-                               {"name": "macos-swift (native-ui-core)", "conclusion": "cancelled"}]}
+                               {"name": NATIVE_SHARDS[0], "conclusion": "cancelled"}]}
     r_err = run_filter(partial_err_payload, partial_err_jobs, error_runs=(2003,))
     assert r_err["app"] == "false" and r_err["native"] == "true"
 
@@ -357,9 +360,9 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_scheduled_mac_
     r_backlog = run_filter({"workflow_runs": backlog_runs}, backlog_jobs)
     assert r_backlog["app"] == "false" and r_backlog["native"] == "true"
 
-    # Partial native shards (only core) keeps native=true; full coverage across runs skips both app and native.
+    # Partial native shards (only one) keeps native=true; full coverage across runs skips both app and native.
     partial_jobs = {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": None},
-                           {"name": "macos-swift (native-ui-core)", "conclusion": None}]}
+                           {"name": NATIVE_SHARDS[0], "conclusion": None}]}
     r_partial = run_filter(swift_payload, partial_jobs, attempt="1")
     assert r_partial["app"] == "false" and r_partial["native"] == "true"
 
@@ -369,7 +372,7 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_scheduled_mac_
         2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "cancelled"},
                {"name": "macos-swift (native-ui-multi)", "conclusion": "success"}],
         2003: [chg_ok, {"name": "macos-swift (swift)", "conclusion": None},
-               {"name": "macos-swift (native-ui-core)", "conclusion": None}],
+               *({"name": n, "conclusion": None} for n in NATIVE_SHARDS[:2])],
     }
     r_both = run_filter(chained_payload, chained_jobs, attempt="1")
     assert r_both["app"] == "false" and r_both["native"] == "false"
