@@ -267,7 +267,7 @@ like the keyboard of that host.
 ## Test the app
 
 ```bash
-make test-ios   # unit and UI tests in a simulator, against a real phone server with a throwaway GREENLIGHT_HOME
+make test-ios   # unit and UI tests in a simulator, against a real phone server with a throwaway GREENLIGHT_HOME (over an hour)
 ```
 
 `python3 tests/ios_fixture.py --keep --shots DIR` keeps the simulator for the next run and saves the screenshots.

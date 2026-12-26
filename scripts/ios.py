@@ -63,6 +63,7 @@ _APP_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,40}\Z")
 _BUNDLE_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,40}\Z")
 _SIGN_ID_RE = re.compile(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"')
 _YAML_KEY_RE = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)\s*:\s*(.*)$")
+TEST_SECS = 5400  # Greenlight's own 80 UI tests take a little over an hour on a small Mac
 
 
 def gl_home() -> Path:
@@ -1276,7 +1277,7 @@ def test_app(
             argv.extend(f"-only-testing:{t}" for t in only.split(","))
         argv.append("test")
         t0 = time.monotonic()
-        p = _run(argv, cwd=root, timeout=3600)  # a full UI suite takes half an hour on a small Mac
+        p = _run(argv, cwd=root, timeout=TEST_SECS)
         secs = round(time.monotonic() - t0, 2)
         combined = p.stdout + ("\n" + p.stderr if p.stderr else "")
         build_info = parse_xcodebuild_output(combined)

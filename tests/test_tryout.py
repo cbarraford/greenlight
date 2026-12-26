@@ -478,7 +478,7 @@ def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolate
         with mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
             assert run("free")["ok"]
     waits = [c.kwargs["wait_secs"] for c in acquire.call_args_list]
-    assert waits == [600, 4200] and waits[1] > tryout.GATE_SECS["test-ios"]
+    assert waits == [600, 6000] and waits[1] > tryout.GATE_SECS["test-ios"]
 
 
 def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
@@ -1338,21 +1338,23 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
     assert limits(["test-ui"], {"slot_wait_secs": 0})[0] == 600
     assert limits(["test-ui"], {}, 40) == (10, 40)
     assert limits(["typecheck"], {}) == (None, 1200)
-    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 9300)  # both pools' waits, then both gates
-    assert limits(["test-ios", "test-ui"], {}) == (None, 11100)  # the iPhone pool is counted once
-    assert limits(["test-ios"], {"slot_wait_secs": 42}) == (42, 5142)
-    assert limits(["test-ios"], {"split_pools": False}) == (None, 5100)
+    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 12900)  # both pools' waits, then both gates
+    assert limits(["test-ios", "test-ui"], {}) == (None, 14700)  # the iPhone pool is counted once
+    assert limits(["test-ios"], {"slot_wait_secs": 42}) == (42, 6942)
+    assert limits(["test-ios"], {"split_pools": False}) == (None, 6900)
     assert limits(["test-ios"], {}, 40) == (10, 40)
 
 
 def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
-    """Its 13 UI tests take about eight minutes on an idle Mac, before the build."""
+    """Its 80 UI tests take a little over an hour on the test Mac, and the gate must outlast xcodebuild's own limit."""
+    import ios
     _, _, tryout, *_ = isolated_env
+    assert tryout.GATE_SECS["test-ios"] >= ios.TEST_SECS + 300
     given = {}
     with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):
         for g in ("test-ios", "typecheck"):
             tryout._invoke_gate(tmp_path, g, tryout.GATE_CMDS[g], None, None)
-        assert given == {"test-ios": 3900, "typecheck": None}  # None: the runner's own 600
+        assert given == {"test-ios": 5700, "typecheck": None}  # None: the runner's own 600
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40)
         assert given["test-ios"] == 40
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, deadline=time.monotonic() + 40)
