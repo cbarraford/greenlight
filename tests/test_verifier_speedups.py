@@ -563,15 +563,18 @@ def test_docs_fasttrack_and_prebake_orchestration(signed_in_agents, isolated, tm
 
     # A tests-only diff does too, on its own tier's gates; without one of them, or beside code, a verifier still runs.
     py_gates = [{"name": g, "ok": True, "secs": 0.1} for g in ("lint", "test-py")]
-    for iid, files, gates, fast in ((17, ["tests/test_x.py"], py_gates, True), (18, ["tests/test_x.py"], py_gates[:1], False),
-                                    (19, ["tests/test_x.py", "scripts/x.py"], py_gates, False)):
+    # The run's own `tests_only` decides (20): it's False when the repo has no target for a gate these tests need.
+    for iid, files, gates, only, fast in ((17, ["tests/test_x.py"], py_gates, True, True), (18, ["tests/test_x.py"], py_gates[:1], True, False),
+                                          (19, ["tests/test_x.py", "scripts/x.py"], py_gates, False, False),
+                                          (20, ["tests/test_x.py"], py_gates, False, False)):
         ws = f"wt-tests-{iid}"
         t_repo, t_sha = _init_git_repo(tmp_path / ws, {"Makefile": "lint:\n\t@true\ntest-py:\n\t@true\n", "README.md": "v1\n"},
                                        {f: "a = 1\n" for f in files})
         r_t = {**r_docs, "id": ws, "name": ws, "card": ws, "path": str(t_repo), "linked_mr": iid,
                "mr": {**r_docs["mr"], "iid": iid, "sha": t_sha}}
         ws_state.observe(r_t)
-        bundle = {**fake_docs_bundle, "tier": "python", "sha": t_sha, "gates": gates, "required_gates": ["lint", "test-py"]}
+        bundle = {**fake_docs_bundle, "tier": "python", "sha": t_sha, "gates": gates, "required_gates": ["lint", "test-py"],
+                  "tests_only": only}
         launched.clear()
         with mock.patch.object(orch, "live_worktree", return_value={**live, "worktreeId": ws, "linkedPR": iid}), \
              mock.patch.object(orch, "current_mr_state", side_effect=orch.scanned_mr_state), \

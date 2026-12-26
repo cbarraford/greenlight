@@ -706,14 +706,13 @@ def prebake_tryout(r):
         if _gate_outlasts(path, base, plan.get("required_gates") or [], budget):
             return None
         pure_docs = bool(plan.get("pure_docs")) and plan.get("tier") == "docs" and not (plan.get("scenarios") or ())
-        tests_only = bool(plan.get("tests_only")) and not plan.get("scenarios")
         shows_mac_app = bool({"web", "swift", "macos"} & set(plan.get("tiers") or ()))  # the shots are of the Mac app, never the iPhone's
         want_shots = shows_mac_app and bool(tryout.configured_hosts(tryout.load_config(path)))
         bundle = tryout.run_tryout(
             cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
             fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
         )
-        return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs, "tests_only": tests_only}
+        return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs, "tests_only": bundle.get("tests_only") is True and not plan.get("scenarios")}
     except Exception:  # noqa: BLE001 - pre-bake is best-effort; verifier still runs if it errors
         return None
 
