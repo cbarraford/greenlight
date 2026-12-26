@@ -118,8 +118,9 @@ def _run(
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(argv, 127, "", f"{argv[0]}: command not found")
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(argv, 124, "", f"{argv[0]} timed out after {timeout}s")
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else e.stdout or ""  # bytes, whatever `text` says
+        return subprocess.CompletedProcess(argv, 124, out, f"{argv[0]} timed out after {timeout}s")
 
 
 def _load_json(path: Path, default: Any) -> Any:
@@ -228,7 +229,9 @@ def _parse_project_yml(path: Path) -> dict[str, Any]:
             info["targets"].append(key)
         elif key == "PRODUCT_BUNDLE_IDENTIFIER" and val and not info["bundle_id"] and current_target:
             info["bundle_id"] = val
-    if not info["bundle_id"] and bundle_prefix and info.get("name"):
+    if "$" in info["bundle_id"]:  # a build setting, known only to Xcode: `bundle_id` in .greenlight.json says it
+        info["bundle_id"] = ""
+    elif not info["bundle_id"] and bundle_prefix and info.get("name"):
         info["bundle_id"] = f"{bundle_prefix.rstrip('.')}.{info['name']}"
     return info
 
@@ -1276,7 +1279,7 @@ def test_app(
             argv.extend([f"-only-testing:{only}"])
         argv.append("test")
         t0 = time.monotonic()
-        p = _run(argv, cwd=root, timeout=1200)
+        p = _run(argv, cwd=root, timeout=3600)  # a full UI suite takes half an hour on a small Mac
         secs = round(time.monotonic() - t0, 2)
         combined = p.stdout + ("\n" + p.stderr if p.stderr else "")
         build_info = parse_xcodebuild_output(combined)

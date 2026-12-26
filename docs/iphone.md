@@ -107,4 +107,4 @@ Chief has to act on, such as one in your own words.
 make test-ios   # unit and UI tests in a simulator, against a real phone server with a throwaway GREENLIGHT_HOME
 ```
 
-`python3 tests/ios_fixture.py --keep --shots DIR` keeps the simulator for the next run and saves the screenshots.
+`python3 tests/ios_fixture.py --keep --shots DIR` keeps the simulator for the next run and saves the screenshots. With your own `GL_BUNDLE_ID`, `ios.py crashes` needs `--bundle-id`.

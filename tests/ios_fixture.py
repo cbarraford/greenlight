@@ -4,7 +4,7 @@
 
 The tests drive each host through a control server on 127.0.0.1, whose address they get in GL_CONTROL (and GL_CONTROL2 for a second
 isolated host): `Control` below, one method per path. It has no part in the product. `--keep` leaves the simulator and its build for
-the next run; without it both are deleted."""
+the next run; without it both are deleted, also when this run is stopped or killed (`_run_janitor`)."""
 import argparse
 import contextlib
 import http.server
@@ -246,18 +246,59 @@ def _spawn_host_worker(host_label: str, home: Path) -> tuple[subprocess.Popen[st
     return proc, url
 
 
-def ios(env, *args):
-    p = subprocess.run([sys.executable, str(ROOT / "scripts/ios.py"), *args, "--json"], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+def _run_janitor(project: str, keep: bool) -> int:
+    """Make a run's temporary folder, print it, and clean up once the run's end of the pipe closes, however it ended. A timed-out gate's
+    whole process tree is killed after a few seconds, less than a simulator takes to go, so this leaves that tree (a fork whose parent
+    exits) and has all it needs loaded: the checkout may be deleted under it."""
+    import ios as ios_mod  # noqa: PLC0415
+
+    if os.fork():
+        os._exit(0)
+    if home := os.environ.get("GREENLIGHT_HOME"):
+        os.environ["GREENLIGHT_HOME"] = str(ROOT / home)  # as ios.py, which runs in ROOT, reads it
+    os.chdir("/")
+    owned_root = Path(tempfile.mkdtemp(prefix="gl-phone-"))
     try:
-        return json.loads(p.stdout)
+        print(owned_root, flush=True)
+        sys.stdin.read()
+        if not keep:
+            ios_mod.cleanup_workspace(project)
+    finally:
+        shutil.rmtree(owned_root, ignore_errors=True)
+    return 0
+
+
+def _start_janitor(project: str, keep: bool) -> tuple[subprocess.Popen[str], Path]:
+    p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--janitor", project, *(["--keep"] if keep else [])],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    assert p.stdout is not None
+    folder = p.stdout.readline().strip()
+    p.wait()  # the fork is on its own once its parent is gone
+    if not folder:
+        raise RuntimeError("the cleanup process didn't start")
+    return p, Path(folder)
+
+
+def _finish_janitor(p: subprocess.Popen[str]) -> None:
+    """Have it clean up now, and wait until it has."""
+    assert p.stdin is not None and p.stdout is not None
+    p.stdin.close()
+    p.stdout.read()
+
+
+def ios(env, *args):
+    from run_py_tests import run_in_group  # noqa: PLC0415 - a stopped run takes ios.py's xcodebuild with it
+    _, out, err, _ = run_in_group([sys.executable, str(ROOT / "scripts/ios.py"), *args, "--json"], cwd=ROOT, env=env)
+    try:
+        return json.loads(out)
     except ValueError:
-        return {"ok": False, "error": (p.stderr or p.stdout)[-2000:]}
+        return {"ok": False, "error": (err or out)[-2000:]}
 
 
 def export_shots(bundle, out):
     """The screenshots the tests attached, by name."""
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(["xcrun", "xcresulttool", "export", "attachments", "--path", bundle, "--output-path", tmp], check=True, capture_output=True)
+        subprocess.run(["xcrun", "xcresulttool", "export", "attachments", "--path", bundle, "--output-path", tmp], check=True, capture_output=True, text=True)
         out.mkdir(parents=True, exist_ok=True)
         for test in json.loads((Path(tmp) / "manifest.json").read_text()):
             for a in test["attachments"]:
@@ -273,14 +314,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", default="")
     ap.add_argument("--device", default="")
     ap.add_argument("--host-worker", nargs=2, metavar=("NAME", "HOME"), help=argparse.SUPPRESS)
+    ap.add_argument("--janitor", metavar="PROJECT", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if a.host_worker:
         return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
+    sys.path.insert(0, str(ROOT / "scripts"))
+    if a.janitor:
+        return _run_janitor(a.janitor, a.keep)
+    from tryout import _unwind_on_kill  # noqa: PLC0415
+    with _unwind_on_kill():
+        return _run(a)
 
+
+def _run(a: argparse.Namespace) -> int:
     real_env = dict(os.environ)  # what ios.py runs with: its simulators and builds live in the real home
-    owned_root = Path(tempfile.mkdtemp(prefix="gl-phone-"))
     workers: list[subprocess.Popen[str]] = []
     project, t0 = str(ROOT / "ios"), time.monotonic()
+    janitor, owned_root = _start_janitor(project, a.keep)
     r: dict = {"ok": False}
     try:
         studio_home = _make_owned_home(owned_root, "studio")
@@ -294,22 +344,27 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
         r = ios(real_env, "test", "--cwd", project, *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
         if a.shots and r.get("result_bundle"):
-            export_shots(r["result_bundle"], a.shots)
+            try:
+                export_shots(r["result_bundle"], a.shots)
+            except Exception as e:  # noqa: BLE001 - a run cut short leaves a bundle that can't be read
+                r["shots_error"] = ((getattr(e, "stderr", "") or "").strip() or repr(e))[-300:]
+                r["ok"] = False  # and the bundle stays, the only copy of them
     finally:
         try:
             _stop_workers(workers)
         finally:
-            try:
-                if not a.keep:
-                    ios(real_env, "cleanup", project)
-            finally:
-                shutil.rmtree(owned_root, ignore_errors=True)
+            _finish_janitor(janitor)
     if r.get("ok") and r.get("result_bundle"):
         with contextlib.suppress(OSError):
-            shutil.rmtree(r["result_bundle"])  # a passing run's is only disk
-    print(json.dumps({k: r.get(k) for k in ("ok", "tests", "build_errors", "error", "log")}, indent=1))
+            shutil.rmtree(r.pop("result_bundle"))  # a passing run's is only disk
+    print(json.dumps({k: r.get(k) for k in ("ok", "tests", "build_errors", "error", "log", "shots_error", "result_bundle")}, indent=1))
     print(f"{'ok' if r.get('ok') else 'FAILED'}: iPhone tests, {time.monotonic() - t0:.0f}s")
-    return 0 if r.get("ok") else 1
+    if r.get("ok"):
+        return 0
+    found = [*(r.get("build_errors") or []), *((r.get("tests") or {}).get("failures") or [])]
+    first = next((e["message"] for e in found if e.get("message")), "")
+    print(f"iPhone tests failed: {(first or r.get('shots_error') or r.get('error') or 'see ' + str(r.get('log')))[:180]}", file=sys.stderr)  # what a gate quotes
+    return 1
 
 
 if __name__ == "__main__":
