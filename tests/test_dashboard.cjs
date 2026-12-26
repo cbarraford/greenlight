@@ -6465,13 +6465,12 @@ test("search: a workspace changed in place (steward on, a goal saved) is found w
   assert.deepEqual(page._errs, []);
 });
 
-const FIT_PS = n => [  // n of each kind the note counts: 1 is the least it says, 12 its two-digit labels
+const FIT_PS = (n, activity = []) => [  // n of each kind the note counts: 1 is the least it says, 12 its two-digit labels
   puck("center-search-fuzzy", "Make the Center search fuzzy", "working"),
   {...puck("login-retry", "Retry the login after a token expires", "working"), mr: {iid: 412, ref: "#412", forge: "github", state: "opened", title: "Retry login on 401"}},
   {...puck("zz-done-login", "Login done", "done"), state: "done"},
   ...Array.from({length: n}, (_, i) => [puck(`ask-login-${i}`, "Login question", "waiting"), {...puck(`parked-login-${i}`, "Login later", "working"), hidden: true},
-    {...puck(`fs-login-${i}`, "Login by Chief", i ? "working" : "waiting"), full_send: true,
-      activity: [{ts: Math.floor(Date.now() / 1000) - 60, kind: "merge", summary: "Merged", ok: true}]}]).flat(),
+    {...puck(`fs-login-${i}`, "Login by Chief", i ? "working" : "waiting"), full_send: true, activity}]).flat(),
 ];
 const noteFit = page => page.evaluate(() => {  // the heading row the note sits in: every label on one line, every button whole and clickable, nothing past the edge
   const q = document.querySelector("#main .qnote"); if (!q) return {head: "no note"};
@@ -6509,7 +6508,7 @@ test("search: at 480, 560 and 640 wide the note fits its heading row in Overview
   assert.equal(await headH(), h0, "wide: the note's buttons sit in the board heading's own line, a search never moves the hexes");
   for (const [wide, n] of [[false, 1], [true, 12]]) {  // the least the note says; then its two-digit labels with every glyph wider (another machine's fonts must not bring the break back)
     if (wide) await page.addStyleTag({content: "body,button,input{letter-spacing:.4px}"});
-    await page.evaluate(ps => mc.update({ts: Date.now(), scanned: 2, pucks: ps}), FIT_PS(n));
+    await page.evaluate(ps => mc.update({ts: Date.now(), scanned: 2, pucks: ps}), FIT_PS(n, [{ts: Math.floor(Date.now() / 1000) - 60, kind: "merge", summary: "Merged", ok: true}]));  // "merged today": Full send's longest count
     for (const width of [640, 560, 480]) {
       const at = `${width}px${wide ? ", wider glyphs" : ""}, ${n} of each`;
       await resizeTo(page, width, 760);
