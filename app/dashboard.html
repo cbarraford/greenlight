@@ -7821,9 +7821,9 @@ const askerOf = p => [reviewKey(p), fsTwin(p), p.agent.type, p.agent.session_id 
 const askerAt = e => ["areply", "preply", "aother"].includes(e.id) ? null : e.closest(".abox")?._asker;  // who asks in the box this control is in: another session's box, asking the same, never gets its focus. A text field keeps it, with your words, for as long as its own _focusKey does
 const otherAsker = (e, was) => !!was && askerAt(e) != null && askerAt(e) !== was;  // a control that left the box as its wait ended (Copy session) is still the same one
 const caretOf = e => [e.selectionStart, e.selectionEnd, e.scrollTop];
-function caretBack(el, [from, to, top]){  // a text field drawn again and focused: as tall as its words, the caret and the scroll where they were
+function caretBack(el, [from, to, top]){  // a text field drawn again and focused: the caret and the scroll where they were, and the reply as tall as its words
   if (from == null || !el.setSelectionRange) return;
-  if (el.tagName === "TEXTAREA") grow(el);
+  if (el.id === "areply") grow(el);
   try { el.setSelectionRange(from, to); el.scrollTop = top } catch {}
 }
 function refocusIn(box, id, ok, fallback){

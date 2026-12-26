@@ -1015,11 +1015,19 @@ for (const focused of [true, false]) test(`${focused ? "a focused" : "an unfocus
     await upd([A, {...waits(B, {why: "moved"}), agent: B.agent}, C]); assert.deepEqual(await caret(), ["preply", "this", 4, 4], `${how}, a refresh of ${where} lost the reply to greenlight`);
     await ping("ping-2"); assert.match(await at(), safe === "ahead" ? /^ahead$/ : /^ap-q-/, `${how}, on ${where}, the next question's reply field took the focus`);
   }
+  // The answer sheet of the only agent waiting stays open for the reply it sent
+  const D = {...A, state: "working", agent: C.agent}; await reset([D, waits(B), C]); await page.evaluate(() => openAnswer("billing")); await reply(); await page.click("#areply"); await page.keyboard.type("yes"); await page.keyboard.press("Enter");
+  assert.deepEqual([await page.evaluate(() => ui.answering), await at()], ["billing", "ahead"], `${how}, a sent reply dropped the focus from the only agent's sheet`);
+  // A field with a set height keeps it, and its scroll
+  await reset([A, B, C]); await page.evaluate(() => mc.openPage("billing")); await page.click("#wp-goal"); await page.click("#wp-goaltext");
+  for (let i = 0; i < 12; i++) { await page.keyboard.type("line"); await page.keyboard.press("Shift+Enter") }
+  const goal = () => page.evaluate(() => { const e = document.activeElement; return [e.id, e.offsetHeight, e.scrollTop, e.selectionStart] }), set = await goal(); assert.ok(set[2] > 0, "the goal field didn't scroll");
+  await upd([A, {...B, why: "moved"}, C]); assert.deepEqual(await goal(), set, `${how}, a refresh resized or scrolled the goal field`);
   // Another workspace's reply field never takes it: opened as a page, picked in Full send, or next in the sheet
   await reset([waits(A), waits(B), C]); await page.evaluate(() => mc.openPage("auth-login")); await reply("auth-login"); await page.click("#areply");
   await page.evaluate(() => mc.openPage("billing")); await reply(); assert.ok(await page.$("#areply")); assert.equal(await at(), "body", `${how}, the next page's reply field took the focus`);
   await reset([waits(A), waits(B), C]); await page.evaluate(() => { toView("fullsend"); fsSelect("auth-login") }); await reply("auth-login"); await page.click("#areply");
-  await page.evaluate(() => fsSelect("billing")); await reply(); assert.ok(await page.$("#areply")); assert.notEqual(await at(), "areply", `${how}, the next Full send workspace's reply field took the focus`);
+  await page.evaluate(() => { ui.fsSel = "billing"; render() }); await reply(); assert.ok(await page.$("#areply")); assert.equal(await at(), "aq", `${how}, the next Full send workspace's reply field took the focus`);
   await reset([waits(A), waits(B), C]); await page.evaluate(() => openAnswer("auth-login")); await reply("auth-login"); await page.click("#areply");
   await page.evaluate(() => { ui.ask.billing = null; ui.answering = "billing"; render() }); await reply(); assert.equal(await at(), "ahead", `${how}, the next agent's reply field took the focus`);
   // The search field waits for the keys through a refresh and a change of view, never through a page opened meanwhile
