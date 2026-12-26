@@ -44,6 +44,19 @@ import XCTest
         XCTAssertEqual(try host.phones, 1)
     }
 
+    func testANewPhoneWaitsUntilTheHostAllowsIt() throws {
+        try host.ask("job")
+        try host("ask_first")
+        launch()
+        try pair()
+        see(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Allow this phone on'")).firstMatch)
+        XCTAssertFalse(app.buttons["Retry it"].exists, "a phone nobody allowed shows no question")
+        shot("waiting")
+        try host("allow")
+        title("One answer needed")
+        see(app.buttons["Retry it"])
+    }
+
     private func retype(_ field: String, _ text: String) {
         let f = app.textFields[field]
         f.tap()

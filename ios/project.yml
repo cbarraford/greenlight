@@ -42,6 +42,7 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
             CFBundleURLSchemes: [greenlight]
+        NSFaceIDUsageDescription: Greenlight checks that it's you before it opens. It can answer for you on your computers.
   GreenlightTests:
     type: bundle.unit-test
     platform: iOS

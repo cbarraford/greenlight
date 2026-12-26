@@ -59,6 +59,15 @@ def _load_backend(home: Path, host_label: str):
     microtick.orchestrator_enabled = lambda *_, **__: True
     microtick.queue = auto.drain_microticks = lambda *_, **__: None  # nothing here carries an answer out
     phone_api.host_name = lambda: host_label
+    phone_api.ask_first = False
+    redeem = phone_api.redeem
+
+    def let_in(code, name, **more):  # nobody is here to click Allow
+        got = redeem(code, name, **more)
+        if got and got["pending"] and not phone_api.ask_first:
+            phone_api.allow(got["device"])
+        return got
+    phone_api.redeem = let_in
     return decisions, phone_api
 
 
@@ -127,6 +136,7 @@ class Control:
         _assert_owned(self.home)
         self.stop()
         self.handler_cls.cut = False
+        self.phone_api.ask_first = False
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
@@ -140,6 +150,15 @@ class Control:
 
     def code(self, **_):
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
+
+    def ask_first(self, **_):
+        """The next phone waits until `allow`, as a real one does."""
+        self.phone_api.ask_first = True
+
+    def allow(self, **_):
+        with self.phone_api._devices() as doc:
+            waiting = [d["id"] for d in doc["devices"] if d.get("pending")]
+        return {"allowed": [d for d in waiting if self.phone_api.allow(d)]}
 
     def ask(self, name, mins="12", id="", **_):  # noqa: A002
         kind, question, acts = ASKS[name]

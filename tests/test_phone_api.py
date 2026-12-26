@@ -74,7 +74,7 @@ def call(srv, method, path, body=None, token=None, headers=None, raw=None):
 
 def paired(srv, name="Test phone"):
     r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": name})
-    assert r.code == 200
+    assert r.code == 200 and phone_api.allow(r.doc["device"])
     return r.doc["token"]
 
 
@@ -114,6 +114,9 @@ def test_a_code_pairs_one_phone_once(srv, home):
     saved = (home / "phone.json").read_text()
     assert first.doc["token"] not in saved and code not in saved
     assert (home / "phone.json").stat().st_mode & 0o777 == 0o600
+    waiting = call(srv, "GET", "/v1/host", token=first.doc["token"])
+    assert (waiting.code, waiting.doc["error"]) == (403, "unconfirmed")
+    assert phone_api.allow(first.doc["device"])
     assert call(srv, "GET", "/v1/host", token=first.doc["token"]).code == 200
 
 
@@ -158,7 +161,158 @@ def test_a_revoked_phone_is_refused_at_once(srv):
     assert call(srv, "GET", "/v1/host", token=b).code == 401
 
 
+def device(name="Test phone"):
+    with phone_api._devices() as doc:
+        return next((d for d in doc["devices"] if d["name"] == name), None)
+
+
+def aged(**secs):
+    """Every phone's times moved back."""
+    f = Path(os.environ["GREENLIGHT_HOME"]) / "phone.json"
+    doc = json.loads(f.read_text())
+    for d in doc["devices"]:
+        for k, s in secs.items():
+            d[k] = int(time.time()) - s
+    f.write_text(json.dumps(doc))
+
+
+def test_a_phone_nobody_allowed_can_do_nothing_and_goes(srv, monkeypatch):
+    q = ask()
+    asked = []
+    srv.confirm = lambda *a: asked.append(a)
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "Evil\n\u202ephone"})
+    assert sorted(r.doc) == ["api", "device", "name", "token"]
+    end = time.monotonic() + 5
+    while not asked and time.monotonic() < end:
+        time.sleep(0.01)
+    assert asked == [(r.doc["device"], "Evil phone")]
+    for method, path, body in (("GET", "/v1/questions", None), ("GET", "/v1/host", None), ("DELETE", "/v1/host", None),
+                               ("POST", f"/v1/questions/{q['id']}/answer", {"seen": "x", "answer": "Retry it"})):
+        got = call(srv, method, path, body, r.doc["token"])
+        assert (got.code, got.doc["error"]) == (403, "unconfirmed"), path
+    aged(paired=phone_api.CODE_SECS + 5)
+    assert not phone_api.allow(r.doc["device"]) and call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 401
+
+
+@pytest.mark.parametrize("says,rc,code", [("Allow", 0, 200), ("Don\u2019t Allow", 0, 401), ("late", 0, 403), ("", 1, 403)])
+def test_the_dialog_on_the_mac_decides(srv, monkeypatch, says, rc, code):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+    seen = []
+    with monkeypatch.context() as m:
+        m.setattr(phone_api.subprocess, "run", lambda argv, **k: seen.append(argv) or SimpleNamespace(stdout=says + "\n", returncode=rc))
+        phone_api._ask_here(r.doc["device"], '" & (do shell script "id") & "')
+    assert '(do shell script "id")' in seen[0][-1] and not any("do shell" in a for a in seen[0][:-1])  # its name is an argument, never script
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == code
+
+
+@pytest.mark.parametrize("err", [subprocess.TimeoutExpired("osascript", 560), OSError()])
+def test_a_dialog_that_fails_leaves_the_phone_waiting(srv, monkeypatch, err):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+
+    def fail(*a, **k):
+        raise err
+    with monkeypatch.context() as m:
+        m.setattr(phone_api.subprocess, "run", fail)
+        phone_api._ask_here(r.doc["device"], "A")
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 403 and phone_api.allow(r.doc["device"])
+
+
+def test_a_waiting_phone_can_take_itself_off(srv):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+    assert call(srv, "DELETE", "/v1/device", token=r.doc["token"]).code == 200 and device("A") is None
+    assert not phone_api.allow(r.doc["device"]) and call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 401
+
+
+def test_a_late_no_leaves_a_phone_allowed_meanwhile(srv, monkeypatch):
+    token = paired(srv)
+    with monkeypatch.context() as m:
+        m.setattr(phone_api.subprocess, "run", lambda argv, **k: SimpleNamespace(stdout="Don\u2019t Allow\n", returncode=0))
+        phone_api._ask_here(device()["id"], "A")
+    assert call(srv, "GET", "/v1/host", token=token).code == 200
+
+
+def test_pairing_again_asks_nobody_only_for_a_phone_already_in(srv):
+    old = paired(srv)
+    asked = []
+    srv.confirm = lambda *a: asked.append(a)
+    again = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"}, old)
+    assert call(srv, "GET", "/v1/host", token=again.doc["token"]).code == 200 and call(srv, "GET", "/v1/host", token=old).code == 200
+    assert call(srv, "POST", "/v1/pair", {"code": "wrong"}, old).code == 403  # the code is still needed
+    assert call(srv, "DELETE", "/v1/device", token=old).code == 200
+    third = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"}, again.doc["token"])
+    assert call(srv, "GET", "/v1/host", token=third.doc["token"]).code == 200 and not asked
+    old = third.doc["token"]
+    waiting = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "B"}).doc["token"]
+    for held in (waiting, "made-up", ""):
+        got = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "C"}, held)
+        assert call(srv, "GET", "/v1/host", token=got.doc["token"]).code == 403, held
+    aged(paired=phone_api.PAIRED_SECS + 60)
+    got = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "D"}, old)
+    assert call(srv, "GET", "/v1/host", token=got.doc["token"]).code == 403
+
+
+def test_the_allow_command_lets_a_phone_in(srv, home, capsys):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+    assert phone_api.main(["devices"]) == 0 and "not allowed yet" in capsys.readouterr().out
+    assert phone_api.main(["allow", "nope"]) == 1 and phone_api.main(["allow", r.doc["device"]]) == 0
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 200
+
+
+def test_a_pairing_runs_out(srv):
+    token = paired(srv)
+    aged(paired=phone_api.PAIRED_SECS - 60, seen=phone_api.UNUSED_SECS - 60)
+    assert call(srv, "GET", "/v1/host", token=token).code == 200
+    assert time.time() - device()["seen"] < 60  # being used keeps it
+    aged(paired=phone_api.PAIRED_SECS + 60)
+    assert call(srv, "GET", "/v1/host", token=token).code == 401  # but not for ever
+    token = paired(srv)
+    aged(seen=phone_api.UNUSED_SECS + 60)
+    assert call(srv, "GET", "/v1/host", token=token).code == 401 and device() is None
+
+
+def test_a_phone_revoked_while_its_answer_is_on_the_way_is_refused(srv):
+    q, token = ask(), paired(srv)
+    body = json.dumps({"seen": listed(srv, token)[0]["seen"], "answer": "Retry it"}).encode()
+    with socket.create_connection(srv.server_address, 10) as s:
+        s.sendall(f"POST /v1/questions/{q['id']}/answer HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                  f"Content-Length: {len(body)}\r\n\r\n".encode() + body[:5])
+        time.sleep(0.3)  # it is past the first check, waiting for the rest
+        assert phone_api.revoke(device()["id"])
+        s.sendall(body[5:])
+        assert s.recv(128).startswith(b"HTTP/1.1 401 ")
+    assert rec_of(q["id"])["answer"] is None
+
+
 # ---- what gets in
+
+@pytest.fixture
+def tailnet(monkeypatch):
+    """This node's `tailscale status`, to change; whose it is isn't remembered between tests."""
+    doc = {"Self": {"UserID": 7}, "User": {"7": {"LoginName": "Me@Example.com"}, "8": {"LoginName": "other@example.com"}}}
+    monkeypatch.setattr(phone_api, "_tailscale_doc", lambda *a: doc)
+    monkeypatch.setattr(phone_api, "_owner", (0.0, None))
+    return doc
+
+
+def test_only_the_owners_devices_get_in(srv, home, tailnet, monkeypatch):
+    token = paired(srv)
+
+    def code(login=None, **more):
+        sent = {"X-Forwarded-For": "100.64.0.2"} | ({"Tailscale-User-Login": login} if login is not None else {}) | more
+        got = call(srv, "GET", "/v1/host", token=token, headers=sent).code
+        assert call(srv, "POST", "/v1/pair", {"code": "wrong"}, headers=sent).code == 403
+        srv.tries = type(srv.tries)()
+        return got
+    assert code("me@example.com") == 200 and code("other@example.com") == code("") == code() == 403
+    assert call(srv, "GET", "/v1/host", token=token, headers={"X-Forwarded-Proto": "https"}).code == 403  # forwarded, and nobody named
+    assert call(srv, "GET", "/v1/host", token=token).code == 200  # made on this host
+    monkeypatch.setattr(phone_api, "_owner", (0.0, None))
+    tailnet["Self"]["Tags"] = ["tag:box"]
+    assert phone_api.owner() is None and code("me@example.com") == code() == 403
+    for said, me, other in (("ME@example.com", 200, 403), ("*", 200, 200), ("", 403, 403), (["me@example.com"], 403, 403)):
+        (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "owner": said}}))
+        assert (code("me@example.com"), code("other@example.com")) == (me, other), said
+
 
 @pytest.mark.parametrize("headers", [{"Tailscale-Funnel-Request": "?1"}, {"Origin": "https://example.com"}, {"Sec-Fetch-Site": "none"},
                                      {"Host": "example.com"}])
@@ -433,7 +587,7 @@ def test_it_is_off_until_config_says_so(home, capsys):
 
 def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
     port = srv.server_address[1]
-    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port}}))
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port, "owner": "me@example.com"}}))
     web = {"Web": {"box.tail1.ts.net:8443": {"Handlers": {"/": {"Proxy": f"http://127.0.0.1:{port}"}}},
                    "box.tail1.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:1"}}}}}
     served = {"doc": {}}
@@ -453,7 +607,9 @@ def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
     assert phone_api.main(["pair", "--url", "http://x"]) == 2 and phone_api.main(["pair", "--url", "https://"]) == 2 and phone_api.main(["pair"]) == 0
     link = next(line.strip() for line in capsys.readouterr().out.splitlines() if "greenlight://pair?" in line)
     code = link.split("code=")[1]
-    assert call(srv, "POST", "/v1/pair", {"code": code, "name": "A"}).code == 200
+    new = call(srv, "POST", "/v1/pair", {"code": code, "name": "A"}).doc["device"]
+    assert phone_api.check()["next"].endswith(f"allow {new}") and phone_api.main(["check"]) != 0
+    assert phone_api.allow(new)
     assert phone_api.main(["check"]) == 0 and phone_api.main(["check", "--json"]) == 0 and phone_api.main(["devices"]) == 0
     with phone_api._devices() as doc:
         device = doc["devices"][0]["id"]
