@@ -524,6 +524,24 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     let localWinsTopHit = trModel.topHit?.item.id == "ws:/w/acme/fix-login"
         && trModel.ranked.contains { $0.item.kind == .transcript }
 
+    // Hits that land late must not swap the row somebody already moved to
+    trModel.query = "fix"
+    trModel.selectedIndex = trModel.ranked.count - 1
+    let chosenRow = trModel.selectedItem?.item.id
+    let rowsBefore = trModel.ranked.count
+    trModel.transcriptItems = trAllItems
+    let lateFirst = trModel.selectedItem?.item.id == chosenRow
+    trModel.query = "pkce verifier"
+    trModel.transcriptItems = Array(trAllItems.suffix(2))
+    trModel.selectedIndex = 1
+    let chosenHit = trModel.selectedItem?.item.id
+    trModel.transcriptItems = trAllItems  // the second host's, ranked above
+    check("palette transcripts: late hits keep the row you moved to",
+          rowsBefore > 1 && chosenRow != nil && lateFirst && chosenHit != nil && trModel.selectedItem?.item.id == chosenHit)
+    check("palette transcripts: a window's own projects search deeper, since other projects' hits are dropped",
+          PaletteBuilder.transcriptCommand(query: "", scoped: true, on: "local").contains("transcript_search.py recent --limit 100 ")
+          && PaletteBuilder.transcriptCommand(query: "x", scoped: false, on: "local").contains("transcript_search.py search --stdin --limit 25 "))
+
     // Transcripts scope isolates transcript hits and never falls back to DWIM; query change clears stale hits & resets selection
     searchCalls.removeAll()
     trModel.scope = .transcript
