@@ -55,39 +55,62 @@ jobs:
             page=$app
             perf=$(changed "${perf_paths[@]}")
           fi
-          # Prevent a delayed older main push from entering a Mac concurrency group after a newer non-cancelled push
-          # workflow run already exists for a descendant commit: that run tests everything (so [skip ci] never drops checks).
+          # Prevent a delayed older main push from entering a Mac concurrency group after a newer push workflow run
+          # already covers a descendant commit with Mac jobs (so [skip ci], startup_failure, or skipped Mac jobs never drop checks).
           head_sha="${GITHUB_SHA:-$(git rev-parse HEAD)}"
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] && [ -n "${GITHUB_REF_NAME:-}" ] \
              && [ -n "${GITHUB_API_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_NUMBER:-}" ] && [ -n "${GH_TOKEN:-}" ] \
              && git remote get-url origin >/dev/null 2>&1; then
             if git fetch --no-tags --quiet origin "refs/heads/$GITHUB_REF_NAME" 2>/dev/null; then
-              newer_shas=$(python3 - <<'PY' || true
-          import json, os, urllib.parse, urllib.request
+              covering_sha=$(python3 - "$head_sha" <<'PY' || true
+          import json, os, re, subprocess, sys, urllib.parse, urllib.request
+          head_sha = sys.argv[1]
           api = os.environ["GITHUB_API_URL"].rstrip("/")
           repo = os.environ["GITHUB_REPOSITORY"]
           branch = os.environ["GITHUB_REF_NAME"]
           run_num = int(os.environ["GITHUB_RUN_NUMBER"])
+          headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {os.environ['GH_TOKEN']}", "X-GitHub-Api-Version": "2022-11-28"}
+
+          def get_json(path):
+              req = urllib.request.Request(f"{api}{path}", headers=headers)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
           q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
-          req = urllib.request.Request(
-              f"{api}/repos/{repo}/actions/workflows/tests.yml/runs?{q}",
-              headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {os.environ['GH_TOKEN']}", "X-GitHub-Api-Version": "2022-11-28"},
-          )
-          with urllib.request.urlopen(req, timeout=15) as resp:
-              runs = json.loads(resp.read().decode("utf-8")).get("workflow_runs", [])
+          runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}").get("workflow_runs", [])
+          ran_ok = ("success", "failure", "timed_out")
           for r in runs:
-              if int(r.get("run_number") or 0) > run_num and r.get("conclusion") != "cancelled" and r.get("head_sha"):
-                  print(r["head_sha"])
+              if int(r.get("run_number") or 0) <= run_num:
+                  continue
+              if r.get("conclusion") not in (None, *ran_ok) or r.get("status") in ("action_required", "waiting"):
+                  continue
+              nsha, rid = r.get("head_sha") or "", r.get("id")
+              if not rid or nsha == head_sha or not re.fullmatch(r"[0-9a-f]{40}", nsha):
+                  continue
+              if subprocess.run(["git", "cat-file", "-e", f"{nsha}^{{commit}}"], stderr=subprocess.DEVNULL).returncode != 0:
+                  continue
+              if subprocess.run(["git", "merge-base", "--is-ancestor", head_sha, nsha], stderr=subprocess.DEVNULL).returncode != 0:
+                  continue
+              jobs = get_json(f"/repos/{repo}/actions/runs/{rid}/jobs?per_page=100").get("jobs", [])
+              if any(j.get("name") == "changes" and j.get("conclusion") not in (None, "success") for j in jobs):
+                  continue
+              mac = [j for j in jobs if j.get("name") in ("macos-swift (swift)", "macos-native-ui") or j.get("name", "").startswith("macos-swift (native-ui-")]
+              if any(j.get("conclusion") not in (None, *ran_ok) for j in mac):
+                  continue
+              if r.get("conclusion") is not None:
+                  if any(j.get("conclusion") is None for j in mac):
+                      continue
+                  ran = {j.get("name") for j in mac}
+                  if "macos-swift (swift)" not in ran or not any(n.startswith("macos-swift (native-ui-") for n in ran):
+                      continue
+              print(nsha)
+              break
           PY
               )
-              for nsha in $newer_shas; do
-                if [ "$nsha" != "$head_sha" ] && git cat-file -e "$nsha^{commit}" 2>/dev/null \
-                   && git merge-base --is-ancestor "$head_sha" "$nsha" 2>/dev/null; then
-                  echo "::notice::Newer $GITHUB_REF_NAME push run ($nsha) tests this commit too; skipping its Mac jobs"
-                  app=false
-                  break
-                fi
-              done
+              if [ -n "$covering_sha" ]; then
+                echo "::notice::Newer $GITHUB_REF_NAME push run ($covering_sha) tests this commit too; skipping its Mac jobs"
+                app=false
+              fi
             fi
           fi
           echo "app=$app" >> "$GITHUB_OUTPUT"

@@ -259,9 +259,22 @@ def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
         assert p2.returncode != 0, p2.stdout + p2.stderr
 
 
+def test_superseded_mac_job_names_match_workflow_definitions():
+    swift_name = re.search(r"^    name: (.+)$", job("macos-swift"), re.M)
+    native_name = re.search(r"^    name: (.+)$", job("macos-native-ui"), re.M)
+    assert swift_name and native_name
+    swift_display = swift_name.group(1).strip()
+    native_prefix = native_name.group(1).strip().split("${{", 1)[0]
+    assert native_prefix.endswith("-")
+    gate = job("ci-gate")
+    changes = job("changes")
+    assert f'"{swift_display}"' in gate and f'"{native_prefix}"' in gate
+    assert f'"{swift_display}"' in changes and f'"{native_prefix}"' in changes
+
+
 def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp_path):
     flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
-    origin, work = tmp_path / "origin.git", tmp_path / "work"
+    origin, work, runner = tmp_path / "origin.git", tmp_path / "work", tmp_path / "runner"
     base_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
 
     def git(cwd, *args):
@@ -285,37 +298,88 @@ def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp
         return git(work, "rev-parse", "HEAD")
 
     sha_b = commit_and_push("app/Sources/App.swift", "v1\n", "B touches app and native")
+    # Clone the runner checkout at B before C and E exist so the filter's git fetch is genuinely exercised.
+    git(tmp_path, "clone", str(origin), str(runner))
+    git(runner, "checkout", "-q", sha_b)
     sha_c_docs = commit_and_push("README.md", "doc\n", "C docs only")
     sha_e = commit_and_push("app/Sources/App.swift", "v2\n", "E touches native app")
-    git(work, "checkout", "-q", sha_b)
+    assert subprocess.run(["git", "cat-file", "-e", f"{sha_e}^{{commit}}"], cwd=runner, env=base_env).returncode != 0
 
-    def run_filter(workflow_runs, *, attempt="1"):
+    def run_filter(workflow_runs, *, jobs_by_run=None, attempt="1"):
         routes = {
             "/repos/cbarraford/greenlight/actions/workflows/tests.yml/runs?branch=main&event=push&per_page=100": (
                 200,
                 {"workflow_runs": workflow_runs},
             ),
         }
+        for rid, jobs in (jobs_by_run or {}).items():
+            routes[f"/repos/cbarraford/greenlight/actions/runs/{rid}/jobs?per_page=100"] = (200, {"jobs": jobs})
         out = tmp_path / "out"
         out.write_text("")
         with _fake_github_api(routes) as api_url:
             env = {**base_env, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": attempt,
                    "GITHUB_REF_NAME": "main", "GITHUB_REPOSITORY": "cbarraford/greenlight", "GITHUB_RUN_NUMBER": "101",
                    "GITHUB_API_URL": api_url, "GH_TOKEN": "test-token", "GITHUB_SHA": sha_b}
-            subprocess.run(["bash", "-ec", flt], cwd=work, env=env, check=True)
+            subprocess.run(["bash", "-ec", flt], cwd=runner, env=env, check=True)
         return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
 
     every = {"app": "true", "page": "true", "perf": "true"}
-    # No newer run ([skip ci]), a cancelled one, or one that doesn't contain B: B runs everything.
+    ran_mac_jobs = [
+        {"name": "changes", "conclusion": "success"},
+        {"name": "macos-swift (swift)", "conclusion": "success"},
+        {"name": "macos-swift (native-ui-core)", "conclusion": "success"},
+        {"name": "macos-swift (native-ui-multi)", "conclusion": "success"},
+    ]
+    # No newer run ([skip ci]), non-executing conclusions, waiting/action_required, or non-descendant: B runs everything.
     assert run_filter([]) == every
-    assert run_filter([{"run_number": 104, "conclusion": "cancelled", "head_sha": sha_e}]) == every
-    assert run_filter([{"run_number": 102, "conclusion": None, "head_sha": sha_a}]) == every
+    for bad_conclusion in ("cancelled", "skipped", "startup_failure", "stale", "action_required", "neutral"):
+        assert run_filter([{"id": 2004, "run_number": 104, "conclusion": bad_conclusion, "head_sha": sha_e}]) == every
+    for bad_status in ("waiting", "action_required"):
+        assert run_filter([{"id": 2004, "run_number": 104, "status": bad_status, "conclusion": None, "head_sha": sha_e}]) == every
+    assert run_filter([{"id": 2002, "run_number": 102, "conclusion": None, "head_sha": sha_a}]) == every
 
-    # Any other newer run tests B's code on the Mac too, even for a docs commit. A rerun of B still runs everything.
-    for sha, conclusion in ((sha_c_docs, None), (sha_e, "success")):
-        newer = [{"run_number": 103, "conclusion": conclusion, "head_sha": sha}]
-        assert run_filter(newer) == {**every, "app": "false"}
-        assert run_filter(newer, attempt="2") == every
+    # A newer run whose changes failed or whose Mac jobs were skipped/cancelled (e.g. R2 deferred to cancelled R3) never covers B.
+    skipped_cases = [
+        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"}, {"name": "macos-native-ui", "conclusion": "skipped"}]),
+        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "cancelled"}, {"name": "macos-swift (native-ui-core)", "conclusion": "success"}]),
+        ("failure", [{"name": "changes", "conclusion": "failure"}]),
+        (None, [{"name": "changes", "conclusion": "failure"}]),
+        (None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"}]),
+        (None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "cancelled"}]),
+        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"}]),
+    ]
+    for conclusion, jobs in skipped_cases:
+        newer = [{"id": 2003, "run_number": 103, "status": "completed" if conclusion else "in_progress", "conclusion": conclusion, "head_sha": sha_e}]
+        assert run_filter(newer, jobs_by_run={2003: jobs}) == every, (conclusion, jobs)
+
+    # An in-flight descendant run (even for a docs commit) or a completed run whose Mac jobs actually ran covers B; a rerun of B still runs everything.
+    covering_cases = [
+        (sha_c_docs, "in_progress", None, [{"name": "changes", "conclusion": None}]),
+        (sha_c_docs, "in_progress", None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": None}]),
+        (sha_e, "completed", "success", ran_mac_jobs),
+        (sha_e, "completed", "failure", [
+            {"name": "changes", "conclusion": "success"},
+            {"name": "macos-swift (swift)", "conclusion": "failure"},
+            {"name": "macos-swift (native-ui-core)", "conclusion": "success"},
+        ]),
+    ]
+    for sha, status, conclusion, jobs in covering_cases:
+        newer = [{"id": 2003, "run_number": 103, "status": status, "conclusion": conclusion, "head_sha": sha}]
+        assert run_filter(newer, jobs_by_run={2003: jobs}) == {**every, "app": "false"}, (sha, status, conclusion)
+        assert run_filter(newer, jobs_by_run={2003: jobs}, attempt="2") == every
+
+    # When a newer run skipped its Mac jobs, scanning continues to another newer run that actually covers B.
+    mixed = [
+        {"id": 2005, "run_number": 105, "status": "completed", "conclusion": "success", "head_sha": sha_e},
+        {"id": 2004, "run_number": 104, "status": "completed", "conclusion": "success", "head_sha": sha_c_docs},
+    ]
+    mixed_jobs = {
+        2005: [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"}],
+        2004: ran_mac_jobs,
+    }
+    assert run_filter(mixed, jobs_by_run=mixed_jobs) == {**every, "app": "false"}
+    # A missing/failing /jobs lookup fails safe (runs Mac jobs).
+    assert run_filter([{"id": 2099, "run_number": 109, "status": "completed", "conclusion": "success", "head_sha": sha_e}]) == every
 
 
 def _make_fake_setup_python(bin_dir, *, managed_py, log_file, with_flock=True):
