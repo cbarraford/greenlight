@@ -2547,8 +2547,8 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             print(f"ok  native {k} {'folds' if folded else 'opens'} the log; the keys stay on its toggle")
         refreshed()
         assert fs_folded(ui1) is True and ui1.state()["keys"] == "page", "a refresh opened the folded log, or took the page's keys"
-        assert ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog", "a refresh dropped the focus from the log's toggle"
-        print("ok  refresh with the page's keys: still folded, the keys still on the log's toggle")
+        assert ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog", "a refresh of the Desk dropped the focus from the log's toggle"
+        print("ok  refresh with the page's keys: still folded, the keys still the page's")
 
         composer_keys(ui1)
         refreshed()

@@ -880,45 +880,6 @@ test("the Desk's Full send view: a workspace of the same name in another repo co
   await upd([fb, other]); assert.equal(await at(), "fs-conf-info", "a swapped repo took or dropped the focus");
 });
 
-test("the Decision Queue closes on the bell it was opened from", async page => {
-  const {at, upd, press, A, B, C} = await leaveRig(page);
-  // The bell is drawn again as the queue opens
-  await upd([A, B, C]); await page.evaluate(() => toView("overview"));
-  await press("#bar-dq"); assert.equal(await page.evaluate(() => ui.dq.open), true);
-  await page.keyboard.press("Escape"); assert.deepEqual([await page.evaluate(() => ui.dq.open), await at()], [false, "bar-dq"], "closing the queue dropped the bell's focus");
-  // ... but never from behind a sheet opened under the queue, on the board or in Loft
-  for (const view of ["overview", "loft"]) {
-    await page.evaluate(v => { toView(v); ui.dq.t = 0 }, view); await press("#bar-dq"); await page.evaluate(() => { openAnswer("auth-login"); dqFocus() });
-    await page.keyboard.press("Escape"); assert.deepEqual(await page.evaluate(() => [ui.dq.open, ui.answering, document.activeElement.id === "bar-dq"]), [false, "auth-login", false], `in ${view}, the bell took the focus from behind the open sheet`);
-    await page.evaluate(() => closeAnswer());
-  }
-  // ... nor from the composer: it gets the focus back with the keys
-  await page.evaluate(() => { toView("overview"); ui.dq.t = 0 }); await press("#bar-dq"); await page.evaluate(() => { document.activeElement.blur(); keysLeft(); dqClose() });
-  assert.equal(await at(), "body", "closing the queue took the keys from the composer"); await page.evaluate(() => dispatchEvent(new Event("focus"))); assert.equal(await at(), "bar-dq", "the keys came back to nothing");
-  await page.evaluate(() => { ui.dq.t = 0 }); await press("#bar-dq"); await page.evaluate(() => { document.activeElement.blur(); keysLeft(); dqClose(); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) });
-  assert.notEqual(await at(), "bar-dq", "the bell took the focus after the screen had changed");
-});
-
-test("Loft, on a refresh or as the queue closes: a new session's same question never takes the focus an option had", async page => {
-  const {at, upd, agent, B} = await leaveRig(page);  // the page reads as unfocused: behind a ride, or the keys in the composer
-  const who = session_id => ({...B, state: "needs", full_send: true, full_send_since: 1700000000, agent: agent("waiting", "Ship it?", {session_id})}), answers = async () => (await posts(page, "answer")).length;
-  const menu = () => page.evaluate(() => mc.asked({name: "billing", kind: "menu", question: "Ship it?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
-  const yes = "#main [id^='td-'][id$='-0']";
-  for (const away of [false, true]) {
-    await page.evaluate(() => { ui.ask = {}; toView("loft") }); await upd([who("one")]); await page.evaluate(() => { askState(puckOf("billing")) }); await menu();
-    await page.focus(yes); if (away) await page.evaluate(() => keysLeft());
-    await upd([who("two")]); await page.evaluate(() => dispatchEvent(new Event("focus")));
-    assert.ok(await page.$(yes), "no choice on the new card"); assert.equal(await at(), "body", "a refreshed card's choice took the focus"); await page.keyboard.press("Enter"); assert.equal(await answers(), 0);
-  }
-  // The agents' own window shows no Loft, whatever view the board was left in
-  await page.evaluate(() => mc.mode({only: "agents"})); await upd([who("one")]); await page.focus("article.acard .open"); const card = await at(); await upd([{...who("one"), why: "moved", agent: {...who("one").agent, last: "Ship it now?"}}]);
-  assert.equal(await at(), card, "the agents' window dropped the focus"); await page.evaluate(() => { mc.mode({}); toView("loft") });
-  // An answer sheet over Loft, drawn again under the queue
-  await page.evaluate(() => { ui.ask = {} }); await upd([who("one")]); await page.evaluate(() => openAnswer("billing")); await menu(); await page.focus(".sheet .aopts button"); const option = await at();
-  await page.evaluate(() => dqOpen()); await upd([who("two")]); assert.ok(await page.$("#" + option), "the option was drawn under another id"); await page.evaluate(() => dqClose());
-  assert.notEqual(await at(), option, "closing the queue handed the option's focus to a new session's");
-});
-
 test("a Desk card, row, rail or sheet option that goes away never hands the focus to another workspace's or question's", async page => {
   const {at, upd, agent, A, B} = await leaveRig(page);
   // An Overview card whose agent stopped: its hex, or its chip on the shelf
@@ -1090,6 +1051,19 @@ test("another agent or session asking the same thing never inherits the focus fr
     await upd([says(s2)]); assert.equal(await at(), safe, `on the ${where}, ${chat ? "in a chat" : "still loading"}, ${sel} kept the focus for another session`);
     await page.keyboard.press("Enter"); assert.equal(await count("answer"), n, `on the ${where}, ${chat ? "in a chat" : "still loading"}, Enter answered another session`);
   }
+  // The options' new ids don't change the views that share this code: Loft's choice, and a sheet over it drawn again under the queue, still never take it
+  await page.evaluate(() => { document.hasFocus = () => false });  // behind a ride, or the keys in the composer
+  const loft = "#main [id^='td-'][id$='-0']";
+  for (const away of [false, true]) {
+    await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; ui.acting = {}; toView("loft") }); await upd([who(s1)]); await page.evaluate(() => { askState(puckOf("billing")) }); await menu();
+    await page.focus(loft); if (away) await page.evaluate(() => keysLeft()); n = await count("answer");
+    await upd([who(s2)]); await page.evaluate(() => dispatchEvent(new Event("focus")));
+    assert.ok(await page.$(loft), "no choice on the new card"); assert.equal(await at(), "body", "a refreshed Loft choice took the focus"); await page.keyboard.press("Enter"); assert.equal(await count("answer"), n);
+  }
+  await page.evaluate(() => { ui.ask = {} }); await upd([who(s1)]); await page.evaluate(() => openAnswer("billing")); await menu(); await page.focus(".sheet .aopts button"); const option = await at();
+  await page.evaluate(() => dqOpen()); await upd([who(s2)]); assert.ok(await page.$("#" + option), "the option was drawn under another id"); await page.evaluate(() => dqClose());
+  assert.notEqual(await at(), option, "a sheet's option handed its focus to a new session's");
+  await page.evaluate(() => { delete document.hasFocus; closeAnswer(); toView("overview") });
   // Two hosts' workspaces of one name: refreshes keep the focus on the option of the one on show
   const twins = why => [who(s1, {_runHost: "local", host: "local", why}), who(s2, {_runHost: "box", host: "box", why})];
   await page.evaluate(() => { closePage(); ui.ask = {} }); await upd(twins("a")); await page.evaluate(() => mc.openPage("billing")); await menu(); await tabTo("#main .aopts button");

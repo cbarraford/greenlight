@@ -9417,10 +9417,8 @@ function dqClose(fromToggle){
   dqFinishRound();
   clearTimeout(ui.dq.armT); const back = ui.dq.back, backName = ui.dq.backName;
   ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
-  const main = document.getElementById("main"), screen = main._screen;
   if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
   else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
-  else if (back?.id === "bar-dq") keysHere(() => { if (main._screen === screen && !focusBlocked()) document.getElementById("bar-dq")?.focus({preventScroll: true}) });  // the bell, drawn again as the queue opened; never from behind a sheet, or on another screen
   else if (back && !back.isConnected && ui.view === "loft" && !ui.page) loftKeys(back.id)?.focus({preventScroll: true});  // a Loft card's button, drawn again under the queue
 }
 function dqToggle(force){
