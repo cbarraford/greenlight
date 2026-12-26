@@ -17,8 +17,7 @@ from pathlib import Path
 import bins
 import harnesses
 from _gl import paths as _paths
-import _gl.ssh_util as ssh_util
-from _gl import repo_config, state_io
+from _gl import repo_config, ssh_util, state_io
 from harnesses.agy import (
     AGY_FOOT_RE as AGY_FOOT_RE,
     AGY_HEAD_RE as AGY_HEAD_RE,
