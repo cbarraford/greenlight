@@ -3,6 +3,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import tryout
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (ROOT / ".github/workflows/tests.yml").read_text()
 MAKEFILE = (ROOT / "Makefile").read_text()
@@ -56,6 +58,16 @@ def test_native_shards_run_every_make_test_ui_suite():
     out = subprocess.run(["bash", "-c", f'{shared.group(1)}; printf "%s\\n" "${{shared[@]}}"'],
                          capture_output=True, text=True, check=True).stdout
     assert set(suites) <= set(out.split())
+
+
+def test_green_native_shards_stand_in_for_make_test_ui():
+    name = re.search(r"^    name: (.+)$", job("macos-native-ui"), re.M)
+    shards = re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)
+    assert name and len(shards) > 1
+    checks = {name.group(1).replace("${{ matrix.name }}", s) for s in shards}
+    assert "test-ui" in tryout.ci_reusable_gates(checks)
+    for missing in checks:  # one shard ran only part of the suite
+        assert "test-ui" not in tryout.ci_reusable_gates(checks - {missing})
 
 
 def test_gate_requires_both_jobs():

@@ -85,12 +85,14 @@ IOS_REMOTE_GATES = frozenset({"test-ios"})
 # Gates that drive the real app on the desktop. test-webkit is headless Playwright: it needs a Mac, not the desktop.
 GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 GATE_CACHE_PRUNE_DAYS = 14
+# " + " joins the shards of one suite: they stand in for its gate only when every one is green.
 CI_CHECK_GATE_MAP: dict[str, tuple[str, ...]] = {
     "python-and-lint": ("lint", "test-py"),
     "js-playwright (chromium)": ("test-js",),
     "js-playwright (webkit)": ("test-webkit",),
     "macos-swift": ("typecheck", "test-swift", "test-ui"),
     "macos-swift (native-ui)": ("test-ui",),
+    "macos-swift (native-ui-core) + macos-swift (native-ui-multi)": ("test-ui",),
     "macos-swift (swift)": ("typecheck", "test-swift"),
 }
 
@@ -1409,11 +1411,11 @@ def ci_reusable_gates(green_checks: set[str], cfg: dict[str, Any] | None = None)
     low_checks = {c.lower(): c for c in green_checks}
     reusable: dict[str, str] = {}
     for check_pat, mapped_gates in mapping.items():
-        matched = check_pat if check_pat in green_checks else low_checks.get(check_pat.lower())
-        if not matched:
+        matched = [low_checks.get(c.lower(), "") for c in check_pat.split(" + ")]
+        if not all(matched):
             continue
         for g in mapped_gates:
-            reusable.setdefault(g, matched)
+            reusable.setdefault(g, " + ".join(matched))
     return reusable
 
 
