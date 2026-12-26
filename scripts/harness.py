@@ -1075,7 +1075,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
-    providers on usage/rate limits, auth errors, or missing binaries. "" when it fails.
+    providers on usage/rate limits, auth errors, or a CLI that's missing or fails before it reaches a model. "" when it fails.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.

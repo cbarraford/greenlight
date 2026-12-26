@@ -524,11 +524,11 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
         raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {_login_line(err_text)}")
     if limited:
         harness.record_limit("claude", err_text, model=api_model)
+    skip_claude = logged_out or not limited  # signed out, or it never ran: asking it again gives the same
     try:
-        return agent_answer(h, api_model, text, schema, qs, keys, c,
-                            exclude=("claude",) if logged_out or (never_ran and not limited) else ())
+        return agent_answer(h, api_model, text, schema, qs, keys, c, exclude=("claude",) if skip_claude else ())
     except Exception as e:
-        if logged_out or (never_ran and not limited):
+        if skip_claude:
             raise RuntimeError(f"{e}; claude -p: {_login_line(err_text)}") from None
         raise
 
