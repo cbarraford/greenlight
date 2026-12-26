@@ -54,17 +54,23 @@ class FakeGitHub:
         return [{k: p[k] for k in keep} | {"isCrossRepository": False} for p in self.prs.values() if p["state"] == "OPEN"]
 
     @staticmethod
-    def _full_pr(p, query):
+    def _wants_thread_id(query):
+        return bool(re.search(r"reviewThreads\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*nodes\s*\{[^{}]*\bid\b", query))
+
+    @classmethod
+    def _full_pr(cls, p, query):
         if p is None:
             return None
         out = {k: v for k, v in p.items() if k != "reviews"}
-        my_rev = dict(p.get("myReviews") or {})
-        if not re.search(r"myReviews:\s*reviews\([^)]*\)\s*\{[^}]*\btotalCount\b", query):
-            my_rev.pop("totalCount", None)
+        my_rev = p.get("myReviews")
+        if isinstance(my_rev, dict):
+            my_rev = dict(my_rev)
+            if not re.search(r"myReviews:\s*reviews\([^)]*\)\s*\{[^}]*\btotalCount\b", query):
+                my_rev.pop("totalCount", None)
         out["myReviews"] = my_rev
         rt = p.get("reviewThreads")
         if isinstance(rt, dict):
-            want_id = bool(re.search(r"reviewThreads\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*nodes\s*\{[^{}]*\bid\b", query))
+            want_id = cls._wants_thread_id(query)
             want_tc = bool(re.search(r"last:\s*comments\([^)]*\)\s*\{[^{}]*\btotalCount\b", query))
             nodes = []
             for t in rt.get("nodes") or []:
@@ -79,12 +85,12 @@ class FakeGitHub:
 
     @classmethod
     def _live_pr(cls, p, query):
-        out = {k: p[k] for k in cls._LIVE_KEYS if k in p}
+        out = {k: p[k] for k in cls._LIVE_KEYS if k in p and re.search(rf"\b{k}\b", query)}
         if re.search(r"\breviews\s*\{\s*totalCount\s*\}", query) and "reviews" in p:
             out["reviews"] = p["reviews"]
         rt = p.get("reviewThreads")
         if isinstance(rt, dict):
-            want_id = bool(re.search(r"reviewThreads\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*nodes\s*\{[^{}]*\bid\b", query))
+            want_id = cls._wants_thread_id(query)
             want_cc = bool(re.search(r"\bcomments\s*\{\s*totalCount\s*\}", query))
             nodes = []
             for t in rt.get("nodes") or []:
@@ -116,7 +122,9 @@ class FakeGitHub:
                     raise RuntimeError("Could not resolve to a PullRequest")
             repo = REPO | {"pullRequest": self._full_pr(self.prs.get(one), query)}
             if "openPrs:" in query:
-                nodes = [p | {"closingIssuesReferences": {"nodes": [{"number": 70}]}} for p in self.listing()]
+                sel = query[query.index("openPrs:"):query.index("pullRequest(number:")]
+                raw = [p | {"closingIssuesReferences": {"nodes": [{"number": 70}]}} for p in self.listing()]
+                nodes = [{k: v for k, v in p.items() if re.search(rf"\b{k}\b", sel)} for p in raw]
                 repo["openPrs"] = {"pageInfo": {"hasNextPage": self.more}, "nodes": nodes}
         else:
             numbers = [int(n) for n in re.findall(r"pullRequest\(number: (\d+)\)", query)]
@@ -241,14 +249,15 @@ def test_the_periodic_full_scan_asks_together_too(github, gl_home):
     # a forced scan always reads each PR in full
     github.scan(github.prs, force_refresh=True)
     assert github.full == [1, 2, 3] and github.together == [], "a forced scan still reads each PR"
-    # a future read timestamp (clock rollback / hand edit) never postpones full reads
-    d = json.loads(cache_file.read_text())
-    for e in d["mrs"].values():
-        e["read"] = int(time.time()) + 3600
-    cache_file.write_text(json.dumps(d))
-    github.scan(github.prs, every=1)
-    assert github.full == [1, 2, 3] and github.together == []
-    assert all(e["read"] <= time.time() for e in json.loads(cache_file.read_text())["mrs"].values())
+    # missing, non-numeric, bool, future, or huge read timestamps never crash or postpone full reads
+    for bad in ("_drop", None, True, "soon", int(time.time()) + 3600, 10**400):
+        d = json.loads(cache_file.read_text())
+        for e in d["mrs"].values():
+            e.pop("read", None) if bad == "_drop" else e.__setitem__("read", bad)
+        cache_file.write_text(json.dumps(d))
+        github.scan(github.prs, every=1)
+        assert github.full == [1, 2, 3] and github.together == [], f"bad read={bad!r} must trigger full reads"
+        assert all(isinstance(e["read"], int) and e["read"] <= time.time() for e in json.loads(cache_file.read_text())["mrs"].values())
 
 
 def test_a_review_or_a_reply_that_leaves_updated_at_alone_is_noticed(github, gl_home):
@@ -273,18 +282,22 @@ def test_a_review_or_a_reply_that_leaves_updated_at_alone_is_noticed(github, gl_
     assert github.full == [1] and got[1]["_discussions"][0]["notes"][1]["author"]["login"] == "me"
     # replacing a thread with another of the same comment count is noticed by thread id
     _age(gl_home, 600)
-    github.prs[1] = _pr(1, reviewThreads=threads(("t1", 3, "me"), ("t3", 1, "alice")))
+    t3 = _thread("t3", 1, first_author="alice")
+    github.prs[1] = _pr(1, reviewThreads={"pageInfo": {"hasNextPage": False}, "nodes": [_thread("t1", 3, last_author="me"), t3]})
     got = github.scan([1, 2])
-    assert github.full == [1] and got[1]["_discussions"][1]["notes"][1]["author"]["login"] == "alice"
-    # missing or null counts in the live response never match a cached zero count
+    assert github.full == [1] and got[1]["_discussions"][1]["notes"][0]["author"]["login"] == "alice"
+    # missing, malformed, or id-less counts fail closed on live-only AND both-full-and-live responses
+    no_id = {k: v for k, v in _thread("t1", 1).items() if k != "id"}
     github.prs[3] = _pr(3)
-    github.scan([1, 2, 3])
+    github.prs[4] = _pr(4, myReviews={"nodes": []}, reviews=None)  # missing count on both full and live
+    github.prs[5] = _pr(5, reviewThreads={"pageInfo": {"hasNextPage": False}, "nodes": [no_id]})  # missing id on both
+    github.scan([1, 2, 3, 4, 5])
     _age(gl_home, 600)
-    github.prs[3] = _pr(3, reviews=None)
+    github.prs[3] = _pr(3, reviews=[1])  # non-dict connection
     github.prs[1] = _pr(1, reviewThreads={"pageInfo": {"hasNextPage": False}, "nodes": [
-        _thread("t1", 3, last_author="me"), _thread("t3", 1, last_author="alice") | {"comments": None}]})
-    github.scan([1, 2, 3])
-    assert github.full == [1, 3]
+        _thread("t1", 3, last_author="me"), t3 | {"comments": None}]})
+    github.scan([1, 2, 3, 4, 5])
+    assert github.full == [1, 3, 4, 5]
 
 
 def test_a_one_workspace_scan_reads_the_listing_and_its_pr_in_one_question(github):

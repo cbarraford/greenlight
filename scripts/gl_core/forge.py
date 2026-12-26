@@ -45,8 +45,8 @@ GH_LIVE_FIELDS = """state isDraft url updatedAt headRefOid baseRefName mergeable
 GH_LIVE_BATCH = 20  # five lists each: 20 PRs are one point
 # GitHub charges a point per 100 lists a query could open, rounded up. Each thread opens two, so 40 threads keep this at one
 # point (100 made it two), and gh_pr() pages on when a PR has more.
-GH_LIST_SCALARS = ("number", "headRefName", "baseRefName", "updatedAt", "headRefOid", "isDraft", "reviewDecision", "isCrossRepository")
 GH_OPEN_PRS = 60  # ... and with this many open PRs listed beside it, still one
+GH_LIST_SCALARS = ("number", "headRefName", "baseRefName", "updatedAt", "headRefOid", "isDraft", "reviewDecision", "isCrossRepository")  # valid in both GraphQL and `gh pr list --json`
 GH_OPEN_PRS_FIELDS = (
     f"openPrs: pullRequests(states: OPEN, first: {GH_OPEN_PRS}, orderBy: {{field: CREATED_AT, direction: DESC}}) "
     f"{{ pageInfo {{ hasNextPage }} nodes {{ {' '.join(GH_LIST_SCALARS)} author {{ login }} "
@@ -411,7 +411,8 @@ class MrCache:
         read = e.get("read")
         if not isinstance(read, int | float) or isinstance(read, bool):
             return None
-        return e["mr"] if 0 <= time.time() - read < RENEW_TTL else None
+        now = time.time()
+        return e["mr"] if now - RENEW_TTL < read <= now else None
 
     def put(self, forge: str, project: str, iid: Any, fp: Any, mr: dict[str, Any], *, live: bool = False) -> None:
         k = self.key(forge, project, iid)
@@ -424,7 +425,7 @@ class MrCache:
                 # at 0: its CI or merge check is still moving, so only a renewal (gh_renew) makes it usable again
                 now = int(time.time())
                 prev = self.entries.get(k)
-                read = prev.get("read") if live and isinstance(prev, dict) else now  # a renewal isn't a full read
+                read = (prev.get("read") if isinstance(prev, dict) else None) if live else now  # a renewal isn't a full read
                 entry = {"fp": fp, "at": now if reusable else 0, "read": read, "mr": json.loads(json.dumps(mr))}
                 self.entries[k] = entry
                 self.written[k] = entry
@@ -476,7 +477,7 @@ def cached_mr_details(project: str, iid: Any, forge: str, listed: Any, cache: An
     fp = mr_fingerprint(listed) if cache is not None else None
     if cache is not None and listed is None and forge == "github":
         fp = MERGED_FP
-    full = listed.pop("_full", None) if isinstance(listed, dict) else None
+    full = listed.pop("_full", None) if isinstance(listed, dict) else None  # strip one-workspace pre-fetched PR from listing row
     if fp and (hit := cache.get(forge, project, iid, fp)) is not None:
         return hit
     mr = full or mr_details_fn(project, iid, forge)
@@ -699,15 +700,17 @@ def _nn_int(v: Any) -> int | None:
 def _gh_seen(p: dict[str, Any], reviews: str, comments: str) -> list[Any] | None:
     """[reviews, [[thread id, comment count], ...]]: neither moves updatedAt for sure, so gh_renew() compares both.
     None when any count or thread id is missing or malformed, so renewal fails closed to a full read."""
-    rc = _nn_int((p.get(reviews) or {}).get("totalCount"))
-    nodes = (p.get("reviewThreads") or {}).get("nodes")
+    rev, rt = p.get(reviews), p.get("reviewThreads")
+    rc = _nn_int(rev.get("totalCount")) if isinstance(rev, dict) else None
+    nodes = rt.get("nodes") if isinstance(rt, dict) else None
     if rc is None or not isinstance(nodes, list):
         return None
     threads: list[list[Any]] = []
     for t in nodes:
         if not isinstance(t, dict):
             return None
-        tid, cc = t.get("id"), _nn_int((t.get(comments) or {}).get("totalCount"))
+        conn = t.get(comments)
+        tid, cc = t.get("id"), _nn_int(conn.get("totalCount")) if isinstance(conn, dict) else None
         if not isinstance(tid, str) or not tid or cc is None:
             return None
         threads.append([tid, cc])
