@@ -110,7 +110,8 @@ def test_a_tests_only_diff_with_a_gate_the_repo_lacks_gets_a_verifier(gl_home, t
     assert tryout.make_plan(tmp_path, "main")["tests_only"] is True
     plan = tryout.make_plan(tmp_path, "main", runnable=True)
     assert "test-py" not in plan["required_gates"] and plan["tests_only"] is False
-    (tmp_path / "Makefile").write_text("lint test-py test-js test-webkit:\n\t@true\n")
+    (tmp_path / "Makefile").write_text("lint test-py:\n\t@true\n")
+    (tmp_path / "tests/test_b.cjs").unlink()  # its test-webkit gate only counts on a Mac
     git("commit", "-qam", "gates")
     git("branch", "-qf", "main")
     for i in range(61):  # more than the bundle lists
@@ -118,7 +119,7 @@ def test_a_tests_only_diff_with_a_gate_the_repo_lacks_gets_a_verifier(gl_home, t
     git("add", ".")
     git("commit", "-qm", "tests")
     out = tryout.run_tryout(cwd=tmp_path, host="local", base="main", use_cache=False, record_target="acme/w#9",
-                            gates_override=["lint", "test-py", "test-js", "test-webkit"], out_dir=str(gl_home / "out"))
+                            gates_override=["lint", "test-py"], out_dir=str(gl_home / "out"))
     assert (out["recorded"]["verdict"], out["grade_report"]["docs_fasttrack"]) == ("pass", "tests"), out["recorded"]
 
 
