@@ -656,6 +656,7 @@ final class UITestServer {
                       "formHeight": Int(panes.dropFirst().last?.documentView?.frame.height ?? 0),
                       "buttons": vs.filter { $0 is NSButton }.count, "switches": vs.filter { $0 is NSSwitch }.count, "outside": out,
                       "awayEnabled": app.greenlight.awayHoursEnabled, "awayKinds": app.greenlight.awayInterruptKinds,
+                      "testHostEnabled": app.greenlight.testHostEnabled,
                       // Autonomy › Full send answers: the entries as the host last reported them, the add row's scope, the (?) popover
                       "bars": barList,
                       "barDraft": [app.greenlight.barDraftRepo, app.greenlight.barDraftKind], "barHelpOpen": app.greenlight.barHelpOpen,

@@ -515,6 +515,7 @@ extension SettingsView {
                 if c.hostPending { Button("Relaunch") { c.relaunch() } }
             }.padding(.top, -DS.Space.s16)
         }
+        testHostBox
         box("The Basement's hosts", aside: "From ~/.ssh/config") {
             row("This Mac's name", "Shown in the Basement's sidebar. Empty: its hostname.") { TextField(localDefault, text: $c.localName).textFieldStyle(DSField()).frame(width: 240) }
             pathRow("laptop", c.localShown) { Text("local").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) }
@@ -525,6 +526,47 @@ extension SettingsView {
                 Button("Edit ~/.ssh/config") { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-t", ensureSshConfig()]) }
             }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12))
         }
+    }
+
+    @ViewBuilder var testHostBox: some View {
+        let summary = TestHostWorker.statusSummary(
+            enabled: c.testHostEnabled,
+            remoteHost: host,
+            acPower: testHost.acPower,
+            screenLocked: testHost.screenLocked,
+            inGuiWindow: TestHostWorker.isInGuiWindow()
+        )
+        let asideText = isLocalHost(host)
+            ? "Runs jobs while plugged in: windowless tests during the day, app UI tests 03:00–08:30 while unlocked."
+            : "Connects outbound to \(hostLabel) over your existing SSH route (no Remote Login needed). Runs only while plugged in."
+        box("Test host", aside: asideText) {
+            row("Use this Mac as a test host", summary) {
+                Toggle("Use this Mac as a test host", isOn: $c.testHostEnabled)
+                    .labelsHidden().toggleStyle(.switch)
+                    .background(UITestTag(id: "testHostToggle"))
+            }
+            dependent(off: !c.testHostEnabled) {
+                row("Wake at 03:00", "One-time admin command so macOS wakes at 02:58 while plugged in. Greenlight never runs sudo for you.") {
+                    Button(testHost.copiedWakeCommand ? "Copied" : "Copy command") {
+                        testHost.copyWakeCommand()
+                    }.background(UITestTag(id: "copyWakeCmd"))
+                    Button(testHost.showWakeCommands ? "Hide" : "Show") {
+                        testHost.showWakeCommands.toggle()
+                    }.background(UITestTag(id: "toggleWakeCmds"))
+                }
+                if testHost.showWakeCommands {
+                    ruled(VStack(alignment: .leading, spacing: DS.Space.s8) {
+                        note("Run once in Terminal on this Mac:")
+                        Text(TestHostWorker.wakeApplyCommand)
+                            .font(ds(DS.TypeRole.code, mono: true)).foregroundColor(fg).textSelection(.enabled)
+                        note("Check or remove later:")
+                        Text("\(TestHostWorker.wakeCheckCommand)   ·   \(TestHostWorker.wakeCancelCommand)")
+                            .font(ds(DS.TypeRole.code, mono: true)).foregroundColor(sub).textSelection(.enabled)
+                    }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12)
+                        .frame(maxWidth: .infinity, alignment: .leading))
+                }
+            }
+        }.onAppear { testHost.refreshSensors() }
     }
 
 }

@@ -1014,6 +1014,17 @@ def settings_panes_fit(ui: uitest.UITestSession, how: str) -> float:
             if tab == "Automation":  # its scan schedule loads over dash.py; a failed load adds a banner (that pushed it 1pt wide)
                 time.sleep(1.5)
                 settings_fit(ui, left, f"{tab} {theme} {how}, schedule loaded")
+            if tab == "Hosts" and theme == "dark":
+                r_off = settings_fit(ui, left, f"{tab} {theme} {how}, test host off")
+                assert "testHostToggle" in r_off["tags"] and r_off["testHostEnabled"] is False, r_off
+                press(ui, "click:id:testHostToggle@settings")
+                r_on = settings_fit(ui, left, f"{tab} {theme} {how}, test host on")
+                assert r_on["testHostEnabled"] is True and "copyWakeCmd" in r_on["tags"], r_on
+                press(ui, "click:id:toggleWakeCmds@settings")
+                settings_fit(ui, left, f"{tab} {theme} {how}, wake commands shown")
+                press(ui, "click:id:toggleWakeCmds@settings")
+                press(ui, "click:id:testHostToggle@settings")
+                assert ui.action("settingsFit")["testHostEnabled"] is False
     return left
 
 
