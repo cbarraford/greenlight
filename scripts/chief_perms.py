@@ -100,7 +100,9 @@ def valid_rule(rule):
 
 def _read_rules(wts):
     allow = [f"Bash({cli} {grp} {verb}:*)" for cli, grp, verbs in FORGE_READS for verb in verbs]
-    allow += [f"Bash(git -C {wt} {verb}:*)" for wt in wts for verb in GIT_READS]
+    # a prefix rule lets through every flag: --output writes a file and branch -D deletes, so from a phone those reads are asked about
+    git = ("status", "rev-parse") if phone_origin.here() else GIT_READS
+    allow += [f"Bash(git -C {wt} {verb}:*)" for wt in wts for verb in git]
     allow += [f"Bash(python3 {SCRIPTS}/{s}:*)" for s in SCRIPT_READS] if _safe_dir(SCRIPTS) else []
     return allow
 

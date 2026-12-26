@@ -72,15 +72,17 @@ extension ButtonStyle where Self == DSButton {
     static func ds(_ kind: DSButton.Kind) -> DSButton { DSButton(kind: kind) }
 }
 
-/// A line to type in that grows. The space around the words opens the keyboard too: the text itself is only 20 points tall.
+/// A line to type in that grows, at the size iOS types in. The space around the words opens the keyboard too: the text itself is only 21 points tall.
 struct WordsField: View {
     let prompt: String
     @Binding var words: String
     @FocusState private var typing: Bool
+    @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
         TextField("", text: $words, prompt: Text(prompt).foregroundStyle(Color.muted), axis: .vertical)
-            .type(DS.TypeRole.titleSm, 400).lineLimit(1...6).focused($typing).accessibilityLabel(prompt)
+            .id(size)  // a field that grew with the text size stays that tall when the size goes back, unless it's a new one
+            .type(DS.TypeRole.title, 400).lineLimit(1...6).focused($typing).accessibilityLabel(prompt)
             .padding(DS.Space.s12).contentShape(.rect).onTapGesture { typing = true }
     }
 }

@@ -33,6 +33,7 @@ from pathlib import Path
 
 import ade_common
 import diag
+import phone_origin
 from _gl import paths as _paths
 from _gl import repo_config
 
@@ -234,6 +235,8 @@ def trusted(main):
 
 
 def allow(main, sha=None):
+    if phone_origin.here():
+        raise RuntimeError(phone_origin.WHY)
     snap = snapshot(main)
     if not snap["sha"]:
         raise RuntimeError("nothing to trust: no .greenlight/ playbook, and no setup/teardown, prompts, lifecycle or "

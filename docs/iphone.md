@@ -159,9 +159,9 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 - **Answer** one. An answer carries a fingerprint of the question the phone showed. If the question changed since (its words, its
   answers, or the commit it's about), the answer is refused and nothing is recorded. Sending the same answer again is safe: it runs once.
 - An answer on any device closes the question on the others. The first one wins.
-- **See** the board, each workspace's next step, its agent's last message and its terminal, which is only to read.
+- **See** the board (parked workspaces stay on the Mac), each workspace's next step, its agent's last message and its terminal, which is only to read.
 - **Tell** an agent something, or answer what it's asking. The words are typed into its terminal once, and only while it is asking what the phone
-  showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, and a yes that covers more than this one time, stay on the Mac.
+  showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, orders to buy or pay for something, and a yes that covers more than this one time, stay on the Mac.
 - **Talk to Chief.** Your phones share a conversation of their own on each host, apart from the Mac's. An answer in your own words goes there too, for
   Chief to carry out.
 
@@ -171,7 +171,8 @@ verdict, trusting a folder, and any kind of question that isn't on the list in `
 ## What Chief may do from your phone
 
 Chief can look things up, keep your tasks, and start or message agents. Anything else it wants to run shows on the phone with **Allow once** and
-**Deny**. Allowing covers exactly the command shown, one time. There is no "always allow" on the phone.
+**Deny**. Allowing runs exactly the command shown, one time. For a page on the web or a file, it covers the site or folder shown until that
+reply ends. There is no "always allow" on the phone.
 
 What stays on the Mac stays there when Chief is asked too: Greenlight's own commands refuse a merge, a sign-off, a promotion or a verdict from a
 phone's conversation, and Chief runs without your Claude settings, so nothing you allowed on the Mac is allowed here. An agent Chief starts or messages

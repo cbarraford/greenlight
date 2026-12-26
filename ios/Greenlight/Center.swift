@@ -23,7 +23,7 @@ struct Center: View {
                 }
                 if !spots.isEmpty {
                     if list || size.isAccessibilitySize { rows(spots) } else { board(spots) }  // big words don't fit in a hex
-                    if let at = store.hosts.compactMap(\.updated).min() { foot(at) }
+                    if let at = store.hosts.compactMap(\.boardPage.updated).min() { foot(at) }
                 } else if store.loadingBoard {
                     ForEach(0..<3, id: \.self) { _ in Skeleton() }
                 } else if store.hosts.allSatisfy({ $0.trouble == nil && !$0.boardPage.failed }) {
@@ -55,7 +55,7 @@ struct Center: View {
                     .pickerStyle(.segmented).fixedSize()
                 }
             }
-            let counts = [Space.State.needs, .crashed, .raised].compactMap { s in Optional(spots.count { $0.space.state == s }).flatMap { $0 > 0 ? (s, $0) : nil } }
+            let counts = [Space.State.needs, .crashed, .raised].map { s in (s, spots.count { $0.space.state == s }) }.filter { $0.1 > 0 }
             if !counts.isEmpty {
                 let line = size.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: DS.Space.s4)) : AnyLayout(HStackLayout(spacing: DS.Space.s16))
                 line {

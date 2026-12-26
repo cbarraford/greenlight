@@ -22,7 +22,11 @@ long = "where are we" in said.lower()
 if long:
     step("u1", "echo board", "Read the board")
     step("u2", "echo checks", "Check the search index")
+if (here / "limit").exists():
+    say(type="result", result="Claude usage limit reached", is_error=True)
+    sys.exit(1)
 words("Looking at ")
+if (here / "break").exists(): sys.exit(1)
 if "please wait" in said:
     while not (here / "go").exists(): time.sleep(0.02)
 reply, denied = "Looking at it. [hexes: a] Run it?\\nOptions: Yes | No", []
@@ -40,4 +44,7 @@ def install(here: Path) -> str:
     f = here / "claude"
     f.write_text(CLAUDE.format(py=sys.executable, here=str(here)))
     f.chmod(0o755)
+    for other in ("codex", "agy", "opencode", "pi", "gemini"):  # or a turn claude can't take would go to the real one
+        (here / other).write_text("#!/bin/sh\necho not signed in >&2\nexit 1\n")
+        (here / other).chmod(0o755)
     return f"{here}{os.pathsep}{os.environ['PATH']}"

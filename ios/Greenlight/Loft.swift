@@ -122,6 +122,14 @@ private struct Done: View {
     }
 }
 
+/// Why a screen can't be brought up to date: what the host said, else that it isn't answering.
+struct Problem: View {
+    let host: Store.HostState, trouble: Trouble, pair: () -> Void
+    var body: some View {
+        if case .refused(let why) = trouble { Note(words: why) } else { TroubleRow(host: host, trouble: trouble, pair: pair) }
+    }
+}
+
 /// A host that isn't answering, and what to do about it.
 struct TroubleRow: View {
     @Environment(Store.self) private var store
