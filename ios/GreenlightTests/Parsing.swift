@@ -750,6 +750,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
 
         let newAsk = try #require(store.asked.first)
         #expect(newAsk.host.token == "tok-new")
+        #expect(srv.requests.first { $0.path == "/v1/pair" }?.auth == "Bearer tok-old")  // so the host doesn't ask about this phone again
         #expect(!store.isStale(newAsk) && store.notes.isEmpty)
     }
 

@@ -52,7 +52,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
     func launch(poll: Int = 1, _ more: String...) {
-        app.launchArguments = (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)"] + more
+        app.launchArguments = (vault.isEmpty ? ["-unlocked", "1"] : ["-vault", vault]) + ["-poll", "\(poll)"] + more
         app.launch()
     }
 

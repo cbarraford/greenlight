@@ -45,6 +45,7 @@ targets:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
             CFBundleURLSchemes: [greenlight]
         UIBackgroundModes: [remote-notification]
+        NSFaceIDUsageDescription: Greenlight checks that it's you before it opens. It can control your computers.
         NSMicrophoneUsageDescription: Live Chat sends what you say to the voice service your host is set up with, and nowhere else.
     entitlements:
       path: Greenlight/Greenlight.entitlements

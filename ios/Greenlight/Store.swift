@@ -206,7 +206,7 @@ struct Draft: Equatable { let host: URL, text: String }
         }
         pairing = true
         defer { pairing = false }
-        let host = try await API.pair(link, phone: phone)
+        let host = try await API.pair(link, phone: phone, held: hosts.first { $0.host.url == link.url }?.host.token)
         let replaced = hosts.filter { $0.id == host.id }.map(\.host)
         let kept = hosts.filter { $0.id != host.id } + [HostState(host: host, known: known)]
         guard vault.save(kept.map(\.host)) else {

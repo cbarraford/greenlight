@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -418,13 +418,16 @@ def _heard(mid: str) -> bool | None:
         return False
 
 
-def relay() -> None:
-    """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land), and mark it once a model has it."""
+def relay(paired: Container[str]) -> None:
+    """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land), and mark it once a model has it. One from
+    a phone that is no longer paired goes nowhere: its question is open again."""
     waiting = [r for r in decisions.load() if (r.get("chief") or {}).get("state") == "waiting"]
     if not waiting:
         return
     r = min(waiting, key=lambda r: r.get("answered_ns") or 0)
-    if r.get("answer") and not r.get("undone"):
+    live = r.get("answer") and not r.get("undone")
+    trusted = r.get("device") in paired
+    if live and trusted:
         mid = f"answer-{r['id']}-{r['answered_ns']}"
         heard = _heard(mid)
         if heard is False:
@@ -437,3 +440,7 @@ def relay() -> None:
         for x in recs:
             if x["id"] == r["id"] and x.get("answered_ns") == r.get("answered_ns") and x.get("chief"):
                 x["chief"] = {"state": "sent"}
+                if live and not trusted:
+                    x.update(answer=None, answered=None, answer_via=None, choice=None)
+                    for k in ("answered_ns", "chief", "device", "picked"):
+                        x.pop(k, None)

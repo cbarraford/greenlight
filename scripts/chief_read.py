@@ -4,7 +4,6 @@ import contextlib
 import errno
 import json
 import os
-import re
 import shlex
 import stat
 import subprocess
@@ -12,8 +11,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import chief_perms
 import diag
+import phone_origin
 
 PAGE = 32000
 TOOL: dict = {"name": "chief_read", "description": "Run cat FILE, ls DIR, or a read-only gh/glab command. "
@@ -21,22 +20,6 @@ TOOL: dict = {"name": "chief_read", "description": "Run cat FILE, ls DIR, or a r
         "inputSchema": {"type": "object", "properties": {"command": {"type": "string"},
                         "offset": {"type": "integer", "minimum": 0, "description": "Start byte for the next page"}}, "required": ["command"]},
         "annotations": {"readOnlyHint": True, "destructiveHint": False}}
-FORGE = {(cli, group, verb) for cli, group, verbs in chief_perms.FORGE_READS for verb in verbs}
-OPTIONS = {"--repo", "-R", "--json", "--limit", "-L", "--state", "--author", "--assignee"}
-
-
-def forge_read(args):
-    if tuple(args[:3]) not in FORGE:
-        return False
-    # Only data arguments. In particular no browser, plugins, templates, or file options.
-    rest = iter(args[3:])
-    for word in rest:
-        if word in OPTIONS:
-            if not re.fullmatch(r"[\w@][\w.,/@-]*", next(rest, "")):
-                return False
-        elif not (word.isdecimal() or word in ("--comments", "--name-only", "--patch", "--log", "--log-failed")):
-            return False
-    return True
 
 
 class NeedsApproval(Exception):
@@ -57,7 +40,7 @@ def local_read(action, name, roots, offset, excluded):
     # the trusted root so a concurrent checkout cannot redirect an open via a link.
     path = Path(os.path.abspath(name))
     root = next((root for root in roots if path.is_relative_to(root)), None)
-    if not root or any(path.is_relative_to(other) for other in excluded):
+    if not root or phone_origin.secret(str(path)) or any(path.is_relative_to(other) for other in excluded):
         raise NeedsApproval
     parts = path.relative_to(root).parts
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -79,7 +62,7 @@ def read(command, roots, offset, excluded):
     args = shlex.split(command)
     if len(args) == 2 and args[0] in ("cat", "ls"):
         return local_read(args[0], args[1], roots, offset, excluded)
-    if not forge_read(args):
+    if not phone_origin.forge_read(args):
         raise NeedsApproval
     with diag.span("cmd", tool=args[0], sub=args[1]):
         result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

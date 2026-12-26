@@ -56,10 +56,26 @@ def voice(home, monkeypatch):  # noqa: F811
 
 
 def setup(home, provider="openai", key=KEY, mode=0o600):  # noqa: F811
-    f = home / "live.key"
+    f = home.parent / f"{home.name}-keys" / "live.key"  # Chief reads the home
+    f.parent.mkdir(exist_ok=True)
     f.write_text(key + "\n")
     f.chmod(mode)
     (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "live": {"provider": provider, "key": str(f)}}}))
+
+
+def test_a_key_chief_could_read_is_refused(home, monkeypatch):  # noqa: F811
+    setup(home)
+    kept = home.parent / f"{home.name}-keys" / "live.key"
+    phone_live.private_file("phone.live.key", str(kept))
+    inside = home / "live.key"
+    inside.write_text(KEY)
+    inside.chmod(0o600)
+    link = kept.with_name("link.key")
+    link.unlink(missing_ok=True)
+    link.symlink_to(inside)
+    for f in (inside, link):
+        with pytest.raises(ValueError, match="Chief can read"):
+            phone_live.private_file("phone.live.key", str(f))
 
 
 def ring(srv, token, more="", nonce=NONCE):  # noqa: F811

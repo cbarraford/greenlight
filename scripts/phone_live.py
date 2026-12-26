@@ -19,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
+import phone_origin
 from _gl import config_store
 
 CONNECT_SECS = 10
@@ -50,6 +51,8 @@ def private_file(setting: str, path: str) -> Path:
         raise ValueError(f"{setting}: there is no file at {path}")
     if f.stat().st_mode & 0o077:
         raise ValueError(f"{setting} can be read by others. Run: chmod 600 {path}")
+    if phone_origin.in_reach(str(f)):
+        raise ValueError(f"{setting} is in a folder Chief can read. Move it to ~/.config/greenlight/ and change its path in config.json")
     return f
 
 

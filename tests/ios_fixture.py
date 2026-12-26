@@ -96,6 +96,14 @@ def _load_backend(home: Path, host_label: str):
     microtick.orchestrator_enabled = lambda *_, **__: True
     microtick.queue = auto.drain_microticks = lambda *_, **__: None  # nothing here carries an answer out
     phone_api.host_name = lambda: host_label
+    redeem = phone_api.redeem
+
+    def let_in(code, name):  # nobody is here to click Allow
+        got = redeem(code, name)
+        if got:
+            phone_api.allow(got["device"])
+        return got
+    phone_api.redeem = let_in
     return decisions, phone_api
 
 
@@ -199,7 +207,7 @@ class Control:
                 continue
             shutil.rmtree(f) if f.is_dir() else f.unlink()
         self.voice.reset()
-        key = self.home / "live.key"
+        key = self.home.parent / f"{self.home.name}-live.key"  # beside the home, which Chief reads
         key.touch(0o600)
         key.write_text("not-a-real-key", encoding="utf-8")
         (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "live": {"provider": "openai", "key": str(key)}}, "away": {"enabled": False}}), encoding="utf-8")

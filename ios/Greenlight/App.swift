@@ -32,7 +32,7 @@ import SwiftUI
         return nil
     }
 
-    private static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
+    static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
 
     private static func makeStore() -> Store {
         #if DEBUG && targetEnvironment(simulator)
