@@ -614,7 +614,7 @@ def _build_verify_parser() -> argparse.ArgumentParser:
     ap.add_argument("--score", action="append", default=[], help="rubric score <dim>=<1..5>[:<note>] (repeatable)")
     ap.add_argument("--grade-file", action="append", default=[],
                     help="JSON grade/evidence report from tryout.py, web_env.py or verify_grade.py (repeatable: joined)")
-    ap.add_argument("--tier", default="", help="verification tier (python|web|swift|macos|full|docs)")
+    ap.add_argument("--tier", default="", help="verification tier (python|web|ios|swift|macos|full|docs)")
     ap.add_argument("--runner", default="", help="where the try-out ran (local|mini|...)")
     ap.add_argument("--workspace", default="", help="local worktree path to advance immediately via microtick")
     return ap

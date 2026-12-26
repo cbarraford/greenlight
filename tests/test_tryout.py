@@ -374,6 +374,113 @@ def _make_png_filtered(path: Path, w: int, h: int, color_type: int, filter_type:
     return path
 
 
+def test_a_plan_for_every_source_tree_names_only_gates_tryout_runs(isolated_env, tmp_path):
+    """A gate tryout doesn't know fails the whole run with "unknown gate" before anything starts."""
+    _, _, tryout, *_ = isolated_env
+    repo = tmp_path / "trees"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    for f in ("app/Sources/Tokens.swift", "app/dashboard.html", "scripts/x.py", "ios/Greenlight/API.swift", "ios/GreenlightUITests/Pair.swift"):
+        (repo / f).parent.mkdir(parents=True, exist_ok=True)
+        (repo / f).write_text("x\n")
+    plan = tryout.make_plan(repo, base="HEAD")
+    assert plan["tier"] == "full" and "test-ios" in plan["required_gates"]
+    assert set(plan["required_gates"]) <= set(tryout.GATE_CMDS)
+    assert "test-ios" in tryout.MAC_ONLY_GATES and "test-ios" in tryout.IOS_REMOTE_GATES  # sent to the Mac, off its desktop
+    assert tryout._build_parser().parse_args(["run", "--tier", "ios"]).tier == "ios"
+
+
+@pytest.mark.parametrize("files,shots", [(["ios/Greenlight/API.swift"], False), (["ios/Greenlight/API.swift", "app/dashboard.html"], True),
+                                         (["app/dashboard.html"], True), (["scripts/x.py"], False)])
+def test_prebake_never_shoots_the_mac_app_for_an_iphone_change(isolated_env, tmp_path, monkeypatch, files, shots):
+    _, _, tryout, _, _, orchestrate, _ = isolated_env
+    repo = tmp_path / "phone"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (repo / "Makefile").write_text("".join(f"{g}:\n\ttrue\n" for g in ("lint", "test-py", "test-js", "test-webkit", "test-ios")))
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    for f in files:
+        (repo / f).parent.mkdir(parents=True, exist_ok=True)
+        (repo / f).write_text("x\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "change"], check=True)
+    seen = {}
+    monkeypatch.setattr(tryout, "configured_hosts", lambda _cfg: ["mini"])
+    monkeypatch.setattr(tryout, "run_tryout", lambda **kw: seen.update(kw) or {"ok": True})  # the Mac run itself
+    row = {"path": str(repo), "mr": {"target_branch": "main"}}
+    if any(f.startswith("ios/") for f in files):
+        assert orchestrate.prebake_tryout(row) is None and not seen  # the tick's budget would cut the suite off mid-simulator
+        tryout.gate_cache_store(*tryout._tree_and_base(repo, "origin/main"), {"name": "test-ios", "ok": True})
+    assert orchestrate.prebake_tryout(row)
+    assert seen["want_screenshots"] is shots
+
+
+def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path, monkeypatch):
+    """The pre-push typecheck waits 600 s for that slot, then refuses the push."""
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))  # the desktop's slot is under it
+    locks = tmp_path / "locks"
+    pools = {}
+
+    def batch(_cwd, gates, **_kw):
+        pools.update({g: [p for p, _ in tryout._scan_lock_dirs(locks)] for g in gates})
+        if gates == ["test-ios"]:
+            with tryout.acquire_slot(locks / "cpu", wait_secs=1, label="typecheck"):
+                pass
+            busy = {p: tryout._probe_host_slot("local", str(tmp_path), pool=p)["busy"] for p in ("cpu", "ios", "gui")}
+            assert busy == {"cpu": False, "ios": True, "gui": False}
+            assert [s["pool"] for s in tryout.local_status(tmp_path)["pools"]["ios"]] == ["ios"]
+        return [{"name": g, "ok": True} for g in gates], [], [], [], False
+
+    with mock.patch.object(tryout, "_run_gate_batch", batch):
+        b = tryout.exec_local(tmp_path, tmp_path / "out", ["typecheck", "test-ios"], "ios", locks, min_free_gb=0, split_pools=True)
+    assert b["ok"] and pools == {"typecheck": ["cpu"], "test-ios": ["ios"]}
+    with mock.patch.object(tryout, "select_remote_host", side_effect=lambda _h, _c, pool: pool):
+        def pick(gates):
+            return tryout._pick_run_host("", {"host": "a"}, {"hosts": ["a", "b"]}, None, gates, False, False)
+        assert [pick(["test-ios"]), pick(["typecheck", "test-ios"]), pick(["test-ios", "test-ui"])] == ["ios", "ios", "gui"]
+
+
+@pytest.mark.parametrize("held,pool,busy", [("ios", "ios", True), ("ios", "", True), ("ios", "cpu", False), ("cpu", "ios", False)])
+def test_a_remote_macs_iphone_slot_is_seen(isolated_env, tmp_path, monkeypatch, held, pool, busy):
+    """Runs the Python these send over ssh, on this machine."""
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    here = mock.patch.object(tryout, "_remote_inline_py",
+                             lambda _h, body, timeout: json.loads(subprocess.check_output([sys.executable, "-c", body], timeout=timeout)))
+    with here, tryout.acquire_slot(tmp_path / "locks" / held, wait_secs=1, label="suite"):
+        assert tryout._probe_host_slot("mini", str(tmp_path), pool)["busy"] is busy
+        status = tryout.remote_status("mini", str(tmp_path))
+        assert {p: len(s) for p, s in status["pools"].items()} == {"cpu": int(held == "cpu"), "ios": int(held == "ios"), "gui": 0}
+        assert tryout.remote_doctor("mini", remote_root=str(tmp_path))["busy"] is True
+
+
+def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    locks = tmp_path / "locks"
+
+    def batch(_cwd, gates, **_kw):
+        return [{"name": g, "ok": True} for g in gates], [], [], [], False
+
+    def run(out, **kw):
+        return tryout.exec_local(tmp_path, tmp_path / out, ["typecheck", "test-ios"], "ios", locks, min_free_gb=0, split_pools=True, **kw)
+
+    with mock.patch.object(tryout, "_run_gate_batch", batch):
+        with tryout.acquire_slot(locks / "ios", wait_secs=1, label="other PR"):
+            b = run("busy", slot_wait_secs=1)
+        assert not b["ok"] and [g["name"] for g in b["gates"]] == ["typecheck"] and b["telemetry"]["skipped_fail_fast"] == ["test-ios"]
+        assert json.loads((tmp_path / "busy" / "bundle.json").read_text())["gates"] == b["gates"]
+        with mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
+            assert run("free")["ok"]
+    waits = [c.kwargs["wait_secs"] for c in acquire.call_args_list]
+    assert waits == [600, 4200] and waits[1] > tryout.GATE_SECS["test-ios"]
+
+
 def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
     _, vg, *_ = isolated_env
     # Threshold clamping and invalid config fallback
@@ -1231,6 +1338,25 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
     assert limits(["test-ui"], {"slot_wait_secs": 0})[0] == 600
     assert limits(["test-ui"], {}, 40) == (10, 40)
     assert limits(["typecheck"], {}) == (None, 1200)
+    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 9300)  # both pools' waits, then both gates
+    assert limits(["test-ios", "test-ui"], {}) == (None, 11100)  # the iPhone pool is counted once
+    assert limits(["test-ios"], {"slot_wait_secs": 42}) == (42, 5142)
+    assert limits(["test-ios"], {"split_pools": False}) == (None, 5100)
+    assert limits(["test-ios"], {}, 40) == (10, 40)
+
+
+def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
+    """Its 13 UI tests take about eight minutes on an idle Mac, before the build."""
+    _, _, tryout, *_ = isolated_env
+    given = {}
+    with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):
+        for g in ("test-ios", "typecheck"):
+            tryout._invoke_gate(tmp_path, g, tryout.GATE_CMDS[g], None, None)
+        assert given == {"test-ios": 3900, "typecheck": None}  # None: the runner's own 600
+        tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40)
+        assert given["test-ios"] == 40
+        tryout._invoke_gate(tmp_path, "test-ios", [], None, None, deadline=time.monotonic() + 40)
+    assert 1 <= given["test-ios"] <= 40
 
 
 @pytest.mark.parametrize("split", [True, False])

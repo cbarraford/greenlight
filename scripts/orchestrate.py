@@ -665,6 +665,16 @@ def as_tryout_builder_fix(r, bundle):
     return _orch_planner.as_tryout_builder_fix(r, bundle)
 
 
+def _gate_outlasts(path, base, gates, budget):
+    """True when a gate needs longer than `budget` and has no cached pass: cutting it off wastes the tick and strands its simulator."""
+    import tryout  # noqa: PLC0415
+    slow = [g for g in gates if tryout.GATE_SECS.get(g, 0) > budget]
+    if not slow:
+        return False
+    tree, base_sha = tryout._tree_and_base(Path(path), base)
+    return any(tryout.gate_cache_lookup(tree, base_sha, g) is None for g in slow)
+
+
 def prebake_tryout(r):
     """Run/reuse deterministic `tryout.py` evidence before launching a fresh LLM verifier (respecting tick budget)."""
     global _gate_deadline
@@ -690,8 +700,11 @@ def prebake_tryout(r):
         plan = tryout.make_plan(path, base=base)
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None
+        if _gate_outlasts(path, base, plan.get("required_gates") or [], budget):
+            return None
         pure_docs = bool(plan.get("pure_docs")) and plan.get("tier") == "docs" and not (plan.get("scenarios") or ())
-        want_shots = bool(plan.get("ux_required")) and bool(tryout.configured_hosts(tryout.load_config(path))) and not pure_docs
+        shows_mac_app = bool({"web", "swift", "macos"} & set(plan.get("tiers") or ()))  # the shots are of the Mac app, never the iPhone's
+        want_shots = shows_mac_app and bool(tryout.configured_hosts(tryout.load_config(path)))
         bundle = tryout.run_tryout(
             cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
             fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
