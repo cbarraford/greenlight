@@ -161,7 +161,12 @@ test("a refresh or activation keeps the control Tab reached, in the board's view
   assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "board -> page captured #q into focusLater");
 });
 
-test("rich Desk and workspace page probe: every visible control keeps focus through full rebuilds and keyboard activation", async page => {
+// The next tests, down to the composer's, hold one rule: a click or a refresh of the Desk or a workspace's page never drops the keyboard's place, nor
+// hands it to a control that acts on something else. The same code keeps it for all that can be on show: renderMain for each view of the Desk (Overview,
+// List, Full send, Loft) and the page, refocusIn for the bar, dock, parked rail and footer around them, syncSheet for an answer sheet over them, and
+// dqClose as the Decision Queue opened over any of them closes.
+
+const richRig = async page => {  // a board with every kind of control on it, and probeAll: each visible one must keep the focus through a refresh
   await page.evaluate(() => { document.hasFocus = () => false });
   const day = new Date().toISOString().slice(0, 10);
   const richPuck = (name, goal, state, extra = {}) => puck(name, goal, state, {
@@ -172,10 +177,10 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
       approvals: 1, approvals_required: 2, threads: 1, threads_total: 3, conflicts: false,
       verify: {verdict: "fail", round: 1, max_rounds: 3, defects: ["d1"], unproven: ["u1"],
         summary: "some summary", evidence: "https://example.com/ev/1",
-        thumbs: [{label: "light", data_uri: "data:image/png;base64,iVBORw0KGgo="}]}},
+        thumbs: [{label: "light", data_uri: "data:image/png;base64,AAAA"}]}},
     agent: {state: "working", type: "claude", last: "First paragraph.\n\nSecond paragraph.",
       since: 1700000000000, idle_h: 0.5, task: "work", tool: "bash", input: "make test",
-      session_id: "sess1234567890", session_harness: "claude"},
+      session_id: "session", session_harness: "claude"},
     ...extra,
   });
   const nowSec = Date.now() / 1000;
@@ -185,7 +190,7 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
       richPuck("ask-me", "Waiting question", "needs", {
         mr: {iid: 40, ref: "#40", title: "Waiting question", state: "opened", web_url: "https://example.com/mr/40", pipeline: "success", forge: "github", author: "alice"},
         agent: {state: "waiting", type: "claude", last: "Long question line 1\nLine 2\nLine 3\n" + "x".repeat(150),
-          since: 1700000000000, idle_h: 0.2, task: "t", tool: "", input: "", session_id: "sess1111111111", session_harness: "claude"},
+          since: 1700000000000, idle_h: 0.2, task: "t", tool: "", input: "", session_id: "session-one", session_harness: "claude"},
       }),
       richPuck("trust-me", "Trust question", "needs", {
         mr: {iid: 41, ref: "#41", title: "Trust question", state: "opened", web_url: "https://example.com/mr/41", pipeline: "success", forge: "github", author: "alice"},
@@ -239,7 +244,7 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
       })),
     };
   };
-  const probeAll = async (label, snap) => {
+  const probeAll = async (label, snap, expected = []) => {  // expected: ids that must be among them, so a control a fixture no longer draws is missed
     const items = await page.evaluate(() => {
       const sel = 'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
       window.__visFocusables = () => [...document.querySelectorAll(sel)].filter(el => {
@@ -252,6 +257,7 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
         text: (el.innerText || el.getAttribute("aria-label") || el.title || "").replace(/\s+/g, " ").trim().slice(0, 40),
       }));
     });
+    assert.deepEqual(expected.filter(id => !items.some(it => it.id === id)), [], `${label}: a control to probe isn't on show`);
     const bad = [];
     for (const it of items) {
       const focused = await page.evaluate(item => {
@@ -275,9 +281,16 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
     assert.deepEqual(bad, [], `${label}: focus dropped or jumped on refresh: ${bad.join(", ")}`);
   };
 
+  const nextTs = () => 100 + (++tick) * 60;
+  const RICH_ASK_DONE = {...RICH, pucks: RICH.pucks.map(p => p.name === "ask-me" ? {...p, state: "working", agent: {...p.agent, state: "working", last: "short"}} : p)};
+  return {day, richPuck, nowSec, RICH, RICH_ASK_DONE, tickSnap, nextTs, probeAll};
+};
+
+test("the Desk's Overview and List: every visible control keeps the focus through a refresh and its own Enter", async page => {
+  const {RICH, RICH_ASK_DONE, tickSnap, probeAll} = await richRig(page);
   // Overview: docked agent cards (Answer/Open/Full question), Hide agents, shelf chips & +N more
   await page.evaluate(s => window.mc.update(s), RICH);
-  await probeAll("Overview", RICH);
+  await probeAll("Overview", RICH, ["ac-sid-ask-me", "ag-fold"]);
   const fullqId = await page.$eval("article.acard[data-name='ask-me'] button.fullq", el => el.id);
   await page.focus("#" + fullqId); await page.keyboard.press("Enter");
   assert.equal((await active(page)).id, fullqId, "Enter dropped focus from agentCard Full question");
@@ -292,7 +305,6 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
   assert.equal((await active(page)).id, shMore, "Enter dropped focus from shelf Show less");
   // agentCard Full question vanishing on refresh falls back to that card's Open button
   await page.focus("#" + fullqId);
-  const RICH_ASK_DONE = {...RICH, pucks: RICH.pucks.map(p => p.name === "ask-me" ? {...p, state: "working", agent: {...p.agent, state: "working", last: "short"}} : p)};
   await page.evaluate(u => mc.update(u), tickSnap(RICH_ASK_DONE));
   assert.ok((await active(page)).id.startsWith("ac-open-"), "removing Full question dropped focus off the agent card");
   await page.evaluate(u => mc.update(u), tickSnap(RICH));
@@ -317,11 +329,55 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
   await page.evaluate(u => mc.update(u), tickSnap(RICH_ASK_DONE));
   assert.equal((await active(page)).name, "ask-me", "removing List Answer button dropped focus off its row");
   await page.evaluate(u => mc.update(u), tickSnap(RICH));
+});
 
+test("the Desk's Full send view: every control keeps the focus through a refresh, and an incident's button follows its incident", async page => {
+  const {richPuck, nowSec, RICH, tickSnap, probeAll} = await richRig(page);
+  await page.evaluate(s => window.mc.update(s), RICH);
   // Full send fleet: Open its lanes and all fleet controls survive refresh
   await page.click("#fsbox");
   await probeAll("Full send fleet", RICH);
 
+  // Full send detail & fleet incident IDs follow the incident, not its positional rank
+  await page.evaluate(() => toView("fullsend"));
+  const fsOffBefore = await page.$eval("#fslog-b .fsoff button", el => el.id);
+  await page.focus("#" + fsOffBefore);
+  const RICH_FS_MORE = {...RICH, pucks: [...RICH.pucks, richPuck("fs-0", "Urgent fs", "working", {
+    full_send: true, full_send_since: 1700000000,
+    activity: [
+      {ts: nowSec - 500, kind: "dispatch", summary: "Started codex (codex via codex)", agent: "codex"},
+      {ts: nowSec - 400, kind: "dispatch", summary: "Started claude (claude via claude)", agent: "claude"},
+    ],
+  })]};
+  await page.evaluate(u => mc.update(u), tickSnap(RICH_FS_MORE));
+  assert.equal((await active(page)).id, fsOffBefore, "prepending a higher-rank Full send incident jumped focus to another card");
+  await page.evaluate(() => fsSelect("fs-1"));
+  await probeAll("Full send detail", RICH_FS_MORE);
+  // Full send detail swimlane pin keeps focus even when fsPanelSig rebuilds #fslog-b
+  const fsPin = await page.$eval("#fslog-b button.fspin", el => el.id);
+  assert.ok(fsPin.startsWith("fst-off-"), `expected fst-off- id, got ${fsPin}`);
+  await page.focus("#" + fsPin);
+  await page.evaluate(u => mc.update(u), tickSnap({...RICH_FS_MORE, pucks: RICH_FS_MORE.pucks.map(p => p.name === "fs-1" ? {...p, full_send_status: "Updated status"} : p)}));
+  assert.equal((await active(page)).id, fsPin, "Full send detail swimlane pin lost focus on rebuild");
+  // Non-modal #fs-conf-pop open while focus is outside it must NOT cause refreshes to drop focus
+  await page.click("#fs-conf-info");
+  await page.waitForSelector("#fs-conf-pop");
+  await page.focus("#fs-pret");
+  await page.evaluate(u => mc.update(u), tickSnap({...RICH_FS_MORE, pucks: RICH_FS_MORE.pucks.map(p => p.name === "fs-1" ? {...p, full_send_status: "Status while pop open"} : p)}));
+  assert.equal((await active(page)).id, "fs-pret", "refresh dropped focus while non-modal #fs-conf-pop was open outside it");
+  await page.evaluate(() => fsConfPopClose());
+  // Full send detail: pressing Enter on a disabled agent option falls back to #fs-pret (never body)
+  await page.evaluate(() => { delete ui.ask["fs-1"]; render(); mc.asked({name: "fs-1", kind: "menu", question: "Approve deploy?", options: [{key: "1", label: "Approve"}, {key: "2", label: "Stop"}]}) });
+  const fsAnsOpt = await page.$eval("#fslog-b .aopts button", el => el.id);
+  await page.focus("#" + fsAnsOpt);
+  await page.keyboard.press("Enter");
+  assert.equal((await active(page)).id, "aq", "Enter on Full send detail agent option dropped focus to body, or onto Return to the board");
+  await page.evaluate(() => { delete ui.ask["fs-1"]; delete ui.acting["fs-1"] });
+});
+
+test("a workspace's page: every visible control keeps the focus through a refresh, and one its own Enter turns off or takes away hands it to its neighbour", async page => {
+  const {day, RICH, tickSnap, probeAll} = await richRig(page);
+  await page.evaluate(s => window.mc.update(s), RICH);
   // Workspace page: Last message, Pipeline, Refresh insights, Evidence, thumbs, quiet-checks fold, cleanup_skip
   const pagePayload = {
     name: "working-1",
@@ -366,7 +422,7 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
   await page.keyboard.press("Enter");
   await page.waitForSelector(".vzoom");
   const RICH_PREPEND_THUMB = {...RICH, pucks: RICH.pucks.map(p => p.name === "working-1" ? {...p, mr: {...p.mr, verify: {...p.mr.verify,
-    thumbs: [{label: "dark", data_uri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="}, ...p.mr.verify.thumbs]}}} : p)};
+    thumbs: [{label: "dark", data_uri: "data:image/png;base64,BBBB"}, ...p.mr.verify.thumbs]}}} : p)};
   await page.evaluate(u => mc.update(u), tickSnap(RICH_PREPEND_THUMB));
   await page.keyboard.press("Escape");
   assert.equal((await active(page)).id, origThumbId, "Escape from thumb zoom jumped to prepended screenshot");
@@ -436,7 +492,12 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
   await page.focus("#wp-dreload"); await page.keyboard.press("Enter");
   assert.equal((await active(page)).id, "wp-tab-diff", "Diff reload while loading dropped focus to body");
   await page.click("#wp-tab-overview");
+});
 
+test("on a workspace's page or in the answer sheet, a question replaced by a refresh or just answered never leaves the focus on another option Enter would send", async page => {
+  const {RICH, tickSnap, nextTs} = await richRig(page);
+  await page.evaluate(s => window.mc.update(s), RICH);
+  await page.evaluate(() => mc.openPage("working-1"));
   // Replaced ping never transfers focus onto the new question's option button; Enter submits nothing
   await page.evaluate(() => mc.bell(1, false, [{id: "ping-1", ws: ["working-1"], text: "Deploy now?\n\nhttps://example.com/runbook", options: ["Yes", "No"], ts: Date.now() / 1000}]));
   const p1Link = await page.$eval(".needs .askwhy a", el => el.id);
@@ -465,7 +526,6 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
   await page.evaluate(() => mc.bell(0, false, []));
 
   // Agent answerBox options (aopt-*): refresh keeps focus, question replacement never transfers focus, Enter on workspace page and answerSheet never drops to body
-  const nextTs = () => 100 + (++tick) * 60;
   const RICH_SAME_ASK = {...RICH, ts: nextTs(), scanned: nextTs(), pucks: RICH.pucks.map(p => p.name === "ask-me" ? {...p, why: "updated why"} : {...p, sig: p.sig + ":s"})};
   await page.evaluate(u => { mc.update(u); mc.openPage("ask-me"); mc.asked({name: "ask-me", kind: "menu", question: "Run deploy?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}) }, RICH_SAME_ASK);
   const a1Opt = await page.$eval(".needs .aopts button", el => el.id);
@@ -499,44 +559,12 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
   await page.keyboard.press("Escape");
   assert.equal(await page.$(".sheet"), null, "Escape after answerSheet option Enter didn't close the sheet");
   await page.evaluate(u => { delete ui.ask["ask-me"]; delete ui.acting["ask-me"]; mc.update(u) }, tickSnap(RICH));
+});
 
-  // Full send detail & fleet incident IDs follow the incident, not its positional rank
-  await page.evaluate(() => toView("fullsend"));
-  const fsOffBefore = await page.$eval("#fslog-b .fsoff button", el => el.id);
-  await page.focus("#" + fsOffBefore);
-  const RICH_FS_MORE = {...RICH, pucks: [...RICH.pucks, richPuck("fs-0", "Urgent fs", "working", {
-    full_send: true, full_send_since: 1700000000,
-    activity: [
-      {ts: nowSec - 500, kind: "dispatch", summary: "Started codex (codex via codex)", agent: "codex"},
-      {ts: nowSec - 400, kind: "dispatch", summary: "Started claude (claude via claude)", agent: "claude"},
-    ],
-  })]};
-  await page.evaluate(u => mc.update(u), tickSnap(RICH_FS_MORE));
-  assert.equal((await active(page)).id, fsOffBefore, "prepending a higher-rank Full send incident jumped focus to another card");
-  await page.evaluate(() => fsSelect("fs-1"));
-  await probeAll("Full send detail", RICH_FS_MORE);
-  // Full send detail swimlane pin keeps focus even when fsPanelSig rebuilds #fslog-b
-  const fsPin = await page.$eval("#fslog-b button.fspin", el => el.id);
-  assert.ok(fsPin.startsWith("fst-off-"), `expected fst-off- id, got ${fsPin}`);
-  await page.focus("#" + fsPin);
-  await page.evaluate(u => mc.update(u), tickSnap({...RICH_FS_MORE, pucks: RICH_FS_MORE.pucks.map(p => p.name === "fs-1" ? {...p, full_send_status: "Updated status"} : p)}));
-  assert.equal((await active(page)).id, fsPin, "Full send detail swimlane pin lost focus on rebuild");
-  // Non-modal #fs-conf-pop open while focus is outside it must NOT cause refreshes to drop focus
-  await page.click("#fs-conf-info");
-  await page.waitForSelector("#fs-conf-pop");
-  await page.focus("#fs-pret");
-  await page.evaluate(u => mc.update(u), tickSnap({...RICH_FS_MORE, pucks: RICH_FS_MORE.pucks.map(p => p.name === "fs-1" ? {...p, full_send_status: "Status while pop open"} : p)}));
-  assert.equal((await active(page)).id, "fs-pret", "refresh dropped focus while non-modal #fs-conf-pop was open outside it");
-  await page.evaluate(() => fsConfPopClose());
-  // Full send detail: pressing Enter on a disabled agent option falls back to #fs-pret (never body)
-  await page.evaluate(() => { delete ui.ask["fs-1"]; render(); mc.asked({name: "fs-1", kind: "menu", question: "Approve deploy?", options: [{key: "1", label: "Approve"}, {key: "2", label: "Stop"}]}) });
-  const fsAnsOpt = await page.$eval("#fslog-b .aopts button", el => el.id);
-  await page.focus("#" + fsAnsOpt);
-  await page.keyboard.press("Enter");
-  assert.equal((await active(page)).id, "aq", "Enter on Full send detail agent option dropped focus to body, or onto Return to the board");
-  await page.evaluate(() => { delete ui.ask["fs-1"]; delete ui.acting["fs-1"] });
-
-  // List Done Show/Hide vanishing falls back to the last List row (not top row/chips); multi-host twin fallback stays on the same host and never jumps when a host disappears
+test("the Desk's Overview and List: a control that goes as it is used, or on a refresh, never hands the focus to an unrelated workspace", async page => {
+  const {richPuck, RICH, tickSnap, nextTs} = await richRig(page);
+  await page.evaluate(s => window.mc.update(s), RICH);
+  // List Done Show/Hide vanishing falls back to the last List row (not top row/chips)
   await page.evaluate(() => toView("list"));
   await page.focus("#lm-done");
   const RICH_NO_DONE = {...RICH, pucks: RICH.pucks.filter(p => p.state !== "done")};
@@ -591,6 +619,12 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
   await page.keyboard.press("Enter");
   assert.equal((await active(page)).id, "none-fs", "Enter on #none-clear with all workspaces in Full send didn't hand focus to #none-fs");
   await page.evaluate(u => { ui.showParked = false; mc.update(u); toView("list") }, tickSnap(RICH));
+});
+
+test("two workspaces of one name, on two hosts or in two repos: a refresh of the Desk never moves the focus from one to the other", async page => {
+  const {richPuck, RICH, nextTs} = await richRig(page);
+  await page.evaluate(s => window.mc.update(s), RICH);
+  await page.evaluate(() => toView("list"));
   const TWIN_SNAP = {
     ts: nextTs(), scanned: nextTs(),
     pucks: [
@@ -635,7 +669,11 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
   await page.focus("#" + twinBFq);
   await page.evaluate(u => mc.update(u), {...TWIN_B_WORK, ts: nextTs()});
   assert.equal(await page.evaluate(() => document.activeElement.closest("article.acard")?._cardKey?.includes("host-b")), true, "Overview card twin fallback jumped from host-b to host-a");
+});
 
+test("the bar, dock, parked rail and footer around the Desk and a workspace's page keep the focus as they are drawn again", async page => {
+  const {richPuck, RICH, tickSnap, nextTs} = await richRig(page);
+  await page.evaluate(s => window.mc.update(s), RICH);
   // #bar (bar-desk, bar-dq, bar-chat), #dock (dk-open, dk-rm), #park (pk-*, pk-more), and #foot (rescan-btn) sync & deferred keysAway guards
   await page.evaluate(u => mc.update(u), tickSnap(RICH));
   // #bar: deskSig & tailSig rebuilds keep focus, and keysAway board -> page -> board never leaks stale deferred focus
@@ -724,7 +762,7 @@ test("rich Desk and workspace page probe: every visible control keeps focus thro
   assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "board -> page -> board leaked deferred #foot focusLater");
 });
 
-test("a control that takes itself away, or that a refresh removes, hands the focus to a safe one: view switches, a reopened page, Full send twins, the queue, answers", async page => {
+const leaveRig = async page => {
   await page.evaluate(() => { document.hasFocus = () => false });
   let ts = 10;
   const at = () => page.evaluate(() => document.activeElement === document.body ? "body" : document.activeElement.id || document.activeElement.className);
@@ -734,7 +772,12 @@ test("a control that takes itself away, or that a refresh removes, hands the foc
   const agent = (state, last, extra = {}) => ({state, type: "claude", last, since: 1700000000000, task: "", tool: "", input: "", ...extra});
   const fs = (name, extra = {}) => puck(name, name, "working", {full_send: true, full_send_since: 1700000000, ...extra});
   const [A, B, C] = SNAP.pucks;
+  const fa = fs("fix", {project: "a/a", path: "/a/fix"}), fb = fs("fix", {project: "b/b", path: "/b/fix"}), other = fs("other");
+  return {at, upd, press, gone, agent, fs, fa, fb, other, A, B, C};
+};
 
+test("a switch of the Desk's view, or the page on show opened again, keeps the keyboard's place in what comes up", async page => {
+  const {at, upd, press, fs, A, B, C} = await leaveRig(page);
   // The view switches: the button goes with its view
   const seg = v => page.evaluate(v => document.activeElement.closest("#bar .seg") && document.activeElement.getAttribute("aria-pressed") === "true" && ui.view === v, v);
   await upd([A, B, C]); await page.evaluate(() => toView("fullsend"));
@@ -765,7 +808,10 @@ test("a control that takes itself away, or that a refresh removes, hands the foc
   // a page opened before its workspace is known learns its key on a later refresh: still the same page
   await page.evaluate(() => { closePage(); mc.openPage("late") }); await upd([A, B, C, puck("late", "Late", "working")]); await page.focus("#wp-goal");
   await page.evaluate(() => mc.openPage("late")); assert.equal(await at(), "wp-goal", "a page that just learned its key dropped the focus");
+});
 
+test("a control that leaves a workspace's page or a Full send log, on a refresh or as it is answered, hands the focus to a safe one there", async page => {
+  const {at, upd, press, gone, agent, B} = await leaveRig(page);
   // Page controls a refresh removes
   const V = {verdict: "fail", round: 1, max_rounds: 3, defects: [], unproven: [], summary: "s", evidence: "https://example.com/ev"};
   const mr = {iid: 4, ref: "#4", title: "t", state: "opened", web_url: "https://example.com/4", pipeline: "failed", pipeline_url: "https://example.com/p", forge: "github", verify: V};
@@ -812,9 +858,11 @@ test("a control that takes itself away, or that a refresh removes, hands the foc
     await page.evaluate(open); await ping("again-" + where, "billing"); await page.focus("#main .pchips button"); await page.evaluate(() => mc.bell(0, false, []));  // answered elsewhere
     assert.equal(await at(), where === "Full send" ? "fs-close" : "wp-goal", `a ping leaving ${where} dropped the focus`);
   }
+});
 
+test("the Desk's Full send view: a workspace of the same name in another repo comes and goes without taking a row's focus", async page => {
+  const {at, upd, agent, fa, fb, other} = await leaveRig(page);
   // Full send's fleet: a same-named workspace of another repo comes and goes; the row's own button keeps the focus, and a vanished one never hands it to the other repo
-  const fa = fs("fix", {project: "a/a", path: "/a/fix"}), fb = fs("fix", {project: "b/b", path: "/b/fix"}), other = fs("other");
   await page.evaluate(() => { ui.fsSel = null }); await upd([fa, other]); await page.evaluate(() => { toView("fullsend") });
   const fid = await page.$$eval("button.fsfn", els => els.find(e => e.textContent.includes("fix")).id);
   await page.focus("#" + fid); await upd([fa, fb, other]); assert.equal(await at(), fid, "a twin joining Full send dropped the focus");
@@ -824,7 +872,10 @@ test("a control that takes itself away, or that a refresh removes, hands the foc
   await upd([misrouted, fb, other]); assert.equal(await at(), lanes, "a twin joining Full send dropped the focus from Open its lanes");
   await upd([fa, other]); await page.focus("#" + fid);
   await upd([fb, other]); assert.equal(await at(), "fs-conf-info", "a swapped repo took or dropped the focus");
+});
 
+test("the Decision Queue closes on the bell it was opened from, and never on another workspace's page or answer box", async page => {
+  const {at, upd, press, agent, fa, other, A, B, C} = await leaveRig(page);
   // The queue closes on the bell it was opened from, drawn again meanwhile
   await upd([A, B, C]); await page.evaluate(() => toView("overview"));
   await press("#bar-dq"); assert.equal(await page.evaluate(() => ui.dq.open), true);
@@ -844,7 +895,10 @@ test("a control that takes itself away, or that a refresh removes, hands the foc
   await page.evaluate(() => { mc.openPage("billing"); document.getElementById("wp-goal").focus(); dqOpen() }); await upd([{...A, state: "working"}, {...B, state: "raised"}, C]);
   await page.evaluate(() => dqClose()); assert.equal(await at(), "wp-goal", "closing the queue over a refreshed page dropped the focus");
   await page.evaluate(() => closePage());
+});
 
+test("a Desk card, row, rail or sheet option that goes away never hands the focus to another workspace's or question's", async page => {
+  const {at, upd, press, agent, A, B} = await leaveRig(page);
   // An Overview card whose agent stopped: its hex, or its chip on the shelf
   for (const [state, cls] of [["raised", "cell"], ["quiet", "chip"]]) {
     await upd([{...A, agent: agent("waiting", "Q?")}, B]); await page.focus("article.acard[data-name='auth-login'] .open");
@@ -872,7 +926,7 @@ test("a control that takes itself away, or that a refresh removes, hands the foc
   await upd([A, B, ...parked]); await page.focus("#pk-more"); await upd([A, B]); assert.notEqual(await at(), "pb-basement", "an emptied parked rail moved the focus to the page's bar");
 });
 
-test("the queue, closed after what's under it changed, gives the focus back only to the same workspace's control for the same question", async page => {
+const queueRig = async page => {
   await page.evaluate(() => { document.hasFocus = () => false });
   let ts = 10; const [A, B, C] = SNAP.pucks;
   const at = () => page.evaluate(() => document.activeElement === document.body ? "body" : document.activeElement.id);
@@ -885,7 +939,13 @@ test("the queue, closed after what's under it changed, gives the focus back only
   const reply = (name, question) => page.evaluate(([name, question]) => mc.asked({name, question, options: []}), [name, question]);
   const batch = first => page.evaluate(first => mc.asked({name: "billing", kind: "menu", question: first, options: [], questions: [first, "Two?"].map(question => ({question, options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}))}), first);
   const count = async cmd => (await posts(page, cmd)).length;
+  const waits = (q, extra) => ({...B, state: "needs", agent: asks(q, extra)});
+  const held = (name, goal) => puck(name, goal, "working", {full_send: true, full_send_since: 1700000000});
+  return {at, upd, queue, esc, asks, fix, driven, other, reply, batch, count, waits, held, A, B, C};
+};
 
+test("the queue, closed after a refresh of the Desk's Full send view or an answer sheet, gives the focus back only to the same workspace's control", async page => {
+  const {upd, queue, esc, asks, fix, driven, other, reply, count, C} = await queueRig(page);
   // Full send: another repo's workspace of the same name takes the row, or the open log
   await upd([driven("a"), other]); await page.evaluate(() => toView("fullsend"));
   await page.focus("#fsret-fix"); await queue(); await upd([other]); await upd([driven("b"), other]);
@@ -908,9 +968,11 @@ test("the queue, closed after what's under it changed, gives the focus back only
   const same = r => fix(r, {agent: asks("Ship?")});
   await upd([same("a"), C]); await page.evaluate(() => openAnswer("fix")); await reply("fix", "Ship?"); await page.focus(".sheet #areply"); await page.keyboard.type("yes"); await queue(); await upd([same("b"), C]);
   assert.equal(await esc(), "ahead", "another repo's identical question took the focus"); await page.evaluate(() => { closeAnswer(); ui.ask = {} });
+});
 
+test("a workspace's page, refreshed with the queue open over it or not, gives the focus back only to the same question's control", async page => {
+  const {at, upd, queue, esc, asks, reply, batch, count, waits, A, B, C} = await queueRig(page);
   // A page: its agent asks something else now, or is another agent
-  const waits = (q, extra) => ({...B, state: "needs", agent: asks(q, extra)});
   await upd([A, waits("Ship?"), C]); await page.evaluate(() => mc.openPage("billing")); await reply("billing", "Ship?"); await page.focus("#areply"); await page.keyboard.type("yes");
   await queue(); await upd([A, waits("Ship?"), {...C, why: "moved"}]); assert.equal(await esc(), "areply", "the same question's reply field lost the focus");
   await queue(); await upd([A, waits("Delete all?", {type: "codex", since: 1700000900000}), C]); await reply("billing", "Delete all?");
@@ -958,8 +1020,11 @@ test("the queue, closed after what's under it changed, gives the focus back only
   // Send reply, pressed: its question, as Enter in the field
   await page.evaluate(() => { ui.ask = {}; render() }); await reply("billing", "Ship?"); await page.fill("#areply", "yes"); await page.focus("#asend"); await page.keyboard.press("Enter"); assert.equal(await at(), "aq", "Send reply dropped the focus from its question");
   await page.evaluate(() => { ui.ask = {} });
+});
+
+test("the queue, closed after a refresh of the Desk's goals (Loft) or a deleted workspace's page, gives the focus back only to the same goal's and question's control", async page => {
+  const {upd, queue, esc, asks, fix, reply, count, held, A, B, C} = await queueRig(page);
   // Loft: another goal's Take back from Chief
-  const held = (name, goal) => puck(name, goal, "working", {full_send: true, full_send_since: 1700000000});
   await page.evaluate(() => { closePage(); toView("loft") }); await upd([held("one", "Goal one"), held("two", "Goal two")]); await page.evaluate(() => openGoal(fsTwin(puckOf("one")))); await page.focus("#lft-pause");
   await queue(); await page.evaluate(() => { openGoal(fsTwin(puckOf("two"))); dqFocus() }); assert.ok(await page.$("#lft-pause"), "no second goal"); assert.equal(await esc(), "lft-back", "another goal's Take back took the focus");
   await page.evaluate(() => openGoal(null));
@@ -1008,6 +1073,10 @@ test("the queue, closed after what's under it changed, gives the focus back only
   await page.evaluate(() => { ui.ask = {} }); await upd([w2("one"), w2("two")]); await page.focus("#td-w_3a_two-open"); await queue(); await reply("two", "Q two, and why it matters"); await upd([w2("one"), w2("two")]);
   assert.equal(await esc(), "td-w_3a_two-open", "a question fetched under the queue lost its card the focus");
   await page.evaluate(() => { ui.ask = {} });
+});
+
+test("the queue, closed after a refresh of the Desk's Overview, List or Full send, gives the focus back only to the same workspace's control", async page => {
+  const {upd, queue, esc, asks, fix, driven, other, held, A, B, C} = await queueRig(page);
   // The agents' own window has nothing that is no workspace's: another agent's Answer never takes the focus
   const cards = [A, {...B, state: "needs", agent: asks("Ship?")}];
   await page.evaluate(() => { ui.goal = null; toView("overview") }); await upd(cards); await page.evaluate(() => mc.mode({only: "agents"})); await page.focus("article.acard[data-name='billing'] .open"); await queue(); await upd([A]);
@@ -1019,13 +1088,6 @@ test("the queue, closed after what's under it changed, gives the focus back only
   // ... nor when the ring was waiting for the keys to come back
   await upd([fix("a"), C]); await page.focus(".lrow[data-name='fix']"); await page.evaluate(() => { document.activeElement.blur(); ringLater = "fix"; ringKeyLater = document.querySelector(".lrow[data-name='fix']")._key; mc.queue(true) }); await upd([fix("b"), C]);
   await esc(); assert.notEqual((await active(page)).name, "fix", "a waiting ring moved to another repo's workspace");
-  // The search field is never drawn again: a sheet over it keeps the keys
-  await upd([A, B, C]); await page.focus("#q"); await queue(); await page.evaluate(() => { openAnswer("auth-login"); dqFocus() }); assert.equal(await esc(), "ahead", "the search field took the focus from the open sheet"); await page.evaluate(() => closeAnswer());
-  // ... and one opened under it that isn't an answer sheet gets the keys itself
-  await page.focus("#bar-dq"); await queue(); await page.evaluate(() => { statsOpen(true); dqFocus() }); await esc(); assert.equal(await page.evaluate(() => !!document.activeElement.closest("#stats")), true, "the open sheet didn't get the keys"); await page.evaluate(() => statsOpen(false));
-  // All output, open before the queue, gets its own button back
-  await page.evaluate(() => openOut("auth-login")); await page.focus("#aout-files-btn"); await page.evaluate(() => { ui.dq.t = 0; mc.queue(true) }); assert.equal(await page.evaluate(() => ui.dq.open), true); await page.evaluate(() => dqClose());
-  assert.equal(await at(), "aout-files-btn", "closing the queue took the focus out of All output"); await page.evaluate(() => closeOut(true));
   // A List row's own button stays its workspace's as another repo's of the name leaves
   await page.evaluate(() => toView("list")); await upd([fix("a", {state: "working", agent: A.agent && {...B.agent}}), fix("b")]); const lb = await page.$$eval(".lrow button.lbtn", els => els.at(-1).id); await page.focus("#" + lb); await queue(); await upd([fix("b")]);
   assert.equal(await esc(), lb, "a twin leaving took the focus from a row's own button");
@@ -1040,10 +1102,22 @@ test("the queue, closed after what's under it changed, gives the focus back only
   // A button hidden, then one turned off, under the queue
   await upd([held("one", "Goal one"), B]); await page.evaluate(() => toView("overview")); await page.focus("#fsbox"); await queue(); await upd([B]); assert.notEqual(await esc(), "body", "a hidden Full send box dropped the focus");
   await page.focus("#bar .seg [aria-pressed='true']"); await queue(); await upd([]); assert.notEqual(await esc(), "body", "a button turned off dropped the focus");
+});
+
+test("the queue, closed over a sheet, leaves the focus in that sheet", async page => {
+  const {at, upd, queue, esc, A, B, C} = await queueRig(page);
+  // The search field is never drawn again: a sheet over it keeps the keys
+  await upd([A, B, C]); await page.focus("#q"); await queue(); await page.evaluate(() => { openAnswer("auth-login"); dqFocus() }); assert.equal(await esc(), "ahead", "the search field took the focus from the open sheet"); await page.evaluate(() => closeAnswer());
+  // ... and one opened under it that isn't an answer sheet gets the keys itself
+  await page.focus("#bar-dq"); await queue(); await page.evaluate(() => { statsOpen(true); dqFocus() }); await esc(); assert.equal(await page.evaluate(() => !!document.activeElement.closest("#stats")), true, "the open sheet didn't get the keys"); await page.evaluate(() => statsOpen(false));
+  // All output, open before the queue, gets its own button back
+  await page.evaluate(() => openOut("auth-login")); await page.focus("#aout-files-btn"); await page.evaluate(() => { ui.dq.t = 0; mc.queue(true) }); assert.equal(await page.evaluate(() => ui.dq.open), true); await page.evaluate(() => dqClose());
+  assert.equal(await at(), "aout-files-btn", "closing the queue took the focus out of All output"); await page.evaluate(() => closeOut(true));
   // A sheet opened over the bell the queue came from keeps the keys
   await upd([A, B, C]); await page.focus("#bar-dq"); await queue(); await page.evaluate(() => openAnswer("auth-login")); await page.evaluate(() => dqFocus());
   assert.equal(await esc(), "ahead", "the bell took the focus from behind the open sheet"); await page.evaluate(() => closeAnswer());
 });
+
 test("another agent or session asking the same thing never inherits the focus, the menu or a held click from the one before it, with no queue opened", async page => {
   let ts = 10; const B = SNAP.pucks[1], Q = "Ship it?";
   const at = () => page.evaluate(() => document.activeElement === document.body ? "body" : document.activeElement.id);
@@ -1052,7 +1126,7 @@ test("another agent or session asking the same thing never inherits the focus, t
   const menu = () => page.evaluate(q => mc.asked({name: "billing", kind: "menu", question: q, options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}), Q);
   const count = async cmd => (await posts(page, cmd)).length;
   const tabTo = async sel => { for (let i = 0; i < 120; i++) { await page.keyboard.press(ENGINE === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab"); if (await page.evaluate(s => document.activeElement.matches(s), sel)) return } assert.fail(`Tab never reached ${sel}: ${await page.evaluate(() => [ui.view, ui.page?.name, ui.answering, ui.dq.open, document.querySelector(".abox")?.innerText, document.activeElement.outerHTML.slice(0, 200)].join(" | "))}`) };
-  const s1 = {session_id: "sess1111111111"}, s2 = {session_id: "sess2222222222"}, sid = n => ({session_id: undefined, sid: "sess" + n});
+  const s1 = {session_id: "session-one"}, s2 = {session_id: "session-two"}, sid = n => ({session_id: undefined, sid: "session-" + n});
   const surfaces = {
     "a page": [() => mc.openPage("billing"), "#main .aopts button", /^aq$/],
     "the answer sheet": [() => openAnswer("billing"), ".sheet .aopts button", /^ahead$/],
