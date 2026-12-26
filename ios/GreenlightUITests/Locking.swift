@@ -27,6 +27,7 @@ import XCTest
         try host.ask("job")
         launch()
         try pair()
+        title("One answer needed")  // the pairing is saved: `pair` only taps, and a relaunch before that finds no host
         // Launch consumes `yes`; a quick return must stay open (not consume `no`); waiting past `-away` asks and consumes `no`, then Unlock consumes `yes`.
         relaunch(["-lock", "yes,no,yes", "-away", "10"])
         title("One answer needed")

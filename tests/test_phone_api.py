@@ -95,6 +95,7 @@ def rec_of(rid):
 
 def test_pair_draws_a_qr_code_when_qrencode_is_there(monkeypatch, home, tmp_path, capfd):
     monkeypatch.setattr(phone_api, "check", lambda: {"enabled": True, "listening": True, "funnel": False, "url": "https://h.ts.net:8443", "next": ""})
+    monkeypatch.setattr(phone_api, "owner", lambda: "me@example.com")
     tool = tmp_path / "bin" / "qrencode"
     tool.parent.mkdir()
     tool.write_text('#!/bin/sh\necho "args: $*"; echo "qr of: $(cat)"\n')
@@ -607,6 +608,17 @@ def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
     assert "Funnel" in phone_api.check()["next"] and phone_api.main(["pair"]) == 2
     served["doc"] = web
     assert "owner" in phone_api.check()["next"] and phone_api.main(["check"]) != 0
+    capsys.readouterr()
+    tagged = {"Self": {"UserID": 7, "Tags": ["tag:box"]}, "User": {"7": {"LoginName": "me@example.com"}}}
+    for doc, args in ((web, []), (web, ["--url", "https://box.tail1.ts.net:8443"]), ({}, ["--url", "https://other.example.com"])):
+        served["doc"] = doc | tagged  # no code for a phone the server would refuse
+        monkeypatch.setattr(phone_api, "_owner", (0.0, None))
+        assert phone_api.main(["pair", *args]) == 2
+        got = capsys.readouterr()
+        assert "greenlight://" not in got.out and '"owner"' in got.err
+    with phone_api._devices() as doc:
+        assert not doc.get("code")
+    served["doc"] = web
     (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port, "owner": "   "}}))
     assert "owner" in phone_api.check()["next"] and phone_api.main(["check"]) != 0
     (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port, "owner": "me@example.com"}}))

@@ -238,6 +238,7 @@ import XCTest
 
         // Re-pairing the same host revokes the prior device token (phones stays 1)
         try pair()
+        XCTAssertTrue(app.staticTexts["Pair a host"].waitForNonExistence(timeout: 15))  // it closes once the old pairing is off the host
         title("Two answers needed")
         XCTAssertEqual(try host.phones, 1)
 

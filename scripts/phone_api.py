@@ -530,6 +530,10 @@ def _listening(port: int) -> bool:
         c.close()
 
 
+NO_OWNER = ('Say whose devices may connect: "phone": {"owner": "you@example.com"} in config.json, your Tailscale login. '
+            'This host belongs to a tag, or Tailscale did not answer.')
+
+
 def check() -> dict[str, Any]:
     cfg = settings()
     url, funnel = tailnet_url(cfg["port"], _tailscale_doc("serve", "status", "--json"))
@@ -546,7 +550,7 @@ def check() -> dict[str, Any]:
     elif not url:
         todo = f"Give it an address on your tailnet: tailscale serve --bg --https=8443 http://127.0.0.1:{cfg['port']}"
     elif not owner():
-        todo = 'Say whose devices may connect: "phone": {"owner": "you@example.com"} in config.json, your Tailscale login. This host belongs to a tag, or Tailscale did not answer.'
+        todo = NO_OWNER
     elif not n:
         todo = f"Allow your phone: phone_api.py allow {waiting[-1]}" if waiting else "Pair your phone: phone_api.py pair"
     else:
@@ -559,6 +563,9 @@ def pair(url: str | None) -> int:
     url = url or st["url"]
     if not st["enabled"] or not st["listening"] or st["funnel"] or not url:
         print(st["next"], file=sys.stderr)
+        return 2
+    if not owner():  # the server would refuse the phone, so a code is no use yet
+        print(NO_OWNER, file=sys.stderr)
         return 2
     u = urllib.parse.urlsplit(url)
     if u.scheme != "https" or not u.hostname:
