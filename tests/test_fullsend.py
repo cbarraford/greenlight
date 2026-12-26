@@ -1392,7 +1392,7 @@ def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> N
     assert "When I say so" not in plain and "Then: run" not in plain and dash.DEFER + " run" in plain
     fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
     auto = orchestrate.brief(r, ws_state.load("ws-7"))
-    assert auto.startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease"), auto[:300]
+    assert auto.startswith(dash.AUTO_HEAD + "Use the audited push gate once resolved and tests pass"), auto[:300]
     assert "until I say so" not in auto and "When I say so" not in auto and "Then: run" in auto
     gate = "gate push --execute --full-send-generation " + fullsend.generation(r)
     assert gate in auto
@@ -2658,10 +2658,8 @@ def test_recurring_conflict_keeps_both_histories_and_publishes_without_a_third_r
     edit("feature\n")
     git("commit", "-qm", "feature")
     first = conflict()
-    assert "fullsend.py rebase" in first and "fullsend.py integrate" not in first
+    assert "fullsend.py integrate --full-send-generation " + fullsend.generation(row) in first
     _conflict_policy(row, monkeypatch)
-    with pytest.raises(ValueError, match="recurring conflict"):
-        fullsend.integrate(fullsend.generation(row), mr["sha"])
     assert fullsend.managed_rebase() != 0
     edit("upstream\nfeature\n")
     original = git("rev-parse", "origin/main")
@@ -2719,6 +2717,83 @@ def test_recurring_conflict_keeps_both_histories_and_publishes_without_a_third_r
     assert git("--git-dir", remote, "rev-parse", "b7") == git("rev-parse", "origin/b7") == plan["publish"]
     assert git("--git-dir", remote, "rev-parse", "main") == mr["target_oid"]
     assert audit.cached(str(root), mr["sha"], action="push")["new_sha"] == plan["publish"]
+
+
+@pytest.fixture
+def first_conflict(gl_home, git_repo, monkeypatch):
+    """A member whose branch conflicts with its target for the first time: (row, git, brief), the brief a dispatch gets."""
+    root = git_repo()
+    monkeypatch.chdir(root)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    git("checkout", "-qb", "b7")
+    (root / "shared").write_text("feature\n")
+    git("add", "shared")
+    git("commit", "-qm", "feature")
+    git("checkout", "-q", "main")
+    (root / "shared").write_text("upstream\n")
+    git("add", "shared")
+    git("commit", "-qm", "upstream")
+    git("update-ref", "refs/remotes/origin/main", "main")
+    git("update-ref", "refs/remotes/origin/b7", "b7")
+    git("checkout", "-q", "b7")
+    row = _row(str(root), step="no_conflicts")
+    row["next"]["action"] = "Rebase Branch (merge conflicts)"
+    row["mr"].update(role="author", conflicts=True, web_url="https://example.test/7", title="Merge both edits",
+                     sha=git("rev-parse", "b7"), target_oid=git("rev-parse", "main"))
+    fullsend.set_member(str(root), row["name"], row["card"], True, wid=row["id"], branch="b7")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    def dispatched():
+        ws_state.observe(row)
+        plan, = orchestrate.plan_tick([row], {}, judge=False)
+        assert (plan["do"], plan["state"]) == ("dispatch", "conflicts")
+        text = orchestrate.brief(row, ws_state.load(row["card"]))
+        assignment = orchestrate.record_dispatch(row, plan["sig"])
+        assert orchestrate.record_dispatch(row, plan["sig"], "codex", expected=assignment)
+        return text
+    return row, git, dispatched
+
+
+def test_first_conflict_merges_the_target_and_publishes_without_a_question(first_conflict, monkeypatch):
+    row, git, dispatched = first_conflict
+    mr = row["mr"]
+    text = dispatched()
+    assert f"fullsend.py integrate --full-send-generation {fullsend.generation(row)} --head {mr['sha']}" in text
+    assert "Merge origin/" not in text and "Rebase onto origin/" not in text and "recurred" not in text
+    assert "OK to git push --force" not in text and "gate push --execute --full-send-generation" in text
+    _conflict_policy(row, monkeypatch)
+    assert fullsend.main(["integrate", "--full-send-generation", fullsend.generation(row), "--head", mr["sha"]]) != 0
+    assert git("rev-parse", "MERGE_HEAD") == mr["target_oid"]
+    (Path(row["path"]) / "shared").write_text("upstream\nfeature\n")
+    git("add", "shared")
+    git("commit", "-qm", "keep both")
+    assert git("rev-parse", "HEAD^1", "HEAD^2").splitlines() == [mr["sha"], mr["target_oid"]]
+    assert fullsend.relation(row) == "ahead"
+    after = time.time() + 121  # the dispatch has settled
+    monkeypatch.setattr(time, "time", lambda: after)
+    plan, = orchestrate.plan_tick([row], {}, judge=False)
+    assert (plan["do"], plan["publish"], plan["fast_forward"]) == ("dispatch", git("rev-parse", "HEAD"), True)
+    assert not _asks()
+
+
+@pytest.mark.parametrize("why", ["stack", "linear history"])
+def test_first_conflict_still_rebases_a_stack_and_a_linear_history_repo(first_conflict, monkeypatch, gl_home, why):
+    row, git, dispatched = first_conflict
+    if why == "stack":
+        row["stack"] = {"depth": 0, "parent": None, "children": 1}
+        (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    dispatched()
+    _conflict_policy(row, monkeypatch, linear=why != "stack")
+    assert fullsend.main(["integrate", "--full-send-generation", fullsend.generation(row), "--head", row["mr"]["sha"]]) != 0
+    assert fullsend.relation(row) == "rebase"
+    (Path(row["path"]) / "shared").write_text("upstream\nfeature\n")
+    git("add", "shared")
+    assert fullsend.main(["rebase", "--continue"]) == 0
+    assert git("rev-parse", "HEAD^") == row["mr"]["target_oid"]
+    assert fullsend.rebase_matches(row, git("rev-parse", "HEAD"), row["mr"]["target_oid"])
 
 
 def test_merge_target_policy_respects_protection_stacks_and_linear_history(gl_home, monkeypatch):
@@ -5480,6 +5555,49 @@ def test_rewrite_review_says_why_it_gave_up(rewrite_review_case, monkeypatch, ca
             (Path(r["path"]) / "big").write_text("line\n" * 30000)
             git("add", "big")
             git("commit", "--amend", "--no-edit")
+    calls, events = _asks_compact(monkeypatch, [YES]), []
+    monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
+    assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) is None and not calls
+    assert [e["reason"] for e in events if e.get("guard") == "rewrite"] == [reason]
+
+
+def _onto_flagged_target(r, git, name, data):
+    """The target gains `name`, and the branch is rebased onto it: (head, target)."""
+    old = r["mr"]["sha"]
+    git("checkout", "-q", "-B", "tip", "origin/main")
+    (Path(r["path"]) / name).write_bytes(data)
+    git("add", name)
+    git("commit", "-m", "The target's own")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("checkout", "-q", "-B", "b7", "origin/main")
+    git("checkout", old, "--", "feature", "flake")
+    git("commit", "-m", "Both fixes")
+    return git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+
+
+@pytest.mark.parametrize("name,data", [("cfg", _TEST_CRED.encode() + b"\n"), ("blob", b"\0\1\2")], ids=["secret", "binary"])
+def test_rewrite_review_isnt_blocked_by_the_targets_own_files(rewrite_review_case, monkeypatch, name, data):
+    """The old..head tree diff holds everything the target gained. What only it can't show is judged without it."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    head, target = _onto_flagged_target(r, git, name, data)
+    calls = _asks_compact(monkeypatch, [YES])
+    assert rewrite_review.review(r, head, target) is True and len(calls) == 1
+    seen = _evidence(calls[0])
+    assert "tree diff" not in seen and "exactly that merge" in seen["changes"] and _TEST_CRED not in calls[0]
+    assert fullsend.rebase_matches(r, head, target)
+
+
+@pytest.mark.parametrize("name,data,reason", [("own", _TEST_CRED.encode() + b"\n", "unsafe_text"), ("own", b"\0\1\2", "binary")],
+                         ids=["secret", "binary"])
+def test_rewrite_review_still_refuses_the_branchs_own_hit(rewrite_review_case, monkeypatch, name, data, reason):
+    """The target holds the same thing, so the tree diff alone would fall back: the branch's own diff still refuses."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    _, target = _onto_flagged_target(r, git, "cfg", data)
+    (Path(r["path"]) / name).write_bytes(data)
+    git("add", name)
+    git("commit", "--amend", "--no-edit")
     calls, events = _asks_compact(monkeypatch, [YES]), []
     monkeypatch.setattr(rewrite_review.diag, "event", lambda kind, **kw: events.append(kw))
     assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) is None and not calls

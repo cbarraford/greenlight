@@ -524,8 +524,8 @@ def _review_round(r, mr):
             f"pushed, and that base, never one taken again now: `{cmd} <base>`.")
 
 
-def _repeat_conflict_prompt(r, text):
-    return _orch_briefs.repeat_conflict_prompt(
+def _conflict_prompt(r, text):
+    return _orch_briefs.conflict_prompt(
         text,
         generation=r.get("_fs_generation") or fullsend.generation(r),
         target=r["mr"]["target_branch"],
@@ -552,8 +552,8 @@ def _fix_prompt(r, m):
     for old, new in NO_PUSH_LINES if g else ():
         text = text.replace(old, new)
     if member and not r.get("next", {}).get("cascade"):
-        if m["kind"] == "conflicts" and r.get("card") and fullsend.conflict_history(r, ws_state.load(r["card"]))["attempts"]:
-            return _pin_push(r, _repeat_conflict_prompt(r, text))
+        if m["kind"] == "conflicts":
+            return _pin_push(r, _conflict_prompt(r, text))
         text = _orch_briefs.apply_fullsend_push_note(text, fullsend_script=greenlight.HERE / "fullsend.py")
     return _pin_push(r, text) if member else text
 
@@ -1783,8 +1783,7 @@ def _retry_limit(r, s, cached, answered, attempts, repeated=None):
             return None
     why = f"{attempts} attempts at {s} left the same failure. Automatic retries are paused until new evidence arrives"
     if repeated:
-        tried = "a managed rebase" if repeated["attempts"] == 1 else "a rebase and policy-checked integration"
-        why = (f"Conflict recovery tried {tried} without publishing. The PR and target are unchanged. "
+        why = ("Conflict recovery tried a policy-checked integration without publishing. The PR and target are unchanged. "
                "Inspect the unresolved edits or authorize one retry with new instructions")
     return {"choice": FORK[-1], "provider": "rule", "why": why, "human_only": True, "ts": int(time.time()), **ci_mark(r),
             **({"conflict_target": repeated["onto"]} if repeated else {})}
