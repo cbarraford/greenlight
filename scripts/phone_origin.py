@@ -66,6 +66,8 @@ UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uf
 # Chief's own shell is zsh, which reads two more things than bash outside quotes: =name as that program's file, and ^ in file names
 ZSH = re.compile(r"\^|(?:^|[\s;&|'])=")
 QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""")
+# A redirect that writes and reads nothing, whole and outside quotes. Never across a newline: that would join two commands into one
+QUIET = re.compile(rf"({QUOTED.pattern})|[ \t]+(?:2>&1|2>/dev/null|</dev/null)(?=[ \t\n;|]|$)")
 GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
 
 
@@ -202,13 +204,17 @@ def _word_paths(word: str) -> list[str]:
     return [word] if word else []
 
 
+def _quiet(cmd: str) -> str:
+    return QUIET.sub(lambda m: m[1] or "", cmd)
+
+
 def may_tell(cmd: object, cwd: str) -> bool:
     """Whether a command could print a secret from the state folder. Claude runs what only reads without asking, and its rules see a file's
     name but not a search of the folder it's in. One we can't read plainly might."""
     import chief_perms  # noqa: PLC0415
     if not isinstance(cmd, str) or not cmd.strip():
         return False
-    text = re.sub(r"\s+(?:2>\s?/dev/null|2>&1)(?=\s|$)", "", cmd)
+    text = _quiet(cmd)
     parts = chief_perms._segments(text) if LITERAL.fullmatch(text) and not ZSH.search(QUOTED.sub("'", text)) else None
     if parts is None:
         return True

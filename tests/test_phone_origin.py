@@ -199,6 +199,7 @@ def test_what_could_print_a_secret_is_asked_about(phone):
                 "cd; ls", "cd - && cat x", f"cat {phone}/secrets/typesafe 2>/dev/null", f"echo {phone}/secrets/x | xargs cat",
                 "printf '../web-terminal.%s' token | xargs head", "file -f../web-terminal.token", "grep -rf../web-terminal.token x",
                 f"jq --slurpfile x {phone}/webhooks/a.secret .",
+                "echo hi\n2>/dev/null xargs cat", f"cat {phone}/x 2>&1.token", f"cat {phone}/x 2>/dev/null.token",
                 f"head -c9 {str(phone).upper()}/X.TOKEN", f"diff -r {phone} /tmp", f"for f in {phone}; do cat $f; done", f"cd {phone}/auto && rg x up"):
         assert asks(cmd), cmd
     for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"ls {phone}", f"ls -la {phone}/chat 2>&1", "rg x", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "ps | grep x", "pwd"):
