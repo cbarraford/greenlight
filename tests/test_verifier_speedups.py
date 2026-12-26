@@ -503,6 +503,10 @@ def test_docs_fasttrack_and_prebake_orchestration(signed_in_agents, isolated, tm
     assert vg.is_pure_docs_diff(["prompts/verify.md"]) is False
     assert vg.is_pure_docs_diff(["brand/DESIGN.md"]) is False
     assert vg.is_pure_docs_diff(["scripts/tryout.py"]) is False
+    for p in ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.override.md", "GEMINI.md", "SKILL.md", "pkg/agents.md", ".greenlight/lifecycle.md",
+              ".claude/skills/harness/SKILL.md", ".agents/skills/x/notes.md", "docs/.cursor/rules.md", "examples/lifecycles/release-train.md"):
+        assert vg.is_pure_docs_diff([p]) is vg.is_pure_docs_diff(["README.md", p]) is vg.is_tests_only_diff(["tests/test_a.py", p]) is False, p
+    assert vg.is_pure_docs_diff(["docs/agents.rst", "docs/skills.md", "docs/v1.2/claude-setup.md", "SECURITY.md"]) is True
 
     # Truncated >60-file diff must NOT fast-track as pure docs.
     gb_trunc = vg.grade_bundle({

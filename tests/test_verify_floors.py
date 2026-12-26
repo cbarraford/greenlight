@@ -123,6 +123,30 @@ def test_a_tests_only_diff_with_a_gate_the_repo_lacks_gets_a_verifier(gl_home, t
     assert (out["recorded"]["verdict"], out["grade_report"]["docs_fasttrack"]) == ("pass", "tests"), out["recorded"]
 
 
+def test_a_diff_that_deletes_or_moves_a_test_gets_a_verifier(tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    commit("tests/test_a.py", "a suite")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def tests_only():
+        return tryout.make_plan(wt, "origin/main")["tests_only"]
+
+    commit("tests/test_b.py", "another suite")
+    commit("tests/test_c.py", "and a third")
+    git("rm", "-q", "tests/test_c.py")
+    git("commit", "-qm", "changed our mind")  # added and removed on the branch: nothing is lost
+    assert tests_only() is True
+    git("rm", "-q", "tests/test_a.py")
+    assert tests_only() is False  # not committed yet
+    git("commit", "-qm", "one suite gone")
+    assert tests_only() is False
+    git("reset", "-q", "--hard", "HEAD~1")
+    assert tests_only() is True
+    git("mv", "tests/test_a.py", "tests/test_moved.py")
+    git("commit", "-qm", "moved")
+    assert tests_only() is False
+
+
 def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
     for files, want in ((["tests/test_a.py"], True), (["tests/conftest.py", "tests/test_a.cjs", "app/Tests/A.swift", "README.md"], True),
                         (["README.md"], False), ([], False), (["tests/test_a.py", "scripts/a.py"], False),

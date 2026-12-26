@@ -98,6 +98,8 @@ PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's
 _MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*(?:[:)\]]|[-–—]\s)", re.I)  # a tag, not "low-level …"
 _NO_DEFECT_RE = re.compile(r"\W*(?:none|n/?a|no defects?(?: found)?)\W*\Z", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
+# Text an agent acts on, so a change to it is a change in behaviour: instruction files, lifecycles, and hidden folders (skills, prompts, CI).
+_AGENT_TEXT_RE = re.compile(r"(?:.*/)?(?:\.[^/]+/.*|lifecycles/.*|(?:agents|claude|gemini|skill)(?:\.[^/]+)?\.md)", re.I)
 # Tests the tier's own gates run: not the app-launching UI suites, which test-py leaves out, nor a nested Swift file, never compiled.
 _TEST_FILE_RE = re.compile(r"tests/(?:conftest\.py|test_(?!uitest(?!_unit\.py$))[^/]+\.(?:py|cjs))|app/Tests/[^/]+\.swift")
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -274,12 +276,12 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
 
 
 def is_pure_docs_diff(files: list[str]) -> bool:
-    """True when a non-empty diff touches only pure documentation files (.md/.txt/.rst outside app/brand/prompts/lifecycles/.github)."""
+    """True when a non-empty diff touches only pure documentation files: .md/.txt/.rst outside app/brand/prompts/scripts/tests, never agent instructions."""
     cleaned = [_norm_rel_path(f) for f in (files or ()) if isinstance(f, str) and f.strip()]
     if not cleaned:
         return False
     for p in cleaned:
-        if p.startswith((".github/", ".githooks/", "app/", "brand/", "prompts/", "lifecycles/", "scripts/", "tests/")):
+        if p.startswith(("app/", "brand/", "prompts/", "scripts/", "tests/")) or _AGENT_TEXT_RE.fullmatch(p):
             return False
         if Path(p).suffix.lower() not in PURE_DOCS_EXTS:
             return False
