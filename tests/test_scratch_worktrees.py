@@ -182,6 +182,13 @@ try:
     # ... and like Python, past one that isn't there
     with mock.patch.dict(os.environ, {"TMPDIR": _first + "/gone", "TEMP": _second, "TMP": ""}):
         assert _second in ade_common.scratch_roots() and _first + "/gone" not in ade_common.scratch_roots()
+    with mock.patch.dict(os.environ, {"TMPDIR": sys.executable, "TEMP": _second, "TMP": ""}):  # a file is no folder
+        assert _second in ade_common.scratch_roots()
+    with mock.patch.dict(os.environ, {"TMPDIR": _first, "TEMP": _second, "TMP": ""}), \
+            mock.patch.object(ade_common.os, "access", side_effect=lambda p, _m: p != _first):  # nor one you can't write to
+        assert _second in ade_common.scratch_roots() and _first not in ade_common.scratch_roots()
+    with mock.patch.dict(os.environ, {"TMPDIR": "", "TEMP": os.path.relpath(_second), "TMP": _first}):
+        assert _second in ade_common.scratch_roots() and _first not in ade_common.scratch_roots()
 finally:
     tempfile.tempdir = _saved_tempdir
     ade_common.SCRATCH_ROOTS = _roots

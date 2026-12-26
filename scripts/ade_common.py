@@ -207,7 +207,7 @@ def scratch_roots():
     home = Path.home()  # S108: paths matched against, never written to
     # the folder tempfile.gettempdir() would pick, without calling it: it writes a test file, and raises on a full disk
     env = (os.environ.get(v) or "" for v in ("TMPDIR", "TEMP", "TMP"))
-    usable = (d for d in env if os.path.isabs(d) and os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK))
+    usable = (os.path.abspath(d) for d in env if os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK))
     roots = {tempfile.tempdir or next(usable, ""), "/tmp", "/var/tmp", "/var/folders", os.environ.get("XDG_CACHE_HOME") or "",  # noqa: S108
              str(home / ".cache"), str(home / "Library" / "Caches")}
     # a root holding your home (HOME=/tmp/x, TMPDIR=$HOME) would hide them all: check both spellings of home, as roots carry

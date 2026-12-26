@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +58,7 @@ CURSOR_RE = re.compile(r"^([A-Za-z0-9_.-]{1,128})\.g(\d{1,9}):(\d{1,9})$")
 DEFAULT_MAX_BYTES = 2 << 20  # 2 MiB total per session (1 MiB active + 1 MiB rotated .1)
 COALESCE_SECS = 0.05
 COALESCE_BYTES = 16384
-DISK_FULL_WAIT_SECS = 300.0  # then fail: session_reaper.py trusts tmux's clock only once the recorder is gone
+DISK_FULL_WAIT_SECS = 240.0  # then fail: session_reaper.py trusts tmux's clock only once the recorder is gone
 DISK_FULL_RETRY_SECS = 1.0
 STALE_SECS = 7 * 86400
 MAX_SESSIONS = 100
@@ -145,18 +146,19 @@ def _ensure_dir(d: Path) -> Path:
     return d
 
 
-def _await_space(e: OSError, give_up: float | None) -> float:
-    """After a full disk refused something: nap, then return when to stop trying. Any other error, or time up: raise it.
-    tmux holds the pane's output meanwhile, and starts a dead recorder again only when someone opens the pane, so a
-    brief full disk must not end the recording."""
-    if e.errno not in (errno.ENOSPC, errno.EDQUOT):
-        raise e
-    now = time.monotonic()
-    give_up = now + DISK_FULL_WAIT_SECS if give_up is None else give_up
-    if now >= give_up:
-        raise e
-    time.sleep(DISK_FULL_RETRY_SECS)
-    return give_up
+def _patiently(call: Callable[[], int], wait: float) -> int:
+    """call(), tried again for up to `wait` seconds while a full disk refuses it. tmux holds the pane's output meanwhile,
+    and starts a dead recorder again only when someone opens the pane, so a brief full disk must not end the recording."""
+    give_up = None  # counted from the first refusal: a call can stall first
+    while True:
+        try:
+            return call()
+        except OSError as e:
+            now = time.monotonic()
+            give_up = now + wait if give_up is None else give_up
+            if e.errno not in (errno.ENOSPC, errno.EDQUOT) or now >= give_up:
+                raise
+        time.sleep(DISK_FULL_RETRY_SECS)
 
 
 class _PatientFile(io.FileIO):
@@ -165,26 +167,17 @@ class _PatientFile(io.FileIO):
     _broken = False  # the last write didn't finish (time up, or the recorder was stopped): the next ones don't wait
 
     def write(self, data: Any) -> int:
-        give_up = -math.inf if self._broken else None
+        wait = 0.0 if self._broken else DISK_FULL_WAIT_SECS
         self._broken = True
-        while True:
-            try:
-                n = os.write(self.fileno(), data)
-            except OSError as e:
-                give_up = _await_space(e, give_up)
-            else:
-                self._broken = False
-                return n
+        n = _patiently(lambda: os.write(self.fileno(), data), wait)
+        self._broken = False
+        return n
 
 
 def _open_patiently(path: Path, flags: int) -> int:
     """An fd for `path`, created if need be: a full disk can refuse that too."""
-    give_up = None
-    while True:
-        try:
-            return os.open(str(path), flags | os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        except OSError as e:
-            give_up = _await_space(e, give_up)
+    flags |= os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    return _patiently(lambda: os.open(str(path), flags, 0o600), DISK_FULL_WAIT_SECS)
 
 
 def _open_append(path: Path):

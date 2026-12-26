@@ -759,12 +759,12 @@ def _full_disk(monkeypatch, refusals, no=errno.ENOSPC):
     return naps
 
 
-def _record_bytes(data, session, log_dir):
+def _record_bytes(data, session, log_dir, **kw):
     """record() fed from a file: a busy machine's pipes hold as little as 4 KB, and filling one before the read hangs."""
     src = log_dir.parent / f"{session}.in"
     src.write_bytes(data)
     with open(src, "rb") as f:
-        return pane_log.record(session=session, log_dir=log_dir, in_fd=f.fileno())
+        return pane_log.record(session=session, log_dir=log_dir, in_fd=f.fileno(), **kw)
 
 
 @pytest.mark.parametrize("no", [errno.ENOSPC, errno.EDQUOT])
@@ -779,17 +779,27 @@ def test_record_waits_out_a_full_disk_and_loses_nothing(tmp_path, monkeypatch, n
     assert "".join(x.get("d", "") for x in recs) == "before\n" + "during\n" * 2000
 
 
-def test_record_gives_up_on_a_disk_that_stays_full(tmp_path, monkeypatch):
-    clock = [1000.0]
-    _full_disk(monkeypatch, 10**9)
+@pytest.mark.parametrize("refused", ["write", "create"])
+def test_record_gives_up_on_a_disk_that_stays_full(tmp_path, monkeypatch, refused):
+    clock, d = [1000.0], tmp_path / "logs"
+    if refused == "write":
+        _record_bytes(b"before\n", "mc-stuck", d)  # a log to close afterwards
+        _full_disk(monkeypatch, 10**9)
+    else:
+        _no_new_files(monkeypatch, "mc-stuck.jsonl", 10**9)
     monkeypatch.setattr(pane_log.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(pane_log.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    limit = pane_log.DISK_FULL_WAIT_SECS
+
+    def nap(secs):
+        clock[0] += secs
+        assert clock[0] - 1000 <= limit + 2, "waited past the limit"  # else a lost limit would hang the suite
+
+    monkeypatch.setattr(pane_log.time, "sleep", nap)
     with pytest.raises(OSError) as e:
-        _record_bytes(b"hello\n", "mc-stuck", tmp_path / "logs")
-    assert e.value.errno == errno.ENOSPC
-    waited, limit = clock[0] - 1000, pane_log.DISK_FULL_WAIT_SECS
-    assert limit <= waited <= limit + 2, "closing waited again"
-    assert 2 * limit < 60 * session_reaper.DEFAULT_THRESHOLDS["superseded_minutes"]  # a rotation can wait to create, then to write
+        _record_bytes(b"hello\n", "mc-stuck", d)
+    assert e.value.errno == errno.ENOSPC and clock[0] - 1000 >= limit
+    # a rotation can wait three times: to create the file, for its header, for the chunk
+    assert 3 * limit < 60 * session_reaper.DEFAULT_THRESHOLDS["superseded_minutes"]
 
 
 def test_each_full_disk_gets_its_own_wait(tmp_path, monkeypatch):
@@ -829,10 +839,7 @@ def test_record_waits_when_a_full_disk_refuses_a_new_file(tmp_path, monkeypatch,
     if name.endswith(".jsonl"):  # the log is there already: the refused one is the rotation's
         _record_bytes(b"old\n", "mc-rot", d)
     naps = _no_new_files(monkeypatch, name, 2)
-    src = tmp_path / "in"
-    src.write_text("\n".join(lines) + "\n")
-    with open(src, "rb") as f:
-        pane_log.record(session="mc-rot", max_bytes=8192, log_dir=d, in_fd=f.fileno())
+    _record_bytes(("\n".join(lines) + "\n").encode(), "mc-rot", d, max_bytes=8192)
     assert len(naps) == 2, naps
     got = "".join(json.loads(x).get("d", "") for p in ("mc-rot.jsonl.1", "mc-rot.jsonl") if (d / p).exists()
                   for x in (d / p).read_text().splitlines())
@@ -848,10 +855,7 @@ def test_stopping_mid_rotation_with_half_a_character_left_ends_quietly(tmp_path,
         raise pane_log._StopRecord()
 
     monkeypatch.setattr(pane_log.time, "sleep", stopped)
-    src = tmp_path / "in"
-    src.write_bytes(b"y" * 1500 + "é".encode()[:1])
-    with open(src, "rb") as f:
-        assert pane_log.record(session="mc-stop", max_bytes=8192, log_dir=d, in_fd=f.fileno()) == 0
+    assert _record_bytes(b"y" * 1500 + "é".encode()[:1], "mc-stop", d, max_bytes=8192) == 0
 
 
 def test_stopping_a_recorder_that_waits_for_disk_space_is_immediate(tmp_path, monkeypatch):
