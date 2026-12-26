@@ -1007,6 +1007,32 @@ def test_tryout_runs_trusted_named_checks_and_rejects_unknown(branch, gl_home, c
     assert "Globs:" in json.loads(capsys.readouterr().out)["error"]
 
 
+@pytest.mark.parametrize("changed,tier", [("main.go", "code"), ("src/A.tsx", "web"), ("deploy.sh", "python")])
+def test_a_default_tryout_runs_a_repos_own_checks_not_make_targets_it_lacks(branch, gl_home, capsys, changed, tier):
+    import tryout
+
+    _lifecycle(gl_home, "- `lint` — `true`\n- `unit` — `true`\n- `mobile` — `false` Glob: `ios/*`\n- `publish` — `false` On: `push`")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [{"path": str(branch), "project": "octo/app"}]}))
+    _git(branch, "rm", "-q", "scripts/tool.py")
+    (branch / changed).parent.mkdir(exist_ok=True)
+    (branch / changed).write_text("x\n")
+    _git(branch, "add", "-A")
+    _git(branch, "commit", "-q", "--amend", "-m", "change")
+    args = ["--cwd", str(branch), "--base", "origin/main"]
+    assert tryout.main(["plan", *args, "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert (plan["tier"], plan["required_gates"], plan["host"]) == (tier, [], "local")
+    assert tryout.main(["run", *args, "--require", "--out", str(gl_home / "out")]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["local_checks"] == {"lint": "pass", "unit": "pass"} and result["required_gates"] == ["lint", "unit"]
+    # the repo's own evidence passes a code change; any other tier still owes its floor (or web_env.py's checks)
+    scores = [a for d in ("goal_fit", "surface_realism", "ergonomics", "proof_completeness", "ux_craft") for a in ("--score", f"{d}=5:ok")]
+    greenlight.verify_cli(["octo/app", "1", "auto", "--sha", result["sha"], "--workspace", str(branch), "--grade-file",
+                           str(gl_home / "out" / "bundle.json"), *scores])
+    capsys.readouterr()
+    assert json.loads((gl_home / "verify.json").read_text())["octo/app#1"]["verdict"] == ("pass" if tier == "code" else "uncertain")
+
+
 @pytest.mark.parametrize("declaration", [
     "- `api-unit` — `true` Globs: `scripts/*.py`",
     "- `api-unit` — `true` On: `,`",

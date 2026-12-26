@@ -596,7 +596,9 @@ def verify_tier_and_gates(a: Any, gf: dict[str, Any], *, diff_plan_fn: Any, veri
     )
     if use_repo_targets:
         plan_gates = [x for x in plan_gates if x in plan["make_targets"]]
-        declared = [x for x in declared if x not in verify_grade_mod.MAKE_TARGETS or x in plan["make_targets"]]
+        # a gate that ran counts whatever make has: a repo's own Local Check may be called `lint` too
+        ran = {g.get("name") for g in gf.get("gates") or () if isinstance(g, dict)}
+        declared = [x for x in declared if x not in verify_grade_mod.MAKE_TARGETS or x in plan["make_targets"] or x in ran]
     return tier, list(dict.fromkeys([*plan_gates, *declared])) or None
 
 
