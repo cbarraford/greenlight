@@ -129,11 +129,19 @@ def _ssh_server(name):
     host = SSH_HOST_ALIASES.get(name.lower(), name.lower())
     forges = repo_config.global_config().get("forges")
     known = {*SSH_HOST_ALIASES.values(), *(str(k).strip().lower() for k in (forges if isinstance(forges, dict) else ()))}
-    if host in known:
+    if host in known or name.startswith("-") or ":" in name:  # never an option for ssh, and an IPv6 address is no alias
         return host
     real = ssh_util.ssh_hostname(name).lower()
     real = SSH_HOST_ALIASES.get(real, real)
     return real if real in known else host
+
+
+def _raw_url_host(netloc):
+    """Host portion of a URL netloc preserving letter case (for case-sensitive OpenSSH Host aliases)."""
+    hostport = netloc.rsplit("@", 1)[-1]
+    if hostport.startswith("["):
+        return hostport[1:].split("]", 1)[0]
+    return hostport.split(":", 1)[0]
 
 
 def parse_remote_url(remote):
@@ -146,7 +154,7 @@ def parse_remote_url(remote):
         p = urllib.parse.urlparse(u)
         host = p.hostname or ""
         if host and p.scheme.lower() in ("ssh", "git+ssh"):
-            host = _ssh_server(host)
+            host = _ssh_server(_raw_url_host(p.netloc))
         path = p.path.lstrip("/")
     else:
         m = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([^:/]+):(.+)", u)
