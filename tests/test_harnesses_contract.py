@@ -128,6 +128,8 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
     assert harnesses.identify_agent("◈ Agy") == "agy"
     assert harnesses.identify_agent("⠋ Spinning") == "claude"
     assert harnesses.identify_agent("⠋ Spinning", "codex") == "codex"
+    for cmd in ("node", "2.1.336"):  # what tmux calls a running Claude
+        assert harnesses.identify_agent("⠋ Spinning", cmd) == "claude", cmd
     assert harnesses.identify_agent("", "/usr/local/bin/claude-dev") == "claude"
     assert harnesses.identify_agent("", "antigravity") == "agy"
     assert harnesses.identify_agent("", "gemini-2") == "gemini"

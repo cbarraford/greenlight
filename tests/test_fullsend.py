@@ -943,6 +943,11 @@ def test_a_ci_rerun_that_fails_again_is_a_new_situation(gl_home: Path, tmp_path:
     assert orchestrate.fork(r, card) and "didn't move it" in orchestrate.fork(r, card)  # the same failure: a repeat
     r["mr"]["failed_jobs"] = [{"name": "tests", "url": "https://github.com/o/r/actions/runs/1/job/12"}]  # re-run, failed again
     assert orchestrate.fork(r, card) is None
+    for jobs in ((11, 21), (11, 22), (12, 21)):  # two failed jobs: a re-run of either one is new
+        r["mr"]["failed_jobs"] = [{"name": n, "url": f"https://github.com/o/r/actions/runs/1/job/{j}"} for n, j in zip(("lint", "tests"), jobs)]
+        if jobs == (11, 21):
+            card["dispatches"][0]["ci"] = orchestrate.ci_jobs(r)
+        assert bool(orchestrate.fork(r, card)) is (jobs == (11, 21)), jobs
     del card["dispatches"][0]["ci"]  # recorded before jobs were kept: still a repeat
     assert orchestrate.fork(r, card)
     assert orchestrate.ci_jobs({"mr": {}}) == ""  # no failed jobs listed: nothing to tell runs apart, so every dispatch counts
@@ -1233,6 +1238,8 @@ def test_transient_launch_read_gets_one_fresh_scan(recovery, monkeypatch, tmp_pa
     card = ws_state.load(row["card"])
     assert reads and not launches and not card["dispatches"] and "fs_recovery" not in card
     assert marker not in json.dumps([result, card])
+    if lookup == "mr":  # deferred, not failed: a tick that says "failed on" backs the whole scan off
+        assert result and not any(" failed on " in d for d in result), result
     due = time.time() + 60
     assert microtick.next_due() == due
 
@@ -2207,6 +2214,20 @@ def test_a_judged_publish_is_not_refunded_by_a_later_quota_notice(unpublished):
     advance_main()
     tick()
     assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS
+
+
+def test_a_quota_death_marks_only_the_publish_that_died(unpublished):
+    row, launches, tick, _, advance_main = unpublished
+    spent = _spend_publish_attempts(row, launches, tick, advance_main)
+    with ws_state.lock():
+        card = ws_state.load(row["card"])
+        for d in card["dispatches"]:
+            d["sig"] = spent[0]["sig"]  # the same commit and target, sent twice
+        ws_state.save(card)
+    row["agent"].update(type=spent[0]["agent"], state="done")
+    row["next"].update(action=f"fix failed CI [{spent[0]['agent']} out of tokens: dispatch with other]")
+    card = orchestrate._mark_publish_quota(row, ws_state.load(row["card"]))
+    assert [bool(d.get("quota")) for d in card["dispatches"]] == [True, False]  # the older one failed on the work itself
 
 
 @pytest.mark.parametrize("change", ["parked", "committed"])
@@ -3300,6 +3321,16 @@ def test_a_me_row_waiting_to_push_gets_the_publish_question_not_the_waiting_ping
     _plan_act(r)
     assert _publishes(r) == [f"publish@{head}:{r['mr']['sha']}:{target}"]
     assert audit._recorded_push_allowed(r, head, target)
+
+
+def test_a_parked_rows_publish_question_closes_the_waiting_ping_too(waiting):
+    r, git, scan = waiting
+    scan()
+    _park(r)
+    greenlight.ping("agent is waiting on you in %7: Should I push?", r["id"], [r["id"]], "agent-waiting")
+    assert _open(r["id"])
+    assert orchestrate.phase_me([r], {}) == []
+    assert _open(fullsend.hold_key(r, git("rev-parse", "HEAD"), "diverged")) and not _open(r["id"])
 
 
 @pytest.mark.parametrize("push", [{"label": "Push it", "pushes": True}, {"label": "Push the rebased branch"}, {"label": "Finish it", "pushes": True}])
