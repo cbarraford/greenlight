@@ -236,6 +236,7 @@ class Norm:
         self.plain_exit = False  # ended with no result, in a way that is no lost session unless the CLI's words say so
         self.acted = False  # emitted assistant text, tool steps, plan, or background shells
         self.pending_done: dict[str, Any] | None = None
+        self.last_failure = ""  # its last failed event's words: Codex can send two, and `pending_done` keeps the first
         self.image_marker = ""
         self.image_refused = False  # the reply held the marker, in any of its messages
         self.image_partial = ""

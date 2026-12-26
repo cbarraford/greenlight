@@ -1409,6 +1409,8 @@ def _emit_run_events(evs, engine, sid, norm, defer_done, hiding, needles, state)
         if e["e"] == "bg":  # not for the stream: `chat.py bg` serves it
             _write_bg_shells(e["shells"], hiding, needles)
             continue
+        if e["e"] == "done" and not e["ok"]:
+            norm.last_failure = str(e["text"] or "")
         if e["e"] == "done" and state["done"]:  # opencode can report one failure twice
             continue
         if e["e"] == "done":
@@ -2377,7 +2379,7 @@ def _attempt_err_text(err, norm, final=False):
     """What a failed attempt said, without its images' names. `final`: only its last event's words, "" when it sent none."""
     text = "" if final else str(err or "")
     if err == "model failed" and isinstance(getattr(norm, "pending_done", None), dict):
-        said = norm.pending_done.get("text") or ""
+        said = (norm.last_failure if final else norm.pending_done.get("text")) or ""
         text = "\n".join(filter(None, (_reason_text(said) if norm.images else str(said), "" if final else str(norm.error or ""))))
     return attach.without_names(DIR, text, norm.stored, harness.REASON_RES) if norm.images else text
 
@@ -2636,8 +2638,9 @@ def _session_lost(result, sid):
         return False
     text = _attempt_err_text(result.err, result.norm)
     lost, why = _names_lost(result.engine, text, sid), harness.fallback_reason(text)
-    # A rate limit it warned about on the way isn't why it ended, unless its last event says so.
-    warned = lost and why == "rate_limit" and not harness.fallback_reason(_attempt_err_text(result.err, result.norm, final=True))
+    # A rate limit it warned about on the way isn't why it ended, unless its last event says so. A sign-in error is.
+    warned = (lost and why == "rate_limit" and not harness.is_unavailable_error(text)
+              and not harness.fallback_reason(_attempt_err_text(result.err, result.norm, final=True)))
     if why and not warned:
         return False
     progressed = _turn_progressed(result.norm)

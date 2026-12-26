@@ -5912,10 +5912,19 @@ def test_a_real_limit_is_not_a_lost_session(tmp_path, monkeypatch):
     (f"print({LOST!r}, file=sys.stderr)\nemit(type='result', is_error=True, session_id='mine', result='usage_limit_reached')\n", "usage_limit_reached"),
     (f"emit(type='result', is_error=True, session_id='mine', errors=[{LOST!r}, 'usage_limit_reached'])\n", "usage_limit_reached"),
     (f"print({LOST!r}, file=sys.stderr)\nprint('Invalid API key', file=sys.stderr)\n", "Invalid API key"),
+    (f"print('rate limit reached, retrying', file=sys.stderr)\nprint({LOST!r}, file=sys.stderr)\nprint('Invalid API key', file=sys.stderr)\n", "Invalid API key"),
 ])
 def test_a_run_that_ends_on_a_limit_or_a_bad_key_is_not_a_lost_session(tmp_path, monkeypatch, body, expect):
     events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"{body}sys.exit(1)\n")
     assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"] and chat.session("claude") == "mine", events
+
+
+def test_codex_ending_on_a_limit_after_an_error_event_is_not_a_lost_session(tmp_path, monkeypatch):
+    body = ("print('rate limit reached, retrying', file=sys.stderr)\nemit(type='error', message='no rollout found for thread id mine')\n"
+            "emit(type='turn.failed', error=dict(message='usage_limit_reached'))\nsys.exit(1)\n")
+    events, runs = cli_turn(tmp_path, monkeypatch, "codex", body)
+    assert runs == 1 and not events[-1]["ok"] and chat.session("codex") == "mine", events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
 
 
 def test_an_images_name_is_not_the_limit_a_lost_session_ended_on(tmp_path, monkeypatch):
