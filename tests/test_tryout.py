@@ -388,7 +388,7 @@ def test_a_plan_for_every_source_tree_names_only_gates_tryout_runs(isolated_env,
     plan = tryout.make_plan(repo, base="HEAD")
     assert plan["tier"] == "full" and "test-ios" in plan["required_gates"]
     assert set(plan["required_gates"]) <= set(tryout.GATE_CMDS)
-    assert "test-ios" in tryout.MAC_ONLY_GATES and "test-ios" in tryout.CPU_REMOTE_GATES  # sent to the Mac, off its desktop
+    assert "test-ios" in tryout.MAC_ONLY_GATES and "test-ios" in tryout.IOS_REMOTE_GATES  # sent to the Mac, off its desktop
     assert tryout._build_parser().parse_args(["run", "--tier", "ios"]).tier == "ios"
 
 
@@ -412,8 +412,37 @@ def test_prebake_never_shoots_the_mac_app_for_an_iphone_change(isolated_env, tmp
     seen = {}
     monkeypatch.setattr(tryout, "configured_hosts", lambda _cfg: ["mini"])
     monkeypatch.setattr(tryout, "run_tryout", lambda **kw: seen.update(kw) or {"ok": True})  # the Mac run itself
-    assert orchestrate.prebake_tryout({"path": str(repo), "mr": {"target_branch": "main"}})
+    row = {"path": str(repo), "mr": {"target_branch": "main"}}
+    if any(f.startswith("ios/") for f in files):
+        assert orchestrate.prebake_tryout(row) is None and not seen  # the tick's budget would cut the suite off mid-simulator
+        tryout.gate_cache_store(*tryout._tree_and_base(repo, "origin/main"), {"name": "test-ios", "ok": True})
+    assert orchestrate.prebake_tryout(row)
     assert seen["want_screenshots"] is shots
+
+
+def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path):
+    """The pre-push typecheck waits 600 s for that slot, then refuses the push."""
+    _, _, tryout, *_ = isolated_env
+    locks = tmp_path / "locks"
+    pools = {}
+
+    def batch(_cwd, gates, **_kw):
+        pools.update({g: [p for p, _ in tryout._scan_lock_dirs(locks)] for g in gates})
+        if gates == ["test-ios"]:
+            with tryout.acquire_slot(locks / "cpu", wait_secs=1, label="typecheck"):
+                pass
+            busy = {p: tryout._probe_host_slot("local", str(tmp_path), pool=p)["busy"] for p in ("cpu", "ios", "gui")}
+            assert busy == {"cpu": False, "ios": True, "gui": False}
+            assert [s["pool"] for s in tryout.local_status(tmp_path)["pools"]["ios"]] == ["ios"]
+        return [{"name": g, "ok": True} for g in gates], [], [], [], False
+
+    with mock.patch.object(tryout, "_run_gate_batch", batch):
+        b = tryout.exec_local(tmp_path, tmp_path / "out", ["typecheck", "test-ios"], "ios", locks, min_free_gb=0, split_pools=True)
+    assert b["ok"] and pools == {"typecheck": ["cpu"], "test-ios": ["ios"]}
+    with mock.patch.object(tryout, "select_remote_host", side_effect=lambda _h, _c, pool: pool):
+        def pick(gates):
+            return tryout._pick_run_host("", {"host": "a"}, {"hosts": ["a", "b"]}, None, gates, False, False)
+        assert [pick(["test-ios"]), pick(["typecheck", "test-ios"]), pick(["test-ios", "test-ui"])] == ["ios", "cpu", "gui"]
 
 
 def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
@@ -1273,7 +1302,8 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
     assert limits(["test-ui"], {"slot_wait_secs": 0})[0] == 600
     assert limits(["test-ui"], {}, 40) == (10, 40)
     assert limits(["typecheck"], {}) == (None, 1200)
-    assert limits(["test-ios"], {}) == (None, 4500)
+    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 5700)  # both pools' waits, then both gates
+    assert limits(["test-ios"], {"split_pools": False}) == (None, 5100)
     assert limits(["test-ios"], {}, 40) == (10, 40)
 
 

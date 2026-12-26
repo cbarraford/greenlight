@@ -78,7 +78,9 @@ DEFAULT_GATE_SECS = 600
 GATE_SECS = {"test-ios": 3900}  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
 MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
-CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift", "test-ios"})  # a simulator needs no desktop
+CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift"})
+# A simulator needs no desktop, and a suite this long would starve the pre-push typecheck of the CPU slot.
+IOS_REMOTE_GATES = frozenset({"test-ios"})
 # Gates that drive the real app on the desktop. test-webkit is headless Playwright: it needs a Mac, not the desktop.
 GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 GATE_CACHE_PRUNE_DAYS = 14
@@ -339,22 +341,22 @@ def _dir_size_mb(p: Path) -> float:
 
 
 def _scan_lock_dirs(locks: Path, gui: Path | None = None) -> list[tuple[str, Path]]:
-    """Return (pool_name, slot_dir) pairs across flat `locks/` and split `locks/{cpu,gui}/` pools (gui: the shared desktop's)."""
+    """Return (pool_name, slot_dir) pairs across flat `locks/` and split `locks/{cpu,ios,gui}/` pools (gui: the shared desktop's)."""
     out: list[tuple[str, Path]] = []
-    for pool, base in (("", locks), ("cpu", locks / "cpu"), ("gui", gui or locks / "gui")):
+    for pool, base in (("", locks), ("cpu", locks / "cpu"), ("ios", locks / "ios"), ("gui", gui or locks / "gui")):
         if base.is_dir():
             out.extend((pool, d) for d in sorted(base.glob("slot-*.lock")))
     return out
 
 
 def local_status(root_dir: Path | None = None, gui: Path | None = None) -> dict[str, Any]:
-    """Inspect local/remote tryout root: active slots (flat + cpu/gui pools), mirror count, and disk usage.
+    """Inspect local/remote tryout root: active slots (flat + cpu/ios/gui pools), mirror count, and disk usage.
     gui: the desktop's lock folder when the root is a custom one, which never holds it."""
     root = root_dir or Path(DEFAULT_REMOTE_ROOT).expanduser()
     locks = root / "locks"
     gui = gui or locks / "gui"
     active: list[dict[str, Any]] = []
-    pools: dict[str, list[dict[str, Any]]] = {"cpu": [], "gui": []}
+    pools: dict[str, list[dict[str, Any]]] = {"cpu": [], "ios": [], "gui": []}
     for pool, d in _scan_lock_dirs(locks, gui):
         if _reclaim_if_dead(d):
             continue
@@ -914,10 +916,11 @@ def _exec_split_pools(
     slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS, gate_timeout: int | None = None,
     deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
-    """Run CPU gates (`typecheck`, `test-swift`) and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
+    """Run CPU gates (`typecheck`, `test-swift`), the iPhone suite and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
     cpu_gates = [g for g in gate_list if g in CPU_REMOTE_GATES]
+    ios_gates = [g for g in gate_list if g in IOS_REMOTE_GATES]
     gui_gates = [g for g in gate_list if g in GUI_REMOTE_GATES]
-    other_gates = [g for g in gate_list if g not in CPU_REMOTE_GATES and g not in GUI_REMOTE_GATES]
+    other_gates = [g for g in gate_list if g not in CPU_REMOTE_GATES | IOS_REMOTE_GATES | GUI_REMOTE_GATES]
     results: list[dict[str, Any]] = []
     defects: list[str] = []
     unproven: list[str] = []
@@ -925,7 +928,7 @@ def _exec_split_pools(
     shots: list[str] = []
     tel: dict[str, Any] = {"split_pools": True}
     aborted = False
-    for pool_dir, batch in ((slot_dir, other_gates), (slot_dir / "cpu", cpu_gates)):
+    for pool_dir, batch in ((slot_dir, other_gates), (slot_dir / "cpu", cpu_gates), (slot_dir / "ios", ios_gates)):
         if not batch or aborted:
             skipped.extend(batch if aborted else [])
             continue
@@ -1177,7 +1180,7 @@ def remote_doctor(host: str, min_free_gb: float = DEFAULT_MIN_FREE_GB, remote_ro
         "ram=round(int(p.stdout.strip())/(1<<30),2) if p and p.returncode==0 and p.stdout.strip().isdigit() else None;"
         "ws=(subprocess.run(['pgrep','-x','WindowServer'],capture_output=True).returncode==0) if is_mac else None;"
         f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
-        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',gui) if b.is_dir());"
+        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',locks/'ios',gui) if b.is_dir());"
         f"disk_ok=free_gb>={float(min_free_gb)};"
         "ok=disk_ok and tools['python3'] and tools['git'] and ((not is_mac) or (tools['swiftc'] and bool(ws)));"
         f"print(json.dumps({{'ok':ok,'os':platform.system(),'arch':platform.machine(),'ram_gb':ram,'cpus':os.cpu_count() or 1,'free_gb':free_gb,'min_free_gb':{float(min_free_gb)},'disk_ok':disk_ok,'window_server':ws,'tools':tools,'busy':busy}}))"
@@ -1194,8 +1197,8 @@ def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str
         "import json,os,shutil; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser();"
         f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
-        "locks=root/'locks'; active=[]; pools={'cpu':[],'gui':[]}\n"
-        "for pool,b in (('',locks),('cpu',locks/'cpu'),('gui',gui)):\n"
+        "locks=root/'locks'; active=[]; pools={'cpu':[],'ios':[],'gui':[]}\n"
+        "for pool,b in (('',locks),('cpu',locks/'cpu'),('ios',locks/'ios'),('gui',gui)):\n"
         " if not b.is_dir(): continue\n"
         " for d in sorted(b.glob('slot-*.lock')):\n"
         "  m={}\n"
@@ -1422,9 +1425,10 @@ def _probe_host_slot(host: str, remote_root: str, pool: str = "", max_slots: int
             roots.append(rem_p)
         gui = Path(REMOTE_GUI_DIR).expanduser()  # one desktop for every root: counted once
         live = {d: p for rt in roots for p, d in _scan_lock_dirs(rt / "locks", gui) if not _reclaim_if_dead(d)}
-        active_n = sum(pool not in ("cpu", "gui") or p in ("", pool) for p in live.values())
+        active_n = sum(pool not in ("cpu", "ios", "gui") or p in ("", pool) for p in live.values())
         return {"host": "local", "reachable": True, "busy": active_n >= cap}
-    dirs_expr = {"cpu": "(locks, locks/'cpu')", "gui": "(locks, gui)"}.get(pool, "(locks, locks/'cpu', gui)")
+    dirs_expr = {"cpu": "(locks, locks/'cpu')", "ios": "(locks, locks/'ios')", "gui": "(locks, gui)"}.get(
+        pool, "(locks, locks/'cpu', locks/'ios', gui)")
     body = (
         "import json,os,shutil,time; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser(); locks=root/'locks'; live=0; now=time.time()\n"
@@ -1594,6 +1598,8 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
     hosts = configured_hosts(cfg)
     if gates_need_mac and len(hosts) > 1:
         pool = "gui" if (want_screenshots or want_fuzz or any(g in GUI_REMOTE_GATES for g in gates)) else "cpu"
+        if pool == "cpu" and IOS_REMOTE_GATES.intersection(gates) and not CPU_REMOTE_GATES.intersection(gates):
+            pool = "ios"
         return select_remote_host(hosts, cfg, pool=pool)
     if gates_override is not None:
         return _resolve_host("", cfg, gates_need_mac)
@@ -1617,11 +1623,13 @@ def _execute_pending_gates(
     eff_budget = _finite_budget(budget_secs)
     slot_wait = min(15, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
-    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(GATE_SECS[g] - DEFAULT_GATE_SECS for g in pending if g in GATE_SECS)
+    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(GATE_SECS.get(g, 0) for g in pending)
+    if eff_budget is None and split_pools and IOS_REMOTE_GATES.intersection(pending):
+        ssh_to += slot_wait or DEFAULT_SLOT_WAIT_SECS  # its own pool's wait
     if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
         # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
         cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))
-        other_pool = gates_override is not None and bool(set(pending) - CPU_REMOTE_GATES - GUI_REMOTE_GATES)
+        other_pool = gates_override is not None and bool(set(pending) - CPU_REMOTE_GATES - IOS_REMOTE_GATES - GUI_REMOTE_GATES)
         pools = int(cpu_pool) + int(other_pool) if split_pools else 1
         ssh_to += (slot_wait or GUI_WAIT_SECS) + pools * (slot_wait or DEFAULT_SLOT_WAIT_SECS)
     if not pending and not want_screenshots and not want_fuzz:
