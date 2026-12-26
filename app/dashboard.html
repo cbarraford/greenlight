@@ -3126,7 +3126,7 @@ function topBar(fsAll){
     if (p) bar.append(h("button", {class:"btn", id:"pb-basement", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
     if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", id:"pb-open", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
     const screen = document.getElementById("main")._screen;
-    refocusIn(bar, had, () => document.getElementById("main")._screen === screen && samePage(ui.page, page),
+    refocusBar(had, () => document.getElementById("main")._screen === screen && samePage(ui.page, page),
       () => document.getElementById("pb-basement") || document.getElementById("pb-open") || document.getElementById("pb-back"));  // as renderMain keeps #main's
     return;
   }
@@ -3163,7 +3163,7 @@ function topBar(fsAll){
     B.deskSig = deskSig;
     const node = deskStatusNode(deskSt);
     if (node) B.deskEl.replaceChildren(node); else B.deskEl.replaceChildren();
-    refocusIn(bar, hadDesk, () => bar._board === B && !ui.page);
+    refocusBar(hadDesk, () => bar._board === B && !ui.page);
   }
   const attSig = `${att}|${crashedOnly}`;
   if (B.attSig !== attSig) {
@@ -3191,7 +3191,7 @@ function topBar(fsAll){
     const hadTail = B.tailEl.contains(document.activeElement) && document.activeElement.id;
     B.tailSig = tailSig;
     B.tailEl.replaceChildren(...barTail().filter(Boolean));
-    refocusIn(bar, hadTail, () => bar._board === B && !ui.page);
+    refocusBar(hadTail, () => bar._board === B && !ui.page);
   }
 }
 function deskBudgetDetail(d){
@@ -7821,13 +7821,13 @@ function caretBack(el, [from, to, top]){  // a text field drawn again and focuse
   if (el.id === "areply") grow(el);
   try { el.setSelectionRange(from, to); el.scrollTop = top } catch {}
 }
-function refocusIn(box, id, ok, fallback){
+function refocusBar(id, ok, fallback){  // the bar's control was drawn again: the focus goes back to it, or to the fallback if it went or is off now
   if (!id) return;
   keysHere(() => {
-    if (focusBlocked() || (ok && !ok())) return;
-    let el = document.getElementById(id), okEl = el && !el.disabled && box.contains(el);
-    if (!okEl && fallback) { el = fallback(); okEl = !!(el && !el.disabled && el.isConnected && !el.closest("[hidden]")) }
-    if (okEl && el !== document.activeElement) el.focus({preventScroll: true});
+    if (focusBlocked() || !ok()) return;
+    let el = document.getElementById(id);
+    if ((!el || el.disabled) && fallback) el = fallback();
+    if (el && !el.disabled && el !== document.activeElement) el.focus({preventScroll: true});
   });
 }
 const samePage = (a, b) => a === b || !!(a?.key && a.key === b?.key);  // the page on show, opened again, is a new object
@@ -7852,8 +7852,8 @@ addEventListener("focus", () => {
   else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
 });
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
-function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
-  const main = sc.main;
+function renderMain(hasFullSend = fsPucks().length > 0){
+  const sc = syncScreen(), main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   let top = keep;
   if (ui.view !== "loft" && ui.goalAway) ui.goal = ui.goalAway = null;
@@ -8205,8 +8205,7 @@ function render(){
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "loft" ? "loft" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
-  const sc = syncScreen();
-  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0, sc); footer(); renderFsBox(driving);
+  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
   syncToast();
   syncSheet();
   syncQueue();

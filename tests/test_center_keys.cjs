@@ -158,9 +158,9 @@ test("a refresh or activation keeps the control Tab reached, in the board's view
 
 // The next tests, down to the composer's, hold one rule: a click or a refresh of the Desk or a workspace's page never drops the keyboard's place, nor
 // hands it to a control that acts on something else. renderMain keeps it for the Desk's Overview and List, the page and a Full send log's question,
-// refocusIn for the bar over them, and syncSheet for an answer sheet, which draws the same question as the page.
+// refocusBar for the bar over them, and syncSheet for an answer sheet, which draws the same question as the page.
 
-const richRig = async page => {  // a board with every kind of control on it, and probeAll: each visible one in the bar and the view must keep the focus through a refresh
+const richRig = async page => {  // a board with every kind of control on it, and probeAll: each visible one in the bar and the view, with its Full send box, must keep the focus through a refresh
   await page.evaluate(() => { document.hasFocus = () => false });
   const day = new Date().toISOString().slice(0, 10);
   const richPuck = (name, goal, state, extra = {}) => puck(name, goal, state, {
@@ -177,7 +177,6 @@ const richRig = async page => {  // a board with every kind of control on it, an
       session_id: "session", session_harness: "claude"},
     ...extra,
   });
-  const nowSec = Date.now() / 1000;
   const RICH = {
     ts: 100, scanned: 100,
     pucks: [
@@ -215,13 +214,6 @@ const richRig = async page => {  // a board with every kind of control on it, an
         full_send: true, full_send_since: 1700000000,
         mr: {iid: 99, ref: "#99", title: "Full send 1", state: "opened", web_url: "https://example.com/mr/99", pipeline: "failed", forge: "github", author: "alice"},
         agent: {state: "waiting", type: "claude", last: "Approve?", since: 1700000000000, idle_h: 0.1, task: "", tool: "", input: ""},
-        activity: [
-          {ts: nowSec - 300, kind: "stage", summary: "1.1 mr_open/agent -> 1.2 ci_green/agent"},
-          {ts: nowSec - 200, kind: "dispatch", summary: "Started claude (claude via claude)", agent: "claude"},
-          {ts: nowSec - 150, kind: "stage", summary: "1.2 ci_green/agent → 1.1 mr_open/agent"},
-          {ts: nowSec - 100, kind: "stage", summary: "1.1 mr_open/agent → 1.2 ci_green/agent"},
-          {ts: nowSec - 60, kind: "stage", summary: "1.2 ci_green/agent → 1.1 mr_open/agent"},
-        ],
       }),
       richPuck("parked-1", "Parked (parked)", "quiet", {mr: null, hidden: true, goal: "Paused (parked)", agent: {state: "idle", type: "", last: "", idle_h: 10}}),
     ],
@@ -243,7 +235,7 @@ const richRig = async page => {  // a board with every kind of control on it, an
       const sel = 'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
       window.__visFocusables = () => [...document.querySelectorAll(sel)].filter(el => {
         const r = el.getBoundingClientRect();
-        return el.closest("#bar, #main") && r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden";
+        return el.closest("#bar, #main, #fsbox") && r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden";
       });
       return window.__visFocusables().map((el, i) => ({
         i, tag: el.tagName.toLowerCase(), id: el.id || "", name: el.dataset?.name || "", host: el.dataset?.host || "",
@@ -277,7 +269,7 @@ const richRig = async page => {  // a board with every kind of control on it, an
 
   const nextTs = () => 100 + (++tick) * 60;
   const RICH_ASK_DONE = {...RICH, pucks: RICH.pucks.map(p => p.name === "ask-me" ? {...p, state: "working", agent: {...p.agent, state: "working", last: "short"}} : p)};
-  return {day, richPuck, nowSec, RICH, RICH_ASK_DONE, tickSnap, nextTs, probeAll};
+  return {day, richPuck, RICH, RICH_ASK_DONE, tickSnap, nextTs, probeAll};
 };
 
 test("the Desk's Overview and List: every visible control keeps the focus through a refresh and its own Enter", async page => {
@@ -893,6 +885,7 @@ test("another agent or session asking the same thing never inherits the focus fr
     await page.keyboard.press("Enter"); assert.equal(await count("answer"), n, `on ${where}, Enter answered another ${how}`);
     // Tab still reaches the new one's option, which answers it
     await tabTo(option); await page.waitForTimeout(450); await page.keyboard.press("Enter"); assert.equal(await count("answer"), n + 1, `on ${where}, the new ${how} couldn't be answered`);
+    assert.match(await at(), safe, `on ${where}, a sent option dropped the focus`);
   }
   // Send reply, with words typed for the one before: they stay, unsent
   await page.evaluate(() => { closePage(); closeAnswer(); ui.fsSel = null; toView("overview"); ui.ask = {} }); await upd([who(s1)]); await page.evaluate(() => mc.openPage("billing"));
@@ -920,10 +913,10 @@ test("another agent or session asking the same thing never inherits the focus fr
     await upd([who(s2)]); await page.evaluate(() => dispatchEvent(new Event("focus")));
     assert.ok(await page.$(loft), "no choice on the new card"); assert.equal(await at(), "body", "a refreshed Loft choice took the focus"); await page.keyboard.press("Enter"); assert.equal(await count("answer"), n);
   }
-  // ... and Answer… over Full send's workspaces, which names whoever waits first, never passes from one to the next
+  // ... and Answer… over Full send's workspaces, which names whoever waits first, is as before: a window without the focus doesn't put it back, so it can't pass to the next one
   await page.evaluate(() => { ui.ask = {}; ui.fsSel = null; toView("fullsend") }); await upd([who(s1), who(s2, {name: "next", path: "/w/next"})]);
   await page.focus("#fsf-answer"); await upd([who(s2, {name: "next", path: "/w/next"})]);
-  assert.ok(await page.$("#fsf-answer"), "no Answer… for the next one"); assert.equal(await at(), "body", "Answer… kept the focus for the next workspace");
+  assert.ok(await page.$("#fsf-answer"), "no Answer… for the next one"); assert.equal(await at(), "body", "an unfocused window put the focus back on Answer…, which is the next workspace's now");
   await page.evaluate(() => toView("overview"));
   await page.evaluate(() => { ui.ask = {} }); await upd([who(s1)]); await page.evaluate(() => openAnswer("billing")); await menu(); await page.focus(".sheet .aopts button"); const option = await at();
   await page.evaluate(() => dqOpen()); await upd([who(s2)]); assert.ok(await page.$("#" + option), "the option was drawn under another id"); await page.evaluate(() => dqClose());
