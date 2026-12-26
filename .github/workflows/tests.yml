@@ -76,6 +76,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
+      # Coverage costs far less on 3.14 (sys.monitoring sees branches there). nightly.yml runs the same suites on the
+      # Linux hosts' own 3.12, the oldest Python Greenlight supports.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
       - uses: ./.github/actions/setup-py-ci
         with:
           with-worktrunk: "true"
@@ -104,6 +109,7 @@ jobs:
         env:
           # Our Linux hosts have 64 cores for 4 runners. Empty (a fork PR's small hosted runner) keeps the default.
           GREENLIGHT_TEST_JOBS: ${{ runner.environment == 'self-hosted' && '8' || '' }}
+          COVERAGE_CORE: sysmon
         run: python3 scripts/run_py_tests.py --coverage "$RUNNER_TEMP/coverage.xml" --fail-under 85 --min-file 80
       - name: diff coverage gate (PRs)
         if: github.event_name == 'pull_request'

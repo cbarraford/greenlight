@@ -20,7 +20,8 @@ runs:
         MINIMAL: ${{ inputs.minimal }}
       run: |
         set -euo pipefail
-        py_ver=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+        # The install's path too: a venv links to its Python, and setup-python gives each runner its own copy.
+        py_ver=$(python3 -c 'import sys; print(sys.version, sys.base_prefix)')
         req_file=".github/ci-requirements.txt"
         wt_file=".github/worktrunk.req"
 
