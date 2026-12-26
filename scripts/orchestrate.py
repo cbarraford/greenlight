@@ -2815,9 +2815,7 @@ def _open_question_matches(r, question_text, generated_file, decisions):
             cur.get("target_branch") == (r.get("mr") or {}).get("target_branch")):
         return False
     # ping() puts the repo after a name two repos share (greenlight.with_repo); this row's own wording has none
-    asked, project = decisions_raw(cur) or "", r.get("project") or ""
-    for repo in (project, project.rpartition("/")[2]):
-        asked = asked.replace(f"{r['name']} ({repo})", r["name"], 1)
+    asked = greenlight.without_repo(decisions_raw(cur) or "", r["name"], r.get("project") or "")
     if cur.get("step") != r["next"]["step"]:
         # CI going green under an agent that waits on you moves the step, not its question. A deadline default is for the step
         # it was offered at (asks._deadline_stale), so that one is asked afresh.

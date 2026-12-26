@@ -833,11 +833,15 @@ sc = ws_state.blank("stall")
 sc["dispatches"] = [{"ts": 1, "agent": "codex", "step": "ci_green", "sig": "ci_green@third", "judged": True}]
 sc["forks"]["ci_green@third"] = {"choice": "dispatch again", "done": True, "ts": 2}
 v = orchestrate.plan([st], {"stall": sc})[0]["verdict"]
-assert v["choice"] == "ask the user" and not v.get("done"), v  # judged retry that also failed must escalate
+assert v["choice"] == "ask the user" and not v.get("done") and v["why"] == "greenlight's judged 'dispatch again' didn't move it either", v  # judged retry that also failed must escalate
 sc["forks"]["ci_green@third"] = v | {"done": True, "ping_key": "@stuck:stall:answer-test"}
 with (HOME / "decisions.jsonl").open("a") as f:
     f.write(json.dumps({"key": "@stuck:stall:answer-test", "answered": int(time.time()), "choice": 0}) + "\n")
-assert orchestrate.plan([st], {"stall": sc})[0]["verdict"]["choice"] == "dispatch again"  # consumes user's answer
+v_user = orchestrate.plan([st], {"stall": sc})[0]["verdict"]
+assert v_user["choice"] == "dispatch again" and v_user["provider"] == "user", v_user  # consumes user's answer
+sc["forks"]["ci_green@third"] = v_user | {"done": True}
+v_after_user = orchestrate.plan([st], {"stall": sc})[0]["verdict"]
+assert v_after_user["choice"] == "ask the user" and v_after_user["why"] == "your 'dispatch again' didn't move it either", v_after_user
 assert orchestrate.stuck_key(st, "ci_green@third") != orchestrate.stuck_key(st, "ci_green@third")
 recent = ws_state.blank("recent") | {"dispatches": [{"ts": int(time.time()), "agent": "codex", "step": "ci_green", "sig": "ci_green@abc"}]}
 assert orchestrate.plan([row("recent")], {"recent": recent})[0]["do"] == "skip"  # don't judge a launch still settling
