@@ -105,6 +105,21 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     /// What Apple's accessibility audit finds on this screen, all of it. `known`: what a new screen's own test says is right as it is, and why.
     /// `wide`: one line may grow in width alone, as in a button with a fixed height, and a navigation bar's title keeps its size.
     func audit(_ screen: String, _ look: String, wide: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
+        let before = places(try app.snapshot())
+        var found = try issues(screen, look, known), now = try app.snapshot()
+        // The audit makes the system's time pickers grow as it starts, and then finds words where they no longer are. They stay that way, so a second look is at a still screen
+        if places(now) != before { (found, now) = (try issues(screen, look, known), try app.snapshot()) }
+        // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
+        let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(now).filter { !bars.contains($0.key) }
+        if look == "large" {
+            found += sizes.filter { let was = normal[screen]?[$0.key] ?? .zero; return $0.value.height < was.height * 1.3 && !(wide && $0.value.width >= was.width * 1.3) }
+                .map { "\(screen): doesn't grow with the text size [\($0.key)]" }
+        }
+        if look == "dark" { normal[screen] = sizes }
+        return found
+    }
+
+    private func issues(_ screen: String, _ look: String, _ known: @escaping (XCUIAccessibilityAuditIssue) -> Bool) throws -> [String] {
         var found: [String] = []
         try app.performAccessibilityAudit(for: [.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
             let e = issue.element
@@ -117,15 +132,11 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             if !fine && !known(issue) { found.append("\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")") }
             return true
         }
-        // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
-        let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
-        if look == "large" {
-            found += sizes.filter { let was = normal[screen]?[$0.key] ?? .zero; return $0.value.height < was.height * 1.3 && !(wide && $0.value.width >= was.width * 1.3) }
-                .map { "\(screen): doesn't grow with the text size [\($0.key)]" }
-        }
-        if look == "dark" { normal[screen] = sizes }
         return found
     }
+
+    /// Where every line of words is.
+    private func places(_ e: XCUIElementSnapshot) -> [CGRect] { (e.elementType == .staticText ? [e.frame] : []) + e.children.flatMap(places) }
 
     private func texts(_ e: XCUIElementSnapshot) -> [String: CGSize] {
         e.children.map(texts).reduce(e.elementType == .staticText ? [e.label: e.frame.size] : [:]) { $0.merging($1) { a, _ in a } }
@@ -138,13 +149,28 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         return { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(shot, $0.frame) >= 4.5 } ?? false }
     }
 
+    /// This part of the picture, four bytes a pixel: red, green, blue and nothing.
+    private func pixels(_ shot: UIImage, _ part: CGRect) -> [UInt8] {
+        let r = part.applying(.init(scaleX: shot.scale, y: shot.scale)).integral
+        guard let cut = shot.cgImage?.cropping(to: r) else { return [] }
+        var px = [UInt8](repeating: 0, count: cut.width * cut.height * 4)
+        guard let c = CGContext(data: &px, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
+        c.draw(cut, in: CGRect(x: 0, y: 0, width: cut.width, height: cut.height))
+        return px
+    }
+
+    /// How many pixels of the tab bar are the amber of "needs you", and how many the system's red.
+    func badge() -> (amber: Int, red: Int) {
+        let px = pixels(app.screenshot().image, app.tabBars.firstMatch.frame)
+        return stride(from: 0, to: px.count, by: 4).reduce(into: (0, 0)) { n, i in
+            guard px[i] > 220, px[i + 2] < 100 else { return }
+            if (130...175).contains(px[i + 1]) { n.0 += 1 } else if px[i + 1] < 100 { n.1 += 1 }
+        }
+    }
+
     /// The contrast between the commonest colour in this part of the picture and the one furthest from it, as WCAG counts it.
     private func contrast(_ shot: UIImage, _ part: CGRect) -> Double {
-        let r = part.applying(.init(scaleX: shot.scale, y: shot.scale)).integral
-        guard let cut = shot.cgImage?.cropping(to: r) else { return 0 }
-        var px = [UInt8](repeating: 0, count: cut.width * cut.height * 4)
-        guard let c = CGContext(data: &px, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return 0 }
-        c.draw(cut, in: CGRect(x: 0, y: 0, width: cut.width, height: cut.height))
+        let px = pixels(shot, part)
         func linear(_ v: UInt8) -> Double { let s = Double(v) / 255; return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4) }
         let light = stride(from: 0, to: px.count, by: 4).map { 0.2126 * linear(px[$0]) + 0.7152 * linear(px[$0 + 1]) + 0.0722 * linear(px[$0 + 2]) }
         guard let back = Dictionary(grouping: light, by: { ($0 * 500).rounded() }).max(by: { $0.value.count < $1.value.count })?.value.first else { return 0 }

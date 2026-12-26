@@ -79,9 +79,13 @@ struct WordsField: View {
     @FocusState private var typing: Bool
 
     var body: some View {
-        TextField("", text: $words, prompt: Text(prompt).foregroundStyle(Color.muted), axis: .vertical)
-            .type(DS.TypeRole.title, 400).lineLimit(1...6).focused($typing).accessibilityLabel(prompt)
-            .padding(DS.Space.s12).contentShape(.rect).onTapGesture { typing = true }
+        ZStack(alignment: .topLeading) {
+            if words.isEmpty { Text(prompt).foregroundStyle(Color.muted).accessibilityHidden(true) }  // a field's own prompt is cut off at one line
+            TextField("", text: $words, axis: .vertical).lineLimit(1...6).focused($typing).accessibilityLabel(prompt)
+        }
+        .accessibilityElement(children: .contain).accessibilityIdentifier("words")
+        .type(DS.TypeRole.title, 400)
+        .padding(DS.Space.s12).contentShape(.rect).onTapGesture { typing = true }
     }
 }
 

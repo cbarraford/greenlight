@@ -5,8 +5,14 @@ import SwiftUI
     @UIApplicationDelegateAdaptor private var push: Push
 
     init() {  // the count on Loft is of things that need you, so it isn't the system's red
-        UITabBarItem.appearance().badgeColor = UIColor(Color(DS.Palette.statusNeedsSolid))
-        UITabBarItem.appearance().setBadgeTextAttributes([.foregroundColor: UIColor(Color(DS.Palette.statusNeedsOnSolid))], for: .normal)
+        let bar = UITabBarAppearance()  // the floating bar ignores UITabBarItem's own badge colour
+        for item in [bar.stackedLayoutAppearance, bar.inlineLayoutAppearance, bar.compactInlineLayoutAppearance] {
+            for state in [item.normal, item.selected, item.focused] {
+                state.badgeBackgroundColor = UIColor(Color(DS.Palette.statusNeedsSolid))
+                state.badgeTextAttributes = [.foregroundColor: UIColor(Color(DS.Palette.statusNeedsOnSolid))]
+            }
+        }
+        (UITabBar.appearance().standardAppearance, UITabBar.appearance().scrollEdgeAppearance) = (bar, bar)
     }
 
     var body: some Scene {
@@ -85,13 +91,16 @@ struct Root: View {
     private func stack(_ path: Binding<[Screen]>, @ViewBuilder _ home: () -> some View) -> some View {
         NavigationStack(path: path) {
             home().navigationDestination(for: Screen.self) { screen in
-                switch screen {
-                case .answer(let id): Answer(id: id)
-                case .goal(let id): GoalPage(id: id, path: path)
-                case .hosts: Hosts { pairing = PairRequest() }
-                case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }
-                case .terminal(let place): Terminal(place: place)
+                Group {
+                    switch screen {
+                    case .answer(let id): Answer(id: id)
+                    case .goal(let id): GoalPage(id: id, path: path)
+                    case .hosts: Hosts { pairing = PairRequest() }
+                    case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }
+                    case .terminal(let place): Terminal(place: place)
+                    }
                 }
+                .toolbar(.hidden, for: .tabBar)  // its own buttons sit at the bottom, and at big text sizes both don't fit
             }
         }
     }

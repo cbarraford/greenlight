@@ -195,6 +195,12 @@ import XCTest
         try host("stop")
         see(text("Can't reach studio"))
         shot("workspace-down")
+        XCTAssertFalse(app.tabBars.buttons["Center"].exists, "a pushed screen has the bottom to itself")
+        app.navigationBars.buttons.firstMatch.tap()
+        see(app.staticTexts["Workspaces"])
+        XCTAssertFalse(app.tabBars.buttons["Center"].exists)
+        app.navigationBars.buttons.firstMatch.tap()
+        see(app.tabBars.buttons["Center"])
         app.tabBars.buttons["Center"].tap()
         see(text("Can't reach studio"))
         see(hex("receipts"))
@@ -214,7 +220,7 @@ import XCTest
 
     func testTheCenterReadsWell() throws {
         try center()
-        var found: [String] = []
+        var found: [String] = [], line: CGFloat = 0  // the message field at the usual text size
         for (look, args) in Self.looks {
             relaunch(args)
             app.tabBars.buttons["Center"].tap()
@@ -225,6 +231,9 @@ import XCTest
             title("Remember who signed in")
             see(text("Where should sessions be kept?"))
             shot("workspace-" + look)
+            let field = app.descendants(matching: .any)["words"].frame.height
+            if look == "dark" { line = field }
+            if look == "large" { XCTAssertGreaterThan(field, line * 1.7, "one line would be 58 points and two are 94: the prompt wraps rather than being cut off") }
             found += try audit("workspace", look, wide: true, known: readable())
             app.swipeUp()
             shot("workspace-lower-" + look)
