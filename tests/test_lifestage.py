@@ -466,6 +466,22 @@ def test_tree_new_warns_on_basement_launch_failure_and_remote_missing_id(gl_home
     out = dash.tree_new("/w/repo", {"name": "login", "goal": "Fix login", "agent": True})
     assert out["ok"] and "didn't start" in out["warn"] and "session" not in out
 
+    # What the create warned of (a git hook that failed) stays beside what the launch or the setup did
+    def hooked_call(*args):
+        return {**local_call(*args), "warn": "a git hook failed: no lfs"}
+
+    monkeypatch.setattr(dash, "tree", lambda path, every=False: (hooked_call, {"repoId": "r"}))
+    out = dash.tree_new("/w/repo", {"name": "login", "goal": "Fix login", "agent": True})
+    assert out["warn"].startswith("a git hook failed: no lfs. ") and "didn't start" in out["warn"]
+    monkeypatch.setattr(ade_basement, "launch", lambda *args: {"terminal": {"session": "mc-1"}})
+    out = dash.tree_new("/w/repo", {"name": "login", "goal": "Fix login", "agent": True})
+    assert out["warn"] == "a git hook failed: no lfs" and out["session"] == "mc-1"
+    monkeypatch.setattr(dash, "repo_cfg", lambda path: {"setup": "false"})
+    monkeypatch.setattr(dash, "main_of", lambda path: "/w/repo")
+    out = dash.tree_new("/w/repo", {"name": "login", "setup": "false"})
+    assert out["warn"].startswith("a git hook failed: no lfs. Setup failed (")
+    monkeypatch.setattr(dash, "repo_cfg", lambda path: {})
+
     # Remote Orca worktree falls back to ADE launch and warns when worktree ID is missing
     monkeypatch.setattr(dash, "tree", lambda path, every=False: (local_call, {"repoId": "r", "hostId": "ssh:t1"}))
     out = dash.tree_new("/w/repo", {"name": "login", "goal": "Fix login", "agent": True})

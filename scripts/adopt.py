@@ -789,8 +789,7 @@ def create(c):
         flagged = False
         try:
             if untrusted and os.path.isdir(path) and not _ref_sha(path, create_name):  # flag first: a partial create can't leave it bare
-                harness.flag_untrusted_branch(path, create_name)
-                flagged = True
+                flagged = harness.flag_untrusted_branch(path, create_name)
             res = greenlight.orca(*create_args(c, base, name=create_name))
         except Exception:
             if flagged and not restore_sha:

@@ -1085,6 +1085,50 @@ def test_a_pane_command_moves_into_its_folder_in_every_shell(tmp_path, shell):
         assert os.path.realpath(p.stdout.strip()) == os.path.realpath(lands), p.stderr
 
 
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_panes_open_when_the_login_shell_cannot_read_sh(tmp_path):
+    """tmux runs a lone command string through `$SHELL -c`: under xonsh (this stand-in refuses every -c, as it does a POSIX
+    line) a pane, its run and the standby died at once and left greenlight-run files behind."""
+    shell, runs, work = tmp_path / "xonsh", tmp_path / "runs", tmp_path / "it's a folder"
+    runs.mkdir()
+    work.mkdir()
+    shell.write_text('#!/bin/sh\n[ "$1" = -l ] || { echo SyntaxError; exit 1; }\necho "login shell in $PWD"\nexec sleep 60\n')
+    shell.chmod(0o755)
+    sock = f"gl-tb-xonsh-{os.getpid()}"
+    env = {**os.environ, "SHELL": str(shell), "TMPDIR": str(runs), "GREENLIGHT_HOME": str(tmp_path / "gl-home"), "TERM": "xterm-256color"}
+    env.pop("TMUX", None)
+    bridge = term_bridge.TermBridge(socket=sock, in_fd=0, out_fd=1)
+    bridge.env = bridge.pool.env = env
+    tmux = ["tmux", "-L", sock]
+
+    def screen(session: str, want: str) -> str:
+        end, out = time.monotonic() + 15, ""
+        while want not in out and time.monotonic() < end:
+            out = subprocess.run([*tmux, "capture-pane", "-p", "-J", "-t", f"={session}:"], capture_output=True, text=True, timeout=5).stdout
+            time.sleep(0.05)
+        return out
+
+    try:
+        subprocess.run([*tmux, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep", "60"], env=env, check=True, timeout=10)
+        brief = runs / "greenlight-run.x"
+        brief.write_text("echo brief ran")
+        bridge._write_run_file = lambda _run: str(brief)
+        for session, run in (("mc-plain", ""), ("mc-run", "echo brief ran")):
+            argv = bridge._build_launch_argv(session, str(work), run)[0]
+            argv.insert(argv.index("new-session") + 1, "-d")
+            subprocess.run(argv, env=env, check=True, timeout=10)
+            out = screen(session, "login shell in")
+            assert "login shell in" in out and "it's a folder" in out and ("brief ran" in out) == bool(run), out
+        assert list(runs.glob("greenlight-run.*")) == []
+        bridge.pool.warm(str(work))
+        assert bridge.pool.warm_proc is not None and bridge.pool.warm_name
+        bridge.pool.warm_proc.wait(timeout=10)
+        assert "it's a folder" in screen(bridge.pool.warm_name, "login shell in")
+    finally:
+        bridge.pool.cleanup()
+        subprocess.run([*tmux, "kill-server"], capture_output=True, timeout=5)
+
+
 def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
     """A new tab/split (`from`: the active pane's session) starts where that pane's shell has cd'd to; an unknown session,
     a folder that's gone, or none falls back to the workspace's own folder, including the next standby."""
