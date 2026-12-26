@@ -85,14 +85,14 @@ IOS_REMOTE_GATES = frozenset({"test-ios"})
 # Gates that drive the real app on the desktop. test-webkit is headless Playwright: it needs a Mac, not the desktop.
 GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 GATE_CACHE_PRUNE_DAYS = 14
-# " + " joins the shards of one suite: they stand in for its gate only when every one is green.
-CI_CHECK_GATE_MAP: dict[str, tuple[str, ...]] = {
+# Tuple keys list the shards of one suite: they stand in for its gate only when every shard is green.
+CI_CHECK_GATE_MAP: dict[str | tuple[str, ...], tuple[str, ...]] = {
     "python-and-lint": ("lint", "test-py"),
     "js-playwright (chromium)": ("test-js",),
     "js-playwright (webkit)": ("test-webkit",),
     "macos-swift": ("typecheck", "test-swift", "test-ui"),
     "macos-swift (native-ui)": ("test-ui",),
-    "macos-swift (native-ui-core) + macos-swift (native-ui-multi)": ("test-ui",),
+    ("macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"): ("test-ui",),
     "macos-swift (swift)": ("typecheck", "test-swift"),
 }
 
@@ -1402,20 +1402,25 @@ def ci_reusable_gates(green_checks: set[str], cfg: dict[str, Any] | None = None)
     """Map green CI check names to `{gate: check_name}` using default + config `ci_check_map`."""
     if not green_checks:
         return {}
-    mapping: dict[str, tuple[str, ...]] = dict(CI_CHECK_GATE_MAP)
+    mapping: dict[tuple[str, ...], tuple[str, ...]] = {
+        (k,) if isinstance(k, str) else k: v for k, v in CI_CHECK_GATE_MAP.items()
+    }
     extra = (cfg or {}).get("ci_check_map")
     if isinstance(extra, dict):
         for k, v in extra.items():
             if isinstance(k, str) and isinstance(v, (list, tuple)):
-                mapping[k] = tuple(str(g) for g in v if str(g).strip())
+                mapping[(k,)] = tuple(str(g) for g in v if str(g).strip())
     low_checks = {c.lower(): c for c in green_checks}
     reusable: dict[str, str] = {}
-    for check_pat, mapped_gates in mapping.items():
-        matched = [low_checks.get(c.lower(), "") for c in check_pat.split(" + ")]
+    for check_names, mapped_gates in mapping.items():
+        if not check_names:
+            continue
+        matched = [c if c in green_checks else low_checks.get(c.lower(), "") for c in check_names]
         if not all(matched):
             continue
+        label = " + ".join(matched)
         for g in mapped_gates:
-            reusable.setdefault(g, " + ".join(matched))
+            reusable.setdefault(g, label)
     return reusable
 
 

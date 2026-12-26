@@ -63,8 +63,9 @@ def test_native_shards_run_every_make_test_ui_suite():
 def test_green_native_shards_stand_in_for_make_test_ui():
     name = re.search(r"^    name: (.+)$", job("macos-native-ui"), re.M)
     shards = re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)
-    assert name and len(shards) > 1
+    assert name
     checks = {name.group(1).replace("${{ matrix.name }}", s) for s in shards}
+    assert len(checks) == len(shards) > 1
     assert "test-ui" in tryout.ci_reusable_gates(checks)
     for missing in checks:  # one shard ran only part of the suite
         assert "test-ui" not in tryout.ci_reusable_gates(checks - {missing})
