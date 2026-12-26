@@ -214,6 +214,9 @@ def _dispatch_diag(entry, row):
 
 
 def log(entry, row=None):
+    """One log.jsonl line. With its scan row it names the repo too: two repos can each have a workspace of one name."""
+    if row and row.get("project"):
+        entry = {"repo": row["project"]} | entry
     _orch_ctx.append_log_jsonl(_log_file(), entry)
     raw_step = entry.get("step")
     if raw_step is None or raw_step in KNOWN_STEPS:
@@ -1622,7 +1625,7 @@ def _act_rereview(r, name, a, peers=()):
                                      step=r["next"].get("step", ""), sha=sha, target=target, detail=detail, ok=True)
             ws_state.save(c)
         _resolve_rereview_ping(key, f"re-review passed at {sha[:8]}")
-        log({"ws": name, "mr": ref, "did": "re-reviewed diff", "ok": True})
+        log({"ws": name, "mr": ref, "did": "re-reviewed diff", "ok": True}, row=r)
         return [f"re-reviewed {name} at {sha[:8]}: ok"]
     summary = audit.summary(verdict) if not verdict.get("unverified") else "audit unverified (local fallback)"
     if verdict.get("inconclusive"):
@@ -3223,7 +3226,7 @@ def _act_goal(r, name, a, ref, snapshot):
             ws_state.observe(r, contract(r))  # its first dispatch gets the generated goal without erasing a verdict
         finally:
             r.pop("_goal_backfill", None)
-        log({"ws": name, "mr": ref, "did": "backfilled goal", "old_comment": old_comment})
+        log({"ws": name, "mr": ref, "did": "backfilled goal", "old_comment": old_comment}, row=r)
         greenlight.note(name, f"{ref} goal backfilled in Greenlight → {a['goal']} (orchestrator)")
         return [f"backfilled {name}: {a['goal'][:80]}"]
     except Exception as e:  # noqa: BLE001
@@ -4135,7 +4138,7 @@ def _act_ci_retry(r, name, a):
         fullsend.wake(r, time.time() + 60)
     ok = all(s == "accepted" for s in outcomes.values())
     log({"ws": name, "mr": ref_of(r), "did": "ci-retry", "step": "ci_green", "jobs": [jobs[jid]["name"] for jid in outcomes],
-         "sigs": [jobs[jid].get("sig") for jid in outcomes], "why": a["why"], "sha": a["sha"], "ok": ok})
+         "sigs": [jobs[jid].get("sig") for jid in outcomes], "why": a["why"], "sha": a["sha"], "ok": ok}, row=r)
     with contextlib.suppress(Exception):
         summary = (f"auto-retried {', '.join(jobs[jid]['name'] for jid in outcomes)} ({a['why']})" if ok else
                    "CI retry " + ", ".join(f"{jobs[jid]['name']} {status}" for jid, status in outcomes.items()))
