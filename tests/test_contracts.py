@@ -437,13 +437,13 @@ def test_shared_web_blocks_and_gl_layering_invariants():
 def test_eval_js_check_looks_past_a_commented_out_call(tmp_path):
     src = tmp_path / "app/Sources/Probe.swift"
     src.parent.mkdir(parents=True)
-    src.write_text('// web.evaluateJavaScript("old()")\nweb.evaluateJavaScript("go(\\(name))")\n')
+    src.write_text('// web.evaluateJavaScript("old(\\(name))")\nweb.evaluateJavaScript("go(\\(name))")\n')
     assert check_safety.check_swift_eval_js(tmp_path) == [
         "app/Sources/Probe.swift:2: raw interpolation in evaluateJavaScript (use callJS/callJSRawJSON)"]
 
 
 def test_swift_raw_strings_end_at_their_own_quote():
-    nested = r'"\(f(#"x"y)"#))"'  # a raw string inside an interpolation, holding a quote and a paren
+    nested = r'"\(#"x"y)"#)"'  # a raw string inside an interpolation, holding a quote and a paren
     backslash = r'#"a\"#'  # a raw string's backslash doesn't escape its closing quote
     for literal in (nested, backslash):
         assert check_safety._skip_swift_string(literal + ' + "tail"', 0) == len(literal), literal
