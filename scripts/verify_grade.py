@@ -98,6 +98,8 @@ PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's
 _MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*(?:[:)\]]|[-–—]\s)", re.I)  # a tag, not "low-level …"
 _NO_DEFECT_RE = re.compile(r"\W*(?:none|n/?a|no defects?(?: found)?)\W*\Z", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
+# Text an agent acts on, so a change to it is a change in behaviour: instruction files, prompts, skills, lifecycles, and hidden folders (CI).
+_AGENT_TEXT_RE = re.compile(r"(?:.*/)?(?:\.[^/]+/.*|(?:lifecycles|prompts|skills)/.*|\.?(?:agents|claude|gemini|skill)(?:\.[^/]+)?\.md)", re.I)
 # Tests the tier's own gates run: not the app-launching UI suites, which test-py leaves out, nor a nested Swift file, never compiled.
 _TEST_FILE_RE = re.compile(r"tests/(?:conftest\.py|test_(?!uitest(?!_unit\.py$))[^/]+\.(?:py|cjs))|app/Tests/[^/]+\.swift")
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -274,12 +276,12 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
 
 
 def is_pure_docs_diff(files: list[str]) -> bool:
-    """True when a non-empty diff touches only pure documentation files (.md/.txt/.rst outside app/brand/prompts/lifecycles/.github)."""
+    """True when a non-empty diff touches only pure documentation files: .md/.txt/.rst outside app/brand/scripts/tests, never agent instructions."""
     cleaned = [_norm_rel_path(f) for f in (files or ()) if isinstance(f, str) and f.strip()]
     if not cleaned:
         return False
     for p in cleaned:
-        if p.startswith((".github/", ".githooks/", "app/", "brand/", "prompts/", "lifecycles/", "scripts/", "tests/")):
+        if p.startswith(("app/", "brand/", "scripts/", "tests/")) or _AGENT_TEXT_RE.fullmatch(p):
             return False
         if Path(p).suffix.lower() not in PURE_DOCS_EXTS:
             return False
@@ -307,6 +309,20 @@ def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str
         if p.returncode == 0:
             out.update(line.strip() for line in p.stdout.splitlines() if line.strip())
     return sorted(out)
+
+
+def deletes_files(cwd: str | Path, base: str) -> bool:
+    """Whether the branch's commits, or those plus uncommitted changes, delete, move or retype a file of `base`. Git's word, not the disk's: a leftover
+    copy or a case-only rename on a Mac still looks present there. True when git can't say."""
+    argv = ["git", "-C", str(cwd), "diff", "--merge-base", "--name-only", "--no-renames", "--diff-filter=DT", base]
+    for head in (["HEAD"], []):
+        try:
+            p = subprocess.run([*argv, *head, "--"], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if p.returncode != 0 or p.stdout.strip():
+            return True
+    return False
 
 
 def parse_score_arg(item: str) -> tuple[str, dict[str, Any]]:
@@ -543,9 +559,7 @@ def grade_bundle(
     is_docs_bundle = bundle["pure_docs"] is True if isinstance(bundle.get("pure_docs"), bool) else (
         not truncated_diff and is_pure_docs_diff(diff_files)
     )
-    is_tests_bundle = bundle["tests_only"] is True if isinstance(bundle.get("tests_only"), bool) else (
-        not truncated_diff and is_tests_only_diff(diff_files)
-    )
+    is_tests_bundle = bundle.get("tests_only") is True  # make_plan's word only: names alone can't show a deleted test
     clean = (
         not scores
         and not (bundle.get("scenarios") or bundle.get("required_scenarios"))

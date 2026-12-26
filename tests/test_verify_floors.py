@@ -123,6 +123,56 @@ def test_a_tests_only_diff_with_a_gate_the_repo_lacks_gets_a_verifier(gl_home, t
     assert (out["recorded"]["verdict"], out["grade_report"]["docs_fasttrack"]) == ("pass", "tests"), out["recorded"]
 
 
+def test_a_diff_that_deletes_or_moves_a_test_gets_a_verifier(tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    commit("tests/test_a.py", "a suite")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def tests_only():
+        return tryout.make_plan(wt, "origin/main")["tests_only"]
+
+    commit("tests/test_b.py", "another suite")
+    commit("tests/test_c.py", "and a third")
+    git("rm", "-q", "tests/test_c.py")
+    git("commit", "-qm", "changed our mind")  # added and removed on the branch: nothing is lost
+    assert tests_only() is True
+    git("rm", "-q", "tests/test_a.py")
+    assert tests_only() is False  # not committed yet
+    git("commit", "-qm", "one suite gone")
+    assert tests_only() is False
+    git("reset", "-q", "--hard", "HEAD~1")
+    assert tests_only() is True
+    for new in ("tests/test_moved.py", "tests/test_A.py"):  # a Mac's disk still finds test_a.py after the second
+        git("mv", "tests/test_a.py", new)
+        git("commit", "-qm", "moved")
+        assert tests_only() is False, new
+        git("reset", "-q", "--hard", "HEAD~1")
+    (wt / "tests/test_a.py").unlink()
+    (wt / "tests/test_a.py").symlink_to("test_b.py")
+    assert tests_only() is False
+    git("reset", "-q", "--hard")
+    git("rm", "-q", "--cached", "tests/test_a.py")
+    git("commit", "-qm", "gone, but still on disk")
+    assert (wt / "tests/test_a.py").is_file() and tests_only() is False
+    git("add", "tests/test_a.py")  # put back, but not committed
+    assert tests_only() is False
+    git("reset", "-q", "--hard", "HEAD~1")
+    assert tests_only() is True
+    assert vg.deletes_files(wt, "refs/remotes/origin/no-such-branch") is True  # unavailable ref fails closed
+    assert vg.deletes_files(tmp_path / "missing-dir", "origin/main") is True  # unreadable checkout fails closed
+    real_run = vg.subprocess.run
+
+    def timeout_on_delete_check(argv, *a, **kw):
+        if "--diff-filter=DT" in argv:
+            raise subprocess.TimeoutExpired(argv, 30)
+        return real_run(argv, *a, **kw)
+
+    with mock.patch.object(vg.subprocess, "run", side_effect=timeout_on_delete_check):
+        assert tests_only() is False  # git timeout fails closed instead of crashing make_plan
+    with mock.patch.object(vg.subprocess, "run", side_effect=OSError("no git")):
+        assert vg.deletes_files(wt, "origin/main") is True
+
+
 def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
     for files, want in ((["tests/test_a.py"], True), (["tests/conftest.py", "tests/test_a.cjs", "app/Tests/A.swift", "README.md"], True),
                         (["README.md"], False), ([], False), (["tests/test_a.py", "scripts/a.py"], False),
@@ -140,7 +190,7 @@ def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
     assert (got["verdict"], got["provider"], got["docs_fasttrack"]) == ("pass", "tests-fasttrack", "tests")
     many = [f"tests/test_{i}.py" for i in range(60)]
     for worse in ({"gates": bundle()["gates"][:-1]}, {"unproven": ["x"]}, {"defects": ["major: x"]}, {"scenarios": [{"name": "s", "ok": True}]},
-                  {"tests_only": False}, {"tests_only": None, "diff_files": many, "file_count": 61}):
+                  {"tests_only": False}, {"tests_only": None}, {"tests_only": None, "diff_files": many, "file_count": 61}):
         assert vg.grade_bundle(bundle(**worse), decide_mod=mock.Mock(batch=lambda *a, **k: []))["verdict"] != "pass", worse
     gf = gl_home / "grade.json"  # nor can a grade file claim it
     gf.write_text(json.dumps({"tier": "python", "gates": bundle()["gates"], "docs_fasttrack": "tests", "tests_only": True}))
