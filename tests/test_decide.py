@@ -939,6 +939,7 @@ def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monk
     monkeypatch.setitem(harness.CONFIG, "agents", ["claude", "agy", "codex"])
     monkeypatch.setattr(harness, "installed", lambda _: True)
     monkeypatch.setattr(harness, "binary", lambda h: h)
+    monkeypatch.setattr(harness, "_takes_flag", lambda *a, **kw: False)
     calls = []
 
     def cli(cmd, *, input, **kw):  # noqa: A002 - subprocess.run's named stdin argument
@@ -1479,7 +1480,9 @@ def test_haiku_cli_falls_back_when_claude_never_ran(decide_env, tmp_path, monkey
     decide_env.configure(provider="haiku", haiku_model="claude-haiku-5-5")
     codex = tmp_path / "codex"
     codex_runs = tmp_path / "codex.runs"
-    codex.write_text(f"#!/usr/bin/env python3\nimport json, pathlib, sys\nsys.stdin.read()\n"
+    codex.write_text(f"#!/usr/bin/env python3\nimport json, pathlib, sys\n"
+                     "if '--help' in sys.argv: sys.exit()  # the one probe for its flags isn't a run\n"
+                     "sys.stdin.read()\n"
                      f"with pathlib.Path({str(codex_runs)!r}).open('a') as f: f.write('1')\n"
                      "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '{\"q0\":{\"p_yes\":0.9}}'}}))\n"
                      "print(json.dumps({'type': 'turn.completed'}))\n")

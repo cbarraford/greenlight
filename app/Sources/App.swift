@@ -2271,7 +2271,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 defer { if made { try? FileManager.default.removeItem(at: scratch) } }
                 p.currentDirectoryURL = made ? scratch : FileManager.default.temporaryDirectory  // never a "missing CLI" for a failed mkdir
                 var env = ProcessInfo.processInfo.environment
-                env["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+                env["PATH"] = helperCallPath(bin: inv.bin, inherited: env["PATH"])
                 p.environment = env
                 p.standardInput = inPipe; p.standardOutput = out; p.standardError = err
                 final class DataBuf { var d = Data() }

@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 # A new push to a PR (or `gh pr update-branch`) cancels that PR's older run so it frees runner capacity.
-# Pushes to main group by SHA. Only pending native UI jobs coalesce across pushes.
+# Pushes to main group by SHA. Only pending hosted Mac jobs coalesce across pushes: at most five run at once.
 concurrency:
   group: tests-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -19,11 +19,15 @@ concurrency:
 # read a fork PR's .github/ diff before approving its run.
 jobs:
   changes:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       app: ${{ steps.filter.outputs.app }}
       native: ${{ steps.filter.outputs.native }}
+      page: ${{ steps.filter.outputs.page }}
       perf: ${{ steps.filter.outputs.perf }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -31,31 +35,66 @@ jobs:
           fetch-depth: 0
       - id: filter
         env:
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            range="HEAD^1..HEAD"
-          elif [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            range="$BEFORE..$GITHUB_SHA"
-          else
-            range="HEAD~1..HEAD"
-          fi
           # A failed diff runs the checks too. Include both paths of a rename.
           changed() {
-            if git diff --quiet --no-renames "$range" -- "$@"; then echo false; else echo true; fi
+            if git diff --quiet --no-renames HEAD^1..HEAD -- "$@"; then echo false; else echo true; fi
           }
           set -f  # Pass wildcards to Git so they match deleted files too.
-          shared=(.github/workflows/tests.yml tests/answer_probe.js tests/test_uitest{,_l1,_palette,_relaunch}.py)
-          echo "app=$(changed app/ scripts/ tests/ssh_loopback.py "${shared[@]}")" >> "$GITHUB_OUTPUT"
-          # Reserve the Mac for app runtime, UI fixtures and app-facing scripts.
-          # Hosted Swift checks still cover all scripts. Nightly runs the full UI suite.
-          native=$(changed "${shared[@]}" app/{Sources,web,vendor}/ app/*.html app/{diff.js,kokoro.py} \
-            scripts/_gl/ scripts/{ade*,attach,auto,autonomy,chat*,cleanup,dash*,decide,decisions,diag,dwim,fullsend,greenlight}.py \
-            scripts/{harness*,pane,pane_log,peers,run_py_tests,term_bridge,tmux_server,tryout,uitest,usage,ws_state}.py)
-          echo "native=$native" >> "$GITHUB_OUTPUT"
+          # The Mac jobs and the page tests run on a PR only when it changes the app, those tests or what runs them.
+          # A script the app calls can still break it: main runs every job and shows that right after the merge.
+          # web_terminal.py is listed because its only browser test is one of the page tests.
+          app_paths=(.github/workflows/tests.yml .github/actions/setup-playwright/ app/ tests/*.cjs tests/*.js
+            tests/ssh_loopback.py tests/test_uitest*.py
+            scripts/{uitest,run_py_tests,run_js_tests,js_coverage,swift_coverage,web_terminal}.py)
           # A board refresh runs code from about 40 modules, so any script counts as a hot path.
-          perf=$(changed .github/workflows/tests.yml scripts/ app/*.html app/vendor/ \
+          perf_paths=(.github/workflows/tests.yml scripts/ app/*.html app/vendor/
             tests/{bench_dashboard.py,bench_panes.py,perf_memory.cjs,js_harness.cjs,perf_baseline.json})
+          app=true native=true page=true perf=true
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            app=$(changed "${app_paths[@]}")
+            native=$app page=$app
+            perf=$(changed "${perf_paths[@]}")
+          fi
+          # An older main push whose `changes` job ran late must not replace a newer push's waiting Mac jobs. It skips its
+          # Swift job, or both its native UI jobs, only once it sees that newer push runs have scheduled the same ones.
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ]; then
+            superseded=$(python3 - <<'PY' || true
+          import json, os, urllib.error, urllib.parse, urllib.request
+          api = os.environ["GITHUB_API_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          branch = os.environ["GITHUB_REF_NAME"]
+          run_num = int(os.environ["GITHUB_RUN_NUMBER"])
+          headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {os.environ['GH_TOKEN']}", "X-GitHub-Api-Version": "2022-11-28"}
+          def get_json(path):
+              with urllib.request.urlopen(urllib.request.Request(f"{api}{path}", headers=headers), timeout=15) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+          swift = {"macos-swift (swift)"}
+          native = {"macos-swift (native-ui-floors)", "macos-swift (native-ui-settings)", "macos-swift (native-ui-multi)"}
+          q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
+          runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}").get("workflow_runs", [])
+          newer = sorted((r for r in runs if int(r.get("run_number") or 0) > run_num), key=lambda r: int(r["run_number"]))
+          covered = set()
+          for r in newer:
+              try:
+                  rjobs = get_json(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100").get("jobs", [])
+              except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                  continue
+              if not any(j.get("name") == "changes" and j.get("conclusion") == "success" for j in rjobs):
+                  continue
+              covered |= {j.get("name") for j in rjobs if j.get("conclusion") in (None, "success", "failure", "timed_out")}
+              if swift | native <= covered:
+                  break
+          print(*(str(not jobs <= covered).lower() for jobs in (swift, native)))
+          PY
+            )
+            read -r app native <<< "${superseded:-true true}"
+            echo "::notice::Mac jobs this push still needs to run: swift=$app native-ui=$native"
+          fi
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "native=$native" >> "$GITHUB_OUTPUT"
+          echo "page=$page" >> "$GITHUB_OUTPUT"
           echo "perf=$perf" >> "$GITHUB_OUTPUT"
 
   python-and-lint:
@@ -76,8 +115,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
+      # Coverage costs far less on 3.14 (sys.monitoring sees branches there). nightly.yml runs the same suites on the
+      # Linux hosts' own 3.12, the oldest Python Greenlight supports.
       - uses: ./.github/actions/setup-py-ci
         with:
+          python: "3.14"
           with-worktrunk: "true"
       - name: ruff lint & security
         run: ruff check scripts/ tests/ app/kokoro.py
@@ -101,12 +143,18 @@ jobs:
       - name: fuzz smoke (lock contention, concurrent state writes, parsers)
         run: python3 scripts/fuzz_backend.py --smoke
       - name: Python test suites (scripts + pytest + coverage >= 85%, per-file >= 80%)
+        env:
+          # Our Linux hosts have 64 cores for 4 runners. Empty (a fork PR's small hosted runner) keeps the default.
+          GREENLIGHT_TEST_JOBS: ${{ runner.environment == 'self-hosted' && '8' || '' }}
+          COVERAGE_CORE: sysmon
         run: python3 scripts/run_py_tests.py --coverage "$RUNNER_TEMP/coverage.xml" --fail-under 85 --min-file 80
       - name: diff coverage gate (PRs)
         if: github.event_name == 'pull_request'
         run: diff-cover "$RUNNER_TEMP/coverage.xml" --compare-branch="origin/$GITHUB_BASE_REF" --fail-under=80
 
   js-playwright:
+    needs: changes
+    if: needs.changes.outputs.page == 'true'
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
@@ -153,6 +201,10 @@ jobs:
     if: needs.changes.outputs.app == 'true'
     runs-on: xcode-27
     timeout-minutes: 13
+    # As in macos-native-ui: a newer main push replaces the pending job, never a running one.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.run_attempt == 1 && 'tests-main-swift' || format('tests-swift-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     steps:
       - &mac-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -216,8 +268,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: core
-            suites: tests/test_uitest.py
+          - name: floors
+            suites: tests/test_uitest.py:floors
+          - name: settings
+            suites: tests/test_uitest.py:settings
           - name: multi
             suites: tests/test_uitest_l1.py tests/test_uitest_palette.py tests/test_uitest_relaunch.py
     # Replace only the pending first-attempt main job per shard. Reruns of older commits use their own groups.
@@ -252,7 +306,7 @@ jobs:
           set -euo pipefail
           for suite in $SUITES; do
             echo "::group::$suite"
-            UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u "$suite"
+            UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u ${suite/:/ }  # file:part
             echo "::endgroup::"
           done
       - name: Upload failure diagnostics
@@ -269,6 +323,9 @@ jobs:
   ci-gate:
     needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui]
     if: always() && !cancelled()
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
@@ -277,14 +334,16 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           APP: ${{ needs.changes.outputs.app }}
           NATIVE: ${{ needs.changes.outputs.native }}
+          PAGE: ${{ needs.changes.outputs.page }}
           PY: ${{ needs.python-and-lint.result }}
           JS: ${{ needs.js-playwright.result }}
           PERF: ${{ needs.changes.outputs.perf }}
           PERF_GATE: ${{ needs.perf-gate.result }}
           SWIFT: ${{ needs.macos-swift.result }}
           NATIVE_UI: ${{ needs.macos-native-ui.result }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "changes:         $CHANGES (app=$APP native=$NATIVE perf=$PERF)"
+          echo "changes:         $CHANGES (app=$APP native=$NATIVE page=$PAGE perf=$PERF)"
           echo "python-and-lint: $PY"
           echo "js-playwright:   $JS"
           echo "perf-gate:       $PERF_GATE"
@@ -292,19 +351,71 @@ jobs:
           echo "macos-native-ui: $NATIVE_UI"
           [ "$CHANGES" = "success" ] || exit 1
           [ "$PY" = "success" ] || exit 1
-          [ "$JS" = "success" ] || exit 1
+          case "$PAGE:$JS" in true:success | false:skipped) ;; *) exit 1 ;; esac
           case "$PERF:$PERF_GATE" in true:success | false:skipped) ;; *) exit 1 ;; esac
-          if [ "$APP" = "true" ]; then
-            [ "$SWIFT" = "success" ] || exit 1
-          elif [ "$APP:$SWIFT" != "false:skipped" ]; then
-            exit 1
-          fi
-          if [ "$NATIVE" = "true" ]; then
-            case "$GITHUB_EVENT_NAME:$GITHUB_RUN_ATTEMPT:$NATIVE_UI" in
-              *:success) ;;
-              push:1:cancelled) echo "::notice::A newer main push superseded the pending native UI job" ;;
-              *) exit 1 ;;
-            esac
-          elif [ "$NATIVE:$NATIVE_UI" != "false:skipped" ]; then
-            exit 1
-          fi
+          check_mac() {
+            local result="$1" label="$2" job_prefix="$3" needed="$4"
+            if [ "$needed" = "true" ]; then
+              case "$GITHUB_EVENT_NAME:$GITHUB_RUN_ATTEMPT:$result" in
+                *:success) ;;
+                push:1:cancelled)
+                  python3 - "$job_prefix" "$label" <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+          prefix, label = sys.argv[1], sys.argv[2]
+          api = os.environ.get("GITHUB_API_URL", "").rstrip("/")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          run_id = os.environ.get("GITHUB_RUN_ID", "")
+          run_num = int(os.environ.get("GITHUB_RUN_NUMBER") or 0)
+          branch = os.environ.get("GITHUB_REF_NAME", "")
+          token = os.environ.get("GH_TOKEN", "")
+          if not (api and repo and run_id and run_num > 0 and branch and token):
+              sys.exit(f"::error::Cannot verify whether a newer push superseded {label}: missing GitHub API context")
+
+          headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"}
+
+          def get_json(path):
+              req = urllib.request.Request(f"{api}{path}", headers=headers)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def matches(name):
+              return name.startswith(prefix) if prefix.endswith("-") else name == prefix
+
+          try:
+              cur_jobs = [j for j in get_json(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", []) if matches(j.get("name", ""))]
+              cancelled = [j for j in cur_jobs if j.get("conclusion") == "cancelled"]
+              if not cancelled or any(j.get("conclusion") not in ("success", "cancelled") for j in cur_jobs):
+                  sys.exit(f"::error::{label} job did not end in a clean pending cancellation")
+              if any(j.get("steps") for j in cancelled):
+                  sys.exit(f"::error::{label} job started before cancellation (timeout or manual cancel, not pending supersession)")
+              needed = {j["name"] for j in cancelled}
+              q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
+              runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}").get("workflow_runs", [])
+              newer = sorted((r for r in runs if int(r.get("run_number") or 0) > run_num), key=lambda r: int(r["run_number"]))
+              covered = {}
+              for r in newer:
+                  rjobs = get_json(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100").get("jobs", [])
+                  for j in rjobs:
+                      jname = j.get("name", "")
+                      if jname in needed and j.get("conclusion") in (None, "success", "failure", "timed_out"):
+                          covered[jname] = r["run_number"]
+                  if len(covered) == len(needed):
+                      break
+              missing = sorted(needed - set(covered))
+              if missing:
+                  sys.exit(f"::error::No newer {branch} push run superseded cancelled {label} job(s): {', '.join(missing)}")
+              nums = ", ".join(f"#{v}" for v in sorted(set(covered.values())))
+              print(f"::notice::Newer {branch} push run(s) {nums} superseded the pending {label} job")
+          except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+              sys.exit(f"::error::GitHub API check failed while verifying superseded {label} job: {exc}")
+          PY
+                  ;;
+                *) exit 1 ;;
+              esac
+            elif [ "$needed:$result" != "false:skipped" ]; then
+              exit 1
+            fi
+          }
+          check_mac "$SWIFT" "Swift" "macos-swift (swift)" "$APP"
+          check_mac "$NATIVE_UI" "native UI" "macos-swift (native-ui-" "$NATIVE"

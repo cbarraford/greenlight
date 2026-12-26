@@ -851,6 +851,8 @@ def test_full_send_merge_guard_sees_a_held_custom_doc_or_knobs(repo):
     os.unlink(repo / ".greenlight/flow.md")
     write(repo, repo_config.FILE, {"lifecycle": {"human_approval": True}})
     assert not may()  # so are its knobs
+    write(repo, repo_config.FILE, {"lifecycle": {"human_approval": False}})
+    assert not may()  # and a knob turned off, the change that matters most
     trust.allow(str(repo))
     assert may()
 

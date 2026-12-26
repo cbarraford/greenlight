@@ -3348,8 +3348,43 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         app.desktopAnswer("Restyle", chain: [agy, codex]) { noNode = $0 }
         check("desktop helpers move on from a CLI whose interpreter is missing", spin(until: { noNode != nil })
               && noNode?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette")
-        // Claude Code 1.0.100, still in ~/.claude/local: it refuses --safe-mode, and on a newer Node it dies with a stack trace
         let claude = ModelFallback(harness: "claude", model: "claude-haiku-5-5", effort: "low")
+        // an npm CLI under nvm: the interpreter its first line names is in its own folder, and must beat any earlier one on PATH
+        let node = "gl-node-\(UUID().uuidString)"
+        try install(node, "echo beside")
+        ud.removeObject(forKey: node + "Bin")
+        let script = dir.appendingPathComponent("claude")
+        try Data("#!/usr/bin/env \(node)\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        ud.set(script.path, forKey: "claudeBin")
+        var beside: String?
+        app.desktopAnswer("Restyle", chain: [claude]) { beside = $0 }
+        check("desktop helpers find the interpreter beside the CLI", spin(until: { beside != nil })
+              && beside?.trimmingCharacters(in: .whitespacesAndNewlines) == "beside")
+        let shadowDir = dir.appendingPathComponent("shadow")
+        try FileManager.default.createDirectory(at: shadowDir, withIntermediateDirectories: false)
+        let shadowNode = shadowDir.appendingPathComponent(node)
+        try "#!/bin/bash\necho wrong >&2; exit 1\n".write(to: shadowNode, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shadowNode.path)
+        let shadowed: String? = {
+            let oldPath = ProcessInfo.processInfo.environment["PATH"]
+            defer { if let oldPath { setenv("PATH", oldPath, 1) } else { unsetenv("PATH") } }
+            setenv("PATH", shadowDir.path + ":" + (oldPath ?? "/usr/bin:/bin"), 1)
+            var out: String?
+            app.desktopAnswer("Restyle", chain: [claude]) { out = $0 }
+            return spin(until: { out != nil }) ? out?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        }()
+        check("desktop helpers prefer the interpreter beside the CLI over an earlier one on PATH", shadowed == "beside")
+        let nvmPath = helperCallPath(bin: "/h/.nvm/versions/node/v22.4.0/bin/claude", home: "/h", inherited: "/usr/bin:/bin")
+        let barePath = helperCallPath(bin: "claude", home: "/h", inherited: "/usr/bin:/bin")
+        let relPath = helperCallPath(bin: "./claude", home: "/h", inherited: "")
+        let colonPath = helperCallPath(bin: "/h/tools:/tmp/claude", home: "/h", inherited: "/usr/bin:/bin")
+        check("helperCallPath puts a clean absolute CLI folder before Homebrew/local and omits empty, relative, or colon folders",
+              nvmPath == "/h/.nvm/versions/node/v22.4.0/bin:/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+              && barePath == "/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+              && relPath == "/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+              && colonPath == "/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        // Claude Code 1.0.100, still in ~/.claude/local: it refuses --safe-mode, and on a newer Node it dies with a stack trace
         func restyle(_ body: String) throws -> String? {
             try install("claude", body)
             var got: String?
