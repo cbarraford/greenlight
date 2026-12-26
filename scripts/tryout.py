@@ -57,8 +57,8 @@ DEFAULT_MIN_FREE_GB = 5.0
 DEFAULT_GC_HOURS = 24.0
 DEFAULT_SLOT_WAIT_SECS = 600
 GUI_WAIT_SECS = 30 * 60  # The single desktop serves CI first, then local suites in arrival order.
-# Hang guards for the nightly job's suites. The core one takes ~450 s on a quiet mini.
-CI_UI_SECS = {"": 900, "_l1": 300, "_palette": 300, "_relaunch": 300}
+# Hang guards for nightly coverage UI suites (measured: core 759 s passing, >900 s / ~1080 s projected; _l1 227 s).
+CI_UI_SECS = {"": 1500, "_l1": 600, "_palette": 300, "_relaunch": 300}
 SYNC_EXCLUDES = (
     ".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage",
     "*.xcresult", ".DS_Store", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
