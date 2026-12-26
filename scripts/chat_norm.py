@@ -267,6 +267,8 @@ class Norm:
         self.agy_finished: set[int] = set()
         self.agy_ambiguous = False
         self.error: Any = None
+        self.saw_stdout = False  # anything on stdout in any run of this attempt: it may have done work
+        self.never_ran_rc: int | None = None
         self.resumed = ""  # the session this run was asked to resume
         self.notice = ""  # agy's last error event: it may go on after one, so only a run that ends with no reply and no work done failed by it
 

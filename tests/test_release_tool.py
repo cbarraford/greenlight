@@ -205,14 +205,31 @@ def test_notes_list_a_stable_tags_commits_or_a_main_builds_commit(repo):
     sh(repo, "commit", "-q", "--allow-empty", "-m", "Fix the thing (#7)")
     sh(repo, "commit", "-q", "--allow-empty", "-m", "Add the other (#8)")
     sh(repo, "tag", "v0.2.0")
-    assert release.notes("stable", "v0.2.0", root=repo) == "Changes since v0.1.0:\n\n- Add the other (#8)\n- Fix the thing (#7)\n"
-    assert release.notes("stable", "v0.1.0", root=repo) == "The first stable release.\n\n- first (#1)\n"  # not "since v0.2.0"
+    assert release.notes("stable", "v0.2.0", root=repo) == release.SAFE + "Changes since v0.1.0:\n\n- Add the other (#8)\n- Fix the thing (#7)\n"
+    assert release.notes("stable", "v0.1.0", root=repo) == release.SAFE + "The first stable release.\n\n- first (#1)\n"  # not "since v0.2.0"
     sh(repo, "commit", "-q", "--allow-empty", "-m", "After the tag (#9)")
     assert "After the tag" not in release.notes("stable", "v0.2.0", root=repo)  # the tag's commits, not HEAD's
     with pytest.raises(release.ReleaseError):
         release.notes("stable", "main", root=repo)
     commit = sh(repo, "rev-parse", "HEAD")
-    assert release.notes("main", repo="o/r", root=repo) == f"A build of main at {commit[:7]}: After the tag (#9)\n\nCommit: https://github.com/o/r/commit/{commit}\n"
+    assert release.notes("main", repo="o/r", root=repo) == release.SAFE + f"A build of main at {commit[:7]}: After the tag (#9)\n\nCommit: https://github.com/o/r/commit/{commit}\n"
+
+
+def test_stable_notes_say_when_they_list_only_the_latest_commits(repo, monkeypatch):
+    monkeypatch.setattr(release, "NOTES_MAX", 2)
+    sh(repo, "commit", "-q", "--allow-empty", "-m", "second (#2)")
+    sh(repo, "tag", "v0.1.0")  # exactly the limit: nothing left out
+    assert release.notes("stable", "v0.1.0", root=repo) == release.SAFE + "The first stable release.\n\n- second (#2)\n- first (#1)\n"
+    sh(repo, "commit", "-q", "--allow-empty", "-m", "third (#3)")
+    sh(repo, "tag", "v0.2.0")
+    assert release.notes("stable", "v0.2.0", root=repo) == release.SAFE + "Changes since v0.1.0:\n\n- third (#3)\n"
+    for n in (4, 5):
+        sh(repo, "commit", "-q", "--allow-empty", "-m", f"more (#{n})")
+    sh(repo, "tag", "v0.3.0")
+    monkeypatch.setattr(release, "NOTES_MAX", 1)
+    assert release.notes("stable", "v0.3.0", root=repo) == release.SAFE + "Changes since v0.2.0, the latest 1 of 2 commits:\n\n- more (#5)\n"
+    sh(repo, "tag", "-d", "v0.1.0", "v0.2.0")
+    assert release.notes("stable", "v0.3.0", root=repo) == release.SAFE + "The first stable release. These are the latest 1 of 5 commits:\n\n- more (#5)\n"
 
 
 @pytest.fixture()
@@ -221,11 +238,12 @@ def signed(tmp_path, monkeypatch):
     monkeypatch.setenv(release.KEY_ENV, sk.hex())
     app, tgz = tmp_path / "Greenlight-1.0.0.zip", tmp_path / "greenlight-backend-1.0.0.tar.gz"
     app.write_bytes(b"app bytes")
+    (tmp_path / "notes.md").write_text(release.SAFE + "Changes since v0.9.0:\n\n- " + release.SAFE)
     tgz.write_bytes(b"backend bytes")
     out = tmp_path / "channel-stable.json"
     args = ["feed", "--channel", "stable", "--version", "1.0.0", "--build", "7", "--commit", "c0ffee", "--app", str(app),
             "--backend", str(tgz), "--base-url", "https://github.com/o/r/releases/download/v1.0.0/", "--signing", "developer_id",
-            "--notarized", "--out", str(out)]
+            "--notarized", "--notes", str(tmp_path / "notes.md"), "--out", str(out)]
     assert release.main(args) == 0
     return {"pub": ed25519.public_key(sk), "out": out, "app": app, "tgz": tgz, "args": args}
 
@@ -236,6 +254,7 @@ def test_feed_signs_its_exact_bytes_and_lists_each_file(signed):
     assert f["key"] == release.key_id(signed["pub"])
     assert (body["channel"], body["version"], body["build"], body["signing"], body["notarized"]) == ("stable", "1.0.0", 7, "developer_id", True)
     assert (body["schema"], body["compat"], body["protocol"]) == (update.SCHEMA, list(update.COMPAT), update.PROTOCOL)
+    assert body["notes"] == "Changes since v0.9.0:\n\n- " + release.SAFE  # only the opening line goes: the app's update window says it itself
     assert body["app"] == {"url": "https://github.com/o/r/releases/download/v1.0.0/Greenlight-1.0.0.zip", **release.asset(signed["app"])}
     assert body["backend"]["url"].endswith("/greenlight-backend-1.0.0.tar.gz")
     ok = release.verify(signed["out"], signed["pub"], {"app": signed["app"], "backend": signed["tgz"]})
