@@ -55,17 +55,19 @@ private struct Talk: View {
     @State private var beat = 0             // goes up to look at once, not at the next refresh
 
     @State private var voice: String?       // the Live Chat provider this host is set up with
+    @State private var dialing = false
     @State private var call: Call?
     @State private var queued: String?      // said while Chief was still on something else
+    @State private var mine: String?        // what this phone asked last in the call: only its answer is read out
 
     /// What `.task` runs for: a new one starts over.
     private struct Beat: Hashable { let phase: ScenePhase, beat: Int }
     private var running: Turn? { lines?.last?.reply.flatMap { $0.over ? nil : $0 } }
 
-    /// The last message once nothing more will come for it: its reply is whole, or it was lost.
-    private var settled: String? {
-        guard let l = lines?.last, l.reply?.over == true || l.lost != nil else { return nil }
-        return l.reply?.turn ?? l.id
+    /// What this phone asked last in a call, once nothing more will come for it: its reply is whole, or it was lost.
+    private var answer: ChatLine? {
+        guard let mine else { return nil }
+        return lines?.last { $0.id.hasSuffix(mine) && ($0.reply?.over == true || $0.lost != nil) }
     }
 
     private var busy: Bool { going != nil || deciding }
@@ -80,7 +82,7 @@ private struct Talk: View {
     var body: some View {
         Group {
             if let call {
-                LiveChat(call: call, line: lines?.last, next: queued, words: $words, note: note, going: going != nil, send: { tell(words) }) { r, l in progress(r, l, last: true) }
+                LiveChat(call: call, line: lines?.last, next: queued, words: $words, note: note, going: going != nil, send: typed) { r, l in progress(r, l, last: true) }
                     .toolbar(.hidden, for: .navigationBar, .tabBar)
             } else { chat }
         }
@@ -96,14 +98,20 @@ private struct Talk: View {
             if !was, over, call == nil, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
         }
         .onChange(of: call?.asked) { if let words = call?.asked?.words { heard(words) } }
-        .onChange(of: settled) { if settled != nil { answered() } }
+        .onChange(of: answer?.id) { answered() }
+        .onChange(of: busy || running != nil) { next() }
+        .task(id: dialing) { if dialing { await dial(); dialing = false } }
         .onChange(of: call?.phase) {
             guard case .ended(let why) = call?.phase else { return }
+            if let queued { words = words.isEmpty ? queued : words + "\n\n" + queued }  // it never went: it's yours to send
             (call, queued, note) = (nil, nil, why ?? note)
             UIApplication.shared.isIdleTimerDisabled = false
         }
-        .onChange(of: phase) { if phase == .background { call?.end() } }  // no microphone behind a locked screen
-        .onDisappear { call?.end() }
+        .onChange(of: phase) { if phase == .background { dialing = false; call?.end() } }  // no microphone behind a locked screen
+        .onDisappear {
+            call?.end()
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
     }
 
     private var chat: some View {
@@ -167,8 +175,8 @@ private struct Talk: View {
     private var actions: some View {
         HStack(spacing: DS.Space.s8) {
             if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
-            if let voice, host.trouble == nil {
-                Button { dial(voice) } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize()
+            if voice != nil, host.trouble == nil {
+                Button { dialing = true } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize().disabled(dialing)
             }
         }
     }
@@ -234,7 +242,7 @@ private struct Talk: View {
         if !r.approvals.isEmpty { approvals(r.approvals, l, last: last) }
         if last, r.over {
             ForEach(r.options, id: \.self) { o in
-                Button { tell(o) } label: {
+                Button { if !busy { tell(o) } } label: {
                     HStack(spacing: DS.Space.s8) {
                         if going?.text == o { ProgressView() }
                         Text(o)
@@ -276,9 +284,16 @@ private struct Talk: View {
 
     // ---- Live Chat
 
-    private func dial(_ kind: String) {
+    /// The host is asked again which service it has: that can have changed since this screen opened.
+    private func dial() async {
+        do throws(Trouble) { voice = try await API.voice(host.host) } catch {
+            if !Task.isCancelled { note = said(error, "Live Chat didn't start.") }
+            return
+        }
+        guard !Task.isCancelled else { return }
+        guard let voice else { note = "Live Chat is no longer set up on \(host.host.name)."; return }
         let silent = GreenlightApp.argument("live-silent") != nil  // the simulator has no microphone to grant
-        guard let c = Call(kind: kind, at: host.host.url.appending(path: "v1/live"), token: host.host.token, silent: silent) else {
+        guard let c = Call(kind: voice, at: host.host.url.appending(path: "v1/live"), token: host.host.token, silent: silent) else {
             note = "This app doesn't know this host's voice service. Update the app."
             return
         }
@@ -287,30 +302,51 @@ private struct Talk: View {
         Task { await c.start() }
     }
 
-    /// Something you said. While Chief is still on the last thing, it waits its turn, and that reply isn't read out.
+    /// Something you said or typed in a call. While Chief is still on the last thing, it waits its turn, and that reply isn't read out.
     private func heard(_ words: String) {
-        if running != nil, ["stop", "cancel", "never mind", "nevermind"].contains(words.lowercased().trimmingCharacters(in: .punctuationCharacters)) {
+        let word = words.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
+        let choice = running == nil && lines?.last?.reply?.options.contains { $0.lowercased() == word } == true
+        if ["stop", "stop it", "stop that", "cancel", "cancel that", "never mind", "nevermind"].contains(word), !choice {
             queued = nil
-            call?.answer("")
-            act("stop", "Couldn't stop it. Try again.")
-        } else if running != nil || going != nil {
+            call?.hush()
+            guard running != nil || busy else { return }
+            Task {
+                while busy { try? await Task.sleep(for: .milliseconds(50)) }  // a message on its way has to arrive to be stopped
+                act("stop", "Couldn't stop it. Try again.")
+            }
+        } else if running != nil || busy {
             queued = [queued, words].compactMap(\.self).joined(separator: " ")
         } else { tell(words) }
     }
 
-    /// Said, tapped or typed: Chief gets it the same way. In a call, what went wrong is read out too.
-    private func tell(_ words: String) {
-        guard going == nil else { return }
+    private func typed() {
+        let said = words
+        words = ""
+        heard(said)
+    }
+
+    /// Said, tapped or typed: Chief gets it the same way. In a call, what went wrong is read out too, and the words are kept.
+    private func tell(_ text: String) {
         call?.wait()
+        mine = nil  // what was asked before isn't read out any more
         Task {
-            await send(words)
-            if let note { call?.answer(note) }
+            if busy { return heard(text) }
+            await send(text)
+            guard let note, let call else { return }
+            if words.isEmpty { words = text }
+            call.answer(note)
         }
     }
 
+    /// What waited goes once Chief is free.
+    private func next() {
+        guard call != nil, let text = queued, !busy, running == nil else { return }
+        queued = nil
+        tell(text)
+    }
+
     private func answered() {
-        guard let call, let l = lines?.last else { return }
-        if let next = queued { queued = nil; return tell(next) }
+        guard let call, let l = answer, queued == nil else { return }
         guard let r = l.reply else { return call.answer("That may not have reached Chief. Say it again.") }
         var say = [r.text]
         if r.approvals.contains(where: { !$0.held }), l.decided == nil { say.append("I need your OK for something. It's on the screen.") }
@@ -355,12 +391,13 @@ private struct Talk: View {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !busy, !text.isEmpty else { return }
         let m = Saying.next(text, after: unsure, lost: lost)
-        (going, note) = (m, nil)
+        (going, note, mine) = (m, nil, m.id)
         defer { going = nil }
         do throws(Trouble) {
             note = try await API.chief(host.host, "send", m)
             unsure = nil
             if note == nil, words.trimmingCharacters(in: .whitespacesAndNewlines) == text { words = "" }
+            await refresh()  // so what waits for this reply sees that there is one
         } catch {
             unsure = m
             note = said(error, "this may not have arrived. Send it again: Chief gets it once.")
@@ -372,7 +409,7 @@ private struct Talk: View {
 
     private func decide(_ l: ChatLine, _ open: [Turn.Approval], _ yes: Bool) {
         let d = Decision(asked: l.id, ids: open.map(\.id), allow: yes).after(undecided)
-        deciding = true
+        (deciding, mine) = (true, d.id)
         Task {
             do throws(Trouble) {
                 note = try await API.chief(host.host, "decide", d)

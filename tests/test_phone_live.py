@@ -165,6 +165,25 @@ def test_a_forgotten_call_ends(srv, voice, monkeypatch):  # noqa: F811
     assert over(s)
 
 
+def test_gemini_is_asked_its_own_way_and_early_words_arrive(srv, home, voice):  # noqa: F811
+    setup(home, "gemini")
+    s = socket.create_connection(srv.server_address, 5)
+    s.sendall(f"GET /v1/live HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {paired(srv)}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+              f"Sec-WebSocket-Key: {NONCE}\r\nSec-WebSocket-Version: 13\r\n\r\nearly".encode())  # sent before the answer came
+    assert hear(s, b"EARLY") == voice.answer + b"EARLY"
+    lines, p = voice.heard[0].split("\r\n"), phone_live.PROVIDERS["gemini"]
+    assert lines[0] == f"GET {p.path} HTTP/1.1" and f"Host: {p.host}" in lines and f"x-goog-api-key: {KEY}" in lines
+    assert "Bearer" not in voice.heard[0]
+    s.close()
+
+
+def test_a_call_ends_with_the_server(srv, voice):  # noqa: F811
+    s = ring(srv, paired(srv))
+    hear(s, b"hello")
+    srv.stopped.set()
+    assert over(s)
+
+
 def test_only_a_paired_app_with_a_real_handshake(srv, voice):  # noqa: F811
     token = paired(srv)
     assert b" 401 " in ring(srv, "nope").recv(100)
@@ -190,25 +209,23 @@ def test_what_a_host_offers(srv, home):  # noqa: F811
     assert offered() == "gemini" and phone_api.check()["live"] == "on, with Gemini"
     setup(home, mode=0o644)
     assert offered() is None and "chmod 600" in phone_api.check()["live"]
-    for wrong in ({"provider": "other"}, {"key": "two words"}):
+    for wrong in ({"provider": "other"}, {"provider": ["openai"]}, {"provider": {}}, {"key": "two words"}):
         setup(home, **wrong)
         assert offered() is None and phone_api.check()["live"].startswith("off: ")
         assert "two words" not in phone_api.check()["live"]
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "live": {"provider": "openai", "key": "~nosuchuser/k"}}}))
+    assert offered() is None and phone_api.check()["live"].startswith("off: ")
 
 
 def test_the_real_connection_checks_who_answers(monkeypatch):
     """TLS with the certificate and name checked, HTTP/1.1 only."""
     seen = {}
 
-    class Ctx(ssl.SSLContext):
-        def set_alpn_protocols(self, p):
-            seen["alpn"] = p
-
-        def wrap_socket(self, sock, server_hostname=None, **_k):
-            seen.update(name=server_hostname, verify=self.verify_mode, hostname=self.check_hostname)
-            return sock
-    real = ssl.create_default_context
-    monkeypatch.setattr(phone_live.ssl, "create_default_context", lambda: Ctx(ssl.PROTOCOL_TLS_CLIENT) if real else None)
+    def wrap(ctx, sock, server_hostname=None, **_k):
+        seen.update(name=server_hostname, verify=ctx.verify_mode, hostname=ctx.check_hostname)
+        return sock
+    monkeypatch.setattr(ssl.SSLContext, "set_alpn_protocols", lambda _ctx, p: seen.update(alpn=p))
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", wrap)
     monkeypatch.setattr(phone_live.socket, "create_connection", lambda at, _t: seen.update(at=at))
     phone_live.connect(phone_live.PROVIDERS["gemini"])
     assert seen == {"alpn": ["http/1.1"], "at": ("generativelanguage.googleapis.com", 443), "name": "generativelanguage.googleapis.com",

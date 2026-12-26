@@ -42,6 +42,7 @@ def srv(home):
     s = phone_api.Server(0)
     threading.Thread(target=s.serve_forever, args=(0.01,), daemon=True).start()
     yield s
+    s.stopped.set()
     s.shutdown()
     s.server_close()
 

@@ -360,10 +360,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         device, nonce = device_of(token), (self.headers.get("Sec-WebSocket-Key") or "").strip()
         if (self.headers.get("Upgrade") or "").lower() != "websocket" or not phone_live.NONCE.fullmatch(nonce):
             return self._refuse(400, "bad_request", "Live Chat needs a WebSocket.")
-        try:
-            cfg = phone_live.settings()
-        except (OSError, ValueError):
-            cfg = None
+        cfg = live_settings()
         if not cfg or not device:
             return self._refuse(404, "not_found", "Live Chat isn't set up on this host.")
         try:
@@ -442,12 +439,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._reply(200, {"did": "revoked"})
 
 
-def live_voice() -> str | None:
-    """Which provider Live Chat talks to here, if any: the app speaks that one's protocol."""
+def live_settings() -> tuple[str, str] | None:
+    """Live Chat's provider and its key. None: it's off here, or set up wrong, which `check` explains."""
     try:
-        cfg = phone_live.settings()
+        return phone_live.settings()
     except (OSError, ValueError):
         return None
+
+
+def live_voice() -> str | None:
+    """Which provider Live Chat talks to here, if any: the app speaks that one's protocol."""
+    cfg = live_settings()
     return cfg[0] if cfg else None
 
 
@@ -581,7 +583,7 @@ def check() -> dict[str, Any]:
     up = _listening(cfg["port"])
     try:
         push = "on" if phone_push.settings() else "off: no push key in config.json"
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         push = f"off: {e}"
     try:
         live = f"on, with {phone_live.PROVIDERS[got[0]].name}" if (got := phone_live.settings()) else "off: no voice key in config.json"

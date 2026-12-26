@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import Live
@@ -39,6 +40,133 @@ import Testing
         #expect(c.asked == nil)
     }
 
+    @Test func aHandOffWhileMutedTakesNothingSaidAfter() async throws {
+        let c = try call("openai")
+        c.mute(true)
+        c.on(.delegated("a"))
+        c.mute(false)
+        c.on(.heard("Merge"))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(c.asked == nil)
+        c.on(.heard(" search"))
+        c.on(.delegated("b"))
+        try await settle { c.asked != nil }
+        #expect(c.asked?.words == "Merge search")
+    }
+
+    /// Gemini closes the call Chief is working on while you're already saying something else.
+    @Test func aCancelledCallKeepsYourNextWords() async throws {
+        let c = try call("gemini")
+        c.on(.heard("Look at search"))
+        c.on(.asked("a", ""))
+        try await settle { c.asked?.n == 1 }
+        c.on(.heard("And receipts"))
+        c.on(.cancelled("a"))
+        #expect(c.heard == "And receipts")
+        c.on(.asked("b", ""))
+        try await settle { c.asked?.n == 2 }
+        #expect(c.asked?.words == "And receipts")
+        c.on(.heard("Half a"))
+        c.on(.asked("c", ""))
+        c.on(.cancelled("c"))
+        #expect(c.heard.isEmpty, "the words of a call it closed before they went aren't the next one's")
+    }
+
+    /// Gemini says its connection ends soon while Chief works: the answer is read before it moves to the next one.
+    @Test func itMovesOnlyOnceTheAnswerWasRead() async throws {
+        let c = try call("gemini"), moved = { c.resumed != .distantPast }
+        c.on(.resumable("old"))
+        c.on(.heard("Look at search"))
+        c.on(.asked("a", ""))
+        try await settle { c.asked != nil }
+        c.on(.goAway)
+        #expect(!moved(), "Chief is still on it")
+        c.answer("Search is in review.")
+        c.on(.resumable("from before it was read"))
+        #expect(!moved(), "the answer isn't read yet")
+        c.on(.audio(Data(repeating: 0x20, count: 4800)))
+        #expect(c.phase == .speaking && !moved())
+        c.on(.turnDone)
+        #expect(!moved(), "the newest handle is from before the answer")
+        c.on(.heard("And"))
+        c.on(.resumable("new"))
+        #expect(!moved(), "you're talking")
+        c.on(.heard(" receipts"))
+        c.on(.asked("b", ""))
+        try await settle { c.asked?.n == 2 }
+        c.answer("")  // nothing to read
+        #expect(moved())
+        #expect(c.phase == .listening)
+    }
+
+    @Test(arguments: ["openai", "gemini"]) func stopSilencesItUntilYouAskAgain(_ kind: String) async throws {
+        let c = try call(kind), loud = LiveEvent.audio(Data(repeating: 0x20, count: 4800))
+        let ask = { (id: String) in c.on(kind == "openai" ? .delegated(id) : .asked(id, "")) }
+        c.on(.heard("Look at search"))
+        ask("a")
+        try await settle { c.asked?.n == 1 }
+        c.answer("Search is in review.")
+        c.on(loud)
+        c.on(.heard("Stop"))
+        ask("b")
+        try await settle { c.asked?.n == 2 }
+        c.hush()
+        c.on(loud)
+        #expect(c.phase == .listening, "the rest of it isn't played")
+        c.on(.heard("Go on"))
+        ask("c")
+        try await settle { c.asked?.n == 3 }
+        c.answer("Receipts stopped.")
+        c.on(loud)
+        #expect(c.phase == .speaking)
+        c.on(.interrupted)
+        #expect(c.phase == .listening, "you cut in")
+    }
+
+    /// Two hand-offs for the same words, both before the words: the first takes them, and the second doesn't take your next ones.
+    @Test func aSecondHandOffLeavesYourNextWords() async throws {
+        let c = try call("gemini")
+        c.on(.asked("a", ""))
+        c.on(.asked("b", ""))
+        c.on(.heard("Look at search"))
+        try await settle { c.asked != nil }
+        c.on(.heard("And rec"))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(c.asked == Call.Request(n: 1, words: "Look at search") && c.heard == "And rec")
+    }
+
+    @Test func aForgottenCallEnds() async throws {
+        let c = try call("openai")
+        c.idle = 0.3
+        c.wait()
+        let watching = Task { await c.watch() }
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(c.phase == .thinking, "not while Chief works")
+        c.answer("")
+        await watching.value
+        guard case .ended(let why) = c.phase else { Issue.record("still on"); return }
+        #expect(why?.contains("nobody had said anything") == true)
+    }
+
+    /// The microphone's sound as each voice wants it: a second stays a second, at the same pitch.
+    @Test(arguments: [24000.0, 16000.0]) func theMicrophoneIsConverted(_ rate: Double) throws {
+        let from = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+        let to = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: true))
+        let c = try #require(AVAudioConverter(from: from, to: to))
+        var out: [Int16] = []
+        for n in 0..<25 {
+            let b = try #require(AVAudioPCMBuffer(pcmFormat: from, frameCapacity: 1920))
+            b.frameLength = 1920
+            for i in 0..<1920 { b.floatChannelData![0][i] = 0.5 * Float(sin(2 * .pi * 440 * Double(n * 1920 + i) / 48000)) }
+            guard let got = Sound.convert(b, c, to) else { continue }
+            out += UnsafeBufferPointer(start: got.int16ChannelData![0], count: Int(got.frameLength))
+        }
+        #expect(abs(Double(out.count) - rate) < rate / 50)
+        let crossings = zip(out, out.dropFirst()).filter { $0 < 0 && $1 >= 0 }.count
+        #expect((430...445).contains(crossings), "\(crossings) waves of a 440 Hz tone")
+        #expect(out.max().map { (15000...18000).contains($0) } == true)
+    }
+
     @Test func itSpeaksUntilASilence() throws {
         let c = try call("openai")
         c.on(.audio(Data(repeating: 0x20, count: 4800)))
@@ -57,8 +185,8 @@ import Testing
     }
 
     @Test func markdownIsReadAsWords() {
-        #expect(Call.speakable("**Sign-in** waits:\n\n- Search is in [review](https://example.com)\n- Run `make`\n\n```\nrm x\n```\nOK?")
-            == "Sign-in waits: Search is in review. Run make. OK?")
+        #expect(Call.speakable("**Sign-in** waits:\n\n- Search is in [review](https://example.com)\n- Run `make`, *maybe* 2 * 3 times\n\n```\nrm x\n```\nOK?")
+            == "Sign-in waits: Search is in review. Run make, maybe 2 * 3 times. OK?")
     }
 
     @Test func aProviderThisAppDoesNotKnowIsNoCall() { #expect(Call(kind: "other", at: URL(string: "https://a.example.com/v1/live")!, token: "t") == nil) }

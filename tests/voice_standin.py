@@ -32,11 +32,13 @@ class Voice:
         threading.Thread(target=self._run, daemon=True).start()
 
     def reset(self):
-        """`read`: what it was told to read aloud. `refuse`: turn the next caller away."""
+        """`read`: what it was told to read aloud. `refuse`: turn the next caller away. `down`: the host can't reach it."""
         self.hang_up()
-        self.read, self.refuse, self.asked = [], False, 0
+        self.read, self.refuse, self.down, self.asked = [], False, False, 0
 
     def connect(self, _provider):
+        if self.down:
+            raise OSError("no route")
         return socket.create_connection(self.sock.getsockname(), 5)
 
     def hang_up(self):

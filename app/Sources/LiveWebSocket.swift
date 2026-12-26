@@ -279,6 +279,8 @@ final class LiveVoice {
     }
     /// Where the socket goes: the API's host over TLS; the selftest's fake server is plain TCP on this Mac.
     var endpoint: (host: String, port: UInt16, tls: Bool)?
+    /// The endpoint is the user's own host, which passes the socket on (the iPhone app's): what goes wrong on the way there isn't the voice's doing.
+    var relayed = false
     /// The last open's, to resume it (Gemini Live: Google documents connections of about 10 minutes) with the newest handle.
     private var last: (key: String, voice: String, preview: Bool)?, handle: String?
     private var hasHandle = false
@@ -318,7 +320,7 @@ final class LiveVoice {
             self.pending = Data()
             s.c.start(queue: self.q)
         }
-        q.asyncAfter(deadline: .now() + 10) { [weak self] in if let self, !s.open { self.end(s, s.waited.map { LiveVoice.why(0, "", $0, api: s.api) } ?? "didn't answer in time") } }
+        q.asyncAfter(deadline: .now() + 10) { [weak self] in if let self, !s.open { self.end(s, s.waited.map { self.lost(s, $0) } ?? "didn't answer in time") } }
     }
     private func state(_ s: Sock, _ st: NWConnection.State) {
         switch st {
@@ -327,7 +329,7 @@ final class LiveVoice {
             s.c.send(content: wsHandshake(host: s.api.host, path: s.api.path, key: s.key, nonce: s.nonce, header: s.api.keyHeader), completion: .contentProcessed { _ in })
             read(s)
         case .waiting(let e): s.waited = e  // Network retries from here (a path that's down, a refused connection); the deadline says why
-        case .failed(let e): end(s, LiveVoice.why(0, "", e, api: s.api))
+        case .failed(let e): end(s, lost(s, e))
         default: break
         }
     }
@@ -338,7 +340,7 @@ final class LiveVoice {
             if s.dead { return }
             if done || err != nil {
                 if !s.up, let r = s.reply { return self.refused(s, r.status, r.headers) }
-                return self.end(s, err.map { LiveVoice.why(0, "", $0, api: s.api) } ?? (s.up ? "lost the connection" : "closed the connection before answering"))
+                return self.end(s, err.map { self.lost(s, $0) } ?? (s.up ? "lost the connection" : "closed the connection before answering"))
             }
             self.read(s)
         }
@@ -372,7 +374,11 @@ final class LiveVoice {
         let hdrs = shown.compactMap { k in h[k].map { "\(k): \($0)" } }.joined(separator: "; ")
         let refText = ref ?? "no request id"
         liveLog.error("\(s.api.name, privacy: .public): upgrade refused, HTTP \(status, privacy: .public), \(refText, privacy: .public): \(m, privacy: .public) [\(hdrs, privacy: .public)]")
-        end(s, LiveVoice.why(status, m, ref: ref, api: s.api))
+        end(s, relayed && h["server"]?.hasPrefix("greenlight-phone") == true ? "couldn't be reached. \(m)" : LiveVoice.why(status, m, ref: ref, api: s.api))
+    }
+    private func lost(_ s: Sock, _ e: NWError) -> String {
+        if !relayed { return LiveVoice.why(0, "", e, api: s.api) }
+        return s.up ? "lost the connection" : "couldn't be reached. Check that Tailscale is on here and on the host."
     }
     private func frames(_ s: Sock, _ d: Data) {
         for m in s.reader.feed(d) {

@@ -127,7 +127,8 @@ that service charges.
 3. Open the Chief tab. **Live Chat** is at the top right once the host has a key.
 
 You can talk over an answer to cut in. **Stop** or **never mind** ends what Chief is working on. The call ends when you leave the app or lock the
-phone, and after five minutes with nothing from the phone. With Gemini, the answer to a choice you tapped or typed shows but isn't read aloud.
+phone, and after five minutes in which you said nothing. The answer to a choice you tapped or something you typed is
+on the screen, and usually isn't read aloud.
 
 ## Away hours
 

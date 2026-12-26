@@ -43,7 +43,7 @@ targets:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
             CFBundleURLSchemes: [greenlight]
         UIBackgroundModes: [remote-notification]
-        NSMicrophoneUsageDescription: Live Chat sends what you say to the voice service your host is set up with, and nowhere else.
+        NSMicrophoneUsageDescription: Live Chat sends your voice to the voice service your host is set up with. What you said goes to Chief as text.
     entitlements:
       path: Greenlight/Greenlight.entitlements
       properties:

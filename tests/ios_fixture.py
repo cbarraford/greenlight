@@ -224,8 +224,11 @@ class Control:
     def hangup(self, **_):
         self.voice.hang_up()
 
-    def novoice(self, **_):
-        self.voice.refuse = True
+    def novoice(self, how="refuses", **_):
+        """The voice service "refuses" calls, is "down", or was taken out of the host's settings ("gone")."""
+        self.voice.refuse, self.voice.down = how == "refuses", how == "down"
+        if how == "gone":
+            (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}}), encoding="utf-8")
 
     def unsure(self, text, **_):
         """A message the host went down on as it started Chief."""

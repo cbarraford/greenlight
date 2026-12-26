@@ -24,7 +24,7 @@ from _gl import config_store
 CONNECT_SECS = 10
 SEND_SECS = 10
 CHECK_SECS = 5  # how soon a revoked phone's call ends
-IDLE_SECS = 300  # nothing at all from the phone: it's gone, or forgotten in a pocket, and a call costs money
+IDLE_SECS = 300  # nothing at all from the phone: it's gone. A forgotten call still sends its silence, so the app ends that one (Call.watch)
 CHUNK = 1 << 16
 NONCE = re.compile(r"[A-Za-z0-9+/]{22}==")  # 16 bytes in base64 (RFC 6455)
 
@@ -45,7 +45,10 @@ PROVIDERS = {
 
 def private_file(setting: str, path: str) -> Path:
     """The file a secret is kept in. ValueError when it's missing or others can read it."""
-    f = Path(path).expanduser()
+    try:
+        f = Path(path).expanduser()
+    except RuntimeError as e:  # ~someone who isn't there
+        raise ValueError(f"{setting}: {e}") from None
     if not f.is_file():
         raise ValueError(f"{setting}: there is no file at {path}")
     if f.stat().st_mode & 0o077:
@@ -58,7 +61,7 @@ def settings() -> tuple[str, str] | None:
     raw = (config_store.get_section("phone") or {}).get("live")
     if raw is None:
         return None
-    if not isinstance(raw, dict) or raw.get("provider") not in PROVIDERS or not isinstance(raw.get("key"), str):
+    if not isinstance(raw, dict) or raw.get("provider") not in tuple(PROVIDERS) or not isinstance(raw.get("key"), str):
         raise ValueError('config.json phone.live needs "provider" ("openai" or "gemini") and "key" (the file the key is in)')
     key = private_file("phone.live.key", raw["key"]).read_text().strip()
     if not re.fullmatch(r"[\x21-\x7e]{8,512}", key):

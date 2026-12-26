@@ -59,7 +59,7 @@ struct LiveChat<Choices: View>: View {
     /// A short first paragraph is the answer; the rest explains it.
     @ViewBuilder private func answer(_ text: String) -> some View {
         let parts = text.split(separator: "\n\n", maxSplits: 1).map(String.init)
-        if let first = parts.first, first.count <= 140, case .words? = Prose.blocks(first).first {
+        if let first = parts.first, first.count <= 140, case let blocks = Prose.blocks(first), blocks.count == 1, case .words = blocks[0] {
             Text(Prose.inline(first)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityIdentifier("reply")
             if parts.count > 1 { Prose(text: parts[1]) }
         } else {

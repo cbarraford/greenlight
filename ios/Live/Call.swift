@@ -33,8 +33,13 @@ extension LiveAPI { var voice: String { defaultVoice } }
     @ObservationIgnored private var mutes = 0
     @ObservationIgnored private var quiet = 0.0  // seconds of silence so far
     @ObservationIgnored private var moving = false
-    @ObservationIgnored private var resumed = Date.distantPast
+    @ObservationIgnored private var unread = false  // an answer it hasn't begun to read
+    @ObservationIgnored private var fresh = false   // it gave a handle to go on from since the last answer
+    @ObservationIgnored private var hushing = false  // you said stop: the rest of what it's saying isn't played
+    @ObservationIgnored private(set) var resumed = Date.distantPast
     @ObservationIgnored var handOffDelay = 0.1  // your last words can come a little after the hand-off
+    @ObservationIgnored var idle = 300.0  // seconds with nothing said before a call is taken for a forgotten one
+    @ObservationIgnored private var stirred = Date()
 
     /// nil when this app doesn't speak that provider's protocol. `at` is the host's /v1/live, `token` this phone's own; the provider's
     /// key stays on the host. `silent`: no microphone or speaker, for tests.
@@ -44,6 +49,7 @@ extension LiveAPI { var voice: String { defaultVoice } }
         (api.host, api.path, api.keyHeader) = (url.port == nil ? host : "\(host):\(port)", url.path(), "Authorization: Bearer ")
         live.api = api
         live.endpoint = (host, UInt16(clamping: port), tls)
+        live.relayed = true
         provider = api.name
         sound = silent ? nil : Sound()
         self.token = token
@@ -51,6 +57,7 @@ extension LiveAPI { var voice: String { defaultVoice } }
     @ObservationIgnored private let token: String
 
     public func start() async {
+        guard over == nil else { return }
         if let sound {
             guard await AVAudioApplication.requestRecordPermission() else { return end("Greenlight can't use the microphone. Allow it in Settings › Apps › Greenlight.") }
             guard over == nil else { return }  // closed while iOS asked
@@ -60,6 +67,18 @@ extension LiveAPI { var voice: String { defaultVoice } }
             do { try sound.start(as: live.fmt) { live.mic($0) } } catch { return end("The microphone or speaker didn't start: \(error.localizedDescription)") }
         }
         live.open(token) { [weak self] e in MainActor.assumeIsolated { self?.on(e) } }  // LiveVoice calls back on the main queue
+        Task { await watch() }
+    }
+
+    /// Ends a forgotten call, which costs money. The host can't tell: the microphone's silence is sent too, even muted.
+    func watch() async {
+        stirred = .now
+        while over == nil {
+            if speaking || waiting { stirred = .now }
+            let left = idle + stirred.timeIntervalSinceNow
+            guard left > 0 else { return end("Live Chat ended: nobody had said anything for a while.") }
+            try? await Task.sleep(for: .seconds(min(left, 5)))
+        }
     }
 
     public func end(_ why: String? = nil) {
@@ -73,18 +92,28 @@ extension LiveAPI { var voice: String { defaultVoice } }
     public func mute(_ on: Bool) {
         muted = on
         live.mute(on)
-        if on { mutes += 1; heard = "" }
+        mutes += 1
+        if on { heard = "" }
     }
 
-    /// Chief's answer to the last request, read aloud. With no hand-off open (Gemini, after a tapped answer) it's on the screen only.
+    /// Chief's answer to the last request, read aloud. With no hand-off open (after a tapped or typed one, unless GPT-Live has one from before) it's on the screen only.
     /// ponytail: the whole reply at once, when it's done: sentence by sentence starts sooner, and needs the Mac's queue of cues
     public func answer(_ text: String) {
         waiting = false
         guard over == nil, let id = current else { return }
-        let words = Call.speakable(text)
-        guard !words.isEmpty else { return finish(id) }
+        guard !text.isEmpty else { return finish(id) }
+        let words = Call.speakable(text).nilIfEmpty ?? "It's on your screen."  // only code
         live.send(live.api.read(id, words, true))
-        if live.api.holdsCalls { open.remove(id); current = nil; moveIfIdle() }
+        if live.api.holdsCalls { open.remove(id); (current, unread, fresh) = (nil, true, false) }
+    }
+
+    /// You said stop: it goes quiet, and nothing more is read out until you ask for something else.
+    public func hush() {
+        (waiting, hushing) = (false, true)
+        if let id = current { finish(id) }
+        current = nil
+        sound?.hush()
+        hushed()
     }
 
     /// Chief is at work on something you tapped or typed, not said.
@@ -96,37 +125,43 @@ extension LiveAPI { var voice: String { defaultVoice } }
         guard over == nil else { return }
         switch e {
         case .started: up = true
-        case .heard(let d): if !muted { heard = heard.isEmpty ? String(d.drop(while: \.isWhitespace)) : heard + d }
+        case .heard(let d): if !muted { stirred = .now; heard = heard.isEmpty ? String(d.drop(while: \.isWhitespace)) : heard + d }
         case .audio(let d): play(d)
-        case .delegated(let id): Task { await handOff(id) }
-        case .asked(let id, _): open.insert(id); Task { await handOff(id) }  // Gemini's own words for it can echo what it read out: only yours go to Chief
+        case .delegated(let id): handOff(id)
+        case .asked(let id, _): open.insert(id); handOff(id)  // Gemini's own words for it can echo what it read out: only yours go to Chief
         case .cancelled(let id):
-            if open.remove(id) != nil, open.isEmpty { heard = "" }
+            if open.remove(id) != nil, current != id, open.allSatisfy({ $0 == current }) { heard = "" }  // Chief has the current one's words already
             if current == id { current = nil }
             moveIfIdle()
-        case .interrupted: sound?.hush(); hushed()
-        case .turnDone: if let sound, speaking { sound.mark() } else { hushed() }  // it's quiet once what it sent has played
+        case .interrupted: unread = false; sound?.hush(); hushed()
+        case .turnDone: hushing = false; if let sound, speaking { sound.mark() } else { hushed() }  // it's quiet once what it sent has played
         case .goAway: moving = true; moveIfIdle()
         case .failed(_, let m): if !up { end("\(provider) refused the session: \(m)") }
         case .closed(let why):
             if live.resumable, Date().timeIntervalSince(resumed) > 60 { return resume() }  // twice in a minute isn't a blip
             end("\(provider) \(why)")
-        case .said, .resumable, .other: break
+        case .resumable: if open.isEmpty, !unread { fresh = true; moveIfIdle() }
+        case .said, .other: break
         }
     }
 
-    private func handOff(_ id: String) async {
-        let (m, had, t, holds) = (mutes, !heard.isEmpty, takes, live.api.holdsCalls)
+    private func handOff(_ id: String) {
+        let (m, t) = (mutes, takes)  // as it is now, not once the task runs
+        Task { await handOff(id, m, t) }
+    }
+
+    private func handOff(_ id: String, _ m: Int, _ t: Int) async {
+        let holds = live.api.holdsCalls
         for _ in 0..<3 {
             try? await Task.sleep(for: .seconds(handOffDelay))
-            if had || !heard.isEmpty { break }
+            if !heard.isEmpty || takes != t { break }
         }
         guard over == nil, !holds || open.contains(id) else { return }
         let words = heard.trimmingCharacters(in: .whitespacesAndNewlines)
-        // said before a mute, a second call for words the first one took, or nothing: nobody will answer it
-        guard !muted, m == mutes, !(had && takes != t), !words.isEmpty else { return finish(id) }
+        // said before or during a mute, a second call for words the first one took, or nothing: nobody will answer it
+        guard !muted, m == mutes, takes == t, !words.isEmpty else { return finish(id) }
         if holds, let old = current { finish(old) }  // you asked for something else: the old answer goes unread
-        (heard, takes, current, waiting) = ("", takes + 1, id, true)
+        (heard, takes, current, waiting, hushing) = ("", takes + 1, id, true, false)
         asked = Request(n: takes, words: words)
     }
 
@@ -139,6 +174,8 @@ extension LiveAPI { var voice: String { defaultVoice } }
 
     /// GPT-Live streams all the time, silence between turns; Gemini only while it speaks, and then says its turn is over.
     private func play(_ d: Data) {
+        unread = false
+        guard !hushing else { return }
         let loud = audible(d)
         quiet = loud ? 0 : quiet + Double(d.count) / 48000
         guard speaking || loud else { return }
@@ -149,10 +186,11 @@ extension LiveAPI { var voice: String { defaultVoice } }
 
     private func hushed() { speaking = false; moveIfIdle() }
 
-    /// Gemini's connections last about ten minutes. The next one goes on from here, once nothing is being said or answered.
-    private func moveIfIdle() { if moving, !speaking, open.isEmpty { resume() } }
+    /// Gemini's connections last about ten minutes, and it says when one is about to end. The next goes on from the newest handle, so it
+    /// waits for one from after the last answer, while nothing is being said or answered. When that doesn't come, Gemini's own close moves it.
+    private func moveIfIdle() { if moving, fresh, !unread, !speaking, heard.isEmpty, open.isEmpty { resume() } }
     private func resume() {
-        (moving, resumed, open, current, speaking) = (false, Date(), [], nil, false)
+        (moving, unread, fresh, resumed, open, current, speaking, heard) = (false, false, false, Date(), [], nil, false, "")
         live.resume()
     }
 
@@ -166,6 +204,7 @@ extension LiveAPI { var voice: String { defaultVoice } }
             l = l.replacingOccurrences(of: #"^(#{1,6}|[-*•]|\d{1,3}[.)])\s+"#, with: "", options: .regularExpression)
             l = l.replacingOccurrences(of: #"\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
             l = l.replacingOccurrences(of: #"\*\*|__|`"#, with: "", options: .regularExpression)
+            l = l.replacingOccurrences(of: #"(?<![\w*])\*(\S|\S[^*]*\S)\*(?![\w*])"#, with: "$1", options: .regularExpression)
             if let c = l.last, !".!?:;,…".contains(c) { l += "." }  // a list is read as sentences
             out.append(l)
         }
@@ -207,10 +246,15 @@ final class Sound {
         // headphones came or went: the engine has stopped, and may have another format now
         watching.append(n.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             guard let self, self.restart != nil else { return }
+            self.hush()  // what was queued went with the old one
+            self.done?()
             do { try self.restart?() } catch { self.gone?("The microphone or speaker went away.") }
         })
         watching.append(n.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: s, queue: .main) { [weak self] _ in
             self?.gone?("Another call or app took the microphone.")
+        })
+        watching.append(n.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: s, queue: .main) { [weak self] _ in
+            self?.gone?("The phone's sound restarted. Start Live Chat again.")
         })
     }
 
@@ -236,7 +280,7 @@ final class Sound {
     func mark() {
         let n = turn, b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 1)!
         b.frameLength = 1
-        guard engine.isRunning else { done?(); return }
+        guard engine.isRunning, player.isPlaying else { done?(); return }
         player.scheduleBuffer(b, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             DispatchQueue.main.async { if let self, self.turn == n { self.done?() } }
         }

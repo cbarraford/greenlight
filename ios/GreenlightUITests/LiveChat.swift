@@ -76,6 +76,49 @@ import XCTest
         XCTAssertEqual(try read.count, 1, "only the last answer is read out")
     }
 
+    func testStopEndsWhatChiefDoesAndIsNoMessage() throws {
+        try call()
+        try state("Listening")
+        try host("say", ["words": "Look at search, please wait"])
+        try state("Chief is working on it")
+        try until("Chief started") { try host.heard == 1 }
+        try host("say", ["words": "Never mind."])
+        see(text("Stopped"))
+        try state("Listening")
+        try host("delay", ["secs": "2", "path": "/send"])
+        try host("say", ["words": "Look at receipts, please wait"])  // still on its way when you say stop
+        try state("Chief is working on it")
+        try host("say", ["words": "Stop"])
+        try until("Chief got the second") { try host.heard == 2 }
+        see(text("You: “Look at receipts, please wait”"))
+        see(text("Stopped"))
+        try host("say", ["words": "Where are we?"])
+        see(app.buttons["Leave it"])
+        try until("the answer was read out") { try read.count == 1 }
+        XCTAssertEqual(try host.heard, 3, "neither stop went to Chief as a message")
+        try host("say", ["words": "Stop"])  // nothing is running, only its answer is being read
+        try state("Listening")
+        XCTAssertEqual(try host.heard, 3)
+    }
+
+    func testWhatYouTypeWhileChiefWorksWaitsToo() throws {
+        try call()
+        try state("Listening")
+        try host("say", ["words": "Look at search, please wait"])
+        try until("Chief started") { try host.heard == 1 }
+        app.buttons["Type"].tap()
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        see(field)
+        field.typeText("And receipts")
+        app.buttons["Send"].tap()
+        see(text("Next: “And receipts”"))
+        try state("Chief is working on it")
+        XCTAssertEqual(try read, [], "no error is read out as the answer")
+        try host("go")
+        try until("both reached Chief") { try host.heard == 2 }
+        see(text("You: “And receipts”"))
+    }
+
     func testACallThatDropsSaysWhy() throws {
         try call()
         try state("Listening")
@@ -87,6 +130,13 @@ import XCTest
         app.buttons["Live Chat"].tap()
         wait(note: "no credit left")
         title("Chief")
+        try host("novoice", ["how": "down"])
+        app.buttons["Live Chat"].tap()
+        wait(note: "The host couldn't reach OpenAI")
+        try host("novoice", ["how": "gone"])
+        app.buttons["Live Chat"].tap()
+        wait(note: "no longer set up")
+        XCTAssertFalse(app.buttons["Live Chat"].exists)
     }
 
     func testLiveChatReadsWell() throws {
