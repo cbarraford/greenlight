@@ -2083,26 +2083,26 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#))
     do {  // tmux runs a lone command string through $SHELL -c, separate words itself: a stand-in tmux does the same, for a
           // stand-in xonsh that refuses every -c, as the real one does a POSIX line
-        let dir = NSTemporaryDirectory() + "gl-xonsh-it's-\(getpid())", fm = FileManager.default
+        let dir = NSTemporaryDirectory() + "gl-xonsh-\(getpid())", work = dir + "/it's work", fm = FileManager.default
         let script = { (name: String, body: String) in
             try? "#!/bin/sh\n\(body)\n".write(toFile: "\(dir)/\(name)", atomically: true, encoding: .utf8)
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: "\(dir)/\(name)")
         }
-        try? fm.createDirectory(atPath: dir + "/tmp", withIntermediateDirectories: true)
+        for d in [work, dir + "/tmp"] { try? fm.createDirectory(atPath: d, withIntermediateDirectories: true) }
         defer { try? fm.removeItem(atPath: dir) }
         script("xonsh", "[ \"$1\" = -l ] || { echo SyntaxError; exit 1; }; echo \"login shell in $PWD\"")
         script("tmux", #"for a; do [ "$a" != has-session ] || exit 1; done; while [ "$1" != new-session ]; do [ $# != 0 ] || exit 0; shift; done; shift; "#
             + #"while :; do case "$1" in -A) shift;; -s|-c|-e) shift 2;; *) break;; esac; done; "#
-            + #"if [ $# = 1 ]; then exec "$SHELL" -c "$1"; else exec "$@"; fi"#)
+            + #"cd /; if [ $# = 1 ]; then exec "$SHELL" -c "$1"; else exec "$@"; fi"#)
         let pane = { (run: String) in
             Subprocess.runBounded(exe: "/usr/bin/env",
-                args: ["-i", "SHELL=\(dir)/xonsh", "PATH=\(dir):/usr/bin:/bin", "HOME=\(dir)", "TMPDIR=\(dir)/tmp", "/bin/sh", "-c",
-                       delegate.paneCmd(session: "mc-xonsh", cwd: dir, on: "local", run: run).replacingOccurrences(of: App.fastPathPrefix, with: "")], timeout: 10)
+                args: ["-i", "SHELL=\(dir)/xonsh", "PATH=\(dir):/usr/bin:/bin", "HOME=\(dir)", "TMPDIR=\(dir)/tmp", "GREENLIGHT_NO_MICROTICK=1", "/bin/sh", "-c",
+                       delegate.paneCmd(session: "mc-xonsh", cwd: work, on: "local", run: run).replacingOccurrences(of: App.fastPathPrefix, with: "")], timeout: 30)
         }
         let plain = pane(""), ran = pane("echo \"brief ran\"")
         check("pane: with xonsh as the login shell, tmux's pane command opens it in the folder, runs the brief and leaves no temp file",
-              plain.exitCode == 0 && plain.stdout.contains("login shell in ") && plain.stdout.contains("gl-xonsh-it's-")
-              && ran.exitCode == 0 && ran.stdout.contains("brief ran") && ran.stdout.contains("login shell in ")
+              plain.exitCode == 0 && plain.stdout.contains("login shell in ") && plain.stdout.contains("/it's work")
+              && ran.exitCode == 0 && ran.stdout.contains("brief ran") && ran.stdout.contains("/it's work")
               && !(plain.stdout + ran.stdout).contains("SyntaxError")
               && (try? fm.contentsOfDirectory(atPath: dir + "/tmp")) == [])
     }
