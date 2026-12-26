@@ -1048,6 +1048,7 @@ def test_damaged_last_json_ignores_non_text_project_and_keeps_healthy_twins(isol
     assert decisions.load()[-1]["question"] == "dark-mode (widgets): reply?"
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_damaged_rows_real_loop_state_diagnostic_ask_and_deadline(isolated_home: Path) -> None:
     import asks
     import autonomy
@@ -1084,7 +1085,7 @@ def test_damaged_rows_real_loop_state_diagnostic_ask_and_deadline(isolated_home:
     info2 = autonomy.loop_state("agent-stuck", ws=["widgets-id"], step="ci_green")
     assert info2 and info2["count"] >= 3
     diag_q = asks.diagnostic_ask(raw="dark-mode: agent stuck", loop=info2, ws=["widgets-id"])
-    assert diag_q and diag_q["text"].startswith("dark-mode: Stuck in a loop")
+    assert diag_q and not diag_q["defer"] and diag_q["text"].startswith("dark-mode: Stuck in a loop")
 
     # _stages() with valid string project and damaged non-str next.step, and _plain_deadline_mode() with ready + non-str path
     assert asks._stages({**_damaged_row_fixture("widgets"), "next": {"step": 123}})[0] == ""
@@ -1092,6 +1093,7 @@ def test_damaged_rows_real_loop_state_diagnostic_ask_and_deadline(isolated_home:
     assert asks.deadline_executable("Mark ready", "ready", row={**_damaged_row_fixture("widgets"), "next": {"step": "ready"}, "path": "/w/widgets"}) is True
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_agent_stuck_verified_loop_survives_damaged_verify_and_source_branch(isolated_home: Path) -> None:
     import copy
     import ws_state
