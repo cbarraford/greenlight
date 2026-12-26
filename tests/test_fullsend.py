@@ -3286,6 +3286,78 @@ def test_a_me_row_waiting_to_push_gets_the_publish_question_not_the_waiting_ping
     assert audit._recorded_push_allowed(r, head, target)
 
 
+@pytest.mark.parametrize("push", [{"label": "Push it", "pushes": True}, {"label": "Push the rebased branch"}, {"label": "Finish it", "pushes": True}])
+@pytest.mark.parametrize("first", ["agent", "publish"])
+def test_a_push_answer_waits_for_the_yes_the_gate_reads(waiting, monkeypatch, first, push):
+    """An agent asks to push a rewritten branch among other words, so its own question goes out beside the publish question,
+    the only one whose yes the gate takes. "Push it" on both, in either order, sends the agent once, when the gate takes it."""
+    import asks
+    import audit
+    import dash
+    import harness
+    r, git, scan = waiting
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    _record_launches(monkeypatch)
+    monkeypatch.setattr(asks, "_spent", [0.0])
+    sent = []
+    monkeypatch.setattr(dash, "answer", lambda name, say, *a, **kw: sent.append(say) or {})
+    monkeypatch.setattr(dash, "run", lambda name, say, *a, **kw: sent.append(say) or {})
+    say = {"question": "Replace the PR's commits?", "confidence": 0.5, "answers": [
+        {"id": "tell", "say": "Push the branch through the audit.", **push},
+        {"id": "tell", "label": "Compare both first, don't push", "say": "Do not push yet. Compare both heads."}, {"id": "leave", "label": "Leave it"}]}
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: json.dumps(say))
+    said = "Rebased onto main. May I replace the old commits, or would you rather compare them first?"
+    scan(said=said)
+    assert r["next"]["owner"] == "me" and not orchestrate._waits_on_push(r)
+    assert orchestrate.phase_me([r], {}) == [r["name"]]
+    d, = _open(r["id"])
+    assert asks.PUSH_ELSEWHERE in d["question"] and d["acts"][0]["label"] == push["label"]
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: "")
+    publish = fullsend.hold_key(r, head, "diverged")
+
+    def answer(which):
+        if which == "agent":
+            _edit(r["id"], picked=0, choice=0, answer=push["label"], answered=int(time.time()), answer_via=next(iter(decisions.REPLY)))
+        else:
+            _plan_act(r)  # still asked while the agent's own question is answered and waits
+            assert _open(publish)[0]["options"] == ["Push it", "Leave it"] and asks.PUSH_ELSEWHERE not in _open(publish)[0]["question"]
+            _reply("Push it")
+        scan(said=said)
+    answer(first)
+    assert asks.run_answers([r]) == [] and not sent and not _publishes(r)
+    answer("publish" if first == "agent" else "agent")
+    assert len(asks.run_answers([r])) == 1 and len(sent) == 1 and sent[0].startswith("Push the branch through the audit.")
+    scan(agent={"state": "working", "type": "codex", "terminal": "%7"}, screen={"state": "working", "prob": 1})
+    assert audit._recorded_push_allowed(r, head, target)
+    assert asks.run_answers([r]) == [] and len(sent) == 1
+
+
+def test_only_an_answer_that_pushes_a_rewritten_branch_waits(waiting, monkeypatch):
+    """"Leave it" on the publish question keeps the push waiting. An answer that doesn't push, one on the publish question
+    itself, one whose PR moved and one a day old don't wait, nor does any on a branch that wasn't rewritten or without Full send."""
+    import asks
+    r, git, scan = waiting
+    head = git("rev-parse", "HEAD")
+    scan(said="Rebased onto main. May I replace the old commits, or would you rather compare them first?")
+    push, look = {"id": "tell", "label": "Push it", "pushes": True}, {"id": "tell", "label": "Compare first, don't push"}
+    rec = {"key": r["id"], "sha": r["mr"]["sha"], "goal": r.get("goal"), "answered": int(time.time())}
+    assert asks._awaits_push_yes(rec, r, push) and not asks._awaits_push_yes(rec, r, look)
+    assert not asks._awaits_push_yes(rec | {"key": fullsend.hold_key(r, head, "diverged")}, r, push)
+    assert not asks._awaits_push_yes(rec | {"sha": "0" * 40}, r, push)
+    assert not asks._awaits_push_yes(rec | {"answered": int(time.time()) - asks.LATE_SECS - 5}, r, push)
+    _plan_act(r)
+    _reply("Leave it")
+    assert asks._awaits_push_yes(rec, r, push)
+    with monkeypatch.context() as m:
+        m.setattr(fullsend, "relation", lambda row: "ahead")
+        assert not asks._awaits_push_yes(rec, r, push)
+    with monkeypatch.context() as m:  # a checkout that can't be read never stops the answers behind it: the gate still refuses this push
+        m.setattr(fullsend, "relation", lambda row: 1 / 0)
+        assert not asks._awaits_push_yes(rec, r, push)
+    monkeypatch.setattr(fullsend, "is_member", lambda row: False)
+    assert not asks._awaits_push_yes(rec, r, push)
+
+
 def test_a_parked_rewritten_row_asks_push_it_launches_and_the_gate_takes_it(waiting, monkeypatch):
     """The row's own question is open (asking_holds makes it yours): the publish question still goes out, only for you to
     answer, never while its agent works; your "Push it" un-parks it, the push launches and the real gate takes the running
