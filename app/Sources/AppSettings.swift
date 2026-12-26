@@ -289,6 +289,13 @@ final class AppSettings: ObservableObject {
         let trimmed = localName.trimmingCharacters(in: .whitespaces)
         return trimmed.isEmpty ? localDefault : trimmed
     }
+    /// Settings › Hosts › Test host: lets the connected Greenlight host send test jobs to this Mac via outbound pull worker.
+    @Published var testHostEnabled: Bool = ud.bool(forKey: "testHostEnabled") {
+        didSet {
+            ud.set(testHostEnabled, forKey: "testHostEnabled")
+            TestHostWorker.shared.sync(enabled: testHostEnabled, server: host, workerLabel: localShown)
+        }
+    }
     // Settings › Hosts: where greenlight runs. The globals host/greenlightHome/greenlightCode read these at launch, so a change asks for a relaunch.
     @Published var runHost: String = ud.string(forKey: "host") ?? "local" {
         didSet { ud.set(runHost, forKey: "host"); hostCheck = "" }

@@ -278,6 +278,23 @@ Run `greenlight.py workbench inspect store` to preview the folder, host, command
 
 `greenlight.py workbench check store` and `tryout.py profile store` use the same verification checks and cache. Both include uncommitted changes and accept `--base branch` (default `main`). Results distinguish unmatched paths (`out_of_scope`), push-only checks (`not_on_verify`) and checks left after a failure (`unrun`). For an SSH host, install Greenlight at `~/.claude/skills/greenlight` there and provide the same checkout path, profile and trusted checks. The runner compares the plan, Git tree, HEAD and changed files before executing. It does not copy dependencies or files.
 
+### Use your Mac as a second test host
+
+When Greenlight runs on a remote host (with a primary test Mac in `tryout.host`), your own Mac can join `tryout.py` as a second test host with no inbound SSH (Remote Login stays off):
+
+- **Turn it on or off anytime:** Open **Settings › Hosts › Test host** in Greenlight on your Mac and flip **Use this Mac as a test host**. The Mac connects outbound over your existing SSH route via `scripts/tryout_worker.py` and registers under `$GREENLIGHT_HOME/tryout/workers/`.
+- **Plugged in only:** Jobs run only while on AC power.
+- **Daytime (08:30–03:00 local time):** Takes only proven windowless jobs (`typecheck`, `test-ios`, `test-webkit`). Any gate that opens windows or takes focus (`test-ui`, `test-swift`, screenshots, `bughunt-fuzz`) stays on the other host.
+- **Overnight (03:00–08:30 local time):** Takes all jobs, including app UI tests and screenshots, while unlocked. If the screen is locked, app UI tests route to the other host while windowless jobs still run.
+- **08:30 cutoff and drop recovery:** At 08:30 local time, any running app UI test on your Mac stops cleanly and reruns on the other host while running windowless jobs finish. If the Mac sleeps or drops off mid-job, the job reruns on the other host.
+- **Optional 03:00 wake schedule:** Greenlight never runs `sudo` or changes `pmset`. First check existing schedules with `pmset -g sched` (`pmset repeat` replaces any existing repeating schedule, and `pmset repeat cancel` clears all repeating schedules). To wake your Mac before 03:00 while plugged in, run once in Terminal on your Mac (also printed by `python3 scripts/tryout.py wake-schedule` and copyable in Settings › Hosts):
+
+```bash
+sudo pmset repeat wakeorpoweron MTWRFSU 02:58:00
+```
+
+Check with `pmset -g sched`, or clear repeating schedules later with `sudo pmset repeat cancel`.
+
 ## Agent harnesses
 
 `harness.py` builds every headless agent command. Each harness runs with safe permissions unless you opt into bypass:

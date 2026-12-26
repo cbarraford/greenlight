@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -1501,6 +1502,14 @@ else:
 
     shots, tel, unp = tryout._capture_uitest_shots(repo, tmp_path / "out")
     assert len(shots) == 1 and Path(shots[0]).is_file() and tel.get("page_errors") == 0 and not unp, (shots, tel, unp)
+
+    # A test host's stop time during the build stops it there: nothing is launched.
+    stop = threading.Event()
+    timer = threading.Timer(0.3, stop.set)
+    timer.start()
+    shots, tel, unp = tryout._capture_uitest_shots(repo, tmp_path / "out-stopped", cancel_event=stop)
+    timer.join()
+    assert (shots, tel, unp) == ([], {"screenshots_complete": False}, ["screenshots cancelled"])
 
     # An older checkout's uitest.py has no `build` (argparse refuses it): `start` builds, under both limits together.
     older = "import argparse, sys\nif sys.argv[1] == 'build':\n    p = argparse.ArgumentParser()\n" \

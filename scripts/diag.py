@@ -25,6 +25,7 @@ that hits is left out, and if that check can't run, nothing is exported.
 Stdlib only, and no greenlight import, so every script can use it. Writing never raises.
 """
 import contextlib
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -55,7 +56,7 @@ MISFIT = 96  # exit code: this version and the app, or the saved state, don't fi
 # These run whatever the saved state is: what repairs an install or reports on it, the terminals agents live in, and the repo's own tools.
 STATELESS = frozenset({
     "diag", "update", "hook_setup", "term_bridge", "tmux_server", "pane_log",
-    "contracts", "design_system", "icons", "macos_app", "perf_gate", "prof", "release", "run_js_tests", "tokens", "tryout"})
+    "contracts", "design_system", "icons", "macos_app", "perf_gate", "prof", "release", "run_js_tests", "tokens", "tryout", "tryout_worker"})
 MAX = 5 << 20  # ponytail: size rotation, no compression; enough for a local trail
 KEEP = 3
 # <generated:telemetry>
@@ -87,6 +88,7 @@ CLASSES = (  # first match wins: classify()
     ("rate_limit", "rate.?limit|\\b429\\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"),
     ("auth", "\\b401\\b|\\b403\\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|host key verification|invalid_grant|\\boauth"),
     ("permission", "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"),
+    ("disk_full", "no space left on device|\\bENOSPC\\b|dis[ck] quota exceeded|\\bEDQUOT\\b|database or disk is full"),
     ("timeout", "timed? ?out|timeout|deadline"),
     ("network", "could not resolve|name or service not known|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network|unreachable|TLS|SSL|unexpected EOF|broken pipe"),
     ("transient", "\\b50[0234]\\b|bad gateway|service unavailable"),
@@ -263,6 +265,8 @@ def harness_env(env=None):
 
 def classify(text):
     """An error message as one class word, so the message itself is never stored."""
+    if isinstance(text, OSError) and text.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "disk_full"
     text = str(text or "")
     return next((c for c, r in CLASS_RES if r.search(text)), "other")
 
