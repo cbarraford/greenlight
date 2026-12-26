@@ -145,8 +145,7 @@ spells wrong needs a word in `modelWords` or a case in `modelRouteName`.
 
 ## Verify
 
-Run all six gates in `AGENTS.md`: `make lint`, `make test-py`, `make test-js`, `make typecheck`, `make check-diff`, and
-`make coverage`. Run `audit.py review` before opening a PR, and the Mac UI gates
+Run every gate in `AGENTS.md`'s "Required Verification Gates". Run `audit.py review` before opening a PR, and the Mac UI gates
 (`tryout.py run --gates test-ui,test-webkit --screenshots`) if `app/` changed. Then run the real CLI once through
 `harness.py` (a headless `chat.py` turn on a scratch `CHAT_DIR`, and an interactive Basement launch) so you see its real
 stream and prompts, not just argv in a test.

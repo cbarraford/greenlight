@@ -21,7 +21,7 @@ Options: `automerge`
 5. `threads` — No unresolved review threads. Owner: agent (verify, then fix or reply, and resolve).
 6. `verified` — A fresh verifier tried the change out end to end at the real user surface and graded it on the 5-dimension quality rubric (`goal_fit`, `surface_realism`, `ux_craft` when UI changed, `ergonomics`, `proof_completeness`; ship bar ≥ 4.0/5 average, every dimension ≥ 3.0, all hard gates green, zero unproven touched surfaces). Owner: agent (fresh context, on a different agent from the builder whenever another is configured). Run `python3 ~/.claude/skills/greenlight/scripts/tryout.py run --base origin/main --reuse-ci` (reuses tree-cached gates and green CI checks on clean `HEAD`, and offloads Swift/WebKit/UI/`--uitest` checks and screenshots to `mini` via `config.json`'s `tryout.host`/`tryout.hosts` or `--host mini`), exercise real user flows and edge cases, and record the SHA-pinned verdict with `python3 ~/.claude/skills/greenlight/scripts/greenlight.py verify <project> <iid> auto --sha <sha> --score ... --grade-file ...`. Pure `docs`-tier diffs (`.md`/`.txt`/`.rst` outside `app/`/`brand/`/`prompts/`/`skills/`/`lifecycles/`/`scripts/`/`tests/` and hidden folders like `.github/`, never agent instructions such as `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` or `SKILL.md`, no pinned scenarios) may fast-track via `tryout.py run --reuse-ci --grade --record <project>#<iid>` (or orchestrator pre-bake auto-verify) without a full verifier session. So may a tests-only diff (`tests/test_*.py`, `tests/test_*.cjs`, `tests/conftest.py`, `app/Tests/*.swift`, with or without such docs; never the app-launching `tests/test_uitest*` suites, nor a diff that deletes or renames a file) once every gate its tier requires is green. Never wave through unproven macOS/UI changes: if `mini` is unreachable when `app/` changed, record `--unproven` so it escalates to the maintainer instead of automerging.
 7. `ready` — Not a draft. Owner: greenlight (`gh pr ready`), unless the goal says to keep it as a draft. Then ask the user.
-8. `merge` — GitHub reports it mergeable. A PR into `main` is merged by greenlight (`gh pr merge --merge`) once every step above passes; a goal that says "hold" still comes to the user. A PR stacked on another branch waits on that branch's PR to merge first; greenlight never merges it into the side branch.
+8. `merge` — GitHub reports it mergeable. A PR into `main` is merged by greenlight (squashed, the only method this repo allows) once every step above passes; a goal that says "hold" still comes to the user. A PR stacked on another branch waits on that branch's PR to merge first; greenlight never merges it into the side branch.
 
 ## Rules
 
@@ -36,6 +36,9 @@ Options: `automerge`
 The items are in `.greenlight/checklist.md`, not here. In the worktree, run `python3 ~/.claude/skills/greenlight/scripts/checklist.py --base origin/<the PR's target branch>`. It prints the items for the files you changed, as they stand on the target branch, and the general ones that name no file. Check every printed item whose condition fits the diff. If the output doesn't end with `end of checklist`, it was cut: send it to a file and read that in parts. If the command fails, read `.greenlight/checklist.md` whole.
 
 A new item is one line at the end of that file, written like this: "`app/dashboard.html` (when it applies): what to drive, and what must hold." This section is part of the playbook the user approves, so no items go here.
+
+Delete an item only after breaking the behaviour it describes and seeing a test fail for it. "A test covers it" isn't
+enough on its own: in a trial of items marked that way, the tests we ran missed about 43% of the breaks.
 
 ## Local Checks
 
