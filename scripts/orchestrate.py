@@ -4382,7 +4382,8 @@ def tick(workspace=None, generation=None):
             or (any(r["next"]["owner"] == "done" or (r.get("mr") or {}).get("state") == "merged" for r in rows)
                 and not cleanup_ran_lately())):
         fresh_paths = [os.path.normpath(r["path"]) for r in rows if r.get("_merged_now") and r.get("path")]
-        with _temp_env(GREENLIGHT_CLEANUP_FRESH_PATHS=json.dumps(fresh_paths) if fresh_paths else None):
+        with _temp_env(GREENLIGHT_CLEANUP_FRESH_PATHS=json.dumps(fresh_paths) if fresh_paths else None,
+                       GREENLIGHT_CLEANUP_TICK="1"):
             code, text = script("cleanup.py", "apply")
         out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
     if merged_now:
