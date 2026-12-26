@@ -76,7 +76,7 @@ def test_native_ci(tmp_path):
             assert (subprocess.run(["bash", "-ec", GATE], env=one, cwd=tmp_path).returncode == 0) is ok, (job, result)
 
     # Only a pending first push to main superseded by a newer push may be cancelled.
-    routes = _superseded_routes(["macos-swift (native-ui-core)"], newer_runs=((2002, 102, None),))
+    routes = _superseded_routes(["macos-swift (native-ui-floors)"], newer_runs=((2002, 102, None),))
     with _fake_github_api(routes) as api_url:
         env.update(GITHUB_EVENT_NAME="push", NATIVE_UI="cancelled", GITHUB_REPOSITORY="cbarraford/greenlight",
                    GITHUB_RUN_ID="1001", GITHUB_RUN_NUMBER="101", GITHUB_REF_NAME="main",

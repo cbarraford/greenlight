@@ -71,7 +71,7 @@ jobs:
               with urllib.request.urlopen(urllib.request.Request(f"{api}{path}", headers=headers), timeout=15) as resp:
                   return json.loads(resp.read().decode("utf-8"))
           swift = {"macos-swift (swift)"}
-          native = {"macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"}
+          native = {"macos-swift (native-ui-floors)", "macos-swift (native-ui-settings)", "macos-swift (native-ui-multi)"}
           q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
           runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}").get("workflow_runs", [])
           newer = sorted((r for r in runs if int(r.get("run_number") or 0) > run_num), key=lambda r: int(r["run_number"]))
@@ -268,8 +268,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: core
-            suites: tests/test_uitest.py
+          - name: floors
+            suites: tests/test_uitest.py:floors
+          - name: settings
+            suites: tests/test_uitest.py:settings
           - name: multi
             suites: tests/test_uitest_l1.py tests/test_uitest_palette.py tests/test_uitest_relaunch.py
     # Replace only the pending first-attempt main job per shard. Reruns of older commits use their own groups.
@@ -304,7 +306,7 @@ jobs:
           set -euo pipefail
           for suite in $SUITES; do
             echo "::group::$suite"
-            UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u "$suite"
+            UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u ${suite/:/ }  # file:part
             echo "::endgroup::"
           done
       - name: Upload failure diagnostics

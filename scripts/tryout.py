@@ -94,7 +94,7 @@ CI_CHECK_GATE_MAP: dict[str | tuple[str, ...], tuple[str, ...]] = {
     "js-playwright (webkit)": ("test-webkit",),
     "macos-swift": ("typecheck", "test-swift", "test-ui"),
     "macos-swift (native-ui)": ("test-ui",),
-    ("macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"): ("test-ui",),
+    ("macos-swift (native-ui-floors)", "macos-swift (native-ui-settings)", "macos-swift (native-ui-multi)"): ("test-ui",),
     "macos-swift (swift)": ("typecheck", "test-swift"),
 }
 

@@ -14,11 +14,13 @@ import threading
 from pathlib import Path
 
 import pytest
+import test_uitest
 import tryout
 from _gl.quick_http import QuickHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (ROOT / ".github/workflows/tests.yml").read_text()
+NATIVE_SHARDS = [f"macos-swift (native-ui-{s})" for s in ("floors", "settings", "multi")]
 ACTION_SETUP_PY = (ROOT / ".github/actions/setup-py-ci/action.yml").read_text()
 MAKEFILE = (ROOT / "Makefile").read_text()
 
@@ -64,7 +66,8 @@ def test_native_shards_run_every_make_test_ui_suite():
     suites = [cmd.removeprefix("python3 ") for cmd in recipe("test-ui")]
     assert "tests/test_uitest_relaunch.py" in suites
     sharded = [s for row in re.findall(r"^ +suites: (.+)$", job("macos-native-ui"), re.M) for s in row.split()]
-    assert sorted(sharded) == sorted(suites)  # each in one shard, once
+    parts = [f"tests/test_uitest.py:{part}" for part in test_uitest.PARTS]
+    assert sorted(sharded) == sorted([*parts, *(s for s in suites if s != "tests/test_uitest.py")])  # each in one shard, once
     # A change to a suite alone must start the job.
     paths = re.search(r"^ +(app_paths=\(.+?\))$", job("changes"), re.M | re.S)
     assert paths
@@ -231,7 +234,7 @@ def _superseded_routes(job_names, *, cur_steps=(), newer_runs=((2002, 102, None)
 
 @pytest.mark.parametrize("mac_job, job_names", [
     ("SWIFT", ["macos-swift (swift)"]),
-    ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
+    ("NATIVE_UI", NATIVE_SHARDS),
 ])
 @pytest.mark.parametrize("event, attempt, result, passes", [
     ("pull_request", "1", "success", True), ("push", "1", "success", True),
@@ -249,7 +252,7 @@ def test_gate_excuses_only_a_mac_job_a_newer_main_push_replaced(mac_job, job_nam
 
 @pytest.mark.parametrize("mac_job, job_names", [
     ("SWIFT", ["macos-swift (swift)"]),
-    ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
+    ("NATIVE_UI", NATIVE_SHARDS),
 ])
 @pytest.mark.parametrize("scenario", [
     "older_push_only", "newer_push_skipped", "newer_push_cancelled", "newer_push_action_required",
@@ -287,10 +290,10 @@ def test_gate_finds_the_replacement_behind_a_cancelled_run_and_many_that_skipped
 
 def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
     script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
-    routes = _superseded_routes(["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"])
+    routes = _superseded_routes(NATIVE_SHARDS)
     routes["/repos/cbarraford/greenlight/actions/runs/2002/jobs?per_page=100"] = (
         200,
-        {"jobs": [{"name": "macos-swift (native-ui-core)", "conclusion": None}]},
+        {"jobs": [{"name": NATIVE_SHARDS[0], "conclusion": None}]},
     )
     with _fake_github_api(routes) as api_url:
         p = subprocess.run(["bash", "-e", "-c", script], env=_gate_env(api_url, NATIVE_UI="cancelled"),
@@ -338,9 +341,9 @@ def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_th
 
     every = {"app": "true", "native": "true", "page": "true", "perf": "true"}
     no_mac = {**every, "app": "false", "native": "false"}
-    swift, core, multi = "macos-swift (swift)", "macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"
+    swift, (floors, settings, multi) = "macos-swift (swift)", NATIVE_SHARDS
     ok = {"changes": "success"}
-    waiting = {**ok, swift: None, core: None, multi: None}
+    waiting = {**ok, **dict.fromkeys([swift, *NATIVE_SHARDS])}
 
     # No newer run ([skip ci]), an older one, or a newer one that scheduled no Mac job: this push runs them all.
     for jobs_by_run in (
@@ -351,17 +354,17 @@ def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_th
     # One that scheduled only some: this push must not replace those, and runs the rest.
     for conclusion in ("cancelled", "action_required"):
         assert run_filter({102: {**waiting, swift: conclusion}}) == {**every, "native": "false"}, conclusion
-    assert run_filter({102: {**ok, swift: None, core: None}}) == {**every, "app": "false"}
+    assert run_filter({102: {**ok, swift: None, floors: None, settings: None}}) == {**every, "app": "false"}
     assert run_filter({102: waiting}, runs_status=500) == every
     assert run_filter({}, error_runs=(102,)) == every
 
     # A newer run scheduled them all: this push skips its own. A rerun of it still runs everything.
     for conclusion in (None, "success", "failure", "timed_out"):
-        assert run_filter({102: {**ok, swift: conclusion, core: conclusion, multi: conclusion}}) == no_mac, conclusion
+        assert run_filter({102: {**ok, **dict.fromkeys([swift, *NATIVE_SHARDS], conclusion)}}) == no_mac, conclusion
     assert run_filter({102: waiting}, attempt="2") == every
 
     # Several newer runs may cover them between them, past an unreadable run or a long backlog.
-    assert run_filter({102: {**waiting, swift: "cancelled", core: "cancelled"}, 104: {**waiting, multi: "cancelled"}}, error_runs=(103,)) == no_mac
+    assert run_filter({102: {**waiting, swift: "cancelled", floors: "cancelled", settings: "cancelled"}, 104: {**waiting, multi: "cancelled"}}, error_runs=(103,)) == no_mac
     backlog = {n: {**ok, swift: "skipped"} for n in range(102, 132)}
     assert run_filter({**backlog, 132: waiting}) == no_mac
 
