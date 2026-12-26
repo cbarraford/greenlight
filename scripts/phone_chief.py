@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Container, Iterator
+from collections.abc import Callable, Container, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -382,7 +382,14 @@ def _worker(doc: dict[str, Any]) -> str | None:
     m = doc["messages"][-1] if doc["messages"] else {}
     if not m or m.get("stopped") or m.get("reply") and not _alive(m["turn"]):
         return None
-    return m.get("by") or (m["id"].partition(":")[0] if m["kind"] != "answer" else None)
+    if by := m.get("by"):
+        return str(by)
+    if m["kind"] != "answer":
+        return str(m["id"]).partition(":")[0]
+    for r in decisions.load():
+        if f"answer-{r.get('id')}-{r.get('answered_ns')}" == m["id"] and r.get("device"):
+            return str(r["device"])
+    return None
 
 
 def worker() -> str | None:
@@ -438,29 +445,40 @@ def _heard(mid: str) -> bool | None:
         return False
 
 
-def relay(paired: Container[str]) -> None:
+def _reopen(x: dict[str, Any]) -> None:
+    x.update(answer=None, answered=None, answer_via=None, choice=None)
+    for k in ("answered_ns", "chief", "device", "picked"):
+        x.pop(k, None)
+
+
+def relay(paired: Container[str] | Callable[[], Container[str]]) -> None:
     """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land), and mark it once a model has it. One from
-    a phone that is no longer paired goes nowhere: its question is open again."""
+    a phone that is no longer paired goes nowhere: its question is open again, unless Chief already heard it."""
     waiting = [r for r in decisions.load() if (r.get("chief") or {}).get("state") == "waiting"]
     if not waiting:
         return
+    active = paired() if callable(paired) else paired
     r = min(waiting, key=lambda r: r.get("answered_ns") or 0)
-    live = r.get("answer") and not r.get("undone")
-    trusted = r.get("device") in paired
-    if live and trusted:
+    live = bool(r.get("answer") and not r.get("undone"))
+    reopen = False
+    if live:
         mid = f"answer-{r['id']}-{r['answered_ns']}"
         heard = _heard(mid)
-        if heard is False:
-            body = f"{decisions.REPLY['notification']}{r['question']}\")\n{r['answer']}"
-            if send(mid, r["answer"], kind="answer", about=r["question"], body=body, by=r["device"])["did"] == "failed":
-                raise OSError("Chief couldn't be started")
-        if not heard:
+        if r.get("device") in active:
+            if heard is False:
+                body = f"{decisions.REPLY['notification']}{r['question']}\")\n{r['answer']}"
+                if send(mid, r["answer"], kind="answer", about=r["question"], body=body, by=r["device"])["did"] == "failed":
+                    raise OSError("Chief couldn't be started")
+            if not heard:
+                return
+        elif heard is None:
             return
+        elif heard is False:
+            reopen = True
     with decisions.book() as recs:
         for x in recs:
             if x["id"] == r["id"] and x.get("answered_ns") == r.get("answered_ns") and x.get("chief"):
-                x["chief"] = {"state": "sent"}
-                if live and not trusted:
-                    x.update(answer=None, answered=None, answer_via=None, choice=None)
-                    for k in ("answered_ns", "chief", "device", "picked"):
-                        x.pop(k, None)
+                if reopen:
+                    _reopen(x)
+                else:
+                    x["chief"] = {"state": "sent"}

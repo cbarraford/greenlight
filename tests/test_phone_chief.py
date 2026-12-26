@@ -678,3 +678,51 @@ def test_what_the_mac_must_answer_is_held_in_words_too(srv, question, options, t
     token = paired(srv)
     r = send(srv, token, listed(srv, token)[0], text)
     assert (r.code, r.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None and "chief" not in rec_of(q["id"])
+
+
+def test_relay_reads_pairing_after_loading_decisions(srv, chief):  # noqa: F811
+    q, token = ask(), paired(srv)
+    send(srv, token, listed(srv, token)[0], "Only the lint job")
+    order: list[str] = []
+    real_load = decisions.load
+
+    def tracked_load():
+        order.append("decisions")
+        return real_load()
+
+    def tracked_paired():
+        order.append("paired")
+        return phone_api._paired()
+
+    decisions.load = tracked_load
+    try:
+        phone_chief.relay(tracked_paired)
+    finally:
+        decisions.load = real_load
+    assert order == ["decisions", "paired"]
+    assert rec_of(q["id"])["answer"] == "Only the lint job"
+
+
+def test_revoking_after_dispatch_does_not_reopen_already_delivered_answer(srv, chief):  # noqa: F811
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "Only the lint job")
+    phone_chief.relay(phone_api._paired)
+    settled(srv, kept)  # Chief took and finished the answer
+    phone_api.revoke(phone_api.device_of(lost))
+    phone_chief.relay(phone_api._paired)
+    rec = rec_of(q["id"])
+    assert rec["answer"] == "Only the lint job" and rec["chief"] == {"state": "sent"}
+
+
+def test_worker_falls_back_to_decision_device_for_legacy_answer(srv, chief):  # noqa: F811
+    _, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired)
+    settled(srv, kept, "running")
+    with phone_chief._thread() as doc:
+        doc["messages"][-1].pop("by", None)  # simulate turn started before `by` existed
+    assert phone_chief.worker() == phone_api.device_of(lost)
+    phone_api.revoke(phone_api.device_of(lost))
+    assert phone_api._let_go()
+    settled(srv, kept, "failed")
+    assert phone_chief.worker() is None

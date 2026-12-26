@@ -67,6 +67,7 @@ CODE_LEN = 10
 UNUSED_SECS = 30 * 86400  # a phone not heard from for this long is unpaired
 PAIRED_SECS = 90 * 86400  # and so is every phone, this long after it was paired
 OWNER_SECS = 600  # how long who owns this Tailscale node is remembered
+OWNER_RETRY = 60  # retry backoff after a failed Tailscale owner lookup
 SEEN_EVERY = 60  # how often a phone's "last seen" is written
 WATCH_SECS = 15
 PUSH_SECS = 5
@@ -226,13 +227,23 @@ def _ask_here(device: str, name: str) -> None:
     words = f"\u201c{name}\u201d wants to use Greenlight on this Mac.\n\nIt could start agents, answer them and read their screens. Allow it only if you are pairing this phone right now."
     script = ('on run argv', 'activate', 'display dialog (item 1 of argv) with title "Greenlight" buttons {"Don\u2019t Allow", "Allow"} '
               'default button 1 with icon caution giving up after 540', 'if gave up of result then return "late"', 'return button returned of result', 'end run')
-    r = subprocess.run(["osascript", *[a for line in script for a in ("-e", line)], words], capture_output=True, text=True, timeout=560)
+    try:
+        r = subprocess.run(["osascript", *[a for line in script for a in ("-e", line)], words], capture_output=True, text=True, timeout=560)
+    except (subprocess.TimeoutExpired, OSError):
+        diag.event("phone", op="allow", outcome="failed")
+        return
     said = r.stdout.strip()
     if said == "Allow":
         allow(device)
-    elif r.returncode == 0 and said != "late":
+        outcome = "ok"
+    elif r.returncode == 0 and said == "late":
+        outcome = "late"
+    elif r.returncode == 0:
         revoke(device, waiting=True)  # it may have been allowed with the command meanwhile
-    diag.event("phone", op="allow", outcome="ok" if said == "Allow" else "late" if said == "late" else "denied" if r.returncode == 0 else "failed")
+        outcome = "denied"
+    else:
+        outcome = "failed"
+    diag.event("phone", op="allow", outcome=outcome)
 
 
 # ---- whose tailnet
@@ -253,7 +264,7 @@ def owner() -> str | None:
         users = u if isinstance(u := doc.get("User"), dict) else {}
         user = {} if me.get("Tags") else users.get(str(me.get("UserID"))) or {}
         login = str(user.get("LoginName") or "").lower() or None
-        _owner = (time.monotonic() + (OWNER_SECS if login else SEEN_EVERY), login)
+        _owner = (time.monotonic() + (OWNER_SECS if login else OWNER_RETRY), login)
     return _owner[1]
 
 
@@ -626,7 +637,7 @@ def _relay(srv: Server) -> None:
     pause: float = RELAY_SECS
     while not srv.stopped.wait(pause):
         try:
-            phone_chief.relay(_paired())
+            phone_chief.relay(_paired)
             pause = RELAY_SECS
         except Exception as e:  # noqa: BLE001 - it must not end the thread
             if pause == RELAY_SECS:
@@ -879,7 +890,9 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "revoke":
             ok = revoke(a.device)
             if not _let_go():  # also when the server is off, and nothing else would
-                print("Revoked, but what Chief is doing for it couldn't be stopped. Run this again.", file=sys.stderr)
+                msg = "Revoked, but what Chief is doing for it couldn't be stopped. Run this again." if ok else \
+                    "No paired phone has that id, and what Chief is doing for an unpaired phone couldn't be stopped. Run this again."
+                print(msg, file=sys.stderr)
                 return 2
             print("Revoked. Its next request is refused, and what Chief was doing for it has stopped." if ok else "No paired phone has that id; see phone_api.py devices.")
             return 0 if ok else 1

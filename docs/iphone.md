@@ -234,7 +234,7 @@ verdict, trusting a folder, and any kind of question that isn't on the list in `
 
 Chief can look things up, keep your tasks, and start or message agents. Looking things up covers your workspaces, Greenlight's own files, and
 `gh` and `glab` commands that only read. Anything else it wants to run shows on the phone with **Allow once** and
-**Deny**. Allowing runs exactly the command shown, one time. For a page on the web or a file, it covers the site or folder shown until that
+**Deny**. Allowing runs exactly the command shown, one time. For a page on the web, it covers the site shown until that
 reply ends. There is no "always allow" on the phone.
 
 What stays on the Mac stays there when Chief is asked too: Greenlight's own commands refuse a merge, a sign-off, a promotion or a verdict from a
