@@ -251,7 +251,7 @@ def agent(a, engine, log):
         out, err, code = str(e), "", 127
         a["_never_ran_rc"] = 127 if isinstance(e, FileNotFoundError) else 1
     out, tokens, failed = reply(engine, out)
-    code = code or int(failed)
+    code, err = code or int(failed), reply(engine, err)[0]  # stderr's JSON log lines aren't errors: "HTTP 429" in one is no limit
     # the summary, ping and error class come from the end of the text: a failed run's error goes there, else its reply
     out = "\n".join(x.strip() for x in ((out, err) if code else (err, out)) if x.strip())
     log.write(f"$ {engine}\n{out}\n[exit {code}]\n")

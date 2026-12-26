@@ -699,6 +699,9 @@ def test_automation_falls_back_when_claude_never_ran(signed_in_agents, gl_home, 
         {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "true", "description": "Check another repository for changes"}}]}})
     rec = run_case(f"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo '{step}'; done; echo 'Error: connection timed out' >&2; exit 1")
     assert rec["status"] == "failed" and rec["summary"].endswith("Error: connection timed out"), rec
+    # a JSON log line on stderr is no rate limit: the run had started, so nothing else may repeat it
+    rec = run_case(f"echo '{step}'; echo '{{\"level\": \"debug\", \"message\": \"retry succeeded after HTTP 429\"}}' >&2; exit 1")
+    assert rec["status"] == "failed" and rec["engine"] == "claude", rec
     # a run that worked keeps its reply there, whatever it warned about on stderr
     done = json.dumps({"type": "result", "is_error": False, "result": "all clear"})
     rec = run_case(f"echo '{done}'; echo 'npm warn deprecated' >&2")
