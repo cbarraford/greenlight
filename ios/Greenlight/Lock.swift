@@ -36,6 +36,7 @@ struct Gate {
 /// typing stays, and iOS's picture of the app for the app switcher shows the cover.
 @MainActor @Observable final class Lock {
     enum Said: Sendable { case yes, no(String?) }
+    #if DEBUG
     private actor Scripted {  // "yes,no,none": one answer per ask; the last one repeats
         private var steps: [String]
         init(_ raw: String) { steps = raw.split(separator: ",").map(String.init) }
@@ -44,6 +45,7 @@ struct Gate {
             return said == "yes" ? .yes : .no(said == "none" ? Lock.noPasscode : nil)
         }
     }
+    #endif
     static let shared = Lock(away: GreenlightApp.argument("away").flatMap(Double.init).flatMap { $0.isFinite && $0 >= 0 && $0 <= 86_400 ? .seconds($0) : nil } ?? Gate.defaultAway)
     private(set) var asking = false
     private(set) var locked = false  // it asked and didn't get a yes; before that the cover has no words
@@ -60,14 +62,8 @@ struct Gate {
         self.check = check ?? Lock.makeDefaultCheck()
     }
 
-    /// Never in a release build, and never on a phone with its real pairings: a UI test's vault holds none.
-    private static var off: Bool {
-        if GreenlightApp.argument("lock") != nil { return false }
-        return GreenlightApp.argument("vault") != nil
-    }
-
     func start() {
-        guard !Self.off, watching.isEmpty else { return }
+        guard watching.isEmpty else { return }
         on(UIScene.willConnectNotification) { $0.cover($1) }
         on(UIScene.willEnterForegroundNotification) { $0.gate.enter(); $0.cover($1) }
         on(UIScene.didEnterBackgroundNotification) { $0.leave(.now); $0.cover($1) }
@@ -115,10 +111,12 @@ struct Gate {
     }
 
     private static func makeDefaultCheck() -> @Sendable () async -> Said {
-        if let raw = GreenlightApp.argument("lock") {  // UI tests can't show a face
+        #if DEBUG
+        if let raw = GreenlightApp.argument("lock") {  // a simulator has no face to show
             let scripted = Scripted(raw)
             return { await scripted.next() }
         }
+        #endif
         return { await authenticate() }
     }
 

@@ -739,6 +739,36 @@ def test_ios_fixture_kills_workers_that_ignore_eof():
     assert stubborn.poll() is not None
 
 
+def test_ios_fixture_pairs_through_the_real_yes(tmp_path):
+    """A new phone waits in the fixture as on any host: somebody there clicks Allow at once, or, after `ask_first`, nobody does."""
+    mod = _load_ios_fixture("ios_fixture_yes_test")
+    worker, url = mod._spawn_host_worker("studio", mod._make_owned_home(tmp_path, "studio"))
+
+    def at(address):
+        return SimpleNamespace(server_address=("127.0.0.1", int(address.rsplit(":", 1)[1])))
+
+    def control(what):
+        r = call(at(url), "POST", f"/{what}", {})
+        assert r.code == 200, r.doc
+        return r.doc
+
+    def new_phone():
+        c = control("code")
+        r = call(at(c["url"]), "POST", "/v1/pair", {"code": c["code"], "name": "A"})
+        assert r.code == 200
+        return lambda: call(at(c["url"]), "GET", "/v1/host", token=r.doc["token"]).code
+    try:
+        control("reset")
+        assert new_phone()() == 200
+        control("ask_first")
+        waits = new_phone()
+        assert waits() == 403 and len(control("allow")["allowed"]) == 1 and waits() == 200
+        control("reset")
+        assert new_phone()() == 200
+    finally:
+        mod._stop_workers([worker])
+
+
 FAKE_IOS = """
 import json, os, subprocess, sys, time
 from pathlib import Path
