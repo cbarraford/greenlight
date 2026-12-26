@@ -71,6 +71,17 @@ def test_green_native_shards_stand_in_for_make_test_ui():
         assert "test-ui" not in tryout.ci_reusable_gates(checks - {missing})
 
 
+def test_the_cached_swift_binary_is_keyed_on_all_it_is_built_from():
+    native = job("macos-native-ui")
+    compiled = re.search(r"^ +run: swiftc (.+)$", native, re.M)
+    key = re.search(r"^ +key: greenlight-ci-(.+)$", native, re.M)
+    assert compiled and key
+    inputs = [a for a in compiled.group(1).split() if a.endswith(".swift")]
+    assert inputs and all(f"'{a}'" in key.group(1) for a in inputs)
+    assert "'.github/workflows/tests.yml'" in key.group(1)  # the flags
+    assert "env.MAC_IMAGE" in key.group(1)  # the toolchain
+
+
 def test_gate_requires_both_jobs():
     gate = job("ci-gate")
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
