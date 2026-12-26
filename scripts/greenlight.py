@@ -392,7 +392,7 @@ def orca_cli(*args, timeout=120):
     out = json.loads(run([exe, *args, *env, "--json"], timeout=timeout))
     if not out.get("ok"):
         err = str(out.get("error") or "")
-        raise _cmd_error(f"orca {' '.join(args)}: {err}", tool="orca", msg_class=diag.classify(err))
+        raise _cmd_error(f"orca {' '.join(args)}: {err}", tool="orca", msg_class=diag.classify(err), err=err)
     return out["result"]
 
 
@@ -4745,14 +4745,21 @@ def scan_failed(e, started_ns=None):
     return out
 
 
-def scan_cause(e, info, what="scan failed"):
+def scan_cause(e, info=None, what="scan failed"):
     """One line for a precheck whose scan died: scan_failed()'s summary and fix, then the error's last line
     (without run()'s argv prefix: it has project paths, and it pushed the summary out of auto.py's 200 chars)."""
-    text = str(e).partition(": ")[2] if getattr(e, "_gl_tool", None) is not None else str(e)
+    info = scan_failure(e) if info is None else info
+    if (err := getattr(e, "_gl_err", None)) is not None:
+        text = err
+    elif isinstance(e, subprocess.TimeoutExpired):
+        text = f"timed out after {e.timeout}s"
+    else:
+        text = str(e)
+    fallback = f"exit {rc}" if (rc := getattr(e, "_gl_rc", None)) is not None else type(e).__name__
     tail = next((ln.strip() for ln in reversed(text.splitlines())  # gh's own last line is a second way to sign in
-                 if ln.strip() and not ln.startswith("Alternatively,")), type(e).__name__)
-    head = (info or {}).get("msg") or "crashed"
-    fix = (info or {}).get("fix")
+                 if ln.strip() and not ln.startswith("Alternatively,")), fallback)
+    head = info.get("msg") or "crashed"
+    fix = info.get("fix")
     return f"{what} ({head}{f'; {fix}' if fix else ''}): {tail[:200]}"
 
 
@@ -4917,7 +4924,7 @@ def precheck_cli(res):
         import adopt
         n += len(adopt.plan(res["rows"], res.get("ts"))["create"])
     except Exception as e:
-        print(scan_cause(e, scan_failure(e), "adopt plan failed"), file=sys.stderr)
+        print(scan_cause(e, what="adopt plan failed"), file=sys.stderr)
     if not n and keep(res):  # no run follows its scan, so this is the freshest snapshot the dashboard will get
         _mark_scan_done(res)
     suffix = f" ({held} held awaiting user)" if held else ""
