@@ -895,6 +895,8 @@ test("the Decision Queue closes on the bell it was opened from", async page => {
   // ... nor from the composer: it gets the focus back with the keys
   await page.evaluate(() => { toView("overview"); ui.dq.t = 0 }); await press("#bar-dq"); await page.evaluate(() => { document.activeElement.blur(); keysLeft(); dqClose() });
   assert.equal(await at(), "body", "closing the queue took the keys from the composer"); await page.evaluate(() => dispatchEvent(new Event("focus"))); assert.equal(await at(), "bar-dq", "the keys came back to nothing");
+  await page.evaluate(() => { ui.dq.t = 0 }); await press("#bar-dq"); await page.evaluate(() => { document.activeElement.blur(); keysLeft(); dqClose(); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) });
+  assert.notEqual(await at(), "bar-dq", "the bell took the focus after the screen had changed");
 });
 
 test("Loft, on a refresh or as the queue closes: a new session's same question never takes the focus an option had", async page => {
@@ -908,6 +910,9 @@ test("Loft, on a refresh or as the queue closes: a new session's same question n
     await upd([who("two")]); await page.evaluate(() => dispatchEvent(new Event("focus")));
     assert.ok(await page.$(yes), "no choice on the new card"); assert.equal(await at(), "body", "a refreshed card's choice took the focus"); await page.keyboard.press("Enter"); assert.equal(await answers(), 0);
   }
+  // The agents' own window shows no Loft, whatever view the board was left in
+  await page.evaluate(() => mc.mode({only: "agents"})); await upd([who("one")]); await page.focus("article.acard .open"); const card = await at(); await upd([{...who("one"), why: "moved", agent: {...who("one").agent, last: "Ship it now?"}}]);
+  assert.equal(await at(), card, "the agents' window dropped the focus"); await page.evaluate(() => { mc.mode({}); toView("loft") });
   // An answer sheet over Loft, drawn again under the queue
   await page.evaluate(() => { ui.ask = {} }); await upd([who("one")]); await page.evaluate(() => openAnswer("billing")); await menu(); await page.focus(".sheet .aopts button"); const option = await at();
   await page.evaluate(() => dqOpen()); await upd([who("two")]); assert.ok(await page.$("#" + option), "the option was drawn under another id"); await page.evaluate(() => dqClose());
@@ -952,6 +957,9 @@ test("a workspace's page, with a question replaced or answered: the focus goes t
   await page.focus("#aopt-0-0"); await batch("Drop them all?"); assert.equal(await at(), "aq", "a refresh kept the focus on a new question's option");
   const detail = d => page.evaluate(d => { ui.ask.billing.resp = {...ui.ask.billing.resp, questions: ui.ask.billing.resp.questions.map(q => ({...q, options: q.options.map(o => ({...o, description: d}))}))}; render() }, d);
   await detail("on staging"); await page.focus("#aopt-0-0"); await detail("on production"); assert.equal(await at(), "aq", "an option that does something else now kept the focus");
+  // The own-words field is its question's: another question's never takes the typing, nor the next one's as Enter goes on to it
+  await page.focus("#aother"); await batch("Keep them all?"); assert.equal(await at(), "aq", "a new question's own words field took the focus");
+  await page.fill("#aother", "maybe"); await page.keyboard.press("Enter"); assert.deepEqual([await page.evaluate(() => ui.ask.billing.b.step), await at()], [1, "aq"], "Enter in one question's own words went into the next one's");
   // Enter in the last question's own-words field goes on from it
   await page.evaluate(() => { const b = bState(ui.ask.billing); b.step = 1; render() }); await page.fill("#aother", "maybe"); await page.keyboard.press("Enter"); assert.equal(await at(), "aq", "going on from the last question's own words dropped the focus");
   // A sent reply leaves the focus on the question, from the field or from Send reply
