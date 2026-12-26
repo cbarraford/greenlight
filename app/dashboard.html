@@ -3678,7 +3678,7 @@ function gotBug(x){  // the app's answer: {op, auto?, mode, host, …diag.py bug
 const FOOT_SHORT = {raised:"your move", quiet:"waiting"};
 const halves = s => s.halves || [s];  // each host's own ts, scanned and scan_started (the app's merge of the server's and the Mac's); one host: the snapshot
 const oldest = (hs, k) => hs.reduce((a, x) => !a || (x[k] || 0) < (a[k] || 0) ? x : a, null);
-function footer(sc){
+function footer(){
   const f = document.getElementById("foot");
   bugPoll();
   const usageList = Array.isArray(ui.snap?.usage) ? ui.snap.usage.filter(p => p && p.id && ["ok", "failed", "na", "out"].includes(p.state)) : [];
@@ -3752,14 +3752,11 @@ function footer(sc){
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + (k === "needs" ? needYou(fn[k]) : stateWord(k))), h("span", {class:"sh"}, " " + (k === "needs" ? needYou(fn[k]) : FOOT_SHORT[k] || stateWord(k))))));
   if (um) kids.push(um);
-  const onBug = document.activeElement === bugBtn() && !!bugBtn();
-  const fScreen = document.getElementById("main")?._screen;
-  const footFid = !fid && !onBug && (!sc || sc.same) && f.contains(document.activeElement) && document.activeElement.id;
+  const onBug = document.activeElement === bugBtn() && !!bugBtn(), had = f.contains(document.activeElement) && document.activeElement.id;
   f._footSig = fSig; f.replaceChildren(...kids);
   if (um) umRestoreFocus(f, fid);
   if (onBug) bugBtn().focus({preventScroll: true});
-  refocusIn(f, footFid, () => document.getElementById("main")?._screen === fScreen,
-    footFid === "rescan-btn" ? () => document.getElementById("parked-btn") || document.getElementById("stats-btn") || bugBtn() : null);
+  else if (had) document.getElementById(had)?.focus({preventScroll: true});  // Refresh, parked, Stats
   footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
   umPlace(); bugPlace();
 }
@@ -5282,7 +5279,7 @@ function fsSwimBody(p, acts, data){
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), fsTrack(label, [...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)),
     atNow ? h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"}) : null]));
-  const wa = acts.filter(inW), rangeText = `${fsDayClock(w0)} to ${atNow ? "now" : fsDayClock(w1)}`, seenOff = new Set();
+  const wa = acts.filter(inW), rangeText = `${fsDayClock(w0)} to ${atNow ? "now" : fsDayClock(w1)}`;
   const nodes = [
     h("div", {class: "fslanes"},
       h("div", {class: "fslh"}, h("h4", {id: "fs-wrange"}, rangeText),
@@ -5293,11 +5290,10 @@ function fsSwimBody(p, acts, data){
         h("div", {class: "fsl ax" + (ticks.some(([, day]) => day) ? " days" : ""), "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(([t, day]) =>
           h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, day ? h("span", {class: "fsaxd"}, day + " ") : null, fsClock(t))))),  // the day above its time takes no more width
         lane("stage", "Stage"), lane("chief", "Chief"), lane("agents", "Agents"), lane("ci", "CI and test Mac"), lane("you", "You")))),
-    inWin.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, inWin.map(o => { const aid = uniqId(seenOff, "fsoff-act-" + h32(fsOffKey(o)));
-      return h("div", {class: "fsoff", id: "fsoff-" + pin.get(o), "data-off": fsOffKey(o), tabindex: "-1", role: "listitem"},
+    inWin.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, inWin.map(o => h("div", {class: "fsoff", id: "fsoff-" + pin.get(o), "data-off": fsOffKey(o), tabindex: "-1", role: "listitem"},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, o.ev)),
-      o.act === "session" && p.path ? h("button", {type: "button", id: aid, class: "btn sm sec", onclick: () => toBasement(p.name), title: basementTip(p)}, "Open its session")
-        : o.act === "run" && safeHttpUrl(p.mr?.web_url) ? h("a", {id: aid, class: "btn sm sec", href: p.mr.web_url}, forgeSay(p, "Open the MR")) : null) }))
+      o.act === "session" && p.path ? h("button", {type: "button", class: "btn sm sec", onclick: () => toBasement(p.name), title: basementTip(p)}, "Open its session")
+        : o.act === "run" && safeHttpUrl(p.mr?.web_url) ? h("a", {class: "btn sm sec", href: p.mr.web_url}, forgeSay(p, "Open the MR")) : null)))
       : h("p", {class: "fsnoff"}, "Nothing off in this window"),
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
       h("span", {}, h("i", {class: "off"}), "Off from usual"), h("span", {}, h("i", {class: "nw"}), "Now"))];
@@ -5508,15 +5504,14 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const list = rows.flatMap((r, i) => { const g = grp(r), [nowT, nowC] = fsNowText(r.p, r.sp, now, r.wait), [gl, gc, gn] = fsGlyph(r.p);
     return [i && grp(rows[i - 1]) === g ? null : h("h4", {class: "fsfh"}, heads[g]),
       h("div", {class: "fsfl", "data-fs": r.p.name, onclick: e => e.target.closest("button") || fsSelect(fsId(r.p))},
-        h("button", {type: "button", class: "fsfn", id: "fsfn-" + cssId(fsTwin(r.p)), title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(fsId(r.p))}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
+        h("button", {type: "button", class: "fsfn", title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(fsId(r.p))}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
           h("small", {}, [r.p.mr?.ref, fsStepNow(r.p)].filter(Boolean).join(" · ")))),
         fsTrack(r.p.name, lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
-  const seenOff = new Set();
   return [
     ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
       askRow.wait != null ? [" · ", h("span", {class: "fsfwait"}, askRow.wait < 60 ? "just now" : `waited ${dur(askRow.wait)}`)] : null,
-      asks.length > 1 ? [" · ", Object.assign(h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(fsId(asks[1].p))}, `+${asks.length - 1} more waiting`), {_focusKey: reviewKey(asks[1].p)})] : null),
-      Object.assign(h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => fsAnswer(ask)}, "Answer…"), {_focusKey: reviewKey(ask)})) : null,
+      asks.length > 1 ? [" · ", h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(fsId(asks[1].p))}, `+${asks.length - 1} more waiting`)] : null),
+      h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => fsAnswer(ask)}, "Answer…")) : null,
     h("p", {class: "fsfsum", id: "fs-fsum"}, [`${asks.length} need${asks.length === 1 ? "s" : ""} you`, `${offs.length} off` + (offs.length ? ` in ${fsN(new Set(offs.map(x => fsId(x.r.p))).size, "workspace")}` : ""),
       busyEl, `${mac} waiting for the test Mac`, `${fsN(moves, "move")} in ${win[0]}`].flatMap((x, i) => i ? [" · ", x] : [x])),
     h("section", {class: "fslanes"},
@@ -5529,7 +5524,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     offs.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, offs.slice(0, 6).map(({o, r}) => h("div", {class: "fsoff fsfc", id: "fsoff-" + pin.get(o), role: "listitem",
       onclick: e => e.target.closest("button") || fsSelect(fsId(r.p), {off: o})},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, `${r.p.name} · ${o.ev}`)),
-      h("button", {type: "button", id: uniqId(seenOff, "fsoff-go-" + h32(fsTwin(r.p) + "\0" + fsOffKey(o))), class: "btn sm sec", onclick: () => fsSelect(fsId(r.p), {off: o})}, "Open its lanes"))),
+      h("button", {type: "button", class: "btn sm sec", onclick: () => fsSelect(fsId(r.p), {off: o})}, "Open its lanes"))),
       offs.length > 6 ? h("p", {class: "fsnoff"}, h("button", {type: "button", id: "fsf-more-off", class: "fsflink", onclick: () => fsSelect(fsId(offs[6].r.p), {off: offs[6].o})}, `+${offs.length - 6} more`), " · open a workspace to see all of its own") : null) : h("p", {class: "fsnoff"}, "Nothing off in this window"),
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
       h("span", {}, h("i", {class: "off"}), "Off from usual"), h("span", {}, "Pick a row to open its own lanes"))];
@@ -5562,7 +5557,7 @@ function fsPanelSig(all){
   const p = ui.fsSel && fsFind(ui.fsSel, all);
   if (!p) {
     return JSON.stringify(["fleet", min, !!ui.fsLogOpen, ui.fsFWin || "", searching(), !!ui.answering, ui.snap?.max_concurrent_agents ?? null,
-      all.map(x => [fsTwin(x), x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0,
+      all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0,
         x.agent?.state || "", x.agent?.type || "", x.agent?.since || 0, x.agent?.run_since || 0, x.agent?.idle_h ?? null,
         x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "", onGithub(x),
         arr(x.steps), arr(x.activity)])]);
@@ -5603,7 +5598,7 @@ function renderFullSend(main, liveFs){
       main.replaceChildren(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, makeHead(), fsDial(),
         h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
           h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
-          h("button", {type: "button", id: "fs-go-ov", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
+          h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
     }
     if (ui.fsConfPop) fsConfPopRender();
     return;
@@ -7864,8 +7859,8 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
   if (ui.view !== "loft" && ui.goalAway) ui.goal = ui.goalAway = null;
   const {same: sameScreen, screen, wasPage, curPage} = sc;
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
-  // Loft's cards go by place, not by question: as before, only a page that has the focus gives theirs back
-  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = sameScreen && (!wasLoft || document.hasFocus()) && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && caretOf(fe);
+  // Loft's cards and Full send's fleet go by place, not by whose they are: as before, only a page that has the focus gives theirs back
+  const wasLoft = main.classList.contains("lftmode"), byPlace = wasLoft || !!document.getElementById("fs-fsum"), fe = document.activeElement, fid = sameScreen && (!byPlace || document.hasFocus()) && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && caretOf(fe);
   const drillAct = ui._drillAct || null;
   const fsName = fid && fe.closest(".fsrow")?._fsKey;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const rowKey = fid && fe.closest("article.lrow")?._key, cardKey = fid && fe.closest("article.acard")?._cardKey;
@@ -7968,9 +7963,9 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
     if ((!fi || fi.disabled) && (fid === "preply" || fid.startsWith("ap-"))) fi = main.querySelector("[id^='ap-q-']");
     if (!fi && fid === "wp-lastmsg") fi = document.getElementById("wp-viewlog");
     if ((!fi || fi.disabled) && (fid.startsWith("wp-dmode-") || fid === "wp-dreload" || fid === "wp-dretry")) fi = main.querySelector(".wtabs [aria-selected='true']");
-    // whatever else a refresh took off a page or Full send: a control there that is always drawn and that a second Enter can safely press
+    // whatever else a refresh took off a page or Full send's log: a control there that is always drawn and that a second Enter can safely press
     if (!fi || fi.disabled) fi = ui.page ? !ui.page.goal && document.getElementById("wp-goal") || main.querySelector(".wtabs [aria-selected='true']")
-      : ui.view === "fullsend" ? document.getElementById("fs-close") || document.getElementById("fs-conf-info") : fi;
+      : ui.view === "fullsend" ? document.getElementById("fs-close") : fi;
     if (fi && !fi.disabled && main.contains(fi) && fi !== document.activeElement) { const quiet = fi.matches?.(NAV); if (quiet) ui.cardBack = true; fi.focus({preventScroll: true}); if (quiet) ui.cardBack = false; caretBack(fi, fsel) }
   });
   if (fname && keysAway && navEl(fname, fkey)) { ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back
@@ -8211,7 +8206,7 @@ function render(){
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
   const sc = syncScreen();
-  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0, sc); footer(sc); renderFsBox(driving);
+  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0, sc); footer(); renderFsBox(driving);
   syncToast();
   syncSheet();
   syncQueue();
@@ -8876,9 +8871,6 @@ function dockSync(){
 function renderDock(fromRender){
   let d = document.getElementById("dock");
   if (!d) { d = h("aside", {id: "dock", "aria-label": "Context dock"}); document.body.append(h("div", {class: "dedge"}), d) }
-  const dScreen = document.getElementById("main")?._screen;
-  const had = d.contains(document.activeElement) && document.activeElement.id;
-  const dockFallback = () => d.querySelector("button.dopen, button.dx") || document.getElementById("bar-chat") || document.getElementById("pb-basement") || document.getElementById("pb-back") || document.getElementById("parked-btn") || document.getElementById("stats-btn") || document.getElementById("rescan-btn");
   const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "loft" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
   const gut = dr ? document.body.classList.contains("hasdock") : on, flip = gut !== document.body.classList.contains("hasdock");  // mid-drag the map holds still: the rail floats over it
   document.body.classList.toggle("hasdock", gut);
@@ -8898,14 +8890,13 @@ function renderDock(fromRender){
       const nm = it.members ? `${it.members.length} workspaces` : it.name;
       const full = it.members ? `${nm}: ${it.members.map(p => p.name).join(", ")}` : it.name;  // the whole name, which the rail clips
       return h("div", {class: "dslot full", "data-undock": k.key, "data-name": nm, title: `${full}\nIn the chat's context. Drag out or × to remove.`},
-        h(it.members ? "span" : "button", {type: it.members ? null : "button", id: it.members ? null : "dk-open-" + cssId(k.key), class: "dopen", "aria-label": it.members ? null : `Open ${nm}`, onclick: it.members ? null : () => openPage(it.name)},  // one workspace opens; a group has no single page
+        h(it.members ? "span" : "button", {type: it.members ? null : "button", class: "dopen", "aria-label": it.members ? null : `Open ${nm}`, onclick: it.members ? null : () => openPage(it.name)},  // one workspace opens; a group has no single page
           hexEl(it, R, {num: "", sub: "", stacked: !!it.members, dock: true}),
           h("span", {class: "dlab", style: `height:${2 * R}px`}, it.members ? `×${it.members.length}` : it.mr && it.mr.iid ? mrRef(it.mr) : ""),  // the number in the hex, the name below it
           h("span", {class: "dname"}, it.members ? stackTitle(it) : it.name)),
-        h("button", {type: "button", id: "dk-rm-" + cssId(k.key), class: "dx", "aria-label": `Remove ${nm} from chat`, title: "Remove from chat", onclick: () => { ui.dock = ui.dock.filter(x => x.key !== k.key); dockSync() }}, icon("close", 10)));
+        h("button", {type: "button", class: "dx", "aria-label": `Remove ${nm} from chat`, title: "Remove from chat", onclick: () => { ui.dock = ui.dock.filter(x => x.key !== k.key); dockSync() }}, icon("close", 10)));
     }),
     dr ? "" : h("div", {class: "dcount"}, ui.dock.length ? `${ui.dock.length} in chat` : "Drag here to add to chat"));
-  refocusIn(d, had, () => !d.hidden && document.getElementById("main")?._screen === dScreen, dockFallback);
 }
 function park(ps, on){  // a park takes every host's copy off the floor; an unpark brings back the one copy, so two hosts never both work on it
   const keys = new Set(ps.map(fsTwin)), copies = on ? ui.snap.pucks.filter(p => keys.has(fsTwin(p)) && (isFS(p) || !isParked(p) || p.auto_parked)) : ps;  // one in full send leaves it: dash.py park takes it out
@@ -8918,8 +8909,6 @@ function park(ps, on){  // a park takes every host's copy off the floor; an unpa
 function renderPark(fromRender){
   let d = document.getElementById("park");
   if (!d) { d = h("aside", {id: "park", "aria-label": "Parked workspaces"}); document.body.append(h("div", {class: "pedge"}), d) }
-  const pScreen = document.getElementById("main")?._screen;
-  const had = d.contains(document.activeElement) && document.activeElement.id;
   const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.showParked || ui.view === "loft" ? [] : parkedRows();  // shown parked, they're on the floor
   const fit = Math.max(2, Math.floor((innerHeight - 180) / step)), more = all.length >= fit ? all.length - (fit - 2) : 0;  // the last two slots: "+N" and the drop socket
   const ps = more ? all.slice(0, fit - 2) : all, socks = dr ? 1 : 0;  // one socket mid-drag: where it lands
@@ -8927,28 +8916,22 @@ function renderPark(fromRender){
   document.body.classList.toggle("haspark", gut);  // as the dock: the gutter follows the column, after the drop
   d.hidden = !(ps.length || dr);
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
-  if (d.hidden) {
-    d._parkSig = ""; d.replaceChildren();
-    if (had === "pk-more" && ui.showParked) refocusIn(document.getElementById("foot"), "parked-btn", () => document.getElementById("main")?._screen === pScreen,
-      () => document.getElementById("pb-basement") || document.getElementById("pb-back") || document.getElementById("rescan-btn"));
-    return;
-  }
+  if (d.hidden) { d._parkSig = ""; return d.replaceChildren() }
   const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${parkKey(p)}:${p.state}:${boardState(p)}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}:${matches(p) ? 1 : 0}`).join(",")}`;  // a search dims the ones it misses
   if (d._parkSig === parkSig) return;
   d._parkSig = parkSig;
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Park"), h("span", {class: "hot"}, "Release to park")] : "Parked"),
-    ...ps.map(p => h("button", {type: "button", id: "pk-" + cssId(parkKey(p)), class: "dslot full" + (matches(p) ? "" : " dim"), ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name, "data-host": p._runHost || null,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
+    ...ps.map(p => h("button", {type: "button", class: "dslot full" + (matches(p) ? "" : " dim"), ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name, "data-host": p._runHost || null,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
       "aria-label": `${p.name}, parked${p.auto_parked ? " automatically" : ""}${faceOf(p) === "ci" ? `, ${STATE.ci.label}` : ""}`,
       title: p.auto_parked ? `${p.name}\nParked automatically: ${p.action || "it waits"}. Click to open, drag to chat.` : `${p.name}\nParked. Click to open, drag out to unpark.`,
       onclick: () => openPuck(p)},
       hexEl(p, R, {num: "", sub: "", dock: true}),
       p.mr && p.mr.iid ? h("span", {class: "dlab", style: `height:${2 * R}px`}, mrRef(p.mr)) : "",
       h("span", {class: "dname"}, p.name))),
-    more ? h("button", {type: "button", id: "pk-more", class: "dslot more", title: `${more} more parked`, onclick: () => { ui.showParked = true; render() }}, `+${more}`) : "",  // replaceChildren prints null as "null"
+    more ? h("button", {type: "button", class: "dslot more", title: `${more} more parked`, onclick: () => { ui.showParked = true; render() }}, `+${more}`) : "",  // replaceChildren prints null as "null"
     ...Array.from({length: socks}, (_, i) => h("div", {class: "dslot" + (i === 0 && dr && !dr.unpark && !dr.auto ? " target" : "")},
       s("svg", {class: "sock", width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"}, s("polygon", {points: hpoly(R * .97)})))),
     dr ? "" : h("div", {class: "dcount"}, `${all.length} parked`));
-  refocusIn(d, had, () => !d.hidden && document.getElementById("main")?._screen === pScreen);
 }
 document.addEventListener("pointerdown", e => {
   if (e.button !== 0) return;
