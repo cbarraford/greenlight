@@ -1582,6 +1582,22 @@ def test_verifier_ignores_effort_and_aliases(gl_home, tmp_path, monkeypatch, bui
     assert dash._launch_with_login(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex", "default")
 
 
+def test_a_saved_verify_never_runs_on_the_full_send_model(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path), step="verified")
+    row["mr"]["role"] = "author"
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"])
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"model": fullsend.route()[1]}})
+    monkeypatch.setattr(dash, "live_agents", lambda: {"w": ({"displayName": row["name"], "worktreeId": row["id"]}, {"state": "done"})})
+    monkeypatch.setattr(dash, "_scanned_row_for", lambda *a, **kw: row)
+    launched = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a: launched.append(a[a.index("--agent") + 1]))
+    refused = dash.run(row["name"], "", kind="verify", saved=True)
+    assert refused == {"error": "Choose a verifier model different from the Full send model."} and not launched
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    assert dash.run(row["name"], "", kind="verify", saved=True)["agent"] == "codex" and launched == ["codex"]
+
+
 def test_only_a_bare_alias_matches_other_versions_of_its_family():
     same = fullsend._same_model
     assert same("opus", "claude-opus-5-6") and same("claude-opus-5-5", "opus") and same("opus", "opus")
