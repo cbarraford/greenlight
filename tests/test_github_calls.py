@@ -34,15 +34,28 @@ class FakeGitHub:
         self.prs: dict[int, dict] = {}
         self.full: list[int] = []
         self.together: list[list[int]] = []
+        self.listings: list[str] = []
+        self.more = False
         self.down = False
 
+    def listing(self):
+        keep = ("number", "headRefName", "baseRefName", "updatedAt", "headRefOid", "isDraft", "reviewDecision", "author")
+        return [{k: p[k] for k in keep} | {"isCrossRepository": False} for p in self.prs.values() if p["state"] == "OPEN"]
+
     def run(self, cmd, **_kw):
+        if cmd[1:3] == ["pr", "list"]:
+            self.listings.append("alone")
+            return json.dumps([p | {"reviewDecision": p["reviewDecision"] or "", "closingIssuesReferences": [{"number": 70}]} for p in self.listing()])
         if "graphql" not in cmd:
             return "[]"
         query = next(a for a in cmd if a.startswith("query=query"))
         if one := next((int(a[2:]) for a in cmd if a.startswith("n=")), None):
             self.full.append(one)
-            repo = REPO | {"pullRequest": self.prs[one]}
+            repo = REPO | {"pullRequest": self.prs.get(one)}
+            if "openPrs:" in query:
+                self.listings.append("with a PR")
+                nodes = [p | {"closingIssuesReferences": {"nodes": [{"number": 70}]}} for p in self.listing()]
+                repo["openPrs"] = {"pageInfo": {"hasNextPage": self.more}, "nodes": nodes}
         else:
             numbers = [int(n) for n in re.findall(r"pullRequest\(number: (\d+)\)", query)]
             self.together.append(numbers)
@@ -51,10 +64,10 @@ class FakeGitHub:
             repo = REPO | {f"pr{n}": self.prs[n] for n in numbers}
         return json.dumps({"data": {"viewer": {"login": "me"}, "repository": repo}})
 
-    def scan(self, numbers, **cache):
+    def scan(self, numbers, every=0, **cache):
         """One full scan's reads of these PRs, each asked for by a workspace. {number: details}"""
         self.full, self.together = [], []
-        c = greenlight.MrCache(every=0, **cache)
+        c = greenlight.MrCache(every=every, **cache)
         listed = {("o/r", n): p for n, p in self.prs.items() if p["state"] == "OPEN"}
         greenlight._forge.gh_renew(c, listed, gl=greenlight)
         out = {n: greenlight.cached_mr_details("o/r", n, "github", listed.get(("o/r", n)), c) for n in numbers}
@@ -138,6 +151,109 @@ def test_one_prs_odd_answer_does_not_stop_the_scan(github, gl_home, monkeypatch)
     real = greenlight._forge.gh_live
     monkeypatch.setattr(greenlight._forge, "gh_live", lambda *a, **k: {n: p | ({"reviewThreads": None} if n == 1 else {}) for n, p in real(*a, **k).items()})
     assert set(github.scan([1, 2])) == {1, 2} and github.full == [1]
+
+
+def test_the_periodic_full_scan_asks_together_too(github, gl_home):
+    github.prs = {n: _pr(n) for n in range(1, 4)}
+    github.scan(github.prs)
+    github.prs[2] = _pr(2, commits=_checks("COMPLETED", "FAILURE"))
+    got = github.scan(github.prs, every=1)  # every=1: each scan is the periodic one
+    assert github.full == [] and github.together == [[1, 2, 3]] and got[2]["head_pipeline"]["status"] == "failed"
+    github.scan(github.prs, force_refresh=True)
+    assert github.full == [1, 2, 3] and github.together == [], "a forced scan still reads each PR"
+    # ... and a renewal never puts off the next full read
+    for e in (d := json.loads((gl_home / greenlight.MR_CACHE).read_text()))["mrs"].values():
+        e["read"] -= greenlight._forge.RENEW_TTL + 1
+    (gl_home / greenlight.MR_CACHE).write_text(json.dumps(d))
+    github.scan(github.prs, every=1)
+    assert github.full == [1, 2, 3] and github.together == []
+
+
+def test_a_review_or_a_reply_that_leaves_updated_at_alone_is_noticed(github, gl_home):
+    def thread(replies):
+        return {"pageInfo": {"hasNextPage": False}, "nodes": [{
+            "isResolved": False, "comments": {"totalCount": replies}, "first": {"nodes": [{"author": {"login": "bob"}, "body": "why?"}]},
+            "last": {"totalCount": replies, "nodes": [{"author": {"login": "bob" if replies == 1 else "me"}}]}}]}
+    github.prs = {1: _pr(1, reviewThreads=thread(1)), 2: _pr(2)}
+    github.scan([1, 2])
+    _age(gl_home, 600)
+    mine = {"totalCount": 1, "nodes": [{"author": {"login": "me"}, "commit": {"oid": "sha2"}}]}
+    github.prs = {1: _pr(1, reviewThreads=thread(2)), 2: _pr(2, myReviews=mine, reviews={"totalCount": 1})}
+    got = github.scan([1, 2])
+    assert github.full == [1, 2] and got[1]["_discussions"][0]["notes"][1]["author"]["login"] == "me" and got[2]["_reviewed_sha"] == "sha2"
+    _age(gl_home, 600)
+    github.scan([1, 2])
+    assert github.full == []
+
+
+def test_a_one_workspace_scan_reads_the_listing_and_its_pr_in_one_question(github):
+    github.prs = {1: _pr(1), 2: _pr(2, reviewDecision="APPROVED")}
+    pairs = {("github", "o/r")}
+
+    def scan(own):
+        github.full, github.listings = [], []
+        listing = greenlight.list_projects(pairs, strict=True, own=own)
+        c = greenlight.MrCache(full_scan=False, force_refresh=True)
+        return listing, greenlight.cached_mr_details("o/r", 2, "github", listing[3]["o/r", 2], c), c
+
+    alone, mr, _ = scan(None)
+    assert github.listings == ["alone"] and github.full == [2]
+    together, same, cache = scan(2)
+    assert github.listings == ["with a PR"] and github.full == [2] and same == mr
+    together[3]["o/r", 2].pop("_full")
+    keep = ("number", "headRefName", "updatedAt", "headRefOid", "reviewDecision")
+    assert together[:3] == alone[:3] and together[4] == alone[4] and together[1] == {("o/r", 70): 1}
+    assert [[p[k] for k in keep] for p in together[3].values()] == [[p[k] for k in keep] for p in alone[3].values()]
+    # ... and the next full scan can use what it read
+    assert cache.held("o/r", 2, greenlight.mr_fingerprint(alone[3]["o/r", 2])) == mr
+    github.more = True  # more open PRs than one question lists
+    assert scan(2)[1] == mr and github.listings == ["with a PR", "alone"] and github.full == [2]
+    github.more = False
+    assert scan(9)[1] == mr and github.listings == ["with a PR"] and github.full == [9, 2], "the PR it expected is gone"
+
+
+def test_branches_without_a_known_pr_are_looked_up_together(gl_home, monkeypatch):
+    prs, asked = {'odd"name': 7, "done": 5}, []
+
+    def run(cmd, **_kw):
+        query = next(a[6:] for a in cmd if a.startswith("query="))
+        names = re.findall(r'(b\d+): pullRequests\(headRefName: ("(?:[^"\\]|\\.)*")', query)
+        asked.append([json.loads(b) for _k, b in names])
+        if down:
+            raise RuntimeError("HTTP 502")
+        return json.dumps({"data": {"repository": {k: {"nodes": [{"number": prs[json.loads(b)]}] if json.loads(b) in prs else []} for k, b in names}}})
+
+    alone = []
+    monkeypatch.setattr(greenlight, "run", run)
+    monkeypatch.setattr(greenlight, "gh", lambda *a: alone.append(a[a.index("--head") + 1]) or [])
+    monkeypatch.setattr(greenlight, "_local_head_sha", lambda r: "sha")
+    rows = [{"forge": f, "project": "o/r", "branch": b, "linked_mr": n, "path": ""} for f, b, n in (
+        ("github", 'odd"name', None), ("github", "done", None), ("github", "new", None), ("github", "linked", 3), ("github", "open", None), ("gitlab", "x", None))]
+
+    def look(rows):
+        asked.clear(), alone.clear()
+        c = greenlight.MrCache(every=0)
+        s = greenlight.RowScanner(({("o/r", "open"): 9}, {}, {}, {}), c, {}, {}, {}, False)
+        s.look_up_branches(rows)
+        got = [s.by_branch(r, r["branch"], head_sha="sha") for r in rows if r["forge"] == "github" and not r["linked_mr"]]
+        c.save()
+        return got
+
+    down = True
+    assert look(rows[:2]) == [None, None] and alone == ['odd"name', "done"], "a failed question asks for each, as before"
+    (gl_home / greenlight.MR_CACHE).unlink()
+    down = False
+    assert look(rows) == [7, 5, None, 9] and asked == [["done", "new", 'odd"name']] and alone == []
+    assert look(rows) == [7, 5, None, 9] and asked == [] == alone, "remembered"
+
+
+def test_which_pr_a_one_workspace_scan_expects(gl_home, monkeypatch):
+    row = {"id": "w", "forge": "github", "linked_mr": None}
+    for prev, want in (({"iid": 3, "state": "opened"}, 3), ({"iid": 3, "state": "merged"}, None), (None, None)):
+        monkeypatch.setattr(greenlight, "_previous_scan", lambda prev=prev: ({}, {"w": {"id": "w", "mr": prev}}))
+        assert greenlight._own_open_pr([row]) == want
+    assert greenlight._own_open_pr([row | {"linked_mr": 8}]) == 8
+    assert greenlight._own_open_pr([row | {"forge": "gitlab", "linked_mr": 8}]) is greenlight._own_open_pr([]) is None
 
 
 def test_a_merged_pr_is_read_once_a_day_and_a_closed_one_every_scan(github, gl_home):
