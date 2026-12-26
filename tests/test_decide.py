@@ -1471,3 +1471,50 @@ def test_a_pinned_model_reads_the_full_send_spec_as_full_send_does(decide_env, m
     got = decide.batch(f"spec {spec}", {"q": {"type": "bool", "question": "In scope?"}}, model=spec, pinned=True)["q"]
     assert got["provider"] == "haiku" and asked[-1]["model"] == "codex:gpt-6.3-astra", asked
     assert decide._pin("not a model at all") is None
+
+
+def test_haiku_cli_falls_back_when_claude_never_ran(decide_env, tmp_path, monkeypatch):
+    """Older/broken claude exiting 1..127 with empty stdout falls back to codex; started/killed/pinned stay local."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    decide_env.configure(provider="haiku", haiku_model="claude-haiku-5-5")
+    codex = tmp_path / "codex"
+    codex_runs = tmp_path / "codex.runs"
+    codex.write_text(f"#!/usr/bin/env python3\nimport json, pathlib, sys\nsys.stdin.read()\n"
+                     f"with pathlib.Path({str(codex_runs)!r}).open('a') as f: f.write('1')\n"
+                     "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '{\"q0\":{\"p_yes\":0.9}}'}}))\n"
+                     "print(json.dumps({'type': 'turn.completed'}))\n")
+    codex.chmod(0o755)
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {
+        "claude": {"bin": str(decide_env.fake_claude)},
+        "codex": {"bin": str(codex)},
+    })
+    q = {"q": {"type": "bool", "question": "Did it finish?"}}
+
+    def run_case(tag, body, *, pinned=False):
+        decide_env.fake_claude.write_text("#!/bin/sh\n" + body + "\n")
+        decide_env.fake_claude.chmod(0o755)
+        codex_runs.unlink(missing_ok=True)
+        return decide.batch(f"state-{tag}", q, model="claude-haiku-5-5" if pinned else None, pinned=pinned)["q"]
+
+    for tag, body in (
+        ("flag", 'echo "error: unknown option \'--safe-mode\'" >&2; exit 1'),
+        ("crash", "echo 'TypeError: undefined is not a function' >&2; exit 1"),
+        ("nonode", "echo 'env: node: No such file or directory' >&2; exit 127"),
+    ):
+        ans = run_case(tag, body)
+        assert ans["provider"] == "haiku" and ans["value"] is True and ans["prob"] == 0.9, (tag, ans)
+        assert codex_runs.read_text() == "1" and decide.auth_state() is None
+
+    pinned = run_case("pinned", 'echo "error: unknown option \'--safe-mode\'" >&2; exit 1', pinned=True)
+    assert pinned["provider"] == "local" and not codex_runs.exists()
+    started = run_case("started", "echo 'API Error: 500'; exit 1")
+    assert started["provider"] == "local" and not codex_runs.exists()
+    killed = run_case("killed", "kill -TERM $$")
+    assert killed["provider"] == "local" and not codex_runs.exists()
+
+    # With no fallback installed, the original claude -p error stays visible and does not open an auth outage
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bin": str(decide_env.fake_claude)}})
+    alone = run_case("alone", 'echo "error: unknown option \'--safe-mode\'" >&2; exit 1')
+    assert alone["provider"] == "local" and "unknown option '--safe-mode'" in alone.get("error", "") and decide.auth_state() is None

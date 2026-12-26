@@ -2007,6 +2007,7 @@ _ss_env: list[tuple[str, str | None, str | None]] = []
 _saved_script_ss = orchestrate.script
 try:
     def _ss_script(name, *a, timeout=0):
+        assert (os.environ.get("GREENLIGHT_CLEANUP_TICK") == "1") == (name == "cleanup.py"), name  # cleanup alone reuses older facts
         _ss_env.append((name, os.environ.get("GREENLIGHT_SCAN_REUSE_AFTER"), os.environ.get("GREENLIGHT_CLEANUP_FRESH_PATHS")))
         if name == "adopt.py":
             return 0, "\n## SKIPPED (1)\n- acme/w!1 [author] x — covered"

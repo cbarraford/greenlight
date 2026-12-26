@@ -6,7 +6,7 @@ you held, a forge or repo that requires a human approval, a call Chief isn't sur
     fullsend.py on <workspace>             hand a workspace to Chief (name, card key or worktree path)
     fullsend.py off <workspace>            give it back: Chief stops driving it; its agent and work stay
     fullsend.py list [--json]              the workspaces in full send
-    fullsend.py integrate --full-send-generation G --head SHA   update a repeatedly conflicting branch under forge policy
+    fullsend.py integrate --full-send-generation G --head SHA   update a conflicting branch under forge policy
     fullsend.py config [--model M] [--effort E] [--min-confidence V]   print (or change) the full-send model and confidence threshold, as JSON
 
 $GREENLIGHT_HOME/fullsend.json: {"members": {<worktree path>: {"name", "card", "since", "prev_steward"}}}.
@@ -642,6 +642,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     answers that do something. `blocked`: a hold or an Auto-run setting that stops Greenlight pushing even with your yes.
     waiting: Full send would push it, but its agent waits on you (or its workspace on your answer), so it asks first."""
     import dash  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
     mr, name = row.get("mr") or {}, row["name"]
@@ -672,11 +673,11 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
                  f"{ref} can't move: Greenlight won't push, or send another agent, over uncommitted changes.{_listed(files)}"]
         options = f"I'll commit or undo them | {LEAVE_IT}"
     else:
-        parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref} can't move until the rebase in its worktree is finished or aborted."]
+        parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref if mr else 'Its PR'} can't move until the rebase in its worktree is finished or aborted."]
         options = f"I'll finish it | {LEAVE_IT}"
-    said = ""
+    said = greenlight.prompt_text(row.get("agent")) or (row.get("rebase") or {}).get("question") or ""
     with contextlib.suppress(Exception):  # an unreadable transcript costs the quote, never the question
-        said = dash.last_said(row["path"])
+        said = said or dash.last_said(row["path"])
     parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
     return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 
@@ -763,7 +764,7 @@ def _integration_method(row):
 
 
 def integrate(expected, head):
-    """A repeated conflict can retain both parents. This command only updates the local PR checkout."""
+    """Bring the target into a conflicting branch, keeping both parents where policy allows. Only updates the local PR checkout."""
     import subprocess  # noqa: PLC0415
     import audit  # noqa: PLC0415
     import dash  # noqa: PLC0415
@@ -774,9 +775,8 @@ def integrate(expected, head):
     row = audit.row_for(path) or {}
     mr = row.get("mr") or {}
     if (not expected or generation(row) != expected or audit.unread_row(row) or row.get("_mr_inconclusive")
-            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)
-            or conflict_history(row, ws_state.load(row["card"]))["attempts"] < 2):
-        raise ValueError("Need a current, unheld Full send assignment with a recurring conflict")
+            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)):
+        raise ValueError("Need a current, unheld Full send assignment with a conflict")
     target = mr["target_branch"]
     oid = conflict_target(row)
     method = _integration_method(row)

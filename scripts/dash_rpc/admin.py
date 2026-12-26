@@ -577,6 +577,7 @@ def fullsend_op(op: str, arg: str, *, source: DashDataSource | None = None) -> d
 
 
 def _toggle_fullsend(op: str, arg: str, key: str, row: dict[str, Any], *, source: DashDataSource | None = None) -> dict[str, Any]:
+    import ade_common  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
@@ -589,8 +590,13 @@ def _toggle_fullsend(op: str, arg: str, key: str, row: dict[str, Any], *, source
         if mr_state in ("merged", "closed") or nxt.get("step") == "done" or nxt.get("owner") == "done":
             why = f"MR is already {mr_state}" if mr_state in ("merged", "closed") else "workspace is already done"
             return {"ok": False, "error": f"{name}: {why}"}
-        if not fullsend.is_member(row) and (why := fullsend.peer_hold(row, joining=True, refresh=True)):
-            return {"ok": False, "error": f"{name}: {why}"}
+        if not fullsend.is_member(row):
+            # a row mid-rebase or whose PR lookup failed lists no PR
+            if not (any(row.get(k) for k in ("goal", "mr", "rebase", "_mr_inconclusive")) or ade_common.goals().get(path)):
+                return {"ok": False, "error": f"{name}: it has no goal and no PR, so there is nothing to drive to merge. "
+                                              "Set its goal, then turn on Full send"}
+            if why := fullsend.peer_hold(row, joining=True, refresh=True):
+                return {"ok": False, "error": f"{name}: {why}"}
         entry, _ = fullsend.set_member(
             path, name, key, True, wid=row.get("id") or "", branch=fullsend._branch(row), joining=True,
         )
