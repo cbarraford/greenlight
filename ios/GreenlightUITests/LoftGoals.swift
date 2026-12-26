@@ -109,10 +109,10 @@ import XCTest
             title("One answer needed")
             see(text("Make sign-in faster"))
             shot("loft-goals-" + look)
-            found += try audit("loft-goals", look, wide: true, known: readable())
+            found += try audit("loft-goals", look, wide: true, known: readable)
             app.swipeUp()
             shot("loft-goals-lower-" + look)
-            found += try audit("loft-goals-lower", look, wide: true, known: readable())
+            found += try audit("loft-goals-lower", look, wide: true, known: readable)
             app.swipeDown(velocity: .fast)
             app.swipeDown(velocity: .fast)
             let goal = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Make sign-in faster'")).firstMatch
@@ -120,7 +120,7 @@ import XCTest
             goal.tap()
             see(text("Remember who signed in"))
             shot("goal-" + look)
-            found += try audit("goal", look, wide: true, known: readable())
+            found += try audit("goal", look, wide: true, known: readable)
         }
         XCTAssertEqual(found, [])
     }

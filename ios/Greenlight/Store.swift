@@ -4,6 +4,15 @@ import Observation
 /// Where a workspace is: its host's id there, and its own.
 struct Place: Hashable, Sendable { let host: URL, id: String }
 
+/// What you've begun to tell a workspace's agent. The store keeps it, so it outlives the screen.
+struct Draft {
+    var words = ""
+    var about: String?    // the question on screen when the words were begun: they answer that one, not a later one
+    var note: String?     // why the last message didn't go, or that it did
+    var going: Message?   // on its way
+    var unsure: Message?  // sent, with no word back: the same again keeps its id
+}
+
 /// Everything the screens show: each paired host, its open questions, and the answers on their way.
 @Observable @MainActor final class Store {
     struct HostState: Identifiable {
@@ -67,6 +76,7 @@ struct Place: Hashable, Sendable { let host: URL, id: String }
     var done: Notice?                                   // the last answer's result, shown for a few seconds
     var opened: String?                                 // the Asked.id of a notification that was tapped
     var muted = false                                   // notifications are turned off for Greenlight in Settings
+    var drafts: [Place: Draft] = [:]
     private(set) var away: Away?                        // as the hosts keep them; nil until one has said
     private let vault: any HostVault
     let every: Duration  // between refreshes
@@ -176,6 +186,7 @@ struct Place: Hashable, Sendable { let host: URL, id: String }
             throw .refused("Your iPhone couldn't save the pairing. Restart it and pair again.")
         }
         hosts = kept
+        dropDrafts(host.id)
         hostNotice = nil
         pruneQuestionState(droppingHostURL: host.id)
         for old in replaced where old.token != host.token {
@@ -200,6 +211,7 @@ struct Place: Hashable, Sendable { let host: URL, id: String }
             return .notSaved
         }
         hosts = remaining
+        dropDrafts(host.id)
         pruneQuestionState()
         if !told {
             hostNotice = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
@@ -208,6 +220,9 @@ struct Place: Hashable, Sendable { let host: URL, id: String }
         hostNotice = nil
         return .done
     }
+
+    /// A new pairing is a new phone to the host, so it can't tell that a message was sent before.
+    private func dropDrafts(_ host: URL) { drafts = drafts.filter { $0.key.host != host } }
 
     // ---- questions
 

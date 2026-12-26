@@ -622,6 +622,8 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         let res = await saveStore.unpair(saveStore.hosts[0].host)
         #expect(res == .notSaved)
         #expect(saveStore.hosts.count == 1)
+        let there = Place(host: srvFast.url, id: "w"), elsewhere = Place(host: raceSrv.url, id: "w")
+        saveStore.drafts = [there: Draft(words: "Add a test"), elsewhere: Draft(words: "Kept")]
         #expect(saveStore.hostNotice?.contains("couldn't remove") == true)
 
         // 3. Re-pairing an already paired URL revokes the old token on the server
@@ -629,6 +631,10 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         try await saveStore.pair(PairLink(url: srvFast.url, code: "ABCDE-FGHJK")!, phone: "iPhone")
         #expect(srvFast.requests.contains { $0.method == "DELETE" && $0.auth == "Bearer tok-1" })
         #expect(saveStore.hosts.map(\.host.token) == ["tok-2"])
+        #expect(saveStore.drafts.keys.map(\.host) == [raceSrv.url], "to the host this is a new phone, so a message begun as the old one could be typed twice")
+        saveStore.drafts[there] = Draft(words: "Add a test")
+        _ = await saveStore.unpair(saveStore.hosts[0].host)
+        #expect(saveStore.hosts.isEmpty && saveStore.drafts.keys.map(\.host) == [raceSrv.url])
 
         // 4. Consecutive identical done notices have distinct IDs so .task(id:) restarts
         let n1 = Store.Notice(words: "Answered: Retry it")

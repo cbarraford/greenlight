@@ -10,12 +10,12 @@ struct Workspace: View {
     @State private var etag: String?
     @State private var trouble: Trouble?
     @State private var fetch = 0               // goes up on each refresh, so an older one ending last is dropped
-    @State private var words = ""
-    @State private var about: String?          // the question on screen when the words were begun: they answer that one, not a later one
-    @State private var note: String?           // why the last message didn't go, or that it did
-    @State private var going: Message?         // on its way
-    @State private var unsure: Message?        // sent, with no word back: the same again keeps its id
 
+    private var words: String { get { store.drafts[place]?.words ?? "" } nonmutating set { store.drafts[place, default: Draft()].words = newValue } }
+    private var about: String? { get { store.drafts[place]?.about } nonmutating set { store.drafts[place, default: Draft()].about = newValue } }
+    private var note: String? { get { store.drafts[place]?.note } nonmutating set { store.drafts[place, default: Draft()].note = newValue } }
+    private var going: Message? { get { store.drafts[place]?.going } nonmutating set { store.drafts[place, default: Draft()].going = newValue } }
+    private var unsure: Message? { get { store.drafts[place]?.unsure } nonmutating set { store.drafts[place, default: Draft()].unsure = newValue } }
     private var host: Store.HostState? { store.hosts.first { $0.id == place.host } }
 
     var body: some View {
@@ -38,6 +38,7 @@ struct Workspace: View {
             if old.isEmpty { about = page?.ask?.seen }
             if new.isEmpty, unsure?.text != nil { unsure = nil }  // typed afresh, it's another message
         }
+        .onDisappear { if words.isEmpty { note = nil } }  // nothing left here that it explains
         .navigationTitle(page?.name ?? "")
         .toolbarTitleDisplayMode(.inline)
         .toolbar {
@@ -179,7 +180,7 @@ struct Workspace: View {
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
             if let note { Note(words: note) }
             HStack(alignment: .bottom, spacing: 0) {
-                WordsField(prompt: prompt, words: $words).disabled(held != nil)
+                WordsField(prompt: prompt, words: Binding { words } set: { words = $0 }).disabled(held != nil)
                 Button { Task { await send(Message(seen: about, key: nil, text: words), said: nil) } } label: {
                     Group { if going?.text != nil { ProgressView() } else { Image(ds: "arrow-up", size: 20) } }
                         .foregroundStyle(ready ? Color.goInk : .muted).frame(width: 44, height: 44).contentShape(.rect)
@@ -197,15 +198,18 @@ struct Workspace: View {
         guard going == nil, let h = host?.host else { return }
         let m = unsure.flatMap { $0.same(new) ? $0 : nil } ?? new
         (going, note) = (m, nil)
-        defer { going = nil }
+        defer { if going?.id == m.id { going = nil } }
         do throws(Trouble) {
             let no = try await API.tell(h, place.id, m)
+            guard going?.id == m.id else { return }  // its host was unpaired meanwhile, and what's here now was begun after
             unsure = nil
             note = no?.why ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
             if no == nil, m.text != nil, words == m.text { words = "" }
             await refresh()
+            guard going?.id == m.id else { return }
             if m.text != nil, no?.changed == true { about = page?.ask?.seen }  // you've been told, and this is what's asked now: sending the words again answers that
         } catch {
+            guard going?.id == m.id else { return }
             unsure = m
             note = switch error {
             case .unreachable, .notRunning: "Couldn't reach \(h.name), so this may not have arrived. Send it again: it's typed once."
@@ -213,6 +217,7 @@ struct Workspace: View {
             case .refused(let why): why
             }
             await refresh()
+            guard going?.id == m.id else { return }
             if case .refused = error { return }  // it said why: nothing arrived
             if m.key != nil, trouble == nil, page?.ask?.seen != m.seen { (unsure, note) = (nil, "It isn't asking that any more, so your answer probably arrived.") }
         }

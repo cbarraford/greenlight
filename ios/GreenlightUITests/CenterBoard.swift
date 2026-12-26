@@ -124,6 +124,69 @@ import XCTest
         XCTAssertEqual(try host.typed, ["Add a test for it"])
     }
 
+    /// The tabs are only on the first screens, so going to Loft and back closes this one.
+    func testAMessageOutlivesItsScreen() throws {
+        try center("")
+        hex("sign-in").tap()
+        see(app.buttons["Send"])
+        type("Add a test for it")
+        loftAndBack()
+        XCTAssertTrue(app.buttons["Send"].isEnabled, "the words are still there")
+        try host("cut")
+        app.buttons["Send"].tap()
+        see(text("this may not have arrived"))
+        loftAndBack()
+        app.buttons["Send"].tap()
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed, ["Add a test for it"])
+    }
+
+    private func loftAndBack() {
+        app.navigationBars.buttons.firstMatch.tap()
+        app.tabBars.buttons["Loft"].tap()
+        app.tabBars.buttons["Center"].tap()
+        hex("sign-in").tap()
+        see(app.buttons["Send"])
+    }
+
+    func testWordsBegunBeforeLeavingAnswerTheirOwnQuestion() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        loftAndBack()
+        app.buttons["Send"].tap()
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed.last, "Keep it in memory")
+    }
+
+    /// Its refusal lands while another screen is up. Coming back must say so, or the next Send would answer a question you haven't read.
+    func testAMessageRefusedWhileYouWereAwaySaysSo() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("delay", ["secs": "6", "path": "/tell"])
+        app.buttons["Send"].tap()
+        try host("agent", ["asks": "changed"])
+        loftAndBack()
+        wait(note: "Its question changed since you saw it")
+        XCTAssertEqual(try host.typed, [])
+    }
+
+    func testWordsBegunBeforeLeavingDontAnswerTheNextQuestion() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("agent", ["asks": "changed"])
+        loftAndBack()
+        see(text("Where should carts be kept?"))
+        app.buttons["Send"].tap()
+        see(text("Its question changed since you saw it"))
+        XCTAssertEqual(try host.typed, [])
+    }
+
     /// The first try answered it, so by the second it asks nothing: still the same message, typed once.
     func testAnAnswerWhoseReplyIsLostIsTypedOnce() throws {
         try center()
@@ -226,7 +289,7 @@ import XCTest
             app.tabBars.buttons["Center"].tap()
             see(hexOrRow("sign-in"))
             shot("center-" + look)
-            found += try audit("center", look, wide: true, known: readable())
+            found += try audit("center", look, wide: true, known: readable)
             hexOrRow("sign-in").tap()
             title("Remember who signed in")
             see(text("Where should sessions be kept?"))
@@ -234,13 +297,13 @@ import XCTest
             let field = app.descendants(matching: .any)["words"].frame.height
             if look == "dark" { line = field }
             if look == "large" { XCTAssertGreaterThan(field, line * 1.7, "one line would be 58 points and two are 94: the prompt wraps rather than being cut off") }
-            found += try audit("workspace", look, wide: true, known: readable())
+            found += try audit("workspace", look, wide: true, known: readable)
             app.swipeUp()
             shot("workspace-lower-" + look)
             text("Watch the terminal").tap()
             see(text("Where should sessions be kept?"))
             shot("terminal-" + look)
-            found += try audit("terminal", look, wide: true, known: readable())
+            found += try audit("terminal", look, wide: true, known: readable)
         }
         XCTAssertEqual(found, [])
     }
