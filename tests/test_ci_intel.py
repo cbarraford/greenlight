@@ -346,11 +346,12 @@ g = ci_intel.gate(infra, ws_state.load("gamma"))
 assert g["do"] == "ci_retry" and g["why"] == "infra (oom)" and g["jobs"][0]["id"] == 21, g
 assert ci_intel.retry_cmd("gitlab", "octo/app", g["jobs"][0]) == ["glab", "ci", "retry", "21", "-R", "octo/app"]
 calls = []
-with mock.patch.object(greenlight, "run", side_effect=lambda cmd, timeout=None: calls.append(cmd) or ""), mock.patch.object(orchestrate, "log"):
+with mock.patch.object(greenlight, "run", side_effect=lambda cmd, timeout=None: calls.append(cmd) or ""), mock.patch.object(orchestrate, "log") as logged:
     first = orchestrate._act_ci_retry(infra, "gamma", g)
     second = orchestrate._act_ci_retry(infra, "gamma", g)
 assert first == ["ci-retried gamma: unit (infra (oom))"] and len(calls) == 1, (first, calls)
 assert "cap (1) reached" in second[0], second
+assert logged.call_args.kwargs["row"] is infra  # log() takes the repo from it
 assert ws_state.load("gamma")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
 g = ci_intel.gate(infra, ws_state.load("gamma"))  # a micro-tick right after the retry: the forge still shows job 21
 assert g["do"] == "skip" and "just retried" in g["why"], g
