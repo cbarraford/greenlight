@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -132,7 +133,7 @@ def _gate_env(api_url="", **overrides):
     return env
 
 
-def _superseded_routes(job_names, *, cur_steps=(), newer_runs=((2002, 102, "queued"),)):
+def _superseded_routes(job_names, *, cur_steps=(), newer_runs=((2002, 102, None),)):
     routes = {
         "/repos/cbarraford/greenlight/actions/runs/1001/jobs?per_page=100": (
             200,
@@ -220,44 +221,45 @@ def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
         assert p2.returncode != 0, p2.stdout + p2.stderr
 
 
-def test_changes_filter_skips_stale_main_push_only_when_newer_run_touches_same_paths(tmp_path):
+def test_changes_filter_skips_stale_main_push_only_when_newer_run_scheduled_mac_jobs(tmp_path):
+    changes_job = job("changes")
+    # Keep changes's native shard list in exact parity with macos-native-ui's matrix.
+    matrix_shards = {
+        f"macos-swift (native-ui-{s})"
+        for s in re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)
+    }
+    m = re.search(r"native_shards = (\{[^}]+\})", changes_job)
+    assert m and set(re.findall(r'"([^"]+)"', m.group(1))) == matrix_shards
+
     flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
-    origin, work = tmp_path / "origin.git", tmp_path / "work"
+    work = tmp_path / "work"
+    work.mkdir()
     base_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
 
-    def git(cwd, *args):
+    def git(*args):
         return subprocess.run(
             ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
-            cwd=cwd, env=base_env, capture_output=True, text=True, check=True,
+            cwd=work, env=base_env, capture_output=True, text=True, check=True,
         ).stdout.strip()
 
-    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
-    git(tmp_path, "clone", str(origin), str(work))
-    git(work, "commit", "--allow-empty", "-m", "base")
-    sha_a = git(work, "rev-parse", "HEAD")
+    git("init", "-q", "-b", "main")
+    git("commit", "--allow-empty", "-qm", "base")
+    sha_a = git("rev-parse", "HEAD")
+    (work / "app/Sources").mkdir(parents=True)
+    (work / "app/Sources/App.swift").write_text("v1\n")
+    git("add", ".")
+    git("commit", "-qm", "B touches app and native")
+    sha_b = git("rev-parse", "HEAD")
 
-    def commit_and_push(rel, content, msg):
-        p = work / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
-        git(work, "add", rel)
-        git(work, "commit", "-m", msg)
-        git(work, "push", "-q", "origin", "main")
-        return git(work, "rev-parse", "HEAD")
-
-    sha_b = commit_and_push("app/Sources/App.swift", "v1\n", "B touches app and native")
-    sha_c_docs = commit_and_push("README.md", "doc\n", "C docs only")
-    sha_d_swift = commit_and_push("app/Tests/Unit.swift", "t1\n", "D touches Swift tests")
-    sha_e_native = commit_and_push("app/Sources/App.swift", "v2\n", "E touches native app")
-    git(work, "checkout", "-q", sha_b)
-
-    def run_filter(workflow_runs, *, attempt="1"):
+    def run_filter(runs_payload, jobs_by_run=None, *, attempt="1", runs_status=200):
         routes = {
             "/repos/cbarraford/greenlight/actions/workflows/tests.yml/runs?branch=main&event=push&per_page=100": (
-                200,
-                {"workflow_runs": workflow_runs},
+                runs_status,
+                runs_payload,
             ),
         }
+        for rid, jobs in (jobs_by_run or {}).items():
+            routes[f"/repos/cbarraford/greenlight/actions/runs/{rid}/jobs?per_page=100"] = (200, {"jobs": jobs})
         out = tmp_path / "out"
         out.write_text("")
         with _fake_github_api(routes) as api_url:
@@ -267,26 +269,48 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_touches_same_p
             subprocess.run(["bash", "-ec", flt], cwd=work, env=env, check=True)
         return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
 
-    # [skip ci] (no newer run) or cancelled newer run: B must still run both Swift and native UI.
-    assert run_filter([])["app"] == "true" and run_filter([])["native"] == "true"
-    cancelled_e = [{"run_number": 104, "conclusion": "cancelled", "head_sha": sha_e_native}]
-    assert run_filter(cancelled_e)["app"] == "true" and run_filter(cancelled_e)["native"] == "true"
+    chg_ok = {"name": "changes", "status": "completed", "conclusion": "success"}
+    chg_fail = {"name": "changes", "status": "completed", "conclusion": "failure"}
+    chg_running = {"name": "changes", "status": "in_progress", "conclusion": None}
 
-    # Active newer docs-only run (even with skipped/cancelled Swift commit E on main): B still runs both.
-    docs_only = [{"run_number": 102, "conclusion": None, "head_sha": sha_c_docs}]
-    assert run_filter(docs_only)["app"] == "true" and run_filter(docs_only)["native"] == "true"
+    # [skip ci] (no newer run), API 500 error, cancelled run, failed changes, in-progress changes, or skipped Swift: keep both true.
+    for payload, jobs, status in [
+        ({"workflow_runs": []}, {}, 200),
+        ({"message": "boom"}, {}, 500),
+        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "cancelled"}]}, {}, 200),
+        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "failure"}]}, {2002: [chg_fail]}, 200),
+        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": None}]},
+         {2002: [chg_running, {"name": "macos-swift (swift)", "conclusion": None}]}, 200),
+        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "success"}]},
+         {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "skipped"}]}, 200),
+    ]:
+        res = run_filter(payload, jobs, runs_status=status)
+        assert res["app"] == "true" and res["native"] == "true", (payload, jobs, res)
 
-    # Active newer run touching app/Tests/Unit.swift: attempt 1 skips Swift only; attempt 2 runs both.
-    swift_run = [{"run_number": 103, "conclusion": None, "head_sha": sha_d_swift}]
-    r1 = run_filter(swift_run, attempt="1")
+    # Newer run with completed changes + queued Swift (e.g. multi-commit push): attempt 1 skips Swift only; attempt 2 runs both.
+    swift_payload = {"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": None}]}
+    swift_jobs = {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": None}]}
+    r1 = run_filter(swift_payload, swift_jobs, attempt="1")
     assert r1["app"] == "false" and r1["native"] == "true"
-    r2 = run_filter(swift_run, attempt="2")
+    r2 = run_filter(swift_payload, swift_jobs, attempt="2")
     assert r2["app"] == "true" and r2["native"] == "true"
 
-    # Active newer run touching app/Sources/App.swift: attempt 1 skips both Swift and native UI.
-    native_run = [{"run_number": 104, "conclusion": "success", "head_sha": sha_e_native}]
-    r3 = run_filter(native_run, attempt="1")
-    assert r3["app"] == "false" and r3["native"] == "false"
+    # Partial native shards (only core) keeps native=true; full coverage across runs skips both app and native.
+    partial_jobs = {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": None},
+                           {"name": "macos-swift (native-ui-core)", "conclusion": None}]}
+    r_partial = run_filter(swift_payload, partial_jobs, attempt="1")
+    assert r_partial["app"] == "false" and r_partial["native"] == "true"
+
+    chained_payload = {"workflow_runs": [{"id": 2003, "run_number": 103, "conclusion": None},
+                                         {"id": 2002, "run_number": 102, "conclusion": None}]}
+    chained_jobs = {
+        2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "cancelled"},
+               {"name": "macos-swift (native-ui-multi)", "conclusion": "success"}],
+        2003: [chg_ok, {"name": "macos-swift (swift)", "conclusion": None},
+               {"name": "macos-swift (native-ui-core)", "conclusion": None}],
+    }
+    r_both = run_filter(chained_payload, chained_jobs, attempt="1")
+    assert r_both["app"] == "false" and r_both["native"] == "false"
 
 
 def _make_fake_setup_python(bin_dir, *, managed_py, log_file, with_flock=True):
@@ -345,8 +369,8 @@ def _make_fake_setup_python(bin_dir, *, managed_py, log_file, with_flock=True):
         exec "{real_exe}" "$@"
     """))
     py.chmod(0o755)
-    if with_flock:
-        # Portable flock stub so the self-hosted cache branch also runs on macOS (which lacks flock(1)).
+    if with_flock and shutil.which("flock") is None:
+        # Portable flock stub on macOS (which lacks flock(1)); Linux exercises the real flock -x 9 path.
         flock = bin_dir / "flock"
         flock.write_text("#!/bin/bash\nexit 0\n")
         flock.chmod(0o755)
@@ -406,11 +430,9 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
     no_flock_bin = tmp_path / "no-flock-bin"
     _make_fake_setup_python(no_flock_bin, managed_py=managed_py, log_file=log_file, with_flock=False)
     for tool in ("bash", "cat", "chmod", "dirname", "mkdir", "rm", "touch"):
-        for directory in os.environ["PATH"].split(os.pathsep):
-            candidate = Path(directory) / tool
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                (no_flock_bin / tool).symlink_to(candidate)
-                break
+        found = shutil.which(tool)
+        assert found, f"missing POSIX tool {tool}"
+        (no_flock_bin / tool).symlink_to(found)
     venv_no_flock = run_action(bin_dir=no_flock_bin, python_ver="3.14", runner_env="self-hosted",
                                path_override=str(no_flock_bin))
     assert venv_no_flock == tmp_path / "temp/venv/bin"

@@ -50,66 +50,69 @@ jobs:
           }
           set -f  # Pass wildcards to Git so they match deleted files too.
           shared=(.github/workflows/tests.yml tests/answer_probe.js tests/test_uitest{,_l1,_palette,_relaunch}.py)
-          app_paths=(app/ scripts/ tests/ssh_loopback.py "${shared[@]}")
+          app=$(changed app/ scripts/ tests/ssh_loopback.py "${shared[@]}")
           # Reserve the Mac for app runtime, UI fixtures and app-facing scripts.
           # Hosted Swift checks still cover all scripts. Nightly runs the full UI suite.
-          native_paths=("${shared[@]}" app/{Sources,web,vendor}/ app/*.html app/{diff.js,kokoro.py}
-            scripts/_gl/ scripts/{ade*,attach,auto,autonomy,chat*,cleanup,dash*,decide,decisions,diag,dwim,fullsend,greenlight}.py
+          native=$(changed "${shared[@]}" app/{Sources,web,vendor}/ app/*.html app/{diff.js,kokoro.py} \
+            scripts/_gl/ scripts/{ade*,attach,auto,autonomy,chat*,cleanup,dash*,decide,decisions,diag,dwim,fullsend,greenlight}.py \
             scripts/{harness*,pane,pane_log,peers,run_py_tests,term_bridge,tmux_server,tryout,uitest,usage,ws_state}.py)
-          app=$(changed "${app_paths[@]}")
-          native=$(changed "${native_paths[@]}")
-          # Prevent a delayed older main push from entering a Mac concurrency group after a newer non-cancelled push
-          # workflow run already exists for a descendant commit that touches the same paths (so [skip ci] never drops checks).
-          head_sha="${GITHUB_SHA:-$(git rev-parse HEAD)}"
+          # A board refresh runs code from about 40 modules, so any script counts as a hot path.
+          perf=$(changed .github/workflows/tests.yml scripts/ app/*.html app/vendor/ \
+            tests/{bench_dashboard.py,bench_panes.py,perf_memory.cjs,js_harness.cjs,perf_baseline.json})
+          # Prevent a delayed older main push from entering a Mac concurrency group after a newer push run's own
+          # completed `changes` job has already scheduled viable replacement Mac jobs.
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] && [ -n "${GITHUB_REF_NAME:-}" ] \
              && [ -n "${GITHUB_API_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_NUMBER:-}" ] && [ -n "${GH_TOKEN:-}" ] \
-             && { [ "$app" = "true" ] || [ "$native" = "true" ]; } && git remote get-url origin >/dev/null 2>&1; then
-            if git fetch --no-tags --quiet origin "refs/heads/$GITHUB_REF_NAME" 2>/dev/null; then
-              newer_shas=$(python3 - <<'PY' || true
-          import json, os, urllib.parse, urllib.request
+             && { [ "$app" = "true" ] || [ "$native" = "true" ]; }; then
+            superseded=$(python3 - "$app" "$native" <<'PY' || true
+          import json, os, sys, urllib.parse, urllib.request
+          need_app, need_native = sys.argv[1] == "true", sys.argv[2] == "true"
           api = os.environ["GITHUB_API_URL"].rstrip("/")
           repo = os.environ["GITHUB_REPOSITORY"]
           branch = os.environ["GITHUB_REF_NAME"]
           run_num = int(os.environ["GITHUB_RUN_NUMBER"])
+          headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {os.environ['GH_TOKEN']}", "X-GitHub-Api-Version": "2022-11-28"}
+          def get_json(path):
+              with urllib.request.urlopen(urllib.request.Request(f"{api}{path}", headers=headers), timeout=15) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+          valid = (None, "success", "failure", "timed_out")
+          native_shards = {"macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"}
           q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
-          req = urllib.request.Request(
-              f"{api}/repos/{repo}/actions/workflows/tests.yml/runs?{q}",
-              headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {os.environ['GH_TOKEN']}", "X-GitHub-Api-Version": "2022-11-28"},
-          )
-          with urllib.request.urlopen(req, timeout=15) as resp:
-              runs = json.loads(resp.read().decode("utf-8")).get("workflow_runs", [])
-          for r in runs:
-              if int(r.get("run_number") or 0) > run_num and r.get("conclusion") != "cancelled" and r.get("head_sha"):
-                  print(r["head_sha"])
+          runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}").get("workflow_runs", [])
+          newer = sorted(
+              (r for r in runs if int(r.get("run_number") or 0) > run_num and r.get("conclusion") not in ("cancelled", "skipped", "startup_failure")),
+              key=lambda r: int(r["run_number"]),
+          )[:25]
+          swift_ok, native_ok = False, set()
+          for r in newer:
+              rjobs = get_json(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100").get("jobs", [])
+              chg = [j for j in rjobs if j.get("name") == "changes"]
+              if not (chg and chg[0].get("status") == "completed" and chg[0].get("conclusion") == "success"):
+                  continue
+              for j in rjobs:
+                  if j.get("conclusion") not in valid:
+                      continue
+                  if j.get("name") == "macos-swift (swift)":
+                      swift_ok = True
+                  elif j.get("name") in native_shards:
+                      native_ok.add(j["name"])
+              if (not need_app or swift_ok) and (not need_native or native_ok == native_shards):
+                  break
+          print(f"{'true' if swift_ok else 'false'} {'true' if native_ok == native_shards else 'false'}")
           PY
-              )
-              diff_changed() {
-                local rc=0
-                git diff --quiet --no-renames "$@" || rc=$?
-                [ "$rc" -eq 1 ]
-              }
-              for nsha in $newer_shas; do
-                if [ "$nsha" != "$head_sha" ] && git cat-file -e "$nsha^{commit}" 2>/dev/null \
-                   && git merge-base --is-ancestor "$head_sha" "$nsha" 2>/dev/null \
-                   && git cat-file -e "$nsha^1^{commit}" 2>/dev/null; then
-                  if [ "$app" = "true" ] && diff_changed "$nsha^1..$nsha" -- "${app_paths[@]}"; then
-                    echo "::notice::Newer $GITHUB_REF_NAME push run ($nsha) already touches app paths; skipping Swift job"
-                    app=false
-                  fi
-                  if [ "$native" = "true" ] && diff_changed "$nsha^1..$nsha" -- "${native_paths[@]}"; then
-                    echo "::notice::Newer $GITHUB_REF_NAME push run ($nsha) already touches native UI paths; skipping native UI job"
-                    native=false
-                  fi
-                  [ "$app" = "false" ] && [ "$native" = "false" ] && break
-                fi
-              done
+            )
+            read -r swift_superseded native_superseded <<< "${superseded:-false false}"
+            if [ "$app" = "true" ] && [ "${swift_superseded:-false}" = "true" ]; then
+              echo "::notice::Newer $GITHUB_REF_NAME push run already scheduled Swift job; skipping stale Swift job"
+              app=false
+            fi
+            if [ "$native" = "true" ] && [ "${native_superseded:-false}" = "true" ]; then
+              echo "::notice::Newer $GITHUB_REF_NAME push run already scheduled native UI jobs; skipping stale native UI job"
+              native=false
             fi
           fi
           echo "app=$app" >> "$GITHUB_OUTPUT"
           echo "native=$native" >> "$GITHUB_OUTPUT"
-          # A board refresh runs code from about 40 modules, so any script counts as a hot path.
-          perf=$(changed .github/workflows/tests.yml scripts/ app/*.html app/vendor/ \
-            tests/{bench_dashboard.py,bench_panes.py,perf_memory.cjs,js_harness.cjs,perf_baseline.json})
           echo "perf=$perf" >> "$GITHUB_OUTPUT"
 
   python-and-lint:
@@ -368,7 +371,7 @@ jobs:
                   rjobs = get_json(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100").get("jobs", [])
                   for j in rjobs:
                       jname = j.get("name", "")
-                      if jname in needed and j.get("conclusion") not in ("skipped", "cancelled"):
+                      if jname in needed and j.get("conclusion") in (None, "success", "failure", "timed_out"):
                           covered[jname] = r["run_number"]
                   if len(covered) == len(needed):
                       break
