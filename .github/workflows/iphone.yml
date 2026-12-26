@@ -40,14 +40,8 @@ jobs:
           ONLY: ${{ matrix.only }}
         run: |
           set -euo pipefail
-          # What iOS says about notifications while the tests run; xcodebuild's own results leave it out.
-          mkdir -p ~/.greenlight/ios/logs
-          (while sleep 1; do
-            xcrun simctl spawn booted log stream --level debug --style compact \
-              --predicate 'process IN {"Greenlight", "usernotificationsd", "apsd"} OR (process == "SpringBoard" AND subsystem CONTAINS[c] "usernotif")' || true
-          done) >> ~/.greenlight/ios/logs/notifications.log 2>/dev/null &
-          stream=$!
-          trap 'kill "$stream" 2>/dev/null || true' EXIT
+          # Booted before the build, so it has settled by the first launch: on a cold one that took over two minutes, and Xcode gave up.
+          python3 scripts/ios.py sim boot --cwd ios --device "iPhone 18 Pro" || echo "Still booting; the build gives it more time."
           python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" --only "$ONLY"
       - name: Upload failure diagnostics
         if: failure()
