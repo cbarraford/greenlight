@@ -194,7 +194,9 @@ def test_what_could_print_a_secret_is_asked_about(phone):
     asks = lambda cmd, cwd=f"{phone}/chat": (chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}) or {}).get(
         "hookSpecificOutput", {}).get("permissionDecision") == "ask"
     for cmd in (f"grep -r x {phone}", f"rg x {phone}", "grep -r x ..", f"grep -r x {phone.parent}", f"grep -r x {phone}/diag", f"grep -r x {phone}/verify",
-                f"grep -R x {phone}/auto", f"rg -L x {phone}/auto", f"diff -r {phone}/auto /nonexistent",
+                f"grep -R x {phone}/auto", "grep -R x /w", f"rg -L x {phone}/auto", f"diff -r {phone}/auto /nonexistent",
+                f"cd {phone}/auto && grep --dereference-recursive x",
+                f"timeout 5 grep -R x {phone}/auto", f"nice grep -R x {phone}/auto", f"cd {phone}/auto && nice rg -L x",
                 f"cat {phone}/*", f"cat {phone}/web{{-,}}terminal.token",
                 f"cd {phone} && grep -r x", f"cd {phone}/auto && cat ../x.token", f"cd {phone}/auto && cat up/x.token", f"cd {phone}/auto; cd ..; cat x.token",
                 "cd; ls", "cd - && cat x", f"cat {phone}/secrets/typesafe 2>/dev/null", f"echo {phone}/secrets/x | xargs cat",
@@ -208,9 +210,9 @@ def test_what_could_print_a_secret_is_asked_about(phone):
                 f"head -c9 {str(phone).upper()}/X.TOKEN", f"diff -r {phone} /tmp", f"for f in {phone}; do cat $f; done", f"cd {phone}/auto && rg x up"):
         assert asks(cmd), cmd
     for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"cat {phone}/note 2> /dev/null", f"ls {phone}", f"ls -la {phone}/chat 2>&1",
-                "rg x", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "ps | grep x", "pwd"):
+                "rg x", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "diff /w/a.py /w/b.py", "ps | grep x", "pwd"):
         assert not asks(cmd), cmd
-    for cmd in ("file -bfsecrets/typesafe", "grep -ifwebhooks/foo x", "file -fsecrets/a=b"):
+    for cmd in ("file -bfsecrets/typesafe", "grep -ifwebhooks/foo x", "file -fsecrets/a=b", "nice rg x"):
         assert asks(cmd, str(phone)), cmd
     assert not asks("cat --flag= note", str(phone))
 

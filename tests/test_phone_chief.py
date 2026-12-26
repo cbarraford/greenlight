@@ -831,16 +831,89 @@ def test_first_relay_serializes_revocation_before_thread_json_exists(srv, chief,
     assert rec_of(q["id"])["answer"] is None and "chief" not in rec_of(q["id"])
 
 
-def test_stop_turn_verifies_identity_and_propagates_failure(srv, chief, monkeypatch):  # noqa: F811
-    tid = "a" * 32
+def test_manual_stop_after_revocation_preserves_revoked_state_and_reopens(srv, chief):  # noqa: F811
+    _stall_before_text(chief)
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired_lock)
+    settled(srv, kept, "running")
+    phone_api.revoke(phone_api.device_of(lost))
+    assert phone_api._let_go()
+    # Another paired phone taps Stop before the cancelled runner finishes settling
+    assert phone_chief.stop() == {"did": "stopped"}
+    settled(srv, kept, "failed")
+    phone_chief.relay(phone_api._paired_lock)
+    rec = rec_of(q["id"])
+    assert rec["answer"] is None and "chief" not in rec
+
+
+def _seed_booting_turn(tid: str, meta: dict[str, object], log: str = "") -> None:
     turns = phone_chief.folder() / "turns"
     turns.mkdir(parents=True, exist_ok=True)
-    (turns / f"{tid}.jsonl").write_text("")
+    (turns / f"{tid}.jsonl").write_text(log)
+    (turns / f"{tid}.json").write_text(json.dumps(meta))
     with phone_chief._thread() as doc:
         doc["messages"] = [{"id": "dev1:m1", "kind": "you", "text": "hi", "at": 1, "turn": tid, "by": "dev1"}]
         doc["ids"] = ["dev1:m1"]
 
-    # 1. Already cancelled in turn.active: no killpg, no second _quick("stop")
+
+def test_kill_booting_real_process_identity_guards(srv, chief, monkeypatch):  # noqa: F811
+    tid = "b" * 32
+    # 1. Real session-leader process with matching birth is terminated by SIGTERM
+    p1 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        birth1 = phone_chief.auto.process_start(p1.pid)
+        assert birth1
+        _seed_booting_turn(tid, {"pid": p1.pid, "birth": birth1})
+        with monkeypatch.context() as m:
+            m.setattr(phone_chief, "_quick", lambda _cmd: True)
+            assert phone_chief.stop("dev1") == {"did": "stopped"}
+        assert p1.wait(timeout=5) != 0 and phone_chief.worker() is None
+    finally:
+        if p1.poll() is None:
+            p1.kill()
+            p1.wait(timeout=5)
+
+    # 2. Wrong birth leaves a live process untouched and treats it as already exited (PID reuse)
+    p2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        _seed_booting_turn(tid, {"pid": p2.pid, "birth": "wrong-birth"})
+        assert phone_chief._kill_booting(tid) is True and p2.poll() is None
+    finally:
+        p2.kill()
+        p2.wait(timeout=5)
+
+    # 3. Real process that is NOT a session/group leader returns False and stays alive
+    p3 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        birth3 = phone_chief.auto.process_start(p3.pid)
+        assert birth3 and os.getpgid(p3.pid) != p3.pid
+        _seed_booting_turn(tid, {"pid": p3.pid, "birth": birth3})
+        with monkeypatch.context() as m:
+            m.setattr(phone_chief, "_quick", lambda _cmd: True)
+            assert phone_chief.stop("dev1")["did"] == "failed" and p3.poll() is None and phone_chief.worker() == "dev1"
+    finally:
+        p3.kill()
+        p3.wait(timeout=5)
+
+    # 4. Lookup returning None while process is still alive fails closed; for a dead pid returns True
+    p4 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        birth4 = phone_chief.auto.process_start(p4.pid)
+        _seed_booting_turn(tid, {"pid": p4.pid, "birth": birth4})
+        with monkeypatch.context() as m:
+            m.setattr(phone_chief.auto, "process_start", lambda _pid: None)
+            assert phone_chief._kill_booting(tid) is False and p4.poll() is None
+    finally:
+        p4.kill()
+        p4.wait(timeout=5)
+    assert phone_chief._kill_booting(tid) is True  # now dead: ProcessLookupError / pid_alive False -> True
+
+
+def test_stop_turn_cancelled_and_failure_propagation(srv, chief, monkeypatch):  # noqa: F811
+    tid = "a" * 32
+    _seed_booting_turn(tid, {"pid": 424242})
+    # Already cancelled in turn.active: no killpg, no second _quick("stop")
     (phone_chief.folder() / "turn.active").write_text(json.dumps({"turn": tid, "cancelled": True}))
     calls: list[str] = []
     with monkeypatch.context() as m:
@@ -849,45 +922,28 @@ def test_stop_turn_verifies_identity_and_propagates_failure(srv, chief, monkeypa
         assert phone_chief._stop_turn(tid) is True and calls == []
     (phone_chief.folder() / "turn.active").unlink()
 
-    # 2. Booting runner missing birth metadata: never calls killpg, stop() fails and keeps worker retryable
+    # Missing birth metadata: never calls killpg, stop() fails and keeps worker retryable
     killed: list[int] = []
-    (turns / f"{tid}.json").write_text(json.dumps({"pid": 424242}))
     with monkeypatch.context() as m:
         m.setattr(phone_chief, "_alive", lambda _t: True)
         m.setattr(phone_chief, "_quick", lambda _cmd: True)
         m.setattr(phone_chief.os, "killpg", lambda pid, _sig: killed.append(pid))
-        assert phone_chief.stop("dev1")["did"] == "failed" and killed == []
-        assert phone_chief.worker() == "dev1"
+        assert phone_chief.stop("dev1")["did"] == "failed" and killed == [] and phone_chief.worker() == "dev1"
 
-    # 3. Booting runner with verified birth/pgid whose killpg raises PermissionError: stop() fails and keeps worker retryable
-    (turns / f"{tid}.json").write_text(json.dumps({"pid": 424242, "birth": "b1"}))
+    # PermissionError on killpg: stop() fails and keeps worker retryable
+    _seed_booting_turn(tid, {"pid": 424242, "birth": "b1"})
     with monkeypatch.context() as m:
         m.setattr(phone_chief, "_alive", lambda _t: True)
         m.setattr(phone_chief, "_quick", lambda _cmd: True)
         m.setattr(phone_chief.auto, "process_start", lambda _pid: "b1")
         m.setattr(phone_chief.os, "getpgid", lambda pid: pid)
-
-        def deny(_pid, _sig):
-            raise PermissionError("denied")
-
-        m.setattr(phone_chief.os, "killpg", deny)
+        m.setattr(phone_chief.os, "killpg", lambda _pid, _sig: (_ for _ in ()).throw(PermissionError("denied")))
         assert phone_chief.stop("dev1")["did"] == "failed" and phone_chief.worker() == "dev1"
 
-    # 4. Raced past boot (_events non-empty) and second _quick("stop") fails: stop() fails and keeps worker retryable
-    (turns / f"{tid}.jsonl").write_text(json.dumps({"e": "start", "engine": "claude", "model": "x"}) + "\n")
+    # Raced past boot (_events non-empty) and second _quick("stop") fails: stop() fails and keeps worker retryable
+    _seed_booting_turn(tid, {"pid": 424242, "birth": "b1"}, json.dumps({"e": "start", "engine": "claude", "model": "x"}) + "\n")
     quick_results = iter([True, False])
     with monkeypatch.context() as m:
         m.setattr(phone_chief, "_alive", lambda _t: True)
         m.setattr(phone_chief, "_quick", lambda _cmd: next(quick_results))
         assert phone_chief.stop("dev1")["did"] == "failed" and phone_chief.worker() == "dev1"
-
-    # 5. Booting runner with verified birth/pgid whose killpg succeeds: stop() marks stopped="revoked"
-    (turns / f"{tid}.jsonl").write_text("")
-    with monkeypatch.context() as m:
-        m.setattr(phone_chief, "_alive", lambda _t: True)
-        m.setattr(phone_chief, "_quick", lambda _cmd: True)
-        m.setattr(phone_chief.auto, "process_start", lambda _pid: "b1")
-        m.setattr(phone_chief.os, "getpgid", lambda pid: pid)
-        m.setattr(phone_chief.os, "killpg", lambda pid, _sig: killed.append(pid))
-        assert phone_chief.stop("dev1") == {"did": "stopped"} and killed == [424242]
-        assert phone_chief.worker() is None

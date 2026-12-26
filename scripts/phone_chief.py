@@ -442,8 +442,11 @@ def _kill_booting(tid: str) -> bool:
         pid, birth = int(rec["pid"]), rec.get("birth")
         if pid <= 0 or not birth:
             return False
-        if auto.process_start(pid) != birth:
-            return True  # already exited (or PID reused)
+        cur = auto.process_start(pid)
+        if cur is None:
+            return not state_io.pid_alive(pid)  # lookup failed while alive: fail closed so stop() retries
+        if cur != birth:
+            return True  # already exited (PID reused)
         if os.getpgid(pid) != pid:
             return False
         os.killpg(pid, signal.SIGTERM)
@@ -478,7 +481,7 @@ def stop(only: str | None = None) -> dict[str, Any]:
                 return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
             if only is not None:
                 m["stopped"] = "revoked"  # untaken answers from a revoked phone reopen instead of closing
-            elif running:
+            elif running and m.get("stopped") != "revoked":
                 m["stopped"] = True  # relay doesn't try this one again
     return {"did": "stopped"}
 
@@ -491,7 +494,7 @@ def clear() -> dict[str, Any]:
         if not _quick("new"):
             return {"did": "failed", "why": "The host couldn't start this over."}
         for m in doc["messages"]:
-            if m["kind"] == "answer" and m.get("stopped") in (None, False, "revoked") and m.get("reply") and not m["reply"]["took"]:
+            if m["kind"] == "answer" and m.get("stopped") is not True and m.get("reply") and not m["reply"]["took"]:
                 _forget(doc, m["id"])
         doc["messages"], doc["denied"] = [], []
     return {"did": "cleared"}
@@ -506,7 +509,7 @@ def _heard(mid: str) -> bool | None:
         if not m.get("turn"):
             return mid in doc["ids"]  # cleared, or cut off as it started: it may have been heard, and is never said twice
         r = m.get("reply") or read_turn(m["turn"])
-        if r["took"] or m.get("stopped") and m.get("stopped") != "revoked":
+        if r["took"] or m.get("stopped") is True:
             _tries.pop(mid, None)
             return True
         if r["state"] == "running":

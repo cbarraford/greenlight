@@ -70,7 +70,7 @@ QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""")
 QUIET = re.compile(rf"({QUOTED.pattern})|[ \t]+(?:2>&1|2>[ \t]?/dev/null|<[ \t]?/dev/null)(?=[ \t\n;|]|$)")
 GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
 SHORT_FLAG_MAX = 64  # cap single-dash prefix scan before failing closed (guards against O(N^2) long-arg DoS)
-XARGS_WRAPPERS = frozenset({"nice", "nohup", "time", "exec", "stdbuf"})
+PREFIX_WRAPPERS = frozenset({"xargs", "env", "nice", "nohup", "time", "timeout", "stdbuf", "command", "exec"})
 
 
 def here() -> bool:
@@ -100,7 +100,7 @@ def _raise_oserror(err: OSError) -> None:
     raise err
 
 
-def _has_secret(real: str, *, follow: bool = False, _visited: frozenset[str] = frozenset()) -> bool:
+def _has_secret(real: str) -> bool:
     """Whether `real` is an ancestor of the state folder, `diag`, or a folder inside the state folder containing any secret."""
     import chief_perms  # noqa: PLC0415
     home_real = os.path.realpath(chief_perms.home())
@@ -114,7 +114,7 @@ def _has_secret(real: str, *, follow: bool = False, _visited: frozenset[str] = f
         return True
     if not os.path.isdir(real):
         return False
-    seen, visited = 0, _visited | {low}
+    seen = 0
     try:
         for root, dirs, files in os.walk(real, followlinks=False, onerror=_raise_oserror):
             seen += len(dirs) + len(files)
@@ -123,8 +123,7 @@ def _has_secret(real: str, *, follow: bool = False, _visited: frozenset[str] = f
             for name in (*files, *dirs):
                 p = os.path.join(root, name)
                 if os.path.islink(p):
-                    target = os.path.realpath(p)
-                    if secret(target) or follow and target.lower() not in visited and _has_secret(target, follow=True, _visited=visited):
+                    if secret(p):
                         return True
                 elif _secret_name(name):
                     return True
@@ -233,11 +232,12 @@ def _word_paths(word: str) -> list[str] | None:
     return [word]
 
 
-def _follows_links(cmd_name: str, args: list[str]) -> bool:
-    return (cmd_name == "diff"
-            or cmd_name == "rg" and any(a == "--follow" or re.match(r"-[^-]*L", a) for a in args)
-            or cmd_name in GREPS and any(re.match(r"--de|--di|-[^-]*[RSd]", a) for a in args)
-            or cmd_name == "find" and any(a == "-L" for a in args))
+def _follows_links(cmd_name: str, args: list[str], cwd: str) -> bool:
+    if cmd_name == "diff":
+        return any(re.match(r"--rec|-[^-]*r", a) for a in args) or any(
+            not a.startswith("-") and os.path.isdir(os.path.join(cwd, a)) for a in args)
+    return (cmd_name == "rg" and any(a == "--follow" or re.match(r"-[^-]*L", a) for a in args)
+            or cmd_name in GREPS and any(re.match(r"--de|--di|-[^-]*[RSd]", a) for a in args))
 
 
 def may_tell(cmd: object, cwd: str) -> bool:
@@ -253,20 +253,20 @@ def may_tell(cmd: object, cwd: str) -> bool:
     moves = [argv for argv, _ in parts if argv[0] == "cd"]
     if len(moves) > 1 or any(len(argv) != 2 or argv[1].startswith("-") for argv in moves):
         return True  # what follows could be read from anywhere
-    wrappers = chief_perms.WRAPPERS | XARGS_WRAPPERS
     for argv, _ in parts:
         cmd_name = os.path.basename(argv[0])
-        if cmd_name == "xargs" or cmd_name in wrappers and any(os.path.basename(a) == "xargs" for a in argv[1:]):
-            return True  # stdin can build a secret path that no argument names
-        here_too = cmd_name == "rg" or cmd_name in GREPS and any(re.match(r"--rec|--di|-[^-]*[rRd]", a) for a in argv[1:])
-        follow = _follows_links(cmd_name, argv[1:])
+        if cmd_name in PREFIX_WRAPPERS or cmd_name in chief_perms.WRAPPERS and any(os.path.basename(a) == "xargs" for a in argv[1:]):
+            return True  # wrappers and stdin-built commands can hide what is read
+        if _follows_links(cmd_name, argv[1:], cwd):
+            return True  # recursive/directory link-following can reach the state folder from any workspace
+        here_too = cmd_name == "rg" or cmd_name in GREPS and any(re.match(r"--rec|--de|--di|-[^-]*[rRd]", a) for a in argv[1:])
         for word in (*argv[1:], *(["."] if here_too else [])):
             paths = _word_paths(word)
             if paths is None:
                 return True
             for name in paths:
                 real = os.path.realpath(os.path.join(cwd, name))
-                if secret(real) or _has_secret(real, follow=follow) and cmd_name not in ("ls", "du", "stat", "echo"):
+                if secret(real) or cmd_name not in ("ls", "du", "stat", "echo") and _has_secret(real):
                     return True
         if argv[0] == "cd":
             cwd = os.path.realpath(os.path.join(cwd, argv[1]))
