@@ -3174,8 +3174,13 @@ def prune_turns(everything=False, now=None):
     return gone
 
 
-def start_turn(args, data):
+def start_turn(args, data, *, markers=None):
     """Start `chat.py _run <id> <args>` in its own session, its message in a private file and its stdout the turn's log."""
+    if markers is None:
+        with scope_lock():
+            gen, stop = generation_unlocked(), _cc_fast.last_stop(DIR)  # a Clear or Stop after this cancels the runner
+    else:
+        gen, stop = markers
     os.makedirs(os.path.join(DIR, TURNS), mode=0o700, exist_ok=True)
     os.chmod(os.path.join(DIR, TURNS), 0o700)  # mode= only applies to a folder makedirs creates
     prune_turns()
@@ -3183,13 +3188,11 @@ def start_turn(args, data):
     log, meta, inp = turn_paths(tid)
     with os.fdopen(os.open(inp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
         fh.write(data)
-    with scope_lock():
-        gen = generation_unlocked()  # the conversation it's for: a Clear before its runner gets going cancels it
     out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
     try:
         p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "_run", tid, *args], stdin=subprocess.DEVNULL,
                              stdout=out, stderr=subprocess.DEVNULL, cwd=DIR, start_new_session=True,
-                             env=os.environ | {TURN_GEN: gen, _cc_fast.TURN_STOP: _cc_fast.last_stop(DIR)})
+                             env=os.environ | {TURN_GEN: gen, _cc_fast.TURN_STOP: stop})
     finally:
         os.close(out)
     tmp = f"{meta}.{os.getpid()}.tmp"
@@ -3273,7 +3276,9 @@ def main():
         sys.exit(follow(args[1] if len(args) > 1 else ""))
     if cmd in QUICK:
         return dispatch(args)
-    tid, child = start_turn(args, "" if cmd == "compact" else sys.stdin.read())  # send (the default) and compact are turns
+    with scope_lock():
+        markers = (generation_unlocked(), _cc_fast.last_stop(DIR))
+    tid, child = start_turn(args, "" if cmd == "compact" else sys.stdin.read(), markers=markers)  # send (the default) and compact are turns
     print(json.dumps({"e": "turn", "id": tid}), flush=True)  # the app keeps it until the reply: `follow` after a restart
     sys.exit(follow(tid, child=child))
 
@@ -3307,7 +3312,8 @@ def clear_chat():
 
 def stop_chat():
     with scope_lock():
-        _write_private(os.path.join(DIR, _cc_fast.LAST_STOP), uuid.uuid4().hex)  # for a turn still starting, which has nothing to cancel yet
+        with contextlib.suppress(OSError):
+            _write_private(os.path.join(DIR, _cc_fast.LAST_STOP), uuid.uuid4().hex)  # for a turn still starting, which has nothing to cancel yet
         try:
             active_path = os.path.join(DIR, ACTIVE_TURN)
             with open(active_path) as fh:

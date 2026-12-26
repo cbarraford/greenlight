@@ -1,4 +1,5 @@
 """Tests for chat.py's detached turns: a turn outlives the `send` (and the app or ssh) that started it, and `follow` picks it up."""
+import errno
 import io
 import json
 import os
@@ -219,21 +220,80 @@ def test_a_turn_cleared_after_send_started_it_never_runs(gl_home, turns, capsys,
     assert (out[:1] == [{"e": "done", "ok": False, "text": "Cleared before it started.", "context": 0, "window": None, "ms": None}]) is cleared
 
 
-@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("when", ["before", "after", "second"])
 def test_a_turn_stopped_while_it_starts_never_runs(gl_home, turns, capsys, monkeypatch, when):
-    if when == "before":
+    if when in {"before", "second"}:
         chat.stop_chat()  # an earlier Stop is not about this one
     with mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, mock.patch.object(chat.auto, "process_start", return_value="b1"):
         chat.start_turn(["send"], "m")
     key = chat._cc_fast.TURN_STOP
     monkeypatch.setenv(key, popen.call_args.kwargs["env"][key])
-    if when == "after":
+    if when in {"after", "second"}:
         chat.stop_chat()
     with mock.patch.object(chat, "_turn_owned", return_value=None) as owned:
         chat.turn("hello", "claude", None)
     out = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
-    assert owned.called is (when == "before") and key not in os.environ
-    assert (out[:1] == [{"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}]) is (when == "after")
+    stopped = when in {"after", "second"}
+    assert owned.called is (not stopped) and key not in os.environ
+    assert (out[:1] == [{"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}]) is stopped
+
+
+def test_stop_during_turn_preparation_still_stops_it(gl_home, turns, capsys, monkeypatch):
+    """A Stop arriving while start_turn prunes or main reads stdin still invalidates the turn."""
+    chat.stop_chat()
+    pre_stop = chat._cc_fast.last_stop(chat.DIR)
+    with mock.patch.object(chat, "prune_turns", side_effect=chat.stop_chat), \
+         mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, \
+         mock.patch.object(chat.auto, "process_start", return_value="b1"):
+        chat.start_turn(["send"], "m")
+    key = chat._cc_fast.TURN_STOP
+    assert popen.call_args.kwargs["env"][key] == pre_stop
+    assert chat._cc_fast.last_stop(chat.DIR) != pre_stop
+    monkeypatch.setenv(key, popen.call_args.kwargs["env"][key])
+    with mock.patch.object(chat, "_turn_owned", return_value=None) as owned:
+        chat.turn("hello", "claude", None)
+    assert not owned.called
+    assert [json.loads(x) for x in capsys.readouterr().out.splitlines()][:1] == [
+        {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
+    ]
+
+    # Also through chat.main() when Stop arrives during sys.stdin.read()
+    pre_main_stop = chat._cc_fast.last_stop(chat.DIR)
+
+    class _SlowStdin:
+        def read(self):
+            chat.stop_chat()
+            return "hello"
+
+    monkeypatch.setattr(sys, "argv", ["chat.py", "send"])
+    monkeypatch.setattr(sys, "stdin", _SlowStdin())
+    with mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen2, \
+         mock.patch.object(chat.auto, "process_start", return_value="b1"), \
+         mock.patch.object(chat, "follow", return_value=0), \
+         pytest.raises(SystemExit):
+        chat.main()
+    assert popen2.call_args.kwargs["env"][key] == pre_main_stop
+    assert chat._cc_fast.last_stop(chat.DIR) != pre_main_stop
+
+
+@pytest.mark.parametrize("fail_all_writes", [False, True])
+def test_stop_chat_still_cancels_running_turn_when_last_stop_write_fails(gl_home, turns, fail_all_writes):
+    """A full disk or last.stop write failure must not skip active-turn cancellation, process kill, or warm-pool reset."""
+    active_path = Path(chat.DIR) / chat.ACTIVE_TURN
+    active_path.write_text(json.dumps({"pid": 4242, "birth": "b1", "cancelled": False}))
+    real_write = chat._write_private
+
+    def flaky_write(path, text):
+        if fail_all_writes or os.path.basename(path) == chat._cc_fast.LAST_STOP:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(path, text)
+
+    with mock.patch.object(chat, "_write_private", side_effect=flaky_write), \
+         mock.patch.object(chat, "cancel_running_unlocked") as cancel, \
+         mock.patch.object(chat._cc_warm, "reset") as warm_reset:
+        chat.stop_chat()
+    assert cancel.called and warm_reset.call_args == mock.call(chat.DIR)
+    assert json.loads(active_path.read_text())["cancelled"] is (not fail_all_writes)
 
 
 def test_start_turn_passes_the_conversation_generation_to_its_runner(turns):
