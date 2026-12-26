@@ -6619,13 +6619,13 @@ function answerBox(p, onPage){
     fresh && menu ? h("div", {class:"achat"}, h("span", {class:"ahint"}, "Ask about it or say what's unclear. The agent replies here, and you answer when you're ready."),
       h("button", {type:"button", class:"afull", id:"aback", disabled: st.sending, onclick: () => endChat(st)}, icon("chevron-left", 12), "Back to the options")) : null,
     menu && !(talking && rs.chat) ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); reply() }},  // a picker takes text only through its "Chat about this"
-      h("textarea", {id:"areply", rows:"1", placeholder: fresh ? "Ask the agent about this question…" : talking ? "Keep chatting, or give your answer…" : opts.length ? "Or write a reply…" : "Reply to the agent…",
+      Object.assign(h("textarea", {id:"areply", rows:"1", placeholder: fresh ? "Ask the agent about this question…" : talking ? "Keep chatting, or give your answer…" : opts.length ? "Or write a reply…" : "Reply to the agent…",
         "aria-label": talking ? "Your message about this question" : opts.length ? "Or write a reply" : "Your reply", title:"Enter sends · Shift+Enter for a new line",
         disabled: locked, oninput: e => { st.draft = e.target.value; if (st.chat) st.chat.at = Date.now(); grow(e.target); document.getElementById("asend").disabled = !st.draft.trim() },
         onkeydown: e => {  // as the input did: Enter sends, Shift+Enter is a new line
           if (e.key !== "Enter" || imeKey(e) || e.shiftKey || e.altKey || e.ctrlKey) return;
           e.preventDefault(); reply();
-        }}, st.draft || ""),
+        }}, st.draft || ""), {_focusKey: reviewKey(p)}),
       h("div", {class:"srow"}, Object.assign(h("button", {type:"submit", class:"btn primary", id:"asend", title:"Enter sends · Shift+Enter for a new line", disabled: locked || !String(st.draft || "").trim()}, talking ? "Send" : "Send reply"), {_focusKey: askKey(p)}))),
     st.err ? h("div", {class:"ast err"}, st.err) : st.sending ? h("div", {class:"ast"}, "Sending…") : sent ? h("div", {class:"ast"}, `Sent “${short(st.sentText, 60)}”. Waiting for the agent to pick it up…`) : null,
     onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null), {_asker: JSON.stringify(askerOf(p))});
@@ -6663,8 +6663,8 @@ function pingBox(q, name){
       : opts.length ? h("div", {class:"pchips", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
       Object.assign(h("button", {id: optId(o), class: i ? "" : "first", disabled: st.sending, onclick: () => go(o)}, o), {_focusKey: `${pSig}\0opt\0${o}`}))) : null,
     opts.length && !rich ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); go(st.draft) }},
-      h("input", {id:"preply", type:"text", placeholder: opts.length ? "Or tell greenlight what to do…" : "Reply to greenlight…", value: st.draft || "", "aria-label":"Reply to greenlight", disabled: st.sending,
-        oninput: e => { st.draft = e.target.value }}),
+      Object.assign(h("input", {id:"preply", type:"text", placeholder: opts.length ? "Or tell greenlight what to do…" : "Reply to greenlight…", value: st.draft || "", "aria-label":"Reply to greenlight", disabled: st.sending,
+        oninput: e => { st.draft = e.target.value }}), {_focusKey: pSig + "\0reply"}),
       Object.assign(h("button", {type:"submit", id:"ap-send-" + pk, class:"btn", disabled: st.sending}, "Send"), {_focusKey: pSig + "\0send"})),
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
@@ -7818,8 +7818,14 @@ let keysAway = false, ringLater = "", ringKeyLater = null, focusLater = null, la
 const keysHere = f => { if (keysAway) focusLater = f; else f() };
 // The answer options have ids now, so a refresh would hand one session's option to the next one asking the same: Enter would answer it. So: who asks
 const askerOf = p => [reviewKey(p), fsTwin(p), p.agent.type, p.agent.session_id || p.agent.sid];
-const askerAt = e => ["areply", "preply", "aother"].includes(e.id) ? null : e.closest(".abox")?._asker;  // who asks in the box this control is in: another session's box, asking the same, never gets its focus. A text field keeps it, with your words, as render() does
+const askerAt = e => ["areply", "preply", "aother"].includes(e.id) ? null : e.closest(".abox")?._asker;  // who asks in the box this control is in: another session's box, asking the same, never gets its focus. A text field keeps it, with your words, for as long as its own _focusKey does
 const otherAsker = (e, was) => !!was && askerAt(e) != null && askerAt(e) !== was;  // a control that left the box as its wait ended (Copy session) is still the same one
+const caretOf = e => [e.selectionStart, e.selectionEnd, e.scrollTop];
+function caretBack(el, [from, to, top]){  // a text field drawn again and focused: as tall as its words, the caret and the scroll where they were
+  if (from == null || !el.setSelectionRange) return;
+  if (el.tagName === "TEXTAREA") grow(el);
+  try { el.setSelectionRange(from, to); el.scrollTop = top } catch {}
+}
 function refocusIn(box, id, ok, fallback){
   if (!id) return;
   keysHere(() => {
@@ -7859,7 +7865,7 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
   const {same: sameScreen, screen, wasPage, curPage} = sc;
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
   // Loft's cards go by place, not by question: as before, only a page that has the focus gives theirs back
-  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = sameScreen && (!wasLoft || document.hasFocus()) && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && [fe.selectionStart, fe.selectionEnd];
+  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = sameScreen && (!wasLoft || document.hasFocus()) && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && caretOf(fe);
   const drillAct = ui._drillAct || null;
   const fsName = fid && fe.closest(".fsrow")?._fsKey;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const rowKey = fid && fe.closest("article.lrow")?._key, cardKey = fid && fe.closest("article.acard")?._cardKey;
@@ -7959,13 +7965,13 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
     // an answer that went or was just sent: its question's text, never an option Enter would send
     if ((!fi || fi.disabled) && /^(aopt-|arev-|(aendchat|afull|areply|asend|aother)$)/.test(fid)) fi = document.getElementById("aq");
-    if ((!fi || fi.disabled) && fid.startsWith("ap-")) fi = main.querySelector("[id^='ap-q-']");
+    if ((!fi || fi.disabled) && (fid === "preply" || fid.startsWith("ap-"))) fi = main.querySelector("[id^='ap-q-']");
     if (!fi && fid === "wp-lastmsg") fi = document.getElementById("wp-viewlog");
     if ((!fi || fi.disabled) && (fid.startsWith("wp-dmode-") || fid === "wp-dreload" || fid === "wp-dretry")) fi = main.querySelector(".wtabs [aria-selected='true']");
     // whatever else a refresh took off a page or Full send: a control there that is always drawn and that a second Enter can safely press
     if (!fi || fi.disabled) fi = ui.page ? !ui.page.goal && document.getElementById("wp-goal") || main.querySelector(".wtabs [aria-selected='true']")
       : ui.view === "fullsend" ? document.getElementById("fs-close") || document.getElementById("fs-conf-info") : fi;
-    if (fi && !fi.disabled && main.contains(fi) && fi !== document.activeElement) { const quiet = fi.matches?.(NAV); if (quiet) ui.cardBack = true; fi.focus({preventScroll: true}); if (quiet) ui.cardBack = false; try { fi.setSelectionRange(...fsel) } catch {} }
+    if (fi && !fi.disabled && main.contains(fi) && fi !== document.activeElement) { const quiet = fi.matches?.(NAV); if (quiet) ui.cardBack = true; fi.focus({preventScroll: true}); if (quiet) ui.cardBack = false; caretBack(fi, fsel) }
   });
   if (fname && keysAway && navEl(fname, fkey)) { ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back
   else if (ringLater && !navEl(ringLater, ringKeyLater)) { ringLater = ""; ringKeyLater = null }  // its workspace is gone (or out of view): nothing waits
@@ -8149,8 +8155,7 @@ function sheetSpec(){
 function syncSheet(){  // keep the open sheet mounted across renders so .sheet's open animation doesn't replay or drop hover/clicks
   const spec = sheetSpec(), oldBg = document.querySelector("body > .sheetbg:not(#stats)");
   if (!spec) { if (oldBg) oldBg.remove(); return false }
-  const ae = document.activeElement, inside = !oldBg ? false : !ae || ae === document.body ? "" : oldBg.contains(ae) ? ae.id : false, insideKey = inside && ae ? ae._focusKey : undefined, insideAsker = inside && ae ? askerAt(ae) : undefined;  // focus in the sheet (or dropped to the body: WebKit's click takes none) stays in it, so its keys still reach it
-  const own = id => id !== false && !["q", "areply", "preply", "aother"].includes(id);  // render() puts a text field back itself, caret and all
+  const ae = document.activeElement, inside = !oldBg ? false : !ae || ae === document.body ? "" : oldBg.contains(ae) ? ae.id : false, insideKey = inside && ae ? ae._focusKey : undefined, insideAsker = inside && ae ? askerAt(ae) : undefined, caret = inside && caretOf(ae);  // focus in the sheet (or dropped to the body: WebKit's click takes none) stays in it, so its keys still reach it
   if (oldBg && oldBg.dataset.sheetKey === spec.key) {
     if (oldBg._sheetSig === spec.sig) return false;
     const fresh = answerSheet();
@@ -8163,10 +8168,11 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
       if (newSh && sTop) newSh.scrollTop = sTop;
       const aq = fresh.querySelector(".aq"); if (aq && qTop) aq.scrollTop = qTop;
       const th = fresh.querySelector(".athread"); if (th && tTop) th.scrollTop = tTop;
-      if (own(inside) && (inside || !focusLater) && !fresh.contains(document.activeElement)) keysHere(() => {
+      if (inside !== false && (inside || !focusLater) && !fresh.contains(document.activeElement)) keysHere(() => {
         const el = inside && document.getElementById(inside);
         const okEl = el && !el.disabled && el.closest(".sheetbg") && el._focusKey === insideKey && !otherAsker(el, insideAsker);
         (okEl ? el : document.getElementById("ahead"))?.focus({preventScroll: true});
+        if (okEl) caretBack(el, caret);
       });  // a pick rebuilt it: the keys still reach the sheet (dropped to the body with them away: a refocus already waiting knows better)
       return true;
     }
@@ -8200,8 +8206,7 @@ function kickSuggest(name){
 function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
-  const ae = document.activeElement, q = document.hasFocus() && ae && ["q", "areply", "preply", "aother"].includes(ae.id) && ae.id;
-  const sel = q && [ae.selectionStart, ae.selectionEnd, ae.scrollTop];
+  const ae = document.activeElement, q = keysAway && document.hasFocus() && ae?.id === "q" && caretOf(ae), bar = document.getElementById("bar"), board = bar._board;
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "loft" ? "loft" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
@@ -8211,12 +8216,11 @@ function render(){
   syncSheet();
   syncQueue();
   syncCard();
-  if (q) {
-    if (keysAway && ae && ae.isConnected) ae.blur();
-    keysHere(() => { const i = document.getElementById(q); if (i && document.activeElement !== i) {  // the search field, a reply: the same wait for the keys
-      if (i.tagName === "TEXTAREA") grow(i);
-      i.focus(); try { if (sel && sel[0] != null) { i.setSelectionRange(sel[0], sel[1]); i.scrollTop = sel[2] }
-      else i.setSelectionRange(i.value.length, i.value.length) } catch {} } });
+  // The search field outlives a refresh, so only the keys leaving takes its focus; a page opened meanwhile draws another bar, which never gets it.
+  // Every other field is redrawn by renderMain or syncSheet, which know whose it was
+  if (q && bar._board === board) {
+    ae.blur();
+    keysHere(() => { if (bar._board === board && !focusBlocked()) { ae.focus(); caretBack(ae, q) } });
   }
 }
 

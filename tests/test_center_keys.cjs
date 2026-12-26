@@ -972,6 +972,64 @@ test("a workspace's page, with a question replaced or answered: the focus goes t
   assert.equal(await at(), "aq", "Send reply kept the focus for the next question"); await page.keyboard.press("Enter"); assert.equal((await posts(page, "answer")).length, n, "Enter answered the next question");
 });
 
+// A text field follows the same rule as a button. Each check runs with the window focused and not: render() used to put a field back by id alone, but
+// only in a focused window, so a test that turned document.hasFocus off never saw it.
+const fieldRig = async (page, focused) => {
+  await page.evaluate(f => { document.hasFocus = () => f }, focused);
+  let ts = 10; const [A, B, C] = SNAP.pucks, how = focused ? "in a focused window" : "in an unfocused window";
+  const at = () => page.evaluate(() => document.activeElement === document.body ? "body" : document.activeElement.id);
+  const upd = pucks => page.evaluate(u => mc.update(u), {ts: ++ts, scanned: ts, pucks: pucks.map(p => ({...p, sig: p.sig + ts}))});
+  const waits = (p, extra = {}) => ({...p, state: "needs", full_send: true, full_send_since: 1700000000, agent: {state: "waiting", type: "claude", last: "Ship?", since: 1700000000000, task: "", tool: "", input: ""}, ...extra});
+  const reply = (name = "billing") => page.evaluate(name => mc.asked({name, kind: "prompt", question: "Ship?", options: []}), name);
+  const batch = first => page.evaluate(first => mc.asked({name: "billing", kind: "menu", question: first, options: [], questions: [first, "Two?"].map(question => ({question, options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}))}), first);
+  const caret = () => page.evaluate(() => { const e = document.activeElement; return [e.id, e.value, e.selectionStart, e.selectionEnd] });
+  const reset = async pucks => { await page.evaluate(() => { closePage(); closeAnswer(); mc.bell(0, false, []); ui.fsSel = null; toView("overview"); ui.ask = {}; ui.acting = {} }); await upd(pucks) };
+  const surfaces = [["the page", () => mc.openPage("billing"), "aq"], ["the answer sheet", () => openAnswer("billing"), "ahead"], ["Full send's log", () => { toView("fullsend"); fsSelect("billing") }, "aq"]];
+  return {A, B, C, how, at, upd, waits, reply, batch, caret, reset, surfaces};
+};
+
+for (const focused of [true, false]) test(`${focused ? "a focused" : "an unfocused"} window: a text field keeps the focus and the caret through a refresh, and never hands them to the next question's, workspace's or screen's`, async page => {
+  const {A, B, C, how, at, upd, waits, reply, batch, caret, reset, surfaces} = await fieldRig(page, focused);
+  for (const [where, open, safe] of surfaces) {
+    // "Something else…": kept for its own question, never for the one that replaces it, nor the next as Enter goes on
+    await reset([A, waits(B), C]); await page.evaluate(open); await batch("One?");
+    await page.click("#aother"); await page.keyboard.type("maybe"); await page.keyboard.press("ArrowLeft"); await upd([A, waits(B, {why: "moved"}), C]); await page.evaluate(() => render());
+    assert.deepEqual(await caret(), ["aother", "maybe", 4, 4], `${how}, a refresh of ${where} lost the own-words field or its caret`);
+    await batch("Other?"); assert.equal(await at(), safe, `${how}, on ${where}, a new question's own-words field took the focus`);
+    await page.click("#aother"); await page.keyboard.type("maybe"); await page.keyboard.press("Enter");
+    assert.deepEqual([await page.evaluate(() => ui.ask.billing.b.step), await at()], [1, safe], `${how}, on ${where}, Enter in one question's own words went into the next one's`);
+    // The reply field: the caret and the scroll stay; sent, the focus goes to the question's text
+    await reset([A, waits(B), C]); await page.evaluate(open); await reply(); await page.click("#areply");
+    for (let i = 0; i < 30; i++) { await page.keyboard.type("line"); await page.keyboard.press("Shift+Enter") }
+    await page.keyboard.press("ArrowUp"); const size = () => page.evaluate(() => { const e = document.getElementById("areply"); return [e.offsetHeight, e.scrollTop] }), was = await caret(), tall = await size();
+    await upd([A, waits(B, {why: "moved"}), C]); await page.evaluate(() => { ui.afull = !ui.afull; render() });
+    assert.deepEqual([await caret(), await size()], [was, tall], `${how}, a refresh of ${where} lost the reply field, its caret, its height or its scroll`);
+    await page.evaluate(() => { keysLeft() }); await upd([A, waits(B, {why: "moved again"}), C]); await page.evaluate(() => { ui.afull = !ui.afull; render() });
+    assert.equal(await at(), "body", `${how}, a refresh of ${where} took the keys from the composer`);
+    await page.evaluate(() => dispatchEvent(new Event("focus"))); assert.deepEqual([await caret(), await size()], [was, tall], `${how}, the reply field on ${where} didn't get the keys back`);
+    const n = (await posts(page, "answer")).length; await page.keyboard.press("Enter");
+    assert.deepEqual([(await posts(page, "answer")).length, await at()], [n + 1, safe], `${how}, a sent reply on ${where} dropped the focus`);
+    // Greenlight's own question: kept for it, never for the next one
+    const ping = id => page.evaluate(id => mc.bell(1, false, [{id, ws: ["billing"], text: "Which one?", options: [], ts: 1}]), id);
+    await reset([A, {...waits(B), agent: B.agent}, C]); await ping("ping-1"); await page.evaluate(open); await page.click("#preply"); await page.keyboard.type("this");
+    await upd([A, {...waits(B, {why: "moved"}), agent: B.agent}, C]); assert.deepEqual(await caret(), ["preply", "this", 4, 4], `${how}, a refresh of ${where} lost the reply to greenlight`);
+    await ping("ping-2"); assert.match(await at(), safe === "ahead" ? /^ahead$/ : /^ap-q-/, `${how}, on ${where}, the next question's reply field took the focus`);
+  }
+  // Another workspace's reply field never takes it: opened as a page, picked in Full send, or next in the sheet
+  await reset([waits(A), waits(B), C]); await page.evaluate(() => mc.openPage("auth-login")); await reply("auth-login"); await page.click("#areply");
+  await page.evaluate(() => mc.openPage("billing")); await reply(); assert.ok(await page.$("#areply")); assert.equal(await at(), "body", `${how}, the next page's reply field took the focus`);
+  await reset([waits(A), waits(B), C]); await page.evaluate(() => { toView("fullsend"); fsSelect("auth-login") }); await reply("auth-login"); await page.click("#areply");
+  await page.evaluate(() => fsSelect("billing")); await reply(); assert.ok(await page.$("#areply")); assert.notEqual(await at(), "areply", `${how}, the next Full send workspace's reply field took the focus`);
+  await reset([waits(A), waits(B), C]); await page.evaluate(() => openAnswer("auth-login")); await reply("auth-login"); await page.click("#areply");
+  await page.evaluate(() => { ui.ask.billing = null; ui.answering = "billing"; render() }); await reply(); assert.equal(await at(), "ahead", `${how}, the next agent's reply field took the focus`);
+  // The search field waits for the keys through a refresh and a change of view, never through a page opened meanwhile
+  await reset([A, B, C]); await page.click("#q"); await page.evaluate(() => { keysLeft(); render(); toView("list"); dispatchEvent(new Event("focus")) }); assert.equal(await at(), "q", `${how}, the search field didn't get the keys back`);
+  for (const before of [false, true]) {
+    await page.click("#q"); await page.evaluate(before => { keysLeft(); if (before) render(); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) }, before);
+    assert.equal(await at(), "body", `${how}, the search field took the focus after a page had opened`);
+  }
+});
+
 test("the Desk's Full send view: Answer… and \"more waiting\" never hand the focus to the next workspace on a refresh", async page => {
   let ts = 10; await page.evaluate(() => { document.hasFocus = () => false });
   const wt = n => puck(n, n, "needs", {full_send: true, full_send_since: 1700000000, agent: {state: "waiting", type: "claude", last: "Q " + n, since: 1700000000000, task: "", tool: "", input: ""}});
