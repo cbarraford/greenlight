@@ -1492,11 +1492,17 @@ def select_remote_host(hosts: list[str], cfg: dict[str, Any], pool: str = "") ->
 
 # ---- High-level plan & run orchestration ----
 
-def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "") -> dict[str, Any]:
+def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", *, runnable: bool = False) -> dict[str, Any]:
+    """What this diff needs. `runnable` leaves out the make targets the repo doesn't have: running one only fails, and the
+    grade still asks for it (or for web_env.py's evidence). It asks make, so only for a checkout whose gates you run anyway."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
     files = verify_grade.diff_files_git(root, base=base)
     info = verify_grade.classify_diff(files)
+    if runnable and not {"swift", "macos"} & set(info["tiers"]):
+        have = verify_grade.repo_make_targets(root)
+        info["required_gates"] = [g for g in info["required_gates"] if g in have]
+        info["needs_mac"] = any(g in MAC_ONLY_GATES for g in info["required_gates"])
     # A configured host takes the Mac-only gates even on a Mac: agents on a laptop must not launch the app there.
     chosen = _resolve_host(host, cfg, bool(info["needs_mac"]))
     sc = lifestage.scenarios_for({"path": str(root)})
@@ -1703,9 +1709,10 @@ def _merge_cached_into_bundle(
     return bundle
 
 
-def _named_local_checks(root: Path, gates: list[str], host: str, record_target: str) -> list[dict[str, Any]]:
+def _named_local_checks(root: Path, gates: list[str], host: str, record_target: str, base: str = "") -> list[dict[str, Any]]:
+    """The trusted Local Checks to run: the ones `gates` names, or with `base` (nobody named any) all this diff calls for."""
     names = [g for g in gates if g not in GATE_CMDS]
-    if not names:
+    if not names and (not base or host not in ("", "local")):
         return []
     import audit  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
@@ -1715,6 +1722,9 @@ def _named_local_checks(root: Path, gates: list[str], host: str, record_target: 
     info = local_gates.declared(project, root)
     if info["invalid"]:
         raise ValueError(f"invalid trusted Local Checks declaration: {local_gates.sanitize(info['invalid'][0])}")
+    if not names:
+        files = local_gates.touched(root, base.removeprefix("origin/"))
+        return [g for g in info["gates"] if g["name"] not in gates and local_gates.applies(g, files, "verify")]
     by_name = {g["name"]: g for g in info["gates"]}
     unknown = [g for g in names if g not in by_name]
     if unknown:
@@ -1762,12 +1772,12 @@ def run_tryout(
     """Orchestrate a full local or remote try-out run, pull artifacts, optionally grade and record."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
-    plan = make_plan(root, base=base, host=host)
+    plan = make_plan(root, base=base, host=host, runnable=True)
     tier = plan["tier"] if tier_override == "auto" else tier_override
     gates = list(gates_override) if gates_override is not None else list(plan["required_gates"])
     if want_fuzz and "bughunt-fuzz" not in gates:
         gates.append("bughunt-fuzz")
-    local_checks = _named_local_checks(root, gates, host, record_target)
+    local_checks = _named_local_checks(root, gates, host, record_target, base if gates_override is None else "")
     built_in = [g for g in gates if g in GATE_CMDS]
     deadline = time.monotonic() + budget_secs if budget_secs is not None else None
     sha = plan["sha"] or "working"
@@ -1802,7 +1812,7 @@ def run_tryout(
         _append_local_checks(bundle, root, local_checks, sha, base, remaining)
         unchanged = unchanged and _tree_and_base(root, base) == (tree_hash, base_sha) and _git_head(root) == sha
     if require:
-        _require_gates(bundle, gates, want_screenshots=want_screenshots)
+        _require_gates(bundle, gates or [g["name"] for g in local_checks], want_screenshots=want_screenshots)
     bundle["required_gates"] = [*plan["required_gates"], *(g["name"] for g in local_checks)]
 
     bundle["goal"] = goal
@@ -2096,7 +2106,7 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "gc":
             res = remote_gc(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], max_age_hours=a.max_age_hours, remote_root=cfg["remote_root"])
         elif a.cmd == "plan":
-            res = make_plan(a.cwd, base=a.base, host=a.host)
+            res = make_plan(a.cwd, base=a.base, host=a.host, runnable=True)
         elif a.cmd == "_exec-local":
             gates = [g.strip() for g in a.gates.split(",") if g.strip()]
             env_split = os.environ.get("GREENLIGHT_TRYOUT_SPLIT_POOLS") == "1"

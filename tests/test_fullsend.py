@@ -2490,6 +2490,56 @@ def test_fullsend_proves_git_rebases_from_the_unchanged_pr_head(gl_home, git_rep
     assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), target)
 
 
+def test_a_stack_cascades_rebase_may_leave_out_only_its_merged_parents_commits(gl_home, git_repo):
+    import stacks
+    root = git_repo()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+    def commit(name, text=""):
+        (root / name).write_text(text or name)
+        git("add", name)
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    base = git("rev-parse", "HEAD")
+    git("checkout", "-qb", "parent")
+    commit("parent-1")
+    parent = commit("parent-2")
+    git("checkout", "-qb", "b7")
+    commit("feature")
+    remote = commit("feature-2")
+    git("checkout", "-q", "--detach", base)
+    (root / "parent-1").write_text("parent-1")
+    git("add", "parent-1")
+    target = commit("parent-2")  # stands in for the squash: the parent's work, as one new commit
+    git("update-ref", "refs/remotes/origin/main", target)
+    git("update-ref", "refs/remotes/origin/b7", remote)
+    git("checkout", "-q", "b7")
+    r = _row(str(root), step="no_conflicts")
+    r["mr"].update(role="author", sha=remote)
+    fullsend.set_member(str(root), r["name"], r["card"], True, wid=r["id"], branch="b7")
+    k = stacks.key("github", "octo/greenlight", 7)
+
+    def cascade(**kw):
+        stacks._file().write_text(json.dumps({"edges": {k: {"cascade": {"parent": 6, "parent_sha": parent, "target": "main", "sha": remote, **kw}}}}))
+
+    git("rebase", "-q", "--onto", "origin/main", parent[:12])
+    head = git("rev-parse", "HEAD")
+    assert not fullsend.rebase_matches(r, head, target)  # nothing says the parent merged
+    cascade()
+    assert fullsend.rebase_matches(r, head, target)
+    for wrong in ({"target": "side"}, {"sha": base}, {"parent_sha": parent[:12]}, {"parent_sha": base}, {"parent_sha": None}):
+        cascade(**wrong)
+        assert not fullsend.rebase_matches(r, head, target), wrong
+    cascade()
+    git("reset", "-q", "--hard", remote)
+    git("reflog", "expire", "--expire=now", "--all")
+    git("rebase", "-q", "--onto", "origin/main", f"{remote}~1")  # left out one of its own commits as well
+    assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), target)
+
+
 def test_a_rebase_that_swaps_a_commit_is_not_proof(gl_home, git_repo, monkeypatch):
     root = git_repo()
 
