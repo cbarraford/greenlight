@@ -120,18 +120,37 @@ def parse_remote(url):
 
 
 def repo_map():
-    """{project path: {"id", "path", "forge"}} for every gitlab.com/github.com repo the ADE knows, worktrees or not.
-    ponytail: keyed by path alone, so the same owner/repo on both forges collides (first one wins)"""
+    """{project path: {"id", "path", "forge", ...}} for every repo the ADE knows on a configured forge, worktrees or not.
+    Same path on two different hosts/forges is marked ambiguous so adopt won't pick the wrong checkout."""
     out: dict = {}
+    gitlab: dict[str, set[str]] = {}
     for r in greenlight.orca("repo", "list")["repos"]:
         if r.get("path") and not os.path.isdir(r["path"]):  # a moved/renamed checkout Orca still lists shares its remote
             continue
         key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey")
-        if not key and r.get("path"):  # cmux/herdr/T3 shims, or an Orca repo without the field
-            key = git(r["path"], "remote", "get-url", "origin", check=False)
-        host, proj = parse_remote(key)
+        if key:
+            host, proj = parse_remote(key)
+        elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve origin URL (incl. ssh aliases)
+            host, proj = greenlight.ade_common.parse_remote_url(git(r["path"], "remote", "get-url", "origin", check=False))
+        else:
+            host, proj = None, None
         if host and proj and (forge := greenlight.forge_for_host(host)):
-            out.setdefault(proj, {"id": r["id"], "path": r["path"], "forge": forge})
+            host = greenlight.ade_common.SSH_HOST_ALIASES.get(host.lower(), host.lower())
+            own_host = "" if host in ("github.com", "gitlab.com") else host
+            if forge == "gitlab":
+                gitlab.setdefault(proj, set()).add(own_host)
+            if proj not in out:
+                entry = {"id": r["id"], "path": r["path"], "forge": forge}
+                if own_host:
+                    entry["host"] = own_host
+                    greenlight.PROJECT_HOST[proj] = own_host
+                out[proj] = entry
+            elif (out[proj]["forge"], out[proj].get("host") or "") != (forge, own_host):
+                if not out[proj].get("ambiguous"):
+                    print(f"adopt: ignoring ambiguous project {proj} (present on multiple hosts/forges)", file=sys.stderr)
+                out[proj]["ambiguous"] = True
+                greenlight.PROJECT_HOST.pop(proj, None)
+    greenlight.set_gitlab_clones(gitlab)
     return out
 
 
@@ -156,14 +175,18 @@ def project_of(m):
     return parsed.path.lstrip("/").split("/-/", 1)[0]
 
 
-def cand(m):
+def cand(m, me=None):
     proj = project_of(m)
-    mine = m["author"]["username"] == ME
+    who = ME if me is None else me
+    mine = m["author"]["username"] == who
     fork = bool(m.get("source_project_id") and m.get("target_project_id") and m["source_project_id"] != m["target_project_id"])
-    return {"key": f"{proj}!{m['iid']}", "project": proj, "project_id": m["project_id"], "iid": m["iid"], "forge": "gitlab",
-            "title": m["title"], "source_branch": m["source_branch"], "draft": bool(m.get("draft")),
-            "role": "author" if mine else "review", "author": m["author"]["username"], "fork": fork,
-            "updated_at": m.get("updated_at") or "", "sha": m.get("sha"), "web_url": m["web_url"]}
+    out = {"key": f"{proj}!{m['iid']}", "project": proj, "project_id": m["project_id"], "iid": m["iid"], "forge": "gitlab",
+           "title": m["title"], "source_branch": m["source_branch"], "draft": bool(m.get("draft")),
+           "role": "author" if mine else "review", "author": m["author"]["username"], "fork": fork,
+           "updated_at": m.get("updated_at") or "", "sha": m.get("sha"), "web_url": m["web_url"]}
+    if me is not None:
+        out["_gl_login"] = me
+    return out
 
 
 GH_SEARCH = """query($q: String!) {
@@ -182,9 +205,20 @@ GH_SEARCH = """query($q: String!) {
 }"""
 GH_ROLES = {"author": "author:@me", "reviewer": "review-requested:@me"}
 GH_RENAMED_TTL = 86400
+SERVER_DOWN = 2  # rename lookups in a row without an answer
 INTERVAL_GRACE_S = 120
 _SAVE_SCAN = False
-gh_login = functools.cache(lambda: greenlight.gh("api", "user")["login"])  # ME may be the GitLab name
+@functools.lru_cache(maxsize=32)
+def gh_login(host=""):
+    return greenlight.gh("api", *(["--hostname", host] if host else []), "user")["login"]  # ME may be the GitLab name
+
+
+@functools.lru_cache(maxsize=32)
+def gl_login(host):
+    who = (greenlight.gl("user", host=host) or {}).get("username") or ""
+    if not who:
+        raise RuntimeError(f"could not determine GitLab username on {host}")
+    return who
 
 
 def _gh_cand_extra(p, viewer_login):
@@ -204,10 +238,10 @@ def _gh_cand_extra(p, viewer_login):
     return extra
 
 
-def gh_cands(role):
+def gh_cands(role, host=""):
     """Open PRs I wrote or was asked to review, in cand()'s shape. The key keeps `!` like GitLab's (adopt.json,
     dismissed.json and greenlight's rows all use <project>!<n>)."""
-    d = greenlight.gh("api", "graphql", "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}", "-f", f"query={GH_SEARCH}")
+    d = greenlight.gh("api", *(["--hostname", host] if host else []), "graphql", "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}", "-f", f"query={GH_SEARCH}")
     data = d.get("data") or {}
     viewer_login = (data.get("viewer") or {}).get("login")
     return [{"key": f"{p['repository']['nameWithOwner']}!{p['number']}", "project": p["repository"]["nameWithOwner"],
@@ -222,74 +256,192 @@ def _renamed_cache_file() -> Path:
     return greenlight.STATE / "gh_renamed_cache.json"
 
 
-def gh_renamed(repos, *, now=None):
-    """{GitHub's current owner/name: the ADE's} for GitHub repos renamed since they were cloned. Search reports a PR
-    under the new name, the ADE's remote (so greenlight's rows) keeps the old one, and GitHub redirects the old to the new."""
+def gl_cands(role, host=""):
+    who = gl_login(host) if host else ME
+    url = f"merge_requests?scope=all&state=opened&{ROLES[role]}={who}"
+    mrs = greenlight.gl_all(url, host=host) if host else greenlight.gl_all(url)
+    return [cand(m, me=who if host else None) for m in mrs]
+
+
+def _gh_full_name(host, proj, outages, preserve):
+    """GitHub's current name of `proj`, or None: gone, no access, or no answer (then it's added to `preserve`).
+    `outages` counts each server's failures in a row: at SERVER_DOWN its other repos aren't asked, so they don't each
+    wait out the retries. One failure can be that repo's own."""
+    if outages.get(host, 0) < SERVER_DOWN:
+        try:
+            name = greenlight.gh("api", *(["--hostname", host] if host else []), f"repos/{proj}")["full_name"]
+            outages[host] = 0
+            return name
+        except Exception as e:  # noqa: BLE001 - its PRs stay unmatched
+            # not "auth": that can be one organization refusing this token; signed out altogether, the search failed first
+            if greenlight.scan_failure(e)["class"] not in greenlight.RETRYABLE_FORGE_CLASSES:
+                outages[host] = 0
+                return None
+            outages[host] = outages.get(host, 0) + 1
+    preserve.add(proj)
+    return None
+
+
+def gh_renamed(repos, *, now=None, preserve_out=None):
+    """{GitHub's current owner/name (or '<host>/owner/name' when self-hosted): the ADE's} for GitHub repos renamed
+    or cloned in another letter case. Search reports a PR under the current name, the ADE's remote (and greenlight's
+    rows) keeps the cloned one, and GitHub redirects the old to the new. `preserve_out` gets the repos whose new name
+    is ambiguous or couldn't be asked: their history must be kept."""
     now = time.time() if now is None else now
     ttl = float((greenlight.CONFIG.get("adopt") or {}).get("renamed_ttl", GH_RENAMED_TTL))
     cache_f = _renamed_cache_file()
     raw = load(cache_f, {})
     cache = raw if isinstance(raw, dict) else {}
     dirty = False
-    out = {}
+    outages: dict[str, int] = {}
+    preserve = set() if preserve_out is None else preserve_out
+    groups: dict[tuple[str, str], list[str]] = {}
     for proj, r in repos.items():
-        if r["forge"] != "github":
+        if r["forge"] != "github" or r.get("ambiguous"):
             continue
-        ent = cache.get(proj)
+        host = r.get("host") or ""
+        ck = f"{host}/{proj}" if host else proj
+        ent = cache.get(ck)
         if ttl > 0 and isinstance(ent, dict) and isinstance(ent.get("full_name"), str) and now - float(ent.get("at") or 0) <= ttl:
             name = ent["full_name"]
         else:
-            try:
-                name = greenlight.gh("api", f"repos/{proj}")["full_name"]
-            except Exception:  # noqa: BLE001 - gone or no access: its PRs stay unmatched, as before
+            name = _gh_full_name(host, proj, outages, preserve)
+            if name is None:
                 continue
-            cache[proj] = {"full_name": name, "at": now}
+            cache[ck] = {"full_name": name, "at": now}
             dirty = True
-        if name.lower() != proj.lower():
-            out[name] = proj
+        if name != proj:  # another letter case too: GitHub ignores it, but the rows are matched by exact name
+            groups.setdefault((host, name), []).append(proj)
     if dirty and ttl > 0:
         with contextlib.suppress(OSError):
             save(cache_f, cache)
+    out: dict[str, str] = {}
+    for (host, name), projs in groups.items():
+        new_key = f"{host}/{name}" if host else name
+        if outages.get(host, 0) >= SERVER_DOWN:  # a clone left unasked may have the same new name: the next run tells
+            preserve.update(projs)
+        elif len(projs) == 1:
+            out[new_key] = projs[0]
+        else:
+            preserve.update(projs)
+            print(f"adopt: ignoring ambiguous GitHub rename target {new_key}", file=sys.stderr)
     return out
 
 
-def candidates(forges=("gitlab", "github")):
-    """-> (open MRs/PRs I wrote, was asked to review, or am blocking, deduped, newest activity first; whether the
-    blocking scan answered). Each MR I'm blocking carries c["block"] = its reason. Only the forges the ADE has
-    repos on are asked, so a GitHub-only setup never needs glab (and vice versa)."""
-    seen: dict = {}
-    for r in greenlight.CONFIG["adopt"].get("roles", ROLES):
-        for c in ([cand(m) for m in greenlight.gl_all(f"merge_requests?scope=all&state=opened&{ROLES[r]}={ME}")]
-                  if "gitlab" in forges else []) + (gh_cands(r) if "github" in forges else []):
-            seen.setdefault(c["key"], c)
-    blocks = blocking.blocks() if "gitlab" in forges else {}
+def _parse_roles():
+    """config.json's adopt.roles: one name or a list -> (valid roles in canonical order, config_ok).
+    Unknown names or invalid types warn and mark the scan incomplete so seen/dismissed history isn't discarded."""
+    want = (greenlight.CONFIG.get("adopt") or {}).get("roles", list(ROLES))
+    if want is None:
+        return [], True
+    if isinstance(want, str):
+        items: list = [want]
+    elif isinstance(want, list):
+        items = want
+    else:
+        print(f"adopt: ignoring invalid adopt.roles ({type(want).__name__})", file=sys.stderr)
+        return [], False
+    bad = [x for x in items if not isinstance(x, str) or x not in ROLES]
+    if bad:
+        print(f"adopt: ignoring unknown adopt.roles: {bad!r}", file=sys.stderr)
+    return [r for r in ROLES if r in items], not bad
+
+
+def _roles():
+    """config.json's adopt.roles: one name or a list; a name that isn't a role is ignored."""
+    return _parse_roles()[0]
+
+
+def _hosted(forge, host, role):
+    """One self-hosted server's candidates, or None when it didn't answer (a VPN that's down mustn't stop the others)."""
+    try:
+        out = gh_cands(role, host) if forge == "github" else gl_cands(role, host)
+    except Exception as e:  # noqa: BLE001
+        print(greenlight.scan_cause(e, greenlight.scan_failure(e), f"adopt: {host} didn't answer"), file=sys.stderr)
+        return None
+    for c in out:
+        c["host"] = host
+    return out
+
+
+def _add_blocked(seen, blocks, down):
+    """Merge blocking.blocks() entries into `seen`, fetching opened MRs not already discovered."""
     for key, b in sorted((blocks or {}).items()):
-        if key not in seen:
-            proj, iid = key.rsplit("!", 1)
+        proj, iid = key.rsplit("!", 1)
+        host = greenlight.gitlab_host(proj)
+        sk = ("gitlab", host, key.lower())
+        if sk not in seen:
+            if host and ("gitlab", host) in down:
+                continue
+            me = None
+            if host:
+                try:
+                    me = gl_login(host)
+                except Exception:  # noqa: BLE001 - unreachable host: mark incomplete
+                    down.add(("gitlab", host))
+                    continue
             try:
                 m = greenlight.gl(f"projects/{greenlight.pid(proj)}/merge_requests/{iid}")
             except Exception:  # noqa: BLE001 - gone or no access since the scan: skip it
                 continue
             if m.get("state") != "opened":  # the scan is cached for minutes: it may have merged since
                 continue
-            seen[key] = cand(m)
-        seen[key]["block"] = b["reason"]
-    return sorted(seen.values(), key=lambda c: c["updated_at"], reverse=True), blocks is not None
+            c = cand(m, me=me)
+            if host:
+                c["host"] = host
+            seen[sk] = c
+        seen[sk]["block"] = b["reason"]
+
+
+def candidates(forges=("gitlab", "github"), hosts=()):
+    """-> (open MRs/PRs I wrote, was asked to review, or am blocking, deduped, newest activity first; whether the
+    blocking scan, role config, and every self-hosted server answered). Each MR I'm blocking carries c["block"] = its
+    reason. Only the forges the ADE has repos on are asked, so a GitHub-only setup never needs glab (and vice versa).
+    `hosts`: (forge, host) of each self-hosted server."""
+    seen: dict = {}
+    roles, roles_ok = _parse_roles()
+    down: set[tuple[str, str]] = set()
+    for r in roles:
+        for c in (gl_cands(r) if "gitlab" in forges else []) + (gh_cands(r) if "github" in forges else []):
+            seen.setdefault((c["forge"], "", c["key"].lower()), c)
+        for forge, host in hosts:
+            if (forge, host) in down:
+                continue
+            got = _hosted(forge, host, r)
+            if got is None:
+                down.add((forge, host))
+                continue
+            for c in got:
+                seen.setdefault((c["forge"], host, c["key"].lower()), c)
+    has_gitlab = "gitlab" in forges or any(f == "gitlab" for f, _ in hosts)
+    blocks = blocking.blocks() if has_gitlab else {}
+    _add_blocked(seen, blocks, down)
+    return sorted(seen.values(), key=lambda c: c["updated_at"], reverse=True), blocks is not None and roles_ok and not down
 
 
 def iso_ts(s):
     return calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")) if s else 0
 
 
+def _gl_mr(c, sub):
+    path = f"projects/{c['project_id']}/merge_requests/{c['iid']}/{sub}"
+    return greenlight.gl(path, host=c["host"]) if c.get("host") else greenlight.gl(path)
+
+
+def _gh_repo(c):
+    return f"{c['host']}/{c['project']}" if c.get("host") else greenlight.forge_repo(c["project"])
+
+
 def review_done(c):
     """Why someone else's MR needs no review workspace from me (approved, or GitLab won't let me), else None."""
     if c["forge"] == "github":  # GitHub never blocks approving a PR with your commits in it
-        me = c.get("_gh_login") or gh_login()
+        me = c.get("_gh_login") or gh_login(c.get("host") or "")
         revs = c["_latest_reviews"] if "_latest_reviews" in c else greenlight.gh(
-            "pr", "view", str(c["iid"]), "-R", c["project"], "--json", "latestReviews")["latestReviews"]
+            "pr", "view", str(c["iid"]), "-R", _gh_repo(c), "--json", "latestReviews")["latestReviews"]
         return "approved by me" if any((r.get("author") or {}).get("login") == me and r["state"] == "APPROVED" for r in revs) else None
-    ap = greenlight.gl(f"projects/{c['project_id']}/merge_requests/{c['iid']}/approvals")
-    if any(a["user"]["username"] == ME for a in ap.get("approved_by", [])):
+    me = c.get("_gl_login") or ME
+    ap = _gl_mr(c, "approvals")
+    if any(a["user"]["username"] == me for a in ap.get("approved_by", [])):
         return "approved by me"
     if not ap.get("user_can_approve", True):
         return "I can't approve it (no permission, or my commits are in it)"
@@ -305,12 +457,13 @@ def rerequested(c, tomb):
     if c["role"] != "review":
         return False
     if c["forge"] == "github":
-        me = c.get("_gh_login") or gh_login()
+        me = c.get("_gh_login") or gh_login(c.get("host") or "")
         rr = c["_review_requests"] if "_review_requests" in c else greenlight.gh(
-            "pr", "view", str(c["iid"]), "-R", c["project"], "--json", "reviewRequests")["reviewRequests"]
+            "pr", "view", str(c["iid"]), "-R", _gh_repo(c), "--json", "reviewRequests")["reviewRequests"]
         return any(r.get("login") == me for r in rr)
-    revs = greenlight.gl(f"projects/{c['project_id']}/merge_requests/{c['iid']}/reviewers")
-    return any(r["user"]["username"] == ME and r.get("state") == "unreviewed" for r in revs)
+    me = c.get("_gl_login") or ME
+    revs = _gl_mr(c, "reviewers")
+    return any(r["user"]["username"] == me and r.get("state") == "unreviewed" for r in revs)
 
 
 # --- what's already covered ------------------------------------------------------------------
@@ -354,6 +507,130 @@ def removed_by_cleanup(name):
     return False
 
 
+def _repo_for(repos, c):
+    """The ADE repo matching candidate `c`'s project, forge, and host, or None."""
+    r = repos.get(c["project"])
+    if not r or r.get("ambiguous"):
+        return None
+    if r["forge"] != c["forge"] or (r.get("host") or "") != (c.get("host") or ""):
+        return None
+    return r
+
+
+def _is_ambig(c, ambig_low, case_ambig):
+    low = c["project"].lower()
+    return low in ambig_low or (c["forge"], c.get("host") or "", low) in case_ambig
+
+
+def _reconcile_projects(cands, repos, now, ambig_low, preserve_projs):
+    """Rewrite candidate project names back to the ADE's spelling (case differences on any forge, and GitHub renames).
+    Returns `case_ambig`: `(forge, host, project.lower())` keys with case-colliding clones on the same forge/host."""
+    groups: dict[tuple[str, str, str], list[str]] = {}
+    for proj, r in repos.items():
+        if not r.get("ambiguous"):
+            groups.setdefault((r["forge"], r.get("host") or "", proj.lower()), []).append(proj)
+    by_low: dict[tuple[str, str, str], str] = {}
+    case_ambig: set[tuple[str, str, str]] = set()
+    for lk, projs in groups.items():
+        if len(projs) == 1:
+            by_low[lk] = projs[0]
+        else:
+            case_ambig.add(lk)
+            preserve_projs.update(projs)
+            print(f"adopt: ignoring case-ambiguous clones of {projs[0]}", file=sys.stderr)
+    unmatched_gh = []
+    for c in cands:
+        if _repo_for(repos, c) or _is_ambig(c, ambig_low, case_ambig):
+            continue
+        if matched := by_low.get((c["forge"], c.get("host") or "", c["project"].lower())):
+            c.update(project=matched, key=f"{matched}!{c['iid']}")
+        elif c["forge"] == "github":
+            unmatched_gh.append(c)
+    asked = {c.get("host") or "" for c in unmatched_gh}  # only servers with a PR left to match
+    on_asked = {p: r for p, r in repos.items() if r["forge"] == "github" and (r.get("host") or "") in asked}
+    if renamed := (gh_renamed(on_asked, now=now, preserve_out=preserve_projs) if on_asked else {}):
+        for c in unmatched_gh:
+            rk = f"{c['host']}/{c['project']}" if c.get("host") else c["project"]
+            if rk in renamed:
+                c.update(project=renamed[rk], key=f"{renamed[rk]}!{c['iid']}")
+    return case_ambig
+
+
+def _hosted_call(c, fn, *args):
+    """Call `fn(*args)`; on a self-hosted candidate, catch transient server errors so other hosts still finish."""
+    if not c.get("host"):
+        return fn(*args), True
+    try:
+        return fn(*args), True
+    except Exception as e:  # noqa: BLE001
+        print(greenlight.scan_cause(e, greenlight.scan_failure(e), f"adopt: {c['host']} didn't answer"), file=sys.stderr)
+        return None, False
+
+
+def _check_adoptable(c, repo, busy_cache, create, cap):
+    """Check repo placement, local worktree conflicts, branch validity, and run cap; append to `create` when ready."""
+    host_info = greenlight.resolve_repo_host(c["project"], path=repo.get("path"))
+    if sys.platform != "darwin" and host_info["target"] == "mac":
+        return "skip", f"{c['project']} runs on Mac (host={host_info['mode']})"
+    c["repo"] = repo
+    if repo["path"] not in busy_cache:
+        busy_cache[repo["path"]] = checked_out(repo["path"])
+    busy = busy_cache[repo["path"]]
+    want_b = f"mr-{c['iid']}" if c["role"] == "review" else c["source_branch"]
+    if c["role"] == "author" and not _valid_branch(want_b):
+        return "skip", "invalid source branch name"
+    if want_b and want_b in busy:
+        return "busy", f"{want_b} is checked out in {busy[want_b]}"
+    if len(create) >= cap:
+        return "deferred", f"over the {cap}-per-run cap: next run"
+    reason = f"{c['role']} MR with no workspace" + (f" (I'm blocking it: {c['block']})" if c.get("block") else "")
+    c["name"] = ws_name(c)
+    create.append(c)
+    return "create", reason
+
+
+def _check_tombstone_and_review(c, dismissed):
+    """Run tombstone re-request and review_done checks; return `(skip_reason_or_None, ok)`.
+    Only marks `c["cleared"]` once every check succeeds so a failed follow-up never erases a dismissal."""
+    tomb, done = dismissed.get(c["key"]), None
+    if tomb:
+        req, ok = _hosted_call(c, rerequested, c, tomb)
+        if not ok:
+            return f"{c['host']} didn't answer", False
+        if not req:
+            return f"tombstoned ({tomb['why']}): its workspace was removed", True
+    if c["role"] == "review" and not c.get("block"):
+        done, ok = _hosted_call(c, review_done, c)
+        if not ok:
+            return f"{c['host']} didn't answer", False
+    if tomb:
+        c["cleared"] = True
+    return done, True
+
+
+def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap):
+    """Return `(verdict, reason, ok)` for one candidate `c`, appending to `create` when adopted."""
+    k = c["key"]
+    r_any, repo = repos.get(c["project"]), _repo_for(repos, c)
+    if not repo and _is_ambig(c, ambig_low, case_ambig):
+        return "skip", "ambiguous: several clones match this project path", True
+    if r_any and not repo:
+        return "skip", f"ambiguous: {c['project']} in the ADE belongs to another host/forge ({c.get('host') or c['forge']} skipped)", True
+    if k in cur or (c["project"], c["source_branch"]) in covered_branch:
+        return "skip", "covered: a workspace already has it", True
+    if created.get(k, 0) > rows_ts:
+        return "skip", "covered: created by an earlier adopt run, not scanned yet", True
+    skip_reason, ok = _check_tombstone_and_review(c, dismissed)
+    if skip_reason is not None:
+        return "skip", skip_reason, ok
+    if c["role"] == "review" and c["draft"]:
+        return "skip", "someone else's draft", True
+    if not repo:
+        return "no-repo", f"no repo in the ADE for {c['project']}", True
+    verdict, reason = _check_adoptable(c, repo, busy_cache, create, cap)
+    return verdict, reason, True
+
+
 # --- the plan --------------------------------------------------------------------------------
 
 def plan(rows=None, rows_ts=None, cap=CAP, now=None):
@@ -367,68 +644,32 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     cur = row_keys(rows)
     ids = {r["id"] for r in rows}
     covered_branch = {(r["project"], r["branch"]) for r in rows}
-    repos, busy_cache, items = repo_map(), {}, []
+    repos, items = repo_map(), []
+    busy_cache: dict = {}
     create: list = []
-    cands, blocks_ok = candidates({r["forge"] for r in repos.values()})
-    if renamed := (gh_renamed(repos, now=now) if any(c["forge"] == "github" and c["project"] not in repos for c in cands) else {}):
-        for c in cands:  # back to the ADE's name, the one greenlight's rows use, so a renamed repo's PR still reads as covered
-            if c["forge"] == "github" and c["project"] in renamed:
-                c.update(project=renamed[c["project"]], key=f"{renamed[c['project']]}!{c['iid']}")
+    preserve_projs = {p for p, r in repos.items() if r.get("ambiguous")}
+    ambig_low = {p.lower() for p in preserve_projs}
+    forges = {r["forge"] for r in repos.values() if not r.get("host") and not r.get("ambiguous")}
+    hosts = sorted({(r["forge"], r["host"]) for r in repos.values() if r.get("host") and not r.get("ambiguous")})
+    cands, blocks_ok = candidates(forges, hosts) if hosts else candidates(forges)
+    case_ambig = _reconcile_projects(cands, repos, now, ambig_low, preserve_projs)
     # ponytail: GitHub PRs only in repos the ADE has. Old PRs on forks scatter across GitHub, and a no-repo ping each is noise
-    cands = [c for c in cands if c["forge"] != "github" or c["project"] in repos]
-    open_keys = {c["key"] for c in cands}
+    cands = [c for c in cands if c["forge"] != "github" or _repo_for(repos, c) or _is_ambig(c, ambig_low, case_ambig)]
+    open_keys = {c["key"] for c in cands if _repo_for(repos, c) or (not _is_ambig(c, ambig_low, case_ambig) and c["project"] not in repos)}
 
     # Tombstones: drop ones whose MR closed; add workspaces that vanished while their MR stayed open.
     # Without the blocking scan, an MR missing from open_keys may be a blocked-only one that's still open: keep
     # its tombstone and its seen entry until a run that can tell.
-    dismissed = {k: v for k, v in load(_dismissed(), {}).items() if k in open_keys or not blocks_ok}
+    dismissed = dict(load(_dismissed(), {}))
     for k, v in seen_before.items():
         # a swarm worker's checkout that held it is hidden now, not removed: its MR still needs a workspace
         if k in open_keys and k not in cur and v["id"] not in ids and k not in dismissed and not ade_basement.agent_worktree(v["id"]):
             dismissed[k] = {"ts": int(now), "why": "cleanup" if removed_by_cleanup(v["name"]) else "manual"}
 
     for c in cands:
-        k = c["key"]
-        verdict, reason = "skip", None
-        if k in cur or (c["project"], c["source_branch"]) in covered_branch:
-            reason = "covered: a workspace already has it"
-        elif created.get(k, 0) > rows_ts:
-            reason = "covered: created by an earlier adopt run, not scanned yet"
-        elif k in dismissed and not rerequested(c, dismissed[k]):
-            reason = f"tombstoned ({dismissed[k]['why']}): its workspace was removed"
-        else:
-            if k in dismissed:
-                c["cleared"] = True  # re-requested: the tombstone goes on apply
-            if c["role"] == "review" and not c.get("block") and (done := review_done(c)):
-                reason = done
-            elif c["role"] == "review" and c["draft"]:
-                reason = "someone else's draft"
-            elif c["project"] not in repos:
-                verdict, reason = "no-repo", f"no repo in the ADE for {c['project']}"
-            else:
-                repo = repos[c["project"]]
-                host_info = greenlight.resolve_repo_host(c["project"], path=repo.get("path"))
-                if sys.platform != "darwin" and host_info["target"] == "mac":
-                    verdict, reason = "skip", f"{c['project']} runs on Mac (host={host_info['mode']})"
-                else:
-                    c["repo"] = repo
-                    if repo["path"] not in busy_cache:
-                        busy_cache[repo["path"]] = checked_out(repo["path"])
-                    busy = busy_cache[repo["path"]]
-                    want_b = f"mr-{c['iid']}" if c["role"] == "review" else c["source_branch"]
-                    if c["role"] == "author" and not _valid_branch(want_b):
-                        verdict, reason = "skip", "invalid source branch name"
-                    else:
-                        hit = want_b if want_b and want_b in busy else None
-                        if hit:
-                            verdict, reason = "busy", f"{hit} is checked out in {busy[hit]}"
-                        elif len(create) >= cap:
-                            verdict, reason = "deferred", f"over the {cap}-per-run cap: next run"
-                        else:
-                            verdict, reason = "create", f"{c['role']} MR with no workspace" + (
-                                f" (I'm blocking it: {c['block']})" if c.get("block") else "")
-                            c["name"] = ws_name(c)
-                            create.append(c)
+        verdict, reason, ok = _evaluate_candidate(
+            c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap)
+        blocks_ok = blocks_ok and ok
         c.update(verdict=verdict, reason=reason)
         items.append(c)
 
@@ -446,8 +687,14 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     if busy:
         pings.append(("@adopt-busy", "adopt: can't create a workspace, the branch is checked out elsewhere: "
                       + "; ".join(f"{i['key']} ({i['reason']})" for i in busy) + "\nOptions: free the branches | leave them"))
-    dismissed = {k: v for k, v in dismissed.items() if not any(i["key"] == k and i.get("cleared") for i in items)}
-    seen = cur if blocks_ok else {**{k: v for k, v in seen_before.items() if k not in open_keys}, **cur}
+    cleared = {i["key"] for i in items if i.get("cleared")}
+
+    def _keep_ambig(k):
+        return k.split("!", 1)[0] in preserve_projs
+
+    dismissed = {k: v for k, v in dismissed.items() if (k in open_keys or not blocks_ok or _keep_ambig(k)) and k not in cleared}
+    kept_seen = {k: v for k, v in seen_before.items() if k not in open_keys and (not blocks_ok or _keep_ambig(k))}
+    seen = {**kept_seen, **cur}
     return {"items": items, "create": create, "dismissed": dismissed, "seen": seen, "pings": pings}
 
 

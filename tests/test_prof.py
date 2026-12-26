@@ -665,7 +665,3 @@ Total number in stack:
         for row in diff_data["rows"]:
             self.assertFalse(row["key"].startswith("scripts/~:"), row)
             self.assertFalse(row["key"].startswith("scripts/<"), row)
-
-
-if __name__ == "__main__":
-    unittest.main()

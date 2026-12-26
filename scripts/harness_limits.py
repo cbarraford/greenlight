@@ -62,7 +62,16 @@ def is_unavailable_error(text: str | None) -> bool:
     return bool(ade_common.DEAD_RE.search(text) or AUTH_ERR_RE.search(text))
 
 
-def fallback_reason(text: str | None, *, missing: bool = False) -> str | None:
+def cli_never_ran(returncode: int | None, stdout: str | None) -> bool:
+    """True when a CLI failed (exit 1..127) without writing to stdout: it never reached a model (missing node, unknown
+    flag, or startup crash). Excludes 0 (ok), negative codes and >=128 (signal or ssh 255), and runs that wrote stdout."""
+    return (isinstance(returncode, int) and not isinstance(returncode, bool)
+            and 1 <= returncode < 128 and isinstance(stdout, str) and not stdout.strip())
+
+
+def fallback_reason(
+    text: str | None, *, missing: bool = False, returncode: int | None = None, stdout: str | None = None,
+) -> str | None:
     """Return a diag token explaining why we should fall back to the next provider, or None."""
     if missing:
         return "missing"
@@ -70,6 +79,8 @@ def fallback_reason(text: str | None, *, missing: bool = False) -> str | None:
         return "rate_limit"
     if is_unavailable_error(text):
         return "auth"
+    if cli_never_ran(returncode, stdout):
+        return "missing" if returncode == 127 else "unavailable"
     return None
 
 

@@ -240,14 +240,20 @@ def agent(a, engine, log):
 
         env = subscriptions.child_env({**os.environ, "GREENLIGHT_REQUEST": a["prompt"]}, engine, a.get("_subscription") or "default")
         p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, errors="replace", env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=int(a.get("timeout") or 120) * 60)
-        out, code = p.stdout, p.returncode
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=int(a.get("timeout") or 120) * 60)
+        out, err, code = p.stdout or "", p.stderr or "", p.returncode
+        if harness.cli_never_ran(code, out):
+            a["_never_ran_rc"] = code
     except subprocess.TimeoutExpired as e:
-        out, code = (e.stdout or b"").decode(errors="replace") + "\n[timed out]", 124
+        out, err = (x.decode(errors="replace") if isinstance(x, bytes) else x or "" for x in (e.stdout, e.stderr))
+        err, code = f"{err}\n[timed out]", 124
     except (ValueError, OSError) as e:  # an unusable harness: unknown, pi without bypass, binary missing
-        out, code = str(e), 127
+        out, err, code = str(e), "", 127
+        a["_never_ran_rc"] = 127 if isinstance(e, FileNotFoundError) else 1
     out, tokens, failed = reply(engine, out)
-    code = code or int(failed)
+    code, err = code or int(failed), reply(engine, err)[0]  # stderr's JSON log lines aren't errors: "HTTP 429" in one is no limit
+    # the summary, ping and error class come from the end of the text: a failed run's error goes there, else its reply
+    out = "\n".join(x.strip() for x in ((out, err) if code else (err, out)) if x.strip())
     log.write(f"$ {engine}\n{out}\n[exit {code}]\n")
     return out, code, tokens
 
@@ -398,7 +404,7 @@ def _run_candidates(a, log):
         if code == 0:
             harness.clear_limit(keyed, model, started=started)
             break
-        why = harness.fallback_reason(out, missing=code == 127)
+        why = harness.fallback_reason(out, returncode=args.get("_never_ran_rc"), stdout="")
         if why == "rate_limit":
             harness.record_limit(keyed, out, model=model)
             candidates[idx + 1:], _ = harness.order_by_availability(candidates[idx + 1:])
