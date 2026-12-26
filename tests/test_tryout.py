@@ -446,7 +446,7 @@ def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path, mo
         assert [pick(["test-ios"]), pick(["typecheck", "test-ios"]), pick(["test-ios", "test-ui"])] == ["ios", "ios", "gui"]
 
 
-@pytest.mark.parametrize("held,pool,busy", [("ios", "ios", True), ("ios", "cpu", False), ("cpu", "ios", False)])
+@pytest.mark.parametrize("held,pool,busy", [("ios", "ios", True), ("ios", "", True), ("ios", "cpu", False), ("cpu", "ios", False)])
 def test_a_remote_macs_iphone_slot_is_seen(isolated_env, tmp_path, monkeypatch, held, pool, busy):
     """Runs the Python these send over ssh, on this machine."""
     _, _, tryout, *_ = isolated_env
@@ -1354,7 +1354,9 @@ def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
             tryout._invoke_gate(tmp_path, g, tryout.GATE_CMDS[g], None, None)
         assert given == {"test-ios": 3900, "typecheck": None}  # None: the runner's own 600
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40)
-    assert given["test-ios"] == 40
+        assert given["test-ios"] == 40
+        tryout._invoke_gate(tmp_path, "test-ios", [], None, None, deadline=time.monotonic() + 40)
+    assert 1 <= given["test-ios"] <= 40
 
 
 @pytest.mark.parametrize("split", [True, False])
