@@ -686,6 +686,10 @@ test("a switch of the Desk's view, or the page on show opened again, keeps the k
   await page.evaluate(() => toView("loft")); await page.evaluate(() => { const b = document.querySelector("#main button"); b.focus(); keysLeft(); toView("overview"); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) });
   assert.equal(await page.evaluate(() => !!document.activeElement.closest("#bar .seg")), false, "a view switch's deferred focus outlived the screen");
 
+  // ... and a view changed under an open page still hands the focus on as the page gives way to it
+  await page.evaluate(() => { toView("loft"); mc.openPage("billing"); ui.view = "overview"; render() }); await page.focus("#wp-goal"); await page.evaluate(() => toView("overview"));
+  assert.equal(await seg("overview"), true, "a view changed under a page dropped the focus as the page closed");
+
   // The page on show, opened again (the inbox's Open): the same place, now and once the keys are back; another workspace's page never inherits it
   await page.evaluate(() => mc.openPage("billing")); await page.focus("#wp-goal");
   await page.evaluate(() => mc.openPage("billing")); assert.equal(await at(), "wp-goal", "reopening the page on show dropped the focus");

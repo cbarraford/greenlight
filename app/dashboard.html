@@ -8194,7 +8194,7 @@ function render(){
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
   const ae = document.activeElement, q = keysAway && document.hasFocus() && ae?.id === "q" && caretOf(ae), bar = document.getElementById("bar"), board = bar._board;
   const main = document.getElementById("main"), leftView = main._shown !== ui.view && ui.view !== "loft" && !!ae && (main.contains(ae) || ae.id === "fsbox");
-  main._shown = ui.view;
+  if (!ui.page) main._shown = ui.view;  // a page open over it hasn't drawn the view
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "loft" ? "loft" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
@@ -9702,7 +9702,7 @@ function navMove(d){
   return true;
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
-const inDialog = (note = ui.fsConfPop) => !!(ui.out || ui.answering || ui.stats || ui.dq.open || note || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within,#bugpop:focus-within"));  // note: Full send's, which leaves the focus where it is, so a refresh passes false
+const inDialog = (note = ui.fsConfPop) => !!(ui.out || ui.answering || ui.stats || ui.dq.open || note || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within,#bugpop:focus-within"));  // note: Full send's is no dialog to a refresh, which gives the focus back with it open and so passes false
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;
