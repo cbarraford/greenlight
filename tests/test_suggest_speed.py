@@ -341,6 +341,7 @@ def test_timed_claude_at_its_cap_falls_back_and_records_it(gl_home, monkeypatch,
     still read it, so the next harness answers and claude's cooldown is recorded."""
     monkeypatch.setattr(harness, "binary", lambda n: n)
     monkeypatch.setattr(harness, "installed", lambda n: n in ("claude", "codex"))
+    monkeypatch.setattr(harness, "_takes_flag", lambda *a, **kw: False)
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))
     seen = []
     capped = {"type": "result", "subtype": "success", "is_error": True, "result": cap, "duration_ms": 300, "duration_api_ms": 0,

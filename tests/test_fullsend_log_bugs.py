@@ -153,14 +153,15 @@ def test_remove_guards_empty_repo_id():
         ade_basement.remove("/wt/orphan")
 
 
-def test_run_ade_cli_catches_runtime_error(capsys):
+@pytest.mark.parametrize("verb", ["rm", "remove"])
+def test_run_ade_cli_catches_runtime_error(verb, capsys):
     """_run_ade_cli converts RuntimeError from orca() into a JSON error and exit code 1."""
     with (
         mock.patch.object(greenlight, "create_refused", return_value=None),
         mock.patch.object(greenlight, "orca", side_effect=RuntimeError("wt remove: dirty worktree")),
         pytest.raises(SystemExit) as exc,
     ):
-        greenlight._run_ade_cli(["worktree", "remove", "--worktree", "id:/wt/dirty"])
+        greenlight._run_ade_cli(["worktree", verb, "--worktree", "id:/wt/dirty"])
     assert exc.value.code == 1
     out = json.loads(capsys.readouterr().out)
     assert "dirty worktree" in out["error"]
@@ -298,3 +299,42 @@ def test_emit_fallback_and_emit_quota_dedupe(monkeypatch):
     assert len(quota_events) == 2
     assert [e["harness"] for e in quota_events] == ["claude", "codex"]
     assert quota_events[0]["model"] == "claude-opus-5-5"
+
+
+@pytest.mark.parametrize("args", [
+    [], ["--help"], ["help"], ["worktree", "create", "--help"], ["agent", "launch", "-h"],
+    ["worktree", "rm", "--help", "--worktree", "id:/wt/x", "--force"],
+    ["worktree", "rm", "--worktree", "id:/wt/x", "--help", "--force"],
+])
+def test_run_ade_cli_help_prints_usage_and_does_nothing(args, capsys):
+    with mock.patch.object(greenlight, "orca") as call:
+        greenlight._run_ade_cli(args)
+    call.assert_not_called()
+    assert "worktree create --repo" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [
+    ["terminal", "send", "--terminal", "%1", "--text", "-h"],
+    ["worktree", "set", "--worktree", "id:/wt/x", "--comment", "--help"],
+])
+def test_run_ade_cli_flag_value_looking_like_help_still_dispatches(args, capsys):
+    with mock.patch.object(greenlight, "orca", return_value={"ok": True}) as call:
+        greenlight._run_ade_cli(args)
+    call.assert_called_once_with(*args)
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+
+
+def test_run_ade_cli_missing_verb_is_one_line(capsys):
+    with pytest.raises(SystemExit) as exc:
+        greenlight._run_ade_cli(["worktree"])
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "ade --help" in err and err.count("\n") == 1
+
+
+def test_run_ade_cli_unknown_verb_is_a_json_error_naming_help(capsys):
+    with pytest.raises(SystemExit) as exc:
+        greenlight._run_ade_cli(["worktree", "delete"])
+    out = capsys.readouterr()
+    error = json.loads(out.out)["error"]
+    assert exc.value.code == 1 and not out.err
+    assert "worktree delete has no" in error and "ade --help" in error and "\n" not in error
