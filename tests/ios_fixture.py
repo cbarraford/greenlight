@@ -183,6 +183,7 @@ class Control:
 
 
 def control_server(control):
+    from _gl.quick_http import QuickHTTPServer  # noqa: PLC0415 - _load_backend put scripts/ on the path
     lock = threading.Lock()
 
     class H(http.server.BaseHTTPRequestHandler):
@@ -203,7 +204,7 @@ def control_server(control):
             self.end_headers()
             self.wfile.write(body)
 
-    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    s = QuickHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{s.server_address[1]}"
 

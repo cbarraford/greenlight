@@ -1305,7 +1305,7 @@ window.stage = {
     // A named colour keeps its one meaning: red is failed, amber needs you, blue working; green (success, done) and gray are neutral.
     const PAL = {green: "var(--c2)", red: "var(--c-red)", amber: "var(--c-amber)", blue: "var(--c-blue)", gray: "var(--c2)"},
       ORDER = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)"], col = (c, i) => (Object.hasOwn(PAL, c) ? PAL[c] : ORDER[i] || "var(--c-rest)"),
-      num = v => (isFinite(+v) ? +v : 0), fmt = v => new Intl.NumberFormat(undefined, {notation: "compact", maximumFractionDigits: 1}).format(v),
+      num = v => (isFinite(+v) ? +v : 0), fmt = v => new Intl.NumberFormat(undefined, {notation: "compact", maximumFractionDigits: 1, signDisplay: "negative"}).format(v),  // never "-0"
       S = (tag, a, text) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; return e; };
     const kind = ["bar", "line", "pie"].includes(o.chart) ? o.chart : "bar", labels = arr(o.labels).slice(0, 40).map(str),
       ser = arr(o.series).filter(s => s && typeof s === "object").slice(0, 8).map((s, i) => ({name: str(s.name), v: labels.map((_, j) => num(arr(s.values)[j])), c: col(s.color, i), c0: s.color}));
