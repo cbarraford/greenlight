@@ -595,3 +595,15 @@ def test_a_pr_in_the_merge_queue_waits_on_github():
     assert (owner, cmd) == ("ci", None)
     spot = lifestage._place_merge({"ref": "#70", "target_branch": "main"}, owner, why)
     assert spot["sub"] == "queued" and "merge queue" in spot["do"]
+
+
+def test_scenarios_min_only_checks_how_many_different_ones_are_pinned(gl_home, tmp_path, monkeypatch, capsys):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.chdir(tmp_path)
+    assert lifestage._scenarios_cli(["--min", "2"]) == 1 and "scenarios --set" in capsys.readouterr().out
+    assert lifestage._scenarios_cli(["--set", "open it", "--set", " open  it"]) == 0
+    assert lifestage._scenarios_cli(["--min", "2"]) == 1
+    assert lifestage._scenarios_cli(["--set", "open it", "--set", "close it"]) == 0
+    capsys.readouterr()
+    assert lifestage._scenarios_cli(["--min", "2"]) == 0
+    assert capsys.readouterr().out == "2 acceptance scenarios pinned\n"
