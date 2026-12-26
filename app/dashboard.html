@@ -7809,6 +7809,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
 let keysAway = false, ringLater = "", ringKeyLater = null, focusLater = null, lastRinged = "";
 const keysHere = f => { if (keysAway) focusLater = f; else f() };
 const askerAt = e => ["areply", "preply", "aother"].includes(e.id) ? null : e.closest(".abox")?._asker;  // who asks in the box this control is in: another session's box, asking the same, never gets its focus. A text field keeps it, with your words, as render() does
+const otherAsker = (e, was) => !!was && askerAt(e) != null && askerAt(e) !== was;  // a control that left the box as its wait ended (Copy session) is still the same one
 function refocusIn(box, id, ok, fallback){
   if (!id) return;
   keysHere(() => {
@@ -7927,7 +7928,7 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
   if (fid) keysHere(() => {
     if (main._screen !== screen || focusBlocked()) return;
     let fi = document.getElementById(fid);
-    if (fi && (fi._focusKey !== fFocusKey || askerAt(fi) !== fAsker)) fi = null;
+    if (fi && (fi._focusKey !== fFocusKey || otherAsker(fi, fAsker))) fi = null;
     if (!fi && fAsker) fi = document.getElementById("aq");
     const back = {"wp-mergeno": "wp-merge", "wp-goalno": "wp-goal", "wp-delno": "wp-del"}[fid];
     if (!fi && back) fi = document.getElementById(back);
@@ -8153,7 +8154,7 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
       const th = fresh.querySelector(".athread"); if (th && tTop) th.scrollTop = tTop;
       if (own(inside) && (inside || !focusLater) && !fresh.contains(document.activeElement)) keysHere(() => {
         const el = inside && document.getElementById(inside);
-        const okEl = el && !el.disabled && el.closest(".sheetbg") && el._focusKey === insideKey && askerAt(el) === insideAsker;
+        const okEl = el && !el.disabled && el.closest(".sheetbg") && el._focusKey === insideKey && !otherAsker(el, insideAsker);
         (okEl ? el : document.getElementById("ahead"))?.focus({preventScroll: true});
       });  // a pick rebuilt it: the keys still reach the sheet (dropped to the body with them away: a refocus already waiting knows better)
       return true;

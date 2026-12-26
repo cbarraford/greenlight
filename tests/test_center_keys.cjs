@@ -1167,14 +1167,20 @@ test("another agent or session asking the same thing never inherits the focus fr
   const kept = await at(); await upd(twins("b")); await upd(twins("c")); assert.equal(await at(), kept, "a refresh took the focus from the option of the workspace on show");
   // Several questions at once: an option, the own-words field, a question's tab and Send answers. The field keeps the caret, as the reply field does: Enter in it never sends
   const several = () => page.evaluate(() => mc.asked({name: "billing", kind: "menu", question: "One?", options: [], questions: ["One?", "Two?"].map(question => ({question, options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}))}));
-  for (const [where, open, safe] of [["page", () => mc.openPage("billing"), "aq"], ["sheet", () => openAnswer("billing"), "ahead"]]) for (const sel of ["#aopt-0-0", "#aother", "#atab-1", "#asend"]) {
-    await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; ui.acting = {} }); await upd([who(s1)]); await page.evaluate(open); await several();
+  for (const [where, open, safe] of [["page", () => mc.openPage("billing"), "aq"], ["sheet", () => openAnswer("billing"), "ahead"], ["Full send log", () => { toView("fullsend"); fsSelect("billing") }, "aq"]]) for (const sel of ["#aopt-0-0", "#aother", "#atab-1", "#arev-0", "#asend"]) {
+    await page.evaluate(() => { closePage(); closeAnswer(); ui.fsSel = null; toView("overview"); ui.ask = {}; ui.acting = {} }); await upd([who(s1)]); await page.evaluate(open); await several();
     if (sel === "#asend") for (const i of [0, 1]) { await page.waitForTimeout(450); await page.click(`#atab-${i}`); await page.click(`#aopt-${i}-0`) }
+    if (sel === "#arev-0") await page.click("#atab-2");
     await tabTo(sel); n = await count("answer"); await upd([who(s1, {why: "moved"})]); assert.equal(await at(), sel.slice(1), `on the ${where}, ${sel} lost the focus on a refresh`);
     await upd([who(s2)]); assert.equal(await at(), sel === "#aother" ? "aother" : safe, `on the ${where}, ${sel} handed another session the wrong focus`);
     await page.keyboard.press("Enter"); assert.equal(await count("answer"), n, `on the ${where}, Enter answered another session`);
   }
-  await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; ui.acting = {} }); await upd([who(s2)]);
+  // The same session stops waiting: its Copy session leaves the box for the agent's panel, and the focus goes with it
+  const known = {session_id: "11111111-2222-4333-8444-555555555555"};
+  await page.evaluate(() => { closePage(); closeAnswer(); ui.fsSel = null; toView("overview"); ui.ask = {}; ui.acting = {} }); await upd([who(known)]); await page.evaluate(() => mc.openPage("billing")); await menu();
+  await tabTo(".abox [id^='wp-sid-']"); const copy = await at(); await upd([who({...known, state: "working"}, {state: "working"})]);
+  assert.deepEqual([await at(), await page.locator(".abox").count()], [copy, 0], "Copy session lost the focus as its agent went back to work");
+  await page.evaluate(() => { closePage(); ui.ask = {}; ui.acting = {} }); await upd([who(s2)]);
   // A Loft choice about a paused steward: the merge request moved again
   const drift = target => ({...B, full_send: true, full_send_since: 1700000000, steward_drift: {kind: "target_changed", target, ts: 1700000000}}), confirm = "[id^='td-d_3a_'][id$='-0']";
   await page.evaluate(() => { closePage(); toView("loft") }); await upd([drift("next")]); await tabTo(confirm); const card = await at(); await upd([{...drift("next"), why: "moved"}]); assert.equal(await at(), card, "the same choice lost the focus");
