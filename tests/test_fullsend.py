@@ -43,6 +43,28 @@ def _row(path: str, name: str = "ws-7", step: str = "ci_green") -> dict[str, Any
             "next": {"step": step, "owner": "agent", "action": "Fix CI", "cmd": None}}
 
 
+def test_switching_on_a_workspace_with_no_goal_and_no_pr_says_so(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ade_common
+    row = _row(str(tmp_path)) | {"goal": "", "comment": "", "mr": None}
+    row["next"] = {"step": "goal", "owner": "me", "action": "no MR and no goal: what's this workspace for?"}
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    live = {"worktreeId": row["id"], "branch": row["branch"], "comment": "", "agents": []}
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [live]})
+    cards, _ = orchestrate.phase_cards([row])
+    orchestrate.phase_me([row], cards)
+    asked = [d["id"] for d in decisions.load()]
+    assert len(asked) == 1  # the board's own
+    out = dash.fullsend_op("on", "ws-7")
+    assert not out["ok"] and out["error"] == "ws-7: it has no goal and no PR, so there is nothing to drive to merge. Set its goal, then turn on Full send"
+    assert not fullsend.members()
+    cards, _ = orchestrate.phase_cards([row])
+    orchestrate.phase_me([row], cards)
+    orchestrate.act([row], cards, orchestrate.plan_tick([row], cards))
+    assert [d["id"] for d in decisions.load()] == asked
+    ade_common.set_goal(str(tmp_path), "Fix the flake")  # set since the last scan
+    assert dash.fullsend_op("on", "ws-7")["ok"] and fullsend.members()
+
+
 def test_config_defaults_set_and_label(gl_home: Path) -> None:
     assert fullsend.conf() == {"model": "claude-opus-5-5", "effort": "high"}
     assert fullsend.route() == ("claude", "claude-opus-5-5", "high")
@@ -4474,6 +4496,83 @@ def test_an_unanswered_question_holds_publication(unpublished, gl_home, monkeypa
     repair = {**row, "_repair": {"summary": "a gate failed", "may_push": False, "push_only": False}}
     greenlight.remember_ask(row["id"], "Which fixture policy should I keep, A or B?")
     assert "Which fixture policy should I keep, A or B?" in BRIEF(repair, ws_state.load(row["card"]), "")
+
+
+def _published(row, git, **nxt):
+    """The unpublished row with its commit on the PR and at step nxt, handed over from there."""
+    row["mr"]["sha"] = git("rev-parse", "HEAD")
+    row["next"] = {"cmd": None, **nxt}
+    (greenlight.STATE / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    ws_state.observe(row)
+    dash.fullsend_op("off", "ws-7")
+    assert dash.fullsend_op("on", "ws-7")["steward"]
+
+
+def test_a_conflict_turn_asks_the_question_its_ended_session_left(unpublished):
+    """PR 885: an agent asked, its session ended, and the conflict turn waited 14.8 h for an answer to a question nobody was shown."""
+    row, launches, tick, git, _ = unpublished
+    row["mr"]["conflicts"] = True
+    _published(row, git, step="no_conflicts", owner="agent", action="Rebase Branch (merge conflicts)")
+    greenlight.remember_ask(row["id"], "Should bad agent settings also show in the doctor?")
+    tick()
+    ask, = [d for d in decisions.load() if decisions.is_open(d)]
+    assert "also show in the doctor?" in ask["question"] and ask["worktree_id"] == row["id"] and not launches
+    tick()
+    assert len(decisions.load()) == 1  # asked once
+    assert greenlight.stuck_moot(ask["key"], ask, row, {}) == ""
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "Leave it", "inbox")
+    tick()
+    assert len(decisions.load()) == 1 and not launches  # you left it: not asked again
+    # an agent sent since your answer ended without getting to it: the wait is a silent one again
+    card = ws_state.load(row["card"])
+    card["dispatches"] = [{"ts": int(time.time()) + 1, "agent": "claude", "step": "no_conflicts", "sig": "manual", "judged": True}]
+    ws_state.save(card)
+    tick(60)
+    assert len(decisions.load()) == 1  # it's only starting
+    tick()
+    assert decisions.is_open(decisions.load()[-1]) and len(decisions.load()) == 2
+    greenlight.remember_ask(row["id"], None)
+    assert greenlight.stuck_moot(ask["key"], ask, row, {}) == "its agent's question was answered"
+
+
+def test_a_merge_held_by_a_lost_question_asks_it(unpublished):
+    row, _, tick, git, _ = unpublished
+    _published(row, git, step="merge", owner="greenlight", action="Merge", cmd=["gh", "pr", "merge", "7"])
+    greenlight.remember_ask(row["id"], "Which retry limit should I keep, 5 or 10?")
+    tick()
+    ask, = [d for d in decisions.load() if decisions.is_open(d)]
+    assert "5 or 10?" in ask["question"]
+
+
+def test_a_rebase_left_halfway_is_asked_about_in_the_same_tick(first_conflict, monkeypatch):
+    row, git, _ = first_conflict
+    assert subprocess.run(["git", "rebase", "-q", "origin/main"], capture_output=True).returncode
+    w = {"path": row["path"], "worktreeId": row["id"], "repoId": "repo", "displayName": row["name"], "linkedPR": 7, "branch": "",
+         "comment": row["goal"], "agents": []}
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [w]})
+    monkeypatch.setattr(greenlight, "linked_number", lambda v: v)
+
+    def tick(state="none"):
+        w["agents"] = [{"state": state, "agentType": "claude"}] if state != "none" else []
+        rows = orchestrate.keyed(greenlight._scan_rows([w], {"repo": ("github", row["project"])}, {})[0])
+        assert rows[0]["rebase"]["files"] == ["shared"]
+        (greenlight.STATE / "last.json").write_text(json.dumps({"rows": rows}))
+        cards, _ = orchestrate.phase_cards(rows)
+        orchestrate.phase_me(rows, cards)
+        orchestrate.act(rows, cards, orchestrate.plan_tick(rows, cards))
+        return rows[0]
+
+    tick("working")
+    assert not decisions.load()  # its agent is on it
+    paused = tick()
+    ask, = [d for d in decisions.load() if decisions.is_open(d)]
+    assert "finish or abort the rebase left halfway?" in ask["question"] and "None" not in ask["question"]
+    assert ask["options"] == ["I'll finish it", "Leave it"] and ask["worktree_id"] == row["id"]
+    tick()
+    assert len(decisions.load()) == 1
+    assert greenlight.stuck_moot(ask["key"], ask, paused, {}) == ""
+    assert greenlight.stuck_moot(ask["key"], ask, row, {}) == "the rebase is over"
 
 
 def test_a_replacement_worker_never_clears_the_question_it_was_handed(unpublished):
