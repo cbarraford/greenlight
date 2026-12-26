@@ -7583,6 +7583,7 @@ test("full send: the axis's day names never run into each other, however long or
     await np.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 1800, atNow: false}; renderMain() }, at - 517800);
     assert.match(await np.textContent("#fs-wrange"), /^Mar 4 /);
     await check("30 minutes, across spring forward", 1, np);
+    assert.equal(await np.locator(".fsl.ax .fsax").count(), 2, "five labels at most: every fifteen minutes");
   } finally {
     await ny.close();
   }
