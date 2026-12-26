@@ -5796,9 +5796,12 @@ def test_chat_falls_back_when_claude_never_ran(gl_home, tmp_path, monkeypatch):
     assert evs1[-1]["ok"] is True and evs1[-1]["text"] == "codex reply"
 
     # Resumed attempt that produced stdout or was killed must NOT fall back even if its session-lost retry has empty stdout
-    evs_retry = run_case('case "$*" in *--resume*) echo "partial output"; exit 1;; *) echo "boom" >&2; exit 1;; esac', with_sid=True)
+    evs_retry = run_case('case "$*" in *--resume*) echo "No conversation found with session ID: old-sid"; exit 1;; *) echo "boom" >&2; exit 1;; esac',
+                         with_sid=True)
+    assert any("Session lost" in str(e.get("text", "")) for e in evs_retry), evs_retry  # the new session did run
     assert evs_retry[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs_retry), evs_retry
     evs_kill_retry = run_case('case "$*" in *--resume*) kill -KILL $$;; *) echo "boom" >&2; exit 1;; esac', with_sid=True)
+    assert any("Session lost" in str(e.get("text", "")) for e in evs_kill_retry), evs_kill_retry
     assert evs_kill_retry[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs_kill_retry), evs_kill_retry
 
     # Image rejection exiting 1 with empty stdout must NOT fall back to Codex (neither directly nor via resumed retry)
