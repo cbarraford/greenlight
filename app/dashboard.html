@@ -5736,7 +5736,7 @@ function loftGoals(){  // {goals, reviews}: every goal of yours in this window's
     reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length,
     ps: all.filter(mine)};
 }
-const loftKeys = id => document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.lftcard [id$="-more"], .lftcard [id$="-open"], #lft-back, .lftname)');  // the control in use is gone: the nearest that can't answer or hand over anything
+const loftKeys = id => document.getElementById(id.replace(/^th-/, "tg-"))?.closest("#main [id]") || document.querySelector('#main :is(.lftcard [id$="-more"], .lftcard [id$="-open"], #lft-back, .lftname)');  // the control in use is gone: the nearest that can't answer or hand over anything
 function openGoal(id){
   const main = document.getElementById("main"), was = ui.goal;
   if (id && !was) ui.goalTop = searching() ? 0 : main.scrollTop;
@@ -6513,9 +6513,9 @@ function batchQuestion(st, qs, i, busy){
           o.detail ? h("span", {class: "det"}, o.detail) : null),
         h("span", {class: "mark" + (multi ? " box" : ""), "aria-hidden": "true"}, on ? (multi ? icon("check", 12) : h("i")) : null)), {_focusKey: JSON.stringify([q.header, q.question, multi, o.label, o.detail])}) })),
     h("label", {class: "aother"}, h("kbd", {}, String(os.length + 1)),
-      Object.assign(h("input", {id: "aother", type: "text", maxlength: "1000", placeholder: "Something else…", "aria-label": `${qHead(q, i)}: something else`, value: b.other[i] || "", disabled: busy,
+      h("input", {id: "aother", type: "text", maxlength: "1000", placeholder: "Something else…", "aria-label": `${qHead(q, i)}: something else`, value: b.other[i] || "", disabled: busy,
         oninput: e => { const was = !!bOther(b, i); b.other[i] = e.target.value; if (!multi && e.target.value.trim()) b.picks[i] = []; if (was !== !!bOther(b, i)) render() },
-        onkeydown: e => { if (e.key === "Enter" && !imeKey(e) && !e.metaKey && !e.ctrlKey && bDone(b, i)) { e.preventDefault(); b.step = i + 1; bNext() } }}), {_focusKey: askSigs(st.resp)[i]})));
+        onkeydown: e => { if (e.key === "Enter" && !imeKey(e) && !e.metaKey && !e.ctrlKey && bDone(b, i)) { e.preventDefault(); b.step = i + 1; bNext() } }})));
 }
 function batchReview(st, qs, busy){
   const b = bState(st);
@@ -7807,7 +7807,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
 let keysAway = false, ringLater = "", ringKeyLater = null, focusLater = null, lastRinged = "";
 const keysHere = f => { if (keysAway) focusLater = f; else f() };
 // The answer options have ids now, so a refresh would hand one session's option to the next one asking the same: Enter would answer it. So: who asks
-const askerOf = p => p && [reviewKey(p), fsTwin(p), p.agent?.type, p.agent?.session_id || p.agent?.sid];
+const askerOf = p => [reviewKey(p), fsTwin(p), p.agent.type, p.agent.session_id || p.agent.sid];
 const askerAt = e => ["areply", "preply", "aother"].includes(e.id) ? null : e.closest(".abox")?._asker;  // who asks in the box this control is in: another session's box, asking the same, never gets its focus. A text field keeps it, with your words, as render() does
 const otherAsker = (e, was) => !!was && askerAt(e) != null && askerAt(e) !== was;  // a control that left the box as its wait ended (Copy session) is still the same one
 function refocusIn(box, id, ok, fallback){
@@ -7848,7 +7848,8 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
   if (ui.view !== "loft" && ui.goalAway) ui.goal = ui.goalAway = null;
   const {same: sameScreen, screen, wasPage, curPage} = sc;
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
-  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = sameScreen && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && [fe.selectionStart, fe.selectionEnd];
+  // Loft's cards go by place, not by question: as before, only a page that has the focus gives theirs back
+  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = sameScreen && (curPage || ui.view !== "loft" || document.hasFocus()) && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const drillAct = ui._drillAct || null;
   const fsName = fid && fe.closest(".fsrow")?._fsKey;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const rowKey = fid && fe.closest("article.lrow")?._key, cardKey = fid && fe.closest("article.acard")?._cardKey;
@@ -9404,8 +9405,8 @@ function dqClose(fromToggle){
   ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
   if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
   else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
+  else if (back?.id === "bar-dq") keysHere(() => { if (!focusBlocked()) document.getElementById("bar-dq")?.focus({preventScroll: true}) });  // the bell, drawn again as the queue opened; never from behind a sheet
   else if (back && !back.isConnected && ui.view === "loft" && !ui.page) loftKeys(back.id)?.focus({preventScroll: true});  // a Loft card's button, drawn again under the queue
-  else if (back?.id === "bar-dq" && !focusBlocked()) document.getElementById("bar-dq")?.focus({preventScroll: true});  // the bell, drawn again as the queue opened
 }
 function dqToggle(force){
   const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press

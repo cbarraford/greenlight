@@ -886,10 +886,36 @@ test("the Decision Queue closes on the bell it was opened from", async page => {
   await upd([A, B, C]); await page.evaluate(() => toView("overview"));
   await press("#bar-dq"); assert.equal(await page.evaluate(() => ui.dq.open), true);
   await page.keyboard.press("Escape"); assert.deepEqual([await page.evaluate(() => ui.dq.open), await at()], [false, "bar-dq"], "closing the queue dropped the bell's focus");
+  // ... but never from behind a sheet opened under the queue, on the board or in Loft
+  for (const view of ["overview", "loft"]) {
+    await page.evaluate(v => { toView(v); ui.dq.t = 0 }, view); await press("#bar-dq"); await page.evaluate(() => { openAnswer("auth-login"); dqFocus() });
+    await page.keyboard.press("Escape"); assert.deepEqual(await page.evaluate(() => [ui.dq.open, ui.answering, document.activeElement.id === "bar-dq"]), [false, "auth-login", false], `in ${view}, the bell took the focus from behind the open sheet`);
+    await page.evaluate(() => closeAnswer());
+  }
+  // ... nor from the composer: it gets the focus back with the keys
+  await page.evaluate(() => { toView("overview"); ui.dq.t = 0 }); await press("#bar-dq"); await page.evaluate(() => { document.activeElement.blur(); keysLeft(); dqClose() });
+  assert.equal(await at(), "body", "closing the queue took the keys from the composer"); await page.evaluate(() => dispatchEvent(new Event("focus"))); assert.equal(await at(), "bar-dq", "the keys came back to nothing");
+});
+
+test("Loft, on a refresh or as the queue closes: a new session's same question never takes the focus an option had", async page => {
+  const {at, upd, agent, B} = await leaveRig(page);  // the page reads as unfocused: behind a ride, or the keys in the composer
+  const who = session_id => ({...B, state: "needs", full_send: true, full_send_since: 1700000000, agent: agent("waiting", "Ship it?", {session_id})}), answers = async () => (await posts(page, "answer")).length;
+  const menu = () => page.evaluate(() => mc.asked({name: "billing", kind: "menu", question: "Ship it?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
+  const yes = "#main [id^='td-'][id$='-0']";
+  for (const away of [false, true]) {
+    await page.evaluate(() => { ui.ask = {}; toView("loft") }); await upd([who("one")]); await page.evaluate(() => { askState(puckOf("billing")) }); await menu();
+    await page.focus(yes); if (away) await page.evaluate(() => keysLeft());
+    await upd([who("two")]); await page.evaluate(() => dispatchEvent(new Event("focus")));
+    assert.ok(await page.$(yes), "no choice on the new card"); assert.equal(await at(), "body", "a refreshed card's choice took the focus"); await page.keyboard.press("Enter"); assert.equal(await answers(), 0);
+  }
+  // An answer sheet over Loft, drawn again under the queue
+  await page.evaluate(() => { ui.ask = {} }); await upd([who("one")]); await page.evaluate(() => openAnswer("billing")); await menu(); await page.focus(".sheet .aopts button"); const option = await at();
+  await page.evaluate(() => dqOpen()); await upd([who("two")]); assert.ok(await page.$("#" + option), "the option was drawn under another id"); await page.evaluate(() => dqClose());
+  assert.notEqual(await at(), option, "closing the queue handed the option's focus to a new session's");
 });
 
 test("a Desk card, row, rail or sheet option that goes away never hands the focus to another workspace's or question's", async page => {
-  const {at, upd, press, agent, A, B} = await leaveRig(page);
+  const {at, upd, agent, A, B} = await leaveRig(page);
   // An Overview card whose agent stopped: its hex, or its chip on the shelf
   for (const [state, cls] of [["raised", "cell"], ["quiet", "chip"]]) {
     await upd([{...A, agent: agent("waiting", "Q?")}, B]); await page.focus("article.acard[data-name='auth-login'] .open");
@@ -932,6 +958,10 @@ test("a workspace's page, with a question replaced or answered: the focus goes t
   await upd([A, waits("Ship?"), C]); await page.evaluate(() => { ui.ask = {}; render() }); await reply("Ship?"); await page.focus("#areply"); await page.keyboard.type("yes"); await page.keyboard.press("Enter");
   assert.deepEqual([(await posts(page, "answer")).length, await at()], [1, "aq"], "a sent reply dropped the focus from its question");
   await page.evaluate(() => { ui.ask = {}; render() }); await reply("Ship?"); await page.fill("#areply", "yes"); await page.focus("#asend"); await page.keyboard.press("Enter"); assert.equal(await at(), "aq", "Send reply dropped the focus from its question");
+  // Send reply is its question's: the same session's next one never gets the words with an Enter
+  await page.evaluate(() => { ui.ask = {}; render() }); await reply("Ship?"); await page.fill("#areply", "yes"); await page.focus("#asend"); const n = (await posts(page, "answer")).length;
+  await upd([A, {...waits("Delete all?"), agent: {...waits("Delete all?").agent, since: 1700000900000}}, C]);
+  assert.equal(await at(), "aq", "Send reply kept the focus for the next question"); await page.keyboard.press("Enter"); assert.equal((await posts(page, "answer")).length, n, "Enter answered the next question");
 });
 
 test("the Desk's Full send view: Answer… and \"more waiting\" never hand the focus to the next workspace on a refresh", async page => {
@@ -960,7 +990,7 @@ test("another agent or session asking the same thing never inherits the focus fr
     "Full send's log": [() => { toView("fullsend"); fsSelect("billing") }, "#main .aopts button", /^aq$/],
   };
   for (const [where, [open, option, safe]] of Object.entries(surfaces)) for (const [how, was, next] of [["session", s1, s2], ["agent", {}, {type: "codex"}], ["session known by its sid", sid(1), sid(2)]]) {
-    await page.evaluate(() => { dqClose(); closePage(); closeAnswer(); ui.fsSel = null; toView("overview"); ui.ask = {}; ui.acting = {}; ui.dq.done = {} }); await upd([who(was)]);
+    await page.evaluate(() => { closePage(); closeAnswer(); ui.fsSel = null; toView("overview"); ui.ask = {}; ui.acting = {} }); await upd([who(was)]);
     await page.evaluate(() => { askState(puckOf("billing")) }); await menu(); await page.evaluate(open);
     await tabTo(option); const id = await at(), n = await count("answer");
     await upd([who(was, {why: "moved"})]); assert.equal(await at(), id, `on ${where}, the same ${how}'s option lost the focus on a refresh`);
@@ -970,7 +1000,7 @@ test("another agent or session asking the same thing never inherits the focus fr
     await tabTo(option); await page.waitForTimeout(450); await page.keyboard.press("Enter"); assert.equal(await count("answer"), n + 1, `on ${where}, the new ${how} couldn't be answered`);
   }
   // Send reply, with words typed for the one before: they stay, unsent
-  await page.evaluate(() => { dqClose(); closePage(); closeAnswer(); ui.fsSel = null; toView("overview"); ui.ask = {} }); await upd([who(s1)]); await page.evaluate(() => mc.openPage("billing"));
+  await page.evaluate(() => { closePage(); closeAnswer(); ui.fsSel = null; toView("overview"); ui.ask = {} }); await upd([who(s1)]); await page.evaluate(() => mc.openPage("billing"));
   const words = () => page.evaluate(q => mc.asked({name: "billing", kind: "prompt", question: q, options: []}), Q);
   await words(); await page.click("#areply"); await page.keyboard.type("yes"); await tabTo("#asend"); let n = await count("answer");
   await upd([who(s1, {why: "moved"})]); assert.equal(await at(), "asend", "Send reply lost the focus on a refresh");
