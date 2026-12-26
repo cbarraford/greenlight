@@ -1,5 +1,6 @@
 """CI runs what the Makefile runs: a check in `make lint`, `typecheck-py` or `test-ui` can't be missing from tests.yml."""
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -71,15 +72,40 @@ def test_green_native_shards_stand_in_for_make_test_ui():
         assert "test-ui" not in tryout.ci_reusable_gates(checks - {missing})
 
 
+def _swiftc_inputs(args_str):
+    """Non-flag path inputs to swiftc (fails closed on headers, quoted paths, or extra files)."""
+    inputs = []
+    tokens = iter(shlex.split(args_str))
+    for tok in tokens:
+        if tok == "-o":
+            next(tokens, None)
+        elif not tok.startswith("-"):
+            inputs.append(tok)
+    return inputs
+
+
 def test_the_cached_swift_binary_is_keyed_on_all_it_is_built_from():
     native = job("macos-native-ui")
     compiled = re.search(r"^ +run: swiftc (.+)$", native, re.M)
     key = re.search(r"^ +key: greenlight-ci-(.+)$", native, re.M)
     assert compiled and key
-    inputs = [a for a in compiled.group(1).split() if a.endswith(".swift")]
+    inputs = _swiftc_inputs(compiled.group(1))
     assert inputs and all(f"'{a}'" in key.group(1) for a in inputs)
     assert "'.github/workflows/tests.yml'" in key.group(1)  # the flags
     assert "env.MAC_IMAGE" in key.group(1)  # the toolchain
+    # Fail closed on non-.swift inputs and quoted paths.
+    assert _swiftc_inputs('-Onone -import-objc-header app/Bridge.h "app/Sources/App.swift" -o out') == [
+        "app/Bridge.h",
+        "app/Sources/App.swift",
+    ]
+
+
+def test_cached_tmux_keeps_homebrew_link_state_and_recovery():
+    swift = job("macos-swift")
+    assert "/opt/homebrew/bin/tmux" in swift
+    assert "/opt/homebrew/var/homebrew/linked/tmux" in swift
+    assert "rm -f /opt/homebrew/bin/tmux" in swift
+    assert "brew link --overwrite tmux" in swift
 
 
 def test_gate_requires_both_jobs():

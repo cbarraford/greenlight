@@ -163,16 +163,18 @@ jobs:
           test -d "$developer"
           export DEVELOPER_DIR="$developer"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          echo "MAC_IMAGE=${ImageVersion:-none}" >> "$GITHUB_ENV"  # in the cache keys: a new image has a new toolchain
-          xcodebuild -version
+          xcode_ver="$(xcodebuild -version)"
+          echo "$xcode_ver"
+          echo "MAC_IMAGE=${ImageVersion:-$(uname -m)-$(sw_vers -buildVersion)-$(printf '%s' "$xcode_ver" | awk 'NR==2{print $NF}')}" >> "$GITHUB_ENV"  # in the cache keys: a new image has a new toolchain
       - &mac-tmux-cache
         name: Cache tmux
         if: runner.environment == 'github-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          key: brew-tmux-${{ env.MAC_IMAGE }}
+          key: brew-tmux-v2-${{ env.MAC_IMAGE }}
           path: |
             /opt/homebrew/bin/tmux
+            /opt/homebrew/var/homebrew/linked/tmux
             /opt/homebrew/Cellar/tmux
             /opt/homebrew/Cellar/libevent
             /opt/homebrew/Cellar/ncurses
@@ -188,8 +190,10 @@ jobs:
         run: |
           if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] && ! tmux -V >/dev/null 2>&1; then
             export HOMEBREW_NO_AUTO_UPDATE=1
+            rm -f /opt/homebrew/bin/tmux
             brew install tmux
             tmux -V >/dev/null 2>&1 || brew reinstall tmux  # a cached copy that lacks a new dependency
+            command -v tmux >/dev/null 2>&1 || brew link --overwrite tmux
           fi
           command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path)"; exit 1; }
           tmux -V
