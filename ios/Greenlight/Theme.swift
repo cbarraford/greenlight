@@ -72,6 +72,19 @@ extension ButtonStyle where Self == DSButton {
     static func ds(_ kind: DSButton.Kind) -> DSButton { DSButton(kind: kind) }
 }
 
+/// A line to type in that grows, at the size iOS types in. The space around the words opens the keyboard too: the text itself is only 21 points tall.
+struct WordsField: View {
+    let prompt: String
+    @Binding var words: String
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        TextField("", text: $words, prompt: Text(prompt).foregroundStyle(Color.muted), axis: .vertical)
+            .type(DS.TypeRole.title, 400).lineLimit(1...6).focused($typing).accessibilityLabel(prompt)
+            .padding(DS.Space.s12).contentShape(.rect).onTapGesture { typing = true }
+    }
+}
+
 /// "12m ago", as the Mac app writes it. Safe on extreme or non-finite timestamps.
 func ago(_ then: Date, now: Date = .now) -> String {
     let delta = now.timeIntervalSince(then)

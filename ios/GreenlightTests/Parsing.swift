@@ -18,13 +18,14 @@ private final class LocalHTTP: @unchecked Sendable {
     let port: Int
     private let lock = NSLock()
     private var _requests: [Req] = []
+    private let board: Bool
     private let handler: @Sendable (Req) -> Resp, loft: @Sendable (Req) -> Resp
     var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var requests: [Req] { lock.withLock { _requests } }
 
-    /// loft: what it says of its goals. Most of these hosts only have questions.
-    init(loft: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, _ handler: @escaping @Sendable (Req) -> Resp) throws {
-        (self.handler, self.loft) = (handler, loft)
+    /// loft: what it says of its goals. `board`: it has a Center, and `handler` answers for it too. Most of these hosts only have questions.
+    init(loft: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, board: Bool = false, _ handler: @escaping @Sendable (Req) -> Resp) throws {
+        (self.board, self.handler, self.loft) = (board, handler, loft)
         let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         precondition(s >= 0)
         var one: Int32 = 1
@@ -91,7 +92,7 @@ private final class LocalHTTP: @unchecked Sendable {
         }
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
-        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : handler(req)
+        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : req.path == "/v1/center" && !board ? .json(404, "{}") : handler(req)
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
         head += "\r\n"
@@ -324,6 +325,81 @@ private func questionJSON(id: String = "q-1", seen: String = "v1", text: String 
         #expect(store.parts("g").map(\.id) == ["a", "b"] && store.parts("g").map(\.kind) == [.off, .done])
         #expect(store.asked(about: "g").map(\.id) == [one.url.absoluteString + "#q-1"])
         #expect(store.parts("other").isEmpty && store.asked(about: "other").isEmpty)  // an older host sends no parts
+    }
+
+    @Test @MainActor func aGoalsWorkspaceOpensOnTheHostItCameFrom() async throws {
+        @Sendable func part(_ id: String, _ kind: String, _ more: String = #","workspace":"w""#) -> String { #"{"id":"\#(id)","name":"n","title":"T","kind":"\#(kind)","say":"S"\#(more)}"# }
+        let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("other", "track", parts: [part("a", "off")]), goalJSON("g", "track", parts: [part("a", "track"), part("old", "done", "")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        let two = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "off", parts: [part("a", "off")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { one.stop(); two.stop() }
+        let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        await store.refresh()
+        let parts = store.parts("g")
+        #expect(parts.map(\.id) == ["a", "old"])
+        #expect(store.place(parts[0], of: "g") == Place(host: two.url, id: "w"), "both hosts call it w, and the other goal has the same part")
+        #expect(store.place(parts[1], of: "g") == nil, "an older host says no workspace")
+    }
+
+    @Test func centerReadsWhatTheHostSends() throws {
+        let hex = #"{"id":"x","name":"x","title":"X","project":"shop","ref":"","url":"","state":"%","agent":"idle","next":""}"#
+        let board = try JSONDecoder().decode(BoardPage.self, from: Data(#"{"scanned":1,"workspaces":[\#(["done", "a later word", "needs"].map { hex.replacing("%", with: $0) }.joined(separator: ","))]}"#.utf8))
+        #expect(board.workspaces.map(\.state) == [.done, .quiet, .needs])
+        #expect(board.workspaces.map(\.state.rank).sorted() == [Space.State.needs, .quiet, .done].map(\.rank))
+
+        func page(_ url: String) throws -> SpacePage {
+            try JSONDecoder().decode(SpacePage.self, from: Data("""
+                {"id":"x","name":"x","title":"X","project":"shop","ref":"#1","url":"\(url)","state":"needs","next":"","goal_text":"G","stages":["Define","Build"],"stage":null,"at":"","do":"D","by":"you","said":"",
+                 "ask":{"seen":"f","question":"Q?","typed_held":null,"options":[{"key":"1","label":"Yes","does":"","held":null},{"key":"2","label":"Always","does":"","held":"On the Mac."}]},
+                 "agent":{"state":"waiting","type":"claude","since":null},"terminal":true}
+                """.utf8))
+        }
+        let p = try page("https://example.com/pull/1")
+        #expect(p.ask?.options.map(\.held) == [nil, "On the Mac."])
+        #expect(p.link != nil)
+        #expect(try page("javascript:alert(1)").link == nil && page("tel:1").link == nil, "a host can only link to a web page")
+    }
+
+    /// The host types an id once: the same words sent again must keep it, other words must not.
+    @Test func aMessageIsTheSameOnlyWhenItSaysTheSame() {
+        let m = Message(seen: "f", key: nil, text: "go")
+        #expect(m.same(Message(seen: "f", key: nil, text: "go")))
+        #expect(m.same(Message(seen: nil, key: nil, text: "go")), "the first try may have answered the question")
+        for other in [Message(seen: "f", key: "1", text: nil), Message(seen: "f", key: nil, text: "stop")] { #expect(!m.same(other)) }
+        let pick = Message(seen: "f", key: "1", text: nil)
+        #expect(pick.same(Message(seen: "f", key: "1", text: nil)) && !pick.same(Message(seen: "g", key: "1", text: nil)), "1 is another choice on another question")
+    }
+
+    private nonisolated func board(_ spaces: [(id: String, name: String, ref: String, state: String)]) -> String {
+        #"{"workspaces":[\#(spaces.map { #"{"id":"\#($0.id)","name":"\#($0.name)","title":"T","project":"shop","ref":"\#($0.ref)","url":"","state":"\#($0.state)","agent":"idle","next":""}"# }.joined(separator: ","))]}"#
+    }
+
+    @Test @MainActor func theBoardShowsEveryWorkspaceAndOnePROnTwoHostsOnce() async throws {
+        let a = try LocalHTTP(board: true) { req in
+            .json(200, req.path == "/v1/center" ? self.board([("a1", "search", "#1", "quiet"), ("a2", "one", "#2", "working"), ("a3", "two", "#2", "quiet"), ("a4", "main", "", "quiet")]) : #"{"questions":[]}"#)
+        }
+        let b = try LocalHTTP(board: true) { req in .json(200, req.path == "/v1/center" ? self.board([("b1", "search", "#1", "needs"), ("b2", "three", "#2", "needs"), ("b4", "main", "", "quiet")]) : #"{"questions":[]}"#) }
+        defer { a.stop(); b.stop() }
+        let hosts = [("a", a), ("b", b)].map { Host(url: $0.1.url, name: $0.0, token: "t", device: "d") }
+        let store = Store(vault: StubVault(.success(hosts)), every: .seconds(600))
+        await store.refresh()
+        #expect(store.spots.map(\.space.id) == ["b1", "b2", "a2", "a4", "b4", "a3"], "the more urgent copy of #1; both of one host's on #2, and the other's; two hosts' own main")
+    }
+
+    @Test @MainActor func anOlderBoardArrivingLastIsDropped() async throws {
+        let gate = AsyncGate(), n = Counter()
+        let srv = try LocalHTTP(board: true) { req in
+            guard req.path == "/v1/center" else { return .json(200, #"{"questions":[]}"#) }
+            if n.next() == 1 { gate.blockRequest(); return .json(200, self.board([("old", "old", "", "quiet")])) }
+            return .json(200, self.board([("new", "new", "", "quiet")]))
+        }
+        defer { srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "s", token: "t", device: "d")])), every: .seconds(600))
+        let slow = Task { await store.refresh() }
+        await gate.waitEntered()
+        await store.refresh()
+        await gate.open()
+        await slow.value
+        #expect(store.spots.map(\.space.id) == ["new"])
     }
 
     @Test func aSuggestionSaysHowOftenYouPickedIt() {

@@ -27,6 +27,7 @@ struct HostControl {
         return try XCTUnwrap(self("ask", args)["id"] as? String)
     }
     var answers: [String] { get throws { try self("state")["answers"] as? [String] ?? [] } }
+    var typed: [String] { get throws { try self("state")["typed"] as? [String] ?? [] } }
     var phones: Int { get throws { try self("state")["phones"] as? Int ?? -1 } }
 }
 

@@ -30,7 +30,7 @@ struct Goals: View {
                 }
             }
         }
-        ForEach(store.hosts.filter { $0.loftFailed && $0.trouble == nil }) { h in
+        ForEach(store.hosts.filter { $0.loftPage.failed && $0.trouble == nil }) { h in
             Text("The goals on \(h.host.name) didn't load. Greenlight keeps trying.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
         }
         if !shipped.isEmpty {
@@ -94,12 +94,21 @@ struct GoalPage: View {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
                     Text(goal.title).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
-                    Pill(kind: goal.kind)
+                    Pill(look: goal.kind.look)
                     Text(goal.detail).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
                 }
                 if let done = store.done { Done(notice: done) }
                 ForEach(store.asked(about: id)) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
-                if !parts.isEmpty { Section("Workspaces") { Rows(parts) { StatusRow(title: $0.title, detail: $0.say, kind: $0.kind) } } }
+                if !parts.isEmpty {
+                    Section("Workspaces") {
+                        Rows(parts) { part in
+                            let row = StatusRow(title: part.title, detail: part.say, kind: part.kind)
+                            if let place = store.place(part, of: id) {
+                                Button { path.append(.space(place)) } label: { row.contentShape(.rect) }.buttonStyle(.plain)
+                            } else { row }
+                        }
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, DS.Space.s16)
@@ -145,17 +154,19 @@ private struct StatusRow: View {
                 Text(detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Pill(kind: kind)
+            Pill(look: kind.look)
         }
         .accessibilityElement(children: .combine)
     }
 }
 
+/// How a state is told: a glyph, a word and a colour, never the colour alone.
+struct Look { let icon: String, words: String, ink: Color, back: Color }
+
 /// DESIGN.md §10.5's status pill. Only what wants you has colour.
 struct Pill: View {
-    let kind: Goal.Kind
+    let look: Look
     var body: some View {
-        let look = kind.look
         HStack(spacing: DS.Space.s4) {
             Icon(look.icon, 12)
             Text(look.words).type(DS.TypeRole.labelSm).fixedSize()
@@ -168,14 +179,14 @@ struct Pill: View {
 }
 
 private extension Goal.Kind {
-    var look: (icon: String, words: String, ink: Color, back: Color) {
+    var look: Look {
         switch self {
-        case .needs: ("needs-fill", "Needs you", Color(DS.Palette.statusNeedsOnSolid), Color(DS.Palette.statusNeedsSolid))
-        case .off: ("crashed", "Off track", .crashed, Color(DS.Palette.statusCrashedBg))
-        case .move: ("your-move", "Your move", Color(DS.Palette.statusYourMoveFg), Color(DS.Palette.statusYourMoveBg))
-        case .track: ("working", "On track", .muted, Color(DS.Palette.elementRest))
-        case .quiet: ("waiting", "Quiet", .muted, Color(DS.Palette.elementRest))
-        case .done: ("done", "Done", .muted, Color(DS.Palette.elementRest))
+        case .needs: Look(icon: "needs-fill", words: "Needs you", ink: Color(DS.Palette.statusNeedsOnSolid), back: Color(DS.Palette.statusNeedsSolid))
+        case .off: Look(icon: "crashed", words: "Off track", ink: .crashed, back: Color(DS.Palette.statusCrashedBg))
+        case .move: Look(icon: "your-move", words: "Your move", ink: Color(DS.Palette.statusYourMoveFg), back: Color(DS.Palette.statusYourMoveBg))
+        case .track: Look(icon: "working", words: "On track", ink: .muted, back: Color(DS.Palette.elementRest))
+        case .quiet: Look(icon: "waiting", words: "Quiet", ink: .muted, back: Color(DS.Palette.elementRest))
+        case .done: Look(icon: "done", words: "Done", ink: .muted, back: Color(DS.Palette.elementRest))
         }
     }
 }

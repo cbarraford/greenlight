@@ -61,7 +61,10 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
     }
     struct Progress: Codable, Hashable, Sendable { let done: Int, of: Int, unit: String }
     /// One of its workspaces. A PR open in two is one part.
-    struct Part: Codable, Identifiable, Hashable, Sendable { let id: String, name: String, title: String, kind: Kind, say: String }
+    struct Part: Codable, Identifiable, Hashable, Sendable {
+        let id: String, name: String, title: String, kind: Kind, say: String
+        var workspace: String?  // Space.id; an older host sends none
+    }
     let id: String, title: String
     let kind: Kind
     let say: String
@@ -72,6 +75,51 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
     var parts: [Part]?          // most urgent first; an older host sends none
 
     var detail: String { progress.of > 1 ? "\(say). \(progress.done) of \(progress.of) \(progress.unit) done" : say }
+}
+
+/// One host's workspaces (scripts/phone_center.py).
+struct BoardPage: Codable, Hashable, Sendable { let workspaces: [Space] }
+
+/// A workspace as a hex shows it.
+struct Space: Codable, Identifiable, Hashable, Sendable {
+    /// Most urgent first. A word this app doesn't know yet counts as quiet.
+    enum State: String, Codable, CaseIterable, Sendable {
+        case needs, crashed, raised, working, ci, queued, quiet, done
+        init(from d: any Decoder) throws { self = State(rawValue: try d.singleValueContainer().decode(String.self)) ?? .quiet }
+        var rank: Int { State.allCases.firstIndex(of: self) ?? 0 }
+    }
+    let id: String, name: String, title: String, project: String
+    let ref: String, url: String  // its PR, or empty
+    let state: State
+    let agent: String, next: String
+}
+
+/// A workspace's own page.
+struct SpacePage: Codable, Hashable, Sendable {
+    struct Option: Codable, Hashable, Sendable { let key: String, label: String, does: String, held: String? }
+    /// What its agent is stopped on. `seen` goes back with the answer, so one meant for an older question is refused.
+    struct Ask: Codable, Hashable, Sendable {
+        let seen: String, question: String, typed_held: String?
+        let options: [Option]
+    }
+    struct Agent: Codable, Hashable, Sendable { let state: String, type: String, since: Double? }
+    let name: String, title: String, ref: String, url: String, state: Space.State
+    let goal_text: String
+    let stages: [String], stage: String?, at: String
+    let `do`: String, by: String, said: String
+    let ask: Ask?
+    var asks: [String]?  // Question.id, the ones about it
+    let agent: Agent
+    let terminal: Bool
+    var link: URL? { URL(string: url).flatMap { $0.scheme == "https" ? $0 : nil } }
+}
+
+/// Something typed or pressed for an agent. The host types an `id` once, so sending it again after a lost reply is safe.
+struct Message: Encodable, Sendable {
+    var id = UUID().uuidString
+    let seen: String?, key: String?, text: String?
+    /// Words are the same whatever is asked by now: the first try may have answered it. A choice's key means something else on another question.
+    func same(_ o: Message) -> Bool { (key, text) == (o.key, o.text) && (text != nil || seen == o.seen) }
 }
 
 /// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.
@@ -200,6 +248,22 @@ enum API {
     }
 
     static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }
+
+    static func board(_ h: Host, etag: String?) async throws(Trouble) -> (BoardPage, etag: String?)? { try await page(BoardPage.self, h, "v1/center", etag) }
+    static func space(_ h: Host, _ id: String, etag: String?) async throws(Trouble) -> (SpacePage, etag: String?)? { try await page(SpacePage.self, h, "v1/center/\(id)", etag) }
+
+    static func terminal(_ h: Host, _ id: String, etag: String?) async throws(Trouble) -> (lines: [String], etag: String?)? {
+        struct Page: Decodable { let lines: [String] }
+        return try await page(Page.self, h, "v1/center/\(id)/terminal", etag).map { ($0.0.lines, $0.1) }
+    }
+
+    /// nil once its agent has it, else why not, and whether that's because it asks something else now.
+    static func tell(_ h: Host, _ id: String, _ m: Message) async throws(Trouble) -> (why: String, changed: Bool)? {
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/center/\(id)/tell"), token: h.token, body: m)
+        let f = try? JSONDecoder().decode(Fault.self, from: data)
+        guard let did = f?.did else { throw fault(code, data) }
+        return did == "sent" ? nil : (f?.why ?? "Its agent didn't take that.", did == "changed")
+    }
 
     private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?) async throws(Trouble) -> (T, etag: String?)? {
         let (code, data, tag) = try await call("GET", h.url.appending(path: path), token: h.token, etag: etag)
