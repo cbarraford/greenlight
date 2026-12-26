@@ -1019,14 +1019,18 @@ def _shells_first_seen(turn, now_ms):
     return seen[key]
 
 
-def bg_shells(lines, now_ms=None):
-    """Claude ended its turn but its own background shells still run: the mode line under the input box shows "· 2 shells"
-    only while they do, or the start of it ("· 1 shel") where a narrow pane cuts the line mid-chip. It can cut the chip
-    whole, so when it's cut (an ellipsis, or within 12 columns of the rule's width) the turn's own "✻ … · 2 shells still
-    running" row above the box decides, its wrapped rows joined: once they end, Claude posts the shell's notice and a new
-    turn row without the suffix. A whole mode line with no chip is no shells.
-    It counts for BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so a dev
-    server left running doesn't read as work forever. ponytail: the turn's rows rewrap on a resize, which restarts it."""
+def bg_shells(lines, now_ms=None, *, live_shells=None):
+    """Claude ended its turn but its own background shells still run: where the pane's processes can be read
+    (`live_shells` is True or False), they decide (no live background command means done, and the 2 h runs from the
+    command's own start). Otherwise (`live_shells is None`) the screen is the fallback: the mode line under the input
+    box shows "· 2 shells" only while they do, or the start of it ("· 1 shel") where a narrow pane cuts the line
+    mid-chip. It can cut the chip whole, so when it's cut (an ellipsis, or within 12 columns of the rule's width) the
+    turn's own "✻ … · 2 shells still running" row above the box decides, its wrapped rows joined: once they end, Claude
+    posts the shell's notice and a new turn row without the suffix. A whole mode line with no chip is no shells.
+    The fallback counts for BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so
+    a dev server left running doesn't read as work forever."""
+    if live_shells is not None:
+        return bool(live_shells)
     raw = [p.rstrip() for x in lines if (p := plain(str(x))).strip()]  # indented: a reply's prose, never its spinner
     rows = [t.strip() for t in raw]
     rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", re.sub(r"\s", "", t))]
@@ -1094,7 +1098,7 @@ def agy_bg_tasks(lines, now_ms=None):
     return now_ms - _shells_first_seen("agy\n" + "\n".join(key), now_ms) < BG_SHELLS_MAX_H * 3_600_000
 
 
-def agent_state(lines, agent=""):
+def agent_state(lines, agent="", *, live_shells=None):
     """The agent's state from its terminal's last ~60 lines, any harness: one System One choice over STATES
     ({state, prob, probs, provider}; `draft` too when it's unsent_draft). With no model set up (provider local), the patterns decide."""
     import decide  # here, not at the top: decide's haiku path imports harness → greenlight → the adapters → us
@@ -1108,7 +1112,7 @@ def agent_state(lines, agent=""):
         if r["provider"] != "local" and r["confidence"] >= 0.7 and not invented:
             h = {"state": r["choice"], "prob": r["confidence"], "probs": r["probs"], "provider": r["provider"]}
     # its turn ended, its background shells/tasks didn't: still at it. After the model, so a question it ended on reaches you
-    if h["state"] == "finished" and (((not agent or "claude" in agent.lower()) and bg_shells(ls))
+    if h["state"] == "finished" and (((not agent or "claude" in agent.lower()) and bg_shells(ls, live_shells=live_shells))
                                      or ((not agent or "agy" in agent.lower()) and agy_bg_tasks(ls))):
         h = _state_result("working", HEURISTIC_P)
     if h["state"] == "unsent_draft":

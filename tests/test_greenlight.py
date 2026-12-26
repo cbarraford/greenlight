@@ -1806,14 +1806,24 @@ with tempfile.TemporaryDirectory(prefix="gl-bf-") as _bf_tmp:
         with _mock.patch.object(greenlight, "keep", side_effect=_flaky_keep):
             greenlight.scan(save=True)
         assert _attempts["n"] == 2
-# "(after #N)" in a goal: the row waits on #N while it's another workspace's open MR in the same repo, then carries on
-def _ar(name, iid, goal="", owner="agent", project="o/r", state="opened"):
-    return {"name": name, "project": project, "forge": "github", "goal": goal, "mr": {"iid": iid, "state": state},
-            "next": {"step": "reviewed", "owner": owner, "action": "run the reviews", "cmd": ["x"]}}
+# "(after #N)" in a goal: while #N is another workspace's open MR in the same repo, reviews, review fixes and
+# verification fixes still go out; conflict work, a new verify, mark-ready and merge wait on #N, then carry on
+def _ar(name, iid, goal="", owner="agent", project="o/r", state="opened", step="merge", verify=None):
+    mr = {"iid": iid, "state": state, **({"verify": verify} if verify is not None else {})}
+    return {"name": name, "project": project, "forge": "github", "goal": goal, "mr": mr,
+            "next": {"step": step, "owner": owner, "action": f"do {step}", "cmd": ["x"]}}
 _dep, _base = _ar("cleanup", 326, "Clean up redraws (after #346)"), _ar("bg", 346)
 greenlight.after_holds([_dep, _base])
 assert _dep["next"]["owner"] == "dependency" and _dep["next"]["cmd"] is None and "#346" in _dep["next"]["action"], _dep["next"]
-assert _dep["next"]["step"] == "reviewed" and _base["next"]["owner"] == "agent"
+assert _dep["next"]["step"] == "merge" and _base["next"]["owner"] == "agent"
+for _step, _verify in (("reviewed", None), ("threads", None), ("verified", {"phase": "fix"})):
+    _prep = _ar("cleanup", 326, "Clean up redraws (after #346)", step=_step, verify=_verify)
+    greenlight.after_holds([_prep, _ar("bg", 346)])
+    assert _prep["next"]["owner"] == "agent" and _prep["next"]["cmd"] == ["x"], (_step, _verify, _prep["next"])
+for _step, _verify in (("no_conflicts", None), ("verified", None), ("verified", {"phase": "verify"}), ("ready", None), ("merge", None)):
+    _wait = _ar("cleanup", 326, "Clean up redraws (after #346)", step=_step, verify=_verify)
+    greenlight.after_holds([_wait, _ar("bg", 346)])
+    assert _wait["next"]["owner"] == "dependency" and _wait["next"]["cmd"] is None, (_step, _verify, _wait["next"])
 for _goal, _rows in (("x (after #346)", [_ar("bg", 346, state="merged")]),  # merged: go on
                      ("x (after #346)", []),  # its workspace is gone: go on
                      ("x (after #346)", [_ar("bg", 346, project="o/other")]),  # another repo's #346 is not this one

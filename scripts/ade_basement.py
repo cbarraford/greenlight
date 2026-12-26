@@ -333,7 +333,13 @@ def agent_type(title, cmd=""):
     return harnesses.identify_agent(title, cmd)
 
 
-def _state(title, tail=None, cmd="", _ask_checked=False):
+def _claude_shells(lines, live_shells=None):
+    """Process check decides when readable (`True`/`False`); `None` falls back to the screen clock."""
+    live = live_shells() if callable(live_shells) else live_shells
+    return bg_shells(lines, live_shells=live)
+
+
+def _state(title, tail=None, cmd="", _ask_checked=False, live_shells=None):
     """Return (state, shells) for an agent pane; shells is True when an ended turn still has live background shells/tasks."""
     kind = agent_type(title, cmd)
     if not kind:
@@ -351,13 +357,13 @@ def _state(title, tail=None, cmd="", _ask_checked=False):
                 if screen_state(raw_lines, _ask_checked=True)["state"] in ("rate_limited", "logged_out"):
                     return "done", False
                 return "waiting", False
-            return ("working", True) if bg_shells(raw_lines) else ("done", False)  # an ended turn whose background shells still run
+            return ("working", True) if _claude_shells(raw_lines, live_shells) else ("done", False)  # an ended turn whose background shells still run
     seen = screen_state(tail or [], _ask_checked=True)["state"]
     if seen == "waiting_for_user":
         return "waiting", False
     if seen == "working":
         return "working", False
-    if kind == "claude" and seen == "finished" and bg_shells(tail or []):
+    if kind == "claude" and seen == "finished" and _claude_shells(tail or [], live_shells):
         return "working", True
     if kind == "agy" and seen == "finished" and agy_bg_tasks(tail or []):
         return "working", True
@@ -949,6 +955,7 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
                   "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
                   "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
                   **({"asking": ask} if ask else {}), **({"shells": True} if shells else {}),
+                  **({"shellsChecked": True} if p.get("_shells_checked") else {}),
                   **({"settling": True} if settling else {}),
                   **({"recentActiveAt": recent_active} if recent_active is not None else {})}
             if s == "waiting" and p.get("menu_h"):
@@ -1349,7 +1356,18 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     p["menu_h"] = ade_common.said_hash("\n".join(f"{k}. {v}" for k, v in options))
     if ask := prompt_ask(tail or []):  # the pane's own agent names it: Gemini 0.72's trust question is word for word Claude's
         return kind, "waiting", {**ask, "agent": kind}, False, False
-    s, shells = _state(title, tail, kind, _ask_checked=True)
+    p.pop("_shells_checked", None)
+    probed: list[bool | None] = []
+
+    def _check_live():
+        if not probed:
+            res = _live_shells(p["handle"], p.get("pid"))
+            probed.append(res)
+            if res is not None:
+                p["_shells_checked"] = True
+        return probed[0]
+
+    s, shells = _state(title, tail, kind, _ask_checked=True, live_shells=_check_live if kind == "claude" else None)
     hard_stop = False
     if s == "done" and (kind == "agy" or (fresh_rec and rec is not None)):
         seen_st = screen_state(tail or [], _ask_checked=True)["state"]
@@ -1359,8 +1377,6 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
         if (fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ())
                 and seen_st not in ("rate_limited", "logged_out")):
             s = "working"
-    if s == "done" and kind == "claude" and _live_shells(p["handle"], p.get("pid")):  # a narrow pane can hide every shell marker
-        s, shells = "working", True
     if kind == "claude" and s == "waiting" and owner:  # an AskUserQuestion picker: its question, from the transcript
         return kind, s, ade_common.claude_ask(owner, tail or [], _claude_home(p.get("session"))), False, False
     return kind, s, None, shells, False
@@ -1394,22 +1410,25 @@ def _kids(fresh=False):
 
 
 def _live_shells(handle, pid=None):
-    """The pane's processes include a Claude Bash call's shell started under BG_SHELLS_MAX_H ago: once its turn has ended,
-    a background shell. The screen can't say so after /plan in a 32-column pane (the chip and the turn's suffix are gone)."""
+    """Whether the pane's processes include a Claude Bash call's shell started under BG_SHELLS_MAX_H ago:
+    True/False when the pane's process tree was read (they decide over the screen), or None when it could not be read
+    (caller falls back to the screen clock)."""
     try:
         raw_pid = str(pid).strip() if pid is not None and str(pid).strip() else tmux("display-message", "-p", "-t", handle, "#{pane_pid}").strip()
         root, kids = int(raw_pid), _kids()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return False
-    todo, seen = [root] if root > 1 else [], set()
+        return None
+    if root <= 1 or not kids:
+        return None
+    todo, seen = [root], set()
     while todo:
-        for pid, up, args in kids.get(todo.pop(), []):
-            if pid in seen:
+        for child, up, args in kids.get(todo.pop(), []):
+            if child in seen:
                 continue
-            seen.add(pid)
+            seen.add(child)
             if _SNAPSHOT_SHELL in args and (external.etime_secs(up) or 0) < ade_common.BG_SHELLS_MAX_H * 3600:
                 return True
-            todo.append(pid)
+            todo.append(child)
     return False
 
 
