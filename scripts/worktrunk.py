@@ -28,8 +28,9 @@ class _Failed(RuntimeError):
 
 
 def _env():
-    """git's messages in English and with no colors, whatever the user's settings: made_branch and hook_said read them."""
-    return {**os.environ, "LANGUAGE": "en", "NO_COLOR": "1"}
+    """git's messages in English, with no colors and not wrapped (Worktrunk wraps what it quotes to COLUMNS), whatever the user's
+    settings: made_branch and hook_said read them."""
+    return {**{k: v for k, v in os.environ.items() if k != "COLUMNS"}, "LANGUAGE": "en", "NO_COLOR": "1"}
 
 
 def _git_wt_dest(repo, branch):
@@ -93,8 +94,8 @@ def run(repo, *args, timeout=120):
         raise RuntimeError("wt: invalid repo path")
     binary = binary_path()
     label = _label(args)
-    try:
-        p = subprocess.run([binary, "-C", repo, *args], capture_output=True, text=True, timeout=timeout, env=_env())
+    try:  # no stdin: Worktrunk also wraps to the width of a terminal there
+        p = subprocess.run([binary, "-C", repo, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=_env())
     except FileNotFoundError:
         if binary != "wt":  # WORKTRUNK_BIN or bins.wt names a binary that isn't there
             raise RuntimeError(f"Worktrunk not found at {binary} (WORKTRUNK_BIN or bins.wt in config.json)") from None
@@ -187,8 +188,10 @@ def made_despite_hook(repo, branch, e):
     if not made_branch(e, branch) or not _CHECKED_OUT.search(e.said):
         return None
     path = ade_common.git(repo, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{branch}")
-    lock = Path(ade_common.git(path, "rev-parse", "--git-path", "locked")) if path else None
-    if not lock or (lock.is_file() and lock.read_text(errors="replace").strip() == "initializing"):  # git's own lock, until its files are there
+    if not path or not os.path.exists(os.path.join(path, ".git")):  # the hook deleted it. git there could answer for a repo around it
+        return None
+    lock = ade_common.git(path, "rev-parse", "--path-format=absolute", "--git-path", "locked")
+    if not lock or (os.path.isfile(lock) and Path(lock).read_text(errors="replace").strip() == "initializing"):  # git's own, until its files are there
         return None
     return path
 

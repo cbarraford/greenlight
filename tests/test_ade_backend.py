@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import termios
 import time
 import types
 from unittest import mock
@@ -596,16 +597,72 @@ def test_a_hook_outside_the_new_worktree_still_counts(home, repo, no_wt):
     assert os.path.isdir(out["worktree"]["path"]) and out["warn"].endswith("git hook failed: no lfs")
 
 
-def test_a_failing_hook_is_quoted_from_worktrunks_error(home, repo, monkeypatch):
-    """Worktrunk 0.83 repeats all git printed, indented, between its own lines: only the hook's are quoted, also past 300 characters."""
+def fake_wt(home, monkeypatch):
+    """Worktrunk 0.83's create: it repeats all git printed, indented and wrapped to COLUMNS or stdin's terminal, between its own lines."""
     wt = home / "wt-0.83"
     wt.write_text('#!/bin/sh\n[ "$3" = switch ] || exit 9\nb=$8; d="$2.$8"\n'
                   'said=$(git -C "$2" worktree add -b "$b" -- "$d" 2>&1) && exit 9\n'
                   'printf "✗ Failed to create worktree for %s from base main\\n" "$b" >&2\n'
-                  'printf "%s\\n" "$said" | sed "s/^/  /" >&2\n'
+                  'w=${COLUMNS:-$(stty size 2>/dev/null | cut -d" " -f2)}\n'
+                  'printf "%s\\n" "$said" | fold -s -w "$((${w:-9999} - 2))" | sed "s/^/  /; s/ *$//" >&2\n'
                   'printf "↳ Failed command, exit code 2:\\n  git worktree add -b %s\\n" "$b" >&2\nexit 1\n')
     wt.chmod(0o755)
     monkeypatch.setenv("WORKTRUNK_BIN", str(wt))
+
+
+@pytest.mark.parametrize("columns", [True, False])
+def test_a_narrow_terminal_doesnt_lose_the_workspace(home, repo, monkeypatch, columns):
+    """At 80 columns Worktrunk breaks git's lines before a long branch name and inside a long commit subject."""
+    fake_wt(home, monkeypatch)
+    git("-c", "user.name=t", "-c", "user.email=t", "commit", "-q", "--allow-empty", "-m", "long subject " * 9, cwd=repo)
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho git-lfs is not here >&2\nexit 2\n")
+    hook.chmod(0o755)
+    monkeypatch.delenv("COLUMNS", raising=False)
+    if columns:
+        monkeypatch.setenv("COLUMNS", "80")
+    main_fd, tty = os.openpty()
+    termios.tcsetwinsize(tty, (24, 80))
+    stdin = os.dup(0)
+    os.dup2(tty, 0)
+    try:
+        out = ade_basement.create(str(repo), "issue-1234-" + "n" * 60, None, "Ship it")
+        busy = repo.parent / f"{repo.name}.issue-5678-{'n' * 60}"  # a folder in the way: the branch is freed at 80 columns too
+        busy.mkdir()
+        (busy / "f").write_text("")
+        with pytest.raises(RuntimeError):
+            ade_basement.create(str(repo), "issue-5678-" + "n" * 60)
+    finally:
+        os.dup2(stdin, 0)
+        for fd in (stdin, tty, main_fd):
+            os.close(fd)
+    assert ade_basement.ade_common.goals()[out["worktree"]["path"]] == "Ship it"
+    assert out["warn"].endswith("post-checkout git hook failed: git-lfs is not here")
+    assert ade_basement.ade_common.git(str(repo), "branch", "--list", "issue-5678-*") == ""
+
+
+@pytest.mark.parametrize("around", [False, True])
+@pytest.mark.parametrize("doomed", ['rm -rf "$PWD"', "rm .git", ": > .git"])
+def test_a_workspace_its_hook_deleted_is_not_kept(home, repo, no_wt, doomed, around):
+    """No folder, or one that's no longer a worktree, also inside another repo: a failed create with no goal."""
+    if around:
+        git("init", "-q", cwd=home)
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\necho bye\n{doomed}\nexit 2\n")
+    hook.chmod(0o755)
+    with pytest.raises(RuntimeError, match="bye"):
+        ade_basement.create(str(repo), "feat-g", None, "Our goal")
+    assert ade_basement.ade_common.goals() == {}
+    hook.unlink()
+    if "PWD" in doomed:  # nothing is left of it: the name works again
+        assert os.path.isdir(ade_basement.create(str(repo), "feat-g")["worktree"]["path"])
+
+
+def test_a_failing_hook_is_quoted_from_worktrunks_error(home, repo, monkeypatch):
+    """Only the hook's lines are quoted, not Worktrunk's or git's, also past 300 characters."""
+    fake_wt(home, monkeypatch)
     git("-c", "user.name=t", "-c", "user.email=t", "commit", "-q", "--allow-empty", "-m", "A subject " + "s" * 90, cwd=repo)
     hook = repo / ".git" / "hooks" / "post-checkout"
     hook.parent.mkdir(exist_ok=True)

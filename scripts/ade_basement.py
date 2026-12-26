@@ -2334,6 +2334,10 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
         path = worktrunk.made_despite_hook(main, name, e)
         if not path:
             ref = f"refs/heads/{name}"
+            if worktrunk.made_branch(e, name):
+                gone = ade_common.git(main, "for-each-ref", "--format=%(worktreepath)", ref)
+                if gone and not os.path.lexists(gone):  # the hook deleted the folder: git's record of it holds the name too
+                    ade_common.git(main, "worktree", "remove", "--", gone)  # not one git is still making: that's locked
             # git made the branch, then lost the checkout: free its name, unless a worktree is on it. Only the ref: `branch -D`
             # drops its config too, an untrusted flag or an upstream that adopt.py's restored branch still needs. An untrusted
             # one stays, flagged, when git stopped at a held .git/config.lock: its flag can't be taken back either
