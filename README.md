@@ -51,6 +51,24 @@ For a modeled workday, follow a [frontend developer switching between two previe
 The [workflow audit](docs/workflow-audit.md) shows what worked across nine developer roles and where the walkthroughs found gaps.
 Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before switching agents mid-task.
 
+## Download
+
+For a Mac with Apple silicon and macOS 15 or later:
+
+1. Download `Greenlight-<version>.zip` from the [latest release](https://github.com/cbarraford/greenlight/releases/latest) and unzip it.
+2. Move Greenlight to your Applications folder and open it.
+3. The setup window lists the tools that are missing, with the commands that install them, then installs Greenlight's
+   scripts on this Mac. To run it on another machine instead, pick it in **Settings › Hosts** (any `Host` in
+   `~/.ssh/config`) and relaunch: the setup window then opens for it. `ssh <host>` must connect without asking for a password or a yes.
+
+You need an account with a coding agent (such as Claude Code) and with GitHub or GitLab.
+
+Greenlight checks for updates and asks before it restarts. Your agents keep running through an update, and your windows,
+terminals, chats and drafts come back where you left them. To get every change as it merges, pick the **Main** channel in
+**Settings › Updates**; it's newer and less tested than **Stable**.
+
+To run it from a checkout, or without the app, use the [Quick start](#quick-start) below.
+
 ## Requirements
 
 - Python 3.12+ (stdlib only). macOS's own `python3` is 3.9 and Ubuntu 22.04's is 3.10: install a newer one first (`python3 --version` checks).
@@ -58,7 +76,7 @@ Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before swit
 - At least one coding agent CLI, signed in (run it once and answer its first questions; `diag.py doctor` checks the sign-in of the ones that can say): `claude`, `codex`, `agy` (Antigravity), `opencode`, `pi` or `gemini` (Gemini CLI).
 - Install [Worktrunk](https://worktrunk.dev/) (`wt`) 0.35 or newer, `git`, and `tmux`; `diag.py doctor` checks all three. Orca and other ADEs are not required to run Greenlight. Greenlight creates and removes workspaces through Worktrunk with Worktrunk hooks disabled, since Greenlight runs its own repo setup and teardown. It lists the resulting Git worktrees, stores registered repos in `~/.greenlight/repos.json` (`greenlight.py repos add <path>`, `greenlight.py repos rm <path|name>`, or Settings → Repositories), runs agents in `tmux -L greenlight` (`tmux -L greenlight attach`; on a Mac that server starts from the LaunchAgent `dev.greenlight.tmux` (`scripts/tmux_server.py`), so a Force Quit of a Greenlight app, which ends everything in its process coalition, doesn't take the agents with it; `diag.py doctor` flags a server still in an app's coalition), and stores goals in `~/.greenlight/goals.json`. `GREENLIGHT_ADE`, if set, must be `native` (setting `GREENLIGHT_ADE=orca` or another legacy name raises an error), while existing `config.json` `"ade"` settings auto-migrate to `native` on the next run; the first native listing imports their repos and goals when those sources are available. `wt remove` keeps branches when Greenlight cleans up a workspace.
 - Coming from another ADE: `greenlight.py import` to preview, `greenlight.py import apply` to do it (or Settings → Import, offered on first launch) copies Orca's, T3 Code's, cmux's or herdr's repos and workspace goals in, read-only on their side; `--path DIR` adds the git repos under a folder (Rex, plain terminals). The first native listing runs it once by itself (not when `repos.json` already exists; a source that wasn't up is tried again later). While another app runs an agent in a worktree, Greenlight sees it (`scripts/external.py`) and keeps off that worktree: no dispatch, merge or delete under that agent.
-- The menubar app: macOS with Xcode 27 or the Command Line Tools 27 (`xcode-select --install`); older ones don't compile it. The backend runs on macOS and Linux (Windows requires WSL2).
+- Building the menubar app yourself: macOS with Xcode 27 or the Command Line Tools 27 (`xcode-select --install`); older ones don't compile it. The backend runs on macOS and Linux (Windows requires WSL2).
 
 ## Quick start
 
