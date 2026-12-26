@@ -1510,6 +1510,7 @@ def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", 
     info = verify_grade.classify_diff(files)
     if runnable and not {"swift", "macos"} & set(info["tiers"]):
         have = verify_grade.repo_make_targets(root)
+        info["tests_only"] = info["tests_only"] and have >= set(info["required_gates"])  # no fast-track past a test nothing runs
         info["required_gates"] = [g for g in info["required_gates"] if g in have]
         info["needs_mac"] = any(g in MAC_ONLY_GATES for g in info["required_gates"])
     # A configured host takes the Mac-only gates even on a Mac: agents on a laptop must not launch the app there.

@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 
 import greenlight
+import tryout
 import verify_grade as vg
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,10 +93,32 @@ def test_the_docs_fasttrack_is_for_code_callers_only(gl_home):
     assert greenlight.verifications()["acme/docs#2"]["verdict"] == "uncertain"
 
 
+def test_a_tests_only_diff_with_a_gate_the_repo_lacks_gets_a_verifier(tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-qb", "main")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "Makefile").write_text("lint test-js test-webkit:\n\t@true\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    git("checkout", "-qb", "feat")
+    for name in ("test_a.py", "test_b.cjs"):
+        (tmp_path / "tests" / name).write_text("")
+    assert tryout.make_plan(tmp_path, "main")["tests_only"] is True
+    plan = tryout.make_plan(tmp_path, "main", runnable=True)
+    assert "test-py" not in plan["required_gates"] and plan["tests_only"] is False
+    (tmp_path / "Makefile").write_text("lint test-py test-js test-webkit:\n\t@true\n")
+    git("commit", "-qam", "gates")
+    git("branch", "-qf", "main")
+    assert tryout.make_plan(tmp_path, "main", runnable=True)["tests_only"] is True
+
+
 def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
     for files, want in ((["tests/test_a.py"], True), (["tests/conftest.py", "tests/test_a.cjs", "app/Tests/A.swift", "README.md"], True),
                         (["README.md"], False), ([], False), (["tests/test_a.py", "scripts/a.py"], False),
-                        (["tests/test_uitest_l1.py"], False), (["tests/js_harness.cjs"], False), (["tests/perf_baseline.json"], False),
+                        (["tests/test_uitest_l1.py"], False), (["tests/test_uitest.py"], False), (["tests/test_uitest_unit.py"], True),
+                        (["app/Tests/Fixtures/A.swift"], False), (["tests/js_harness.cjs"], False), (["tests/perf_baseline.json"], False),
                         (["tests/test_a.py", ".github/workflows/tests.yml"], False), (["tests/../scripts/test_a.py"], False)):
         assert vg.is_tests_only_diff(files) is vg.classify_diff(files)["tests_only"] is want, files
 

@@ -98,8 +98,8 @@ PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's
 _MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*(?:[:)\]]|[-–—]\s)", re.I)  # a tag, not "low-level …"
 _NO_DEFECT_RE = re.compile(r"\W*(?:none|n/?a|no defects?(?: found)?)\W*\Z", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
-# Tests the tier's own gates run. A UI suite isn't one: test-py leaves it out, so a verifier still looks at it.
-_TEST_FILE_RE = re.compile(r"tests/(?:conftest\.py|test_(?!uitest)[^/]+\.(?:py|cjs))|app/Tests/.+\.swift")
+# Tests the tier's own gates run: not the app-launching UI suites, which test-py leaves out, nor a nested Swift file, never compiled.
+_TEST_FILE_RE = re.compile(r"tests/(?:conftest\.py|test_(?!uitest(?!_unit\.py$))[^/]+\.(?:py|cjs))|app/Tests/[^/]+\.swift")
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _SCORE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)(?::(.*))?\Z", re.S)
 
