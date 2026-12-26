@@ -189,6 +189,15 @@ try:
         assert _second in ade_common.scratch_roots() and _first not in ade_common.scratch_roots()
     with mock.patch.dict(os.environ, {"TMPDIR": "", "TEMP": os.path.relpath(_second), "TMP": _first}):
         assert _second in ade_common.scratch_roots() and _first not in ade_common.scratch_roots()
+    _cwd, _gone = os.getcwd(), tempfile.mkdtemp(dir=_tmp)
+    tempfile.tempdir = None  # mkdtemp cached it
+    try:
+        os.chdir(_gone)
+        os.rmdir(_gone)
+        with mock.patch.dict(os.environ, {"TMPDIR": ".", "TEMP": _second, "TMP": ""}):  # the folder a scan runs in was deleted
+            assert _second in ade_common.scratch_roots()
+    finally:
+        os.chdir(_cwd)
 finally:
     tempfile.tempdir = _saved_tempdir
     ade_common.SCRATCH_ROOTS = _roots

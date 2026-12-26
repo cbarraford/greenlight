@@ -199,16 +199,24 @@ def git_info(path):
 SCRATCH_ROOTS = None  # tests: a tuple in place of scratch_roots()'s
 
 
+def _temp_root():
+    """The folder tempfile.gettempdir() would pick, without calling it: it writes a test file, and raises on a full disk."""
+    if tempfile.tempdir:
+        return tempfile.tempdir
+    for d in (os.environ.get(v) or "" for v in ("TMPDIR", "TEMP", "TMP")):
+        if os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK):
+            with contextlib.suppress(OSError):  # a relative one, and the current folder was deleted
+                return os.path.abspath(d)
+    return ""
+
+
 def scratch_roots():
     """Folders whose checkouts are an agent's or a tool's scratch, never the user's workspaces: the temp dirs (an agent's
     scratchpad under /tmp, macOS's /var/folders) and the caches (~/.cache, ~/Library/Caches)."""
     if SCRATCH_ROOTS is not None:
         return SCRATCH_ROOTS
     home = Path.home()  # S108: paths matched against, never written to
-    # the folder tempfile.gettempdir() would pick, without calling it: it writes a test file, and raises on a full disk
-    env = (os.environ.get(v) or "" for v in ("TMPDIR", "TEMP", "TMP"))
-    usable = (os.path.abspath(d) for d in env if os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK))
-    roots = {tempfile.tempdir or next(usable, ""), "/tmp", "/var/tmp", "/var/folders", os.environ.get("XDG_CACHE_HOME") or "",  # noqa: S108
+    roots = {_temp_root(), "/tmp", "/var/tmp", "/var/folders", os.environ.get("XDG_CACHE_HOME") or "",  # noqa: S108
              str(home / ".cache"), str(home / "Library" / "Caches")}
     # a root holding your home (HOME=/tmp/x, TMPDIR=$HOME) would hide them all: check both spellings of home, as roots carry
     # both (macOS: /var/folders/… resolves to /private/var/folders/…)
