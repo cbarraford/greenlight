@@ -392,6 +392,45 @@ def test_cleanup_asks_for_a_pr_the_query_did_not_cover():
     assert got == {"mr-7": [(7, "merged", "h7")]} and sent[-1][1:4] == ["pr", "view", "7"]
 
 
+def test_cleanup_prefetch_skips_seeded_and_prechecked_workspaces(gl_home, monkeypatch):
+    """_prefetch does not query GitHub for workspaces _seeded_mrs or _precheck_worktree already answers."""
+    now = time.time()
+    rows = [
+        {"path": "/w/open-1", "project": "octo/app", "forge": "github", "branch": "open-1",
+         "next": {"step": "ci_green", "owner": "agent"},
+         "mr": {"iid": 1, "state": "opened", "role": "author", "sha": "h1", "target_branch": "main"}},
+        {"path": "/w/just-merged", "project": "octo/app", "forge": "github", "branch": "just-merged",
+         "next": {"step": "merge", "owner": "greenlight"},
+         "mr": {"iid": 2, "state": "opened", "role": "author", "sha": "h2", "target_branch": "main"}},
+        {"path": "/w/cached-merged", "project": "octo/app", "forge": "github", "branch": "cached-merged",
+         "next": {"step": "done", "owner": "done"},
+         "mr": {"iid": 3, "state": "merged", "role": "author", "sha": "h3", "target_branch": "main"}},
+    ]
+    (gl_home / "last.json").write_text(json.dumps({"ts": now - 1800, "rows": rows}))
+    cleanup.clear_caches()
+
+    # All seeded/prechecked under GREENLIGHT_CLEANUP_TICK=1 -> zero GraphQL calls
+    monkeypatch.setenv("GREENLIGHT_CLEANUP_TICK", "1")
+    sent: list[list[str]] = []
+    repo = _gh_repo()
+    pinned = _wt("pinned-ws") | {"isPinned": True}
+    planner = _wt("plan-ws") | {"comment": "Plan: roadmap"}
+    with mock.patch.object(cleanup, "run", side_effect=_world([], sent)), mock.patch.object(cleanup.os.path, "isdir", return_value=True):
+        cleanup._prefetch([_wt("open-1", linked=1), pinned, planner], {"r": repo})
+    assert sent == []
+
+    # Fresh-path, cached-merged, and unseeded workspaces are still prefetched; seeded open-1 is not
+    monkeypatch.setenv("GREENLIGHT_CLEANUP_FRESH_PATHS", json.dumps(["/w/just-merged"]))
+    prs = [_pr(2, "just-merged"), _pr(3, "cached-merged"), _pr(4, "unseeded")]
+    sent.clear()
+    repo = _gh_repo()
+    with mock.patch.object(cleanup, "run", side_effect=_world(prs, sent)), mock.patch.object(cleanup.os.path, "isdir", return_value=True):
+        cleanup._prefetch([_wt("open-1", linked=1), _wt("just-merged", linked=2), _wt("cached-merged", linked=3), _wt("unseeded", linked=4)], {"r": repo})
+    assert len(sent) == 1
+    queried = {a.split("=", 1)[1] for a in sent[0] if "=" in a and a[0] == "b" and a[1].isdigit()}
+    assert queried == {"just-merged", "cached-merged", "unseeded"}
+
+
 def _history(commits: list[str], sent: list[str], fail: str = ""):
     """A GitHub that answers the two history queries and the live commit check, or fails one of them."""
     def run(cmd, cwd=None, timeout=60, check=True):

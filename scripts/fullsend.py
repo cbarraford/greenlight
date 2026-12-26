@@ -6,7 +6,7 @@ you held, a forge or repo that requires a human approval, a call Chief isn't sur
     fullsend.py on <workspace>             hand a workspace to Chief (name, card key or worktree path)
     fullsend.py off <workspace>            give it back: Chief stops driving it; its agent and work stay
     fullsend.py list [--json]              the workspaces in full send
-    fullsend.py integrate --full-send-generation G --head SHA   update a repeatedly conflicting branch under forge policy
+    fullsend.py integrate --full-send-generation G --head SHA   update a conflicting branch under forge policy
     fullsend.py config [--model M] [--effort E] [--min-confidence V]   print (or change) the full-send model and confidence threshold, as JSON
 
 $GREENLIGHT_HOME/fullsend.json: {"members": {<worktree path>: {"name", "card", "since", "prev_steward"}}}.
@@ -763,7 +763,7 @@ def _integration_method(row):
 
 
 def integrate(expected, head):
-    """A repeated conflict can retain both parents. This command only updates the local PR checkout."""
+    """Bring the target into a conflicting branch, keeping both parents where policy allows. Only updates the local PR checkout."""
     import subprocess  # noqa: PLC0415
     import audit  # noqa: PLC0415
     import dash  # noqa: PLC0415
@@ -774,9 +774,8 @@ def integrate(expected, head):
     row = audit.row_for(path) or {}
     mr = row.get("mr") or {}
     if (not expected or generation(row) != expected or audit.unread_row(row) or row.get("_mr_inconclusive")
-            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)
-            or conflict_history(row, ws_state.load(row["card"]))["attempts"] < 2):
-        raise ValueError("Need a current, unheld Full send assignment with a recurring conflict")
+            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)):
+        raise ValueError("Need a current, unheld Full send assignment with a conflict")
     target = mr["target_branch"]
     oid = conflict_target(row)
     method = _integration_method(row)

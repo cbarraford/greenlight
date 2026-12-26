@@ -1462,10 +1462,11 @@ class _ForgeRefs(tuple):
     """(head, target, target_oid) with `.closed` set when the forge reports the PR/MR is already merged or closed."""
 
     closed: bool
+    ours: bool | None  # its source branch is in this repository; None: not asked, see source_is_origin()
 
-    def __new__(cls, head, target, target_oid, *, closed=False):
+    def __new__(cls, head, target, target_oid, *, closed=False, ours=None):
         self = super().__new__(cls, (head, target, target_oid))
-        self.closed = closed
+        self.closed, self.ours = closed, ours
         return self
 
     def __eq__(self, other):
@@ -1492,7 +1493,7 @@ def forge_refs(project, iid, forge):
         owner, _, repo = project.partition("/")
         # baseRefOid can survive a deleted branch. Read the live ref's target instead.
         query = ("query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
-                 "pullRequest(number:$number){state headRefOid baseRefName mergeCommit{oid} baseRef{target{oid}}}}}")
+                 "pullRequest(number:$number){state isCrossRepository headRefOid baseRefName mergeCommit{oid} baseRef{target{oid}}}}}")
         out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={query}",
                     "-f", f"owner={owner}", "-f", f"repo={repo}", "-F", f"number={iid}"], timeout=60)
         try:
@@ -1503,7 +1504,9 @@ def forge_refs(project, iid, forge):
                 merge_oid = (pr.get("mergeCommit") or {}).get("oid")
                 state = (pr.get("state") or "").upper()
                 closed = state in ("MERGED", "CLOSED") or bool(merge_oid and target_oid and merge_oid == target_oid)
-                return _ForgeRefs(pr["headRefOid"], pr["baseRefName"], target_oid, closed=closed)
+                cross = pr.get("isCrossRepository")
+                return _ForgeRefs(pr["headRefOid"], pr["baseRefName"], target_oid, closed=closed,
+                                  ours=not cross if isinstance(cross, bool) else None)
         except (ValueError, KeyError, TypeError, AttributeError):
             pass
         return _gh_rest_refs(project, iid)
@@ -2681,7 +2684,8 @@ def _preflight_push_gate(path, row, mr):
 def _check_push_execute_refs(path, row, mr, scoped, refs, requested_target, execute):
     if execute and scoped and refs and (git(path, "rev-parse", f"refs/remotes/origin/{mr['source_branch']}") or "").strip() != refs[0]:
         raise RuntimeError("local source ref is stale; fetch the MR source before the push audit")
-    if execute and scoped and not source_is_origin(row["project"], mr["iid"], row["forge"]):
+    ours = getattr(refs, "ours", None)
+    if execute and scoped and not (source_is_origin(row["project"], mr["iid"], row["forge"]) if ours is None else ours):
         raise RuntimeError("MR source is a fork or cannot be verified as origin; don't push to origin")
     destination = origin_push_url(path, row["project"], row["forge"]) if (execute and row.get("project") and row.get("forge")) else None
     if execute and not destination:
