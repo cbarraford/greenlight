@@ -74,7 +74,8 @@ def call(srv, method, path, body=None, token=None, headers=None, raw=None):
 
 def paired(srv, name="Test phone"):
     r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": name})
-    assert r.code == 200 and phone_api.allow(r.doc["device"])
+    assert r.code == 200
+    assert phone_api.allow(r.doc["device"])
     return r.doc["token"]
 
 
@@ -614,7 +615,9 @@ def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
     assert phone_api.main(["pair", "--url", "http://x"]) == 2 and phone_api.main(["pair", "--url", "https://"]) == 2 and phone_api.main(["pair"]) == 0
     link = next(line.strip() for line in capsys.readouterr().out.splitlines() if "greenlight://pair?" in line)
     code = link.split("code=")[1]
-    new = call(srv, "POST", "/v1/pair", {"code": code, "name": "A"}).doc["device"]
+    assert call(srv, "POST", "/v1/pair", {"code": code, "name": "A"}).code == 200
+    with phone_api._devices() as doc:
+        new = doc["devices"][0]["id"]
     assert phone_api.check()["next"].endswith(f"allow {new}") and phone_api.main(["check"]) != 0
     assert phone_api.allow(new)
     assert phone_api.main(["check"]) == 0 and phone_api.main(["check", "--json"]) == 0 and phone_api.main(["devices"]) == 0
