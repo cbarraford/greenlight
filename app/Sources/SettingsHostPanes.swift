@@ -459,11 +459,13 @@ extension SettingsView {
             let name = repoFolderName(full)
             return validName(name) && seen.insert(name).inserted ? (full, name) : nil
         }
-        let invalid = strList("invalid_repos").map(repoFolderName)
-        let folderErr = ((j["sources"] as? [String: Any])?["folder"] as? [String: Any])?["error"] as? String
+        let rawInvalid = strList("invalid_repos")
         guard let first = added.first ?? existingPairs.first?.name else {
-            let err = !invalid.isEmpty ? "Greenlight needs a folder name of letters, digits and ._- only."
-                : (folderErr.flatMap { $0.isEmpty ? nil : $0 } ?? "There’s no git repository at \(path).")
+            let folderErr = ((j["sources"] as? [String: Any])?["folder"] as? [String: Any])?["error"] as? String
+            let err = rawInvalid.count == 1 ? RulesStore.singleInvalidRepoError(rawInvalid[0])
+                : RulesStore.skippedInvalidReposNote(rawInvalid)
+                ?? folderErr.flatMap { $0.isEmpty ? nil : $0 }
+                ?? "There’s no git repository at \(path)."
             return .failed(err)
         }
         let resolvedRoots = Set(strList("resolved_paths").map { ($0 as NSString).standardizingPath })
@@ -475,7 +477,7 @@ extension SettingsView {
         let assignExisting = existingPairs.compactMap { pair -> String? in
             (!hasProject(pair.name) || (added.isEmpty && existingPairs.count == 1 && isDirect(pair.full))) ? pair.name : nil
         }
-        let skipped = invalid.isEmpty ? [] : ["Skipped \(invalid.joined(separator: ", ")): folder names must be letters, digits and ._- only."]
+        let skipped = RulesStore.skippedInvalidReposNote(rawInvalid).map { [$0] } ?? []
         let notes = skipped + strList("hints")
         return .apply(assign: added + assignExisting, pick: first, note: notes.isEmpty ? nil : notes.joined(separator: "\n"))
     }
