@@ -87,6 +87,17 @@ def test_plan_recreates_on_this_machine(monkeypatch, pushed):
     assert "--no-parent" in cmd and "fix-1 on laptop" in pl["after"]
 
 
+def test_plan_falls_back_when_agents_list_is_empty(monkeypatch, pushed):
+    import harness
+
+    monkeypatch.setattr(harness, "installed", lambda n: n == "codex")
+    monkeypatch.setitem(greenlight.CONFIG, "agents", [])
+    ms = {"local": "devbox", "ssh:t1": "laptop"}
+    wts = [wt("fix-1", host="ssh:t1"), wt("widgets", isMainWorktree=True, repoId="r-here", path="/src/widgets")]
+    cmd = placement.plan(wts, ms, "fix-1", "devbox", sts={})["cmd"]
+    assert cmd[cmd.index("--agent") + 1] == "codex"
+
+
 def test_plan_matches_the_same_project_not_just_the_name(pushed):
     ms = {"local": "devbox", "ssh:t1": "laptop"}
     wts = [wt("fix-1", host="ssh:t1", repoId="r-there"),

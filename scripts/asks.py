@@ -76,7 +76,7 @@ def _label(v):
 def _stages(row):
     """(where it is, every stage in order) from the repo's lifecycle; ("", []) when it can't be read."""
     import greenlight  # noqa: PLC0415
-    step = (row.get("next") or {}).get("step") or ""
+    step = (decisions.clean_row(row).get("next") or {}).get("step") or ""
     with contextlib.suppress(Exception):
         keys = [s["key"] for s in greenlight.lifecycle_doc(row["project"])["stages"]]
         if step in keys:
@@ -220,9 +220,11 @@ def _plain(row, f, raw, acts):
 
 
 def _text(row, f, q):
-    mr = row.get("mr") or {}
+    row = decisions.clean_row(row)
+    mr, name = row.get("mr") or {}, row.get("name") or ""
     about = q.get("about") or _line(f.get("goal"), 300)
-    parts = [f"{row['name']}: {q['question']}" if not q["question"].startswith(row["name"]) else q["question"],
+    head = f"{name}: {q['question']}" if name and not q["question"].startswith(name) else q["question"]
+    parts = [head,
              "\n".join(x for x in (f"Goal: {about}" if about else "", f"Stage: {f['stage']}" if f.get("stage") else "") if x),
              q.get("now") or "", f"Why you: {q['why_you']}" if q.get("why_you") else "",
              "Tried:\n" + "\n".join(f"- {x}" for x in q["tried"]) if q.get("tried") else "", f"Checks: {q['checked']}" if q.get("checked") else "",
@@ -349,6 +351,7 @@ def _alt_agent(row, card):
     import autonomy  # noqa: PLC0415
     import dash  # noqa: PLC0415
     import harness  # noqa: PLC0415
+    row = decisions.clean_row(row)
     prev, dispatches, step = None, card.get("dispatches") or [], (row.get("next") or {}).get("step")
     for d in dispatches:  # the newest run the loop counter counts: this step's, not a quota death, not one that moved on
         if autonomy.eligible_dispatch(d, step, row, dispatches) and d.get("agent"):
@@ -412,15 +415,16 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     import ws_state  # noqa: PLC0415
     loop = dict(loop or {})
     if row is None:
-        ids, rows = {*ws, loop.get("worktree_id"), loop.get("ws")} - {None, ""}, decisions.rows()
+        ids = {x for x in (*ws, loop.get("worktree_id"), loop.get("ws")) if isinstance(x, str) and x}
+        rows = decisions.rows()
         named = [r for r in rows if r.get("name") in ids]  # a display name only when no id matched and it names one workspace
         row = next((r for r in rows if r.get("id") in ids), None) or (named[0] if len(named) == 1 else None)
-    if row is None:
-        row = {"id": loop.get("worktree_id") or "", "name": loop.get("ws") or "workspace",
-               "next": {"step": loop.get("step") or ""}, "mr": {}}
+    row = (decisions.clean_row(row) if row is not None
+           else {"id": loop.get("worktree_id") or "", "name": loop.get("ws") or "workspace",
+                 "next": {"step": loop.get("step") or ""}, "mr": {}})
     if card is None:
         ck = row.get("card") or loop.get("card") or row.get("name")
-        loaded = ws_state.load(ck) if ck and ws_state.path(ck).exists() else {}
+        loaded = ws_state.load(ck) if isinstance(ck, str) and ck and ws_state.path(ck).exists() else {}
         wid = row.get("id") or loop.get("worktree_id")
         card = {} if wid and loaded.get("id") and loaded["id"] != wid else loaded
     step = loop.get("step") or (row.get("next") or {}).get("step") or ""
@@ -703,11 +707,13 @@ def _plain_deadline_mode(choice_text, kind, row=None, act=None):
     low = autonomy.norm(choice_text or "")
     if kind == "agent-stuck" and low in ("dispatch again", "continue"):
         return "agent_stuck"
+    row = decisions.clean_row(row) if row is not None else None
     if row and not row.get("_stale_forge"):
-        step = (row.get("next") or {}).get("step")
+        nxt = row.get("next") or {}
+        step = nxt.get("step")
         if step == "ready" and low == "mark ready" and row.get("path"):
             return "ready"
-        if step == "milestone" and low == "use latest release" and (row.get("next") or {}).get("cmd"):
+        if step == "milestone" and low == "use latest release" and nxt.get("cmd"):
             return "milestone"
     return None
 

@@ -226,7 +226,8 @@ def test_swift_source(spec):
                    "static let body = DSType(size: 13, line: 16, weight: 400",
                    "static let s12: CGFloat = 12", "static let fast: Double = 0.15",
                    "static let out: (Double, Double, Double, Double) = (0.23, 1.0, 0.32, 1.0)",
-                   "static let hitTargetMin: CGFloat = 24"):
+                   "static let hitTargetMin: CGFloat = 24",
+                   "#if canImport(AppKit)", "func ns(dark isDark: Bool) -> NSColor", "func ui(dark isDark: Bool) -> UIColor"):
         assert needle in src, needle
     assert tokens.camel("status.your_move.on_solid") == "statusYourMoveOnSolid"
 

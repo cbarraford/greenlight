@@ -1,5 +1,6 @@
 """Tests for scripts/harness.py argv builders, routing, and chat.Norm mappers across all harnesses."""
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -668,6 +669,83 @@ def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypa
     assert harness.is_capped("agy", now=now) is None
     assert harness.uncapped_first(["agy", "codex"], now=now) == ["agy", "codex"]
     assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) == "usage_cap"
+
+
+def _run_default_agents_probe(tmp_path: Path, have: set[str], config: dict | None = None) -> dict:
+    """Run a fresh Python process with isolated HOME/GREENLIGHT_HOME/PATH and real stub executables."""
+    gl_dir = tmp_path / "gl"
+    fake_home = tmp_path / "home"
+    fake_bin = tmp_path / "bin"
+    gl_dir.mkdir(parents=True, exist_ok=True)
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    for name in have:
+        exe = fake_bin / name
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+    # Mask only binaries installed in system-wide bins.DIRS (e.g. /opt/homebrew/bin) so PATH stays real.
+    sys_dirs = tuple(d for d in harness.bins.DIRS if not d.startswith("~"))
+    masked = {
+        a: str(tmp_path / "absent" / a)
+        for a in harness.H
+        if a not in have and any(os.path.isfile(os.path.join(d, a)) for d in sys_dirs)
+    }
+    cfg_data = dict(config) if config is not None else None
+    if masked:
+        cfg_data = dict(cfg_data or {})
+        cfg_data["bins"] = {**masked, **(cfg_data.get("bins") if isinstance(cfg_data.get("bins"), dict) else {})}
+    if cfg_data is not None:
+        (gl_dir / "config.json").write_text(json.dumps(cfg_data))
+    code = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'scripts')!r})\n"
+        "import ade_common, greenlight, placement\n"
+        "placement.on_origin = lambda _p, _b: True\n"
+        "agent = ade_common.default_agent()\n"
+        "wts = [\n"
+        "    {'worktreeId': 'r::fix', 'displayName': 'fix', 'path': '/w/fix', 'repo': 'w', 'repoId': 'r1',\n"
+        "     'branch': 'refs/heads/fix', 'comment': 'Merge fix', 'hostId': 'ssh:t1', 'agents': [{'state': 'working'}]},\n"
+        "    {'worktreeId': 'r::m', 'displayName': 'w', 'path': '/src/w', 'repo': 'w', 'repoId': 'r-here',\n"
+        "     'branch': 'refs/heads/main', 'isMainWorktree': True},\n"
+        "]\n"
+        "pl = placement.plan(wts, {'local': 'devbox', 'ssh:t1': 'laptop'}, 'fix', 'devbox', sts={})\n"
+        "cmd = pl['cmd']\n"
+        "pl_agent = cmd[cmd.index('--agent') + 1]\n"
+        "print(json.dumps({'agent': agent, 'agents': greenlight.CONFIG['agents'], 'placement_agent': pl_agent}))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k not in ("GREENLIGHT_HOME", "HOME", "PATH")}
+    env.update({"GREENLIGHT_HOME": str(gl_dir), "HOME": str(fake_home), "PATH": str(fake_bin)})
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
+    return json.loads(proc.stdout)
+
+
+@pytest.mark.parametrize(("have", "config", "want_agent", "want_agents"), [
+    ({"codex"}, None, "codex", ["codex", "claude", "agy"]),
+    ({"claude", "agy"}, None, "claude", ["claude", "codex", "agy"]),
+    (set(), None, "claude", ["claude", "codex", "agy"]),
+    ({"gemini"}, None, "gemini", ["gemini", "claude", "codex", "agy"]),
+    ({"opencode", "pi"}, None, "opencode", ["opencode", "pi", "claude", "codex", "agy"]),
+    ({"codex"}, {"agents": ["claude", "codex", "agy"]}, "claude", ["claude", "codex", "agy"]),  # explicit default list stays
+    ({"codex"}, {"agents": ["claude", "codex"]}, "claude", ["claude", "codex"]),  # explicit custom list stays
+    ({"codex"}, {"agents": "codex"}, "codex", ["codex", "claude", "agy"]),  # mistyped agents counts as unset
+    ({"codex"}, {"agents": []}, "codex", ["codex", "claude", "agy"]),  # empty list counts as unset and picks installed
+    ({"codex"}, {"agents": ["", "  ", None, 42]}, "codex", ["codex", "claude", "agy"]),  # unusable list counts as unset
+    ({"codex"}, {"agents": [None, 42, "  ", " codex "]}, "codex", [None, 42, "  ", " codex "]),  # skips blank/non-string entries
+    ({"codex"}, {"harnesses": {"claude": True}}, "codex", ["codex", "claude", "agy"]),  # malformed harness entry never breaks import
+])
+def test_default_agents_start_with_an_installed_one(tmp_path, have, config, want_agent, want_agents):
+    res = _run_default_agents_probe(tmp_path, have, config)
+    assert res == {"agent": want_agent, "agents": want_agents, "placement_agent": want_agent}
+
+
+def test_example_config_starts_with_installed_agent(tmp_path):
+    from _gl import config_store
+
+    example_path = Path(__file__).resolve().parents[1] / "examples" / "config.example.json"
+    example = json.loads(example_path.read_text())
+    assert config_store.validate_config(example) == []
+    res = _run_default_agents_probe(tmp_path, {"codex"}, example)
+    assert res == {"agent": "codex", "agents": ["codex", "claude", "agy"], "placement_agent": "codex"}
 
 
 def test_ask_never_reads_model_prose_or_events_as_provider_errors(harness_env, gl_home, monkeypatch):

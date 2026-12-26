@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -538,6 +539,23 @@ def test_doctor_names_a_gh_or_glab_too_old_for_greenlight(diag_env, monkeypatch)
     assert versions("gh version 2.45.0", "glab 1.36.0", signed_in=1)[0] == [], "signing in comes first"
 
 
+def test_doctor_names_a_worktrunk_too_old_for_greenlight(diag_env, monkeypatch):
+    wt = diag_env / "wt"
+    monkeypatch.setenv("WORKTRUNK_BIN", str(wt))
+    monkeypatch.setattr(diag, "_doctor_agents", lambda add, agents, quick=False: add("agent_cli", True, n=1))
+
+    def version(said):
+        wt.write_text(f"#!/bin/sh\necho '{said}' >&2\n")  # Worktrunk 0.35 and earlier print it on stderr
+        wt.chmod(0o755)
+        d = diag.with_fixes(diag.doctor())
+        return [c for c in d["checks"] if c["check"] == "worktrunk_version"], d.get("fixes", {})
+    monkeypatch.setattr(diag, "bins", mock.Mock(find=lambda name, **kw: str(wt) if name == "wt" else None))  # no gh or glab to ask
+    old, fixes = version("wt v0.34.2")
+    assert old == [{"check": "worktrunk_version", "ok": False, "state": "old", "version": "0.34"}] and "0.35" in fixes["worktrunk_version"]
+    assert not [c for c in diag.doctor(quick=True)["checks"] if c["check"] == "worktrunk_version"], "quick runs no program"
+    assert version("wt v0.35.0")[0] == []
+
+
 def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
     # usage: chat turns and automation runs roll up per harness.model; orchestrator and skipped runs aren't agent runs
     for o, c in ((1200, 5.123), (800, 3.0)):
@@ -1047,6 +1065,19 @@ def test_doctor_driver_flags_no_driver_overdue_microticks_and_stray_uitest_apps(
     assert not {"tick_driver", "stray_uitest_apps"} & {c["check"] for c in out}  # no process list: no verdict
 
 
+def test_tick_driver_is_not_ok_while_the_timer_is_stale(diag_env, monkeypatch):
+    """An automation switched on is no driver when nothing has ticked: doctor said ok for 9 h beside a stale auto_timer."""
+    monkeypatch.setattr(diag.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "  1 01:00 /bin/zsh\n", ""))
+    (diag_env / "automations.json").write_text(json.dumps({"t": {"schedule": "* * * * *", "enabled": True}}))
+    (diag_env / "auto").mkdir(exist_ok=True)
+    beat = diag_env / "auto/last_tick"
+    for age, ok in ((7200, False), (30, True)):
+        beat.touch()
+        os.utime(beat, (time.time() - age,) * 2)
+        d = {c["check"]: c for c in diag.doctor(quick=True)["checks"]}
+        assert d["auto_timer"]["ok"] is ok and d["tick_driver"]["ok"] is ok, d
+
+
 def test_doctor_flags_a_tmux_server_near_its_open_file_limit(diag_env, monkeypatch):
     """Out of descriptors, the tmux server drops every new client: scans and the dashboard fail with \x27server exited
     unexpectedly\x27 while the server looks alive (2026-12-07). Doctor names it before that."""
@@ -1468,3 +1499,86 @@ def test_bundle_into_a_folder_and_with_a_broken_leak_file(diag_env, capsys, monk
     with pytest.raises(SystemExit):
         diag.main(["report", "--title", "x"])
     assert "leak.re" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_doctor_names_an_automations_file_nothing_can_read(diag_env):
+    for bad in ("{", "[]"):
+        (diag_env / "automations.json").write_text(bad)
+        d = diag.with_fixes(diag.doctor(quick=True))
+        assert {"check": "automations_json", "ok": False, "state": "invalid"} in d["checks"] and "automations.json" in d["fixes"]["automations_json"]
+    (diag_env / "automations.json").unlink()
+    assert not [c for c in diag.doctor(quick=True)["checks"] if c["check"] == "automations_json"]
+    # oversized pid files and live-tick phase files never crash doctor or count as stale_pids
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    (diag_env / "auto").mkdir(exist_ok=True)
+    (diag_env / "auto" / "huge.pid").write_text(str(10**30))
+    (diag_env / f"orchestrator-phase-{os.getpid()}.pid").write_text(json.dumps({"phase": dead.pid}))
+    assert diag.dead_pid_files() == []
+    assert {"check": "stale_pids", "ok": True, "n": 0} in diag.doctor(quick=True)["checks"]
+    # self_update needs the timer even with no enabled automations
+    (diag_env / "config.json").write_text(json.dumps({"self_update": {"source": "/src"}}))
+    assert {"check": "auto_timer", "ok": False, "state": "missing"} in diag.doctor(quick=True)["checks"]
+
+
+def test_doctor_survives_an_automations_file_it_may_not_open(diag_env, monkeypatch):
+    real = Path.read_text
+
+    def read_text(self, *a, **k):
+        if self.name == "automations.json":
+            raise PermissionError(13, "Permission denied")
+        return real(self, *a, **k)
+
+    def stat(self, *a, _real=Path.stat, **k):
+        if self.name == "automations.json":
+            raise PermissionError(13, "Permission denied")
+        return _real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "stat", stat)
+    assert {"check": "automations_json", "ok": False, "state": "invalid"} in diag.doctor(quick=True)["checks"]
+
+
+def test_doctor_checks_the_timer_when_only_self_update_needs_it(diag_env):
+    def timer():
+        return next((c for c in diag.doctor(quick=True)["checks"] if c["check"] == "auto_timer"), None)
+
+    assert timer() is None  # nothing on a schedule
+    for off in ({"source": " "}, {"source": 5}, {}, "x"):
+        (diag_env / "config.json").write_text(json.dumps({"self_update": off}))
+        assert timer() is None, off
+    (diag_env / "config.json").write_text(json.dumps({"self_update": {"source": "/x"}}))
+    assert timer() == {"check": "auto_timer", "ok": False, "state": "missing"}
+    (diag_env / "auto").mkdir(exist_ok=True)
+    (diag_env / "auto" / "last_tick").touch()
+    assert timer()["ok"] is True
+
+
+def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
+    checks = [
+        {"check": "tick_driver", "ok": False, "state": "none"},
+        {"check": "microticks_overdue", "ok": False, "n": 2},
+        {"check": "stray_uitest_apps", "ok": False, "n": 1},
+    ]
+    fixes = diag.with_fixes({"ok": False, "checks": checks})["fixes"]
+    assert "microtick.py watch" in fixes["tick_driver"] and "auto.py install" in fixes["tick_driver"]
+    assert "microtick.py drain" in fixes["microticks_overdue"]
+    assert "test copies" in fixes["stray_uitest_apps"]
+    for state, needle in (
+        ("dirty", "stash"),
+        ("diverged", "save any local commits"),
+        ("branch", "origin/<your branch>"),
+        ("no_remote", "origin/<branch>"),
+        ("deploy_failed", "update.py deploy"),
+        ("other_checkout", "self_update.source"),
+        ("git", "self_update.ref"),
+        ("versions", "managed by the app"),
+        ("link", "symlinked"),
+        ("none", "reinstall"),
+    ):
+        fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": state}]})["fixes"]["self_update"]
+        assert needle in fix, (state, fix)
+    diverged_fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "diverged"}]})["fixes"]["self_update"]
+    assert "fetch" in diverged_fix and "fast-forward" in diverged_fix and "push" not in diverged_fix.lower()
+    branch_fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "branch"}]})["fixes"]["self_update"]
+    assert branch_fix.index("save any commits") < branch_fix.index("switch back")  # switching away from a detached HEAD strands them

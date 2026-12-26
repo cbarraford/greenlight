@@ -375,6 +375,7 @@ def _board_mr_check(
 
 def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     """``dash.py board --all --json``: this host's unfinished workspaces as rows, and the peers it can ask in turn."""
+    import diag  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import parking  # noqa: PLC0415
@@ -440,7 +441,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
         incomplete = True
     return {
         "host": greenlight.here(), "peers": peers.peers(), "peer_hosts": peers.peer_hosts(), "rows": out, "done": done,
-        "full_send_incomplete": incomplete,
+        "full_send_incomplete": incomplete, "tick_age": diag.tick_age(),
     }
 
 
@@ -916,6 +917,7 @@ def _dashboard_puck(
         "changed": r.get("changed"),
         "agent": r["agent"],
         "mr": _puck_mr(r, frame, include_thumbs=include_thumbs),
+        **({"forge": r["forge"]} if r.get("forge") else {}),
         "branch": (w.get("branch") or (r.get("rebase") or {}).get("branch") or "").removeprefix("refs/heads/"),
         "host": placement.host_of(w, hosts.machines),
         "away": hosts.misplaced(r, w),

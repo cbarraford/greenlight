@@ -127,6 +127,7 @@ def __getattr__(name: str):
         return _paths.state_path("log.jsonl")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
+GITHUB_LIMITED = re.compile(r"its hourly limit resets at ([^,]+),")  # greenlight.py's own words (_class_fix): GitHub refused, and until when
 _gate_deadline = None  # this tick's: set by the first local_gate_failure
 
 
@@ -523,8 +524,8 @@ def _review_round(r, mr):
             f"pushed, and that base, never one taken again now: `{cmd} <base>`.")
 
 
-def _repeat_conflict_prompt(r, text):
-    return _orch_briefs.repeat_conflict_prompt(
+def _conflict_prompt(r, text):
+    return _orch_briefs.conflict_prompt(
         text,
         generation=r.get("_fs_generation") or fullsend.generation(r),
         target=r["mr"]["target_branch"],
@@ -551,8 +552,8 @@ def _fix_prompt(r, m):
     for old, new in NO_PUSH_LINES if g else ():
         text = text.replace(old, new)
     if member and not r.get("next", {}).get("cascade"):
-        if m["kind"] == "conflicts" and r.get("card") and fullsend.conflict_history(r, ws_state.load(r["card"]))["attempts"]:
-            return _pin_push(r, _repeat_conflict_prompt(r, text))
+        if m["kind"] == "conflicts":
+            return _pin_push(r, _conflict_prompt(r, text))
         text = _orch_briefs.apply_fullsend_push_note(text, fullsend_script=greenlight.HERE / "fullsend.py")
     return _pin_push(r, text) if member else text
 
@@ -664,6 +665,16 @@ def as_tryout_builder_fix(r, bundle):
     return _orch_planner.as_tryout_builder_fix(r, bundle)
 
 
+def _gate_outlasts(path, base, gates, budget):
+    """True when a gate needs longer than `budget` and has no cached pass: cutting it off wastes the tick and strands its simulator."""
+    import tryout  # noqa: PLC0415
+    slow = [g for g in gates if tryout.GATE_SECS.get(g, 0) > budget]
+    if not slow:
+        return False
+    tree, base_sha = tryout._tree_and_base(Path(path), base)
+    return any(tryout.gate_cache_lookup(tree, base_sha, g) is None for g in slow)
+
+
 def prebake_tryout(r):
     """Run/reuse deterministic `tryout.py` evidence before launching a fresh LLM verifier (respecting tick budget)."""
     global _gate_deadline
@@ -689,8 +700,11 @@ def prebake_tryout(r):
         plan = tryout.make_plan(path, base=base)
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None
+        if _gate_outlasts(path, base, plan.get("required_gates") or [], budget):
+            return None
         pure_docs = bool(plan.get("pure_docs")) and plan.get("tier") == "docs" and not (plan.get("scenarios") or ())
-        want_shots = bool(plan.get("ux_required")) and bool(tryout.configured_hosts(tryout.load_config(path))) and not pure_docs
+        shows_mac_app = bool({"web", "swift", "macos"} & set(plan.get("tiers") or ()))  # the shots are of the Mac app, never the iPhone's
+        want_shots = shows_mac_app and bool(tryout.configured_hosts(tryout.load_config(path)))
         bundle = tryout.run_tryout(
             cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
             fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
@@ -1769,8 +1783,7 @@ def _retry_limit(r, s, cached, answered, attempts, repeated=None):
             return None
     why = f"{attempts} attempts at {s} left the same failure. Automatic retries are paused until new evidence arrives"
     if repeated:
-        tried = "a managed rebase" if repeated["attempts"] == 1 else "a rebase and policy-checked integration"
-        why = (f"Conflict recovery tried {tried} without publishing. The PR and target are unchanged. "
+        why = ("Conflict recovery tried a policy-checked integration without publishing. The PR and target are unchanged. "
                "Inspect the unresolved edits or authorize one retry with new instructions")
     return {"choice": FORK[-1], "provider": "rule", "why": why, "human_only": True, "ts": int(time.time()), **ci_mark(r),
             **({"conflict_target": repeated["onto"]} if repeated else {})}
@@ -2270,6 +2283,7 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
                                 "assignment": assignment, "pending": True, "role": role or dispatch_role(r),
                                 **({"handoff_pane": hpane} if hpane else {}),
+                                **({"one_turn": True} if s.startswith("publish@") else {}),  # fixes and pushes (publish_brief)
                                 **({"generation": generation} if generation else {}), **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
@@ -2801,9 +2815,7 @@ def _open_question_matches(r, question_text, generated_file, decisions):
             cur.get("target_branch") == (r.get("mr") or {}).get("target_branch")):
         return False
     # ping() puts the repo after a name two repos share (greenlight.with_repo); this row's own wording has none
-    asked, project = decisions_raw(cur) or "", r.get("project") or ""
-    for repo in (project, project.rpartition("/")[2]):
-        asked = asked.replace(f"{r['name']} ({repo})", r["name"], 1)
+    asked = greenlight.without_repo(decisions_raw(cur) or "", r["name"], r.get("project") or "")
     if cur.get("step") != r["next"]["step"]:
         # CI going green under an agent that waits on you moves the step, not its question. A deadline default is for the step
         # it was offered at (asks._deadline_stale), so that one is asked afresh.
@@ -3396,11 +3408,12 @@ def _blocked_push(r, card, status, head, block, tried, ask):
         if latest and not latest.get("judged") and time.time() - latest.get("ts", 0) < 120:
             return {"do": "skip", "state": "audit", "why": f"{why} · Recent local repair still settling"}
         sent = [d["sig"] for d in repairs]
-        if token not in sent and len(sent) < MAX_AUTO_ATTEMPTS:
+        # no repair once the pushes are used up: what it commits couldn't go out
+        if token not in sent and len(sent) < MAX_AUTO_ATTEMPTS and tried < MAX_AUTO_ATTEMPTS:
             if not ask and may_push(r) and not held(r) and not open_question(r):
                 return {"do": "dispatch", "sig": token, "repair_push": head, "objection": contracts}
             return {"do": "skip", "state": "audit", "why": f"{why} · Awaiting a local repair"}
-        why += " · Inspect the failed local repair"
+        why += " · Inspect the failed local repair" if sent else " · Inspect the refused push"
     return {"do": "skip", "state": "audit", "why": why,
             "local_hold": fullsend.hold_key(r, head, status) + f":audit:{block['stamp'][:16]}",
             "hold": {"status": status, "head": head, "audit": contracts, "unavailable": block["error"], "human": True}}
@@ -3434,9 +3447,12 @@ def _recover_local(r, card, ask=False):
         return {"do": "skip", "why": "recent push still settling"}
     if fullsend.left_local(r, head, status):
         return {"do": "skip", "why": "you left this local work", "left": status}
-    # A moved target earns a fresh audit, within the attempt limit. A worker out of quota before it worked is refunded
+    # A moved target earns a fresh audit, within the attempt limit. The limit is per PR head, whatever commits the workers
+    # added since: per commit, each round's fix would start the count again. Older workers were told to stop after a fix
+    # (no `one_turn`), so theirs count for their own commit only. A worker out of quota before it worked is refunded
     # (once judged, only the quota mark failed_dispatches left on it says so).
-    spent = [d for d in card["dispatches"] if str(d.get("sig") or "").startswith(situation + ":")
+    spent = [d for d in card["dispatches"]
+             if (str(d.get("sig") or "").startswith(situation + ":") or (d.get("one_turn") and d["sig"].split(":")[1] == mr["sha"]))
              and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, r, card["dispatches"])))]
     here = any(d.get("sig") == token for d in spent)
     tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
@@ -3599,7 +3615,7 @@ def _ask_local_hold(r, a):
             return
     if objection := a["hold"].get("audit"):
         action = ("The audit still could not get a verdict after retrying. Restore provider access and rerun the push audit."
-                  if a["hold"].get("unavailable") else "A repair left the same commit. Inspect the findings, commit a correction within the goal and rerun the push audit.")
+                  if a["hold"].get("unavailable") else "Full send has no automatic tries left for it. Inspect the findings, commit a correction within the goal and rerun the push audit.")
         text = (f"{r['name']}: {objection} blocked publication of {a['hold']['head'][:12]}. {action} "
                 "The existing PR and local work are intact. Keep this commit local?\nOptions: I'll fix it locally | Leave it")
     else:
@@ -4190,6 +4206,11 @@ def _scan_tick(out, workspace, generation):
         code, text = script("greenlight.py", *scan_args(workspace))
     out["phases"]["scan"] = {"ok": code == 0, "out": text[-300:]}
     if code:
+        if limit := GITHUB_LIMITED.search(text):
+            # nothing here can work before the reset: a wait, not a failure (a failed run asks the user to look into it)
+            out["skipped"] = f"GitHub's hourly limit is used up until {limit[1]}: nothing dispatched"
+            out["limited"] = True
+            return [], []
         out["error"] = "scan failed: nothing dispatched"
         return [], []
     if intake_on:  # before cleanup can delete a merged workspace: its ticket hears about the merge first
@@ -4360,7 +4381,8 @@ def tick(workspace=None, generation=None):
             or (any(r["next"]["owner"] == "done" or (r.get("mr") or {}).get("state") == "merged" for r in rows)
                 and not cleanup_ran_lately())):
         fresh_paths = [os.path.normpath(r["path"]) for r in rows if r.get("_merged_now") and r.get("path")]
-        with _temp_env(GREENLIGHT_CLEANUP_FRESH_PATHS=json.dumps(fresh_paths) if fresh_paths else None):
+        with _temp_env(GREENLIGHT_CLEANUP_FRESH_PATHS=json.dumps(fresh_paths) if fresh_paths else None,
+                       GREENLIGHT_CLEANUP_TICK="1"):
             code, text = script("cleanup.py", "apply")
         out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
     if merged_now:
@@ -4396,6 +4418,10 @@ def tick_and_auth(workspace=None, generation=None):
     except Exception as e:  # noqa: BLE001 - an outage ping that can't be sent never stops the tick
         out["phases"]["auth_end"] = {"ok": False, "error": str(e)[:200]}
     diag.event("phase", phase="auth_end", ok=out["phases"]["auth_end"]["ok"])
+    if not workspace:
+        import peers  # noqa: PLC0415
+        with contextlib.suppress(Exception):  # also after a scan that failed, or with no PR open: another host's timer may be dead
+            peers.boards()
     return out
 
 
@@ -4458,7 +4484,8 @@ def main():
         print(json.dumps(out, indent=1) if "--json" in sys.argv else "", end="")
         if "--json" not in sys.argv:
             show(out)
-        sys.exit(1 if out.get("error") else 0)
+        # a micro-tick that never got to look asks to be kept; the scheduled one comes round again by itself
+        sys.exit(LOCK_BUSY if workspace and out.get("limited") else 1 if out.get("error") else 0)
     else:
         sys.exit(__doc__)
 

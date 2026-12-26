@@ -12,15 +12,20 @@ SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 DARWIN := $(filter Darwin,$(shell uname -s))
 
-.PHONY: help perf perf-gate fuzz-smoke profile test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck typecheck-py build restart deploy report sync dev-status
+.PHONY: help perf perf-gate fuzz-smoke profile test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui test-ios bughunt typecheck typecheck-py build restart deploy report sync dev-status
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
 
-# Off a Mac, typecheck runs Python mypy locally and also delegates Swift typecheck to tryout.host when configured.
+# Off a Mac, typecheck runs Python mypy locally and also delegates Swift typecheck to tryout.host when configured. That's one
+# shared Mac, so a branch that changes nothing the Swift typecheck reads skips it. With no merge base to tell by, it runs.
+SWIFT_INPUTS = app/Sources app/Tests app/sdk.sh Makefile
 ifeq ($(DARWIN),)
 typecheck: typecheck-py
-	@if $(PY) -c 'import json, os, pathlib, sys; h=pathlib.Path(os.environ.get("GREENLIGHT_HOME") or pathlib.Path.home()/".greenlight")/"config.json"; c=json.loads(h.read_text()) if h.exists() else {}; t=c.get("tryout") or {}; sys.exit(0 if isinstance(t, dict) and t.get("host") else 1)' 2>/dev/null; then \
+	@if base=$$(git merge-base HEAD origin/main 2>/dev/null) && git diff --quiet "$$base" -- $(SWIFT_INPUTS) 2>/dev/null \
+		&& new=$$(git ls-files --others --exclude-standard -- $(SWIFT_INPUTS)) && [ -z "$$new" ]; then \
+		echo "note: skipping Swift typecheck: no Swift changes since main"; \
+	elif $(PY) -c 'import json, os, pathlib, sys; h=pathlib.Path(os.environ.get("GREENLIGHT_HOME") or pathlib.Path.home()/".greenlight")/"config.json"; c=json.loads(h.read_text()) if h.exists() else {}; t=c.get("tryout") or {}; sys.exit(0 if isinstance(t, dict) and t.get("host") else 1)' 2>/dev/null; then \
 		$(PY) scripts/tryout.py run --require --gates typecheck; \
 	else \
 		echo "note: skipping Swift typecheck on non-macOS host (configure tryout.host to run it remotely)"; \
@@ -128,6 +133,9 @@ test-ui: ## parallel background macOS --uitest end-to-end suite
 	$(PY) tests/test_uitest_l1.py
 	$(PY) tests/test_uitest_palette.py
 	$(PY) tests/test_uitest_relaunch.py
+
+test-ios: ## the iPhone app's unit and UI tests in a simulator, against a real phone server (needs Xcode and XcodeGen)
+	$(PY) tests/ios_fixture.py
 
 bughunt: ## dry-run nightly bug hunter locally (fast Track A fuzz + ranking)
 	$(PY) scripts/bughunt.py run --dry-run --skip-baseline --skip-llm --soak-secs 15 --fuzz-steps 25

@@ -1200,9 +1200,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
         for h in targetHosts {
             var out = ""
-            let cmd = query.isEmpty
-                ? "\(pyCmd(on: h))/transcript_search.py recent --limit 25 --budget 0.4 --sync-ttl 5"
-                : "\(pyCmd(on: h))/transcript_search.py search --stdin --limit 25 --budget 0.4 --sync-ttl 5"
+            let cmd = PaletteBuilder.transcriptCommand(query: query, scoped: paletteSelectedProjects != nil, on: h)
             let proc = ssh(cmd, on: h, stdin: query, onLine: { out += $0 }, onExit: { [weak self] _ in
                 guard let self, gen == self.transcriptSearchGen else { return }
                 if let data = out.data(using: .utf8),

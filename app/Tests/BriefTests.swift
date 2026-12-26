@@ -29,6 +29,21 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
           && Core.roundBriefKind(slotLabel: "08:30", roundTimes: ["08:30", "17:00"], away: equalAway) == "morning"
           && Core.roundBriefKind(slotLabel: "17:00", roundTimes: ["08:30", "17:00"], away: equalAway) == "handoff")
 
+    // Greenlight on a server, this Mac beside it: both hosts' work is in the one brief
+    func half(_ who: String, empty: Bool = false) -> BriefPayload {
+        BriefPayload(kind: "morning", headline: "\(who) head", markdown: "**Morning brief**\n\n### Overnight\n- \(who)", spoken: "\(who) said.", empty: empty)
+    }
+    let both = Core.mergeBriefs(server: half("srv"), mac: half("mac"))
+    let macOnly = Core.mergeBriefs(server: half("srv", empty: true), mac: half("mac"))
+    check("brief: this Mac's own workspaces join the server's brief, and a quiet or failed Mac leaves it as it was",
+          both?.headline == "srv head; on this Mac: mac head"
+          && both?.markdown == "**Morning brief**\n\n### Overnight\n- srv\n\n## On this Mac\n\n### Overnight\n- mac"
+          && both?.spoken == "srv said. On this Mac: mac said." && both?.empty == false
+          && macOnly?.headline == "mac head" && macOnly?.empty == false
+          && Core.mergeBriefs(server: half("srv"), mac: half("mac", empty: true)) == half("srv")
+          && Core.mergeBriefs(server: half("srv"), mac: nil) == half("srv")
+          && Core.mergeBriefs(server: nil, mac: half("mac")) == nil)
+
     // 2. checkBrief fires morning brief even in empty state (n=0, settled=0), posts in chat + 1 notification, zero budget spent
     let c = Core(session: 0)
     defer { try? FileManager.default.removeItem(at: c.questionsURL); try? FileManager.default.removeItem(at: c.transcriptFile) }

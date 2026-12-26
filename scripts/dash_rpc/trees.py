@@ -588,6 +588,8 @@ def _apply_sidebar_scan(
         item["moves"] = mv
         if any("auto" in m for m in mv):
             item["pushed"] = _git_upstream_sha(w["path"])
+    if r.get("forge"):
+        item["forge"] = r["forge"]  # GitHub's PR or GitLab's MR, before there is one
     if mr := r.get("mr"):
         if mr.get("state") in ("merged", "closed"):
             item.pop("parked", None)
@@ -1360,14 +1362,18 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
         if not base:
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
         label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix("origin/") or ref
+    elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
+        base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)
+    if num.returncode and git("rev-parse", "--is-bare-repository").stdout.strip() == "true":
+        return {"error": "this is a bare clone, with no files of its own: open one of its worktrees"}
     if num.returncode:
         return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
     with ThreadPoolExecutor(max_workers=4) as pool:
         f_patch = pool.submit(lambda: git("diff", "--src-prefix=a/", "--dst-prefix=b/", "--no-color", "--no-ext-diff", base).stdout)
         f_ns = pool.submit(lambda: git("diff", "--name-status", base).stdout)
         f_ls = pool.submit(lambda: git("ls-files", "-z", "--others", "--exclude-standard").stdout)
-        f_head = pool.submit(lambda: git("rev-parse", "HEAD").stdout.strip()[:40])
+        f_head = pool.submit(lambda: git("rev-parse", "--verify", "-q", "HEAD").stdout.strip()[:40])
         patch_parts = [f_patch.result()]
         ns_out, ls_out, head = f_ns.result(), f_ls.result(), f_head.result()
     patch_len = len(patch_parts[0])

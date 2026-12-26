@@ -89,6 +89,7 @@ for err, sends in (("GraphQL: API rate limit already exceeded for user ID 1.", 1
                    ("You have exceeded a secondary rate limit. Please wait a few minutes", greenlight.RATE_LIMIT_TRIES)):
     greenlight._backoff["spent"] = 0.0
     with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err=err)) as ran, \
+            mock.patch.object(greenlight.forge_limit, "_refused_reset", return_value=None), \
             mock.patch.object(greenlight.time, "sleep") as slept:
         try:
             greenlight.run(["gh", "pr", "list"], tries=3)
@@ -98,6 +99,29 @@ for err, sends in (("GraphQL: API rate limit already exceeded for user ID 1.", 1
     assert ran.call_count == sends and slept.called == (sends > 1), (err, ran.call_count)
     assert info["class"] == "rate_limit" and "an hour" in info["fix"], info
 greenlight._backoff["spent"] = 0.0
+
+# who am I: gitlab.com answers 429 to a glab nobody signed in, so it isn't waited out; gh's name stands in for ME_RETRY, then
+# glab is asked again and its name is kept for good
+_glab_429, _now = proc(1, err="glab: HTTP 429"), greenlight.time.time()
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[
+        _glab_429, proc(0, out='{"login": "octo"}'), _glab_429, proc(1, err="offline"),
+        proc(0, out='{"username": "octo-gl"}')]) as ran, \
+        mock.patch.object(greenlight.time, "sleep") as slept, mock.patch.object(greenlight.time, "time", return_value=_now) as clock:
+    assert greenlight.whoami() == "octo" and ran.call_count == 2 and not slept.called
+    clock.return_value = _now + greenlight.ME_RETRY - 1
+    assert greenlight.whoami() == "octo" and ran.call_count == 2, "asked once, not in every process"
+    clock.return_value = _now + greenlight.ME_RETRY + 1
+    assert greenlight.whoami() == "octo" and ran.call_count == 4, "neither answers: the name we had, not none"
+    assert greenlight.whoami() == "octo-gl" and ran.call_count == 5
+    clock.return_value = _now + 10 * greenlight.ME_RETRY
+    assert greenlight.whoami() == "octo-gl" and ran.call_count == 5
+(STATE / "me.json").unlink()
+# a me.json of the wrong shape is asked again, never a crash
+for _kept in ('["octo"]', '{"me": "octo", "until": null}'):
+    (STATE / "me.json").write_text(_kept)
+    with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out='{"username": "octo-gl"}')) as ran:
+        assert greenlight.whoami() == "octo-gl" and ran.call_count == 1, _kept
+(STATE / "me.json").unlink()
 
 # not a forge, not retried on a 429 unless the caller asked for tries; a 5xx with tries=1 isn't retried either
 with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="429")) as ran, mock.patch.object(greenlight.time, "sleep"), \
@@ -278,8 +302,8 @@ def empty_scan(repos):
 
 
 assert "repos add" in empty_scan([]) and "wt switch --create" in empty_scan(["/r"])
-_no = RuntimeError("gh pr list -R acme/x: To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable")
-_no._gl_tool, _no._gl_class = "gh", "auth"
+_no_err = "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable"
+_no = greenlight._cmd_error(f"gh pr list -R acme/x: {_no_err}", tool="gh", msg_class="auth", rc=4, err=_no_err)
 _err, _hook = io.StringIO(), sys.excepthook
 try:
     with mock.patch.object(greenlight, "scan", side_effect=_no), mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan"]):

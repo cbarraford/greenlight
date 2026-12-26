@@ -83,6 +83,7 @@ FLOW_STATES = frozenset({
     "verify", "human", "working", "parked", "done", "other",
 })
 CLASSES = (  # first match wins: classify()
+    ("sso", "\\bSAML enforcement"),
     ("rate_limit", "rate.?limit|\\b429\\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"),
     ("auth", "\\b401\\b|\\b403\\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|host key verification|invalid_grant|\\boauth"),
     ("permission", "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"),
@@ -719,10 +720,15 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "agent_cli": "install a coding agent (claude, codex, agy, opencode, pi or gemini) and run it once to sign in",
     "disk": "free up some disk space",
     "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
-    "auto_timer": "python3 scripts/auto.py install",
+    "auto_timer": "python3 scripts/auto.py install (on Linux also loginctl enable-linger, or the timer stops when you log out)",
+    "automations_json": "fix automations.json in ~/.greenlight (or $GREENLIGHT_HOME), or move it aside and add your automations again: none run until then",
+    "tick_driver": "run python3 scripts/microtick.py watch; or turn on (or add) an automation and run python3 scripts/auto.py install",
+    "microticks_overdue": "python3 scripts/auto.py install, so the timer runs them; python3 scripts/microtick.py drain runs them now",
+    "stray_uitest_apps": "quit the test copies of Greenlight that an earlier test run left open",
     "tmux": "install tmux (macOS: brew install tmux)",
     "git": "install git (macOS: xcode-select --install)",
     "worktrunk": "install Worktrunk (macOS: brew install worktrunk; others: https://worktrunk.dev)",
+    "worktrunk_version": "update Worktrunk to 0.35 or newer (macOS: brew upgrade worktrunk; others: https://worktrunk.dev)",
 }
 
 
@@ -761,6 +767,20 @@ def _agent_fix(name, state, checks):
     return f'install {agent}, or take it out of "agents" in ~/.greenlight/config.json'
 
 
+_SELF_UPDATE_FIX = {  # fixed text per self_update state; never anything read from this machine
+    "dirty": "in the skill's checkout, stash or discard your local edits, or commit them on another branch and switch back (committing on the tracked branch leaves it diverged)",
+    "diverged": "fetch and inspect the skill's checkout, save any local commits on a branch, then realign the tracked branch so it can fast-forward to self_update.ref",
+    "branch": "in the skill's checkout, save any commits made on a detached HEAD on a branch, then switch back to the branch named in self_update.ref (default: main), or set self_update.ref in ~/.greenlight/config.json to origin/<your branch>",
+    "no_remote": "set self_update.ref in ~/.greenlight/config.json to origin/<branch>: a ref with no remote is never fetched, so the checkout never moves",
+    "deploy_failed": "run python3 scripts/update.py deploy to see why the last update failed (the network, git access, an untracked file in the way, or a version that doesn't start); once it works, this clears",
+    "other_checkout": "point self_update.source in ~/.greenlight/config.json at the skill checkout itself, or remove self_update",
+    "git": "check self_update.source and self_update.ref in ~/.greenlight/config.json (missing repo or unknown ref); if they are right, run python3 scripts/update.py deploy to see git's error",
+    "versions": "remove self_update from ~/.greenlight/config.json (this install is managed by the app)",
+    "link": "remove self_update from ~/.greenlight/config.json (a symlinked install is not updated by self_update)",
+    "none": "reinstall the skill or fix self_update in ~/.greenlight/config.json",
+}
+
+
 def with_fixes(d):
     """doctor()'s result for a person: `fixes` says what to do about each failed check. Only the command prints it: a
     bundle carries doctor()'s tokens and nothing else."""
@@ -774,6 +794,8 @@ def with_fixes(d):
             fix = f"run {name.removesuffix('_auth')} auth status to see what's wrong"
         elif name == "agent_cli" or (name.startswith("agent_") and name.removeprefix("agent_") in _AGENT_CLIS):
             fix = _agent_fix(name, state, d["checks"])
+        elif name == "self_update":
+            fix = _SELF_UPDATE_FIX.get(state)
         else:
             fix = _FIX.get(name)
         if fix:
@@ -781,7 +803,7 @@ def with_fixes(d):
     return {"ok": d["ok"], **({"fixes": fixes} if fixes else {}), "checks": d["checks"]}
 
 
-def _doctor_ade(add):
+def _doctor_ade(add, quick=False):
     try:
         import ade
         n = ade.name(migrate=False)
@@ -792,6 +814,8 @@ def _doctor_ade(add):
             for label, cmd_name in (("tmux", "tmux"), ("git", "git"), ("worktrunk", "wt")):
                 found = _cli(cmd_name)
                 add(label, found, state=None if found else "missing")
+                if found and bins and label == "worktrunk" and not quick:
+                    _doctor_tool_version(add, label, bins.find("wt", env="WORKTRUNK_BIN"))
     except RuntimeError:
         add("ade", False, state="invalid")
     except ImportError:
@@ -871,16 +895,101 @@ def _doctor_saved_login(add, tool, exe):
             add(f"{tool}_saved", False, state="env_only")
 
 
-_OLDEST = {"gh": (2, 48), "glab": (1, 37)}  # `gh api --slurp`; `glab mr view -F json`
+_OLDEST = {"gh": (2, 48), "glab": (1, 37), "worktrunk": (0, 35)}  # `gh api --slurp`; `glab mr view -F json`; `wt switch --no-hooks --format`
 
 
 def _doctor_tool_version(add, tool, exe):
-    """Fail on a gh or glab too old for flags Greenlight passes; say nothing when it's new enough or won't tell."""
+    """Fail on a gh, glab or wt too old for flags Greenlight passes; say nothing when it's new enough or won't tell."""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).stdout
-        m = re.search(r"(\d+)\.(\d+)", out)
+        p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        m = re.search(r"(\d+)\.(\d+)", p.stdout + p.stderr)  # an old wt says it on stderr
         if m and (int(m[1]), int(m[2])) < _OLDEST[tool]:
             add(f"{tool}_version", False, state="old", version=m[0])
+
+
+def dead_pid_files():
+    """Pid files whose process is gone: a killed run's. One of a tick that's still alive stays: its next phase writes to it.
+    The minute tick removes them."""
+    dead = []
+    for f in [*(home() / "auto").glob("*.pid"), *home().glob("orchestrator-phase-*.pid")]:
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, OverflowError):
+            if f.parent == home():
+                root = f.stem.removeprefix("orchestrator-phase-")
+                if root != f.stem and root.isdigit() and int(root) > 0:
+                    try:
+                        os.kill(int(root), 0)
+                        continue
+                    except PermissionError:
+                        continue
+                    except ProcessLookupError:
+                        pass
+            t = f.read_text()
+            pid = int(json.loads(t).get("phase") if t.lstrip().startswith("{") else t)
+            if pid <= 0:
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                dead.append(f)
+            except PermissionError:
+                pass
+    return dead
+
+
+def _doctor_timer(add, self_update):
+    """The automations, and whether the timer that runs them (and self_update) still ticks."""
+    try:
+        autos = json.loads((home() / "automations.json").read_text())
+    except FileNotFoundError:
+        autos = {}
+    except (OSError, ValueError):
+        autos = None
+    if not isinstance(autos, dict):  # the tick can't read it either: nothing on a schedule runs
+        add("automations_json", False, state="invalid")
+        autos = {}
+    source = self_update.get("source") if isinstance(self_update, dict) else None
+    updates = isinstance(source, str) and source.strip()  # on, as update.py reads it
+    if any(automation_on(a) for a in autos.values()) or updates:
+        age = None
+        with contextlib.suppress(OSError):
+            age = time.time() - (home() / "auto" / "last_tick").stat().st_mtime
+        add("auto_timer", age is not None and age < 600, state="missing" if age is None else "stale" if age >= 600 else "fresh",
+            age_secs=round(age) if age is not None else None)
+    return autos
+
+
+def _awake_secs():
+    """Seconds this machine has been awake since it last started or, on a Mac, last woke."""
+    up = time.monotonic()  # it stands still in sleep
+    if sys.platform == "darwin":
+        with contextlib.suppress(OSError, subprocess.SubprocessError, AttributeError):
+            out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.waketime"], capture_output=True, text=True, timeout=2).stdout
+            if woke := int(re.search(r"sec = (\d+)", out)[1]):  # 0: never slept
+                up = min(up, max(0.0, time.time() - woke))
+    return up
+
+
+def tick_age():
+    """Seconds this host has gone without the tick its automations need (since they were last saved, when it never ticked);
+    None when none is on. Another host reads it (peers.py): a timer that died can't report itself. Time asleep doesn't count."""
+    f, beat = home() / "automations.json", home() / "auto" / "last_tick"
+    try:
+        autos = json.loads(f.read_text())
+        if not isinstance(autos, dict) or not any(automation_on(a) for a in autos.values()):
+            return None
+        return round(max(0, min(time.time() - (beat if beat.exists() else f).stat().st_mtime, _awake_secs())))
+    except (OSError, ValueError):
+        return None
+
+
+def _doctor_self_update(add):
+    """config.json's self_update is on, but the checkout can't be moved forward: it stays on old code and says nothing."""
+    try:
+        import update
+        if state := update.self_update_status():
+            add("self_update", state == "ok", state=state)
+    except Exception as e:  # noqa: BLE001 - never stops the other checks
+        add("self_update", None, err=type(e).__name__)
 
 
 def doctor(quick=False):
@@ -931,33 +1040,13 @@ def doctor(quick=False):
         free = shutil.disk_usage(home() if home().exists() else Path.home()).free / 1e9
         add("disk", free > 1, free_gb=round(free, 1))
     add("home_writable", os.access(home(), os.W_OK) if home().exists() else os.access(home().parent, os.W_OK))
-    try:
-        autos = json.loads((home() / "automations.json").read_text())
-    except (OSError, ValueError):
-        autos = {}
-    if not isinstance(autos, dict):
-        autos = {}
-    if any(automation_on(a) for a in autos.values()):
-        tick = home() / "auto" / "last_tick"
-        age = time.time() - tick.stat().st_mtime if tick.exists() else None
-        add("auto_timer", age is not None and age < 600, state="missing" if age is None else "stale" if age >= 600 else "fresh",
-            age_secs=round(age) if age is not None else None)
-    dead = 0
-    for f in [*(home() / "auto").glob("*.pid"), *home().glob("orchestrator-phase-*.pid")]:
-        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
-            t = f.read_text()
-            pid = int(json.loads(t).get("phase") if t.lstrip().startswith("{") else t)
-            if pid <= 0:
-                continue
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                dead += 1
-            except PermissionError:
-                pass
+    autos = _doctor_timer(add, cfg_raw.get("self_update"))
+    if not quick:
+        _doctor_self_update(add)
+    dead = len(dead_pid_files())
     add("stale_pids", dead == 0, n=dead)
     _doctor_driver(add, autos, quick=quick)
-    _doctor_ade(add)
+    _doctor_ade(add, quick)
     _doctor_playbooks(add)
     _doctor_ios(add, quick=quick)
     return {"ok": all(c.get("ok") is not False for c in out), "checks": out}
@@ -992,7 +1081,10 @@ def _doctor_driver(add, autos, now=None, quick=False):
                 late += bool(now - float(rec.get("due") or now) > 300)
     if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
         need_driver = bool(autos) or pending > 0
-        ok_driver: bool | None = True if (timed or watch) else (False if need_driver else None)
+        ok_driver: bool | None = True if watch else (False if need_driver else None)
+        if timed:  # as auto_timer has it: an automation that's on drives nothing while its timer is dead
+            beat = home() / "auto" / "last_tick"
+            ok_driver = beat.exists() and time.time() - beat.stat().st_mtime < 600
         add("tick_driver", ok_driver, state="timer" if timed else "watch" if watch else "none")
     add("microticks_overdue", late == 0, n=late)
     stray = 0

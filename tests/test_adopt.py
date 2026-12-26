@@ -737,13 +737,44 @@ def test_current_rows_grace_window_and_apply_scan_reuse(gl_home, monkeypatch):
     assert not (gl_home / "scan.done").exists(), "creating a workspace invalidates scan.done"
 
 
-def test_signed_out_says_how_to_sign_in_without_the_query(monkeypatch, capsys):
+def test_a_single_sign_on_refusal_names_the_remedy_not_a_missing_sign_in(monkeypatch):
+    """An organization's SAML refusal: its rows say what to do at once, and GitHub isn't called down or signed out."""
+    from _gl.proc import forge_class
+    err = "gh: Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization."
+    assert forge_class(err) == forge_class(err + " (HTTP 403)") == greenlight.diag.classify(err) == "sso"
+    assert forge_class("gh: Bad credentials (HTTP 401)") == "auth" and forge_class("HTTP 403: Forbidden") == "auth"
+    assert not greenlight.forge_down(["sso", "sso"], 2)
+    row = {"id": "w", "name": "x", "forge": "github", "project": "acme/widgets", "agent": {"state": "none"}, "goal": "g"}
+    out = greenlight.stale_forge_row(row, None, "sso")
+    assert out["_stale_lasting"] and "github.com/orgs/acme/sso, then run gh auth login" in out["next"]["action"], out["next"]
+    monkeypatch.setitem(greenlight.PROJECT_HOST, "acme/widgets", "git.acme.test")
+    assert "git.acme.test/orgs/acme/sso" in greenlight.stale_forge_row(row, None, "sso")["next"]["action"]
+    e = greenlight._cmd_error(f"gh api graphql -f query=q: {err}", tool="gh", msg_class="sso", rc=1)
+    said = greenlight.scan_cause(e, greenlight.scan_failure(e))
+    assert "GitHub wants your organization's single sign-on; open github.com/orgs/<your organization>/sso" in said, said
+
+
+def test_signed_out_says_how_to_sign_in_without_the_query(gl_home, monkeypatch, capsys):
     import sys
-    e = greenlight._cmd_error("gh api graphql -f query=query($o:String!){repository}: To get started with GitHub CLI, please run:  gh auth login",
-                              tool="gh", msg_class="auth", rc=4)
-    monkeypatch.setattr(adopt, "plan", mock.Mock(side_effect=e))
+    import time
+    (gl_home / "last.json").write_text(json.dumps({"ts": time.time(), "rows": []}))
+    monkeypatch.setattr(adopt, "repo_map", lambda: {TN: {"id": "r-gh", "path": "/w/widgets", "forge": "github"}})
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, *_a, **_kw):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 4, "", "To get started with GitHub CLI, please run:  gh auth login\n",
+        )
+
+    monkeypatch.setattr(greenlight.subprocess, "run", _fake_run)
     monkeypatch.setattr(sys, "argv", ["adopt.py", "scan"])
     with pytest.raises(SystemExit) as x:
         adopt.main()
-    err = capsys.readouterr().err
-    assert x.value.code == 2 and "GitHub sign-in needed; run gh auth login" in err and "graphql" not in err, err
+    err = capsys.readouterr().err.strip()
+    assert seen_cmds and "graphql" in seen_cmds[0] and any(": " in a for a in seen_cmds[0]), seen_cmds
+    assert x.value.code == 2
+    assert err == (
+        "adopt plan failed (GitHub sign-in needed; run gh auth login, then ↻): "
+        "To get started with GitHub CLI, please run:  gh auth login"
+    ), err

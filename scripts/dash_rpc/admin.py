@@ -263,12 +263,13 @@ def import_op(verb: str, stdin: str) -> dict[str, Any]:
 def _import_hints(repos: list[str]) -> list[str]:
     """What `greenlight.py repos add` says under a repo that needs something, for the app's note: a few, each once."""
     import greenlight  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
 
     found: dict[str, list[str]] = {}
     for path in repos[:20]:  # ponytail: the first 20, a few git calls each; `greenlight.py repos add` checks every one
         with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):  # it's added already: a hint that can't be read must not say it failed
             for hint in greenlight.repo_hints(path):
-                found.setdefault(hint, []).append(os.path.basename(path))
+                found.setdefault(hint, []).append(repo_config.repo_name(path))
     return [f"{names[0]}{f' and {len(names) - 1} more' if len(names) > 1 else ''}: {hint}" for hint, names in found.items()][:3]
 
 

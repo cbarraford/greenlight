@@ -35,9 +35,10 @@ import ade_common
 import bins
 import diag
 import worktrunk
-from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
+from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, codex_setup, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
 
 from _gl import paths as _paths
+from _gl import repo_config as _repo_config
 
 
 def _home() -> Path:
@@ -78,7 +79,7 @@ SEP = tmux_screen.SEP
 EXTERNAL_BUSY_S = 30  # an outside agent whose terminal printed within this is at work: a spinner redraws every second (Linux
 # keeps the time to 8 s). Short, so an idle session's occasional redraw shows as working no longer than this
 NAME = "native"
-CLAUDE_SESSIONS = Path.home() / ".claude" / "sessions"  # Claude's own record per process: {sessionId, kind, tmux: "session:@w.%p", …}
+CLAUDE_SESSIONS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"  # Claude's own record per process: {sessionId, kind, tmux: "session:@w.%p", …}
 LAUNCHED_RE = re.compile(r"mc-[0-9a-f]{8}")  # fullmatch: launch()'s own sessions (session_reaper's); a tab you open is mc-<base36>
 
 
@@ -744,7 +745,7 @@ def resolve_saved(ref, forge_path=None, *, remotes=None):
         if len(by_forge) > 1:
             raise RuntimeError(f"repo {raw!r} matches {len(by_forge)} registered repos: pass its path")
     if "/" not in raw:
-        by_name = [r for r in have if Path(r).name == raw]
+        by_name = [r for r in have if _repo_config.repo_name(r) == raw]
         if len(by_name) == 1:
             return by_name[0]
         if len(by_name) > 1:
@@ -1064,7 +1065,7 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
             path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
             before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
         )
-        out.append({**infos[path], "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
+        out.append({**infos[path], "id": path, "worktreeId": path, "displayName": _repo_config.repo_name(path), "comment": g.get(path, ""),
                     "isPinned": False, "linkedGitLabMR": None, "agents": ags,
                     "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
     _sync_starts(before, working)
@@ -1209,7 +1210,13 @@ def show(worktree_id):
 
 def read(handle, limit, *, join=False):
     flags = ["-J"] if join else []  # Preserve soft-wrapped words for display, keep physical rows for prompt detection.
-    lines = tmux("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}").splitlines()
+    capture = ("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}")
+    lines = tmux(*capture).splitlines()
+    if not join and any(plain(x).strip().startswith("Welcome to Codex,") for x in lines):
+        # one tmux sequence: nothing is typed or resized between the rows and the height
+        *lines, height = tmux(*capture, ";", "display-message", "-p", "-t", handle, "#{pane_height}").splitlines()
+        if codex_setup(shown := lines[-int(height):]):  # its menu has the whole screen: what's above is from before Codex started
+            lines = shown
     return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines], capture=lines)}}
 
 
@@ -2285,7 +2292,7 @@ def remove(worktree_id, force=False, hooks=True):
 def _resolve_create_main(repo):
     """Resolve a repo path or registered folder name to its main git checkout."""
     if not Path(repo).is_absolute():
-        named = [r for r in saved() if Path(r).name == repo]
+        named = [r for r in saved() if _repo_config.repo_name(r) == repo]
         if len(named) != 1:  # never a folder relative to wherever this runs
             raise RuntimeError(f"repo {repo!r} names {len(named) or 'no'} registered repo{'s' * (len(named) != 1)}: pass its path"
                                + (" (greenlight.py repos add <path> registers one)" if not named else ""))
@@ -2317,7 +2324,7 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     # An untrusted verdict goes on the branch before it exists: a create that fails partway (Worktrunk under a held
     # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
     if ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):  # wt's own error is a command line to type
-        raise RuntimeError(f"{Path(main).name} already has a branch named {name}: pick another name")
+        raise RuntimeError(f"{_repo_config.repo_name(main)} already has a branch named {name}: pick another name")
     pre = harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
     if pre:
         harness.flag_untrusted_branch(main, name)

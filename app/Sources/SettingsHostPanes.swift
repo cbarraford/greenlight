@@ -454,12 +454,12 @@ extension SettingsView {
         let validName: (String) -> Bool = { $0.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil }
         var seen = Set<String>()
         let strList: (String) -> [String] = { (j[$0] as? [String]) ?? [] }
-        let added = strList("repos").map { ($0 as NSString).lastPathComponent }.filter { validName($0) && seen.insert($0).inserted }
+        let added = strList("repos").map(repoFolderName).filter { validName($0) && seen.insert($0).inserted }
         let existingPairs: [(full: String, name: String)] = strList("existing").compactMap { full in
-            let name = (full as NSString).lastPathComponent
+            let name = repoFolderName(full)
             return validName(name) && seen.insert(name).inserted ? (full, name) : nil
         }
-        let invalid = strList("invalid_repos").map { ($0 as NSString).lastPathComponent }
+        let invalid = strList("invalid_repos").map(repoFolderName)
         let folderErr = ((j["sources"] as? [String: Any])?["folder"] as? [String: Any])?["error"] as? String
         guard let first = added.first ?? existingPairs.first?.name else {
             let err = !invalid.isEmpty ? "Greenlight needs a folder name of letters, digits and ._- only."

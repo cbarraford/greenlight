@@ -20,8 +20,12 @@ Today the Mac app and the backend (`scripts/`, `SKILL.md`, `lifecycles/`, `promp
 - **`Greenlight.app` carries its backend** in `Contents/Resources/backend/`, at the app's own version.
 - **The app installs that backend** where Greenlight runs: locally, or over ssh on `GREENLIGHT_HOST`. That replaces `sync.sh` for
   people who download the app.
-- **A checkout with `.git` is "managed by git"**: the app never overwrites it. It only tells you when the checkout is behind its
-  own version. Developers keep working as they do now.
+- **A checkout with `.git` is "managed by git"**: the app never overwrites it. When the two are too far apart to work
+  together, the app says to update the checkout; nothing says so when it's merely behind. To keep one current by itself, set
+  `"self_update": {"source": "<the checkout>"}` in `~/.greenlight/config.json` and install the timer (`python3 scripts/auto.py install`):
+  the minute tick checks at most every 10 minutes and fast-forwards it to `origin/main`. `diag.py doctor` fails its `self_update`
+  check when it can't (your own edits or commits, another branch, a last try that failed), and `auto_timer` when the timer isn't
+  running.
 - **The two halves check each other's version** before the app runs a command: see Compatibility below.
 
 ## Compatibility

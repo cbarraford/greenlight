@@ -498,6 +498,37 @@ def installed(name):
     return bins.is_executable(b) if os.sep in b else bool(shutil.which(b))
 
 
+def _usable_agents(agents: Any) -> list[str]:
+    if not isinstance(agents, list):
+        return []
+    return [a.strip() for a in agents if isinstance(a, str) and a.strip()]
+
+
+def _installed_first_defaults() -> list[str]:
+    agents = list(DEFAULT_AGENTS)
+    if installed(agents[0]):
+        return agents
+    found = (
+        [a for a in agents[1:] if installed(a)]
+        or [a for a in harnesses_gen.FALLBACK_ORDER if a not in agents and installed(a)]
+    )
+    return found + [a for a in agents if a not in found] if found else agents
+
+
+def _lead_with_installed() -> None:
+    """When `agents` is unset (or has no usable entries) in config.json, put an installed agent first."""
+    agents = CONFIG.get("agents")
+    if not _usable_agents(agents):
+        CONFIG["agents"] = _installed_first_defaults()
+        return
+    if _gl_config_store.has_explicit("agents") or agents != list(DEFAULT_AGENTS):
+        return
+    CONFIG["agents"] = _installed_first_defaults()
+
+
+_lead_with_installed()  # once per process: the lists the pages and dispatch read need no lookup of their own
+
+
 def _probe_login(name: str, env: Mapping[str, str] | None = None) -> bool:
     # A fallback probe also runs before the primary starts. Bound its cost, and
     # keep all output private (login status can print part of an API key).

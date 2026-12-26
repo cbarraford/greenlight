@@ -205,7 +205,7 @@ final class RulesStore: ObservableObject {
         return (try? JSONSerialization.data(withJSONObject: ["from": from, "paths": paths], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
     static func skippedRepoNamesNote(_ j: [String: Any]) -> String? {
-        let names = ((j["invalid_repos"] as? [String]) ?? []).map { ($0 as NSString).lastPathComponent }
+        let names = ((j["invalid_repos"] as? [String]) ?? []).map(repoFolderName)
         guard !names.isEmpty else { return nil }
         return "Skipped \(names.count == 1 ? "a repo" : "\(names.count) repos") with unsupported folder names: \(names.joined(separator: ", "))."
     }
