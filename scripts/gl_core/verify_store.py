@@ -324,7 +324,7 @@ def build_verify_rec(
     verify_grade_mod: Any,
     waivable_fn: Any,
     required_gates: Any = None,
-    docs_fasttrack: bool = False,
+    docs_fasttrack: bool | str = False,
     required_scenarios: Any = (),
     revision_verified: bool = True,
 ) -> dict[str, Any]:
@@ -452,7 +452,7 @@ def verify_record(
     workspace: str = "",
     trigger_microtick: bool = True,
     required_gates: Any = None,
-    docs_fasttrack: bool = False,
+    docs_fasttrack: bool | str = False,
     required_scenarios: Any = (),
     revision_verified: bool = True,
 ) -> dict[str, Any] | None:
@@ -485,7 +485,7 @@ def verify_record(
         _atomic_write_json(f, vs)
     if rec:
         gl._emit_verify_diag(project, iid, rec)
-        if provider != "docs-fasttrack":  # the orchestrator logs its own
+        if provider not in ("docs-fasttrack", "tests-fasttrack"):  # the orchestrator logs its own
             gl._log_verdict(project, iid, rec)
         if trigger_microtick:
             gl._trigger_verify_microtick(project, iid, workspace=workspace)

@@ -712,13 +712,13 @@ def prebake_tryout(r):
             cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
             fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
         )
-        return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs}
+        return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs, "tests_only": bundle.get("tests_only") is True and not plan.get("scenarios")}
     except Exception:  # noqa: BLE001 - pre-bake is best-effort; verifier still runs if it errors
         return None
 
 
-def _try_docs_fasttrack(r, name, key, ref, bundle):
-    """Auto-verify a pure docs-tier diff when hard gates are green, skipping a full LLM verifier session."""
+def _try_docs_fasttrack(r, name, key, ref, bundle, kind="docs"):
+    """Auto-verify a pure docs or tests-only diff (`kind`) when hard gates are green, skipping a full LLM verifier session."""
     mr = r.get("mr") or {}
     sha, iid, proj = mr.get("sha") or "", mr.get("iid"), r.get("project")
     gates = [g for g in (bundle.get("gates") or ()) if isinstance(g, dict)]
@@ -727,24 +727,25 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
             and not (bundle.get("required_scenarios") or bundle.get("scenarios"))
             and bundle.get("revision_verified", True) is True):
         return None
+    tier, fast = ("docs", True) if kind == "docs" else (bundle.get("tier") or "", "tests")
     import verify_grade  # noqa: PLC0415 - a gate it needed that didn't run: a fresh verifier's, never an uncertain receipt
-    if verify_grade.evaluate_grade(gates=gates, tier="docs", required_gates=bundle.get("required_gates"),
-                                   docs_fasttrack=True)["verdict"] != "pass":
+    if verify_grade.evaluate_grade(gates=gates, tier=tier, required_gates=bundle.get("required_gates"),
+                                   docs_fasttrack=fast)["verdict"] != "pass":
         return None
     rec = greenlight.verify_record(
         proj, iid, "auto", sha=sha,
-        summary="docs-only fast-track: all hard gates green",
-        gates=bundle.get("gates"), tier="docs", runner=bundle.get("runner") or "local",
-        telemetry=bundle.get("telemetry"), provider="docs-fasttrack",
-        workspace=r.get("path") or "", required_gates=bundle.get("required_gates"), docs_fasttrack=True,
+        summary=f"{kind}-only fast-track: all hard gates green",
+        gates=bundle.get("gates"), tier=tier, runner=bundle.get("runner") or "local",
+        telemetry=bundle.get("telemetry"), provider=f"{kind}-fasttrack",
+        workspace=r.get("path") or "", required_gates=bundle.get("required_gates"), docs_fasttrack=fast,
     )
     if not rec or rec.get("verdict") != "pass":
         return None
-    log({"ws": name, "mr": ref, "did": "auto-verified (docs fast-track)", "ok": True, "step": "verified"}, row=r)
-    ws_state.record_activity(key, "Auto-verified pure docs diff via tryout fast-track", kind="verify",
+    log({"ws": name, "mr": ref, "did": f"auto-verified ({kind} fast-track)", "ok": True, "step": "verified"}, row=r)
+    ws_state.record_activity(key, f"Auto-verified {kind}-only diff via tryout fast-track", kind="verify",
                              step="verified", sha=sha, target=mr.get("target_branch") or "", ok=True, verdict="pass")
-    greenlight.note(name, f"{ref} verified: docs-only fast-track pass (orchestrator)")
-    return [f"auto-verified {name} (docs fast-track): pass"]
+    greenlight.note(name, f"{ref} verified: {kind}-only fast-track pass (orchestrator)")
+    return [f"auto-verified {name} ({kind} fast-track): pass"]
 
 
 def launch(agent, wid, prompt, model=None, effort=None, subscription=None):
@@ -3693,7 +3694,8 @@ def _prepare_verified_turn(r, name, key, ref, v):
                 return r, None, [], [f"left {name}: waiting for test Mac"]
         if not (not pb.get("ok") or pb.get("error") or pb_tel.get("budget_exceeded")
                 or any(isinstance(g, dict) and not g.get("ok") for g in pb_gates)):
-            if prebake.get("pure_docs") and not left_it(v) and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
+            kind = "docs" if prebake.get("pure_docs") else "tests" if prebake.get("tests_only") else ""
+            if kind and not left_it(v) and (fast := _try_docs_fasttrack(r, name, key, ref, pb, kind)):
                 return r, None, [], fast
             return {**r, "_tryout_prebake": pb}, None, [], None
     return r, None, [], None
