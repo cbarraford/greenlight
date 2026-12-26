@@ -1,9 +1,11 @@
 """Tests for scripts/error_reports.py (`diag.py bug`): which errors count, the exact report, and that filing is safe and once only."""
+import errno
 import io
 import json
 import subprocess
 import sys
 import time
+from unittest import mock
 
 import pytest
 
@@ -68,7 +70,7 @@ class Env:
 
 
 def test_only_our_own_crashes_with_a_place_count(env):
-    for kw in ({"kind": "cmd"}, {"msg_class": "network"}, {"msg_class": "auth"}, {"msg_class": "timeout"}, {"comp": "run_js_tests"},
+    for kw in ({"kind": "cmd"}, {"msg_class": "network"}, {"msg_class": "auth"}, {"msg_class": "timeout"}, {"msg_class": "disk_full"}, {"comp": "run_js_tests"},
                {"err": "ConfigError"}, {"where": []}, {"v": "bbb2222"}):  # the last: a branch's checkout, not this install
         env.crash(**kw)
         assert env.pending() is None, kw
@@ -217,3 +219,28 @@ def test_the_command_reads_json_and_survives_junk(env, monkeypatch, capsys):
     er.state_path().write_text("[]")
     assert env.bug("status") == {"ok": True, "pending": None, "auto": None, "capped": False}
     assert time.time() >= NOW
+
+
+def test_full_disk_state_write_returns_error_instead_of_crashing(env, monkeypatch, capsys):
+    """#1061: ENOSPC while saving bug-reports.json (load/skip/lock) returns ok: False instead of an uncaught OSError."""
+    enospc = OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(diag, "_ver", "newver99")
+    with mock.patch.object(er.state_io, "atomic_write_text", side_effect=enospc):
+        out = env.bug("status")
+        assert out["ok"] is False and "No space left on device" in out["reason"], out
+        monkeypatch.setattr(sys, "stdin", io.StringIO('{"op": "status"}'))
+        diag.main(["bug"])
+        cli = json.loads(capsys.readouterr().out)
+        assert cli["ok"] is False and "No space left on device" in cli["reason"], cli
+
+    monkeypatch.setattr(diag, "_ver", "aaa1111")
+    env.crash()
+    r = env.pending()
+    assert r is not None
+    with mock.patch.object(er.state_io, "atomic_write_text", side_effect=enospc):
+        out = env.bug("skip", r)
+        assert out["ok"] is False and "No space left on device" in out["reason"], out
+
+    with mock.patch.object(er.state_io, "file_lock", side_effect=enospc):
+        out = env.bug("status")
+        assert out["ok"] is False and "No space left on device" in out["reason"], out

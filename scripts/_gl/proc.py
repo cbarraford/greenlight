@@ -5,6 +5,7 @@ Stdlib-only leaf module (Tier 0): must not import any top-level `scripts/*.py` m
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import os
 import random
@@ -78,6 +79,8 @@ class SlotBusy(RuntimeError):
 
 def classify_error(err: Any) -> str:
     """Classify an exception or error string into a coarse diagnostic token."""
+    if isinstance(err, OSError) and err.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "disk_full"
     text = f"{type(err).__name__}: {err}" if isinstance(err, BaseException) else str(err or "")
     return next((c for c, r in CLASS_RES if r.search(text)), "other")
 

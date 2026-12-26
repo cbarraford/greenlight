@@ -1,6 +1,7 @@
 """Tests for scripts/pane_log.py: timestamped tmux pipe-pane recorder, rotation, parser, and live tmux hooks."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from conftest import ROOT
 from pty_client import PtyClient
 
 import pane_log
+import session_reaper
 
 
 def test_valid_session_rejects_unsafe_names():
@@ -737,3 +739,139 @@ def test_a_long_clipboard_copy_cut_by_a_read_stays_out_of_the_log():
         assert pane_log._split_incomplete_esc("shown" + cut) == ("shown", cut)
     done = copy + "\x07later"
     assert pane_log._split_incomplete_esc(done) == (done, "")
+
+
+def _full_disk(monkeypatch, refusals, no=errno.ENOSPC):
+    """The log's next `refusals` writes fail as on a full disk; the first of them after a partial write. Returns the naps taken."""
+    real, naps, left = os.write, [], [refusals]
+    monkeypatch.setattr(pane_log.time, "sleep", naps.append)
+
+    def write(fd, data):
+        if not left[0]:
+            return real(fd, data)
+        if left[0] == refusals and len(data) > 5:
+            left[0] -= 1
+            return real(fd, bytes(data)[:5])  # what still fitted
+        left[0] -= 1
+        raise OSError(no, "full")
+
+    monkeypatch.setattr(pane_log.os, "write", write)
+    return naps
+
+
+def _record_bytes(data, session, log_dir, **kw):
+    """record() fed from a file: a busy machine's pipes hold as little as 4 KB, and filling one before the read hangs."""
+    src = log_dir.parent / f"{session}.in"
+    src.write_bytes(data)
+    with open(src, "rb") as f:
+        return pane_log.record(session=session, log_dir=log_dir, in_fd=f.fileno(), **kw)
+
+
+@pytest.mark.parametrize("no", [errno.ENOSPC, errno.EDQUOT])
+def test_record_waits_out_a_full_disk_and_loses_nothing(tmp_path, monkeypatch, no):
+    """#1062: a disk that is full for a moment ended the recording until someone opened the pane again."""
+    d = tmp_path / "logs"
+    _record_bytes(b"before\n", "mc-full", d)
+    naps = _full_disk(monkeypatch, 4, no)
+    _record_bytes(b"during\n" * 2000, "mc-full", d)  # past the stream's own buffer
+    assert len(naps) == 3, naps
+    recs = [json.loads(line) for line in (d / "mc-full.jsonl").read_text().splitlines()]  # every line whole
+    assert "".join(x.get("d", "") for x in recs) == "before\n" + "during\n" * 2000
+
+
+@pytest.mark.parametrize("refused", ["write", "create"])
+def test_record_gives_up_on_a_disk_that_stays_full(tmp_path, monkeypatch, refused):
+    clock, d = [1000.0], tmp_path / "logs"
+    if refused == "write":
+        _record_bytes(b"before\n", "mc-stuck", d)  # a log to close afterwards
+        _full_disk(monkeypatch, 10**9)
+    else:
+        _no_new_files(monkeypatch, "mc-stuck.jsonl", 10**9)
+    monkeypatch.setattr(pane_log.time, "monotonic", lambda: clock[0])
+    limit = pane_log.DISK_FULL_WAIT_SECS
+
+    def nap(secs):
+        clock[0] += secs
+        assert clock[0] - 1000 <= limit + 2, "waited past the limit"  # else a lost limit would hang the suite
+
+    monkeypatch.setattr(pane_log.time, "sleep", nap)
+    with pytest.raises(OSError) as e:
+        _record_bytes(b"hello\n", "mc-stuck", d)
+    assert e.value.errno == errno.ENOSPC and clock[0] - 1000 >= limit
+    # a rotation can wait three times: to create the file, for its header, for the chunk
+    assert 3 * limit < 60 * session_reaper.DEFAULT_THRESHOLDS["superseded_minutes"]
+
+
+def test_each_full_disk_gets_its_own_wait(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(pane_log.time, "monotonic", lambda: clock[0])
+    log = pane_log._open_append(tmp_path / "x.jsonl")
+    for text in ("one\n", "two\n"):
+        with monkeypatch.context() as m:
+            naps = _full_disk(m, 3)
+            log.write(text)
+            log.flush()
+        assert naps, "never waited"
+        clock[0] += 2 * pane_log.DISK_FULL_WAIT_SECS
+    log.close()
+    assert (tmp_path / "x.jsonl").read_text() == "one\ntwo\n"
+
+
+def _no_new_files(monkeypatch, name, refusals):
+    """Creating `name` fails `refusals` times, as with no inode left. Returns the naps taken."""
+    real, left, naps = os.open, [refusals], []
+
+    def refuse(path, flags, *a, **kw):
+        if left[0] and str(path).endswith(name) and flags & os.O_CREAT and not os.path.exists(path):
+            left[0] -= 1
+            raise OSError(errno.ENOSPC, "full")
+        return real(path, flags, *a, **kw)
+
+    monkeypatch.setattr(pane_log.os, "open", refuse)
+    monkeypatch.setattr(pane_log.time, "sleep", naps.append)
+    return naps
+
+
+@pytest.mark.parametrize("name", ["mc-rot.jsonl", "mc-rot.lock"])
+def test_record_waits_when_a_full_disk_refuses_a_new_file(tmp_path, monkeypatch, name):
+    d = tmp_path / "logs"
+    lines = [f"line {i} {'x' * 90}" for i in range(45)]
+    if name.endswith(".jsonl"):  # the log is there already: the refused one is the rotation's
+        _record_bytes(b"old\n", "mc-rot", d)
+    naps = _no_new_files(monkeypatch, name, 2)
+    _record_bytes(("\n".join(lines) + "\n").encode(), "mc-rot", d, max_bytes=8192)
+    assert len(naps) == 2, naps
+    got = "".join(json.loads(x).get("d", "") for p in ("mc-rot.jsonl.1", "mc-rot.jsonl") if (d / p).exists()
+                  for x in (d / p).read_text().splitlines())
+    assert [x for x in got.splitlines() if x != "old"] == lines
+
+
+def test_stopping_mid_rotation_with_half_a_character_left_ends_quietly(tmp_path, monkeypatch):
+    d = tmp_path / "logs"
+    _record_bytes(b"x" * 3000 + b"\n", "mc-stop", d)
+    _no_new_files(monkeypatch, "mc-stop.jsonl", 10**9)
+
+    def stopped(_secs):
+        raise pane_log._StopRecord()
+
+    monkeypatch.setattr(pane_log.time, "sleep", stopped)
+    assert _record_bytes(b"y" * 1500 + "é".encode()[:1], "mc-stop", d, max_bytes=8192) == 0
+
+
+def test_stopping_a_recorder_that_waits_for_disk_space_is_immediate(tmp_path, monkeypatch):
+    log = pane_log._open_append(tmp_path / "x.jsonl")
+    _full_disk(monkeypatch, 10**9)
+    naps = []
+
+    def stopped(secs):
+        naps.append(secs)
+        raise pane_log._StopRecord()
+
+    monkeypatch.setattr(pane_log.time, "sleep", stopped)
+    log.write("hello\n")
+    with pytest.raises(pane_log._StopRecord):
+        log.flush()
+    for step in (log.flush, log.close):
+        with pytest.raises(OSError):
+            step()
+    assert len(naps) == 1 and log.closed
