@@ -959,8 +959,9 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   {
     const q = await b.newPage({ viewport: { width: 391, height: 600 } });
     await q.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
-    // finish the boot Listening card's entrance before wiring the recorder so a slow boot frame can't race the first check
-    await q.evaluate(() => { document.getElementById("s").getAnimations().forEach(x => x.finish());
+    // the boot Listening card counts as entered (reading its style applies that now): finish() isn't enough, the longer duration
+    // below puts a finished entrance back in play, and its second start could land in the first check's entries
+    await q.evaluate(() => { const s = document.getElementById("s"); s.dataset.anim = "done"; getComputedStyle(s).animationName;
       for (const d of ["fast", "base"]) document.documentElement.style.setProperty("--ds-duration-" + d, "20s");
       window.holdEntries = false;
       document.addEventListener("animationstart", e => { if (e.target.id !== "s") return;

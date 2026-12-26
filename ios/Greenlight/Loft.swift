@@ -1,0 +1,253 @@
+import SwiftUI
+
+/// Home: the questions waiting for you, answered in one tap.
+struct Loft: View {
+    @Environment(Store.self) private var store
+    @Binding var path: [Screen]
+    let pair: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.s12) {
+                if let err = store.vaultError, store.hosts.isEmpty {
+                    VaultTrouble(error: err)
+                } else if store.hosts.isEmpty {
+                    Welcome(pair: pair)
+                } else {
+                    content
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, DS.Space.s16)
+            .padding(.bottom, DS.Space.s32)
+        }
+        .background(Color.canvas)
+        .refreshable { await store.refresh() }
+        .toolbar {
+            if !store.hosts.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { path.append(.hosts) } label: { Image(ds: "server", size: 20).foregroundStyle(Color.ink) }
+                        .accessibilityLabel("Hosts")
+                }
+            }
+        }
+        .toolbarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder private var content: some View {
+        let asked = store.asked
+        Text(title(asked.count)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
+            .accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
+            .padding(.bottom, DS.Space.s4)
+        if let done = store.done { Done(notice: done) }
+        ForEach(store.hosts) { h in
+            if let t = h.trouble { TroubleRow(host: h, trouble: t, pair: pair) }
+        }
+        if store.loading && asked.isEmpty {
+            ForEach(0..<2, id: \.self) { _ in Skeleton() }
+        }
+        ForEach(asked) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
+    }
+
+    private func title(_ n: Int) -> String {
+        if n > 0 { return Loft.count(n) }
+        if store.loading { return "Checking your hosts" }
+        return store.hosts.contains { $0.trouble != nil } ? "No questions that it knows of" : "Nothing needs you"
+    }
+
+    nonisolated static func count(_ n: Int) -> String {
+        let words = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
+        return (n < words.count ? words[n] : "\(n)") + (n == 1 ? " answer needed" : " answers needed")
+    }
+}
+
+private struct Welcome: View {
+    let pair: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            Text("Pair your first host").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
+            Text("Greenlight shows what your agents are waiting for and sends them your answers. It talks to your own computer over Tailscale.")
+                .type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+            Button("Pair a host…", action: pair).buttonStyle(.ds(.primary)).padding(.top, DS.Space.s8)
+        }
+        .padding(.top, DS.Space.s48)
+    }
+}
+
+private struct VaultTrouble: View {
+    @Environment(Store.self) private var store
+    let error: Vault.LoadError
+    @State private var confirmingReset = false
+    @State private var resetFailed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            Text("Couldn't read saved hosts").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
+            Text(error.message).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+            if resetFailed {
+                Note(words: "Your iPhone couldn't clear the saved pairings. Try again.")
+            }
+            if error == .unavailable {
+                Button("Try again") {
+                    if store.reloadVault() { Task { await store.refresh() } }
+                }.buttonStyle(.ds(.primary)).padding(.top, DS.Space.s8)
+            } else {
+                Button("Reset saved pairings…") { confirmingReset = true }
+                    .buttonStyle(.ds(.danger)).padding(.top, DS.Space.s8)
+            }
+        }
+        .padding(.top, DS.Space.s48)
+        .confirmationDialog("Reset saved pairings?", isPresented: $confirmingReset, titleVisibility: .visible) {
+            Button("Reset", role: .destructive) { resetFailed = !store.resetVault() }
+        } message: { Text("This clears the unreadable pairing data on this iPhone so you can pair your hosts again.") }
+    }
+}
+
+private struct Done: View {
+    @Environment(Store.self) private var store
+    let notice: Store.Notice
+    var body: some View {
+        HStack(spacing: DS.Space.s8) {
+            Icon("check").foregroundStyle(Color.goInk)
+            Text(notice.words).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.ink)
+        }
+        .accessibilityElement(children: .combine)
+        .task(id: notice.id) {
+            AccessibilityNotification.Announcement(notice.words).post()
+            try? await Task.sleep(for: .seconds(6))
+            if !Task.isCancelled && store.done?.id == notice.id { store.done = nil }
+        }
+    }
+}
+
+/// A host that isn't answering, and what to do about it.
+private struct TroubleRow: View {
+    @Environment(Store.self) private var store
+    let host: Store.HostState, trouble: Trouble, pair: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            Label { Text(head).type(DS.TypeRole.titleSm) } icon: { Icon("alert") }.foregroundStyle(Color.ink)
+            Text(detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            if trouble == .unpaired {
+                Button("Pair again…", action: pair).buttonStyle(.ds(.secondary))
+            } else {
+                Button("Try again") { Task { await store.refresh() } }.buttonStyle(.ds(.secondary))
+            }
+        }
+        .card()
+    }
+
+    private var head: String {
+        switch trouble {
+        case .unreachable: "Can't reach \(host.host.name)"
+        case .notRunning: "Greenlight isn't running on \(host.host.name)"
+        case .unpaired: "\(host.host.name) no longer knows this iPhone"
+        case .refused: "\(host.host.name) turned this iPhone away"
+        }
+    }
+
+    private var detail: String {
+        let suffix = host.updated.map { " Showing what it knew \(ago($0))." } ?? ""
+        return switch trouble {
+        case .unreachable: "Check that Tailscale is on here and on the host." + suffix
+        case .notRunning: "On the host, run phone_api.py check to see what's missing." + suffix
+        case .unpaired: "It was taken off on the host."
+        case .refused(let why): why
+        }
+    }
+}
+
+private struct Skeleton: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            ForEach([0.45, 0.9, 0.7], id: \.self) { w in
+                Rectangle().fill(Color.sunken).frame(height: DS.Space.s16).containerRelativeFrame(.horizontal) { full, _ in full * w * 0.85 }
+            }
+        }
+        .card()
+        .accessibilityLabel("Loading")
+    }
+}
+
+struct QuestionCard: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dynamicTypeSize) private var textSize
+    let asked: Store.Asked
+    let details: () -> Void
+
+    var body: some View {
+        let q = asked.q, open = q.options.filter { $0.held == nil }
+        let showAnswer = !open.isEmpty && (open.count < q.options.count || open.count > 3)  // never half the choices (DESIGN.md §10.19a)
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            About(asked: asked)
+            Text(q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink).lineLimit(textSize.isAccessibilitySize ? nil : 6)
+            if let note = store.notes[asked.id] { Note(words: note) }
+            if open.isEmpty {
+                Text(q.options.first?.held ?? "This one is answered on your Mac.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            } else if showAnswer {
+                Button("Answer…", action: details).buttonStyle(.ds(.secondary)).accessibilityLabel("Answer \(q.question)")
+            } else {
+                ViewThatFits(in: .horizontal) {  // side by side when every answer fits on one line
+                    HStack(spacing: DS.Space.s8) { answers(open, lines: 1) }
+                    VStack(spacing: DS.Space.s8) { answers(open, lines: nil) }
+                }
+            }
+            if !showAnswer {
+                Button("Details…", action: details).buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).padding(.vertical, -DS.Space.s8)
+                    .accessibilityLabel("Details for \(q.question)")
+            }
+        }
+        .card()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("question")
+    }
+
+    @ViewBuilder private func answers(_ options: [Question.Option], lines: Int?) -> some View {
+        let going = store.sending[asked.id]?.text, stale = store.isStale(asked)
+        ForEach(options, id: \.self) { o in
+            Button { Task { await store.answer(asked, o.label) } } label: {
+                HStack(spacing: DS.Space.s8) {
+                    if going == o.label { ProgressView() }
+                    Text(o.label).lineLimit(lines).fixedSize(horizontal: lines == 1, vertical: true)
+                }
+            }
+            .buttonStyle(.ds(.secondary))
+            .accessibilityHint(o.does)
+        }
+        .disabled(going != nil || stale)
+    }
+}
+
+/// The amber line above a question: what it holds up, and where.
+struct About: View {
+    @Environment(Store.self) private var store
+    let asked: Store.Asked
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+            Icon("needs-fill", 12)
+            Text(words).type(DS.TypeRole.bodyCopy, 500).lineLimit(2)
+        }
+        .foregroundStyle(Color.needs)
+        .accessibilityElement(children: .combine)
+    }
+    private var words: String {
+        let what = asked.q.about.map { "Holds up \($0)" } ?? "Needs you"
+        return store.hosts.count > 1 ? "\(what), on \(asked.host.name)" : what
+    }
+}
+
+/// Why the last answer wasn't recorded.
+struct Note: View {
+    let words: String
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+            Icon("alert", 12)
+            Text(words).type(DS.TypeRole.bodyCopy)
+        }
+        .foregroundStyle(Color.ink)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("note")
+        .onChange(of: words, initial: true) { AccessibilityNotification.Announcement(words).post() }
+    }
+}

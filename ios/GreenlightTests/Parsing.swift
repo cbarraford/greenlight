@@ -1,0 +1,758 @@
+import Darwin
+import Foundation
+import Security
+import Testing
+@testable import Greenlight
+
+/// Minimal real HTTP/1.1 listener on 127.0.0.1 for testing API and Store against real sockets.
+private final class LocalHTTP: @unchecked Sendable {
+    struct Req: Sendable { let method: String, path: String, auth: String?, body: Data }
+    struct Resp: Sendable {
+        let status: Int, headers: [(String, String)], body: Data
+        static func json(_ status: Int, _ text: String, headers: [(String, String)] = []) -> Resp {
+            Resp(status: status, headers: [("Content-Type", "application/json")] + headers, body: Data(text.utf8))
+        }
+    }
+
+    private let fd: Int32
+    let port: Int
+    private let lock = NSLock()
+    private var _requests: [Req] = []
+    private let handler: @Sendable (Req) -> Resp
+    var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
+    var requests: [Req] { lock.withLock { _requests } }
+
+    init(_ handler: @escaping @Sendable (Req) -> Resp) throws {
+        self.handler = handler
+        let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        precondition(s >= 0)
+        var one: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        precondition(bound == 0 && Darwin.listen(s, 16) == 0)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(s, $0, &len) }
+        }
+        self.fd = s
+        self.port = Int(UInt16(bigEndian: addr.sin_port))
+        Thread.detachNewThread { [weak self] in self?.acceptLoop() }
+    }
+
+    func stop() { Darwin.shutdown(fd, SHUT_RDWR); Darwin.close(fd) }
+
+    private func acceptLoop() {
+        while true {
+            let c = Darwin.accept(fd, nil, nil)
+            if c < 0 { break }
+            Thread.detachNewThread { [weak self] in self?.serve(c) }
+        }
+    }
+
+    private func serve(_ c: Int32) {
+        defer { Darwin.close(c) }
+        var raw = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let sep = Data("\r\n\r\n".utf8)
+        var headerEnd: Data.Index?
+        while headerEnd == nil {
+            let n = Darwin.read(c, &buf, buf.count)
+            if n <= 0 { return }
+            raw.append(contentsOf: buf[0..<n])
+            headerEnd = raw.range(of: sep)?.upperBound
+        }
+        guard let end = headerEnd else { return }
+        let headStr = String(decoding: raw[..<end], as: UTF8.self)
+        let lines = headStr.split(separator: "\r\n", omittingEmptySubsequences: false)
+        let parts = lines.first?.split(separator: " ") ?? []
+        guard parts.count >= 2 else { return }
+        var contentLen = 0, auth: String?
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if k == "content-length" { contentLen = Int(v) ?? 0 }
+                if k == "authorization" { auth = v }
+            }
+        }
+        var body = Data(raw[end...])
+        while body.count < contentLen {
+            let n = Darwin.read(c, &buf, buf.count)
+            if n <= 0 { break }
+            body.append(contentsOf: buf[0..<n])
+        }
+        let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
+        lock.withLock { _requests.append(req) }
+        let resp = handler(req)
+        var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
+        for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
+        head += "\r\n"
+        var out = Data(head.utf8)
+        out.append(resp.body)
+        out.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var sent = 0
+            while sent < out.count {
+                let w = Darwin.write(c, base.advanced(by: sent), out.count - sent)
+                if w <= 0 { break }
+                sent += w
+            }
+        }
+    }
+}
+
+private final class StubVault: HostVault, @unchecked Sendable {
+    private let lock = NSLock()
+    var loadResult: Result<[Host], Vault.LoadError>
+    var saveAllowed = true
+    var clearAllowed = true
+    var saved: [[Host]] = []
+    private var _clearCalls = 0
+    var clearCalls: Int { lock.withLock { _clearCalls } }
+
+    init(_ loadResult: Result<[Host], Vault.LoadError>) { self.loadResult = loadResult }
+    func load() -> Result<[Host], Vault.LoadError> { lock.withLock { loadResult } }
+    func save(_ hosts: [Host]) -> Bool {
+        lock.withLock {
+            guard saveAllowed else { return false }
+            saved.append(hosts)
+            loadResult = .success(hosts)
+            return true
+        }
+    }
+    func clear() -> Bool {
+        lock.withLock {
+            _clearCalls += 1
+            guard clearAllowed else { return false }
+            loadResult = .success([])
+            return true
+        }
+    }
+}
+
+private struct GateTimeout: Error {}
+
+private final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = 0
+    private var waiters: [(id: UUID, cont: CheckedContinuation<Void, any Error>)] = []
+    private var permits = 0
+    private var blocked: [(id: UUID, sem: DispatchSemaphore)] = []
+    private var closed = false
+    private var _timedOut = false
+    var timedOut: Bool { lock.withLock { _timedOut } }
+
+    /// Called ONLY from LocalHTTP's background socket thread, never on @MainActor.
+    func blockRequest(timeout: DispatchTimeInterval = .seconds(10)) {
+        let id = UUID()
+        let sem = DispatchSemaphore(value: 0)
+        let shouldWait: Bool = lock.withLock {
+            if !waiters.isEmpty {
+                waiters.removeFirst().cont.resume()
+            } else {
+                entered += 1
+            }
+            if closed || permits > 0 {
+                if !closed { permits -= 1 }
+                return false
+            }
+            blocked.append((id, sem))
+            return true
+        }
+        guard shouldWait else { return }
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            lock.withLock {
+                if let i = blocked.firstIndex(where: { $0.id == id }) {
+                    blocked.remove(at: i)
+                    if !closed { _timedOut = true }
+                }
+            }
+        }
+    }
+
+    func waitEntered(timeout: Duration = .seconds(10)) async throws {
+        let immediate: Bool = lock.withLock {
+            if entered > 0 { entered -= 1; return true }
+            return false
+        }
+        if immediate { return }
+        let id = UUID()
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            self.failWaiter(id)
+        }
+        defer { timer.cancel() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.withLock {
+                    if entered > 0 {
+                        entered -= 1
+                        cont.resume()
+                    } else if closed {
+                        cont.resume(throwing: GateTimeout())
+                    } else {
+                        waiters.append((id, cont))
+                    }
+                }
+            }
+        } onCancel: {
+            self.failWaiter(id)
+        }
+    }
+
+    private func failWaiter(_ id: UUID) {
+        let cont: CheckedContinuation<Void, any Error>? = lock.withLock {
+            guard let i = waiters.firstIndex(where: { $0.id == id }) else { return nil }
+            return waiters.remove(at: i).cont
+        }
+        cont?.resume(throwing: GateTimeout())
+    }
+
+    func open() {
+        let sem: DispatchSemaphore? = lock.withLock {
+            if !blocked.isEmpty { return blocked.removeFirst().sem }
+            permits += 1
+            return nil
+        }
+        sem?.signal()
+    }
+
+    /// Release all blocked socket threads and waiters cleanly during test teardown.
+    func openAll() {
+        let (sems, conts): ([DispatchSemaphore], [CheckedContinuation<Void, any Error>]) = lock.withLock {
+            closed = true
+            let s = blocked.map(\.sem)
+            blocked.removeAll()
+            let c = waiters.map(\.cont)
+            waiters.removeAll()
+            return (s, c)
+        }
+        for s in sems { s.signal() }
+        for c in conts { c.resume(throwing: GateTimeout()) }
+    }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func next() -> Int { lock.withLock { n += 1; return n } }
+}
+
+private func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run it?") -> String {
+    #"{"id":"\#(id)","seen":"\#(seen)","question":"\#(text)","asked":1700000000,"workspace":"fix","goal":"","options":[{"label":"Retry it","does":"Runs again","held":null}]}"#
+}
+
+@Suite struct Parsing {
+    @Test func aPairingLinkGivesItsAddressAndCode() throws {
+        let link = try #require(PairLink(URL(string: "greenlight://pair?url=https%3A%2F%2Fstudio.example.ts.net%3A8443&code=ABCDEFGHJK")!))
+        #expect(link.url.absoluteString == "https://studio.example.ts.net:8443")
+        #expect(link.code == "ABCDEFGHJK")
+        #expect(PairLink(in: "Open this:\n\n  greenlight://pair?url=https%3A%2F%2Fa.ts.net&code=X\n\nIt works once.")?.code == "X")
+        // uppercase scheme and mixed-case host normalize cleanly
+        let upper = try #require(PairLink(URL(string: "GREENLIGHT://PAIR?url=HTTPS%3A%2F%2FStudio.Example.ts.net%3A8443&code=X")!))
+        #expect(upper.url.absoluteString == "https://studio.example.ts.net:8443")
+        #expect(PairLink(in: "GREENLIGHT://pair?url=https%3A%2F%2FA.ts.net&code=Y")?.url.absoluteString == "https://a.ts.net")
+    }
+
+    @Test(arguments: ["greenlight://pair?code=X", "greenlight://pair?url=https%3A%2F%2Fa.ts.net", "greenlight://pair?url=http%3A%2F%2Fa.ts.net&code=X",
+                      "greenlight://open?url=https%3A%2F%2Fa.ts.net&code=X", "https://pair?url=https%3A%2F%2Fa.ts.net&code=X"])
+    func anyOtherLinkIsRefused(_ link: String) { #expect(PairLink(URL(string: link)!) == nil) }
+
+    /// The token goes to this address with every request, so it is never sent in the clear.
+    @Test func onlyHTTPSLeavesThisPhone() {
+        #expect(HostAddress.parse(" studio.example.ts.net:8443 ")?.absoluteString == "https://studio.example.ts.net:8443")
+        #expect(HostAddress.parse("HTTPS://Studio.Example.ts.net:8443/x?y#z")?.absoluteString == "https://studio.example.ts.net:8443")
+        #expect(HostAddress.parse("https://Studio.ts.net") == HostAddress.parse("https://studio.ts.net"))
+        // Debug policy allows loopback HTTP for tests; Release policy (allowLoopbackHTTP: false) rejects it
+        #expect(HostAddress.parse("http://127.0.0.1:9", allowLoopbackHTTP: true) != nil)
+        #expect(HostAddress.parse("HTTP://LOCALHOST:9", allowLoopbackHTTP: true)?.absoluteString == "http://localhost:9")
+        #expect(HostAddress.parse("http://127.0.0.1:9", allowLoopbackHTTP: false) == nil)
+        #expect(HostAddress.parse("http://localhost:9", allowLoopbackHTTP: false) == nil)
+        for bad in ["http://a.ts.net", "http://127.0.0.1.evil.com", "http://localhost@example.com", "https://me@example.com", "ftp://a.ts.net", "https://", ""] {
+            #expect(HostAddress.parse(bad) == nil, "\(bad)")
+        }
+    }
+
+    @Test func aQuestionReadsWhatTheHostSends() throws {
+        let q = try JSONDecoder().decode(Question.self, from: Data("""
+            {"id":"a-1","seen":"f","kind":"asked","question":"Which?","asked":1700000000,"workspace":"fix","worktree_id":null,"goal":"","step":null,"mr":null,
+             "typed_held":"On the Mac.","options":[{"label":"A","does":"","held":null},{"label":"B","does":"x","held":"On the Mac."}]}
+            """.utf8))
+        #expect(q.about == "fix")
+        #expect(q.options.map(\.held) == [nil, "On the Mac."])
+    }
+
+    @Test func timesReadLikeTheMacAppAndSurviveExtremeTimestamps() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        #expect([5, 61, 7300, 200_000].map { ago(now.addingTimeInterval(-$0), now: now) } == ["just now", "1m ago", "2h ago", "2d ago"])
+        #expect([1, 2, 12].map(Loft.count) == ["One answer needed", "Two answers needed", "12 answers needed"])
+        // extreme / non-finite timestamps must never trap Int(Double)
+        #expect(ago(Date(timeIntervalSince1970: 1e30), now: now) == "just now")
+        #expect(ago(Date(timeIntervalSince1970: -1e30), now: now) == "long ago")
+        #expect(ago(Date(timeIntervalSince1970: .nan), now: now) == "just now")
+    }
+
+    @Test func asyncGateTimesOutCleanlyWhenNoRequestArrives() async {
+        let gate = AsyncGate()
+        do {
+            try await gate.waitEntered(timeout: .milliseconds(50))
+            Issue.record("waitEntered should time out cleanly")
+        } catch is GateTimeout {
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+        // A timed-out blockRequest removes itself synchronously so a subsequent open() still releases the next waiter
+        let gate2 = AsyncGate()
+        await Task.detached { gate2.blockRequest(timeout: .milliseconds(40)) }.value
+        #expect(gate2.timedOut)
+        gate2.open()
+        await Task.detached { gate2.blockRequest(timeout: .milliseconds(500)) }.value
+    }
+
+    @Test @MainActor func theKeychainKeepsReplacesProtectsAndResetsCorruptItems() async throws {
+        let account = "test-" + UUID().uuidString
+        let vault = Vault(account: account)
+        defer { _ = vault.clear() }
+        #expect(vault.load() == .success([]))
+        let a = Host(url: URL(string: "https://a.ts.net")!, name: "a", token: "1"), b = Host(url: URL(string: "https://b.ts.net")!, name: "b", token: "2")
+        #expect(vault.save([a]) && vault.save([a, b]))
+        #expect(vault.load() == .success([a, b]))
+        #expect(vault.save([]) && vault.load() == .success([]))
+
+        // Corrupt bytes in Keychain must report .corrupt and Store.pair must refuse to overwrite them
+        let rawCorrupt = Data("not-valid-json{".utf8)
+        let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "greenlight", kSecAttrAccount: account]
+        #expect(SecItemUpdate(query as CFDictionary, [kSecValueData: rawCorrupt] as CFDictionary) == errSecSuccess)
+        #expect(vault.load() == .failure(.corrupt))
+
+        let srv = try LocalHTTP { req in
+            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-ok","name":"studio"}"#) }
+            return .json(200, #"{"questions":[]}"#)
+        }
+        defer { srv.stop() }
+        let store = Store(vault: vault, every: .seconds(600))
+        #expect(store.vaultError == .corrupt)
+        let link = try #require(PairLink(url: srv.url, code: "ABCDE-FGHJK"))
+        do {
+            try await store.pair(link, phone: "iPhone")
+            Issue.record("pair should have refused to overwrite a corrupt vault")
+        } catch {
+            if case .refused = error {} else { Issue.record("expected .refused, got \(error)") }
+        }
+        var out: CFTypeRef?
+        #expect(SecItemCopyMatching(query.merging([kSecReturnData: true]) { $1 } as CFDictionary, &out) == errSecSuccess)
+        #expect((out as? Data) == rawCorrupt)
+
+        // Explicit reset deletes the corrupt item and allows pairing again
+        #expect(store.resetVault())
+        #expect(store.vaultError == nil && vault.load() == .success([]))
+        try await store.pair(link, phone: "iPhone")
+        #expect(store.hosts.map(\.host.token) == ["tok-ok"])
+
+        // Failed clear leaves vaultError intact
+        let badClear = StubVault(.failure(.corrupt))
+        badClear.clearAllowed = false
+        let stuckStore = Store(vault: badClear, every: .seconds(600))
+        #expect(!stuckStore.resetVault() && stuckStore.vaultError == .corrupt && badClear.clearCalls == 1)
+
+        // resetVault() must refuse to wipe healthy or temporarily unavailable vaults without calling clear()
+        let healthyVault = StubVault(.success([a]))
+        let healthyStore = Store(vault: healthyVault, every: .seconds(600))
+        #expect(!healthyStore.resetVault() && healthyVault.clearCalls == 0 && healthyStore.hosts.map(\.host) == [a] && healthyStore.vaultError == nil)
+
+        let unavailVault = StubVault(.failure(.unavailable))
+        let unavailStore = Store(vault: unavailVault, every: .seconds(600))
+        #expect(!unavailStore.resetVault() && unavailVault.clearCalls == 0 && unavailStore.vaultError == .unavailable)
+    }
+
+    @Test func apiRefusesRedirectsWithoutLeakingToken() async throws {
+        let target = try LocalHTTP { _ in .json(200, #"{"questions":[]}"#) }
+        defer { target.stop() }
+        let targetURL = target.url.appending(path: "leaked").absoluteString
+        let srv = try LocalHTTP { _ in
+            LocalHTTP.Resp(status: 302, headers: [("Location", targetURL)], body: Data())
+        }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "redir", token: "secret-tok")
+        do {
+            _ = try await API.questions(host, etag: nil)
+            Issue.record("302 redirect should have been refused")
+        } catch {
+            if case .refused = error {} else { Issue.record("expected .refused, got \(error)") }
+        }
+        #expect(srv.requests.count == 1)
+        #expect(target.requests.isEmpty, "redirect target must never be contacted or receive Bearer token")
+    }
+
+    @Test func apiAnswerOnlyAcceptsTickOn200() async throws {
+        let count = Counter()
+        let srv = try LocalHTTP { _ in
+            switch count.next() {
+            case 1: return .json(200, #"{"did":"rejected"}"#)
+            case 2: return .json(200, "not-json")
+            default: return .json(200, #"{"did":"tick"}"#)
+            }
+        }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "s", token: "t")
+        let q = Question(id: "q-1", seen: "v1", question: "?", asked: 1, workspace: nil, goal: nil, options: [])
+        do {
+            _ = try await API.answer(host, q, "Yes")
+            Issue.record("unknown did on 200 must not be treated as recorded")
+        } catch {
+            if case .refused = error {} else { Issue.record("expected .refused, got \(error)") }
+        }
+        do {
+            _ = try await API.answer(host, q, "Yes")
+            Issue.record("malformed JSON on 200 must not be treated as recorded")
+        } catch {
+            if case .refused = error {} else { Issue.record("expected .refused, got \(error)") }
+        }
+        let ok = try await API.answer(host, q, "Yes")
+        #expect(ok == .recorded)
+    }
+
+    @Test @MainActor func storeDeduplicatesRepeatedQuestionIDsWithoutCrashing() async throws {
+        let srv = try LocalHTTP { _ in
+            .json(200, #"{"questions":[\#(questionJSON(id: "dup-1", seen: "v1", text: "First")),\#(questionJSON(id: "dup-1", seen: "v2", text: "Duplicate"))]}"#)
+        }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "tok1")
+        let store = Store(vault: StubVault(.success([host])), every: .seconds(600))
+        await store.refresh()
+        #expect(store.asked.count == 1 && store.asked.first?.q.question == "First")
+    }
+
+    @Test @MainActor func storeRefreshesDiscardOutOfOrderAndApplyAnswer401Immediately() async throws {
+        let gate1 = AsyncGate()
+        let count = Counter()
+        let srv = try LocalHTTP { req in
+            if req.path == "/v1/questions" {
+                let n = count.next()
+                if n == 1 {
+                    gate1.blockRequest()
+                    return .json(200, #"{"questions":[\#(questionJSON(id: "q-old", seen: "old", text: "Stale question"))]}"#)
+                }
+                if n == 2 {
+                    return .json(200, #"{"questions":[\#(questionJSON(id: "q-new", seen: "new", text: "Fresh question"))]}"#)
+                }
+                return .json(401, #"{"error":"unpaired"}"#)
+            }
+            return .json(401, #"{"error":"unpaired"}"#)
+        }
+        defer { gate1.openAll(); srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "tok1")
+        let store = Store(vault: StubVault(.success([host])), every: .seconds(600))
+
+        // Start slow GET #1, then complete fast GET #2 before releasing GET #1
+        let t1 = Task { await store.refresh() }
+        try await gate1.waitEntered()
+        await store.refresh()
+        #expect(store.asked.map(\.q.id) == ["q-new"])
+        gate1.open()
+        await t1.value
+        #expect(!gate1.timedOut)
+        #expect(store.asked.map(\.q.id) == ["q-new"], "older GET finishing last must not overwrite newer questions")
+
+        // 401 on answer() must immediately mark host unpaired and clear questions without waiting for poll
+        let a = try #require(store.asked.first)
+        let settled = await store.answer(a, "Retry it")
+        #expect(!settled)
+        #expect(store.hosts.first?.trouble == .unpaired)
+        #expect(store.asked.isEmpty)
+    }
+
+    @Test @MainActor func storeChangedRecoversOnNewVersionConfirmedVersionAndDisappearance() async throws {
+        // Case A: .changed -> failed refresh (503) -> later refresh returns v2 (note updates to "This is what it asks now.")
+        let phaseA = Counter()
+        let srvA = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(409, #"{"did":"changed"}"#) }
+            switch phaseA.next() {
+            case 1: return .json(200, #"{"questions":[\#(questionJSON(id: "q-1", seen: "v1", text: "Old"))]}"#)
+            case 2: return .json(503, #"{"error":"down"}"#)
+            default: return .json(200, #"{"questions":[\#(questionJSON(id: "q-1", seen: "v2", text: "Updated"))]}"#)
+            }
+        }
+        defer { srvA.stop() }
+        let storeA = Store(vault: StubVault(.success([Host(url: srvA.url, name: "studio", token: "t1")])), every: .seconds(600))
+        await storeA.refresh()
+        let a1 = try #require(storeA.asked.first)
+        #expect(await storeA.answer(a1, "Retry it") == false)
+        #expect(storeA.isStale(a1))
+        #expect(storeA.notes[a1.id]?.contains("Couldn't load") == true)
+        #expect(await storeA.answer(a1, "Retry it") == false)
+        await storeA.refresh()
+        let a1Updated = try #require(storeA.asked.first)
+        #expect(a1Updated.q.seen == "v2" && !storeA.isStale(a1Updated))
+        #expect(storeA.notes[a1Updated.id]?.contains("This is what it asks now.") == true)
+
+        // Case B: .changed -> 503 -> later refresh confirms v1 unchanged (stale + note cleared so user can retry)
+        let phaseB = Counter()
+        let srvB = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(409, #"{"did":"changed"}"#) }
+            switch phaseB.next() {
+            case 1: return .json(200, #"{"questions":[\#(questionJSON(id: "q-b", seen: "v1"))]}"#)
+            case 2: return .json(503, #"{"error":"down"}"#)
+            default: return .json(200, #"{"questions":[\#(questionJSON(id: "q-b", seen: "v1"))]}"#)
+            }
+        }
+        defer { srvB.stop() }
+        let storeB = Store(vault: StubVault(.success([Host(url: srvB.url, name: "sB", token: "tB")])), every: .seconds(600))
+        await storeB.refresh()
+        let ab = try #require(storeB.asked.first)
+        #expect(await storeB.answer(ab, "Retry it") == false)
+        #expect(storeB.isStale(ab))
+        await storeB.refresh()
+        let abConfirmed = try #require(storeB.asked.first)
+        #expect(!storeB.isStale(abConfirmed) && storeB.notes[abConfirmed.id] == nil)
+
+        // Case C: .changed -> follow-up refresh returns empty list (treated as settled with no orphaned note)
+        let phaseC = Counter()
+        let srvC = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(409, #"{"did":"changed"}"#) }
+            return phaseC.next() == 1 ? .json(200, #"{"questions":[\#(questionJSON(id: "q-c", seen: "v1"))]}"#) : .json(200, #"{"questions":[]}"#)
+        }
+        defer { srvC.stop() }
+        let storeC = Store(vault: StubVault(.success([Host(url: srvC.url, name: "sC", token: "tC")])), every: .seconds(600))
+        await storeC.refresh()
+        let ac = try #require(storeC.asked.first)
+        #expect(await storeC.answer(ac, "Retry it") == true)
+        #expect(storeC.notes.isEmpty && storeC.staleSeen.isEmpty)
+        #expect(storeC.done?.words == "That was already settled.")
+
+        // Case D: .changed -> immediate follow-up refresh returns same v1 (200) or 304 (must leave feedback and allow retry)
+        for status in [200, 304] {
+            let phaseD = Counter()
+            let srvD = try LocalHTTP { req in
+                if req.path.hasSuffix("/answer") { return .json(409, #"{"did":"changed"}"#) }
+                if phaseD.next() == 1 {
+                    return .json(200, #"{"questions":[\#(questionJSON(id: "q-d", seen: "v1"))]}"#, headers: [("ETag", "\"e1\"")])
+                }
+                return status == 304
+                    ? LocalHTTP.Resp(status: 304, headers: [], body: Data())
+                    : .json(200, #"{"questions":[\#(questionJSON(id: "q-d", seen: "v1"))]}"#)
+            }
+            defer { srvD.stop() }
+            let storeD = Store(vault: StubVault(.success([Host(url: srvD.url, name: "sD", token: "tD")])), every: .seconds(600))
+            await storeD.refresh()
+            let ad = try #require(storeD.asked.first)
+            #expect(await storeD.answer(ad, "Retry it") == false)
+            #expect(!storeD.isStale(ad))
+            #expect(storeD.notes[ad.id]?.contains("Try again") == true)
+        }
+    }
+
+    @Test @MainActor func storeChangedFromReplacedPairingDoesNotDisableNewPairing() async throws {
+        let answerGate = AsyncGate()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") && req.auth == "Bearer tok-old" {
+                answerGate.blockRequest()
+                return .json(409, #"{"did":"changed"}"#)
+            }
+            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-new","name":"studio"}"#) }
+            if req.method == "DELETE" { return .json(200, #"{"ok":true}"#) }
+            return .json(200, #"{"questions":[\#(questionJSON(id: "q-1", seen: "v1"))]}"#)
+        }
+        defer { answerGate.openAll(); srv.stop() }
+        let oldHost = Host(url: srv.url, name: "studio", token: "tok-old")
+        let store = Store(vault: StubVault(.success([oldHost])), every: .seconds(600))
+        await store.refresh()
+        let oldAsk = try #require(store.asked.first)
+
+        let staleAnswer = Task { await store.answer(oldAsk, "Retry it") }
+        try await answerGate.waitEntered()
+        // Replace the pairing with tok-new (which loads the same q-1 / v1) while old answer is in flight
+        try await store.pair(PairLink(url: srv.url, code: "ABCDE-FGHJK")!, phone: "iPhone")
+        answerGate.open()
+        _ = await staleAnswer.value
+        #expect(!answerGate.timedOut)
+
+        let newAsk = try #require(store.asked.first)
+        #expect(newAsk.host.token == "tok-new")
+        #expect(!store.isStale(newAsk) && store.notes.isEmpty)
+    }
+
+    @Test @MainActor func storeSlowUnpairDoesNotRemoveReplacementPairing() async throws {
+        let raceGate = AsyncGate()
+        let deleteCount = Counter()
+        let raceSrv = try LocalHTTP { req in
+            if req.method == "DELETE" && req.auth == "Bearer tok-a" {
+                if deleteCount.next() == 1 { raceGate.blockRequest() }
+                return .json(200, #"{"ok":true}"#)
+            }
+            if req.method == "POST" && req.path == "/v1/pair" { return .json(200, #"{"token":"tok-b","name":"studio"}"#) }
+            return .json(200, #"{"questions":[]}"#)
+        }
+        defer { raceGate.openAll(); raceSrv.stop() }
+        let hostA = Host(url: raceSrv.url, name: "studio", token: "tok-a")
+        let raceStore = Store(vault: StubVault(.success([hostA])), every: .seconds(600))
+        let slowUnpair = Task { await raceStore.unpair(hostA) }
+        try await raceGate.waitEntered()
+        try await raceStore.pair(PairLink(url: raceSrv.url, code: "ABCDE-FGHJK")!, phone: "iPhone")
+        raceGate.open()
+        await slowUnpair.value
+        #expect(!raceGate.timedOut)
+        #expect(raceStore.hosts.map(\.host.token) == ["tok-b"], "stale unpair must never remove the replacement pairing")
+    }
+
+    @Test @MainActor func storeUnpairPreservesOtherHostNoticesAndDistinguishesSaveFailure() async throws {
+        let srvOk = try LocalHTTP { _ in .json(200, #"{"ok":true}"#) }
+        defer { srvOk.stop() }
+        let downStatus = Counter()
+        let srvDown = try LocalHTTP { req in
+            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-a2","name":"down-host"}"#) }
+            if req.method == "DELETE" && downStatus.next() == 1 { return .json(500, #"{"error":"down"}"#) }
+            return .json(200, #"{"questions":[]}"#)
+        }
+        defer { srvDown.stop() }
+        let hostA = Host(url: srvDown.url, name: "down-host", token: "tok-a")
+        let hostB = Host(url: srvOk.url, name: "ok-host", token: "tok-b")
+        let vault = StubVault(.success([hostA, hostB]))
+        let store = Store(vault: vault, every: .seconds(600))
+
+        // Unpairing unreachable host A records A's notice; unpairing host B and even re-pairing A's URL must keep A's old-token notice
+        await store.unpair(hostA)
+        #expect(store.hostNotices[hostA]?.contains("couldn't be told") == true)
+        await store.unpair(hostB)
+        #expect(store.hosts.isEmpty)
+        #expect(store.hostNotices[hostA]?.contains("couldn't be told") == true)
+        #expect(store.hostNotices[hostB] == nil)
+        try await store.pair(PairLink(url: srvDown.url, code: "ABCDE-FGHJK")!, phone: "iPhone")
+        #expect(store.hostNotices[hostA]?.contains("couldn't be told") == true, "re-pairing same URL must keep unrevoked old-token notice")
+        store.dismissHostNotice(hostA)
+        #expect(store.hostNotices.isEmpty)
+
+        // Save failure on unpair keeps host in memory and records save-failure notice; later re-pair clears it
+        let srvOkPair = try LocalHTTP { req in
+            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-b2","name":"ok-host"}"#) }
+            if req.method == "DELETE" { return .json(200, #"{"ok":true}"#) }
+            return .json(200, #"{"questions":[]}"#)
+        }
+        defer { srvOkPair.stop() }
+        let hostSave = Host(url: srvOkPair.url, name: "ok-host", token: "tok-b")
+        let saveVault = StubVault(.success([hostSave]))
+        let saveStore = Store(vault: saveVault, every: .seconds(600))
+        saveVault.saveAllowed = false
+        await saveStore.unpair(hostSave)
+        #expect(saveStore.hosts.count == 1)
+        #expect(saveStore.hostNotices[hostSave]?.contains("couldn't remove") == true)
+        saveVault.saveAllowed = true
+        try await saveStore.pair(PairLink(url: srvOkPair.url, code: "ABCDE-FGHJK")!, phone: "iPhone")
+        #expect(saveStore.hostNotices[hostSave] == nil)
+    }
+
+    @Test @MainActor func storeRepairHandlesOldTokenRevocationOn200And401And500() async throws {
+        let deleteStatus = Counter()
+        let pairSeq = Counter()
+        let srv = try LocalHTTP { req in
+            if req.method == "DELETE" {
+                switch deleteStatus.next() {
+                case 1: return .json(200, #"{"ok":true}"#)
+                case 2: return .json(401, #"{"error":"unpaired"}"#)  // already revoked: must NOT warn
+                default: return .json(500, #"{"error":"down"}"#)     // real failure: must warn
+                }
+            }
+            if req.method == "POST" && req.path == "/v1/pair" {
+                return .json(200, #"{"token":"tok-\#(pairSeq.next())","name":"studio"}"#)
+            }
+            return .json(200, #"{"questions":[]}"#)
+        }
+        defer { srv.stop() }
+        let initial = Host(url: srv.url, name: "studio", token: "tok-0")
+        let store = Store(vault: StubVault(.success([initial])), every: .seconds(600))
+        let link = try #require(PairLink(url: srv.url, code: "ABCDE-FGHJK"))
+
+        try await store.pair(link, phone: "iPhone")
+        #expect(srv.requests.contains { $0.method == "DELETE" && $0.auth == "Bearer tok-0" })
+        #expect(store.hosts.map(\.host.token) == ["tok-1"] && store.hostNotices.isEmpty)
+
+        try await store.pair(link, phone: "iPhone")
+        #expect(srv.requests.contains { $0.method == "DELETE" && $0.auth == "Bearer tok-1" })
+        #expect(store.hosts.map(\.host.token) == ["tok-2"] && store.hostNotices.isEmpty, "401 on old-token revoke means already revoked, not an error")
+
+        let tok2 = try #require(store.hosts.first?.host)
+        try await store.pair(link, phone: "iPhone")
+        #expect(store.hosts.map(\.host.token) == ["tok-3"])
+        #expect(store.hostNotices[tok2]?.contains("still lists an older pairing") == true)
+    }
+
+    @Test @MainActor func consecutiveIdenticalAnswersProduceDistinctDoneNoticeIDs() async throws {
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(200, #"{"did":"tick"}"#) }
+            return .json(200, #"{"questions":[\#(questionJSON(id: "q-1")),\#(questionJSON(id: "q-2"))]}"#)
+        }
+        defer { srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t1")])), every: .seconds(600))
+        await store.refresh()
+        let first = try #require(store.asked.first { $0.q.id == "q-1" })
+        let second = try #require(store.asked.first { $0.q.id == "q-2" })
+        #expect(await store.answer(first, "Retry it"))
+        let firstNotice = try #require(store.done)
+        #expect(await store.answer(second, "Retry it"))
+        let secondNotice = try #require(store.done)
+        #expect(firstNotice.words == secondNotice.words && firstNotice.id != secondNotice.id)
+    }
+
+    @Test @MainActor func storeFollowRecoversAutomaticallyFromUnavailableVault() async throws {
+        let srv = try LocalHTTP { _ in .json(200, #"{"questions":[\#(questionJSON(id: "q-rec"))]}"#) }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "tok-1")
+        let lockedVault = StubVault(.failure(.unavailable))
+        let store = Store(vault: lockedVault, every: .milliseconds(50))
+        #expect(store.vaultError == .unavailable)
+
+        // Pair refuses while unavailable
+        do {
+            try await store.pair(PairLink(url: srv.url, code: "ABCDE-FGHJK")!, phone: "iPhone")
+            Issue.record("pair must refuse when vault is unavailable")
+        } catch {
+            if case .refused = error {} else { Issue.record("expected .refused, got \(error)") }
+        }
+
+        // Start follow() while locked, then unlock vault: follow() reloads and fetches questions automatically
+        let task = Task { await store.follow() }
+        defer { task.cancel() }
+        try await Task.sleep(for: .milliseconds(80))
+        lockedVault.loadResult = .success([host])
+        for _ in 0..<40 where store.asked.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(store.vaultError == nil)
+        #expect(store.asked.map(\.q.id) == ["q-rec"])
+    }
+
+    @Test @MainActor func storePairSetsPairingFlagAndRejectsConcurrentPair() async throws {
+        let gate = AsyncGate()
+        let srv = try LocalHTTP { req in
+            if req.path == "/v1/pair" {
+                gate.blockRequest()
+                return .json(200, #"{"token":"tok-1","name":"studio"}"#)
+            }
+            return .json(200, #"{"questions":[]}"#)
+        }
+        defer { gate.openAll(); srv.stop() }
+        let store = Store(vault: StubVault(.success([])), every: .seconds(600))
+        let link = try #require(PairLink(url: srv.url, code: "ABCDE-FGHJK"))
+
+        let first = Task { try await store.pair(link, phone: "iPhone") }
+        try await gate.waitEntered()
+        #expect(store.pairing)
+        do {
+            try await store.pair(link, phone: "iPhone")
+            Issue.record("concurrent pair should be refused while pairing is in flight")
+        } catch {
+            if case .refused = error {} else { Issue.record("expected .refused, got \(error)") }
+        }
+        gate.open()
+        try await first.value
+        #expect(!gate.timedOut)
+        #expect(!store.pairing && store.hosts.count == 1)
+    }
+}

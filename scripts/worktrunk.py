@@ -9,6 +9,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import ade_common
 import bins
 from _gl import repo_config
 
@@ -129,6 +130,12 @@ def _switch_path(repo, branch, stdout):
     return paths[0]
 
 
+def _default_base(repo):
+    """The default branch, as wt starts a branch with no base from; None (git's HEAD) when the repo names none."""
+    refs = ("origin/HEAD", "origin/main", "origin/master", "main", "master")
+    return next((r for r in refs if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{r}^{{commit}}")), None)
+
+
 def create(repo, branch, base=None):
     """Create a branch and worktree; return its actual path from Worktrunk (or git worktree fallback)."""
     if not _valid_ref(branch) or (base is not None and not _valid_ref(base)):
@@ -141,7 +148,7 @@ def create(repo, branch, base=None):
     except _WtMissing:
         dest = _git_wt_dest(repo, branch)
         git_args = ["add", "--no-track", "-b", branch, dest]  # as wt: the base isn't where it pushes
-        if base is not None:
+        if base := base or _default_base(repo):
             git_args.append(base)
         _git_worktree(repo, *git_args)
         return dest

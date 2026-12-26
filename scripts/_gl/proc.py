@@ -308,7 +308,7 @@ def run_with_retries(
             if busy >= (1 if starved else SLOT_BUSY_TRIES):
                 _slots["starved"] = True
                 span_d["msg_class"] = "busy"
-                raise cmd_error(f"{' '.join(cmd)}: {e}", tool=tool, msg_class="busy") from None
+                raise cmd_error(f"{' '.join(cmd)}: {e}", tool=tool, msg_class="busy", err=str(e)) from None
             continue
         except subprocess.TimeoutExpired as e:
             fails += 1
@@ -320,7 +320,8 @@ def run_with_retries(
         except OSError as e:
             cls = _classify_os_error(e, tool, cwd, exc_cls)
             span_d.update(msg_class=cls)
-            raise cmd_error(f"{cmd[0]}: {e.strerror or type(e).__name__}", tool=tool, msg_class=cls) from None
+            err_msg = e.strerror or type(e).__name__
+            raise cmd_error(f"{cmd[0]}: {err_msg}", tool=tool, msg_class=cls, err=f"{tool}: {err_msg}") from None
 
         if p.returncode == 0:
             return p.stdout

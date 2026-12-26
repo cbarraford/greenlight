@@ -324,6 +324,7 @@ def test_cli_says_when_theres_nothing_to_show_and_what_a_command_takes(gl_home, 
 
 
 def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
+    monkeypatch.setattr(auto._paths, "own_home", lambda: True)  # this temporary home plays the account's own
     import stat
     import sys
 
@@ -379,6 +380,17 @@ def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
         assert "launch agent loaded" in run_cli("install")
         assert (gl_home / "Library/LaunchAgents/greenlight-auto.plist").is_file()
         assert m_run.call_count == 2
+        tmux_plist = gl_home / "Library/LaunchAgents/dev.greenlight.tmux.plist"
+        tmux_plist.write_text("x")
+        m_run.reset_mock()
+        m_run.return_value = auto.subprocess.CompletedProcess([], 113, "", "")
+        out = run_cli("uninstall")
+        assert "greenlight-auto launch agent removed" in out
+        assert "dev.greenlight.tmux launch agent removed" in out
+        assert not (gl_home / "Library/LaunchAgents/greenlight-auto.plist").exists()
+        assert not tmux_plist.exists()
+        out2 = run_cli("uninstall")
+        assert "greenlight-auto launch agent not installed" in out2 and "dev.greenlight.tmux" not in out2
 
     with (
         mock.patch.object(auto.Path, "home", return_value=gl_home),
@@ -443,6 +455,7 @@ def test_tick_removes_pid_files_of_killed_runs(gl_home):
 
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(platform, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(auto._paths, "own_home", lambda: True)  # this temporary home plays the account's own
     state = tmp_path / "my state & more"
     state.mkdir()
     (state / "automations.json").write_text("{")
@@ -460,7 +473,33 @@ def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(pla
         assert "loginctl enable-linger" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("script", ["auto.py", "phone_api.py"])
+def test_a_temporary_home_never_reaches_the_real_service_manager(script, tmp_path):
+    """The service manager is the account's, whatever HOME says: verifying an uninstall in a temporary HOME turned the host's
+    real timer off (#870)."""
+    home, state, bin_, log = (tmp_path / d for d in ("home", "state", "bin", "calls"))
+    for d in (home, state, bin_):
+        d.mkdir()
+    (state / "config.json").write_text(json.dumps({"phone": {"enabled": True}}))
+    for tool in ("systemctl", "launchctl"):
+        (bin_ / tool).write_text(f'#!/bin/sh\necho "{tool} $*" >> "{log}"\n')
+        (bin_ / tool).chmod(0o755)
+    env = {**os.environ, "HOME": str(home), "GREENLIGHT_HOME": str(state), "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}"}
+
+    def run(*args):
+        p = subprocess.run([sys.executable, str(Path(auto.__file__).with_name(script)), *args], env=env, capture_output=True, text=True, timeout=60, check=False)
+        assert not log.exists(), log.read_text()
+        assert p.returncode == 0 and "isn't this account's home" in p.stdout, p
+        return [f for f in home.rglob("greenlight-*") if f.is_file()]
+    assert not run("uninstall")  # nothing there: still says why the real one is left alone
+    assert run("install")
+    if script == "auto.py":
+        assert run("install", "--if-missing")
+    assert not run("uninstall")
+
+
 def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(auto._paths, "own_home", lambda: True)  # this temporary home plays the account's own
     monkeypatch.delenv("GREENLIGHT_HOME", raising=False)
     fake_home = tmp_path / "user"
     fake_home.mkdir()
