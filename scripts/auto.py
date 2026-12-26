@@ -644,6 +644,7 @@ PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 _HOME_CONFLICT = "A timer is already installed for another state folder; run `auto.py tick` for this one from cron."
 _SYSTEMD_ERR = ("The timer needs systemd's user services, and `systemctl --user` doesn't work here. Turn systemd on (WSL: "
                 "systemd=true under [boot] in /etc/wsl.conf), or have cron run `auto.py tick` every minute.")
+LINGER_DIR = Path("/var/lib/systemd/linger")
 
 
 def _sd_quote(s: object) -> str:
@@ -818,7 +819,7 @@ def _install_systemd(if_missing: bool) -> None:
                 subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
         sys.exit(_SYSTEMD_ERR)
     print("greenlight-auto.timer enabled")
-    if not Path("/var/lib/systemd/linger", getpass.getuser()).exists():
+    if not (LINGER_DIR / getpass.getuser()).exists():
         print("It stops when you log out of this machine. To keep it running: loginctl enable-linger")
 
 

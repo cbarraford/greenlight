@@ -461,7 +461,9 @@ def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(pla
     monkeypatch.setattr(auto.Path, "home", classmethod(lambda cls: tmp_path / "user"))
     monkeypatch.setattr(auto.sys, "platform", platform)
     monkeypatch.setattr(auto.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
-    monkeypatch.setattr(auto.getpass, "getuser", lambda: "no-linger")  # not whether this machine's own user lingers
+    linger_dir = tmp_path / "linger"
+    monkeypatch.setattr(auto, "LINGER_DIR", linger_dir)
+    monkeypatch.setattr(auto.getpass, "getuser", lambda: "alice")
     monkeypatch.setattr(auto.sys, "argv", ["auto.py", "install"])
     auto.main()
     if platform == "darwin":
@@ -470,6 +472,10 @@ def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(pla
     else:
         assert f'"GREENLIGHT_HOME={state}"' in (tmp_path / "user/.config/systemd/user/greenlight-auto.service").read_text()
         assert "loginctl enable-linger" in capsys.readouterr().out
+        linger_dir.mkdir()
+        (linger_dir / "alice").write_text("")
+        auto.main()
+        assert "loginctl enable-linger" not in capsys.readouterr().out
 
 
 def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
@@ -570,6 +576,7 @@ def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
         mock.patch.object(auto.Path, "home", return_value=fake_home),
         mock.patch.object(auto.subprocess, "run", return_value=ok_cp) as m_run,
         mock.patch.object(auto.sys, "platform", "linux"),
+        mock.patch.object(auto, "LINGER_DIR", tmp_path / "linger"),
     ):
         unit_dir = fake_home / ".config/systemd/user"
         svc, tmr = unit_dir / "greenlight-auto.service", unit_dir / "greenlight-auto.timer"
