@@ -178,12 +178,12 @@ def test_tryout_ci_reuse_clean_only_and_custom_map(isolated, tmp_path):
 def test_reuse_of_split_mac_checks_follows_the_suite(isolated):
     _, tryout, *_ = isolated
     native_ui, swift = "macos-swift (native-ui)", "macos-swift (swift)"
-    core, multi = "macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"
+    shards = [f"macos-swift (native-ui-{name})" for name in ("floors", "settings", "multi")]
 
     assert tryout.ci_reusable_gates({native_ui}) == {"test-ui": native_ui}
-    assert tryout.ci_reusable_gates({core, multi}) == {"test-ui": f"{core} + {multi}"}
-    assert "test-ui" not in tryout.ci_reusable_gates({core})
-    assert "test-ui" not in tryout.ci_reusable_gates({multi})
+    assert tryout.ci_reusable_gates(set(shards)) == {"test-ui": " + ".join(shards)}
+    for missing in shards:
+        assert "test-ui" not in tryout.ci_reusable_gates(set(shards) - {missing})
     assert tryout.ci_reusable_gates({swift}) == {"typecheck": swift, "test-swift": swift}
     assert tryout.ci_reusable_gates({"macos-swift"})["test-ui"] == "macos-swift"
 

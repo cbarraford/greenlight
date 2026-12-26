@@ -3,6 +3,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import test_uitest
 import tryout
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +52,8 @@ def test_native_shards_run_every_make_test_ui_suite():
     suites = [cmd.removeprefix("python3 ") for cmd in recipe("test-ui")]
     assert "tests/test_uitest_relaunch.py" in suites
     sharded = [s for row in re.findall(r"^ +suites: (.+)$", job("macos-native-ui"), re.M) for s in row.split()]
-    assert sorted(sharded) == sorted(suites)  # each in one shard, once
+    parts = [f"tests/test_uitest.py:{part}" for part in test_uitest.PARTS]
+    assert sorted(sharded) == sorted([*parts, *(s for s in suites if s != "tests/test_uitest.py")])  # each in one shard, once
     # A change to a suite alone must start the job.
     shared = re.search(r"^ +(shared=\(.+\))$", job("changes"), re.M)
     assert shared

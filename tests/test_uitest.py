@@ -4172,31 +4172,21 @@ def verify_dual_host(binary: Path) -> None:
         verify_chief_acts(ui3, "local-auth")  # and that Chief in a terminal on this Mac
 
 
-def main() -> None:
-    if sys.platform != "darwin":
-        print("skip test_uitest.py (macOS only)")
-        return
+def verify_gone(*sessions: tuple[int, str, Path]) -> None:
+    """Clean teardown killed each session's isolated tmux server, process and tempdir."""
+    for pid, sock, _ in sessions:
+        check = subprocess.run(["tmux", "-L", sock, "list-sessions"], capture_output=True, text=True)
+        assert check.returncode != 0, f"isolated tmux server {sock} survived stop()"
+        assert_process_gone(pid)
+    time.sleep(0.5)
+    leaked = [str(root) for _, _, root in sessions if root.exists()]
+    assert not leaked, f"leaked uitest tempdirs: {leaked}"
+    print("ok  isolated tmux servers, child processes & temp directories cleaned up")
 
-    shot_dir = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-shots-"))
-    shot_dir.mkdir(parents=True, exist_ok=True)
-    env_bin = os.environ.get("UITEST_BINARY", "").strip()
-    binary = Path(env_bin) if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK) else uitest.build_test_binary()
 
-    # Launch TWO concurrent instances simultaneously (default + adversarial) to verify parallel isolation
-    with (
-        uitest.UITestSession(fixture="default", binary=binary, args=RIDE) as ui1,
-        uitest.UITestSession(fixture="adversarial", binary=binary, args=SAVED_NARROW_SETTINGS + LEGACY_SCROLLERS) as ui2,
-        ThreadPoolExecutor(max_workers=1) as executor,
-    ):
-        p1, p2 = ui1.ping(), ui2.ping()
-        assert p1["ok"] and p2["ok"]
-        assert p1["pid"] != p2["pid"]
-        assert p1["tmuxSocket"] != p2["tmuxSocket"]
-        assert p1["greenlightHome"] != p2["greenlightHome"]
-        pid1, pid2 = int(p1["pid"]), int(p2["pid"])
-        tmux_sock_1, tmux_sock_2 = ui1.tmux_socket, ui2.tmux_socket
-        print(f"ok  two parallel --uitest instances running (pids {pid1}, {pid2})")
-
+def floors(binary: Path, shot_dir: Path) -> None:
+    """Terminal, floors, chat and the queue; then Full send's board and the two-host app."""
+    with uitest.UITestSession(fixture="default", binary=binary, args=RIDE) as ui1:
         # 1. Terminal: Pipe -> Basement, PTY round-trip, ⌘J palette, multi-tab ops, openWorkspace
         verify_terminal_pty_and_tabs(ui1, shot_dir)
         verify_card_keys(ui1, shot_dir)
@@ -4237,6 +4227,46 @@ def main() -> None:
         verify_dashboard_min_width(ui1)
         verify_batch_keys(ui1)
         verify_trust_prompt(ui1, shot_dir)
+        assert_clean_web(ui1, "ui1")
+        gone = (int(ui1.ping()["pid"]), ui1.tmux_socket, ui1.root)
+    verify_gone(gone)
+
+    # Both fixtures run in the background. Join before the stack test takes focus.
+    with (
+        ThreadPoolExecutor(max_workers=1) as executor,
+        uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3,
+    ):
+        dual_host = executor.submit(verify_dual_host, binary)
+        assert ui3.action("floor", to="center")["ok"]
+        ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
+        verify_board_click_modifiers(ui3, shot_dir)
+        verify_fullsend_panel(ui3, shot_dir)
+        verify_sheet_keeps_control(ui3)
+        verify_settings_controls(ui3, shot_dir)
+        verify_away_settings(ui3, shot_dir)
+        verify_full_send_bar(ui3, shot_dir)
+        verify_live_settings(ui3, shot_dir)
+        assert_clean_web(ui3, "ui3")
+        dual_host.result()
+
+
+def settings(binary: Path, shot_dir: Path) -> None:
+    """Settings and the app's own windows, beside an adversarial instance; then a stack's board clicks."""
+    # Launch TWO concurrent instances simultaneously (default + adversarial) to verify parallel isolation
+    with (
+        uitest.UITestSession(fixture="default", binary=binary, args=RIDE) as ui1,
+        uitest.UITestSession(fixture="adversarial", binary=binary, args=SAVED_NARROW_SETTINGS + LEGACY_SCROLLERS) as ui2,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        p1, p2 = ui1.ping(), ui2.ping()
+        assert p1["ok"] and p2["ok"]
+        assert p1["pid"] != p2["pid"]
+        assert p1["tmuxSocket"] != p2["tmuxSocket"]
+        assert p1["greenlightHome"] != p2["greenlightHome"]
+        pid1, pid2 = int(p1["pid"]), int(p2["pid"])
+        print(f"ok  two parallel --uitest instances running (pids {pid1}, {pid2})")
+        assert ui1.action("floor", to="center")["upstairs"]
+        ui1.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
 
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
@@ -4282,35 +4312,8 @@ def main() -> None:
         assert ui1.action("clearErrors")["ok"]
         assert_clean_web(ui1, "ui1-after-clear")
         print(f"ok  zero WKWebView page/console errors across both parallel instances (shots in {shot_dir})")
-        root_1, root_2 = ui1.root, ui2.root
-
-    # 7. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
-    for sock in (tmux_sock_1, tmux_sock_2):
-        check = subprocess.run(["tmux", "-L", sock, "list-sessions"], capture_output=True, text=True)
-        assert check.returncode != 0, f"isolated tmux server {sock} survived stop()"
-    assert_process_gone(pid1)
-    assert_process_gone(pid2)
-    time.sleep(0.5)
-    assert not root_1.exists() and not root_2.exists(), f"leaked uitest tempdirs: {root_1.exists()}, {root_2.exists()}"
-    print("ok  isolated tmux servers, child processes & temp directories cleaned up")
-
-    # Both fixtures run in the background. Join before the stack test takes focus.
-    with (
-        ThreadPoolExecutor(max_workers=1) as executor,
-        uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3,
-    ):
-        dual_host = executor.submit(verify_dual_host, binary)
-        assert ui3.action("floor", to="center")["ok"]
-        ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
-        verify_board_click_modifiers(ui3, shot_dir)
-        verify_fullsend_panel(ui3, shot_dir)
-        verify_sheet_keeps_control(ui3)
-        verify_settings_controls(ui3, shot_dir)
-        verify_away_settings(ui3, shot_dir)
-        verify_full_send_bar(ui3, shot_dir)
-        verify_live_settings(ui3, shot_dir)
-        assert_clean_web(ui3, "ui3")
-        dual_host.result()
+        gone = ((pid1, ui1.tmux_socket, ui1.root), (pid2, ui2.tmux_socket, ui2.root))
+    verify_gone(*gone)
 
     # 9. #419's board-click edges natively: a stack hub, a double-click, a row's Answer button
     with uitest.UITestSession(fixture="stack", binary=binary, args=RIDE) as ui4:
@@ -4319,6 +4322,24 @@ def main() -> None:
         verify_native_pointer(ui4)
         verify_native_focus(ui4)  # last: it makes the app active
         assert_clean_web(ui4, "ui4")
+
+
+PARTS = {"floors": floors, "settings": settings}  # CI runs each on its own Mac; no argument runs both
+
+
+def main() -> None:
+    parts = sys.argv[1:] or list(PARTS)
+    assert set(parts) <= set(PARTS), f"unknown part in {parts}: {', '.join(PARTS)}"
+    if sys.platform != "darwin":
+        print("skip test_uitest.py (macOS only)")
+        return
+
+    shot_dir = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-shots-"))
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    env_bin = os.environ.get("UITEST_BINARY", "").strip()
+    binary = Path(env_bin) if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK) else uitest.build_test_binary()
+    for part in parts:
+        PARTS[part](binary, shot_dir)
     print("all uitest checks passed")
 
 

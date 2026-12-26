@@ -191,8 +191,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: core
-            suites: tests/test_uitest.py
+          - name: floors
+            suites: tests/test_uitest.py:floors
+          - name: settings
+            suites: tests/test_uitest.py:settings
           - name: multi
             suites: tests/test_uitest_l1.py tests/test_uitest_palette.py tests/test_uitest_relaunch.py
     # Replace only the pending first-attempt main job per shard. Reruns of older commits use their own groups.
@@ -212,7 +214,7 @@ jobs:
           set -euo pipefail
           for suite in $SUITES; do
             echo "::group::$suite"
-            UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u "$suite"
+            UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u ${suite/:/ }  # file:part
             echo "::endgroup::"
           done
       - name: Upload failure diagnostics
