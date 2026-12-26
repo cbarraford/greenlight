@@ -56,6 +56,7 @@ ACTING = ("tell", "fix", "verify")  # answers that send an agent; a written_bar 
 BAR_KEYS = frozenset(("repo", "kinds", "answers", "min"))  # a written_bar entry's keys
 OWN = decisions.TICK_OWN  # run_answers carries these out
 AGAIN_SECS = 180  # an answer's agent that isn't working this long after it was sent has finished
+PUSH_ELSEWHERE = "Pushing also needs \"Push it\" on the question about replacing the PR's commits. The agent starts once you've answered both."
 LEAVE = {"id": "leave", "label": "Leave it", "does": "Nothing happens until you or an agent changes something."}
 LOOP_FAILED_N = 5
 LOOP_ACTIVITY_N = 5
@@ -76,7 +77,7 @@ def _label(v):
 def _stages(row):
     """(where it is, every stage in order) from the repo's lifecycle; ("", []) when it can't be read."""
     import greenlight  # noqa: PLC0415
-    step = (row.get("next") or {}).get("step") or ""
+    step = (decisions.clean_row(row).get("next") or {}).get("step") or ""
     with contextlib.suppress(Exception):
         keys = [s["key"] for s in greenlight.lifecycle_doc(row["project"])["stages"]]
         if step in keys:
@@ -220,9 +221,11 @@ def _plain(row, f, raw, acts):
 
 
 def _text(row, f, q):
-    mr = row.get("mr") or {}
+    row = decisions.clean_row(row)
+    mr, name = row.get("mr") or {}, row.get("name") or ""
     about = q.get("about") or _line(f.get("goal"), 300)
-    parts = [f"{row['name']}: {q['question']}" if not q["question"].startswith(row["name"]) else q["question"],
+    head = f"{name}: {q['question']}" if name and not q["question"].startswith(name) else q["question"]
+    parts = [head,
              "\n".join(x for x in (f"Goal: {about}" if about else "", f"Stage: {f['stage']}" if f.get("stage") else "") if x),
              q.get("now") or "", f"Why you: {q['why_you']}" if q.get("why_you") else "",
              "Tried:\n" + "\n".join(f"- {x}" for x in q["tried"]) if q.get("tried") else "", f"Checks: {q['checked']}" if q.get("checked") else "",
@@ -349,6 +352,7 @@ def _alt_agent(row, card):
     import autonomy  # noqa: PLC0415
     import dash  # noqa: PLC0415
     import harness  # noqa: PLC0415
+    row = decisions.clean_row(row)
     prev, dispatches, step = None, card.get("dispatches") or [], (row.get("next") or {}).get("step")
     for d in dispatches:  # the newest run the loop counter counts: this step's, not a quota death, not one that moved on
         if autonomy.eligible_dispatch(d, step, row, dispatches) and d.get("agent"):
@@ -412,15 +416,16 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     import ws_state  # noqa: PLC0415
     loop = dict(loop or {})
     if row is None:
-        ids, rows = {*ws, loop.get("worktree_id"), loop.get("ws")} - {None, ""}, decisions.rows()
+        ids = {x for x in (*ws, loop.get("worktree_id"), loop.get("ws")) if isinstance(x, str) and x}
+        rows = decisions.rows()
         named = [r for r in rows if r.get("name") in ids]  # a display name only when no id matched and it names one workspace
         row = next((r for r in rows if r.get("id") in ids), None) or (named[0] if len(named) == 1 else None)
-    if row is None:
-        row = {"id": loop.get("worktree_id") or "", "name": loop.get("ws") or "workspace",
-               "next": {"step": loop.get("step") or ""}, "mr": {}}
+    row = (decisions.clean_row(row) if row is not None
+           else {"id": loop.get("worktree_id") or "", "name": loop.get("ws") or "workspace",
+                 "next": {"step": loop.get("step") or ""}, "mr": {}})
     if card is None:
         ck = row.get("card") or loop.get("card") or row.get("name")
-        loaded = ws_state.load(ck) if ck and ws_state.path(ck).exists() else {}
+        loaded = ws_state.load(ck) if isinstance(ck, str) and ck and ws_state.path(ck).exists() else {}
         wid = row.get("id") or loop.get("worktree_id")
         card = {} if wid and loaded.get("id") and loaded["id"] != wid else loaded
     step = loop.get("step") or (row.get("next") or {}).get("step") or ""
@@ -488,6 +493,30 @@ def _not_auto(row, first, raw, *, written, led, looped, local, kind, sure, need,
     return "acted_before" if _acted_before(row, decisions.load()) else ""
 
 
+def _pushes_past(act, key, row, local):
+    """Whether this written answer sends an agent to push a rewritten branch from another question than the one the push gate
+    reads (fullsend.push_approval takes a yes on the publish question's key alone, which names both heads)."""
+    import fullsend  # noqa: PLC0415
+    # ponytail: reads the label, not `say` ("Do not push yet" is no push): one only `say` mentions still goes out at once, and is refused
+    return (local == "diverged" and act["id"] == "tell" and not str(key).startswith(f"@stuck:{row.get('card')}:publish@")
+            and (act.get("pushes") is True or bool(re.search(r"\bpush", act["label"], re.I)) and not FORBID_RE.search(act["label"]))
+            and fullsend.is_member(row))
+
+
+def _awaits_push_yes(rec, row, act):
+    """An answer that pushes a rewritten branch, still without your yes on the publish question: its agent would only be refused
+    by the push gate, so it waits, unclaimed, for that yes (or goes stale). Either question may be answered first."""
+    import fullsend  # noqa: PLC0415
+    import local_gates  # noqa: PLC0415
+    if not _pushes_past(act, rec.get("key"), row, "diverged") or time.time() - (rec.get("answered") or 0) > LATE_SECS:
+        return False
+    if (rec.get("sha"), rec.get("goal")) != ((row.get("mr") or {}).get("sha"), row.get("goal")):
+        return False  # stale: _run_one_answer says so
+    with contextlib.suppress(Exception):  # a checkout that can't be read holds up no other workspace's answer: this one goes out, to the gate
+        return fullsend.relation(row) == "diverged" and not fullsend.push_approval(row, local_gates.head_sha(row["path"]))
+    return False
+
+
 def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     """The question to send instead of `text` about one Full send workspace, or None to send it as it is: {text, options, shown,
     acts, raw, auto, written, confidence, sure, kind, repo, workspace, worktree_id}. written: by the model; confidence: its writer's (0 for the plain form); sure: that
@@ -509,7 +538,13 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     f = facts(row, card, raw)
     acts = allowed(row, native)
     written = _ask_model(f, acts, key, raw, (row.get("mr") or {}).get("sha"))
+    local = ""
+    with contextlib.suppress(Exception):
+        import fullsend  # noqa: PLC0415
+        local = fullsend.relation(row)
     q = written or _plain(row, f, raw, acts)
+    if any(_pushes_past(a, key, row, local) for a in q["answers"]):
+        q = q | {"now": "\n\n".join(x for x in (q.get("now"), PUSH_ELSEWHERE) if x)}
     answers, conf = q["answers"], q["confidence"]  # the writer's own, before an override that leads takes its claim away
     led = bool(written) and bool(q.get("first_kept"))  # its own pick still leads: what Settings' evidence credits its confidence to
     if not q.get("first_kept"):  # its recommendation was filtered out (or cached before this mark): its confidence and because were about that one
@@ -523,10 +558,6 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     body, first, auto = _text(row, f, q), answers[0] if answers else None, None
     # what the record calls it: from the key or the step when none is given (stage keys like ci_green, slugged as entries' kinds are)
     kind_r = decisions.slug(decisions.kind_of(kind, key, [decisions.situation(row)]))
-    local = ""
-    with contextlib.suppress(Exception):
-        import fullsend  # noqa: PLC0415
-        local = fullsend.relation(row)
     need = bar(row, kind_r, first["id"], local=local) if first else None
     mine = first is not None and (first["id"] in ACTING or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask))
     why = _not_auto(row, first, raw, written=bool(written), led=led, looped=bool(looped), local=local, kind=kind_r, sure=q["confidence"],
@@ -703,11 +734,13 @@ def _plain_deadline_mode(choice_text, kind, row=None, act=None):
     low = autonomy.norm(choice_text or "")
     if kind == "agent-stuck" and low in ("dispatch again", "continue"):
         return "agent_stuck"
+    row = decisions.clean_row(row) if row is not None else None
     if row and not row.get("_stale_forge"):
-        step = (row.get("next") or {}).get("step")
+        nxt = row.get("next") or {}
+        step = nxt.get("step")
         if step == "ready" and low == "mark ready" and row.get("path"):
             return "ready"
-        if step == "milestone" and low == "use latest release" and (row.get("next") or {}).get("cmd"):
+        if step == "milestone" and low == "use latest release" and nxt.get("cmd"):
             return "milestone"
     return None
 
@@ -1033,6 +1066,8 @@ def run_answers(rows, now=None, *, full=True):
         if rec.get("did") or rec.get("undone"):
             continue
         if act and act["id"] in OWN and row and not row.get("_stale_forge") and (via != "auto" or rec.get("loop_breaker") or fullsend.is_member(row)):
+            if _awaits_push_yes(rec, row, act):
+                continue
             if msg := _run_one_answer(rec, row, act, now_ts):
                 done.append(msg)
         elif via == "deadline" and rec.get("answer") and (not act or act["id"] not in OWN):

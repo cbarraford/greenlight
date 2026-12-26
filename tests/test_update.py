@@ -1,4 +1,5 @@
 """Tests for scripts/update.py: versioned backend installs, the locked swap, smoke rollback, adopt, and the scheduler path."""
+import contextlib
 import fcntl
 import io
 import json
@@ -473,22 +474,245 @@ def test_a_git_that_hangs_is_a_refusal_not_a_crash(tmp_path, monkeypatch):
         update._git(tmp_path, "fetch", "-q", "origin")
 
 
-def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill):
-    def check():
-        out = {}
-        diag._doctor_self_update(lambda name, ok, **kw: out.update({name: (ok, kw.get("state"))}))
-        return out.get("self_update")
+def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill, monkeypatch):
+    def doctor_self_update(quick=False):
+        d = diag.with_fixes(diag.doctor(quick=quick))
+        chk = next((c for c in d["checks"] if c["check"] == "self_update"), None)
+        return chk, d.get("fixes", {}).get("self_update")
+
+    # isolate unrelated forge/agent/ios subprocesses while running the real diag.doctor() path
+    monkeypatch.setattr(diag.bins, "find", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_agents", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_ade", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_driver", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_ios", lambda *_a, **_k: None)
     _origin, skill = git_skill
-    assert check() == (True, "ok")
+    assert doctor_self_update(quick=True) == (None, None)  # quick skips self_update
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": True, "state": "ok"} and fix is None
     (skill / "SKILL.md").write_text("mine\n")
-    assert check() == (False, "dirty")
-    assert "self_update" in diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "dirty"}]})["fixes"]
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": False, "state": "dirty"} and "stash" in fix
     _git_at(skill, "commit", "-qam", "mine")
-    assert check() == (False, "diverged")
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": False, "state": "diverged"} and "fast-forward" in fix
     _git_at(skill, "checkout", "-q", "-b", "side")
-    assert check() == (False, "branch")
-    (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": str(_origin)}}))
-    assert check() == (False, "other_checkout")
-    assert "self_update.source" in diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "other_checkout"}]})["fixes"]["self_update"]
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": False, "state": "branch"} and "self_update.ref" in fix
+    # git checkout pointing at a different source checkout
+    other = skill.parent / "other-checkout"
+    other.mkdir()
+    for elsewhere in (other, _origin):
+        (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": str(elsewhere)}}))
+        chk, fix = doctor_self_update()
+        assert chk == {"check": "self_update", "ok": False, "state": "other_checkout"} and "self_update.source" in fix
     (diag.home() / "config.json").unlink()
-    assert check() is None  # self_update is off
+    assert doctor_self_update() == (None, None)  # self_update is off
+
+
+def test_doctor_self_update_copy_errors_and_other_install_modes(env):
+    origin = _source_repo(env["tmp"] / "origin")
+    _git_at(origin, "branch", "-M", "main")
+    src = env["tmp"] / "src"
+    subprocess.run(["git", "clone", "-q", str(origin), str(src)], check=True)
+    # copy install (a real directory with VERSION and no .git)
+    env["skill"].mkdir(parents=True)
+    (env["skill"] / "VERSION").write_text("00000000\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "origin/main"}}))
+    assert update.self_update_status() == "ok"
+    # malformed refs beginning with '-' or ranges must fail rather than report ok
+    for bad_ref in ("--bad", "-bad", "HEAD..HEAD", "origin/no-such-branch"):
+        (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": bad_ref}}))
+        assert update.self_update_status() == "git", bad_ref
+    # missing source directory
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(env["tmp"] / "missing")}}))
+    assert update.self_update_status() == "git"
+    # restore valid config and exercise versions / link / none install layouts
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "origin/main"}}))
+    shutil.rmtree(env["skill"])
+    assert update.self_update_status() == "none"
+    external = env["tmp"] / "external-skill"
+    external.mkdir()
+    env["skill"].symlink_to(external)
+    assert update.self_update_status() == "link"
+    env["skill"].unlink()
+    v1 = env["gl"] / "code" / "versions" / "1.0.0"
+    v1.mkdir(parents=True)
+    (env["gl"] / "code" / "current").symlink_to(v1)
+    env["skill"].symlink_to(env["gl"] / "code" / "current")
+    assert update.self_update_status() == "versions"
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": "~no-such-user-here/skill"}}))
+    assert update.self_update_status() == "versions"  # the install's kind comes first, whatever the source says
+
+
+def test_doctor_self_update_records_unexpected_errors(monkeypatch):
+    monkeypatch.setattr(update, "self_update_status", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    got = []
+    diag._doctor_self_update(lambda name, ok, **kw: got.append({"check": name, "ok": ok, **kw}))
+    assert got == [{"check": "self_update", "ok": None, "err": "RuntimeError"}]
+
+
+def test_doctor_reports_a_deploy_that_failed_until_one_works(git_skill):
+    origin, skill = git_skill
+    _commit(origin, "theirs\n", "incoming")
+    (skill / "incoming").write_text("mine\n")  # untracked, so only the merge itself can tell
+    with pytest.raises(update.UpdateError):
+        update.deploy(wait=1)
+    assert update.self_update_status() == "deploy_failed" and (skill / "incoming").read_text() == "mine\n"
+    (skill / "incoming").unlink()
+    assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
+    _git_at(skill, "remote", "set-url", "origin", str(origin) + "-gone")
+    with pytest.raises(update.UpdateError):
+        update.deploy(wait=1)
+    assert update.self_update_status() == "deploy_failed"
+    # a failure under another setting says nothing about this one
+    (diag.home() / "deploy.json").write_text(json.dumps({"source": "/elsewhere", "ref": "origin/main", "failed": "git"}))
+    assert update.self_update_status() == "ok"
+    (diag.home() / "deploy.json").write_text("[")
+    assert update.self_update_status() == "ok"
+
+
+def test_a_busy_tick_keeps_the_last_deploy_outcome(git_skill, monkeypatch):
+    def fails(reason):
+        def _deploy(*_a):
+            raise update.UpdateError(reason)
+        monkeypatch.setattr(update, "_deploy", _deploy)
+        with pytest.raises(update.UpdateError):
+            update.deploy(wait=1)
+        return update.self_update_status()
+
+    assert fails("busy") == "ok"
+    assert fails("smoke") == "deploy_failed"
+    assert fails("busy") == "deploy_failed"
+
+
+def test_doctor_names_a_ref_with_no_remote_and_a_source_it_cannot_resolve(git_skill):
+    _origin, skill = git_skill
+    for source, ref, state in ((str(skill), "main", "no_remote"), ("~no-such-user-here/skill", "origin/main", "git"),
+                               ("a\0b", "origin/main", "git")):
+        (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": source, "ref": ref}}))
+        assert update.self_update_status() == state, source
+
+
+def test_a_skipped_deploy_keeps_an_earlier_failure(git_skill):
+    origin, skill = git_skill
+    _commit(origin, "theirs\n", "incoming")
+    (skill / "incoming").write_text("mine\n")
+    with pytest.raises(update.UpdateError):
+        update.deploy(wait=1)
+    skill_md = (skill / "SKILL.md").read_text()
+    (skill / "SKILL.md").write_text("an edit\n")
+    assert update.deploy(wait=1)["did"] == "skip" and update.self_update_status() == "dirty"
+    (skill / "SKILL.md").write_text(skill_md)  # the edit is gone; the untracked file still blocks every update
+    assert update.self_update_status() == "deploy_failed"
+
+
+def test_doctor_reports_a_copy_whose_deploy_fails(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    env["skill"].mkdir(parents=True)
+    (env["skill"] / "VERSION").write_text("0ld0ld0\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    real = shutil.copytree
+
+    def partly(*a, **k):  # copytree goes on past a file it can't write, and raises at the end
+        real(*a, **k)
+        raise shutil.Error([("a", "b", "Permission denied")])
+
+    monkeypatch.setattr(update.shutil, "copytree", partly)
+    for _ in range(2):  # the next tick tries again: a half-written copy is never "current"
+        with pytest.raises(shutil.Error):
+            update.deploy(wait=1)
+        assert update.self_update_status() == "deploy_failed"
+    # neither the old version nor the new: a tick that waited for the lock must not run its old code over these files
+    assert (env["skill"] / "VERSION").read_text().startswith("partial-")
+    monkeypatch.setattr(update.shutil, "copytree", real)
+    assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
+
+    # back to the version it had before a failed update: the files are put back, not taken as already there
+    before = (env["skill"] / "SKILL.md").read_text()
+    good = _git_at(src, "rev-parse", "HEAD")
+    _commit(src, "# broken update\n")
+    monkeypatch.setattr(update.shutil, "copytree", partly)
+    with pytest.raises(shutil.Error):
+        update.deploy(wait=1)
+    assert (env["skill"] / "SKILL.md").read_text() == "# broken update\n"
+    monkeypatch.setattr(update.shutil, "copytree", real)
+    _git_at(src, "reset", "-q", "--hard", good)
+    assert update.deploy(wait=1)["did"] == "deployed" and (env["skill"] / "SKILL.md").read_text() == before
+
+
+def test_a_copy_whose_version_cannot_be_written_is_tried_again(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    env["skill"].mkdir(parents=True)
+    ver = env["skill"] / "VERSION"
+    ver.write_text("0ld0ld0\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    real = Path.write_text
+
+    def full(self, *a, **k):
+        if self.parent == env["skill"]:
+            self.touch()  # opened, then the disk is full: what a plain write leaves is an empty file
+            os.truncate(self, 0)
+            raise OSError(28, "No space left on device")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "write_text", full)
+    with pytest.raises(OSError, match="No space"):
+        update.deploy(wait=1)
+    monkeypatch.setattr(Path, "write_text", real)
+    assert ver.read_text() == "0ld0ld0\n" and [p.name for p in env["skill"].iterdir()] == ["VERSION"]
+    ver.write_text("")  # an empty one, left by a crash, is no version at all
+    assert update.deploy(wait=1)["did"] == "deployed" and ver.read_text().strip() == _git_at(src, "rev-parse", "--short=8", "HEAD")
+
+
+def test_doctor_reports_a_copy_left_partial_with_no_failure_recorded(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    env["skill"].mkdir(parents=True)
+    ver = env["skill"] / "VERSION"
+    ver.write_text("0ld0ld0\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    real_copy, real_write = shutil.copytree, Path.write_text
+
+    def copy_fails(*_a, **_k):
+        assert ver.read_text().startswith("partial-") and update.self_update_status() == "ok"  # still copying: nothing failed yet
+        raise PermissionError(13, "the copy's own error")
+
+    def write_text(self, *a, **k):
+        if self.parent == env["gl"]:
+            self.touch()
+            raise OSError(28, "No space left on device")
+        return real_write(self, *a, **k)
+
+    monkeypatch.setattr(update.shutil, "copytree", copy_fails)
+    monkeypatch.setattr(Path, "write_text", write_text)  # the outcome can't be written either
+    with pytest.raises(PermissionError, match="the copy's own error"):
+        update.deploy(wait=1)
+    monkeypatch.setattr(Path, "write_text", real_write)
+    monkeypatch.setattr(update.shutil, "copytree", real_copy)
+    assert not [p.name for p in env["gl"].iterdir() if "deploy.json" in p.name]
+    died = time.time() - 120
+    os.utime(ver, (died, died))
+    assert ver.read_text().startswith("partial-") and update.self_update_status() == "deploy_failed"
+    with pytest.raises(update.UpdateError, match="partial"):  # nor does it become a version of its own
+        update.adopt(wait=1)
+    assert update.managed() == "copy" and not update.versions_dir().exists()
+    assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
+
+
+def test_adopt_reads_the_version_a_deploy_left_while_it_waited(env, monkeypatch):
+    backend(env["skill"], "0.9.0")
+    shutil.rmtree(env["skill"] / ".git")
+    ver, real, left = env["skill"] / "VERSION", update.drained, "partial-abc"
+
+    @contextlib.contextmanager
+    def after_a_deploy(wait):
+        ver.write_text(left)  # what the deploy that held the lock left behind
+        with real(wait):
+            yield
+
+    monkeypatch.setattr(update, "drained", after_a_deploy)
+    with pytest.raises(update.UpdateError, match="partial"):
+        update.adopt(wait=1)
+    assert update.managed() == "copy" and not update.versions_dir().exists()
+    left = "0.9.1"  # one that finished: its files go under its own version
+    assert update.adopt(wait=1)["current"] == "0.9.1"

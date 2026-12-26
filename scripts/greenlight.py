@@ -517,6 +517,14 @@ def forge_host(project):
     return _forge.forge_host(project, gl=_SELF)
 
 
+def gitlab_host(project):
+    return _forge.gitlab_host(project, gl=_SELF)
+
+
+def set_gitlab_clones(clones):
+    _forge.GITLAB_CLONES = clones
+
+
 def forge_repo(project):
     return _forge.forge_repo(project, gl=_SELF)
 
@@ -1229,6 +1237,14 @@ def gh_live(project, numbers):
 
 def gh_open_prs(project):
     return _forge.gh_open_prs(project, gl=_SELF)
+
+
+def gh_open_prs_with(project, number):
+    return _forge.gh_open_prs_with(project, number, gl=_SELF)
+
+
+def gh_branch_prs(project, branches):
+    return _forge.gh_branch_prs(project, branches, gl=_SELF)
 
 
 def mr_state(forge, project, iid):
@@ -2685,19 +2701,22 @@ def _outage_class(classes):
     return "auth" if "auth" in classes else next(c for c in classes if c in FORGE_OUTAGE_CLASSES)
 
 
-def _list_one_project(pair):
+def _list_one_project(pair, own=None):
     forge, proj = pair
     open_by_branch: dict = {}
     closes: dict = {}
     listed: dict = {}
     try:
         if forge == "github":
-            for pr in gh_open_prs(proj):
+            prs, full = gh_open_prs_with(proj, own) if own else (None, None)
+            for pr in gh_open_prs(proj) if prs is None else prs:
                 if not strangers_fork(pr):
                     open_by_branch[(proj, pr["headRefName"])] = pr["number"]
                 listed[(proj, pr["number"])] = pr
                 for i in pr.get("closingIssuesReferences") or []:
                     closes.setdefault((proj, i["number"]), pr["number"])
+            if full and (row := listed.get((proj, own))) and (row["updatedAt"], row["headRefOid"]) == (full["updated_at"], full["sha"]):
+                row["_full"] = full  # cached_mr_details() takes it from here
         else:
             for m in gl_all(f"projects/{pid(proj)}/merge_requests?state=opened"):
                 if not strangers_fork(m):
@@ -2715,12 +2734,13 @@ def _list_one_project(pair):
     return pair, open_by_branch, closes, listed, milestone, None, None
 
 
-def list_projects(pairs, notify=False, strict=False):
+def list_projects(pairs, notify=False, strict=False, own=None):
     """One open-MR/PR listing per (forge, project), plus each one's release milestone. A project whose listing fails is
     recorded in `failed` ({(forge, project): class}), not fatal: the scan keeps going and that project's rows keep their last
     good state, flagged `_stale_forge` (or, for a lasting failure, an error row). When every listing fails it raises if the
     forge looks down (an outage class: auth, network, 429, 5xx, timeout, missing tool) or when `strict` (a one-workspace
-    scan, e.g. the push gate's); a full scan where every repo 404s shows per-row errors instead."""
+    scan, e.g. the push gate's); a full scan where every repo 404s shows per-row errors instead.
+    own: the PR a one-workspace scan expects to need, read with GitHub's listing (gh_open_prs_with)."""
     ordered = sorted(pairs)
     use_pool = len(ordered) > 1
     if use_pool:
@@ -2728,7 +2748,7 @@ def list_projects(pairs, notify=False, strict=False):
         with ThreadPoolExecutor(max_workers=min(8, len(ordered))) as ex:
             results = list(ex.map(_list_one_project, ordered))
     else:
-        results = [_list_one_project(p) for p in ordered]
+        results = [_list_one_project(p, own) for p in ordered]
     open_by_branch: dict = {}
     closes: dict = {}
     milestones: dict = {}
@@ -3301,6 +3321,7 @@ class RowScanner:
         self.open_by_branch, self.closes, self.milestones, self.listed = listing
         self.cache, self.backfills, self.terminals, self.roster, self.save = cache, backfills, terminals, roster, save
         self.prev_rows = prev_rows or {}
+        self.looked_up = {}  # {(project, branch): PR number or None}: look_up_branches()
         self.prune_candidates = []
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
         self.newly_merged = []  # campaign members this scan saw merge (campaigns.rollup)
@@ -3327,10 +3348,25 @@ class RowScanner:
             return None
         return hits[0]["iid"] if hits else None
 
-    @staticmethod
-    def _by_branch_forge(r, branch):
+    def look_up_branches(self, rows):
+        """Ask GitHub once per repo, not once per branch, for the PRs of the branches by_branch() has no answer for."""
+        want: dict[str, set[str]] = {}
+        for r in rows:
+            if r["forge"] != "github" or r["linked_mr"]:
+                continue
+            branch = lookup_branch(r)[0]
+            if branch and (r["project"], branch) not in self.open_by_branch and \
+                    self.cache.get_branch("github", r["project"], branch, _local_head_sha(r)) is _BRANCH_MISS:
+                want.setdefault(r["project"], set()).add(branch)
+        for project, branches in want.items():
+            if len(branches) > 1:
+                self.looked_up |= {(project, b): n for b, n in gh_branch_prs(project, branches).items()}
+
+    def _by_branch_forge(self, r, branch):
         """Query the forge directly for the newest MR/PR of any state whose source branch is `branch`."""
         if r["forge"] == "github":
+            if (r["project"], branch) in self.looked_up:
+                return self.looked_up[r["project"], branch]
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
@@ -3485,19 +3521,26 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     heads_cache: dict[str, dict[str, str]] = {}
     branch_cache = _batch_repo_branch_info(live_rows, heads_out=heads_cache) if len(live_rows) > 1 else {}
 
-    def _eval_one(r):
+    @contextlib.contextmanager
+    def _branch_info_scope():
         prev_cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
         prev_heads = getattr(_SCAN_BRANCH_INFO, "heads_by_repo", None)
         _SCAN_BRANCH_INFO.by_repo = branch_cache
         _SCAN_BRANCH_INFO.heads_by_repo = heads_cache
         try:
-            return scanner.one(r)
+            yield
         finally:
             _SCAN_BRANCH_INFO.by_repo = prev_cache
             _SCAN_BRANCH_INFO.heads_by_repo = prev_heads
 
+    def _eval_one(r):
+        with _branch_info_scope():
+            return scanner.one(r)
+
     if len(live_rows) > 1:
         from concurrent.futures import ThreadPoolExecutor
+        with _branch_info_scope():
+            scanner.look_up_branches(live_rows)
         with ThreadPoolExecutor(min(8, len(live_rows))) as ex:
             rows = list(ex.map(_eval_one, live_rows)) + stale
     else:
@@ -3614,6 +3657,17 @@ def _save_scan(result, only, backfill_read, prune_candidates, after=None):
     return saved
 
 
+def _own_open_pr(rows):
+    """The number of the open GitHub PR a one-workspace scan's row had last time, or its linked one: None when there's none to expect."""
+    r = rows[0] if len(rows) == 1 else {}
+    if r.get("forge") != "github":
+        return None
+    mr = (_previous_scan()[1].get(r["id"]) or {}).get("mr") or {}
+    if linked := r.get("linked_mr"):
+        return None if mr.get("iid") == linked and mr.get("state") in ("merged", "closed") else linked
+    return mr.get("iid") if mr.get("state") == "opened" else None
+
+
 def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     scan_started_ns = time.monotonic_ns()
     started = int(time.time())  # wall clock, for the dashboard: a scan that began after an action can show its result
@@ -3642,7 +3696,8 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
             _rebase_question(r, terminals)
     pairs = {(r["forge"], r["project"]) for r in rows}
     with diag.span("scan_phase", name="listings", one=only is not None):
-        open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
+        open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None,
+                                                                             own=_own_open_pr(rows) if only is not None else None)
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     with diag.span("scan_phase", name="renew", one=only is not None):
         _forge.gh_renew(mr_cache, listed, gl=_SELF)
@@ -3807,24 +3862,45 @@ def _publication_changed(key, binding, reuse, started):
     return bool(stuck_moot(key, {"ts": started} | binding, row, {}))
 
 
+def _same_text(text):
+    return text
+
+
 def with_repo(text, name, project, others):
     """A question that starts with its workspace's name, with the repo after the name when other repos (`others`) have a workspace
     of that name too: the app's answer quotes the question, so two alike would both be answered as the newest."""
-    if not others or not re.match(rf"{re.escape(name)}(?![\w/.-]| \()", text):
+    if not isinstance(text, str) or not isinstance(name, str) or not name or not isinstance(project, str) or not project:
+        return text
+    other_projects = [o if isinstance(o, str) else "" for o in (others or ())]
+    if not other_projects or not re.match(rf"{re.escape(name)}(?![\w/.-]| \()", text):
         return text
     short = project.rpartition("/")[2]
-    return f"{name} ({project if short in [o.rpartition('/')[2] for o in others] else short}){text[len(name):]}"
+    return f"{name} ({project if short in [o.rpartition('/')[2] for o in other_projects] else short}){text[len(name):]}"
+
+
+def without_repo(text, name, project):
+    """Inverse of with_repo(): strip a leading ` (repo)` qualifier added after `name`, if present."""
+    if not isinstance(text, str) or not isinstance(name, str) or not name or not isinstance(project, str) or not project:
+        return text
+    for repo in (project, project.rpartition("/")[2]):
+        if repo and text.startswith(prefix := f"{name} ({repo})"):
+            tail = text[len(prefix):]
+            if not re.match(r"[\w/.-]", tail):
+                return name + tail
+    return text
 
 
 def _which_repo(key, ws):
-    """with_repo() for the one scanned workspace a ping is about; any other ping's text stays as it is."""
-    try:
-        rows = json.loads((STATE / "last.json").read_text()).get("rows") or []
-        r, = [r for r in rows if r["id"] in {key, *ws}]
-        others = [o.get("project") or "" for o in rows if o["name"] == r["name"] and o["id"] != r["id"]]
-        return lambda text: with_repo(text, r["name"], r.get("project") or "", others) if r.get("project") else text
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return lambda text: text
+    """(with_repo, without_repo) for the one scanned workspace a ping is about; any other ping's text stays as it is."""
+    rows = _mod("decisions").rows()
+    targets = {x for x in (key, *ws) if isinstance(x, str) and x}
+    matches = [r for r in rows if r.get("id") in targets]
+    if len(matches) != 1:
+        return _same_text, _same_text
+    r = matches[0]
+    rid, name, project = r["id"], r.get("name"), r.get("project")
+    others = [o.get("project") for o in rows if o.get("name") == name and o.get("id") != rid]
+    return (lambda text: with_repo(text, name, project, others)), (lambda text: without_repo(text, name, project))
 
 
 def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
@@ -3838,7 +3914,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     dedupe = False if (key or "").startswith("@undo:") else dedupe
     started = int(time.time())
     _ensure_state_dir()
-    named = _which_repo(key, ws)
+    named, unname = _which_repo(key, ws)
     text = named(text)
     q = None
     if reuse and reuse.get("acts"):
@@ -3874,7 +3950,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             return {"superseded": True}
         if publication and q:
             q["binding"] = publication
-        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws)
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
 
 
 def _full_send_of(keys, *, generation=False):
@@ -4033,15 +4109,16 @@ def _outcome_held(rid, decisions_mod):
         return True
 
 
-def _recover_auto(text, key, decisions_mod, autonomy_mod):
+def _recover_auto(text, key, decisions_mod, autonomy_mod, unname=_same_text):
     """Recover a committed auto answer whose outbox append failed, without making another decision."""
+    canon = unname(text)
     records = {r["id"]: r for r in decisions_mod.load()}
     for a in reversed(autonomy_mod.audit_log()):
         r = records.get(a.get("record"))
         if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key
                 # a composed question's audit holds the text asks.py wrote, and the caller's text that earned the answer (a re-asked
                 # record keeps its first caller's raw)
-                and text in (a.get("text"), a["raw"] if "raw" in a else r and r.get("raw"))
+                and any(unname(c) == canon for c in (a.get("text"), a["raw"] if "raw" in a else r and r.get("raw")))
                 and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
             if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
                 return None
@@ -4062,10 +4139,11 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
     return None
 
 
-def _asked_lately(text, key):
+def _asked_lately(text, key, unname=_same_text):
     """Why a keyed question isn't sent again now, or ""."""
     # A scan may ask the same workspace question again; don't repeatedly answer it for the user.
-    if any(e.get("key") == key and e.get("raw", e.get("text")) == text and e.get("auto") and e.get("ts", 0) > time.time() - FLAP
+    canon = unname(text)
+    if any(e.get("key") == key and unname(e.get("raw", e.get("text"))) == canon and e.get("auto") and e.get("ts", 0) > time.time() - FLAP
            for e in outbox_events()):
         return f"{key} was answered for you in the last {FLAP // 3600}h"
     return ""
@@ -4121,7 +4199,7 @@ def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True):
     return {"asked": rid} if rid or ask else None
 
 
-def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta):
+def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta, named=_same_text):
     """Log the loop-breaker hold once and deliver the diagnostic ask with its actions (never auto-answered)."""
     if q and q.get("loop") and q["loop"] != autonomy_mod.loop_state(slug, ws=decision_ws, text=text):
         return None  # the loop changed while waiting for ping.lock, let the next tick ask from current state
@@ -4129,6 +4207,7 @@ def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, aut
     diag_q = _mod("asks").diagnostic_ask(raw=text, loop=loop, ws=decision_ws)
     if diag_q["defer"]:
         return None
+    diag_q = diag_q | {"text": named(diag_q["text"])}
     return _send_composed(diag_q, key, display_ws, decision_ws, kind, delivery_meta)
 
 
@@ -4266,7 +4345,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     return res
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -4274,16 +4353,16 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     ask: always ask, no proposal (an undo asking again)."""
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
     if key and not ask:
-        if back := _recover_auto(text, key, decisions_mod, autonomy_mod):
+        if back := _recover_auto(text, key, decisions_mod, autonomy_mod, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
-        if why := _asked_lately(text, key):
+        if why := _asked_lately(text, key, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="skipped")
             print(f"skipped: {why}")
             return None
     names, raw_ws = scanned_names(), list(ws)
     own = [key] if key and not key.startswith("@") else []
-    display_ws = list(dict.fromkeys([names.get(w, w) for w in own + raw_ws]))
+    display_ws = list(dict.fromkeys([names.get(w) or w for w in own + raw_ws]))
     decision_ws = list(dict.fromkeys(own + raw_ws))
     slug = decisions_mod.slug(kind) if kind else None
     if proactive and not slug:
@@ -4300,7 +4379,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     loop, fs, prop, q = _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
     if loop:
         diag.event("ping", **trail)
-        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
+        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta, named=named)
     auto_failed = False
     if prop and prop["tier"] == 1:
         if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
@@ -4346,18 +4425,20 @@ def outbox_events():
     return events
 
 
-def scanned_names():
-    """{name or id: name} for every workspace in the last scan (~/.greenlight/last.json)."""
-    f = STATE / "last.json"
-    try:
-        rows = json.loads(f.read_text()).get("rows", []) if f.exists() else []
-    except (OSError, ValueError):
-        rows = []
-    return {r["id"]: r["name"] for r in rows} | {r["name"]: r["name"] for r in rows}
+def scanned_names(rows=None):
+    """{name or id: name} for every workspace in the last scan (~/.greenlight/last.json), or in rows."""
+    by_id, by_name = {}, {}
+    for r in _mod("decisions").rows() if rows is None else rows:
+        rid, name = r.get("id"), r.get("name")
+        if name:
+            by_name[name] = name
+        if rid:
+            by_id[rid] = name or ""
+    return by_id | by_name
 
 
 def ping_cli(args):
-    """greenlight.py ping [--key K] [--kind KIND] [--ws W]... [--proactive] <text>: --ws takes a workspace name or id; an unknown one sends nothing."""
+    """greenlight.py ping [--key K] [--kind KIND] [--ws W]... [--proactive] <text>: --ws takes a workspace name or id; an unknown one sends nothing, unless the last scan is damaged."""
     key, kind, ws, proactive = None, None, [], False
     while len(args) > 1 and args[0] in ("--key", "--kind", "--ws", "--proactive"):
         if args[0] == "--proactive":
@@ -4372,8 +4453,9 @@ def ping_cli(args):
             ws.append(val)
     if not re.search(r"\nOptions: *\S.*\|", " ".join(args)):  # no buttons, only "Reply", in the app
         sys.exit("greenlight.py ping: end the text with a line `Options: first | second`; nothing sent")
-    names = scanned_names()
-    if unknown := [w for w in ws if w not in names]:
+    rows, whole = _mod("decisions").scan()  # one read: a scan saved in between must not vouch for the damaged one before it
+    names = scanned_names(rows)
+    if whole and (unknown := [w for w in ws if w not in names]):  # a damaged scan can't tell a typo: ask
         sys.exit(f"greenlight.py ping: unknown workspace {', '.join(unknown)} (not in the last scan); nothing sent")
     ping(" ".join(args), key, ws, kind, proactive)
 
@@ -4465,6 +4547,11 @@ def stuck_moot(key, rec, row, card):
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
         return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
+    if ":rebase@" in key:
+        return working if row.get("rebase") else "the rebase is over"
+    if ":asked@" in key:
+        saved = asked().get(row.get("id")) or {}
+        return working if key.endswith(f"@{saved.get('ts')}") else "its agent's question was answered"
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)

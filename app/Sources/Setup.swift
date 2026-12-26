@@ -22,7 +22,7 @@ struct SetupFacts: Equatable {
     /// bins.py's NODE_DIRS: agents that npm, pnpm, mise or asdf installed. Its own list, so no Node folder is searched for a Python.
     static let nodeDirs = ["~/.npm-global/bin", "~/.volta/bin", "~/.bun/bin", "~/.local/share/fnm/aliases/default/bin",
                            "~/.nvm/versions/node/*/bin", "~/.local/share/mise/shims", "~/.asdf/shims", "~/Library/pnpm/bin", "~/Library/pnpm",
-                           "~/.local/share/pnpm/bin", "~/.local/share/pnpm"]
+                           "~/.local/share/pnpm/bin", "~/.local/share/pnpm", "~/.claude/bin", "~/.claude/local"]
 
     /// A Mac without Apple's Command Line Tools has stand-ins at /usr/bin/python3 and /usr/bin/git that only ask you to install
     /// them, so there they count as missing and are never run. Each `gh`/`glab auth status` runs last under a portable POSIX

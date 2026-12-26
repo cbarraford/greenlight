@@ -521,6 +521,7 @@ def test_the_background_service(home, monkeypatch, platform, name):
     monkeypatch.setattr(phone_api.sys, "platform", platform)
     monkeypatch.setattr(phone_api.Path, "home", lambda: home)
     monkeypatch.setattr(phone_api.subprocess, "run", lambda argv, **k: ran.append(argv))
+    monkeypatch.setattr(phone_api.paths, "own_home", lambda: True)  # this temporary home plays the account's own
     assert phone_api.main(["install"]) == 0
     f = phone_api._service_file()
     assert f.name == name and "--service" in f.read_text() and str(home) in f.read_text()

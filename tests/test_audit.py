@@ -754,6 +754,10 @@ github_refs = {"data": {"repository": {"pullRequest": {"headRefOid": "abc", "bas
 with mock.patch.object(audit, "_run", return_value=json.dumps(github_refs)) as reads:
     assert audit.forge_refs("o/x", 1, "github") == ("abc", "main", "base1")
     assert reads.call_count == 1 and reads.call_args.args[0][:3] == ["gh", "api", "graphql"]
+for _cross, _ours in ((False, True), (True, False), (None, None)):  # None: GitHub didn't say, so the gate asks by itself
+    github_refs["data"]["repository"]["pullRequest"]["isCrossRepository"] = _cross
+    with mock.patch.object(audit, "_run", return_value=json.dumps(github_refs)):
+        assert audit.forge_refs("o/x", 1, "github").ours is _ours
 github_refs["data"]["repository"]["pullRequest"]["baseRef"] = None
 with mock.patch.object(audit, "_run", return_value=json.dumps(github_refs)):
     assert audit.forge_refs("o/x", 1, "github") == ("abc", "main", None)
@@ -1014,6 +1018,19 @@ with mock.patch.object(audit, "row_for", return_value=previous_scan), \
      mock.patch.object(audit, "push_audited") as pushed:
     code, out = cli("gate", "push", "--path", wt, "--execute")
 assert code == 4 and "source is a fork" in out and not pushed.called, (code, out)
+with mock.patch.object(audit, "row_for", return_value=previous_scan), \
+     mock.patch.object(audit, "forge_refs", return_value=audit._ForgeRefs(old_source, "main", target_source, ours=False)), \
+     mock.patch.object(audit, "source_is_origin") as asked, \
+     mock.patch.object(audit, "push_audited") as pushed:
+    code, out = cli("gate", "push", "--path", wt, "--execute")
+assert code == 4 and "source is a fork" in out and not pushed.called and not asked.called, (code, out)
+with mock.patch.object(audit, "row_for", return_value=previous_scan), \
+     mock.patch.object(audit, "forge_refs", return_value=audit._ForgeRefs(old_source, "main", target_source, ours=True)), \
+     mock.patch.object(audit, "source_is_origin") as asked, \
+     mock.patch.object(audit, "push_audited", return_value=0) as pushed:
+    code, out = cli("gate", "push", "--path", wt, "--execute")
+assert code == 0 and pushed.called and not asked.called, (code, out)
+g("update-ref", "refs/remotes/origin/feat", old_source)
 with mock.patch.object(audit, "row_for", return_value=previous_scan), \
      mock.patch.object(audit, "forge_refs", return_value=(old_source, "main", target_source)), \
      mock.patch.object(audit, "source_is_origin", return_value=True), \

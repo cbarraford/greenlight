@@ -307,6 +307,38 @@ with tempfile.TemporaryDirectory() as td:
         if shutil.which("uv") or shutil.which("mypy"):
             assert check_diff_quality.check_mypy_on_added(stage_root, staged_added) == []
 
+    # A merge being committed is measured against the target coming in: its own long function isn't the branch's, but one
+    # the resolution adds is
+    merge_repo = root / "merge-repo"
+    (merge_repo / "scripts").mkdir(parents=True)
+    init_git(merge_repo)
+    def git_merge(*args):
+        subprocess.run(["git", "-C", str(merge_repo), *args], check=True, capture_output=True)
+    long_fn = "def {}():\n" + "    x = 1\n" * 129
+    (merge_repo / "scripts" / "mod.py").write_text("A = 0\n")
+    git_merge("add", "-A")
+    git_merge("commit", "-qm", "base")
+    git_merge("checkout", "-qb", "feature")
+    (merge_repo / "scripts" / "mod.py").write_text("A = 1\n")
+    git_merge("commit", "-qam", "feature")
+    git_merge("checkout", "-q", "main")
+    (merge_repo / "scripts" / "mod.py").write_text("A = 2\n")
+    (merge_repo / "scripts" / "target.py").write_text(long_fn.format("from_target"))
+    git_merge("add", "-A")
+    git_merge("commit", "-qm", "target")
+    git_merge("checkout", "-q", "feature")
+    assert subprocess.run(["git", "-C", str(merge_repo), "merge", "-q", "main"], capture_output=True).returncode == 1
+    (merge_repo / "scripts" / "mod.py").write_text("A = 3\n")
+    git_merge("add", "-A")
+    assert check_diff_quality.main(["--path", str(merge_repo), "--staged", "--skip-mypy"]) == 0
+    (merge_repo / "scripts" / "mod.py").write_text("A = 3\n" + long_fn.format("in_resolution"))
+    git_merge("add", "-A")
+    assert check_diff_quality.main(["--path", str(merge_repo), "--staged", "--skip-mypy"]) == 1
+    git_merge("commit", "-qm", "merged")  # the merge is over: a later commit is measured against HEAD again
+    (merge_repo / "scripts" / "later.py").write_text(long_fn.format("later"))
+    git_merge("add", "-A")
+    assert check_diff_quality.main(["--path", str(merge_repo), "--staged", "--skip-mypy"]) == 1
+
 # 11. agent_hook: bypasses, zero auto-approve, zero false positives, relative paths, termination reasons, configs
 assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": "rm -rf /"}}}) == {"decision": "ask"}
 assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": "git commit -m 'fix: block --no-verify'"}}}) == {"decision": "ask"}

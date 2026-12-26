@@ -638,16 +638,16 @@ def candidates(cal=None, s=None):
 
 def resolve_row(ws=(), text=""):
     """Single scan row matching `ws` (ids or names) or inferred from `text`, else None."""
-    scanned = decisions.rows()
-    ws_list = [ws] if isinstance(ws, str) else list(ws or ())
+    scanned, whole = decisions.scan()
+    ws_list = [w for w in ([ws] if isinstance(ws, str) else (ws or ())) if isinstance(w, str) and w]
     hit = [r for r in scanned if r.get("id") and r["id"] in ws_list]
     # An ID disambiguates its own display name, but a different name still makes this a group.
-    names = set(ws_list) - {v for r in hit for v in (r["id"], r.get("name"))}
+    names = set(ws_list) - {v for r in hit for v in (r["id"], r.get("name")) if v}
     hit.extend(r for r in scanned if r.get("name") and r["name"] in names)
-    if not hit and text:
+    if not hit and text and whole:  # as decisions.situations
         hit = [r for r in scanned if r.get("name") and len(r["name"]) > 3
                and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
-    uniq = list({r.get("id") or r.get("name"): r for r in hit}.values())
+    uniq = list({(r.get("id") or id(r)): r for r in hit}.values())
     return uniq[0] if len(uniq) == 1 else None
 
 
@@ -774,11 +774,11 @@ def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, 
     if lim <= 0 or decisions.slug(kind or "") != "agent-stuck":
         return None
     ws_list = [ws] if isinstance(ws, str) else list(ws or ())
-    row = resolve_row(ws_list, text) if row is None else row
-    wid = (row or {}).get("id") or (ws_list[0] if len(ws_list) == 1 else "")
-    ws_name = (row or {}).get("name") or (ws_list[0] if len(ws_list) == 1 else "")
-    card_key = (row or {}).get("card") or ws_name
-    step = step if step is not None else ((row or {}).get("next") or {}).get("step") or ""
+    row = decisions.clean_row(resolve_row(ws_list, text) if row is None else row)
+    wid = row.get("id") or (ws_list[0] if len(ws_list) == 1 else "")
+    ws_name = row.get("name") or (ws_list[0] if len(ws_list) == 1 else "")
+    card_key = row.get("card") or ws_name
+    step = step if step is not None else (row.get("next") or {}).get("step") or ""
     if not (wid or ws_name):
         return None
     now = time.time() if now is None else now
@@ -795,7 +795,7 @@ def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, 
     if count < lim:
         return None
     return {"count": count, "limit": lim, "ws": ws_name or wid, "worktree_id": wid, "card": card_key, "step": step,
-            "sha": ((row or {}).get("mr") or {}).get("sha"), "goal": (row or {}).get("goal")}
+            "sha": (row.get("mr") or {}).get("sha"), "goal": row.get("goal")}
 
 
 def record_loop_hold(info, kind, text, key=None, ws=()):

@@ -93,6 +93,21 @@ def test_each_outcome_is_recorded_once_on_both_journals(ledger):
     assert decisions.load()[0]["outcome"] == "advanced"  # an earlier outcome is never rewritten
 
 
+def test_a_later_question_is_a_restuck_only_on_the_head_that_was_answered(ledger):
+    """A push approval that worked: the head moved, a new conflict asked again at +1 h, and the PR merged at +3 h."""
+    ask = _rec("1", "ws-a", step="no_conflicts", sha="a" * 40)
+    again = lambda **kw: _rec("2", "ws-a", step="no_conflicts", mr="!1", answered=T0 + 3660, **kw)  # noqa: E731
+    merged = [_row("ws-a", "done", {"ref": "!1", "state": "merged", "merged_at": T0 + 3 * 3600})]
+    assert _score(ledger, [ask, again(sha="b" * 40)], merged)["1"] == "merged"
+    assert _score(ledger, [ask, again(sha="a" * 40)], merged)["1"] == "merged"  # a merge in the window wins either way
+    still = [_row("ws-a", "no_conflicts", {"ref": "!1"})]
+    assert _score(ledger, [ask, again(sha="b" * 40)], still)["1"] == "unknown"  # the head moved: a new situation, not this answer failing
+    assert _score(ledger, [ask, again(sha="a" * 40)], still)["1"] == "restuck"
+    assert _score(ledger, [ask, again()], still)["1"] == "restuck"  # no head on record: nothing says it moved
+    late = [_row("ws-a", "done", {"ref": "!1", "state": "merged", "merged_at": T0 + DAY + 600})]
+    assert _score(ledger, [ask, again(sha="a" * 40)], late)["1"] == "restuck"  # merged after the window
+
+
 def test_backlog_scored_late_looks_only_at_its_first_24_hours(ledger):
     old = NOW - 10 * DAY
     _write(ledger / "decisions.jsonl", [

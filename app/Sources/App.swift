@@ -2251,7 +2251,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                                 options: [.regularExpression, .caseInsensitive]) != nil
                     self?.greenlight.recordLocalLimit(inv.harness, model: scoped ? id : nil)
                 }
-                if missing || limited || isAuthErrorText(combined) { attempt(idx + 1) } else { done("") }
+                // failed without a word on stdout: it never got as far as a model (no node, or too old for our flags or for this
+                // node). A run that did start prints events, or Claude's error, there. 128 up: a signal ended it, or ssh failed (255).
+                let neverRan = (1..<128).contains(code) && rawOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if missing || neverRan || limited || isAuthErrorText(combined) { attempt(idx + 1) } else { done("") }
             }
             if !devSsh(host).isEmpty {  // a dev copy asks the host's CLI: one here would connect in the copy's name
                 askHostCLI(inv.shell, stdin: inv.stdin, on: host) { handle($0, $1, $2, $0 == 127) }
@@ -2286,7 +2289,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     let deadline = DispatchTime.now() + 0.5
                     outReader.finish(until: deadline)
                     errReader.finish(until: deadline)
-                    rc = p.terminationStatus
+                    rc = p.terminationReason == .uncaughtSignal ? 128 + p.terminationStatus : p.terminationStatus  // as a shell gives it
                     rawOut = String(decoding: outBuf.d, as: UTF8.self)
                     rawErr = String(decoding: errBuf.d, as: UTF8.self)
                 } else {

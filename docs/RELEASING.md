@@ -110,8 +110,9 @@ git fetch origin && git tag v0.1.0 origin/main && git push origin v0.1.0
 
 Push one tag at a time, and the next once the first is running: GitHub keeps only one pending run per channel, so a third
 tag pushed while one builds and one waits replaces the waiting one (re-run it from the Actions tab once the others finish, if
-it's still the newest). The notes are the commit subjects since the previous stable tag. To fix them after the release,
-edit them on GitHub (a re-run leaves them alone); the feed keeps the notes it was built with.
+it's still the newest). The notes say that restarting to update is safe, then list the commit subjects since the
+previous stable tag: the latest 200, with the full count when there are more. To fix them after the release, edit them on GitHub (a re-run leaves them alone); the feed keeps the notes it
+was built with, without the line about restarting, which the app's update window says itself.
 
 ## Building locally (a dry run, nothing published)
 
@@ -143,7 +144,7 @@ so for a moment, or until a re-run if every upload try fails, the URL can 404. T
 as "no update".
 
 `scripts/ed25519.py` signs in CI: stdlib Python, RFC 8032's reference algorithm, checked against the RFC's test vectors. The app
-will verify with CryptoKit.
+verifies with CryptoKit.
 
 **Rotating the key:** ship an app that trusts both the old and the new public key, wait until people have it, then switch the
 secret and `app/feed-key.pub`. An app that only knows the old key ignores feeds signed with the new one.

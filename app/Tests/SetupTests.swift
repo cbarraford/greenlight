@@ -37,6 +37,21 @@ func checkSetup(check: (String, Bool) -> Void) {
     if let viaNvm {
         check("setup: finds an agent npm installed under nvm (\(viaNvm))", a?.at[viaNvm] == "\(home)/.nvm/versions/node/v22.4.0/bin/\(viaNvm)")
     }
+    // no other claude in reach of the probe, so only where this machine has none in a system folder
+    if !SetupFacts.dirs.contains(where: { $0.hasPrefix("/") && fm.isExecutableFile(atPath: "\($0)/claude") }) {
+        try? fm.removeItem(atPath: "\(dir)/first/claude")
+        tool("\(home)/.claude/local/claude", "exit 0")
+        let older = probe()
+        tool("\(home)/.claude/bin/claude", "exit 0")
+        let current = probe()
+        tool("\(home)/.npm-global/bin/claude", "exit 0")
+        let newer = probe()
+        check("setup: finds Claude Code's older install, and any other one before it",
+              older?.at["claude"] == "\(home)/.claude/local/claude" && current?.at["claude"] == "\(home)/.claude/bin/claude"
+              && newer?.at["claude"] == "\(home)/.npm-global/bin/claude")
+        try? fm.removeItem(atPath: home + "/.claude/local"); try? fm.removeItem(atPath: home + "/.claude/bin"); try? fm.removeItem(atPath: home + "/.npm-global")
+        tool("\(dir)/first/claude", "exit 0")
+    }
     // A hanging glab (normal sleep) is cut off by authTimeout while gh and python3 still report cleanly, and its child sleep exits
     let childPidFile = "\(dir)/glab-child.pid"
     tool("\(dir)/first/glab", "sleep 30 & echo $! > \(shellQuote(childPidFile)); wait")
@@ -178,6 +193,14 @@ func checkSetup(check: (String, Bool) -> Void) {
           toolPath("uv", home: "/h", exists: ["/h/.cargo/bin/uv", "/opt/local/bin/uv"].contains) == "/h/.cargo/bin/uv"
           && toolPath("uv", home: "/h", exists: ["/opt/homebrew/bin/uv"].contains) == "/opt/homebrew/bin/uv"
           && toolPath("uv", home: "/h", exists: ["/elsewhere/uv"].contains) == nil)
+    let savedClaudeBin = ud.object(forKey: "claudeBin")
+    ud.removeObject(forKey: "claudeBin")
+    check("setup: the app's own helper calls find Claude Code's older install, after any other one",
+          localHarnessBin("claude", home: "/h", exists: ["/h/.claude/local/claude"].contains) == "/h/.claude/local/claude"
+          && localHarnessBin("claude", home: "/h", exists: ["/h/.claude/local/claude", "/h/.npm-global/bin/claude"].contains) == "/h/.npm-global/bin/claude"
+          && localHarnessBin("claude", home: "/h", exists: ["/h/.npm-global/bin/claude", "/usr/local/bin/claude"].contains) == "/usr/local/bin/claude"
+          && localHarnessBin("claude", home: "/h", exists: { _ in false }) == "/h/.local/bin/claude")
+    if let savedClaudeBin { ud.set(savedClaudeBin, forKey: "claudeBin") }
     // Persisted /usr/bin/python3 still respects appleTools() if Command Line Tools are later removed
     setLocalPythonPath(apple)
     check("setup: persisted /usr/bin/python3 is rejected once Command Line Tools are absent",
