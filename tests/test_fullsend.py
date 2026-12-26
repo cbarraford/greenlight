@@ -43,6 +43,28 @@ def _row(path: str, name: str = "ws-7", step: str = "ci_green") -> dict[str, Any
             "next": {"step": step, "owner": "agent", "action": "Fix CI", "cmd": None}}
 
 
+def test_switching_on_a_workspace_with_no_goal_and_no_pr_says_so(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ade_common
+    row = _row(str(tmp_path)) | {"goal": "", "comment": "", "mr": None}
+    row["next"] = {"step": "goal", "owner": "me", "action": "no MR and no goal: what's this workspace for?"}
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    live = {"worktreeId": row["id"], "branch": row["branch"], "comment": "", "agents": []}
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [live]})
+    cards, _ = orchestrate.phase_cards([row])
+    orchestrate.phase_me([row], cards)
+    asked = [d["id"] for d in decisions.load()]
+    assert len(asked) == 1  # the board's own
+    out = dash.fullsend_op("on", "ws-7")
+    assert not out["ok"] and out["error"] == "ws-7: it has no goal and no PR, so there is nothing to drive to merge. Set its goal, then turn on Full send"
+    assert not fullsend.members()
+    cards, _ = orchestrate.phase_cards([row])
+    orchestrate.phase_me([row], cards)
+    orchestrate.act([row], cards, orchestrate.plan_tick([row], cards))
+    assert [d["id"] for d in decisions.load()] == asked
+    ade_common.set_goal(str(tmp_path), "Fix the flake")  # set since the last scan
+    assert dash.fullsend_op("on", "ws-7")["ok"] and fullsend.members()
+
+
 def test_config_defaults_set_and_label(gl_home: Path) -> None:
     assert fullsend.conf() == {"model": "claude-opus-5-5", "effort": "high"}
     assert fullsend.route() == ("claude", "claude-opus-5-5", "high")
