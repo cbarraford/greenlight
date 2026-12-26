@@ -56,34 +56,22 @@ function emulatedMediaQueries(opts) {
   return qs;
 }
 
-function wrapContextPages(ctx) {
-  if (!ctx || ctx._glEmulateMediaWrapped) return ctx;
-  ctx._glEmulateMediaWrapped = true;
-  const origNewPage = ctx.newPage.bind(ctx);
-  ctx.newPage = async (...args) => wrapEmulateMedia(await origNewPage(...args));
-  return ctx;
-}
-
+// WebKit's Page.overrideUserPreference resolves before its WebProcess finishes
+// RenderingUpdateStep::MediaQueryEvaluation and Style::Scope invalidation, so an immediate
+// getComputedStyle() can read stale @media rules. Wait until matchMedia agrees, plus two frames when
+// stylesheets are loaded. waitForFunction polls on the real requestAnimationFrame, so a test's paused
+// page.clock can't stall it, and it has a timeout. Playwright passes every poll the same `w`: it counts them.
 function wrapEmulateMedia(page) {
-  if (!page || page._glEmulateMediaWrapped) return page;
+  if (page._glEmulateMediaWrapped) return page;
   page._glEmulateMediaWrapped = true;
-  if (typeof page.context === "function") wrapContextPages(page.context());
   const orig = page.emulateMedia.bind(page);
-  page.emulateMedia = async (opts, ...rest) => {
-    const res = await orig(opts, ...rest);
-    if (!opts || typeof opts !== "object" || page.isClosed()) return res;
-    const queries = emulatedMediaQueries(opts);
-    // WebKit's Page.overrideUserPreference resolves before its WebProcess finishes
-    // RenderingUpdateStep::MediaQueryEvaluation and Style::Scope invalidation, so an
-    // immediate getComputedStyle() can read stale @media rules. Wait for matchMedia
-    // plus two animation frames whenever stylesheets are loaded.
-    if (queries.length) {
-      await page.waitForFunction(qs => qs.every(q => matchMedia(q).matches), queries);
-    }
-    await page.evaluate(() => document.styleSheets.length
-      ? new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
-      : undefined);
-    return res;
+  page.emulateMedia = async opts => {
+    await orig(opts);
+    if (!opts || page.isClosed()) return;
+    await page.waitForFunction(
+      w => w.queries.every(q => matchMedia(q).matches) && (!document.styleSheets.length || w.frames++ >= 2),
+      { queries: emulatedMediaQueries(opts), frames: 0 },
+    );
   };
   return page;
 }
@@ -94,10 +82,13 @@ async function launchBrowser() {
     : await chromium.launch({ executablePath: browserPath() });
 
   if (ENGINE === "webkit") {
-    const origNewPage = browser.newPage.bind(browser);
+    // Every page starts in a context (browser.newPage() makes its own), and "page" also fires for popups.
     const origNewContext = browser.newContext.bind(browser);
-    browser.newPage = async (...args) => wrapEmulateMedia(await origNewPage(...args));
-    browser.newContext = async (...args) => wrapContextPages(await origNewContext(...args));
+    browser.newContext = async (...args) => {
+      const ctx = await origNewContext(...args);
+      ctx.on("page", wrapEmulateMedia);
+      return ctx;
+    };
     return browser;
   }
 

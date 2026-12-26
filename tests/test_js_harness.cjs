@@ -38,18 +38,17 @@ const STYLE_HTML = `<!doctype html><style>
 
   const browser = await launchBrowser();
   try {
-    // Pages from browser.newPage() and browser.newContext().newPage() both settle @media styles.
+    // WebKit pages are wrapped however they open: context.newPage(), a popup, browser.newPage(). Chromium's are left alone.
     const ctx = await browser.newContext({ viewport: { width: 400, height: 300 } });
     const ctxPage = await ctx.newPage();
-    if (ENGINE === "webkit") {
-      assert.equal(ctxPage._glEmulateMediaWrapped, true, "WebKit context pages auto-wrap emulateMedia");
-    } else {
-      wrapEmulateMedia(ctxPage);
-      assert.equal(ctxPage._glEmulateMediaWrapped, true, "wrapEmulateMedia marks wrapped page");
-      // Calling twice is idempotent and does not double-wrap.
-      const fn = ctxPage.emulateMedia;
-      assert.equal(wrapEmulateMedia(ctxPage).emulateMedia, fn, "wrapEmulateMedia is idempotent");
+    const [popup] = await Promise.all([ctxPage.waitForEvent("popup"), ctxPage.evaluate(() => { window.open("about:blank"); })]);
+    const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+    for (const [how, p] of Object.entries({ "context.newPage()": ctxPage, popup, "browser.newPage()": page })) {
+      assert.equal(Boolean(p._glEmulateMediaWrapped), ENGINE === "webkit", `${how} on ${ENGINE}`);
     }
+    await popup.close();
+    const settled = wrapEmulateMedia(ctxPage).emulateMedia;
+    assert.equal(wrapEmulateMedia(ctxPage).emulateMedia, settled, "wrapping twice changes nothing");
 
     // Pre-navigation about:blank emulateMedia works without stylesheets.
     await ctxPage.emulateMedia({ reducedMotion: "reduce", colorScheme: "light" });
@@ -74,19 +73,50 @@ const STYLE_HTML = `<!doctype html><style>
     assert.ok(await ctxPage.evaluate(() => Boolean(document.querySelector(".ring"))));
     await ctx.close();
 
-    // Verify browser.newPage() directly as well (the path used by test_terminal.cjs / test_dashboard.cjs).
-    const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
-    if (ENGINE === "webkit") {
-      assert.equal(page._glEmulateMediaWrapped, true, "WebKit direct pages auto-wrap emulateMedia");
-    } else {
-      wrapEmulateMedia(page);
-    }
+    // The race itself is rare, so force it: an emulateMedia that resolves 200 ms before its change lands.
     await page.setContent(STYLE_HTML);
     await page.emulateMedia({ reducedMotion: "no-preference" });
-    assert.equal((await readRing(page)).anim, "spin");
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    assert.equal((await readRing(page)).anim, "none");
+    let late;
+    const real = page.emulateMedia.bind(page);
+    const early = {
+      emulateMedia: async opts => { late = new Promise(r => setTimeout(r, 200)).then(() => real(opts)); },
+      isClosed: () => page.isClosed(),
+      waitForFunction: (...args) => page.waitForFunction(...args),
+    };
+    await wrapEmulateMedia(early).emulateMedia({ reducedMotion: "reduce" });
+    assert.equal((await readRing(page)).anim, "none", "waits for the change to land");
+    await late;
+
+    // Once the query matches it is checked on two more frames, the time WebKit needs to restyle.
+    await page.evaluate(() => {
+      const was = window.matchMedia.bind(window);
+      window.matchMedia = q => { const m = was(q); if (m.matches) window.matches++; return m; };
+    });
+    let polls;
+    const counted = {
+      emulateMedia: real,
+      isClosed: () => false,
+      waitForFunction: async (...args) => {
+        await page.evaluate(() => { window.matches = 0; });
+        await page.waitForFunction(...args);
+        polls = await page.evaluate(() => window.matches);
+      },
+    };
+    await wrapEmulateMedia(counted).emulateMedia({ reducedMotion: "no-preference" });
+    assert.equal(polls, 3, "one match, then two frames");
+
+    // A paused page.clock fakes requestAnimationFrame; the wait must not hang on it.
+    await page.clock.install();
+    await page.clock.pauseAt(Date.now() + 60000);
+    wrapEmulateMedia(page);
+    for (const reducedMotion of ["reduce", null]) {
+      let timer;
+      const hung = new Promise((_, no) => { timer = setTimeout(() => no(new Error(`emulateMedia(${reducedMotion}) hangs on a paused clock`)), 10000); });
+      await Promise.race([page.emulateMedia({ reducedMotion }), hung]);
+      clearTimeout(timer);
+    }
     await page.close();
+    await page.emulateMedia({ reducedMotion: "reduce" }).then(() => assert.fail("a closed page can't be emulated"), e => assert.match(e.message, /closed/));
 
     console.log(`ok  js_harness emulateMedia sync (${ENGINE})`);
   } finally {
