@@ -171,7 +171,7 @@ def _packed(diff, room):
 
 
 def _has_custom_merge_driver(path, target, old, head):
-    """True when merge.default, merge.text.driver, or any differing file uses a non-default git merge driver."""
+    """True when merge.default, merge.text.driver, or any differing file uses a merge driver that can drop a side."""
     for cfg_key in ("merge.default", "merge.text.driver"):
         cfg = subprocess.run(["git", "--no-replace-objects", "-C", str(path), "config", "--get", cfg_key],
                              capture_output=True, text=True, timeout=60)
@@ -191,7 +191,8 @@ def _has_custom_merge_driver(path, target, old, head):
         if res.returncode != 0:
             return True
         fields = res.stdout.decode("utf-8", errors="replace").split("\0")
-        if any(val not in ("unspecified", "set", "text") for val in fields[2::3]):
+        # union keeps both sides' lines, so a line the rewrite dropped still shows in the diff the reviewer reads
+        if any(val not in ("unspecified", "set", "text", "union") for val in fields[2::3]):
             return True
     return False
 
