@@ -46,12 +46,14 @@ struct HostControl {
         }
     }
 
-    /// The lock asks in every test, and this is what it hears unless the test says otherwise: the app reads the first `-lock`.
-    private static let itsYou = ["-lock", "yes"]
+    /// The lock asks in every test, and hears yes unless the test says otherwise.
+    private func arguments(poll: Int, _ more: [String]) -> [String] {
+        ["-vault", vault, "-poll", "\(poll)"] + more + (more.contains("-lock") ? [] : ["-lock", "yes"])
+    }
 
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
     func launch(poll: Int = 1, _ more: String...) {
-        app.launchArguments = ["-vault", vault, "-poll", "\(poll)"] + more + Self.itsYou
+        app.launchArguments = arguments(poll: poll, more)
         app.launch()
     }
 
@@ -61,7 +63,7 @@ struct HostControl {
 
     func relaunch(_ args: [String]) {
         app.terminate()
-        app.launchArguments = ["-vault", vault, "-poll", "1"] + args + Self.itsYou
+        app.launchArguments = arguments(poll: 1, args)
         app.launch()
     }
 

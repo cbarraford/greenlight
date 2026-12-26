@@ -102,7 +102,9 @@ def _make_handler(phone_api):
                 raise ConnectionResetError
             if self.path == "/v1/pair" and code == 200 and self.server.confirm:
                 end = time.monotonic() + 5
-                while waiting(phone_api) and time.monotonic() < end:
+                while obj["device"] in waiting(phone_api):
+                    if time.monotonic() > end:
+                        raise RuntimeError("nobody clicked Allow")
                     time.sleep(0.01)
             super()._reply(code, obj, etag)
 
@@ -118,13 +120,14 @@ class Control:
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port = None, 0
+        self.somebody_here = True  # to click Allow
         self.start()
 
     def start(self, **_):
         if not self.srv:
             self.srv = self.phone_api.Server(self.port)
             self.srv.RequestHandlerClass = self.handler_cls
-            self.srv.confirm = self._click_allow
+            self.srv.confirm = self._click_allow if self.somebody_here else None
             self.port = self.srv.server_address[1]
             threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
 
@@ -143,6 +146,7 @@ class Control:
         _assert_owned(self.home)
         self.stop()
         self.handler_cls.cut = False
+        self.somebody_here = True
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
@@ -159,7 +163,9 @@ class Control:
 
     def ask_first(self, **_):
         """Nobody is at the host: a new phone waits until `allow`. Until the next `reset`."""
-        self.srv.confirm = None
+        self.somebody_here = False
+        if self.srv:
+            self.srv.confirm = None
 
     def allow(self, **_):
         return {"allowed": [d for d in waiting(self.phone_api) if self.phone_api.allow(d)]}

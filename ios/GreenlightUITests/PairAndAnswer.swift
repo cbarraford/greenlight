@@ -24,6 +24,7 @@ import XCTest
 
     func testPairByTypingAndAWrongCode() throws {
         launch()
+        see(app.buttons["Pair a host…"])
         app.buttons["Pair a host…"].tap()
         let c = try host("code"), code = try XCTUnwrap(c["code"] as? String)
         app.textFields["Address"].tap()

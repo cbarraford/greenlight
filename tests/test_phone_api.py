@@ -763,6 +763,10 @@ def test_ios_fixture_pairs_through_the_real_yes(tmp_path):
         control("ask_first")
         waits = new_phone()
         assert waits() == 403 and len(control("allow")["allowed"]) == 1 and waits() == 200
+        control("stop")
+        control("ask_first")  # still so once the host is back
+        control("start")
+        assert new_phone()() == 403
         control("reset")
         assert new_phone()() == 200
     finally:
