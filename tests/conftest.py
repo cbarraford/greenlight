@@ -45,6 +45,12 @@ os.environ["GREENLIGHT_NO_MICROTICK"] = "1"  # no real background tick: it would
 os.environ["GH_CONFIG_DIR"] = str(_BOOT_HOME / "gh")  # gh is signed out: a call a test didn't stub fails here, never on your account
 for _token in ("GH_TOKEN", "GITHUB_TOKEN"):
     os.environ.pop(_token, None)
+# glab is signed out too, and says so at once: the real one takes 30 s to, and could be on your account.
+_BOOT_BIN = _BOOT_HOME / "bin"
+_BOOT_BIN.mkdir()
+(_BOOT_BIN / "glab").write_text("#!/bin/sh\necho '401 Unauthorized' >&2\nexit 1\n")
+(_BOOT_BIN / "glab").chmod(0o755)
+os.environ["PATH"] = f"{_BOOT_BIN}{os.pathsep}{os.environ['PATH']}"
 os.environ.setdefault("GREENLIGHT_WARM_CHIEF", "0")  # warm_pool: tests opt in explicitly
 os.environ["GREENLIGHT_TEST_LOCK"] = "held"  # a runner a test starts never waits on the host's real test lock
 
