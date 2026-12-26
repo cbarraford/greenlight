@@ -62,8 +62,8 @@ import greenlight  # noqa: E402
 ACTIVE_MINUTES = 30
 FRESH_HOURS = 48
 SEED_MAX_AGE = 120  # seconds: reuse fresh last.json / mr_cache.json state before redundant forge lookups
-# The scheduler's own ticks (orchestrate.py sets this) reuse older facts: a one-workspace tick doesn't refresh the rest of
-# last.json, and asked the forge about every workspace again. A reused fact only ever keeps a workspace, never deletes one.
+# Used when orchestrate.py sets GREENLIGHT_CLEANUP_TICK=1: a one-workspace tick leaves the other rows' scan time old,
+# so the 120 s limit made cleanup ask the forge about all of them. A reused fact only ever keeps a workspace, never deletes one.
 TICK_SEED_AGE = 3600
 ME = greenlight.ME
 from _gl import paths as _paths
@@ -642,14 +642,11 @@ def _fresh_paths_from_env():
     return {os.path.normpath(p) for p in items if isinstance(p, str) and p} if isinstance(items, list) else set()
 
 
-def _seed_age():
-    return TICK_SEED_AGE if os.environ.get("GREENLIGHT_CLEANUP_TICK") == "1" else SEED_MAX_AGE
-
-
 def _seed_from_last(repo, path, branch, iids, tip, now):
     last = _load_json_stat_cached(greenlight.STATE / "last.json", "_LAST_DATA_CACHE")
     ts = float(last.get("ts") or 0)
-    if not ts or not (0 <= now - ts <= _seed_age()):
+    max_age = TICK_SEED_AGE if os.environ.get("GREENLIGHT_CLEANUP_TICK") == "1" else SEED_MAX_AGE
+    if not ts or not (0 <= now - ts <= max_age):
         return None
     norm = os.path.normpath(path)
     row = next((r for r in last.get("rows") or () if isinstance(r, dict) and r.get("path") and os.path.normpath(r["path"]) == norm), None)
@@ -659,7 +656,7 @@ def _seed_from_last(repo, path, branch, iids, tip, now):
         return None
     mr = row.get("mr")
     if mr is None:
-        if not iids and branch and tip and not is_ancestor(path, tip, repo.base):
+        if not iids and branch and not is_ancestor(path, tip, repo.base):
             return []
         return None
     if not isinstance(mr, dict) or not mr.get("iid"):
@@ -686,7 +683,7 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
     if iids:
         top_iid = max(iids)
         ent = (cache.get("mrs") or {}).get(f"{repo.forge}:{repo.project}#{top_iid}")
-        if isinstance(ent, dict) and 0 <= now - float(ent.get("at") or 0) <= _seed_age():
+        if isinstance(ent, dict) and 0 <= now - float(ent.get("at") or 0) <= SEED_MAX_AGE:
             mr = ent.get("mr")
             if (isinstance(mr, dict) and mr.get("state") == "opened"
                     and (not lookup or mr.get("source_branch") == lookup)):
@@ -696,17 +693,17 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
                     return [{"label": label, "iid": top_iid, "state": "open", "sha": mr.get("sha"),
                              "merged_at": None, "target": mr.get("target_branch")}]
         return None
-    if lookup and branch and tip:
+    if lookup and branch:
         bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{lookup}")
         if (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
-                and 0 <= now - float(bent.get("at") or 0) <= _seed_age()
+                and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE
                 and not is_ancestor(path, tip, repo.base)):
             return []
     return None
 
 
 def _seeded_mrs(repo, path, branch, lookup, iids, tip, allow_seed=True):
-    """Reuse fresh last.json / mr_cache.json PR/MR state (within _seed_age()) before hitting the forge."""
+    """Reuse fresh last.json (up to TICK_SEED_AGE on ticks) / mr_cache.json (SEED_MAX_AGE) PR/MR state before hitting the forge."""
     if not allow_seed or os.path.normpath(path) in _fresh_paths_from_env():
         return None
     now = time.time()
@@ -855,15 +852,13 @@ def _prefetch(wts, repos):
         names = []
         for w in wts:
             path, branch = w["path"], (w.get("branch") or "").removeprefix("refs/heads/")
-            if w.get("repoId") != rid or w.get("isMainWorktree") or branch in ("", repo.default) or not os.path.isdir(path):
+            if w.get("repoId") != rid or not branch:
                 continue
             with contextlib.suppress(Exception):  # one sick worktree: evaluate() says so
                 if _precheck_worktree(w, repo, path, branch):
                     continue
                 lookup = _lookup_branch(path, branch, repo)[0]
-                if not lookup:
-                    continue
-                tip = w.get("_tip") or git(path, "rev-parse", "HEAD", check=False)
+                tip = git(path, "rev-parse", "HEAD")
                 if _seeded_mrs(repo, path, branch, lookup, mr_numbers(w, branch, repo), tip) is not None:
                     continue
                 names.append(lookup)
@@ -882,6 +877,8 @@ def evaluate(wt, repo, busy, *, allow_seed=True):
     iids = mr_numbers(wt, branch, repo)
     seeded = _seeded_mrs(repo, path, branch, lookup or None, iids, tip, allow_seed=allow_seed)
     if seeded is not None:
+        if not seeded:
+            return "keep", "no MR/PR, branch not merged"
         mrs = seeded
     else:
         try:
