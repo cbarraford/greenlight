@@ -1,4 +1,5 @@
 """CI runs what the Makefile runs: a check in `make lint`, `typecheck-py` or `test-ui` can't be missing from tests.yml."""
+import ast
 from contextlib import contextmanager
 import fnmatch
 import http.server
@@ -261,15 +262,19 @@ def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
 
 def test_superseded_mac_job_names_match_workflow_definitions():
     swift_name = re.search(r"^    name: (.+)$", job("macos-swift"), re.M)
-    native_name = re.search(r"^    name: (.+)$", job("macos-native-ui"), re.M)
-    assert swift_name and native_name
+    native_job = job("macos-native-ui")
+    native_name = re.search(r"^    name: (.+)$", native_job, re.M)
+    shards = re.findall(r"^          - name: (\S+)$", native_job, re.M)
+    assert swift_name and native_name and shards
     swift_display = swift_name.group(1).strip()
     native_prefix = native_name.group(1).strip().split("${{", 1)[0]
     assert native_prefix.endswith("-")
+    expected_mac = {swift_display, *(f"{native_prefix}{s})" for s in shards)}
     gate = job("ci-gate")
     changes = job("changes")
     assert f'"{swift_display}"' in gate and f'"{native_prefix}"' in gate
-    assert f'"{swift_display}"' in changes and f'"{native_prefix}"' in changes
+    req_line = re.search(r"^ +required_mac = (\{.+\})$", changes, re.M)
+    assert req_line and ast.literal_eval(req_line.group(1)) == expected_mac
 
 
 def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp_path):
@@ -331,36 +336,55 @@ def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp
         {"name": "macos-swift (native-ui-multi)", "conclusion": "success"},
     ]
     # No newer run ([skip ci]), non-executing conclusions, waiting/action_required, or non-descendant: B runs everything.
+    # Supply valid jobs_by_run on every negative case so deleting any guard flips app=false instead of passing via 404.
     assert run_filter([]) == every
     for bad_conclusion in ("cancelled", "skipped", "startup_failure", "stale", "action_required", "neutral"):
-        assert run_filter([{"id": 2004, "run_number": 104, "conclusion": bad_conclusion, "head_sha": sha_e}]) == every
+        assert run_filter([{"id": 2004, "run_number": 104, "conclusion": bad_conclusion, "head_sha": sha_e}],
+                          jobs_by_run={2004: ran_mac_jobs}) == every
     for bad_status in ("waiting", "action_required"):
-        assert run_filter([{"id": 2004, "run_number": 104, "status": bad_status, "conclusion": None, "head_sha": sha_e}]) == every
-    assert run_filter([{"id": 2002, "run_number": 102, "conclusion": None, "head_sha": sha_a}]) == every
+        assert run_filter([{"id": 2004, "run_number": 104, "status": bad_status, "conclusion": None, "head_sha": sha_e}],
+                          jobs_by_run={2004: ran_mac_jobs}) == every
+    assert run_filter([{"id": 2002, "run_number": 102, "conclusion": None, "head_sha": sha_a}],
+                      jobs_by_run={2002: ran_mac_jobs}) == every
 
-    # A newer run whose changes failed or whose Mac jobs were skipped/cancelled (e.g. R2 deferred to cancelled R3) never covers B.
+    # A newer run without completed changes + every required Mac job (skipped, cancelled, pending changes, or missing shard) never covers B.
     skipped_cases = [
-        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"}, {"name": "macos-native-ui", "conclusion": "skipped"}]),
-        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "cancelled"}, {"name": "macos-swift (native-ui-core)", "conclusion": "success"}]),
+        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"},
+                     {"name": "macos-swift (native-ui-${{ matrix.name }})", "conclusion": "skipped"}]),
+        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "cancelled"},
+                     {"name": "macos-swift (native-ui-core)", "conclusion": "success"}, {"name": "macos-swift (native-ui-multi)", "conclusion": "success"}]),
         ("failure", [{"name": "changes", "conclusion": "failure"}]),
+        (None, []),
+        (None, [{"name": "changes", "conclusion": None}]),
         (None, [{"name": "changes", "conclusion": "failure"}]),
-        (None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"}]),
-        (None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "cancelled"}]),
-        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"}]),
+        (None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": None},
+                {"name": "macos-swift (native-ui-core)", "conclusion": None}]),
+        (None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"},
+                {"name": "macos-swift (native-ui-core)", "conclusion": None}, {"name": "macos-swift (native-ui-multi)", "conclusion": None}]),
+        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"},
+                     {"name": "macos-swift (native-ui-core)", "conclusion": "success"}]),
+        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"},
+                     {"name": "macos-swift (native-ui-core)", "conclusion": "success"}, {"name": "macos-swift (native-ui-multi)", "conclusion": None}]),
     ]
     for conclusion, jobs in skipped_cases:
         newer = [{"id": 2003, "run_number": 103, "status": "completed" if conclusion else "in_progress", "conclusion": conclusion, "head_sha": sha_e}]
         assert run_filter(newer, jobs_by_run={2003: jobs}) == every, (conclusion, jobs)
 
-    # An in-flight descendant run (even for a docs commit) or a completed run whose Mac jobs actually ran covers B; a rerun of B still runs everything.
+    # An in-flight descendant run whose changes succeeded and all required Mac jobs exist (even for a docs commit),
+    # or a completed run where all required Mac jobs executed, covers B; a rerun of B still runs everything.
     covering_cases = [
-        (sha_c_docs, "in_progress", None, [{"name": "changes", "conclusion": None}]),
-        (sha_c_docs, "in_progress", None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": None}]),
+        (sha_c_docs, "in_progress", None, [
+            {"name": "changes", "conclusion": "success"},
+            {"name": "macos-swift (swift)", "conclusion": None},
+            {"name": "macos-swift (native-ui-core)", "conclusion": None},
+            {"name": "macos-swift (native-ui-multi)", "conclusion": None},
+        ]),
         (sha_e, "completed", "success", ran_mac_jobs),
         (sha_e, "completed", "failure", [
             {"name": "changes", "conclusion": "success"},
             {"name": "macos-swift (swift)", "conclusion": "failure"},
             {"name": "macos-swift (native-ui-core)", "conclusion": "success"},
+            {"name": "macos-swift (native-ui-multi)", "conclusion": "timed_out"},
         ]),
     ]
     for sha, status, conclusion, jobs in covering_cases:

@@ -55,8 +55,9 @@ jobs:
             page=$app
             perf=$(changed "${perf_paths[@]}")
           fi
-          # Prevent a delayed older main push from entering a Mac concurrency group after a newer push workflow run
-          # already covers a descendant commit with Mac jobs (so [skip ci], startup_failure, or skipped Mac jobs never drop checks).
+          # Prevent a delayed older main push from entering a Mac concurrency group after a newer descendant push has
+          # finished `changes` and created every required Mac job (completed runs must have executed them; healthy
+          # in-flight Mac jobs are trusted optimistically once created).
           head_sha="${GITHUB_SHA:-$(git rev-parse HEAD)}"
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] && [ -n "${GITHUB_REF_NAME:-}" ] \
              && [ -n "${GITHUB_API_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_NUMBER:-}" ] && [ -n "${GH_TOKEN:-}" ] \
@@ -78,33 +79,26 @@ jobs:
 
           q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
           runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}").get("workflow_runs", [])
-          ran_ok = ("success", "failure", "timed_out")
+          executed = ("success", "failure", "timed_out")
+          required_mac = {"macos-swift (swift)", "macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"}
           for r in runs:
               if int(r.get("run_number") or 0) <= run_num:
                   continue
-              if r.get("conclusion") not in (None, *ran_ok) or r.get("status") in ("action_required", "waiting"):
+              if r.get("conclusion") not in (None, *executed) or r.get("status") in ("action_required", "waiting"):
                   continue
               nsha, rid = r.get("head_sha") or "", r.get("id")
               if not rid or nsha == head_sha or not re.fullmatch(r"[0-9a-f]{40}", nsha):
                   continue
-              if subprocess.run(["git", "cat-file", "-e", f"{nsha}^{{commit}}"], stderr=subprocess.DEVNULL).returncode != 0:
-                  continue
               if subprocess.run(["git", "merge-base", "--is-ancestor", head_sha, nsha], stderr=subprocess.DEVNULL).returncode != 0:
                   continue
               jobs = get_json(f"/repos/{repo}/actions/runs/{rid}/jobs?per_page=100").get("jobs", [])
-              if any(j.get("name") == "changes" and j.get("conclusion") not in (None, "success") for j in jobs):
+              if not any(j.get("name") == "changes" and j.get("conclusion") == "success" for j in jobs):
                   continue
-              mac = [j for j in jobs if j.get("name") in ("macos-swift (swift)", "macos-native-ui") or j.get("name", "").startswith("macos-swift (native-ui-")]
-              if any(j.get("conclusion") not in (None, *ran_ok) for j in mac):
-                  continue
-              if r.get("conclusion") is not None:
-                  if any(j.get("conclusion") is None for j in mac):
-                      continue
-                  ran = {j.get("name") for j in mac}
-                  if "macos-swift (swift)" not in ran or not any(n.startswith("macos-swift (native-ui-") for n in ran):
-                      continue
-              print(nsha)
-              break
+              allowed = executed if r.get("conclusion") is not None else (None, *executed)
+              covered = {j.get("name") for j in jobs if j.get("name") in required_mac and j.get("conclusion") in allowed}
+              if required_mac <= covered:
+                  print(nsha)
+                  break
           PY
               )
               if [ -n "$covering_sha" ]; then
