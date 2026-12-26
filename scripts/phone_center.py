@@ -43,8 +43,8 @@ MAC_TELL = re.compile(phone_answers.MAC_SAY.pattern + r"|(?<!\bthe )(?<!\ba )\bm
 MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff", re.I)
 TICKING = re.compile(r"^\s*[✻✽✶✳✢·*•\u2800-\u28ff]\s(.*(?:…\s*|\bWorking\s)\()(?:\d+[hms]\s?)+")  # "✻ Waiting for 2 background agents… (3m 12s)"
 CODEX_FOOT = re.compile(r"\btab to add notes\b.*\bto submit\b.*\bto interrupt$")  # its question's own "esc to interrupt", however it wraps
-ASKS = re.compile(r"\?|\b(?:confirm|approve|approval|(?:say|type|reply|answer)\s+(?:with\s+)?[\"'“‘`]?(?:yes|ok|the word)|want me to|"
-                  r"waiting for you|your (?:ok|okay|call|go-ahead))\b", re.I)
+ASKS = re.compile(r"\?|\b(?:confirm|approve|approval|(?:say|type|reply|answer)\s+(?:with\s+)?[\"'“‘`]?(?:yes|ok|so|go|the word)|(?:want|like) me to|"
+                  r"reply and|let me know(?! if (?:(?:any|some)thing|it (?:breaks|fails))\b)|the word|waiting (?:for|on) you|your (?:ok|okay|call|go-ahead))\b", re.I)
 # What answers "Shall I merge it?": one or two words, whichever they are, or more that say go ahead. Not when it opens with a no.
 NO = re.compile(r"^\W*(?:(?:please|just)\s+)?(?:no(?!\s+problem)|nope|not|don['’]t|do not|never|stop|wait|hold|cancel)\b", re.I)
 YES = re.compile(r"^\W*(?:i\s+(?:do\s+)?)?(?:y|yes|yep|yeah|yup|ok|okay|sure|absolutely|definitely|correct|confirm|approve|agree)\b|[,;.!]\s*yes\b|"
@@ -106,8 +106,27 @@ def _term(p: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, dict[
 def _unboxed(tail: list[Any]) -> list[str]:
     """The screen's lines, with a menu out of the box some are drawn in: pane_ask reads its choices only then."""
     lines = [ade_common.plain(str(x)) for x in tail]
-    bare = [re.sub(r"^\s*│\s?|\s*│\s*$", "", x) for x in lines]
-    return bare if not pane_ask.menu(lines) and pane_ask.menu(bare) else lines
+    bare = _newest([re.sub(r"^\s*│\s?|\s*│\s*$", "", x) for x in lines])
+    lower = _cursor(bare) and _menu_end(bare) > _menu_end(lines)  # a list in the reply above it is no menu
+    return bare if pane_ask.menu(bare) and (lower or not pane_ask.menu(lines)) else _newest(lines)
+
+
+def _newest(lines: list[str]) -> list[str]:
+    """The lines, with only the last list's read as choices when the cursor is on it: a list in the reply above has the same numbers."""
+    first = _first(lines)
+    if not any(_picked(x) for x in lines[first:]):
+        return lines
+    return [re.sub(r"(\d)\.", r"\1)", x, count=1) if i < first and pane_ask.MENU_RE.match(x) else x for i, x in enumerate(lines)]
+
+
+def _first(lines: list[str]) -> int:
+    """Where the last list starts: its numbers go up, and its first choice can be off the screen."""
+    nums = [(i, m[1]) for i, x in enumerate(lines) if (m := pane_ask.MENU_RE.match(x))]
+    return next((i for (_, before), (i, n) in reversed(list(zip(nums, nums[1:], strict=False))) if n <= before), nums[0][0] if nums else 0)
+
+
+def _picked(line: str) -> bool:
+    return bool(pane_ask.MENU_RE.match(line)) and line.lstrip()[:1] in "❯›●▸>"
 
 
 def _stopped(tail: list[str]) -> bool:
@@ -119,7 +138,7 @@ def _stopped(tail: list[str]) -> bool:
 
 def _lead(tail: list[str]) -> str:
     """The line right above a menu's choices: what it asks, when nothing marks it as a question ("Pay $50")."""
-    first = next((i for i, x in enumerate(tail) if pane_ask.MENU_RE.match(x)), 0) if pane_ask.menu(tail) else 0
+    first = _first(tail) if pane_ask.menu(tail) else 0
     return next((x.strip() for x in reversed(tail[:first]) if re.search(r"\w", x)), "")
 
 
@@ -130,8 +149,7 @@ def _menu_end(lines: list[str]) -> int:
 
 def _cursor(tail: list[str]) -> bool:
     """Whether one of the last list's own lines is picked out, as only a menu's are. An older menu may still be on screen above it."""
-    first = max((i for i, x in enumerate(tail) if (m := pane_ask.MENU_RE.match(x)) and m[1] == "1"), default=0)  # its first choice can be off the screen
-    return any(pane_ask.MENU_RE.match(x) and x.lstrip()[:1] in "❯›●▸>" for x in tail[first:])
+    return any(_picked(x) for x in tail[_first(tail):])
 
 
 def _keys(tail: list[str]) -> set[str]:
@@ -183,18 +201,20 @@ def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
     mac = raw["kind"] == "trust"
     several = raw.get("questions") or []
     lead = _lead(tail)
-    if lead and not several and question == _message(ag)[-4000:]:
-        question = lead  # pane_ask found no question above the menu, and gave what the agent said before it
+    offer = None
+    if lead and not several and question == _message(ag)[-4000:] and " ".join(lead.split()) not in " ".join(question.split()):
+        # pane_ask found no question above the menu, and gave what the agent said before it. "Choose one:" may still answer that.
+        offer, question = _typed_held(question, waiting=False), lead
     # words answer the whole menu, so what any of its choices does counts, but not a "don't ask again": words can't pick that one
     whole = "\n".join([question, lead, *(f"{o['label']}\n{o.get('detail') or ''}" for o in options), json.dumps(several, ensure_ascii=False)])
     if len(several) > 1 or any(q.get("multiSelect") for q in several):
         options = []  # ponytail: several questions, or several picks, are answered in words; pane_ask.answer_batch can press them when that isn't enough
         question = "\n\n".join("\n".join([str(q["question"]), *(f"• {o.get('label') if isinstance(o, dict) else o}" for o in q.get("options") or [])]) for q in several)
     menu = raw["kind"] == "menu" or bool(several)
-    held = ON_MAC if mac or menu and (MAC_RUN.search(screen) or MAC_ACT.search(whole) or LASTING.search(question)) else _typed_held(question)
+    held = ON_MAC if mac or offer or menu and (MAC_RUN.search(screen) or MAC_ACT.search(whole) or LASTING.search(question)) else _typed_held(question)
     key = [w.get("worktreeId"), ag.get("paneKey"), ag.get("stateStartedAt"), question, options, _screen(tail) if _stopped(tail) else ""]
     return {"seen": hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32], "question": question, "typed_held": held,
-            "options": [{"key": o["key"], "label": o["label"].removesuffix(" (esc)"), "does": o.get("detail") or "", "held": ON_MAC if mac else _held(f"{question}\n{lead}", f"{o['label']}\n{o.get('detail') or ''}", screen)}
+            "options": [{"key": o["key"], "label": o["label"].removesuffix(" (esc)"), "does": o.get("detail") or "", "held": ON_MAC if mac or offer else _held(f"{question}\n{lead}", f"{o['label']}\n{o.get('detail') or ''}", screen)}
                         for o in options]}
 
 
