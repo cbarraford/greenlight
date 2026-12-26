@@ -1444,11 +1444,27 @@ window.stage = {
   // Live voice state and audio energy (listen | speak | think | muted | off, 0..1) for the subtle reactive field.
   voice(state, energy){ fx.voice(state, energy); },
   // Chief's own page (a ```stage block): sandboxed, so it can't run scripts, reach the app or load anything.
-  // No <link> either: nothing in it may open a connection.
+  // Strip <link> and embedded frames (recursing into <template> and re-parsing to catch mXSS) so nothing opens a connection.
   html(body){
     const f = $("iframe"); f.setAttribute("sandbox", "");
-    f.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">`
-      + `<style>:root{${vars()}}body{margin:0;padding:24px;background:var(--bg);color:var(--text);font:var(--ds-type-body-copy)}</style>` + str(body).replace(/<link/gi, "&lt;link");
+    const head = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">`
+      + `<style>:root{${vars()}}body{margin:0;padding:24px;background:var(--bg);color:var(--text);font:var(--ds-type-body-copy)}</style>`;
+    const bad = "link, iframe, frame, frameset";
+    const scrub = root => {
+      let n = 0;
+      for (const el of root.querySelectorAll(bad)) { el.remove(); n++; }
+      for (const t of root.querySelectorAll("template")) if (t.content) n += scrub(t.content);
+      return n;
+    };
+    const parse = s => new DOMParser().parseFromString(s, "text/html");
+    let doc = parse(head + str(body)), out = head;
+    scrub(doc);
+    for (let i = 0; i < 4; i++) {
+      const next = doc.documentElement.outerHTML;
+      doc = parse(next);
+      if (!scrub(doc)) { out = next; break; }
+    }
+    f.srcdoc = out;
     show(f, "frame");
   },
 };
