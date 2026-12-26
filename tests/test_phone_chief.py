@@ -346,6 +346,82 @@ def test_a_phone_revoked_while_it_waits_gets_no_more(srv, chief):  # noqa: F811
     assert got[0].code == 401 and "text" not in got[0].doc
 
 
+def working(srv, token, mid="message-1"):  # noqa: F811
+    say(srv, token, "please wait", mid)
+    return settled(srv, token, "running")["reply"]["turn"]
+
+
+@pytest.mark.parametrize("how", ["unpaired", "revoked", "expired"])
+def test_removing_a_phone_stops_its_work(srv, chief, how, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(phone_api, "RELAY_SECS", 0.05)
+    lost, kept = paired(srv, "Lost"), paired(srv, "Kept")
+    device = phone_api.device_of(lost)
+    turn = working(srv, lost)
+    assert phone_api._let_go() and phone_chief._alive(turn)  # still paired: left alone
+    if how == "revoked":  # by itself: the server may be off
+        assert phone_api.main(["revoke", device]) == 0
+    else:
+        threading.Thread(target=phone_api._watch_work, args=(srv,), daemon=True).start()
+        if how == "unpaired":
+            assert call(srv, "DELETE", "/v1/device", token=lost).code == 200
+        else:
+            with phone_api._devices(write=True) as doc:
+                next(d for d in doc["devices"] if d["id"] == device)["paired"] = 1
+    assert settled(srv, kept, "failed", 20)["reply"]["text"] == "Stopped"
+    assert say(srv, kept, "Hello", "message-2").code == 200 and settled(srv, kept)  # and Chief is free for the others
+
+
+def test_removing_a_phone_leaves_another_phones_work(srv, chief):  # noqa: F811
+    lost, kept = paired(srv, "Lost"), paired(srv, "Kept")
+    say(srv, lost, "Hi", "message-1")
+    settled(srv, lost)
+    turn = working(srv, kept, "message-2")
+    device = phone_api.device_of(lost)
+    assert phone_api.main(["revoke", device]) == 0 and phone_chief.stop(device) == {"did": "stopped"}
+    assert phone_chief._alive(turn)
+    (chief / "go").touch()
+    assert settled(srv, kept)["reply"]["text"].startswith("Looking at it.")
+
+
+def test_removing_a_phone_stops_the_answer_chief_acts_on(srv, chief):  # noqa: F811
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired())
+    settled(srv, kept, "running")
+    assert phone_chief.worker() == rec_of(q["id"])["device"] == phone_api.device_of(lost)
+    phone_api.revoke(phone_api.device_of(lost))
+    assert phone_api._let_go()
+    settled(srv, kept, "failed")
+    assert phone_chief.worker() is None
+
+
+def test_a_removed_phones_work_that_cannot_be_stopped_is_said_and_tried_again(srv, chief, monkeypatch, capsys):  # noqa: F811
+    token = paired(srv)
+    device, turn = phone_api.device_of(token), working(srv, token)
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "CHAT", chief / "missing.py")
+        assert phone_api.main(["revoke", device]) == 2 and "couldn't be stopped" in capsys.readouterr().err
+        assert phone_chief._alive(turn)
+    assert phone_api.main(["revoke", device]) == 1  # gone already, and this time its work goes too
+    assert phone_chief.worker() is None
+
+
+def test_a_removed_phones_message_that_may_have_started_is_stopped_once(srv, chief, monkeypatch):  # noqa: F811
+    with phone_chief._thread() as doc:
+        doc["messages"] = [{"id": "gone:message-1", "kind": "you", "text": "Hi", "at": 1, "lost": "unsure"}]
+    ran = []
+    monkeypatch.setattr(phone_chief, "_quick", lambda cmd: ran.append(cmd) or True)
+    assert phone_api._let_go() and phone_api._let_go() and ran == ["stop"]
+
+
+def test_re_pairing_keeps_the_work_going(srv, chief):  # noqa: F811
+    token = paired(srv)
+    device, turn = phone_api.device_of(token), working(srv, token)
+    with phone_api._devices(write=True) as doc:
+        doc["devices"][0].update(id="new-id", was=[device])
+    assert phone_api._let_go() and phone_chief._alive(turn)
+
+
 @pytest.mark.parametrize(("raw", "live", "words", "options"), [
     ("Done [task:1] now", False, "Done  now", []),
     ("Fine.\n```stage\nboard\n```\nNext.", False, "Fine.\n\nNext.", []),

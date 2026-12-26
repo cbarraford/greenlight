@@ -201,10 +201,12 @@ that was. iOS hides what it holds up while the phone is locked if you turn that 
 
 ```bash
 python3 scripts/phone_api.py devices       # their ids, and when each was last seen
-python3 scripts/phone_api.py revoke <id>   # its next request is refused
+python3 scripts/phone_api.py revoke <id>   # its next request is refused, and Chief stops what it was doing for it
 ```
 
 Or on the phone: the hosts button at the top right, then **Unpair…**.
+
+Either way Chief stops the reply it was working on for that phone. Agents it had already started in a workspace keep going: stop those on the Mac.
 
 A pairing also ends by itself 90 days after you made it, or after 30 days without use. Pair again then.
 
