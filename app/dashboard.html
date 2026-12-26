@@ -2982,7 +2982,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
         h("span", {title: sub}, sub)),
       h("div", {class:"aright"},
         h("span", {class:"el", "data-since": t0}, clock(t0)),
-        h("button", {type:"button", class:"open" + (wait ? " ans" : ""), id: "ac-open-" + cssId(hexKey(p)), onclick: () => wait && !trust ? openAnswer(p.name) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
+        h("button", {class:"open" + (wait ? " ans" : ""), id: "ac-open-" + cssId(hexKey(p)), onclick: () => wait && !trust ? openAnswer(p.name) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : forgeSay(p, DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working")),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
@@ -2993,7 +2993,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
       h("div", {class:"lbls", "aria-hidden":"true"}, steps.map((s, k) => h("span", {class: k < i ? "done" : k === i ? "cur" : null}, HEXSUB[s] || forgeSay(p, STEP_NAMES[s] || s)))),  // the stage list names them all: no title tips over it
       stageList(p, steps, i, n)) : null,
     wait ? h("div", {class:"askrow"}, h("div", {class:"ask" + (full ? " full" : ""), role:"status", title: full ? null : q}, full ? q : short(q || "Waiting on you", 240)),  // two lines of the question, or all of it
-        long ? h("button", {type:"button", class:"fullq", id: "ac-fullq-" + cssId(hexKey(p)), "aria-expanded": String(!!full), onclick: () => { ui.fullAsk[p.name] = !full; renderMain() }}, full ? "Less" : "Full question") : null)
+        long ? h("button", {class:"fullq", id: "ac-fullq-" + cssId(hexKey(p)), "aria-expanded": String(!!full), onclick: () => { ui.fullAsk[p.name] = !full; renderMain() }}, full ? "Less" : "Full question") : null)
       : crash ? (said ? outLine(p, said, "err", icon("crashed", 12, "alic"), h("span", {class:"mono", title: said}, said)) : null)  // its last words, if any
       : outLine(p, act, "", icon("terminal", 12, "alic"),
           h("span", {class:"mono", title: act}, a.tool ? [h("b", {class:"atool"}, a.tool), a.input ? `: ${a.input}` : ""] : act)),
@@ -3030,11 +3030,11 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
   }
   const makeHead = () => {
     const pills = [working ? statusPill("blue", `Working ${working}`) : null, waiting ? statusPill("orange", `${waiting} need${waiting === 1 ? "s" : ""} you`, {title:"Agents waiting on your answer"}) : null];  // agents only: waiting-on-others and done sit on the shelf
-    return h("div", {class:"shead"}, h("h2", {}, "Agents"), ...pills, showCrash ? h("button", {type:"button", id:"ag-crash", class:"crash" + (crashFilter ? " on" : ""),
+    return h("div", {class:"shead"}, h("h2", {}, "Agents"), ...pills, showCrash ? h("button", {id:"ag-crash", class:"crash" + (crashFilter ? " on" : ""),
         onclick: () => { ui.q = crashFilter && detached ? "" : "Crashed"; render() }}, icon("crashed-fill", 12, ""), `${crashed} crashed`) : null,
       live.length || ui.agentsFolded && !ui.only ? null : h("span", {class:"muted", style:"font-size:var(--fs-2)"}, hid ? "No agents match the search" : `No agents working · ${idle} idle`),
       h("span", {class:"sp"}),
-      ui.only || !live.length ? null : h("button", {type:"button", id:"ag-fold", class:"fold", "aria-expanded": String(!ui.agentsFolded), title: ui.agentsFolded ? "Show agents" : "Hide agents",
+      ui.only || !live.length ? null : h("button", {id:"ag-fold", class:"fold", "aria-expanded": String(!ui.agentsFolded), title: ui.agentsFolded ? "Show agents" : "Hide agents",
             onclick: () => { ui.agentsFolded = !ui.agentsFolded; localSet("agentsFolded", ui.agentsFolded ? "1" : ""); renderMain() }},
           ui.agentsFolded ? `Show ${live.length} agent${live.length === 1 ? "" : "s"}` : "Hide", h("span", {class:"chev"},
  icon(ui.agentsFolded ? "chevron-right" : "chevron-down", 12))), popBtn("agents"));
@@ -3736,7 +3736,7 @@ function footer(sc){
   if (ui.snap) {
     kids.push(h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
       title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText),
-      h("button", {type: "button", id: "rescan-btn", class: "rescan" + (ui.rescan ? " on" : ""), title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
+      h("button", {class: "rescan" + (ui.rescan ? " on" : ""), id: "rescan-btn", title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
         onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
     if (se) {
       const lead = se.why ? se.why : ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
@@ -3744,7 +3744,7 @@ function footer(sc){
         `Scan failed: ${se.msg || "unknown error"}`, se.fix ? h("span", {class: "scanfix"}, ` · ${se.fix}`) : null));
     }
   }
-  if (showParked) kids.push(h("button", {type: "button", id: "parked-btn", class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
+  if (showParked) kids.push(h("button", {class: "rescan", id: "parked-btn", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
   if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
     title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
@@ -3940,7 +3940,7 @@ function renderOverview(main, prevCells){
   const headSig = JSON.stringify([st ? [st.name, stackTitle(st), st.members.length, !!st.dup, boardState(st)] : null, ui.q, found.length, out, ORDER.map(k => on[k] || 0)]);
   let head = prevHead;
   if (!head || head._headSig !== headSig) {
-    const crumbs = st ? [h("button", {type:"button", id:"ov-crumb", class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
+    const crumbs = st ? [h("button", {id:"ov-crumb", class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
       h("h2", {}, `${stackTitle(st)} · ${STATE[boardState(st)].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? forgeSay(st, " on this MR") : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
     crumbs.push(searchNote(found.length, undefined, [out, `${out} outside this stack`, () => drill(null)]));
     head = h("div", {class:"whead"}, ...crumbs, h("span", {class:"sp"}),
@@ -3965,14 +3965,14 @@ function renderOverview(main, prevCells){
     } else {
       shelfEl = h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow", "data-sh": k},
         h("span", {class:"slab"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, ps.length)),
-        h("div", {class:"chips"}, ps.map(p => Object.assign(h("button", {type:"button", id:"sh-" + cssId(hexKey(p)), class:"chip" + (matches(p) ? "" : " dim"), onclick: e => openPuck(e.currentTarget._p), title: `${p.name}\n${p.cleanup_skip?.reason || p.action || p.why}`},
+        h("div", {class:"chips"}, ps.map(p => Object.assign(h("button", {id:"sh-" + cssId(hexKey(p)), class:"chip" + (matches(p) ? "" : " dim"), onclick: e => openPuck(e.currentTarget._p), title: `${p.name}\n${p.cleanup_skip?.reason || p.action || p.why}`},
           h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.cleanup_skip ? `${p.mr && p.mr.state === "merged" ? "merged · " : ""}${cleanupSkipLabel(p.cleanup_skip)}` : k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))), {_key: hexKey(p), _p: p}))))));
       shelfEl._shelfSig = shelfSig;
       if (prevShelf) prevShelf.replaceWith(shelfEl);
       else main.append(shelfEl);
       if (ui.shelfAll) shelfEl.querySelectorAll(".shrow .chips").forEach(row => {  // expanded: a row that wraps folds back from its end
         const kids = [...row.children];
-        if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {type:"button", id:"sh-more-" + row.parentElement.dataset.sh, class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
+        if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {id:"sh-more-" + row.parentElement.dataset.sh, class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
       });
       else {
         const shRows = [...shelfEl.querySelectorAll(".shrow .chips")];
@@ -3988,7 +3988,7 @@ function renderOverview(main, prevCells){
           // Estimate "+N more" button width (~72px) from already-measured chip positions to avoid iterative DOM reflows.
           const estW = 76;
           while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + estW > m.rowRight) i--;
-          const more = h("button", {type:"button", id:"sh-more-" + m.row.parentElement.dataset.sh, class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }}, `+${m.kids.length - i} more`);
+          const more = h("button", {id:"sh-more-" + m.row.parentElement.dataset.sh, class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }}, `+${m.kids.length - i} more`);
           m.row.insertBefore(more, m.kids[i]);
           if (more.offsetTop > m.y && i > 0) {
             const mw = more.offsetWidth + 6;
@@ -4063,13 +4063,13 @@ function listAgent(p){
   const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
   const sub = (...k) => h("span", {class:"lsub"}, ...k), el = () => h("span", {class:"el", "data-since": t0}, clock(t0));
   if (asking(p)) return h("div", {class:"lag"}, sub(av(), "waiting ", el()),
-    trustAsking(p) ? h("button", {type:"button", id: bid, class:"lbtn", onclick: go, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
-      : h("button", {type:"button", id: bid, class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer"));
+    trustAsking(p) ? h("button", {id: bid, class:"lbtn", onclick: go, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
+      : h("button", {id: bid, class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer"));
   if (a.state === "working") { const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : forgeSay(p, DOING[p.step]);  // nothing to add: "working" alone says it
     return h("div", {class:"lag"}, sub(av(), "working ", el()), act ? sub(h("span", {class:"mono", title: act}, act)) : null) }
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
     a.type ? sub(av(), p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : sub(p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
-    h("button", {type:"button", id: bid, class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: go}, askLabel(p)));
+    h("button", {id: bid, class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: go}, askLabel(p)));
   const say = p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
   return h("div", {class:"lag"}, sub(say));
 }
@@ -4238,7 +4238,7 @@ function renderList(main, live, all){
     const fold = hasFoldable && !ui.showDone;  // a search shows the done ones it finds; live-agent done rows stay visible
     next.push(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
       st ? st.label : by === "step" ? forgeSay(rows, k) : k, h("b", {}, rows.length), h("span", {class:"rule"}),
-      hasFoldable ? h("button", {type:"button", id:"lm-done", class:"lmore", "aria-expanded": String(!fold), onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
+      hasFoldable ? h("button", {id:"lm-done", class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
     const visible = fold ? liveDone : rows;
     for (const p of visible) {
       const lead = by === "state" && p === visible[0];  // keep the first item of each status section ready
@@ -5944,7 +5944,7 @@ function agentPanel(p){
 function insights(r){
   const head = (sub, ...kids) => h("div", {class:"shd"}, h("h2", {class:"sect"}, "Insights"), sub ? h("small", {}, sub) : null, h("span", {style:"flex-grow:1"}), ...kids);
   const picking = !r || (r.stale && !r.layout), busyFresh = picking && ui.page.loading;
-  const redo = h("button", {type:"button", id:"wp-ins-refresh", class:"btn ico", "aria-busy": ui.page.loading ? "true" : null, "aria-disabled": busyFresh ? "true" : null, onclick: () => { if (!busyFresh) requestPage(true) }, title:"Ask the designer to pick again", "aria-label":"Refresh insights"}, ui.page.loading ? h("span", {class:"spin", style:"width:11px;height:11px"}) : icon("refresh", 14));
+  const redo = h("button", {id:"wp-ins-refresh", class:"btn ico", "aria-busy": ui.page.loading ? "true" : null, "aria-disabled": busyFresh ? "true" : null, onclick: () => { if (!busyFresh) requestPage(true) }, title:"Ask the designer to pick again", "aria-label":"Refresh insights"}, ui.page.loading ? h("span", {class:"spin", style:"width:11px;height:11px"}) : icon("refresh", 14));
   if (picking) return h("section", {class:"ins"}, head("picking for this workspace…", redo), h("div", {class:"tiles"}, [0, 1, 2].map(() => h("article", {class:"tile ghost"}))));
   const L = r.layout || {}, seenW = new Set(), tiles = arr(L.tiles).map(x => [x, widget(x, false, seenW)]).filter(x => x[1]).slice(0, 3), wide = L.wide && widget(L.wide, false, seenW);
   const when = r.designed ? "picked " + new Date(r.designed * 1000).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}) : "";
@@ -6054,7 +6054,7 @@ function activity(r){
         const qid = uniqId(seenQ, "wa-q-" + cssId(key));
         if (!open) {
           rows.push(h("li", {}, h("span", {class:"t"}, hm(e.ts)), h("span", {class:"k q"}),
-            h("button", {type:"button", id: qid, class:"quiet", onclick: () => { (ui.actOpen = ui.actOpen || new Set()).add(key); renderMain() }}, `${j - i + 1} quiet checks since ${hm(items[j].ts)}, nothing changed ▸`)));
+            h("button", {id: qid, class:"quiet", onclick: () => { (ui.actOpen = ui.actOpen || new Set()).add(key); renderMain() }}, `${j - i + 1} quiet checks since ${hm(items[j].ts)}, nothing changed ▸`)));
         } else {
           for (let k = i; k <= j && rows.length < 40; k++) rows.push(h("li", k === i ? {id: qid, tabindex: "-1"} : {}, h("span", {class:"t"}, hm(items[k].ts)), h("span", {class:"k q"}), h("span", {class:"tx"}, short(items[k].text, 300))));
         }
@@ -6607,7 +6607,7 @@ function answerBox(p, onPage){
     !st.loading && opts.length ? h("span", {class:"ahint", id:"ahint"}, menu ? "Choosing an option sends it" : "Suggested replies · choosing one sends it") : null,
     st.loading ? h("div", {class:"askel" + (menu || !rs.kind ? " rows" : ""), "aria-label":"Reading the agent's options", role:"status"}, h("i"), h("i"), h("i"))  // the question shows already; its rows hold their place
       : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : " chips"), role:"group", "aria-describedby":"ahint"}, opts.map((o, i) => { const mine = (st.sending || sent) && st.sentText === val(o), ok = `${askSig}\0${val(o)}\0${o.label}`;
-          return Object.assign(h("button", {type:"button", id: uniqId(seenOpt, `aopt-${ak}-${h32(val(o) + "\0" + o.label)}`), class: mine ? "on" : null, disabled: st.sending || sent,  // ponytail: no .first highlight, the data marks no default
+          return Object.assign(h("button", {id: uniqId(seenOpt, `aopt-${ak}-${h32(val(o) + "\0" + o.label)}`), class: mine ? "on" : null, disabled: st.sending || sent,  // ponytail: no .first highlight, the data marks no default
             onclick: () => !justSwapped() && sendAnswer(p.name, val(o), null, null, o.label, menu)}, i < 9 ? h("kbd", {}, String(i + 1)) : null, h("span", {class:"ot"}, h("b", {class:"lbl"}, o.label), o.detail ? h("span", {class:"det"}, o.detail) : null),
             h("span", {class:"osend"}, mine && st.sending ? "Sending…" : mine ? "Sent" : ["Send", svg(UP)])), {_focusKey: ok}) }))
       : st.suggesting && !talking ? h("div", {class:"asug", role:"status"}, h("span", {class:"ahint"}, icon("sparkles", 12), "Suggesting replies…"), h("div", {class:"askel chips", "aria-hidden":"true"}, h("i"), h("i"), h("i"))) : null,
@@ -6649,15 +6649,15 @@ function pingBox(q, name){
     h("div", {class:"shd"}, statusPill("orange", "Needs you"),
       h("small", {style:"flex-grow:1"}, "greenlight asked" + (q.ts ? ((a) => a === "now" ? " just now" : ` ${a} ago`)(ago(Math.max(0, Date.now() / 1000 - q.ts) / 3600)) : "") + (others.length ? ` · also about ${others.join(", ")}` : "")),
       h("span", {style:`color:${ink("--orange")};display:flex`}, bellSvg(15, true)),
-      Object.assign(h("button", {type:"button", id:"ap-dis-" + pk, class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
+      Object.assign(h("button", {id:"ap-dis-" + pk, class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
         onclick: () => { st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close")), {_focusKey: pSig + "\0dis"})),  // the sheet has its own ✕, which only closes it
     err ? h("div", {class:"ast err", role:"alert"}, ansSay(err), " ", h("button", {type:"button", id:"aretry", class:"btn sm", disabled: st.sending, onclick: () => go(err.text)}, "Retry")) : null,
     h("p", {class:"aq", id:"ap-q-" + pk, tabindex:"-1"}, head), parts.length ? Object.assign(h("div", {id:"ap-why-" + pk, class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(x => askPara(x, safeHttpUrl(x) && !/\s/.test(x) ? uniqId(seenOpt, `ap-lnk-${pk}-${h32(x)}`) : null, `${pSig}\0lnk\0${x}`))), {_focusKey: pSig + "\0why"}) : null,
     opts.length && rich ? h("div", {class:"aopts menu", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
-      Object.assign(h("button", {type:"button", id: optId(o), class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
+      Object.assign(h("button", {id: optId(o), class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
         h("span", {class:"ot"}, h("span", {class:"lt"}, h("b", {class:"lbl"}, o), best && !i ? h("span", {class:"tag"}, "Recommended") : null), does[o] ? h("span", {class:"det"}, does[o]) : null, best && !i ? h("span", {class:"det"}, h("b", {}, "Why: "), best) : null)), {_focusKey: `${pSig}\0opt\0${o}`})))
       : opts.length ? h("div", {class:"pchips", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
-      Object.assign(h("button", {type:"button", id: optId(o), class: i ? "" : "first", disabled: st.sending, onclick: () => go(o)}, o), {_focusKey: `${pSig}\0opt\0${o}`}))) : null,
+      Object.assign(h("button", {id: optId(o), class: i ? "" : "first", disabled: st.sending, onclick: () => go(o)}, o), {_focusKey: `${pSig}\0opt\0${o}`}))) : null,
     opts.length && !rich ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); go(st.draft) }},
       h("input", {id:"preply", type:"text", placeholder: opts.length ? "Or tell greenlight what to do…" : "Reply to greenlight…", value: st.draft || "", "aria-label":"Reply to greenlight", disabled: st.sending,
         oninput: e => { st.draft = e.target.value }}),
@@ -7790,7 +7790,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
   const fs = !none && !busy && ui.snap.pucks.every(fsOn) && fsPucks().length;  // every workspace is Chief's (none mid-action, none filtered out): say where they went
   if (fs) return main.append(h("div", {class:"empty"}, icon("bolt", 20, "ehx"),
     h("h2", {class:"eh"}, "Everything is in full send"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
-    h("button", {type:"button", id:"none-fs", class:"btn", onclick: () => toView("fullsend")}, "Go to Full send")));
+    h("button", {id:"none-fs", class:"btn", onclick: () => toView("fullsend")}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
   const {empty, lost, bad, say} = boardGap();
@@ -7801,7 +7801,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
     empty ? h("p", {class:"ep"}, bad ? say : `${say} Workspaces it finds appear here as hexes.`) : none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
       : h("p", {class:"ep"}, "The project or parked filter hides every workspace."),
     left ? h("p", {class:"ep"}, `${left} worktree${left === 1 ? " isn’t shown: it has" : "s aren’t shown: they have"} no GitHub or GitLab remote and no goal. Set a goal in the Basement and ${left === 1 ? "it appears" : "they appear"} here after the next scan.`) : null,
-    none ? null : h("button", {type:"button", id:"none-clear", class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
+    none ? null : h("button", {id:"none-clear", class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
 }
 // The page's keys went to the window's other controls (the chat composer) or another window, and came back: hasFocus()
 // can't tell, as it stays false while Center's window isn't key (behind a ride, --uitest) even when the page has the keys.
@@ -9624,7 +9624,7 @@ document.addEventListener("focusin", e => { if (ui.dq.open && e.target && e.targ
 /* ---------- windows: any view can live in its own window (same page, told by mc.mode what to show) ---------- */
 ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.ansd = {}; ui.frameAt = 0; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
 function shows(v){ return ui.only ? ui.only === v : !ui.away.includes(v) }
-function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {type:"button", id:"pop-" + v, class:"pop", title:"Move to its own window (close it to bring it back)", "aria-label":"Move to its own window", onclick: () => post({cmd: "detach", view: v})}, icon("window", 14)) }
+function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {id:"pop-" + v, class:"pop", title:"Move to its own window (close it to bring it back)", "aria-label":"Move to its own window", onclick: () => post({cmd: "detach", view: v})}, icon("window", 14)) }
 
 /* ---------- the app talks to us through these ---------- */
 // Open projects on L1: the terminal page's dialog (terminal.html pickProjects), the same tiles and buttons; list comes from the app (a terminal page's projects, "" No Man's Land last)

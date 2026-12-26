@@ -244,7 +244,7 @@ const richRig = async page => {  // a board with every kind of control on it, an
       })),
     };
   };
-  const probeAll = async (label, snap, expected = []) => {  // expected: ids that must be among them, so a control a fixture no longer draws is missed
+  const probeAll = async (label, snap, expected = []) => {  // expected: ids that must be among them, so a control a fixture no longer draws fails here
     const items = await page.evaluate(() => {
       const sel = 'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
       window.__visFocusables = () => [...document.querySelectorAll(sel)].filter(el => {
@@ -400,7 +400,7 @@ test("a workspace's page: every visible control keeps the focus through a refres
   };
   await page.evaluate(() => mc.openPage("working-1"));
   await page.evaluate(r => window.mc.page(r), pagePayload);
-  await probeAll("Workspace page", RICH);
+  await probeAll("Workspace page", RICH, ["wp-sid-working-1"]);
 
   // Verify Tab order after refresh on Pipeline, Last message, Refresh insights, Evidence (never restarts at Open in GitHub)
   for (const id of ["wp-lastmsg", "wp-ins-refresh", "wp-pipe", "wp-evidence"]) {
@@ -861,7 +861,7 @@ test("a control that leaves a workspace's page or a Full send log, on a refresh 
 });
 
 test("the Desk's Full send view: a workspace of the same name in another repo comes and goes without taking a row's focus", async page => {
-  const {at, upd, agent, fa, fb, other} = await leaveRig(page);
+  const {at, upd, fa, fb, other} = await leaveRig(page);
   // Full send's fleet: a same-named workspace of another repo comes and goes; the row's own button keeps the focus, and a vanished one never hands it to the other repo
   await page.evaluate(() => { ui.fsSel = null }); await upd([fa, other]); await page.evaluate(() => { toView("fullsend") });
   const fid = await page.$$eval("button.fsfn", els => els.find(e => e.textContent.includes("fix")).id);
@@ -1029,7 +1029,7 @@ test("the queue, closed after a refresh of the Desk's goals (Loft) or a deleted 
   await queue(); await page.evaluate(() => { openGoal(fsTwin(puckOf("two"))); dqFocus() }); assert.ok(await page.$("#lft-pause"), "no second goal"); assert.equal(await esc(), "lft-back", "another goal's Take back took the focus");
   await page.evaluate(() => openGoal(null));
 
-  // A deleted workspace's page, an emptied Loft and the agents' own window: whatever is on show
+  // A deleted workspace's page, an emptied Loft: whatever is on show
   await upd([A, B, C]); await page.evaluate(() => mc.openPage("billing")); await page.focus("#wp-goal"); await queue(); await upd([A, C]); assert.equal(await esc(), "pb-back", "a deleted workspace's page dropped the focus");
   await page.evaluate(() => { closePage(); toView("loft") }); await upd([held("one", "Goal one")]); await page.evaluate(() => openGoal(fsTwin(puckOf("one")))); await page.focus("#lft-pause"); await queue(); await upd([]);
   assert.equal(await esc(), "lft-new", "an emptied Loft dropped the focus");
