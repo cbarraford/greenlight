@@ -176,10 +176,17 @@ def allow(device: str) -> bool:
     return d is not None
 
 
+@contextlib.contextmanager
+def _paired_lock() -> Iterator[set[str]]:
+    """Paired phone ids while holding phone.lock (SH), so relay can take thread.lock before releasing it."""
+    with _devices() as doc:
+        yield {str(i) for d in doc["devices"] if not d.get("pending") for i in (d["id"], *d.get("was", []))}
+
+
 def _paired() -> set[str]:
     """The phones whose answers count, by the ids they had before pairing again too: an answer may still be waiting for Chief."""
-    with _devices() as doc:
-        return {str(i) for d in doc["devices"] if not d.get("pending") for i in (d["id"], *d.get("was", []))}
+    with _paired_lock() as ids:
+        return ids
 
 
 def _holder(token: str) -> dict[str, Any] | None:
@@ -637,7 +644,7 @@ def _relay(srv: Server) -> None:
     pause: float = RELAY_SECS
     while not srv.stopped.wait(pause):
         try:
-            phone_chief.relay(_paired)
+            phone_chief.relay(_paired_lock)
             pause = RELAY_SECS
         except Exception as e:  # noqa: BLE001 - it must not end the thread
             if pause == RELAY_SECS:

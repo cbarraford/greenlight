@@ -78,11 +78,18 @@ struct Gate {
         task = nil
     }
 
-    func scheduleAsk() {
-        guard gate.shut, !asking else { return }
-        let gen = asked
+    @discardableResult
+    func scheduleAsk() -> Task<Void, Never>? {
+        guard gate.shut, !asking else { return nil }
+        (asking, problem) = (true, nil)
+        asked += 1
+        let mine = asked
         task?.cancel()
-        task = Task { await self.ask(for: gen) }
+        let next: Task<Void, Never> = Task { [weak self] in
+            await self?.runAsk(mine)
+        }
+        task = next
+        return next
     }
 
     private func on(_ name: Notification.Name, _ act: @escaping @MainActor (Lock, UIWindowScene) -> Void) {
@@ -92,14 +99,11 @@ struct Gate {
         })
     }
 
-    func ask(for gen: Int? = nil) async {
-        guard gen == nil || gen == asked, !Task.isCancelled, gate.shut, !asking else { return }
-        (asking, problem) = (true, nil)
-        asked += 1
-        let mine = asked
+    private func runAsk(_ mine: Int) async {
+        guard mine == asked, !Task.isCancelled, gate.shut else { return }
         let why = await check()
         guard mine == asked, !Task.isCancelled else { return }  // the app was left meanwhile: that yes was for then
-        asking = false
+        (asking, task) = (false, nil)
         switch why {
         case .yes: gate.pass(); uncover()
         case .no(let words): (locked, problem) = (true, words)

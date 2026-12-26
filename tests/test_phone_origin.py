@@ -197,13 +197,43 @@ def test_what_could_print_a_secret_is_asked_about(phone):
                 f"cat {phone}/*", f"cat {phone}/web{{-,}}terminal.token",
                 f"cd {phone} && grep -r x", f"cd {phone}/auto && cat ../x.token", f"cd {phone}/auto && cat up/x.token", f"cd {phone}/auto; cd ..; cat x.token",
                 "cd; ls", "cd - && cat x", f"cat {phone}/secrets/typesafe 2>/dev/null", f"echo {phone}/secrets/x | xargs cat",
-                "printf '../web-terminal.%s' token | xargs head", "file -f../web-terminal.token", "grep -rf../web-terminal.token x",
+                "printf '../web-terminal.%s' token | xargs head", "printf '../web-terminal.%s' token | /usr/bin/xargs head",
+                "file -f../web-terminal.token", "grep -rf../web-terminal.token x",
+                "grep -2f../secrets/typesafe x", "file -f../secrets/a=b", "file -0f../secrets/typesafe",
                 f"jq --slurpfile x {phone}/webhooks/a.secret .",
                 "echo hi\n2>/dev/null xargs cat", f"cat {phone}/x 2>&1.token", f"cat {phone}/x 2>/dev/null.token",
                 f"head -c9 {str(phone).upper()}/X.TOKEN", f"diff -r {phone} /tmp", f"for f in {phone}; do cat $f; done", f"cd {phone}/auto && rg x up"):
         assert asks(cmd), cmd
-    for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"ls {phone}", f"ls -la {phone}/chat 2>&1", "rg x", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "ps | grep x", "pwd"):
+    for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"ls {phone}", f"ls -la {phone}/chat 2>&1", "rg x", f"grep -rn x {phone}/auto",
+                f"cd {phone}/auto && cat x", "ps | grep x", "pwd"):
         assert not asks(cmd), cmd
+    asks_home = lambda cmd: (chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(phone)}) or {}).get(
+        "hookSpecificOutput", {}).get("permissionDecision") == "ask"
+    for cmd in ("file -bfsecrets/typesafe", "grep -ifwebhooks/foo x", "file -fsecrets/a=b"):
+        assert asks_home(cmd), cmd
+    assert not asks_home("cat --flag= note")
+
+
+def test_has_secret_fails_closed_on_unreadable_dir_and_secret_dir_symlink(phone):
+    (phone / "chat").mkdir()
+    (phone / "secrets").mkdir()
+    (phone / "secrets" / "typesafe").touch()
+    notes = phone / "notes"
+    notes.mkdir()
+    (notes / "sec").symlink_to(phone / "secrets")
+    assert phone_origin._has_secret(str(notes))
+    assert phone_origin.may_tell(f"grep -r x {notes}", f"{phone}/chat")
+    sub = phone / "sub"
+    locked = sub / "locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0o000)
+    try:
+        if os.geteuid() != 0:
+            assert phone_origin._has_secret(str(sub))
+            assert phone_origin.may_tell(f"grep -r x {sub}", f"{phone}/chat")
+            assert not phone_origin.readable(str(sub), deep=True)
+    finally:
+        locked.chmod(0o700)
 
 
 def test_hook_cli_fails_closed_on_bad_input(phone):

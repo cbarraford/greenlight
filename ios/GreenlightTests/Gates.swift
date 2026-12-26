@@ -50,21 +50,23 @@ import Testing
         #expect(g.activate(t + .seconds(70)) == .ask, "the minute runs from when it was last open")
     }
 
+    private actor Checks {
+        var count = 0
+        func bump() { count += 1 }
+    }
+
     @Test @MainActor func backgroundingBeforeQueuedAskNeverChecksOrUncovers() async {
-        final class Counter: @unchecked Sendable { var n = 0 }
-        let checks = Counter()
+        let checks = Checks()
         let lock = Lock {
-            checks.n += 1
+            await checks.bump()
             return .yes
         }
-        lock.scheduleAsk()
+        let stale = lock.scheduleAsk()
         lock.leave(t)  // scene backgrounds synchronously before the queued Task starts
-        await Task.yield()
-        await Task.yield()
-        #expect(checks.n == 0 && lock.isShut, "a stale queued ask must not run or uncover after backgrounding")
-        lock.scheduleAsk()
-        await Task.yield()
-        await Task.yield()
-        #expect(checks.n == 1 && !lock.isShut)
+        await stale?.value
+        #expect(await checks.count == 0 && lock.isShut, "a stale queued ask must not run or uncover after backgrounding")
+        let fresh = lock.scheduleAsk()
+        await fresh?.value
+        #expect(await checks.count == 1 && !lock.isShut)
     }
 }

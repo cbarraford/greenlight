@@ -204,6 +204,20 @@ def test_the_dialog_on_the_mac_decides(srv, monkeypatch, says, rc, code):
     assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == code
 
 
+@pytest.mark.parametrize("exc", [phone_api.subprocess.TimeoutExpired(["osascript"], 560), OSError("missing osascript")])
+def test_the_dialog_on_the_mac_handles_timeout_and_launch_error(srv, monkeypatch, exc):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+    events = []
+    with monkeypatch.context() as m:
+        def boom(*_a, **_k):
+            raise exc
+        m.setattr(phone_api.subprocess, "run", boom)
+        m.setattr(phone_api.diag, "event", lambda kind, **kw: events.append((kind, kw)))
+        phone_api._ask_here(r.doc["device"], "A")
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 403
+    assert ("phone", {"op": "allow", "outcome": "failed"}) in events
+
+
 def test_a_waiting_phone_can_take_itself_off(srv):
     r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
     assert call(srv, "DELETE", "/v1/device", token=r.doc["token"]).code == 200 and device("A") is None

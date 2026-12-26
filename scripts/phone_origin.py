@@ -93,27 +93,37 @@ def _has_secret(real: str) -> bool:
     import chief_perms  # noqa: PLC0415
     home_real = os.path.realpath(chief_perms.home())
     low, home_low = real.lower(), home_real.lower()
-    if os.path.commonpath([low, home_low]) == low or low == os.path.join(home_low, "diag"):
+    common = os.path.commonpath([low, home_low])
+    if common == low or low == os.path.join(home_low, "diag"):
         return True
-    if os.path.commonpath([low, home_low]) != home_low:
+    if common != home_low:
         return False
     if secret(real):
         return True
     if not os.path.isdir(real):
         return False
-    seen = 0
-    for root, dirs, files in os.walk(real, followlinks=False):
+    seen, failed = 0, False
+
+    def fail(_err: OSError) -> None:
+        nonlocal failed
+        failed = True
+
+    for root, dirs, files in os.walk(real, followlinks=False, onerror=fail):
+        if failed:
+            return True
         seen += len(dirs) + len(files)
         if seen > 5000:
             return True  # fail closed on huge subtrees inside the state folder
-        for f in files:
-            if secret(os.path.join(root, f)):
-                return True
-        for d in dirs:
-            p = os.path.join(root, d)
-            if not os.path.islink(p) and secret(p):
-                return True
-    return False
+        for name in (*files, *dirs):
+            p = os.path.join(root, name)
+            if os.path.islink(p):
+                if secret(p):
+                    return True
+            else:
+                low_name = name.lower()
+                if low_name in chief_perms.SECRET_NAMES or low_name.endswith(chief_perms.SECRET_EXTS):
+                    return True
+    return failed
 
 
 def in_reach(path: str, roots: list[str] | None = None) -> bool:
@@ -195,13 +205,21 @@ def free(cmd: object, cwd: str) -> bool:
 
 
 def _word_paths(word: str) -> list[str]:
-    """Candidate file paths inside a command argument, including attached flag values like -f../x, -rf../x or --file=x."""
+    """Candidate file paths inside a command argument, including attached flag values like -f../x, -bfsecrets/x or --file=x."""
+    if not word:
+        return []
     if word.startswith("--"):
-        return [word.split("=", 1)[1]] if "=" in word else [word]
+        if "=" in word:
+            val = word.split("=", 1)[1]
+            return [val] if val else []
+        return [word]
     if word.startswith("-") and len(word) > 2:
-        vals = [word.split("=", 1)[1]] if "=" in word else [word[2:], re.sub(r"^-[a-zA-Z]+", "", word)]
+        slash = word.find("/", 2)
+        vals = [word[i:] for i in range(2, slash + 1 if slash != -1 else len(word))]
+        if "=" in word:
+            vals.append(word.split("=", 1)[1])
         return list(dict.fromkeys(v for v in vals if v))
-    return [word] if word else []
+    return [word]
 
 
 def _quiet(cmd: str) -> str:
@@ -222,7 +240,7 @@ def may_tell(cmd: object, cwd: str) -> bool:
     if len(moves) > 1 or any(len(argv) != 2 or argv[1].startswith("-") for argv in moves):
         return True  # what follows could be read from anywhere
     for argv, _ in parts:
-        if argv[0] == "xargs":
+        if os.path.basename(argv[0]) == "xargs":
             return True  # stdin can build a secret path that no argument names
         here_too = argv[0] == "rg" or argv[0] in GREPS and any(re.match(r"--rec|--di|-[^-]*[rRd]", a) for a in argv)
         for word in (*argv[1:], *(["."] if here_too else [])):
