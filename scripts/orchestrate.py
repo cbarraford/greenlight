@@ -1945,7 +1945,7 @@ def _before_nonagent(r, card, nxt, records):
     if records is None:
         records = ws_state.decision_records()
     if _agent_waits(r) or parked(r, {r["card"]: card}, records) or open_question(r):
-        return waiting_publish(r, card, parked_row=True) or {"do": "skip", "why": "Waiting for your answer", "state": "human"}, records
+        return waiting_publish(r, card, parked_row=True) or {"do": "skip", "why": "Waiting for your answer", "state": "human", "unasked": True}, records
     recovery = _recover_local(r, card)
     if recovery and working:
         return {"do": "skip", "why": "Agent is still working"}, records
@@ -2154,7 +2154,7 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
         return recovery, recovery["do"] == "dispatch", records
     if generation and _conflict_turn(r):
         if r.get("_unpublished") or open_question(r):
-            return {"do": "skip", "state": "human", "why": "Waiting for your answer before touching local work"}, False, records
+            return {"do": "skip", "state": "human", "why": "Waiting for your answer before touching local work", "unasked": True}, False, records
         if _same_conflict(r, card):
             return _plan_agent_fork(r, card, nxt, s, why, judge, records, max(attempts, 1), generation)
         if not card["forks"].get(s) and fullsend.conflict_history(r, card)["attempts"] and attempts < MAX_AUTO_ATTEMPTS:
@@ -2184,7 +2184,7 @@ def plan(rows, cards, judge=True):
         generation = fullsend.generation(r, snapshot=members)
         act = lambda r=r, gen=generation, **a: acts.append({"ws": r["name"], "id": r["id"]} | ({"generation": gen} if gen else {}) | a)
         if r.get("rebase"):
-            act(do="skip", why="Rebase in progress")
+            act(do="skip", why="Rebase in progress", **({"unasked": True} if generation else {}))
             continue
         if r.get("_fs_generation") and generation != r["_fs_generation"]:
             act(do="skip", why="Full send handoff changed while scanning")
@@ -3634,6 +3634,31 @@ def _ask_local_hold(r, a):
     diag.event("guard", guard="recovery", did="ask")
 
 
+def _ask_unasked(r):
+    """A skip that waits on your answer needs an open question to wait on: a rebase left halfway, or the question an agent
+    asked before its session ended. Asked once; again only when an agent sent since your answer left it as it was."""
+    stuck, rebase, q = f"@stuck:{r['card']}:", r.get("rebase"), open_question(r)
+    if (r.get("agent") or {}).get("state") == "working" or not (rebase or q and not _agent_waits(r)):
+        return  # at work, or at its own prompt: phase_me asks that one
+    if rebase:
+        import local_gates  # noqa: PLC0415
+        tip = (local_gates._git(r["path"], "rev-parse", f"refs/heads/{rebase['branch']}") or "").strip()  # stays put until the rebase ends
+        key, text = f"{stuck}rebase@{tip}", fullsend.hold_question(r, "rebase", tip)
+    else:
+        key = f"{stuck}asked@{greenlight.asked()[r['id']]['ts']}"
+        text = f"{r['name']}: an agent here asked you this, and its session ended before you answered:\n\n{q}"
+    recs = greenlight.decisions.load()
+    if any(greenlight.decisions.is_open(d) and (d.get("key") == r["id"] or str(d.get("key")).startswith(stuck)) for d in recs):
+        return
+    rec = next((d for d in reversed(recs) if d.get("key") == key), None)
+    sent = max((d.get("ts", 0) for d in ws_state.load(r["card"])["dispatches"]), default=0)
+    if rec and not str(rec.get("closed") or "").startswith(("resolved:", "superseded")) and (
+            sent <= (rec.get("answered") or rec["ts"]) or time.time() - sent < 120):
+        return  # you answered or dismissed it, or the agent sent for your answer is only starting
+    greenlight.ping(text, key=key, ws=[r["id"]], kind="agent-stuck" if rebase else "agent-waiting", ask=True, verbatim=bool(rebase))
+    diag.event("guard", guard="recovery", did="ask")
+
+
 def _prepare_verified_turn(r, name, key, ref, v):
     if r["next"].get("step") != "verified" or ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
         return r, None, [], None
@@ -4014,6 +4039,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 return [f"asked {name}: retry the blocked diff re-review"]
         if a.get("local_hold"):
             _ask_local_hold(r, a)
+        if a.get("unasked"):
+            _ask_unasked(r)
         if a.get("recheck_at"):
             fullsend.wake(r, a["recheck_at"])
         return [f"left {name}: {a.get('why')}"]

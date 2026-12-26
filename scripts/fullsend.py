@@ -643,6 +643,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     answers that do something. `blocked`: a hold or an Auto-run setting that stops Greenlight pushing even with your yes.
     waiting: Full send would push it, but its agent waits on you (or its workspace on your answer), so it asks first."""
     import dash  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
     mr, name = row.get("mr") or {}, row["name"]
@@ -673,11 +674,11 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
                  f"{ref} can't move: Greenlight won't push, or send another agent, over uncommitted changes.{_listed(files)}"]
         options = f"I'll commit or undo them | {LEAVE_IT}"
     else:
-        parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref} can't move until the rebase in its worktree is finished or aborted."]
+        parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref if mr else 'Its PR'} can't move until the rebase in its worktree is finished or aborted."]
         options = f"I'll finish it | {LEAVE_IT}"
-    said = ""
+    said = greenlight.prompt_text(row.get("agent")) or (row.get("rebase") or {}).get("question") or ""
     with contextlib.suppress(Exception):  # an unreadable transcript costs the quote, never the question
-        said = dash.last_said(row["path"])
+        said = said or dash.last_said(row["path"])
     parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
     return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 

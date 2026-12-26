@@ -4539,6 +4539,11 @@ def stuck_moot(key, rec, row, card):
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
         return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
+    if ":rebase@" in key:
+        return working if row.get("rebase") else "the rebase is over"
+    if ":asked@" in key:
+        saved = asked().get(row.get("id")) or {}
+        return working if key.endswith(f"@{saved.get('ts')}") else "its agent's question was answered"
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)
