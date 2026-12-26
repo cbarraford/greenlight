@@ -83,7 +83,7 @@ def last_stop(chat_dir: str) -> str:
     """Which Stop was the last one here; "" before the first. A turn that finds another one than it was started with was stopped too."""
     try:
         with open(os.path.join(chat_dir, LAST_STOP), encoding="utf-8") as fh:
-            val = fh.read(65).strip()
+            val = fh.read(65).strip()  # bounded read; a corrupt/NUL file must not crash Popen(env=...)
     except (OSError, ValueError):
         return ""
     return val if len(val) <= 64 and "\x00" not in val else ""
@@ -99,11 +99,8 @@ def _read_markers(chat_dir: str) -> tuple[str, str]:
         fcntl.flock(fd, fcntl.LOCK_EX)
         gen_path = os.path.join(chat_dir, GENERATION)
         gen = ""
-        try:
-            with open(gen_path, encoding="utf-8") as fh:
-                gen = fh.read().strip()
-        except (OSError, ValueError):
-            pass
+        with contextlib.suppress(OSError), open(gen_path, encoding="utf-8") as fh:
+            gen = fh.read().strip()
         if not gen:
             gen = uuid.uuid4().hex
             _write_private(gen_path, gen)
@@ -112,10 +109,6 @@ def _read_markers(chat_dir: str) -> tuple[str, str]:
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
-
-
-def _read_generation(chat_dir: str) -> str:
-    return _read_markers(chat_dir)[0]
 
 
 class FileWaiter:

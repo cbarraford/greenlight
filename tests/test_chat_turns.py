@@ -238,8 +238,8 @@ def test_a_turn_stopped_while_it_starts_never_runs(gl_home, turns, capsys, monke
     assert (out[:1] == [{"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}]) is stopped
 
 
-def test_stop_during_turn_preparation_still_stops_it(gl_home, turns, capsys, monkeypatch):
-    """A Stop arriving while start_turn prunes or main reads stdin still invalidates the turn."""
+def test_stop_during_start_turn_preparation_still_stops_it(gl_home, turns, capsys, monkeypatch):
+    """A Stop arriving while start_turn prunes still invalidates the starting turn."""
     chat.stop_chat()
     pre_stop = chat._cc_fast.last_stop(chat.DIR)
     with mock.patch.object(chat, "prune_turns", side_effect=chat.stop_chat), \
@@ -257,8 +257,11 @@ def test_stop_during_turn_preparation_still_stops_it(gl_home, turns, capsys, mon
         {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
     ]
 
-    # Also through chat.main() when Stop arrives during sys.stdin.read()
-    pre_main_stop = chat._cc_fast.last_stop(chat.DIR)
+
+def test_stop_during_main_stdin_read_still_stops_it(gl_home, turns, monkeypatch):
+    """A Stop arriving while main() reads stdin still gives the runner the pre-Stop marker."""
+    chat.stop_chat()
+    pre_stop = chat._cc_fast.last_stop(chat.DIR)
 
     class _SlowStdin:
         def read(self):
@@ -267,20 +270,22 @@ def test_stop_during_turn_preparation_still_stops_it(gl_home, turns, capsys, mon
 
     monkeypatch.setattr(sys, "argv", ["chat.py", "send"])
     monkeypatch.setattr(sys, "stdin", _SlowStdin())
-    with mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen2, \
+    with mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, \
          mock.patch.object(chat.auto, "process_start", return_value="b1"), \
          mock.patch.object(chat, "follow", return_value=0), \
          pytest.raises(SystemExit):
         chat.main()
-    assert popen2.call_args.kwargs["env"][key] == pre_main_stop
-    assert chat._cc_fast.last_stop(chat.DIR) != pre_main_stop
+    key = chat._cc_fast.TURN_STOP
+    assert popen.call_args.kwargs["env"][key] == pre_stop
+    assert chat._cc_fast.last_stop(chat.DIR) != pre_stop
 
 
-@pytest.mark.parametrize("fail_all_writes", [False, True])
-def test_stop_chat_still_cancels_running_turn_when_last_stop_write_fails(gl_home, turns, fail_all_writes):
-    """A full disk or last.stop write failure must not skip active-turn cancellation, process kill, or warm-pool reset."""
+@pytest.mark.parametrize("active_exists,fail_all_writes", [(True, False), (True, True), (False, False)])
+def test_stop_chat_cancels_running_turn_before_surfacing_last_stop_write_failure(gl_home, turns, active_exists, fail_all_writes):
+    """A full disk or last.stop write failure still runs live cancellation, then raises so an unregistered turn's failure is not silent."""
     active_path = Path(chat.DIR) / chat.ACTIVE_TURN
-    active_path.write_text(json.dumps({"pid": 4242, "birth": "b1", "cancelled": False}))
+    if active_exists:
+        active_path.write_text(json.dumps({"pid": 4242, "birth": "b1", "cancelled": False}))
     real_write = chat._write_private
 
     def flaky_write(path, text):
@@ -290,10 +295,12 @@ def test_stop_chat_still_cancels_running_turn_when_last_stop_write_fails(gl_home
 
     with mock.patch.object(chat, "_write_private", side_effect=flaky_write), \
          mock.patch.object(chat, "cancel_running_unlocked") as cancel, \
-         mock.patch.object(chat._cc_warm, "reset") as warm_reset:
+         mock.patch.object(chat._cc_warm, "reset") as warm_reset, \
+         pytest.raises(OSError):
         chat.stop_chat()
     assert cancel.called and warm_reset.call_args == mock.call(chat.DIR)
-    assert json.loads(active_path.read_text())["cancelled"] is (not fail_all_writes)
+    if active_exists:
+        assert json.loads(active_path.read_text())["cancelled"] is (not fail_all_writes)
 
 
 def test_start_turn_passes_the_conversation_generation_to_its_runner(turns):

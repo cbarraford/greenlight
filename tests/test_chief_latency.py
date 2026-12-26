@@ -63,7 +63,7 @@ def test_fast_entry_constants_match_chat_and_scope(tmp_path):
     assert fast_entry.GENERATION == scope.GENERATION == "conversation.gen"
     assert fast_entry.TURN_GRACE == chat.TURN_GRACE == 10
     chat_dir = str(tmp_path / "chat")
-    gen = fast_entry._read_generation(chat_dir)
+    gen, _ = fast_entry._read_markers(chat_dir)
     assert gen
     assert (tmp_path / "chat" / "conversation.gen").read_text().strip() == gen
     assert (tmp_path / "chat" / "conversation.lock").exists()
