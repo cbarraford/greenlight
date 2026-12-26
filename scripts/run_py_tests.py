@@ -391,7 +391,7 @@ def _pytest_batch_label(batch: list[Path], idx: int, total: int) -> str:
 # Suites far slower than their size says: each runs beside the size-packed batches, never inside one, and starts first.
 # With more than one worker the `-k` expressions split it into complementary jobs that run each test once.
 OWN_JOBS = {"test_tmux_scroll.py": ("vim", "not vim"),  # each editor uses its own server
-            "test_home_migration.py": ("damaged", "not damaged"),  # some 200 real CLI runs, each 4x slower under coverage
+            "test_home_migration.py": ("damaged", "odd and not damaged", "not odd and not damaged"),  # some 200 real CLI runs, slow under coverage
             "test_repo_config.py": ("port", "not port")}  # the same: ~6 min of a 9 min batch that ended alone
 
 
