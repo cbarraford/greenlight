@@ -2475,8 +2475,7 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     its top edge resizes it, a drag held across a refresh carries on, and a double click restores the default; Tab reaches
     its toggle (with Full Keyboard Access, `ui1`'s launch argument), and Return and Space open and fold it with the keys
     kept; a refresh keeps the fold and the keys where they were (the page, or the chat composer); ⌘R's reload brings it
-    back folded. With the Decision Queue open a refresh takes the composer's keys in every view, on main too: not this one's. The toggle's own focus across a refresh is test_dashboard.cjs's:
-    a --uitest instance is never the active app (document.hasFocus() is false), so renderMain restores no #main focus here."""
+    back folded. With the Decision Queue open a refresh takes the composer's keys in every view, on main too: not this one's."""
     be_on(ui1, True, "up")
     home = Path(ui1.ping()["greenlightHome"])
     name, path, branch = ui1.eval("dashboard", "[ui.raw.pucks[0].name, ui.raw.pucks[0].path, ui.raw.pucks[0].branch || '']")["result"]
@@ -2542,7 +2541,8 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             print(f"ok  native {k} {'folds' if folded else 'opens'} the log; the keys stay on its toggle")
         refreshed()
         assert fs_folded(ui1) is True and ui1.state()["keys"] == "page", "a refresh opened the folded log, or took the page's keys"
-        print("ok  refresh with the page's keys: still folded, the keys still the page's")
+        assert ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog", "a refresh dropped the focus from the log's toggle"
+        print("ok  refresh with the page's keys: still folded, the keys still on the log's toggle")
 
         composer_keys(ui1)
         refreshed()
