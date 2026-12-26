@@ -79,11 +79,14 @@ const STYLE_HTML = `<!doctype html><style>
     let late;
     const real = page.emulateMedia.bind(page);
     const early = {
-      emulateMedia: async opts => { late = new Promise(r => setTimeout(r, 200)).then(() => real(opts)); },
+      emulateMedia: async ({ reducedMotion, ...now }) => {  // the other changes land at once: it must wait for every one
+        await real(now);
+        late = new Promise(r => setTimeout(r, 200)).then(() => real({ reducedMotion }));
+      },
       isClosed: () => page.isClosed(),
       waitForFunction: (...args) => page.waitForFunction(...args),
     };
-    await wrapEmulateMedia(early).emulateMedia({ reducedMotion: "reduce" });
+    await wrapEmulateMedia(early).emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
     assert.equal((await readRing(page)).anim, "none", "waits for the change to land");
     await late;
 
@@ -104,6 +107,9 @@ const STYLE_HTML = `<!doctype html><style>
     };
     await wrapEmulateMedia(counted).emulateMedia({ reducedMotion: "no-preference" });
     assert.equal(polls, 3, "one match, then two frames");
+    polls = null;
+    await counted.emulateMedia({ reducedMotion: null });
+    assert.equal(polls, 0, "a reset has no query to match, but still waits for the restyle");
 
     // A paused page.clock fakes requestAnimationFrame; the wait must not hang on it.
     await page.clock.install();

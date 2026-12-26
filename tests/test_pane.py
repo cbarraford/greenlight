@@ -399,6 +399,22 @@ def test_a_launched_agent_runs_and_its_tab_outlives_it(tmp_path, monkeypatch, sh
         _tmux_out(sock, "kill-server")
 
 
+def test_a_command_in_a_new_pane_runs_when_zsh_is_the_shell(tmp_path, monkeypatch):
+    """Under `zsh -c`, set -m leaves the command's shell stopped before it runs (issue 958), in pane.py's own launch too."""
+    if not (shutil.which("tmux") and Path("/bin/zsh").exists()):
+        pytest.skip("needs tmux and /bin/zsh")
+    sock = f"gl-zsh-{os.getpid()}"
+    ws = _launch_env(tmp_path, monkeypatch, sock, "/bin/zsh")
+    try:
+        pane._spawn_session(str(ws), ["touch", str(ws / "command")])
+        deadline = time.monotonic() + 20
+        while not (ws / "command").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (ws / "command").exists()
+    finally:
+        _tmux_out(sock, "kill-server")
+
+
 def test_a_startup_file_that_asks_to_update_itself_never_holds_up_a_run(tmp_path, monkeypatch):
     """With an update due, oh-my-zsh and oh-my-bash ask "Would you like to update? [Y/n]" in every new shell: no agent started."""
     if not shutil.which("tmux"):

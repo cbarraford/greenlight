@@ -191,6 +191,7 @@ def test_codex_rows_cut_to_a_narrow_pane_keep_it_working():
     # Codex 0.177.1 resized from 148 to 32 columns: it cuts rows, it doesn't wrap them
     for timer, notice in (
         ("◦ Waiting for background terminal (1m 09s • esc to interrupt) · 1 background te…", "⚠ 5h limit: 25% left"),
+        ("◦ Waiting for background terminal (1h 02m 23s • esc to interrupt) · 1 background te…", "⚠ 5h limit: 25% left"),
         ("• Waiting for background terminal (1m 14s • esc to interrup…", "⚠ weekly limit: 25% left"),
         ("◦ Waiting for background terminal (1m 1…", "⚠ weekly 25% left"),
         ("◦ Waiting for background termin…", "⚠ weekly 25% left"),
