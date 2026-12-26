@@ -1,7 +1,9 @@
 """Unit tests for scripts/uitest.py (cross-platform: RPC framing, session lifecycle, CLI, fixtures)."""
+import base64
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -697,6 +699,24 @@ def test_dual_host_ssh_shim_toggles_and_host_allowlist(tmp_path):
     ok_l = subprocess.run([ssh_bin, "@local", "printf '%s' \"$GREENLIGHT_HOME\""], capture_output=True, text=True)
     assert ok_l.returncode == 0 and ok_l.stdout == str(home)
 
+    # Wrapped remoteShWrap (base64, read straight from Config.swift so drift fails here) unwraps and rewrites local GREENLIGHT_HOME;
+    # the child `sh -c` reads its own assigned env so bypassing unwrap/rewrite would print `home` instead of `remote_home`.
+    cfg_src = (ROOT / "app/Sources/Config.swift").read_text()
+    m_boot = re.search(r'private let remoteShBootstrap = #"(.*?)"#', cfg_src)
+    assert m_boot, "remoteShBootstrap missing from Config.swift"
+    inner_cmd = f"GREENLIGHT_HOME={uitest.shlex.quote(str(home))} /bin/sh -c 'printf %s \"$GREENLIGHT_HOME\"'"
+    b64_payload = base64.b64encode(inner_cmd.encode()).decode()
+    wrapped_b64 = m_boot.group(1) + b64_payload + "'"
+    ok_b64 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, wrapped_b64], capture_output=True, text=True)
+    assert ok_b64.returncode == 0 and ok_b64.stdout == remote_home, (ok_b64.stdout, ok_b64.stderr)
+    # Invalid base64 and non-bootstrap 6-word commands must not crash or mis-decode
+    bad_b64 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, m_boot.group(1) + "!!!'"], capture_output=True, text=True)
+    assert bad_b64.returncode != 0 and "Traceback" not in bad_b64.stderr
+    other_6 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "exec /bin/sh -c 'echo base64' gl 'ZXhpdCA3'"], capture_output=True, text=True)
+    assert other_6.returncode == 0 and other_6.stdout.strip() == "base64", (other_6.returncode, other_6.stdout, other_6.stderr)
+    bad_wrap = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "exec /bin/sh -c 'oops"], capture_output=True, text=True)
+    assert bad_wrap.returncode != 0 and "Traceback" not in bad_wrap.stderr
+
     # Every place a pane's command names the app's tmux server gets the remote's own; a path or text that only looks like it doesn't
     sock = "gl-uitest-0a"
     said = f"tmux -L '{sock}' GREENLIGHT_TMUX_SOCKET='{sock}' --socket '{sock}' /T/{sock}-ab/home {sock}"
@@ -704,6 +724,9 @@ def test_dual_host_ssh_shim_toggles_and_host_allowlist(tmp_path):
         r = subprocess.run([ssh_bin, host, f"printf %s {shlex.quote(said)}"], env={**os.environ, "GREENLIGHT_TMUX_SOCKET": sock},
                            capture_output=True, text=True)
         assert r.stdout == f"tmux -L '{want}' GREENLIGHT_TMUX_SOCKET='{want}' --socket '{want}' /T/{sock}-ab/home {sock}"
+        wrapped = m_boot.group(1) + base64.b64encode(f"printf %s {shlex.quote(said)}".encode()).decode() + "'"  # as the app sends it
+        w = subprocess.run([ssh_bin, host, wrapped], env={**os.environ, "GREENLIGHT_TMUX_SOCKET": sock}, capture_output=True, text=True)
+        assert w.stdout == r.stdout
 
     # Non-fixture host is refused offline (never touches real SSH or network)
     denied = subprocess.run([ssh_bin, "prod.example.invalid", "echo hi"], capture_output=True, text=True)
@@ -944,7 +967,7 @@ def test_every_ssh_launch_takes_ssh_bin():
     src = Path(__file__).resolve().parents[1] / "app" / "Sources"
     hits = [f"{p.name}:{n}" for p in sorted(src.glob("*.swift"))
             for n, line in enumerate(p.read_text().splitlines(), 1) if '"/usr/bin/ssh"' in line]
-    # sshBinary itself (Config.swift), and localBackendPrefix's shell string (HostRouting.swift, never under --uitest)
+    # sshBinary itself (Config.swift), and localBackendPack's argv (HostRouting.swift, never under --uitest)
     assert len(hits) == 2 and sum(h.startswith("Config.swift:") for h in hits) == 1 and sum(h.startswith("HostRouting.swift:") for h in hits) == 1, hits
 
 

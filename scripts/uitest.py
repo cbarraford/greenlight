@@ -498,7 +498,7 @@ print("[]")
 """
 
 _SSH_SHIM_SRC = """#!/usr/bin/env python3
-import os, re, shlex, signal, subprocess, sys, time
+import base64, os, re, shlex, signal, subprocess, sys, time
 from pathlib import Path
 
 LOCAL_HOME = __LOCAL_HOME__
@@ -541,10 +541,19 @@ def _mode() -> str:
         return "ok"
 
 
+_REMOTE_SH_BOOTSTRAP = '_gl=$(printf %s "$1" | base64 -d 2>/dev/null || printf %s "$1" | base64 -D) && { shift; eval "$_gl"; }'
+
+
 def _rewrite_remote(cmd: str, target_home: str, target_tmux: str) -> str:
-    words = shlex.split(cmd)
-    if words[:3] == ["exec", "sh", "-c"] and len(words) == 4:  # the app's shLine: what sh is to run
-        cmd = words[3]
+    try:
+        words = shlex.split(cmd) if cmd.startswith("exec /bin/sh -c ") else []
+    except ValueError:
+        words = []
+    if len(words) == 6 and words[3] == _REMOTE_SH_BOOTSTRAP and words[4] == "gl":
+        try:
+            cmd = base64.b64decode(words[5], validate=True).decode("utf-8")
+        except ValueError:
+            pass
     # at the start, or after the app's version check (protocolGate), which goes before them
     pat = r"(^|; )(?:\\s*(?:GREENLIGHT_HOME|GREENLIGHT_TMUX_SOCKET)=(?:'[^']*'|\\"[^\\"]*\\"|\\S+))+"
     body = re.sub(pat, r"\\1", cmd).lstrip()

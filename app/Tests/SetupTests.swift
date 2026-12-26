@@ -207,13 +207,13 @@ func checkSetup(check: (String, Bool) -> Void) {
     ui.activated(after: -1)
     check("setup: coming back asks a host that didn't answer again", ui.error.isEmpty && ui.facts != nil)
     check("setup: later commands there use the Python it found: \(pyCmd(on: "box"))", ui.canInstall && pyCmd(on: "box").contains(" PATH='/o p/bin':\"$PATH\" python3 ") && !pyCmd(on: "other").contains(" PATH="))
-    let boxBridge = TermBridgePool.launchSpec(for: "box")?.args.last ?? ""
-    let otherBridge = TermBridgePool.launchSpec(for: "other")?.args.last ?? ""
+    let boxBridge = remoteShUnwrap(TermBridgePool.launchSpec(for: "box")?.args.last ?? "") ?? ""
+    let otherBridge = remoteShUnwrap(TermBridgePool.launchSpec(for: "other")?.args.last ?? "") ?? ""
     let boxHooks = App.paneRecorderHooks(for: "box")
     let otherHooks = App.paneRecorderHooks(for: "other")
     let boxHookToks = LocalTmux.splitTmuxCommands(boxHooks)
     check("setup: remote TermBridgePool and paneRecorderHooks use the host's pythonPath",
-          boxBridge.contains(#"PATH='\''/o p/bin'\'':"$PATH" exec python3 "#) && !otherBridge.contains("/o p/bin")
+          boxBridge.contains(#"PATH='/o p/bin':"$PATH" exec python3 "#) && !otherBridge.contains("/o p/bin")
           && boxHookToks.filter { $0 == ";" }.count == boxHooks.count
           && boxHookToks.filter { $0.contains(#"PATH='/o p/bin':\\\"\\\$PATH\\\" exec python3 "#) }.count == boxHooks.count
           && otherHooks.allSatisfy { !$0.contains("/o p/bin") })
@@ -280,7 +280,7 @@ func checkSetup(check: (String, Bool) -> Void) {
     reply = RPCResult(stdout: "\(SetupFacts.tag)os Linux\n\(SetupFacts.tag)oldpython /usr/bin/python3\n\(SetupFacts.tag)end yes\n", exitCode: 0)
     ui.stage = .check; ui.check(on: "box")
     check("setup: a negative probe clears stale pythonDir on remote host", !pyCmd(on: "box").contains(" PATH=")
-          && !(TermBridgePool.launchSpec(for: "box")?.args.last ?? "").contains("/o p/bin")
+          && !(remoteShUnwrap(TermBridgePool.launchSpec(for: "box")?.args.last ?? "") ?? "").contains("/o p/bin")
           && App.paneRecorderHooks(for: "box").allSatisfy { !$0.contains("/o p/bin") })
     reply = RPCResult(stdout: "\(SetupFacts.tag)os Linux\n\(SetupFacts.tag)code git\n\(SetupFacts.tag)python3 /usr/bin/python3\n\(SetupFacts.tag)bare yes\n\(SetupFacts.tag)end yes\n", exitCode: 0)
     ui.stage = .check; ui.check(on: "box"); ex.reset(); ui.install()
@@ -402,5 +402,29 @@ private func checkProtocolGate(dir: String, check: (String, Bool) -> Void) {
     check("compat: a backend runs the commands of the apps it lists", rc(1) == misfit && rc(2) == 0 && rc(3) == 0 && rc(4) == misfit)
     check("compat: what reports on a backend or updates it always runs", rc(4, "diag.py") == 0 && rc(4, "update.py") == 0 && protocolGate("echo hi", on: "box").isEmpty)
     let args = remoteArgv("python3 \(shellPath(greenlightCode))/scripts/dash.py x", on: "box").1
-    check("compat: every command over ssh carries it", args.last?.hasPrefix("exec sh -c '[ ! -f ") == true)
+    let gated = args.last ?? ""
+    check("compat: every command over ssh carries it", remoteShUnwrap(gated)?.hasPrefix("[ ! -f ") == true)
+    // sshd hands remoteCmd to the remote login shell: the outer wrap must avoid \' / \\ (fish, xonsh), '\'' (nu), ! and newlines (tcsh)
+    let tricky = "X=it\\'s\nY='a\\\\b !foo'\nprintf '%s|%s|%s\\n' \"$X\" \"$Y\" \"$(cat)\" 2>/dev/null"
+    let odd = remoteArgv(tricky, on: "box").1.last ?? ""
+    let shellSafe: (String) -> Bool = { s in
+        !s.contains("\\") && !s.contains("!") && !s.contains("\n") && s.filter { $0 == "'" }.count == 4
+    }
+    check("ssh: remote wrap carries only plain single-quoted ASCII (safe for fish, nu, xonsh, csh/tcsh) even with protocolGate and tricky chars",
+          shellSafe(gated) && shellSafe(odd) && remoteShUnwrap(odd) == "echo \(replyMark); " + tricky)
+    // Exercise both the tricky multiline/quote/bang/stdin payload and a real protocolGate command through tcsh (and fish when installed)
+    appProtocol = 1
+    let gateCmd = "python3 \(shellPath(dir))/scripts/dash.py x"
+    let gateRun = remoteShWrap(protocolGate(gateCmd, on: "box", code: dir) + "exit 0; " + gateCmd)
+    var shells: [(String, String, [String])] = [("tcsh", "/bin/tcsh", ["-f"])]
+    if let fish = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"].first(where: { fm.isExecutableFile(atPath: $0) }) {
+        shells.append(("fish", fish, ["--no-config"]))
+    }
+    for (label, exe, flags) in shells {
+        let oddRes = Subprocess.runBounded(exe: exe, args: flags + ["-c", odd], stdin: "stdin-ok", timeout: 10)
+        let gateRes = Subprocess.runBounded(exe: exe, args: flags + ["-c", gateRun], timeout: 10)
+        check("ssh: \(label) login shell runs tricky multiline sh commands and protocolGate intact",
+              oddRes.exitCode == 0 && oddRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "\(replyMark)\nit's|a\\\\b !foo|stdin-ok"
+              && gateRes.exitCode == misfit)
+    }
 }
