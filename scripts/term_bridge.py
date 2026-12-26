@@ -577,7 +577,7 @@ class StandbyPool:
             str(cols),
             "-y",
             str(rows),
-            _in_dir(target, f"exec {shlex.quote(default_shell(self.env))} -l"),
+            *_pane_argv(target, f"exec {shlex.quote(default_shell(self.env))} -l"),
         ]
         try:
             self.warm_proc = subprocess.Popen(
@@ -733,6 +733,12 @@ def _in_dir(cwd: str, cmd: str) -> str:
     shell hung (2026-12-08). A cd in the pane needs no server restart. `cwd` is absolute (resolve_cwd): no `--`, for fish.
     No `2>/dev/null` either: csh and tcsh read the 2 as a second folder, and every pane started in the home folder."""
     return f"cd {shlex.quote(cwd)} || cd; {cmd}"
+
+
+def _pane_argv(cwd: str, cmd: str) -> list[str]:
+    """`_in_dir` as separate words, which tmux execs itself. It runs a lone string through the user's own `$SHELL -c`, and
+    xonsh and nushell can't read `||` or `'\\''`: the pane died at once and left its greenlight-run file behind."""
+    return ["/bin/sh", "-c", _in_dir(cwd, cmd)]
 
 
 def _run_shell_cmd(shell: str, arg_expr: str, value: str) -> str:
@@ -933,7 +939,7 @@ class TermBridge:
         prefix_fn = getattr(self.pool, "ensure_opts_prefix", None)
         prefix = prefix_fn() if callable(prefix_fn) else ["start-server", *self.pool.opts_argv, ";"]
         argv = [*base, *prefix, "new-session", "-A", "-s", session, "-c", cwd.replace("#", "##")]  # a format: ade_basement._spawn
-        argv.append(_in_dir(cwd, run_cmd or f"exec {shlex.quote(shell)} -l"))  # -A onto a live session: tmux ignores it
+        argv += _pane_argv(cwd, run_cmd or f"exec {shlex.quote(shell)} -l")  # -A onto a live session: tmux ignores it
         return argv, False, marks, tmp_file
 
     def _spawn_pty(self, pane_id: str, session: str, cwd: str, cols: int, rows: int, argv: list[str]) -> PaneProc:

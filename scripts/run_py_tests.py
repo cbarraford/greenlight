@@ -407,7 +407,7 @@ def _suite_commands(scripts: list[Path], pytests: list[Path], workers: int, use_
         else:
             remaining.append(path)
     jobs = [(_rel(p), script_cmd(p, use_cov=use_cov), p.stat().st_size) for p in scripts]
-    batches = _batch_pytest_files(remaining, max(1, workers))
+    batches = _batch_pytest_files(remaining, 4 * max(1, workers))  # with one per worker, two workers got half the tests each: JOB_TIMEOUT
     for idx, batch in enumerate(batches, 1):
         weight = sum(p.stat().st_size for p in batch)
         jobs.append((_pytest_batch_label(batch, idx, len(batches)), pytest_cmd(batch, use_cov=use_cov), weight))
