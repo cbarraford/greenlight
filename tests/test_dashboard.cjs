@@ -7689,6 +7689,195 @@ test("log view: the private-details check that answers after the wait gave up st
   assert.notEqual(await page.evaluate(() => ui.out.share.status), "error");
 });
 
+test("full send: a timeline that starts on another day says which, and time in full send counts from its start, not the first move", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks.at(-1);
+  await page.clock.setFixedTime(now * 1000);
+  s.ts = s.scanned = now;
+  p.full_send_since = now - 3600;
+  p.activity = [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - 35 * 3600, secs: 600, summary: "first draft"}];  // its first tick is 29 h back or more: another day, also after a 25 h one
+  const day = await page.evaluate(n => {
+    const t35 = n - 35 * 3600, t29 = n - 29 * 3600, t20d = n - 20 * 86400, tFwd = n + 10 * 86400;
+    const fmt = (t, opt) => `${new Date(t * 1000).toLocaleDateString([], opt)} ${fsClock(t)}`;
+    const wk = t => new Date(t * 1000).toLocaleDateString([], {weekday: "short"});
+    return {
+      got35: fsDayClock(t35, n), exp35: fmt(t35, {weekday: "short"}), wk35: wk(t35), wk29: wk(t29),
+      got20d: fsDayClock(t20d, n), exp20d: fmt(t20d, {month: "short", day: "numeric"}),
+      gotToday: fsDayClock(n, n), expToday: fsClock(n),
+      gotFwd: fsDayClock(tFwd, n), expFwd: fmt(tFwd, {month: "short", day: "numeric"}),
+    };
+  }, now);
+  assert.equal(day.got35, day.exp35, "within a week: short weekday + clock");
+  assert.equal(day.got20d, day.exp20d, "older than a week: short month/day + clock");
+  assert.equal(day.gotToday, day.expToday, "today: the time alone");
+  assert.equal(day.gotFwd, day.expFwd, "future date uses month/day, not weekday");
+  // 7 local calendar days across a spring-forward DST jump (143.5h < 6*24h) must use month/day, not today's weekday
+  const ny = await page.context().browser().newContext({timezoneId: "America/New_York"});
+  try {
+    const np = await ny.newPage();
+    await np.goto(PAGE);
+    const dst = await np.evaluate(() => {
+      const old = new Date(2026, 2, 4, 23, 45).getTime() / 1000, cur = new Date(2026, 2, 11, 0, 15).getTime() / 1000;
+      return [fsDayClock(old, cur), `${new Date(old * 1000).toLocaleDateString([], {month: "short", day: "numeric"})} ${fsClock(old)}`];
+    });
+    assert.equal(dst[0], dst[1], "7 calendar days across spring-forward DST uses month/day");
+  } finally {
+    await ny.close();
+  }
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#fsbox");
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.waitForSelector(".fswh");
+  assert.match(await page.textContent(".fswh"), /1h in full send/);
+  await page.click("#fsw-all");
+  assert.equal(await page.getAttribute("#fsw-all", "aria-pressed"), "true");
+  assert.equal(await page.textContent("#fs-wrange"), `${day.exp35} to now`, "the range heading names the start day");
+  const ticks = await page.locator(".fsl.ax .fsax").allTextContents();
+  assert.ok(ticks.length > 0 && [day.wk35, day.wk29].some(w => ticks[0].startsWith(w + " ")), `axis ticks name the prior day: ${JSON.stringify(ticks)}`);
+});
+
+test("full send: every time on another day names it: the range's end, its handles, the strip, the fleet and a merge", async page => {
+  const noon = new Date(2026, 11, 23, 12).getTime() / 1000, s = fsSnap(), p = s.pucks.at(-1);
+  await page.clock.setFixedTime(noon * 1000);
+  s.ts = s.scanned = noon;
+  p.full_send_since = noon - 35 * 3600;
+  p.activity = [{kind: "stage", ts: noon - 600, summary: "(new) → building"}, {kind: "agent_done", ts: noon - 35 * 3600, secs: 600, summary: "first draft"}];
+  s.pucks.push({...puck("plan-d", "Delta", "done"), state: "done", full_send: true, full_send_since: noon - 40 * 3600, activity: [{kind: "merge", ts: noon - 30 * 3600, summary: "Merged #99"}]});
+  const day = t => page.evaluate(t => `${new Date(t * 1000).toLocaleDateString([], {weekday: "short"})} ${fsClock(t)}`, t);
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#fsbox");
+  assert.equal(await page.textContent(".fsfl[data-fs='plan-d'] .fsfnow"), `Merged ${await day(noon - 30 * 3600)}`);
+  await page.click("#fsfw-24h");
+  const from = await day(noon - 86400);
+  assert.equal(await page.textContent(".fslanes h4"), `${from} to now`);
+  assert.equal(await page.getAttribute(".fsfleet", "aria-label"), `Every workspace from ${from} to now`);
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fsw-all");
+  await page.focus("#fs-brush-r");
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowLeft");  // the end moves back to yesterday
+  const [w0, w1, r0] = await page.$eval("#fs-brush", e => [e.dataset.w0, e.dataset.w1, e.dataset.r0].map(Number));
+  assert.ok(w1 < noon - 12 * 3600 && w1 > w0, `the window doesn't end on another day: ${noon - w1} s ago`);
+  const [start, end] = [await day(w0), await day(w1)];
+  assert.equal(await page.textContent("#fs-wrange"), `${start} to ${end}`);
+  assert.equal(await page.getAttribute("#fs-brush", "aria-valuetext"), `${start} to ${end}`);
+  assert.equal(await page.getAttribute("#fs-brush-l", "aria-valuetext"), start);
+  assert.equal(await page.getAttribute("#fs-brush-r", "aria-valuetext"), end);
+  assert.equal(await page.textContent(".fsstripc span"), await day(r0));
+});
+
+test("full send: the axis's day names never run into each other, however long or old the range, and a long one keeps two or more", async page => {
+  const now = 1798000000;  // whole-day steps left 8 days back from here one label at 480
+  await page.clock.setFixedTime(now * 1000 + 250);
+  const check = async (what, least, pg = page) => {
+    for (const theme of ["", "phosphor"]) for (const width of [480, 500, 761, 800, 1300]) {  // phosphor's font is the widest
+      await pg.setViewportSize({width, height: 900});
+      await pg.evaluate(t => { document.documentElement.dataset.theme = t }, theme);
+      const at = await pg.$$eval(".fsl.ax .fsax", els => els.filter(e => e.getClientRects().length).map(e => { const r = e.getBoundingClientRect(), row = e.closest(".fslt").getBoundingClientRect(); return [e.textContent, r.left, r.right, r.top >= row.top && r.bottom <= row.bottom] }));
+      assert.ok(at.every(a => a[3]), `${what} at ${width} ${theme}: a label sticks out of its row`);
+      assert.ok(at.length >= least, `${what} at ${width} ${theme}: ${JSON.stringify(at)}`);
+      for (let i = 1; i < at.length; i++) assert.ok(at[i][1] > at[i - 1][2], `${what} at ${width} ${theme}: "${at[i - 1][0]}" runs into "${at[i][0]}"`);
+    }
+  };
+  for (const days of [5, 6.5, 8, 10, 20, 90]) {
+    const s = fsSnap(), p = s.pucks.at(-1);
+    s.ts = s.scanned = now;
+    p.sig = "axis" + days;
+    p.full_send_since = now - days * 86400;
+    p.activity = [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - days * 86400, secs: 600, summary: "first draft"}];
+    await page.evaluate(s => mc.update(s), s);
+    if (days === 5) { await page.click("#fsbox"); await page.click(".fsrow[data-fs='plan-c']") }
+    await page.click("#fsw-all");
+    await check(`${days} days`, 2);
+  }
+  for (const [secs, what] of [[5.9 * 86400, "5.9 days"], [36 * 3600, "36 hours"]]) {  // weekdays
+    await page.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0, atNow: true}; renderMain() }, now - secs);
+    await check(`${what} to now`, 1);
+  }
+  await page.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 360, atNow: false}; renderMain() }, now - 2 * 86400);
+  await check("six minutes, two days ago", 1);
+  for (const days of [3, 4.5, 5, 5.9]) {  // a window dragged to 20 days ago: its labels are all dates
+    await page.evaluate(([w0, w1]) => { ui.fsRanges["plan-c"] = {w0, w1, atNow: false}; renderMain() }, [now - 20 * 86400, now - (20 - days) * 86400]);
+    await check(`${days} days, 20 days ago`, days > 4 ? 2 : 1);
+  }
+  await page.setViewportSize({width: 480, height: 900});
+  const few = await page.evaluate(now => {  // whatever the hour a range starts at, a long one keeps two labels at 480
+    const out = [];
+    for (const days of [5, 6.1, 6.5, 8.1, 9.1, 12.2, 20]) for (let hr = 0; hr < 72; hr += 5) {
+      const w0 = now - 80 * 86400 + hr * 3600;
+      ui.fsRanges["plan-c"] = {w0, w1: w0 + days * 86400, atNow: false}; renderMain();
+      const n = [...document.querySelectorAll(".fsl.ax .fsax")].filter(e => e.getClientRects().length).length;
+      if (n < 2) out.push([days, hr, n]);
+    }
+    return out;
+  }, now);
+  assert.deepEqual(few, []);
+  await page.evaluate(([w0, w1]) => { ui.fsRanges["plan-c"] = {w0, w1, atNow: false}; renderMain() }, [now - 20 * 86400 - 99, now - 20 * 86400 - 99 + 305]);
+  assert.ok(await page.locator(".fsl.ax .fsax").count() > 0, "a window just over five minutes, from just past a five-minute mark, keeps a label");
+  // a parked workspace's rail takes 60 more pixels, and a label is still no wider than its time
+  const parked = fsSnap();
+  parked.ts = parked.scanned = now;
+  Object.assign(parked.pucks.at(-1), {sig: "parked", full_send_since: now - 20 * 86400, activity: [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - 20 * 86400, secs: 600, summary: "first draft"}]});
+  parked.pucks.push({...puck("plan-p", "Later", "working"), hidden: true});
+  await page.evaluate(s => { delete ui.fsRanges["plan-c"]; mc.update(s) }, parked);
+  await page.click("#fsw-all");
+  assert.ok(await page.evaluate(() => document.body.classList.contains("haspark")));
+  await check("20 days beside the parked rail", 2);
+  await page.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 360, atNow: false}; renderMain() }, now - 2 * 86400);
+  await check("six minutes beside the parked rail", 1);
+  // a language whose dates are wider than its times
+  const br = await page.context().browser().newContext({timezoneId: "America/Sao_Paulo", locale: "pt-BR"});
+  try {
+    const bp = await br.newPage(), at = Date.parse("2026-10-15T12:00:00Z") / 1000;
+    await bp.clock.setFixedTime(at * 1000);
+    await bp.goto(PAGE);
+    parked.ts = parked.scanned = at;
+    Object.assign(parked.pucks.find(p => p.name === "plan-c"), {full_send_since: at - 20 * 86400, activity: [{kind: "stage", ts: at - 600, summary: "(new) → building"}, {kind: "agent_done", ts: at - 20 * 86400, secs: 600, summary: "first draft"}]});
+    await bp.evaluate(s => mc.update(s), parked);
+    await bp.click("#fsbox");
+    await bp.click(".fsrow[data-fs='plan-c']");
+    await bp.click("#fsw-all");
+    await check("20 days in Portuguese", 2, bp);
+    await bp.evaluate(w1 => { ui.fsRanges["plan-c"] = {w0: w1 - 1800, w1, atNow: false}; renderMain() }, at - 15 * 86400);
+    await check("30 minutes in Portuguese", 1, bp);
+  } finally {
+    await br.close();
+  }
+  const noon = new Date(2026, 11, 23, 12).getTime() / 1000, today = fsSnap();
+  await page.clock.setFixedTime(noon * 1000);
+  today.ts = today.scanned = noon;
+  Object.assign(today.pucks.at(-1), {sig: "noon", full_send_since: noon - 7200, activity: [{kind: "stage", ts: noon - 7200, summary: "(new) → building"}]});
+  await page.evaluate(s => { delete ui.fsRanges["plan-c"]; mc.update(s) }, today);
+  await page.click("#fsw-30m");
+  await check("30 minutes today", 3);
+  assert.equal(await page.locator(".fsl.ax .fsax").count(), 6, "every five minutes");
+  // seven calendar days back but only 143 h 50 m: clocks went forward in between, and the labels are dates
+  const ny = await page.context().browser().newContext({timezoneId: "America/New_York", locale: "en-US"});
+  try {
+    const np = await ny.newPage(), at = Date.parse("2026-03-11T00:10:00-04:00") / 1000, s = fsSnap(), p = s.pucks.at(-1);
+    await np.clock.setFixedTime(at * 1000);
+    await np.goto(PAGE);
+    s.ts = s.scanned = at;
+    p.full_send_since = at - 10 * 86400;
+    p.activity = [{kind: "stage", ts: at - 600, summary: "(new) → building"}, {kind: "agent_done", ts: at - 10 * 86400, secs: 600, summary: "first draft"}];
+    await np.evaluate(s => mc.update(s), s);
+    await np.click("#fsbox");
+    await np.click(".fsrow[data-fs='plan-c']");
+    await np.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 1800, atNow: false}; renderMain() }, at - 517800);
+    assert.match(await np.textContent("#fs-wrange"), /^Mar 4 /);
+    await check("30 minutes, across spring forward", 1, np);
+    assert.equal(await np.locator(".fsl.ax .fsax").count(), 2, "five labels at most: every fifteen minutes");
+  } finally {
+    await ny.close();
+  }
+});
+
+test("counts change unit after rounding, up to billions", async page => {
+  assert.deepEqual(
+    await page.evaluate(() => [999, 4200, 9960, 999600, 1.86e6, 9996000, 45e6, 999960000, 2.5e9].map(fmtTokens)),
+    ["999", "4.2k", "10k", "1.00M", "1.86M", "10.0M", "45.0M", "1.00B", "2.50B"],
+  );
+  assert.deepEqual(await page.evaluate(() => [59.4, 59.7, 3569, 3570, 3600, 170999, 171000, 172800].map(fmtSecs)), ["59s", "1m", "59m", "1h", "1h", "47h", "2d", "2d"]);
+});
+
 test("All output labels unavailable and partial totals", async page => {
   await page.click(".acard[data-name=plan-b] button.aline");
   const usage = {missing: 1, breakdown: [{harness: "agy", in_tokens: null}]};

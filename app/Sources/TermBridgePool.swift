@@ -143,7 +143,7 @@ final class TermBridgePool {
         let args = ["-T", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "BatchMode=yes",
                     "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
-            + devSsh(targetHost) + ["--", targetHost, shLine(remote)]
+            + devSsh(targetHost) + ["--", targetHost, remoteShWrap(remote)]
         return (sshBin, args, env)
     }
 

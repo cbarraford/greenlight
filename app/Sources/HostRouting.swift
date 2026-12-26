@@ -40,8 +40,7 @@ let localBackendMissing: Int32 = 97
 func localBackendPrefix(server: String = host, serverCode: String = greenlightCode) -> String {
     guard !isLocalHost(server), !uitest, !unittest, !selftest, hostPaths(for: "local", defaultHost: server, code: serverCode).code == localSkill,
           !FileManager.default.fileExists(atPath: (localSkill as NSString).expandingTildeInPath + "/scripts/chat.py") else { return "" }
-    let pack = "tar -C \(shellPath(serverCode)) -czf - --exclude=.git --exclude=app --exclude=memory --exclude=.venv --exclude=node_modules --exclude=__pycache__ ."
-    let ssh = (["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + devSsh(server) + ["--", server, pack]).map(shellQuote).joined(separator: " ")
+    let ssh = localBackendPack(server: server, serverCode: serverCode).map(shellQuote).joined(separator: " ")
     return """
     gl_d="$HOME/.claude/skills/greenlight"; if [ ! -f "$gl_d/scripts/chat.py" ]; then \
     mkdir -p "$HOME/.claude/skills"; find "$gl_d.installing" -maxdepth 0 -mmin +5 -exec rmdir {} \\; 2>/dev/null; \
@@ -51,6 +50,12 @@ func localBackendPrefix(server: String = host, serverCode: String = greenlightCo
     else gl_n=0; while [ -d "$gl_d.installing" ] && [ $gl_n -lt 120 ]; do sleep 1; gl_n=$((gl_n+1)); done; fi; \
     [ -f "$gl_d/scripts/chat.py" ] || { printf '%s%s\\n' \(shellQuote("greenlight: couldn't copy greenlight from \(server) to ")) "$gl_d" >&2; exit \(localBackendMissing); }; fi;\u{20}
     """
+}
+
+/// The ssh that packs the server's checkout to stdout, whatever the login shell there (remoteShWrap).
+func localBackendPack(server: String, serverCode: String) -> [String] {
+    let pack = "tar -C \(shellPath(serverCode)) -czf - --exclude=.git --exclude=app --exclude=memory --exclude=.venv --exclude=node_modules --exclude=__pycache__ ."
+    return ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + devSsh(server) + ["--", server, remoteShWrap(pack)]
 }
 
 func pyCmd(on targetHost: String = host, env: String = "") -> String {
