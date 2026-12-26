@@ -1,8 +1,11 @@
 """CI runs what the Makefile runs: a check in `make lint`, `typecheck-py` or `test-ui` can't be missing from tests.yml."""
+import os
 import re
 import subprocess
+import textwrap
 from pathlib import Path
 
+import pytest
 import tryout
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,3 +79,18 @@ def test_gate_requires_both_jobs():
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
     assert needs and {"python-and-lint", "macos-native-ui"} <= set(needs.group(1).split(", "))
     assert "continue-on-error" not in WORKFLOW
+
+
+@pytest.mark.parametrize("mac_job", ["SWIFT", "NATIVE_UI"])
+@pytest.mark.parametrize("event, attempt, result, passes", [
+    ("pull_request", "1", "success", True), ("push", "1", "success", True),
+    ("push", "1", "cancelled", True),  # a newer main push replaced it while it waited
+    ("push", "2", "cancelled", False), ("pull_request", "1", "cancelled", False),
+    ("push", "1", "failure", False), ("push", "1", "skipped", False)])
+def test_gate_excuses_only_a_mac_job_a_newer_main_push_replaced(mac_job, event, attempt, result, passes):
+    script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
+    env = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "GITHUB_RUN_ATTEMPT": attempt,
+           **dict.fromkeys(("APP", "NATIVE", "PERF"), "true"),
+           **dict.fromkeys(("CHANGES", "PY", "JS", "PERF_GATE", "SWIFT", "NATIVE_UI"), "success"), mac_job: result}
+    p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) is passes, p.stdout + p.stderr

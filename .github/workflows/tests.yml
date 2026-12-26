@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 # A new push to a PR (or `gh pr update-branch`) cancels that PR's older run so it frees runner capacity.
-# Pushes to main group by SHA. Only pending native UI jobs coalesce across pushes.
+# Pushes to main group by SHA. Only pending hosted Mac jobs coalesce across pushes: at most five run at once.
 concurrency:
   group: tests-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -76,8 +76,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
+      # Coverage costs far less on 3.14 (sys.monitoring sees branches there). nightly.yml runs the same suites on the
+      # Linux hosts' own 3.12, the oldest Python Greenlight supports.
       - uses: ./.github/actions/setup-py-ci
         with:
+          python: "3.14"
           with-worktrunk: "true"
       - name: ruff lint & security
         run: ruff check scripts/ tests/ app/kokoro.py
@@ -101,6 +104,10 @@ jobs:
       - name: fuzz smoke (lock contention, concurrent state writes, parsers)
         run: python3 scripts/fuzz_backend.py --smoke
       - name: Python test suites (scripts + pytest + coverage >= 85%, per-file >= 80%)
+        env:
+          # Our Linux hosts have 64 cores for 4 runners. Empty (a fork PR's small hosted runner) keeps the default.
+          GREENLIGHT_TEST_JOBS: ${{ runner.environment == 'self-hosted' && '8' || '' }}
+          COVERAGE_CORE: sysmon
         run: python3 scripts/run_py_tests.py --coverage "$RUNNER_TEMP/coverage.xml" --fail-under 85 --min-file 80
       - name: diff coverage gate (PRs)
         if: github.event_name == 'pull_request'
@@ -153,6 +160,10 @@ jobs:
     if: needs.changes.outputs.app == 'true'
     runs-on: xcode-27
     timeout-minutes: 13
+    # As in macos-native-ui: a newer main push replaces the pending job, never a running one.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.run_attempt == 1 && 'tests-main-swift' || format('tests-swift-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     steps:
       - &mac-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -255,7 +266,11 @@ jobs:
           [ "$JS" = "success" ] || exit 1
           case "$PERF:$PERF_GATE" in true:success | false:skipped) ;; *) exit 1 ;; esac
           if [ "$APP" = "true" ]; then
-            [ "$SWIFT" = "success" ] || exit 1
+            case "$GITHUB_EVENT_NAME:$GITHUB_RUN_ATTEMPT:$SWIFT" in
+              *:success) ;;
+              push:1:cancelled) echo "::notice::A newer main push superseded the pending Swift job" ;;
+              *) exit 1 ;;
+            esac
           elif [ "$APP:$SWIFT" != "false:skipped" ]; then
             exit 1
           fi

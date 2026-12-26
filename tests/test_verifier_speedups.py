@@ -213,7 +213,7 @@ def test_split_suites_collect_every_case_exactly_once(name):
     serial = rpt._suite_commands([], [suite], 1, False)
     parallel = rpt._suite_commands([], [suite], 2, False)
     assert len(serial) == 1 and "-k" not in serial[0][1]
-    assert len(parallel) == 2
+    assert len(parallel) == len(rpt.OWN_JOBS[name]) > 1
     expected = collected(serial)
     if name == "test_tmux_scroll.py":
         assert any("[vim]" in case for case in expected) and any("[nano]" in case for case in expected)
@@ -229,8 +229,8 @@ def test_a_slow_suite_never_shares_a_batch():
     import run_py_tests as rpt
 
     suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
-    split = {"test_home_migration.py": ["damaged", "not damaged"], "test_tmux_scroll.py": ["vim", "not vim"],
-             "test_repo_config.py": ["port", "not port"]}
+    split = {"test_home_migration.py": ["damaged", "odd and not damaged", "not odd and not damaged"],
+             "test_tmux_scroll.py": ["vim", "not vim"], "test_repo_config.py": ["port", "not port"]}
     for workers in (1, 4):
         jobs = [cmd for _, cmd in rpt._suite_commands([], suites, workers, True)]
         own = {name: exprs if workers > 1 else [None] for name, exprs in split.items()}
