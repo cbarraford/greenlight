@@ -142,9 +142,18 @@ def test_a_diff_that_deletes_or_moves_a_test_gets_a_verifier(tmp_path):
     assert tests_only() is False
     git("reset", "-q", "--hard", "HEAD~1")
     assert tests_only() is True
-    git("mv", "tests/test_a.py", "tests/test_moved.py")
-    git("commit", "-qm", "moved")
+    for new in ("tests/test_moved.py", "tests/test_A.py"):  # a Mac's disk still finds test_a.py after the second
+        git("mv", "tests/test_a.py", new)
+        git("commit", "-qm", "moved")
+        assert tests_only() is False, new
+        git("reset", "-q", "--hard", "HEAD~1")
+    (wt / "tests/test_a.py").unlink()
+    (wt / "tests/test_a.py").symlink_to("test_b.py")
     assert tests_only() is False
+    git("reset", "-q", "--hard")
+    git("rm", "-q", "--cached", "tests/test_a.py")
+    git("commit", "-qm", "gone, but still on disk")
+    assert (wt / "tests/test_a.py").is_file() and tests_only() is False
 
 
 def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
