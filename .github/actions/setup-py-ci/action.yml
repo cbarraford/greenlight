@@ -55,7 +55,7 @@ runs:
 
         if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && command -v flock >/dev/null 2>&1; then
           hash_in=$(printf '%s\n%s\n%s\n' "$py_ver" "$MINIMAL" "$WITH_WORKTRUNK"; [ -z "$PYTHON" ] || echo "$PYTHON $uv_pin"; cat "$req_file"; [ "$WITH_WORKTRUNK" = "true" ] && cat "$wt_file" || true)
-          key=$(printf '%s' "$hash_in" | sha256sum | cut -c1-16)
+          key=$(printf '%s' "$hash_in" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])')
           cache_root="$HOME/.cache"
           mkdir -p "$cache_root"
           venv_dir="$cache_root/gl-venv-$key"

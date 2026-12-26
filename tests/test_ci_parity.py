@@ -174,7 +174,7 @@ def test_gate_excuses_only_a_mac_job_a_newer_main_push_replaced(mac_job, job_nam
     ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
 ])
 @pytest.mark.parametrize("scenario", [
-    "older_push_only", "newer_push_skipped", "started_before_cancel", "api_error", "missing_context",
+    "older_push_only", "newer_push_skipped", "newer_push_cancelled", "started_before_cancel", "api_error", "missing_context",
 ])
 def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, scenario):
     script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
@@ -182,6 +182,8 @@ def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, sce
         routes = _superseded_routes(job_names, newer_runs=((2000, 100, "success"),))
     elif scenario == "newer_push_skipped":
         routes = _superseded_routes(job_names, newer_runs=((2002, 102, "skipped"),))
+    elif scenario == "newer_push_cancelled":
+        routes = _superseded_routes(job_names, newer_runs=((2002, 102, "cancelled"),))
     elif scenario == "started_before_cancel":
         routes = _superseded_routes(job_names, cur_steps=[{"name": "Set up job"}])
     else:
@@ -190,6 +192,16 @@ def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, sce
         env = _gate_env("" if scenario == "missing_context" else api_url, **{mac_job: "cancelled"})
         p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
     assert p.returncode != 0, p.stdout + p.stderr
+
+
+def test_gate_handles_chained_cancellations_and_many_doc_pushes_after_replacement():
+    script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
+    # Run 102 cancelled, run 103 succeeded, followed by 20 newer doc-only (skipped) runs (newest-first, like GitHub API).
+    newer = [(2023 - i, 123 - i, "skipped") for i in range(20)] + [(2003, 103, "success"), (2002, 102, "cancelled")]
+    with _fake_github_api(_superseded_routes(["macos-swift (swift)"], newer_runs=newer)) as api_url:
+        p = subprocess.run(["bash", "-e", "-c", script], env=_gate_env(api_url, SWIFT="cancelled"),
+                           capture_output=True, text=True)
+    assert p.returncode == 0 and "#103" in p.stdout, p.stdout + p.stderr
 
 
 def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
@@ -208,10 +220,9 @@ def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
         assert p2.returncode != 0, p2.stdout + p2.stderr
 
 
-def test_changes_filter_skips_stale_main_push_only_when_newer_tip_touches_same_paths(tmp_path):
+def test_changes_filter_skips_stale_main_push_only_when_newer_run_touches_same_paths(tmp_path):
     flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
-    origin = tmp_path / "origin.git"
-    work = tmp_path / "work"
+    origin, work = tmp_path / "origin.git", tmp_path / "work"
     base_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
 
     def git(cwd, *args):
@@ -224,44 +235,61 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_tip_touches_same_p
     git(tmp_path, "clone", str(origin), str(work))
     git(work, "commit", "--allow-empty", "-m", "base")
     sha_a = git(work, "rev-parse", "HEAD")
-    (work / "app/Sources").mkdir(parents=True)
-    (work / "app/Sources/App.swift").write_text("v1\n")
-    git(work, "add", ".")
-    git(work, "commit", "-m", "B touches app and native")
-    sha_b = git(work, "rev-parse", "HEAD")
-    git(work, "push", "-q", "origin", "main")
 
-    def run_filter(attempt="1"):
+    def commit_and_push(rel, content, msg):
+        p = work / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+        git(work, "add", rel)
+        git(work, "commit", "-m", msg)
+        git(work, "push", "-q", "origin", "main")
+        return git(work, "rev-parse", "HEAD")
+
+    sha_b = commit_and_push("app/Sources/App.swift", "v1\n", "B touches app and native")
+    sha_c_docs = commit_and_push("README.md", "doc\n", "C docs only")
+    sha_d_swift = commit_and_push("app/Tests/Unit.swift", "t1\n", "D touches Swift tests")
+    sha_e_native = commit_and_push("app/Sources/App.swift", "v2\n", "E touches native app")
+    git(work, "checkout", "-q", sha_b)
+
+    def run_filter(workflow_runs, *, attempt="1"):
+        routes = {
+            "/repos/cbarraford/greenlight/actions/workflows/tests.yml/runs?branch=main&event=push&per_page=100": (
+                200,
+                {"workflow_runs": workflow_runs},
+            ),
+        }
         out = tmp_path / "out"
         out.write_text("")
-        env = {**base_env, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": attempt,
-               "GITHUB_REF_NAME": "main", "GITHUB_SHA": sha_b, "BEFORE": sha_a}
-        subprocess.run(["bash", "-ec", flt], cwd=work, env=env, check=True)
+        with _fake_github_api(routes) as api_url:
+            env = {**base_env, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": attempt,
+                   "GITHUB_REF_NAME": "main", "GITHUB_REPOSITORY": "cbarraford/greenlight", "GITHUB_RUN_NUMBER": "101",
+                   "GITHUB_API_URL": api_url, "GH_TOKEN": "test-token", "GITHUB_SHA": sha_b, "BEFORE": sha_a}
+            subprocess.run(["bash", "-ec", flt], cwd=work, env=env, check=True)
         return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
 
-    # Newer push C touches only README.md: B must still run both Swift and native UI.
-    (work / "README.md").write_text("doc\n")
-    git(work, "add", "README.md")
-    git(work, "commit", "-m", "C docs only")
-    git(work, "push", "-q", "origin", "main")
-    git(work, "checkout", "-q", sha_b)
-    assert run_filter("1")["app"] == "true" and run_filter("1")["native"] == "true"
+    # [skip ci] (no newer run) or cancelled newer run: B must still run both Swift and native UI.
+    assert run_filter([])["app"] == "true" and run_filter([])["native"] == "true"
+    cancelled_e = [{"run_number": 104, "conclusion": "cancelled", "head_sha": sha_e_native}]
+    assert run_filter(cancelled_e)["app"] == "true" and run_filter(cancelled_e)["native"] == "true"
 
-    # Newer push D touches app/Tests/Unit.swift (app path, not native path): attempt 1 skips Swift only, attempt 2 runs both.
-    git(work, "checkout", "-q", "main")
-    (work / "app/Tests").mkdir(parents=True)
-    (work / "app/Tests/Unit.swift").write_text("t1\n")
-    git(work, "add", ".")
-    git(work, "commit", "-m", "D touches Swift tests")
-    git(work, "push", "-q", "origin", "main")
-    git(work, "checkout", "-q", sha_b)
-    r1 = run_filter("1")
+    # Active newer docs-only run (even with skipped/cancelled Swift commit E on main): B still runs both.
+    docs_only = [{"run_number": 102, "conclusion": None, "head_sha": sha_c_docs}]
+    assert run_filter(docs_only)["app"] == "true" and run_filter(docs_only)["native"] == "true"
+
+    # Active newer run touching app/Tests/Unit.swift: attempt 1 skips Swift only; attempt 2 runs both.
+    swift_run = [{"run_number": 103, "conclusion": None, "head_sha": sha_d_swift}]
+    r1 = run_filter(swift_run, attempt="1")
     assert r1["app"] == "false" and r1["native"] == "true"
-    r2 = run_filter("2")
+    r2 = run_filter(swift_run, attempt="2")
     assert r2["app"] == "true" and r2["native"] == "true"
 
+    # Active newer run touching app/Sources/App.swift: attempt 1 skips both Swift and native UI.
+    native_run = [{"run_number": 104, "conclusion": "success", "head_sha": sha_e_native}]
+    r3 = run_filter(native_run, attempt="1")
+    assert r3["app"] == "false" and r3["native"] == "false"
 
-def _make_fake_setup_python(bin_dir, *, managed_py, log_file):
+
+def _make_fake_setup_python(bin_dir, *, managed_py, log_file, with_flock=True):
     bin_dir.mkdir(parents=True, exist_ok=True)
     real_exe = os.path.realpath(sys.executable)
     managed_py.parent.mkdir(parents=True, exist_ok=True)
@@ -317,6 +345,11 @@ def _make_fake_setup_python(bin_dir, *, managed_py, log_file):
         exec "{real_exe}" "$@"
     """))
     py.chmod(0o755)
+    if with_flock:
+        # Portable flock stub so the self-hosted cache branch also runs on macOS (which lacks flock(1)).
+        flock = bin_dir / "flock"
+        flock.write_text("#!/bin/bash\nexit 0\n")
+        flock.chmod(0o755)
     return py
 
 
@@ -326,13 +359,13 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
     home.mkdir()
     log_file = tmp_path / "calls.log"
     managed_py = tmp_path / "uv-python/3.14/bin/python3"
-    py = _make_fake_setup_python(tmp_path / "sys-bin", managed_py=managed_py, log_file=log_file)
+    py = _make_fake_setup_python(tmp_path / "sys-bin", managed_py=managed_py, log_file=log_file, with_flock=True)
 
-    def run_action(*, python_ver="", runner_env="self-hosted"):
-        gh_path = tmp_path / f"gh_path_{python_ver or 'sys'}_{runner_env or 'hosted'}"
+    def run_action(*, bin_dir=py.parent, python_ver="", runner_env="self-hosted", path_override=None):
+        gh_path = tmp_path / f"gh_path_{python_ver or 'sys'}_{runner_env or 'hosted'}_{bin_dir.name}"
         gh_path.write_text("")
         env = {
-            "PATH": f"{py.parent}:{os.environ['PATH']}",
+            "PATH": path_override if path_override is not None else f"{bin_dir}:{os.environ['PATH']}",
             "HOME": str(home),
             "RUNNER_ENVIRONMENT": runner_env,
             "RUNNER_TEMP": str(tmp_path / "temp"),
@@ -364,8 +397,21 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
     assert run_action(python_ver="3.14") == venv_314
     assert log_file.read_text().splitlines() == calls_after_314
 
-    # 3. Non-self-hosted runners install into RUNNER_TEMP/venv and clean up .uv.
+    # 3. Non-self-hosted runners and self-hosted hosts lacking flock fall back to RUNNER_TEMP/venv and clean up .uv.
     venv_hosted = run_action(python_ver="3.14", runner_env="github-hosted")
     assert venv_hosted == tmp_path / "temp/venv/bin"
     assert (venv_hosted.parent / "python-source").read_text().strip() == "managed-3.14"
+    assert not (tmp_path / "temp/venv.uv").exists()
+
+    no_flock_bin = tmp_path / "no-flock-bin"
+    _make_fake_setup_python(no_flock_bin, managed_py=managed_py, log_file=log_file, with_flock=False)
+    for tool in ("bash", "cat", "chmod", "dirname", "mkdir", "rm", "touch"):
+        for directory in os.environ["PATH"].split(os.pathsep):
+            candidate = Path(directory) / tool
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                (no_flock_bin / tool).symlink_to(candidate)
+                break
+    venv_no_flock = run_action(bin_dir=no_flock_bin, python_ver="3.14", runner_env="self-hosted",
+                               path_override=str(no_flock_bin))
+    assert venv_no_flock == tmp_path / "temp/venv/bin"
     assert not (tmp_path / "temp/venv.uv").exists()

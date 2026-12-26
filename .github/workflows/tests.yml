@@ -19,6 +19,9 @@ concurrency:
 # read a fork PR's .github/ diff before approving its run.
 jobs:
   changes:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
@@ -32,6 +35,7 @@ jobs:
       - id: filter
         env:
           BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             range="HEAD^1..HEAD"
@@ -54,27 +58,51 @@ jobs:
             scripts/{harness*,pane,pane_log,peers,run_py_tests,term_bridge,tmux_server,tryout,uitest,usage,ws_state}.py)
           app=$(changed "${app_paths[@]}")
           native=$(changed "${native_paths[@]}")
-          # Prevent a delayed older main push from entering a Mac concurrency group after a newer push already landed.
+          # Prevent a delayed older main push from entering a Mac concurrency group after a newer non-cancelled push
+          # workflow run already exists for a descendant commit that touches the same paths (so [skip ci] never drops checks).
           head_sha="${GITHUB_SHA:-$(git rev-parse HEAD)}"
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] && [ -n "${GITHUB_REF_NAME:-}" ] \
+             && [ -n "${GITHUB_API_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_NUMBER:-}" ] && [ -n "${GH_TOKEN:-}" ] \
              && { [ "$app" = "true" ] || [ "$native" = "true" ]; } && git remote get-url origin >/dev/null 2>&1; then
-            if git fetch --no-tags --quiet origin "refs/heads/$GITHUB_REF_NAME" 2>/dev/null \
-               && [ "$(git rev-parse FETCH_HEAD)" != "$head_sha" ] \
-               && git merge-base --is-ancestor "$head_sha" FETCH_HEAD 2>/dev/null; then
-              newer="$head_sha..FETCH_HEAD"
+            if git fetch --no-tags --quiet origin "refs/heads/$GITHUB_REF_NAME" 2>/dev/null; then
+              newer_shas=$(python3 - <<'PY' || true
+          import json, os, urllib.parse, urllib.request
+          api = os.environ["GITHUB_API_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          branch = os.environ["GITHUB_REF_NAME"]
+          run_num = int(os.environ["GITHUB_RUN_NUMBER"])
+          q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
+          req = urllib.request.Request(
+              f"{api}/repos/{repo}/actions/workflows/tests.yml/runs?{q}",
+              headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {os.environ['GH_TOKEN']}", "X-GitHub-Api-Version": "2022-11-28"},
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              runs = json.loads(resp.read().decode("utf-8")).get("workflow_runs", [])
+          for r in runs:
+              if int(r.get("run_number") or 0) > run_num and r.get("conclusion") != "cancelled" and r.get("head_sha"):
+                  print(r["head_sha"])
+          PY
+              )
               diff_changed() {
                 local rc=0
                 git diff --quiet --no-renames "$@" || rc=$?
                 [ "$rc" -eq 1 ]
               }
-              if [ "$app" = "true" ] && diff_changed "$newer" -- "${app_paths[@]}"; then
-                echo "::notice::Newer $GITHUB_REF_NAME push already touches app paths; skipping Swift job"
-                app=false
-              fi
-              if [ "$native" = "true" ] && diff_changed "$newer" -- "${native_paths[@]}"; then
-                echo "::notice::Newer $GITHUB_REF_NAME push already touches native UI paths; skipping native UI job"
-                native=false
-              fi
+              for nsha in $newer_shas; do
+                if [ "$nsha" != "$head_sha" ] && git cat-file -e "$nsha^{commit}" 2>/dev/null \
+                   && git merge-base --is-ancestor "$head_sha" "$nsha" 2>/dev/null \
+                   && git cat-file -e "$nsha^1^{commit}" 2>/dev/null; then
+                  if [ "$app" = "true" ] && diff_changed "$nsha^1..$nsha" -- "${app_paths[@]}"; then
+                    echo "::notice::Newer $GITHUB_REF_NAME push run ($nsha) already touches app paths; skipping Swift job"
+                    app=false
+                  fi
+                  if [ "$native" = "true" ] && diff_changed "$nsha^1..$nsha" -- "${native_paths[@]}"; then
+                    echo "::notice::Newer $GITHUB_REF_NAME push run ($nsha) already touches native UI paths; skipping native UI job"
+                    native=false
+                  fi
+                  [ "$app" = "false" ] && [ "$native" = "false" ] && break
+                fi
+              done
             fi
           fi
           echo "app=$app" >> "$GITHUB_OUTPUT"
@@ -334,13 +362,13 @@ jobs:
               needed = {j["name"] for j in cancelled}
               q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
               runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}").get("workflow_runs", [])
-              newer = [r for r in runs if int(r.get("run_number") or 0) > run_num][:15]
+              newer = sorted((r for r in runs if int(r.get("run_number") or 0) > run_num), key=lambda r: int(r["run_number"]))
               covered = {}
               for r in newer:
                   rjobs = get_json(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100").get("jobs", [])
                   for j in rjobs:
                       jname = j.get("name", "")
-                      if jname in needed and j.get("conclusion") != "skipped":
+                      if jname in needed and j.get("conclusion") not in ("skipped", "cancelled"):
                           covered[jname] = r["run_number"]
                   if len(covered) == len(needed):
                       break
