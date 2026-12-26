@@ -5672,6 +5672,40 @@ def test_rewrite_review_rejects_custom_merge_driver(rewrite_review_case, monkeyp
     assert events and events[-1]["reason"] == "merge_driver" and not fullsend.rebase_matches(r, head, target)
 
 
+def test_rewrite_review_reads_a_union_merge(rewrite_review_case, monkeypatch):
+    """merge=union keeps both sides, so the reviewer still sees the line a rewrite dropped."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    root, first = Path(r["path"]), r["mr"]["sha"]
+    git("checkout", "-q", "-B", "tip", "origin/main")
+    (root / ".gitattributes").write_text("notes merge=union\n")
+    (root / "notes").write_text("theirs\n")
+    git("add", "-A")
+    git("commit", "-m", "Union notes")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    target = git("rev-parse", "HEAD")
+    git("checkout", "-q", "-B", "b7", first)
+    (root / "big").write_text("line\n" * 30000)
+    (root / "notes").write_text("ours\n")
+    git("add", "-A")
+    git("commit", "-m", "Big")
+    old = r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", old)
+    git("reset", "--hard", target)
+    git("checkout", old, "--", "big", "flake")
+    git("commit", "-m", "Dropped our note")
+    calls = _asks_compact(monkeypatch, [NO])
+    assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) == "Dropped work"
+    seen = _evidence(calls[0])
+    assert "CONFLICT" not in seen["merge notes"] and "-ours" in seen["changes"] and "-theirs" not in seen["changes"]
+
+
+def test_checklist_merges_keep_both_sides():
+    out = subprocess.run(["git", "check-attr", "merge", ".greenlight/checklist.md"], cwd=Path(__file__).resolve().parents[1],
+                         capture_output=True, text=True, check=True).stdout
+    assert out.strip().endswith(": union")
+
+
 def test_rewrite_review_shows_both_sides_of_a_conflict(rewrite_review_case, monkeypatch):
     import rewrite_review
     r, git, _, _, _ = rewrite_review_case
