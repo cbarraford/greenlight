@@ -1,6 +1,8 @@
 name: iphone
-# Fourteen of the iPhone app's UI tests, in a simulator on GitHub's own Mac: pairing and answering, and opening a question from
-# its notification. The shared test Mac is often too busy for them; `make test-ios` runs the whole suite there.
+# Thirteen of the iPhone app's UI tests, pairing and answering, in a simulator on GitHub's own Mac. The shared test Mac is often
+# too busy for them; `make test-ios` runs the whole suite there.
+# Notifications/testATapOpensTheQuestionAndAMergeHasNoButton isn't here: the simulator on GitHub's Mac can't get a push token,
+# which that test's setup needs. Run it on the test Mac.
 on:
   pull_request:
     paths: [ios/**, scripts/ios.py, scripts/phone_*.py, scripts/away.py, tests/ios_fixture.py, .github/workflows/iphone.yml]
@@ -14,18 +16,10 @@ concurrency:
 
 jobs:
   ui:
-    name: iphone (${{ matrix.name }})
+    name: iphone (pair-and-answer)
     if: github.repository == 'cbarraford/greenlight'
     runs-on: xcode-27
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: pair-and-answer
-            only: GreenlightUITests/PairAndAnswer
-          - name: tap-opens
-            only: GreenlightUITests/Notifications/testATapOpensTheQuestionAndAMergeHasNoButton
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Select Xcode 27.2 and get XcodeGen
@@ -35,19 +29,17 @@ jobs:
           test -d "$developer"
           echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
           command -v xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
-      - name: Run the tests (${{ matrix.name }})
-        env:
-          ONLY: ${{ matrix.only }}
+      - name: Run the tests
         run: |
           set -euo pipefail
           # Booted before the build, so it has settled by the first launch: on a cold one that took over two minutes, and Xcode gave up.
           python3 scripts/ios.py sim boot --cwd ios --device "iPhone 18 Pro" || echo "Still booting; the build gives it more time."
-          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" --only "$ONLY"
+          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" --only GreenlightUITests/PairAndAnswer
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: iphone-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: iphone-pair-and-answer-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 7
           if-no-files-found: ignore
           path: |
