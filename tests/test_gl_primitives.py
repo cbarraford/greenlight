@@ -46,6 +46,11 @@ def test_ssh_util_validation_and_quoting(tmp_path):
     assert ssh_util.names_this_machine("localhost")
     assert ssh_util.names_this_machine("127.0.0.1")
     assert not ssh_util.names_this_machine("remote-box", get_hostname=lambda: "laptop.local", get_addrinfo=lambda *_a: [])
+    mine = {"get_hostname": lambda: "laptop.local", "get_addrinfo": lambda *_a: [(2, 1, 6, "", ("10.0.0.5", 0)), (30, 1, 6, "", ("fe80::1%en0", 0, 0, 1))]}
+    assert ssh_util.names_this_machine("me@10.0.0.5", **mine) and ssh_util.names_this_machine("fe80::1%en0", **mine)
+    assert not ssh_util.names_this_machine("10.0.0.6", **mine)
+    # A name can't match an address, so it never waits for the lookup.
+    assert not ssh_util.names_this_machine("mini", get_hostname=lambda: "laptop.local", get_addrinfo=lambda *_a: pytest.fail("looked up its own name"))
 
 
 def test_apple_store(tmp_path):
