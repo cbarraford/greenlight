@@ -229,8 +229,8 @@ def test_a_slow_suite_never_shares_a_batch():
     import run_py_tests as rpt
 
     suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
-    split = {"test_home_migration.py": ["damaged", "odd and not damaged", "not odd and not damaged"],
-             "test_tmux_scroll.py": ["vim", "not vim"], "test_repo_config.py": ["port", "not port"]}
+    split = {name: list(rpt.OWN_JOBS[name])
+             for name in ("test_home_migration.py", "test_tmux_scroll.py", "test_repo_config.py")}
     for workers in (1, 4):
         jobs = [cmd for _, cmd in rpt._suite_commands([], suites, workers, True)]
         own = {name: exprs if workers > 1 else [None] for name, exprs in split.items()}

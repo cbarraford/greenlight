@@ -1,8 +1,13 @@
 """Exercise the actual Actions filter and required gate without a GitHub runner."""
+import http.server
+import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 from textwrap import dedent
+
+from _gl.quick_http import QuickHTTPServer
 
 WORKFLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml").read_text()
 FILTER = dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
@@ -57,8 +62,42 @@ def test_native_ci(tmp_path):
             passed = subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode == 0
             assert passed == (result == ("success" if native else "skipped")), (name, result)
 
-    # Only a superseded first push to main may be cancelled.
-    env.update(GITHUB_EVENT_NAME="push", NATIVE_UI="cancelled")
-    subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path, check=True)
-    env["GITHUB_RUN_ATTEMPT"] = "2"
-    assert subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode != 0
+    # Only a pending first push to main superseded by a newer push may be cancelled.
+    routes = {
+        "/repos/cbarraford/greenlight/actions/runs/1001/jobs?per_page=100": {
+            "jobs": [{"name": "macos-swift (native-ui-core)", "conclusion": "cancelled", "steps": []}],
+        },
+        "/repos/cbarraford/greenlight/actions/workflows/tests.yml/runs?branch=main&event=push&per_page=100": {
+            "workflow_runs": [{"id": 2002, "run_number": 102}],
+        },
+        "/repos/cbarraford/greenlight/actions/runs/2002/jobs?per_page=100": {
+            "jobs": [{"name": "macos-swift (native-ui-core)", "conclusion": None}],
+        },
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps(routes[self.path]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = QuickHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env.update(GITHUB_EVENT_NAME="push", NATIVE_UI="cancelled", GITHUB_REPOSITORY="cbarraford/greenlight",
+                   GITHUB_RUN_ID="1001", GITHUB_RUN_NUMBER="101", GITHUB_REF_NAME="main",
+                   GITHUB_API_URL=f"http://127.0.0.1:{srv.server_port}", GH_TOKEN="test-token")
+        subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path, check=True)
+        env["GITHUB_RUN_ATTEMPT"] = "2"
+        assert subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode != 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)

@@ -1,15 +1,22 @@
 """CI runs what the Makefile runs: a check in `make lint`, `typecheck-py` or `test-ui` can't be missing from tests.yml."""
+from contextlib import contextmanager
+import http.server
+import json
 import os
 import re
 import subprocess
+import sys
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
 import tryout
+from _gl.quick_http import QuickHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (ROOT / ".github/workflows/tests.yml").read_text()
+ACTION_SETUP_PY = (ROOT / ".github/actions/setup-py-ci/action.yml").read_text()
 MAKEFILE = (ROOT / "Makefile").read_text()
 
 
@@ -81,16 +88,284 @@ def test_gate_requires_both_jobs():
     assert "continue-on-error" not in WORKFLOW
 
 
-@pytest.mark.parametrize("mac_job", ["SWIFT", "NATIVE_UI"])
+@contextmanager
+def _fake_github_api(routes):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, payload = routes.get(self.path, (404, {"message": f"unexpected path {self.path}"}))
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = QuickHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_port}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+
+def _gate_env(api_url="", **overrides):
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_REPOSITORY": "cbarraford/greenlight",
+        "GITHUB_RUN_ID": "1001",
+        "GITHUB_RUN_NUMBER": "101",
+        "GITHUB_REF_NAME": "main",
+        "GITHUB_API_URL": api_url,
+        "GH_TOKEN": "test-token" if api_url else "",
+        **dict.fromkeys(("APP", "NATIVE", "PERF"), "true"),
+        **dict.fromkeys(("CHANGES", "PY", "JS", "PERF_GATE", "SWIFT", "NATIVE_UI"), "success"),
+    }
+    env.update(overrides)
+    return env
+
+
+def _superseded_routes(job_names, *, cur_steps=(), newer_runs=((2002, 102, "queued"),)):
+    routes = {
+        "/repos/cbarraford/greenlight/actions/runs/1001/jobs?per_page=100": (
+            200,
+            {"jobs": [{"name": n, "conclusion": "cancelled", "steps": list(cur_steps)} for n in job_names]},
+        ),
+        "/repos/cbarraford/greenlight/actions/workflows/tests.yml/runs?branch=main&event=push&per_page=100": (
+            200,
+            {"workflow_runs": [{"id": rid, "run_number": rnum} for rid, rnum, _ in newer_runs]},
+        ),
+    }
+    for rid, _, conclusion in newer_runs:
+        routes[f"/repos/cbarraford/greenlight/actions/runs/{rid}/jobs?per_page=100"] = (
+            200,
+            {"jobs": [{"name": n, "conclusion": conclusion} for n in job_names]},
+        )
+    return routes
+
+
+@pytest.mark.parametrize("mac_job, job_names", [
+    ("SWIFT", ["macos-swift (swift)"]),
+    ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
+])
 @pytest.mark.parametrize("event, attempt, result, passes", [
     ("pull_request", "1", "success", True), ("push", "1", "success", True),
     ("push", "1", "cancelled", True),  # a newer main push replaced it while it waited
     ("push", "2", "cancelled", False), ("pull_request", "1", "cancelled", False),
-    ("push", "1", "failure", False), ("push", "1", "skipped", False)])
-def test_gate_excuses_only_a_mac_job_a_newer_main_push_replaced(mac_job, event, attempt, result, passes):
+    ("push", "1", "failure", False), ("push", "1", "skipped", False),
+])
+def test_gate_excuses_only_a_mac_job_a_newer_main_push_replaced(mac_job, job_names, event, attempt, result, passes):
     script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
-    env = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "GITHUB_RUN_ATTEMPT": attempt,
-           **dict.fromkeys(("APP", "NATIVE", "PERF"), "true"),
-           **dict.fromkeys(("CHANGES", "PY", "JS", "PERF_GATE", "SWIFT", "NATIVE_UI"), "success"), mac_job: result}
-    p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    with _fake_github_api(_superseded_routes(job_names)) as api_url:
+        env = _gate_env(api_url, GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt, **{mac_job: result})
+        p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
     assert (p.returncode == 0) is passes, p.stdout + p.stderr
+
+
+@pytest.mark.parametrize("mac_job, job_names", [
+    ("SWIFT", ["macos-swift (swift)"]),
+    ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
+])
+@pytest.mark.parametrize("scenario", [
+    "older_push_only", "newer_push_skipped", "started_before_cancel", "api_error", "missing_context",
+])
+def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, scenario):
+    script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
+    if scenario == "older_push_only":
+        routes = _superseded_routes(job_names, newer_runs=((2000, 100, "success"),))
+    elif scenario == "newer_push_skipped":
+        routes = _superseded_routes(job_names, newer_runs=((2002, 102, "skipped"),))
+    elif scenario == "started_before_cancel":
+        routes = _superseded_routes(job_names, cur_steps=[{"name": "Set up job"}])
+    else:
+        routes = {"/repos/cbarraford/greenlight/actions/runs/1001/jobs?per_page=100": (500, {"message": "boom"})}
+    with _fake_github_api(routes) as api_url:
+        env = _gate_env("" if scenario == "missing_context" else api_url, **{mac_job: "cancelled"})
+        p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    assert p.returncode != 0, p.stdout + p.stderr
+
+
+def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
+    script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
+    routes = _superseded_routes(["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"])
+    routes["/repos/cbarraford/greenlight/actions/runs/2002/jobs?per_page=100"] = (
+        200,
+        {"jobs": [{"name": "macos-swift (native-ui-core)", "conclusion": None}]},
+    )
+    with _fake_github_api(routes) as api_url:
+        p = subprocess.run(["bash", "-e", "-c", script], env=_gate_env(api_url, NATIVE_UI="cancelled"),
+                           capture_output=True, text=True)
+        assert p.returncode != 0, p.stdout + p.stderr
+        p2 = subprocess.run(["bash", "-e", "-c", script], env=_gate_env(api_url, APP="false", SWIFT="cancelled"),
+                            capture_output=True, text=True)
+        assert p2.returncode != 0, p2.stdout + p2.stderr
+
+
+def test_changes_filter_skips_stale_main_push_only_when_newer_tip_touches_same_paths(tmp_path):
+    flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
+    origin = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    base_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
+
+    def git(cwd, *args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+            cwd=cwd, env=base_env, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "clone", str(origin), str(work))
+    git(work, "commit", "--allow-empty", "-m", "base")
+    sha_a = git(work, "rev-parse", "HEAD")
+    (work / "app/Sources").mkdir(parents=True)
+    (work / "app/Sources/App.swift").write_text("v1\n")
+    git(work, "add", ".")
+    git(work, "commit", "-m", "B touches app and native")
+    sha_b = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", "origin", "main")
+
+    def run_filter(attempt="1"):
+        out = tmp_path / "out"
+        out.write_text("")
+        env = {**base_env, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": attempt,
+               "GITHUB_REF_NAME": "main", "GITHUB_SHA": sha_b, "BEFORE": sha_a}
+        subprocess.run(["bash", "-ec", flt], cwd=work, env=env, check=True)
+        return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+
+    # Newer push C touches only README.md: B must still run both Swift and native UI.
+    (work / "README.md").write_text("doc\n")
+    git(work, "add", "README.md")
+    git(work, "commit", "-m", "C docs only")
+    git(work, "push", "-q", "origin", "main")
+    git(work, "checkout", "-q", sha_b)
+    assert run_filter("1")["app"] == "true" and run_filter("1")["native"] == "true"
+
+    # Newer push D touches app/Tests/Unit.swift (app path, not native path): attempt 1 skips Swift only, attempt 2 runs both.
+    git(work, "checkout", "-q", "main")
+    (work / "app/Tests").mkdir(parents=True)
+    (work / "app/Tests/Unit.swift").write_text("t1\n")
+    git(work, "add", ".")
+    git(work, "commit", "-m", "D touches Swift tests")
+    git(work, "push", "-q", "origin", "main")
+    git(work, "checkout", "-q", sha_b)
+    r1 = run_filter("1")
+    assert r1["app"] == "false" and r1["native"] == "true"
+    r2 = run_filter("2")
+    assert r2["app"] == "true" and r2["native"] == "true"
+
+
+def _make_fake_setup_python(bin_dir, *, managed_py, log_file):
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    real_exe = os.path.realpath(sys.executable)
+    managed_py.parent.mkdir(parents=True, exist_ok=True)
+    managed_py.write_text(textwrap.dedent(f"""\
+        #!/bin/bash
+        set -euo pipefail
+        if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "venv" ]; then
+          vdir="$3"
+          mkdir -p "$vdir/bin"
+          printf 'managed-3.14\\n' > "$vdir/python-source"
+          cat > "$vdir/bin/pip" <<'PIP'
+        #!/bin/bash
+        printf 'managed-pip %s\\n' "$*" >> "{log_file}"
+        PIP
+          chmod 755 "$vdir/bin/pip"
+          exit 0
+        fi
+        exec "{real_exe}" "$@"
+    """))
+    managed_py.chmod(0o755)
+
+    py = bin_dir / "python3"
+    py.write_text(textwrap.dedent(f"""\
+        #!/bin/bash
+        set -euo pipefail
+        if [ "${{1:-}}" = "-c" ]; then
+          exec "{real_exe}" "$@"
+        fi
+        if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "venv" ]; then
+          vdir="$3"
+          mkdir -p "$vdir/bin"
+          printf 'system-py\\n' > "$vdir/python-source"
+          cat > "$vdir/bin/pip" <<'PIP'
+        #!/bin/bash
+        printf 'sys-pip %s\\n' "$*" >> "{log_file}"
+        case "$*" in
+          *uv==*)
+            cat > "$(dirname "$0")/uv" <<'UV'
+        #!/bin/bash
+        set -euo pipefail
+        printf 'uv %s\\n' "$*" >> "{log_file}"
+        if [ "${{1:-}}" = "python" ] && [ "${{2:-}}" = "find" ]; then
+          printf '%s\\n' "{managed_py}"
+        fi
+        UV
+            chmod 755 "$(dirname "$0")/uv"
+            ;;
+        esac
+        PIP
+          chmod 755 "$vdir/bin/pip"
+          exit 0
+        fi
+        exec "{real_exe}" "$@"
+    """))
+    py.chmod(0o755)
+    return py
+
+
+def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
+    script = textwrap.dedent(ACTION_SETUP_PY.split("      run: |\n", 1)[1])
+    home = tmp_path / "home"
+    home.mkdir()
+    log_file = tmp_path / "calls.log"
+    managed_py = tmp_path / "uv-python/3.14/bin/python3"
+    py = _make_fake_setup_python(tmp_path / "sys-bin", managed_py=managed_py, log_file=log_file)
+
+    def run_action(*, python_ver="", runner_env="self-hosted"):
+        gh_path = tmp_path / f"gh_path_{python_ver or 'sys'}_{runner_env or 'hosted'}"
+        gh_path.write_text("")
+        env = {
+            "PATH": f"{py.parent}:{os.environ['PATH']}",
+            "HOME": str(home),
+            "RUNNER_ENVIRONMENT": runner_env,
+            "RUNNER_TEMP": str(tmp_path / "temp"),
+            "GITHUB_PATH": str(gh_path),
+            "MINIMAL": "false",
+            "WITH_WORKTRUNK": "false",
+            "PYTHON": python_ver,
+        }
+        subprocess.run(["bash", "-ec", script], cwd=ROOT, env=env, check=True)
+        return Path(gh_path.read_text().strip())
+
+    # 1. Empty PYTHON uses runner python3; PYTHON=3.14 bootstraps uv, isolates cache key, and cleans up .uv venv.
+    venv_sys = run_action(python_ver="")
+    assert (venv_sys.parent / "python-source").read_text().strip() == "system-py"
+    sys_calls = log_file.read_text().splitlines()
+    assert len(sys_calls) == 1 and sys_calls[0].startswith("sys-pip ")
+
+    venv_314 = run_action(python_ver="3.14")
+    assert venv_314 != venv_sys
+    assert (venv_314.parent / "python-source").read_text().strip() == "managed-3.14"
+    assert not (venv_314.parent.parent / f"{venv_314.parent.name}.uv").exists()
+    calls_after_314 = log_file.read_text().splitlines()
+    assert any(line.startswith("uv python install -q --no-bin 3.14") for line in calls_after_314)
+    assert any(line.startswith("uv python find --managed-python --no-project 3.14") for line in calls_after_314)
+    assert any(line.startswith("managed-pip ") for line in calls_after_314)
+
+    # 2. Repeat calls for each version hit cache with zero new pip/uv calls.
+    assert run_action(python_ver="") == venv_sys
+    assert run_action(python_ver="3.14") == venv_314
+    assert log_file.read_text().splitlines() == calls_after_314
+
+    # 3. Non-self-hosted runners install into RUNNER_TEMP/venv and clean up .uv.
+    venv_hosted = run_action(python_ver="3.14", runner_env="github-hosted")
+    assert venv_hosted == tmp_path / "temp/venv/bin"
+    assert (venv_hosted.parent / "python-source").read_text().strip() == "managed-3.14"
+    assert not (tmp_path / "temp/venv.uv").exists()

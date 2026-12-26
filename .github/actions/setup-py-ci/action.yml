@@ -35,10 +35,12 @@ runs:
           rm -rf "$venv_dir"
           if [ -n "$PYTHON" ]; then
             # Not setup-python: its build needs LD_LIBRARY_PATH, which tests that run scripts in a clean environment drop.
+            rm -rf "$venv_dir.uv"
             python3 -m venv "$venv_dir.uv"
             "$venv_dir.uv/bin/pip" install -q "$uv_pin"
             "$venv_dir.uv/bin/uv" python install -q --no-bin "$PYTHON"
             py=$("$venv_dir.uv/bin/uv" python find --managed-python --no-project "$PYTHON")
+            rm -rf "$venv_dir.uv"
           fi
           "$py" -m venv "$venv_dir"
           if [ "$MINIMAL" = "true" ]; then
