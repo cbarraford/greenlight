@@ -49,9 +49,15 @@ func modelSupportsEffort(_ model: String) -> Bool {
 }
 func localHarnessBin(_ name: String, home: String = NSHomeDirectory(), exists: (String) -> Bool = isExecutableBinary) -> String {
     if let override = ud.string(forKey: "\(name)Bin"), !override.isEmpty { return override }
-    // ponytail: toolPath doesn't expand nvm's `*` folder; do it there if an nvm-only agent has to run these calls
     return toolPath(name, home: home, dirs: ["~/.local/bin", "~/.\(name)/bin"] + SetupFacts.dirs + SetupFacts.nodeDirs, exists: exists)
         ?? "\(home)/.local/bin/\(name)"
+}
+/// PATH for a local helper CLI: its own folder first so an nvm-installed CLI finds its paired `node` ahead of any other.
+func helperCallPath(bin: String, home: String = NSHomeDirectory(), inherited: String? = ProcessInfo.processInfo.environment["PATH"]) -> String {
+    let tail = inherited.flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin:/bin"
+    let base = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(tail)"
+    let dir = (bin as NSString).deletingLastPathComponent
+    return dir.hasPrefix("/") && !dir.contains(":") ? "\(dir):\(base)" : base
 }
 // The tool-free controls harness.TEXT_CONTROLS gives each writer: the desktop helpers send untrusted text (terminal output)
 // too. tests/test_harness.py checks these lists against the Python ones (both generated from contracts/harnesses.json).
