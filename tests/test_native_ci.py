@@ -14,8 +14,8 @@ GATE = dedent(WORKFLOW.split("      - name: Verify all required checks passed", 
 def test_native_ci(tmp_path):
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path),
            "GITHUB_OUTPUT": str(tmp_path / "outputs"), "GITHUB_EVENT_NAME": "pull_request",
-           "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "JS": "success", "PY": "success"}
-    perf = {"scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "app/dashboard.html",
+           "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "PY": "success"}
+    perf = {"scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "scripts/web_terminal.py", "app/dashboard.html",
             "app/terminal.html", "tests/perf_baseline.json", "tests/bench_panes.py"}  # what runs the benchmark gate
 
     def git(*args):
@@ -25,12 +25,13 @@ def test_native_ci(tmp_path):
     git("init", "-q")
     git("commit", "-qm", "base", "--allow-empty")
     # Delete one HTML file while another still matches the wildcard.
-    for name, app, native in [
-        ("README.md", False, False), ("scripts/audit.py", True, False), ("app/Tests/Unit.swift", True, False),
-        ("scripts/dash.py", True, True), ("app/Sources/App.swift", True, True), ("tests/test_uitest_l1.py", True, True),
-        ("tests/perf_baseline.json", False, False), ("tests/bench_panes.py", False, False),
-        ("tests/answer_probe.js", True, True), ("tests/ssh_loopback.py", True, False), ("scripts/tryout.py", True, True), ("scripts/run_py_tests.py", True, True),
-        ("app/dashboard.html", True, True), ("app/terminal.html", True, True), ("app/dashboard.html", True, True),
+    for name, app in [
+        ("README.md", False), ("scripts/audit.py", False), ("app/Tests/Unit.swift", True),
+        ("scripts/dash.py", False), ("app/Sources/App.swift", True), ("tests/test_uitest_l1.py", True),
+        ("tests/perf_baseline.json", False), ("tests/bench_panes.py", False), ("tests/test_dash.py", False),
+        ("tests/answer_probe.js", True), ("tests/ssh_loopback.py", True), ("scripts/tryout.py", False), ("scripts/run_py_tests.py", True),
+        ("tests/test_queue.cjs", True), ("scripts/web_terminal.py", True), (".github/actions/setup-playwright/action.yml", True),
+        ("app/dashboard.html", True), ("app/terminal.html", True), ("app/dashboard.html", True),
     ]:
         path = tmp_path / name
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -46,18 +47,22 @@ def test_native_ci(tmp_path):
         *rest, perf_line = out.read_text().splitlines(keepends=True)
         assert perf_line == f"perf={name in perf}\n".lower(), name
         out.write_text("".join(rest))
-        assert out.read_text() == f"app={app}\nnative={native}\n".lower(), name
-        env.update(APP=str(app).lower(), NATIVE=str(native).lower(), SWIFT="success" if app else "skipped",
-                   PERF=str(name in perf).lower(), NATIVE_UI="success" if native else "skipped")
+        assert out.read_text() == f"app={app}\npage={app}\n".lower(), name
+        # On main every job runs, whatever the commit touched.
+        out.write_text("")
+        subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push"}, cwd=tmp_path, check=True)
+        assert out.read_text() == "app=true\npage=true\nperf=true\n", name
+        ran = "success" if app else "skipped"
+        env.update(APP=str(app).lower(), PAGE=str(app).lower(), PERF=str(name in perf).lower(), SWIFT=ran, NATIVE_UI=ran, JS=ran)
         for result in ("success", "failure", "cancelled", "skipped", ""):
             env["PERF_GATE"] = result
             passed = subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode == 0
             assert passed == (result == ("success" if name in perf else "skipped")), (name, "perf-gate", result)
         env["PERF_GATE"] = "success" if name in perf else "skipped"
-        for result in ("success", "failure", "skipped", "cancelled"):
-            env["NATIVE_UI"] = result
-            passed = subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode == 0
-            assert passed == (result == ("success" if native else "skipped")), (name, result)
+        for job in ("JS", "SWIFT", "NATIVE_UI"):
+            for result in ("success", "failure", "skipped", "cancelled"):
+                passed = subprocess.run(["bash", "-ec", GATE], env={**env, job: result}, cwd=tmp_path).returncode == 0
+                assert passed == (result == ran), (name, job, result)
 
     # Only a pending first push to main superseded by a newer push may be cancelled.
     routes = _superseded_routes(["macos-swift (native-ui-core)"], newer_runs=((2002, 102, None),))

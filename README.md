@@ -595,7 +595,7 @@ ssh <host> cat <repo>/scripts/dev.py | python3 - install <host> <repo>
 
 ## Tests
 
-GitHub Actions runs hosted Swift checks for changes under `app/` or `scripts/`. The native Mac runs UI tests for app runtime files, app-facing scripts, the native suites and the test workflow. When adding a new script the app calls, include it in the [native path filter](.github/workflows/tests.yml). Nightly runs the full UI suite.
+On `main`, GitHub Actions runs every job; a newer push replaces Mac jobs that haven't started. A pull request always runs the Python tests. It runs the Mac jobs and the browser page tests only when it changes `app/`, those tests or what runs them (`app_paths` in [`tests.yml`](.github/workflows/tests.yml)). So a script change that breaks the app shows up on `main`, right after the merge: run `make test-js` and the UI suites yourself when you change a script the app calls.
 
 Run `make perf` for synthetic timings, operation counts and memory checks. See the [performance scorecard](docs/performance.md) for fixtures, results and measurement limits. `make perf-gate` fails when a change makes the key ones do more work, and `make fuzz-smoke` runs concurrent writers against the shared state files. CI runs both on pull requests and holds the Swift tests to a coverage floor (`make coverage-swift`).
 

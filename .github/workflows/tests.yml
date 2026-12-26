@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       app: ${{ steps.filter.outputs.app }}
-      native: ${{ steps.filter.outputs.native }}
+      page: ${{ steps.filter.outputs.page }}
       perf: ${{ steps.filter.outputs.perf }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -34,36 +34,33 @@ jobs:
           fetch-depth: 0
       - id: filter
         env:
-          BEFORE: ${{ github.event.before }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            range="HEAD^1..HEAD"
-          elif [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            range="$BEFORE..$GITHUB_SHA"
-          else
-            range="HEAD~1..HEAD"
-          fi
           # A failed diff runs the checks too. Include both paths of a rename.
           changed() {
-            if git diff --quiet --no-renames "$range" -- "$@"; then echo false; else echo true; fi
+            if git diff --quiet --no-renames HEAD^1..HEAD -- "$@"; then echo false; else echo true; fi
           }
           set -f  # Pass wildcards to Git so they match deleted files too.
-          shared=(.github/workflows/tests.yml tests/answer_probe.js tests/test_uitest{,_l1,_palette,_relaunch}.py)
-          app_paths=(app/ scripts/ tests/ssh_loopback.py "${shared[@]}")
-          # Reserve the Mac for app runtime, UI fixtures and app-facing scripts.
-          # Hosted Swift checks still cover all scripts. Nightly runs the full UI suite.
-          native_paths=("${shared[@]}" app/{Sources,web,vendor}/ app/*.html app/{diff.js,kokoro.py}
-            scripts/_gl/ scripts/{ade*,attach,auto,autonomy,chat*,cleanup,dash*,decide,decisions,diag,dwim,fullsend,greenlight}.py
-            scripts/{harness*,pane,pane_log,peers,run_py_tests,term_bridge,tmux_server,tryout,uitest,usage,ws_state}.py)
-          app=$(changed "${app_paths[@]}")
-          native=$(changed "${native_paths[@]}")
+          # The Mac jobs and the page tests run on a PR only when it changes the app, those tests or what runs them.
+          # A script the app calls can still break it: main runs every job and shows that right after the merge.
+          app_paths=(.github/workflows/tests.yml .github/actions/setup-playwright/ app/ tests/*.cjs tests/*.js
+            tests/ssh_loopback.py tests/test_uitest*.py
+            scripts/{uitest,run_py_tests,run_js_tests,js_coverage,swift_coverage,web_terminal}.py)
+          # A board refresh runs code from about 40 modules, so any script counts as a hot path.
+          perf_paths=(.github/workflows/tests.yml scripts/ app/*.html app/vendor/
+            tests/{bench_dashboard.py,bench_panes.py,perf_memory.cjs,js_harness.cjs,perf_baseline.json})
+          app=true page=true perf=true
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            app=$(changed "${app_paths[@]}")
+            page=$app
+            perf=$(changed "${perf_paths[@]}")
+          fi
           # Prevent a delayed older main push from entering a Mac concurrency group after a newer non-cancelled push
-          # workflow run already exists for a descendant commit that touches the same paths (so [skip ci] never drops checks).
+          # workflow run already exists for a descendant commit: that run tests everything (so [skip ci] never drops checks).
           head_sha="${GITHUB_SHA:-$(git rev-parse HEAD)}"
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] && [ -n "${GITHUB_REF_NAME:-}" ] \
              && [ -n "${GITHUB_API_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_NUMBER:-}" ] && [ -n "${GH_TOKEN:-}" ] \
-             && { [ "$app" = "true" ] || [ "$native" = "true" ]; } && git remote get-url origin >/dev/null 2>&1; then
+             && git remote get-url origin >/dev/null 2>&1; then
             if git fetch --no-tags --quiet origin "refs/heads/$GITHUB_REF_NAME" 2>/dev/null; then
               newer_shas=$(python3 - <<'PY' || true
           import json, os, urllib.parse, urllib.request
@@ -83,33 +80,18 @@ jobs:
                   print(r["head_sha"])
           PY
               )
-              diff_changed() {
-                local rc=0
-                git diff --quiet --no-renames "$@" || rc=$?
-                [ "$rc" -eq 1 ]
-              }
               for nsha in $newer_shas; do
                 if [ "$nsha" != "$head_sha" ] && git cat-file -e "$nsha^{commit}" 2>/dev/null \
-                   && git merge-base --is-ancestor "$head_sha" "$nsha" 2>/dev/null \
-                   && git cat-file -e "$nsha^1^{commit}" 2>/dev/null; then
-                  if [ "$app" = "true" ] && diff_changed "$nsha^1..$nsha" -- "${app_paths[@]}"; then
-                    echo "::notice::Newer $GITHUB_REF_NAME push run ($nsha) already touches app paths; skipping Swift job"
-                    app=false
-                  fi
-                  if [ "$native" = "true" ] && diff_changed "$nsha^1..$nsha" -- "${native_paths[@]}"; then
-                    echo "::notice::Newer $GITHUB_REF_NAME push run ($nsha) already touches native UI paths; skipping native UI job"
-                    native=false
-                  fi
-                  [ "$app" = "false" ] && [ "$native" = "false" ] && break
+                   && git merge-base --is-ancestor "$head_sha" "$nsha" 2>/dev/null; then
+                  echo "::notice::Newer $GITHUB_REF_NAME push run ($nsha) tests this commit too; skipping its Mac jobs"
+                  app=false
+                  break
                 fi
               done
             fi
           fi
           echo "app=$app" >> "$GITHUB_OUTPUT"
-          echo "native=$native" >> "$GITHUB_OUTPUT"
-          # A board refresh runs code from about 40 modules, so any script counts as a hot path.
-          perf=$(changed .github/workflows/tests.yml scripts/ app/*.html app/vendor/ \
-            tests/{bench_dashboard.py,bench_panes.py,perf_memory.cjs,js_harness.cjs,perf_baseline.json})
+          echo "page=$page" >> "$GITHUB_OUTPUT"
           echo "perf=$perf" >> "$GITHUB_OUTPUT"
 
   python-and-lint:
@@ -168,6 +150,8 @@ jobs:
         run: diff-cover "$RUNNER_TEMP/coverage.xml" --compare-branch="origin/$GITHUB_BASE_REF" --fail-under=80
 
   js-playwright:
+    needs: changes
+    if: needs.changes.outputs.page == 'true'
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
@@ -274,7 +258,7 @@ jobs:
     name: macos-swift (native-ui-${{ matrix.name }})
     needs: [changes]
     if: >-
-      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.native == 'true'
+      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.app == 'true'
     runs-on: xcode-27
     timeout-minutes: 20
     strategy:
@@ -344,7 +328,7 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           APP: ${{ needs.changes.outputs.app }}
-          NATIVE: ${{ needs.changes.outputs.native }}
+          PAGE: ${{ needs.changes.outputs.page }}
           PY: ${{ needs.python-and-lint.result }}
           JS: ${{ needs.js-playwright.result }}
           PERF: ${{ needs.changes.outputs.perf }}
@@ -353,7 +337,7 @@ jobs:
           NATIVE_UI: ${{ needs.macos-native-ui.result }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "changes:         $CHANGES (app=$APP native=$NATIVE perf=$PERF)"
+          echo "changes:         $CHANGES (app=$APP page=$PAGE perf=$PERF)"
           echo "python-and-lint: $PY"
           echo "js-playwright:   $JS"
           echo "perf-gate:       $PERF_GATE"
@@ -361,7 +345,7 @@ jobs:
           echo "macos-native-ui: $NATIVE_UI"
           [ "$CHANGES" = "success" ] || exit 1
           [ "$PY" = "success" ] || exit 1
-          [ "$JS" = "success" ] || exit 1
+          case "$PAGE:$JS" in true:success | false:skipped) ;; *) exit 1 ;; esac
           case "$PERF:$PERF_GATE" in true:success | false:skipped) ;; *) exit 1 ;; esac
           check_mac() {
             local flag="$1" result="$2" label="$3" job_prefix="$4"
@@ -428,4 +412,4 @@ jobs:
             fi
           }
           check_mac "$APP" "$SWIFT" "Swift" "macos-swift (swift)"
-          check_mac "$NATIVE" "$NATIVE_UI" "native UI" "macos-swift (native-ui-"
+          check_mac "$APP" "$NATIVE_UI" "native UI" "macos-swift (native-ui-"

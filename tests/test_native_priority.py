@@ -8,7 +8,7 @@ NATIVE = WORKFLOW.split("\n  macos-native-ui:", 1)[1]
 
 def test_native_ui_runs_on_hosted_xcode27():
     job = NATIVE.split("\n  ci-gate:", 1)[0]
-    assert "needs.changes.outputs.native == 'true'" in job
+    assert "needs.changes.outputs.app == 'true'" in job
     assert "runs-on: xcode-27" in job
     assert "*mac-xcode" in job
     assert "tests/test_uitest.py" in job

@@ -1,5 +1,6 @@
 """CI runs what the Makefile runs: a check in `make lint`, `typecheck-py` or `test-ui` can't be missing from tests.yml."""
 from contextlib import contextmanager
+import fnmatch
 import http.server
 import json
 import os
@@ -64,11 +65,12 @@ def test_native_shards_run_every_make_test_ui_suite():
     sharded = [s for row in re.findall(r"^ +suites: (.+)$", job("macos-native-ui"), re.M) for s in row.split()]
     assert sorted(sharded) == sorted(suites)  # each in one shard, once
     # A change to a suite alone must start the job.
-    shared = re.search(r"^ +(shared=\(.+\))$", job("changes"), re.M)
-    assert shared
-    out = subprocess.run(["bash", "-c", f'{shared.group(1)}; printf "%s\\n" "${{shared[@]}}"'],
-                         capture_output=True, text=True, check=True).stdout
-    assert set(suites) <= set(out.split())
+    paths = re.search(r"^ +(app_paths=\(.+?\))$", job("changes"), re.M | re.S)
+    assert paths
+    out = subprocess.run(["bash", "-c", f'set -f; {paths.group(1)}; printf "%s\\n" "${{app_paths[@]}}"'],
+                         capture_output=True, text=True, check=True).stdout.split()
+    assert all(any(fnmatch.fnmatch(s, p) for p in out) for s in suites)
+    assert all((ROOT / p).exists() for p in out if "*" not in p)  # a renamed file can't drop out of the filter
 
 
 def test_green_native_shards_stand_in_for_make_test_ui():
@@ -162,7 +164,7 @@ def _gate_env(api_url="", **overrides):
         "GITHUB_REF_NAME": "main",
         "GITHUB_API_URL": api_url,
         "GH_TOKEN": "test-token" if api_url else "",
-        **dict.fromkeys(("APP", "NATIVE", "PERF"), "true"),
+        **dict.fromkeys(("APP", "PAGE", "PERF"), "true"),
         **dict.fromkeys(("CHANGES", "PY", "JS", "PERF_GATE", "SWIFT", "NATIVE_UI"), "success"),
     }
     env.update(overrides)
@@ -257,7 +259,7 @@ def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
         assert p2.returncode != 0, p2.stdout + p2.stderr
 
 
-def test_changes_filter_skips_stale_main_push_only_when_newer_run_touches_same_paths(tmp_path):
+def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp_path):
     flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
     origin, work = tmp_path / "origin.git", tmp_path / "work"
     base_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
@@ -284,8 +286,7 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_touches_same_p
 
     sha_b = commit_and_push("app/Sources/App.swift", "v1\n", "B touches app and native")
     sha_c_docs = commit_and_push("README.md", "doc\n", "C docs only")
-    sha_d_swift = commit_and_push("app/Tests/Unit.swift", "t1\n", "D touches Swift tests")
-    sha_e_native = commit_and_push("app/Sources/App.swift", "v2\n", "E touches native app")
+    sha_e = commit_and_push("app/Sources/App.swift", "v2\n", "E touches native app")
     git(work, "checkout", "-q", sha_b)
 
     def run_filter(workflow_runs, *, attempt="1"):
@@ -300,30 +301,21 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_touches_same_p
         with _fake_github_api(routes) as api_url:
             env = {**base_env, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": attempt,
                    "GITHUB_REF_NAME": "main", "GITHUB_REPOSITORY": "cbarraford/greenlight", "GITHUB_RUN_NUMBER": "101",
-                   "GITHUB_API_URL": api_url, "GH_TOKEN": "test-token", "GITHUB_SHA": sha_b, "BEFORE": sha_a}
+                   "GITHUB_API_URL": api_url, "GH_TOKEN": "test-token", "GITHUB_SHA": sha_b}
             subprocess.run(["bash", "-ec", flt], cwd=work, env=env, check=True)
         return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
 
-    # [skip ci] (no newer run) or cancelled newer run: B must still run both Swift and native UI.
-    assert run_filter([])["app"] == "true" and run_filter([])["native"] == "true"
-    cancelled_e = [{"run_number": 104, "conclusion": "cancelled", "head_sha": sha_e_native}]
-    assert run_filter(cancelled_e)["app"] == "true" and run_filter(cancelled_e)["native"] == "true"
+    every = {"app": "true", "page": "true", "perf": "true"}
+    # No newer run ([skip ci]), a cancelled one, or one that doesn't contain B: B runs everything.
+    assert run_filter([]) == every
+    assert run_filter([{"run_number": 104, "conclusion": "cancelled", "head_sha": sha_e}]) == every
+    assert run_filter([{"run_number": 102, "conclusion": None, "head_sha": sha_a}]) == every
 
-    # Active newer docs-only run (even with skipped/cancelled Swift commit E on main): B still runs both.
-    docs_only = [{"run_number": 102, "conclusion": None, "head_sha": sha_c_docs}]
-    assert run_filter(docs_only)["app"] == "true" and run_filter(docs_only)["native"] == "true"
-
-    # Active newer run touching app/Tests/Unit.swift: attempt 1 skips Swift only; attempt 2 runs both.
-    swift_run = [{"run_number": 103, "conclusion": None, "head_sha": sha_d_swift}]
-    r1 = run_filter(swift_run, attempt="1")
-    assert r1["app"] == "false" and r1["native"] == "true"
-    r2 = run_filter(swift_run, attempt="2")
-    assert r2["app"] == "true" and r2["native"] == "true"
-
-    # Active newer run touching app/Sources/App.swift: attempt 1 skips both Swift and native UI.
-    native_run = [{"run_number": 104, "conclusion": "success", "head_sha": sha_e_native}]
-    r3 = run_filter(native_run, attempt="1")
-    assert r3["app"] == "false" and r3["native"] == "false"
+    # Any other newer run tests B's code on the Mac too, even for a docs commit. A rerun of B still runs everything.
+    for sha, conclusion in ((sha_c_docs, None), (sha_e, "success")):
+        newer = [{"run_number": 103, "conclusion": conclusion, "head_sha": sha}]
+        assert run_filter(newer) == {**every, "app": "false"}
+        assert run_filter(newer, attempt="2") == every
 
 
 def _make_fake_setup_python(bin_dir, *, managed_py, log_file, with_flock=True):
