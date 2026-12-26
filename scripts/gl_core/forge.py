@@ -23,35 +23,59 @@ from .lifecycle import opt_val
 
 MR_CACHE = "mr_cache.json"
 GITHUB_CACHE_TTL = 120
+MERGED_CACHE_TTL = 86400  # a merged PR can't be reopened: once a day is enough
+RENEW_TTL = 6 * 3600  # an open PR gh_renew() keeps current is still read in full this often
 LIVE_PIPELINE: frozenset[str] = frozenset({"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"})
 LIVE_MERGE_STATUS: frozenset[str] = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing", "in_merge_queue"})
 
-GH_THREADS = """pageInfo { hasNextPage endCursor } nodes { isResolved
-        first: comments(first: 1) { nodes { author { login } body path line } } last: comments(last: 1) { nodes { author { login } } } }"""
+GH_THREADS = """pageInfo { hasNextPage endCursor } nodes { id isResolved
+        first: comments(first: 1) { nodes { author { login } body path line } } last: comments(last: 1) { totalCount nodes { author { login } } } }"""
 GH_THREADS_QUERY = """query($owner: String!, $name: String!, $n: Int!, $after: String!) { repository(owner: $owner, name: $name) {
   pullRequest(number: $n) { reviewThreads(first: 100, after: $after) { """ + GH_THREADS + """ } } } }"""
+# What moves on an open PR without its updatedAt moving: checks, mergeability, the base branch, review state. gh_pr() reads it with
+# the rest of one PR; gh_live() reads only this, for many PRs at once.
+GH_REPO_FIELDS = "defaultBranchRef { name } viewerDefaultMergeMethod mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed"
+GH_LIVE_FIELDS = """state isDraft url updatedAt headRefOid baseRefName mergeable mergeStateStatus isInMergeQueue reviewDecision
+      baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount } }
+      reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
+      latestOpinionatedReviews(first: 30) { nodes { state author { login } } }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename
+        ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
+        ... on StatusContext { context state targetUrl } } } } } } }"""
+GH_LIVE_BATCH = 20  # five lists each: 20 PRs are one point
 # GitHub charges a point per 100 lists a query could open, rounded up. Each thread opens two, so 40 threads keep this at one
 # point (100 made it two), and gh_pr() pages on when a PR has more.
-GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
-  viewer { login }
-  repository(owner: $owner, name: $name) {
-    defaultBranchRef { name } viewerDefaultMergeMethod mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
-    pullRequest(number: $n) {
-      number url title body state isDraft createdAt updatedAt mergedAt closedAt author { login avatarUrl }
-      headRefName headRefOid isCrossRepository baseRefName baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus isInMergeQueue reviewDecision
+GH_OPEN_PRS = 60  # ... and with this many open PRs listed beside it, still one
+GH_LIST_SCALARS = ("number", "headRefName", "baseRefName", "updatedAt", "headRefOid", "isDraft", "reviewDecision", "isCrossRepository")  # valid in both GraphQL and `gh pr list --json`
+GH_OPEN_PRS_FIELDS = (
+    f"openPrs: pullRequests(states: OPEN, first: {GH_OPEN_PRS}, orderBy: {{field: CREATED_AT, direction: DESC}}) "
+    f"{{ pageInfo {{ hasNextPage }} nodes {{ {' '.join(GH_LIST_SCALARS)} author {{ login }} "
+    "closingIssuesReferences(first: 100) { nodes { number } } } }"
+)
+GH_PR_FIELDS = """number title body createdAt mergedAt closedAt author { login avatarUrl } headRefName isCrossRepository
       labels(first: 30) { nodes { name } }
       milestone { title }
       assignees(first: 20) { nodes { login avatarUrl } }
-      reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
-      latestOpinionatedReviews(first: 30) { nodes { state author { login } } }
-      myReviews: reviews(last: 30) { nodes { author { login } commit { oid } } }
-      reviewThreads(first: 40) { """ + GH_THREADS + """ }
-      commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes { __typename
-        ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
-        ... on StatusContext { context state targetUrl } } } } } } }
-    }
-  }
-}"""
+      myReviews: reviews(last: 30) { totalCount nodes { author { login } commit { oid } } }
+      reviewThreads(first: 40) { """ + GH_THREADS + """ }"""
+
+
+def _gh_pr_query(extra_repo_fields: str = "") -> str:
+    extra = f"\n    {extra_repo_fields}" if extra_repo_fields else ""
+    return f"""query($owner: String!, $name: String!, $n: Int!) {{
+  viewer {{ login }}
+  repository(owner: $owner, name: $name) {{
+    {GH_REPO_FIELDS}{extra}
+    pullRequest(number: $n) {{
+      {GH_LIVE_FIELDS}
+      {GH_PR_FIELDS}
+    }}
+  }}
+}}"""
+
+
+GH_PR_QUERY = _gh_pr_query()
+GH_OPEN_PRS_WITH_QUERY = _gh_pr_query(GH_OPEN_PRS_FIELDS)
 GH_STATE: dict[str, str] = {"OPEN": "opened", "MERGED": "merged", "CLOSED": "closed"}
 GH_ROLLUP: dict[str, str] = {"SUCCESS": "success", "PENDING": "running", "EXPECTED": "running", "FAILURE": "failed", "ERROR": "failed"}
 
@@ -332,6 +356,9 @@ def mr_reusable(mr: Any, forge: str | None = None) -> bool:
     )
 
 
+MERGED_FP = ["merged"]  # stands in for the listing's fingerprint: a merged PR is in no open listing
+
+
 def _count(v: Any) -> int:
     return v if isinstance(v, int) else 0  # a damaged cache counts from zero
 
@@ -364,7 +391,9 @@ class MrCache:
         mrs = data.get("mrs")
         self.entries: dict[str, Any] = mrs if isinstance(mrs, dict) else {}
         self.scans = _count(data.get("scans")) + (1 if full_scan else 0)
-        self.refresh = bool(force_refresh) or self.ttl <= 0 or bool(full_scan and every_n > 0 and self.scans % every_n == 0)
+        self.force = bool(force_refresh) or self.ttl <= 0
+        self.live: set[str] = set()  # renewed by this scan: current whatever their age
+        self.refresh = self.force or bool(full_scan and every_n > 0 and self.scans % every_n == 0)
         self.seen: set[str] = set()
         self.written: dict[str, Any] = {}
         self.deleted: set[str] = set()
@@ -379,20 +408,43 @@ class MrCache:
             self.seen.add(k)
             e = self.entries.get(k)
             limit = min(self.ttl, GITHUB_CACHE_TTL) if forge == "github" else self.ttl
+            refresh = self.refresh
+            if fp == MERGED_FP:
+                limit, refresh = MERGED_CACHE_TTL, self.force
+            elif k in self.live:
+                refresh = False
             if not (isinstance(e, dict) and isinstance(e.get("mr"), dict) and isinstance(e.get("at"), int | float)):
                 e = {"at": 0}  # none yet, or a damaged one
-            if self.refresh or not fp or e.get("fp") != fp or time.time() - e["at"] > limit:
+            if refresh or not fp or e.get("fp") != fp or (k not in self.live and time.time() - e["at"] > limit):
                 self.misses += 1
                 return None
             self.hits += 1
             return json.loads(json.dumps(e["mr"]))
 
-    def put(self, forge: str, project: str, iid: Any, fp: Any, mr: dict[str, Any]) -> None:
+    def held(self, project: str, iid: Any, fp: Any) -> dict[str, Any] | None:
+        """The GitHub PR last read at this fingerprint, and in full within RENEW_TTL, for gh_renew() to bring up to date."""
+        e = self.entries.get(self.key("github", project, iid))
+        if not (isinstance(e, dict) and e.get("fp") == fp and isinstance(e.get("mr"), dict)):
+            return None
+        read = e.get("read")
+        if not isinstance(read, int | float) or isinstance(read, bool):
+            return None
+        now = time.time()
+        return e["mr"] if now - RENEW_TTL < read <= now else None
+
+    def put(self, forge: str, project: str, iid: Any, fp: Any, mr: dict[str, Any], *, live: bool = False) -> None:
         k = self.key(forge, project, iid)
         with self.lock:
             self.seen.add(k)
-            if fp and mr_reusable(mr, forge):
-                entry = {"fp": fp, "at": time.time(), "mr": json.loads(json.dumps(mr))}
+            if live:
+                self.live.add(k)
+            reusable = mr_reusable(mr, forge) or fp == MERGED_FP
+            if fp and (reusable or (forge == "github" and mr.get("state") == "opened")):
+                # at 0: its CI or merge check is still moving, so only a renewal (gh_renew) makes it usable again
+                now = int(time.time())
+                prev = self.entries.get(k)
+                read = (prev.get("read") if isinstance(prev, dict) else None) if live else now  # a renewal isn't a full read
+                entry = {"fp": fp, "at": now if reusable else 0, "read": read, "mr": json.loads(json.dumps(mr))}
                 self.entries[k] = entry
                 self.written[k] = entry
                 self.deleted.discard(k)
@@ -441,10 +493,13 @@ class MrCache:
 
 def cached_mr_details(project: str, iid: Any, forge: str, listed: Any, cache: Any, *, mr_details_fn: Any) -> dict[str, Any]:
     fp = mr_fingerprint(listed) if cache is not None else None
+    if cache is not None and listed is None and forge == "github":
+        fp = MERGED_FP
+    full = listed.pop("_full", None) if isinstance(listed, dict) else None  # strip one-workspace pre-fetched PR from listing row
     if fp and (hit := cache.get(forge, project, iid, fp)) is not None:
         return hit
-    mr = mr_details_fn(project, iid, forge)
-    if cache is not None and fp:
+    mr = full or mr_details_fn(project, iid, forge)
+    if cache is not None and fp and (fp != MERGED_FP or mr.get("state") == "merged"):
         cache.put(forge, project, iid, fp, mr)
     return mr
 
@@ -454,7 +509,7 @@ def gh_api(*args: Any, gl: Any) -> Any:
 
 
 def gh_open_prs(project: str, *, gl: Any) -> Any:
-    fields = "number,headRefName,baseRefName,updatedAt,headRefOid,isDraft,reviewDecision,isCrossRepository,author"
+    fields = ",".join((*GH_LIST_SCALARS, "author"))
     args = ("pr", "list", "-R", gl.forge_repo(project), "--state", "open", "--limit", "500", "--json")
     try:
         return gl.gh(*args, f"{fields},closingIssuesReferences")
@@ -462,6 +517,20 @@ def gh_open_prs(project: str, *, gl: Any) -> Any:
         if "Unknown JSON field" not in str(e):
             raise
         return gl.gh(*args, fields)  # gh before 2.72 (Ubuntu 24.04's own is 2.45): PRs match by branch, not by the issue they close
+
+
+def gh_open_prs_with(project: str, number: Any, *, gl: Any) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+    """(gh_open_prs(), gh_pr(number)) from one question: a one-workspace scan needs both. None for what it couldn't answer (over
+    GH_OPEN_PRS open PRs, no such PR, an error), for the caller to ask by itself."""
+    try:
+        d = _gh_pr_ask(project, number, GH_OPEN_PRS_WITH_QUERY, gl=gl)
+        listing = d["repository"]["openPrs"]
+        prs = None if listing["pageInfo"]["hasNextPage"] else [  # as `gh pr list` says it, so both make the same fingerprint
+            p | {"reviewDecision": p["reviewDecision"] or "", "closingIssuesReferences": p["closingIssuesReferences"]["nodes"]}
+            for p in listing["nodes"]]
+        return prs, gh_pr(project, number, gl=gl, d=d) if d["repository"]["pullRequest"] else None
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        return None, None
 
 
 def mr_state(forge: Any, project: str, iid: Any, *, gl: Any) -> dict[str, Any] | None:
@@ -595,39 +664,18 @@ def gh_merge_methods(repo: dict[str, Any]) -> list[str]:
     return sorted(allowed, key=lambda m: m != default)
 
 
-def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
-    """Fetch a GitHub PR via GraphQL and normalize it into the GitLab MR shape."""
-    owner, name = project.split("/", 1)
-
-    def ask(query: str, *extra: str) -> Any:
-        cmd = ["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
-               "-F", f"n={number}", *extra, "-f", f"query={query}"]
-        return json.loads(gl.run(cmd, timeout=45, tries=3))["data"]
-
-    d = ask(GH_PR_QUERY)
-    me, repo, p = d["viewer"]["login"], d["repository"], d["repository"]["pullRequest"]
-    # every page: threads come oldest first, so an unresolved one past the first 100 would read as "all resolved" and be merged over
-    all_threads, page = [*p["reviewThreads"]["nodes"]], p["reviewThreads"].get("pageInfo") or {}
-    while page.get("hasNextPage"):
-        more = ask(GH_THREADS_QUERY, "-f", f"after={page['endCursor']}")["repository"]["pullRequest"]["reviewThreads"]
-        all_threads, page = all_threads + more["nodes"], more["pageInfo"]
-    gl_me = gl._me()
-
+def _gh_user(me: str, gl_me: str) -> Any:
+    """A GitHub user in GitLab's shape, with the `gh` login read as the name greenlight knows you by."""
     def user(u: Any) -> dict[str, Any]:
         login = (u or {}).get("login")
         return {"username": gl_me if login == me else login or "ghost", "login": login or "ghost", "avatar_url": (u or {}).get("avatarUrl")}
+    return user
 
+
+def _gh_live_shape(project: str, p: dict[str, Any], repo: dict[str, Any], user: Any, *, gl: Any) -> dict[str, Any]:
+    """The part of gh_pr()'s answer that comes from GH_LIVE_FIELDS and GH_REPO_FIELDS."""
     roll = ((p["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup")
     pipeline = roll and GH_ROLLUP.get(roll["state"], "failed")
-    threads = [
-        {"notes": [
-            {"resolvable": True, "resolved": t["isResolved"], "author": user(f.get("author")), "body": f.get("body") or "",
-             "position": {"new_path": f.get("path"), "new_line": f.get("line")}},
-            {"author": user((t["last"]["nodes"] or [{}])[0].get("author"))},
-        ]}
-        for t in all_threads
-        for f in [(t["first"]["nodes"] or [{}])[0]]
-    ]
     reviews = [(r["state"], user(r["author"])["username"]) for r in p["latestOpinionatedReviews"]["nodes"]]
     requested = [r["requestedReviewer"].get("login") or r["requestedReviewer"].get("name") for r in p["reviewRequests"]["nodes"] if r.get("requestedReviewer")]
     status, conflicts = _gh_detailed_status(p, gh_conflicts(p), pipeline)
@@ -638,33 +686,163 @@ def gh_pr(project: str, number: Any, *, gl: Any) -> dict[str, Any]:
         for c in contexts
     ]
     statuses = {c.get("status") for c in contexts}
-    decision = p["reviewDecision"]
+    decision, base = p["reviewDecision"], p.get("baseRef") or {}
     return {
-        "iid": p["number"], "web_url": p["url"], "title": p["title"], "description": p.get("body"), "state": GH_STATE[p["state"]], "draft": p["isDraft"],
-        "author": user(p["author"]), "has_conflicts": conflicts,
-        "assignees": [user(a) for a in p["assignees"]["nodes"]],
+        "has_conflicts": conflicts, "detailed_merge_status": status,
         "reviewers": [{"username": n} for n in dict.fromkeys(requested + [u for _, u in reviews])],
-        "milestone": p["milestone"], "labels": [lb["name"] for lb in p["labels"]["nodes"]],
         "head_pipeline": pipeline and {"status": pipeline, "web_url": p["url"] + "/checks"},
-        "detailed_merge_status": status, "blocking_discussions_resolved": all(t["isResolved"] for t in all_threads),
-        "source_branch": p["headRefName"], "target_branch": p["baseRefName"], "sha": p["headRefOid"], "updated_at": p["updatedAt"],
-        "created_at": p.get("createdAt"), "merged_at": p.get("mergedAt"), "closed_at": p.get("closedAt"), "fork": bool(p.get("isCrossRepository")),
-        "target_oid": ((p.get("baseRef") or {}).get("target") or {}).get("oid"),
-        "_discussions": threads, "_approved_by": [u for s, u in reviews if s == "APPROVED"],
+        "target_oid": (base.get("target") or {}).get("oid"), "_approved_by": [u for s, u in reviews if s == "APPROVED"],
         "_approvals_required": max(
-            (((p.get("baseRef") or {}).get("branchProtectionRule") or {}).get("requiredApprovingReviewCount") or 0),
+            ((base.get("branchProtectionRule") or {}).get("requiredApprovingReviewCount") or 0),
             (gl.gh_required_approvals(project, p["baseRefName"]) or 0) if p["state"] == "OPEN" else 0,
             int(decision == "REVIEW_REQUIRED"),
         ),
         "_approvals_left": int(decision == "REVIEW_REQUIRED"),
+        "_default_branch": (repo["defaultBranchRef"] or {}).get("name"), "_merge_methods": gh_merge_methods(repo),
+        "_checks": checks, "_failed_jobs": [c for c in checks if c["status"] == "failed"],
+        "_ci_phase": "ci_running" if "IN_PROGRESS" in statuses else "ci_queued" if "QUEUED" in statuses else None,
+    }
+
+
+def _gh_pr_ask(project: str, number: Any, query: str, *extra: str, gl: Any) -> Any:
+    owner, name = project.split("/", 1)
+    cmd = ["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
+           "-F", f"n={number}", *extra, "-f", f"query={query}"]
+    return json.loads(gl.run(cmd, timeout=45, tries=3))["data"]
+
+
+def _nn_int(v: Any) -> int | None:
+    return v if type(v) is int and v >= 0 else None
+
+
+def _gh_seen(p: dict[str, Any], reviews: str, comments: str) -> list[Any] | None:
+    """[reviews, [[thread id, comment count], ...]]: neither moves updatedAt for sure, so gh_renew() compares both.
+    None when any count or thread id is missing or malformed, so renewal fails closed to a full read."""
+    rev, rt = p.get(reviews), p.get("reviewThreads")
+    rc = _nn_int(rev.get("totalCount")) if isinstance(rev, dict) else None
+    nodes = rt.get("nodes") if isinstance(rt, dict) else None
+    if rc is None or not isinstance(nodes, list):
+        return None
+    threads: list[list[Any]] = []
+    for t in nodes:
+        if not isinstance(t, dict):
+            return None
+        conn = t.get(comments)
+        tid, cc = t.get("id"), _nn_int(conn.get("totalCount")) if isinstance(conn, dict) else None
+        if not isinstance(tid, str) or not tid or cc is None:
+            return None
+        threads.append([tid, cc])
+    return [rc, threads]
+
+
+def gh_pr(project: str, number: Any, *, gl: Any, d: Any = None) -> dict[str, Any]:
+    """Fetch a GitHub PR via GraphQL and normalize it into the GitLab MR shape. d: GH_PR_QUERY's answer, when already asked."""
+    d = d or _gh_pr_ask(project, number, GH_PR_QUERY, gl=gl)
+    me, repo, p = d["viewer"]["login"], d["repository"], d["repository"]["pullRequest"]
+    # every page: threads come oldest first, so an unresolved one past the first 100 would read as "all resolved" and be merged over
+    all_threads, page = [*p["reviewThreads"]["nodes"]], p["reviewThreads"].get("pageInfo") or {}
+    while page.get("hasNextPage"):
+        more = _gh_pr_ask(project, number, GH_THREADS_QUERY, "-f", f"after={page['endCursor']}", gl=gl)["repository"]["pullRequest"]["reviewThreads"]
+        all_threads, page = all_threads + more["nodes"], more["pageInfo"]
+    user = _gh_user(me, gl._me())
+    threads = [
+        {"notes": [
+            {"resolvable": True, "resolved": t["isResolved"], "author": user(f.get("author")), "body": f.get("body") or "",
+             "position": {"new_path": f.get("path"), "new_line": f.get("line")}},
+            {"author": user((t["last"]["nodes"] or [{}])[0].get("author"))},
+        ]}
+        for t in all_threads
+        for f in [(t["first"]["nodes"] or [{}])[0]]
+    ]
+    return {
+        "iid": p["number"], "web_url": p["url"], "title": p["title"], "description": p.get("body"), "state": GH_STATE[p["state"]], "draft": p["isDraft"],
+        "author": user(p["author"]),
+        "assignees": [user(a) for a in p["assignees"]["nodes"]],
+        "milestone": p["milestone"], "labels": [lb["name"] for lb in p["labels"]["nodes"]],
+        "blocking_discussions_resolved": all(t["isResolved"] for t in all_threads),
+        "source_branch": p["headRefName"], "target_branch": p["baseRefName"], "sha": p["headRefOid"], "updated_at": p["updatedAt"],
+        "created_at": p.get("createdAt"), "merged_at": p.get("mergedAt"), "closed_at": p.get("closedAt"), "fork": bool(p.get("isCrossRepository")),
+        "_discussions": threads,
         "_can_approve": p["author"] is None or p["author"]["login"] != me,
         "_reviewed_sha": next(
             (r["commit"]["oid"] for r in reversed((p.get("myReviews") or {}).get("nodes") or [])
              if (r.get("author") or {}).get("login") == me and r.get("commit")),
             None,
         ),
-        "_default_branch": (repo["defaultBranchRef"] or {}).get("name"), "_merge_methods": gh_merge_methods(repo),
-        "_checks": checks, "_failed_jobs": [c for c in checks if c["status"] == "failed"],
-        "_ci_phase": "ci_running" if "IN_PROGRESS" in statuses else "ci_queued" if "QUEUED" in statuses else None,
         "_forge": "github",
-    }
+        "_seen": _gh_seen(p | {"reviewThreads": {"nodes": all_threads}}, "myReviews", "last"),
+    } | _gh_live_shape(project, p, repo, user, gl=gl)
+
+
+def gh_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]:
+    """{number: GH_LIVE_FIELDS and thread states} for many PRs, a point per GH_LIVE_BATCH. A PR it couldn't read is missing."""
+    owner, name = project.split("/", 1)
+    todo = sorted({int(n) for n in numbers})
+    out: dict[int, dict[str, Any]] = {}
+    for i in range(0, len(todo), GH_LIVE_BATCH):
+        batch = todo[i:i + GH_LIVE_BATCH]
+        threads = "reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved comments { totalCount } } }"
+        prs = "\n".join(f"pr{n}: pullRequest(number: {n}) {{ {GH_LIVE_FIELDS} reviews {{ totalCount }} {threads} }}" for n in batch)
+        query = f"query($owner: String!, $name: String!) {{ viewer {{ login }} repository(owner: $owner, name: $name) {{ {GH_REPO_FIELDS}\n{prs} }} }}"
+        with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError):  # the caller reads those PRs one by one
+            d = json.loads(gl.run(["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
+                                   "-f", f"query={query}"], timeout=45))["data"]
+            repo, me = d["repository"], d["viewer"]["login"]
+            out |= {n: p | {"_repo": repo, "_me": me} for n in batch if isinstance(p := repo.get(f"pr{n}"), dict)}
+    return out
+
+
+def gh_branch_prs(project: str, branches: Any, *, gl: Any) -> dict[str, Any]:
+    """{branch: its newest PR's number of any state, or None} for many head branches, a point per GH_LIVE_BATCH. A branch it
+    couldn't ask about is missing."""
+    owner, name = project.split("/", 1)
+    todo = sorted(set(branches))
+    out: dict[str, Any] = {}
+    for i in range(0, len(todo), GH_LIVE_BATCH):
+        batch = todo[i:i + GH_LIVE_BATCH]
+        heads = "\n".join(f"b{k}: pullRequests(headRefName: {json.dumps(b, ensure_ascii=False)}, first: 1, "
+                          "orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number } }" for k, b in enumerate(batch))
+        query = f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {heads} }} }}"
+        with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError):  # the caller asks for those one by one
+            repo = json.loads(gl.run(["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
+                                      "-f", f"query={query}"], timeout=45))["data"]["repository"]
+            if not isinstance(repo, dict):
+                continue
+            for k, b in enumerate(batch):
+                conn = repo.get(f"b{k}")
+                nodes = conn.get("nodes") if isinstance(conn, dict) else None
+                if nodes == []:
+                    out[b] = None
+                elif isinstance(nodes, list) and nodes and isinstance(nodes[0], dict):
+                    num = nodes[0].get("number")
+                    if type(num) is int and num > 0:
+                        out[b] = num
+    return out
+
+
+def _gh_renew_one(cache: MrCache, project: str, n: int, fp: Any, mr: dict[str, Any], p: dict[str, Any], *, gl: Any) -> None:
+    threads, old = p["reviewThreads"], mr.get("_discussions") or []
+    same = (p["state"], p["updatedAt"], p["headRefOid"], len(threads["nodes"])) == ("OPEN", mr.get("updated_at"), mr.get("sha"), len(old))
+    seen = _gh_seen(p, "reviews", "comments")
+    if not same or threads["pageInfo"]["hasNextPage"] or seen is None or seen != mr.get("_seen"):
+        return
+    resolved = [t["isResolved"] for t in threads["nodes"]]
+    cache.put("github", project, n, fp, mr | _gh_live_shape(project, p, p["_repo"], _gh_user(p["_me"], gl._me()), gl=gl) | {
+        "_discussions": [{"notes": [d["notes"][0] | {"resolved": done}, *d["notes"][1:]]} for d, done in zip(old, resolved, strict=True)],
+        "blocking_discussions_resolved": all(resolved)}, live=True)
+
+
+def gh_renew(cache: MrCache, listed: dict[tuple[str, Any], Any], *, gl: Any) -> None:
+    """Bring the cached open PRs whose listing hasn't changed up to date with one gh_live() question per repo. A PR it can't vouch
+    for (moved since, over 100 threads, not read) keeps the cache's normal rules, so it's read in full."""
+    if cache.force:
+        return
+    due: dict[str, dict[int, tuple[Any, dict[str, Any]]]] = {}
+    for (project, iid), row in listed.items():
+        fp = mr_fingerprint(row)
+        if fp and fp[0] == "github" and (mr := cache.held(project, iid, fp)):
+            due.setdefault(project, {})[int(iid)] = (fp, mr)
+    for project, prs in due.items():
+        for n, p in gh_live(project, prs, gl=gl).items():
+            with contextlib.suppress(RuntimeError, KeyError, TypeError, AttributeError):  # one PR's odd answer isn't the scan's
+                _gh_renew_one(cache, project, n, *prs[n], p, gl=gl)

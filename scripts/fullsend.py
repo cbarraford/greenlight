@@ -6,7 +6,7 @@ you held, a forge or repo that requires a human approval, a call Chief isn't sur
     fullsend.py on <workspace>             hand a workspace to Chief (name, card key or worktree path)
     fullsend.py off <workspace>            give it back: Chief stops driving it; its agent and work stay
     fullsend.py list [--json]              the workspaces in full send
-    fullsend.py integrate --full-send-generation G --head SHA   update a repeatedly conflicting branch under forge policy
+    fullsend.py integrate --full-send-generation G --head SHA   update a conflicting branch under forge policy
     fullsend.py config [--model M] [--effort E] [--min-confidence V]   print (or change) the full-send model and confidence threshold, as JSON
 
 $GREENLIGHT_HOME/fullsend.json: {"members": {<worktree path>: {"name", "card", "since", "prev_steward"}}}.
@@ -439,7 +439,32 @@ def _patch_ids(path, rng):
     return [patches.get(c, "empty") for c in commits]
 
 
-def _trace_branch(path, branch, sha, base, target=None):
+def _merged_parent(row):
+    """The head of the PR this one was stacked on, once that one merged and this one moved to its target, else None: its
+    commits are in the target already (squashed, maybe), so the rebase the cascade asks for leaves them out."""
+    import stacks  # noqa: PLC0415
+    mr = row.get("mr") or {}
+    edge = stacks.load()["edges"].get(stacks.key(row.get("forge"), row.get("project"), mr.get("iid"))) or {}
+    c = edge.get("cascade")
+    if not isinstance(c, dict) or not c.get("target") or c["target"] != mr.get("target_branch") or c.get("sha") not in (None, "", mr.get("sha")):
+        return None
+    parent = c.get("parent_sha")
+    return parent if isinstance(parent, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", parent) else None
+
+
+def _same_commits(path, onto, previous, tip, parent):
+    """Whether a rebase of `previous` onto `onto` kept every commit, or left out only those of its merged `parent`."""
+    import local_gates  # noqa: PLC0415
+    after = _patch_ids(path, f"{onto}..{tip}")
+    if not after:
+        return False
+    if after == _patch_ids(path, f"{onto}..{previous}"):
+        return True
+    return bool(parent and local_gates._git(path, "merge-base", "--is-ancestor", parent, previous) is not None
+                and after == _patch_ids(path, f"{parent}..{previous}"))
+
+
+def _trace_branch(path, branch, sha, base, target=None, parent=None):
     """Require ordinary commits back to a receipt, or completed rebases onto target history back to the PR tip."""
     import local_gates  # noqa: PLC0415
     git = local_gates._git
@@ -457,8 +482,7 @@ def _trace_branch(path, branch, sha, base, target=None):
                     or git(path, "merge-base", "--is-ancestor", onto, target) is None
                     or git(path, "merge-base", "--is-ancestor", onto, tip) is None):
                 return False
-            before = _patch_ids(path, f"{onto}..{previous}")
-            if not before or before != _patch_ids(path, f"{onto}..{tip}"):
+            if not _same_commits(path, onto, previous, tip, parent):
                 return False  # a rebase can finish after dropping, swapping or editing commits (a resolution that edits a commit's own lines too)
             rebased = True
         elif not action.startswith("commit: ") or (git(path, "rev-parse", f"{tip}^") or "").strip() != previous:
@@ -480,7 +504,7 @@ def _git_rebase_matches(row, sha, target_oid):
     return ((git(path, "branch", "--show-current") or "").strip() == branch
             and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{branch}") or "").strip() == remote
             and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() == target_oid
-            and _trace_branch(path, branch, sha, remote, target_oid))
+            and _trace_branch(path, branch, sha, remote, target_oid, _merged_parent(row)))
 
 
 def rebase_matches(row, sha, target_oid):
@@ -739,7 +763,7 @@ def _integration_method(row):
 
 
 def integrate(expected, head):
-    """A repeated conflict can retain both parents. This command only updates the local PR checkout."""
+    """Bring the target into a conflicting branch, keeping both parents where policy allows. Only updates the local PR checkout."""
     import subprocess  # noqa: PLC0415
     import audit  # noqa: PLC0415
     import dash  # noqa: PLC0415
@@ -750,9 +774,8 @@ def integrate(expected, head):
     row = audit.row_for(path) or {}
     mr = row.get("mr") or {}
     if (not expected or generation(row) != expected or audit.unread_row(row) or row.get("_mr_inconclusive")
-            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)
-            or conflict_history(row, ws_state.load(row["card"]))["attempts"] < 2):
-        raise ValueError("Need a current, unheld Full send assignment with a recurring conflict")
+            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)):
+        raise ValueError("Need a current, unheld Full send assignment with a conflict")
     target = mr["target_branch"]
     oid = conflict_target(row)
     method = _integration_method(row)

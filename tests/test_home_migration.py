@@ -177,7 +177,9 @@ def test_scan_reads_the_old_state(home):
     assert set(rows) == set(BRANCHES)
     assert rows["fix-auth"]["goal"] == "Merge !42" and rows["fix-auth"]["mr"]["iid"] == 42
     # the old pass still counts at its commit, whatever fields its receipt lacks: on to the next step, not verified again
-    assert (rows["fix-auth"]["next"]["step"], rows["fix-auth"]["next"]["owner"]) == ("ready", "me")
+    # and Full send, which only the later homes have, marks it ready itself
+    owner = "greenlight" if (home.path / "fullsend.json").exists() else "me"
+    assert (rows["fix-auth"]["next"]["step"], rows["fix-auth"]["next"]["owner"]) == ("ready", owner)
     assert rows["add-metrics"]["next"]["step"] == "verified"  # none, an uncertain one, or a broken one: not a pass
     saved = home.json("last.json")
     assert {r["name"] for r in saved["rows"]} == set(BRANCHES)

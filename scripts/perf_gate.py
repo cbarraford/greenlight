@@ -26,6 +26,7 @@ from typing import Any
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bins  # noqa: E402
 import diag  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,9 +49,13 @@ Counts = dict[str, int]
 
 def measure(args: tuple[str, ...]) -> Counts:
     """One benchmark's operation counts; a benchmark that prints several rows has them summed. Its temp home is always in
-    /tmp: resolving a path stats every folder above it, so a deep TMPDIR (a Mac's) would count as extra work."""
+    /tmp: resolving a path stats every folder above it, so a deep TMPDIR (a Mac's) would count as extra work. tmux's folder
+    comes first on PATH: the search for it stats each folder before that, and a developer's PATH can be long."""
+    env = {**os.environ, "TMPDIR": "/tmp"}  # noqa: S108 - the benchmark makes its own private folder there
+    if t := bins._lookup("tmux"):
+        env["PATH"] = os.pathsep.join(filter(None, (os.path.dirname(t), env.get("PATH", ""))))
     run = subprocess.run([sys.executable, str(ROOT / "tests" / args[0]), "--runs", "1", *args[1:]],
-                         capture_output=True, text=True, timeout=TIMEOUT, env={**os.environ, "TMPDIR": "/tmp"})  # noqa: S108 - the benchmark makes its own private folder there
+                         capture_output=True, text=True, timeout=TIMEOUT, env=env)
     if run.returncode:
         raise RuntimeError(f"exit {run.returncode}: {run.stderr.strip()[-1500:]}")
     total: Counts = {}

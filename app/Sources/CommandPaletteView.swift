@@ -41,7 +41,12 @@ final class PaletteModel: ObservableObject {
         didSet { if !suppressRecompute { recompute() } }
     }
     var transcriptItems: [PaletteItem] = [] {
-        didSet { if !suppressRecompute { recompute() } }
+        didSet {
+            guard !suppressRecompute else { return }
+            let chosen = selectedIndex > 0 ? selectedItem?.item.id : nil  // moved off the top: late hits must not swap what Enter opens
+            recompute()
+            if let chosen, let i = ranked.firstIndex(where: { $0.item.id == chosen }) { selectedIndex = i }
+        }
     }
 
     var onExecute: ((PaletteActionTarget) -> Void)?

@@ -449,8 +449,12 @@ def pair(url: str | None) -> int:
         print("The address must start with https://", file=sys.stderr)
         return 2
     code = new_code()
+    link = f"greenlight://pair?{urllib.parse.urlencode({'url': url, 'code': code})}"
+    if sys.stdout.isatty() and (qr := shutil.which("qrencode")):  # optional: the link and the code below work without it
+        print("Scan this with your iPhone's camera:\n", flush=True)
+        subprocess.run([qr, "-t", "ANSIUTF8"], input=link, text=True, check=False)  # through stdin: argv is visible to other users
     print(f"Open this link on your iPhone (or copy it there and tap Paste link in Greenlight):\n\n"
-          f"  greenlight://pair?{urllib.parse.urlencode({'url': url, 'code': code})}\n\n"
+          f"  {link}\n\n"
           f"Or type them in:\n  Address  {url}\n  Code     {code[:5]}-{code[5:]}\n\nIt works once, for the next {CODE_SECS // 60} minutes.")
     return 0
 
@@ -482,10 +486,15 @@ def install() -> int:
     if sys.platform == "darwin":
         f.write_bytes(plistlib.dumps({"Label": UNIT, "ProgramArguments": argv, "EnvironmentVariables": env, "KeepAlive": {"SuccessfulExit": False}, "RunAtLoad": True,
                                       "AbandonProcessGroup": True}))
+    else:
+        f.write_text(_unit_text(argv, env))
+    if not paths.own_home():
+        print(f"{f} written. {paths.FILES_ONLY}")
+        return 0
+    if sys.platform == "darwin":
         subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
         subprocess.run(["launchctl", "load", "-w", str(f)], check=True)
     else:
-        f.write_text(_unit_text(argv, env))
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         subprocess.run(["systemctl", "--user", "enable", UNIT], check=True)
         subprocess.run(["systemctl", "--user", "restart", UNIT], check=True)
@@ -495,6 +504,10 @@ def install() -> int:
 
 def uninstall() -> int:
     f = _service_file()
+    if not paths.own_home():
+        f.unlink(missing_ok=True)
+        print(f"{f} removed. {paths.FILES_ONLY}")
+        return 0
     if sys.platform == "darwin":
         subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
         f.unlink(missing_ok=True)

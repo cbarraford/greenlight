@@ -32,6 +32,7 @@ HINT_MAX_AGE = 86400  # a day-old listing still says where a workspace lives; ol
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 LIST_TIMEOUT = 30
 RUN_TIMEOUT = 600
+LATE_TICK = 90 * 60  # s without a tick on a host with an automation on, before you're told
 REMOTE_SCRIPTS = '"$HOME/.claude/skills/greenlight/scripts"'  # the skill checkout on every host (AGENTS.md); $HOME: the peer's
 # ssh's non-login shell finds /usr/bin/python3 on a Mac peer (3.9: can't parse the scripts) and no Homebrew tools. tryout.py's
 # dirs, through `env` so a fish login shell runs the line too (it rejects `PATH=…;`)
@@ -213,9 +214,48 @@ def fetch(peer):
             entry["malformed"] = True
         if not parsed and not isinstance(raw_inc, bool):
             entry["malformed"] = True
+        if "tick_age" in data:  # a peer on an older version doesn't say
+            entry["tick_age"] = _epoch(data["tick_age"])
         return entry
     except (ValueError, TypeError):
         return {"at": at, "err": "old"}
+
+
+def _late(got):
+    return (got.get("tick_age") or 0) >= LATE_TICK
+
+
+def _told_by_another(peer, got, known):
+    """Whether another host that ticks and lists this late one tells you, as its name comes before ours: one ping, not one per watcher."""
+    names = {_short(peer), _short(got.get("host") or peer)}
+    return any(q != peer and _short(g.get("host") or q) < here() and g.get("tick_age") is not None and not _late(g)
+               and names & {_short(x) for x in [*(g.get("peers") or []), *(g.get("peer_hosts") or [])]}
+               for q, g in known.items())
+
+
+def _check_ticks(fresh, known):
+    """One ping for each peer just listed whose automations are on but haven't ticked for LATE_TICK, closed once it ticks again.
+    -> the peers told about, kept beside the listings: whatever you answer, the next scan doesn't ask again. A failed listing
+    says nothing about the timer."""
+    was = read_cache().get("told")
+    told = {p for p in was if isinstance(p, str)} if isinstance(was, list) else set()
+    for p, got in fresh.items():
+        if "tick_age" not in got or (p in told) == _late(got):
+            continue
+        if p in told:
+            _gl().resolve(f"@timer:{p}", f"{p} ticks again, or has no automation on")
+            told.remove(p)
+        elif not _told_by_another(p, got, known):
+            _gl().ping(f"{got.get('host') or p} hasn't run its automations for {got['tick_age'] / 3600:.3g} h, though one is on: nothing "
+                       "moves there until its timer runs again. On it, `diag.py doctor` says what's wrong and `auto.py install` "
+                       "starts the timer.\nOptions: look into it | ignore", key=f"@timer:{p}", kind="automation-failed", dedupe=False)
+            told.add(p)
+    return sorted(told)
+
+
+def _gl():
+    import greenlight  # noqa: PLC0415 - here: it's large, and only a host that stopped or came back needs it
+    return greenlight
 
 
 def boards(refresh=False):
@@ -229,9 +269,15 @@ def boards(refresh=False):
         with diag.span("peers", op="boards") as sp, concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             got = dict(zip(stale, pool.map(fetch, stale)))
             sp.update(n=len(stale), unreachable=sum("err" in g for g in got.values()))
+        told = read_cache().get("told")
+        try:
+            with contextlib.redirect_stdout(sys.stderr):  # what a ping prints isn't this listing
+                told = _check_ticks(got, {p: g for p, g in {**cache, **got}.items() if p in ps and isinstance(g, dict)})
+        except Exception as e:  # noqa: BLE001 - a ping that can't be sent never stops the listing
+            diag.event("peers", op="ticks", **diag.failure(e))
         cache = {**read_cache()["peers"], **got}
         with contextlib.suppress(OSError):  # unwritable: the listing still answers this call
-            _write_cache({"peers": {p: cache[p] for p in cache if p in ps}})
+            _write_cache({"peers": {p: cache[p] for p in cache if p in ps}, "told": told})
     return {p: cache[p] for p in ps if isinstance(cache.get(p), dict)}
 
 

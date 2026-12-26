@@ -2,7 +2,7 @@
 """Tests for chat.py: python3 -m pytest test_chat.py"""
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo")  # before greenlight: never the real ~/.greenlight or glab
-import io, json, os, stat, subprocess, sys, time
+import contextlib, io, json, os, stat, subprocess, sys, time
 import chat
 import pytest
 from chat import Norm, step_title
@@ -5747,3 +5747,398 @@ def test_status_reply_survives_unrelated_stage_move_and_logs_exact_expiry_reason
     chat.turn("Go with option 1", "claude-haiku-5-5", None)
     assert captured and "STALE QUESTION" in captured[0]["text"]
     assert "mr-1" in captured[0]["text"] and "head commit changed" in captured[0]["text"] and "composed" in captured[0]["text"]
+
+
+@contextlib.contextmanager
+def _warm_mode(tmp_path, monkeypatch, warm):
+    monkeypatch.delenv("GREENLIGHT_REQUEST_FILE", raising=False)  # set when a warm Chief's own shell runs the tests
+    if not warm:
+        monkeypatch.setattr(chat._cc_warm, "enabled", lambda *a, **k: False)
+        yield
+        return
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "1")
+    daemon = subprocess.Popen(
+        [sys.executable, os.path.realpath(chat.__file__), "_warm", str(tmp_path)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 5.0
+    try:
+        while time.monotonic() < deadline:
+            if probe := chat._cc_warm._connect(str(tmp_path), timeout=0.05):
+                probe.close()
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("warm worker failed to start")
+        yield
+    finally:
+        chat._cc_warm.reset(str(tmp_path))
+        daemon.terminate()
+        try:
+            daemon.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
+            with contextlib.suppress(subprocess.SubprocessError):
+                daemon.wait(timeout=5)
+
+
+def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdin=True, message="tell fix-login to rebase", warm=False, fallbacks=(), compact=False, files=None):
+    """One real turn against a fake CLI: `script` is its body, `text` its prompt. Returns the events and how often it ran."""
+    binary = tmp_path / engine
+    stdin_line = ("text = sys.stdin.readline()\n" if warm else "text = sys.stdin.read()\n") if read_stdin else "text = ''\n"
+    binary.write_text("#!/usr/bin/env python3\nimport json, os, signal, sys\nif '--help' in sys.argv:\n    sys.exit()\n" + stdin_line +
+                      f"with open({str(binary)!r} + '.runs', 'a') as log:\n"
+                      "    log.write(('warm ' if 'GREENLIGHT_REQUEST_FILE' in os.environ else 'cold '))\n"
+                      "resumed = '--resume' in sys.argv or 'resume' in sys.argv or '--conversation' in sys.argv or '-s' in sys.argv\n"
+                      "def emit(**d):\n    print(json.dumps(d), flush=True)\n" + script)
+    binary.chmod(0o755)
+    events = []
+    monkeypatch.setattr(chat.harness, "binary", lambda n: str(binary))
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))  # a limit it records stays out of later tests
+    monkeypatch.setattr(chat, "TURN", {})  # an earlier test's login would save `session` where this turn doesn't look
+    with _warm_mode(tmp_path, monkeypatch, warm):
+        if session:
+            chat.session(engine, session)
+        chat.turn(message, engine, None, fallbacks=list(fallbacks), compact=compact, files=files)
+    modes = (tmp_path / f"{engine}.runs").read_text().split()
+    assert modes and all(m == ("warm" if warm else "cold") for m in modes), modes
+    return events, len(modes)
+
+
+LOST = "No conversation found with session ID: mine"
+AGY_LOST = 'conversation "mine" not found'
+
+
+@pytest.mark.parametrize(("engine", "warm", "gone", "answer"), [
+    ("claude", False, f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\n    sys.exit(1)",
+     "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+    ("claude", True, f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\n    sys.exit(1)",
+     "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+    ("codex", False, "sys.exit('Error: thread/resume: thread/resume failed: no rollout found for thread id mine (code -32600)')",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
+    ("codex", False, "emit(type='error', message='thread/resume failed: no rollout found for thread id mine (code -32600)')\n    sys.exit(1)",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
+    ("agy", False, f"emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error={AGY_LOST!r}))\n    sys.exit(1)",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("agy", True, f"emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error={AGY_LOST!r}))\n    sys.exit(1)",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("agy", False, f"emit(event='ping')\n    print({AGY_LOST!r}, file=sys.stderr)\n    sys.exit()",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("agy", True, f"emit(event='ping')\n    print({AGY_LOST!r}, file=sys.stderr)\n    sys.exit()",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    *((engine, warm, f"emit({event})\n    print({lost!r})\n    sys.exit({rc})", answer)  # said on stdout, after an event
+      for engine, event, lost, answer in (
+          ("claude", "type='system', subtype='status'", LOST, "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+          ("agy", "event='ping'", AGY_LOST, "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"))
+      for warm in (False, True) for rc in (0, 1)),
+    *(("agy", warm, f"emit(event='error', {key}={AGY_LOST!r})\n    sys.exit({rc})",
+       "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))")
+      for key in ("message", "error") for warm in (False, True) for rc in (0, 1)),
+    *(("agy", warm, f"emit(event='error', message={first!r})\n    print({last!r}, file=sys.{out})\n    sys.exit(1)",
+       "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))")
+      for first, last, out in (("rate limit reached, retrying", AGY_LOST, "stderr"), ("rate limit reached, retrying", AGY_LOST, "stdout"),
+                               (AGY_LOST, "DeprecationWarning", "stderr")) for warm in (False, True)),
+    *(("codex", False, f"emit(type='turn.started')\n    print('no rollout found for thread id mine')\n    sys.exit({rc})",
+       "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})")
+      for rc in (0, 1)),
+    # it printed so much after that the words kept to show no longer reach back to it
+    *((engine, warm, f"{event}print({lost!r})\n    print('x' * 2100)\n    sys.exit({rc})", answer)
+      for engine, modes, events, lost, answer in (
+          ("claude", (False, True), ("", "emit(type='system', subtype='status')\n    "), LOST, "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+          ("agy", (False, True), ("", "emit(event='ping')\n    "), AGY_LOST, "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+          ("codex", (False,), ("", "emit(type='turn.started')\n    "), "no rollout found for thread id mine",
+           "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"))
+      for warm in modes for event in events for rc in (0, 1)),
+    # words about another session hide neither the one that's gone nor what the run ended on
+    *(("agy", warm, f"print('conversation \"other\" not found')\n    print('x' * {n})\n    emit(event='error', message={AGY_LOST!r})\n    sys.exit(1)",
+       "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))") for warm in (False, True) for n in (1, 2100)),
+    *(("claude", warm, f"print({LOST!r})\n    print('x' * 2100)\n    print('No conversation found with session ID: {other}')\n    sys.exit(1)",
+       "emit(type='result', result='Told it.', is_error=False, session_id='new')") for warm in (False, True) for other in ("other", "mine2")),
+    ("claude", True, f"print({LOST!r})\n    print(' ' * 2100)\n    sys.exit(1)", "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+    ("agy", True, f"print({AGY_LOST!r})\n    sys.exit(1)",
+     "emit(event='init', init=dict(conversation_id='new'))\nemit(event='step_update', step_update=dict(step_type='agent_response', text_delta='Told it.'))"),
+    # a passing limit it warned about first isn't why it ended
+    *(("claude", warm, f"{event}print('rate limit reached, retrying', file=sys.{out})\n    sys.exit({LOST!r})",
+       "emit(type='result', result='Told it.', is_error=False, session_id='new')")
+      for warm in (False, True) for event in ("", "emit(type='system', subtype='status')\n    ") for out in ("stdout", "stderr")
+      if event or out == "stdout" or not warm),
+    ("codex", False, "emit(type='turn.started')\n    print('rate limit reached, retrying')\n    sys.exit('no rollout found for thread id mine')",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
+    # no known words for these: any failure before a reply, whatever they printed or sent, may be a lost session
+    ("opencode", False, "emit(type='step_start')\n    print('Error: session mine not found')\n    sys.exit(1)",
+     "emit(type='text', sessionID='new', part=dict(type='text', text='Told it.'))"),
+    ("gemini", False, "emit(type='error', message='Session not found: mine')\n    sys.exit(1)",
+     "emit(type='init', session_id='new')\nemit(type='message', role='assistant', content='Told it.')\nemit(type='result', status='success')"),
+    ("opencode", False, "print('Error: session mine not found')\n    sys.exit(1)",
+     "emit(type='text', sessionID='new', part=dict(type='text', text='Told it.'))"),
+    ("gemini", False, "print('Loaded cached credentials.')\n    sys.exit('Session not found: mine')",
+     "emit(type='init', session_id='new')\nemit(type='message', role='assistant', content='Told it.')\nemit(type='result', status='success')"),
+])
+def test_a_session_the_cli_lost_starts_a_new_one(tmp_path, monkeypatch, engine, warm, gone, answer):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, f"if resumed:\n    {gone}\n{answer}\n", warm=warm)
+    assert runs == 2 and any(e.get("text", "").startswith("Session lost") for e in events), events
+    assert events[-1]["e"] == "done" and events[-1]["ok"] and events[-1]["text"] == "Told it." and chat.session(engine) == "new", events
+    assert not chat.TURN["norm"].plain_exit
+
+
+@pytest.mark.parametrize(("engine", "body", "answer"), [
+    ("agy", f"emit(event='error', message={AGY_LOST!r})", "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("codex", "emit(type='turn.started')\n    print('no rollout found for thread id mine', flush=True)",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
+])
+def test_a_lost_session_said_before_a_long_prompt_is_read_starts_a_new_one(tmp_path, monkeypatch, engine, body, answer):
+    script = f"if resumed:\n    {body}\n    sys.exit()\nsys.stdin.read()\n{answer}\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, script, read_stdin=False, message="x" * 200_000)
+    assert runs == 2 and events[-1]["ok"] and events[-1]["text"] == "Told it." and chat.session(engine) == "new", events
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_words_about_another_session_do_not_hide_agys_error(tmp_path, monkeypatch, warm):
+    body = "print('conversation \"other\" not found')\nprint('x' * 2100)\nemit(event='error', message='stream closed')\nsys.exit(1)\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, "agy", body, warm=warm)
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"].startswith("stream closed") and chat.session("agy") == "mine", events
+
+
+def test_a_real_limit_is_not_a_lost_session(tmp_path, monkeypatch):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", "emit(type='system', subtype='status')\nsys.exit('rate limit reached')\n")
+    assert runs == 1 and not events[-1]["ok"] and "rate limit" in events[-1]["text"] and chat.session("claude") == "mine", events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+
+
+@pytest.mark.parametrize(("body", "expect"), [  # cold: a warm run drops stderr once it has a result
+    (f"print({LOST!r}, file=sys.stderr)\nemit(type='result', is_error=True, session_id='mine', result='usage_limit_reached')\n", "usage_limit_reached"),
+    (f"emit(type='result', is_error=True, session_id='mine', errors=[{LOST!r}, 'usage_limit_reached'])\n", "usage_limit_reached"),
+    (f"print({LOST!r}, file=sys.stderr)\nprint('Invalid API key', file=sys.stderr)\n", "Invalid API key"),
+    (f"print('rate limit reached, retrying', file=sys.stderr)\nprint({LOST!r}, file=sys.stderr)\nprint('Invalid API key', file=sys.stderr)\n", "Invalid API key"),
+])
+def test_a_run_that_ends_on_a_limit_or_a_bad_key_is_not_a_lost_session(tmp_path, monkeypatch, body, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"{body}sys.exit(1)\n")
+    assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"] and chat.session("claude") == "mine", events
+
+
+def test_codex_ending_on_a_limit_after_an_error_event_is_not_a_lost_session(tmp_path, monkeypatch):
+    body = ("print('rate limit reached, retrying', file=sys.stderr)\nemit(type='error', message='no rollout found for thread id mine')\n"
+            "emit(type='turn.failed', error=dict(message='usage_limit_reached'))\nsys.exit(1)\n")
+    events, runs = cli_turn(tmp_path, monkeypatch, "codex", body)
+    assert runs == 1 and not events[-1]["ok"] and chat.session("codex") == "mine", events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+
+
+def test_an_images_name_is_not_the_limit_a_lost_session_ended_on(tmp_path, monkeypatch):
+    gone = f"print('rate limit reached, retrying', file=sys.stderr)\n    print({LOST!r}, file=sys.stderr)\n    emit(type='result', is_error=True, session_id='mine', result='Could not read rate limit reached.png')\n    sys.exit(1)"
+    script = f"if resumed:\n    {gone}\nemit(type='result', result='Told it.', is_error=False, session_id='new')\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", script, files=[{"name": "rate limit reached.png", "data": b64(PNG)}])
+    assert runs == 2 and events[-1]["ok"] and chat.session("claude") == "new", events
+
+
+def test_a_limit_warning_does_not_hide_a_final_event_that_says_the_session_is_lost(tmp_path, monkeypatch):
+    gone = f"print('rate limit reached, retrying', file=sys.stderr)\n    emit(type='result', is_error=True, session_id='mine', errors=[{LOST!r}])\n    sys.exit(1)"
+    script = f"if resumed:\n    {gone}\nemit(type='result', result='Told it.', is_error=False, session_id='new')\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", script)
+    assert runs == 2 and events[-1]["ok"] and chat.session("claude") == "new", events
+
+
+def test_opencode_ending_cleanly_with_no_text_is_not_a_failure(tmp_path, monkeypatch):
+    events, runs = cli_turn(tmp_path, monkeypatch, "opencode", "emit(type='step_start', sessionID='mine')\n")  # it has no final event
+    assert runs == 1 and events[-1]["e"] == "done" and events[-1]["ok"], events
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_compacting_a_lost_session_says_so_once(tmp_path, monkeypatch, warm):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"print({LOST!r})\nsys.exit(1)\n", message="/compact", warm=warm, compact=True)
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == LOST, events
+
+
+def test_a_lost_sessions_words_are_not_the_new_runs_failure(tmp_path, monkeypatch):
+    events, runs = cli_turn(tmp_path, monkeypatch, "agy", f"if resumed:\n    emit(event='error', message={AGY_LOST!r})\n    sys.exit(1)\nemit(event='ping')\nsys.exit('disk full')\n")
+    assert runs == 2 and not events[-1]["ok"] and events[-1]["text"] == "disk full", events
+
+
+def test_claude_error_result_uses_errors_list_without_stderr(tmp_path, monkeypatch):
+    events, runs = cli_turn(
+        tmp_path, monkeypatch, "claude",
+        "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['  ', 'bad config'])\nsys.exit(1)\n",
+    )
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == "bad config", events
+    (tmp_path / "claude.runs").unlink()
+    events, runs = cli_turn(
+        tmp_path, monkeypatch, "claude",
+        "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='text', text='partial reply')]))\n"
+        "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['  ', '\\n'])\nsys.exit(1)\n",
+    )
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == "partial reply", events
+
+
+@pytest.mark.parametrize(("engine", "warm", "did", "tail", "expect"), [
+    ("claude", False, "emit(type='system', subtype='init', session_id='mine')",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("claude", True, "emit(type='system', subtype='init', session_id='mine')",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("claude", False, "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("claude", False, "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+     f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\nsys.exit(1)", LOST),
+    ("claude", False, "emit(type='system', subtype='init', session_id='mine')",
+     "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['No conversation found with session ID: other'])\nsys.exit(1)",
+     "session ID: other"),
+    ("claude", False, "emit(type='assistant', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("codex", False, "", "sys.exit('Error: thread/resume failed: no rollout found for thread id other (code -32600)')", "thread id other"),
+    *(("claude", warm, "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+       f"print({said!r}, file=sys.{out})\nsys.exit(1)", expect) for warm in (False, True) for said, out, expect in (
+           ("retry", "stderr", "claude failed: retry"), ("retry", "stdout", "exit 1"), ("Invalid API key", "stdout", "exit 1"))),
+    # agy may go on after an error event: once work was done, its words start nothing again
+    *(("agy", warm, "emit(event='error', message='rate limit reached, retrying')\n"
+       "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='ACTIVE', tool_info=dict(parameters=dict(CommandLine='echo ran'))))\n"
+       "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='DONE', tool_info=dict(output='exited with code 0')))",
+       "sys.exit(1)", "exit 1") for warm in (False, True)),
+    ("agy", True, "emit(event='init', init=dict(conversation_id='mine'))",
+     "emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error='conversation \"other\" not found'))\nsys.exit(1)",
+     'conversation "other" not found'),
+    ("agy", True, "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='ACTIVE', tool_info=dict(parameters=dict(CommandLine='echo ran'))))\n"
+     "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='DONE', tool_info=dict(output='exited with code 0')))",
+     f"emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error={AGY_LOST!r}))\nsys.exit(1)", AGY_LOST),
+])
+def test_a_reply_cut_off_partway_never_runs_twice(tmp_path, monkeypatch, engine, warm, did, tail, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, f"{did}\n{tail}\n", warm=warm, fallbacks=["codex"] if engine != "codex" else ())
+    assert runs == 1 and sum(e["e"] == "start" for e in events) == 1 and not events[-1]["ok"] and expect in events[-1]["text"], events
+    assert chat.session(engine) == "mine"
+
+
+CLAUDE_INIT = "emit(type='system', subtype='init', session_id='mine')\n"
+AGY_INIT = "emit(event='init', init=dict(conversation_id='mine'))\n"
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize(("engine", "body", "expect"), [
+    ("claude", CLAUDE_INIT, chat.NO_REPLY_ERR),
+    ("claude", CLAUDE_INIT + "print('API Error: Connection closed', file=sys.stderr)\n", "API Error: Connection closed"),
+    ("claude", CLAUDE_INIT + "emit(type='assistant', message=dict(id='m', content=[dict(type='text', text=' ')]))\n", chat.NO_REPLY_ERR),
+    ("agy", AGY_INIT, chat.NO_REPLY_ERR),
+    # events that don't name the session: still no proof it was lost
+    ("claude", "emit(type='system', subtype='status')\n", chat.NO_REPLY_ERR),
+    ("claude", "emit(type='system', subtype='status')\nprint('API Error: Connection closed', file=sys.stderr)\n", "API Error: Connection closed"),
+    ("agy", "emit(event='ping')\n", chat.NO_REPLY_ERR),
+    ("agy", "emit(event='ping')\nprint('stream closed', file=sys.stderr)\n", "stream closed"),
+    ("claude", "emit(type='system', subtype='status')\nprint('Please update Claude Code')\n", "Please update Claude Code"),
+    # the same, exiting with an error
+    ("claude", "emit(type='system', subtype='status')\nprint('Please update Claude Code')\nsys.exit(1)\n", "Please update Claude Code"),
+    ("claude", "emit(type='system', subtype='status')\nsys.exit('API Error: Connection closed')\n", "API Error: Connection closed"),
+    ("agy", "emit(event='step_update', step_update=dict(step_type='planner', state='ACTIVE'))\nsys.exit('stream closed')\n", "stream closed"),
+    ("agy", "emit(event='error', message='stream closed')\nsys.exit(1)\n", "stream closed"),
+    ("agy", "emit(event='error', message='stream closed')\n", "stream closed"),
+    ("agy", "emit(event='error', message='stream closed')\nemit(event='error')\n", "stream closed"),
+    ("agy", "emit(event='error', message=' ', error=dict(message='stream closed'))\nsys.exit(1)\n", "stream closed"),
+    ("agy", "emit(event='error', message=' ')\nsys.exit(1)\n", "exit 1"),
+    ("agy", "emit(event='error', error={})\nsys.exit(1)\n", "exit 1"),
+    ("agy", "emit(event='error', error=dict(message=''))\nsys.exit(1)\n", "exit 1"),
+    ("agy", "emit(event='error', error=dict(code=5, detail='quota page broke'))\nsys.exit(1)\n", "quota page broke"),
+    ("agy", "emit(event='error', message=' ')\n", chat.NO_REPLY_ERR),
+])
+def test_an_exit_with_no_reply_is_a_failure_and_runs_once(tmp_path, monkeypatch, engine, body, expect, warm):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, body, warm=warm)
+    assert runs == 1 and events[-1]["e"] == "done" and not events[-1]["ok"] and events[-1]["text"] == expect, events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events) and chat.session(engine) == "mine", events
+
+
+@pytest.mark.parametrize(("tail", "expect"), [
+    ("", chat.NO_REPLY_ERR),
+    ("print('Please update Codex')\n", "Please update Codex"),
+    ("print('Please update Codex', file=sys.stderr)\n", "Please update Codex"),
+])
+def test_codex_ending_cleanly_with_no_reply_is_a_failure(tmp_path, monkeypatch, tail, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, "codex", f"emit(type='thread.started', thread_id='mine')\n{tail}")
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == expect and chat.session("codex") == "mine", events
+
+
+@pytest.mark.parametrize("session", [None, "mine"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_agy_cut_off_after_finished_tool_never_runs_twice(tmp_path, monkeypatch, session, warm):
+    marker = tmp_path / "marker"
+    script = (
+        "emit(event='init', init=dict(conversation_id='mine'))\n"
+        "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='ACTIVE', tool_info=dict(parameters=dict(CommandLine='echo ran >> marker'))))\n"
+        f"with open({str(marker)!r}, 'a') as mf:\n    mf.write('ran\\n')\n"
+        "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='DONE', tool_info=dict(output='exited with code 0')))\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    events, runs = cli_turn(tmp_path, monkeypatch, "agy", script, session=session, warm=warm)
+    assert runs == 1 and marker.read_text().splitlines() == ["ran"], (runs, events)
+    assert sum(1 for e in events if e.get("e") == "step_done") == 1, events
+    assert not events[-1]["ok"] and events[-1]["text"] == "exit -9", events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+    if session:
+        assert chat.session("agy") == session
+
+
+@pytest.mark.parametrize(("engine", "warm", "session", "read_stdin", "message", "body", "expect"), [
+    ("claude", False, None, True, "tell fix-login to rebase", "print('Please update Claude Code to continue')\n", "Please update Claude Code to continue"),
+    ("claude", True, None, True, "tell fix-login to rebase", "print('Please update Claude Code to continue')\n", "Please update Claude Code to continue"),
+    ("claude", False, "mine", True, "hi", "print('Please update Claude Code to continue')\nsys.exit(1)\n", "Please update Claude Code to continue"),
+    ("claude", True, "mine", True, "hi", "print('Please update Claude Code to continue')\nsys.exit(1)\n", "Please update Claude Code to continue"),
+    ("agy", True, "mine", True, "hi", "print('Please update agy to continue')\nsys.exit(1)\n", "Please update agy to continue"),
+    ("claude", False, "mine", False, "x" * 200_000, "print('Please update Claude Code to continue', flush=True)\n", "Please update Claude Code to continue"),
+    ("claude", False, "mine", False, "x" * 200_000, "", chat.INPUT_CLOSED_ERR),
+    ("claude", False, "mine", True, "hi", "print('DeprecationWarning', file=sys.stderr)\nprint('Please update Claude Code to continue')\n",
+     "DeprecationWarning Please update Claude Code to continue"),
+    ("claude", False, "mine", True, "hi", "print('Please update Claude Code to continue', file=sys.stderr)\n", "Please update Claude Code to continue"),
+    ("claude", False, "mine", True, "hi", "print(json.dumps('Please update Claude Code to continue'))\n", '"Please update Claude Code to continue"'),
+])
+def test_a_cli_that_only_prints_words_fails_with_them(tmp_path, monkeypatch, engine, warm, session, read_stdin, message, body, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, body, session=session, read_stdin=read_stdin, message=message, warm=warm)
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == expect, events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+    if session:
+        assert chat.session(engine) == session
+
+
+@pytest.mark.parametrize(("engine", "warm"), [("codex", False), ("claude", True)])
+def test_a_cli_that_isnt_installed_is_named(tmp_path, monkeypatch, engine, warm):
+    events, warm_calls = [], []
+    orig_warm = chat._run_warm
+
+    def spy_warm(*a, **k):
+        warm_calls.append(a[1])
+        return orig_warm(*a, **k)
+
+    monkeypatch.setattr(chat, "_run_warm", spy_warm)
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setattr(chat.harness, "binary", lambda n: str(tmp_path / "nowhere"))
+    with _warm_mode(tmp_path, monkeypatch, warm):
+        chat.turn("hi", engine, None, fallbacks=[])
+    assert bool(warm_calls) is warm
+    assert not events[-1]["ok"] and events[-1]["text"].startswith(f"{engine} isn't installed") and "Errno" not in events[-1]["text"], events
+
+
+def test_an_approved_command_with_odd_bytes_or_its_own_signal_is_not_a_stop(tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    monkeypatch.setattr(chat, "emit", lambda **e: None)
+    rc, out = chat.run_approved(r"printf 'caf\351 done'")
+    assert rc == 0 and out == "caf\ufffd done"
+    for sig, expect_rc in (("KILL", -9), ("TERM", -15), ("HUP", -1)):
+        rc, out = chat.run_approved(f"echo before; kill -{sig} $$")
+        assert rc == expect_rc and "before" in out, (sig, rc, out)
+
+
+def test_standing_instructions_in_another_encoding_still_reach_the_chat(tmp_path, monkeypatch):
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    (tmp_path / "instructions.md").write_bytes(b"\xef\xbb\xbfAlways say caf\xe9.\r\nSecond line.")
+    prompt = chat._turn_prompt(None)
+    assert "Always say caf\ufffd.\nSecond line." in prompt and "\ufeff" not in prompt and "\r" not in prompt
+    (tmp_path / "instructions.md").write_bytes("Always say café.".encode("utf-16"))
+    prompt = chat._turn_prompt(None)
+    assert "Always say café." in prompt and "\x00" not in prompt
+    events, runs = cli_turn(
+        tmp_path, monkeypatch, "claude",
+        "emit(type='result', result='ok', is_error=False, session_id='new')\n",
+        session=None,
+    )
+    assert runs == 1 and events[-1]["ok"] and events[-1]["text"] == "ok", events
+    (tmp_path / "instructions.md").write_bytes("Always say hi.".encode("utf-16-le"))
+    prompt = chat._turn_prompt(None)
+    assert "Always say hi." in prompt and "\x00" not in prompt
