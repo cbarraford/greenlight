@@ -76,6 +76,7 @@ GATE_CMDS: dict[str, list[str]] = {
 }
 DEFAULT_GATE_SECS = 600
 GATE_SECS = {"test-ios": 3900}  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
+IOS_WAIT_SECS = GATE_SECS["test-ios"] + 300  # one whole suite ahead in its single slot, and its cleanup
 MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
 CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift"})
@@ -853,7 +854,7 @@ def _try_acquire_slot(
         try:
             stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
         except TimeoutError:
-            if deadline is not None or slot_dir.name == "gui":
+            if deadline is not None or slot_dir.name in ("gui", "ios"):  # after other pools: keep what they passed
                 yield False
                 return
             raise
@@ -914,7 +915,7 @@ def _exec_split_pools(
     cwd: Path, out_dir: Path, gate_list: list[str], slot_dir: Path, max_slots: int,
     want_screenshots: bool, fail_fast: bool, extra_env: dict[str, str] | None,
     slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS, gate_timeout: int | None = None,
-    deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS,
+    deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS, ios_wait_secs: int = IOS_WAIT_SECS,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
     """Run CPU gates (`typecheck`, `test-swift`), the iPhone suite and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
     cpu_gates = [g for g in gate_list if g in CPU_REMOTE_GATES]
@@ -928,11 +929,12 @@ def _exec_split_pools(
     shots: list[str] = []
     tel: dict[str, Any] = {"split_pools": True}
     aborted = False
-    for pool_dir, batch in ((slot_dir, other_gates), (slot_dir / "cpu", cpu_gates), (slot_dir / "ios", ios_gates)):
+    for pool_dir, batch, wait in ((slot_dir, other_gates, slot_wait_secs), (slot_dir / "cpu", cpu_gates, slot_wait_secs),
+                                  (slot_dir / "ios", ios_gates, ios_wait_secs)):
         if not batch or aborted:
             skipped.extend(batch if aborted else [])
             continue
-        r, d, u, sk, failed, over = _run_pool_phase(pool_dir, batch, cwd, max_slots, slot_wait_secs, fail_fast, extra_env, gate_timeout, deadline)
+        r, d, u, sk, failed, over = _run_pool_phase(pool_dir, batch, cwd, max_slots, wait, fail_fast, extra_env, gate_timeout, deadline)
         results.extend(r)
         defects.extend(d)
         unproven.extend(u)
@@ -983,6 +985,7 @@ def exec_local(
         return {"ok": False, "error": f"insufficient disk space on {runner_label}: {free_gb} GB free < {min_free_gb} GB"}
 
     gui_wait = GUI_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
+    ios_wait = IOS_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
     if slot_wait_secs is None:
         slot_wait_secs = DEFAULT_SLOT_WAIT_SECS
     gate_list = list(gates)
@@ -1000,7 +1003,7 @@ def exec_local(
         if split_pools:
             results, defects, unproven, skipped, shots, extra_tel = _exec_split_pools(
                 cwd, out_dir, gate_list, slot_dir, max_slots, want_screenshots, fail_fast,
-                swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait,
+                swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait, ios_wait_secs=ios_wait,
                 gate_timeout=gate_timeout, deadline=deadline,
             )
             telemetry.update(extra_tel)
@@ -1598,8 +1601,8 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
     hosts = configured_hosts(cfg)
     if gates_need_mac and len(hosts) > 1:
         pool = "gui" if (want_screenshots or want_fuzz or any(g in GUI_REMOTE_GATES for g in gates)) else "cpu"
-        if pool == "cpu" and IOS_REMOTE_GATES.intersection(gates) and not CPU_REMOTE_GATES.intersection(gates):
-            pool = "ios"
+        if pool == "cpu" and IOS_REMOTE_GATES.intersection(gates):
+            pool = "ios"  # the slot held longest decides
         return select_remote_host(hosts, cfg, pool=pool)
     if gates_override is not None:
         return _resolve_host("", cfg, gates_need_mac)
@@ -1625,7 +1628,7 @@ def _execute_pending_gates(
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
     ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(GATE_SECS.get(g, 0) for g in pending)
     if eff_budget is None and split_pools and IOS_REMOTE_GATES.intersection(pending):
-        ssh_to += slot_wait or DEFAULT_SLOT_WAIT_SECS  # its own pool's wait
+        ssh_to += slot_wait or IOS_WAIT_SECS  # its own pool's wait
     if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
         # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
         cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))

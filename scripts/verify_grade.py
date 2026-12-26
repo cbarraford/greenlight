@@ -133,12 +133,12 @@ def _file_categories(rel: str) -> set[str]:
         return {"swift"}
     if (p.startswith(("app/", "brand/")) and pl.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and pl.endswith(".cjs")):
         return {"web"}
-    if pl.endswith((".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".css", ".scss")):
-        return {"web"}
     # the iPhone app's own folders whole; of another repo's ios/ only the code: its config never owes a make target it lacks
     if p.startswith(("ios/Greenlight/", "ios/GreenlightTests/", "ios/GreenlightUITests/")) or (
             p.startswith("ios/") and pl.endswith((".swift", ".entitlements"))):
         return {"ios"}
+    if pl.endswith((".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".css", ".scss")):
+        return {"web"}
     if pl.endswith((".swift", ".entitlements")) or p in ("Package.swift", "project.yml", "Project.swift"):
         return {"macos"}
     if (p.startswith(("scripts/", "tests/")) and pl.endswith(".py")) or p.startswith(("prompts/", "lifecycles/", ".githooks/")) or pl.endswith(".sh"):

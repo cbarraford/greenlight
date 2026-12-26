@@ -364,7 +364,7 @@ def test_web_env_evidence_never_passes_a_native_change_and_a_tier_tie_keeps_both
 
 def test_the_iphone_app_needs_test_ios_and_never_the_mac_apps_gates(gl_home, tmp_path):
     for f in ("ios/Greenlight/API.swift", "ios/GreenlightTests/Parsing.swift", "ios/Widget/Widget.swift", "ios/App.entitlements",
-              "ios/Greenlight/Assets.xcassets/AppIcon.appiconset/AppIcon.png"):
+              "ios/Greenlight/Assets.xcassets/AppIcon.appiconset/AppIcon.png", "ios/Greenlight/Help.html"):
         info = vg.classify_diff([f])
         assert (info["tier"], info["required_gates"]) == ("ios", ["lint", "test-ios"]), f
         assert info["needs_mac"] and info["ux_required"] and "ux_craft" in info["required_dimensions"], f

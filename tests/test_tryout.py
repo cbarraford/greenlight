@@ -420,9 +420,10 @@ def test_prebake_never_shoots_the_mac_app_for_an_iphone_change(isolated_env, tmp
     assert seen["want_screenshots"] is shots
 
 
-def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path):
+def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path, monkeypatch):
     """The pre-push typecheck waits 600 s for that slot, then refuses the push."""
     _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))  # the desktop's slot is under it
     locks = tmp_path / "locks"
     pools = {}
 
@@ -442,7 +443,42 @@ def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path):
     with mock.patch.object(tryout, "select_remote_host", side_effect=lambda _h, _c, pool: pool):
         def pick(gates):
             return tryout._pick_run_host("", {"host": "a"}, {"hosts": ["a", "b"]}, None, gates, False, False)
-        assert [pick(["test-ios"]), pick(["typecheck", "test-ios"]), pick(["test-ios", "test-ui"])] == ["ios", "cpu", "gui"]
+        assert [pick(["test-ios"]), pick(["typecheck", "test-ios"]), pick(["test-ios", "test-ui"])] == ["ios", "ios", "gui"]
+
+
+@pytest.mark.parametrize("held,pool,busy", [("ios", "ios", True), ("ios", "cpu", False), ("cpu", "ios", False)])
+def test_a_remote_macs_iphone_slot_is_seen(isolated_env, tmp_path, monkeypatch, held, pool, busy):
+    """Runs the Python these send over ssh, on this machine."""
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    here = mock.patch.object(tryout, "_remote_inline_py",
+                             lambda _h, body, timeout: json.loads(subprocess.check_output([sys.executable, "-c", body], timeout=timeout)))
+    with here, tryout.acquire_slot(tmp_path / "locks" / held, wait_secs=1, label="suite"):
+        assert tryout._probe_host_slot("mini", str(tmp_path), pool)["busy"] is busy
+        status = tryout.remote_status("mini", str(tmp_path))
+        assert {p: len(s) for p, s in status["pools"].items()} == {"cpu": int(held == "cpu"), "ios": int(held == "ios"), "gui": 0}
+        assert tryout.remote_doctor("mini", remote_root=str(tmp_path))["busy"] is True
+
+
+def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    locks = tmp_path / "locks"
+
+    def batch(_cwd, gates, **_kw):
+        return [{"name": g, "ok": True} for g in gates], [], [], [], False
+
+    def run(out, **kw):
+        return tryout.exec_local(tmp_path, tmp_path / out, ["typecheck", "test-ios"], "ios", locks, min_free_gb=0, split_pools=True, **kw)
+
+    with mock.patch.object(tryout, "_run_gate_batch", batch):
+        with tryout.acquire_slot(locks / "ios", wait_secs=1, label="other PR"):
+            b = run("busy", slot_wait_secs=1)
+        assert not b["ok"] and [g["name"] for g in b["gates"]] == ["typecheck"] and b["telemetry"]["skipped_fail_fast"] == ["test-ios"]
+        assert json.loads((tmp_path / "busy" / "bundle.json").read_text())["gates"] == b["gates"]
+        with mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
+            assert run("free")["ok"]
+    waits = [c.kwargs["wait_secs"] for c in acquire.call_args_list]
+    assert waits == [600, 4200] and waits[1] > tryout.GATE_SECS["test-ios"]
 
 
 def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
@@ -1302,7 +1338,9 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
     assert limits(["test-ui"], {"slot_wait_secs": 0})[0] == 600
     assert limits(["test-ui"], {}, 40) == (10, 40)
     assert limits(["typecheck"], {}) == (None, 1200)
-    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 5700)  # both pools' waits, then both gates
+    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 9300)  # both pools' waits, then both gates
+    assert limits(["test-ios", "test-ui"], {}) == (None, 11100)  # the iPhone pool is counted once
+    assert limits(["test-ios"], {"slot_wait_secs": 42}) == (42, 5142)
     assert limits(["test-ios"], {"split_pools": False}) == (None, 5100)
     assert limits(["test-ios"], {}, 40) == (10, 40)
 
@@ -1315,7 +1353,7 @@ def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
         for g in ("test-ios", "typecheck"):
             tryout._invoke_gate(tmp_path, g, tryout.GATE_CMDS[g], None, None)
         assert given == {"test-ios": 3900, "typecheck": None}  # None: the runner's own 600
-        tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40, deadline=time.monotonic() + 40)
+        tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40)
     assert given["test-ios"] == 40
 
 
