@@ -56,6 +56,51 @@ import XCTest
         XCTAssertFalse(text("didn't load").exists)
     }
 
+    func testOneTapShowsOneProjectOnBothFloors() throws {
+        try host("board", ["name": "two"])
+        try host("ask", ["name": "job", "workspace": "sign-in"])
+        try host("ask", ["name": "goal"])
+        launch()
+        try pair()
+        title("Two answers needed")
+        shot("loft-projects")
+        app.buttons["depot"].tap()
+        title("One answer needed")
+        see(app.buttons["One answer needed in other projects"])
+        XCTAssertFalse(text("Make sign-in faster").exists)
+        shot("loft-one-project")
+        app.tabBars.buttons["Center"].tap()
+        title("Center")
+        see(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'labels, '")).firstMatch)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'sign-in, '")).firstMatch.exists)
+        shot("center-one-project")
+        app.buttons["All projects"].tap()
+        see(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'sign-in, '")).firstMatch)
+        app.tabBars.buttons["Loft"].tap()
+        title("Two answers needed")
+    }
+
+    func testAWorkspaceWithoutAGoalGetsOne() throws {
+        try host("ask", ["name": "goal"])
+        launch()
+        try pair()
+        title("One answer needed")
+        XCTAssertFalse(text("answered on your Mac").exists)
+        shot("goal-card")
+        app.buttons["Set a goal…"].tap()
+        let field = app.textViews["What should it get done?"].exists ? app.textViews["What should it get done?"] : app.textFields["What should it get done?"]
+        see(app.buttons["send"])
+        XCTAssertFalse(app.buttons["send"].isEnabled)
+        field.tap()
+        field.typeText("Print receipts on the new paper")
+        shot("goal-typed")
+        app.buttons["Hide keyboard"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        app.buttons["send"].tap()
+        title("Nothing needs you")
+        XCTAssertEqual(try host.answers, ["Print receipts on the new paper, phone"])
+    }
+
     func testTheLoftReadsWell() throws {
         try host("board", ["name": "busy"])
         try host("ask", ["name": "job", "workspace": "sign-in"])

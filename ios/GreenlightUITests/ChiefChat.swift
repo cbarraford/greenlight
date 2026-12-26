@@ -230,6 +230,36 @@ import XCTest
         shot("chief-answer")
     }
 
+    func testTheKeyboardGoesAwayAndYourWordsStay() throws {
+        try chief()
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        field.tap()
+        field.typeText("Not sent yet")
+        shot("chief-typing")
+        app.buttons["Hide keyboard"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Hide keyboard"].exists)
+        XCTAssertEqual(field.value as? String, "Not sent yet")
+        field.tap()
+        see(app.buttons["Hide keyboard"])
+        text("Ask about your goals").tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "a tap on the conversation left the keyboard up")
+        field.tap()
+        see(app.buttons["Hide keyboard"])
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.42)).tap()  // nothing there
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "a tap on empty space left the keyboard up")
+    }
+
+    func testLiveChatSaysWhatItNeeds() throws {
+        try host("nokey")
+        try chief()
+        app.buttons["Live Chat"].tap()
+        see(app.alerts["Live Chat needs a voice key"])
+        shot("chief-no-key")
+        app.alerts.buttons["OK"].tap()
+        see(app.buttons["Live Chat"])
+    }
+
     func testAskChiefAboutAQuestion() throws {
         try host.ask("job")
         launch()

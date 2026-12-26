@@ -40,6 +40,23 @@ import XCTest
         see(hex("receipts"))
     }
 
+    func testALongPressOffersWhatToDo() throws {
+        try host("ask", ["name": "job", "workspace": "sign-in"])
+        try center()
+        hex("sign-in").press(forDuration: 1.2)
+        see(app.buttons["Answer its question…"])
+        for b in ["Open", "See its terminal", "Ask Chief about this…"] { XCTAssertTrue(app.buttons[b].exists, b) }
+        shot("center-menu")
+        app.buttons["Answer its question…"].tap()
+        see(app.buttons["send"])
+        app.navigationBars.buttons.firstMatch.tap()
+        see(hex("sign-in"))
+        hex("sign-in").press(forDuration: 1.2)
+        app.buttons["Ask Chief about this…"].tap()
+        title("Chief")
+        XCTAssertTrue(app.textViews.firstMatch.exists || app.textFields.firstMatch.exists)
+    }
+
     func testAnswerAnAgentThenTellItSomething() throws {
         try center()
         hex("sign-in").tap()

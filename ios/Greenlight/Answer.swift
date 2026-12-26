@@ -94,8 +94,9 @@ struct Answer: View {
                 if stale {
                     Button("Try again") { Task { await store.refresh() } }.buttonStyle(.ds(.secondary))
                 }
+                if a.q.kind == "goal" { own(a).disabled(busy || stale) }
                 ForEach(a.q.options, id: \.self) { o in choice(o, disabled: busy || stale) }
-                if a.q.typed_held == nil {
+                if a.q.typed_held == nil, a.q.kind != "goal" {
                     own(a).disabled(busy || stale)
                 }
                 Button("Ask Chief about this…") { store.askChief(a.host.id, "About “\(a.q.question)”: ") }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
@@ -118,7 +119,7 @@ struct Answer: View {
     }
 
     private func own(_ a: Store.Asked) -> some View {
-        WordsField(prompt: "Or answer in your own words", words: $words)
+        WordsField(prompt: a.q.kind == "goal" ? "What should it get done?" : "Or answer in your own words", words: $words)
             .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
             .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
             .onChange(of: words) { was, now in
@@ -165,7 +166,7 @@ struct Answer: View {
         } label: {
             HStack(spacing: DS.Space.s8) {
                 if going != nil { ProgressView() }
-                Text(going ?? chosen ?? (text == nil ? "Choose an answer" : "Send your answer")).lineLimit(2)
+                Text(going ?? chosen ?? (text == nil ? a.q.kind == "goal" ? "Set the goal" : "Choose an answer" : a.q.kind == "goal" ? "Set this goal" : "Send your answer")).lineLimit(2)
             }
         }
         .buttonStyle(.ds(.primary))

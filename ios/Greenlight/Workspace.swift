@@ -33,6 +33,8 @@ struct Workspace: View {
             .padding(.horizontal, DS.Space.s16)
             .padding(.bottom, DS.Space.s16)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .tapHidesKeyboard()
         .background(Color.canvas)
         .safeAreaInset(edge: .bottom) { if let p = page, p.terminal, host != nil { line(p) } }
         .onChange(of: words) { old, new in

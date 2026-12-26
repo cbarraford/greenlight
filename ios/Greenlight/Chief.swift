@@ -76,6 +76,7 @@ private struct Talk: View {
     @State private var clearing = false
     @State private var beat = 0             // goes up to look at once, not at the next refresh
 
+    @State private var noKey = false
     @State private var voice: String?       // the Live Chat provider this host is set up with
     @State private var call: Call?
     @State private var queued: String?      // said while Chief was still on something else
@@ -144,6 +145,7 @@ private struct Talk: View {
         .defaultScrollAnchor(.top, for: .alignment)  // a short conversation starts under the title
         .id(lines == nil)  // the anchor counts when a scroll view first appears, so the conversation gets one of its own
         .scrollDismissesKeyboard(.interactively)
+        .tapHidesKeyboard()
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
                 Composer(prompt: "Ask Chief", words: $words, note: notes, going: going != nil, busy: deciding, stop: running == nil ? nil : { act("stop", "Couldn't stop it. Try again.") }) {
@@ -153,6 +155,9 @@ private struct Talk: View {
         }
         .safeAreaInset(edge: .top) { head }
         .toolbar(.hidden, for: .navigationBar)
+        .alert("Live Chat needs a voice key", isPresented: $noKey) { Button("OK") {} } message: {
+            Text("Chief talks through OpenAI or Gemini. Add a key for one on \(host.host.name), then tap Live Chat again. The steps are in docs/iphone.md.")
+        }
         .confirmationDialog("Start over with Chief?", isPresented: $clearing, titleVisibility: .visible) {
             Button("Start over", role: .destructive) { act("clear", "Couldn't start over. Try again.") }
         } message: { Text("This conversation is forgotten on \(host.host.name). Your goals and workspaces stay as they are.") }
@@ -178,8 +183,8 @@ private struct Talk: View {
     private var actions: some View {
         HStack(spacing: DS.Space.s8) {
             if lines?.isEmpty == false, running == nil { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(busy) }
-            if let voice, host.trouble == nil {
-                Button { dial(voice) } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize()
+            if host.trouble == nil {
+                Button { goLive() } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize()
             }
         }
     }
@@ -286,6 +291,17 @@ private struct Talk: View {
     }
 
     // ---- Live Chat
+
+    /// Asks the host again when it had no voice key: one may have been added since.
+    private func goLive() {
+        if let voice { return dial(voice) }
+        Task {
+            do throws(Trouble) {
+                voice = try await API.voice(host.host)
+                if let voice { dial(voice) } else { noKey = true }
+            } catch { note = "Couldn't reach \(host.host.name). Try again." }
+        }
+    }
 
     private func dial(_ kind: String) {
         let silent = GreenlightApp.argument("live-silent") != nil  // the simulator has no microphone to grant
@@ -464,7 +480,7 @@ struct Prose: View {
     enum Block: Hashable { case words(String), heading(String), item(String, String), code(String) }
 
     /// Line by line, as Chief writes it. Anything else is a paragraph.
-    static func blocks(_ text: String) -> [Block] {
+    nonisolated static func blocks(_ text: String) -> [Block] {
         var out: [Block] = [], para: [String] = [], code: [String]?
         func flush() { if !para.isEmpty { out.append(.words(para.joined(separator: "\n"))) }; para = [] }
         for raw in text.components(separatedBy: "\n") {
@@ -489,7 +505,7 @@ struct Prose: View {
     }
 
     /// Bold, code and links inside a line. Only a web link stays one.
-    static func inline(_ s: String) -> AttributedString {
+    nonisolated static func inline(_ s: String) -> AttributedString {
         guard var a = try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return AttributedString(s) }
         for run in a.runs where run.link != nil && run.link?.scheme != "https" { a[run.range].link = nil }
         return a
@@ -547,5 +563,12 @@ struct Composer: View {
         }
         .padding(DS.Space.s16)
         .background(Color.canvas)
+    }
+}
+
+extension View {
+    /// A tap on what you were reading puts the keyboard away. Not around a text field: a tap in one is for typing.
+    func tapHidesKeyboard() -> some View {
+        contentShape(.rect).gesture(TapGesture().onEnded { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) })
     }
 }

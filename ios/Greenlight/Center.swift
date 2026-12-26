@@ -8,12 +8,14 @@ struct Center: View {
     @AppStorage("center-list") private var list = false
     @Binding var path: [Screen]
     let pair: () -> Void
+    @AppStorage(Projects.key) private var saved = ""
 
     var body: some View {
-        let spots = store.spots
+        let project = store.project(saved), spots = store.spots.filter { Projects.shows($0.space.project, in: project) }
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 header(spots)
+                Projects()
                 Troubles(pair: pair)
                 ForEach(store.hosts) { h in
                     if h.trouble == nil, h.boardPage.failed {
@@ -83,15 +85,33 @@ struct Center: View {
         Comb {
             ForEach(spots) { s in
                 Button { path.append(.space(s.place)) } label: { Hex(space: s.space) }.buttonStyle(.plain)
+                    .contentShape(.contextMenuPreview, Hexagon())
+                    .contextMenu { quick(s) }
             }
         }
         .animation(still ? nil : .easeOut(duration: 0.2), value: spots.map(\.id))  // the most urgent moves up, and the rest make room
+    }
+
+    /// What a long press offers.
+    @ViewBuilder private func quick(_ s: Store.Spot) -> some View {
+        Button { path.append(.space(s.place)) } label: { Label { Text("Open") } icon: { Image(ds: "hex", size: 20) } }
+        ForEach((s.space.asks ?? []).map { Store.Asked.id(s.host, $0) }.filter { id in store.asked.contains { $0.id == id } }, id: \.self) { id in
+            Button { path.append(.answer(id)) } label: { Label { Text("Answer its question…") } icon: { Image(ds: "question", size: 20) } }
+        }
+        if s.space.agent != "none" {
+            Button { path.append(.terminal(s.place)) } label: { Label { Text("See its terminal") } icon: { Image(ds: "terminal", size: 20) } }
+        }
+        Button { store.askChief(s.host.id, "About “\(s.space.title)”: ") } label: { Label { Text("Ask Chief about this…") } icon: { Image(ds: "chat", size: 20) } }
+        if let link = s.space.link {
+            Link(destination: link) { Label { Text("Open \(s.space.ref) on the web") } icon: { Image(ds: "external", size: 20) } }
+        }
     }
 
     private func rows(_ spots: [Store.Spot]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(spots) { s in
                 Button { path.append(.space(s.place)) } label: { SpaceRow(spot: s, host: store.hosts.count > 1).contentShape(.rect) }.buttonStyle(.plain)
+                    .contextMenu { quick(s) }
                 if s.id != spots.last?.id { Rectangle().fill(Color.hairline).frame(height: 1) }
             }
         }
@@ -114,7 +134,7 @@ struct Center: View {
     private var empty: some View {
         VStack(alignment: .leading, spacing: DS.Space.s4) {
             Icon("hex", 20).foregroundStyle(Color(DS.Palette.fgFaint))
-            Text(store.hosts.isEmpty ? "No host paired" : "No workspaces yet").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+            Text(store.hosts.isEmpty ? "No host paired" : store.project(saved).isEmpty ? "No workspaces yet" : "No workspaces in this project").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
             Text(store.hosts.isEmpty ? "Pair a host to see its workspaces here." : "Each task your agents work on gets a hex here.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             if store.hosts.isEmpty { Button("Pair a host…", action: pair).buttonStyle(.ds(.secondary)).padding(.top, DS.Space.s8) }
         }

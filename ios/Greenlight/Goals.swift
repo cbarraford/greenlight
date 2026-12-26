@@ -3,17 +3,18 @@ import SwiftUI
 /// The Loft under its questions: your goals, what shipped lately and what Chief decided. An empty section isn't drawn (DESIGN.md §10.19a).
 struct Goals: View {
     @Environment(Store.self) private var store
+    let project: String
     let open: (Place) -> Void
     @State private var quiet = false
     @State private var all = false
 
     var body: some View {
-        let goals = store.goals, loud = goals.filter { $0.kind != .quiet }, still = goals.filter { $0.kind == .quiet }
-        let shipped = store.shipped, decided = store.decided
+        let goals = store.goals.filter { Projects.shows($0.projects, in: project) }, loud = goals.filter { $0.kind != .quiet }, still = goals.filter { $0.kind == .quiet }
+        let shipped = store.shipped.filter { Projects.shows($0.project, in: project) }, decided = store.decided.filter { Projects.shows($0.what.project, in: project) }
         if store.loadingGoals {
             section("Your goals") { Skeleton() }
         } else if goals.isEmpty && shipped.isEmpty && store.hosts.contains(where: { $0.loft != nil }) {
-            Empty()
+            Empty(all: project.isEmpty)
         } else if !goals.isEmpty {
             section(store.offline ? store.asOf.map { "Your goals, \(ago($0))" } ?? "Your goals" : "Your goals") {
                 rows(quiet ? loud + still : loud) { goal in
@@ -66,9 +67,10 @@ struct Goals: View {
 }
 
 private struct Empty: View {
+    let all: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s4) {
-            Text("No goals yet").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+            Text(all ? "No goals yet" : "No goals in this project").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
             Text("What you ask Chief to get done on your hosts shows up here.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
         }
         .padding(.top, DS.Space.s12)

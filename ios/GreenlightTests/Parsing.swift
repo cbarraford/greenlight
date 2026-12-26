@@ -929,6 +929,13 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(!gate.timedOut)
         #expect(!store.pairing && store.hosts.count == 1)
     }
+    @Test func aProjectHidesOnlyWhatIsAnothers() {
+        #expect(Projects.shows("depot", in: "") && Projects.shows("depot", in: "depot") && !Projects.shows("shop", in: "depot"))
+        #expect(Projects.shows(nil as String?, in: "depot") && Projects.shows("", in: "depot"))  // no project, or a host that doesn't say
+        #expect(Projects.shows(["shop", "depot"], in: "depot") && !Projects.shows(["shop"], in: "depot"))
+        #expect(Projects.name("acme/shop", among: ["acme/shop", "acme/depot"]) == "shop")
+        #expect(Projects.name("acme/shop", among: ["acme/shop", "zed/shop"]) == "acme/shop")
+    }
     @Test func aRuleAcrossTheTerminalFitsThePhone() {
         #expect(Terminal.rule(String(repeating: "─", count: 120)).count == 20)
         #expect(Terminal.rule("--- a/file.txt with a long name ---") == "--- a/file.txt with a long name ---")

@@ -20,6 +20,7 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
     let workspace: String?, goal: String?
     let options: [Option]
     var suggest: Suggestion?
+    var kind: String?, project: String?
     var typed_held: String?  // why it can't be answered in your own words
 
     /// What Chief would pick, and how often you picked the same: `agree` of the last `count` like it.
@@ -43,9 +44,10 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
 
 /// One host's goals, what shipped and what Chief decided there (scripts/phone_loft.py).
 struct LoftPage: Codable, Hashable, Sendable {
-    struct Shipped: Codable, Identifiable, Hashable, Sendable { let id: String, title: String, at: Double }
+    struct Shipped: Codable, Identifiable, Hashable, Sendable { let id: String, title: String, at: Double; var project: String? }
     struct Decided: Codable, Identifiable, Hashable, Sendable {
         let what: String, why: String, goal: String, workspace: String, at: Double
+        var project: String?
         var id: Self { self }
     }
     let goals: [Goal], shipped: [Shipped], decided: [Decided], confidence: String
@@ -66,6 +68,7 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
     let driven: Int, live: Int  // workspaces Chief drives, of those still going
     let moved: Double
     let asks: [String]          // Question.id
+    var projects: [String]?     // a campaign can span several
     var workspaces: [String]?   // Space.id, the most urgent first
 
     var detail: String { progress.of > 1 ? "\(say). \(progress.done) of \(progress.of) \(progress.unit) done" : say }
@@ -86,7 +89,11 @@ struct Space: Codable, Identifiable, Hashable, Sendable {
     let ref: String, url: String  // its PR, or empty
     let state: State
     let agent: String, next: String
+    var asks: [String]?  // Question.id
+    var link: URL? { webLink(url) }
 }
+
+private func webLink(_ url: String) -> URL? { URL(string: url).flatMap { $0.scheme == "https" ? $0 : nil } }
 
 /// A workspace's own page.
 struct SpacePage: Codable, Hashable, Sendable {
@@ -105,7 +112,7 @@ struct SpacePage: Codable, Hashable, Sendable {
     var asks: [String]?  // Question.id, the ones about it
     let agent: Agent
     let terminal: Bool
-    var link: URL? { URL(string: url).flatMap { $0.scheme == "https" ? $0 : nil } }
+    var link: URL? { webLink(url) }
 }
 
 /// Something typed or pressed for an agent. The host types an `id` once, so sending it again after a lost reply is safe.

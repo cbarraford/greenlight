@@ -165,7 +165,7 @@ that service charges.
    "phone": {"enabled": true, "live": {"provider": "openai", "key": "~/.greenlight/live.key"}}
    ```
 
-3. Open the Chief tab. **Live Chat** is at the top right once the host has a key.
+3. Open the Chief tab and tap **Live Chat**, at the top right. Without a key it says what's missing.
 
 You can talk over an answer to cut in. **Stop** or **never mind** ends what Chief is working on. The call ends when you leave the app or lock the
 phone, and after five minutes with nothing from the phone. With Gemini, the answer to a choice you tapped or typed shows but isn't read aloud.

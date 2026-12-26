@@ -80,6 +80,16 @@ struct WordsField: View {
     @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            field
+            if typing {  // Return starts a new line, so this is the way out
+                Button { typing = false } label: { Icon("chevron-down", 20).foregroundStyle(Color.muted).frame(width: 44, height: 44).contentShape(.rect) }
+                    .buttonStyle(.plain).accessibilityLabel("Hide keyboard")
+            }
+        }
+    }
+
+    private var field: some View {
         TextField("", text: $words, prompt: Text(prompt).foregroundStyle(Color.muted), axis: .vertical)
             .id(size)  // a field that grew with the text size stays that tall when the size goes back, unless it's a new one
             .type(DS.TypeRole.title, 400).lineLimit(1...6).focused($typing).accessibilityLabel(prompt)

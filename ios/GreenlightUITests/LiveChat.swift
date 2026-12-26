@@ -53,7 +53,7 @@ import XCTest
         see(field)
         field.typeText("Please add a task")
         app.buttons["Send"].tap()
-        app.buttons["Hide keyboard"].tap()
+        app.buttons["Stop typing"].tap()
         see(app.buttons["Allow once"])
         shot("live-approval")
         app.buttons["Allow once"].tap()

@@ -36,7 +36,7 @@ struct LiveChat<Choices: View>: View {
             } else if let note { Note(words: note).padding(.horizontal, DS.Space.s16) }
             HStack(alignment: .top, spacing: DS.Space.s32) {
                 round(call.muted ? "mic-off" : "mic", call.muted ? "Unmute" : "Mute") { call.mute(!call.muted) }
-                round("keyboard", typing ? "Hide keyboard" : "Type") { typing.toggle(); field = typing }
+                round("keyboard", typing ? "Stop typing" : "Type") { typing.toggle(); field = typing }
                 round("stop", "End") { call.end() }
             }
             .padding(.bottom, DS.Space.s12)
