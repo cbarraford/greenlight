@@ -1436,6 +1436,11 @@ def test_live_processes_decide_claude_bg_shells_over_redrawn_screen(gl_home, tmp
             screens["%8"] = screens["%8"].replace("❯ ", "❯ fix the flaky test")
             ags = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]
             assert (ags[0]["state"], ags[0].get("shells")) == ("working", True)
+            _launches(False)
+            screens["%8"] = "\n".join(["⏺ Please run /login · API Error: 401", "✻ Cooked for 14s", rule, "❯ ", rule, "  ? for shortcuts"]) + "\n"
+            assert ade_basement.screen_state(screens["%8"].splitlines())["state"] == "logged_out"
+            ags = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]
+            assert (ags[0]["state"], ags[0].get("shells")) == ("working", True)
             panes[0]["title"] = title
 
             kids_table[4242] = [(4300, "02:00:05", snap_cmd)]

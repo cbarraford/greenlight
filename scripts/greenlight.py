@@ -2062,8 +2062,8 @@ def screen(ws, terminals):
         return None
     lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail]
     agent_name = ws["agent"].get("type") or terms[0].get("agentIdentity") or ""
-    live = bool(ws["agent"].get("shells")) if pane and ws["agent"].get("shells_checked") else None  # pane: terms holds only its terminal
-    seen = ade_common.agent_state(lines, agent_name, live_shells=live)
+    live = {"live_shells": bool(ws["agent"].get("shells"))} if pane and ws["agent"].get("shells_checked") else {}  # pane: terms holds only its terminal
+    seen = ade_common.agent_state(lines, agent_name, **live)
     shown = ade_common._trim_tail(lines)  # use the same view of the composer as the state classifier
     seen["spinner"] = ade_common.spinner_above(shown)  # agy's under a wrapped tray row: only this and the model see it
     rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below

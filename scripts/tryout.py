@@ -310,7 +310,7 @@ def acquire_slot(
     stack = contextlib.ExitStack()
     try:  # only the wait is "busy": a TimeoutError from the caller's body passes through as itself
         if lock_dir.name in ("gui", "ios"):
-            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs, first, cancel_event=cancel_event))
+            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs, first and lock_dir.name == "gui", cancel_event=cancel_event))
         else:
             held = stack.enter_context(state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label, cancel_event=cancel_event))
     except TimeoutError as e:

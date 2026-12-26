@@ -364,6 +364,8 @@ def _state(title, tail=None, cmd="", _ask_checked=False, live_shells=None):
         return "working", False
     if kind == "claude" and seen == "finished" and _claude_shells(tail or [], live_shells):
         return "working", True
+    if kind == "claude" and seen == "unsent_draft" and live_shells and live_shells():  # no chip read under a draft: only the processes say
+        return "working", True
     if kind == "agy" and seen == "finished" and agy_bg_tasks(tail or []):
         return "working", True
     return "done", False
@@ -1373,7 +1375,7 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
         if (fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ())
                 and seen_st not in ("rate_limited", "logged_out")):
             s = "working"
-    if s == "done" and kind == "claude" and not p.get("_shells_checked") and _check_live():  # a draft or an error on screen hid them from _state
+    if s == "done" and kind == "claude" and not p.get("_shells_checked") and _check_live():  # a usage limit or a logged-out error on screen hid them from _state
         s, shells = "working", True
     if kind == "claude" and s == "waiting" and owner:  # an AskUserQuestion picker: its question, from the transcript
         return kind, s, ade_common.claude_ask(owner, tail or [], _claude_home(p.get("session"))), False, False

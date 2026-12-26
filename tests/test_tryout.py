@@ -1552,8 +1552,8 @@ def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):
     folder = tmp_path / "locks/ios"
     order: list[str] = []
 
-    def enter(label):
-        with tryout.acquire_slot(folder, wait_secs=10, label=label):
+    def enter(label, **kw):
+        with tryout.acquire_slot(folder, wait_secs=10, label=label, **kw):
             order.append(label)
 
     def queued(n):
@@ -1566,7 +1566,7 @@ def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):
         with tryout.acquire_slot(folder, label="holder"):
             f1 = pool.submit(enter, "ios-1")
             queued(1)
-            f2 = pool.submit(enter, "ios-2")
+            f2 = pool.submit(enter, "ios-2", first=True)  # only the desktop has a front of the queue
             queued(2)
             assert [w["label"] for w in tryout.gui_waiters(folder)] == ["ios-1", "ios-2"]
             order.append("holder")
@@ -1583,3 +1583,13 @@ def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):
     ):
         pytest.fail("should have timed out at the cap")
     assert not tryout.gui_waiters(folder)
+
+    # A test host's stop time ends the wait and gives up its place.
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool, tryout.acquire_slot(folder, label="holder"):
+        waiter = pool.submit(enter, "stopped", cancel_event=stop)
+        queued(1)
+        stop.set()
+        with pytest.raises(TimeoutError):
+            waiter.result(timeout=3)
+    assert not tryout.gui_waiters(folder) and "stopped" not in order
