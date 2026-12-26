@@ -257,36 +257,102 @@ def split_options(text):
     return "\n".join(lines[:-1]).strip(), [o.strip() for o in last[8:].split("|") if o.strip()]
 
 
-def rows():
+_ROW_STRS = ("id", "name", "path", "project", "forge", "branch", "goal", "card", "comment", "_stale_class")
+_SUB_STRS = {
+    "next": ("step", "owner", "action", "phase", "asked", "quota_agent"),
+    "mr": ("ref", "state", "sha", "title", "role", "source_branch", "target_branch", "web_url", "threads_fingerprint"),
+    "agent": ("state", "type"),
+}
+_NESTED_DICTS = {"mr": ("verify", ("phase", "verdict", "summary", "sha")), "agent": ("asking", ("kind",))}
+
+
+def _finite_num(v):
+    return not isinstance(v, bool) and (isinstance(v, int) or (isinstance(v, float) and math.isfinite(v)))
+
+
+def _clean_sub(d, strs):
+    if d is None:
+        return None
+    if not isinstance(d, dict):
+        return {}
+    return {k: (v if isinstance(v, str) else None) if k in strs else v for k, v in d.items()}
+
+
+def clean_row(r):
+    """Return a shallow copy of scan row `r` with wrong-typed fields in `_ROW_STRS`/`_SUB_STRS`/`_NESTED_DICTS`
+    (plus `mr.threads`, `mr.verify.ts`, and `mr.verify.checked`) blanked so scan-row readers never crash on them."""
+    if not isinstance(r, dict):
+        return {}
+    out = {k: (v if isinstance(v, str) else None) if k in _ROW_STRS else v for k, v in r.items()}
+    for sec, strs in _SUB_STRS.items():
+        if sec in out:
+            sub = _clean_sub(out[sec], strs)
+            if isinstance(sub, dict):
+                if sec in _NESTED_DICTS and _NESTED_DICTS[sec][0] in sub:
+                    nk, nstrs = _NESTED_DICTS[sec]
+                    sub[nk] = _clean_sub(sub[nk], nstrs)
+                if sec == "mr":
+                    if "threads" in sub:
+                        sub["threads"] = sub["threads"] if _finite_num(sub["threads"]) else None
+                    if isinstance(ver := sub.get("verify"), dict):
+                        if "ts" in ver:
+                            ver["ts"] = ver["ts"] if _finite_num(ver["ts"]) else None
+                        if "checked" in ver:
+                            chk = ver["checked"]
+                            ver["checked"] = (
+                                [p for p in chk if isinstance(p, list | tuple) and len(p) == 2
+                                 and isinstance(p[0], str) and (p[1] is None or _finite_num(p[1]))]
+                                if isinstance(chk, list) else None
+                            )
+            out[sec] = sub
+    return out
+
+
+def scan():
+    """(rows, whole) of the last scan. whole is False when some of it can't be read or an id repeats,
+    so a workspace not in rows may still be there."""
     f = _state() / "last.json"
     try:
-        return json.loads(f.read_text()).get("rows", []) if f.exists() else []
-    except ValueError:
-        return []
+        raw = json.loads(f.read_text()) if f.exists() else {"rows": []}
+    except (OSError, ValueError, RecursionError):
+        return [], False
+    raw_rows = raw.get("rows") if isinstance(raw, dict) else None
+    if not isinstance(raw_rows, list):
+        return [], False
+    cleaned = [clean_row(r) for r in raw_rows if isinstance(r, dict)]
+    ids = {r["id"] for r in cleaned if r.get("id") and r.get("name")}
+    return cleaned, len(ids) == len(raw_rows)
+
+
+def rows():
+    return scan()[0]
 
 
 def situation(r):
     """A scan row as the situation a question was asked in."""
+    r = clean_row(r)
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
     try:
-        host = urllib.parse.urlsplit(str(mr.get("web_url") or "").strip()).hostname or ""
+        host = urllib.parse.urlsplit((mr.get("web_url") or "").strip()).hostname or ""
     except ValueError:
         host = ""
     return {"_stale_forge": bool(r.get("_stale_forge")), "mr_host": host,
-            "workspace": r["name"], "worktree_id": r["id"], "repo": r.get("project"), "role": mr.get("role"), "step": nxt.get("step"),
-            "owner": nxt.get("owner"), "mr": mr.get("ref"), "goal": r.get("goal"), "sha": mr.get("sha"),
-            "target_branch": mr.get("target_branch"), "forge": r.get("forge"), "branch": r.get("branch")}
+            "workspace": r.get("name"), "worktree_id": r.get("id"), "repo": r.get("project"), "role": mr.get("role"),
+            "step": nxt.get("step"), "owner": nxt.get("owner"), "mr": mr.get("ref"), "goal": r.get("goal"),
+            "sha": mr.get("sha"), "target_branch": mr.get("target_branch"), "forge": r.get("forge"),
+            "branch": r.get("branch")}
 
 
 def situations(names=(), text="", infer_ws=True):
     """The scanned workspaces a question is about: the ones named (name or id), else the ones its text names."""
-    scanned = rows()
-    by = {r["id"]: r for r in scanned} | {r["name"]: r for r in scanned}
-    hit = [by[n] for n in names if n in by]
-    if not hit and infer_ws and text:
+    scanned, whole = scan()
+    by = {r["id"]: r for r in scanned if r.get("id")} | {r["name"]: r for r in scanned if r.get("name")}
+    hit = [by[n] for n in names if isinstance(n, str) and n in by]
+    if not hit and infer_ws and text and whole:  # a damaged scan may have lost the one meant and kept another repo's of its name
         # ponytail: a name counts when it stands alone in the text; a 3-letter workspace called "fix" would over-match
-        hit = [r for r in scanned if len(r["name"]) > 3 and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
-    return [situation(r) for r in {r["id"]: r for r in hit}.values()]
+        hit = [r for r in scanned if r.get("name") and len(r["name"]) > 3
+               and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
+    return [situation(r) for r in {(r.get("id") or id(r)): r for r in hit}.values()]
 
 
 def slug(s):
@@ -538,8 +604,9 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
     if via != "ping" and not rec.get("loop_breaker"):
         _append_records([rec])
         return rec["id"]
-    held = (next(((r.get("next") or {}).get("asked") for r in rows() if r.get("id") == rec.get("worktree_id")), None)
-            if via == "ping" and rec.get("loop_snapshot") else None)
+    wid = rec.get("worktree_id")
+    held = (next((_dict(r.get("next")).get("asked") for r in rows() if r.get("id") == wid), None)
+            if via == "ping" and rec.get("loop_snapshot") and wid else None)
     with book() as recs:
         for r in recs:
             if via == "ping" and rec.get("loop_snapshot") and r["via"] == via and _pending_loop(r, rec, held=held):
