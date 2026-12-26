@@ -57,6 +57,8 @@ DEFAULT_MIN_FREE_GB = 5.0
 DEFAULT_GC_HOURS = 24.0
 DEFAULT_SLOT_WAIT_SECS = 600
 GUI_WAIT_SECS = 30 * 60  # The single desktop serves CI first, then local suites in arrival order.
+# Hang guards for the nightly job's suites. The core one takes ~450 s on a quiet mini.
+CI_UI_SECS = {"": 900, "_l1": 300, "_palette": 300, "_relaunch": 300}
 SYNC_EXCLUDES = (
     ".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage",
     "*.xcresult", ".DS_Store", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
@@ -2086,7 +2088,7 @@ def _ci_ui() -> int:
     folder = Path(REMOTE_GUI_DIR).expanduser()
     print("Waiting for the native test desktop")
     with acquire_slot(folder, wait_secs=GUI_WAIT_SECS, label=f"ci-{os.getpid()}", first=True):
-        for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300), ("_relaunch", 300)):
+        for suffix, timeout in CI_UI_SECS.items():
             suite = f"tests/test_uitest{suffix}.py"
             print(f"Running {suite}")
             rc, _, _, timed_out = run_in_group([sys.executable, "-u", suite], timeout=timeout, stream=True)

@@ -410,6 +410,7 @@ def test_prebake_never_shoots_the_mac_app_for_an_iphone_change(isolated_env, tmp
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-q", "-m", "change"], check=True)
     seen = {}
+    _host_is(monkeypatch, "laptop.local")  # not this machine's ssh config or DNS
     monkeypatch.setattr(tryout, "configured_hosts", lambda _cfg: ["mini"])
     monkeypatch.setattr(tryout, "run_tryout", lambda **kw: seen.update(kw) or {"ok": True})  # the Mac run itself
     row = {"path": str(repo), "mr": {"target_branch": "main"}}
@@ -1421,7 +1422,7 @@ def test_ci_native_suites_share_one_tryout_gui_slot(isolated_env, tmp_path, monk
     monkeypatch.setattr("run_py_tests.run_in_group", suite)
     assert tryout.main(["_ci-ui"]) == 0
     assert seen == [([sys.executable, "-u", f"tests/test_uitest{suffix}.py"], timeout)
-                    for suffix, timeout in [("", 420), ("_l1", 300), ("_palette", 300), ("_relaunch", 300)]]
+                    for suffix, timeout in [("", 900), ("_l1", 300), ("_palette", 300), ("_relaunch", 300)]]
     assert not slot.exists()
     with mock.patch("run_py_tests.run_in_group", return_value=(0, "", "", True)) as run:
         assert tryout.main(["_ci-ui"]) != 0

@@ -461,6 +461,7 @@ def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(pla
     monkeypatch.setattr(auto.Path, "home", classmethod(lambda cls: tmp_path / "user"))
     monkeypatch.setattr(auto.sys, "platform", platform)
     monkeypatch.setattr(auto.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(auto.getpass, "getuser", lambda: "no-linger")  # not whether this machine's own user lingers
     monkeypatch.setattr(auto.sys, "argv", ["auto.py", "install"])
     auto.main()
     if platform == "darwin":
