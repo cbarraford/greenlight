@@ -80,6 +80,20 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
       assert.equal(await f.locator("#bio").evaluate(e => getComputedStyle(e, "::after").content), '"<LinkedIn>"');
       assert.equal(await f.locator("link-card#lc").textContent(), "Card");
       assert.equal(await f.locator("#st").textContent(), "<LinkedIn>");
+      // DOM-clobbering names on <form>/<img> must not break scrubbing or drop <head>/CSP/content (WebKit exposes Document named items)
+      const u = `http://127.0.0.1:${stageDoor.srv.address().port}`;
+      await p.evaluate(url => stage.html(
+        `<form name="querySelectorAll"><link rel="preconnect" href="${url}"></form><p id="kept1">K1</p>`), u);
+      const clobSrc = await p.getAttribute("#s iframe", "srcdoc");
+      assert.ok(clobSrc.includes('http-equiv="Content-Security-Policy"') && clobSrc.includes('<p id="kept1">K1</p>') && !/<link\b/i.test(clobSrc),
+        "form[name=querySelectorAll] must not break scrubbing or drop CSP/body");
+      await p.evaluate(url => stage.html(
+        `<form name="documentElement"><input name="outerHTML"><link rel="preconnect" href="${url}"></form>`
+        + `<img name="documentElement"><p id="kept2">K2</p>`), u);
+      assert.equal(await f.locator("#kept2").textContent(), "K2");
+      assert.equal(await f.locator("link").count(), 0);
+      assert.equal(await f.locator('meta[http-equiv="Content-Security-Policy"]').count(), 1);
+      assert.equal(stageDoor.hits, 0, "DOM-clobbered page connected");
     } finally {
       await q?.close();
       stageDoor.srv.close();

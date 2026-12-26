@@ -1450,17 +1450,23 @@ window.stage = {
     const head = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">`
       + `<style>:root{${vars()}}body{margin:0;padding:24px;background:var(--bg);color:var(--text);font:var(--ds-type-body-copy)}</style>`;
     const bad = "link, iframe, frame, frameset";
+    const qsaDoc = Document.prototype.querySelectorAll, qsaFrag = DocumentFragment.prototype.querySelectorAll;
+    const removeEl = Element.prototype.remove;
+    const docEl = Object.getOwnPropertyDescriptor(Document.prototype, "documentElement").get;
+    const outer = Object.getOwnPropertyDescriptor(Element.prototype, "outerHTML").get;
+    const tplContent = Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype, "content").get;
     const scrub = root => {
+      const qsa = root instanceof Document ? qsaDoc : qsaFrag;
       let n = 0;
-      for (const el of root.querySelectorAll(bad)) { el.remove(); n++; }
-      for (const t of root.querySelectorAll("template")) if (t.content) n += scrub(t.content);
+      for (const el of qsa.call(root, bad)) { removeEl.call(el); n++; }
+      for (const t of qsa.call(root, "template")) if (t instanceof HTMLTemplateElement) n += scrub(tplContent.call(t));
       return n;
     };
     const parse = s => new DOMParser().parseFromString(s, "text/html");
     let doc = parse(head + str(body)), out = head;
     scrub(doc);
     for (let i = 0; i < 4; i++) {
-      const next = doc.documentElement.outerHTML;
+      const next = outer.call(docEl.call(doc));
       doc = parse(next);
       if (!scrub(doc)) { out = next; break; }
     }
