@@ -98,6 +98,8 @@ PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's
 _MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*(?:[:)\]]|[-–—]\s)", re.I)  # a tag, not "low-level …"
 _NO_DEFECT_RE = re.compile(r"\W*(?:none|n/?a|no defects?(?: found)?)\W*\Z", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
+# Tests the tier's own gates run. A UI suite isn't one: test-py leaves it out, so a verifier still looks at it.
+_TEST_FILE_RE = re.compile(r"tests/(?:conftest\.py|test_(?!uitest)[^/]+\.(?:py|cjs))|app/Tests/.+\.swift")
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _SCORE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)(?::(.*))?\Z", re.S)
 
@@ -264,6 +266,7 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
         "needs_mac": bool(cats & {"swift", "web", "ios", "macos"}),
         "ux_required": ux_required,
         "pure_docs": is_pure_docs_diff(files or []),
+        "tests_only": is_tests_only_diff(files or []),
         "required_gates": dedup_gates,
         "required_dimensions": req_dims,
         "file_count": len([f for f in (files or ()) if isinstance(f, str) and f.strip()]),
@@ -281,6 +284,13 @@ def is_pure_docs_diff(files: list[str]) -> bool:
         if Path(p).suffix.lower() not in PURE_DOCS_EXTS:
             return False
     return True
+
+
+def is_tests_only_diff(files: list[str]) -> bool:
+    """True when a diff changes at least one test the gates run, and beyond such tests only pure docs."""
+    cleaned = [_norm_rel_path(f) for f in (files or ()) if isinstance(f, str) and f.strip()]
+    rest = [p for p in cleaned if not _TEST_FILE_RE.fullmatch(p)]
+    return len(rest) < len(cleaned) and (not rest or is_pure_docs_diff(rest))
 
 
 def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str]:
@@ -380,7 +390,7 @@ def _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven,
         return "uncertain", "no tier and no required gates: can't tell which hard gates had to run"
     if missing_gates:
         return "uncertain", f"required gates not run: {', '.join(missing_gates[:6])}"
-    return "pass", (f"grade {avg:.2f}/5 (all gates green)" if avg is not None else "all hard gates green (docs fast-track)")
+    return "pass", (f"grade {avg:.2f}/5 (all gates green)" if avg is not None else f"all hard gates green ({fasttrack} fast-track)")
 
 
 def required_scenario_names(required, scenarios) -> list[str]:
@@ -423,7 +433,7 @@ def evaluate_grade(
     config: dict[str, Any] | None = None,
     strict_unproven: bool = True,
     required_gates: Any = None,
-    docs_fasttrack: bool = False,
+    docs_fasttrack: bool | str = False,
     gate_floor: bool = True,
     required_scenarios: Any = (),
     scenarios: Any = (),
@@ -432,7 +442,8 @@ def evaluate_grade(
 ) -> dict[str, Any]:
     """Evaluate hard gates + rubric scores + defects + unproven gaps into an enforced verdict and scorecard.
     `required_gates` is the evidence producer's own list (tryout's plan, web_env's checks); else the tier's.
-    `docs_fasttrack` (code callers only, never the CLI) lets a docs-tier diff with green gates pass without scores.
+    `docs_fasttrack` (code callers only, never the CLI) lets a docs-tier diff with green gates pass without scores;
+    `"tests"` does the same for a tests-only diff, whose tier still sets the gates it needs.
     `gate_floor=False` (code callers only: bughunt's patch review, never a verify receipt) requires only `required_gates`."""
     req = (requested_verdict or "auto").strip().lower()
     if req not in ("auto", "pass", "fail", "uncertain"):
@@ -457,8 +468,9 @@ def evaluate_grade(
     floor = [] if own else tier_gates(tier)
     req_gates = list(dict.fromkeys([*floor, *declared])) if own or floor else []  # no tier: only a producer's list counts
     missing_gates = [g for g in req_gates if g not in ran]
+    fasttrack = "" if vals else "tests" if docs_fasttrack == "tests" else "docs" if docs_fasttrack and tier == "docs" else ""
     computed, reason = _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,
-                                         req_gates, missing_gates, th, docs_fasttrack and tier == "docs" and not vals)
+                                         req_gates, missing_gates, th, fasttrack)
     pins = required_scenario_names(required_scenarios or (), scenarios)
     failed_scenarios, missing_scenarios = scenario_outcomes(pins, scenarios, sha)
     if failed_scenarios:
@@ -531,19 +543,21 @@ def grade_bundle(
     is_docs_bundle = bundle["pure_docs"] is True if isinstance(bundle.get("pure_docs"), bool) else (
         not truncated_diff and is_pure_docs_diff(diff_files)
     )
-    docs_fasttrack = (
-        tier == "docs"
-        and not scores
-        and is_docs_bundle
+    is_tests_bundle = bundle["tests_only"] is True if isinstance(bundle.get("tests_only"), bool) else (
+        not truncated_diff and is_tests_only_diff(diff_files)
+    )
+    clean = (
+        not scores
         and not (bundle.get("scenarios") or bundle.get("required_scenarios"))
         and not (bundle.get("defects") or ())
         and not (bundle.get("unproven") or ())
         and bool(norm_gates)
         and all(g["ok"] for g in norm_gates)
     )
+    docs_fasttrack: bool | str = clean and ((tier == "docs" and is_docs_bundle) or (is_tests_bundle and "tests"))
     missing = [] if docs_fasttrack else [k for k in req_dims if k not in scores]
     if docs_fasttrack:
-        provider = provider or "docs-fasttrack"
+        provider = provider or ("tests-fasttrack" if docs_fasttrack == "tests" else "docs-fasttrack")
     if missing:
         try:
             dec = decide_mod or importlib.import_module("decide")

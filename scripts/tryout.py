@@ -1579,7 +1579,7 @@ def _record_tryout_result(record_target: str, sha: str, tier: str, chosen_host: 
         workspace=workspace, required_gates=src.get("required_gates") or bundle.get("required_gates"),
         required_scenarios=bundle.get("required_scenarios") or (),
         revision_verified=bundle.get("revision_verified", True) is True,
-        docs_fasttrack=bool(grade_rep and grade_rep.get("docs_fasttrack") is True),  # grade_bundle's own, in this process
+        docs_fasttrack=(grade_rep or {}).get("docs_fasttrack") or False,  # grade_bundle's own, in this process
     )
 
 
@@ -1831,6 +1831,8 @@ def run_tryout(
     bundle["diff_files"] = plan["files"]
     if "pure_docs" in plan:
         bundle["pure_docs"] = bool(plan["pure_docs"])
+    if "tests_only" in plan:
+        bundle["tests_only"] = bool(plan["tests_only"])
     if "file_count" in plan:
         bundle["file_count"] = int(plan["file_count"])
     if plan["scenarios"]:

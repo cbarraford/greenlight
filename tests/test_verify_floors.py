@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -89,6 +90,30 @@ def test_the_docs_fasttrack_is_for_code_callers_only(gl_home):
     gf.write_text(json.dumps({"tier": "docs", "provider": "docs-fasttrack", "gates": lint, "docs_fasttrack": True}))
     greenlight.verify_cli(["acme/docs", "2", "auto", "--sha", "abcdef1", "--grade-file", str(gf)])
     assert greenlight.verifications()["acme/docs#2"]["verdict"] == "uncertain"
+
+
+def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
+    for files, want in ((["tests/test_a.py"], True), (["tests/conftest.py", "tests/test_a.cjs", "app/Tests/A.swift", "README.md"], True),
+                        (["README.md"], False), ([], False), (["tests/test_a.py", "scripts/a.py"], False),
+                        (["tests/test_uitest_l1.py"], False), (["tests/js_harness.cjs"], False), (["tests/perf_baseline.json"], False),
+                        (["tests/test_a.py", ".github/workflows/tests.yml"], False), (["tests/../scripts/test_a.py"], False)):
+        assert vg.is_tests_only_diff(files) is vg.classify_diff(files)["tests_only"] is want, files
+
+    def bundle(**kw):
+        info = vg.classify_diff(["tests/test_a.py"])
+        gates = [{"name": g, "ok": True} for g in info["required_gates"]]
+        return {**info, "diff_files": ["tests/test_a.py"], "gates": gates, **kw}
+
+    got = vg.grade_bundle(bundle())
+    assert (got["verdict"], got["provider"], got["docs_fasttrack"]) == ("pass", "tests-fasttrack", "tests")
+    many = [f"tests/test_{i}.py" for i in range(60)]
+    for worse in ({"gates": bundle()["gates"][:-1]}, {"unproven": ["x"]}, {"defects": ["major: x"]}, {"scenarios": [{"name": "s", "ok": True}]},
+                  {"tests_only": False}, {"tests_only": None, "diff_files": many, "file_count": 61}):
+        assert vg.grade_bundle(bundle(**worse), decide_mod=mock.Mock(batch=lambda *a, **k: []))["verdict"] != "pass", worse
+    gf = gl_home / "grade.json"  # nor can a grade file claim it
+    gf.write_text(json.dumps({"tier": "python", "gates": bundle()["gates"], "docs_fasttrack": "tests", "tests_only": True}))
+    greenlight.verify_cli(["acme/docs", "3", "auto", "--sha", "abcdef1", "--grade-file", str(gf)])
+    assert greenlight.verifications()["acme/docs#3"]["verdict"] == "uncertain"
 
 
 def test_verify_record_grades_a_pass(gl_home):
