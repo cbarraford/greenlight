@@ -164,7 +164,7 @@ def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
     assert (got["verdict"], got["provider"], got["docs_fasttrack"]) == ("pass", "tests-fasttrack", "tests")
     many = [f"tests/test_{i}.py" for i in range(60)]
     for worse in ({"gates": bundle()["gates"][:-1]}, {"unproven": ["x"]}, {"defects": ["major: x"]}, {"scenarios": [{"name": "s", "ok": True}]},
-                  {"tests_only": False}, {"tests_only": None, "diff_files": many, "file_count": 61}):
+                  {"tests_only": False}, {"tests_only": None}, {"tests_only": None, "diff_files": many, "file_count": 61}):
         assert vg.grade_bundle(bundle(**worse), decide_mod=mock.Mock(batch=lambda *a, **k: []))["verdict"] != "pass", worse
     gf = gl_home / "grade.json"  # nor can a grade file claim it
     gf.write_text(json.dumps({"tier": "python", "gates": bundle()["gates"], "docs_fasttrack": "tests", "tests_only": True}))
