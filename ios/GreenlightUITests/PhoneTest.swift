@@ -17,7 +17,7 @@ struct HostControl {
         done.wait()
         if let e = out.2 { throw e }
         let text = String(decoding: out.0 ?? Data(), as: UTF8.self)
-        XCTAssertEqual((out.1 as? HTTPURLResponse)?.statusCode, 200, "\(path): \(text)")
+        guard (out.1 as? HTTPURLResponse)?.statusCode == 200 else { throw Refused(description: "\(path): \(text)") }  // not an assert: setUp calls this
         return try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] ?? [:]
     }
 
@@ -29,6 +29,8 @@ struct HostControl {
     var answers: [String] { get throws { try self("state")["answers"] as? [String] ?? [] } }
     var phones: Int { get throws { try self("state")["phones"] as? Int ?? -1 } }
 }
+
+struct Refused: Error, CustomStringConvertible { let description: String }
 
 /// What the tests of every screen share: empty hosts for each test, and an app that has never been paired.
 @MainActor class PhoneTest: XCTestCase {
@@ -48,7 +50,7 @@ struct HostControl {
 
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
     func launch(poll: Int = 1, _ more: String...) {
-        app.launchArguments = ["-vault", vault, "-poll", "\(poll)"] + more
+        app.launchArguments = (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)"] + more
         app.launch()
     }
 
@@ -77,6 +79,7 @@ struct HostControl {
     func pair(_ target: HostControl? = nil) throws {
         try openPairLink(target)
         app.buttons["pair"].tap()
+        XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")  // it covers the tabs
     }
 
     func see(_ e: XCUIElement, _ secs: TimeInterval = 15, line: UInt = #line) {
@@ -102,8 +105,8 @@ struct HostControl {
         see(n, line: line)
     }
 
-    /// What Apple's accessibility audit finds on this screen, all of it.
-    func audit(_ screen: String, _ look: String) throws -> [String] {
+    /// What Apple's accessibility audit finds on this screen, all of it. `known`: what a new screen's own test says is right as it is, and why.
+    func audit(_ screen: String, _ look: String, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
         var found: [String] = []
         try app.performAccessibilityAudit(for: [.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
             let e = issue.element
@@ -113,7 +116,7 @@ struct HostControl {
             case .sufficientElementDescription: e?.label == "127.0.0.1"  // the test host's address
             default: false
             }
-            if !fine { found.append("\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")") }
+            if !fine && !known(issue) { found.append("\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")") }
             return true
         }
         // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
@@ -125,5 +128,14 @@ struct HostControl {
 
     private func texts(_ e: XCUIElementSnapshot) -> [String: CGFloat] {
         e.children.map(texts).reduce(e.elementType == .staticText ? [e.label: e.frame.height] : [:]) { $0.merging($1) { a, _ in a } }
+    }
+
+    /// Asks the host, or anything else that takes a moment, until it's so.
+    func until(_ what: String, _ secs: TimeInterval = 30, line: UInt = #line, _ so: () throws -> Bool) throws {
+        let end = Date.now + secs
+        while try !so() {
+            guard Date.now < end else { return XCTFail("never: \(what)", line: line) }
+            RunLoop.current.run(until: .now + 0.3)
+        }
     }
 }

@@ -42,7 +42,8 @@ same tailnet, with HTTPS certificates turned on for the tailnet.
 You need a Mac with Xcode 27 and [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an iPhone on iOS 27 or later with Tailscale
 turned on.
 
-1. In Xcode, sign in under Settings › Accounts with the Apple developer account you want to use.
+1. In Xcode, sign in under Settings › Accounts with your Apple developer account. It has to be a paid one: Apple doesn't let a free one
+   build an app that takes pushes.
 2. Copy your team ID from developer.apple.com › Account › Membership details into `ios/Config/Local.xcconfig`. Git ignores that file:
 
    ```
@@ -69,6 +70,51 @@ python3 scripts/phone_api.py pair
 This prints a link and a code that work once, for 10 minutes, and a QR code if `qrencode` is installed. On the phone, scan the QR code with
 the camera, or open the link, or tap **Pair a host…** in Greenlight and type the address and the code. Check the address it shows, then tap
 **Pair**. Do this again for each host.
+
+## Notifications
+
+A phone gets a push when a question starts to hold you up: one whose kind raises a banner on the Mac (Settings › Notifications), outside
+your away hours. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
+phone fetches the words over Tailscale before it shows them. With Tailscale off, you see only that line.
+
+Touch and hold a notification to answer it. The phone asks you to unlock it first. **Remind me in an hour** needs no unlocking.
+
+Pushes need a key from your Apple developer account. Without the key, everything else works.
+
+1. At developer.apple.com › Account › Keys, make a key with **Apple Push Notifications service** turned on. Download the `.p8` file (Apple
+   lets you do that once) and note the key ID.
+2. Copy it to each host, readable only by you:
+
+   ```bash
+   mv AuthKey_*.p8 ~/.greenlight/apns.p8 && chmod 600 ~/.greenlight/apns.p8
+   ```
+
+3. Add it to `~/.greenlight/config.json`, with the key ID and your team ID:
+
+   ```json
+   "phone": {"enabled": true, "push": {"key": "~/.greenlight/apns.p8", "key_id": "ABCDE12345", "team_id": "ABCDE12345"}}
+   ```
+
+4. Open Greenlight on the phone once and allow notifications. Then send a test, which also says what Apple answered:
+
+   ```bash
+   python3 scripts/phone_api.py push
+   ```
+
+When you answer somewhere else, the host tells the phone to take the notification down. iOS delivers that when it chooses to, so it can take a
+while; opening Greenlight does it at once.
+
+## Away hours
+
+Away hours are the same everywhere: the Mac app, every host and the phone (the hosts button at the top right). The last change wins. A host
+you can't reach gets it the next time the app can. When no host can be reached, the phone says so and tries again while Greenlight is open;
+closing the app before then loses the change.
+
+## The widget
+
+**Answers needed** goes on the Lock Screen or the Home Screen, and shows how many questions are waiting and what the oldest one holds up. It
+updates with each push and each time you use the app, and otherwise about every 15 minutes. When a host doesn't answer it shows the last count and when
+that was. iOS hides what it holds up while the phone is locked if you turn that off in Settings › Face ID & Passcode.
 
 ## Take a phone off
 
@@ -99,6 +145,7 @@ Chief has to act on, such as one in your own words.
 - Each phone has its own 256-bit token. The host keeps only its hash, in `~/.greenlight/phone.json` (mode 0600).
 - There are no cookies, and requests from web pages or from Funnel are refused.
 - Ten wrong pairing codes in a minute stop pairing for everyone until the minute is up.
+- A push carries no question text, no names and no paths. The push key stays on the host.
 - The phone keeps its tokens in the Keychain, on that device only. It accepts `https://` addresses only, and follows no redirects.
 
 ## Test the app

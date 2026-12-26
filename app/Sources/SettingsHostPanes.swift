@@ -259,7 +259,7 @@ extension SettingsView {
         // Off: what happens to pending questions is said on the toggle's own row, at full contrast, not in the dimmed group below (#643)
         let toggleHint = c.awayHoursEnabled ? "Default 03:00–08:00 local time."
             : "Off — banners aren't held, and questions held overnight are shown shortly (once Quiet is off, if it's on)."
-        box("Away hours", aside: "App only: banners are held during these hours while the backend keeps working overnight. Held questions appear when away hours end.") {
+        box("Away hours", aside: "Banners are held during these hours while the backend keeps working overnight. Held questions appear when away hours end. Your iPhone and your other Macs use the same hours.") {
             toggleRow("Hold banners during away hours", toggleHint, $c.awayHoursEnabled)
             dependent(off: !c.awayHoursEnabled) {
                 row("Hours", hoursHint) {

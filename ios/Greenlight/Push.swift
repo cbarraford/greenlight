@@ -1,0 +1,128 @@
+import UIKit
+@preconcurrency import UserNotifications
+import WidgetKit
+
+/// The app's side of notifications: asks to send them, tells each host where to, and answers from their buttons.
+@MainActor final class Push: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    static var on = true  // off in UI tests that aren't about notifications
+    private var store: Store { GreenlightApp.store }
+
+    func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        #if DEBUG && targetEnvironment(simulator)
+        if let from = GreenlightApp.argument("pushes").flatMap(URL.init) { Task { await collect(from) } }
+        #endif
+        return true
+    }
+
+    /// Asks once there's a host to hear from, and tells the hosts whenever the app opens: tokens change, and so do the hosts.
+    func register() async {
+        guard Push.on, !store.hosts.isEmpty else { return }
+        let ok = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        store.muted = !ok
+        if ok { UIApplication.shared.registerForRemoteNotifications() } else { await tell("") }
+    }
+
+    func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken data: Data) {
+        Task { await tell(data.map { String(format: "%02x", $0) }.joined()) }
+    }
+
+    private func tell(_ token: String) async {
+        let to = API.PushTarget(token: token, topic: Bundle.main.bundleIdentifier ?? "", sandbox: Push.sandbox)
+        await withTaskGroup { group in
+            for h in store.hosts.map(\.host) { group.addTask { try? await API.push(h, to: to) } }
+        }
+    }
+
+    /// Which of Apple's two push servers knows this build: a profile for development says so, and TestFlight and the App Store ship none.
+    private static let sandbox: Bool = {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"), let data = try? Data(contentsOf: url) else { return false }
+        return String(decoding: data, as: UTF8.self).contains(/<key>aps-environment<\/key>\s*<string>development<\/string>/)
+        #endif
+    }()
+
+    /// The badge, the notifications and the widget, brought in line with what the store knows.
+    func tidy(closed: [String: Set<String>] = [:]) async {
+        // started by a push before the iPhone's first unlock, it can't read its pairings yet: that isn't having none
+        guard Push.on, !store.hosts.isEmpty || UIApplication.shared.isProtectedDataAvailable else { return }
+        let known = store.hosts.filter { $0.trouble == nil && $0.updated != nil }
+        await Alerts.clear(open: Dictionary(known.map { ($0.host.device, $0.questions) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)))
+        if let n = store.count { try? await UNUserNotificationCenter.current().setBadgeCount(n) }
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    // ---- what comes in
+
+    /// A silent push: questions this phone was told about have closed.
+    func application(_: UIApplication, didReceiveRemoteNotification info: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
+        let closed = [info["host"] as? String ?? "": Set(info["closed"] as? [String] ?? [])]
+        await store.refresh()
+        await tidy(closed: closed)
+        return .newData
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// Pushes in UI tests: `simctl push` starts no extension and wakes the app only sometimes, so the app collects them from
+    /// tests/ios_fixture.py, for as long as iOS lets it run in the background, and does Notify's part too.
+    private func collect(_ from: URL) async {
+        nonisolated(unsafe) var time = UIBackgroundTaskIdentifier.invalid
+        time = UIApplication.shared.beginBackgroundTask { MainActor.assumeIsolated { UIApplication.shared.endBackgroundTask(time) } }
+        var r = URLRequest(url: from.appending(path: "collect"))
+        (r.httpMethod, r.httpBody) = ("POST", Data("{}".utf8))
+        while true {
+            if let data = try? await URLSession.shared.data(for: r).0,
+               let all = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["pushes"] as? [[String: Any]] {
+                for info in all { await take(info) }
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+    }
+
+    private func take(_ info: [String: Any]) async {
+        guard let alert = (info["aps"] as? [String: Any])?["alert"] as? [String: String] else {
+            _ = await application(.shared, didReceiveRemoteNotification: info)
+            return
+        }
+        let c = UNMutableNotificationContent()
+        (c.title, c.body, c.sound) = (alert["title"] ?? "", alert["body"] ?? "", .default)
+        c.userInfo = info.filter { $0.key != "aps" }
+        await Alerts.fill(c, hosts: store.hosts.map(\.host))
+        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+    }
+    #endif
+
+    /// No banner over an app in use: the Loft shows the question. iOS also asks this while the app is on its way out, as the iPhone
+    /// locks, and then it has to show. Either way it stays in Notification Center until it's settled (`tidy`).
+    nonisolated func userNotificationCenter(_: UNUserNotificationCenter, willPresent _: UNNotification, withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        nonisolated(unsafe) let done = done
+        Task { @MainActor in done(UIApplication.shared.applicationState == .active ? .list : [.banner, .list, .sound]) }
+    }
+
+    nonisolated func userNotificationCenter(_: UNUserNotificationCenter, didReceive r: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
+        let about = Alerts.About(r.notification.request.content.userInfo), action = r.actionIdentifier
+        nonisolated(unsafe) let done = done
+        Task { @MainActor in
+            await act(action, about)
+            done()
+        }
+    }
+
+    private func act(_ action: String, _ about: Alerts.About) async {
+        guard let host = store.hosts.first(where: { $0.host.device == about.device })?.host else { return }
+        if action == Alerts.remind { return await Alerts.remindLater(about, after: GreenlightApp.argument("remind").flatMap(TimeInterval.init) ?? 3600) }
+        guard action.hasPrefix(Alerts.answer), let q = about.question else {
+            await store.refresh()
+            store.opened = about.id.map { Store.Asked.id(host, $0) }
+            return
+        }
+        let a = Store.Asked(host: host, q: q)
+        if !store.asked.contains(where: { $0.id == a.id }) { await store.refresh(host) }  // it came while the app was closed or asleep
+        let settled = await store.answer(a, String(action.dropFirst(Alerts.answer.count)))
+        guard settled else { return await Alerts.notSent(about, why: store.why(a)) }
+        await store.refresh()  // what the app last knew may be hours old, and `tidy` goes by it
+        await tidy(closed: [about.device: [q.id]])
+    }
+}

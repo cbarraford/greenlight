@@ -145,9 +145,9 @@ func normalizeDelivery(_ raw: String?) -> String {
     TelemetryGen.normalizeDelivery(raw)
 }
 
-/// App-only away hours (#643): hold banners during a local time window (default 03:00–08:00),
+/// Away hours (#643): hold banners during a local time window (default 03:00–08:00),
 /// except for always-interrupt ping kinds. Questions wait in the Decision Queue and are presented
-/// when away hours end. Backend automation keeps running overnight.
+/// when away hours end. Backend automation keeps running overnight. Shared with the hosts and your iPhone (AwaySync.swift).
 struct AwayHours: Equatable {
     static let enabledKey = "awayHoursEnabled"
     static let startKey = "awayStartMinutes"

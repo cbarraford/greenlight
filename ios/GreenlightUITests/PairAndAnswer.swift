@@ -26,28 +26,35 @@ import XCTest
         launch()
         app.buttons["Pair a host…"].tap()
         let c = try host("code"), code = try XCTUnwrap(c["code"] as? String)
-        app.textFields["Address"].tap()
-        app.typeText("http://studio.example.com")
-        app.textFields["Code"].tap()
-        app.typeText("AAAAA-AAAAA")
+        fill("Address", "http://studio.example.com")
+        fill("Code", "AAAAA-AAAAA")
         app.buttons["pair"].tap()
-        see(app.descendants(matching: .any)["note"])
-        XCTAssertTrue(app.descendants(matching: .any)["note"].label.contains("https://"))
-        XCTAssertLessThan(app.descendants(matching: .any)["note"].frame.maxY, app.buttons["pair"].frame.minY, "the keyboard doesn't cover the reason")
+        let note = app.descendants(matching: .any)["note"]
+        see(note)
+        XCTAssertTrue(note.label.contains("https://"))
+        XCTAssertLessThan(note.frame.maxY, app.buttons["pair"].frame.minY, "the keyboard doesn't cover the reason")
         shot("pair-problem")
-        retype("Address", c["url"] as? String ?? "")
+        fill("Address", try XCTUnwrap(c["url"] as? String))
+        XCTAssertTrue(note.waitForNonExistence(timeout: 5), "a reason goes once what it was about is edited")
         app.buttons["pair"].tap()
         wait(note: "wrong, used or older")
-        retype("Code", code.prefix(5) + "-" + code.suffix(5).lowercased())
+        fill("Code", code.prefix(5) + "-" + code.suffix(5).lowercased())
+        XCTAssertTrue(note.waitForNonExistence(timeout: 5), "editing the code clears the reason too")
         app.buttons["pair"].tap()
         title("Nothing needs you")
         XCTAssertEqual(try host.phones, 1)
     }
 
-    private func retype(_ field: String, _ text: String) {
+    /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
+    private func fill(_ field: String, _ text: String, line: UInt = #line) {
         let f = app.textFields[field]
+        see(f, line: line)
         f.tap()
-        f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: (f.value as? String ?? "").count) + text)
+        let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
+        if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
+        f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
+        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
+        XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
     }
 
     func testUnpairHereAndRevokeThere() throws {
@@ -59,8 +66,8 @@ import XCTest
         shot("hosts")
         app.buttons["Unpair studio"].tap()
         app.buttons["Unpair"].firstMatch.tap()
-        see(app.buttons["Pair another host…"])
         XCTAssertTrue(app.staticTexts["studio"].waitForNonExistence(timeout: 10))
+        see(app.buttons["Pair a host…"])  // not "another": none is left
         XCTAssertEqual(try host.phones, 0)
         app.navigationBars.buttons.firstMatch.tap()
 

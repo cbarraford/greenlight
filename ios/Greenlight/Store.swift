@@ -17,7 +17,8 @@ import Observation
     /// A question and the host asking it: ids repeat across hosts.
     struct Asked: Identifiable, Hashable {
         let host: Host, q: Question
-        var id: String { host.url.absoluteString + "#" + q.id }
+        var id: String { Asked.id(host, q.id) }
+        static func id(_ host: Host, _ question: String) -> String { host.url.absoluteString + "#" + question }
     }
 
     /// One settled-answer banner, with its own id so repeated identical labels re-announce and reset the timer.
@@ -42,6 +43,11 @@ import Observation
     private(set) var pairing = false                    // a pair call is in flight
     private(set) var hostNotices: [Host: String] = [:]  // Host (incl. token) → unresolved host-management notice
     var done: Notice?                                   // the last answer's result, shown for a few seconds
+    var opened: String?                                 // the Asked.id of a notification that was tapped
+    var muted = false                                   // notifications are turned off for Greenlight in Settings
+    private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
+    private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
+    private var awayWork: Task<Void, Never>?            // the last save or sync of `away`: the next waits for it
     private let vault: any HostVault, every: Duration
 
     init(vault: any HostVault = Vault(), every: Duration = .seconds(4)) {
@@ -76,8 +82,15 @@ import Observation
     /// Every open question, the longest-waiting first.
     var asked: [Asked] { hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.sorted { $0.q.asked < $1.q.asked } }
     var loading: Bool { hosts.contains { $0.updated == nil && $0.trouble == nil } }
+    /// The hosts that answered last time, by this phone's id there.
+    var reached: [String] { hosts.filter { $0.updated != nil && $0.trouble == nil }.map(\.host.device) }
+    /// What the notifications, the badge and the widget go by.
+    var shown: [[String]] { [asked.map(\.id), hosts.map(\.host.device), reached, count.map { ["\($0)"] } ?? []] }
+    /// How many answers are needed, or nil while a host that was never reached could have more, or the pairings can't be read.
+    /// So `shown` changes when a corrupt vault is reset, though it has no hosts before or after.
+    var count: Int? { vaultError == nil && hosts.allSatisfy { $0.updated != nil || $0.trouble == .unpaired } ? asked.count : nil }
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
-    func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix($0.host.url.absoluteString + "#") } }
+    func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix(Asked.id($0.host, "")) } }
 
     // ---- hosts
 
@@ -133,15 +146,17 @@ import Observation
     /// Keeps the list current while the app is open.
     func follow() async {
         while !Task.isCancelled {
-            if vaultError == .unavailable { reloadVault() }
             await refresh()
+            if awayUnsaved, !reached.isEmpty { await syncAway() }
             try? await Task.sleep(for: every)
         }
     }
 
-    func refresh() async {
+    /// Every host's questions, or only `one`'s.
+    func refresh(_ one: Host? = nil) async {
+        if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
         await withTaskGroup { group in
-            for host in hosts.map(\.host) { group.addTask { _ = await self.refreshHost(host) } }
+            for host in hosts.map(\.host) where one == nil || one == host { group.addTask { _ = await self.refreshHost(host) } }
         }
     }
 
@@ -160,8 +175,7 @@ import Observation
         switch got {
         case .success(let new):
             if let new {
-                var seenIDs = Set<String>()
-                hosts[i].questions = new.questions.filter { seenIDs.insert($0.id).inserted }
+                hosts[i].questions = new.questions
                 hosts[i].etag = new.etag
             }
             hosts[i].updated = .now
@@ -207,12 +221,18 @@ import Observation
             }
             return false
         }
-        guard hosts.contains(where: { $0.host == a.host }) else { return false }
+        guard hosts.contains(where: { $0.host == a.host }) else {  // unpaired or paired again meanwhile: what the host did still stands
+            return switch outcome {
+            case .recorded, .closed: true
+            case .changed, .held: false
+            }
+        }
         switch outcome {
         case .recorded: settle(a, "Answered: \(text)")
         case .closed: settle(a, "That was already settled.")
         case .changed:
             staleSeen[a.id] = a.q.seen
+            let heard = hosts.first { $0.host == a.host }?.updated
             let superseded = await refreshHost(a.host)
             if superseded, hosts.contains(where: { $0.host == a.host }) {
                 _ = await refreshHost(a.host)
@@ -221,6 +241,7 @@ import Observation
             if hostState.trouble == .unpaired { return false }
             guard let now = asked.first(where: { $0.id == a.id && $0.host == a.host }) else {
                 staleSeen[a.id] = nil
+                guard hostState.updated != heard else { return false }  // that's an old list, or none: it says nothing
                 done = Notice(words: "That was already settled.")
                 return true
             }
@@ -265,5 +286,65 @@ import Observation
         sending = sending.filter { active.contains($0.value.host) }
         notes = notes.filter { open[$0.key] != nil }
         staleSeen = staleSeen.filter { open[$0.key] == $0.value }
+    }
+
+    /// Why an answer given outside the app wasn't recorded.
+    func why(_ a: Asked) -> String {
+        if let note = notes[a.id] { return note }
+        return switch hosts.first(where: { $0.host == a.host })?.trouble {
+        case .unpaired: "\(a.host.name) no longer knows this iPhone. Pair it again."
+        case .unreachable, .notRunning: "\(a.host.name) couldn't be reached. Open Greenlight and answer it there."
+        case .refused(let why): why
+        case nil: "Open Greenlight and answer it there."
+        }
+    }
+
+    // ---- away hours
+
+    /// The newest edit on any host, passed on to a host that missed it. This phone knows best which time zone you're in.
+    func syncAway() async {
+        await inTurn { [self] in
+            let all = await each(hosts.map(\.host)) { h in try? await API.away(h) }
+            guard var newest = all.compactMap(\.1).max(by: { $0.at < $1.at }) else { return }
+            if let away, away.at > newest.at { newest = away }  // still unsaved, or saved on a host that's away
+            if newest.at > 0, newest.tz != TimeZone.current.identifier { (newest.tz, newest.at) = (TimeZone.current.identifier, newest.at + 0.001) }  // not now: a real edit on a host that's away is later
+            away = newest
+            if all.contains(where: { $0.1 == newest }) { awayUnsaved = false }
+            guard newest.at > 0 else { return }
+            let stands = await send(newest, to: all.filter { $0.1 != nil && $0.1 != newest }.map(\.0))
+            // hours another host has kept stay, whatever this one says: with its clock put back it refuses them and answers with older ones
+            if let stands, awayUnsaved || stands.at > newest.at { (away, awayUnsaved) = (stands, false) }
+        }
+    }
+
+    /// Saves an edit on every host. One that's away gets it from a later `syncAway`.
+    func setAway(_ new: Away) async {
+        var edit = new
+        (edit.tz, edit.at) = (TimeZone.current.identifier, max(Date.now.timeIntervalSince1970, (away?.at ?? 0) + 0.001))  // later than what it changes, also when a host's clock is ahead
+        await inTurn { [self, edit] in
+            if let stands = await send(edit, to: hosts.map(\.host)) { (away, awayUnsaved) = (stands, false) } else if edit.at > away?.at ?? 0 { (away, awayUnsaved) = (edit, true) }
+        }
+    }
+
+    /// What stands on the hosts now, the newest of it: `edit`, at the host's own time when this phone's clock is ahead, or a later one. nil: none answered.
+    private func send(_ edit: Away, to missed: [Host]) async -> Away? {
+        await each(missed) { h in try? await API.setAway(h, edit) }.compactMap(\.1).max { $0.at < $1.at }
+    }
+
+    /// One at a time, and to the end though its screen has gone: two at once could put an older edit over a newer one.
+    private func inTurn(_ work: @escaping @MainActor () async -> Void) async {
+        let last = awayWork
+        let mine = Task { await last?.value; await work() }
+        awayWork = mine
+        await mine.value
+    }
+
+    private func each<T: Sendable>(_ hosts: [Host], _ ask: @escaping @Sendable (Host) async -> T?) async -> [(Host, T?)] {
+        await withTaskGroup(of: (Host, T?).self) { group in
+            for h in hosts { group.addTask { (h, await ask(h)) } }
+            var out: [(Host, T?)] = []
+            for await one in group { out.append(one) }
+            return out
+        }
     }
 }
