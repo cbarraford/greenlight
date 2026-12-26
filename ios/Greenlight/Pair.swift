@@ -34,6 +34,7 @@ struct Pair: View {
                 .padding(DS.Space.s16)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onChange(of: [address, code]) { problem = nil }  // it was about what they said before
             .background(Color.canvas)
             .safeAreaInset(edge: .bottom) { confirm }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) } }

@@ -19,7 +19,7 @@ struct Hosts: View {
                     }
                 }
                 ForEach(store.hosts) { row($0) }
-                Button("Pair another host…", action: pair).buttonStyle(.ds(.secondary))
+                Button(store.hosts.isEmpty ? "Pair a host…" : "Pair another host…", action: pair).buttonStyle(.ds(.secondary))
                 if store.muted { muted }
                 if let away = store.away { AwayHours(hours: away, base: away) }
             }
