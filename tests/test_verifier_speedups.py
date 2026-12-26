@@ -213,7 +213,7 @@ def test_split_suites_collect_every_case_exactly_once(name):
     serial = rpt._suite_commands([], [suite], 1, False)
     parallel = rpt._suite_commands([], [suite], 2, False)
     assert len(serial) == 1 and "-k" not in serial[0][1]
-    assert len(parallel) == 2
+    assert len(parallel) == len(rpt.OWN_JOBS[name]) > 1
     expected = collected(serial)
     if name == "test_tmux_scroll.py":
         assert any("[vim]" in case for case in expected) and any("[nano]" in case for case in expected)
@@ -229,9 +229,9 @@ def test_a_slow_suite_never_shares_a_batch():
     import run_py_tests as rpt
 
     suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
-    split = {"test_home_migration.py": ["damaged", "not damaged"], "test_tmux_scroll.py": ["vim", "not vim"],
-             "test_repo_config.py": ["port", "not port"]}
-    for workers in (1, 4):
+    split = {name: list(rpt.OWN_JOBS[name])
+             for name in ("test_home_migration.py", "test_tmux_scroll.py", "test_repo_config.py")}
+    for workers in (1, 2, 4):
         jobs = [cmd for _, cmd in rpt._suite_commands([], suites, workers, True)]
         own = {name: exprs if workers > 1 else [None] for name, exprs in split.items()}
         for name, exprs in own.items():
@@ -241,6 +241,8 @@ def test_a_slow_suite_never_shares_a_batch():
             assert max(mine) < sum(map(len, own.values())), "it starts first"
             assert not any(str(other) in jobs[i] for i in mine for other in suites if other != path)
         assert all(sum(str(p) in cmd for cmd in jobs) == 1 for p in suites if p.name not in own), "the rest run once"
+        size = [sum(p.stat().st_size for p in suites if str(p) in cmd) for cmd in jobs]
+        assert max(size) < sum(size) / workers / 2, "a batch as big as a worker's whole share runs past JOB_TIMEOUT on two workers"
 
 
 def test_local_slots_default_jobs_batching_and_multislot_lock(isolated, tmp_path, monkeypatch):

@@ -4,6 +4,8 @@ import subprocess
 from pathlib import Path
 from textwrap import dedent
 
+from test_ci_parity import _fake_github_api, _superseded_routes
+
 WORKFLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml").read_text()
 FILTER = dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
 GATE = dedent(WORKFLOW.split("      - name: Verify all required checks passed", 1)[1].split("run: |\n", 1)[1])
@@ -57,8 +59,12 @@ def test_native_ci(tmp_path):
             passed = subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode == 0
             assert passed == (result == ("success" if native else "skipped")), (name, result)
 
-    # Only a superseded first push to main may be cancelled.
-    env.update(GITHUB_EVENT_NAME="push", NATIVE_UI="cancelled")
-    subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path, check=True)
-    env["GITHUB_RUN_ATTEMPT"] = "2"
-    assert subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode != 0
+    # Only a pending first push to main superseded by a newer push may be cancelled.
+    routes = _superseded_routes(["macos-swift (native-ui-core)"], newer_runs=((2002, 102, None),))
+    with _fake_github_api(routes) as api_url:
+        env.update(GITHUB_EVENT_NAME="push", NATIVE_UI="cancelled", GITHUB_REPOSITORY="cbarraford/greenlight",
+                   GITHUB_RUN_ID="1001", GITHUB_RUN_NUMBER="101", GITHUB_REF_NAME="main",
+                   GITHUB_API_URL=api_url, GH_TOKEN="test-token")
+        subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path, check=True)
+        env["GITHUB_RUN_ATTEMPT"] = "2"
+        assert subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode != 0
