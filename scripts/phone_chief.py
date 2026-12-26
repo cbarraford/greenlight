@@ -137,9 +137,11 @@ def _alive(tid: str) -> bool:
     """chat.runner_alive, for this folder: chat.py fixes its own when it's imported."""
     try:
         rec = json.loads(_log(tid).with_suffix(".json").read_text())
+        pid = int(rec["pid"])
         if rec.get("birth"):
-            return bool(auto.process_start(int(rec["pid"])) == rec["birth"])
-        return state_io.pid_alive(int(rec["pid"]))
+            cur = auto.process_start(pid)
+            return state_io.pid_alive(pid) if cur is None else cur == rec["birth"]
+        return state_io.pid_alive(pid)
     except (OSError, ValueError, KeyError, TypeError):
         with contextlib.suppress(OSError):
             return time.time() - _log(tid).stat().st_mtime < START_GRACE

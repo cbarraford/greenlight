@@ -70,7 +70,11 @@ QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""")
 QUIET = re.compile(rf"({QUOTED.pattern})|[ \t]+(?:2>&1|2>[ \t]?/dev/null|<[ \t]?/dev/null)(?=[ \t\n;|]|$)")
 GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
 SHORT_FLAG_MAX = 64  # cap single-dash prefix scan before failing closed (guards against O(N^2) long-arg DoS)
-PREFIX_WRAPPERS = frozenset({"xargs", "env", "nice", "nohup", "time", "timeout", "stdbuf", "command", "exec"})
+PREFIX_WRAPPERS = frozenset({
+    "xargs", "env", "nice", "nohup", "time", "timeout", "stdbuf", "command", "exec",
+    "sudo", "doas", "builtin", "eval", "watch", "parallel",
+    "!", "if", "then", "elif", "else", "do", "while", "until", "for", "case", "select", "coproc",
+})
 
 
 def here() -> bool:
@@ -234,10 +238,12 @@ def _word_paths(word: str) -> list[str] | None:
 
 def _follows_links(cmd_name: str, args: list[str], cwd: str) -> bool:
     if cmd_name == "diff":
-        return any(re.match(r"--rec|-[^-]*r", a) for a in args) or any(
-            not a.startswith("-") and os.path.isdir(os.path.join(cwd, a)) for a in args)
+        if any(re.match(r"--rec|-[^-]*r|--(?:from|to)(?:-file)?(?:=|$)", a) for a in args):
+            return True
+        return any(os.path.isdir(os.path.join(cwd, p)) for a in args for p in (_word_paths(a) or ()))
     return (cmd_name == "rg" and any(a == "--follow" or re.match(r"-[^-]*L", a) for a in args)
-            or cmd_name in GREPS and any(re.match(r"--de|--di|-[^-]*[RSd]", a) for a in args))
+            or cmd_name in GREPS and any(re.match(r"--de|--di|-[^-]*[RSd]", a) for a in args)
+            or cmd_name == "find" and any(a in ("-L", "-follow") for a in args))
 
 
 def may_tell(cmd: object, cwd: str) -> bool:
@@ -255,11 +261,11 @@ def may_tell(cmd: object, cwd: str) -> bool:
         return True  # what follows could be read from anywhere
     for argv, _ in parts:
         cmd_name = os.path.basename(argv[0])
-        if cmd_name in PREFIX_WRAPPERS or cmd_name in chief_perms.WRAPPERS and any(os.path.basename(a) == "xargs" for a in argv[1:]):
-            return True  # wrappers and stdin-built commands can hide what is read
+        if "=" in argv[0] or cmd_name in PREFIX_WRAPPERS or cmd_name in chief_perms.WRAPPERS and any(os.path.basename(a) == "xargs" for a in argv[1:]):
+            return True  # env assignments, shell keywords, wrappers and stdin-built commands can hide what is read
         if _follows_links(cmd_name, argv[1:], cwd):
             return True  # recursive/directory link-following can reach the state folder from any workspace
-        here_too = cmd_name == "rg" or cmd_name in GREPS and any(re.match(r"--rec|--de|--di|-[^-]*[rRd]", a) for a in argv[1:])
+        here_too = cmd_name == "rg" or cmd_name in GREPS and any(re.match(r"--rec|-[^-]*r", a) for a in argv[1:])
         for word in (*argv[1:], *(["."] if here_too else [])):
             paths = _word_paths(word)
             if paths is None:

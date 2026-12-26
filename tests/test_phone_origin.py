@@ -191,12 +191,19 @@ def test_what_could_print_a_secret_is_asked_about(phone):
     (phone / "auto" / "up").symlink_to(phone)
     (phone / "verify" / "copy" / "diag").mkdir(parents=True)
     (phone / "verify" / "copy" / "diag" / "salt").touch()
+    (phone / "auto" / "d1").mkdir()
+    (phone / "auto" / "d2").mkdir()
+    (phone / "auto" / "d2" / "f").touch()
     asks = lambda cmd, cwd=f"{phone}/chat": (chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}) or {}).get(
         "hookSpecificOutput", {}).get("permissionDecision") == "ask"
     for cmd in (f"grep -r x {phone}", f"rg x {phone}", "grep -r x ..", f"grep -r x {phone.parent}", f"grep -r x {phone}/diag", f"grep -r x {phone}/verify",
                 f"grep -R x {phone}/auto", "grep -R x /w", f"rg -L x {phone}/auto", f"diff -r {phone}/auto /nonexistent",
+                f"diff {phone}/auto/d1 {phone}/auto/d2", f"cd {phone}/auto && diff d1 d2", f"diff --from-file={phone}/auto/d1 {phone}/auto/d2/f",
+                f"diff --to-file={phone}/auto/d1 {phone}/auto/d2/f", f"find -L {phone}/auto -exec cat '{{}}' +",
                 f"cd {phone}/auto && grep --dereference-recursive x",
                 f"timeout 5 grep -R x {phone}/auto", f"nice grep -R x {phone}/auto", f"cd {phone}/auto && nice rg -L x",
+                "LC_ALL=C grep -R x /w", "printf '../web-terminal.%s' token | LC_ALL=C xargs head",
+                "! grep -R x /w", "if grep -R x /w; then echo hi; fi",
                 f"cat {phone}/*", f"cat {phone}/web{{-,}}terminal.token",
                 f"cd {phone} && grep -r x", f"cd {phone}/auto && cat ../x.token", f"cd {phone}/auto && cat up/x.token", f"cd {phone}/auto; cd ..; cat x.token",
                 "cd; ls", "cd - && cat x", f"cat {phone}/secrets/typesafe 2>/dev/null", f"echo {phone}/secrets/x | xargs cat",
@@ -212,7 +219,7 @@ def test_what_could_print_a_secret_is_asked_about(phone):
     for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"cat {phone}/note 2> /dev/null", f"ls {phone}", f"ls -la {phone}/chat 2>&1",
                 "rg x", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "diff /w/a.py /w/b.py", "ps | grep x", "pwd"):
         assert not asks(cmd), cmd
-    for cmd in ("file -bfsecrets/typesafe", "grep -ifwebhooks/foo x", "file -fsecrets/a=b", "nice rg x"):
+    for cmd in ("file -bfsecrets/typesafe", "grep -ifwebhooks/foo x", "file -fsecrets/a=b", "nice rg x", "LC_ALL=C rg x"):
         assert asks(cmd, str(phone)), cmd
     assert not asks("cat --flag= note", str(phone))
 

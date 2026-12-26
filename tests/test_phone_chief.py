@@ -729,10 +729,12 @@ def test_worker_falls_back_to_decision_device_for_legacy_answer(srv, chief):  # 
     assert phone_chief.worker() is None
 
 
-def _stall_before_text(chief) -> None:
+def _stall_before_text(chief, *, ignore_sigterm: bool = False) -> None:
     """Replace the stand-in claude so it stays running before emitting any text/step (guarantees took=False until stopped)."""
-    script = (f"#!{sys.executable}\nimport json, pathlib, sys, time\n"
+    trap = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_sigterm else ""
+    script = (f"#!{sys.executable}\nimport json, pathlib, signal, sys, time\n"
               f"if '--help' in sys.argv: sys.exit()\n"
+              f"{trap}"
               f"sys.stdin.read()\n"
               f"print(json.dumps({{'type': 'system', 'subtype': 'init', 'session_id': 's-1'}}), flush=True)\n"
               f"while not (pathlib.Path({str(chief)!r}) / 'go').exists(): time.sleep(0.02)\n")
@@ -832,15 +834,20 @@ def test_first_relay_serializes_revocation_before_thread_json_exists(srv, chief,
 
 
 def test_manual_stop_after_revocation_preserves_revoked_state_and_reopens(srv, chief):  # noqa: F811
-    _stall_before_text(chief)
+    _stall_before_text(chief, ignore_sigterm=True)
     q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
     send(srv, lost, listed(srv, lost)[0], "please wait")
     phone_chief.relay(phone_api._paired_lock)
     settled(srv, kept, "running")
     phone_api.revoke(phone_api.device_of(lost))
     assert phone_api._let_go()
-    # Another paired phone taps Stop before the cancelled runner finishes settling
+    # Deterministically verify the cancelled runner has NOT settled yet when another paired phone taps Stop
+    m_before = phone_chief._load(phone_chief.folder() / "thread.json")["messages"][-1]
+    assert m_before.get("stopped") == "revoked" and "reply" not in m_before
     assert phone_chief.stop() == {"did": "stopped"}
+    m_after = phone_chief._load(phone_chief.folder() / "thread.json")["messages"][-1]
+    assert m_after.get("stopped") == "revoked"
+    (chief / "go").touch()
     settled(srv, kept, "failed")
     phone_chief.relay(phone_api._paired_lock)
     rec = rec_of(q["id"])
@@ -857,11 +864,25 @@ def _seed_booting_turn(tid: str, meta: dict[str, object], log: str = "") -> None
         doc["ids"] = ["dev1:m1"]
 
 
+def _sleeper(*, leader: bool = True):
+    import contextlib
+
+    @contextlib.contextmanager
+    def _run():
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=leader)
+        try:
+            yield p
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+    return _run()
+
+
 def test_kill_booting_real_process_identity_guards(srv, chief, monkeypatch):  # noqa: F811
     tid = "b" * 32
     # 1. Real session-leader process with matching birth is terminated by SIGTERM
-    p1 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
-    try:
+    with _sleeper(leader=True) as p1:
         birth1 = phone_chief.auto.process_start(p1.pid)
         assert birth1
         _seed_booting_turn(tid, {"pid": p1.pid, "birth": birth1})
@@ -869,45 +890,30 @@ def test_kill_booting_real_process_identity_guards(srv, chief, monkeypatch):  # 
             m.setattr(phone_chief, "_quick", lambda _cmd: True)
             assert phone_chief.stop("dev1") == {"did": "stopped"}
         assert p1.wait(timeout=5) != 0 and phone_chief.worker() is None
-    finally:
-        if p1.poll() is None:
-            p1.kill()
-            p1.wait(timeout=5)
 
     # 2. Wrong birth leaves a live process untouched and treats it as already exited (PID reuse)
-    p2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
-    try:
+    with _sleeper(leader=True) as p2:
         _seed_booting_turn(tid, {"pid": p2.pid, "birth": "wrong-birth"})
         assert phone_chief._kill_booting(tid) is True and p2.poll() is None
-    finally:
-        p2.kill()
-        p2.wait(timeout=5)
 
     # 3. Real process that is NOT a session/group leader returns False and stays alive
-    p3 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    try:
+    with _sleeper(leader=False) as p3:
         birth3 = phone_chief.auto.process_start(p3.pid)
         assert birth3 and os.getpgid(p3.pid) != p3.pid
         _seed_booting_turn(tid, {"pid": p3.pid, "birth": birth3})
         with monkeypatch.context() as m:
             m.setattr(phone_chief, "_quick", lambda _cmd: True)
             assert phone_chief.stop("dev1")["did"] == "failed" and p3.poll() is None and phone_chief.worker() == "dev1"
-    finally:
-        p3.kill()
-        p3.wait(timeout=5)
 
-    # 4. Lookup returning None while process is still alive fails closed; for a dead pid returns True
-    p4 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
-    try:
+    # 4. Lookup returning None while process is still alive fails closed through stop("dev1"); dead pid succeeds
+    with _sleeper(leader=True) as p4:
         birth4 = phone_chief.auto.process_start(p4.pid)
         _seed_booting_turn(tid, {"pid": p4.pid, "birth": birth4})
         with monkeypatch.context() as m:
+            m.setattr(phone_chief, "_quick", lambda _cmd: True)
             m.setattr(phone_chief.auto, "process_start", lambda _pid: None)
-            assert phone_chief._kill_booting(tid) is False and p4.poll() is None
-    finally:
-        p4.kill()
-        p4.wait(timeout=5)
-    assert phone_chief._kill_booting(tid) is True  # now dead: ProcessLookupError / pid_alive False -> True
+            assert phone_chief.stop("dev1")["did"] == "failed" and p4.poll() is None and phone_chief.worker() == "dev1"
+    assert phone_chief._kill_booting(tid) is True  # now dead: pid_alive False -> True
 
 
 def test_stop_turn_cancelled_and_failure_propagation(srv, chief, monkeypatch):  # noqa: F811
@@ -933,11 +939,14 @@ def test_stop_turn_cancelled_and_failure_propagation(srv, chief, monkeypatch):  
     # PermissionError on killpg: stop() fails and keeps worker retryable
     _seed_booting_turn(tid, {"pid": 424242, "birth": "b1"})
     with monkeypatch.context() as m:
+        def deny(_pid, _sig):
+            raise PermissionError("denied")
+
         m.setattr(phone_chief, "_alive", lambda _t: True)
         m.setattr(phone_chief, "_quick", lambda _cmd: True)
         m.setattr(phone_chief.auto, "process_start", lambda _pid: "b1")
         m.setattr(phone_chief.os, "getpgid", lambda pid: pid)
-        m.setattr(phone_chief.os, "killpg", lambda _pid, _sig: (_ for _ in ()).throw(PermissionError("denied")))
+        m.setattr(phone_chief.os, "killpg", deny)
         assert phone_chief.stop("dev1")["did"] == "failed" and phone_chief.worker() == "dev1"
 
     # Raced past boot (_events non-empty) and second _quick("stop") fails: stop() fails and keeps worker retryable
