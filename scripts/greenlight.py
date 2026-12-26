@@ -1231,6 +1231,14 @@ def gh_open_prs(project):
     return _forge.gh_open_prs(project, gl=_SELF)
 
 
+def gh_open_prs_with(project, number):
+    return _forge.gh_open_prs_with(project, number, gl=_SELF)
+
+
+def gh_branch_prs(project, branches):
+    return _forge.gh_branch_prs(project, branches, gl=_SELF)
+
+
 def mr_state(forge, project, iid):
     return _forge.mr_state(forge, project, iid, gl=_SELF)
 
@@ -2685,19 +2693,22 @@ def _outage_class(classes):
     return "auth" if "auth" in classes else next(c for c in classes if c in FORGE_OUTAGE_CLASSES)
 
 
-def _list_one_project(pair):
+def _list_one_project(pair, own=None):
     forge, proj = pair
     open_by_branch: dict = {}
     closes: dict = {}
     listed: dict = {}
     try:
         if forge == "github":
-            for pr in gh_open_prs(proj):
+            prs, full = gh_open_prs_with(proj, own) if own else (None, None)
+            for pr in gh_open_prs(proj) if prs is None else prs:
                 if not strangers_fork(pr):
                     open_by_branch[(proj, pr["headRefName"])] = pr["number"]
                 listed[(proj, pr["number"])] = pr
                 for i in pr.get("closingIssuesReferences") or []:
                     closes.setdefault((proj, i["number"]), pr["number"])
+            if full and (row := listed.get((proj, own))) and (row["updatedAt"], row["headRefOid"]) == (full["updated_at"], full["sha"]):
+                row["_full"] = full  # cached_mr_details() takes it from here
         else:
             for m in gl_all(f"projects/{pid(proj)}/merge_requests?state=opened"):
                 if not strangers_fork(m):
@@ -2715,12 +2726,13 @@ def _list_one_project(pair):
     return pair, open_by_branch, closes, listed, milestone, None, None
 
 
-def list_projects(pairs, notify=False, strict=False):
+def list_projects(pairs, notify=False, strict=False, own=None):
     """One open-MR/PR listing per (forge, project), plus each one's release milestone. A project whose listing fails is
     recorded in `failed` ({(forge, project): class}), not fatal: the scan keeps going and that project's rows keep their last
     good state, flagged `_stale_forge` (or, for a lasting failure, an error row). When every listing fails it raises if the
     forge looks down (an outage class: auth, network, 429, 5xx, timeout, missing tool) or when `strict` (a one-workspace
-    scan, e.g. the push gate's); a full scan where every repo 404s shows per-row errors instead."""
+    scan, e.g. the push gate's); a full scan where every repo 404s shows per-row errors instead.
+    own: the PR a one-workspace scan expects to need, read with GitHub's listing (gh_open_prs_with)."""
     ordered = sorted(pairs)
     use_pool = len(ordered) > 1
     if use_pool:
@@ -2728,7 +2740,7 @@ def list_projects(pairs, notify=False, strict=False):
         with ThreadPoolExecutor(max_workers=min(8, len(ordered))) as ex:
             results = list(ex.map(_list_one_project, ordered))
     else:
-        results = [_list_one_project(p) for p in ordered]
+        results = [_list_one_project(p, own) for p in ordered]
     open_by_branch: dict = {}
     closes: dict = {}
     milestones: dict = {}
@@ -3301,6 +3313,7 @@ class RowScanner:
         self.open_by_branch, self.closes, self.milestones, self.listed = listing
         self.cache, self.backfills, self.terminals, self.roster, self.save = cache, backfills, terminals, roster, save
         self.prev_rows = prev_rows or {}
+        self.looked_up = {}  # {(project, branch): PR number or None}: look_up_branches()
         self.prune_candidates = []
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
         self.newly_merged = []  # campaign members this scan saw merge (campaigns.rollup)
@@ -3327,10 +3340,25 @@ class RowScanner:
             return None
         return hits[0]["iid"] if hits else None
 
-    @staticmethod
-    def _by_branch_forge(r, branch):
+    def look_up_branches(self, rows):
+        """Ask GitHub once per repo, not once per branch, for the PRs of the branches by_branch() has no answer for."""
+        want: dict[str, set[str]] = {}
+        for r in rows:
+            if r["forge"] != "github" or r["linked_mr"]:
+                continue
+            branch = lookup_branch(r)[0]
+            if branch and (r["project"], branch) not in self.open_by_branch and \
+                    self.cache.get_branch("github", r["project"], branch, _local_head_sha(r)) is _BRANCH_MISS:
+                want.setdefault(r["project"], set()).add(branch)
+        for project, branches in want.items():
+            if len(branches) > 1:
+                self.looked_up |= {(project, b): n for b, n in gh_branch_prs(project, branches).items()}
+
+    def _by_branch_forge(self, r, branch):
         """Query the forge directly for the newest MR/PR of any state whose source branch is `branch`."""
         if r["forge"] == "github":
+            if (r["project"], branch) in self.looked_up:
+                return self.looked_up[r["project"], branch]
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
@@ -3485,19 +3513,26 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     heads_cache: dict[str, dict[str, str]] = {}
     branch_cache = _batch_repo_branch_info(live_rows, heads_out=heads_cache) if len(live_rows) > 1 else {}
 
-    def _eval_one(r):
+    @contextlib.contextmanager
+    def _branch_info_scope():
         prev_cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
         prev_heads = getattr(_SCAN_BRANCH_INFO, "heads_by_repo", None)
         _SCAN_BRANCH_INFO.by_repo = branch_cache
         _SCAN_BRANCH_INFO.heads_by_repo = heads_cache
         try:
-            return scanner.one(r)
+            yield
         finally:
             _SCAN_BRANCH_INFO.by_repo = prev_cache
             _SCAN_BRANCH_INFO.heads_by_repo = prev_heads
 
+    def _eval_one(r):
+        with _branch_info_scope():
+            return scanner.one(r)
+
     if len(live_rows) > 1:
         from concurrent.futures import ThreadPoolExecutor
+        with _branch_info_scope():
+            scanner.look_up_branches(live_rows)
         with ThreadPoolExecutor(min(8, len(live_rows))) as ex:
             rows = list(ex.map(_eval_one, live_rows)) + stale
     else:
@@ -3614,6 +3649,17 @@ def _save_scan(result, only, backfill_read, prune_candidates, after=None):
     return saved
 
 
+def _own_open_pr(rows):
+    """The number of the open GitHub PR a one-workspace scan's row had last time, or its linked one: None when there's none to expect."""
+    r = rows[0] if len(rows) == 1 else {}
+    if r.get("forge") != "github":
+        return None
+    mr = (_previous_scan()[1].get(r["id"]) or {}).get("mr") or {}
+    if linked := r.get("linked_mr"):
+        return None if mr.get("iid") == linked and mr.get("state") in ("merged", "closed") else linked
+    return mr.get("iid") if mr.get("state") == "opened" else None
+
+
 def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     scan_started_ns = time.monotonic_ns()
     started = int(time.time())  # wall clock, for the dashboard: a scan that began after an action can show its result
@@ -3642,7 +3688,8 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
             _rebase_question(r, terminals)
     pairs = {(r["forge"], r["project"]) for r in rows}
     with diag.span("scan_phase", name="listings", one=only is not None):
-        open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
+        open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None,
+                                                                             own=_own_open_pr(rows) if only is not None else None)
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     with diag.span("scan_phase", name="renew", one=only is not None):
         _forge.gh_renew(mr_cache, listed, gl=_SELF)
