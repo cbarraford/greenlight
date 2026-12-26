@@ -289,6 +289,10 @@ def test_transient_blip_suppression_vs_high_rate_surfacing(gl_home: Path, tmp_pa
             "ts": now - 350, "comp": "dash", "kind": "dash_error",
             "err": "TimeoutError", "msg_class": "timeout", "run": "lone01",
         },
+        {
+            "ts": now - 340, "comp": "chat", "kind": "chat_turn",
+            "ok": False, "err": "OSError", "msg_class": "disk_full", "run": "full01",
+        },
         # 3) High-rate auth failure on usage_fetch: 2 failures + 2 successes = 50% (>=25%, total=4) -> SURFACED
         *(
             {"ts": now - 300 + i, "comp": "dash", "kind": "usage_fetch", "ok": True, "secs": 0.2}
@@ -334,6 +338,7 @@ def test_transient_blip_suppression_vs_high_rate_surfacing(gl_home: Path, tmp_pa
 
     assert "blip0" not in details
     assert "lone01" not in details
+    assert "full01" not in details
     assert "dash/usage_fetch" in titles
     assert "auth0" in details
     assert "rl0" in details

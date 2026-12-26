@@ -33,7 +33,7 @@ enum TelemetryGen {
         ("rate_limit", "rate.?limit|\\b429\\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"),
         ("auth", "\\b401\\b|\\b403\\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|host key verification|invalid_grant|\\boauth"),
         ("permission", "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"),
-        ("disk_full", "no space left on device|\\bENOSPC\\b|disk quota exceeded|\\bEDQUOT\\b|database or disk is full"),
+        ("disk_full", "no space left on device|\\bENOSPC\\b|dis[ck] quota exceeded|\\bEDQUOT\\b|database or disk is full"),
         ("timeout", "timed? ?out|timeout|deadline"),
         ("network", "could not resolve|name or service not known|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network|unreachable|TLS|SSL|unexpected EOF|broken pipe"),
         ("transient", "\\b50[0234]\\b|bad gateway|service unavailable"),

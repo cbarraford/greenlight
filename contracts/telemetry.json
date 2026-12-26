@@ -78,7 +78,7 @@
     },
     {
       "class": "disk_full",
-      "pattern": "no space left on device|\\bENOSPC\\b|disk quota exceeded|\\bEDQUOT\\b|database or disk is full"
+      "pattern": "no space left on device|\\bENOSPC\\b|dis[ck] quota exceeded|\\bEDQUOT\\b|database or disk is full"
     },
     {
       "class": "timeout",

@@ -205,10 +205,9 @@ def scratch_roots():
     if SCRATCH_ROOTS is not None:
         return SCRATCH_ROOTS
     home = Path.home()  # S108: paths matched against, never written to
-    # Read temp roots from env + cached tempfile.tempdir without calling tempfile.gettempdir(), which probes
-    # candidate dirs by writing a file and raises FileNotFoundError when the disk is full or no temp dir is writable.
-    roots = {*(os.environ.get(v) or "" for v in ("TMPDIR", "TEMP", "TMP")),
-             tempfile.tempdir or "", "/tmp", "/var/tmp", "/var/folders", os.environ.get("XDG_CACHE_HOME") or "",  # noqa: S108
+    # the folder tempfile.gettempdir() would pick, without calling it: it writes a test file, and raises on a full disk
+    env = (os.environ.get(v) or "" for v in ("TMPDIR", "TEMP", "TMP"))
+    roots = {tempfile.tempdir or next(filter(os.path.isabs, env), ""), "/tmp", "/var/tmp", "/var/folders", os.environ.get("XDG_CACHE_HOME") or "",  # noqa: S108
              str(home / ".cache"), str(home / "Library" / "Caches")}
     # a root holding your home (HOME=/tmp/x, TMPDIR=$HOME) would hide them all: check both spellings of home, as roots carry
     # both (macOS: /var/folders/… resolves to /private/var/folders/…)

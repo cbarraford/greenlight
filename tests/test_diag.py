@@ -85,6 +85,7 @@ def test_classify_error_messages():
     assert diag.classify("ssh: Could not resolve hostname x") == "network"
     assert diag.classify("502 Bad Gateway") == "transient"
     assert diag.classify("No space left on device") == "disk_full"
+    assert diag.classify("Disc quota exceeded") == diag.classify("Disk quota exceeded") == "disk_full"  # macOS, Linux
     assert diag.classify("database or disk is full") == "disk_full"
     assert diag.classify(OSError(errno.ENOSPC, "localized full disk")) == "disk_full"
     assert diag.classify(OSError(errno.EDQUOT, "localized quota")) == "disk_full"

@@ -2,7 +2,6 @@
 import errno
 import io
 import json
-import os
 import subprocess
 import sys
 import time
@@ -12,7 +11,6 @@ import pytest
 
 import diag
 import error_reports as er
-import pane_log
 
 NOW = 1_800_000_000.0
 FAKE_EMAIL = "dev" + "@" + "corp.test"
@@ -72,7 +70,7 @@ class Env:
 
 
 def test_only_our_own_crashes_with_a_place_count(env):
-    for kw in ({"kind": "cmd"}, {"msg_class": "network"}, {"msg_class": "auth"}, {"msg_class": "timeout"}, {"comp": "run_js_tests"},
+    for kw in ({"kind": "cmd"}, {"msg_class": "network"}, {"msg_class": "auth"}, {"msg_class": "timeout"}, {"msg_class": "disk_full"}, {"comp": "run_js_tests"},
                {"err": "ConfigError"}, {"where": []}, {"v": "bbb2222"}):  # the last: a branch's checkout, not this install
         env.crash(**kw)
         assert env.pending() is None, kw
@@ -246,36 +244,3 @@ def test_full_disk_state_write_returns_error_instead_of_crashing(env, monkeypatc
     with mock.patch.object(er.state_io, "file_lock", side_effect=enospc):
         out = env.bug("status")
         assert out["ok"] is False and "No space left on device" in out["reason"], out
-
-
-def test_disk_full_errors_including_pane_log_record_are_not_auto_reported(env, tmp_path):
-    """#1061/#1062: ENOSPC/EDQUOT classify as disk_full and are filtered out of auto-reports as environment errors."""
-    class _FullDiskFH:
-        closed = False
-
-        def write(self, s):
-            return len(s)
-
-        def flush(self):
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-        def close(self):
-            self.closed = True
-
-    r_fd, w_fd = os.pipe()
-    os.write(w_fd, b"hello\n")
-    os.close(w_fd)
-    try:
-        with (
-            mock.patch.object(pane_log, "_open_session_log", return_value=(_FullDiskFH(), 1, 0, False)),
-            pytest.raises(OSError) as exc_info,
-        ):
-            pane_log.record(session="diskfull-test", log_dir=tmp_path / "logs", in_fd=r_fd)
-    finally:
-        os.close(r_fd)
-
-    fields = diag.failure(exc_info.value, exc_info.tb)
-    assert fields["err"] == "OSError" and fields["msg_class"] == "disk_full", fields
-    assert any("pane_log.py:" in f and f.endswith(":record") for f in fields["where"]), fields
-    env.crash(comp="pane_log", **{k: fields[k] for k in ("err", "msg_class", "where")})
-    assert env.pending() is None

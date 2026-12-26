@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import errno
 import fcntl
+import io
 import json
 import math
 import os
@@ -55,6 +57,8 @@ CURSOR_RE = re.compile(r"^([A-Za-z0-9_.-]{1,128})\.g(\d{1,9}):(\d{1,9})$")
 DEFAULT_MAX_BYTES = 2 << 20  # 2 MiB total per session (1 MiB active + 1 MiB rotated .1)
 COALESCE_SECS = 0.05
 COALESCE_BYTES = 16384
+DISK_FULL_WAIT_SECS = 300.0  # then fail: session_reaper.py trusts tmux's clock only once the recorder is gone
+DISK_FULL_RETRY_SECS = 1.0
 STALE_SECS = 7 * 86400
 MAX_SESSIONS = 100
 MAX_LINE_LEN = 4000
@@ -141,10 +145,37 @@ def _ensure_dir(d: Path) -> Path:
     return d
 
 
+class _PatientFile(io.FileIO):
+    """An append-only file whose writes wait out a full disk. tmux holds the pane's output meanwhile, and starts a dead
+    recorder again only when someone opens the pane, so a brief full disk must not end the recording."""
+
+    _give_up: float | None = None  # when the current wait ends; None: the last write worked
+
+    def write(self, data: Any) -> int:
+        while True:
+            try:
+                n = os.write(self.fileno(), data)
+            except OSError as e:
+                if e.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                now = time.monotonic()
+                self._give_up = self._give_up or now + DISK_FULL_WAIT_SECS
+                if now >= self._give_up:
+                    raise
+            else:
+                self._give_up = None
+                return n
+            try:
+                time.sleep(DISK_FULL_RETRY_SECS)
+            except BaseException:  # stopped while waiting: the flush and close that follow must not wait again
+                self._give_up = -1.0
+                raise
+
+
 def _open_append(path: Path):
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(path), flags, 0o600)
-    return os.fdopen(fd, "a", encoding="utf-8")
+    return io.TextIOWrapper(io.BufferedWriter(_PatientFile(fd, "a")), encoding="utf-8")
 
 
 def _acquire_session_lock(d: Path, session: str) -> int | None:

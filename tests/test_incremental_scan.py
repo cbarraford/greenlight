@@ -100,6 +100,10 @@ for err, sends in (("GraphQL: API rate limit already exceeded for user ID 1.", 1
     assert info["class"] == "rate_limit" and "an hour" in info["fix"], info
 greenlight._backoff["spent"] = 0.0
 
+# a full disk under any tool says so, and what to do
+info = greenlight.scan_failure(RuntimeError("orca worktree list: No space left on device"))
+assert (info["class"], info["msg"], info["fix"]) == ("disk_full", "Orca disk full", "free up disk space, then ↻"), info
+
 # who am I: gitlab.com answers 429 to a glab nobody signed in, so it isn't waited out; gh's name stands in for ME_RETRY, then
 # glab is asked again and its name is kept for good
 _glab_429, _now = proc(1, err="glab: HTTP 429"), greenlight.time.time()
@@ -1215,6 +1219,17 @@ with fake_forge():
     with mock.patch.object(greenlight, "mr_details", side_effect=odd_details):
         b5 = rows_by_name(greenlight.scan(save=False))["ws-b"]
     assert b5["_stale_forge"] and b5["_stale_class"] == "other" and not b5.get("_stale_lasting"), b5
+
+    def full_disk_details(project, iid, forge="gitlab"):  # this machine's trouble: the row's facts didn't change
+        if (project, iid) == ("acme/widgets", 2):
+            with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="write cache: no space left on device")):
+                return greenlight.run(["glab", "api", "x"], tries=1)
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=full_disk_details):
+        b6 = rows_by_name(greenlight.scan(save=False))["ws-b"]
+    assert b6["_stale_forge"] and b6["_stale_class"] == "disk_full" and not b6.get("_stale_lasting") and b6["mr"], b6
+assert "disk_full" not in greenlight.FORGE_OUTAGE_CLASSES, "a full disk here is never a forge that is down"
 print("per-row stale fallback ok")
 
 # ---- whole-forge outage pings (@gitlab-down): pings once on auth/outage even if GitHub is up, auto-resolves, re-pings within 24h

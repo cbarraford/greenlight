@@ -175,6 +175,9 @@ try:
         assert ade_common.scratch_path("/custom-scratch-tmp/x/wt-1")
     with mock.patch.dict(os.environ, {"TMPDIR": "relative/tmp", "TEMP": "", "TMP": ""}):
         assert not any(r.endswith("relative/tmp") for r in ade_common.scratch_roots())
+    # only the folder Python would use: a TMP naming where your checkouts live must not hide them
+    with mock.patch.dict(os.environ, {"TMPDIR": "/custom-scratch-tmp", "TEMP": "/srv/work", "TMP": "/srv/work"}):
+        assert not ade_common.scratch_path("/srv/work/repo/feat")
 finally:
     tempfile.tempdir = _saved_tempdir
     ade_common.SCRATCH_ROOTS = _roots
