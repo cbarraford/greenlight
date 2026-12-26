@@ -287,13 +287,13 @@ When Greenlight runs on a remote host (with a primary test Mac in `tryout.host`)
 - **Daytime (08:30–03:00 local time):** Takes only proven windowless jobs (`typecheck`, `test-ios`, `test-webkit`). Any gate that opens windows or takes focus (`test-ui`, `test-swift`, screenshots, `bughunt-fuzz`) stays on the other host.
 - **Overnight (03:00–08:30 local time):** Takes all jobs, including app UI tests and screenshots, while unlocked. If the screen is locked, app UI tests route to the other host while windowless jobs still run.
 - **08:30 cutoff and drop recovery:** At 08:30 local time, any running app UI test on your Mac stops cleanly and reruns on the other host while running windowless jobs finish. If the Mac sleeps or drops off mid-job, the job reruns on the other host.
-- **Optional 03:00 wake schedule:** Greenlight never runs `sudo` or changes `pmset`. To wake your Mac before 03:00 while plugged in, run once in Terminal on your Mac (also printed by `python3 scripts/tryout.py wake-schedule` and copyable in Settings › Hosts):
+- **Optional 03:00 wake schedule:** Greenlight never runs `sudo` or changes `pmset`. First check existing schedules with `pmset -g sched` (`pmset repeat` replaces any existing repeating schedule, and `pmset repeat cancel` clears all repeating schedules). To wake your Mac before 03:00 while plugged in, run once in Terminal on your Mac (also printed by `python3 scripts/tryout.py wake-schedule` and copyable in Settings › Hosts):
 
 ```bash
 sudo pmset repeat wakeorpoweron MTWRFSU 02:58:00
 ```
 
-Check with `pmset -g sched`, or remove later with `sudo pmset repeat cancel`.
+Check with `pmset -g sched`, or clear repeating schedules later with `sudo pmset repeat cancel`.
 
 ## Agent harnesses
 

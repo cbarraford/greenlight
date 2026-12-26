@@ -1020,6 +1020,8 @@ def settings_panes_fit(ui: uitest.UITestSession, how: str) -> float:
                 press(ui, "click:id:testHostToggle@settings")
                 r_on = settings_fit(ui, left, f"{tab} {theme} {how}, test host on")
                 assert r_on["testHostEnabled"] is True and "copyWakeCmd" in r_on["tags"], r_on
+                press(ui, "click:id:copyWakeCmd@settings")
+                settings_fit(ui, left, f"{tab} {theme} {how}, wake command copied")
                 press(ui, "click:id:toggleWakeCmds@settings")
                 settings_fit(ui, left, f"{tab} {theme} {how}, wake commands shown")
                 press(ui, "click:id:toggleWakeCmds@settings")

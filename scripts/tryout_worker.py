@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mac test-host policy, sensors, server-side job queue, and outbound pull worker for Greenlight.
 
-Lets a personal Mac act as a second tryout host without enabling inbound SSH (Remote Login):
+Lets a personal Mac act as a second test host without enabling inbound SSH (Remote Login):
 the Mac connects outbound over its existing SSH route to the Greenlight host, heartbeats its
 live policy/power/screen/window state, pulls eligible jobs, runs them via `tryout.exec_local`,
 and uploads results and artifacts back.
@@ -10,8 +10,6 @@ and uploads results and artifacts back.
     tryout_worker.py status [--policy F] [--json]
     tryout_worker.py policy [--enable | --disable] [--gui-start HH:MM] [--gui-end HH:MM] [--policy F]
     tryout_worker.py wake-schedule [--json]
-    tryout_worker.py install-agent --server HOST [--id ID] [--remote-home P] [--remote-code P]
-    tryout_worker.py uninstall-agent
 
 Stdlib only, Python 3.10+. Never runs `sudo` or modifies `pmset`.
 """
@@ -20,8 +18,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 from datetime import datetime, timedelta
+import hashlib
 import io
 import json
+import math
 import os
 import platform
 import plistlib
@@ -59,14 +59,19 @@ REMOTE_PATH_EXPORT = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$P
 WORKER_HEARTBEAT_SECS = 10.0
 WORKER_STALE_SECS = 45.0
 WORKER_CLAIM_TIMEOUT = 30.0
+WORKER_LEASE_GRACE = 15.0
+MAX_CLOCK_SKEW_SECS = 60.0
 MIN_GUI_HEADROOM_SECS = 60.0
 UNPLUG_GRACE_SECS = 15.0
 SLEEP_JUMP_SECS = 30.0
+MAX_SOURCE_BYTES = 256 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 200 * 1024 * 1024
+MAX_TAR_MEMBERS = 50000
+MAX_SYMLINK_HOPS = 40
 
 WAKE_PMSET_CMD = "sudo pmset repeat wakeorpoweron MTWRFSU 02:58:00"
 WAKE_CANCEL_CMD = "sudo pmset repeat cancel"
 WAKE_CHECK_CMD = "pmset -g sched"
-LAUNCHAGENT_LABEL = "dev.greenlight.tryout-worker"
 
 # Gates proven never to open a visible macOS window or take keyboard focus:
 # - lint, test-py, test-js: pure CLI / headless Chromium
@@ -84,6 +89,19 @@ INDEPENDENT_WINDOWLESS_MAC_GATES = frozenset({"test-ios", "test-webkit"})
 
 
 # ---- Validation & pure policy helpers ----
+
+
+def safe_float(val: Any, default: float | None = None) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return default
+    out = float(val)
+    return out if math.isfinite(out) else default
+
+
+def safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return default
+    return val
 
 
 def is_worker_host(host: str) -> bool:
@@ -140,13 +158,11 @@ def gui_window_state(
     if start_m == end_m:
         return {"in_window": False, "secs_remaining": 0.0, "end_ts": None}
     if start_m < end_m:
-        inside = start_m <= cur_m < end_m
-        if not inside:
+        if not (start_m <= cur_m < end_m):
             return {"in_window": False, "secs_remaining": 0.0, "end_ts": None}
         end_dt = dt.replace(hour=end_hm[0], minute=end_hm[1], second=0, microsecond=0)
     else:
-        inside = cur_m >= start_m or cur_m < end_m
-        if not inside:
+        if not (cur_m >= start_m or cur_m < end_m):
             return {"in_window": False, "secs_remaining": 0.0, "end_ts": None}
         end_dt = dt.replace(hour=end_hm[0], minute=end_hm[1], second=0, microsecond=0)
         if cur_m >= start_m:
@@ -163,13 +179,13 @@ def parse_ac_power(pmset_out: str) -> bool:
     return "AC Power" in text
 
 
-def parse_screen_locked(ioreg_bytes: bytes) -> bool:
+def parse_screen_locked(ioreg_bytes: bytes, *, expected_uid: int | None = None) -> bool:
     """Fail-closed screen-lock check from `ioreg -n Root -d1 -a` XML plist output."""
     if not ioreg_bytes:
         return True
     try:
         doc = plistlib.loads(ioreg_bytes)
-    except (plistlib.InvalidFileException, ValueError, TypeError):
+    except Exception:  # noqa: BLE001 - xml.parsers.expat.ExpatError is not a ValueError
         return True
     if not isinstance(doc, dict):
         return True
@@ -179,7 +195,12 @@ def parse_screen_locked(ioreg_bytes: bytes) -> bool:
     console_sessions = [u for u in users if isinstance(u, dict) and u.get("kCGSSessionOnConsoleKey") is True]
     if not console_sessions:
         return True
-    return any(bool(u.get("CGSSessionScreenIsLocked", False)) for u in console_sessions)
+    if expected_uid is not None:
+        uid_sessions = [u for u in console_sessions if "kCGSSessionUserIDKey" not in u or u.get("kCGSSessionUserIDKey") == expected_uid]
+        if not uid_sessions:
+            return True
+        console_sessions = uid_sessions
+    return any(u.get("CGSSessionScreenIsLocked") is not False and bool(u.get("CGSSessionScreenIsLocked", False)) for u in console_sessions)
 
 
 def wake_schedule_info() -> dict[str, Any]:
@@ -190,9 +211,10 @@ def wake_schedule_info() -> dict[str, Any]:
         "check_command": WAKE_CHECK_CMD,
         "cancel_command": WAKE_CANCEL_CMD,
         "note": (
-            "Run the apply command once in Terminal on your Mac so macOS wakes at 02:58 while plugged in, "
-            "giving the worker two minutes to reconnect before the 03:00-08:30 app UI test window. "
-            "Greenlight never runs sudo or pmset changes itself."
+            "Run `pmset -g sched` first to inspect any existing repeating schedule: `pmset repeat` replaces "
+            "the current repeating schedule and `pmset repeat cancel` clears all repeating events. "
+            "Waking at 02:58 while plugged in gives the worker two minutes to reconnect before the 03:00-08:30 "
+            "app UI test window. Greenlight never runs sudo or pmset changes itself."
         ),
     }
 
@@ -213,7 +235,7 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
     raw = state_io.read_json(p, {})
     doc = raw if isinstance(raw, dict) else {}
     return {
-        "enabled": bool(doc.get("enabled", False)),
+        "enabled": doc.get("enabled") is True,
         "gui_start": str(doc.get("gui_start") or DEFAULT_GUI_START),
         "gui_end": str(doc.get("gui_end") or DEFAULT_GUI_END),
         "updated_at": doc.get("updated_at"),
@@ -222,19 +244,22 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
 
 def save_policy(updates: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
     p = policy_path(path)
-    cur = load_policy(p)
-    if "enabled" in updates:
-        cur["enabled"] = bool(updates["enabled"])
-    if "gui_start" in updates:
-        hm = parse_hhmm(str(updates["gui_start"]), (3, 0))
-        cur["gui_start"] = f"{hm[0]:02d}:{hm[1]:02d}"
-    if "gui_end" in updates:
-        hm = parse_hhmm(str(updates["gui_end"]), (8, 30))
-        cur["gui_end"] = f"{hm[0]:02d}:{hm[1]:02d}"
-    cur["updated_at"] = int(time.time())
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    state_io.write_json_atomic(p, cur, indent=2, mode=0o600)
-    return cur
+    with state_io.file_lock(p.parent / f".{p.name}.lock"):
+        cur = load_policy(p)
+        if "enabled" in updates:
+            if not isinstance(updates["enabled"], bool):
+                raise ValueError("policy enabled must be a boolean")
+            cur["enabled"] = updates["enabled"]
+        if "gui_start" in updates:
+            hm = parse_hhmm(str(updates["gui_start"]), (3, 0))
+            cur["gui_start"] = f"{hm[0]:02d}:{hm[1]:02d}"
+        if "gui_end" in updates:
+            hm = parse_hhmm(str(updates["gui_end"]), (8, 30))
+            cur["gui_end"] = f"{hm[0]:02d}:{hm[1]:02d}"
+        cur["updated_at"] = int(time.time())
+        state_io.write_json_atomic(p, cur, indent=2, mode=0o600)
+        return cur
 
 
 def _read_mac_power() -> bool:
@@ -254,7 +279,7 @@ def _read_mac_screen_locked() -> bool:
         p = subprocess.run(["/usr/sbin/ioreg", "-n", "Root", "-d1", "-a"], capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return True
-    return True if p.returncode != 0 else parse_screen_locked(p.stdout)
+    return True if p.returncode != 0 else parse_screen_locked(p.stdout, expected_uid=os.getuid())
 
 
 def _local_pool_counts(root: Path) -> dict[str, int]:
@@ -262,11 +287,12 @@ def _local_pool_counts(root: Path) -> dict[str, int]:
     gui = Path(DEFAULT_REMOTE_ROOT).expanduser() / "locks" / "gui"
     counts = {"flat": 0, "cpu": 0, "ios": 0, "gui": 0}
     for key, base in (("flat", locks), ("cpu", locks / "cpu"), ("ios", locks / "ios"), ("gui", gui)):
-        if not base.is_dir():
-            continue
-        for d in sorted(base.glob("slot-*.lock")):
-            if not state_io.reclaim_slot_if_dead(d):
-                counts[key] += 1
+        with contextlib.suppress(OSError):
+            if not base.is_dir():
+                continue
+            for d in sorted(base.glob("slot-*.lock")):
+                if not state_io.reclaim_slot_if_dead(d):
+                    counts[key] += 1
     return counts
 
 
@@ -287,8 +313,11 @@ def local_sensors(
     win = gui_window_state(now, start_hm=start_hm, end_hm=end_hm)
     ac_ok = (ac_power_fn or _read_mac_power)()
     locked = (screen_locked_fn or _read_mac_screen_locked)()
-    usage = shutil.disk_usage(str(root if root.exists() else Path.home()))
-    free_gb = round(usage.free / (1 << 30), 2)
+    try:
+        usage = shutil.disk_usage(str(root if root.exists() else Path.home()))
+        free_gb = round(usage.free / (1 << 30), 2)
+    except OSError:
+        free_gb = 0.0
     tools = {
         k: bool(shutil.which(k))
         for k in ("swiftc", "xcodebuild", "xcodegen", "node", "uv", "python3", "git", "tmux", "caffeinate")
@@ -318,25 +347,42 @@ def local_sensors(
 # ---- Eligibility evaluation (used by server-side select_remote_host & doctor) ----
 
 
+def _active_job_count(status: dict[str, Any]) -> int:
+    raw_active = status.get("active_jobs")
+    if isinstance(raw_active, list):
+        return len(raw_active)
+    return max(0, safe_int(raw_active, 0))
+
+
 def _pool_busy_flags(
     status: dict[str, Any],
     pool: str,
     max_slots: int,
     pending_jobs: int = 0,
 ) -> tuple[bool, bool]:
-    cap = max(1, int(max_slots))
+    cap = max(1, safe_int(max_slots, 1))
     raw_pools = status.get("pools")
     pools: dict[str, Any] = raw_pools if isinstance(raw_pools, dict) else {}
-    flat = int(pools.get("flat") or 0)
-    cpu = int(pools.get("cpu") or 0)
-    ios_n = int(pools.get("ios") or 0)
-    gui = int(pools.get("gui") or 0)
-    active_jobs = int(status.get("active_jobs") or 0)
+    flat = max(0, safe_int(pools.get("flat"), 0))
+    cpu = max(0, safe_int(pools.get("cpu"), 0))
+    ios_n = max(0, safe_int(pools.get("ios"), 0))
+    gui = max(0, safe_int(pools.get("gui"), 0))
+    active_jobs = _active_job_count(status)
     total = max(flat + cpu + ios_n + gui, active_jobs) + max(0, pending_jobs)
     if pool in ("cpu", "ios", "gui"):
-        pool_n = int(pools.get(pool) or 0) + flat + max(0, pending_jobs)
-        return pool_n >= cap, total > 0
+        pool_n = max(0, safe_int(pools.get(pool), 0)) + flat + max(0, pending_jobs)
+        return pool_n >= cap or active_jobs >= cap, total > 0
     return total >= cap, total > 0
+
+
+def _server_ts_fresh(status: dict[str, Any], cur: float, stale_secs: float) -> tuple[bool, float]:
+    srv_ts = safe_float(status.get("server_ts"), None)
+    if srv_ts is None or srv_ts <= 0:
+        return False, 0.0
+    if srv_ts > cur + MAX_CLOCK_SKEW_SECS:
+        return False, 0.0
+    age = max(0.0, cur - srv_ts)
+    return age <= stale_secs, age
 
 
 def evaluate_worker_eligibility(
@@ -354,12 +400,11 @@ def evaluate_worker_eligibility(
     cur = time.time() if now is None else float(now)
     if not isinstance(status, dict):
         return {"reachable": False, "eligible": False, "busy": True, "any_busy": True, "reason": "no_heartbeat"}
-    srv_ts = float(status.get("server_ts") or 0.0)
-    age = cur - srv_ts
-    if srv_ts <= 0 or age > stale_secs:
-        return {"reachable": False, "eligible": False, "busy": True, "any_busy": True, "reason": "stale", "age_secs": round(max(0.0, age), 1)}
+    fresh, age = _server_ts_fresh(status, cur, stale_secs)
+    if not fresh:
+        return {"reachable": False, "eligible": False, "busy": True, "any_busy": True, "reason": "stale", "age_secs": round(age, 1)}
     busy, any_busy = _pool_busy_flags(status, pool, max_slots, pending_jobs=pending_jobs)
-    base = {"reachable": True, "busy": busy, "any_busy": any_busy, "age_secs": round(max(0.0, age), 1)}
+    base = {"reachable": True, "busy": busy, "any_busy": any_busy, "age_secs": round(age, 1)}
     if status.get("enabled") is not True:
         return {**base, "eligible": False, "reason": "disabled"}
     if status.get("ac_power") is not True:
@@ -369,8 +414,8 @@ def evaluate_worker_eligibility(
     if needs_window_flag:
         if status.get("in_gui_window") is not True:
             return {**base, "eligible": False, "reason": "daytime_windowless_only"}
-        end_ts = status.get("gui_end_ts")
-        rem = (float(end_ts) - cur) if isinstance(end_ts, int | float) else float(status.get("gui_secs_remaining") or 0.0)
+        end_ts = safe_float(status.get("gui_end_ts"), None)
+        rem = (end_ts - cur) if end_ts is not None else (safe_float(status.get("gui_secs_remaining"), 0.0) or 0.0)
         if rem < min_gui_headroom:
             return {**base, "eligible": False, "reason": "window_ending"}
         if status.get("screen_locked") is not False:
@@ -378,7 +423,7 @@ def evaluate_worker_eligibility(
     return {**base, "eligible": True, "reason": "ok"}
 
 
-# ---- Safe tar packing / extraction ----
+# ---- Safe tar packing / validation / extraction ----
 
 
 def pack_dir_tar(src_dir: Path) -> bytes:
@@ -393,52 +438,177 @@ def pack_dir_tar(src_dir: Path) -> bytes:
     return buf.getvalue()
 
 
-def _tar_member_safe(member: tarfile.TarInfo, dest_real: Path) -> Path | None:
-    if member.name.startswith("/") or ".." in Path(member.name).parts:
-        return None
-    target = (dest_real / member.name).resolve()
+def _validate_tar_member(member: tarfile.TarInfo, dest_real: Path, *, allow_symlinks: bool) -> Path:
+    name = member.name
+    if not name or name.startswith("/") or "\x00" in name or ".." in Path(name).parts:
+        raise ValueError(f"unsafe tar member path: {name!r}")
+    target = Path(os.path.normpath(str(dest_real / name)))
     if not target.is_relative_to(dest_real):
-        return None
+        raise ValueError(f"tar member escapes destination: {name!r}")
     if member.issym():
+        if not allow_symlinks:
+            raise ValueError(f"symlinks disallowed in archive: {name!r}")
         link = Path(member.linkname)
-        if link.is_absolute():
-            return None
-        resolved = (target.parent / link).resolve()
-        if not resolved.is_relative_to(dest_real):
-            return None
+        if link.is_absolute() or "\x00" in member.linkname:
+            raise ValueError(f"unsafe symlink target: {member.linkname!r}")
         return target
     if member.isfile() or member.isdir():
         return target
-    return None
+    raise ValueError(f"unsupported tar member type: {name!r}")
 
 
-def safe_extract_tar(tar_bytes: bytes, dest_dir: Path) -> list[str]:
-    """Extract gzipped tar bytes into `dest_dir`, rejecting absolute paths, traversal, and escaping symlinks."""
+def _resolve_within(dest_real: Path, start: Path) -> Path:
+    """Resolve `start` component-by-component in POSIX order, rejecting escapes outside `dest_real` and cycles."""
+    queue = list(start.relative_to(dest_real).parts)
+    cur = dest_real
+    hops = 0
+    while queue:
+        part = queue.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cur == dest_real:
+                raise ValueError(f"symlink escapes destination: {start.name}")
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if nxt.is_symlink():
+            hops += 1
+            if hops > MAX_SYMLINK_HOPS:
+                raise ValueError(f"symlink cycle or excessive depth: {start.name}")
+            raw = Path(os.readlink(nxt))
+            if raw.is_absolute():
+                raise ValueError(f"absolute symlink target: {start.name}")
+            queue = [*raw.parts, *queue]
+        else:
+            cur = nxt
+    if not cur.is_relative_to(dest_real):
+        raise ValueError(f"symlink escapes destination: {start.name}")
+    return cur
+
+
+def _verify_symlink_graph(dest_real: Path, symlinks: list[Path]) -> None:
+    """Resolve every extracted symlink component-by-component, rejecting escapes outside `dest_real` and cycles."""
+    for link_path in symlinks:
+        _resolve_within(dest_real, link_path)
+
+
+def validate_tar_bytes(
+    tar_bytes: bytes,
+    *,
+    allow_symlinks: bool = False,
+    max_bytes: int = MAX_ARTIFACT_BYTES,
+    max_members: int = MAX_TAR_MEMBERS,
+) -> list[str]:
+    """Validate gzipped tar bytes completely without extracting to disk."""
+    if not tar_bytes or len(tar_bytes) > max_bytes:
+        raise ValueError("archive empty or exceeds size limit")
+    dummy_root = Path("/tmp/validate-root")  # noqa: S108 - purely lexical path validation
+    names: list[str] = []
+    total_size = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+            members = tf.getmembers()
+            if len(members) > max_members:
+                raise ValueError("archive exceeds member count limit")
+            for m in members:
+                _validate_tar_member(m, dummy_root, allow_symlinks=allow_symlinks)
+                if m.isfile():
+                    total_size += max(0, int(m.size))
+                    if total_size > max_bytes:
+                        raise ValueError("archive uncompressed size exceeds limit")
+                    src = tf.extractfile(m)
+                    if src is None:
+                        raise ValueError(f"unreadable tar member: {m.name}")
+                    with src:
+                        while chunk := src.read(65536):
+                            if not chunk:
+                                break
+                    names.append(m.name)
+    except (tarfile.TarError, EOFError, OSError) as e:
+        raise ValueError(f"corrupt archive: {type(e).__name__}") from e
+    return names
+
+
+def _extract_tar_member(
+    tf: tarfile.TarFile,
+    m: tarfile.TarInfo,
+    dest_real: Path,
+    *,
+    allow_symlinks: bool,
+    remaining_bytes: int,
+) -> tuple[Path | None, bool, int]:
+    """Extract one validated tar member; returns `(created_path, is_symlink, bytes_written)`."""
+    target = _validate_tar_member(m, dest_real, allow_symlinks=allow_symlinks)
+    if m.isdir():
+        _resolve_within(dest_real, target)
+        target.mkdir(parents=True, exist_ok=True)
+        return None, False, 0
+    _resolve_within(dest_real, target.parent)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if m.issym():
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        target.symlink_to(m.linkname)
+        return target, True, 0
+    size = max(0, int(m.size))
+    if size > remaining_bytes:
+        raise ValueError("archive uncompressed size exceeds limit")
+    if target.is_symlink():
+        raise ValueError(f"refusing to overwrite symlink with file: {m.name}")
+    src = tf.extractfile(m)
+    if src is None:
+        raise ValueError(f"unreadable tar member: {m.name}")
+    with src:
+        data = src.read()
+    if len(data) != m.size:
+        raise ValueError(f"truncated tar member: {m.name}")
+    target.write_bytes(data)
+    if m.mode & 0o111:
+        target.chmod((m.mode & 0o777) | 0o600)
+    return target, False, size
+
+
+def safe_extract_tar(
+    tar_bytes: bytes,
+    dest_dir: Path,
+    *,
+    allow_symlinks: bool = True,
+    max_bytes: int = MAX_SOURCE_BYTES,
+    max_members: int = MAX_TAR_MEMBERS,
+) -> list[str]:
+    """Extract gzipped tar bytes into `dest_dir`, failing closed on traversal, escaping/chained symlinks, or truncation."""
+    if not tar_bytes or len(tar_bytes) > max_bytes:
+        raise ValueError("archive empty or exceeds size limit")
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_real = dest_dir.resolve()
     extracted: list[str] = []
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
-        for m in tf.getmembers():
-            target = _tar_member_safe(m, dest_real)
-            if target is None:
-                continue
-            if m.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif m.issym():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists() or target.is_symlink():
-                    target.unlink()
-                target.symlink_to(m.linkname)
-                extracted.append(m.name)
-            elif m.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                src = tf.extractfile(m)
-                if src is not None:
-                    with src:
-                        target.write_bytes(src.read())
-                    if m.mode & 0o111:
-                        target.chmod((m.mode & 0o777) | 0o600)
+    symlinks: list[Path] = []
+    created: list[Path] = []
+    remaining = max_bytes
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+            members = tf.getmembers()
+            if len(members) > max_members:
+                raise ValueError("archive exceeds member count limit")
+            for m in members:
+                path, is_sym, written = _extract_tar_member(
+                    tf, m, dest_real, allow_symlinks=allow_symlinks, remaining_bytes=remaining,
+                )
+                remaining -= written
+                if path is not None:
+                    created.append(path)
                     extracted.append(m.name)
+                    if is_sym:
+                        symlinks.append(path)
+        if symlinks:
+            _verify_symlink_graph(dest_real, symlinks)
+    except Exception:
+        for p in reversed(created):
+            with contextlib.suppress(OSError):
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+        raise
     return extracted
 
 
@@ -466,6 +636,10 @@ def job_dir(tryout_dir: Path, worker_id: str, job_id: str) -> Path:
     if not d.is_relative_to(jobs_base):
         raise ValueError(f"invalid job dir: {job_id!r}")
     return d
+
+
+def _job_lock(jdir: Path) -> Path:
+    return jdir / "job.lock"
 
 
 def server_read_status(tryout_dir: Path, worker_id: str) -> dict[str, Any] | None:
@@ -501,10 +675,55 @@ def discover_workers(tryout_dir: Path, *, now: float | None = None, stale_secs: 
         st = server_read_status(tryout_dir, entry.name)
         if not st:
             continue
-        srv_ts = float(st.get("server_ts") or 0.0)
-        if srv_ts > 0 and (cur - srv_ts) <= stale_secs and st.get("enabled") is True:
+        fresh, _ = _server_ts_fresh(st, cur, stale_secs)
+        if fresh and st.get("enabled") is True:
             found.append(f"{WORKER_PREFIX}{entry.name}")
     return found
+
+
+def _collect_heartbeat_jobs(
+    jobs_base: Path,
+    record: dict[str, Any],
+    cur: float,
+    active_ids: set[str] | None,
+) -> tuple[list[str], list[str]]:
+    claimable: list[str] = []
+    cancelled: list[str] = []
+    if not jobs_base.is_dir():
+        return claimable, cancelled
+    claimed_count = 0
+    pending_entries: list[tuple[str, dict[str, Any]]] = []
+    for d in sorted(jobs_base.iterdir()):
+        if not d.is_dir() or not JOB_ID_RE.fullmatch(d.name):
+            continue
+        meta = state_io.read_json(d / "job.json", {})
+        if not isinstance(meta, dict):
+            continue
+        st = meta.get("status")
+        cancel_file = d / "cancel"
+        if cancel_file.exists():
+            if not (d / "result.json").exists():
+                in_active = active_ids is not None and d.name in active_ids
+                with contextlib.suppress(OSError):
+                    recent = (cur - cancel_file.stat().st_mtime) <= 300.0
+                    if in_active or (st in ("pending", "claimed", "cancelled") and recent and not (d / "cancel_ack").exists()):
+                        cancelled.append(d.name)
+            continue
+        if st == "claimed":
+            claimed_count += 1
+        elif st == "pending":
+            pending_entries.append((d.name, meta))
+    max_slots = max(1, safe_int(record.get("max_slots"), 1))
+    in_flight = max(claimed_count, len(active_ids) if active_ids is not None else _active_job_count(record))
+    capacity = max(0, max_slots - in_flight)
+    for jid, meta in pending_entries:
+        if len(claimable) >= capacity:
+            break
+        want_win = bool(meta.get("needs_window"))
+        elig = evaluate_worker_eligibility(record, now=cur, needs_window_flag=want_win, max_slots=max_slots)
+        if elig["eligible"] and not elig["busy"]:
+            claimable.append(jid)
+    return claimable, cancelled
 
 
 def server_heartbeat(
@@ -520,26 +739,9 @@ def server_heartbeat(
     wdir.mkdir(mode=0o700, parents=True, exist_ok=True)
     record = {**payload, "worker_id": validate_worker_id(worker_id), "server_ts": cur}
     state_io.write_json_atomic(wdir / "status.json", record, indent=2, mode=0o600)
-    jobs_base = wdir / "jobs"
-    claimable: list[str] = []
-    cancelled: list[str] = []
-    if jobs_base.is_dir():
-        for d in sorted(jobs_base.iterdir()):
-            if not d.is_dir() or not JOB_ID_RE.fullmatch(d.name):
-                continue
-            meta = state_io.read_json(d / "job.json", {})
-            if not isinstance(meta, dict):
-                continue
-            st = meta.get("status")
-            if (d / "cancel").exists():
-                if st in ("pending", "claimed"):
-                    cancelled.append(d.name)
-                continue
-            if st == "pending":
-                want_win = bool(meta.get("needs_window"))
-                elig = evaluate_worker_eligibility(record, now=cur, needs_window_flag=want_win)
-                if elig["eligible"]:
-                    claimable.append(d.name)
+    raw_active = payload.get("active_jobs")
+    active_ids = {str(j) for j in raw_active if isinstance(j, str) and JOB_ID_RE.fullmatch(j)} if isinstance(raw_active, list) else None
+    claimable, cancelled = _collect_heartbeat_jobs(wdir / "jobs", record, cur, active_ids)
     return {"ok": True, "server_ts": cur, "claimable": claimable, "cancelled": cancelled}
 
 
@@ -549,11 +751,16 @@ def server_enqueue_job(
     job_spec: dict[str, Any],
     source_tar: bytes,
 ) -> dict[str, Any]:
+    wid = validate_worker_id(worker_id)
     jid = validate_job_id(str(job_spec.get("job_id") or ""))
-    jdir = job_dir(tryout_dir, worker_id, jid)
-    jdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        gc_h = safe_float(job_spec.get("gc_hours"), 24.0) or 24.0
+        server_gc_workers(tryout_dir, max_age_hours=gc_h, worker_id=wid)
+    jdir = job_dir(tryout_dir, wid, jid)
+    jdir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    jdir.mkdir(mode=0o700, parents=False, exist_ok=False)
     (jdir / "source.tar.gz").write_bytes(source_tar)
-    meta = {**job_spec, "job_id": jid, "worker_id": validate_worker_id(worker_id), "status": "pending", "enqueued_at": time.time()}
+    meta = {**job_spec, "job_id": jid, "worker_id": wid, "status": "pending", "enqueued_at": time.time()}
     state_io.write_json_atomic(jdir / "job.json", meta, indent=2, mode=0o600)
     return meta
 
@@ -561,10 +768,9 @@ def server_enqueue_job(
 def server_claim_job(tryout_dir: Path, worker_id: str, job_id: str, *, now: float | None = None) -> dict[str, Any]:
     cur = time.time() if now is None else float(now)
     jdir = job_dir(tryout_dir, worker_id, job_id)
-    lock = jdir / "claim.lock"
     if not (jdir / "job.json").is_file():
         return {"ok": False, "error": "job not found"}
-    with state_io.file_lock(lock):
+    with state_io.file_lock(_job_lock(jdir)):
         if (jdir / "cancel").exists():
             return {"ok": False, "error": "job cancelled"}
         meta = state_io.read_json(jdir / "job.json", {})
@@ -583,28 +789,55 @@ def server_fetch_source(tryout_dir: Path, worker_id: str, job_id: str) -> bytes:
     return p.read_bytes()
 
 
-def server_store_artifacts(tryout_dir: Path, worker_id: str, job_id: str, tar_bytes: bytes) -> dict[str, Any]:
+def server_store_artifacts(
+    tryout_dir: Path,
+    worker_id: str,
+    job_id: str,
+    tar_bytes: bytes,
+    *,
+    expected_sha256: str = "",
+) -> dict[str, Any]:
     jdir = job_dir(tryout_dir, worker_id, job_id)
     if not (jdir / "job.json").is_file():
         return {"ok": False, "error": "job not found"}
-    tmp = jdir / f".artifacts.{os.getpid()}.tmp"
-    tmp.write_bytes(tar_bytes)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, jdir / "artifacts.tar.gz")
-    return {"ok": True, "bytes": len(tar_bytes)}
+    digest = hashlib.sha256(tar_bytes).hexdigest()
+    if expected_sha256 and digest != expected_sha256.strip().lower():
+        return {"ok": False, "error": "sha256_mismatch"}
+    try:
+        validate_tar_bytes(tar_bytes, allow_symlinks=False, max_bytes=MAX_ARTIFACT_BYTES)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    with state_io.file_lock(_job_lock(jdir)):
+        meta = state_io.read_json(jdir / "job.json", {})
+        if isinstance(meta, dict) and meta.get("status") in ("done", "cancelled"):
+            return {"ok": False, "error": f"job already {meta.get('status')}"}
+        tmp = jdir / f".artifacts.{os.getpid()}.tmp"
+        tmp.write_bytes(tar_bytes)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, jdir / "artifacts.tar.gz")
+    return {"ok": True, "bytes": len(tar_bytes), "sha256": digest}
 
 
 def server_finish_job(tryout_dir: Path, worker_id: str, job_id: str, result: dict[str, Any]) -> dict[str, Any]:
     jdir = job_dir(tryout_dir, worker_id, job_id)
     if not (jdir / "job.json").is_file():
         return {"ok": False, "error": "job not found"}
-    state_io.write_json_atomic(jdir / "result.json", result, indent=2, mode=0o600)
-    meta = state_io.read_json(jdir / "job.json", {})
-    if isinstance(meta, dict):
+    with state_io.file_lock(_job_lock(jdir)):
+        meta = state_io.read_json(jdir / "job.json", {})
+        if not isinstance(meta, dict):
+            return {"ok": False, "error": "invalid job metadata"}
+        st = meta.get("status")
+        if st == "done":
+            return {"ok": False, "error": "job already done"}
+        if st == "cancelled" or (jdir / "cancel").exists():
+            (jdir / "cancel_ack").write_text("1\n")
+            (jdir / "source.tar.gz").unlink(missing_ok=True)
+            return {"ok": False, "error": "job cancelled"}
+        state_io.write_json_atomic(jdir / "result.json", result, indent=2, mode=0o600)
         meta["status"] = "reroute" if result.get("reroute_reason") else "done"
         meta["finished_at"] = time.time()
         state_io.write_json_atomic(jdir / "job.json", meta, indent=2, mode=0o600)
-    (jdir / "source.tar.gz").unlink(missing_ok=True)
+        (jdir / "source.tar.gz").unlink(missing_ok=True)
     return {"ok": True}
 
 
@@ -612,27 +845,44 @@ def server_cancel_job(tryout_dir: Path, worker_id: str, job_id: str, reason: str
     jdir = job_dir(tryout_dir, worker_id, job_id)
     if not jdir.is_dir():
         return
-    (jdir / "cancel").write_text(f"{reason}\n")
-    meta = state_io.read_json(jdir / "job.json", {})
-    if isinstance(meta, dict) and meta.get("status") in ("pending", "claimed"):
-        meta["status"] = "cancelled"
-        meta["cancel_reason"] = reason
-        state_io.write_json_atomic(jdir / "job.json", meta, indent=2, mode=0o600)
-    (jdir / "source.tar.gz").unlink(missing_ok=True)
+    with state_io.file_lock(_job_lock(jdir)):
+        meta = state_io.read_json(jdir / "job.json", {})
+        if isinstance(meta, dict) and meta.get("status") == "done":
+            return
+        (jdir / "cancel").write_text(f"{reason}\n")
+        if isinstance(meta, dict) and meta.get("status") in ("pending", "claimed"):
+            meta["status"] = "cancelled"
+            meta["cancel_reason"] = reason
+            state_io.write_json_atomic(jdir / "job.json", meta, indent=2, mode=0o600)
+        (jdir / "source.tar.gz").unlink(missing_ok=True)
 
 
-def server_gc_workers(tryout_dir: Path, max_age_hours: float = 24.0) -> list[str]:
+def server_gc_workers(tryout_dir: Path, max_age_hours: float = 24.0, *, worker_id: str | None = None) -> list[str]:
     base = workers_root(tryout_dir)
     if not base.is_dir():
         return []
-    cutoff = time.time() - max(0.0, max_age_hours) * 3600.0
+    now = time.time()
+    cutoff = now - max(0.0, max_age_hours) * 3600.0
+    if worker_id is not None:
+        wdirs = [worker_dir(tryout_dir, worker_id)]
+    else:
+        wdirs = [d for d in sorted(base.iterdir()) if d.is_dir() and WORKER_ID_RE.fullmatch(d.name)]
     removed: list[str] = []
-    for wdir in sorted(base.iterdir()):
+    for wdir in wdirs:
         jobs_base = wdir / "jobs"
         if not jobs_base.is_dir():
             continue
+        st = server_read_status(tryout_dir, wdir.name)
+        raw_act = (st or {}).get("active_jobs")
+        active_ids = set(raw_act) if isinstance(raw_act, list) else set()
         for jdir in list(jobs_base.iterdir()):
+            if not jdir.is_dir():
+                continue
             with contextlib.suppress(OSError):
+                meta = state_io.read_json(jdir / "job.json", {})
+                status = meta.get("status") if isinstance(meta, dict) else ""
+                if status in ("pending", "claimed") and (jdir.name in active_ids or not (jdir / "cancel").exists()):
+                    continue
                 if jdir.stat().st_mtime < cutoff:
                     shutil.rmtree(jdir, ignore_errors=True)
                     removed.append(f"workers/{wdir.name}/jobs/{jdir.name}")
@@ -674,13 +924,20 @@ class _PolicyGuard:
                 self.reason = reason
         self.cancel_event.set()
 
-    def check_once(self) -> str:
-        if self.cancel_check is not None and self.cancel_check():
-            return "cancelled"
-        s = self.sensors_fn()
+    def check_once(self, *, initial: bool = False) -> str:
+        try:
+            if self.cancel_check is not None and self.cancel_check():
+                return "cancelled"
+            s = self.sensors_fn()
+            if not isinstance(s, dict):
+                return "sensor_error"
+        except Exception:  # noqa: BLE001 - fail closed on sensor read failures
+            return "sensor_error"
         if s.get("enabled") is not True:
             return "disabled"
         if s.get("ac_power") is not True:
+            if initial or self.unplug_grace_secs <= 0:
+                return "unplugged"
             now_m = time.monotonic()
             if self._unplugged_since is None:
                 self._unplugged_since = now_m
@@ -702,17 +959,19 @@ class _PolicyGuard:
     def _loop(self) -> None:
         last_wall = time.time()
         last_mono = time.monotonic()
-        while not self.stop_event.wait(self.poll_secs):
-            now_wall = time.time()
-            now_mono = time.monotonic()
-            # A wall-clock jump far beyond monotonic elapsed time indicates macOS slept.
-            if (now_wall - last_wall) - (now_mono - last_mono) > self.sleep_jump_secs:
-                self._trip("host_dropped")
-                return
-            last_wall, last_mono = now_wall, now_mono
-            if why := self.check_once():
-                self._trip(why)
-                return
+        try:
+            while not self.stop_event.wait(self.poll_secs):
+                now_wall = time.time()
+                now_mono = time.monotonic()
+                if (now_wall - last_wall) - (now_mono - last_mono) > self.sleep_jump_secs:
+                    self._trip("host_dropped")
+                    return
+                last_wall, last_mono = now_wall, now_mono
+                if why := self.check_once(initial=False):
+                    self._trip(why)
+                    return
+        except Exception:  # noqa: BLE001 - guard thread must fail closed instead of dying silently
+            self._trip("sensor_error")
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -736,7 +995,7 @@ def _merge_phase_bundles(first: dict[str, Any] | None, second: dict[str, Any] | 
     tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
     tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
     return {
-        "ok": bool(first.get("ok", True)) and bool(second.get("ok", True)) and not defects,
+        "ok": bool(first.get("ok", True)) and bool(second.get("ok", True)) and not defects and not tel.get("budget_exceeded"),
         "tier": tier,
         "runner": runner,
         "gates": gates,
@@ -751,6 +1010,22 @@ def _merge_phase_bundles(first: dict[str, Any] | None, second: dict[str, Any] | 
 def _unfinished_gates(requested: list[str], bundle: dict[str, Any] | None) -> list[str]:
     done = {str(g.get("name") or "") for g in ((bundle or {}).get("gates") or ()) if isinstance(g, dict) and not g.get("aborted")}
     return [g for g in requested if g not in done]
+
+
+def _has_real_gate_failure(bundle: dict[str, Any] | None) -> bool:
+    return any(isinstance(g, dict) and not g.get("ok") and not g.get("aborted") for g in ((bundle or {}).get("gates") or ()))
+
+
+def _shots_complete(bundle: dict[str, Any] | None) -> bool:
+    if not isinstance(bundle, dict):
+        return False
+    tel = bundle.get("telemetry")
+    if isinstance(tel, dict) and "screenshots_complete" in tel:
+        return tel.get("screenshots_complete") is True
+    unp = [str(u) for u in (bundle.get("unproven") or ())]
+    if any("screenshots cancelled" in u or "screenshots truncated" in u or "screenshots skipped" in u for u in unp):
+        return False
+    return bool(bundle.get("screenshots"))
 
 
 def _run_phase_with_guard(
@@ -770,7 +1045,7 @@ def _run_phase_with_guard(
         poll_secs=poll_secs,
         unplug_grace_secs=unplug_grace_secs,
     )
-    if early := guard.check_once():
+    if early := guard.check_once(initial=True):
         return None, early
     guard.start()
     try:
@@ -778,6 +1053,12 @@ def _run_phase_with_guard(
     finally:
         guard.stop()
     return res, guard.reason
+
+
+def _remaining_budget(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
 
 
 def execute_worker_job(
@@ -793,12 +1074,7 @@ def execute_worker_job(
     poll_secs: float = 0.5,
     unplug_grace_secs: float = UNPLUG_GRACE_SECS,
 ) -> dict[str, Any]:
-    """Run one pulled job on this Mac, enforcing windowless vs 03:00-08:30 windowed rules.
-
-    - Windowless gates finish even past 08:30 (only aborted if switch disabled, unplugged, slept, or cancelled).
-    - Windowed gates and screenshots stop cleanly at 08:30 (or screen lock / switch off / unplug) and return
-      `reroute_reason` + unfinished work so the greenlight host reruns them on the fallback host.
-    """
+    """Run one pulled job on this Mac, enforcing windowless vs 03:00-08:30 windowed rules."""
     import tryout  # noqa: PLC0415
 
     runner_fn = exec_fn or tryout.exec_local
@@ -811,59 +1087,93 @@ def execute_worker_job(
     tier = str(job.get("tier") or "auto")
     runner_label = str(job.get("runner_label") or f"{WORKER_PREFIX}{job.get('worker_id') or default_worker_id()}")
     locks = slot_dir or (Path(DEFAULT_REMOTE_ROOT).expanduser() / "locks")
+    raw_budget = safe_float(job.get("budget_secs"), None)
+    deadline = (time.monotonic() + max(1.0, raw_budget)) if (raw_budget is not None and raw_budget > 0) else None
     common = {
-        "cwd": cwd,
-        "out_dir": out_dir,
-        "tier": tier,
-        "slot_dir": locks,
-        "max_slots": int(job.get("max_slots") or 1),
-        "min_free_gb": float(job.get("min_free_gb") or 5.0),
-        "gc_hours": float(job.get("gc_hours") or 24.0),
+        "cwd": cwd, "out_dir": out_dir, "tier": tier, "slot_dir": locks,
+        "max_slots": max(1, safe_int(job.get("max_slots"), 1)),
+        "min_free_gb": safe_float(job.get("min_free_gb"), 5.0) or 5.0,
+        "gc_hours": safe_float(job.get("gc_hours"), 24.0) or 24.0,
         "runner_label": runner_label,
         "fail_fast": bool(job.get("fail_fast", True)),
         "split_pools": bool(job.get("split_pools", True)),
         "slot_wait_secs": job.get("slot_wait_secs"),
-        "budget_secs": job.get("budget_secs"),
     }
     wl_gates = [g for g in gates if g in WINDOWLESS_GATES]
     win_gates = [g for g in gates if g not in WINDOWLESS_GATES]
 
     wl_bundle: dict[str, Any] | None = None
     if wl_gates:
+        rem_b = _remaining_budget(deadline)
         wl_bundle, wl_why = _run_phase_with_guard(
             runner_fn, is_windowed=False, sensors_fn=read_sensors, cancel_check=cancel_check,
             poll_secs=poll_secs, unplug_grace_secs=unplug_grace_secs,
-            exec_kwargs={**common, "gates": wl_gates, "want_fuzz": False, "want_screenshots": False},
+            exec_kwargs={**common, "gates": wl_gates, "want_fuzz": False, "want_screenshots": False, "budget_secs": rem_b},
         )
+        if common["fail_fast"] and _has_real_gate_failure(wl_bundle):
+            return wl_bundle or _merge_phase_bundles(None, None, tier, runner_label)
         if wl_why:
             rem_wl = _unfinished_gates(wl_gates, wl_bundle)
             out = _merge_phase_bundles(wl_bundle, None, tier, runner_label)
+            rem_all = [*rem_wl, *win_gates]
+            if not rem_all and not want_shots and not want_fuzz:
+                return out
             return {**out, "ok": False, "reroute_reason": wl_why,
-                    "reroute_gates": [*rem_wl, *win_gates],
-                    "reroute_screenshots": want_shots, "reroute_fuzz": want_fuzz}
+                    "reroute_gates": rem_all, "reroute_screenshots": want_shots, "reroute_fuzz": want_fuzz}
         if common["fail_fast"] and wl_bundle and not wl_bundle.get("ok"):
             return wl_bundle
 
     if not win_gates and not want_shots:
         return wl_bundle or _merge_phase_bundles(None, None, tier, runner_label)
 
+    rem_b = _remaining_budget(deadline)
+    if deadline is not None and (rem_b is None or rem_b <= 0.5):
+        out = _merge_phase_bundles(wl_bundle, None, tier, runner_label)
+        tel = {**(out.get("telemetry") or {}), "budget_exceeded": True}
+        unp = [*(out.get("unproven") or ()), "tryout budget exhausted before windowed phase"]
+        return {**out, "ok": False, "unproven": unp, "telemetry": tel}
+
     win_bundle, win_why = _run_phase_with_guard(
         runner_fn, is_windowed=True, sensors_fn=read_sensors, cancel_check=cancel_check,
         poll_secs=poll_secs, unplug_grace_secs=unplug_grace_secs,
-        exec_kwargs={**common, "gates": win_gates, "want_fuzz": False, "want_screenshots": want_shots},
+        exec_kwargs={**common, "gates": win_gates, "want_fuzz": False, "want_screenshots": want_shots, "budget_secs": rem_b},
     )
     merged = _merge_phase_bundles(wl_bundle, win_bundle, tier, runner_label)
     if win_why:
         rem_win = _unfinished_gates(win_gates, win_bundle)
-        shots_done = bool((win_bundle or {}).get("screenshots"))
+        rem_shots = want_shots and not _shots_complete(win_bundle)
+        rem_fuzz = want_fuzz and ("bughunt-fuzz" in rem_win)
+        if not rem_win and not rem_shots and not rem_fuzz:
+            return merged
+        if rem_shots:
+            merged["screenshots"] = []
         return {**merged, "ok": False, "reroute_reason": win_why,
-                "reroute_gates": rem_win,
-                "reroute_screenshots": want_shots and not shots_done,
-                "reroute_fuzz": want_fuzz and ("bughunt-fuzz" in rem_win)}
+                "reroute_gates": rem_win, "reroute_screenshots": rem_shots, "reroute_fuzz": rem_fuzz}
     return merged
 
 
 # ---- Outbound SSH client loop (runs on the Mac, zero inbound SSH) ----
+
+
+def _recoverable_job_error(job: dict[str, Any], worker_id: str, reason: str, detail: str) -> dict[str, Any]:
+    gates = [str(g) for g in (job.get("gates") or ()) if str(g).strip()]
+    want_shots = bool(job.get("want_screenshots"))
+    want_fuzz = bool(job.get("want_fuzz"))
+    return {
+        "ok": False,
+        "tier": str(job.get("tier") or "auto"),
+        "runner": str(job.get("runner_label") or f"{WORKER_PREFIX}{worker_id}"),
+        "gates": [],
+        "screenshots": [],
+        "defects": [],
+        "unproven": [detail],
+        "telemetry": {"worker_reason": reason},
+        "reroute_reason": reason,
+        "reroute_gates": gates,
+        "reroute_screenshots": want_shots,
+        "reroute_fuzz": want_fuzz,
+        "ts": int(time.time()),
+    }
 
 
 class WorkerClient:
@@ -879,6 +1189,7 @@ class WorkerClient:
         local_root: Path | None = None,
         policy_file: Path | None = None,
         heartbeat_secs: float = WORKER_HEARTBEAT_SECS,
+        max_slots: int = 1,
     ) -> None:
         self.server = ssh_util.validate_host(server, context="tryout worker")
         self.worker_id = validate_worker_id(worker_id)
@@ -887,12 +1198,14 @@ class WorkerClient:
         self.local_root = (local_root or Path(DEFAULT_REMOTE_ROOT).expanduser()).resolve()
         self.policy_file = policy_file
         self.heartbeat_secs = max(1.0, float(heartbeat_secs))
+        self.max_slots = max(1, int(max_slots))
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
         self._cancelled_lock = threading.Lock()
         self._cancelled_jobs: set[str] = set()
         self._active_lock = threading.Lock()
         self._active_jobs: set[str] = set()
+        self._overnight_caff: subprocess.Popen[bytes] | None = None
 
     def _control_sock(self) -> Path:
         return ssh_util.control_path(self.local_root / "ssh", "worker", self.server)
@@ -918,11 +1231,33 @@ class WorkerClient:
         if force_disabled:
             st["enabled"] = False
         with self._active_lock:
-            st["active_jobs"] = len(self._active_jobs)
+            st["active_jobs"] = sorted(self._active_jobs)
+        st["max_slots"] = self.max_slots
         return st
 
+    def _sync_overnight_caffeinate(self, status: dict[str, Any]) -> None:
+        want = (
+            sys.platform == "darwin"
+            and status.get("enabled") is True
+            and status.get("ac_power") is True
+            and status.get("in_gui_window") is True
+            and bool(shutil.which("caffeinate"))
+        )
+        if want:
+            if self._overnight_caff is None or self._overnight_caff.poll() is not None:
+                with contextlib.suppress(OSError):
+                    self._overnight_caff = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+        elif self._overnight_caff is not None:
+            with contextlib.suppress(OSError):
+                self._overnight_caff.terminate()
+                self._overnight_caff.wait(timeout=2)
+            self._overnight_caff = None
+
     def send_heartbeat(self, *, force_disabled: bool = False) -> dict[str, Any]:
-        payload = json.dumps(self._current_status(force_disabled=force_disabled)).encode()
+        st = self._current_status(force_disabled=force_disabled)
+        if not force_disabled:
+            self._sync_overnight_caffeinate(st)
+        payload = json.dumps(st).encode()
         p = self._ssh("heartbeat", ["--id", self.worker_id], input_bytes=payload, timeout=20)
         if p.returncode != 0:
             return {"ok": False, "rc": p.returncode}
@@ -940,12 +1275,46 @@ class WorkerClient:
         with self._cancelled_lock:
             return job_id in self._cancelled_jobs or self.stop_event.is_set()
 
+    def _upload_artifacts_verified(self, job_id: str, out_dir: Path) -> bool:
+        art = pack_dir_tar(out_dir)
+        digest = hashlib.sha256(art).hexdigest()
+        for attempt in range(3):
+            p = self._ssh(
+                "upload-artifacts",
+                ["--id", self.worker_id, "--job", job_id, "--sha256", digest],
+                input_bytes=art,
+                timeout=180,
+            )
+            if p.returncode == 0:
+                try:
+                    doc = json.loads(p.stdout.decode(errors="replace").strip() or "{}")
+                except ValueError:
+                    doc = {}
+                if isinstance(doc, dict) and doc.get("ok") is True and doc.get("sha256") == digest:
+                    return True
+            if attempt < 2 and not self.stop_event.is_set():
+                time.sleep(0.5 * (attempt + 1))
+        return False
+
+    def _send_finish_with_retry(self, job_id: str, result: dict[str, Any]) -> bool:
+        body = json.dumps(result).encode()
+        for attempt in range(3):
+            p = self._ssh("finish", ["--id", self.worker_id, "--job", job_id], input_bytes=body, timeout=30)
+            if p.returncode == 0:
+                return True
+            with contextlib.suppress(ValueError):
+                doc = json.loads(p.stdout.decode(errors="replace").strip() or "{}")
+                if isinstance(doc, dict) and doc.get("error") in ("job cancelled", "job already done"):
+                    return True
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+        return False
+
     def _run_job(self, job_id: str) -> None:
-        with self._active_lock:
-            self._active_jobs.add(job_id)
         mirror = self.local_root / "mirrors" / f"w-{job_id}"
         out_dir = self.local_root / "runs" / f"w-{job_id}"
         caff: subprocess.Popen[bytes] | None = None
+        claimed_job: dict[str, Any] | None = None
         try:
             cl = self._ssh("claim", ["--id", self.worker_id, "--job", job_id], timeout=20)
             if cl.returncode != 0:
@@ -953,27 +1322,41 @@ class WorkerClient:
             claimed = json.loads(cl.stdout.decode(errors="replace").strip() or "{}")
             if not claimed.get("ok") or not isinstance(claimed.get("job"), dict):
                 return
-            job = claimed["job"]
+            claimed_job = claimed["job"]
             src = self._ssh("fetch", ["--id", self.worker_id, "--job", job_id], timeout=180)
-            if src.returncode != 0 or not src.stdout:
+            if src.returncode != 0 or not src.stdout or len(src.stdout) > MAX_SOURCE_BYTES:
+                err_res = _recoverable_job_error(claimed_job, self.worker_id, "worker_fetch_failed", "worker failed to fetch job source")
+                self._send_finish_with_retry(job_id, err_res)
                 return
-            safe_extract_tar(src.stdout, mirror)
+            safe_extract_tar(src.stdout, mirror, allow_symlinks=True, max_bytes=MAX_SOURCE_BYTES)
             out_dir.mkdir(parents=True, exist_ok=True)
             if sys.platform == "darwin" and shutil.which("caffeinate"):
+                caff_flags = "-dimsu" if claimed_job.get("needs_window") else "-ims"
                 with contextlib.suppress(OSError):
-                    caff = subprocess.Popen(["/usr/bin/caffeinate", "-dimsu", "-w", str(os.getpid())])
+                    caff = subprocess.Popen(["/usr/bin/caffeinate", caff_flags, "-w", str(os.getpid())])
             result = execute_worker_job(
-                mirror, out_dir, job, slot_dir=self.local_root / "locks",
+                mirror, out_dir, claimed_job, slot_dir=self.local_root / "locks",
                 policy_file=self.policy_file, cancel_check=lambda: self._is_cancelled(job_id),
             )
             shots_dir = out_dir / "screenshots"
-            if shots_dir.is_dir() and any(shots_dir.iterdir()):
-                art = pack_dir_tar(out_dir)
-                self._ssh("upload-artifacts", ["--id", self.worker_id, "--job", job_id], input_bytes=art, timeout=180)
-            self._ssh("finish", ["--id", self.worker_id, "--job", job_id], input_bytes=json.dumps(result).encode(), timeout=30)
+            has_shots = shots_dir.is_dir() and any(shots_dir.iterdir())
+            if has_shots and not self._upload_artifacts_verified(job_id, out_dir):
+                result = {
+                    **result,
+                    "ok": False,
+                    "screenshots": [],
+                    "unproven": [*(result.get("unproven") or ()), "worker artifact upload failed"],
+                    "reroute_reason": result.get("reroute_reason") or "artifact_upload_failed",
+                    "reroute_screenshots": True,
+                }
+            self._send_finish_with_retry(job_id, result)
             diag.event("tryout", op="worker_job", result="reroute" if result.get("reroute_reason") else ("ok" if result.get("ok") else "fail"))
         except Exception as e:  # noqa: BLE001 - worker loop must survive bad jobs cleanly
             diag.event("tryout", op="worker_job", **diag.failure(e))
+            if claimed_job is not None:
+                err_res = _recoverable_job_error(claimed_job, self.worker_id, "worker_error", f"worker execution error: {type(e).__name__}")
+                with contextlib.suppress(Exception):
+                    self._send_finish_with_retry(job_id, err_res)
         finally:
             if caff is not None:
                 with contextlib.suppress(OSError):
@@ -1015,81 +1398,27 @@ class WorkerClient:
                             if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
                                 continue
                             with self._active_lock:
-                                if jid in self._active_jobs:
+                                if jid in self._active_jobs or len(self._active_jobs) >= self.max_slots:
                                     continue
-                            t = threading.Thread(target=self._run_job, args=(jid,), daemon=True)
+                                self._active_jobs.add(jid)
+                            t = threading.Thread(target=self._run_job, args=(jid,), daemon=False)
                             t.start()
                             workers.append(t)
                     workers = [t for t in workers if t.is_alive()]
                     self.wake_event.wait(self.heartbeat_secs)
                     self.wake_event.clear()
             finally:
+                self.stop_event.set()
+                if self._overnight_caff is not None:
+                    with contextlib.suppress(OSError):
+                        self._overnight_caff.terminate()
+                        self._overnight_caff.wait(timeout=2)
+                    self._overnight_caff = None
                 for t in workers:
-                    t.join(timeout=10.0)
+                    t.join(timeout=25.0)
                 with contextlib.suppress(Exception):
                     self.send_heartbeat(force_disabled=True)
         return 0
-
-
-# ---- Optional non-sudo user LaunchAgent plist helper ----
-
-
-def launchagent_plist_path() -> Path:
-    return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHAGENT_LABEL}.plist"
-
-
-def build_launchagent_plist(
-    server: str,
-    worker_id: str,
-    *,
-    remote_home: str = DEFAULT_REMOTE_HOME,
-    remote_code: str = DEFAULT_REMOTE_CODE,
-    script_path: Path | None = None,
-    python_exe: str | None = None,
-) -> dict[str, Any]:
-    script = str(script_path or Path(__file__).resolve())
-    py = python_exe or sys.executable
-    log_dir = Path(DEFAULT_REMOTE_ROOT).expanduser() / "logs"
-    return {
-        "Label": LAUNCHAGENT_LABEL,
-        "ProgramArguments": [
-            py, script, "run",
-            "--server", ssh_util.validate_host(server, context="tryout worker"),
-            "--id", validate_worker_id(worker_id),
-            "--remote-home", remote_home,
-            "--remote-code", remote_code,
-        ],
-        "EnvironmentVariables": {
-            "PATH": f"{Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        },
-        "RunAtLoad": True,
-        "KeepAlive": True,
-        "StandardOutPath": str(log_dir / "worker.out.log"),
-        "StandardErrorPath": str(log_dir / "worker.err.log"),
-    }
-
-
-def install_launchagent(server: str, worker_id: str, remote_home: str, remote_code: str) -> dict[str, Any]:
-    if sys.platform != "darwin":
-        return {"ok": False, "error": "LaunchAgent installation is macOS-only"}
-    plist_data = build_launchagent_plist(server, worker_id, remote_home=remote_home, remote_code=remote_code)
-    p = launchagent_plist_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    (Path(DEFAULT_REMOTE_ROOT).expanduser() / "logs").mkdir(mode=0o700, parents=True, exist_ok=True)
-    with p.open("wb") as fh:
-        plistlib.dump(plist_data, fh)
-    uid = os.getuid()
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LAUNCHAGENT_LABEL}"], capture_output=True, timeout=15)
-    boot = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(p)], capture_output=True, text=True, timeout=15)
-    return {"ok": boot.returncode == 0, "plist": str(p), "error": (boot.stderr or boot.stdout).strip()[:240] if boot.returncode else ""}
-
-
-def uninstall_launchagent() -> dict[str, Any]:
-    p = launchagent_plist_path()
-    if sys.platform == "darwin":
-        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LAUNCHAGENT_LABEL}"], capture_output=True, timeout=15)
-    p.unlink(missing_ok=True)
-    return {"ok": True, "removed": str(p)}
 
 
 # ---- CLI ----
@@ -1106,6 +1435,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--remote-code", default=DEFAULT_REMOTE_CODE)
     p_run.add_argument("--policy", default="", help="Override local host-policy.json path")
     p_run.add_argument("--heartbeat-secs", type=float, default=WORKER_HEARTBEAT_SECS)
+    p_run.add_argument("--max-slots", type=int, default=1)
 
     p_st = sub.add_parser("status", help="Inspect this Mac's policy, power, screen lock, and GUI window state")
     p_st.add_argument("--policy", default="")
@@ -1121,14 +1451,6 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_wk = sub.add_parser("wake-schedule", help="Print the one-time sudo pmset command for 03:00 wake")
     p_wk.add_argument("--json", action="store_true")
-
-    p_in = sub.add_parser("install-agent", help="Install a user-level macOS LaunchAgent (no sudo)")
-    p_in.add_argument("--server", required=True)
-    p_in.add_argument("--id", dest="worker_id", default=default_worker_id())
-    p_in.add_argument("--remote-home", default=DEFAULT_REMOTE_HOME)
-    p_in.add_argument("--remote-code", default=DEFAULT_REMOTE_CODE)
-
-    sub.add_parser("uninstall-agent", help="Remove the user-level macOS LaunchAgent")
     return ap
 
 
@@ -1139,7 +1461,7 @@ def main(argv: list[str] | None = None) -> int:
             pol = Path(a.policy).expanduser() if a.policy else None
             client = WorkerClient(
                 a.server, a.worker_id, remote_home=a.remote_home, remote_code=a.remote_code,
-                policy_file=pol, heartbeat_secs=a.heartbeat_secs,
+                policy_file=pol, heartbeat_secs=a.heartbeat_secs, max_slots=a.max_slots,
             )
             return client.run_forever()
         if a.cmd == "status":
@@ -1160,19 +1482,11 @@ def main(argv: list[str] | None = None) -> int:
             res = save_policy(upd, pol) if upd else load_policy(pol)
             print(json.dumps(res, indent=2))
             return 0
-        if a.cmd == "wake-schedule":
-            info = wake_schedule_info()
-            if a.json:
-                print(json.dumps(info, indent=2))
-            else:
-                print(f"Apply once on your Mac:\n  {info['apply_command']}\n\nCheck:\n  {info['check_command']}\n\nRemove:\n  {info['cancel_command']}\n\n{info['note']}")
-            return 0
-        if a.cmd == "install-agent":
-            res = install_launchagent(a.server, a.worker_id, a.remote_home, a.remote_code)
-            print(json.dumps(res, indent=2))
-            return 0 if res.get("ok") else 1
-        res = uninstall_launchagent()
-        print(json.dumps(res, indent=2))
+        info = wake_schedule_info()
+        if a.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"Apply once on your Mac:\n  {info['apply_command']}\n\nCheck:\n  {info['check_command']}\n\nRemove:\n  {info['cancel_command']}\n\n{info['note']}")
         return 0
     except (ValueError, RuntimeError, OSError) as e:
         print(json.dumps({"ok": False, "error": str(e)}, indent=2))

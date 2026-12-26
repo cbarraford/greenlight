@@ -529,15 +529,20 @@ extension SettingsView {
     }
 
     @ViewBuilder var testHostBox: some View {
+        let errorNote = !testHost.policyWriteError.isEmpty ? testHost.policyWriteError : testHost.lastError
         let summary = TestHostWorker.statusSummary(
             enabled: c.testHostEnabled,
             remoteHost: host,
             acPower: testHost.acPower,
             screenLocked: testHost.screenLocked,
-            inGuiWindow: TestHostWorker.isInGuiWindow()
+            inGuiWindow: TestHostWorker.isInGuiWindow(startHHMM: testHost.guiStartText, endHHMM: testHost.guiEndText),
+            running: (uitest || unittest || selftest) ? true : testHost.running,
+            errorText: errorNote,
+            guiStart: testHost.guiStartText,
+            guiEnd: testHost.guiEndText
         )
         let asideText = isLocalHost(host)
-            ? "Runs jobs while plugged in: windowless tests during the day, app UI tests 03:00–08:30 while unlocked."
+            ? "Runs jobs while plugged in: windowless tests during the day, app UI tests \(testHost.guiStartText)–\(testHost.guiEndText) while unlocked."
             : "Connects outbound to \(hostLabel) over your existing SSH route (no Remote Login needed). Runs only while plugged in."
         box("Test host", aside: asideText) {
             row("Use this Mac as a test host", summary) {
@@ -556,10 +561,10 @@ extension SettingsView {
                 }
                 if testHost.showWakeCommands {
                     ruled(VStack(alignment: .leading, spacing: DS.Space.s8) {
-                        note("Run once in Terminal on this Mac:")
+                        note("Run `\(TestHostWorker.wakeCheckCommand)` first to check existing schedules (`pmset repeat` replaces them). Then run once in Terminal:")
                         Text(TestHostWorker.wakeApplyCommand)
                             .font(ds(DS.TypeRole.code, mono: true)).foregroundColor(fg).textSelection(.enabled)
-                        note("Check or remove later:")
+                        note("Check or clear repeating schedule later:")
                         Text("\(TestHostWorker.wakeCheckCommand)   ·   \(TestHostWorker.wakeCancelCommand)")
                             .font(ds(DS.TypeRole.code, mono: true)).foregroundColor(sub).textSelection(.enabled)
                     }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12)
@@ -567,6 +572,9 @@ extension SettingsView {
                 }
             }
         }.onAppear { testHost.refreshSensors() }
+            .onReceive(TestHostWorker.sensorRefreshTimer) { _ in
+                testHost.refreshSensors()
+            }
     }
 
 }

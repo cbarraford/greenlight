@@ -285,23 +285,40 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
     _heartbeat(tryout, tw, "macbook", enabled=True, ac_power=True, in_gui_window=True,
                gui_secs_remaining=3600.0, gui_end_ts=time.time() + 3600.0, screen_locked=False)
 
-    # Tar extraction rejects traversal & absolute paths.
-    bad_buf = io.BytesIO()
-    with tarfile.open(fileobj=bad_buf, mode="w:gz") as tf:
-        ok_info = tarfile.TarInfo("good/ok.txt")
-        ok_info.size = 2
-        tf.addfile(ok_info, io.BytesIO(b"ok"))
-        esc_info = tarfile.TarInfo("../evil.txt")
-        esc_info.size = 4
-        tf.addfile(esc_info, io.BytesIO(b"evil"))
-        sym_info = tarfile.TarInfo("badlink")
-        sym_info.type = tarfile.SYMTYPE
-        sym_info.linkname = "/etc/passwd"
-        tf.addfile(sym_info)
-    dest = tmp_path / "extract"
-    tw.safe_extract_tar(bad_buf.getvalue(), dest)
-    assert (dest / "good" / "ok.txt").read_text() == "ok"
-    assert not (tmp_path / "evil.txt").exists() and not (dest / "badlink").exists()
+    # Tar extraction rejects traversal, absolute paths, chained escaping symlinks, and cycles as a whole.
+    for label, members in (
+        ("traversal", [("good/ok.txt", "file", b"ok"), ("../evil.txt", "file", b"evil")]),
+        ("abs_symlink", [("badlink", "sym", "/etc/passwd")]),
+        ("chained_symlink", [("sub/a", "sym", "b/../../outside"), ("sub/b", "sym", "..")]),
+        ("cyclic_symlink", [("a", "sym", "b"), ("b", "sym", "a")]),
+    ):
+        bad_buf = io.BytesIO()
+        with tarfile.open(fileobj=bad_buf, mode="w:gz") as tf:
+            for name, kind, val in members:
+                info = tarfile.TarInfo(name)
+                if kind == "file":
+                    info.size = len(val)
+                    tf.addfile(info, io.BytesIO(val))
+                else:
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = val
+                    tf.addfile(info)
+        dest = tmp_path / f"extract-{label}"
+        with pytest.raises(ValueError):
+            tw.safe_extract_tar(bad_buf.getvalue(), dest)
+        assert not (tmp_path / "evil.txt").exists()
+        assert not (dest / "badlink").exists()
+        assert not (dest / "sub" / "a").is_symlink()
+
+    # Artifact validation disallows even relative in-tree symlinks.
+    sym_art = io.BytesIO()
+    with tarfile.open(fileobj=sym_art, mode="w:gz") as tf:
+        info = tarfile.TarInfo("screenshots/link.png")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "other.png"
+        tf.addfile(info)
+    with pytest.raises(ValueError):
+        tw.validate_tar_bytes(sym_art.getvalue(), allow_symlinks=False)
 
     # End-to-end pull worker run via background thread simulating the Mac worker.
     out_dir = tmp_path / "local-out"
@@ -437,10 +454,6 @@ def test_worker_doctor_status_gc_and_cli_endpoints(env, tmp_path, capsys):
     gc_res = tryout.remote_gc("worker:macbook", max_age_hours=24)
     assert gc_res["ok"] and any("old-job" in r for r in gc_res["removed"])
 
-    # LaunchAgent plist builder (non-sudo user agent, pure data test).
-    pl = tw.build_launchagent_plist("buildbox", "macbook", script_path=Path("/opt/tryout_worker.py"), python_exe="/usr/bin/python3")
-    assert pl["Label"] == tw.LAUNCHAGENT_LABEL and "--server" in pl["ProgramArguments"] and "buildbox" in pl["ProgramArguments"]
-
     # CLI status & policy commands on isolated policy file.
     pol = tmp_path / "pol.json"
     assert tw.main(["policy", "--enable", "--gui-start", "03:00", "--gui-end", "08:30", "--policy", str(pol)]) == 0
@@ -450,7 +463,8 @@ def test_worker_doctor_status_gc_and_cli_endpoints(env, tmp_path, capsys):
     assert tw.main(["status", "--policy", str(pol), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["enabled"] is False
     assert tw.main(["wake-schedule"]) == 0
-    assert "sudo pmset repeat wakeorpoweron" in capsys.readouterr().out
+    out_wk = capsys.readouterr().out
+    assert "sudo pmset repeat wakeorpoweron" in out_wk and "pmset -g sched" in out_wk
 
 
 def test_worker_client_loop_and_server_worker_cli_end_to_end(env, tmp_path, monkeypatch):
@@ -519,7 +533,7 @@ def test_worker_client_loop_and_server_worker_cli_end_to_end(env, tmp_path, monk
     assert tw.server_read_status(root, "macbook")["enabled"] is False
 
 
-def test_worker_validation_sleep_guard_and_launchagent_edges(env, tmp_path, monkeypatch):
+def test_worker_validation_and_sleep_guard_edges(env, tmp_path, monkeypatch):
     _, _, tw = env
     for bad_id in ("", "../evil", "a/b", "-flag", "has space"):
         with pytest.raises(ValueError):
@@ -531,21 +545,20 @@ def test_worker_validation_sleep_guard_and_launchagent_edges(env, tmp_path, monk
     assert tw.default_worker_id()
     assert tw.gui_window_state(start_hm=(3, 0), end_hm=(3, 0))["in_window"] is False
 
-    # Darwin sensor readers handle subprocess failures fail-closed.
+    # Malformed policy ("enabled": "false") must NOT evaluate as enabled.
+    bad_pol = tmp_path / "bad-pol.json"
+    bad_pol.write_text('{"enabled": "false", "gui_start": "03:00", "gui_end": "08:30"}\n')
+    assert tw.load_policy(bad_pol)["enabled"] is False
+
+    # Darwin sensor readers handle subprocess failures fail-closed; malformed XML and switched user UID fail closed.
+    assert tw.parse_screen_locked(b"<plist><unclosed") is True
+    other_uid = plistlib.dumps({"IOConsoleUsers": [{"kCGSSessionOnConsoleKey": True, "kCGSSessionUserIDKey": 502, "CGSSessionScreenIsLocked": False}]})
+    assert tw.parse_screen_locked(other_uid, expected_uid=501) is True
+    assert tw.parse_screen_locked(other_uid, expected_uid=502) is False
     monkeypatch.setattr(tw.sys, "platform", "darwin")
     with mock.patch("subprocess.run", side_effect=OSError("no pmset")):
         assert tw._read_mac_power() is False
         assert tw._read_mac_screen_locked() is True
-
-    # LaunchAgent install/uninstall on mocked darwin and non-darwin.
-    monkeypatch.setattr(tw, "launchagent_plist_path", lambda: tmp_path / "LaunchAgents" / "test.plist")
-    with mock.patch("subprocess.run", return_value=mock.MagicMock(returncode=0, stdout="", stderr="")):
-        inst = tw.install_launchagent("buildbox", "macbook", "~/.greenlight", "~/.claude/skills/greenlight")
-        assert inst["ok"] is True and Path(inst["plist"]).is_file()
-        uninst = tw.uninstall_launchagent()
-        assert uninst["ok"] is True and not Path(inst["plist"]).exists()
-    monkeypatch.setattr(tw.sys, "platform", "linux")
-    assert tw.install_launchagent("buildbox", "macbook", "~/.gl", "~/.code")["ok"] is False
 
     # Sleep wall-clock jump trips _PolicyGuard with host_dropped.
     wall = [1000.0]
@@ -564,4 +577,317 @@ def test_worker_validation_sleep_guard_and_launchagent_edges(env, tmp_path, monk
         assert guard.cancel_event.wait(2.0)
         guard.stop()
     assert guard.reason == "host_dropped"
+
+
+# ---- 6. Real-path cancellation, 08:30 cutoff failover, off-switch, and host-selection tests ----
+
+
+def test_server_cancel_reaches_running_worker_and_rejects_late_finish(env, tmp_path):
+    _, tryout, tw = env
+    root = tryout.tryout_root()
+    tw.server_enqueue_job(root, "macbook", {"job_id": "cancel-me", "gates": ["test-ios"], "needs_window": False}, b"src")
+    # Exclusive enqueue rejects duplicate job_id.
+    with pytest.raises(FileExistsError):
+        tw.server_enqueue_job(root, "macbook", {"job_id": "cancel-me", "gates": ["test-ios"]}, b"src")
+    assert tw.server_claim_job(root, "macbook", "cancel-me")["ok"] is True
+
+    tw.server_cancel_job(root, "macbook", "cancel-me", "budget_exceeded")
+    hb = tw.server_heartbeat(root, "macbook", {"enabled": True, "ac_power": True, "active_jobs": ["cancel-me"]})
+    assert "cancel-me" in hb["cancelled"]
+
+    # Late finish after cancel must NOT overwrite status to done or publish result.json.
+    fin = tw.server_finish_job(root, "macbook", "cancel-me", {"ok": True, "gates": []})
+    assert fin["ok"] is False and fin["error"] == "job cancelled"
+    assert not (tw.job_dir(root, "macbook", "cancel-me") / "result.json").exists()
+
+
+def test_real_exec_local_cancellation_stops_serial_parallel_slot_wait_and_shots(env, tmp_path, monkeypatch):
+    """Exercises real tryout.exec_local, _run_parallel_gates bridge, cancellable slot wait, and cancellable shot cmd."""
+    _, tryout, tw = env
+    pid_file = tmp_path / "child.pid"
+    slow_script = (
+        f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"
+    )
+    fast_script = "print('ok')"
+    fake_cmds = {
+        "lint": [sys.executable, "-c", slow_script],
+        "test-py": [sys.executable, "-c", slow_script],
+        "test-js": [sys.executable, "-c", fast_script],
+    }
+    monkeypatch.setattr(tryout, "GATE_CMDS", fake_cmds)
+
+    # 1. Real parallel gates (lint + test-py are in PARALLEL_LOCAL_GATES) cancelled mid-run via external cancel_event.
+    cancel_ev = threading.Event()
+
+    def trigger_when_spawned():
+        for _ in range(100):
+            if pid_file.is_file():
+                cancel_ev.set()
+                return
+            time.sleep(0.05)
+
+    t = threading.Thread(target=trigger_when_spawned, daemon=True)
+    t.start()
+    t0 = time.monotonic()
+    res = tryout.exec_local(
+        tmp_path, tmp_path / "out-par", ["lint", "test-py"], "python", tmp_path / "locks-par",
+        min_free_gb=0.01, fail_fast=True, split_pools=True, cancel_event=cancel_ev,
+    )
+    t.join(timeout=5)
+    assert time.monotonic() - t0 < 8.0, "parallel gates did not abort promptly"
+    assert res["gates"] == [] and set(res["telemetry"]["skipped_fail_fast"]) == {"lint", "test-py"}
+    child_pid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+    # 2. Cancellable slot wait exits immediately when cancel_event fires while slot is held by current PID.
+    slot_root = tmp_path / "locks-busy"
+    held_slot = slot_root / "slot-1.lock"
+    held_slot.mkdir(parents=True)
+    (held_slot / "meta.json").write_text(json.dumps({"pid": os.getpid(), "ts": int(time.time()), "label": "holder"}))
+    slot_cancel = threading.Event()
+    threading.Timer(0.15, slot_cancel.set).start()
+    t1 = time.monotonic()
+    slot_res = tryout.exec_local(
+        tmp_path, tmp_path / "out-slot", ["test-js"], "python", slot_root,
+        min_free_gb=0.01, split_pools=False, slot_wait_secs=30, cancel_event=slot_cancel,
+    )
+    assert time.monotonic() - t1 < 3.0, "held slot wait ignored cancel_event"
+    assert slot_res["telemetry"].get("budget_exceeded") is not True
+    assert slot_res["telemetry"]["skipped_fail_fast"] == ["test-js"]
+
+    # 3. Cancellable _run_shot_cmd terminates blocking subprocess immediately when cancel_event fires.
+    shot_cancel = threading.Event()
+    threading.Timer(0.15, shot_cancel.set).start()
+    t2 = time.monotonic()
+    shot_p = tryout._run_shot_cmd([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path, None, 30, cancel_event=shot_cancel)
+    assert shot_p is None and (time.monotonic() - t2) < 3.0
+
+
+def test_failover_preserves_failed_gate_and_handles_partial_screenshots_and_late_guard(env, tmp_path):
+    _, tryout, tw = env
+
+    # 1. With fail_fast=False: typecheck fails, then 08:30 cuts off test-ui; fallback passes test-ui -> merged MUST stay ok=False!
+    state = {"enabled": True, "ac_power": True, "screen_locked": False, "in_gui_window": True}
+
+    def fake_exec_fail(**kw):
+        if kw["gates"] == ["typecheck"]:
+            return {
+                "ok": False, "gates": [{"name": "typecheck", "ok": False, "detail": "mypy error"}],
+                "screenshots": [], "defects": ["hard gate `typecheck` failed: mypy error"], "unproven": [], "telemetry": {},
+            }
+        state["in_gui_window"] = False
+        assert kw["cancel_event"].wait(2.0)
+        return {"ok": False, "gates": [], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}
+
+    prev = tw.execute_worker_job(
+        tmp_path, tmp_path / "out-ff", {"gates": ["typecheck", "test-ui"], "fail_fast": False, "tier": "swift"},
+        slot_dir=tmp_path / "locks", sensors_fn=lambda: dict(state), exec_fn=fake_exec_fail, poll_secs=0.05,
+    )
+    assert prev["reroute_reason"] == "window_ended" and prev["reroute_gates"] == ["test-ui"]
+    nxt = {"ok": True, "runner": "mini", "gates": [{"name": "test-ui", "ok": True}], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}
+    merged = tryout._merge_failover_bundles(prev, nxt, "swift", "worker:macbook", "window_ended")
+    assert merged["ok"] is False
+    assert {g["name"]: g["ok"] for g in merged["gates"]} == {"typecheck": False, "test-ui": True}
+    assert any("typecheck" in d for d in merged["defects"])
+
+    # 2. Cutoff after 1 of 8 screenshots MUST set reroute_screenshots=True and discard partial shots!
+    state["in_gui_window"] = True
+
+    def fake_exec_partial_shots(**kw):
+        state["in_gui_window"] = False
+        assert kw["cancel_event"].wait(2.0)
+        return {
+            "ok": True, "gates": [{"name": "test-ui", "ok": True}],
+            "screenshots": ["/tmp/partial-1.png"], "defects": [], "unproven": ["screenshots cancelled"],
+            "telemetry": {"screenshots_complete": False},
+        }
+
+    partial = tw.execute_worker_job(
+        tmp_path, tmp_path / "out-ps", {"gates": ["test-ui"], "want_screenshots": True, "tier": "swift"},
+        slot_dir=tmp_path / "locks", sensors_fn=lambda: dict(state), exec_fn=fake_exec_partial_shots, poll_secs=0.05,
+    )
+    assert partial["reroute_reason"] == "window_ended"
+    assert partial["reroute_screenshots"] is True and partial["screenshots"] == []
+
+    # 3. Guard trip right AFTER all work already completed cleanly must NOT force ok=False or emit bogus reroute.
+    state["in_gui_window"] = True
+
+    def fake_exec_all_done(**kw):
+        state["in_gui_window"] = False
+        assert kw["cancel_event"].wait(2.0)
+        return {
+            "ok": True, "gates": [{"name": "test-ui", "ok": True}],
+            "screenshots": ["/tmp/s1.png"], "defects": [], "unproven": [],
+            "telemetry": {"screenshots_complete": True},
+        }
+
+    done = tw.execute_worker_job(
+        tmp_path, tmp_path / "out-done", {"gates": ["test-ui"], "want_screenshots": True, "tier": "swift"},
+        slot_dir=tmp_path / "locks", sensors_fn=lambda: dict(state), exec_fn=fake_exec_all_done, poll_secs=0.05,
+    )
+    assert done["ok"] is True and "reroute_reason" not in done
+
+
+def test_battery_start_rejected_immediately_and_sensor_error_fails_closed(env, tmp_path):
+    _, _, tw = env
+    called = False
+
+    def should_not_run(**_kw):
+        nonlocal called
+        called = True
+        return {"ok": True, "gates": [], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}
+
+    # Even with production 15s unplug grace, a NEW job/phase must reject battery immediately!
+    res = tw.execute_worker_job(
+        tmp_path, tmp_path / "out-batt", {"gates": ["typecheck"], "tier": "swift"},
+        slot_dir=tmp_path / "locks",
+        sensors_fn=lambda: {"enabled": True, "ac_power": False, "screen_locked": False, "in_gui_window": False},
+        exec_fn=should_not_run, unplug_grace_secs=tw.UNPLUG_GRACE_SECS,
+    )
+    assert not called and res["reroute_reason"] == "unplugged"
+
+    # Sensor exception mid-job trips guard fail-closed with sensor_error.
+    ticks = [0]
+
+    def flaky_sensors():
+        ticks[0] += 1
+        if ticks[0] >= 2:
+            raise RuntimeError("disk offline")
+        return {"enabled": True, "ac_power": True, "screen_locked": False, "in_gui_window": True}
+
+    def wait_cancel(**kw):
+        assert kw["cancel_event"].wait(2.0)
+        return {"ok": False, "gates": [], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}
+
+    err_res = tw.execute_worker_job(
+        tmp_path, tmp_path / "out-sens", {"gates": ["test-ui"], "tier": "swift"},
+        slot_dir=tmp_path / "locks", sensors_fn=flaky_sensors, exec_fn=wait_cancel, poll_secs=0.05,
+    )
+    assert err_res["reroute_reason"] == "sensor_error"
+
+
+def test_claimed_job_drop_artifact_failures_and_bounded_capacity(env, tmp_path, monkeypatch):
+    _, tryout, tw = env
+    root = tryout.tryout_root()
+
+    # 1. Dropped claimed job detected immediately when fresh heartbeat omits it from active_jobs.
+    tw.server_enqueue_job(root, "macbook", {"job_id": "lost-1", "gates": ["test-ios"]}, b"src")
+    now = time.time()
+    assert tw.server_claim_job(root, "macbook", "lost-1", now=now - 20)["ok"] is True
+    tw.server_heartbeat(root, "macbook", {"enabled": True, "ac_power": True, "active_jobs": []}, now=now)
+    drop = tryout._poll_worker_job(
+        "worker:macbook", "macbook", "lost-1", "ios", ["test-ios"], False, False,
+        time.monotonic() + 5, poll_secs=0.05, lease_grace=10.0,
+    )
+    assert drop["reroute_reason"] == "worker_dropped_job"
+
+    # 2. Truncated or checksum-mismatched artifact upload rejected; missing artifacts fail closed & strip remote paths.
+    tw.server_enqueue_job(root, "macbook", {"job_id": "art-1", "gates": ["test-ui"], "want_screenshots": True}, b"src")
+    assert tw.server_store_artifacts(root, "macbook", "art-1", b"truncated-not-gzip")["ok"] is False
+    valid_art = tw.pack_dir_tar(tmp_path)
+    assert tw.server_store_artifacts(root, "macbook", "art-1", valid_art, expected_sha256="0" * 64)["ok"] is False
+    missing_res = {"ok": True, "screenshots": ["/tmp/remote-worker-nonexistent.png"], "unproven": []}
+    tryout._unpack_worker_artifacts(tw.job_dir(root, "macbook", "art-1"), tmp_path / "unp", missing_res, want_screenshots=True)
+    assert missing_res["ok"] is False and missing_res["screenshots"] == []
+    assert missing_res["reroute_reason"] == "artifact_upload_failed" and missing_res["reroute_screenshots"] is True
+
+    # 3. WorkerClient reports recoverable error on fetch failure instead of leaving job claimed forever.
+    pol = tmp_path / "pol.json"
+    tw.save_policy({"enabled": True}, pol)
+    client = tw.WorkerClient("buildbox", "macbook", local_root=tmp_path / "croot", policy_file=pol)
+    finished_payloads: list[dict] = []
+
+    def fake_ssh_fetch_fail(subcmd, extra_args, *, input_bytes=None, timeout=30):
+        if subcmd == "claim":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "job": {"job_id": "f1", "gates": ["test-ios"]}}).encode())
+        if subcmd == "fetch":
+            return mock.MagicMock(returncode=1, stdout=b"")
+        if subcmd == "finish":
+            finished_payloads.append(json.loads((input_bytes or b"{}").decode()))
+            return mock.MagicMock(returncode=0, stdout=b'{"ok":true}')
+        return mock.MagicMock(returncode=0, stdout=b'{"ok":true}')
+
+    monkeypatch.setattr(client, "_ssh", fake_ssh_fetch_fail)
+    client._run_job("f1")
+    assert len(finished_payloads) == 1 and finished_payloads[0]["reroute_reason"] == "worker_fetch_failed"
+
+    # 4. Bounded worker capacity: server_heartbeat returns at most max_slots claimable jobs & skips when busy.
+    tw.server_enqueue_job(root, "capmac", {"job_id": "c1", "gates": ["test-ios"], "needs_window": False}, b"s")
+    tw.server_enqueue_job(root, "capmac", {"job_id": "c2", "gates": ["test-ios"], "needs_window": False}, b"s")
+    hb1 = tw.server_heartbeat(root, "capmac", {"enabled": True, "ac_power": True, "max_slots": 1, "active_jobs": []})
+    assert hb1["claimable"] == ["c1"]
+    hb2 = tw.server_heartbeat(root, "capmac", {"enabled": True, "ac_power": True, "max_slots": 1, "active_jobs": ["c1"]})
+    assert hb2["claimable"] == []
+
+
+def test_host_selection_local_failover_shared_budget_corrupt_heartbeat_gc_and_diag_allowlist(env, tmp_path):
+    _, tryout, tw = env
+    root = tryout.tryout_root()
+
+    # 1. Corrupted & future-dated heartbeats never crash discovery, selection, or doctor.
+    bad_dir = tw.worker_dir(root, "corrupt")
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "status.json").write_text(json.dumps({"enabled": True, "server_ts": "bad", "pools": {"cpu": []}, "free_gb": "N/A"}))
+    fut_dir = tw.worker_dir(root, "future")
+    fut_dir.mkdir(parents=True)
+    (fut_dir / "status.json").write_text(json.dumps({"enabled": True, "ac_power": True, "server_ts": time.time() + 3600}))
+    assert tw.discover_workers(root) == []
+    assert tryout.remote_doctor("worker:corrupt")["ok"] is False
+    assert tryout.remote_doctor("worker:future")["ok"] is False
+
+    # 2. Worker-only daytime GUI job is NOT dispatched to ineligible worker; select_remote_host returns "".
+    _heartbeat(tryout, tw, "macbook", enabled=True, ac_power=True, in_gui_window=False, screen_locked=False)
+    assert tryout.select_remote_host(["worker:macbook"], {"max_slots": 1}, pool="gui", needs_window=True) == ""
+    cfg_only = {"host": "", "hosts": [], "allow_workers": True, "max_slots": 1}
+    plan = {"host": "local"}
+    assert tryout._pick_run_host("", plan, cfg_only, None, ["test-ui"], False, False) == "local"
+
+    # 3. Failover to "local" (when Greenlight runs on the primary Mac) dispatches to exec_local AND shares one budget.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    budgets_seen: list[float | None] = []
+    worker_res = {
+        "ok": False, "tier": "swift", "runner": "worker:macbook",
+        "gates": [{"name": "typecheck", "ok": True}], "screenshots": [], "defects": [], "unproven": [], "telemetry": {},
+        "reroute_reason": "untrusted-secret-hostname.corp", "reroute_gates": ["test-ui"],
+        "reroute_screenshots": False, "reroute_fuzz": False,
+    }
+
+    def fake_worker(*_a, **kw):
+        budgets_seen.append(kw.get("budget_secs"))
+        time.sleep(0.15)
+        return worker_res
+
+    def fake_local(**kw):
+        budgets_seen.append(kw.get("budget_secs"))
+        return {"ok": True, "tier": "swift", "runner": "local", "gates": [{"name": "test-ui", "ok": True}],
+                "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}
+
+    events: list[dict] = []
+    with mock.patch.object(tryout, "_is_this_machine", side_effect=lambda h: h == "mini"), \
+         mock.patch.object(tryout, "_run_worker_tryout", side_effect=fake_worker), \
+         mock.patch.object(tryout, "exec_local", side_effect=fake_local), \
+         mock.patch.object(tryout.diag, "event", side_effect=lambda *a, **kw: events.append(kw)):
+        merged = tryout._run_remote_with_failover(
+            "worker:macbook", ["mini", "worker:macbook"], repo, tmp_path / "out-loc",
+            ["typecheck", "test-ui"], "swift", "~/.gl", {"max_slots": 1}, False, False, budget_secs=20.0,
+        )
+    assert merged["ok"] is True and [g["name"] for g in merged["gates"]] == ["typecheck", "test-ui"]
+    assert len(budgets_seen) == 2 and budgets_seen[1] is not None and budgets_seen[1] < budgets_seen[0]
+    # Arbitrary worker reroute_reason must be mapped to "unknown" in diag telemetry.
+    assert any(e.get("op") == "reroute" and e.get("reason") == "unknown" for e in events)
+
+    # 4. GC skips active pending/claimed jobs and respects worker_id scope.
+    tw.server_enqueue_job(root, "w1", {"job_id": "active-1", "gates": ["test-ios"]}, b"s")
+    tw.server_enqueue_job(root, "w2", {"job_id": "old-done", "gates": ["test-ios"]}, b"s")
+    tw.server_finish_job(root, "w2", "old-done", {"ok": True, "gates": []})
+    old_t = time.time() - 48 * 3600
+    for d in (tw.job_dir(root, "w1", "active-1"), tw.job_dir(root, "w2", "old-done")):
+        os.utime(d, (old_t, old_t))
+    rm_w1 = tw.server_gc_workers(root, max_age_hours=24, worker_id="w1")
+    assert rm_w1 == [] and tw.job_dir(root, "w1", "active-1").is_dir() and tw.job_dir(root, "w2", "old-done").is_dir()
+    rm_w2 = tw.server_gc_workers(root, max_age_hours=24, worker_id="w2")
+    assert any("old-done" in r for r in rm_w2) and tw.job_dir(root, "w1", "active-1").is_dir()
+
 
