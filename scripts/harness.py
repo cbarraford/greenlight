@@ -61,6 +61,7 @@ from harness_limits import (
     USAGE_STALE as USAGE_STALE,
     _window_applies as _window_applies,
     clear_limit as clear_limit,
+    cli_never_ran as cli_never_ran,
     emit_fallback as emit_fallback,
     effective_model as effective_model,
     fallback_reason as fallback_reason,
@@ -1074,7 +1075,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
-    providers on usage/rate limits, auth errors, or missing binaries. "" when it fails.
+    providers on usage/rate limits, auth errors, or a CLI that's missing or fails before it reaches a model. "" when it fails.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
@@ -1127,7 +1128,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             clear_limit(keyed, m, started=started)
             return ans
         combined = failure_text(h, p, timed=True)
-        why = fallback_reason(combined)
+        why = fallback_reason(combined, returncode=p.returncode, stdout=p.stdout)
         if why == "rate_limit":
             record_limit(keyed, combined, model=m)
             ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])

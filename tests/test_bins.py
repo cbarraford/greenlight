@@ -13,8 +13,11 @@ import bins
 import cleanup
 import external
 import greenlight
+import harness
 import orchestrate
 import pane_log
+
+REAL_DIRS = bins.DIRS  # `bare` swaps them
 
 
 def _exe(path):
@@ -74,6 +77,29 @@ def test_find_sees_agents_installed_with_mise_asdf_or_pnpm(bare, monkeypatch, fo
     codex = _exe(bare / folder / "codex")
     assert bins.find("codex") == codex
     assert bins.ensure_path({"PATH": "/usr/bin"}).startswith(f"/usr/bin:{bare / folder}")
+
+
+def test_find_sees_claudes_older_install_that_only_an_alias_reaches(bare, monkeypatch):
+    monkeypatch.setattr(bins, "DIRS", tuple(d for d in REAL_DIRS if d.startswith("~")))  # not this computer's own Homebrew claude
+    folder = bare / ".claude" / "local"
+    own = _exe(folder / "claude")
+    assert bins.find("claude") == own
+    assert bins.ensure_path({"PATH": "/usr/bin"}) == f"/usr/bin:{folder}"
+    for other in (".claude/bin", ".local/share/pnpm", ".nvm/versions/node/v22.4.0/bin", ".npm-global/bin", ".local/bin"):
+        newer = _exe(bare / other / "claude")
+        assert bins.find("claude") == newer, other  # any other install wins over what may be a leftover
+        assert bins.ensure_path({"PATH": "/usr/bin"}).endswith(f":{folder}")
+
+
+def test_claudes_older_install_never_displaces_the_harness_fallback(bare, monkeypatch):
+    """Every script runs ensure_path() first (diag.install), so harness.binary() must pick ~/.claude/bin with the older folder on PATH."""
+    monkeypatch.setattr(bins, "DIRS", tuple(d for d in REAL_DIRS if d.startswith("~")))
+    monkeypatch.setattr(harness, "CONFIG", {})
+    old, current = _exe(bare / ".claude/local/claude"), _exe(bare / ".claude/bin/claude")
+    monkeypatch.setenv("PATH", bins.ensure_path({"PATH": "/usr/bin"}))
+    assert harness.binary("claude") == current
+    os.unlink(current)
+    assert harness.binary("claude") == old
 
 
 def test_find_prefers_path_then_overrides(bare, tmp_path, monkeypatch):
