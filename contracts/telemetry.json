@@ -77,6 +77,10 @@
       "pattern": "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"
     },
     {
+      "class": "disk_full",
+      "pattern": "no space left on device|\\bENOSPC\\b|disk quota exceeded|\\bEDQUOT\\b|database or disk is full"
+    },
+    {
       "class": "timeout",
       "pattern": "timed? ?out|timeout|deadline"
     },

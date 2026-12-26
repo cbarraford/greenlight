@@ -1,14 +1,18 @@
 """Tests for scripts/error_reports.py (`diag.py bug`): which errors count, the exact report, and that filing is safe and once only."""
+import errno
 import io
 import json
+import os
 import subprocess
 import sys
 import time
+from unittest import mock
 
 import pytest
 
 import diag
 import error_reports as er
+import pane_log
 
 NOW = 1_800_000_000.0
 FAKE_EMAIL = "dev" + "@" + "corp.test"
@@ -217,3 +221,61 @@ def test_the_command_reads_json_and_survives_junk(env, monkeypatch, capsys):
     er.state_path().write_text("[]")
     assert env.bug("status") == {"ok": True, "pending": None, "auto": None, "capped": False}
     assert time.time() >= NOW
+
+
+def test_full_disk_state_write_returns_error_instead_of_crashing(env, monkeypatch, capsys):
+    """#1061: ENOSPC while saving bug-reports.json (load/skip/lock) returns ok: False instead of an uncaught OSError."""
+    enospc = OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(diag, "_ver", "newver99")
+    with mock.patch.object(er.state_io, "atomic_write_text", side_effect=enospc):
+        out = env.bug("status")
+        assert out["ok"] is False and "No space left on device" in out["reason"], out
+        monkeypatch.setattr(sys, "stdin", io.StringIO('{"op": "status"}'))
+        diag.main(["bug"])
+        cli = json.loads(capsys.readouterr().out)
+        assert cli["ok"] is False and "No space left on device" in cli["reason"], cli
+
+    monkeypatch.setattr(diag, "_ver", "aaa1111")
+    env.crash()
+    r = env.pending()
+    assert r is not None
+    with mock.patch.object(er.state_io, "atomic_write_text", side_effect=enospc):
+        out = env.bug("skip", r)
+        assert out["ok"] is False and "No space left on device" in out["reason"], out
+
+    with mock.patch.object(er.state_io, "file_lock", side_effect=enospc):
+        out = env.bug("status")
+        assert out["ok"] is False and "No space left on device" in out["reason"], out
+
+
+def test_disk_full_errors_including_pane_log_record_are_not_auto_reported(env, tmp_path):
+    """#1061/#1062: ENOSPC/EDQUOT classify as disk_full and are filtered out of auto-reports as environment errors."""
+    class _FullDiskFH:
+        closed = False
+
+        def write(self, s):
+            return len(s)
+
+        def flush(self):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def close(self):
+            self.closed = True
+
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b"hello\n")
+    os.close(w_fd)
+    try:
+        with (
+            mock.patch.object(pane_log, "_open_session_log", return_value=(_FullDiskFH(), 1, 0, False)),
+            pytest.raises(OSError) as exc_info,
+        ):
+            pane_log.record(session="diskfull-test", log_dir=tmp_path / "logs", in_fd=r_fd)
+    finally:
+        os.close(r_fd)
+
+    fields = diag.failure(exc_info.value, exc_info.tb)
+    assert fields["err"] == "OSError" and fields["msg_class"] == "disk_full", fields
+    assert any("pane_log.py:" in f and f.endswith(":record") for f in fields["where"]), fields
+    env.crash(comp="pane_log", **{k: fields[k] for k in ("err", "msg_class", "where")})
+    assert env.pending() is None

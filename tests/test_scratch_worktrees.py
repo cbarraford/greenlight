@@ -151,3 +151,31 @@ with mock.patch.dict(os.environ, {"HOME": os.path.join(_link, "home"), "XDG_CACH
     assert ade_common.scratch_path("/var/tmp/tool/tree")  # a root that does not hold home still hides
 ade_common.SCRATCH_ROOTS = _roots
 print("review fixes ok")
+
+# ---- #1063: scratch_roots() must never probe disk via tempfile.gettempdir() (fails with FileNotFoundError on full disk)
+import errno  # noqa: E402
+
+_roots, ade_common.SCRATCH_ROOTS = ade_common.SCRATCH_ROOTS, None
+_saved_tempdir = tempfile.tempdir
+try:
+    tempfile.tempdir = None
+    with (
+        mock.patch.dict(os.environ, {"TMPDIR": "/custom-scratch-tmp", "TEMP": "", "TMP": ""}),
+        mock.patch("os.open", side_effect=OSError(errno.ENOSPC, "No space left on device")),
+    ):
+        # Confirm stdlib tempfile.gettempdir() really raises FileNotFoundError under ENOSPC
+        try:
+            tempfile.gettempdir()
+            raise AssertionError("expected tempfile.gettempdir() to fail under ENOSPC")
+        except FileNotFoundError:
+            pass
+        roots = ade_common.scratch_roots()
+        assert "/tmp" in roots and "/custom-scratch-tmp" in roots, roots
+        assert ade_common.scratch_path("/tmp/x/scratchpad/wt-1")
+        assert ade_common.scratch_path("/custom-scratch-tmp/x/wt-1")
+    with mock.patch.dict(os.environ, {"TMPDIR": "relative/tmp", "TEMP": "", "TMP": ""}):
+        assert not any(r.endswith("relative/tmp") for r in ade_common.scratch_roots())
+finally:
+    tempfile.tempdir = _saved_tempdir
+    ade_common.SCRATCH_ROOTS = _roots
+print("full-disk scratch_roots ok")

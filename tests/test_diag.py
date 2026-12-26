@@ -1,5 +1,6 @@
 """Tests for scripts/diag.py: privacy filtering, salted hashes, spans, rotation, doctor, usage, crashes, and reports."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -76,11 +77,19 @@ def test_salted_hashes_and_permissions(diag_env):
 
 
 def test_classify_error_messages():
+    from _gl import proc
+
     assert diag.classify("HTTP 429 Too Many Requests") == "rate_limit"
     assert diag.classify("glab: 401 Unauthorized") == "auth"
     assert diag.classify('Oauth2: "invalid_grant" expired') == "auth"
     assert diag.classify("ssh: Could not resolve hostname x") == "network"
     assert diag.classify("502 Bad Gateway") == "transient"
+    assert diag.classify("No space left on device") == "disk_full"
+    assert diag.classify("database or disk is full") == "disk_full"
+    assert diag.classify(OSError(errno.ENOSPC, "localized full disk")) == "disk_full"
+    assert diag.classify(OSError(errno.EDQUOT, "localized quota")) == "disk_full"
+    assert proc.classify_error(OSError(errno.ENOSPC, "localized full disk")) == "disk_full"
+    assert proc.classify_error("No space left on device") == "disk_full"
     assert diag.classify("weird") == "other"
 
 
