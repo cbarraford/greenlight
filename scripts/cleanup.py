@@ -659,7 +659,7 @@ def _seed_from_last(repo, path, branch, iids, tip, now):
         return None
     mr = row.get("mr")
     if mr is None:
-        if not iids and branch and not is_ancestor(path, tip, repo.base):
+        if not iids and branch and tip and not is_ancestor(path, tip, repo.base):
             return []
         return None
     if not isinstance(mr, dict) or not mr.get("iid"):
@@ -696,7 +696,7 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
                     return [{"label": label, "iid": top_iid, "state": "open", "sha": mr.get("sha"),
                              "merged_at": None, "target": mr.get("target_branch")}]
         return None
-    if lookup and branch:
+    if lookup and branch and tip:
         bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{lookup}")
         if (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
                 and 0 <= now - float(bent.get("at") or 0) <= _seed_age()
@@ -854,11 +854,19 @@ def _prefetch(wts, repos):
             continue
         names = []
         for w in wts:
-            branch = (w.get("branch") or "").removeprefix("refs/heads/")
-            if w.get("repoId") != rid or w.get("isMainWorktree") or branch in ("", repo.default) or not os.path.isdir(w["path"]):
+            path, branch = w["path"], (w.get("branch") or "").removeprefix("refs/heads/")
+            if w.get("repoId") != rid or w.get("isMainWorktree") or branch in ("", repo.default) or not os.path.isdir(path):
                 continue
             with contextlib.suppress(Exception):  # one sick worktree: evaluate() says so
-                names.append(_lookup_branch(w["path"], branch, repo)[0])
+                if _precheck_worktree(w, repo, path, branch):
+                    continue
+                lookup = _lookup_branch(path, branch, repo)[0]
+                if not lookup:
+                    continue
+                tip = w.get("_tip") or git(path, "rev-parse", "HEAD", check=False)
+                if _seeded_mrs(repo, path, branch, lookup, mr_numbers(w, branch, repo), tip) is not None:
+                    continue
+                names.append(lookup)
         with contextlib.suppress(Exception):  # it only saves calls: evaluate() asks for each workspace without it
             repo.prefetch(names)
 
