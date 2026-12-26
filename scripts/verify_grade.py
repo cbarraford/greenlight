@@ -315,8 +315,14 @@ def deletes_files(cwd: str | Path, base: str) -> bool:
     """Whether the branch's commits, or those plus uncommitted changes, delete, move or retype a file of `base`. Git's word, not the disk's: a leftover
     copy or a case-only rename on a Mac still looks present there. True when git can't say."""
     argv = ["git", "-C", str(cwd), "diff", "--merge-base", "--name-only", "--no-renames", "--diff-filter=DT", base]
-    runs = [subprocess.run([*argv, *head, "--"], capture_output=True, text=True, timeout=30) for head in (["HEAD"], [])]
-    return any(p.returncode != 0 or p.stdout.strip() for p in runs)
+    for head in (["HEAD"], []):
+        try:
+            p = subprocess.run([*argv, *head, "--"], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if p.returncode != 0 or p.stdout.strip():
+            return True
+    return False
 
 
 def parse_score_arg(item: str) -> tuple[str, dict[str, Any]]:

@@ -156,6 +156,21 @@ def test_a_diff_that_deletes_or_moves_a_test_gets_a_verifier(tmp_path):
     assert (wt / "tests/test_a.py").is_file() and tests_only() is False
     git("add", "tests/test_a.py")  # put back, but not committed
     assert tests_only() is False
+    git("reset", "-q", "--hard", "HEAD~1")
+    assert tests_only() is True
+    assert vg.deletes_files(wt, "refs/remotes/origin/no-such-branch") is True  # unavailable ref fails closed
+    assert vg.deletes_files(tmp_path / "missing-dir", "origin/main") is True  # unreadable checkout fails closed
+    real_run = vg.subprocess.run
+
+    def timeout_on_delete_check(argv, *a, **kw):
+        if "--diff-filter=DT" in argv:
+            raise subprocess.TimeoutExpired(argv, 30)
+        return real_run(argv, *a, **kw)
+
+    with mock.patch.object(vg.subprocess, "run", side_effect=timeout_on_delete_check):
+        assert tests_only() is False  # git timeout fails closed instead of crashing make_plan
+    with mock.patch.object(vg.subprocess, "run", side_effect=OSError("no git")):
+        assert vg.deletes_files(wt, "origin/main") is True
 
 
 def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
