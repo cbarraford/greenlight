@@ -234,7 +234,8 @@ def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool,
 
 def effective_model(name: str, model: str | None = None) -> str | None:
     name, _ = subscriptions.split(name)
-    configured = ((_gl_config_store.active_config().get("harnesses") or {}).get(name) or {}).get("model")
+    entry = (_gl_config_store.active_config().get("harnesses") or {}).get(name)
+    configured = entry.get("model") if isinstance(entry, dict) else None  # subscriptions.for_harness says what's wrong with it
     return model or (configured if isinstance(configured, str) else None)
 
 
@@ -320,6 +321,16 @@ def _merged(until: float, old: float, t: float, replace: bool = False) -> float:
     return until if replace else max(until, old if old > t else 0.0)
 
 
+def _screen_says(tail: str) -> tuple[str, str]:
+    """(what tells one limit screen from another, the limit message): the countdown it names and the text up to it,
+    both without line breaks, so a pane resized to another width reads the same. No countdown: its first line for both."""
+    found = list(RESET_IN_RE.finditer(tail))
+    if not found:  # ponytail: a rewrap still reads as new here, but that only backs off for minutes
+        line = tail.partition("\n")[0].strip()
+        return line, line
+    return " ".join(found[-1].group().lower().split()), " ".join(tail[:found[-1].end()].split())
+
+
 SEEN_MAX = 64  # limit screens remembered per agent: one per pane that showed it
 
 
@@ -333,17 +344,18 @@ def note_screen_limit(name: str, text: str, printed: float | None = None, now: f
                       *, model: str | None = None) -> float:
     """Record the limit an agent's screen shows (the scan reads the same screen every tick) and return its end. The
     countdown runs from `printed` (the pane's last output, so the line's print time) when known. The screen is
-    remembered by a hash of its pane and limit line (the last SEEN_MAX per agent): the same screen read again is the
-    limit already recorded, never a fresh one after its reset or a redraw (so a repeat in the same pane isn't
-    recorded; the next dispatch's new pane is). A hit with no reset known (no countdown, no usage.json reset) within a
+    remembered by a hash of its pane and the countdown it names, else its limit line (the last SEEN_MAX per agent): the
+    same screen read again is the limit already recorded, never a fresh one after its reset, a redraw or a resize (so a
+    repeat in the same pane isn't recorded; the next dispatch's new pane is). A hit with no reset known (no countdown, no usage.json reset) within a
     day of the last lapse backs off: 5 min, 10, 20… up to an hour, so an agent out for days is probed at most hourly
     (another pane during a live limit keeps the step). A screen never shortens a recorded limit: another pane, or
     another of the agent's model pools (agy's Gemini and Claude ones), may be out longer."""
     t = time.time() if now is None else now
     base = printed or t
     tail = limit_tail(text) or "\n".join((text or "").splitlines()[-5:])  # the screen reader saw a limit even if no line matched
-    key = _model_key(name, model) if model and MODEL_LIMIT_RE.search(tail.partition("\n")[0]) else name
-    seen = hashlib.sha256(f"{pane}\n{tail.partition(chr(10))[0].strip()}".encode()).hexdigest()[:12]
+    screen, said = _screen_says(tail)
+    key = _model_key(name, model) if model and MODEL_LIMIT_RE.search(said) else name
+    seen = hashlib.sha256(f"{pane}\n{screen}".encode()).hexdigest()[:12]
     until, source = _limit_until(name, text, model, base)
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)

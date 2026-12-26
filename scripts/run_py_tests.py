@@ -391,7 +391,8 @@ def _pytest_batch_label(batch: list[Path], idx: int, total: int) -> str:
 # Suites far slower than their size says: each runs beside the size-packed batches, never inside one, and starts first.
 # With more than one worker the `-k` expressions split it into complementary jobs that run each test once.
 OWN_JOBS = {"test_tmux_scroll.py": ("vim", "not vim"),  # each editor uses its own server
-            "test_home_migration.py": ("damaged", "not damaged")}  # some 200 real CLI runs, each 4x slower under coverage
+            "test_home_migration.py": ("damaged", "not damaged"),  # some 200 real CLI runs, each 4x slower under coverage
+            "test_repo_config.py": ("port", "not port")}  # the same: ~6 min of a 9 min batch that ended alone
 
 
 def _suite_commands(scripts: list[Path], pytests: list[Path], workers: int, use_cov: bool) -> list[tuple[str, list[str]]]:
@@ -515,6 +516,10 @@ def _child_env(env, n):
     child_env = dict(os.environ) if env is None else dict(env)
     child_env.setdefault("GREENLIGHT_ME", "octo")
     child_env.setdefault("GREENLIGHT_NO_MICROTICK", "1")
+    # gh is signed out (nothing makes this folder): a call a test didn't stub never spends your account's hourly limit
+    child_env["GH_CONFIG_DIR"] = os.path.join(tempfile.gettempdir(), f"gl-pytests-no-gh-{os.getpid()}")
+    for token in ("GH_TOKEN", "GITHUB_TOKEN"):
+        child_env.pop(token, None)
     if env is None or "GREENLIGHT_ADE" not in env:
         child_env["GREENLIGHT_ADE"] = "native"
     if env is None or "GREENLIGHT_TMUX_SOCKET" not in env:
@@ -614,12 +619,16 @@ def main(argv=None):
 
     cov_errs: list[str] = []
     lock_slots = default_lock_slots("make test-py")
-    with tempfile.TemporaryDirectory(prefix="gl-cov-") as cov_dir, host_test_lock("make test-py", slots=lock_slots):
+    with tempfile.TemporaryDirectory(prefix="gl-cov-", ignore_cleanup_errors=True) as cov_dir, host_test_lock("make test-py", slots=lock_slots):
         env = _prepare_cov_env(Path(cov_dir)) if use_cov else None
         jobs = _suite_commands(scripts, pytests, args.jobs, use_cov)
+        # script suites leave their mkdtemp folders behind (hundreds a run): they go with ours. pytest keeps its own last few.
+        script_tmp = Path(cov_dir) / "t"
+        script_tmp.mkdir()
         t0 = time.monotonic()
         failed += [lbl.removeprefix("pytest ") for lbl in run_jobs(
-            [(lbl, cmd, _child_env(env, i)) for i, (lbl, cmd) in enumerate(jobs)], args.jobs, gh)]
+            [(lbl, cmd, _child_env(env, i) | ({} if lbl.startswith("pytest ") else {"TMPDIR": str(script_tmp)}))
+             for i, (lbl, cmd) in enumerate(jobs)], args.jobs, gh)]
         print(f"ran {len(jobs)} worker job(s) ({len(scripts)} script + {len(pytests)} pytest), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s", flush=True)
         if use_cov and not failed:
             cov_errs = _emit_coverage(args.coverage, env, json_path=args.json, fail_under=args.fail_under, min_file=args.min_file)

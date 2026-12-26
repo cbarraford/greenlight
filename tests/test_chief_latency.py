@@ -789,6 +789,34 @@ def test_warm_pool_daemon_exits_immediately_on_sigterm(tmp_path):
             proc.wait(timeout=2.0)
 
 
+def test_warm_pool_daemon_stops_when_sigterm_lands_just_before_it_waits(tmp_path):
+    """Python runs a signal's handler between bytecodes, so one that lands as select() starts hasn't run yet. A handler that
+    never runs stands in for that: the signal itself must wake the loop."""
+    code = """if 1:
+        import signal, sys
+        sys.path.insert(0, sys.argv[1])
+        from chat_core import warm_pool
+        real = signal.signal
+        signal.signal = lambda sig, h: real(sig, h if sig != signal.SIGTERM else (lambda *_: None))
+        sys.exit(warm_pool.serve_forever(sys.argv[2]))
+    """
+    chat_dir = str(tmp_path / "c")
+    os.makedirs(chat_dir)
+    proc = subprocess.Popen([sys.executable, "-c", code, str(SCRIPTS), chat_dir], stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 30
+        while (probe := warm_pool._connect(chat_dir)) is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert probe is not None, "warm daemon did not start listening"
+        probe.close()
+        proc.terminate()
+        assert proc.wait(timeout=15) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def test_harness_and_greenlight_share_config_when_harness_imported_first(tmp_path):
     """Importing `harness` before `greenlight` keeps `harness.CONFIG is greenlight.CONFIG`."""
     home = tmp_path / "cfg-home"
@@ -886,6 +914,7 @@ def _run_chat_cli(env: dict[str, str], *args: str, stdin_text: str | None = None
 def test_warm_pool_idle_unsolicited_turn_does_not_shift_replies(tmp_path):
     """Unsolicited stdout between turns (e.g. a background task finishing) must never shift later replies."""
     fake = tmp_path / "fake-claude-bg"
+    late = tmp_path / "late"
     fake.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys, threading, time\n"
@@ -907,6 +936,7 @@ def test_warm_pool_idle_unsolicited_turn_does_not_shift_replies(tmp_path):
         "                print(json.dumps({'type': 'result', 'result': 'LATE_UNSOLICITED', 'is_error': False, 'session_id': sid}), flush=True)\n"
         "            except OSError:\n"
         "                pass\n"
+        f"            open({str(late)!r}, 'w').close()\n"
         "        threading.Thread(target=late, daemon=True).start()\n"
         "    elif 'TRAILING_TRIGGER' in raw:\n"
         "        out = (\n"
@@ -930,7 +960,11 @@ def test_warm_pool_idle_unsolicited_turn_does_not_shift_replies(tmp_path):
         assert done2["ok"] and done2["text"].startswith("BRAVO:")
 
         # Wait past the unsolicited background completion written while idle.
-        time.sleep(0.45)
+        deadline = time.monotonic() + 30
+        while not late.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert late.exists(), "the fake never wrote its late line"
+        time.sleep(0.1)
 
         ev3 = _run_chat_cli(env, "send", "--model", "haiku", "--no-fallback", stdin_text="CHARLIE")
         done3 = next(e for e in ev3 if e.get("e") == "done")

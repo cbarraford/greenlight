@@ -4,6 +4,7 @@ import Foundation
 import Security
 import SwiftUI
 import WebKit
+import UserNotifications
 
 // MARK: core, config, inbox, and keychain unit tests
 
@@ -101,15 +102,190 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           syncedEffort && syncedName && mainC.look == look0 + 1 && switchedNote && mainC.context == 0
           && mainC.feed.lines.contains { $0.kind == .failed && $0.text.contains("conflict") })
 
-    // 2. testHost, loadGreenlightEvery, setGreenlightEvery
+    // 2. testHost, relaunch, loadGreenlightEvery, setGreenlightEvery
     mainC.runHost = "box"
     responder = { _, _, _ in (["ok"], 0) }; mainC.testHost(); let hOk = mainC.hostCheck
     responder = { _, _, _ in (["nopy"], 3) }; mainC.testHost(); let hNoPy = mainC.hostCheck
+    responder = { _, _, _ in (["oldpy"], 3) }; mainC.testHost(); let hOldPy = mainC.hostCheck
     responder = { _, _, _ in ([], 255) }; mainC.testHost(); let h255 = mainC.hostCheck
     responder = { _, _, _ in ([], 1) }; mainC.testHost(); let hMiss = mainC.hostCheck
     check("core: testHost formats ok/nopy/ssh/missing states",
-          hOk.contains("ready") && hNoPy.contains("no python3") && h255.contains("BatchMode") && hMiss.contains("Clone"))
+          hOk.contains("ready") && hNoPy.contains("no python3") && h255.contains("without asking anything") && hMiss.contains("Clone"))
+    check("core: testHost names a python3 that's too old", hOldPy.contains("older than 3.12"))
+    // Exercise testHost's actual remote shell probe (nopy, oldpy, missing script, ok) through /bin/sh
+    do {
+        let probeRoot = FileManager.default.temporaryDirectory.appendingPathComponent("gl-testhost-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: probeRoot) }
+        let emptyBin = probeRoot.appendingPathComponent("empty-bin")
+        let oldBin = probeRoot.appendingPathComponent("old-bin")
+        let newBin = probeRoot.appendingPathComponent("new-bin")
+        let codeDir = probeRoot.appendingPathComponent("code")
+        try FileManager.default.createDirectory(at: emptyBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: oldBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: codeDir, withIntermediateDirectories: true)
+        let whichPy: () -> String = {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", "command -v python3"]
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let found = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return found.isEmpty ? "/usr/bin/python3" : found
+        }
+        let realPy = ProcessInfo.processInfo.environment["GREENLIGHT_TEST_PY"] ?? whichPy()
+        let makePyStub: (URL, String) throws -> Void = { dir, verTuple in
+            let dst = dir.appendingPathComponent("python3")
+            let body = "#!/bin/sh\nexec \(shellQuote(realPy)) -c 'import sys; sys.version_info = \(verTuple); exec(sys.argv[1])' \"$2\"\n"
+            try body.write(to: dst, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
+        }
+        try makePyStub(oldBin, "(3, 9, 6)")
+        try makePyStub(newBin, "(3, 12, 0)")
+        let savedCode = mainC.runCode
+        defer { mainC.runCode = savedCode }
+        mainC.runCode = codeDir.path
+        let runProbe: (URL) -> (String, Int32) = { binDir in
+            var captured = ""
+            responder = { remote, _, _ in captured = remote; return ([], 0) }
+            mainC.settings.testHost(executor: mainC.executor, dirs: ["~/.local/bin"])  // under probeRoot: this Mac's own Homebrew stays out
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", captured]
+            p.environment = ["PATH": binDir.path, "HOME": probeRoot.path]
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return (String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", p.terminationStatus)
+        }
+        let rNoPy = runProbe(emptyBin)
+        let rOldPy = runProbe(oldBin)
+        let rMiss = runProbe(newBin)
+        try FileManager.default.createDirectory(at: codeDir.appendingPathComponent("scripts"), withIntermediateDirectories: true)
+        try "".write(to: codeDir.appendingPathComponent("scripts/greenlight.py"), atomically: true, encoding: .utf8)
+        let rOk = runProbe(newBin)
+        check("core: testHost shell probe detects missing/old/new python3 and greenlight.py",
+              rNoPy == ("nopy", 3) && rOldPy == ("oldpy", 3) && rMiss.0.isEmpty && rMiss.1 != 0 && rOk == ("ok", 0))
+        let homeBin = probeRoot.appendingPathComponent(".local/bin")
+        try FileManager.default.createDirectory(at: homeBin, withIntermediateDirectories: true)
+        try makePyStub(homeBin, "(3, 12, 0)")
+        check("core: testHost finds a newer python3 off PATH", [emptyBin, oldBin].allSatisfy { runProbe($0) == ("pydir \(homeBin.path)\nok", 0) } && runProbe(newBin) == ("ok", 0))
+    } catch {
+        check("core: testHost shell probe setup", false)
+    }
 
+    // Relaunch opens the app (-n) only once the old one has quit, and gives up without opening if it hits the poll cap
+    do {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gl-relaunch-\(UUID().uuidString)")
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let openStub = dir.appendingPathComponent("open")
+        try Data("#!/bin/sh\nkill -0 \"$OLD\" 2>/dev/null && echo early || printf '%s\\n' \"$@\"\n".utf8).write(to: openStub)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: openStub.path)
+
+        let old = Process(); old.executableURL = URL(fileURLWithPath: "/bin/sleep"); old.arguments = ["1.5"]
+        try old.run()
+        defer { if old.isRunning { old.terminate() }; old.waitUntilExit() }
+        let t0 = Date(), again = Process(), out = Pipe(), pid = old.processIdentifier
+        again.executableURL = URL(fileURLWithPath: "/bin/sh"); again.standardOutput = out
+        again.arguments = AppSettings.relaunchArgs(pid: pid, app: "/tmp/My App.app")
+        again.environment = ["PATH": dir.path + ":/bin:/usr/bin", "OLD": "\(pid)"]
+        try again.run()
+        old.waitUntilExit()
+        let waitedOut = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        again.waitUntilExit()
+        check("core: relaunch opens the app (-n) only after the old one has quit",
+              waitedOut == "-n\n/tmp/My App.app\n" && Date().timeIntervalSince(t0) < 10.0)
+
+        let stuck = Process(); stuck.executableURL = URL(fileURLWithPath: "/bin/sleep"); stuck.arguments = ["30"]
+        try stuck.run()
+        defer { if stuck.isRunning { stuck.terminate() }; stuck.waitUntilExit() }
+        let t1 = Date(), capped = Process(), capOut = Pipe(), stuckPid = stuck.processIdentifier
+        capped.executableURL = URL(fileURLWithPath: "/bin/sh"); capped.standardOutput = capOut
+        capped.arguments = AppSettings.relaunchArgs(pid: stuckPid, app: "/tmp/My App.app", maxPolls: 3)
+        capped.environment = ["PATH": dir.path + ":/bin:/usr/bin", "OLD": "\(stuckPid)"]
+        try capped.run()
+        let cappedOut = String(decoding: capOut.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        capped.waitUntilExit()
+        check("core: relaunch stops waiting at the poll cap without opening a still-running app",
+              cappedOut.isEmpty && capped.terminationStatus == 0 && Date().timeIntervalSince(t1) < 5.0)
+    } catch {
+        check("core: relaunch test setup", false)
+    }
+
+    // The first launch's offer to import: never switches an already-open Settings pane, asks again on the next launch, and stops once offered or unneeded
+    let offerWas = ud.object(forKey: "importOffered"), paneWas = (mainC.settingsOpen, mainC.settingsTab, mainC.inboxOpen)
+    do {
+        defer { ud.set(offerWas, forKey: "importOffered"); (mainC.settingsOpen, mainC.settingsTab, mainC.inboxOpen) = paneWas }
+        ud.removeObject(forKey: "importOffered")
+        var importProbes = 0
+        // Launch 1: Settings › Updates opens while import-detect is answering -> pane stays on Updates, offer stays pending for next launch
+        mainC.settingsOpen = false; mainC.settingsTab = "General"
+        let launch1 = App()
+        responder = { r, _, _ in
+            guard r.contains("import-detect") else { return ([], 0) }
+            importProbes += 1
+            launch1.greenlight.settingsTab = "Updates"; launch1.appSettings()
+            return ([#"{"native":true,"repos":0,"sources":{"orca":true}}"#], 0)
+        }
+        launch1.offerImport()
+        let firstKept = spin(until: { launch1.importProbe == nil })
+            && importProbes == 1 && launch1.greenlight.settingsOpen && launch1.greenlight.settingsTab == "Updates"
+            && !ud.bool(forKey: "importOffered")
+        // Launch 2 (next launch, importOffered untouched): Settings is closed -> opens Settings › Import and marks offered
+        mainC.settingsOpen = false; mainC.settingsTab = "General"
+        let launch2 = App()
+        responder = { r, _, _ in
+            guard r.contains("import-detect") else { return ([], 0) }
+            importProbes += 1
+            return ([#"{"native":true,"repos":0,"sources":{"orca":true}}"#], 0)
+        }
+        launch2.offerImport()
+        let nextOffered = spin(until: { launch2.importProbe == nil })
+            && importProbes == 2 && launch2.greenlight.settingsOpen && launch2.greenlight.settingsTab == "Import"
+            && ud.bool(forKey: "importOffered")
+        // Launch 3 (after offering): no longer probes or opens Settings
+        mainC.settingsOpen = false; mainC.settingsTab = "General"
+        let launch3 = App()
+        launch3.offerImport()
+        let onceOnly = launch3.importProbe == nil && importProbes == 2 && !launch3.greenlight.settingsOpen && launch3.greenlight.settingsTab == "General"
+        // No-offer case with Settings already open (repos already exist): leaves Settings alone and marks offered so it stops probing
+        ud.removeObject(forKey: "importOffered")
+        mainC.settingsTab = "Updates"; mainC.settingsOpen = true
+        let launch4 = App()
+        responder = { r, _, _ in
+            guard r.contains("import-detect") else { return ([], 0) }
+            importProbes += 1
+            return ([#"{"native":true,"repos":1,"sources":{"orca":true}}"#], 0)
+        }
+        launch4.offerImport()
+        let noOfferDone = spin(until: { launch4.importProbe == nil })
+            && importProbes == 3 && launch4.greenlight.settingsOpen && launch4.greenlight.settingsTab == "Updates"
+            && ud.bool(forKey: "importOffered")
+        // No-offer case with no importable sources: leaves Settings closed and marks offered so it stops probing
+        ud.removeObject(forKey: "importOffered")
+        mainC.settingsTab = "General"; mainC.settingsOpen = false
+        let launch5 = App()
+        responder = { r, _, _ in
+            guard r.contains("import-detect") else { return ([], 0) }
+            importProbes += 1
+            return ([#"{"native":true,"repos":0,"sources":{}}"#], 0)
+        }
+        launch5.offerImport()
+        let noSourcesDone = spin(until: { launch5.importProbe == nil })
+            && importProbes == 4 && !launch5.greenlight.settingsOpen && launch5.greenlight.settingsTab == "General"
+            && ud.bool(forKey: "importOffered")
+        check("core: the import offer leaves an open Settings pane alone, asks again next launch, and stops once offered or unneeded",
+              firstKept && nextOffered && onceOnly && noOfferDone && noSourcesDone)
+    }
     responder = { _, _, _ in ([#"{"schedule":"*/15 * * * *","enabled":true}"#], 0) }
     mainC.loadGreenlightEvery()
     let every15 = spin(until: { !mainC.greenlightEveryLoading }) && mainC.greenlightEvery == 15 && mainC.greenlightEveryNote.isEmpty
@@ -144,6 +320,20 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           mainC.autonomy?.gate == 0.4 && mainC.questions.first?.auto == nil
           && mainC.questions.first?.answer?.hasPrefix("Reconsidering:") == true
           && gateHeld == true && gateAllowed == true && gateDelivery == "desk")
+    // Two saves in a row read the settings twice: the first read's reply lands after the second's, then again as a failure
+    var lateOK = [Bool]()
+    for lateRC in [0, 1] {
+        var reads = 0
+        responder = { r, _, _ in
+            guard r.contains("autonomy.py settings") else { return ([], 0) }
+            reads += 1
+            if reads == 1 { mainC.loadAutonomy(); return ([autJSON], Int32(lateRC)) }
+            return ([autJSON.replacingOccurrences(of: "\"gate\":0.4", with: "\"gate\":0.7")], 0)
+        }
+        mainC.loadAutonomy()
+        lateOK.append(reads == 2 && mainC.autonomy?.gate == 0.7 && mainC.autonomyNote.isEmpty)
+    }
+    check("core: a late reply to an older autonomy read changes nothing", lateOK == [true, true])
     var qOther = qAuto; qOther.id = UUID(); qOther.auto = "aud-2"; qOther.host = isLocalHost(host) ? "other-host" : "local"
     mainC.questions = [qOther]
     let undoFrom = sshLog.count
@@ -277,6 +467,31 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("core: [open: URL] opens once a reply finishes, even from a block a later one replaced; a failed reply opens nothing",
           carried == [URL(string: "https://github.com/acme/widgets/pull/7")!] && openMsg == "It's open." && browsed == carried)
 
+    // Chief's `pane.py app …`, mid-reply: claimed on the host, done here, answered there
+    var asks: [ChiefAsk] = [], replies: [(remote: String, stdin: String)] = []
+    let uiWas = mainC.basementUI, uid = String(repeating: "a", count: 32)
+    mainC.basementUI = { q, done in asks.append(q); done(["ok": true, "now": ["tab": "0:2"]]) }
+    var claims = 0
+    responder = { r, _, s in
+        if r.contains("pane.py _ui claim \(uid)") { claims += 1; return claims == 1 ? ([#"{"op":"show","arg":"0:2","opt":""}"#], 0) : ([], 3) }
+        if r.contains("pane.py _ui reply") { replies.append((r, s)); return ([], 0) }
+        guard r.contains("chat.py send") else { return ([], 0) }
+        return ([#"{"e":"ui","id":"\#(uid)"}"#, #"{"e":"ui","id":"\#(uid)"}"#, #"{"e":"ui","id":"$(x)"}"#, #"{"e":"done","ok":true,"text":"It's in front."}"#], 0)
+    }
+    mainC.send("Show the logs tab")
+    check("core: a ui event is claimed by its id, done once however often it's read, and answered; a bad id reaches no host",
+          asks.map { $0.arg } == ["0:2"] && asks.first?.looksOnly == false && replies.count == 1 && replies[0].remote.hasSuffix("reply \(uid)")
+          && replies[0].stdin.contains(#""ok":true"#) && claims == 2 && !sshLog.contains { $0.remote.contains("$(x)") })
+    mainC.basementUI = uiWas
+    let uiNo = { (q: [String: Any], looks: Bool, stay: Bool) in ChiefAsk(q, id: uid, looksOnly: looks, stay: stay).refusal(hosts: ["local", "box"]) }
+    let uiOn = { (h: String, a: [String]) -> [String: Any] in ["op": "on", "host": h, "argv": a] }
+    check("chief ui: a watch only looks, a typing user's display stays put, and another host gets only ls, capture, send and key on a session",
+          uiNo(["op": "ls"], true, true) == nil && uiNo(["op": "show"], false, false) == nil && uiNo(["op": "close"], true, false) != nil
+          && uiNo(["op": "show"], false, true) != nil && uiNo(["op": "rename"], false, true) == nil && uiNo(["op": "quit"], false, false) != nil
+          && uiNo(uiOn("box", ["capture", "mc-1"]), true, false) == nil && uiNo(uiOn("box", ["send", "mc-1", "--text", "x"]), true, false) != nil
+          && uiNo(uiOn("box", ["send", "mc-1", "--text", "x"]), false, true) == nil && uiNo(uiOn("evil", ["ls"]), false, false) != nil
+          && uiNo(uiOn("box", ["split", "mc-1"]), false, false) != nil && uiNo(uiOn("box", ["key", "--socket", "x"]), false, false) != nil)
+
     // Chief's [console: …] on a waiting agent: the user answers it in its terminal, the board sees it work, Chief carries on, once
     var consoled: [String] = [], carryOns = 0
     mainC.openConsole = { consoled.append($0) }
@@ -401,6 +616,19 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let askedDone = carryStdin.contains("has an unsent draft") && carryStdin.contains("is now done")
     carrying?(nextOne)  // done reads like a draft after Esc too: named, not opened
     let namedNext = carrying != nil && askedDone && consoled.count == shownDone && mainC.msgs.last?.text == "Next: ws-b, not opened: you may still be typing in ws-wait's terminal." && mainC.pointed?.name == "ws-b"
+    // the last one done: back up to Center, which a finished agent doesn't hold, but keys since their answer do
+    let upNow = #"{"e":"done","ok":true,"text":"That was the last.\n[console: @center]"}"#
+    carrying = nil
+    snap("waiting"); mainC.send("[point] guard, up")
+    mainC.keyAt = Date(timeIntervalSinceNow: -9); mainC.pointed?.typed = mainC.keyAt
+    snap("done"); carrying?(upNow)
+    let wentUp = carrying != nil && carryStdin.contains("[console: @center]") && consoled.last == centerMark && mainC.pointed == nil
+    carrying = nil
+    snap("waiting"); mainC.send("[point] guard, up, typing"); mainC.typed(in: "/w/ws-wait"); snap("working"); mainC.typed(in: "/w/ws-wait")
+    let shownUp = consoled.count
+    carrying?(upNow)
+    let stayedDown = carrying != nil && consoled.count == shownUp && mainC.msgs.last?.text.hasPrefix("Next: the Center view, not opened") == true
+    check("core: Chief's [console: @center] goes up after the last agent, not while you type", wentUp && stayedDown)
     sshOverride = plain
     check("core: [console:] on a waiting agent carries on once the user answers it there (not on its own, another worktree, or after a newer message), once, held while speaking or a turn runs: "
           + "\(notWaiting) \(armed) \(noClaim) \(typedWaiting) \(fired) \(once) \(newerDrops) \(submitDrops) \(submitNoFire) \(staleNoArm) \(commandKeeps) \(spokenDrops) \(armedThere) \(carriedThere) \(heldSpeaking) \(heldLines) \(afterSpeaking) \(liveHeld) \(liveLetGo) \(watching) \(heldTurn) \(afterTurn) \(keptKeys) \(openedNext) \(namedNext)",
@@ -934,14 +1162,20 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.msgs.append(reworded)
     let matchedFallback = mainC.question(for: reworded)?.text == "Original wording"
     // tailOutbox + DWIM with voice.on = true
+    var tailCmd = ""
     responder = { r, _, _ in
-        if r.contains("outbox.jsonl") { return (["#start 5", #"{"text":"Tailed ping?","key":"kt"}"#], 0) }
+        if r.contains("outbox.jsonl") { tailCmd = r; return (["#start 5", #"{"text":"Tailed ping?","key":"kt"}"#], 0) }
         if r.contains("dwim.py plan") { return ([#"{"route":"direct","verb":"park","toast":"Parked v","say":"Parked v","actions":[{"verb":"park","ws":"v"}]}"#], 0) }
         if r.contains("dwim.py apply") { return ([#"{"done":["v"],"errors":[],"unchanged":[],"undo":"uv1","ms":4}"#], 0) }
         if r.contains("dwim.py undo") { return ([#"{"ok":true,"undone":["v"],"kept":[]}"#], 0) }
         return ([], 0)
     }
+    var hostBack = 0
+    mainC.onHostBack = { hostBack += 1 }
     mainC.tailOutbox()
+    mainC.ping("#start 5 5", from: "another-host")
+    check("core: the main host answering a new connection is told once, another host's isn't (its lost terminals reconnect)", hostBack == 1)
+    mainC.onHostBack = {}
     mainC.voice.on = true; mainC.voice.isLive = false
     mainC.dwim("park v", source: "voice") { _ in }
     mainC.undoToast()
@@ -952,6 +1186,21 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.checkIn()
     check("core: error notes, inbox R/1/Up, question fallback, tailOutbox, and voice-on DWIM paths",
           autErr && s1WriteErr && openedReply && pickedDigit && matchedFallback && mainC.waiting.contains { $0.key == "kt" })
+    // its command, on an empty outbox: quitting ends the shell, and in bash too that must be tail itself, not tail's parent
+    let quiet = FileManager.default.temporaryDirectory.appendingPathComponent("gl-outbox-\(UUID().uuidString)")
+    let tailSh = Process(), tailName = Pipe(), tailPs = Process()
+    tailSh.executableURL = URL(fileURLWithPath: "/bin/bash")
+    tailSh.arguments = ["-c", "f=\(shellQuote(quiet.path)); " + (tailCmd.range(of: "outbox.jsonl; ").map { String(tailCmd[$0.upperBound...]) } ?? "")]
+    let tailOut = Pipe(); tailSh.standardOutput = tailOut; tailSh.standardInput = FileHandle.nullDevice
+    try? tailSh.run()
+    _ = tailOut.fileHandleForReading.availableData  // "#start": tail comes next
+    Thread.sleep(forTimeInterval: 0.5)
+    tailPs.executableURL = URL(fileURLWithPath: "/bin/ps")
+    tailPs.arguments = ["-o", "comm=", "-p", "\(tailSh.processIdentifier)"]; tailPs.standardOutput = tailName
+    try? tailPs.run()
+    let tailComm = String(decoding: tailName.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    tailSh.terminate(); try? FileManager.default.removeItem(at: quiet)
+    check("core: quitting ends the outbox's tail under a bash login shell too", tailComm.contains("tail"))
     // an open chat question asked since the last action holds the check-in; a ping, another host's, an answered one or an older one doesn't.
     // checkInHeld is both of checkIn()'s guards (checkIn() itself also needs real HID input in the last 2 minutes, so it can't be driven here)
     mainC.questions = []; mainC.lastActive = Date(timeIntervalSinceNow: -120)
@@ -1083,6 +1332,176 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         }
         done(RPCResult(stdout: "{}", exitCode: 0))
     }
+    // 11b. A host where the scan was never scheduled: Off, and picking an interval schedules it (and installs the timer if missing)
+    ud.removeObject(forKey: "greenlightEvery")
+    var autoCmds = [String](), scheduled = false, addFails = false, installFails = false, showFails = false
+    var holdFirstEdit = false, heldEditDone: ((RPCResult) -> Void)?
+    var holdFirstInstall = false, heldInstallDone: ((RPCResult) -> Void)?
+    let noSuch = RPCResult(stderrTail: "greenlight: no such automation", exitCode: 1)
+    let everyC = Core(session: -9012)
+    everyC.executor = CfgExec { cmd, _, _, done in
+        autoCmds.append(cmd)
+        if holdFirstEdit && cmd.contains("auto.py edit") {
+            holdFirstEdit = false; heldEditDone = done; return
+        }
+        if cmd.contains("auto.py show") && showFails {
+            done(RPCResult(stderrTail: "offline", exitCode: 1)); return
+        }
+        if cmd.contains("auto.py add") {
+            if addFails { done(RPCResult(stderrTail: "disk full", exitCode: 1)); return }
+            scheduled = true; done(RPCResult(stdout: "{}", exitCode: 0)); return
+        }
+        if cmd.contains("auto.py install") {
+            if holdFirstInstall { holdFirstInstall = false; heldInstallDone = done; return }
+            done(installFails ? RPCResult(stderrTail: "no systemd", exitCode: 1) : RPCResult(stdout: "ok", exitCode: 0)); return
+        }
+        done(scheduled ? RPCResult(stdout: #"{"schedule":"0 3 * * *","enabled":true}"#, exitCode: 0) : noSuch)
+    }
+    // Uncached first launch defaults to Off (0), stays Off on failed read, and reverts to Off on failed save
+    let defaultOff = everyC.greenlightEvery == 0
+    showFails = true; addFails = true
+    everyC.loadGreenlightEvery()
+    let readFailedUncached = spin(until: { !everyC.greenlightEveryLoading && everyC.greenlightEveryFail == .read }) && everyC.greenlightEvery == 0
+    everyC.setGreenlightEvery(60)
+    let revertToOff = spin(until: { everyC.greenlightEveryFail == .save }) && everyC.greenlightEvery == 0
+    // Cached value before confirmed read still reverts to cached value on failed save
+    ud.set(30, forKey: "greenlightEvery"); everyC.greenlightEvery = 30
+    everyC.setGreenlightEvery(60)
+    let unconfirmedRevert = spin(until: { everyC.greenlightEveryFail == .save && everyC.greenlightEvery == 30 })
+        && (ud.object(forKey: "greenlightEvery") as? Int) == 30
+    showFails = false; addFails = false
+    // Fresh host with no automation loads as Off and caches 0; Off doesn't add; Custom (-1) is a no-op
+    everyC.loadGreenlightEvery()
+    let freshOff = spin(until: { !everyC.greenlightEveryLoading }) && everyC.greenlightEvery == 0 && everyC.greenlightEveryNote.isEmpty
+        && (ud.object(forKey: "greenlightEvery") as? Int) == 0
+    autoCmds = []; everyC.setGreenlightEvery(0)
+    var offDrained = false; DispatchQueue.main.async { offDrained = true }
+    let offAdds = spin(until: { offDrained }) && autoCmds.contains { $0.contains("auto.py add") || $0.contains("auto.py install") }
+    autoCmds = []; everyC.setGreenlightEvery(-1)
+    let customNoop = autoCmds.isEmpty && everyC.greenlightEveryNote.isEmpty
+    check("core: uncached first launch defaults Off, fresh host loads Off, skips add on Off, and ignores Custom (-1)",
+          defaultOff && readFailedUncached && revertToOff && freshOff && !offAdds && customNoop)
+    // Failed add reverts greenlightEvery and keeps ud at 0
+    addFails = true; autoCmds = []; everyC.setGreenlightEvery(15)
+    let addFailReverts = spin(until: { everyC.greenlightEveryFail == .save })
+        && everyC.greenlightEvery == 0 && (ud.object(forKey: "greenlightEvery") as? Int) == 0
+    addFails = false
+    check("core: failed scan save reverts both before and after a confirmed read",
+          unconfirmedRevert && addFailReverts)
+    // Rapid 15 -> Off on a fresh host serializes so Off disables the newly added automation
+    holdFirstEdit = true; autoCmds = []; everyC.setGreenlightEvery(15); everyC.setGreenlightEvery(0)
+    heldEditDone?(noSuch); heldEditDone = nil
+    let raceOff = spin(until: {
+        autoCmds.last?.hasSuffix("auto.py edit greenlight --disabled") == true
+            && (ud.object(forKey: "greenlightEvery") as? Int) == 0
+            && everyC.greenlightEveryNote.isEmpty
+    }) && everyC.greenlightEvery == 0
+        && autoCmds.contains { $0.hasSuffix("auto.py add greenlight --orchestrator --schedule '*/15 * * * *'") }
+        && autoCmds.contains { $0.hasSuffix("auto.py install --if-missing") }
+    check("core: rapid interval -> Off serializes so add+install never leaves scan enabled", raceOff)
+    // Timer install failure persists across queued picks, Off -> on re-checks timer, offline/online read keeps timer warning, and Retry on Custom (-1) runs install only
+    scheduled = false; installFails = true; holdFirstInstall = true; autoCmds = []
+    everyC.setGreenlightEvery(15); everyC.setGreenlightEvery(30)
+    heldInstallDone?(RPCResult(stderrTail: "no systemd", exitCode: 1)); heldInstallDone = nil
+    let queuedInstallWarn = spin(until: {
+        autoCmds.filter({ $0.hasSuffix("auto.py install --if-missing") }).count == 2
+            && everyC.greenlightEveryNote.contains("couldn't start the timer")
+    }) && everyC.greenlightTimerFailed && everyC.greenlightEvery == 30 && (ud.object(forKey: "greenlightEvery") as? Int) == 30
+    // Switching Off clears the timer warning, and switching back On re-runs install --if-missing (never silently hides a missing timer)
+    autoCmds = []; everyC.setGreenlightEvery(0)
+    let offClearsTimer = spin(until: { !everyC.greenlightTimerFailed && everyC.greenlightEveryNote.isEmpty && everyC.greenlightEvery == 0 })
+    autoCmds = []; everyC.setGreenlightEvery(15)
+    let reenableChecksTimer = spin(until: { everyC.greenlightTimerFailed && everyC.greenlightEveryNote.contains("couldn't start the timer") })
+        && autoCmds.contains { $0.hasSuffix("auto.py install --if-missing") }
+    // Offline read surfaces the read error (Retry calls show, not edit); recovering to Custom (-1) clears the read error and restores the timer warning
+    showFails = true; autoCmds = []; everyC.loadGreenlightEvery()
+    let offlineShowsRead = spin(until: { !everyC.greenlightEveryLoading && everyC.greenlightEveryFail == .read })
+        && everyC.greenlightEveryNote.hasPrefix("Couldn't read") && everyC.greenlightTimerFailed
+    showFails = false; autoCmds = []; everyC.retryGreenlightEvery()
+    let onlineCustomWarn = spin(until: { !everyC.greenlightEveryLoading && everyC.greenlightEveryFail == nil })
+        && everyC.greenlightEvery == -1 && everyC.greenlightTimerFailed
+        && everyC.greenlightEveryNote.contains("couldn't start the timer")
+        && !autoCmds.contains { $0.contains("auto.py edit") }
+    // Retry on a Custom (-1) schedule installs the timer directly without overwriting the schedule via auto.py edit
+    installFails = false; autoCmds = []
+    everyC.retryGreenlightEvery()
+    let retryInstalled = spin(until: { !everyC.greenlightTimerFailed && everyC.greenlightEveryNote.isEmpty })
+        && everyC.greenlightEvery == -1
+        && autoCmds.contains { $0.hasSuffix("auto.py install --if-missing") }
+        && !autoCmds.contains { $0.contains("auto.py edit") }
+    check("core: failed timer install survives reload/queued picks/Off->On, offline Retry reads, and timer Retry works on Custom (-1) without edit",
+          queuedInstallWarn && offClearsTimer && reenableChecksTimer && offlineShowsRead && onlineCustomWarn && retryInstalled)
+    let cronOk = Core.everyMinutes("* * * * *") == 1 && Core.everyMinutes("*/5 * * * *") == 5
+        && Core.everyMinutes(" */15  * * * * ") == 15 && Core.everyMinutes("*/60 * * * *") == 60
+        && Core.everyMinutes("0 * * * *") == 60 && Core.everyMinutes("*/0 * * * *") == nil
+        && Core.everyMinutes("*/45 * * * *") == nil && Core.everyMinutes("*/90 * * * *") == nil
+        && Core.everyMinutes("*/+5 * * * *") == nil && Core.everyMinutes("*/5 3 * * *") == nil
+        && Core.everyMinutes("*/5-9 * * * *") == nil && Core.everyMinutes("0 3 * * *") == nil
+    check("core: everyMinutes accepts only uniform intervals", cronOk)
+    let sshHome = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-\(UUID().uuidString)")
+    let made = ensureSshConfig(home: sshHome.path)
+    let modeOf = { (p: String) in (try? FileManager.default.attributesOfItem(atPath: p))?[.posixPermissions] as? Int }
+    let createdBeforeWrite = FileManager.default.fileExists(atPath: made)
+        && modeOf(made) == 0o600 && modeOf(sshHome.appendingPathComponent(".ssh").path) == 0o700
+    try? "Host box\n".write(toFile: made, atomically: false, encoding: .utf8)
+    let preserved = ensureSshConfig(home: sshHome.path) == made && (try? String(contentsOfFile: made, encoding: .utf8)) == "Host box\n"
+    try? FileManager.default.removeItem(at: sshHome)
+    let linkHome = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-link-\(UUID().uuidString)")
+    let linkDir = linkHome.appendingPathComponent(".ssh")
+    let linkTarget = linkHome.appendingPathComponent("missing-target")
+    try? FileManager.default.createDirectory(at: linkDir, withIntermediateDirectories: true)
+    try? FileManager.default.createSymbolicLink(atPath: linkDir.appendingPathComponent("config").path, withDestinationPath: linkTarget.path)
+    _ = ensureSshConfig(home: linkHome.path)
+    let danglingUntouched = !FileManager.default.fileExists(atPath: linkTarget.path)
+        && (try? FileManager.default.destinationOfSymbolicLink(atPath: linkDir.appendingPathComponent("config").path)) == linkTarget.path
+    try? FileManager.default.removeItem(at: linkHome)
+    check("hosts: Edit ~/.ssh/config creates a missing file atomically (0600/0700), leaves existing files, and never follows dangling symlinks",
+          createdBeforeWrite && preserved && danglingUntouched)
+    // Notifications: helper + real Settings › Autonomy SwiftUI view (.onAppear & didBecomeActiveNotification)
+    do {
+        struct AutonomyHost: View {
+            @ObservedObject var c: Core
+            var body: some View { VStack(alignment: .leading) { SettingsView(c: c).autonomyPane }.frame(width: 640) }
+        }
+        NSApp.finishLaunching()
+        let autAx = AXUIElementCreateApplication(getpid())
+        let autEnh = "AXEnhancedUserInterface" as CFString
+        AXUIElementSetAttributeValue(autAx, autEnh, kCFBooleanTrue)
+        defer { AXUIElementSetAttributeValue(autAx, autEnh, kCFBooleanFalse) }
+        var notifState: (UNAuthorizationStatus, UNAlertStyle) = (.denied, .banner), bannerReads = 0
+        everyC.bannersOff = false
+        everyC.readNotificationSettings = { done in bannerReads += 1; done(notifState.0, notifState.1) }
+        func hasBannerButton(_ node: AnyObject) -> Bool {
+            if let b = node as? NSButton, b.title == "Open System Settings" { return true }
+            if node.accessibilityRole?() == .button,
+               node.accessibilityTitle?() == "Open System Settings" || node.accessibilityLabel?() == "Open System Settings" { return true }
+            if let v = node as? NSView, v.subviews.contains(where: { hasBannerButton($0) }) { return true }
+            return ((node.accessibilityChildren?() as? [AnyObject]) ?? []).contains(where: { hasBannerButton($0) })
+        }
+        let autHost = NSHostingView(rootView: AutonomyHost(c: everyC))
+        let autWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+        autWin.contentView = autHost
+        autWin.orderBack(nil)
+        defer { autWin.orderOut(nil) }
+        autHost.layoutSubtreeIfNeeded()
+        let shownOnAppear = spin(until: {
+            autHost.layoutSubtreeIfNeeded()
+            return bannerReads >= 1 && everyC.bannersOff && hasBannerButton(autHost)
+        })
+        notifState = (.authorized, .banner)
+        let beforeActive = bannerReads
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        let clearedOnActive = spin(until: {
+            autHost.layoutSubtreeIfNeeded()
+            return bannerReads > beforeActive && !everyC.bannersOff && !hasBannerButton(autHost)
+        })
+        check("notifications: Settings › Autonomy reads banner status on appear and activation, and shows the System Settings button when blocked",
+              Core.bannersBlocked(.denied, .banner) && Core.bannersBlocked(.authorized, .none)
+              && !Core.bannersBlocked(.authorized, .banner) && !Core.bannersBlocked(.notDetermined, .none)
+              && shownOnAppear && clearedOnActive)
+    }
+    try? FileManager.default.removeItem(at: everyC.transcriptFile); try? FileManager.default.removeItem(at: everyC.questionsURL)
+
     let rsCfg = RulesStore(executor: cfgExec)
     rsCfg.targetHost = "devbox.example"
     rsCfg.mirrorLocal = false
@@ -1145,6 +1564,125 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     rsCfg.pick("widgets")
     check("repo-config: RulesStore setConfig guards order, preserves newer drafts, surfaces errors & mirror failures",
           keptNewerDraft && seqGuarded && errShown && dropMsg && resetMsg && sharedMsg && keptResetDraft && mirrorWarn)
+
+    // 11c. A save goes only where its text was loaded from: a load that failed or is still on its way saves nothing
+    var down = false, wrote = [String](), late = [(RPCResult) -> Void]()
+    let safeExec = CfgExec { cmd, _, _, done in
+        let op = cmd.components(separatedBy: "task '").last?.components(separatedBy: "'").first ?? ""
+        if ["lifecycle-set", "prompt-set", "prompt-agent-set", "instructions-set", "memory-set", "autorun-set"].contains(op) { wrote.append(cmd) }
+        if down { done(RPCResult(stdout: #"{"error":"host is down"}"#, exitCode: 0)); return }
+        let answers = [
+            "lifecycle-get": #"{"stages":[{"key":"ci","req":"ci"}],"options":{"solo":""},"rules":"Widgets only","source":"yours","builtins":{"ci":"CI"}}"#,
+            "prompt-get": #"{"kind":"review","text":"Mine","default":"Def","own":true,"vars":["mr"]}"#,
+            "autorun-get": #"{"on":{"ci":0},"kinds":[{"kind":"ci","when":"fail","gates":["a"]}]}"#,
+            "instructions-get": #"{"text":"Be brief"}"#,
+            "instructions-set": #"{"text":"Be brief"}"#,
+            "memory-list": #"{"notes":[{"name":"n1","text":"hello"}]}"#,
+            "memory-set": #"{"notes":[{"name":"n1","text":"hello"},{"name":"n2","text":"new"}]}"#,
+        ]
+        let answer = RPCResult(stdout: answers[op] ?? "{}", exitCode: 0)
+        if op.hasSuffix("-get") && cmd.contains("gadgets") { late.append { _ in done(answer) } } else { done(answer) }
+    }
+    let keyed = RulesStore(executor: CfgExec { _, _, _, _ in })
+    keyed.repo = "widgets"
+    keyed.got(["stages": [["key": "stage2", "done": "signoff"], ["key": "merge"]], "builtins": ["merge": "Merged", "ci_green": "CI passes"]])
+    keyed.addOwnStage()
+    let freeKey = keyed.stages.map(\.key) == ["stage2", "stage3", "merge"] && keyed.stages.map(\.own) == [true, true, false]
+    keyed.stages.remove(at: 0); keyed.addOwnStage()
+    let gapKey = Set(keyed.stages.map(\.key)).count == 3
+    keyed.stages[0].key = "merge"
+    keyed.save()
+    check("settings: a new stage gets a key no other has, and stays yours while its key reads like a built-in's",
+          freeKey && gapKey && keyed.stages[0].own && keyed.status.contains("built-in stage"))
+    let safe = RulesStore(executor: safeExec)
+    safe.targetHost = "devbox.example"
+    down = true; safe.loadInstructions(); safe.loadNotes()
+    safe.saveInstructions()
+    safe.newNote(); safe.note = "n1"; safe.saveNote()
+    check("settings: instructions and notes that didn't load say why, and can't be saved over what's on the host",
+          wrote.isEmpty && !safe.instructionsLoaded && safe.instructionsError == "host is down" && safe.notesError == "host is down")
+    down = false; safe.loadInstructions(); safe.loadNotes()
+    let keptTyping = safe.noteNew && safe.note == "n1" && !safe.noteText.isEmpty
+    safe.saveNote(); let refused = wrote.isEmpty && safe.status.contains("already exists")
+    safe.note = "N1"; let caseToo = safe.noteTaken
+    safe.note = "n2"; safe.saveNote()
+    let savedNew = wrote.count == 1 && !safe.noteNew && safe.note == "n2"
+    safe.openNote((name: "n1", text: "hello")); safe.saveNote()
+    safe.saveInstructions()
+    check("settings: a new note never replaces one with its name; a note you opened, and instructions that loaded, save",
+          keptTyping && refused && caseToo && savedNew && wrote.count == 3 && safe.instructionsError == "")
+    wrote = []; safe.pick("widgets")
+    let shown = safe.rules == "Widgets only" && safe.reviewOwn && safe.lifecycleLoaded && safe.promptLoaded
+    safe.pick("gadgets")
+    let blank = safe.rules == "" && safe.stages.isEmpty && safe.options.isEmpty && safe.review == "" && safe.autoOn.isEmpty && safe.autoKinds.isEmpty
+    safe.save(); safe.saveReview()
+    check("settings: another repo's page never shows or saves the last one's while it loads", shown && blank && wrote.isEmpty)
+    let answer = RPCResult(stdout: "", exitCode: 0)
+    late.forEach { $0(answer) }
+    safe.save()
+    check("settings: once it's loaded, it saves", safe.lifecycleLoaded && wrote.count == 1 && wrote[0].contains("gadgets"))
+    // Edits: another repo, prompt or note asks before it drops them
+    var asked = [String](), yes = false
+    let itsHost = safe.targetHost
+    safe.askDrop = { asked.append($0); return yes }
+    safe.open("widgets")
+    let clean = safe.repo == "widgets" && asked.isEmpty && safe.repoEdits.isEmpty
+    safe.rules = "Typed"; safe.review = "Mine too"
+    safe.open("gizmos"); safe.pickKind("ci"); safe.open("widgets")
+    let stayed = safe.repo == "widgets" && safe.kind == "review" && safe.rules == "Typed" && safe.review == "Mine too"
+        && asked == ["lifecycle and rules, prompt of widgets", "prompt of widgets"]
+    yes = true; safe.open("gizmos")
+    check("settings: a repo or prompt switch asks before it drops edits, and Cancel keeps both; no edits, no question",
+          clean && stayed && safe.repo == "gizmos" && safe.repoEdits.isEmpty && safe.rules == "Widgets only")
+    // A save's answer comes a moment later: what was typed meanwhile stays, still to be saved, and a switch that wasn't saved goes back
+    var held = [() -> Void](), refuse = false
+    let slow = RulesStore(executor: CfgExec { cmd, _, _, done in
+        let op = cmd.components(separatedBy: "task '").last?.components(separatedBy: "'").first ?? ""
+        let answers = [
+            "lifecycle-get": #"{"stages":[{"key":"ci","req":"ci"}],"options":{"solo":""},"rules":"Old","source":"yours","builtins":{"ci":"CI"}}"#,
+            "lifecycle-set": #"{"stages":[{"key":"ci","req":"ci"}],"options":{"solo":""},"rules":"Sent","source":"yours","builtins":{"ci":"CI"}}"#,
+            "prompt-get": #"{"kind":"review","text":"Old","default":"Def","own":true,"vars":["mr"]}"#,
+            "prompt-set": #"{"kind":"review","text":"Sent","default":"Def","own":true,"vars":["mr"]}"#,
+            "autorun-get": #"{"on":{},"kinds":[{"kind":"ci","when":"fail","gates":["a"]}]}"#,
+            "instructions-get": #"{"text":"Old"}"#, "instructions-set": #"{"text":"Sent"}"#,
+        ]
+        let answer = RPCResult(stdout: refuse ? #"{"error":"host is down"}"# : answers[op] ?? "{}", exitCode: 0)
+        if op.hasSuffix("-set") && op != "prompt-agent-set" { held.append { done(answer) } } else { done(answer) }
+    })
+    slow.targetHost = "devbox.example"
+    slow.loadInstructions(); slow.pick("widgets")
+    func saveAll(typing: String?) {
+        slow.instructions = "Sent"; slow.rules = "Sent"; slow.review = "Sent"
+        slow.saveInstructions(); slow.save(); slow.saveReview()
+        if let typing { slow.instructions = typing; slow.rules = typing; slow.review = typing }
+        let answers = held; held = []; answers.forEach { $0() }
+    }
+    saveAll(typing: "Sent, and more")
+    check("settings: what you type while a save runs stays, and still counts as unsaved",
+          slow.instructions == "Sent, and more" && slow.rules == "Sent, and more" && slow.review == "Sent, and more"
+              && slow.instructionsEdited && slow.repoEdits == ["lifecycle and rules", "prompt"])
+    saveAll(typing: nil)
+    check("settings: a save with nothing typed since leaves nothing unsaved", !slow.instructionsEdited && slow.repoEdits.isEmpty && slow.rules == "Sent")
+    refuse = true; slow.setAuto("ci", 0)
+    let flipped = slow.autoOn["ci"] == 0
+    held.forEach { $0() }
+    check("settings: an auto-run switch that couldn't be saved goes back to off and says why", flipped && slow.autoOn.isEmpty && slow.status == "host is down")
+    asked = []; yes = false
+    safe.openNote((name: "n2", text: "new")); safe.noteText = "typed"
+    safe.newNote(); safe.openNote((name: "n1", text: "hello")); safe.openNote((name: "n2", text: "new")); safe.loadNotes()
+    let noteStayed = safe.note == "n2" && safe.noteText == "typed" && asked == ["note n2", "note n2"]
+    safe.saveNote(); safe.openNote((name: "n1", text: "hello"))
+    check("settings: so does another note; saved, it doesn't", noteStayed && safe.note == "n1" && asked.count == 2)
+    safe.targetHost = host; safe.instructions = "Typed too"; safe.closed()
+    let back = RulesStore.reopened(); back.loadInstructions()
+    let keptIt = back === safe && back.instructions == "Typed too"
+    back.saveInstructions(); back.closed()
+    check("settings: closed with edits, it opens with them again; saved, it starts over", keptIt && !back.instructionsEdited && RulesStore.reopened() !== safe)
+    safe.targetHost = itsHost; safe.askDrop = { _ in true }; safe.pick("gadgets")  // as it was
+    down = true; safe.pick("gizmos"); wrote = []; safe.save(); safe.saveReview()
+    let whyShown = safe.repoError == "host is down" && safe.repoUnloaded && wrote.isEmpty
+    down = false; safe.retryRepo()
+    check("settings: a repo that didn't load says why, and Retry loads it", whyShown && !safe.repoUnloaded && safe.repoError == "" && safe.rules == "Widgets only")
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
     mainC.dockIcon = "Default"
     // Legacy gemini-4-neon migration on session 0 (uses isolated unittest UserDefaults)
@@ -1214,6 +1752,416 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ["ts": 12, "scanned": 12, "scan_error": ["ts": 20, "msg": "GitHub rate limited", "fix": ""], "pucks": [], "trees": []],
         primaryHost: "devbox", secondaryHost: "local"
     )
+    let noBoard: [String: Any] = ["msg": "devbox couldn’t load its workspaces", "why": "needs Python 3.12", "ts": 9]
+    let why = { (s: [String: Any]?) in (s?["scan_error"] as? [String: Any])?["why"] as? String }
+    check("mergeSnapshots says why the selected host sent no board, until it sends one",
+          why(mergeSnapshots(nil, ["ts": 5, "pucks": []], primaryHost: "devbox", secondaryHost: "local", primaryError: noBoard)) == "needs Python 3.12"
+          && why(mergeSnapshots(["ts": 6], ["ts": 5], primaryHost: "devbox", secondaryHost: "local", primaryError: noBoard)) == nil)
+    // Exercise DashboardStreamCoordinator error propagation in both arrival orders, live push to ready webviews, ready-replay, and recovery
+    do {
+        var recordedJS = [ObjectIdentifier: [String]]()
+        let savedCallJS = callJSObserver
+        callJSObserver = { web, fn, json in recordedJS[ObjectIdentifier(web), default: []].append(fn + " " + json) }
+        defer { callJSObserver = savedCallJS }
+
+        // Order A: remote error frame before local snapshot, then local snapshot, then server recovers
+        let appA = App()
+        appA.dashStream.primaryHost = "devbox"
+        appA.dashFrame(#"{"error":"Greenlight needs Python 3.12"}"#, server: true)
+        let errStoredA = appA.dashStream.serverError?["why"] as? String == "Greenlight needs Python 3.12"
+        appA.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: false)
+        let mergedErrA = why(appA.dashSnapObj) == "Greenlight needs Python 3.12"
+        appA.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":11,"pucks":[]}"#, server: true)
+        let clearedA = appA.dashStream.serverError == nil && why(appA.dashSnapObj) == nil
+
+        // Order B: local snapshot first, then ssh exit 255 republishes scan_error, then server recovers
+        let appB = App()
+        appB.dashStream.primaryHost = "devbox"
+        appB.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: false)
+        let cleanBeforeB = why(appB.dashSnapObj) == nil
+        let savedSshB = sshOverride
+        sshOverride = { _, _, _, _, onExit in onExit(255); return Process() }
+        appB.dashStream.streamDash()
+        appB.dashStream.stopAll()
+        sshOverride = savedSshB
+        let sshErrB = why(appB.dashSnapObj)?.contains("Can’t reach devbox over ssh") == true
+        appB.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":12,"pucks":[]}"#, server: true)
+        let clearedB = appB.dashStream.serverError == nil && why(appB.dashSnapObj) == nil
+
+        // Order C: ssh exit 255 with no local snapshot pushes directly to an already-ready webview AND replays to a late-ready webview
+        let appC = App()
+        appC.dashStream.primaryHost = "devbox"
+        let liveWeb = WKWebView(frame: .zero)
+        appC.primaryCenter.configureFactories(makeWindow: { NSWindow() }, makeWeb: { liveWeb })
+        appC.readyDash = [ObjectIdentifier(liveWeb)]
+        sshOverride = { _, _, _, _, onExit in onExit(255); return Process() }
+        appC.dashStream.streamDash()
+        appC.dashStream.stopAll()
+        sshOverride = savedSshB
+        let livePushC = (recordedJS[ObjectIdentifier(liveWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("Can’t reach devbox over ssh") }
+        let lateWeb = WKWebView(frame: .zero)
+        appC.dashStream.replayInitialBoard(to: lateWeb)
+        let lateReplayC = (recordedJS[ObjectIdentifier(lateWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("Can’t reach devbox over ssh") }
+
+        // Local fast error before webview ready: replayed via waitingDash -> syncDashPaths(), then replaced by full board once it arrives
+        let appLocal = App()
+        appLocal.dashStream.primaryHost = "local"
+        let localLateWeb = WKWebView(frame: .zero)
+        appLocal.primaryCenter.configureFactories(makeWindow: { NSWindow() }, makeWeb: { localLateWeb })
+        appLocal.waitingDash = [ObjectIdentifier(localLateWeb)]
+        appLocal.dashFrame(#"{"error":"Greenlight needs Python 3.12"}"#, server: true)
+        appLocal.syncDashPaths()
+        let localReplayErr = appLocal.readyDash.contains(ObjectIdentifier(localLateWeb))
+            && (recordedJS[ObjectIdentifier(localLateWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("Greenlight needs Python 3.12") }
+        appLocal.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":15,"pucks":[]}"#, server: true)
+        let localBoardWeb = WKWebView(frame: .zero)
+        appLocal.dashStream.replayInitialBoard(to: localBoardWeb)
+        let localReplayBoard = (recordedJS[ObjectIdentifier(localBoardWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("\"pucks\"") && !$0.contains("Greenlight needs Python 3.12") }
+
+        // a lost frame restarts both server and local streams immediately, and the dying process's exit leaves the replacement alone
+        final class TestBox<T>: @unchecked Sendable { var v: T; init(_ v: T) { self.v = v } }
+        let appR = App(); appR.dashStream.primaryHost = "devbox"; appR.dashStream.macSideOverride = true
+        var serverStarts = 0, localStarts = 0
+        let oldServerExited = TestBox(false), oldLocalExited = TestBox(false)
+        sshOverride = { remote, h, _, _, onExit in
+            guard remote.contains("dash.py stream") else { return Process() }
+            let isServer = !isLocalHost(h)
+            if isServer { serverStarts += 1 } else { localStarts += 1 }
+            let idx = isServer ? serverStarts : localStarts
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sleep"); p.arguments = ["30"]
+            p.standardInput = Pipe()
+            p.terminationHandler = { _ in DispatchQueue.main.async {
+                onExit(15)
+                if idx == 1 { if isServer { oldServerExited.v = true } else { oldLocalExited.v = true } }
+            } }
+            try? p.run(); return p
+        }
+        appR.dashStream.streamDash()
+        let firstServerProc = appR.dashStream.dashProc
+        appR.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: true)
+        appR.dashFrame(#"{"kind":"delta","seq":5,"rev":5,"base_seq":4,"ts":11}"#, server: true)
+        let secondServerProc = appR.dashStream.dashProc
+        let oldServerDone = spin(until: { oldServerExited.v })
+        let serverReplacedClean = oldServerDone && serverStarts == 2 && secondServerProc !== firstServerProc && secondServerProc?.isRunning == true
+            && ((try? (secondServerProc?.standardInput as? Pipe)?.fileHandleForWriting.write(contentsOf: Data("\n".utf8))) != nil)
+
+        appR.dashStream.streamLocalDash()
+        let firstLocalProc = appR.dashStream.localDashProc
+        appR.dashFrame(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[]}"#, server: false)
+        appR.dashFrame(#"{"kind":"delta","seq":5,"rev":5,"base_seq":4,"ts":11}"#, server: false)
+        let secondLocalProc = appR.dashStream.localDashProc
+        let oldLocalDone = spin(until: { oldLocalExited.v })
+        let localReplacedClean = oldLocalDone && localStarts == 2 && secondLocalProc !== firstLocalProc && appR.dashStream.localDashProc === secondLocalProc
+            && secondLocalProc?.isRunning == true
+            && ((try? (secondLocalProc?.standardInput as? Pipe)?.fileHandleForWriting.write(contentsOf: Data("\n".utf8))) != nil)
+        appR.dashStream.stopAll(); sshOverride = savedSshB
+        check("stream: a missed frame restarts server and local streams without the old exit breaking the new one (server=\(serverStarts), local=\(localStarts))",
+              serverReplacedClean && localReplacedClean)
+
+        let mixedFrame = DashboardStreamCoordinator.frameObject(
+            #"{"goal":"ship \ud83d now","low":"bad \ude80 end","n":"\ud83d\ude80","hh":"\ud83d\ud83d\ude80","lh":"\ude80\ud83d\ude80","lit":"\\ud83d","odd":"\\\ud83d"}"#
+        )
+        check("stream: a frame has only its lone surrogates repaired, keeping valid pairs and literal backslashes",
+              mixedFrame?["goal"] as? String == "ship \u{fffd} now"
+              && mixedFrame?["low"] as? String == "bad \u{fffd} end"
+              && mixedFrame?["n"] as? String == "🚀"
+              && mixedFrame?["hh"] as? String == "\u{fffd}🚀"
+              && mixedFrame?["lh"] as? String == "\u{fffd}🚀"
+              && mixedFrame?["lit"] as? String == #"\ud83d"#
+              && mixedFrame?["odd"] as? String == "\\\u{fffd}"
+              && DashboardStreamCoordinator.frameObject(#"{"n":"\ud83d\ude80"}"#)?["n"] as? String == "🚀")
+
+        // the same through the stream's own line callback; a log line that only holds JSON is no frame
+        let appF = App(); appF.dashStream.primaryHost = "devbox"
+        var frameLine: ((String) -> Void)?
+        sshOverride = { remote, _, _, onLine, _ in if remote.contains("dash.py stream") { frameLine = onLine }; return Process() }
+        appF.dashStream.streamDash()
+        frameLine?(#"{"kind":"full","seq":1,"rev":1,"ts":10,"pucks":[],"scan_error":{"msg":"half \ud83d here"}}"#)
+        frameLine?(#"warning: {"status":"retrying"}"#)
+        let streamedMsg = { (appF.dashStream.serverStreamState.lastSnap?["scan_error"] as? [String: Any])?["msg"] as? String }
+        let halfEmojiIn = spin(until: { streamedMsg() == "half \u{fffd} here" })
+        frameLine?(#"{"kind":"heartbeat","seq":2,"ts":11}"#)
+        let beatIn = spin(until: { appF.dashStream.serverStreamState.lastSeq == 2 })
+        check("stream: a frame with half an emoji reaches the board, and a log line holding JSON doesn't replace it",
+              halfEmojiIn && beatIn && streamedMsg() == "half \u{fffd} here")
+        // a gap once the process has ended leaves its pending restart alone: the stream is still the current one
+        frameLine?(#"{"kind":"delta","seq":7,"rev":7,"base_seq":6,"ts":12}"#)
+        let gapSeen = spin(until: { appF.dashStream.serverStreamState.lastSnap == nil })
+        frameLine?(#"{"kind":"full","seq":8,"rev":8,"ts":13,"pucks":[]}"#)
+        check("stream: a missed frame with no process running doesn't call off its restart",
+              gapSeen && spin(until: { appF.dashStream.serverStreamState.lastSeq == 8 }))
+        appF.dashStream.stopAll(); sshOverride = savedSshB
+
+        // tailOutbox real-shell check: rebuilt shorter/empty outbox resets to 0 and replays, unchanged and first-run skip seen lines
+        do {
+            final class TailBuf: @unchecked Sendable { let lock = NSLock(); var data = Data() }
+            let outboxDir = FileManager.default.temporaryDirectory.appendingPathComponent("gl-outbox-test-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true)
+            let boxURL = outboxDir.appendingPathComponent("outbox.jsonl")
+            let testH = "rebuilt-box"
+            defer {
+                try? FileManager.default.removeItem(at: outboxDir)
+                ud.removeObject(forKey: "seen-\(hostNorm(testH))"); ud.removeObject(forKey: Core.lastLineKey(testH))
+                sshOverride = savedSshB
+            }
+            let outboxC = Core(session: -9015)
+            defer {
+                try? FileManager.default.removeItem(at: outboxC.transcriptFile)
+                try? FileManager.default.removeItem(at: outboxC.questionsURL)
+            }
+            let startLine = TestBox("")
+            func startRealTail(home: String? = nil) -> (Process, Pipe) {
+                startLine.v = ""
+                var started: (Process, Pipe)?
+                sshOverride = { remote, _, stdin, onLine, _ in
+                    let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", remote]
+                    let inp = Pipe(); p.standardInput = inp
+                    let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+                    let tb = TailBuf()
+                    pipe.fileHandleForReading.readabilityHandler = { fh in
+                        let chunk = fh.availableData
+                        guard !chunk.isEmpty else { fh.readabilityHandler = nil; return }
+                        var lines = [String]()
+                        tb.lock.lock()
+                        tb.data.append(chunk)
+                        while let nl = tb.data.firstIndex(of: 10) {
+                            let lineData = tb.data.prefix(upTo: nl)
+                            tb.data.removeSubrange(...nl)
+                            if let s = String(data: lineData, encoding: .utf8) { lines.append(s) }
+                        }
+                        tb.lock.unlock()
+                        if !lines.isEmpty { DispatchQueue.main.async {
+                            for l in lines {
+                                if l.hasPrefix("#start ") { startLine.v = l }
+                                onLine(l)
+                            }
+                        } }
+                    }
+                    try? p.run()
+                    try? inp.fileHandleForWriting.write(contentsOf: Data(stdin.utf8)); try? inp.fileHandleForWriting.close()
+                    started = (p, pipe)
+                    return p
+                }
+                outboxC.tailOutbox(on: testH, home: home ?? outboxDir.path)
+                return started!
+            }
+            let stopTail: (Process, Pipe) -> Void = { p, pipe in
+                pipe.fileHandleForReading.readabilityHandler = nil
+                if p.isRunning { p.terminate(); p.waitUntilExit() }
+            }
+            let appendLine: (String) throws -> Void = { line in
+                let fh = try FileHandle(forWritingTo: boxURL)
+                defer { try? fh.close() }
+                try fh.seekToEnd()
+                try fh.write(contentsOf: Data((line + "\n").utf8))
+            }
+
+            // 1. Rebuilt host (seen=50, file has 2 lines): replays both from start and receives newly appended 3rd
+            try (#"{"text":"First?","key":"rb1"}"# + "\n" + #"{"text":"Second?","key":"rb2"}"# + "\n").write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.questions = []; outboxC.setSeen(50, testH); ud.set(#"{"text":"On the old host","key":"old"}"#, forKey: Core.lastLineKey(testH))
+            let (p1, pipe1) = startRealTail()
+            let replayedBoth = spin(until: { startLine.v == "#start 0 2" && outboxC.seen(testH) == 2 && outboxC.waiting.map(\.key) == ["rb1", "rb2"] })
+            let gotThird: Bool = try { defer { stopTail(p1, pipe1) }
+                try appendLine(#"{"text":"Third?","key":"rb3"}"#)
+                return spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.contains { $0.key == "rb3" } })
+            }()
+
+            // 2. Rebuilt empty host (seen=50, file has 0 lines): resets seen to 0 and receives next append
+            try "".write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.questions = []; outboxC.setSeen(50, testH)
+            let (p2, pipe2) = startRealTail()
+            let resetEmpty = spin(until: { startLine.v == "#start 0 0" && outboxC.seen(testH) == 0 })
+            let gotAfterEmpty: Bool = try { defer { stopTail(p2, pipe2) }
+                try appendLine(#"{"text":"After empty?","key":"rb4"}"#)
+                return spin(until: { outboxC.seen(testH) == 1 && outboxC.waiting.map(\.key) == ["rb4"] })
+            }()
+
+            // 3. Unchanged outbox (seen=2, file has 2 lines): skips existing 2 and delivers only newly appended 3rd
+            try (#"{"text":"Old1?","key":"old1"}"# + "\n" + #"{"text":"Old2?","key":"old2"}"# + "\n").write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.questions = []; outboxC.setSeen(2, testH)
+            let (p3, pipe3) = startRealTail()
+            let startedSame = spin(until: { startLine.v == "#start 2 2" })
+            let gotOnlyNew: Bool = try { defer { stopTail(p3, pipe3) }
+                try appendLine(#"{"text":"New3?","key":"new3"}"#)
+                return spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["new3"] })
+            }()
+
+            // 4. First run (seen=-1, file has 2 lines): starts at end, skips existing 2, delivers newly appended 3rd
+            try (#"{"text":"Init1?","key":"init1"}"# + "\n" + #"{"text":"Init2?","key":"init2"}"# + "\n").write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.questions = []; ud.removeObject(forKey: "seen-\(hostNorm(testH))")
+            let (p4, pipe4) = startRealTail()
+            let startedFresh = spin(until: { startLine.v == "#start 2 2" && outboxC.seen(testH) == 2 })
+            let gotOnlyFresh: Bool = try { defer { stopTail(p4, pipe4) }
+                try appendLine(#"{"text":"Fresh3?","key":"fresh3"}"#)
+                return spin(until: { outboxC.seen(testH) == 3 && outboxC.waiting.map(\.key) == ["fresh3"] })
+            }()
+
+            // 5. None of these is a rebuilt host, so a reconnect keeps the place and never reopens what was answered
+            let answered: ([String]) -> Void = { keys in
+                outboxC.questions = keys.map { k in
+                    var q = Question(text: "\(k)?", options: [], ping: true, key: k)
+                    q.host = testH; q.answer = "Yes"
+                    return q
+                }
+            }
+            let line = { (k: String) in #"{"text":"\#(k)?","key":"\#(k)"}"# }
+            // a. a last line without its newline (a killed append): it was counted when the connection dropped
+            try "\(line("a1"))\n\(line("a2"))\n{\"text\":\"cut".write(to: boxURL, atomically: true, encoding: .utf8)
+            answered(["a1", "a2"]); outboxC.setSeen(3, testH)
+            let (p5a, pipe5a) = startRealTail()
+            let partialKept = spin(until: { startLine.v == "#start 3 2" })
+            let partialNext: Bool = try { defer { stopTail(p5a, pipe5a) }
+                try appendLine("\n" + line("a4"))  // what outbox() writes after a killed append: the newline first
+                return spin(until: { outboxC.waiting.map(\.key) == ["a4"] }) && outboxC.seen(testH) == 4
+            }()
+            // b. the outbox was replaced under a running tail -F, which took the new file's two lines (50 + 2)
+            try "\(line("b1"))\n".write(to: boxURL, atomically: true, encoding: .utf8)
+            outboxC.setSeen(50, testH)
+            outboxC.ping(line("b1"), from: testH); outboxC.ping(line("b2 *[x]"), from: testH)
+            try appendLine(line("b2 *[x]")); try appendLine(line("b3"))  // b3 came while the connection was down
+            answered(["b1", "b2 *[x]"])
+            let (p5b, pipe5b) = startRealTail()
+            let replacedKept = spin(until: { startLine.v == "#start 2 3" && outboxC.waiting.map(\.key) == ["b3"] }) && outboxC.seen(testH) == 3
+            stopTail(p5b, pipe5b)
+            // c. an outbox that's there and can't be read right now
+            try "\(line("c1"))\n\(line("c2"))\n".write(to: boxURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: boxURL.path)
+            answered(["c1", "c2"]); outboxC.setSeen(2, testH)
+            let (p5c, pipe5c) = startRealTail()
+            let gaveUp = spin(until: { !p5c.isRunning }) && startLine.v.isEmpty  // a running tail would print all of it once it could
+            stopTail(p5c, pipe5c)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: boxURL.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: outboxDir.path)  // its folder, likewise
+            let (p5c1, pipe5c1) = startRealTail()
+            var gaveUpFolder = spin(until: { !p5c1.isRunning }) && startLine.v.isEmpty
+            stopTail(p5c1, pipe5c1)
+            let (p5c0, pipe5c0) = startRealTail(home: outboxDir.path + "/shut/greenlight")  // and one further up
+            gaveUpFolder = spin(until: { !p5c0.isRunning }) && startLine.v.isEmpty && gaveUpFolder
+            stopTail(p5c0, pipe5c0)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: outboxDir.path)
+            let (p5c2, pipe5c2) = startRealTail()
+            let backAt2 = spin(until: { startLine.v == "#start 2 2" })
+            let unreadableKept: Bool = try { defer { stopTail(p5c2, pipe5c2) }
+                try appendLine(line("c3"))
+                return spin(until: { outboxC.waiting.map(\.key) == ["c3"] }) && outboxC.seen(testH) == 3 && gaveUp && gaveUpFolder && backAt2
+            }()
+            // d. a blank line among the others is one of the file's lines, the first one in too
+            try "\(line("d1"))\n\n\(line("d3"))\n".write(to: boxURL, atomically: true, encoding: .utf8)
+            answered(["d1"]); outboxC.setSeen(1, testH)
+            let (p5d, pipe5d) = startRealTail()
+            let blankCounted = spin(until: { outboxC.waiting.map(\.key) == ["d3"] }) && outboxC.seen(testH) == 3
+            stopTail(p5d, pipe5d)
+
+            // 6. Premature disconnect after startup lines before #start must not drift seen (neither from 6 nor from fresh -1)
+            let preDropBanner: (Int?) -> Int = { initial in
+                if let initial { outboxC.setSeen(initial, testH) } else { ud.removeObject(forKey: "seen-\(hostNorm(testH))") }
+                sshOverride = { _, _, _, onLine, _ in
+                    onLine("Welcome to devbox")
+                    onLine("\u{1b}]0;devbox\u{07}")
+                    return Process()
+                }
+                outboxC.tailOutbox(on: testH, home: outboxDir.path)
+                return outboxC.seen(testH)
+            }
+            let preDropKeptSeen = preDropBanner(6) == 6 && preDropBanner(nil) == -1
+
+            // 7. Missing Greenlight home directory at launch with seen unset: still emits #start 0 0 and delivers pings once created
+            let missingDir = outboxDir.appendingPathComponent("fresh-host-home")
+            outboxC.questions = []; ud.removeObject(forKey: "seen-\(hostNorm(testH))")
+            let (p8, pipe8) = startRealTail(home: missingDir.path)
+            let missingStartOk = spin(until: { startLine.v == "#start 0 0" && outboxC.seen(testH) == 0 && outboxC.outboxEnd[hostNorm(testH)] == 0 })
+            let missingGotPing: Bool = try { defer { stopTail(p8, pipe8) }
+                try FileManager.default.createDirectory(at: missingDir, withIntermediateDirectories: true)
+                try (#"{"text":"First on fresh host?","key":"fresh-dir-1"}"# + "\n")
+                    .write(to: missingDir.appendingPathComponent("outbox.jsonl"), atomically: true, encoding: .utf8)
+                return spin(until: { outboxC.seen(testH) == 1 && outboxC.waiting.map(\.key) == ["fresh-dir-1"] })
+            }()
+
+            check("core: tailOutbox resets to 0 on a shorter or empty replacement outbox and skips seen lines when unchanged or fresh",
+                  replayedBoth && gotThird && resetEmpty && gotAfterEmpty && startedSame && gotOnlyNew && startedFresh && gotOnlyFresh)
+            check("core: a reconnect keeps its place past a last line without its newline", partialKept && partialNext)
+            check("core: a reconnect after the outbox was replaced under a running tail takes only what's new", replacedKept)
+            check("core: an outbox that can't be read is tried again, from the same place", unreadableKept)
+            check("core: a blank line in an outbox counts as one of its lines", blankCounted)
+            check("core: a host's last outbox line is never kept where another host's count is",
+                  !Core.lastLineKey(testH).hasPrefix("seen-"))
+            check("core: tailOutbox ignores startup output before #start on premature disconnect", preDropKeptSeen)
+            check("core: tailOutbox with a missing home directory and unset seen emits #start 0 0 and delivers pings once created",
+                  missingStartOk && missingGotPing)
+        } catch {
+            check("core: tailOutbox real-shell setup (\(error))", false)
+        }
+
+        // primaryHost didSet syncs initialLocalTreesDone only when the host changes
+        let hostApp = App()
+        hostApp.dashStream.primaryHost = "devbox"
+        let remoteFalse = !hostApp.dashStream.initialLocalTreesDone
+        hostApp.dashStream.initialLocalTreesDone = true
+        hostApp.dashStream.primaryHost = "devbox"
+        let sameRemoteKept = hostApp.dashStream.initialLocalTreesDone
+        hostApp.dashStream.primaryHost = "local"
+        let localTrue = hostApp.dashStream.initialLocalTreesDone
+
+        check("DashboardStreamCoordinator propagates stream errors and ssh 255 to live/late webviews across arrival orders and clears on recovery",
+              errStoredA && mergedErrA && clearedA && cleanBeforeB && sshErrB && clearedB && livePushC && lateReplayC
+              && localReplayErr && localReplayBoard && remoteFalse && sameRemoteKept && localTrue)
+
+        // Exercise SettingsView.resolveAddRepo across new, unassigned existing, parent-folder existing (incl. same basename), direct existing (non-standard home, symlink, bare ~, and fallback), invalid, mixed, folder error, and empty cases
+        let assigned = Set(["a", "b", "foo", "rootdir"])
+        let hasProj: (String) -> Bool = { assigned.contains($0) }
+        let pNew = SettingsView.resolveAddRepo(response: ["repos": ["/code/c"], "resolved_paths": ["/code/c"]], typedPath: "/code/c", hasProject: hasProj)
+        let pBare = SettingsView.resolveAddRepo(response: ["repos": ["/code/widgets/.bare"], "resolved_paths": ["/code/widgets/.bare"]], typedPath: "/code/widgets", hasProject: hasProj)
+        check("a bare clone with its worktrees beside it is added under its folder's name, not .bare", pBare == .apply(assign: ["widgets"], pick: "widgets", note: nil))
+        let pUnassigned = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/code/d"], "resolved_paths": ["/code"]], typedPath: "/code", hasProject: hasProj)
+        let pParent = SettingsView.resolveAddRepo(response: ["repos": ["/code/c"], "existing": ["/code/a", "/code/b"], "resolved_paths": ["/code"]], typedPath: "/code", hasProject: hasProj)
+        let pSameLeafParent = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/code/foo/foo"], "resolved_paths": ["/code/foo"]], typedPath: "/code/foo", hasProject: hasProj)
+        let pNonStdHomeDirect = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/srv/custom/rootdir/foo"], "resolved_paths": ["/srv/custom/rootdir/foo"]], typedPath: "~/foo", hasProject: hasProj)
+        let pSymlinkDirect = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/Volumes/ssd/foo"], "resolved_paths": ["/Volumes/ssd/foo"]], typedPath: "~/link", hasProject: hasProj)
+        let pBareTildeDirect = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/srv/custom/rootdir"], "resolved_paths": ["/srv/custom/rootdir"]], typedPath: "~", hasProject: hasProj)
+        let pDirectFallback = SettingsView.resolveAddRepo(response: ["repos": [], "existing": ["/code/a"]], typedPath: "/code/a/", hasProject: hasProj)
+        let pInvalidOnly = SettingsView.resolveAddRepo(response: ["repos": [], "invalid_repos": ["/code/my repo"]], typedPath: "/code/my repo", hasProject: hasProj)
+        let pMixed = SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo"]], typedPath: "/code", hasProject: hasProj)
+        let pHints = SettingsView.resolveAddRepo(response: ["repos": ["/code/c"], "invalid_repos": ["/code/my repo"], "hints": ["c: rename it"]], typedPath: "/code", hasProject: hasProj)
+        let pFolderErr = SettingsView.resolveAddRepo(response: ["repos": [], "sources": ["folder": ["error": "not a folder: /nope"]]], typedPath: "/nope", hasProject: hasProj)
+        let pEmpty = SettingsView.resolveAddRepo(response: ["repos": []], typedPath: "/empty", hasProject: hasProj)
+        check("SettingsView.resolveAddRepo uses host resolved_paths for direct match (incl. symlinks/non-standard homes), preserves parent-folder projects, and reports invalid/folder errors",
+              pNew == .apply(assign: ["c"], pick: "c", note: nil)
+              && pUnassigned == .apply(assign: ["d"], pick: "d", note: nil)
+              && pParent == .apply(assign: ["c"], pick: "c", note: nil)
+              && pSameLeafParent == .apply(assign: [], pick: "foo", note: nil)
+              && pNonStdHomeDirect == .apply(assign: ["foo"], pick: "foo", note: nil)
+              && pSymlinkDirect == .apply(assign: ["foo"], pick: "foo", note: nil)
+              && pBareTildeDirect == .apply(assign: ["rootdir"], pick: "rootdir", note: nil)
+              && pDirectFallback == .apply(assign: ["a"], pick: "a", note: nil)
+              && pInvalidOnly == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && pMixed == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo: folder names must be letters, digits and ._- only.")
+              && pHints == .apply(assign: ["c"], pick: "c", note: "Skipped my repo: folder names must be letters, digits and ._- only.\nc: rename it")
+              && pFolderErr == .failed("not a folder: /nope")
+              && pEmpty == .failed("There’s no git repository at /empty."))
+
+        // Exercise SettingsView.assigningProject: valid move, unassign (""), and missing/deleted target project (nil, preserves assignments)
+        let projFixture: [[String: Any]] = [
+            ["id": "p1", "name": "One", "repos": ["a"]],
+            ["id": "p2", "name": "Two", "repos": ["b"]],
+        ]
+        let moved = SettingsView.assigningProject("a", to: "p2", in: projFixture)
+        let unassigned = SettingsView.assigningProject("a", to: "", in: projFixture)
+        let missingTarget = SettingsView.assigningProject("a", to: "deleted", in: projFixture)
+        check("SettingsView.assigningProject moves, unassigns on empty id, and refuses a deleted project id without stripping assignments",
+              (moved?[0]["repos"] as? [String]) == [] && (moved?[1]["repos"] as? [String]) == ["b", "a"]
+              && (unassigned?[0]["repos"] as? [String]) == [] && (unassigned?[1]["repos"] as? [String]) == ["b"]
+              && missingTarget == nil)
+
+        // Exercise RulesStore.importRun reporting invalid_repos in importDone
+        let impMock = MockExecutor { _, _, _ in
+            RPCResult(stdout: #"{"repos":["/code/good"],"goals":{},"invalid_repos":["/code/my repo"],"sources":{"folder":{"repos":2,"goals":0}}}"#, stderrTail: "", exitCode: 0)
+        }
+        let impStore = RulesStore(executor: impMock)
+        impStore.importPaths = "/code"
+        impStore.importRun(apply: true)
+        check("RulesStore.importRun surfaces invalid_repos in importDone",
+              impStore.importDone.contains("Imported 1 repo") && impStore.importDone.contains("Skipped a repo with unsupported folder names: my repo"))
+    }
     check("mergeSnapshots preserves scan_error across dual-host merges, picks the newer error, and omits scan_started",
           (mergedSnapPrimaryErr?["scan_error"] as? [String: Any])?["msg"] as? String == "GitLab login expired"
           && mergedSnapPrimaryErr?["scan_started"] == nil
@@ -1259,6 +2207,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let uBoth = mergeSnapshots(["usage": srvUsage], ["usage": macUsage], primaryHost: "devbox", secondaryHost: "local")?["usage"] as? [[String: Any]]
     let uMac = mergeTreesPayload(["usage": [[String: Any]]()], ["usage": macUsage], primaryHost: "devbox", secondaryHost: "local")?["usage"] as? [[String: Any]]
     let uNone = mergeTreesPayload(["trees": [[String: Any]]()], nil, primaryHost: "devbox", secondaryHost: "local")?["usage"]
+    let agentTrees = mergeTreesPayload(
+        ["trees": [["path": "/srv/a"], ["path": "/srv/b", "launch_agent": "gemini"]], "agents": ["codex", "claude"]],
+        ["trees": [["path": "/mac/a"]], "agents": ["claude"]], primaryHost: "devbox", secondaryHost: "local")
+    let agentRows = (agentTrees?["trees"] as? [[String: Any]] ?? []).map { $0["launch_agent"] as? String ?? "" }
+    let agentsMacOnly = mergeTreesPayload(nil, ["agents": ["agy"]], primaryHost: "devbox", secondaryHost: "local")?["agents"] as? [String]
+    check("merged trees keep the server's default agent, and each row its own host's",
+          agentTrees?["agents"] as? [String] == ["codex", "claude"] && agentRows == ["codex", "gemini", "claude"] && agentsMacOnly == ["agy"])
     let listOf: ([String: Any]?, [String: Any]?) -> Bool? = { mergeTreesPayload($0, $1, primaryHost: "devbox", secondaryHost: "local")?["listOk"] as? Bool }
     check("trees merge: listOk is false when either host's listing was incomplete (tmux or an ADE), true when both were complete or said nothing",
           listOf(["listOk": true], ["listOk": true]) == true && listOf(["listOk": false], ["listOk": true]) == false
@@ -1391,7 +2346,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           attach.contains("unset TMUX; printf") && attach.contains("new-session -A -s 'mc-agent'")
           && attach.contains("set -g status off") && !attach.contains("attach -r"))
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
-          attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ") + shellQuote("exec $SHELL -l"))
+          attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ") + shellQuote("exec $SHELL -l"))
           && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#))
     let beside = delegate.paneCmd(session: "mc-new", cwd: "/w/agent", on: "local", from: "mc-src")
     let ask = beside.range(of: "d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null && printf x)")
@@ -1418,7 +2373,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     // pane's interactive zsh reads an empty ZDOTDIR (a $SHELL that isn't zsh still reads its own rc), not the runner's dotfiles: on the CI Mac oh-my-zsh's due update
     // (prompt mode) took its lock and waited on "update? [Y/n]" in the pane's silent tty, so the run never ran (2026-12-10).
     do {
-        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())-it's", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"  // the pane's own cd must escape the quote
+        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())-it's-#H", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"  // the pane's own cd must escape the quote, and tmux's -c the #
         let sock = "tmux -L \(shellQuote("gl-unit-run-\(getpid())")) -f /dev/null"
         let login = { (cmd: String) -> Int32 in
             let p = Process(); p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
@@ -1460,22 +2415,25 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let again = launch { $0.contains(tmuxMark) }  // tmux, not this shell, has it: a broken live branch would exec the brief here
             check("pane: a run onto its live session (a reconnect that raced the mark) is marked, not run again, and saves no file",
                   again.contains(mark) && again.contains(tmuxMark) && !FileManager.default.fileExists(atPath: out) && leftovers() == 0)
+            _ = login("\(sock) display-message -p -t '=gl-unit-run:' '#{pane_start_path}' > \(shellQuote(dir + "/start"))")
+            let start = (try? String(contentsOfFile: dir + "/start", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            check("pane: tmux takes a # in the folder's name as it is, never as a format to expand (got \((start as NSString).lastPathComponent))", start.hasSuffix("-it's-#H"))
             // the server this pane started has tmux_server.NOFILE open files, not the app's 256 (it never lowers a higher one)
             _ = login("\(sock) run-shell 'ulimit -n' > \(shellQuote(dir + "/lim"))")
             let lim = (try? String(contentsOfFile: dir + "/lim", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             check("pane: the tmux server a pane starts gets at least 8192 open files (got \(lim))", lim == "unlimited" || (Int(lim) ?? 0) >= 8192)
             // ⌘T / ⌘D beside a pane that cd'd away: the new shell starts in that pane's live folder; an unknown session, the workspace's
             let deep = dir + "/deep"; try? FileManager.default.createDirectory(atPath: deep, withIntermediateDirectories: true)
-            _ = login("\(sock) new-session -d -s mc-unit-src -c \(shellQuote(deep))")
+            _ = login("\(sock) new-session -d -s mc-unit-src -c \(shellQuote(App.tmuxFormatEscape(deep)))")
             let at = { (from: String) -> String in
                 _ = login("cd \(shellQuote(dir)); " + App.inheritCd(from: from).replacingOccurrences(of: App.tmux, with: sock) + "pwd > \(shellQuote(dir + "/at"))")
                 return (try? String(contentsOfFile: dir + "/at", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
             let inherited = at("mc-unit-src"), fallback = at("mc-unit-gone")
             check("pane: beside a pane in another folder the new shell starts there (\(inherited)); beside a session this host lacks, in the workspace's (\(fallback))",
-                  inherited.hasSuffix("/gl-unit-run-\(getpid())-it's/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())-it's"))
+                  inherited.hasSuffix("/gl-unit-run-\(getpid())-it's-#H/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())-it's-#H"))
             let lineDir = dir + "/line\n"; try? FileManager.default.createDirectory(atPath: lineDir, withIntermediateDirectories: true)
-            _ = login("\(sock) new-session -d -s mc-unit-line -c \(shellQuote(lineDir))")
+            _ = login("\(sock) new-session -d -s mc-unit-line -c \(shellQuote(App.tmuxFormatEscape(lineDir)))")
             _ = login("cd \(shellQuote(dir)); " + App.inheritCd(from: "mc-unit-line").replacingOccurrences(of: App.tmux, with: sock) + "pwd > \(shellQuote(dir + "/at"))")
             let rawAt = (try? String(contentsOfFile: dir + "/at", encoding: .utf8)) ?? ""
             check("pane: inherited live folder preserves a trailing newline", rawAt.hasSuffix("/line\n\n"))
@@ -1490,6 +2448,20 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             p.stop()
             let lineGot = (try? String(contentsOfFile: lineOut, encoding: .utf8)) ?? ""
             check("pane: a new shell preserves a folder ending in newline through its own cd", lineGot.hasSuffix("/line\n\n"))
+        }
+        // a fish login shell has no `$1`: the run goes through sh, and the pane still ends in the user's own shell
+        if hermetic {
+            _ = login("\(sock) kill-server 2>/dev/null"); try? FileManager.default.removeItem(atPath: out)
+            let fish = dir + "/fish"
+            try? "#!/bin/sh\ncase \"$1\" in -lic) echo no >&2; exit 2;; esac\nexec /bin/sh \"$@\"\n".write(toFile: fish, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fish)
+            let p = Pty(); p.onOutput = { _ in }
+            p.start(cols: 80, rows: 24, cmd: "export SHELL=\(shellQuote(fish)); " + cmd)
+            let until = Date() + 15
+            while !FileManager.default.fileExists(atPath: out) && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
+            RunLoop.main.run(until: Date() + 0.5); p.stop()
+            check("pane: a long run reaches a fish user's pane whole", (try? String(contentsOfFile: out, encoding: .utf8)) == prompt && leftovers() == 0)
+            try? FileManager.default.removeItem(atPath: out)
         }
         _ = login("\(sock) kill-server 2>/dev/null")
         check("pane: the long-run check's tmux server is gone", [1, 127].contains(login("\(sock) has-session 2>/dev/null")))  // not -1: couldn't ask
@@ -1767,6 +2739,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && mux.args.contains("ControlMaster=no") && mux.args.contains("ControlPersist=no")
               && (mux.args.last ?? "").hasPrefix("exec sh -c ") && !(mux.args.last ?? "").contains("$SHELL -lc"))
 
+        // A host's login shell reads the whole line first, and fish reads `\\\\` and `\\'` inside single quotes as escapes
+        let odd = "a=1; printf '%s|' \"$a\" $((a+1)) 'it'\\''s' 'a\\\\b' 'x\\'", shells = ["/bin/sh", "/bin/zsh", "/bin/tcsh", "/opt/homebrew/bin/fish"].filter { FileManager.default.isExecutableFile(atPath: $0) }
+        check("shLine: sh runs the command whatever the login shell (\(shells.count) here), and no quoted part holds a backslash",
+              shells.allSatisfy { Subprocess.runBounded(exe: $0, args: ["-c", shLine(odd)], timeout: 10).stdout == "1|2|it's|a\\\\b|x\\|" }
+              && shLine("a\\'b") == "exec sh -c 'a'\\\\''\\''b'"
+              && [mux.args.last ?? "", remoteArgv("printf 'a\\n'", on: "box").1.last ?? ""].allSatisfy { $0.hasPrefix("exec sh -c '") && !$0.contains("\\n") })
+
         let dirLaunch = delegate.paneLaunch(session: "mc-fast3", cwd: "/w/a", on: "box", muxSocket: nil)
         check("paneLaunch: remote direct fallback uses ControlPath=none and exec sh -c",
               dirLaunch.exe == "/usr/bin/ssh" && dirLaunch.args.contains("ControlPath=none")
@@ -1798,6 +2777,31 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         check("termBridge: isBase64 accepts valid base64 and rejects empty strings and trailing newlines",
               TermBridgePool.isBase64("YWJjZA==") && !TermBridgePool.isBase64("")
               && !TermBridgePool.isBase64("YWJjZA==\n") && !TermBridgePool.isBase64("bad'quote"))
+        do {  // a port tunnel is "open" only once its port answers here, however long ssh takes
+            let fd = socket(AF_INET, SOCK_STREAM, 0); defer { close(fd) }
+            var a = sockaddr_in(), len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            a.sin_len = UInt8(len); a.sin_family = sa_family_t(AF_INET); a.sin_addr.s_addr = inet_addr("127.0.0.1")
+            _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len); return getsockname(fd, $0, &len) } }
+            let port = Int(UInt16(bigEndian: a.sin_port))
+            var got: [String: Bool] = [:]
+            waitForPort(port, every: 0.02, while: { true }) { got["late"] = $0 }
+            waitForPort(port, tries: 2, every: 0.02, while: { true }) { got["never"] = $0 }
+            waitForPort(port, every: 0.02, while: { false }) { got["dead"] = $0 }
+            spin(until: { got["never"] != nil && got["dead"] != nil })
+            RunLoop.main.run(until: Date() + 0.1)  // "late" keeps trying meanwhile
+            let before = got
+            listen(fd, 4)
+            spin(until: { got["late"] != nil }, secs: 3)
+            check("port tunnel: up only once the port answers; false when ssh ended or it never does",
+                  before == ["never": false, "dead": false] && got["late"] == true)
+            let own = { (s: String) -> String? in URL(string: s).flatMap(loopbackLink).map { "\($0.port) \($0.url.absoluteString)" } }
+            check("loopbackLink: a link to the machine it was printed on, with its page kept; no other host, and no port this Mac won't forward",
+                  own("http://localhost:5173/a?b=1#c") == "5173 http://localhost:5173/a?b=1#c"
+                  && own("http://127.0.0.1:8000/") == "8000 http://127.0.0.1:8000/" && own("http://[::1]:3000/") == "3000 http://[::1]:3000/"
+                  && own("https://0.0.0.0:8443/x") == "8443 https://localhost:8443/x" && own("http://[::]:4321/") == "4321 http://localhost:4321/"
+                  && own("http://localhost/") == nil && own("http://localhost:80/") == nil
+                  && own("http://localhost.example.com:5173/") == nil && own("https://example.com:5173/") == nil)
+        }
         let sArgs = SshMux.slaveArgs(host: "box", sockPath: s1, devArgs: ["-o", "ProxyCommand=nc -U x"], remoteCmd: "exec sh -c true")
         check("sshMux: slaveArgs keeps devArgs and ServerAlive keepalives for direct-fallback safety",
               sArgs.contains("ProxyCommand=nc -U x") && sArgs.contains("ServerAliveInterval=15") && sArgs.contains("ServerAliveCountMax=3"))
@@ -1969,6 +2973,7 @@ func runThemeChoiceRenderTests(check: (String, Bool) -> Void) {
         let view = NSHostingView(rootView: SettingsChoice(title: t.name, selected: false, floor: "greenlight", dark: dark, theme: t) {})
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.colorSpace = .sRGB  // not the display's own profile, which bends the colours read back (#833)
         window.contentView = view
         window.orderBack(nil)
         return (view, window)

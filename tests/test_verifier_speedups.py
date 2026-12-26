@@ -178,15 +178,25 @@ def test_tryout_ci_reuse_clean_only_and_custom_map(isolated, tmp_path):
 def test_reuse_of_split_mac_checks_follows_the_suite(isolated):
     _, tryout, *_ = isolated
     native_ui, swift = "macos-swift (native-ui)", "macos-swift (swift)"
+    core, multi = "macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"
 
     assert tryout.ci_reusable_gates({native_ui}) == {"test-ui": native_ui}
+    assert tryout.ci_reusable_gates({core, multi}) == {"test-ui": f"{core} + {multi}"}
+    assert "test-ui" not in tryout.ci_reusable_gates({core})
+    assert "test-ui" not in tryout.ci_reusable_gates({multi})
     assert tryout.ci_reusable_gates({swift}) == {"typecheck": swift, "test-swift": swift}
     assert tryout.ci_reusable_gates({"macos-swift"})["test-ui"] == "macos-swift"
+
+    # Custom ci_check_map keys stay literal even when they contain " + ".
+    cfg = {"ci_check_map": {"Build + Test": ["test-ui"]}}
+    assert tryout.ci_reusable_gates({"Build + Test"}, cfg) == {"test-ui": "Build + Test"}
+    assert tryout.ci_reusable_gates({"build + test", "Build + Test"}, cfg) == {"test-ui": "Build + Test"}
+    assert "test-ui" not in tryout.ci_reusable_gates({"Build", "Test"}, cfg)
 
 
 # ---- 2. Unthrottled local execution (tryout.py & run_py_tests.py) ----
 
-@pytest.mark.parametrize("name", ["test_tmux_scroll.py", "test_home_migration.py"])
+@pytest.mark.parametrize("name", ["test_tmux_scroll.py", "test_home_migration.py", "test_repo_config.py"])
 def test_split_suites_collect_every_case_exactly_once(name):
     import run_py_tests as rpt
 
@@ -219,7 +229,8 @@ def test_a_slow_suite_never_shares_a_batch():
     import run_py_tests as rpt
 
     suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
-    split = {"test_home_migration.py": ["damaged", "not damaged"], "test_tmux_scroll.py": ["vim", "not vim"]}
+    split = {"test_home_migration.py": ["damaged", "not damaged"], "test_tmux_scroll.py": ["vim", "not vim"],
+             "test_repo_config.py": ["port", "not port"]}
     for workers in (1, 4):
         jobs = [cmd for _, cmd in rpt._suite_commands([], suites, workers, True)]
         own = {name: exprs if workers > 1 else [None] for name, exprs in split.items()}

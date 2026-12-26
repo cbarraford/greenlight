@@ -35,12 +35,18 @@ final class PaletteModel: ObservableObject {
     @Published var focusTick: Int = 0
     @Published var transcriptSearching: Bool = false
     @Published var transcriptPending: Int = 0
+    @Published var transcriptFailed: [String] = []  // hosts whose transcripts couldn't be searched, as shown
 
     var allItems: [PaletteItem] = [] {
         didSet { if !suppressRecompute { recompute() } }
     }
     var transcriptItems: [PaletteItem] = [] {
-        didSet { if !suppressRecompute { recompute() } }
+        didSet {
+            guard !suppressRecompute else { return }
+            let chosen = selectedIndex > 0 ? selectedItem?.item.id : nil  // moved off the top: late hits must not swap what Enter opens
+            recompute()
+            if let chosen, let i = ranked.firstIndex(where: { $0.item.id == chosen }) { selectedIndex = i }
+        }
     }
 
     var onExecute: ((PaletteActionTarget) -> Void)?
@@ -59,6 +65,7 @@ final class PaletteModel: ObservableObject {
         self.transcriptItems = []
         self.transcriptSearching = false
         self.transcriptPending = 0
+        self.transcriptFailed = []
         self.showPreview = showPreview
         self.query = ""
         self.scope = .all
@@ -138,6 +145,7 @@ final class PaletteModel: ObservableObject {
     /// Handles navigation and command shortcuts while PalettePanel is key; returns true if consumed.
     /// Intentionally never captures ⌘K (clear screen & scrollback).
     func handleKey(_ e: NSEvent) -> Bool {
+        if (e.window?.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }  // an input method is composing: ↵, ↑↓ and Esc are its
         let mods = e.modifierFlags.intersection([.command, .control, .option, .shift])
         let code = Int(e.keyCode)
         let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
@@ -195,6 +203,12 @@ final class PaletteModel: ObservableObject {
             suppressRecompute = false
         }
         transcriptPending = 0
+        transcriptFailed = []
+    }
+
+    /// Hosts the last transcript search didn't reach, as one line ("" when it reached them all).
+    var transcriptFailure: String {
+        transcriptFailed.isEmpty ? "" : "Couldn't search transcripts on \(transcriptFailed.joined(separator: " or "))."
     }
 
     private func triggerTranscriptSearch() {
@@ -411,7 +425,8 @@ final class PalettePanel: NSPanel {
 
     override func resignKey() {
         super.resignKey()
-        if isVisible { onDismiss?() }
+        // --uitest runs in the background: another app on that Mac taking the keys must not close the palette mid-test
+        if isVisible, !uitest || NSApp.isActive { onDismiss?() }
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -591,6 +606,13 @@ struct CommandPaletteView: View {
                             .id(entry.id)
                         }
                     }
+                    if !model.transcriptFailure.isEmpty, !(model.scope == .transcript && model.ranked.isEmpty) {  // emptyState says it there
+                        Text(model.transcriptFailure)
+                            .font(ds(DS.TypeRole.caption))
+                            .foregroundColor(dim)
+                            .padding(.horizontal, DS.Space.s12)
+                            .padding(.top, DS.Space.s8)
+                    }
                 }
                 .padding(.vertical, DS.Space.s8)
                 .padding(.horizontal, DS.Space.s4)
@@ -599,6 +621,11 @@ struct CommandPaletteView: View {
                 if let sel = model.selectedItem {
                     proxy.scrollTo(sel.id, anchor: .center)
                 }
+            }
+            .onChange(of: model.selectedItem?.id) {  // the keys stay in the search field, so VoiceOver has to be told what ↑↓ picked
+                guard NSWorkspace.shared.isVoiceOverEnabled, let sel = model.selectedItem else { return }
+                NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+                    .announcement: sel.item.spoken, .priority: NSAccessibilityPriorityLevel.high.rawValue])
             }
         }
     }
@@ -715,6 +742,10 @@ struct CommandPaletteView: View {
         .contentShape(shape)
         .onTapGesture { model.execute(entry.item.target) }
         .onHover { over in if over { model.selectedIndex = index } }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(entry.item.spoken)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { model.execute(entry.item.target) }
     }
 
     private func rowIcon(_ item: PaletteItem) -> some View {
@@ -794,6 +825,13 @@ struct CommandPaletteView: View {
                     .font(ds(DS.TypeRole.strong))
                     .foregroundColor(fg)
                 Text("Scanning agent sessions across Claude, Codex, Antigravity, OpenCode, Gemini and Pi.")
+                    .font(ds(DS.TypeRole.label))
+                    .foregroundColor(dim)
+            } else if model.scope == .transcript && !model.transcriptFailure.isEmpty {
+                Text(model.transcriptFailure)
+                    .font(ds(DS.TypeRole.strong))
+                    .foregroundColor(fg)
+                Text("Check that it's reachable and its Greenlight is up to date, then search again.")
                     .font(ds(DS.TypeRole.label))
                     .foregroundColor(dim)
             } else if model.scope == .transcript {

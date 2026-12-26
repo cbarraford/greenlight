@@ -83,7 +83,7 @@ def is_empty_prompt(x: str) -> bool:
     t = x.strip()
     if t in ("┃", "│", "|"):
         return True
-    if t[:1] in "❯›>" and (not t[1:].strip() or PLACEHOLDER_RE.match(t[1:].strip())):
+    if t and t[0] in "❯›>" and (not t[1:].strip() or PLACEHOLDER_RE.match(t[1:].strip())):
         return True
     inner = BOX_RE.sub("", t).strip() if BOX_RE.search(t) else ""
     return bool(inner.startswith(">") and (not inner[1:].strip() or PLACEHOLDER_RE.match(inner[1:].strip())))

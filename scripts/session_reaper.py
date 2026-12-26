@@ -167,18 +167,19 @@ def list_panes() -> list[dict[str, Any]]:
         "#{pane_id}", "#{session_name}", "#{pane_current_path}",
         "#{window_activity}", "#{pane_current_command}", "#{pane_pid}",
         "#{session_attached}", "#{session_windows}", "#{window_panes}",
-        "#{pane_dead}", "#{session_created}", "#{pane_title}",
+        "#{pane_dead}", "#{session_created}", "#{pane_pipe}", "#{pane_title}",
     ))
     out: list[dict[str, Any]] = []
     for line in ade_basement.tmux("list-panes", "-a", "-F", fmt).splitlines():
-        parts = line.split(SEP, 11)
-        if len(parts) != 12 or parts[1].startswith("gl-warm-"):
+        parts = line.split(SEP, 12)
+        if len(parts) != 13 or parts[1].startswith("gl-warm-"):
             continue
         out.append({
-            "handle": parts[0], "session": parts[1], "cwd": parts[2], "title": parts[11],
+            "handle": parts[0], "session": parts[1], "cwd": parts[2], "title": parts[12],
             "at": _to_int(parts[3]), "cmd": parts[4], "pid": _to_int(parts[5]),
             "attached": _to_int(parts[6]), "windows": _to_int(parts[7]), "panes": _to_int(parts[8]),
             "dead": _to_int(parts[9]), "created": _to_int(parts[10]),
+            "recorded": parts[11] == "1",
         })
     return out
 
@@ -838,6 +839,15 @@ def _read_log_summary(session: str, log_dir: Path | None) -> tuple[dict[str, Any
         return {"vis_ts": None, "non_ka_ts": None, "earliest_ts": None, "has_log": False}, ""
 
 
+def _live_summary(pane: dict[str, Any], log_dir: Path | None) -> tuple[dict[str, Any] | None, str]:
+    """The pane's log summary. A log whose recorder died (a full disk) stops while its agent works on: tmux's own
+    activity time then counts too. That one moves on a redraw as well, so such a pane may only stay longer."""
+    summary, err = _read_log_summary(pane["session"], log_dir)
+    if summary is not None and summary["has_log"] and not pane.get("recorded", True) and pane.get("at"):
+        summary = {**summary, "vis_ts": max(_log_ref_ms(summary) or 0, pane["at"] * 1000)}
+    return summary, err
+
+
 def _idle_age_minutes(
     pane: dict[str, Any],
     kind: str | None,
@@ -850,7 +860,8 @@ def _idle_age_minutes(
 ) -> tuple[float | None, str]:
     """(idle minutes, '') or (None, fail-closed reason). Immune to idle escape-sequence keepalives."""
     if summary is None:
-        summary, err = _read_log_summary(pane["session"], log_dir)
+        # an orphan's folder is gone, and with it whatever its agent could still do there: the log alone decides
+        summary, err = _read_log_summary(pane["session"], log_dir) if category == "orphan" else _live_summary(pane, log_dir)
         if summary is None:
             return None, err
     log_ref = _log_ref_ms(summary)
@@ -1217,7 +1228,7 @@ def _collect_vis_by_session(
             sess = p["session"]
             if sess in summaries:
                 continue
-            summary, _ = _read_log_summary(sess, log_dir)
+            summary, _ = _live_summary(p, log_dir)
             if summary is not None:
                 summaries[sess] = summary
                 vis_by_session[sess] = summary["vis_ts"]
@@ -1345,7 +1356,7 @@ def _activity_advanced(
     log_dir: Path | None,
     scan_now_ms: float | None,
 ) -> str | None:
-    summary, err = _read_log_summary(live["session"], log_dir)
+    summary, err = _live_summary(live, log_dir)
     if summary is None:
         return f"{err} (recheck)"
     if scan_now_ms is None:

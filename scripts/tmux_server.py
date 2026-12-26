@@ -23,6 +23,7 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag
 
 LABEL = "dev.greenlight.tmux"
@@ -39,7 +40,7 @@ RUN_ENV = frozenset({
     "AI_AGENT", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
     "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_PERSONS_COREDUMP_FILTER",
     "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "CLAUDE_EFFORT",
-    "CLAUDE_PID", "GREENLIGHT_REQUEST", "GREENLIGHT_REQUEST_FILE", "GREENLIGHT_RUN",
+    "CLAUDE_PID", "GREENLIGHT_CHAT_DIR", "GREENLIGHT_REQUEST", "GREENLIGHT_REQUEST_FILE", "GREENLIGHT_RUN",
     *(var for var, _ in diag.HARNESS_ENV)})
 
 
@@ -200,14 +201,68 @@ def _lock():
         yield
 
 
+_JOB = f"gui/{os.getuid()}/{LABEL}"
+_NOT_LOADED = (3, 113)  # launchctl: 3 No such process, 113 Could not find specified service
+
+
+def _launchd_job():
+    """(state, pid) for our launchd job: ('loaded', pid_or_None), ('absent', None), or ('unknown', None)."""
+    try:
+        p = _run("launchctl", "print", _JOB)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown", None
+    if p.returncode == 0:
+        out = p.stdout or ""
+        if m := re.search(r"^\s*pid = (\d+)", out, re.M):
+            return "loaded", int(m.group(1))
+        if re.search(r"^\s*state = not running\b", out, re.M):
+            return "loaded", None
+        return "unknown", None
+    return ("absent", None) if p.returncode in _NOT_LOADED else ("unknown", None)
+
+
 def launchd_pid():
     """The pid launchd runs dev.greenlight.tmux as, or None (not loaded, not running, off the Mac)."""
+    return _launchd_job()[1]
+
+
+def _is_idle(pid, socket):
+    """True only when `socket` is answered by `pid` itself and reports zero sessions (fail closed on any doubt)."""
+    tmux = shutil.which("tmux") or "tmux"
+    if server_pid(tmux, socket) != pid:
+        return False
     try:
-        out = _run("launchctl", "print", f"gui/{os.getuid()}/{LABEL}").stdout
+        p = _run(tmux, "-L", socket, "list-sessions", "-F", "#{session_id}", timeout=ANSWER_SECS)
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    m = re.search(r"^\s*pid = (\d+)", out, re.M)
-    return int(m.group(1)) if m else None
+        return False
+    return p.returncode == 0 and p.stdout is not None and not p.stdout.strip()
+
+
+def _bootout():
+    """Unload our job from launchd; True when removed or already absent (rc 3/113)."""
+    try:
+        return _run("launchctl", "bootout", _JOB).returncode in (0, *_NOT_LOADED)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def uninstall(agents=None, socket=SOCKET):
+    """Undo `start`: remove the LaunchAgent and end its server, unless a terminal still runs in it (an agent may be at
+    work): then only the plist goes and the server is left to the user. -> what to tell them, "" when nothing was there."""
+    f = (agents or Path.home() / "Library" / "LaunchAgents") / f"{LABEL}.plist"
+    state, pid = _launchd_job()
+    had = f.exists()
+    if state == "absent" and not had:
+        return ""
+    f.unlink(missing_ok=True)
+    if state == "absent":
+        return f"{LABEL} launch agent removed"
+    if state == "unknown" or (pid and not _is_idle(pid, socket)):
+        head = f"{LABEL} launch agent removed, but its" if had else f"{LABEL}'s"
+        return f"{head} terminals may still run. Once their work is done, `launchctl bootout {_JOB}` ends them all."
+    if not _bootout():
+        return f"{LABEL} launch agent could not be unloaded; run `launchctl bootout {_JOB}` to finish."
+    return f"{LABEL} launch agent removed"
 
 
 def fds(pid, agents=None):

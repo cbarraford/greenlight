@@ -44,11 +44,13 @@ class Pane:
         self.client = PtyClient(cmd, EDITOR=editor)
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            # On reattach tmux can redraw the trailing prompt space by advancing the cursor.
-            self.out = self.client.read(5, until=b"$" if sock else b"$ ")
-            if sock:
-                assert self.fmt("#{cursor_x}") == "2"
-                assert self.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1] == "$"
+            # tmux can draw the prompt's trailing space by advancing the cursor: about 1 new pane in 75, and on reattach.
+            self.out = self.client.read(30, until=b"$")
+            deadline = time.monotonic() + 5
+            while (x := self.fmt("#{cursor_x}")) != "2" and time.monotonic() < deadline:
+                self.pump(0.02)
+            assert x == "2"
+            assert self.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1] == "$"
         except BaseException:
             self.close()
             raise
@@ -179,7 +181,9 @@ def test_pane_cmd_and_launch_skip_outer_login_shells_and_support_ssh_mux():
     src = (ROOT / "app/Sources/App.swift").read_text()
     body = re.search(r"func paneCmd\(.*?\n    \}\n", src, re.S).group(0)
     assert "App.fastPathPrefix" in body, "paneCmd prepends standard tool dirs so sh finds tmux without a login shell"
-    assert '"exec sh -c "' in body and '"exec $SHELL -lc "' not in body, "remote paneCmd uses sh -c, not a redundant login shell"
+    assert "shLine(inner)" in body and '"exec $SHELL -lc "' not in body, "remote paneCmd uses sh -c, not a redundant login shell"
+    line = re.search(r"func shLine\(.*?\n}\n", (ROOT / "app/Sources/Models.swift").read_text(), re.S).group(0)
+    assert '"exec sh -c \'"' in line and "SHELL" not in line
     launch = re.search(r"func paneLaunch\(.*?\n    \}\n", src, re.S).group(0)
     # remote panes: ssh, as sshBin (/usr/bin/ssh outside a uitest server session, CoreTests' sshBinary)
     assert '"/bin/sh"' in launch and launch.count("(sshBin, SshMux.") == 2
@@ -404,7 +408,7 @@ def test_server_opts_configured_once_apply_to_direct_new_session():
         client = PtyClient(direct_cmd, EDITOR="nano")
         try:
             fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            out = client.read(5, until=b"$ ")
+            out = client.read(30, until=b"$")
             assert all(m in out for m in (b"?1000h", b"?1006h")), "mouse tracking active from once-configured server"
 
             def tmux(*a: str) -> str:

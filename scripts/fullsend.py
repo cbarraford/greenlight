@@ -368,15 +368,22 @@ def interrupted(path, wid=None, snapshot=None, *, include_merge=False):
         return None
     if include_merge and (Path(gitdir.strip()) / "MERGE_HEAD").exists():
         return {"merge": True}  # a resolved merge can have an empty index
-    for backend in ("rebase-merge", "rebase-apply"):
-        folder = Path(gitdir.strip()) / backend
+    found = rebasing(path, gitdir)
+    return found if found and found["branch"] == m["branch"] else None
+
+
+def rebasing(path, gitdir=None):
+    """The branch a stopped rebase in this checkout will come back to, and its conflicted files; None without one."""
+    import local_gates  # noqa: PLC0415
+    gitdir = gitdir or (local_gates._git(path, "rev-parse", "--absolute-git-dir") if path else None)
+    for backend in ("rebase-merge", "rebase-apply") if gitdir else ():
         try:
-            ref = (folder / "head-name").read_text().strip()
-        except OSError:
+            ref = (Path(gitdir.strip()) / backend / "head-name").read_text().strip()
+        except (OSError, ValueError):
             continue
-        if ref == "refs/heads/" + m["branch"]:
+        if ref.startswith("refs/heads/"):  # else it started on a detached HEAD
             files = local_gates._git(path, "diff", "--name-only", "--diff-filter=U", "-z")
-            return {"branch": m["branch"], "files": [f for f in (files or "").split("\0") if f]}
+            return {"branch": ref.removeprefix("refs/heads/"), "files": [f for f in (files or "").split("\0") if f]}
     return None
 
 
@@ -391,7 +398,7 @@ def relation(row):
     counts = (local_gates._git(path, "rev-list", "--left-right", "--count", f"{sha}...HEAD") or "").split()
     if len(counts) != 2:
         return "unknown"
-    if local_gates._git(path, "status", "--porcelain") != "":
+    if local_gates._git(path, "status", "--porcelain", "--untracked-files=normal") != "":
         return "dirty"
     behind, ahead = map(int, counts)
     if behind:
@@ -432,7 +439,32 @@ def _patch_ids(path, rng):
     return [patches.get(c, "empty") for c in commits]
 
 
-def _trace_branch(path, branch, sha, base, target=None):
+def _merged_parent(row):
+    """The head of the PR this one was stacked on, once that one merged and this one moved to its target, else None: its
+    commits are in the target already (squashed, maybe), so the rebase the cascade asks for leaves them out."""
+    import stacks  # noqa: PLC0415
+    mr = row.get("mr") or {}
+    edge = stacks.load()["edges"].get(stacks.key(row.get("forge"), row.get("project"), mr.get("iid"))) or {}
+    c = edge.get("cascade")
+    if not isinstance(c, dict) or not c.get("target") or c["target"] != mr.get("target_branch") or c.get("sha") not in (None, "", mr.get("sha")):
+        return None
+    parent = c.get("parent_sha")
+    return parent if isinstance(parent, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", parent) else None
+
+
+def _same_commits(path, onto, previous, tip, parent):
+    """Whether a rebase of `previous` onto `onto` kept every commit, or left out only those of its merged `parent`."""
+    import local_gates  # noqa: PLC0415
+    after = _patch_ids(path, f"{onto}..{tip}")
+    if not after:
+        return False
+    if after == _patch_ids(path, f"{onto}..{previous}"):
+        return True
+    return bool(parent and local_gates._git(path, "merge-base", "--is-ancestor", parent, previous) is not None
+                and after == _patch_ids(path, f"{parent}..{previous}"))
+
+
+def _trace_branch(path, branch, sha, base, target=None, parent=None):
     """Require ordinary commits back to a receipt, or completed rebases onto target history back to the PR tip."""
     import local_gates  # noqa: PLC0415
     git = local_gates._git
@@ -450,8 +482,7 @@ def _trace_branch(path, branch, sha, base, target=None):
                     or git(path, "merge-base", "--is-ancestor", onto, target) is None
                     or git(path, "merge-base", "--is-ancestor", onto, tip) is None):
                 return False
-            before = _patch_ids(path, f"{onto}..{previous}")
-            if not before or before != _patch_ids(path, f"{onto}..{tip}"):
+            if not _same_commits(path, onto, previous, tip, parent):
                 return False  # a rebase can finish after dropping, swapping or editing commits (a resolution that edits a commit's own lines too)
             rebased = True
         elif not action.startswith("commit: ") or (git(path, "rev-parse", f"{tip}^") or "").strip() != previous:
@@ -473,7 +504,7 @@ def _git_rebase_matches(row, sha, target_oid):
     return ((git(path, "branch", "--show-current") or "").strip() == branch
             and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{branch}") or "").strip() == remote
             and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() == target_oid
-            and _trace_branch(path, branch, sha, remote, target_oid))
+            and _trace_branch(path, branch, sha, remote, target_oid, _merged_parent(row)))
 
 
 def rebase_matches(row, sha, target_oid):
@@ -636,7 +667,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
                  f"Git still has a merge open for {ref}. Inspect the resolution, run the checks and commit the merge before publishing."]
         options = f"I'll finish it | {LEAVE_IT}"
     elif status == "dirty":
-        files = [x[3:] for x in git("status", "--porcelain")]
+        files = [x[3:] for x in git("-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=normal")]
         parts = [f"{name}: commit or undo the changes left in its worktree?",
                  f"{ref} can't move: Greenlight won't push, or send another agent, over uncommitted changes.{_listed(files)}"]
         options = f"I'll commit or undo them | {LEAVE_IT}"
@@ -687,7 +718,7 @@ def _github_integration_policy(project, target):
     owner, _, name = project.partition("/")
     query = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){"
              "viewerPermission mergeCommitAllowed squashMergeAllowed defaultBranchRef{name branchProtectionRule{requiresLinearHistory}}}}")
-    data = greenlight.gh("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
+    data = greenlight.gh("api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
     repo = (data.get("data") or {}).get("repository") or {}
     ref = repo.get("defaultBranchRef") or {}
     if data.get("errors") or not ref.get("name"):
@@ -868,7 +899,7 @@ def route(c=None):
 
 
 def _model_identity(agent, model):
-    """Compare the underlying model across harnesses, effort settings and Claude's short aliases."""
+    """The underlying model, whatever the harness and effort setting; `_same_model` compares two."""
     import harness  # noqa: PLC0415
     slug = (harness.effective_model(agent, model) or "").strip().casefold()
     prefix, sep, rest = slug.partition(":")
@@ -876,10 +907,14 @@ def _model_identity(agent, model):
         slug = rest.strip()
     if slug != "gpt-5.1-codex-max":  # Max is part of this model's name
         slug = harness.EFFORT_SUFFIX.sub("", slug)
-    for model_id, _ in harness.CLAUDE_MODELS:  # current version first
-        if slug == model_id.split("-")[1]:
-            return model_id
     return slug
+
+
+def _same_model(a, b):
+    """Two `_model_identity` results that are, or could be, one model. Which version a bare Claude alias (`opus`) runs
+    depends on the installed CLI, so an alias counts as every version of its family."""
+    families = [m.split("-")[1] if m.startswith("claude-") else m for m in (a, b)]
+    return a == b or (families[0] == families[1] and families[0] in (a, b))
 
 
 def allow_same_harness_review():
@@ -904,7 +939,7 @@ def verifier_candidates(row, candidates):
         model = _model_identity(name, candidate[1])
         if not blocked or not model:
             return name != agent  # an unknown default on the same harness could be the builder
-        return model != blocked
+        return not _same_model(model, blocked)
 
     filtered = [candidate for candidate in candidates if independent(candidate)]
     if not filtered and allow_same_harness_review():
@@ -932,7 +967,7 @@ def verifier_fallback(row, candidates):
         if not isinstance(entry, dict) or harness.canonical(entry.get("harness")) != agent:
             continue
         mid = str(entry.get("id") or "").strip()
-        if mid and (ident := _model_identity(agent, mid)) and ident != blocked:
+        if mid and (ident := _model_identity(agent, mid)) and not _same_model(ident, blocked):
             return (agent, mid)
     return None
 

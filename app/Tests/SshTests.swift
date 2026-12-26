@@ -56,6 +56,16 @@ func sshTest() -> Never {
     check("ssh mux: commands run over one shared connection", warmed && one.out == ["one"] && two.out == ["two"] && logins() == n0,
           "warmed \(warmed) \(said(one)) \(said(two)) logins \(n0)→\(logins())")
 
+    // A host whose .bashrc prints, its last line left open: none of it reaches the command's reader, streamed or whole
+    _ = rpc("printf 'Welcome back\\n{\"motd\":1}\\nAgent pid 7' > ~/.startup-prints")
+    let split = rpc("echo one; echo two"), quiet = rpc("true")
+    var whole: RPCResult?
+    ex.run("echo '{\"ok\":1}'", on: host) { whole = $0 }
+    spin(until: { whole != nil })
+    _ = rpc("rm ~/.startup-prints")
+    check("ssh: what a host's startup files print is no part of an answer",
+          split.out == ["one", "two"] && quiet.out.isEmpty && whole?.stdout == "{\"ok\":1}\n", "\(said(split)) | \(said(quiet)) | \(whole?.stdout ?? "none")")
+
     machine("drop")  // nobody was using it: the next command must not notice
     let after = rpc("echo after")
     check("ssh mux: the first command after a dropped connection still runs, once", after.out == ["after"] && after.finishes == 1, said(after))
@@ -298,6 +308,40 @@ func sshTest() -> Never {
         ui.check(); spin(until: { ui.busy.isEmpty })
         let v = rpc("\(pyCmd(on: host))/update.py status")
         check("setup: and runs it from then on", ui.facts?.installed == true && v.out.joined().contains("main-1-abcdef0"), said(v))
+
+        // 9. Either side updated first: the host refuses a command from an app it can't serve, and the app updates only what's older
+        let made = out + "/greenlight-backend-main-2-abcdef0.tar.gz", mine = appProtocol, told = onMisfit
+        let next = Subprocess.runBounded(exe: "/usr/bin/env", args: ["python3", "-I", "-c", """
+            import pathlib, sys, tarfile
+            src, tmp, dst = sys.argv[1:]
+            tarfile.open(src).extractall(tmp, filter="data")
+            root, = pathlib.Path(tmp).iterdir()
+            (root / "PROTOCOLS").write_text((root / "PROTOCOLS").read_text() + "2\\n")
+            (root / "VERSION").write_text("main-2-abcdef0\\n")
+            with tarfile.open(dst, "w:gz") as t:
+                t.add(root, "greenlight-main-2-abcdef0")
+            """, ui.archive?.path ?? "", out + "/next", made], timeout: 60)
+        var turnedDown = [String]()
+        onMisfit = { turnedDown.append($0) }
+        let trees = "\(pyCmd(on: host))/dash.py trees", fits = rpc(trees)
+        appProtocol = 2
+        let ahead = rpc(trees)
+        ui.stage = .check; ui.check(); spin(until: { ui.busy.isEmpty })
+        check("compat: a newer app gets no answer from an older host, and offers to update it", fits.result?.exitCode == 0 && ahead.result?.exitCode == misfit && ahead.out.isEmpty
+              && turnedDown == [host] && ui.facts?.fit == .backendOld && ui.canInstall, "\(next.stderrTail) \(said(fits)) \(said(ahead)) \(turnedDown) \(String(describing: ui.facts))")
+        ui.archive = URL(fileURLWithPath: made)
+        ui.install(); spin(90, until: { ui.busy.isEmpty })
+        let both = rpc(trees)
+        appProtocol = 1
+        let behind = rpc(trees)
+        check("compat: once updated it serves the new app and the one before", ui.stage == .done && [both, behind].allSatisfy { $0.result?.exitCode == 0 },
+              "\(ui.error) \(ui.detail) \(said(both)) \(said(behind))")
+        appProtocol = 0
+        let old = rpc(trees)
+        ui.stage = .check; ui.check(); spin(until: { ui.busy.isEmpty })
+        check("compat: an app too old for the host is told to update, and leaves the host alone", old.result?.exitCode == misfit && ui.facts?.fit == .appOld && ui.facts?.serves == [1, 2] && !ui.canInstall,
+              "\(said(old)) \(String(describing: ui.facts))")
+        appProtocol = mine; onMisfit = told
     }
 
     c.modelFallbacks = keep

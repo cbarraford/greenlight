@@ -9,6 +9,8 @@ import json
 import os
 import re
 import time
+from collections import Counter
+from collections.abc import Sequence
 from functools import cached_property
 from typing import Any
 
@@ -474,15 +476,16 @@ def gh_item(n: dict[str, Any], role: str) -> dict[str, Any]:
     return {"role": role, "ref": ref, "title": n["title"], "url": n["url"], "updated": n.get("updatedAt") or "", "status": st}
 
 
-def gh_work(*searches: tuple[str, str]) -> list[dict[str, Any]]:
-    """Batch GitHub searches in one request, keeping each role's result limit and search filters."""
+def gh_work(*searches: tuple[str, str], host: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """Batch GitHub searches in one request, keeping each role's result limit and search filters. `host`: a self-hosted
+    repo's `--hostname` flags."""
     import greenlight  # noqa: PLC0415
 
     keys = [f"q{i}" for i in range(len(searches))]
     variables = ", ".join(f"${k}: String!" for k in keys)
     fields = " ".join(f"{k}: search(type: ISSUE, first: 50, query: ${k}) {{ ...ForgeItems }}" for k in keys)
     args = [arg for k, (q, _) in zip(keys, searches, strict=True) for arg in ("-f", f"{k}={q} is:open archived:false")]
-    data = greenlight.gh("api", "graphql", "-f", f"query=query({variables}) {{ {fields} }} {GH_WORK}", *args)["data"]
+    data = greenlight.gh("api", *host, "graphql", "-f", f"query=query({variables}) {{ {fields} }} {GH_WORK}", *args)["data"]
     return [gh_item(n, role) for k, (_, role) in zip(keys, searches, strict=True) for n in data[k]["nodes"] if n]
 
 
@@ -523,7 +526,7 @@ def forge(repo: str | None = None, only: Any = None) -> str:
         forge_of = next((r.get("forge") or (r.get("mr") or {}).get("forge") for r in rows if r["project"] == repo), None)
         try:
             if forge_of != "gitlab":
-                items = gh_work((f"repo:{repo} is:pr", "open"), (f"repo:{repo} is:issue", "open"))
+                items = gh_work((f"repo:{repo} is:pr", "open"), (f"repo:{repo} is:issue", "open"), host=greenlight._gh_host_flags(repo))
         except Exception as e:  # noqa: BLE001
             errs.append(f"github: {str(e)[:120]}")
         if not items and forge_of != "github":
@@ -646,6 +649,7 @@ class DisplayFrame:
         self.suggestions: dict[str, dict[str, Any]] = {}
         self.previous: dict[str, dict[str, Any]] = {}
         self.bases: dict[str, Any] | None = None
+        self.shared: set[str] = set()  # names more than one workspace has
         self.listed_panes: list[dict[str, Any]] | None = None
         self.pane_states: dict[str, dict[str, str]] | None = None
 
@@ -724,25 +728,14 @@ def snapshot(
     frame = frame or DisplayFrame(source=source)
     try:
         snap = _clone_last_json(frame.scan)
-    except FileNotFoundError:
-        if err := resolve("scan_error", scan_error, source=source)(0):
-            hm = resolve("host_metrics_now", host_metrics_now, source=source)()
-            return {
-                "ts": int(time.time()),
-                "scanned": 0,
-                "scan_started": None,
-                "pucks": [],
-                "trees": [],
-                "usage": resolve("usage_now", usage_now, source=source)(),
-                **({"hostMetrics": hm} if hm else {}),
-                "scan_error": err,
-            }
-        raise
+    except FileNotFoundError:  # a new install, its first scan still running: the live workspaces alone
+        snap = {"ts": 0, "rows": []}
     live_fn = resolve("live_agents", live_agents, source=source)
     live = live_fn(frame=frame) if live is None else live
     now = time.time() * 1000
     frame.bases = greenlight.base_branches([w for w, _ in live.values()])
     fleet = frame.cards.keyed(live_rows(snap["rows"], live, bases=frame.bases))
+    frame.shared = {n for n, k in Counter(r["name"] for r in fleet).items() if k > 1}
     rows = fleet if only_name is None else [r for r in fleet if r["name"] == only_name]
     members = fullsend.members()
     wanted = {r["project"] for r in rows if isinstance(r.get("project"), str)}
@@ -827,7 +820,7 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
         if agent.get("last"):
             risks.append(agent["last"][-500:])
         detail = " · ".join([", ".join(files), *risks[-2:]])
-        return f"{prefix} · {len(files)} unresolved files · {detail}".rstrip(" ·")
+        return f"{prefix} · {len(files)} unresolved file{'s' * (len(files) != 1)} · {detail}".rstrip(" ·")
     if wait:
         return "Decision required · " + wait
     hold = card.get("rereview_hold") or {}
@@ -898,11 +891,13 @@ def _dashboard_puck(
         for s in stages
         if s["key"] not in greenlight.BUILTIN
     }
-    page_data = resolve("cached_page", cached_page, source=source)(r["name"]) if frame.has_pages else {}
+    page_id = f"{r['name']}@{ws_state.digest(r['path'])}" if r["name"] in frame.shared else r["name"]  # two repos' workspaces of one name: a layout each
+    page_data = resolve("cached_page", cached_page, source=source)(page_id) if frame.has_pages else {}
     by_hand, auto = _parked(r, w, frame, card)
     puck: dict[str, Any] = {
         "name": r["name"],
         "path": r["path"],
+        **({"page_id": page_id} if page_id != r["name"] else {}),
         "project": r["project"],
         "repo": r["repo"],
         "goal": r["goal"],
@@ -921,6 +916,7 @@ def _dashboard_puck(
         "changed": r.get("changed"),
         "agent": r["agent"],
         "mr": _puck_mr(r, frame, include_thumbs=include_thumbs),
+        **({"forge": r["forge"]} if r.get("forge") else {}),
         "branch": (w.get("branch") or (r.get("rebase") or {}).get("branch") or "").removeprefix("refs/heads/"),
         "host": placement.host_of(w, hosts.machines),
         "away": hosts.misplaced(r, w),
@@ -1021,14 +1017,19 @@ def scan_error(scanned: Any, scan_started: Any = None) -> dict[str, Any] | None:
     return {k: str(e.get(k) or "") for k in ("msg", "fix")} | {"ts": ts}
 
 
+_last_usage: list[Any] = []  # a failed read shows these, so the meters and their open popover stay
+
+
 def usage_now(since: Any = 0, *, source: DashDataSource | None = None) -> list[Any]:
     import usage  # noqa: PLC0415
 
+    global _last_usage
     try:
-        return usage.current(since=since if isinstance(since, int | float) else 0)
+        _last_usage = usage.current(since=since if isinstance(since, int | float) else 0)
+        return _last_usage
     except Exception as e:
         resolve("oops", oops, source=source)(["usage"], e)
-        return []
+        return _last_usage
 
 
 def host_metrics_now(*, source: DashDataSource | None = None) -> dict[str, Any] | None:

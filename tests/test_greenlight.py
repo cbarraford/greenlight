@@ -290,13 +290,15 @@ assert gl_with(bad("HTTP 401 Unauthorized")) == ("RuntimeError", 1)
 # precheck keeps last.json only when no run follows (an actionable run's report diffs against the old one)
 import adopt
 import cleanup
+import session_reaper
 def precheck(owner, adoptions=0, deletable=0, scan=None):
     (greenlight.STATE / "last.json").write_text("old")
     res = {"rows": [row("ws-a", owner)]}
     with mock.patch.object(greenlight, "scan", **({"side_effect": scan} if scan else {"return_value": res})), \
             mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "precheck"]), \
             mock.patch.object(adopt, "plan", return_value={"create": [{}] * adoptions}), \
-            mock.patch.object(cleanup, "scan", return_value=[{"verdict": "candidate"}] * deletable + [{"verdict": "keep"}]):
+            mock.patch.object(cleanup, "scan", return_value=[{"verdict": "candidate"}] * deletable + [{"verdict": "keep"}]), \
+            mock.patch.object(session_reaper, "count_if_enabled", return_value=0):  # not this computer's own idle sessions
         try:
             greenlight.main()
         except SystemExit as e:
@@ -323,16 +325,83 @@ with _cl.redirect_stdout(_out), _cl.redirect_stderr(_io.StringIO()):
     code, snapshot = precheck("ci", scan=RuntimeError('glab api projects/acme%2Fx/merge_requests: ERROR\n  Oauth2: "invalid_grant" "grant expired"'))
 assert (code, snapshot) == (2, "old")
 assert _out.getvalue().strip().splitlines()[-1] == \
-    'scan failed (GitLab login expired; run glab auth login --hostname gitlab.com, then ↻): Oauth2: "invalid_grant" "grant expired"', _out.getvalue()
+    'scan failed (GitLab sign-in needed; run glab auth login --hostname gitlab.com, then ↻): Oauth2: "invalid_grant" "grant expired"', _out.getvalue()
 assert json.loads((greenlight.STATE / "scan_error.json").read_text())["class"] == "auth"
 assert precheck("ci")[0] == 1 and not (greenlight.STATE / "scan_error.json").exists(), "a good precheck scan clears the error"
 with _cl.redirect_stdout(_out), _cl.redirect_stderr(_io.StringIO()):
     assert precheck("ci", scan=KeyError("rows"))[0] == 2
 assert _out.getvalue().strip().splitlines()[-1] == "scan failed (crashed): 'rows'"
-_gl_err = RuntimeError("glab api projects/acme%2Fsecret/merge_requests: ERROR: Oauth2: invalid_grant")
-_gl_err._gl_tool, _gl_err._gl_class = "glab", "auth"  # as run() raises it: the argv before ": " stays out of the line
-assert greenlight.scan_cause(_gl_err, {"msg": "GitLab login expired"}) == "scan failed (GitLab login expired): ERROR: Oauth2: invalid_grant"
+_gl_err = greenlight._cmd_error(
+    "glab api projects/acme%2Fsecret/merge_requests: ERROR: Oauth2: invalid_grant",
+    tool="glab", msg_class="auth", err="ERROR: Oauth2: invalid_grant",
+)  # as run() raises it: the argv before ": " stays out of the line
+assert greenlight.scan_cause(_gl_err, {"msg": "GitLab sign-in needed"}) == "scan failed (GitLab sign-in needed): ERROR: Oauth2: invalid_grant"
 (greenlight.STATE / "scan_error.json").unlink()
+# precheck_cli formats adopt.plan's real signed-out gh failure in one line without leaking GraphQL query (which has ": ")
+_out, _err = _io.StringIO(), _io.StringIO()
+_pre_row = row("ws-a", "ci") | {"id": "w1", "project": "acme/widgets", "branch": "main"}
+_gh_calls = []
+def _fake_gh_run(cmd, *_a, **_kw):
+    _gh_calls.append(list(cmd))
+    return subprocess.CompletedProcess(cmd, 4, "", "To get started with GitHub CLI, please run:  gh auth login\n")
+with _cl.redirect_stdout(_out), _cl.redirect_stderr(_err), \
+        mock.patch.object(greenlight, "scan", return_value={"rows": [_pre_row], "ts": 1}), \
+        mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "precheck"]), \
+        mock.patch.object(adopt, "repo_map", return_value={"acme/widgets": {"id": "r-gh", "path": "/w/widgets", "forge": "github"}}), \
+        mock.patch.object(greenlight.subprocess, "run", side_effect=_fake_gh_run), \
+        mock.patch.object(cleanup, "scan", return_value=[{"verdict": "keep"}]), \
+        mock.patch("session_reaper.count_if_enabled", return_value=0):
+    try:
+        greenlight.main()
+        raise AssertionError("must exit")
+    except SystemExit as _e:
+        assert _e.code == 1, _e.code
+assert _gh_calls and "graphql" in _gh_calls[0], _gh_calls
+assert _err.getvalue().strip() == (
+    "adopt plan failed (GitHub sign-in needed; run gh auth login, then ↻): "
+    "To get started with GitHub CLI, please run:  gh auth login"
+), _err.getvalue()
+assert "0 actionable workspace(s) or adoption(s)" in _out.getvalue(), _out.getvalue()
+# scan_cause uses _gl_err (not partition(": ")) so real GraphQL queries with ": " never leak on empty stderr or timeout
+_gql_cmd = ["gh", "api", "graphql", "-f", f"query={greenlight.GH_PR_QUERY}"]
+with mock.patch.object(greenlight.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 4, "", "")):
+    try:
+        greenlight.run(_gql_cmd)
+        raise AssertionError("must raise")
+    except RuntimeError as _e:
+        assert greenlight.scan_cause(_e, what="adopt plan failed") == "adopt plan failed (GitHub failed): exit 4"
+with mock.patch.object(greenlight.subprocess, "run", side_effect=subprocess.TimeoutExpired(_gql_cmd, 30)):
+    try:
+        greenlight.run(_gql_cmd)
+        raise AssertionError("must raise")
+    except subprocess.TimeoutExpired as _tmo:
+        assert getattr(_tmo, "_gl_tool", None) == "gh"
+        assert greenlight.scan_cause(_tmo, what="adopt plan failed") == "adopt plan failed (GitHub timed out; try ↻ again): timed out after 30s"
+# SlotBusy, OSError, and orca_cli also populate _gl_err so args with ": " never leak through scan_cause
+with mock.patch.object(greenlight._proc, "forge_slot", side_effect=greenlight._proc.SlotBusy("all slots busy")), \
+        mock.patch.dict(greenlight._proc._slots, {"starved": False}):
+    try:
+        greenlight.run(_gql_cmd)
+        raise AssertionError("must raise")
+    except RuntimeError as _e:
+        assert greenlight.scan_cause(_e, what="adopt plan failed") == (
+            "adopt plan failed (GitHub calls queued too long on this machine; try ↻ again): all slots busy"
+        )
+with mock.patch.object(greenlight.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory")):
+    try:
+        greenlight.run(["/opt/private/bin/gh", "api", "graphql", "-f", f"query={greenlight.GH_PR_QUERY}"])
+        raise AssertionError("must raise")
+    except RuntimeError as _e:
+        assert greenlight.scan_cause(_e, what="adopt plan failed") == (
+            "adopt plan failed (GitHub CLI isn't installed (or not on PATH); "
+            "install it or put it on the scan's PATH, then ↻): gh: No such file or directory"
+        )
+with mock.patch.object(greenlight, "run", return_value=json.dumps({"ok": False, "error": "daemon stopped"})):
+    try:
+        greenlight.orca_cli("worktree", "set", "--comment", "a: b")
+        raise AssertionError("must raise")
+    except RuntimeError as _e:
+        assert greenlight.scan_cause(_e) == "scan failed (Orca failed; check Orca is running, then ↻): daemon stopped"
 # a scan that dies says why in scan_error.json (the dashboard footer shows it): tool, class and fix only, never the argv; a good scan clears it
 def scan_dies(exc):
     with mock.patch.object(greenlight, "scan", side_effect=exc), mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan"]):
@@ -342,7 +411,7 @@ def scan_dies(exc):
             pass
     return json.loads((greenlight.STATE / "scan_error.json").read_text())
 e = scan_dies(RuntimeError('glab api projects/acme%2Fsecret/merge_requests?state=opened: ERROR\n  Oauth2: "invalid_grant" "The provided authorization grant is invalid, expired"'))
-assert (e["msg"], e["class"], e["fix"]) == ("GitLab login expired", "auth", "run glab auth login --hostname gitlab.com, then ↻") and "secret" not in json.dumps(e)
+assert (e["msg"], e["class"], e["fix"]) == ("GitLab sign-in needed", "auth", "run glab auth login --hostname gitlab.com, then ↻") and "secret" not in json.dumps(e)
 # run() attaches _gl_tool + _gl_class directly on RuntimeError, so argv containing ": " or "login" (GraphQL queries) never misclassifies
 with mock.patch.object(greenlight.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502 Bad Gateway")):
     try:
@@ -355,7 +424,9 @@ assert (e["msg"], e["class"], e["fix"]) == ("GitHub server error", "transient", 
 e = scan_dies(RuntimeError("glab api projects/acme%2Ftoken-login/merge_requests?state=opened: HTTP 502 Bad Gateway"))
 assert (e["msg"], e["class"], e["fix"]) == ("GitLab server error", "transient", "try ↻ again") and "token-login" not in json.dumps(e)
 e = scan_dies(RuntimeError("gh api x: HTTP 429 Too Many Requests"))
-assert (e["msg"], e["fix"]) == ("GitHub rate limited", "wait a few minutes, then ↻")
+assert (e["msg"], e["fix"]) == ("GitHub rate limited", "its hourly limit can take up to an hour to reset, then ↻")
+e = scan_dies(RuntimeError("glab api x: HTTP 429 Too Many Requests"))
+assert (e["msg"], e["fix"]) == ("GitLab rate limited", "wait a few minutes, then ↻")
 e = scan_dies(subprocess.TimeoutExpired(["glab", "api", "x"], 45))
 assert (e["msg"], e["fix"]) == ("GitLab timed out", "try ↻ again")
 e = scan_dies(RuntimeError("/usr/local/bin/orca-ide worktree ps: connection refused"))
@@ -659,6 +730,13 @@ th = lambda first, last, done=False: {"isResolved": done, "first": {"nodes": [{"
 p = gh_pr(reviewThreads={"nodes": [th("alice", "alice"), th("alice", "octo"), th("alice", "alice", True)]})
 assert len(greenlight.unresolved(p)) == 2 and not p["blocking_discussions_resolved"]
 assert [d["notes"][-1]["author"]["username"] for d in greenlight.unresolved(p)] == ["alice", greenlight.ME]
+# more than 100 threads: the unresolved one is on the last page, and still counts
+_page = lambda nodes, after: {"nodes": nodes, "pageInfo": {"hasNextPage": bool(after), "endCursor": after}}
+_more = [json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": t}}}}) for t in (_page([th("alice", "bob", True)] * 100, "c2"), _page([th("alice", "alice")], None))]
+with mock.patch.object(greenlight, "run", side_effect=[gh_raw(reviewThreads=_page([th("alice", "bob", True)] * 100, "c1")), *_more]) as _r:
+    p = greenlight.gh_pr("octo/greenlight", 23)
+assert len(p["_discussions"]) == 201 and len(greenlight.unresolved(p)) == 1 and not p["blocking_discussions_resolved"]
+assert [a for c in _r.call_args_list for a in c.args[0] if a.startswith("after=")] == ["after=c1", "after=c2"]
 # {threads} and {failed_jobs}: who, where, the first line; GitHub's failed checks with their links
 p = gh_pr(reviewThreads={"nodes": [{"isResolved": False, "first": {"nodes": [{"author": {"login": "alice"}, "body": "\n Why this?\nmore", "path": "a.py", "line": 3}]},
                                     "last": {"nodes": [{"author": {"login": "alice"}}]}}]})

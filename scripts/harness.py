@@ -42,12 +42,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import attach
 import bins
 import diag
 import harness_limits
 import harness_models
 import subscriptions
+import update
 import worktree_trust
 from _gl import config_store as _gl_config_store, harnesses_gen, paths as _gl_paths
 from _gl.state_io import write_private_atomic as _write_private_atomic
@@ -154,7 +156,8 @@ def route(model, default="claude"):
 
 
 def conf(name):
-    return (CONFIG.get("harnesses") or {}).get(name) or {}
+    c = (CONFIG.get("harnesses") or {}).get(name)
+    return c if isinstance(c, dict) else {}  # a hand-edited "codex": true mustn't take the board down
 
 
 def binary(name):
@@ -337,7 +340,7 @@ def ask_hook(name):
 @functools.lru_cache(maxsize=2)
 def _hook_settings(bypass: bool) -> str:
     # Only the bypass preference varies. Keep the cached string immutable and each argv fresh.
-    hook = str(Path(__file__).resolve().parent / "agent_hook.py")
+    hook = str(update.stable_script("agent_hook.py", __file__))  # through `current`: this version's folder goes a day after a swap
     # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
     cmd = shlex.join(["python3", hook, "--claude-stop-ask"]) + " || true"
     def relay(event: str) -> dict[str, Any]:
@@ -495,6 +498,37 @@ def installed(name):
     return bins.is_executable(b) if os.sep in b else bool(shutil.which(b))
 
 
+def _usable_agents(agents: Any) -> list[str]:
+    if not isinstance(agents, list):
+        return []
+    return [a.strip() for a in agents if isinstance(a, str) and a.strip()]
+
+
+def _installed_first_defaults() -> list[str]:
+    agents = list(DEFAULT_AGENTS)
+    if installed(agents[0]):
+        return agents
+    found = (
+        [a for a in agents[1:] if installed(a)]
+        or [a for a in harnesses_gen.FALLBACK_ORDER if a not in agents and installed(a)]
+    )
+    return found + [a for a in agents if a not in found] if found else agents
+
+
+def _lead_with_installed() -> None:
+    """When `agents` is unset (or has no usable entries) in config.json, put an installed agent first."""
+    agents = CONFIG.get("agents")
+    if not _usable_agents(agents):
+        CONFIG["agents"] = _installed_first_defaults()
+        return
+    if _gl_config_store.has_explicit("agents") or agents != list(DEFAULT_AGENTS):
+        return
+    CONFIG["agents"] = _installed_first_defaults()
+
+
+_lead_with_installed()  # once per process: the lists the pages and dispatch read need no lookup of their own
+
+
 def _probe_login(name: str, env: Mapping[str, str] | None = None) -> bool:
     # A fallback probe also runs before the primary starts. Bound its cost, and
     # keep all output private (login status can print part of an API key).
@@ -547,6 +581,9 @@ def agy_home(env=None) -> Path:
     """Directory holding Antigravity CLI state and OAuth credentials."""
     src = os.environ if env is None else env
     return Path(src.get("AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli")
+
+
+LOGIN_CHECKED = ("claude", "codex", "agy")  # the agents whose sign-in unavailable() looks at; any other passes once installed
 
 
 def unavailable(name: str, sub: str = "default") -> str | None:
@@ -894,6 +931,20 @@ def subscription_eligible(
     expanded = [(subscriptions.key(h, sub["id"]), model, effort)
                 for h, model, effort in chain for sub in subscriptions.for_harness(h)]
     return eligible(expanded, record=record, local=local)
+
+
+def none_ready(skips: Sequence[str]) -> str:
+    """eligible()'s reasons, when nothing is left to launch, as a sentence for a person: who to sign in, on this machine."""
+    why: dict[str, list[str]] = {}
+    for skip in skips:
+        who, _, reason = skip.rstrip(")").rpartition(" (")
+        name = subscriptions.label(who.partition(":")[0])
+        if name not in why.setdefault(reason, []):
+            why[reason].append(name)
+    missing = why.pop("missing", [])  # left out while another agent is a sign-in or a reset away
+    words = {"auth": "not signed in (run it once in a terminal on that machine)", "cooldown": "out of quota", "usage_cap": "out of quota"}
+    said = [f"{', '.join(names)}: {words.get(reason, reason)}" for reason, names in why.items()]
+    return "No agent can start. " + "; ".join(said or [f"{', '.join(missing) or 'none'}: not installed"])
 
 
 def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:

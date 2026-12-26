@@ -9,7 +9,9 @@ import re
 import subprocess
 from pathlib import Path
 
+import ade_common
 import bins
+from _gl import repo_config
 
 
 class _WtMissing(RuntimeError):
@@ -19,7 +21,7 @@ class _WtMissing(RuntimeError):
 def _git_wt_dest(repo, branch):
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-") or "worktree"
     base = Path(os.environ.get("GREENLIGHT_WORKTREES") or Path.home() / ".worktrees").expanduser().resolve()
-    root = base / Path(repo).resolve().name
+    root = base / repo_config.repo_name(Path(repo).resolve())
     root.mkdir(parents=True, exist_ok=True)
     return str(root / slug)
 
@@ -87,7 +89,11 @@ def run(repo, *args, timeout=120):
         detail = f": {e.strerror}" if e.strerror else ""
         raise RuntimeError(f"Worktrunk at {binary} can't run ({type(e).__name__}){detail}: check WORKTRUNK_BIN or bins.wt in config.json") from None
     if p.returncode:
-        raise RuntimeError(f"{label}: {(p.stderr or p.stdout).strip()[:300]}")
+        said = (p.stderr or p.stdout).strip()
+        if "unexpected argument" in said:  # --no-hooks and switch's --format came with 0.35
+            raise RuntimeError(f"{label}: Greenlight needs Worktrunk 0.35 or newer, and {binary} doesn't know an option it uses. "
+                               f"Update it (brew upgrade worktrunk, or https://worktrunk.dev). It said: {said.splitlines()[0][:120]}")
+        raise RuntimeError(f"{label}: {said[:300]}")
     return p.stdout
 
 
@@ -124,6 +130,12 @@ def _switch_path(repo, branch, stdout):
     return paths[0]
 
 
+def _default_base(repo):
+    """The default branch, as wt starts a branch with no base from; None (git's HEAD) when the repo names none."""
+    refs = ("origin/HEAD", "origin/main", "origin/master", "main", "master")
+    return next((r for r in refs if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{r}^{{commit}}")), None)
+
+
 def create(repo, branch, base=None):
     """Create a branch and worktree; return its actual path from Worktrunk (or git worktree fallback)."""
     if not _valid_ref(branch) or (base is not None and not _valid_ref(base)):
@@ -135,8 +147,8 @@ def create(repo, branch, base=None):
         return _switch_path(repo, branch, run(repo, *args))
     except _WtMissing:
         dest = _git_wt_dest(repo, branch)
-        git_args = ["add", "-b", branch, dest]
-        if base is not None:
+        git_args = ["add", "--no-track", "-b", branch, dest]  # as wt: the base isn't where it pushes
+        if base := base or _default_base(repo):
             git_args.append(base)
         _git_worktree(repo, *git_args)
         return dest

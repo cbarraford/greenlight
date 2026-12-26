@@ -117,6 +117,8 @@ def state_of(r, blk=None):
         return "queued", "greenlight dispatches next"
     if nxt["owner"] == "done":
         return "done", "goal reached"
+    if nxt["owner"] in ("parked", "dependency") and nxt.get("action"):
+        return "quiet", nxt["action"]  # the step says it in words; "waiting on parked" says nothing
     return "quiet", f"waiting on {nxt['owner']}"
 
 
@@ -183,6 +185,8 @@ def _merge_advice(a, mr):
         return "Merge from here when the hold is over, or take the hold out of the goal."
     if "nobody else reviews" in a:
         return "Read the diff yourself, then merge from here."
+    if "approved and mergeable" in a:
+        return "It's approved: merge from here when you're happy with it."
     if "nothing blocks it" in a:
         return "Nothing blocks it: merge from here when you're happy with it."
     if "rebase" in a:

@@ -2059,4 +2059,25 @@ finally:
     orchestrate.script = _saved_script_ss
 print("single-scan tick ok")
 
+# `plan` before the first scan says so (and why the last one failed), instead of a FileNotFoundError
+_saved_last = (HOME / "last.json").read_text()
+(HOME / "last.json").unlink()
+_err_f = HOME / "scan_error.json"
+_err_f.unlink(missing_ok=True)
+def _plan_exit():
+    with mock.patch.object(sys, "argv", ["orchestrate.py", "plan"]):
+        try:
+            orchestrate.main()
+        except SystemExit as e:
+            return e.code
+assert _plan_exit() == "no scan yet: run greenlight.py scan first"
+_err_f.write_text(json.dumps({"ts": int(time.time()), "msg": "GitHub sign-in needed", "fix": "run gh auth login"}))
+assert _plan_exit() == "no scan yet: the last scan failed: GitHub sign-in needed; run gh auth login"
+(HOME / "last.json").write_text(json.dumps({"ts": 1, "rows": []}))
+with mock.patch.object(orchestrate, "plan_tick", return_value=[]), contextlib.redirect_stderr(io.StringIO()) as _pe, contextlib.redirect_stdout(io.StringIO()):
+    assert _plan_exit() is None
+assert "GitHub sign-in needed" in _pe.getvalue()
+_err_f.unlink()
+(HOME / "last.json").write_text(_saved_last)
+
 print("test_orchestrate ok")

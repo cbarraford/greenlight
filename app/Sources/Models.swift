@@ -533,7 +533,7 @@ func treeRepoMap(_ trees: [[String: Any]], pingHost: String? = nil, defaultHost:
 func resolvePingWorkspaces(ws: [String]?, pingHost: String? = nil, pucks: [[String: Any]], trees: [[String: Any]] = [],
                            defaultHost: String = host) -> [(path: String?, repo: String?)] {
     guard let ws, !ws.isEmpty else { return [] }
-    let treeRepoByPath = treeRepoMap(trees, pingHost: pingHost, defaultHost: defaultHost)
+    lazy var treeRepoByPath = treeRepoMap(trees, pingHost: pingHost, defaultHost: defaultHost)  // only for a row with no repo of its own: this runs per question, on main
     var out = [(path: String?, repo: String?)]()
     for raw in ws {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -826,6 +826,12 @@ func fmt(_ t: TimeInterval) -> String {
 }
 
 func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+/// A command line for a host's login shell that runs `cmd` in sh, whatever that shell is: fish rejects `f=…;` and `$((…))`, and
+/// reads `\\` and `\'` as escapes inside single quotes, so each backslash goes outside them.
+/// ponytail: a line break or a `!` in `cmd` still trips a csh login shell
+func shLine(_ cmd: String) -> String {
+    "exec sh -c '" + cmd.map { $0 == "'" ? "'\\''" : $0 == "\\" ? "'\\\\'" : String($0) }.joined() + "'"
+}
 
 /// Open in editor's way into a workspace: the folder itself on this Mac; on a remote host Zed's cli takes ssh://host/path,
 /// VS Code and Cursor their vscode-remote URL (VS Code asks once whether to let it open), the path percent-encoded.
@@ -833,8 +839,8 @@ enum EditorOpen: Equatable { case folder(String), zedCLI(String), url(URL) }
 func editorOpen(bid: String, host: String, cwd: String) -> EditorOpen? {
     guard !cwd.isEmpty else { return nil }
     if host.isEmpty || host == "local" { return .folder(cwd) }
-    if bid == "dev.zed.Zed" { return .zedCLI("ssh://\(host)\(cwd)") }
     guard let path = cwd.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+    if bid == "dev.zed.Zed" { return .zedCLI("ssh://\(host)\(path)") }
     return URL(string: "\(bid == "com.microsoft.VSCode" ? "vscode" : "cursor")://vscode-remote/ssh-remote+\(host)\(path)").map(EditorOpen.url)
 }
 /// Lexical POSIX path normalizer (never touches the local Mac filesystem, so remote Linux paths like /tmp stay /tmp).

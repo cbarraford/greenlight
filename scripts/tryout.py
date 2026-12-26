@@ -74,18 +74,25 @@ GATE_CMDS: dict[str, list[str]] = {
     "test-ios": ["make", "test-ios"],
     "bughunt-fuzz": ["make", "bughunt"],
 }
+DEFAULT_GATE_SECS = 600
+GATE_SECS = {"test-ios": 3900}  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
+IOS_WAIT_SECS = GATE_SECS["test-ios"] + 300  # one whole suite ahead in its single slot, and its cleanup
 MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
-CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift", "test-ios"})  # a simulator needs no desktop
+CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift"})
+# A simulator needs no desktop, and a suite this long would starve the pre-push typecheck of the CPU slot.
+IOS_REMOTE_GATES = frozenset({"test-ios"})
 # Gates that drive the real app on the desktop. test-webkit is headless Playwright: it needs a Mac, not the desktop.
 GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 GATE_CACHE_PRUNE_DAYS = 14
-CI_CHECK_GATE_MAP: dict[str, tuple[str, ...]] = {
+# Tuple keys list the shards of one suite: they stand in for its gate only when every shard is green.
+CI_CHECK_GATE_MAP: dict[str | tuple[str, ...], tuple[str, ...]] = {
     "python-and-lint": ("lint", "test-py"),
     "js-playwright (chromium)": ("test-js",),
     "js-playwright (webkit)": ("test-webkit",),
     "macos-swift": ("typecheck", "test-swift", "test-ui"),
     "macos-swift (native-ui)": ("test-ui",),
+    ("macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"): ("test-ui",),
     "macos-swift (swift)": ("typecheck", "test-swift"),
 }
 
@@ -337,22 +344,22 @@ def _dir_size_mb(p: Path) -> float:
 
 
 def _scan_lock_dirs(locks: Path, gui: Path | None = None) -> list[tuple[str, Path]]:
-    """Return (pool_name, slot_dir) pairs across flat `locks/` and split `locks/{cpu,gui}/` pools (gui: the shared desktop's)."""
+    """Return (pool_name, slot_dir) pairs across flat `locks/` and split `locks/{cpu,ios,gui}/` pools (gui: the shared desktop's)."""
     out: list[tuple[str, Path]] = []
-    for pool, base in (("", locks), ("cpu", locks / "cpu"), ("gui", gui or locks / "gui")):
+    for pool, base in (("", locks), ("cpu", locks / "cpu"), ("ios", locks / "ios"), ("gui", gui or locks / "gui")):
         if base.is_dir():
             out.extend((pool, d) for d in sorted(base.glob("slot-*.lock")))
     return out
 
 
 def local_status(root_dir: Path | None = None, gui: Path | None = None) -> dict[str, Any]:
-    """Inspect local/remote tryout root: active slots (flat + cpu/gui pools), mirror count, and disk usage.
+    """Inspect local/remote tryout root: active slots (flat + cpu/ios/gui pools), mirror count, and disk usage.
     gui: the desktop's lock folder when the root is a custom one, which never holds it."""
     root = root_dir or Path(DEFAULT_REMOTE_ROOT).expanduser()
     locks = root / "locks"
     gui = gui or locks / "gui"
     active: list[dict[str, Any]] = []
-    pools: dict[str, list[dict[str, Any]]] = {"cpu": [], "gui": []}
+    pools: dict[str, list[dict[str, Any]]] = {"cpu": [], "ios": [], "gui": []}
     for pool, d in _scan_lock_dirs(locks, gui):
         if _reclaim_if_dead(d):
             continue
@@ -457,7 +464,7 @@ def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, 
 
 
 def _run_gate_cmd(
-    cwd: Path, name: str, argv: list[str], timeout: int = 600,
+    cwd: Path, name: str, argv: list[str], timeout: int = DEFAULT_GATE_SECS,
     cancel_event: threading.Event | None = None, extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
@@ -745,7 +752,7 @@ def _remaining_timeout(deadline: float | None, default_to: int | None) -> int | 
 def _invoke_gate(cwd: Path, g: str, argv: list[str], cancel_event: threading.Event | None,
                  extra_env: dict[str, str] | None, gate_timeout: int | None = None,
                  deadline: float | None = None) -> dict[str, Any]:
-    eff_to = _remaining_timeout(deadline, gate_timeout)
+    eff_to = _remaining_timeout(deadline, gate_timeout or GATE_SECS.get(g))
     if eff_to is not None and eff_to <= 0:
         return {"name": g, "ok": False, "rc": 124, "secs": 0.0, "timed_out": True, "budget_clipped": True, "detail": "skipped (budget exceeded)"}
     kw: dict[str, Any] = {}
@@ -849,7 +856,7 @@ def _try_acquire_slot(
         try:
             stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
         except TimeoutError:
-            if deadline is not None or slot_dir.name == "gui":
+            if deadline is not None or slot_dir.name in ("gui", "ios"):  # after other pools: keep what they passed
                 yield False
                 return
             raise
@@ -910,12 +917,13 @@ def _exec_split_pools(
     cwd: Path, out_dir: Path, gate_list: list[str], slot_dir: Path, max_slots: int,
     want_screenshots: bool, fail_fast: bool, extra_env: dict[str, str] | None,
     slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS, gate_timeout: int | None = None,
-    deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS,
+    deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS, ios_wait_secs: int = IOS_WAIT_SECS,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
-    """Run CPU gates (`typecheck`, `test-swift`) and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
+    """Run CPU gates (`typecheck`, `test-swift`), the iPhone suite and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
     cpu_gates = [g for g in gate_list if g in CPU_REMOTE_GATES]
+    ios_gates = [g for g in gate_list if g in IOS_REMOTE_GATES]
     gui_gates = [g for g in gate_list if g in GUI_REMOTE_GATES]
-    other_gates = [g for g in gate_list if g not in CPU_REMOTE_GATES and g not in GUI_REMOTE_GATES]
+    other_gates = [g for g in gate_list if g not in CPU_REMOTE_GATES | IOS_REMOTE_GATES | GUI_REMOTE_GATES]
     results: list[dict[str, Any]] = []
     defects: list[str] = []
     unproven: list[str] = []
@@ -923,11 +931,12 @@ def _exec_split_pools(
     shots: list[str] = []
     tel: dict[str, Any] = {"split_pools": True}
     aborted = False
-    for pool_dir, batch in ((slot_dir, other_gates), (slot_dir / "cpu", cpu_gates)):
+    for pool_dir, batch, wait in ((slot_dir, other_gates, slot_wait_secs), (slot_dir / "cpu", cpu_gates, slot_wait_secs),
+                                  (slot_dir / "ios", ios_gates, ios_wait_secs)):
         if not batch or aborted:
             skipped.extend(batch if aborted else [])
             continue
-        r, d, u, sk, failed, over = _run_pool_phase(pool_dir, batch, cwd, max_slots, slot_wait_secs, fail_fast, extra_env, gate_timeout, deadline)
+        r, d, u, sk, failed, over = _run_pool_phase(pool_dir, batch, cwd, max_slots, wait, fail_fast, extra_env, gate_timeout, deadline)
         results.extend(r)
         defects.extend(d)
         unproven.extend(u)
@@ -978,6 +987,7 @@ def exec_local(
         return {"ok": False, "error": f"insufficient disk space on {runner_label}: {free_gb} GB free < {min_free_gb} GB"}
 
     gui_wait = GUI_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
+    ios_wait = IOS_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
     if slot_wait_secs is None:
         slot_wait_secs = DEFAULT_SLOT_WAIT_SECS
     gate_list = list(gates)
@@ -995,7 +1005,7 @@ def exec_local(
         if split_pools:
             results, defects, unproven, skipped, shots, extra_tel = _exec_split_pools(
                 cwd, out_dir, gate_list, slot_dir, max_slots, want_screenshots, fail_fast,
-                swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait,
+                swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait, ios_wait_secs=ios_wait,
                 gate_timeout=gate_timeout, deadline=deadline,
             )
             telemetry.update(extra_tel)
@@ -1175,7 +1185,7 @@ def remote_doctor(host: str, min_free_gb: float = DEFAULT_MIN_FREE_GB, remote_ro
         "ram=round(int(p.stdout.strip())/(1<<30),2) if p and p.returncode==0 and p.stdout.strip().isdigit() else None;"
         "ws=(subprocess.run(['pgrep','-x','WindowServer'],capture_output=True).returncode==0) if is_mac else None;"
         f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
-        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',gui) if b.is_dir());"
+        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',locks/'ios',gui) if b.is_dir());"
         f"disk_ok=free_gb>={float(min_free_gb)};"
         "ok=disk_ok and tools['python3'] and tools['git'] and ((not is_mac) or (tools['swiftc'] and bool(ws)));"
         f"print(json.dumps({{'ok':ok,'os':platform.system(),'arch':platform.machine(),'ram_gb':ram,'cpus':os.cpu_count() or 1,'free_gb':free_gb,'min_free_gb':{float(min_free_gb)},'disk_ok':disk_ok,'window_server':ws,'tools':tools,'busy':busy}}))"
@@ -1192,8 +1202,8 @@ def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str
         "import json,os,shutil; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser();"
         f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
-        "locks=root/'locks'; active=[]; pools={'cpu':[],'gui':[]}\n"
-        "for pool,b in (('',locks),('cpu',locks/'cpu'),('gui',gui)):\n"
+        "locks=root/'locks'; active=[]; pools={'cpu':[],'ios':[],'gui':[]}\n"
+        "for pool,b in (('',locks),('cpu',locks/'cpu'),('ios',locks/'ios'),('gui',gui)):\n"
         " if not b.is_dir(): continue\n"
         " for d in sorted(b.glob('slot-*.lock')):\n"
         "  m={}\n"
@@ -1392,20 +1402,25 @@ def ci_reusable_gates(green_checks: set[str], cfg: dict[str, Any] | None = None)
     """Map green CI check names to `{gate: check_name}` using default + config `ci_check_map`."""
     if not green_checks:
         return {}
-    mapping: dict[str, tuple[str, ...]] = dict(CI_CHECK_GATE_MAP)
+    mapping: dict[tuple[str, ...], tuple[str, ...]] = {
+        (k,) if isinstance(k, str) else k: v for k, v in CI_CHECK_GATE_MAP.items()
+    }
     extra = (cfg or {}).get("ci_check_map")
     if isinstance(extra, dict):
         for k, v in extra.items():
             if isinstance(k, str) and isinstance(v, (list, tuple)):
-                mapping[k] = tuple(str(g) for g in v if str(g).strip())
+                mapping[(k,)] = tuple(str(g) for g in v if str(g).strip())
     low_checks = {c.lower(): c for c in green_checks}
     reusable: dict[str, str] = {}
-    for check_pat, mapped_gates in mapping.items():
-        matched = check_pat if check_pat in green_checks else low_checks.get(check_pat.lower())
-        if not matched:
+    for check_names, mapped_gates in mapping.items():
+        if not check_names:
             continue
+        matched = [c if c in green_checks else low_checks.get(c.lower(), "") for c in check_names]
+        if not all(matched):
+            continue
+        label = " + ".join(matched)
         for g in mapped_gates:
-            reusable.setdefault(g, matched)
+            reusable.setdefault(g, label)
     return reusable
 
 
@@ -1420,9 +1435,10 @@ def _probe_host_slot(host: str, remote_root: str, pool: str = "", max_slots: int
             roots.append(rem_p)
         gui = Path(REMOTE_GUI_DIR).expanduser()  # one desktop for every root: counted once
         live = {d: p for rt in roots for p, d in _scan_lock_dirs(rt / "locks", gui) if not _reclaim_if_dead(d)}
-        active_n = sum(pool not in ("cpu", "gui") or p in ("", pool) for p in live.values())
+        active_n = sum(pool not in ("cpu", "ios", "gui") or p in ("", pool) for p in live.values())
         return {"host": "local", "reachable": True, "busy": active_n >= cap}
-    dirs_expr = {"cpu": "(locks, locks/'cpu')", "gui": "(locks, gui)"}.get(pool, "(locks, locks/'cpu', gui)")
+    dirs_expr = {"cpu": "(locks, locks/'cpu')", "ios": "(locks, locks/'ios')", "gui": "(locks, gui)"}.get(
+        pool, "(locks, locks/'cpu', locks/'ios', gui)")
     body = (
         "import json,os,shutil,time; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser(); locks=root/'locks'; live=0; now=time.time()\n"
@@ -1483,11 +1499,17 @@ def select_remote_host(hosts: list[str], cfg: dict[str, Any], pool: str = "") ->
 
 # ---- High-level plan & run orchestration ----
 
-def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "") -> dict[str, Any]:
+def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", *, runnable: bool = False) -> dict[str, Any]:
+    """What this diff needs. `runnable` leaves out the make targets the repo doesn't have: running one only fails, and the
+    grade still asks for it (or for web_env.py's evidence). It asks make, so only for a checkout whose gates you run anyway."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
     files = verify_grade.diff_files_git(root, base=base)
     info = verify_grade.classify_diff(files)
+    if runnable and not {"swift", "macos"} & set(info["tiers"]):
+        have = verify_grade.repo_make_targets(root)
+        info["required_gates"] = [g for g in info["required_gates"] if g in have]
+        info["needs_mac"] = any(g in MAC_ONLY_GATES for g in info["required_gates"])
     # A configured host takes the Mac-only gates even on a Mac: agents on a laptop must not launch the app there.
     chosen = _resolve_host(host, cfg, bool(info["needs_mac"]))
     sc = lifestage.scenarios_for({"path": str(root)})
@@ -1592,6 +1614,8 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
     hosts = configured_hosts(cfg)
     if gates_need_mac and len(hosts) > 1:
         pool = "gui" if (want_screenshots or want_fuzz or any(g in GUI_REMOTE_GATES for g in gates)) else "cpu"
+        if pool == "cpu" and IOS_REMOTE_GATES.intersection(gates):
+            pool = "ios"  # the slot held longest decides
         return select_remote_host(hosts, cfg, pool=pool)
     if gates_override is not None:
         return _resolve_host("", cfg, gates_need_mac)
@@ -1615,11 +1639,13 @@ def _execute_pending_gates(
     eff_budget = _finite_budget(budget_secs)
     slot_wait = min(15, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
-    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200
+    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(GATE_SECS.get(g, 0) for g in pending)
+    if eff_budget is None and split_pools and IOS_REMOTE_GATES.intersection(pending):
+        ssh_to += slot_wait or IOS_WAIT_SECS  # its own pool's wait
     if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
         # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
         cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))
-        other_pool = gates_override is not None and bool(set(pending) - CPU_REMOTE_GATES - GUI_REMOTE_GATES)
+        other_pool = gates_override is not None and bool(set(pending) - CPU_REMOTE_GATES - IOS_REMOTE_GATES - GUI_REMOTE_GATES)
         pools = int(cpu_pool) + int(other_pool) if split_pools else 1
         ssh_to += (slot_wait or GUI_WAIT_SECS) + pools * (slot_wait or DEFAULT_SLOT_WAIT_SECS)
     if not pending and not want_screenshots and not want_fuzz:
@@ -1690,9 +1716,10 @@ def _merge_cached_into_bundle(
     return bundle
 
 
-def _named_local_checks(root: Path, gates: list[str], host: str, record_target: str) -> list[dict[str, Any]]:
+def _named_local_checks(root: Path, gates: list[str], host: str, record_target: str, base: str = "") -> list[dict[str, Any]]:
+    """The trusted Local Checks to run: the ones `gates` names, or with `base` (nobody named any) all this diff calls for."""
     names = [g for g in gates if g not in GATE_CMDS]
-    if not names:
+    if not names and (not base or host not in ("", "local")):
         return []
     import audit  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
@@ -1702,6 +1729,9 @@ def _named_local_checks(root: Path, gates: list[str], host: str, record_target: 
     info = local_gates.declared(project, root)
     if info["invalid"]:
         raise ValueError(f"invalid trusted Local Checks declaration: {local_gates.sanitize(info['invalid'][0])}")
+    if not names:
+        files = local_gates.touched(root, base.removeprefix("origin/"))
+        return [g for g in info["gates"] if g["name"] not in gates and local_gates.applies(g, files, "verify")]
     by_name = {g["name"]: g for g in info["gates"]}
     unknown = [g for g in names if g not in by_name]
     if unknown:
@@ -1749,12 +1779,12 @@ def run_tryout(
     """Orchestrate a full local or remote try-out run, pull artifacts, optionally grade and record."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
-    plan = make_plan(root, base=base, host=host)
+    plan = make_plan(root, base=base, host=host, runnable=True)
     tier = plan["tier"] if tier_override == "auto" else tier_override
     gates = list(gates_override) if gates_override is not None else list(plan["required_gates"])
     if want_fuzz and "bughunt-fuzz" not in gates:
         gates.append("bughunt-fuzz")
-    local_checks = _named_local_checks(root, gates, host, record_target)
+    local_checks = _named_local_checks(root, gates, host, record_target, base if gates_override is None else "")
     built_in = [g for g in gates if g in GATE_CMDS]
     deadline = time.monotonic() + budget_secs if budget_secs is not None else None
     sha = plan["sha"] or "working"
@@ -1789,7 +1819,7 @@ def run_tryout(
         _append_local_checks(bundle, root, local_checks, sha, base, remaining)
         unchanged = unchanged and _tree_and_base(root, base) == (tree_hash, base_sha) and _git_head(root) == sha
     if require:
-        _require_gates(bundle, gates, want_screenshots=want_screenshots)
+        _require_gates(bundle, gates or [g["name"] for g in local_checks], want_screenshots=want_screenshots)
     bundle["required_gates"] = [*plan["required_gates"], *(g["name"] for g in local_checks)]
 
     bundle["goal"] = goal
@@ -1981,7 +2011,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--cwd", default=".")
     p_run.add_argument("--host", default="")
     p_run.add_argument("--base", default="origin/main")
-    p_run.add_argument("--tier", default="auto", choices=("auto", "python", "web", "swift", "macos", "full", "docs"))
+    p_run.add_argument("--tier", default="auto", choices=("auto", "python", "web", "ios", "swift", "macos", "full", "docs"))
     p_run.add_argument("--gates", default=None, help="Comma-separated gate names (overrides diff-inferred gates)")
     p_run.add_argument("--fuzz", action="store_true", help="Include short bughunt fuzz soak on macOS")
     p_run.add_argument("--screenshots", action="store_true", help="Capture light/dark --uitest screenshots on macOS")
@@ -2083,7 +2113,7 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "gc":
             res = remote_gc(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], max_age_hours=a.max_age_hours, remote_root=cfg["remote_root"])
         elif a.cmd == "plan":
-            res = make_plan(a.cwd, base=a.base, host=a.host)
+            res = make_plan(a.cwd, base=a.base, host=a.host, runnable=True)
         elif a.cmd == "_exec-local":
             gates = [g.strip() for g in a.gates.split(",") if g.strip()]
             env_split = os.environ.get("GREENLIGHT_TRYOUT_SPLIT_POOLS") == "1"

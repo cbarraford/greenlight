@@ -1018,7 +1018,8 @@ def score_outbound(state, comments, *, kind="review", diff="", goal=""):
 def git(path, *args, timeout=60):
     try:
         # Capture raw bytes and decode without universal newlines so CR (\r) is never converted to LF (\n).
-        p = subprocess.run(["git", "--no-replace-objects", "-C", str(path), *args], capture_output=True, timeout=timeout)
+        p = subprocess.run(["git", "--no-replace-objects", "-C", str(path), "-c", "log.showSignature=false", *args],
+                           capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
@@ -1058,7 +1059,7 @@ def create_draft_pr(path, project, forge, branch, target, title, body):
                    "--title", title, "--body-file", str(body_file)]
         elif forge == "gitlab":
             cmd = ["glab", "mr", "create", "--repo", project, "--source-branch", branch, "--target-branch", target,
-                   "--draft", "--title", title, "--description-file", str(body_file)]
+                   "--draft", "--title", title, "--description", body, "--yes"]  # glab has no flag for a file
         else:
             raise ValueError(f"unsupported forge: {forge}")
         import greenlight
@@ -1105,7 +1106,9 @@ def push_scan_stale(path, row, execute=False):
     if not (row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch")):
         return False
     refs = forge_refs(row["project"], mr["iid"], row["forge"])
-    if not refs or refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]:
+    if not refs:  # the forge didn't answer: a rescan can't read it either, and the gate says so
+        return False
+    if refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]:
         return True
     if (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]:
         return True
@@ -1123,10 +1126,17 @@ def fetch_mr_refs(path, row):
 
 def rescan(path=None):
     """Refresh last.json: just this worktree's row (`scan --workspace`, a few forge calls) when path is given, else one
-    full scan. A failure leaves the old scan, which the gate then refuses as before."""
+    full scan. A failure leaves the old scan, which the gate then refuses as before; it's printed, since the gate's own
+    refusal ("no principal goal") can only speak for the old scan."""
     one = ["--workspace", os.path.realpath(path)] if path else []
-    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run([sys.executable, str(HERE / "greenlight.py"), "scan", *one], capture_output=True, timeout=600)
+    try:
+        p = subprocess.run([sys.executable, str(HERE / "greenlight.py"), "scan", *one], capture_output=True, text=True,
+                           errors="replace", timeout=600)
+        why = (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1] if p.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        why = type(e).__name__
+    if why:
+        print(f"audit: the rescan failed, so the older scan still stands: {redact_diff_pii(redact_secrets(why))}")
 
 
 def refresh_stale_scan(path, execute=False):
@@ -1182,7 +1192,7 @@ def baseline_fixes(path, target, sha):
     out: set[str] = set()
     for ln in (log or "").splitlines():
         h, _, why = ln.partition("\t")
-        files = (git(path, "diff-tree", "--no-commit-id", "--name-only", "-r", h) or "").split() if why.strip() else []
+        files = (git(path, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", h) or "").splitlines() if why.strip() else []
         if files and all(f.startswith("tests/") for f in files):
             out.update(files)
     return sorted(out)
@@ -1303,11 +1313,15 @@ def default_target(path):
     return None
 
 
+# every reader of a patch looks for a/ and b/, which diff.noprefix, diff.mnemonicPrefix and diff.srcPrefix change
+PLAIN_PREFIX = ("--src-prefix=a/", "--dst-prefix=b/")
+
+
 def branch_diff(path, target=None, sha="HEAD"):
     """The branch's own changes: base...sha (merge-base diff), as plain text whatever the worktree's config says: no external diff
     driver or textconv, and a file marked binary (`-diff`) shown anyway. None when there's no base or git fails."""
     base = base_ref(path, target)
-    return base and git(path, "-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
+    return base and git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
 
 
 def branch_messages(path, target=None, sha="HEAD"):
@@ -1351,7 +1365,7 @@ def branch_history(path, target=None, sha="HEAD"):
         parent = history_parent(path, commit, base)
         if not parent:
             return None
-        diff = git(path, "-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color",
+        diff = git(path, "-c", "diff.external=", "diff", *PLAIN_PREFIX, "--no-ext-diff", "--no-textconv", "--text", "--no-color",
                    parent.strip(), commit)
         if diff is None:
             return None
@@ -1388,6 +1402,31 @@ def _run(cmd, timeout=90):
     return p.stdout.decode("utf-8", errors="replace") if p.returncode == 0 else None
 
 
+def _gh_rest(project, path):
+    """One object from GitHub's REST API, or {}. `gh pr` and GraphQL share an hourly limit that a busy host uses up; REST has
+    its own, so the gates read the same live facts here instead of refusing a push that's fine."""
+    import greenlight  # noqa: PLC0415
+    out = _run(["gh", "api", *greenlight._gh_host_flags(project), f"repos/{project}/{path}"], timeout=60)
+    try:
+        d = json.loads(out or "")
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _gh_rest_refs(project, iid):
+    """forge_refs() through REST, or None."""
+    pr = _gh_rest(project, f"pulls/{iid}")
+    head, target = (pr.get("head") or {}).get("sha"), (pr.get("base") or {}).get("ref")
+    if not (head and target and pr.get("state")):
+        return None
+    if pr["state"] != "open":
+        return _ForgeRefs(head, target, None, closed=True)
+    # The PR's own base.sha can be old: read the live branch.
+    oid = (_gh_rest(project, f"git/ref/heads/{quote(target)}").get("object") or {}).get("sha")
+    return _ForgeRefs(head, target, oid)
+
+
 def forge_head(project, iid, forge):
     """The MR's head sha as the forge has it now, or None."""
     out = _run(["gh", "pr", "view", str(iid), "-R", project, "--json", "headRefOid"] if forge == "github"
@@ -1395,7 +1434,7 @@ def forge_head(project, iid, forge):
     try:
         d = json.loads(out or "")
     except ValueError:
-        return None
+        return (_gh_rest(project, f"pulls/{iid}").get("head") or {}).get("sha") if forge == "github" else None
     return d.get("headRefOid") if forge == "github" else d.get("sha")
 
 
@@ -1408,7 +1447,9 @@ def source_is_origin(project, iid, forge):
         try:
             return json.loads(out or "").get("isCrossRepository") is False
         except ValueError:
-            return False
+            pr = _gh_rest(project, f"pulls/{iid}")
+            head, base = (((pr.get(side) or {}).get("repo") or {}).get("id") for side in ("head", "base"))
+            return bool(head) and head == base  # a deleted fork has no repo: not ours
     out = _run(["glab", "mr", "view", str(iid), "-R", repo_ref, "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
@@ -1465,7 +1506,7 @@ def forge_refs(project, iid, forge):
                 return _ForgeRefs(pr["headRefOid"], pr["baseRefName"], target_oid, closed=closed)
         except (ValueError, KeyError, TypeError, AttributeError):
             pass
-        return None
+        return _gh_rest_refs(project, iid)
     out = _run(["glab", "mr", "view", str(iid), "-R", greenlight.forge_repo(project), "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
@@ -1487,6 +1528,7 @@ def forge_refs(project, iid, forge):
 
 def live_thread_snapshot(project, iid, forge, tid):
     """One unresolved discussion: text and note IDs, bound to this MR."""
+    import greenlight  # noqa: PLC0415
     if not isinstance(tid, str) or not tid:
         raise ValueError("reply needs a nonempty thread_id")
     if forge == "github":
@@ -1495,7 +1537,7 @@ def live_thread_snapshot(project, iid, forge, tid):
         query = ("query($id:ID!){node(id:$id){... on PullRequestReviewThread{"
                  "id isResolved pullRequest{number repository{nameWithOwner}} "
                  "comments(first:100){pageInfo{hasNextPage}nodes{id body}}}}}")
-        out = _run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"id={tid}"], timeout=90)
+        out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={query}", "-f", f"id={tid}"], timeout=90)
         d = json.loads(out or "null")
         thread = ((d or {}).get("data") or {}).get("node") or {}
         comments = thread.get("comments") or {}
@@ -1543,6 +1585,7 @@ def live_threads(project, iid, forge, ids):
 
 def post_reply(project, iid, forge, thread_id, body, baseline_text):
     """Post the audited reply to its verified thread, then resolve only that thread."""
+    import greenlight  # noqa: PLC0415
     before = live_thread_snapshot(project, iid, forge, thread_id)
     if before["text"] != baseline_text:
         raise RuntimeError("review thread changed before reply publication")
@@ -1558,7 +1601,7 @@ def post_reply(project, iid, forge, thread_id, body, baseline_text):
         add = ("mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:"
                "{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}")
         resolve = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}"
-        out = _run(["gh", "api", "graphql", "-f", f"query={add}", "-f", f"id={thread_id}", "-f", f"body={body}"], timeout=90)
+        out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={add}", "-f", f"id={thread_id}", "-f", f"body={body}"], timeout=90)
         d = json.loads(out or "null") or {}
         note_id = (((d.get("data") or {}).get("addPullRequestReviewThreadReply") or {}).get("comment") or {}).get("id")
         if d.get("errors") or not note_id:
@@ -1566,7 +1609,7 @@ def post_reply(project, iid, forge, thread_id, body, baseline_text):
         after = live_thread_snapshot(project, iid, forge, thread_id)
         if after["ids"] != before["ids"] + [str(note_id)] or after["text"] != baseline_text + "\n\n" + body:
             raise RuntimeError("reply posted but new reviewer feedback arrived; thread left unresolved")
-        out = _run(["gh", "api", "graphql", "-f", f"query={resolve}", "-f", f"id={thread_id}"], timeout=90)
+        out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={resolve}", "-f", f"id={thread_id}"], timeout=90)
         d = json.loads(out or "null") or {}
         thread = ((d.get("data") or {}).get("resolveReviewThread") or {}).get("thread") or {}
         if d.get("errors") or thread.get("id") != thread_id or thread.get("isResolved") is not True:
@@ -1667,17 +1710,18 @@ def post_review_comment(project, iid, forge, sha, cm, expected_refs=None, review
             raise RuntimeError("forge did not confirm the exact review comment; inspect before retrying")
     elif forge == "gitlab":
         endpoint = f"projects/{quote(project, safe='')}/merge_requests/{iid}"
-        args = ["glab", "api", "-X", "POST", endpoint + "/discussions", "-f", f"body={body}"]
+        post: dict = {"body": body}
         if path:
             if gl_refs is None or position is None:
                 raise RuntimeError("GitLab inline review comment requires diff refs and position")
-            args += ["-f", "position[position_type]=text", "-f", f"position[base_sha]={gl_refs['base_sha']}",
-                     "-f", f"position[start_sha]={gl_refs['start_sha']}", "-f", f"position[head_sha]={sha}",
-                     "-f", f"position[old_path]={position['old_path']}", "-f", f"position[new_path]={position['new_path']}"]
-            for kind in ("old_line", "new_line"):
-                if position[kind] is not None:
-                    args += ["-F", f"position[{kind}]={position[kind]}"]
-        out = _run(args, timeout=90)
+            post["position"] = {"position_type": "text", "base_sha": gl_refs["base_sha"], "start_sha": gl_refs["start_sha"],
+                                "head_sha": sha, **{k: v for k, v in position.items() if v is not None}}
+        # A JSON body: `-f position[x]=…` sends a key by that literal name, and GitLab then drops the line without an error
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as f:
+            json.dump(post, f)
+            f.flush()
+            out = _run(["glab", "api", "-X", "POST", endpoint + "/discussions", "-H", "Content-Type: application/json",
+                        "--input", f.name], timeout=90)
         result = json.loads(out or "null") or {}
         if not result.get("id") or not any(n.get("body") == body for n in result.get("notes") or []):
             raise RuntimeError("forge did not confirm the exact review discussion; inspect before retrying")
@@ -1867,8 +1911,10 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
         with contextlib.suppress(Exception):
             import ws_state
             ref = f"#{iid}" if forge == "github" else f"!{iid}"
+            # a repo with a merge queue only lines the PR up: the command still exits 0
+            did = "Merged" if getattr(forge_refs(project, iid, forge), "closed", True) else "Queued to merge:"
             for card_key, _ in ws_state.cards_for_mr(forge, project, iid):
-                ws_state.record_activity(card_key, f"Merged {ref} into {target} at {sha[:8]}",
+                ws_state.record_activity(card_key, f"{did} {ref} into {target} at {sha[:8]}",
                                          kind="merge", step="merge", sha=sha, target=target, ok=True)
     return rc
 
@@ -1876,7 +1922,9 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
 def forge_diff(project, iid, forge, sha=None):
     """The MR's diff from the forge; with sha, only if the MR's head is still that commit after the fetch (the forge diffs
     its current head, so a push in between would be audited under the wrong commit)."""
-    out = _run(["gh", "pr", "diff", str(iid), "-R", project] if forge == "github" else ["glab", "mr", "diff", str(iid), "-R", project])
+    # not `glab mr diff`: it prints bare paths with no `diff --git` line, so no comment could be placed on a line
+    out = _run(["gh", "pr", "diff", str(iid), "-R", project] if forge == "github" else
+               ["glab", "api", f"projects/{quote(project, safe='')}/merge_requests/{iid}/raw_diffs"])
     if out is not None and sha and (head := forge_head(project, iid, forge)) != sha:
         raise RuntimeError(f"the MR's head moved ({(head or '?')[:12]}, not {sha[:12]}) while it was audited")
     return out
@@ -2619,10 +2667,13 @@ def _preflight_push_gate(path, row, mr):
         raise RuntimeError("cannot identify the commit to push")
     scoped = bool(row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch"))
     refs = forge_refs(row["project"], mr["iid"], row["forge"]) if scoped else None
-    if scoped and refs and getattr(refs, "closed", False):
+    if scoped and not refs:
+        raise RuntimeError(f"{'GitHub' if row['forge'] == 'github' else 'GitLab'} didn't answer about this MR/PR, often because "
+                           "its hourly limit is used up; try again later, a rescan won't help")
+    if refs and getattr(refs, "closed", False):
         raise RuntimeError("MR/PR is already merged or closed; don't push to it")
-    if scoped and (not refs or refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]
-                   or (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]):
+    if refs and (refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]
+                 or (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]):
         raise RuntimeError("scanned MR head or local target ref is stale; rescan and fetch before the push audit")
     return sha, scoped, refs
 
@@ -3130,7 +3181,8 @@ def main(argv=None):
 
 # Why a gate refused, as a token for the diag trail (never the message): the first AUDIT ERROR's cause, else the first
 # BLOCKED contract (with `.scan` when the deterministic scan, not a model, found it).
-BLOCK_REASONS = (("scanned MR head or local target ref is stale", "stale_scan"), ("local source ref is stale", "stale_source"),
+BLOCK_REASONS = (("didn't answer about", "no_forge_answer"),
+                 ("scanned MR head or local target ref is stale", "stale_scan"), ("local source ref is stale", "stale_source"),
                  ("local target ref is stale", "stale_target"), ("no principal goal", "no_goal"), ("not clean", "dirty"),
                  ("diff too large", "too_large"), ("no audited push receipt", "no_receipt"), ("fork", "fork"),
                  ("destination", "destination"), ("no model answer", "no_model"), ("changed while", "moved"),

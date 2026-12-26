@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -44,15 +45,15 @@ def usage_reset(provider: str, sub_id: str = "default", raw_body: str = "") -> d
 
 
 def repos() -> list[dict[str, Any]]:
-    """Orca repos with a GitHub/GitLab remote: where an MR can live."""
+    """Orca repos with a GitHub/GitLab remote, one in config.json `forges` included: where an MR can live."""
     import greenlight  # noqa: PLC0415
 
     out = []
     for r in greenlight.orca("repo", "list")["repos"]:
         key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
         host, _, path = key.partition("/")
-        if host in ("gitlab.com", "github.com") and path:
-            out.append({"id": r["id"], "name": r["displayName"], "host": host.split(".")[0], "path": path})
+        if path and (forge := greenlight.forge_for_host(host)):
+            out.append({"id": r["id"], "name": r["displayName"], "host": forge, "path": path})
     return out
 
 
@@ -253,9 +254,23 @@ def import_op(verb: str, stdin: str) -> dict[str, Any]:
         return {"error": "pick a source"}
     try:
         argv = [verb, *(x for s in picked for x in ("--from", s)), *(x for p in paths for x in ("--path", p))]
-        return importers.run(argv)
+        out = importers.run(argv)
     except (SystemExit, RuntimeError) as e:
         return {"error": str(e)}
+    return {**out, "hints": _import_hints(out["repos"] or out["existing"])} if verb == "apply" else out
+
+
+def _import_hints(repos: list[str]) -> list[str]:
+    """What `greenlight.py repos add` says under a repo that needs something, for the app's note: a few, each once."""
+    import greenlight  # noqa: PLC0415
+    from _gl import repo_config  # noqa: PLC0415
+
+    found: dict[str, list[str]] = {}
+    for path in repos[:20]:  # ponytail: the first 20, a few git calls each; `greenlight.py repos add` checks every one
+        with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):  # it's added already: a hint that can't be read must not say it failed
+            for hint in greenlight.repo_hints(path):
+                found.setdefault(hint, []).append(repo_config.repo_name(path))
+    return [f"{names[0]}{f' and {len(names) - 1} more' if len(names) > 1 else ''}: {hint}" for hint, names in found.items()][:3]
 
 
 def _remote_matches_remove(rpath: str, arg: str, forge_path: str | None) -> bool:
@@ -521,6 +536,7 @@ def _full_send_conf() -> dict[str, Any]:
 def _max_concurrent_agents() -> int | None:
     """Configured fleet-wide live-agent cap (config.json orchestrator.max_concurrent_agents), or None."""
     import greenlight  # noqa: PLC0415
+    from _gl import config_store  # noqa: PLC0415
 
     try:
         raw = json.loads((greenlight.STATE / "config.json").read_text())
@@ -528,7 +544,7 @@ def _max_concurrent_agents() -> int | None:
         return None
     orch = raw.get("orchestrator") if isinstance(raw, dict) else None
     cap = orch.get("max_concurrent_agents") if isinstance(orch, dict) else None
-    return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 0 else None
+    return config_store.whole(cap)
 
 
 def _full_send_fields(r: dict[str, Any], members: Any = None, card: dict[str, Any] | None = None) -> dict[str, Any]:

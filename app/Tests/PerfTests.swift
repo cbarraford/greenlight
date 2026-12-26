@@ -658,7 +658,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let a: [String: Any] = ["name": "ws-a", "path": "/w/a", "sig": "a1", "built": false, "suggestion": NSNull()]
         let b: [String: Any] = ["name": "ws-b", "sig": "b1", "built": false, "suggestion": NSNull()]
         queue.replaceRows([a, b, ["name": "done", "sig": "d", "built": false, "state": "done"],
-                           ["name": "unsafe name", "sig": "x", "built": false]])
+                           ["name": "unsafe;name", "sig": "x", "built": false]])
         let off = queue.startPages(limit: 0)
         let first = queue.startPages(limit: 1)
         let busy = queue.startPages(limit: 1)
@@ -753,13 +753,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
               semiCount == allCmds.count && splitToks.contains("allow-passthrough") && splitToks.contains("mode-style"))
 
         // directSessionArgs execs tmux directly with -N (no /bin/sh, no repeated opts, never spawns rogue server) + tmux 3.7 cwd resilience
-        let dirWithQuote = "/tmp/o'brien/ws"
+        let dirWithQuote = "/tmp/o'brien/ws#(x)"
         let dArgs = LocalTmux.directSessionArgs(socket: "gl-sock", session: "mc-abc123", cwd: dirWithQuote, shell: "/bin/zsh")
         let hasDirectFlags = Array(dArgs.prefix(8)) == ["-N", "-L", "gl-sock", "-f", "/dev/null", "new-session", "-A", "-s"]
             && dArgs.contains("GREENLIGHT_SESSION=mc-abc123")
             && dArgs.contains("GREENLIGHT_TMUX_SOCKET=gl-sock")
             && !dArgs.contains("start-server") && !dArgs.contains("status")
-            && (dArgs.last?.contains("cd '/tmp/o'\\''brien/ws'") == true)
+            && (dArgs.last?.contains("cd '/tmp/o'\\''brien/ws#(x)'") == true) && dArgs.contains("/tmp/o'brien/ws##(x)")
             && (dArgs.last?.contains("exec '/bin/zsh' -l") == true)
         check("perf: LocalTmux.directSessionArgs builds direct tmux -N argv without shell wrapper or repeated server opts", hasDirectFlags)
 
@@ -849,6 +849,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let cache = TermMetadataCache(builtinThemesDir: builtinDir.path)
         let beforeThemeCreated = cache.cachedGhosttyLook(home: tmp.path)
         let missingThemeOk = beforeThemeCreated["background"] == nil && beforeThemeCreated["font"] == "Menlo"
+
+        // Ghostty takes a value quoted or not
+        let quotedHome = tmp.appendingPathComponent("quoted"), quotedDir = quotedHome.appendingPathComponent(".config/ghostty")
+        try? FileManager.default.createDirectory(at: quotedDir, withIntermediateDirectories: true)
+        try? "font-family = \"JetBrains Mono\"\nbackground = \"#0a0b0c\"\n".write(to: quotedDir.appendingPathComponent("config"), atomically: true, encoding: .utf8)
+        let quoted = TermMetadataCache.parseGhosttyLook(home: quotedHome.path, builtinThemesDir: builtinDir.path).val
+        check("ghostty: quoted values are read without their quotes", quoted["font"] == "JetBrains Mono" && quoted["background"] == "#0a0b0c")
 
         // Creating a bundled theme first resolves from builtinDir
         usleep(20_000)

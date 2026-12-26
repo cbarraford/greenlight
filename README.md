@@ -53,25 +53,40 @@ Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before swit
 
 ## Requirements
 
-- Python 3.12+ (stdlib only).
-- `glab` (GitLab) and/or `gh` (GitHub), authenticated.
-- At least one coding agent CLI: `claude`, `codex`, `agy` (Antigravity), `opencode`, `pi` or `gemini` (Gemini CLI).
-- Install [Worktrunk](https://worktrunk.dev/) (`wt`), `git`, and `tmux`; `diag.py doctor` checks all three. Orca and other ADEs are not required to run Greenlight. Greenlight creates and removes workspaces through Worktrunk with Worktrunk hooks disabled, since Greenlight runs its own repo setup and teardown. It lists the resulting Git worktrees, stores registered repos in `~/.greenlight/repos.json` (`greenlight.py repos add <path>`, `greenlight.py repos rm <path|name>`, or Settings → Repositories), runs agents in `tmux -L greenlight` (`tmux -L greenlight attach`; on a Mac that server starts from the LaunchAgent `dev.greenlight.tmux` (`scripts/tmux_server.py`), so a Force Quit of a Greenlight app, which ends everything in its process coalition, doesn't take the agents with it; `diag.py doctor` flags a server still in an app's coalition), and stores goals in `~/.greenlight/goals.json`. `GREENLIGHT_ADE`, if set, must be `native` (setting `GREENLIGHT_ADE=orca` or another legacy name raises an error), while existing `config.json` `"ade"` settings auto-migrate to `native` on the next run; the first native listing imports their repos and goals when those sources are available. `wt remove` keeps branches when Greenlight cleans up a workspace.
+- Python 3.12+ (stdlib only). macOS's own `python3` is 3.9 and Ubuntu 22.04's is 3.10: install a newer one first (`python3 --version` checks).
+- `glab` 1.37 or newer (GitLab) and/or `gh` 2.48 or newer (GitHub; Ubuntu 24.04's own package is older), authenticated: `glab auth login`, `gh auth login`. A `GH_TOKEN`, `GITHUB_TOKEN` or `GITLAB_TOKEN` exported in `~/.zshrc` or `~/.bashrc` isn't enough: the app doesn't read those files.
+- At least one coding agent CLI, signed in (run it once and answer its first questions; `diag.py doctor` checks the sign-in of the ones that can say): `claude`, `codex`, `agy` (Antigravity), `opencode`, `pi` or `gemini` (Gemini CLI).
+- Install [Worktrunk](https://worktrunk.dev/) (`wt`) 0.35 or newer, `git`, and `tmux`; `diag.py doctor` checks all three. Orca and other ADEs are not required to run Greenlight. Greenlight creates and removes workspaces through Worktrunk with Worktrunk hooks disabled, since Greenlight runs its own repo setup and teardown. It lists the resulting Git worktrees, stores registered repos in `~/.greenlight/repos.json` (`greenlight.py repos add <path>`, `greenlight.py repos rm <path|name>`, or Settings → Repositories), runs agents in `tmux -L greenlight` (`tmux -L greenlight attach`; on a Mac that server starts from the LaunchAgent `dev.greenlight.tmux` (`scripts/tmux_server.py`), so a Force Quit of a Greenlight app, which ends everything in its process coalition, doesn't take the agents with it; `diag.py doctor` flags a server still in an app's coalition), and stores goals in `~/.greenlight/goals.json`. `GREENLIGHT_ADE`, if set, must be `native` (setting `GREENLIGHT_ADE=orca` or another legacy name raises an error), while existing `config.json` `"ade"` settings auto-migrate to `native` on the next run; the first native listing imports their repos and goals when those sources are available. `wt remove` keeps branches when Greenlight cleans up a workspace.
 - Coming from another ADE: `greenlight.py import` to preview, `greenlight.py import apply` to do it (or Settings → Import, offered on first launch) copies Orca's, T3 Code's, cmux's or herdr's repos and workspace goals in, read-only on their side; `--path DIR` adds the git repos under a folder (Rex, plain terminals). The first native listing runs it once by itself (not when `repos.json` already exists; a source that wasn't up is tried again later). While another app runs an agent in a worktree, Greenlight sees it (`scripts/external.py`) and keeps off that worktree: no dispatch, merge or delete under that agent.
-- The menubar app: macOS with Xcode or the Command Line Tools (`swiftc`). The backend runs on macOS and Linux (Windows requires WSL2).
+- The menubar app: macOS with Xcode 27 or the Command Line Tools 27 (`xcode-select --install`); older ones don't compile it. The backend runs on macOS and Linux (Windows requires WSL2).
 
 ## Quick start
+
+On a new Mac, install the tools first (Linux: the same ones from your package manager or their own sites):
+
+```bash
+xcode-select --install                               # git and swiftc
+brew install python tmux worktrunk gh glab           # gh for GitHub, glab for GitLab; then sign in: gh auth login, glab auth login
+```
+
+Then, with a coding agent installed and signed in:
 
 ```bash
 git clone https://github.com/cbarraford/greenlight ~/.claude/skills/greenlight   # Claude Code's personal-skill path
 cd ~/.claude/skills/greenlight
-python3 scripts/diag.py doctor         # checks glab/gh auth, agent CLIs and the rest of the setup
+python3 scripts/diag.py doctor         # checks glab/gh and agent sign-in and the rest of the setup; each failure says how to fix it
 python3 scripts/greenlight.py repos add /path/to/your/repo   # register your first repo
 python3 scripts/decide.py config --provider haiku            # enable model-backed semantic audit (or set audit.require_model=false)
 python3 scripts/greenlight.py report   # first scan: writes ~/.greenlight/report.html
 python3 scripts/auto.py install        # the scheduler (systemd user timer, or launchd on macOS; remove with `auto.py uninstall`)
-app/build.sh                           # optional: ~/Applications/Greenlight.app (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
+app/build.sh                           # optional: ~/Applications/Greenlight.app, a few minutes to compile (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
 ```
+
+**Update** a checkout with `git pull`, on each host Greenlight runs on (and `app/build.sh` again for the app). **Uninstall**: quit the app and delete it, then
+`auto.py uninstall`. It never ends an agent that's still running: `tmux -L greenlight kill-server` does. Your repos and workspaces stay; settings and history are in `~/.greenlight`.
+**Linux without systemd** (some WSL2 setups, containers): `auto.py install` can't set the timer, so have cron run `auto.py tick` every minute.
+**Before you delete a checkout**, take out what you added from it: `python3 scripts/hook_setup.py remove` (the Codex and Antigravity hooks) and
+`python3 scripts/phone_api.py uninstall` (the phone service).
 
 For Claude Code, Antigravity or Codex, [set up the harness on each agent host](#set-up-a-workspace-agent).
 You can also run `/greenlight` in Claude Code, or add a scheduled run with `auto.py add` (see `SKILL.md`). For a scheduled run
@@ -89,7 +104,7 @@ queue one the moment a local agent pane goes from working to done or waiting, or
 drain within seconds; without it, the minute timer drains the queue. Bursts within the debounce window run once, and each workspace has a cooldown. Forge CI and review events
 can queue micro-ticks too, through `webhooks.py serve`, a signed listener on 127.0.0.1 (see its docstring).
 
-Greenlight can run on another machine (a dev box that's always on): put the checkout there, and pick it in the app's **Settings › Hosts** (any `Host` in `~/.ssh/config`; **Test** checks it, then relaunch), or set `GREENLIGHT_HOST`. `scripts/sync.sh` copies a local checkout to that host.
+Greenlight can run on another machine (a dev box that's always on): put the checkout there, and pick it in the app's **Settings › Hosts** (any `Host` in `~/.ssh/config`; **Test** checks it, then relaunch; `ssh <host>` in a terminal must connect without asking for a password or a yes), or set `GREENLIGHT_HOST`. Update that checkout with `git pull` there, or `make deploy` here. `scripts/sync.sh` is for trying a branch on a host without a checkout: it copies this one there.
 When a remote host is selected, Greenlight Center combines its workspaces with those on the local Mac, regardless of which host runs Chief or each repo. The Basement also lists workspaces from both machines; its other SSH hosts are shell destinations.
 Chief's board lists the workspaces on other hosts that run greenlight too: `config.json` `peers` names them (ssh host aliases, e.g. `["buildbox"]`; when Chief runs on the Mac, the app adds the selected host). `scripts/peers.py` lists their boards over ssh (cached 2 minutes; one that doesn't answer shows as unreachable) and runs an allowlisted greenlight command on one (`peers.py run <host> -- greenlight.py ade worktree rm --worktree id:<id>`), and a "no workspace" error for one names the host it lives on.
 
@@ -146,7 +161,7 @@ python3 scripts/hook_setup.py status
 
 The installer merges Greenlight entries into `$CODEX_HOME/hooks.json` (or `~/.codex/hooks.json`) and `~/.gemini/config/hooks.json`, preserving other entries. It must be run from the stable installed checkout, since the hook commands point to that checkout's `agent_hook.py`. After updating Greenlight, rerun `python3 scripts/hook_setup.py install` on each harness host to refresh installed hook settings. Codex requires a one-time review in the CLI: open `/hooks` and trust the new Greenlight commands. Antigravity CLI loads its global file from `~/.gemini/config/hooks.json`; inspect active hooks with `/hooks`. Neither adapter changes Codex's existing hook review or Antigravity's other hooks. Greenlight-launched sessions set `GREENLIGHT_SESSION` and `GREENLIGHT_WORKSPACE`; the relay ignores hooks from other sessions. Antigravity's hook API has no separate permission or interrupt event, so its question tool, invocation and Stop hooks supply the signals it exposes.
 
-For an SSH-hosted Basement, install or update the checkout **on that SSH host** (or use `scripts/sync.sh`), set `hook_relay.enabled` there, run `hook_setup.py install` there, and complete Codex's trust step in a Codex CLI on that host. The Mac app receives the update over the host's existing dashboard stream; no hook or listener is needed on the Mac for a session running remotely. For agents running on the local Mac, enable the relay and run setup on the Mac instead. Repeat on both hosts if both run agents.
+For an SSH-hosted Basement, install or update the checkout **on that SSH host** (`git pull`), set `hook_relay.enabled` there, run `hook_setup.py install` there, and complete Codex's trust step in a Codex CLI on that host. The Mac app receives the update over the host's existing dashboard stream; no hook or listener is needed on the Mac for a session running remotely. For agents running on the local Mac, enable the relay and run setup on the Mac instead. Repeat on both hosts if both run agents.
 
 To verify, open Greenlight Center, launch a Basement agent, and make it reach a real permission prompt or question. The workspace should enter **Needs you** before the next regular five-second refresh. On the harness host, run `python3 scripts/diag.py tail --kind relay -n 30`; sanitized `send`, `confirmed`, and `visible` events show the wakeup and whether the live pane confirmed it, with only a hashed workspace ID. For a transport-only smoke test while a dashboard stream is open, set `GREENLIGHT_SESSION=mc-1234abcd` and `GREENLIGHT_WORKSPACE` to a real worktree and run `python3 scripts/agent_hook.py --relay question </dev/null`; this checks delivery, not prompt detection. If an event is missing, check `hook_relay.enabled`, `hook_setup.py status`, Codex `/hooks` trust, and `python3 scripts/diag.py doctor` on the harness host. To disable the relay for all harnesses, set `"hook_relay": {"enabled": false}` on that host. To uninstall the global Codex and Antigravity adapters, run `python3 scripts/hook_setup.py remove`; it removes only Greenlight's entries.
 
@@ -165,11 +180,12 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). Start fro
 |---|---|---|
 | `me` | asked from `glab`/`gh` once | your forge username |
 | `review_bot` | `null` | a bot the `review_bot` lifecycle step assigns; `null` skips the step |
-| `agents` | `["claude", "codex", "agy"]` | dispatch order for Claude Code, Codex and Antigravity |
-| `bins` | `{}` | paths for CLIs the backend can't find on its PATH, e.g. `{"wt": "~/tools/wt"}`; it already looks in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/opt/local/bin`, Nix profiles, and `~/bin` |
+| `agents` | `["claude", "codex", "agy"]` | dispatch order for Claude Code, Codex and Antigravity; left unset, it starts with one that is installed |
+| `bins` | `{}` | paths for CLIs the backend can't find on its PATH, e.g. `{"wt": "~/tools/wt"}`; it already looks in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/opt/local/bin`, Nix profiles, `~/bin`, and where npm, pnpm, mise or asdf puts an agent (nvm, fnm, Volta, Bun and `~/.npm-global` too) |
 | `harnesses` | `{}` | per agent: `{"bypass": true}` for full access, `{"bin": "/path"}`, or `subscriptions` for separate Claude/Codex logins |
 | `llm_harness` | `"claude"` | runs the dashboard's own LLM calls (page design, suggestions) |
-| `merge_method` | `"merge"` | `merge`, `squash` or `rebase` |
+| `forges` | `{}` | your own GitLab or GitHub servers, e.g. `{"git.example.com": "gitlab"}`; without it Greenlight knows only github.com and gitlab.com. Sign in with `glab auth login --hostname git.example.com` (or `gh`) |
+| `merge_method` | `"merge"` | `merge`, `squash` or `rebase`; where a GitHub repository doesn't allow it, the method you last used there or that repository's default |
 | `auto_ready` | `false` | automatically mark draft MRs/PRs ready once CI & conflicts are green (`false` asks you first; per-repo `Options: auto_ready` or `automerge` opts in) |
 | `auto_merge` | `false` | automatically merge approved MRs/PRs after semantic audit (`false` asks you first; per-repo `Options: auto_merge` or `automerge` opts in) |
 | `system_one` | `{"provider": "local"}` | fast decision/audit model (`decide.py config --provider haiku` or `jev`; required when `audit.require_model` is `true`) |
@@ -262,6 +278,8 @@ Run `greenlight.py workbench inspect store` to preview the folder, host, command
 **Approve & run** runs the displayed command once on the chat host and sends its output to the same provider. Switch back to the issuing provider and window scope before approving. **Always allow** saves the listed command prefixes for Claude across windows. Other Claude tool rules apply to one turn. Codex and Antigravity offer one-time commands only. Unsupported grants appear as blocked calls.
 
 An interactive session (a dispatch, a Basement tab) gets `--skip-trust` only in one of Greenlight's own worktrees, or anywhere with gemini's `bypass` on. Review and fork checkouts never get it, even with `bypass` on. agy and codex follow the same rule: they get a trust override for that one session, never saved to their config.
+
+**direnv.** Agents start from a command, not a prompt, and direnv loads `.envrc` only at a prompt, so an agent doesn't get its variables. To load them, add this line after direnv's hook in `~/.zshrc`: `eval "$(direnv export zsh)"` (bash: `eval "$(direnv export bash)"` in `~/.bash_profile`). direnv blocks the `.envrc` of every new workspace until you allow it: run `direnv allow` there, or make it part of the repo's `setup` command.
 
 **Claude's first launch in a repo.** Claude has no flag that trusts a folder for one session, and Greenlight doesn't edit `~/.claude.json` (every running Claude session rewrites that file). So the first Claude that Greenlight starts in a repo's worktree can stop on two one-time screens. Until you answer, the board shows the agent as waiting on a trust prompt, never done. Answer both in the workspace terminal:
 
@@ -525,7 +543,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/parking.py` | brings a parked workspace that needs you back to the floor: takes `(parked)` out of its goal, unless you parked it with that same need |
 | `scripts/peers.py` | other hosts' workspaces (config `peers`): their boards over ssh for Chief's board, where a workspace lives, and an allowlisted command run there (#292) |
 | `scripts/chief_perms.py`, `scripts/chief_read.py` | what the chat's Chief may do without asking in safe mode, what a denied call becomes (Approve & run, Always allow, blocked), and the Always-allow rules (#292) |
-| `scripts/sync.sh` | copies the checkout to a remote host |
+| `scripts/sync.sh` | copies the checkout to a remote host that has no checkout of its own |
 | `scripts/dev.py` | dev copies: the app per worktree, live on your Mac |
 | `scripts/ios.py` | native Swift iOS workbench: per-worktree cloned Simulators, isolated `DerivedData`, compact `xcodebuild`/`xcresult` output, UI driving, visual evidence packs, multiplatform scaffolding, and `devicectl` device deploys (`greenlight.py ios …`) |
 | `scripts/macos_app.py` | native Swift macOS desktop workbench: per-worktree isolated bundle IDs & `GREENLIGHT_APP_HOME`, background launches (`open -n -g`), Xcode & SwiftPM builds/tests, entitlements safety audit, Gatekeeper/codesign verification, non-focus-stealing window screenshots, and Tier-2 Tart/Lume VM tests (`greenlight.py macos …`) |

@@ -300,6 +300,18 @@ class SessionTrustTests(unittest.TestCase):
             ade_basement.remove(pr_wt, force=True, hooks=False)
         self.assertFalse(harness.is_untrusted_checkout(pr_wt))
 
+    def test_a_project_generator_runs_only_in_a_workspace_of_your_own_code(self) -> None:
+        # xcodegen's preGenCommand and tuist's Project.swift are code from the checkout: a fork's never runs by itself
+        import ios  # noqa: PLC0415
+
+        _git(self.repo, "update-ref", "refs/pull/42/head", self.sha)
+        with mock.patch.object(ios, "is_ios_project", return_value=True), \
+             mock.patch.object(ios, "bootstrap_worktree") as boot:
+            ade_basement.create(str(self.repo), "check-pr", "refs/pull/42/head", "Check PR #42", hooks=False)
+            boot.assert_not_called()
+            own = ade_basement.create(str(self.repo), "feat-ios", "main", "Ship feature", hooks=False)["worktree"]["path"]
+            boot.assert_called_once_with(own)
+
     def test_untrusted_verdict_follows_the_branch_into_children_moves_and_failed_writes(self) -> None:
         # A workspace from a fork commit under a plain name is untrusted; a child based on its branch is too, even once
         # the parent workspace is gone (its branch stays), and with bypass off it never gets the own-worktree override
@@ -973,7 +985,7 @@ class SessionTrustTests(unittest.TestCase):
         board_cache.write_text(json.dumps({"observed": 1e12, "socket": "greenlight", "rows": {}}))
         (self.home / "config.json").write_text("{}")  # external hook_relay disabled; internal dispatch poke still wakes stream
 
-        captures = [[], AGY_REAL_TRUST]  # empty on first capture while shell starts, trust prompt on second
+        captures = [[], [""] * 40, AGY_REAL_TRUST]  # nothing, then the blank rows tmux gives while the shell starts, then the prompt
         seen_cmds: list[tuple[str, ...]] = []
 
         def fake_tmux(*args: str) -> str:

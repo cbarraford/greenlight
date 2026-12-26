@@ -314,18 +314,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.popoverShown = { [weak self] in NSApp.isActive && self?.chatShown == true }
         greenlight.popChat = { [weak self] in self?.popChat(out: $0) }
         greenlight.openPage = { [weak self] name in  // as the page's own openPage message
-            guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard let self, isValidWorkspaceName(name) else { return }
             self.greenlight.inboxOpen = false
             self.web(showing: "hex").dashboardJS.openPage(name)
             if let w = self.viewWindows["hex"] { self.presentWindow(w, activate: false) } else { self.show() }
         }
         greenlight.openBasement = { [weak self] path in self?.toWorkspace(path, from: self?.window) }
         greenlight.dockWorkspace = { [weak self] name in  // the stage's attach link (#14): the dashboard docks it, and tells the chat
-            guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard let self, isValidWorkspaceName(name) else { return }
             self.web(showing: "hex").dashboardJS.dock(name)
         }
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
         greenlight.onActive = { [weak self] in self?.noteCheckInAction() }
+        greenlight.onHostBack = { [weak self] in self?.scheduleNetworkReconnect() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.targetWorkspaces
@@ -444,7 +445,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.scheduleSessionSave() }
         }
-        if !uitest && !selftest && !unittest { offerSetup() }  // after the windows above, or they cover it
+        if !uitest && !selftest && !unittest {
+            onMisfit = { [weak self] h in if Updater.shared.stage != .applying { SetupState.shared.misfit(on: h) { self?.showSetup() } } }
+            wireUpdater(); Updater.shared.begin()
+            offerSetup()
+        }  // after the windows above, or they cover it
         if uitest, let sock = uitestSocketPath {
             let srv = UITestServer(app: self, socketPath: sock)
             uitestServer = srv
@@ -508,6 +513,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         SetupState.shared.reopen = { [weak self] in self?.show(); self?.greenlight.settings.relaunch() }  // the session it saves opens on the dashboard
         return w
     }()
+    lazy var updateWindow: NSWindow = {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 400), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        w.title = "Update Greenlight"; w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.collectionBehavior.insert(.fullScreenNone)
+        let host = NSHostingView(rootView: UpdateView(settings: greenlight.settings)); host.sizingOptions = []
+        w.contentView = host; w.contentMinSize = NSSize(width: 440, height: 260)
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in DispatchQueue.main.async { Updater.shared.closed() } }
+        return w
+    }()
+    func wireUpdater() {
+        let u = Updater.shared
+        u.held = { [weak self] in Updater.hold(voice: self?.allCenters.contains { !$0.core.voice.idle } == true, clicked: $0, away: $1) }
+        u.forwards = { [weak self] in self?.tunnels.count ?? 0 }
+        u.close = { [weak self] in if let w = self?.updateWindow, w.isVisible { w.performClose(nil) } }
+        u.show = { [weak self] in self?.showUpdate(key: $0) }
+    }
+    /// Unasked, it comes up behind what you're doing and takes no keys: a Return you were typing must not restart the app.
+    func showUpdate(key: Bool) {
+        let w = updateWindow
+        if !w.isVisible && !w.isMiniaturized { w.center() }
+        w.backgroundColor = NSColor(bg)
+        if key || uitest { presentWindow(w) } else { w.orderFront(nil) }
+    }
+    /// Check for Updates…: Settings says how it goes.
+    @objc func appUpdates() {
+        greenlight.settingsTab = "Updates"; appSettings()
+        Updater.shared.check(asked: true)
+    }
     func openModelPicker(_ request: ModelPickerRequest) {
         let w = modelPickerWindow, over = settingsWindow.frame
         ModelPickerState.shared.open(request)
@@ -892,7 +924,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = m
             return m
         }
-        _ = menu("Greenlight", [("Settings…", "appSettings", ","), ("-", "", ""),
+        _ = menu("Greenlight", [("Check for Updates…", "appUpdates", ""), ("Settings…", "appSettings", ","), ("-", "", ""),
                                  ("Hide Greenlight", "hide:", "h"), ("Quit Greenlight", "terminate:", "q")], target: self)
         _ = menu("File", [("New Window", "appNewWindow", "n"), ("New Greenlight Center Window", "appNewL1", ""), ("Open Projects…", "appOpenProjects", "N")], target: self)
         _ = menu("Edit", [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"), ("-", "", ""), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
@@ -906,7 +938,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let fs = view.addItem(withTitle: "Enter Full Screen", action: #selector(toggleFullScreen(_:)), keyEquivalent: "f")  // in place of AppKit's, which would send a guest's to itself
         fs.keyEquivalentModifierMask = [.control, .command]; fs.target = self
         bar.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = view
-        NSApp.windowsMenu = menu("Window", [("Minimize", "performMiniaturize:", "m"), ("Zoom", "performZoom:", ""), ("Close", "performClose:", "w"),
+        NSApp.windowsMenu = menu("Window", [("Minimize", "performMiniaturize:", "m"), ("Zoom", "performZoom:", ""), ("Close", "appCloseWindow", "w"),
                                             ("-", "", ""), ("Show/Hide Chat", "appToggleChat", "C"), ("Live Chat", "appLive", "L"), (micMenuTitle(muted: false), "appMuteMic", "M"),
                                             ("Up to Greenlight Center", "appGoUp", "G"), ("Basement (Terminal)", "appToggleTerm", "T"),
                                             ("Command Palette…", "appJumpTerm", "j"), ("Actions…", "appPaletteActions", "P"),
@@ -955,8 +987,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.importProbe = nil
             let found = (j["sources"] as? [String: Bool]) ?? [:]
             guard j["native"] as? Bool == true else { return }  // Orca's own users: nothing to import into yet
+            let offer = (j["repos"] as? Int ?? 0) == 0 && RulesStore.importSources.contains(where: { found[$0.0] == true })
+            if offer && self.greenlight.settingsOpen { return }  // never over the pane you're in: it asks again next launch
             ud.set(true, forKey: "importOffered")
-            guard (j["repos"] as? Int ?? 0) == 0, RulesStore.importSources.contains(where: { found[$0.0] == true }) else { return }
+            guard offer else { return }
             self.greenlight.settingsTab = "Import"; self.appSettings()
         }
     }
@@ -983,7 +1017,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.backgroundColor = NSColor(bg)
         presentWindow(w)
     }
-    /// A downloaded Greenlight at launch: does it have to move, and does its host have the scripts and a Python for them? One that
+    /// A downloaded Greenlight at launch: does it have to move, and does its host have a Python and scripts that fit this app? One that
     /// can't be reached is the dashboard's to report.
     func offerSetup() {
         guard bundledBackend != nil, devDir == nil else { return }
@@ -992,7 +1026,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             SetupState.shared.stage = .move
             return showSetup()
         }
-        SetupState.shared.check { [weak self] f in if let f, !f.installed || f.at["python3"] == nil { self?.showSetup() } }
+        SetupState.shared.check { [weak self] f in if let f, !f.installed || f.at["python3"] == nil || f.fit != .fits { self?.showSetup() } }
     }
     @objc func appToggleTerm() { toggleTerm(in: keyCenterWindow) }
     /// ⌘⇧T in window `k`: a second Center, its popped-out chat or its Basement switches that Center's floors (issue 450); anywhere
@@ -1134,6 +1168,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard !paletteModel.actionsMode, scope == .transcript || (scope == .all && trimmed.count >= 2) else {
             paletteModel.transcriptSearching = false
             paletteModel.transcriptPending = 0
+            paletteModel.transcriptFailed = []
             return
         }
         let gen = transcriptSearchGen
@@ -1161,22 +1196,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         var mergedHits: [PaletteTranscriptHit] = []
         var totalPending = 0
         var pendingHosts: [String] = []
+        var failed: [String] = []
 
         for h in targetHosts {
             var out = ""
-            let cmd = query.isEmpty
-                ? "\(pyCmd(on: h))/transcript_search.py recent --limit 25 --budget 0.4 --sync-ttl 5"
-                : "\(pyCmd(on: h))/transcript_search.py search --stdin --limit 25 --budget 0.4 --sync-ttl 5"
+            let cmd = PaletteBuilder.transcriptCommand(query: query, scoped: paletteSelectedProjects != nil, on: h)
             let proc = ssh(cmd, on: h, stdin: query, onLine: { out += $0 }, onExit: { [weak self] _ in
                 guard let self, gen == self.transcriptSearchGen else { return }
                 if let data = out.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], obj["hits"] is [Any] {
                     let parsed = PaletteBuilder.parseTranscriptHits(obj, host: h)
                     mergedHits.append(contentsOf: parsed.hits)
                     if parsed.pending > 0 {
                         totalPending += parsed.pending
                         pendingHosts.append(h)
                     }
+                } else {  // unreachable, or its search broke: not "no matches"
+                    failed.append(h == "local" ? self.greenlight.localShown : h)
                 }
                 remaining -= 1
                 if remaining == 0 {
@@ -1203,6 +1239,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     configuredProjects: self.paletteConfiguredProjects
                 )
                 self.paletteModel.transcriptPending = totalPending
+                self.paletteModel.transcriptFailed = failed
                 self.paletteModel.transcriptSearching = remaining > 0
                 if remaining == 0, totalPending > 0, Date().timeIntervalSince(self.transcriptIndexLastKick) > 60 {
                     self.transcriptIndexLastKick = Date()
@@ -1268,8 +1305,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     func runPaletteDWIM(_ text: String, from web: WKWebView?) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, t.count <= 300 else { return }
+        guard !t.isEmpty else { return }
         let c = greenlight
+        if web == nil { setChat(hidden: false) }  // no terminal page to toast on: the result, and its Cancel or Undo, show in the chat
         let onToast: (DwimToast?) -> Void = { [weak web] toastItem in
             guard let toastItem else { return }
             let msg = toastItem.pending ? "\(toastItem.text) in \(Int(Core.launchGrace)) s" : toastItem.text
@@ -1408,11 +1446,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             item.title = w?.styleMask.contains(.fullScreen) == true ? "Exit Full Screen" : "Enter Full Screen"
             return w.map { $0.styleMask.contains(.resizable) && !$0.collectionBehavior.contains(.fullScreenAuxiliary) || $0.styleMask.contains(.fullScreen) } ?? false
         }
+        if item.action == #selector(appCloseWindow) { return (NSApp.keyWindow ?? NSApp.mainWindow)?.styleMask.contains(.closable) == true }
         if item.action == #selector(appTermBack) || item.action == #selector(appTermForward) { return keyTermWindow != nil }
         if item.action == #selector(appAppearanceMenu(_:)) { item.state = Self.appearances.indices.contains(item.tag) && Self.appearances[item.tag].0 == appearanceMode ? .on : .off; return true }
         guard item.action == #selector(appMuteMic) else { return true }
         item.title = micMenuTitle(muted: liveVoice.micMuted)
         return liveVoice.on
+    }
+    /// Window › Close: in a terminal window a click closes one tab, as ⌘W does (windowShouldClose reads a click as the red button, which ends every shell in it).
+    @objc func appCloseWindow() {
+        if let w = keyTermWindow { (w.contentView as? WKWebView)?.terminalJS.closeTab(); return }
+        (NSApp.keyWindow ?? NSApp.mainWindow)?.performClose(nil)
     }
     @objc func appToggleChat() { toggleChat(in: centerL1(keyCenterWindow), active: NSApp.isActive) }  // the chat of the Center you're in
     /// The window a menu key acts in: the key one (--uitest's menuItem: the one it names), or the one the palette opened over while
@@ -1783,11 +1827,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// The projects ([{id, name, repos, dirs, dir?}]) from Settings › Projects: checked, saved, sent to every terminal window.
     @discardableResult
     func saveProjects(_ any: Any?) -> Bool {
-        let dir = #"^/[\w./@+-]{1,300}$"#
         guard let list = any as? [[String: Any]], list.count <= 100, list.allSatisfy({ p in
             (p["id"] as? String)?.range(of: #"^p\w{1,40}$"#, options: .regularExpression) != nil && (p["name"] as? String)?.count ?? 0 <= 80
-            && (p["repos"] as? [String])?.count ?? 999 <= 500 && ((p["dirs"] as? [String]).map { $0.count <= 100 && $0.allSatisfy { $0.range(of: dir, options: .regularExpression) != nil && !$0.contains("..") } } ?? false)
-            && (p["dir"] == nil || (p["dir"] as? String).map { $0.range(of: dir, options: .regularExpression) != nil && !$0.contains("..") } ?? false)  // the default folder
+            && (p["repos"] as? [String])?.count ?? 999 <= 500 && ((p["dirs"] as? [String]).map { $0.count <= 100 && $0.allSatisfy(isValidPosixPath) } ?? false)
+            && (p["dir"] == nil || (p["dir"] as? String).map(isValidPosixPath) ?? false)  // the default folder
         }), JSONSerialization.isValidJSONObject(list), let d = try? JSONSerialization.data(withJSONObject: list) else { return false }
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         try? d.write(to: projectsFile, options: .atomic)
@@ -2004,7 +2047,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func ghosttyLook() -> [String: String] {
         termMetadata.cachedGhosttyLook(home: ghosttyHome())
     }
-    /// Refreshes Ghostty config/theme, installed editor app, and ~/.ssh/config hosts off the main thread.
+    /// Refreshes Ghostty config/theme, installed editors, and ~/.ssh/config hosts off the main thread.
     func warmTermMetadata() {
         let gHome = ghosttyHome()
         termMetadata.refreshGhosttyLookAsync(home: gHome) { [weak self] _ in
@@ -2013,7 +2056,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 self.termWebs.forEach(self.termTheme)
             }
         }
-        termMetadata.refreshEditorAppAsync()
+        termMetadata.refreshEditorsAsync()
         warmSshHostsAsync()
     }
     var localTmuxOptsSig: String {
@@ -2071,7 +2114,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Chief's [console: …]: a tmux session (mc-…), a worktree path or the end of one, or a tab's name; terminal.html's term.ws finds the tab.
     /// ponytail: the key window's tabs only; a tab in another Basement window isn't found
-    func toConsole(_ w: String) { toWorkspace(w, from: window) }  // the main Center's Chief (a second one's has its own)
+    /// `[console: @center]` goes back up. `c`: the Center whose Chief said it (the main one's, or a second one's, with its own floors).
+    func toConsole(_ w: String) { toConsole(w, from: window) }
+    func toConsole(_ w: String, from c: NSWindow?) { w == centerMark ? goUp(in: c) : toWorkspace(w, from: c) }
     var wantWs: String?, wantResume: [String: String] = [:]  // the worktree a dashboard Basement button asked for, if the terminal page wasn't loaded yet
     /// A puck's `resume` (dash.py add_resume / connectSession) as the page may get it: a harness greenlight knows, a tmux session's name, an agent session ID, and plain absolute binary and login-directory paths, nothing else.
     func resumeOf(_ o: Any?) -> [String: String] {
@@ -2151,9 +2196,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func toPane(wid: Int, windowNumber: Int, pane: Int, ws: String, session: String) {
         guard let w = termWins[wid], w.windowNumber == windowNumber, let web = w.contentView as? WKWebView else { return show() }
         web.terminalJS.showPaneOrFollow(pane: pane, ws: ws, session: session)
+        bringTerm(wid, from: nil)
+    }
+    /// Terminal window `wid` in front. `c`: the Center it was asked from, for the main Basement (down).
+    func bringTerm(_ wid: Int, from c: NSWindow?) {
         if let l = basementOwner(wid) { return l1Down(l, to: nil, follow: false) }  // a second Center's Basement: in that Center's place
-        if wid != 0 { return presentWindow(w) }
-        down(from: nil)
+        if wid != 0, let w = termWins[wid] { return presentWindow(w) }
+        down(from: c)
     }
     /// The Basement in front. `from`: the window it replaces (default: Center when it's up), whose frame it takes.
     func basement(from: NSWindow? = nil) {
@@ -2299,7 +2348,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "$", with: "\\$") + "\""
     }
-    /// Escape literal `#` as `##` for tmux commands that run status-left format expansion (`pipe-pane`).
+    /// Escape literal `#` as `##` for tmux commands that expand formats (`pipe-pane`, and `-c` of new-session).
     static func tmuxFormatEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "#", with: "##")
     }
@@ -2336,8 +2385,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     static let freshMark = "\\033]6973;greenlight-fresh\\007"
     func paneCmd(session: String, cwd: String, on host: String, run: String = "", from: String = "", hooksHost: String? = nil) -> String {
         let envArgs = "GREENLIGHT_SESSION=\(shellQuote(session)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName))"
-        let go = { (arg: String) in "exec $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
-        let goNoTmux = { (arg: String) in "exec env \(envArgs) $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
+        // $gs: the shell the run goes through. sh for a login shell that can't read it (fish has no `$1`), as ade_basement does.
+        // DISABLE_AUTO_UPDATE: as ade_basement._spawn, and not for the shell you get after the run
+        let go = { (arg: String) in shellQuote("trap : INT; eval \"\(arg)\"; exec env -u DISABLE_AUTO_UPDATE $SHELL -l") + " greenlight " }
         let inner = App.fastPathPrefix + (cwd.isEmpty ? "cd; " : "cd \(shellQuote(cwd)) 2>/dev/null || cd; ")
             // a Mac's server starts from launchd, outside this app's coalition (a Force Quit kills the coalition): tmux_server.py.
             // rc 3: a server holds the socket but doesn't answer, and start-server would put a second one on it, orphaning every
@@ -2347,10 +2397,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 + "echo 'greenlight: the tmux server is not answering (out of open files?), so no second one was started: see diag.py doctor'; "
                 + "exec env \(envArgs) $SHELL -l; }; " : "")
             + (run.isEmpty ? "command -v tmux >/dev/null || exec env \(envArgs) $SHELL -l; "
-                : "r=\(shellQuote(run)); f=; if ! command -v tmux >/dev/null; then :; "
+                : "case \"${SHELL##*/}\" in fish|csh|tcsh|nu|xonsh|'') gs='/bin/sh -lc';; *) gs=\"env DISABLE_AUTO_UPDATE=true $SHELL -lic\";; esac; r=\(shellQuote(run)); f=; if ! command -v tmux >/dev/null; then :; "
                 + "elif \(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null; then f=/dev/null/live; "
                 + "elif f=$(mktemp \"${TMPDIR:-/tmp}/greenlight-run.XXXXXX\") && printf %s \"$r\" >| \"$f\"; then :; else [ -z \"$f\" ] || rm -f \"$f\"; f=; fi; "
-                + "printf '\(App.runMark)'; [ -n \"$f\" ] || \(goNoTmux("$1"))\"$r\"; ")
+                + "printf '\(App.runMark)'; [ -n \"$f\" ] || exec env \(envArgs) $gs \(go("$1"))\"$r\"; ")
             + App.inheritCd(from: from)  // past ensure's guard: a server that doesn't answer never gets asked
             + "unset TMUX; printf '\(App.tmuxMark)'; "  // unset TMUX: a launch from inside tmux would refuse to nest; -A attaches a live session read-write
             + "\(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null || printf '\(App.freshMark)'; "
@@ -2361,19 +2411,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             + #"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#
             + "exec \(App.tmux) start-server \\; "
             + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ")
-            + " \\; new-session -A -s \(shellQuote(session)) -c \"$PWD\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
+            + " \\; new-session -A -s \(shellQuote(session)) -c \"$(printf %s \"$PWD\" | sed 's/#/##/g')\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
             // the pane cds itself, as `-c` is skipped once the server's own cwd is gone (term_bridge._in_dir); -A onto a live session: tmux ignores it
-            + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ")
-            + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote(go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$h\"" + shellQuote("'"))
+            + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ")
+            + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote("exec ") + "\"$gs\"" + shellQuote(" " + go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$h\"" + shellQuote("'"))
         if host.isEmpty || host == "local" { return inner }
-        return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote("exec sh -c " + shellQuote(inner)))"
+        return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote(shLine(inner)))"
     }
     /// Direct binary + argv for `Pty.start(exe:args:)`: skips both local and remote outer login shells,
     /// and routes remote panes over `muxSocket` when `SshMux` has a warm ControlMaster ready.
     func paneLaunch(session: String, cwd: String, on host: String, run: String = "", from: String = "", muxSocket: String? = nil) -> (exe: String, args: [String]) {
         let inner = paneCmd(session: session, cwd: cwd, on: "local", run: run, from: from, hooksHost: host)
         if host.isEmpty || host == "local" { return ("/bin/sh", ["-c", inner]) }
-        let remote = "exec sh -c " + shellQuote(inner)
+        let remote = shLine(inner)
         if let muxSocket { return (sshBin, SshMux.slaveArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote)) }
         return (sshBin, SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
     }
@@ -2711,9 +2761,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
     var termLoaded = false, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:]
-    /// Open in editor's app: Zed, Cursor or VS Code, whichever is installed first (cached off MainActor in `termMetadata` with 60s TTL).
+    /// Open in editor's app: Settings › General › Editor's pick, else the first installed (the list is cached off MainActor in `termMetadata` with 60s TTL).
     func editorApp() -> (bid: String, url: URL, name: String)? {
-        termMetadata.cachedEditorApp().map { ($0.bid, $0.url, $0.name) }
+        TermMetadataCache.pickEditor(termMetadata.cachedEditors(), greenlight.editor).map { ($0.bid, $0.url, $0.name) }
     }
     func tunnelState(_ key: String, _ st: String) {  // a port row's tunnel: opening, open, failed, closed
         termWebs.forEach { $0.terminalJS.tunnel(key: key, state: st) }
@@ -2954,6 +3004,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         if termSync.localName != greenlight.localShown { termSync.localName = greenlight.localShown
             termWebs.forEach { $0.terminalJS.localName(termSync.localName) } }
+        let editor = editorApp()?.name ?? ""
+        if termSync.editor != editor { termSync.editor = editor; termWebs.forEach { $0.terminalJS.editor(editor) } }
+        if dashSync.editor != editor { dashSync.editor = editor; webs.forEach { $0.dashboardJS.editor(editor) } }
         if termSync.sidebarSlide != greenlight.sidebarSlide { termSync.sidebarSlide = greenlight.sidebarSlide; termWebs.forEach { $0.terminalJS.slide(greenlight.sidebarSlide) } }
         if pushedMotion != greenlight.rideTime { pushedMotion = greenlight.rideTime
             (Array(termWins.values) + [window]).forEach { $0.animationBehavior = greenlight.rideTime > 0 ? .default : .none } }  // Animations off: no zoom in or out as a level comes or goes
@@ -3162,7 +3215,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                             GetApplicationEventTarget(), 0, &voiceRef)
     }
 
+    /// ⌘Q, Relaunch or a log out: an unfinished bug report is the one thing kept nowhere but its window.
+    func applicationShouldTerminate(_ s: NSApplication) -> NSApplication.TerminateReply {
+        guard !uitest, let lost = BugReportState.shared.quitLoses else { return .terminateNow }  // --uitest: an alert would hang the run
+        bugReportWindow.makeKeyAndOrderFront(nil); s.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = lost.title; a.informativeText = lost.detail
+        a.addButton(withTitle: "Go back to it"); a.addButton(withTitle: "Quit anyway")
+        return a.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
     func applicationWillTerminate(_ n: Notification) {
+        Updater.shared.cameUp()
         emitCheckIn(checkIn.end())
         flushSessionState()  // capture full-screen share & window state before dropShare tears it down
         dropShare()  // a guest's autosaved frame: the floors' own, not the screen's
@@ -3194,6 +3257,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         uitestServer?.stop()
         if let suite = uitestSuiteName, uitestSuiteKept == nil { dropDomain(suite) }  // a kept one is the test's to remove
         try? FileManager.default.removeItem(atPath: Diag.marker)  // a clean quit: no prev_crash next launch
+        greenlight.settings.reopenIfAsked()
     }  // port tunnels die with the app
     /// Opening the app again (Dock, Spotlight, Finder, `open`) shows the window.
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool {

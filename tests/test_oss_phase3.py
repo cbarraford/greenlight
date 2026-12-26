@@ -24,6 +24,26 @@ def test_parse_remote_url_handles_ssh443_userinfo_ports_and_self_hosted():
     assert ade_common.project_id(f"ssh://git{at}ssh.github.com:443/octo/repo.git") == "git:github.com/octo/repo"
 
 
+def test_a_remote_through_an_ssh_config_alias_is_its_real_forge(monkeypatch):
+    """Two GitHub accounts usually means `github-work` in ~/.ssh/config: its repos looked local, so their PRs never showed."""
+    import ade_common
+
+    at, asked = "@", []
+    config = {"github-work": "github.com", "gl443": "altssh.gitlab.com", "Corp-Git": "git.corp.example", "buildbox": "10.0.0.7"}
+    monkeypatch.setattr(ade_common.ssh_util, "ssh_hostname", lambda a: asked.append(a) or config.get(a, a))
+    monkeypatch.setattr(ade_common.repo_config, "global_config", lambda: {"forges": {"git.corp.example": "gitlab"}})
+    assert ade_common.parse_remote_url(f"git{at}github-work:octo/repo.git") == ("github.com", "octo/repo")
+    assert ade_common.parse_remote_url(f"ssh://git{at}github-work/octo/repo.git") == ("github.com", "octo/repo")
+    assert ade_common.parse_remote_url("gl443:acme/widgets.git") == ("gitlab.com", "acme/widgets")
+    assert ade_common.parse_remote_url(f"git{at}Corp-Git:team/app.git") == ("git.corp.example", "team/app")
+    assert ade_common.parse_remote_url(f"git{at}buildbox:srv/app.git") == ("buildbox", "srv/app"), "no forge: as written"
+    asked.clear()  # nothing to look up: a known server, or not ssh
+    assert ade_common.parse_remote_url(f"git{at}github.com:octo/repo.git") == ("github.com", "octo/repo")
+    assert ade_common.parse_remote_url(f"git{at}git.corp.example:team/app.git") == ("git.corp.example", "team/app")
+    assert ade_common.parse_remote_url("https://github-work/octo/repo.git") == ("github-work", "octo/repo")
+    assert asked == []
+
+
 def test_self_hosted_forge_map_works_across_greenlight_and_adopt(monkeypatch):
     import json
 
@@ -83,6 +103,9 @@ def test_self_hosted_forge_map_works_across_greenlight_and_adopt(monkeypatch):
     monkeypatch.setattr(audit, "_run", fake_audit_run)
     assert audit.forge_refs("org/svc", 7, "github") == ("sha1234", "main", "base123")
     assert ref_cmds[-1][:4] == ["gh", "api", "--hostname", "github.corp.com"]
+    ref_cmds.clear()
+    assert audit._gh_rest("org/svc", "pulls/7") and len(ref_cmds) == 1
+    assert greenlight._forge.with_host(ref_cmds[0], gl=greenlight).count("--hostname") == 1 and "github.corp.com" in ref_cmds[0]
     assert audit.forge_refs("team/app", 9, "gitlab") == ("glsha", "main", "glbase")
     assert ref_cmds[-2][:5] == ["glab", "mr", "view", "9", "-R"] and ref_cmds[-2][5] == "gitlab.corp.com/team/app"
     assert ref_cmds[-1][:4] == ["glab", "api", "--hostname", "gitlab.corp.com"]
@@ -206,6 +229,14 @@ def test_enterprise_ai_env_vars_and_review_controls(tmp_path, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "full_send", {"allow_same_harness_review": True})
     assert rewrite_review.review({"path": str(tmp_path)}, "abc", "main") is True
     assert asks == [("claude",), None]
+    # the push gate takes the receipt that review wrote, for as long as the setting is on
+    head = "a" * 40
+    assert rewrite_review.review({"path": str(tmp_path)}, head, "main") is True
+    assert rewrite_review.matches({}, head, "main")
+    saved = (tmp_path / "config.json").read_text()
+    (tmp_path / "config.json").write_text("{}")
+    assert not rewrite_review.matches({}, head, "main")
+    (tmp_path / "config.json").write_text(saved)
     monkeypatch.setitem(greenlight.CONFIG, "full_send", "not-a-dict")
     assert rewrite_review.review({"path": str(tmp_path)}, "abc", "main") is None
 
@@ -220,3 +251,59 @@ def test_enterprise_ai_env_vars_and_review_controls(tmp_path, monkeypatch):
     sh_idx = tmux_calls[-1].index("/bin/sh")
     assert tmux_calls[-1][sh_idx + 1] == "-c"
     assert "/bin/sh -lc" in tmux_calls[-1][sh_idx + 2]
+
+
+def test_every_forge_command_names_the_self_hosted_server(monkeypatch):
+    """Callers pass a bare project; `run` adds the server, or gh and glab ask github.com and gitlab.com."""
+    import greenlight
+
+    monkeypatch.setattr(greenlight, "CONFIG", {**greenlight.CONFIG, "forges": {"git.corp.example": "gitlab", "ghe.corp.example": "github"}})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {"grp/sub/app": "git.corp.example", "team/web": "ghe.corp.example", "acme/oss": ""})
+    seen = []
+    monkeypatch.setattr(greenlight._proc, "run_with_retries", lambda cmd, **_kw: seen.append(cmd) or "")
+    for cmd, want in (
+        (["gh", "pr", "diff", "7", "-R", "team/web"], ["gh", "pr", "diff", "7", "-R", "ghe.corp.example/team/web"]),
+        (["glab", "ci", "retry", "9", "-R", "grp/sub/app"], ["glab", "ci", "retry", "9", "-R", "git.corp.example/grp/sub/app"]),
+        (["gh", "api", "repos/team/web/pulls/7"], ["gh", "api", "--hostname", "ghe.corp.example", "repos/team/web/pulls/7"]),
+        (["glab", "api", "-X", "PUT", "projects/grp%2Fsub%2Fapp?x=1"],
+         ["glab", "api", "--hostname", "git.corp.example", "-X", "PUT", "projects/grp%2Fsub%2Fapp?x=1"]),
+    ):
+        greenlight.run(cmd)
+        assert seen.pop() == want
+        greenlight.run(want)
+        assert seen.pop() == want, "naming it twice changes nothing"
+    for cmd in (["gh", "pr", "view", "1", "-R", "acme/oss"], ["gh", "api", "user"], ["git", "log", "-R", "team/web"], ["gh", "pr", "list", "-R"]):
+        greenlight.run(cmd)
+        assert seen.pop() == cmd
+
+
+def test_opening_a_pr_names_the_self_hosted_server(tmp_path, monkeypatch):
+    """`--repo org/svc` alone would open the PR on github.com / gitlab.com."""
+    import audit
+    import greenlight
+
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"gitlab.corp.com": "gitlab", "github.corp.com": "github"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {"org/svc": "github.corp.com", "team/app": "gitlab.corp.com", "octo/hub": ""})
+    ran = []
+    monkeypatch.setattr(greenlight._proc, "run_with_retries", lambda cmd, **kw: (ran.append(cmd), "")[1])
+    for project, forge in (("org/svc", "github"), ("team/app", "gitlab"), ("octo/hub", "github")):
+        assert audit.create_draft_pr(tmp_path, project, forge, "feat", "main", "T", "B") == 0
+    assert [c[c.index("--repo") + 1] for c in ran] == ["github.corp.com/org/svc", "gitlab.corp.com/team/app", "octo/hub"]
+
+
+def test_graphql_lookups_ask_the_self_hosted_server(monkeypatch):
+    import dash
+    import fullsend
+    import greenlight
+
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"github.corp.com": "github"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {"org/svc": "github.corp.com", "octo/hub": ""})
+    monkeypatch.setattr(greenlight, "gh_branch_rules", lambda *a: [])
+    monkeypatch.setattr(greenlight, "gl", lambda *a: [])
+    ran = []
+    repo = {"defaultBranchRef": {"name": "main"}}
+    monkeypatch.setattr(greenlight, "gh", lambda *a: (ran.append(a), {"data": {"repository": repo, "q0": {"nodes": []}, "q1": {"nodes": []}}})[1])
+    for project in ("org/svc", "octo/hub"):
+        fullsend._github_integration_policy(project, "main")
+        dash.forge(project)
+    assert [a[1:3] for a in ran] == [("--hostname", "github.corp.com")] * 2 + [("graphql", "-f")] * 2

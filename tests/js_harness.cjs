@@ -97,7 +97,19 @@ function shard(tests) {
   const m = /^(\d+)\/(\d+)$/.exec(process.env.SHARD || "");
   if (!m) return tests;
   const [k, n] = [+m[1], +m[2]], size = Math.ceil(tests.length / n);
+  if (k >= n) throw new Error(`SHARD=${k}/${n}: slices count from 0, so the last is ${n - 1}/${n}`);  // it would run nothing and pass
   return tests.slice(k * size, (k + 1) * size);
 }
 
-module.exports = { pw, chromium, webkit, ENGINE, browserPath, launchBrowser, shard };
+// An init script: append(null) and its kin write the word "null" on the page, so they fail the test as an uncaught error.
+function strayNull() {
+  for (const P of [Element.prototype, DocumentFragment.prototype]) for (const m of ["append", "prepend", "replaceChildren"]) {
+    const was = P[m];
+    P[m] = function (...kids) {
+      if (kids.some(k => k == null)) { const e = new Error(`${m}() writes a stray "${kids.find(k => k == null)}"`); setTimeout(() => { throw e }) }
+      return was.apply(this, kids);
+    };
+  }
+}
+
+module.exports = { strayNull, pw, chromium, webkit, ENGINE, browserPath, launchBrowser, shard };

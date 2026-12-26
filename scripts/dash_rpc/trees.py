@@ -363,7 +363,7 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
         if not os.path.isdir(path):
             return {**base, "error": "worktree folder does not exist"}
         try:
-            p = subprocess.run(["bash", "-lc", m["run"]], cwd=path, capture_output=True, text=True, timeout=600)
+            p = subprocess.run(["bash", "-lc", m["run"]], cwd=path, capture_output=True, text=True, errors="replace", timeout=600)
         except subprocess.TimeoutExpired:
             return {**base, "error": f"`{m['run']}` ran past 10 minutes"}
         if p.returncode:
@@ -473,9 +473,24 @@ def trees(
             item = _sidebar_tree("native", w, ag, choice, default_agent, source=source)
             if not item["main"] and not greenlight.on_base(w, bases) and (row := scan.get(path)):
                 _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source)
+            elif _unscannable(w, bases):
+                item["noforge"] = True
             out.append(item)
         resolve("mark_external", mark_external, source=source)(out)
         return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
+
+
+def _unscannable(w: dict[str, Any], bases: dict[str, str]) -> bool:
+    """A branch worktree no scan will put on the board: no GitHub or GitLab remote, and no goal to track it by."""
+    import greenlight  # noqa: PLC0415
+
+    return bool(
+        w.get("branch")
+        and not w.get("isMainWorktree")
+        and not (w.get("comment") or "").strip()
+        and not greenlight.on_base(w, bases)
+        and not greenlight.forge_project(w.get("projectId"))
+    )
 
 
 def _sidebar_scan(frame: Any) -> tuple[dict[str, Any], Any]:
@@ -573,6 +588,8 @@ def _apply_sidebar_scan(
         item["moves"] = mv
         if any("auto" in m for m in mv):
             item["pushed"] = _git_upstream_sha(w["path"])
+    if r.get("forge"):
+        item["forge"] = r["forge"]  # GitHub's PR or GitLab's MR, before there is one
     if mr := r.get("mr"):
         if mr.get("state") in ("merged", "closed"):
             item.pop("parked", None)
@@ -695,15 +712,26 @@ def tree(path: str, every: bool = False) -> Any:
     raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
-def _tree_info_shortstat(git_fn: Any) -> str:
-    base = git_fn("merge-base", "HEAD", "origin/HEAD").stdout.strip() or "HEAD"
-    return git_fn("diff", "--shortstat", base).stdout
+def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
+    """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
+    remote's default branch. ("", "") when there's no such ref here."""
+    mr = _scanned_row_for(path=path).get("mr") or {}
+    target = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else []
+    for ref in (*target, "origin/HEAD", "origin/main", "origin/master", "origin/develop"):
+        if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
+            return base, ref
+    return "", ""
+
+
+def _tree_info_shortstat(path: str, git_fn: Any) -> str:
+    return git_fn("diff", "--shortstat", _branch_base(path, git_fn)[0] or "HEAD").stdout
 
 
 def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
     import external  # noqa: PLC0415
 
-    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=20)
+    git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", "-c", "log.showSignature=false", *a],
+                                    capture_output=True, text=True, errors="replace", timeout=20)
     out_fn = resolve("outside_agent", outside_agent, source=source)
 
     def _safe_ports() -> list[tuple[int, str]]:
@@ -718,7 +746,7 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
         f_st = pool.submit(git, "status", "--porcelain", "--untracked-files=normal")
         f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
         f_ahead = pool.submit(lambda: git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines())
-        f_sh = pool.submit(_tree_info_shortstat, git)
+        f_sh = pool.submit(_tree_info_shortstat, path, git)
         f_ports = pool.submit(contextvars.copy_context().run, _safe_ports)
         f_out = pool.submit(contextvars.copy_context().run, out_fn, path)
         f_cmd = pool.submit(lambda: (cfg_fn(main_fn(path)) or {}).get("teardown"))
@@ -1126,7 +1154,7 @@ def _launch_with_login(
     if verifier is not None and not chain:
         return None, {"error": "Choose a verifier model different from the Full send model."}, None
     ready, skips = harness.subscription_eligible(chain, record=True, local=local)
-    error = "No eligible workspace models: " + ", ".join(skips)
+    error = harness.none_ready(skips)
     for i, (keyed, model, effort) in enumerate(ready):
         engine, sub = subscriptions.split(keyed)
         try:
@@ -1327,23 +1355,25 @@ def _untracked_diff(root: Path, rel: str, want_patch: bool) -> tuple[str, str, s
 
 
 def tree_diff(path: str, mode: str) -> dict[str, Any]:
-    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=30)
+    git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", *a], capture_output=True, text=True, errors="replace", timeout=30)
     base, label = "HEAD", "HEAD"
     if mode == "branch":
-        for r in ("origin/HEAD", "origin/main", "origin/master", "origin/develop"):
-            if b := git("merge-base", "HEAD", r).stdout.strip():
-                base, label = b, git("rev-parse", "--abbrev-ref", r).stdout.strip().removeprefix("origin/") or r
-                break
-        else:
+        base, ref = _branch_base(path, git)
+        if not base:
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
+        label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix("origin/") or ref
+    elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
+        base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)
+    if num.returncode and git("rev-parse", "--is-bare-repository").stdout.strip() == "true":
+        return {"error": "this is a bare clone, with no files of its own: open one of its worktrees"}
     if num.returncode:
         return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        f_patch = pool.submit(lambda: git("diff", "--no-color", "--no-ext-diff", base).stdout)
+        f_patch = pool.submit(lambda: git("diff", "--src-prefix=a/", "--dst-prefix=b/", "--no-color", "--no-ext-diff", base).stdout)
         f_ns = pool.submit(lambda: git("diff", "--name-status", base).stdout)
         f_ls = pool.submit(lambda: git("ls-files", "-z", "--others", "--exclude-standard").stdout)
-        f_head = pool.submit(lambda: git("rev-parse", "HEAD").stdout.strip()[:40])
+        f_head = pool.submit(lambda: git("rev-parse", "--verify", "-q", "HEAD").stdout.strip()[:40])
         patch_parts = [f_patch.result()]
         ns_out, ls_out, head = f_ns.result(), f_ls.result(), f_head.result()
     patch_len = len(patch_parts[0])

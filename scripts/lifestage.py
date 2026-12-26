@@ -63,6 +63,7 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_common  # noqa: E402
+import diag  # noqa: E402
 
 from _gl import paths as _paths
 
@@ -480,7 +481,7 @@ def _place_review(step, mr, owner, why):
                         f"{subject} is waiting for your review. Read it, then leave threads or approve.", why)
         if owner == "author":
             return spot("review", "respond", "author", "others", do=f"Waiting for the author to answer your open threads on {ref}.", why=why)
-        return spot("review", "approved", "reviewers", "others", do=f"Your commits are in {ref}, so you can't approve it. Waiting for the other reviewers.", why=why)
+        return spot("review", "approved", "reviewers", "others", do=f"GitLab won't take your approval on {ref}: your account can't approve there, or your own commits are in it. Waiting for the other reviewers.", why=why)
     if step == "threads":
         if owner == "reviewers":
             return spot("review", "re-review", "reviewers", "others",
@@ -505,6 +506,8 @@ def _place_merge(mr, owner, why):
     if owner == "reviewers":  # mergeable, but no human has approved
         return spot("review", "approved", "reviewers", "others", do=f"{subject} could merge, but no person has approved it. Waiting for a reviewer.", why=why)
     if owner == "ci":
+        if "merge queue" in why:
+            return spot("land", "queued", "ci", "others", do=f"{subject} is in the merge queue. GitHub merges it when its turn comes.", why=why)
         if "semantic audit" in why:
             return spot("land", "merge-gate", "ci", "others", do=f"Waiting for the semantic audit before {ref} can merge.", why=why)
         return spot("land", "merge-gate", "ci", "others", do=f"Waiting for the pipeline before {ref} can merge.", why=why)
@@ -525,6 +528,9 @@ def _place_merge(mr, owner, why):
     if "nobody else reviews" in why:
         return spot("land", "merge-gate", "author", "you", "Review it, then merge",
                     f"{subject} is ready to merge and nobody else reviews this repo. Read the diff yourself, then merge it.", why)
+    if "approved and mergeable" in why:
+        return spot("land", "merge-gate", "author", "you", f"Merge {ref}?",
+                    f"{subject} is approved and ready to merge. Merge it when you're happy with it.", why)
     if "nothing blocks it" in why:
         return spot("land", "merge-gate", "author", "you", f"Merge {ref}?",
                     f"{subject} is ready to merge and nothing blocks it. Merge it when you're happy with it.", why)
@@ -591,7 +597,10 @@ def blocks(max_age=6 * 3600):
         c = json.loads((_state() / "blocks.json").read_text())
     except (OSError, ValueError):
         return {}
-    return c.get("blocks") or {} if time.time() - c.get("ts", 0) <= max_age else {}
+    try:
+        return dict(c["blocks"]) if time.time() - c["ts"] <= max_age else {}
+    except (KeyError, TypeError, ValueError):  # damaged: the next roster scan writes it again
+        return {}
 
 
 def block_of(r, roster):
@@ -735,4 +744,5 @@ def evidence(ck):
 
 
 if __name__ == "__main__":
+    diag.check_state()
     main()

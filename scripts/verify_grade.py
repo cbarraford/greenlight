@@ -89,9 +89,9 @@ DIMENSIONS: tuple[dict[str, Any], ...] = (
 
 DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
-UI_TIERS = frozenset({"web", "swift", "macos", "full"})
+UI_TIERS = frozenset({"web", "ios", "swift", "macos", "full"})
 TIERS = frozenset({"docs", "code", "python", *UI_TIERS})
-_TIER_RANK = {"docs": 0, "code": 1, "python": 1, "web": 2, "macos": 3, "swift": 4, "full": 5}
+_TIER_RANK = {"docs": 0, "code": 1, "python": 1, "web": 2, "ios": 3, "macos": 4, "swift": 5, "full": 6}
 # web_env.py's checks: for a web-tier verdict they stand in for the make targets (a web repo has no `make test-js`).
 WEB_ENV_GATES = ("dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures")
 PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's exact checks that replace its make targets
@@ -133,6 +133,10 @@ def _file_categories(rel: str) -> set[str]:
         return {"swift"}
     if (p.startswith(("app/", "brand/")) and pl.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and pl.endswith(".cjs")):
         return {"web"}
+    # the iPhone app's own folders whole; of another repo's ios/ only the code: its config never owes a make target it lacks
+    if p.startswith(("ios/Greenlight/", "ios/GreenlightTests/", "ios/GreenlightUITests/")) or (
+            p.startswith("ios/") and pl.endswith((".swift", ".entitlements"))):
+        return {"ios"}
     if pl.endswith((".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".css", ".scss")):
         return {"web"}
     if pl.endswith((".swift", ".entitlements")) or p in ("Package.swift", "project.yml", "Project.swift"):
@@ -147,7 +151,7 @@ def _file_categories(rel: str) -> set[str]:
 def _pick_tier(cats: set[str]) -> str:
     if "swift" in cats:
         return "full" if ("web" in cats or "python" in cats) else "swift"
-    for name in ("macos", "web", "python", "code"):
+    for name in ("macos", "ios", "web", "python", "code"):
         if name in cats:
             return name
     return "docs"
@@ -164,6 +168,8 @@ def _gates_for(cats: set[str], tier: str) -> list[str]:
         gates.extend(["test-js", "test-webkit"])
     if "swift" in cats or tier == "full":
         gates.extend(["typecheck", "test-swift", "test-ui"])
+    if "ios" in cats:
+        gates.append("test-ios")
     if "macos" in cats:
         gates.extend(["macos-test", "macos-snap"])
     return list(dict.fromkeys(gates))
@@ -180,21 +186,24 @@ def stricter_tier(*tiers: Any) -> str:
     return max(known, key=lambda t: _TIER_RANK.get(t, -1)) if known else ""
 
 
-MAKE_TARGETS = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui", "macos-test", "macos-snap"})
-_MAKEFILE_TRYOUT_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"})
+MAKE_TARGETS = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui", "test-ios", "macos-test", "macos-snap"})
+_MAKEFILE_TRYOUT_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui", "test-ios"})
 
 
 def repo_runs_gates(path: str | Path, gates: Any) -> bool:
     """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with every required tryout target
     (orchestrate's cheap pre-bake check; the verify floor asks make itself, `repo_make_targets`)."""
     root = Path(path)
-    if (root / ".greenlight-tryout.json").is_file():
+    req = list(gates or ())
+    opted_in = (root / ".greenlight-tryout.json").is_file()
+    if opted_in and "test-ios" not in req:
         return True
     try:
         text = (root / "Makefile").read_text(errors="replace")
     except OSError:
         return False
-    req = list(gates or ())
+    if opted_in:  # it opted in before test-ios existed: a missing target is no failure to hand the builder
+        req = ["test-ios"]
     return bool(req) and all(g in _MAKEFILE_TRYOUT_GATES and re.search(rf"^{re.escape(g)}\s*:", text, re.M) for g in req)
 
 
@@ -246,14 +255,13 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
             cats.update(_file_categories(f.strip()))
     cats = cats or {"docs"}
     tier = _pick_tier(cats)
-    has_swift, has_web, has_macos = "swift" in cats, "web" in cats, "macos" in cats
     dedup_gates = _gates_for(cats, tier)
     ux_required = tier in UI_TIERS
     req_dims = [d["key"] for d in DIMENSIONS if d["always"] or (ux_required and d["key"] == "ux_craft")]
     return {
         "tier": tier,
         "tiers": sorted(cats),
-        "needs_mac": has_swift or has_web or has_macos,
+        "needs_mac": bool(cats & {"swift", "web", "ios", "macos"}),
         "ux_required": ux_required,
         "pure_docs": is_pure_docs_diff(files or []),
         "required_gates": dedup_gates,
@@ -280,10 +288,10 @@ def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str
     root = str(cwd)
     out: set[str] = set()
     for argv in (
-        ["git", "-C", root, "diff", "--name-only", "--no-renames", f"{base}...HEAD"],  # a rename counts both sides
-        ["git", "-C", root, "diff", "--name-only", "--no-renames"],
-        ["git", "-C", root, "diff", "--cached", "--name-only", "--no-renames"],
-        ["git", "-C", root, "ls-files", "--others", "--exclude-standard"],
+        ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", f"{base}...HEAD"],  # a rename counts both sides
+        ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames"],
+        ["git", "-C", root, "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--no-renames"],
+        ["git", "-C", root, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
     ):
         p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
         if p.returncode == 0:

@@ -68,11 +68,13 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import _gl  # noqa: E402, F401 - first: it stops an old python3 with a reason the app can show
 from dash_rpc.source import (  # noqa: E402
     HIST_RE,
     NAME_RE,
     SESSION_RE,
     TASK_ID_RE,
+    TREE_PATH_RE,
     DashDataSource,
     resolve as _resolve,
 )
@@ -588,10 +590,12 @@ def _cli_ask_answer(a: list[str]) -> None:
 
         batch, chat, pick = "--batch" in a[2:], "--chat" in a[2:], "--pick" in a[2:]
         back = None if chat else parking.asking(a[1])
-        text = sys.stdin.read().strip()[: 200000 if batch else 4000]
+        text = sys.stdin.read().strip()
         with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
             if not text:
                 r = {"error": "empty answer"}
+            elif len(text) > 200_000:  # never cut: the agent would act on half a reply
+                r = {"error": "that reply is too long to send (over 200,000 characters): put it in a file and tell the agent where it is"}
             elif batch:
                 try:
                     r = _resolve("answer_batch", _answer_batch)(a[1], (json.loads(text) or {}).get("answers"))
@@ -625,6 +629,13 @@ def _cli_tree(a: list[str]) -> None:
     from dash_rpc import run_ops, trees as tmod  # noqa: PLC0415
 
     op, arg = a[1], a[2]
+    base: dict[str, Any] = {"op": op, "path": arg}
+
+    def new() -> Any:
+        o = json.loads(sys.stdin.read(8193) or "{}")
+        base["name"] = str(o.get("name") or "")[:100]  # which one this answers: the page may have several on their way
+        return _resolve("tree_new", tmod.tree_new)(arg, o)
+
     dispatch: dict[str, Any] = {
         "info": lambda: {**_resolve("tree_info", tmod.tree_info)(arg), **_resolve("tree_session", tmod.tree_session)(arg)},
         "merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=False),
@@ -634,7 +645,7 @@ def _cli_tree(a: list[str]) -> None:
         "rm": lambda: _resolve("tree_rm", tmod.tree_rm)(arg, "--force" in a[3:], sys.stdin.read()[:2000]),
         "goal": lambda: _resolve("tree_goal", tmod.tree_goal)(arg, sys.stdin.read()[:2000]),
         "diff": lambda: _resolve("tree_diff", tmod.tree_diff)(arg, sys.stdin.read(20).strip()),
-        "new": lambda: _resolve("tree_new", tmod.tree_new)(arg, json.loads(sys.stdin.read(8193) or "{}")),
+        "new": new,
         "attempt": lambda: _resolve("tree_attempt", run_ops.tree_attempt)(arg, sys.stdin.read(2048)),
         "reset-attempts": lambda: _resolve("tree_reset_attempts", run_ops.tree_reset_attempts)(arg),
         "preview": lambda: _resolve("tree_preview", tmod.tree_preview)(arg, sys.stdin.read(4096)),
@@ -646,7 +657,7 @@ def _cli_tree(a: list[str]) -> None:
         "hold": lambda: _resolve("tree_hold", tmod.tree_hold)(arg, sys.stdin.read(8).strip() == "on"),
         "cfg": lambda: _resolve("tree_cfg", tmod.tree_cfg)(arg, sys.stdin.read(32769)),
     }
-    _cli_json(a, dispatch[op], {"op": op, "path": arg}, cap=300)
+    _cli_json(a, dispatch[op], base, cap=300)
 
 
 def _cli_named_ws(a: list[str]) -> bool:
@@ -654,7 +665,8 @@ def _cli_named_ws(a: list[str]) -> bool:
     if cmd == "page":
         from dash_rpc.page_design import page as _page  # noqa: PLC0415
 
-        _cli_json(a, lambda: _resolve("page", _page)(a[1], "--fresh" in a, "--quick" in a, **_model_opts(a)), {"name": a[1]})
+        at = {"path": a[a.index("--path") + 1]} if "--path" in a[:-1] else {}
+        _cli_json(a, lambda: _resolve("page", _page)(a[1], "--fresh" in a, "--quick" in a, **at, **_model_opts(a)), {"name": a[1]})
     elif cmd == "suggest":
         from dash_rpc.page_design import suggest as _suggest  # noqa: PLC0415
 
@@ -735,7 +747,7 @@ def _cli_misc(a: list[str]) -> bool:
             cap=300,
             err_extra={"ok": False, "status": "uncertain", "uncertain": True},
         )
-    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
+    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and TREE_PATH_RE.match(a[2]) and ".." not in a[2]:
         _cli_tree(a)
     elif a[:1] in (["steward"], ["fullsend"]):
         return _cli_admin_ops(a)
@@ -755,14 +767,16 @@ def _cli_board_or_forge(a: list[str]) -> bool:
 
         only = False if "--all" in a else None
         board_fn = _resolve("board", _board)
+        try:
+            body = board_fn(only=only, with_ids=True, quick=True) if "--quick" in a else board_fn(only=only)
+        except (FileNotFoundError, json.JSONDecodeError):  # none yet, or a damaged one the next scan writes again
+            sys.exit("no scan yet: run greenlight.py scan first")
         if "--quick" in a:
-            body, source = board_fn(only=only, with_ids=True, quick=True)
+            body, source = body
             for label, ts in (("Last full scan", source.scanned), ("Local worktree sample", source.observed)):
                 if ts is not None:
                     print(f"{label} · {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(ts))}")
-            print(body)
-        else:
-            print(board_fn(only=only))
+        print(body)
         return True
     if a[:1] == ["forge"] and a[1:] == ["--all"]:
         from dash_rpc.snapshot import forge as _forge  # noqa: PLC0415
@@ -814,7 +828,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(__doc__)
 
 
-__all__ = ["DashDataSource", "HIST_RE", "NAME_RE", "SESSION_RE", "TASK_ID_RE", "main"]
+__all__ = ["DashDataSource", "HIST_RE", "NAME_RE", "SESSION_RE", "TASK_ID_RE", "TREE_PATH_RE", "main"]
 
 if __name__ == "__main__":
     if _fast_cli_turn(sys.argv[1:]):

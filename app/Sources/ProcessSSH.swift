@@ -269,6 +269,9 @@ extension RemoteExecutor {
     }
 }
 
+/// Told, on the main thread, which host's Greenlight turned a command down as a different version's (`misfit`). The app sets it.
+nonisolated(unsafe) var onMisfit: (String) -> Void = { _ in }
+
 /// Default production `RemoteExecutor` backed by `remoteArgv`, `sshRpcMux`, and `PipeReader`.
 final class SSHExecutor: RemoteExecutor {
     @discardableResult
@@ -297,7 +300,9 @@ final class SSHExecutor: RemoteExecutor {
                 return p
             }
         }
-        let verb = Diag.verb(remote), op = "rpc:" + verb  // op: the handler token while its onLine/onExit run on main (a hang's op)
+        let verb = Diag.verb(remote), counts = LiveActions.counts(verb, streams: !captureStdout) ? 1 : 0
+        LiveActions.shared.add(counts)
+        let op = "rpc:" + verb  // op: the handler token while its onLine/onExit run on main (a hang's op)
         let rpcSlot: SshMux.Slot? = (mux && Thread.isMainThread && !isLocalHost(h)) ? sshRpcMux?.acquire(host: h) : nil
         let p = Process()
         let (exe, args) = remoteArgv(remote, on: h, muxSocket: rpcSlot?.sockPath)
@@ -306,9 +311,10 @@ final class SSHExecutor: RemoteExecutor {
         let inPipe = Pipe(), out = Pipe()
         p.standardInput = inPipe
         p.standardOutput = out
-        final class Buf { var s = Data(); var sawLine = false }  // only mutated on serial ioQ, then read after finish()
+        final class Buf { var s = Data(); var sawLine = false; var preamble = true }  // only mutated on serial ioQ, then read after finish()
         let ioQ = DispatchQueue(label: "greenlight.ssh.io", target: sharedSshIOQueue)
         let buf = Buf(), err = Pipe(), tail = Buf(), t0 = Date()
+        let mark = Data((replyMark + "\n").utf8)
         // stderr's last 4 KB, in memory only: classified into the diag trail, never written
         p.standardError = err
         let errReader = PipeReader(err.fileHandleForReading, on: ioQ) { d in
@@ -316,6 +322,13 @@ final class SSHExecutor: RemoteExecutor {
             if tail.s.count > 4096 { tail.s = Data(tail.s.suffix(4096)) }
         }
         let outReader = PipeReader(out.fileHandleForReading, on: ioQ) { d in
+            var d = d
+            if buf.preamble {  // what a login profile printed, up to the mark; without one (the command never started) it all goes out at the end
+                buf.s.append(d)
+                guard let r = buf.s.range(of: mark) else { return }
+                d = Data(buf.s[r.upperBound...]); buf.s = Data(); buf.preamble = false
+                if d.isEmpty { return }
+            }
             if captureStdout {
                 buf.s.append(d)
                 if !d.isEmpty { buf.sawLine = true }
@@ -356,6 +369,7 @@ final class SSHExecutor: RemoteExecutor {
             let terminatedBySignal = p.terminationReason == .uncaughtSignal
             DispatchQueue.main.async {
                 Diag.enter(op); defer { Diag.leave() }
+                LiveActions.shared.add(-counts)
                 if let rpcSlot {
                     sshRpcMux?.release(rpcSlot)
                     if rc == 255 && noOutput && !terminatedBySignal && elapsed < 3.0 {
@@ -370,9 +384,11 @@ final class SSHExecutor: RemoteExecutor {
                     for l in String(decoding: leftover, as: UTF8.self).split(separator: "\n") { onLine(String(l)) }
                 }
                 onFinish(result)
+                if rc == misfit, !protocolGate(remote, on: h).isEmpty { onMisfit(h) }
             }
         }
         do { try p.run() } catch {
+            LiveActions.shared.add(-counts)
             outReader.cancel(); errReader.cancel()
             p.terminationHandler = nil
             try? inPipe.fileHandleForWriting.close()

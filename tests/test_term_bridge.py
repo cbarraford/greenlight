@@ -9,6 +9,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -101,7 +102,7 @@ def test_validation_env_and_tmux_cmd_splitting(tmp_path):
     assert term_bridge.default_shell({"SHELL": "/usr/bin/fish"}) == "/usr/bin/fish"
     assert term_bridge.default_shell({}) in ("/bin/zsh", "/bin/sh")
     assert term_bridge._run_shell_cmd("/usr/bin/fish", "$1", "echo hi").startswith("exec /bin/sh -c ")
-    assert term_bridge._run_shell_cmd("/bin/zsh", "$1", "echo hi").startswith("exec /bin/zsh -lic ")
+    assert term_bridge._run_shell_cmd("/bin/zsh", "$1", "echo hi").startswith("exec env DISABLE_AUTO_UPDATE=true /bin/zsh -lic ")
 
     env = term_bridge.build_env({"PATH": "/usr/bin:/bin", "GREENLIGHT_RUN": "leaked-run-id", "TMUX": "outer-client"})
     assert "GREENLIGHT_RUN" not in env and "TMUX" not in env
@@ -1035,8 +1036,8 @@ def test_new_terminals_open_in_their_dir_when_the_servers_own_cwd_is_gone(tmp_pa
         _send_cmd(proc, {"op": "open", "id": "0:3", "session": "mc-run", "cwd": str(ws), "cols": 80, "rows": 24,
                          "run": "pwd -P > ran.txt"})
         assert _opened(proc, "0:3") is False
-        deadline = time.monotonic() + 5.0
-        while not (ws / "ran.txt").is_file() and time.monotonic() < deadline:
+        deadline = time.monotonic() + 30.0  # the shell makes the file before pwd writes to it
+        while not ((ws / "ran.txt").is_file() and (ws / "ran.txt").read_text()) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert (ws / "ran.txt").read_text().strip() == want
         assert _pane_cwd(sock, "mc-run", want) == want
@@ -1068,6 +1069,22 @@ def _pane_path(sock: str, session: str) -> str:
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+@pytest.mark.parametrize("shell", ["sh", "bash", "zsh", "csh", "tcsh", "fish"])
+def test_a_pane_command_moves_into_its_folder_in_every_shell(tmp_path, shell):
+    """tmux runs it in the user's own shell. csh and tcsh have no `2>`: they opened every terminal in the home folder."""
+    exe = shutil.which(shell)
+    if not exe:
+        pytest.skip(f"no {shell} here")
+    home, work = tmp_path / "home", tmp_path / "it's a folder"
+    home.mkdir()
+    work.mkdir()
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    for target, lands in ((work, work), (tmp_path / "gone", home)):
+        p = subprocess.run([exe, "-c", term_bridge._in_dir(str(target), "pwd")], env=env, cwd="/", capture_output=True, text=True, timeout=30,
+                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # as tmux does: with it ignored, csh loops
+        assert os.path.realpath(p.stdout.strip()) == os.path.realpath(lands), p.stderr
+
+
 def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
     """A new tab/split (`from`: the active pane's session) starts where that pane's shell has cd'd to; an unknown session,
     a folder that's gone, or none falls back to the workspace's own folder, including the next standby."""

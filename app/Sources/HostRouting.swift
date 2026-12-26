@@ -165,7 +165,9 @@ func switchProjectNote(project: String, host h: String) -> String {
 
 /// Merges dashboard snapshots from server and local Mac hosts, preferring each host's native worktrees so paired
 /// Orca runtimes never let one host hijack the other's `_runHost` or overwrite its scan data.
-func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String) -> [String: Any]? {
+/// `primaryError`: why the primary has sent no board at all (its stream only errs), or the secondary's rows would pass for all of them.
+func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String,
+                    primaryError: [String: Any]? = nil) -> [String: Any]? {
     guard primary != nil || secondary != nil else { return nil }
     let tag: ([[String: Any]], String) -> [[String: Any]] = { items, h in items.map { var m = $0; m["_runHost"] = h; return m } }
     let isNative: ([String: Any]) -> Bool = { $0["nativeHost"] as? Bool != false }
@@ -187,6 +189,7 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     var out = mergedDashboardMetadata(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
     out["pucks"] = pucks
     out["trees"] = trees
+    if primary == nil, let primaryError { out["scan_error"] = primaryError }
     return out
 }
 
@@ -313,9 +316,12 @@ struct UsageResetGate {
 func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String) -> [String: Any]? {
     guard primary != nil || secondary != nil else { return nil }
     // Keep each row's own session lookup separate from the aggregate listOk used for cleanup.
+    // A row names its agent only when it isn't its own host's default, so each gets that default here: the page knows one default.
     func tag(_ source: [String: Any]?, _ host: String) -> [[String: Any]] {
-        (source?["trees"] as? [[String: Any]] ?? []).map { tree in
+        let hostAgent = (source?["agents"] as? [String])?.first
+        return (source?["trees"] as? [[String: Any]] ?? []).map { tree in
             var row = tree
+            if let hostAgent, row["launch_agent"] == nil { row["launch_agent"] = hostAgent }
             row["_runHost"] = host
             row["_listOk"] = source?["listOk"] as? Bool != false
             row["_stale"] = source?["_stale"] as? Bool == true
@@ -357,8 +363,9 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
     if let hm = hostMetricsOf(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost) {
         out["hostMetrics"] = hm
     }
-    let scan = primary?["scanned"] != nil ? primary : secondary  // the Basement footer's scan facts, all from one host: greenlight's, else the Mac's
+    let scan = primary?["scanned"] != nil || primary?["scan_error"] != nil ? primary : secondary  // the Basement footer's scan facts, all from one host: greenlight's, else the Mac's
     for k in ["ts", "scanned", "scan_error"] { out[k] = scan?[k] }
+    out["agents"] = primary?["agents"] ?? secondary?["agents"]  // the page's default agent (terminal.html defAgent): greenlight's host's
     // whether each host's listing was complete (dash.py trees: tmux and every ADE answered): unknown on either is unknown, as a
     // pane's worktree and session may be on either;
     // no server trees at all (a merge always has the Mac's) knows nothing of its sessions either
@@ -486,11 +493,16 @@ func parsedTrees(_ out: String) -> [String: Any]? {
 /// A host's trees payload after its fetch answered `got`: the newer listing of the two (newerTrees: the current one keeps the
 /// fetch's splits; frameNewer, a frame landed after the fetch started: an older fetch loses however old, as one held across a
 /// sleep or a slow Mac fetch). A failed fetch (nil) marks the current one stale (listOk false), unless frameNewer: that frame is
-/// newer than anything the fetch knew.
-func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool) -> [String: Any]? {
-    if let got { return newerTrees(got, over: cur, unbounded: frameNewer) }
+/// newer than anything the fetch knew. An answer that's only the scripts' reason (`{"error": …}`: a Python too old to run them) is a
+/// failed fetch too, never an empty listing, and its reason is what the sidebar shows, with no workspaces listed yet as well.
+func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool, now: Date = Date()) -> [String: Any]? {
+    let why = got?["trees"] == nil ? got?["error"] as? String : nil
+    if let got, why == nil { return newerTrees(got, over: cur, unbounded: frameNewer) }
     var c = cur
-    if !frameNewer { c?["listOk"] = false; c?["_stale"] = true }
+    if !frameNewer {
+        if let why { c = c ?? ["trees": [Any]()]; c?["scan_error"] = ["msg": why, "ts": Int(now.timeIntervalSince1970)] }
+        c?["listOk"] = false; c?["_stale"] = true
+    }
     return c
 }
 /// The listing a stream frame re-delivers after a one-off `dash.py trees` fetch (`fetched`) replaced or staled the host's payload:

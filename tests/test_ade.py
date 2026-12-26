@@ -57,6 +57,14 @@ def test_shim_repo_list_for_dash():
         assert dash.repos() == [{"id": "/r/widgets", "name": "widgets", "host": "gitlab", "path": "acme/widgets"}], dash.repos()
 
 
+def test_repo_list_for_dash_has_repos_on_a_self_hosted_server():
+    worktrees = [{"repoId": "/r/tools", "projectId": "git:git.example.com/acme/tools"},
+                 {"repoId": "/r/other", "projectId": "git:unknown.example.com/acme/other"}]
+    with mock.patch.object(dash.greenlight, "orca", return_value=ade_common.repo_list(worktrees)), \
+            mock.patch.dict(dash.greenlight.CONFIG, {"forges": {"git.example.com": "github"}}):
+        assert dash.repos() == [{"id": "/r/tools", "name": "tools", "host": "github", "path": "acme/tools"}]
+
+
 def test_basement_state():
     assert ade_basement.state("⠙ Running tests") == "working"
     assert ade_basement.state("bash") is None

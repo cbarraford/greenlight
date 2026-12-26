@@ -154,11 +154,13 @@ def test_web_env_and_tryout_bundles_declare_their_required_gates():
 
 @pytest.mark.parametrize("tier,gates", [("docs", ["lint"]), ("python", ["lint", "test-py"]),
                                         ("swift", ["lint", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"]),
+                                        ("ios", ["lint", "test-ios"]),
                                         ("macos", ["lint", "macos-test", "macos-snap"]), ("", [])])
 def test_tier_gates_match_the_diff_classifier(tier, gates):
     assert vg.tier_gates(tier) == gates
     if tier:  # a one-file diff at that tier asks for at least these
-        f = {"docs": "README.md", "python": "scripts/x.py", "swift": "app/Sources/X.swift", "macos": "Pkg/X.swift"}[tier]
+        f = {"docs": "README.md", "python": "scripts/x.py", "swift": "app/Sources/X.swift", "ios": "ios/Greenlight/X.swift",
+             "macos": "Pkg/X.swift"}[tier]
         assert set(gates) <= set(vg.classify_diff([f])["required_gates"])
 
 
@@ -286,6 +288,7 @@ def test_the_commits_own_diff_sets_the_tier_and_its_gates(gl_home, tmp_path):
 def test_stricter_tier_and_a_verifier_in_its_own_checkout(gl_home, tmp_path, monkeypatch):
     assert vg.stricter_tier("python", "docs") == "python" and vg.stricter_tier("web", "python") == "web"
     assert vg.stricter_tier("full", "swift", "web") == "full" and vg.stricter_tier("", None) == ""
+    assert vg.stricter_tier("web", "ios") == vg.stricter_tier("ios", "web") == "ios"
     assert vg.stricter_tier("web", "macos") == vg.stricter_tier("macos", "web") == "macos"  # never argument order
     wt, _git, commit = _repo(tmp_path)
     sha = commit("scripts/x.py", "python change")
@@ -359,6 +362,42 @@ def test_web_env_evidence_never_passes_a_native_change_and_a_tier_tie_keeps_both
     assert r["verdict"] == "uncertain" and {"macos-test", "macos-snap"} <= set(r["grade"]["missing_gates"])
 
 
+def test_the_iphone_app_needs_test_ios_and_never_the_mac_apps_gates(gl_home, tmp_path):
+    for f in ("ios/Greenlight/API.swift", "ios/GreenlightTests/Parsing.swift", "ios/Widget/Widget.swift", "ios/App.entitlements",
+              "ios/Greenlight/Assets.xcassets/AppIcon.appiconset/AppIcon.png", "ios/Greenlight/Help.html"):
+        info = vg.classify_diff([f])
+        assert (info["tier"], info["required_gates"]) == ("ios", ["lint", "test-ios"]), f
+        assert info["needs_mac"] and info["ux_required"] and "ux_craft" in info["required_dimensions"], f
+    for f in ("ios/Podfile.lock", "ios/project.yml", "ios/Config/App.xcconfig"):  # may be another repo's: no make target asked of it
+        assert "test-ios" not in vg.classify_diff([f])["required_gates"], f
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".greenlight-tryout.json").write_text("{}")  # opted in, with no test-ios of its own
+    assert vg.repo_runs_gates(other, ["lint", "test-py"]) and not vg.repo_runs_gates(other, ["lint", "test-ios"])
+    (other / "Makefile").write_text("test-ios:\n\ttrue\n")
+    assert vg.repo_runs_gates(other, ["lint", "test-ios"])
+    (other / ".greenlight-tryout.json").unlink()
+    assert vg.repo_make_targets(other) == {"test-ios"} and not vg.repo_runs_gates(other, ["lint", "test-ios"])
+    (other / "Makefile").write_text("lint:\n\ttrue\ntest-ios:\n\ttrue\n")
+    assert vg.repo_runs_gates(other, ["lint", "test-ios"])
+    for files, tier in ((["ios/A.swift", "app/x.html"], "ios"), (["ios/A.swift", "Pkg/A.swift"], "macos"),
+                        (["ios/A.swift", "app/Sources/A.swift"], "swift")):
+        assert vg.classify_diff(files)["tier"] == tier and "test-ios" in vg.classify_diff(files)["required_gates"], files
+    wt, _git, commit = _repo(tmp_path)
+    commit("ios/Greenlight/API.swift", "the phone app")
+    sha = commit("scripts/x.py", "and the backend")
+    gates = [{"name": n, "ok": True} for n in ("lint", "test-py")]
+    r = _record(wt, sha, {"tier": "ios", "gates": gates}, gl_home)
+    assert r["tier"] == "ios" and r["verdict"] == "uncertain" and r["grade"]["missing_gates"] == ["test-ios"]
+    r = _record(wt, sha, {"tier": "ios", "gates": [*gates, {"name": "test-ios", "ok": True}]}, gl_home, iid="2")
+    assert r["verdict"] == "pass" and r["grade"]["missing_gates"] == []
+
+
+def test_this_repo_has_the_iphone_suites_make_target():
+    root = Path(vg.__file__).resolve().parent.parent
+    assert vg.repo_runs_gates(root, ["lint", "test-ios"]) and "test-ios" in vg.repo_make_targets(root)
+
+
 def test_a_rename_counts_both_sides(gl_home, tmp_path):
     wt, git, commit = _repo(tmp_path)
     commit("scripts/x.py", "code")
@@ -391,6 +430,27 @@ def test_tryouts_own_diff_counts_both_sides_of_a_rename(tmp_path):
     files = vg.diff_files_git(wt, "origin/main")
     assert "scripts/x.py" in files and vg.classify_diff(files)["tier"] == "python"
     assert not vg.is_pure_docs_diff(files)  # no docs fast-track for a deleted script
+
+
+def test_a_file_name_with_an_accent_is_read_as_it_is_written(tmp_path):
+    """git quotes one as "src/\\303\\234ber.tsx" by default: no rule on endings or folders matches that, and no one can read it."""
+    import audit  # noqa: PLC0415
+    import dash  # noqa: PLC0415
+    import local_gates  # noqa: PLC0415
+    from gl_core import verify_store  # noqa: PLC0415
+    wt, git, commit = _repo(tmp_path)
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    sha = commit("src/Über.tsx", "code")
+    assert vg.diff_files_git(wt, "origin/main") == ["src/Über.tsx"]
+    assert verify_store.diff_files(str(wt), "main", sha, local_gates_mod=local_gates) == ["src/Über.tsx"]
+    assert vg.classify_diff(["src/Über.tsx"])["tier"] == "web"
+    assert "src/Über.tsx" in [f["path"] for f in dash.git_facts(str(wt))["files"]]
+    (wt / "tests").mkdir(exist_ok=True)
+    (wt / "tests/test_é b.py").write_text("x")
+    git("add", "-A")
+    assert dash.tree_info(str(wt))["files"] == [["A", '"tests/test_é b.py"']]  # quoted for its space only
+    git("commit", "-qm", "fix a test\n\nBaseline-fix: main fails")
+    assert audit.baseline_fixes(str(wt), "main", "HEAD") == ["tests/test_é b.py"]
 
 
 def test_a_web_repo_with_only_a_lint_target_needs_lint_and_its_web_checks(gl_home, tmp_path):

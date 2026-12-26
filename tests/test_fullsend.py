@@ -1538,6 +1538,8 @@ def test_basement_omits_verify_when_only_full_send_model_remains(gl_home, tmp_pa
     ("gemini-4-neon-medium", "agy", "gemini-4-neon-high"),
     ("claude-opus-5-5", "agy", "claude-opus-5-5-high"),
     ("claude-opus-5-5", "claude", "opus"),
+    ("claude-opus-5-6", "claude", "opus"),
+    ("claude-opus-5", "claude", "opus"),
     ("claude:sonnet", "agy", "agy:claude-sonnet-5-5-max"),
     ("claude-opus-5-5", "agy", "agy: claude-opus-5-5-high"),
 ])
@@ -1556,6 +1558,13 @@ def test_verifier_ignores_effort_and_aliases(gl_home, tmp_path, monkeypatch, bui
     assert prompt_store.move_launch(row, pick, order=agents)[0] == "codex"
     assert dash._launch_available(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex")
     assert dash._launch_with_login(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex", "default")
+
+
+def test_only_a_bare_alias_matches_other_versions_of_its_family():
+    same = fullsend._same_model
+    assert same("opus", "claude-opus-5-6") and same("claude-opus-5-5", "opus") and same("opus", "opus")
+    assert not same("claude-opus-5-6", "claude-opus-5-5") and not same("opus", "claude-sonnet-5-6")
+    assert not same("gemini-4-neon", "gemini-4-argon")
 
 
 def test_codex_max_is_a_distinct_verifier(gl_home, tmp_path, monkeypatch):
@@ -1619,6 +1628,7 @@ def test_fullsend_push_ignores_ordinary_autorun_settings(gl_home, git_repo, monk
     message = orchestrate.brief({**row, "_publish_head": head}, {})
     assert head in message and "gate push --execute" in message and "--force" not in message
     assert "without asking" in message and "fix confirmed" in message
+    assert "in this same turn" in message and "fresh audited push turn" not in message  # a fix never ends it unpushed
     assert "--full-send-generation " + fullsend.generation(row) in message
     import audit
     (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
@@ -1737,6 +1747,27 @@ def test_a_publish_turn_launches_and_is_bounded_while_main_moves(unpublished, mo
     assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS  # a moved target gets a fresh audit, within the attempt limit
     assert len([k for k in greenlight.pinged() if k.startswith("@stuck:")]) == 1  # and one question, not one per move
     assert asked and len(asked) <= orchestrate.MAX_AUTO_ATTEMPTS and not any(others for _, others in asked)  # never two at once
+
+
+def test_the_publish_limit_spans_the_commits_its_workers_add(unpublished):
+    row, launches, tick, git, _ = unpublished
+    for _ in range(4):
+        tick()
+        row["agent"]["state"] = "done"  # it committed a fix and stopped without pushing
+        git("commit", "--allow-empty", "-qm", "another fix")
+    assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS
+    assert len([k for k in greenlight.pinged() if k.startswith("@stuck:")]) == 1  # then you're asked, once
+    card = {"dispatches": ws_state.load(row["card"])["dispatches"]}
+    row["mr"]["sha"] = git("rev-parse", "HEAD~1")  # a push landed: the count starts again
+    assert orchestrate._recover_local(row, card)["do"] == "dispatch"
+
+
+def test_older_publish_attempts_count_for_their_own_commit_only(unpublished):
+    row, _, _, git, _ = unpublished
+    target = git("rev-parse", "origin/main")
+    old = [{"sig": f"publish@{c * 40}:{row['mr']['sha']}:{target}", "ts": 1, "agent": "codex"} for c in "ab"]
+    assert orchestrate._recover_local(row, {"dispatches": old})["do"] == "dispatch"
+    assert orchestrate._recover_local(row, {"dispatches": [{**d, "one_turn": True} for d in old]})["do"] == "skip"
 
 
 @pytest.mark.parametrize(("step", "owner"), [("ci_green", "ci"), ("ready", "greenlight"), ("merge", "greenlight")])
@@ -2459,6 +2490,56 @@ def test_fullsend_proves_git_rebases_from_the_unchanged_pr_head(gl_home, git_rep
     assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), target)
 
 
+def test_a_stack_cascades_rebase_may_leave_out_only_its_merged_parents_commits(gl_home, git_repo):
+    import stacks
+    root = git_repo()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+    def commit(name, text=""):
+        (root / name).write_text(text or name)
+        git("add", name)
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    base = git("rev-parse", "HEAD")
+    git("checkout", "-qb", "parent")
+    commit("parent-1")
+    parent = commit("parent-2")
+    git("checkout", "-qb", "b7")
+    commit("feature")
+    remote = commit("feature-2")
+    git("checkout", "-q", "--detach", base)
+    (root / "parent-1").write_text("parent-1")
+    git("add", "parent-1")
+    target = commit("parent-2")  # stands in for the squash: the parent's work, as one new commit
+    git("update-ref", "refs/remotes/origin/main", target)
+    git("update-ref", "refs/remotes/origin/b7", remote)
+    git("checkout", "-q", "b7")
+    r = _row(str(root), step="no_conflicts")
+    r["mr"].update(role="author", sha=remote)
+    fullsend.set_member(str(root), r["name"], r["card"], True, wid=r["id"], branch="b7")
+    k = stacks.key("github", "octo/greenlight", 7)
+
+    def cascade(**kw):
+        stacks._file().write_text(json.dumps({"edges": {k: {"cascade": {"parent": 6, "parent_sha": parent, "target": "main", "sha": remote, **kw}}}}))
+
+    git("rebase", "-q", "--onto", "origin/main", parent[:12])
+    head = git("rev-parse", "HEAD")
+    assert not fullsend.rebase_matches(r, head, target)  # nothing says the parent merged
+    cascade()
+    assert fullsend.rebase_matches(r, head, target)
+    for wrong in ({"target": "side"}, {"sha": base}, {"parent_sha": parent[:12]}, {"parent_sha": base}, {"parent_sha": None}):
+        cascade(**wrong)
+        assert not fullsend.rebase_matches(r, head, target), wrong
+    cascade()
+    git("reset", "-q", "--hard", remote)
+    git("reflog", "expire", "--expire=now", "--all")
+    git("rebase", "-q", "--onto", "origin/main", f"{remote}~1")  # left out one of its own commits as well
+    assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), target)
+
+
 def test_a_rebase_that_swaps_a_commit_is_not_proof(gl_home, git_repo, monkeypatch):
     root = git_repo()
 
@@ -2742,6 +2823,7 @@ def test_recorded_rebase_and_detached_scan(gl_home, git_repo, monkeypatch):
     assert not skipped and rows[0]["rebase"]["files"] == ["shared"]
     assert rows[0]["next"]["owner"] == "me"
     assert "Rebase interrupted" in dash._full_send_status(rows[0], {}, {})
+    assert "1 unresolved file ·" in dash._full_send_status(rows[0], {}, {})
     scan.write_text(json.dumps({"rows": rows}))
     (root / "shared").write_text("main\nwork\n")
     git("add", "shared")
@@ -2826,6 +2908,23 @@ def test_rebase_apply_is_only_visible_for_matching_member(gl_home, git_repo):
     assert not fullsend.interrupted(str(root), "w")
     (folder / "head-name").write_text("refs/heads/b7")
     assert fullsend.interrupted(str(root), "w") == {"branch": "b7", "files": []}
+
+
+def test_a_workspace_outside_full_send_stays_listed_during_its_rebase(gl_home, git_repo):
+    root = git_repo(branch="b7")
+    w = {"path": str(root), "worktreeId": "w", "repoId": "repo", "displayName": "w", "branch": "", "comment": "g"}
+    main = {"path": str(root), "worktreeId": "m", "repoId": "repo", "displayName": "m", "branch": "trunk", "isMainWorktree": True}
+    scan = lambda: greenlight._scan_rows([main, w], {"repo": ("github", "octo/app")}, {})[0]
+    assert scan() == []  # a detached checkout with no rebase is still nobody's workspace
+    folder = root / ".git/rebase-merge"
+    folder.mkdir()
+    (folder / "head-name").write_text("refs/heads/b7\n")
+    row, = scan()
+    assert (row["branch"], row["rebase"]["branch"], row["next"]["action"]) == ("b7", "b7", "Resume interrupted rebase")
+    (folder / "head-name").write_text("detached HEAD\n")
+    assert scan() == []
+    (folder / "head-name").write_text(f"refs/heads/{greenlight.base_branches([main])['repo']}\n")
+    assert scan() == []  # a copy of the base branch
 
 
 def test_scope_review_evidence_and_cache(gl_home, monkeypatch):
@@ -5620,6 +5719,9 @@ def test_repair_push_settles_and_refunds_quota(rewritten, gl_home, monkeypatch):
     r["next"] = {"step": "no_conflicts", "owner": "agent", "action": "codex out of tokens; hand off to claude"}
     retry = orchestrate._blocked_push(r, card, "diverged", head, block, 0, False)
     assert retry["do"] == "dispatch" and retry["sig"] == token
+    # With no push left, what a repair commits couldn't go out: you're asked instead.
+    spent = orchestrate._blocked_push(r, card, "diverged", head, block, orchestrate.MAX_AUTO_ATTEMPTS, False)
+    assert spent["do"] == "skip" and spent["hold"]["human"]
 
 
 def test_stack_root_and_rebase_only_repo_stay_on_managed_rebase(monkeypatch):

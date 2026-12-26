@@ -12,9 +12,9 @@ enum TelemetryGen {
         "kind", "comp", "v", "run", "tool", "sub", "sub_h", "err", "msg_class", "op", "name",
         "gate", "verdict", "provider", "harness", "model", "status", "engine", "did", "reason",
         "cmd", "page", "to", "forge", "ade", "step", "owner", "state", "on", "verb", "host_kind",
-        "macos", "phase", "ping_kind", "role", "check", "outcome", "draw", "by", "card", "source",
-        "tier", "runner", "guard", "result", "why", "via", "last", "last2", "last3", "turn_kind",
-        "changed", "delivery", "version",
+        "macos", "phase", "ping_kind", "role", "check", "outcome", "channel", "draw", "by", "card",
+        "source", "tier", "runner", "guard", "result", "why", "via", "last", "last2", "last3",
+        "turn_kind", "changed", "delivery", "version",
     ]
 
     static let steps: Set<String> = [
@@ -29,6 +29,7 @@ enum TelemetryGen {
     ]
 
     static let errorClasses: [(name: String, pattern: String)] = [
+        ("sso", "\\bSAML enforcement"),
         ("rate_limit", "rate.?limit|\\b429\\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"),
         ("auth", "\\b401\\b|\\b403\\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|host key verification|invalid_grant|\\boauth"),
         ("permission", "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"),

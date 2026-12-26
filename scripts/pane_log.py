@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import bins
 except ImportError:  # pane_log.py can be copied standalone alongside diag.py
@@ -58,6 +59,7 @@ STALE_SECS = 7 * 86400
 MAX_SESSIONS = 100
 MAX_LINE_LEN = 4000
 MAX_ESC_CARRY = 512
+OSC_COPY_RE = re.compile(r"\x1b\]52;[a-z0-9]*;[A-Za-z0-9+/=]*\x1b?\Z")  # a copy to the clipboard, cut by a read: any length
 REDRAW_WINDOW_MS = 10_000
 END_CURSOR_GEN = 999_999_999
 
@@ -330,6 +332,11 @@ def _open_session_log(cur: Path, prev: Path, session: str, cwd: str, agent: str 
         gen = int(meta.get("gen", 0)) if isinstance(meta.get("gen"), int) else 0
         has_data = _file_has_data(cur)
         fh = _open_append(cur)
+        with open(cur, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":  # a recorder killed mid-write: end its line, or the next chunk is lost with it
+                fh.write("\n")
+                fh.flush()
         return fh, gen, cur.stat().st_size, has_data
     prev_meta = _read_header(prev)
     gen = (int(prev_meta["gen"]) + 1) if isinstance(prev_meta.get("gen"), int) else 0
@@ -541,6 +548,8 @@ def _is_incomplete_esc(tail: str) -> bool:
 
 def _split_incomplete_esc(text: str) -> tuple[str, str]:
     """Split off an incomplete trailing ANSI/OSC/CSI escape sequence so it carries to the next chunk."""
+    if (copy := text.rfind("\x1b]52;")) != -1 and OSC_COPY_RE.match(text, copy):
+        return text[:copy], text[copy:]
     start = max(0, len(text) - MAX_ESC_CARRY)
     pos = text.find("\x1b", start)
     while pos != -1:

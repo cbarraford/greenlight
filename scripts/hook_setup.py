@@ -11,11 +11,14 @@ import argparse
 import json
 import os
 import shlex
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag
+from update import stable_script
 
 MARK = "GREENLIGHT_RELAY=1 "
 AGY_NAME = "greenlight-lifecycle-relay"
@@ -41,20 +44,25 @@ def agy_path() -> Path:
 
 
 def command(event: str) -> str:
-    return MARK + shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--relay", event])
+    # fail open: these files outlive the checkout, and python exits 2 on a missing script, which stops the agent's tool call
+    return MARK + shlex.join(["python3", str(stable_script("agent_hook.py", __file__)), "--relay", event]) + " || true"
 
 
 def _read(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
+        try:
+            data = json.load(fh)
+        except ValueError as e:
+            raise ValueError(f"{path} isn't valid JSON ({e}): fix or move it, then run this again. Nothing was changed.") from None
     if not isinstance(data, dict):
         raise ValueError(f"{path} must contain a JSON object")
     return data
 
 
 def _write(path: Path, data: dict[str, Any]) -> None:
+    path = path.resolve()  # a link into a dotfiles repo stays a link
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
     fd, name = tempfile.mkstemp(prefix=".hooks-", dir=path.parent)
@@ -140,6 +148,24 @@ def update(install: bool) -> None:
         print(f"{path}: {'installed' if install else 'removed'}")
 
 
+def _missing(hooks: Any) -> str | None:
+    """The script our entries run, when it's no longer there."""
+    if isinstance(hooks, dict):
+        hooks = list(hooks.values())
+    if isinstance(hooks, list):
+        return next((m for h in hooks if (m := _missing(h))), None)
+    if not isinstance(hooks, str) or not hooks.startswith(MARK):
+        return None
+    script = next((w for w in shlex.split(hooks) if w.endswith("agent_hook.py")), None)
+    return script if script and not os.path.exists(script) else None
+
+
+def _status(name: str, on: bool, hooks: Any) -> str:
+    gone = _missing(hooks) if on else None
+    return f"{name}: {'installed' if on else 'absent'}" + (
+        f", but {gone} is gone: run `hook_setup.py install` from the checkout you use now, or `remove`" if gone else "")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("action", choices=("install", "remove", "status"))
@@ -149,8 +175,8 @@ def main(argv: list[str] | None = None) -> int:
         active = isinstance(cd.get("hooks"), dict) and any(
             _own(g) for groups in cd["hooks"].values() if isinstance(groups, list) for g in groups
         )
-        print(f"Codex: {'installed' if active else 'absent'}")
-        print(f"Antigravity: {'installed' if AGY_NAME in ag else 'absent'}")
+        print(_status("Codex", active, cd.get("hooks")))
+        print(_status("Antigravity", AGY_NAME in ag, ag.get(AGY_NAME)))
     else:
         update(args.action == "install")
     return 0
@@ -158,4 +184,7 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     diag.install("hook_setup")
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError) as e:  # their file, not our bug: no traceback
+        raise SystemExit(f"hook_setup.py: {e}") from None

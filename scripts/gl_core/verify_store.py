@@ -548,7 +548,7 @@ def diff_files(path: str, target: Any, sha: str, *, local_gates_mod: Any) -> lis
         return []
     try:
         p = subprocess.run(
-            ["git", "-C", path, "diff", "--name-only", "--no-renames", f"{base}...{sha}"],
+            ["git", "-C", path, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", f"{base}...{sha}"],
             capture_output=True, text=True, timeout=30,
         )
     except (OSError, subprocess.SubprocessError):
@@ -596,7 +596,9 @@ def verify_tier_and_gates(a: Any, gf: dict[str, Any], *, diff_plan_fn: Any, veri
     )
     if use_repo_targets:
         plan_gates = [x for x in plan_gates if x in plan["make_targets"]]
-        declared = [x for x in declared if x not in verify_grade_mod.MAKE_TARGETS or x in plan["make_targets"]]
+        # a gate that ran counts whatever make has: a repo's own Local Check may be called `lint` too
+        ran = {g.get("name") for g in gf.get("gates") or () if isinstance(g, dict)}
+        declared = [x for x in declared if x not in verify_grade_mod.MAKE_TARGETS or x in plan["make_targets"] or x in ran]
     return tier, list(dict.fromkeys([*plan_gates, *declared])) or None
 
 
@@ -614,7 +616,7 @@ def _build_verify_parser() -> argparse.ArgumentParser:
     ap.add_argument("--score", action="append", default=[], help="rubric score <dim>=<1..5>[:<note>] (repeatable)")
     ap.add_argument("--grade-file", action="append", default=[],
                     help="JSON grade/evidence report from tryout.py, web_env.py or verify_grade.py (repeatable: joined)")
-    ap.add_argument("--tier", default="", help="verification tier (python|web|swift|macos|full|docs)")
+    ap.add_argument("--tier", default="", help="verification tier (python|web|ios|swift|macos|full|docs)")
     ap.add_argument("--runner", default="", help="where the try-out ran (local|mini|...)")
     ap.add_argument("--workspace", default="", help="local worktree path to advance immediately via microtick")
     return ap

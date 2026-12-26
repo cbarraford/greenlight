@@ -34,6 +34,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import microtick  # noqa: E402
+from _gl.quick_http import QuickHTTPServer  # noqa: E402
 
 MAX_BODY = 256 * 1024
 DEFAULT_BIND, DEFAULT_PORT = "127.0.0.1", 8787
@@ -238,8 +239,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._reply(code, outcome)
 
 
-def server(bind: str = DEFAULT_BIND, port: int = DEFAULT_PORT) -> http.server.ThreadingHTTPServer:
-    srv = http.server.ThreadingHTTPServer((bind, port), Handler)
+def server(bind: str = DEFAULT_BIND, port: int = DEFAULT_PORT) -> QuickHTTPServer:
+    srv = QuickHTTPServer((bind, port), Handler)
     srv.daemon_threads = True
     return srv
 

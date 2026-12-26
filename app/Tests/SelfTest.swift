@@ -37,6 +37,12 @@ private func offlineUnitTestSuites(check: @escaping (String, Bool) -> Void) -> [
                   && isValidSessionName("mc-abc_1") && !isValidSessionName("mc-abc\n")
                   && isValidTranscriptCursor("ws.1:42") && !isValidTranscriptCursor("ws.1:42\n")
                   && isValidMoveKind("fix_ci") && !isValidMoveKind("fix_ci\n"))
+            let odd = ["'", "\"", "$", "`", ";", "&", "|", "\\", "\t", "\n", "*", "<"]
+            check("InputValidation takes a folder with spaces, and nothing a shell reads",
+                  isValidPosixPath("/v/My Projects/Dropbox (Personal)/com~apple~CloudDocs/a, b")
+                  && isValidPosixPath("/w/app.fix-#123-a=b-50%") && isValidWorkspaceName("app.fix-#123-a=b-50%")
+                  && isValidWorkspaceName("cool app.feat-a") && !isValidWorkspaceName("") && !isValidPosixPath("My Projects")
+                  && odd.allSatisfy { !isValidPosixPath("/w/a\($0)b") && !isValidWorkspaceName("a\($0)b") })
             check("parseCSSColor parses rgb() and color(srgb ...)",
                   parseCSSColor("rgb(255, 0, 128)") != nil
                   && parseCSSColor("color(srgb 0.2 0.4 0.6)") != nil
@@ -153,7 +159,7 @@ func unitTest() {
 /// (send, Stop, answer buttons, Compact, Codex, Clear) on a scratch session where greenlight runs, plus the menubar width.
 func selfTest() {
     let d = ud
-    let keep = ["model", "effort", "context", "window", "name", "seen", "seen-\(hostNorm(host))", "sent", "verboseActivity"].map { ($0, d.object(forKey: $0)) }
+    let keep = ["model", "effort", "context", "window", "name", "seen", "seen-\(hostNorm(host))", Core.lastLineKey(host), "sent", "verboseActivity"].map { ($0, d.object(forKey: $0)) }
     var failed = false
     func onMain<T>(_ f: () -> T) -> T { DispatchQueue.main.sync(execute: f) }
     func check(_ what: String, _ ok: Bool) { print(ok ? "ok  " : "FAIL", what); fflush(stdout); failed = failed || !ok }

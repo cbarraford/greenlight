@@ -26,7 +26,9 @@ def wait(pred, what, timeout=15):
 
 def open_palette(ui, target):
     assert ui.action("floorBar", window=target, to="basement")["ok"]
-    ui.wait_for(target, "!document.body.classList.contains('noside')")
+    # The sidebar slides in: a click before Jump is under the pointer lands off the window.
+    ui.wait_for(target, """!document.body.classList.contains('noside') && (r =>
+      document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest('#jump'))(document.querySelector('#jump').getBoundingClientRect()) != null""")
     assert ui.native_click(target, "#jump")["ok"]
     try:
         wait(lambda: ui.action("paletteState")["visible"], "native panel opening", timeout=2)
@@ -49,6 +51,22 @@ def palette(ui, target, text, selected, mod=None, before_return=None):
         before_return()
     assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return", **({mod: True} if mod else {})})["ok"]
     wait(lambda: not ui.action("paletteState")["visible"], "palette closing")
+
+
+def keys_taken(ui, binary, ghostty_home):
+    """Another app takes the keys while the palette is up (here a second --uitest app opens its own): it stays, and still works."""
+    with uitest.UITestSession(fixture="projects", binary=binary, timeout=60, args=["-ghosttyHome", str(ghostty_home)]) as other:
+        assert other.action("floor", to="basement")["ok"]
+        other.wait_for("terminal", "Boolean(window.term && term.isRestored() && tabs.length)")
+        open_palette(ui, "terminal")
+        open_palette(other, "terminal")
+        time.sleep(0.3)
+        assert ui.action("paletteState")["visible"], "another app took the keys and closed the palette"
+        assert ui.action("paletteText", text="fix-auth")["ok"]
+        wait(lambda: ui.action("paletteState")["query"] == "fix-auth", "text typed after the keys went")
+        assert ui.key("palette", "escape")["ok"] and ui.key("palette", "escape")["ok"]  # clears the text, then closes
+        wait(lambda: not ui.action("paletteState")["visible"], "Escape closing the palette")
+    print("ok  the palette stays up and usable when another app takes the keys")
 
 
 def pending(ui, wid):
@@ -385,7 +403,7 @@ def sidebar_states(ui):
     ui._seed_pane("mc-uitest-park", str(wt / "add-metrics"), "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=str(fake))
     r = scan(lambda: (x := side(ui, "add-metrics")) and x["pill"] == "Needs you" and x, "unscanned add-metrics waiting")
     assert r["sec"] == "ws" and r["state"] is None, r
-    assert "need you" in ui.eval("terminal", "$('sfoot').textContent")["result"]
+    assert "2 need you need you" in ui.eval("terminal", "$('sfoot').textContent")["result"], "fix-auth and add-metrics, in the full label and the short one"
     print("ok  an unscanned parked workspace whose agent waits on you is listed as Needs you, not hidden as parked")
 
     shoot("needs", (200, 264, 480))
@@ -488,6 +506,7 @@ def main():
         try:
             with uitest.UITestSession(fixture="projects", binary=binary, args=["-ghosttyHome", _ghostty_dir]) as ui:
                 _run_suite(ui, Path(_ghostty_dir), tr_root)
+                keys_taken(ui, binary, _ghostty_dir)
         finally:
             for k, v in prev_env.items():
                 if v is None:

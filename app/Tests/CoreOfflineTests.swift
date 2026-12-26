@@ -327,6 +327,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && focusScope(["paths": ["/w/a"]]) == #"{"paths":["\/w\/a"],"repos":[]}"# && focusScope(["view": "overview"]) == nil)
     check("focus: Chief hears which window and workspace you were in",
           focusLine(terminal: 2, project: "Platform", ["name": "mr-5339", "path": "/w/mr-5339", "mr": "!5339"]) == "a Basement terminal window showing Platform, on the tab for workspace mr-5339 (/w/mr-5339, !5339)"
+          && focusLine(terminal: 2, project: "", ["name": "w", "path": "/w", "session": "mc-1"]) == "a Basement terminal window, on the tab for workspace w (/w), in terminal mc-1"
           && focusLine(terminal: nil, project: "", ["page": "acme/mr-5339", "view": "overview"]) == "the dashboard, with workspace acme/mr-5339 open"
           && focusLine(terminal: nil, project: "", ["view": "list"]) == "the dashboard (list)")
     do {  // the Keychain cache, on a fake Keychain: what a launch reads again, and what a failed save keeps
@@ -476,10 +477,41 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && paths(lateFetch) == ["/w/a", "/w/new"] && splits(lateFetch) == 1  // listed over 60 s before a frame that landed first
               && paths(afterFetch(cur, got: parse(legacy), frameNewer: true)) == [] && afterFetch(nil, got: nil, frameNewer: false) == nil
               && parsedTrees(#"{"trees": []}"#) != nil && parsedTrees("[1]") == nil)
+        let old = parsedTrees(#"{"error": "Greenlight needs Python 3.12 or later"}"#)
+        func says(_ o: [String: Any]?) -> String? { (o?["scan_error"] as? [String: Any])?["msg"] as? String }
+        let first = afterFetch(nil, got: old, frameNewer: false), later = afterFetch(cur, got: old, frameNewer: false)
+        let merged = mergeTreesPayload(first, ["trees": [["path": "/w/mac"]], "scanned": 5, "listOk": true], primaryHost: "devbox", secondaryHost: "local")
+        check("config: a trees fetch that only says why is a failed one: its reason, never an empty listing",
+              says(first) == "Greenlight needs Python 3.12 or later" && first?["listOk"] as? Bool == false && first?["_stale"] as? Bool == true
+              && says(later) == says(first) && paths(later) == ["/w/a", "/w/new"] && later?["listOk"] as? Bool == false
+              && says(afterFetch(cur, got: old, frameNewer: true)) == nil  // a frame since then: it works
+              && says(merged) == says(first) && paths(merged) == ["/w/mac"])
+    }
+    do {  // a login shell whose PATH has only Apple's python3: the first usual folder with one of its own, never one that's already right
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent("gl py \(getpid())").path
+        defer { try? fm.removeItem(atPath: root) }
+        for d in ["apple", "new one", "mine", "none"] { try? fm.createDirectory(atPath: "\(root)/\(d)", withIntermediateDirectories: true) }
+        for d in ["apple", "new one", "mine"] {
+            fm.createFile(atPath: "\(root)/\(d)/python3", contents: Data("#!/bin/sh\necho '\(d)'\n".utf8), attributes: [.posixPermissions: 0o755])
+        }
+        func ran(_ path: String, _ sh: String, _ dirs: [String]) -> String {
+            let p = Process(), out = Pipe()
+            p.executableURL = URL(fileURLWithPath: sh)
+            p.arguments = ["-c", findPython("python3 x", dirs: dirs.map { "\(root)/\($0)" }, apple: shellQuote("\(root)/apple/python3")) + "python3 x"]
+            p.environment = ["PATH": path]; p.standardOutput = out; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return "" }
+            let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+            return String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        check("config: findPython swaps Apple's python3, or none, for one in a usual folder, and leaves any other alone",
+              ["/bin/sh", "/bin/zsh", "/bin/bash"].allSatisfy {
+                  ran("\(root)/apple", $0, ["none", "new one"]) == "new one" && ran("/nonexistent", $0, ["none", "new one"]) == "new one"
+                  && ran("\(root)/mine", $0, ["new one"]) == "mine" && ran("\(root)/apple", $0, ["none"]) == "apple"
+              } && findPython("git status") == "")
     }
     check("config: paneWhere validates @host and absolute paths without ..",
           paneWhere("@devbox")?.host == "devbox" && paneWhere("@bad host") == nil
-          && paneWhere("/w/ok")?.cwd == "/w/ok" && paneWhere("/w/../etc") == nil && paneWhere("")?.cwd == "")
+          && paneWhere("/w/ok")?.cwd == "/w/ok" && paneWhere("/w/my app")?.cwd == "/w/my app" && paneWhere("/w/$(id)") == nil && paneWhere("/w/../etc") == nil && paneWhere("")?.cwd == "")
     check("config: remoteArgv routes local vs ssh host",
           remoteArgv("echo 1", on: "local").0.hasPrefix("/") && remoteArgv("echo 1", on: "devbox").0 == "/usr/bin/ssh"
           && remoteArgv("echo 1", on: "devbox").1.contains("devbox"))
@@ -781,8 +813,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
 
         // Cost order: Claude by list price, other providers by codename tier, a harness's own default last.
         let costRaw: [(String, String)] = [
-            ("Haiku 5.5", "claude-haiku-5-5"), ("Sonnet 5.5", "claude-sonnet-5-5"), ("Opus 5.5", "claude-opus-5-5"),
-            ("Fable 5.2", "claude-fable-5-2"), ("Fable 5.1", "claude-fable-5-1"),
+            ("Haiku 5.5", "claude-haiku-5-5"), ("Sonnet 5.6", "claude-sonnet-5-6"), ("Sonnet 5.5", "claude-sonnet-5-5"),
+            ("Opus 5.6", "claude-opus-5-6"), ("Opus 5.5", "claude-opus-5-5"), ("Fable 5.2", "claude-fable-5-2"), ("Fable 5.1", "claude-fable-5-1"),
             ("Codex default", "codex"), ("GPT-6-Luna", "gpt-6-luna"), ("GPT-6.2-Astra", "gpt-6.2-astra"),
             ("GPT-6.2-Sol", "gpt-6.2-sol"), ("GPT-6.1-Sol", "gpt-6.1-sol"), ("GPT-OSS 120B (Medium) · agy", "gpt-oss-120b-medium"),
             ("Gemini 3.8 Flash (Medium)", "gemini-3.8-flash-medium"), ("Gemini 4 Argon (Medium)", "gemini-4-argon-medium"),
@@ -791,7 +823,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let costCat = buildModelCatalog(from: costRaw, current: "claude-opus-5-5")
         let ids = { (m: ModelManufacturer) in costCat.first { $0.manufacturer == m }?.choices.map(\.id) ?? [] }
         check("config: ModelSelector lists each provider's models most expensive first",
-              ids(.anthropic) == ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+              ids(.anthropic) == ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-6", "claude-opus-5-5",
+                                  "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"]
               && ids(.openai) == ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-oss-120b", "codex"]
               && ids(.google) == ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash", "agy"]
               && modelCostRank("agy:claude-opus-5-5") == modelCostRank("claude-opus-5-5")
@@ -857,6 +890,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         checkModelPicker(fbRaw, check: check)
         checkBugReport(check: check)
         checkSetup(check: check)
+        checkUpdater(check: check)
         let nowEpoch: TimeInterval = 2_000_000_000
         let sampleUsage: [[String: Any]] = [
             ["id": "claude", "at": nowEpoch - 20, "windows": [["label": "5h", "pct": 100.0, "resets": nowEpoch + 600]]],
@@ -1252,8 +1286,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("Open in editor: this Mac opens the folder in whichever editor; no folder, nothing",
           editorOpen(bid: vs, host: "", cwd: "/w/a") == .folder("/w/a") && editorOpen(bid: zed, host: "local", cwd: "/w/a") == .folder("/w/a")
           && editorOpen(bid: vs, host: "devbox", cwd: "") == nil)
+    let installed = [(cursor, "Cursor"), (vs, "VS Code")].map { TermMetadataCache.EditorInfo(bid: $0.0, url: URL(fileURLWithPath: "/x"), name: $0.1) }
+    check("Editor setting: the pick wins, Automatic and an editor since removed take the first installed, none is none",
+          TermMetadataCache.pickEditor(installed, vs)?.bid == vs && TermMetadataCache.pickEditor(installed, "")?.bid == cursor
+          && TermMetadataCache.pickEditor(installed, zed)?.bid == cursor && TermMetadataCache.pickEditor([], vs) == nil)
     check("Open in editor: a remote host is Zed's ssh:// project, else VS Code's or Cursor's vscode-remote URL, a space in the path encoded",
           editorOpen(bid: zed, host: "devbox", cwd: "/srv/u/w/a") == .zedCLI("ssh://devbox/srv/u/w/a")
+          && editorOpen(bid: zed, host: "devbox", cwd: "/srv/w/fix-#1") == .zedCLI("ssh://devbox/srv/w/fix-%231")
           && editorOpen(bid: vs, host: "devbox", cwd: "/srv/u/w/a") == URL(string: "vscode://vscode-remote/ssh-remote+devbox/srv/u/w/a").map(EditorOpen.url)
           && editorOpen(bid: cursor, host: "devbox", cwd: "/srv/u/my w") == URL(string: "cursor://vscode-remote/ssh-remote+devbox/srv/u/my%20w").map(EditorOpen.url))
     check("Open file in editor: supports line/col locally and over SSH, percent-encodes Zed ssh://, preserves remote /tmp, rejects traversal or relative paths",

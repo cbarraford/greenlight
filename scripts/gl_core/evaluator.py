@@ -13,7 +13,7 @@ import sys
 import time
 from typing import Any
 
-from .lifecycle import BUILTIN, opt_val, split_merge
+from .lifecycle import BUILTIN, flag_on, mr_merge_method, opt_val, split_merge
 
 KEEP_DRAFT_RE = re.compile(r"(?<![\w-])(stay|keep|remain)s? (?:a |as )?draft(?![\w-])", re.I)
 HOLD_RE = re.compile(r"(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])", re.I)
@@ -450,7 +450,7 @@ def check_threads(mr: dict[str, Any], *, gl: Any) -> tuple[str, str, Any] | None
     ds = gl.unresolved(mr)
     todo = [d for d in ds if gl.awaiting_me(d)]
     if ds and not todo:
-        return "reviewers", f"{len(ds)} threads answered, waiting on reviewer re-review", None
+        return "reviewers", f"{len(ds)} thread{'s' * (len(ds) != 1)} answered, waiting on reviewer re-review", None
     if todo or mr.get("blocking_discussions_resolved") is False:
         return "agent", f"Resolve MR Threads ({len(todo) or 'GitLab says some'} unresolved)", None
     return None
@@ -491,7 +491,7 @@ def check_metadata(step: str, mr: dict[str, Any], ws: dict[str, Any], milestone:
     ready = ["gh", "pr", "ready", str(iid), "-R", repo_ref] if github else upd + ["--ready"]
     if gl.intents(ws, mr)["stay_draft"]:
         return "me", "goal says keep draft but everything else is green: take it out of draft?", ready
-    if not gl.repo_auto_ready(gl.lifecycle_opts(proj)):
+    if not gl.repo_auto_ready(gl.lifecycle_opts(proj)) and not gl._full_send_is_member(ws):
         return "me", "everything is green: mark ready for review?", ready
     return "greenlight", "mark ready for review", ready
 
@@ -499,11 +499,13 @@ def check_metadata(step: str, mr: dict[str, Any], ws: dict[str, Any], milestone:
 def blocked_merge(mr: dict[str, Any], opts: Any) -> tuple[str, str, Any]:
     st = mr.get("detailed_merge_status")
     if st == "need_rebase":
-        if "auto_rebase" in opts:
+        if flag_on(opts, "auto_rebase"):
             return "agent", "Rebase Branch (behind target branch)", None
         return "me", "GitLab needs a rebase to merge (no conflict): rebase it?", None
     if st in ("ci_must_pass", "ci_still_running", "checking", "unchecked", "preparing"):
         return "ci", f"merge status {st}", None
+    if st == "in_merge_queue":
+        return "ci", "in GitHub's merge queue", None
     if st == "merge_request_blocked" and mr.get("_blocked_by"):
         return "dependency", "waiting on " + ", ".join(f"!{i}" for i in mr["_blocked_by"]) + " to merge first", None
     if st == "blocked_status":
@@ -539,22 +541,24 @@ def audited_merge(ws: dict[str, Any], mr: dict[str, Any], merge: list[str], *, f
 def merge_approval(ws: dict[str, Any], mr: dict[str, Any], opts: Any, merge: list[str], *, gl: Any) -> tuple[str, str, Any]:
     """Decide who may merge after forge, hold, and base checks pass."""
     proj = ws["project"]
-    if not gl.repo_human_approval(opts) or set(mr.get("_approved_by", [])) - {gl._me(), gl.repo_bot(proj)}:
-        if not gl.repo_auto_merge(opts):
-            return "me", "approved and mergeable: merge it?", merge
-        return audited_merge(ws, mr, merge, gl=gl)
-
     keys = [s["key"] for s in gl.lifecycle_doc(proj)["stages"]]
     before = keys[:keys.index("merge")] if "merge" in keys else keys
     checks = [k for k in before if k not in BUILTIN or k == "verified"]
-    if "automerge" in opts and gl.repo_auto_merge(opts) and checks:
+    if not gl.repo_human_approval(opts) or set(mr.get("_approved_by", [])) - {gl._me(), gl.repo_bot(proj)}:
+        if gl.repo_auto_merge(opts):
+            return audited_merge(ws, mr, merge, gl=gl)
+        if gl._full_send_may_merge(ws, mr, proj, checks):
+            return audited_merge(ws, mr, merge, full_send=True, gl=gl)
+        return "me", "approved and mergeable: merge it?", merge
+
+    if flag_on(opts, "automerge") and gl.repo_auto_merge(opts) and checks:
         return audited_merge(ws, mr, merge, gl=gl)
 
     explicit = opt_val(opts, "human_approval").strip().lower() == "true"
     yours = not gl.approvals_needed(mr) and not explicit
     if yours and gl._full_send_may_merge(ws, mr, proj, checks):
         return audited_merge(ws, mr, merge, full_send=True, gl=gl)
-    if "solo" in opts:
+    if flag_on(opts, "solo"):
         return "me", "mergeable, and nobody else reviews this repo: review it, then merge?", merge
     if not yours:
         return "reviewers", "mergeable but no human approval yet (only a bot or you approved)", None
@@ -570,7 +574,7 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: Any) -> tuple[str
         return blocked_merge(mr, opts)
 
     github = ws.get("forge") == "github"
-    how = gl.repo_merge_method(proj, opts)
+    how = mr_merge_method(gl.repo_merge_method(proj, opts), mr)
     repo_ref = gl.forge_repo(proj)
     merge = (
         ["gh", "pr", "merge", str(iid), "-R", repo_ref, f"--{how}"]
@@ -580,7 +584,7 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: Any) -> tuple[str
     if gl.intents(ws, mr)["is_held"]:
         return "me", "mergeable, but the goal says hold: merge now?", merge
     base, default = mr.get("target_branch"), mr.get("_default_branch") or gl._repo_default_branch(ws.get("path"))
-    if default and base != default and "merge_any_base" not in opts:
+    if default and base != default and not flag_on(opts, "merge_any_base"):
         if mr.get("_base_mr"):
             return "dependency", f"targets {base}: waiting on {gl.ref(ws.get('forge'), mr['_base_mr'])} to merge first", None
         return "me", f"mergeable into {base}, not {default}: merge it by hand?", None
@@ -667,7 +671,7 @@ def review_step(mr: dict[str, Any], me: str, *, gl: Any) -> dict[str, Any]:
         return {"step": "done", "owner": "done", "action": "approved by me: remove workspace"}
     mine = [d for d in gl.unresolved(mr) if d["notes"][0]["author"]["username"] == me]
     if not mine and not mr.get("_can_approve", True):
-        return {"step": "review", "owner": "reviewers", "action": "your commits are in it: you can't approve, waiting on others"}
+        return {"step": "review", "owner": "reviewers", "action": "GitLab won't take your approval on it: waiting on others"}
     if not mine:
         return {"step": "review", "owner": "me", "action": "review it"}
     if any(gl.awaiting_me(d) for d in mine):

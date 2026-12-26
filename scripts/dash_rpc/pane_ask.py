@@ -61,8 +61,12 @@ def _default_ask(prompt: str, model: Any, effort: str, fallbacks: Any = None, sl
     return ask(prompt, model, effort, fallbacks=fallbacks, slot=slot)
 
 
-def _waiting_term_fast_native(name: str, wid: str | None, *, source: DashDataSource | None = None) -> tuple[Any, Any, Any] | None:
-    """Single-workspace native lookup via last.json + ade_basement.scan_worktrees."""
+def _shared_name(name: str) -> str:
+    return f"more than one workspace here is named {name}; answer it in its workspace"
+
+
+def _waiting_term_fast_native(name: str, wid: str | None, *, source: DashDataSource | None = None) -> tuple[Any, Any, Any] | str | None:
+    """Single-workspace native lookup via last.json + ade_basement.scan_worktrees; an error string when two workspaces share the name."""
     import greenlight  # noqa: PLC0415
 
     load_fn = resolve("_load_last_json", _load_last_json, source=source)
@@ -72,10 +76,13 @@ def _waiting_term_fast_native(name: str, wid: str | None, *, source: DashDataSou
         return None
     if not isinstance(rows, list):
         return None
-    row = next((r for r in rows if isinstance(r, dict) and (r.get("id") == wid if wid else r.get("name") == name)), None)
-    path = row.get("path") if isinstance(row, dict) else None
-    if not isinstance(path, str) or not path or not os.path.isdir(path):
+    hits = [r.get("path") for r in rows if isinstance(r, dict) and (r.get("id") == wid if wid else r.get("name") == name)]
+    paths = list(dict.fromkeys(p for p in hits if isinstance(p, str) and p and os.path.isdir(p)))
+    if not paths:
         return None
+    if len(paths) > 1:
+        return _shared_name(name)
+    path = paths[0]
     try:
         bm = importlib.import_module("ade_basement")
         wts, terms = bm.scan_worktrees(path)
@@ -99,6 +106,8 @@ def waiting_term(
     from dashboard_rows import live_state  # noqa: PLC0415
 
     fast = _waiting_term_fast_native(name, wid, source=source)
+    if isinstance(fast, str):
+        return fast
     if fast is not None:
         w, ag, all_terms = fast
     else:
@@ -106,7 +115,10 @@ def waiting_term(
         if wid:
             w, ag = live.get(wid) or (None, None)
         else:
-            w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
+            named = [(w, ag) for w, ag in live.values() if w["displayName"] == name]
+            if len(named) > 1:
+                return _shared_name(name)
+            w, ag = named[0] if named else (None, None)
         all_terms = None
     if not w:
         return f"no workspace {name}"
@@ -1131,7 +1143,8 @@ def answer(
     if handled:
         return handled
     question, opts = _answer_menu(w, ag, asking, tail, source=source)
-    text = " ".join(_strip_ctrl(text).split())
+    lines = [x.rstrip() for x in _strip_ctrl(text).strip().splitlines()]
+    text = " ".join(" ".join(lines).split()) if opts else "\n".join(lines)  # at its input box a reply keeps its lines (ade_basement.send pastes it)
     if pick and MENU_KEY_RE.fullmatch(text) and text not in {k for k, _ in opts}:
         return {"error": "its agent isn't showing that menu any more; answer it in words"}
     key = chat_key(opts) if chat else None

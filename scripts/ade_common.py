@@ -17,7 +17,8 @@ from pathlib import Path
 import bins
 import harnesses
 from _gl import paths as _paths
-from _gl import state_io
+import _gl.ssh_util as ssh_util
+from _gl import repo_config, state_io
 from harnesses.agy import (
     AGY_FOOT_RE as AGY_FOOT_RE,
     AGY_HEAD_RE as AGY_HEAD_RE,
@@ -31,14 +32,18 @@ from harnesses.agy import (
 from harnesses.claude import (
     CLAUDE_NO_CMD_RE as _CLAUDE_NO_CMD_RE,
     CLAUDE_SPIN_RE as CLAUDE_SPIN_RE,
+    SETUP_TEXT as SETUP_TEXT,
     TABS_RE as TABS_RE,
     claude_scan as claude_scan,
+    claude_setup as claude_setup,
     claude_turns as _claude_turns,
     on_screen as on_screen,
+    project_folder as project_folder,
 )
 from harnesses.codex import (
     CODEX_HINT_RE as CODEX_HINT_RE,
     CODEX_QUESTION_RE as CODEX_QUESTION_RE,
+    CODEX_SETUP_TEXT as CODEX_SETUP_TEXT,
     CODEX_STATUS_RE as CODEX_STATUS_RE,
     CODEX_TIMER_RE as CODEX_TIMER_RE,
     CODEX_WAIT_RE as CODEX_WAIT_RE,
@@ -47,10 +52,12 @@ from harnesses.codex import (
     codex_footer as _codex_footer,
     codex_question_menu as _codex_question_menu,
     codex_scan as codex_scan,
+    codex_setup as codex_setup,
     codex_turns as _codex_turns,
     hook_menu as _hook_menu,
     join_codex_timer as _join_codex_timer,
 )
+from harnesses.generic import GEMINI_SETUP_TEXT as GEMINI_SETUP_TEXT, gemini_setup as gemini_setup
 from harnesses.screen_parse import (
     ANSI_RE as ANSI_RE,
     ANSWERED_RE as ANSWERED_RE,
@@ -99,33 +106,55 @@ def __getattr__(name: str):
 
 def default_agent():
     import greenlight  # here, not at the top: greenlight imports the adapters
-    return greenlight.CONFIG["agents"][0]
+    import harness
+    agents = greenlight.CONFIG.get("agents")
+    if isinstance(agents, list):
+        for agent in agents:
+            if isinstance(agent, str) and agent.strip():
+                return agent.strip()
+    return harness._installed_first_defaults()[0]
 
 
 def git(path, *args):
-    p = subprocess.run(bins.argv(["git", "-C", path, *args]), capture_output=True, text=True, timeout=30)
+    # log.showSignature prints a line about each commit's signature into the output read here
+    p = subprocess.run(bins.argv(["git", "-C", path, "-c", "log.showSignature=false", *args]), capture_output=True, text=True, errors="replace", timeout=30)
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
 SSH_HOST_ALIASES = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}
 
 
+def _ssh_server(name):
+    """The forge an ssh remote's host reaches: `github-work` in ~/.ssh/config (HostName github.com) is github.com. A name
+    ssh doesn't lead to a forge greenlight knows stays as written."""
+    host = SSH_HOST_ALIASES.get(name.lower(), name.lower())
+    forges = repo_config.global_config().get("forges")
+    known = {*SSH_HOST_ALIASES.values(), *(str(k).strip().lower() for k in (forges if isinstance(forges, dict) else ()))}
+    if host in known:
+        return host
+    real = ssh_util.ssh_hostname(name).lower()
+    real = SSH_HOST_ALIASES.get(real, real)
+    return real if real in known else host
+
+
 def parse_remote_url(remote):
     """Parse SSH/HTTPS/SCP git remote URL -> (host, path) or (None, None).
-    Normalizes ssh.github.com / altssh.gitlab.com, strips userinfo, ports, and trailing .git/."""
+    Normalizes ssh.github.com / altssh.gitlab.com and ssh config aliases, strips userinfo, ports, and trailing .git/."""
     u = (remote or "").strip()
     if not u:
         return None, None
     if "://" in u:
         p = urllib.parse.urlparse(u)
-        host = (p.hostname or "").lower()
+        host = p.hostname or ""
+        if host and p.scheme.lower() in ("ssh", "git+ssh"):
+            host = _ssh_server(host)
         path = p.path.lstrip("/")
     else:
         m = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([^:/]+):(.+)", u)
         if not m:
             return None, None
-        host, path = m[1].lower(), m[2].lstrip("/")
-    host = SSH_HOST_ALIASES.get(host, host)
+        host, path = _ssh_server(m[1]), m[2].lstrip("/")
+    host = SSH_HOST_ALIASES.get(host.lower(), host.lower())
     path = re.sub(r"\.git/?$", "", path).rstrip("/")
     return (host, path) if host and path else (None, None)
 
@@ -156,7 +185,7 @@ def git_info(path):
     common, repo = git_roots(path)
     return {"path": path, "branch": git(path, "symbolic-ref", "-q", "HEAD") if common else "",
             "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
-            "repoId": repo, "repo": Path(repo).name if repo else "",
+            "repoId": repo, "repo": repo_config.repo_name(repo) if repo else "",
             "projectId": common and project_id(_primary_remote_url(path))}
 
 
@@ -216,11 +245,25 @@ def flags(args):
     return out
 
 
+SETUP_TEXTS = (SETUP_TEXT, CODEX_SETUP_TEXT, GEMINI_SETUP_TEXT)
+
+
+def first_run(lines):
+    """(agent, what to tell you) while an agent sits on its own first-run screen, its first message waiting behind it, else None."""
+    if claude_setup(lines):
+        return "claude", SETUP_TEXT
+    if codex_setup(lines):
+        return "codex", CODEX_SETUP_TEXT
+    return ("gemini", GEMINI_SETUP_TEXT) if gemini_setup(lines) else None
+
+
 def draft(lines, *, capture=None):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
     if q := agy_question(lines):
         return q["typed"]
+    if first_run(lines):
+        return ""  # its menu's highlighted row, not typed text
     box, open_ = [], False
     for i, x in enumerate(lines):
         t = x.strip()
@@ -304,11 +347,11 @@ PROMPT_P = 0.9  # a known harness prompt with its options on the bottom rows: th
 PROMPTS = harnesses.all_prompts()
 PROMPT_RES = [(h, k, re.compile(r"^\s*(?:[^\w\s]{1,3}\s*)?" + rx, re.I)) for h, k, rx in PROMPTS]
 _TRUST_OPT_BODY = (
-    r"(?:Yes(?:,\s*(?:I\s+accept|I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
-    r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory)|proceed))?"
-    r"|No(?:,\s*(?:exit|don't trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory))?|do not trust|cancel|quit))?"
-    r"|Trust(?:\s+(?:this|parent))?\s+(?:folder|project|workspace|directory|and continue)"
-    r"|(?:Don't|Do not)\s+trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory))?"
+    r"(?:Yes(?:,\s*(?:I\s+accept|I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory|repository)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
+    r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory|repository)|proceed))?"
+    r"|No(?:,\s*(?:exit|don't trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory|repository))?|do not trust|cancel|quit))?"
+    r"|Trust(?:\s+(?:this|parent))?\s+(?:folder|project|workspace|directory|repository|and continue)"
+    r"|(?:Don't|Do not)\s+trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory|repository))?"
     r"|Exit)"
 )
 _UNNUM_TRUST_OPT_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?" + _TRUST_OPT_BODY + r"\s*$", re.I)
@@ -470,6 +513,8 @@ def prompt_ask(lines):
     {agent, kind, text (its question), cmd (the command it asks to run, when it shows one)}."""
     if q := agy_question(lines):
         return {"agent": "agy", "kind": "question", "text": clean_prompt_str(q["question"])[:200], "cmd": ""}
+    if setup := first_run(lines):  # answered in the terminal, like a trust prompt: nothing may be typed into it from here
+        return {"agent": setup[0], "kind": "trust", "text": setup[1], "cmd": ""}
     rows = _prompt_rows(lines)
     last = max((i for i, x in enumerate(rows) if OPTION_RE.match(x)), default=-1)
     last = max(last, _unnumbered_trust_last(rows))
@@ -523,7 +568,7 @@ def claude_transcripts(path, login=None):
     """The Claude transcripts of sessions in path: every login's, only one's (its directory), or none's ("")."""
     if login == "":
         return []
-    folder = re.sub(r"[^A-Za-z0-9]", "-", path)
+    folder = project_folder(path)
     return [f for root in ([Path(login) / "projects"] if login else claude_projects()) for f in (root / folder).glob("*.jsonl")]
 
 
@@ -1101,6 +1146,6 @@ def repo_list(worktrees):
     out = {}
     for w in worktrees:
         if w["repoId"] and w["repoId"] not in out:
-            out[w["repoId"]] = {"id": w["repoId"], "path": w["repoId"], "displayName": Path(w["repoId"]).name,
+            out[w["repoId"]] = {"id": w["repoId"], "path": w["repoId"], "displayName": repo_config.repo_name(w["repoId"]),
                                 "gitRemoteIdentity": {"canonicalKey": (w.get("projectId") or "").removeprefix("git:")}}
     return {"repos": list(out.values())}

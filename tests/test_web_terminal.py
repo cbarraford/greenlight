@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -635,3 +636,42 @@ def test_build_state_payload_non_destructive_and_tab_title(gl_home: Path, monkey
     monkeypatch.setattr(wt, "_run_tmux_ro", lambda _s, _a, timeout=5.0: (0, line + "\n", ""))
     live = wt.list_live_sessions("greenlight")
     assert len(live) == 1 and live[0]["session"] == "mc-tab1" and live[0]["title"] == "title\twith\ttabs"
+
+
+def test_serve_says_what_is_wrong(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"web_terminal": {"enabled": true,}}')
+    for cmd in ("serve", "check"):
+        assert wt.main([cmd]) == 2
+        err = capsys.readouterr().err
+        assert f"can't read {cfg}" in err and "is off" not in err
+    wt.init_token()
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        cfg.write_text(json.dumps({"web_terminal": {"enabled": True, "port": port}}))
+        assert wt.main(["serve"]) == 2
+    assert f"can't listen on 127.0.0.1 port {port}" in capsys.readouterr().err
+
+
+def test_silent_tmux_is_not_a_closed_session_and_odd_token_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    frame = {"session": "mc-1", "ansi": "", "hash": "h1"}
+    snaps = iter([frame, None, {**frame, "hash": "h2"}, None])
+    answers = iter(["TimeoutExpired", "can't find session"])
+    monkeypatch.setattr(wt, "capture_session", lambda *_a: next(snaps))
+    monkeypatch.setattr(wt, "_run_tmux_ro", lambda *_a: (127, "", next(answers)))
+    srv = wt.WebTerminalServer("127.0.0.1", 0, socket_name="gl-wt-none", token=VALID_TOKEN.encode(), include_trees=False, poll_ms=50)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        code, _, _ = _req(port, "POST", "/auth/login", headers={"Content-Type": "application/json"}, body=b'{"token": "\\ud800"}')
+        assert code == 401
+        _, _, body = _req(port, "GET", "/api/stream/mc-1", headers={"Authorization": f"Bearer {VALID_TOKEN}"})
+        text = body.decode() if isinstance(body, bytes) else body
+        assert [ln[7:] for ln in text.splitlines() if ln.startswith("event: ")] == ["frame", "frame", "exited"]
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -123,6 +123,7 @@ struct SettingsActions {
     var refreshTrees: () -> Void = { delegate.wantTrees(.action) }
     var rescan: () -> Void = { delegate.rescan() }
     var reportBug: () -> Void = { delegate.appReportBug() }
+    var editors: () -> [TermMetadataCache.EditorInfo] = { delegate.termMetadata.cachedEditors() }
     var bugModeChanged: () -> Void = { delegate.bugModeChanged() }
 }
 
@@ -132,7 +133,7 @@ struct SettingsView: View {
     @ObservedObject var telemetry: TelemetryStore
     @ObservedObject var preview = LivePreview.shared
     @ObservedObject var audio = AudioDevices.shared  // the pickers follow devices plugged in or out while Settings is open
-    @StateObject var rs = RulesStore()
+    @StateObject var rs = RulesStore.reopened()
     @FocusState private var searching: Bool
     var actions = SettingsActions()
 
@@ -148,7 +149,8 @@ struct SettingsView: View {
                       ("Chat & voice", "chat", "model effort dictation voice whisper engine shortcut microphone mic input output speakers headphones audio device speak daily briefs morning handoff"),
                       ("Keyboard", "keyboard", "vim shortcuts keys"),
                       ("Terminal", "terminal", "tab names model effort basement orbs floors sidebar slide ride animation up button"),
-                      ("Hosts", "server", "ssh host state code relaunch connection")]
+                      ("Hosts", "server", "ssh host state code relaunch connection"),
+                      ("Updates", "refresh", "version check for updates channel stable main release restart new")]
     static let gl = [("Automation", "bolt", "subscriptions usage sign in scan interval background agents pages suggestions model effort system one jev haiku typesafe decisions full send opus neon"),
                      ("Autonomy", "wand", "confidence auto answer preselect likely calibration graduate ping gate check-in watch dismiss undo notifications delivery banner desk board pings rounds round budget away hours overnight interrupt quiet full send answers bar written confidence sure strict balanced lenient deadline defaults countdown morning brief handoff daily briefs"),
                      ("Projects", "folder", "folders default folder new terminals open edit projects choose"),
@@ -171,6 +173,7 @@ struct SettingsView: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(bg).ignoresSafeArea()
         .tint(accent)
         .onAppear { rs.load(); rs.projs = actions.savedProjects() }
+        .onDisappear { rs.closed() }
         .onChange(of: settings.settingsTab) {
             rs.projs = actions.savedProjects()
             rs.q = ""
@@ -307,6 +310,7 @@ struct SettingsView: View {
         case "Keyboard": keyboard
         case "Terminal": terminal
         case "Hosts": hosts
+        case "Updates": updates
         case "Automation": automation
         case "Autonomy": autonomyPane
         case "Instructions": instructions
@@ -498,13 +502,13 @@ struct SettingsView: View {
         }
     }
 
-    func saveRow(_ title: String = "Save", _ save: @escaping () -> Void, @ViewBuilder more: () -> some View = { EmptyView() }) -> some View {
+    func saveRow(_ title: String = "Save", ready: Bool = true, _ save: @escaping () -> Void, @ViewBuilder more: () -> some View = { EmptyView() }) -> some View {
         HStack(spacing: DS.Space.s12) {
             more()
             if rs.busy { ProgressView().controlSize(.small) }
             note(rs.status)
             Spacer(minLength: 0)
-            Button(title, action: save).keyboardShortcut("s").buttonStyle(.borderedProminent).disabled(rs.busy)
+            Button(title, action: save).keyboardShortcut("s").buttonStyle(.borderedProminent).disabled(rs.busy || !ready)
                 .background(UITestTag(id: title))
         }
     }

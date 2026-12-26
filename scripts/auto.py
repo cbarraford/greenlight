@@ -15,7 +15,7 @@
   auto.py runs [name]       # last 20 runs
   auto.py tick              # the timer calls this every minute (it also polls for and drains micro-ticks, see microtick.py)
   auto.py watch [--interval S]   # micro-ticks within seconds: drain the queue every S s (default 2) until killed
-  auto.py install           # writes and starts the timer: a systemd user timer, or a launchd agent on macOS
+  auto.py install [--if-missing] # writes and starts the timer (systemd user timer or macOS launchd agent)
 
 Automations live in ~/.greenlight/automations.json, runs in ~/.greenlight/auto/.
 Schedules are 5-field cron in the machine's local time (*, */n, a-b, a,b; Sunday=0).
@@ -27,9 +27,12 @@ An --orchestrator automation ("kind": "orchestrator") runs orchestrate.py tick i
 """
 import contextlib
 import fcntl
+import getpass
 import json
 import os
+import plistlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -43,6 +46,7 @@ import diag  # noqa: E402
 import harness  # noqa: E402
 import update  # noqa: E402
 from _gl import paths as _paths  # noqa: E402
+from _gl import state_io  # noqa: E402
 from greenlight import CONFIG, ping, pinged, resolve  # noqa: E402
 
 
@@ -211,7 +215,7 @@ def alive(name):
             return False
         os.kill(pid, 0)
         return True
-    except (OSError, ValueError):
+    except (OSError, ValueError, OverflowError):
         return False
 
 
@@ -235,7 +239,7 @@ def agent(a, engine, log):
         import subscriptions  # noqa: PLC0415 - each automation attempt uses its own CLI credentials
 
         env = subscriptions.child_env({**os.environ, "GREENLIGHT_REQUEST": a["prompt"]}, engine, a.get("_subscription") or "default")
-        p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, env=env,
+        p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, errors="replace", env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=int(a.get("timeout") or 120) * 60)
         out, code = p.stdout, p.returncode
     except subprocess.TimeoutExpired as e:
@@ -380,14 +384,14 @@ def _run_candidates(a, log):
     candidates, skips = harness.subscription_eligible(chain, record=True)
     for reason in skips:
         print(f"Skipping {reason}", file=log)
-    rec = {"status": "failed", "engine": chain[0][0], "summary": "No eligible automation models: " + ", ".join(skips)}
+    rec = {"status": "failed", "engine": chain[0][0], "summary": harness.none_ready(skips)}
     for idx, (keyed, model, effort) in enumerate(candidates):
         engine, sub = subscriptions.split(keyed)
         primary = (engine, model, effort) == chain[0]
         args = {**a, "_subscription": sub, **({} if primary else {"_fallback_model": model, "_fallback_effort": effort})}
         started = time.time()
         out, code, tokens = agent(args, engine, log)
-        rec = {"status": "ok" if code == 0 else "failed", "engine": engine, "subscription": sub, "summary": out.strip()[-300:], **tokens}
+        rec = {"status": "ok" if code == 0 else "failed", "engine": engine, "subscription": sub, "summary": tail(out, 300), **tokens}
         used_model = a.get("model") if primary else model
         if used_model:
             rec["model"] = used_model
@@ -436,7 +440,7 @@ def execute(name):
                         log.write(f"$ precheck: {a['precheck']}\n{p.stdout}{p.stderr}[exit {p.returncode}]\n")
                         if p.returncode:  # 1: nothing to do; anything else: the precheck itself broke
                             rec |= {"status": "skipped" if p.returncode == 1 else "failed",
-                                    "summary": (p.stdout or p.stderr).strip()[-200:] or f"precheck exited {p.returncode}"}
+                                    "summary": tail(p.stdout or p.stderr, 200) or f"precheck exited {p.returncode}"}
                     except subprocess.TimeoutExpired:
                         log.write(f"$ precheck: {a['precheck']}\n[timed out]\n")
                         rec |= {"status": "failed", "summary": "precheck timed out"}
@@ -445,7 +449,7 @@ def execute(name):
                         rec |= {"status": "failed", "summary": f"precheck didn't finish: {e}"}
                 if "status" not in rec and a.get("kind") == "orchestrator":
                     out, code = orchestrator(a, log)
-                    rec |= {"status": "ok" if code == 0 else "failed", "engine": "orchestrator", "summary": out.strip()[-300:]}
+                    rec |= {"status": "ok" if code == 0 else "failed", "engine": "orchestrator", "summary": tail(out, 300)}
                 if "status" not in rec:
                     rec.update(_run_candidates(a, log))
             rec["secs"] = int(time.time() - start)
@@ -461,7 +465,7 @@ def execute(name):
             fail_key = f"@auto-fail:{name}"
             if rec["status"] == "failed":
                 ping(
-                    f"Automation {name} failed: {rec['summary'][-150:]}\nLog: {logf}\nOptions: look into it | ignore",
+                    f"Automation {name} failed: {tail(rec['summary'], 200)}\nLog: {logf}\nOptions: look into it | ignore",
                     key=fail_key,
                     kind="automation-failed",
                     dedupe=False,
@@ -471,6 +475,16 @@ def execute(name):
                 resolve(fail_key, f"automation {name} succeeded")
         finally:
             pid_file.unlink(missing_ok=True)
+
+
+def tail(text, n):
+    """The last `n` characters of a run's output, from the start of a line or a word: it goes to a person."""
+    text = text.strip()
+    if len(text) <= n:
+        return text
+    cut = text[-n:]
+    line = cut.find("\n")
+    return cut[line:].strip() if 0 <= line < n // 2 else "…" + (cut.partition(" ")[2] or cut)
 
 
 def spawn(name):
@@ -486,26 +500,55 @@ def spawn(name):
     print(f"{name}: started")
 
 
+CATCH_UP = 5  # minutes
+
+
+def _minutes(last, now):
+    """The minutes this tick answers for: each one since the last tick. launchd counts 60 s from start to start, so its ticks
+    drift through the minute and step over one now and then, and a busy machine can hold one back."""
+    # ponytail: a longer gap (asleep, off) isn't caught up: nobody expects the night's agents to start when a lid opens
+    cur = int(now // 60)
+    first = int(last // 60) + 1 if last else cur
+    return [time.localtime(m * 60) for m in range(first if 0 < cur + 1 - first <= CATCH_UP else cur, cur + 1)]
+
+
+def sweep_pids():
+    """A killed run leaves its pid file. Hold an automation's lock so a concurrent run's fresh pid file isn't removed."""
+    for f in diag.dead_pid_files():
+        if f.parent == diag.home():
+            with contextlib.suppress(OSError):
+                f.unlink()
+            continue
+        with contextlib.suppress(OSError), f.with_suffix(".lock").open("a") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not alive(f.stem):
+                f.unlink()
+
+
 def tick(now=None):
-    t = time.localtime(now)
+    at, last = time.time() if now is None else now, 0.0
     try:
         _ensure_private_dir(_state())
         d = _dir()
         _ensure_private_dir(d)
-        (d / "last_tick").touch()  # diag.py doctor: a timer that stopped firing shows as a stale file
+        beat = d / "last_tick"  # diag.py doctor: a timer that stopped firing shows as a stale file
+        last = beat.stat().st_mtime if beat.exists() else 0.0
+        beat.touch()
+        os.utime(beat, (at, at))
     except OSError:
         pass  # a heartbeat never stops the tick
+    minutes = _minutes(last, at)
+    sweep_pids()
     try:
         autos = load()
     except (OSError, ValueError) as e:  # micro-ticks and self-update below don't need it
         diag.event("automation", status="failed", **diag.failure(e))
         autos = {}
-    # ponytail: a minute the timer misses (machine down) is skipped, not caught up; add a last-run check if that matters
     for name, a in autos.items():
         try:
             if not NAME_RE.fullmatch(name) or not runnable(a):
                 continue
-            if diag.automation_on(a) and due(a["schedule"], t):
+            if diag.automation_on(a) and any(due(a["schedule"], t) for t in minutes):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
@@ -520,6 +563,8 @@ DEPLOY_EVERY = 600  # s between self-update checks (a git fetch each)
 def deploy_copy(now=None):
     """config.json "self_update": {"source": <checkout>}: every DEPLOY_EVERY s, `update.py deploy` in the background, so a
     copied skill runs what merged instead of whatever was rsynced last (Full send once ran 9 h on code from before its fixes)."""
+    if not (_state() / "config.json").exists():
+        return False
     try:
         conf = json.loads((_state() / "config.json").read_text()).get("self_update")
         if not (isinstance(conf, dict) and conf.get("source")):
@@ -555,6 +600,8 @@ def poll_microticks():
 def drain_microticks(now=None):
     """A micro-tick already due (and no watcher to run it) is drained in the background: minute latency, no watcher needed."""
     try:
+        if os.environ.get("GREENLIGHT_NO_MICROTICK") or os.environ.get("PYTEST_CURRENT_TEST"):
+            return False  # a test that answers a question must not leave a real tick running behind it
         import microtick
         nd = microtick.next_due()
         if nd is None or nd > (time.time() if now is None else now):
@@ -588,21 +635,225 @@ PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>Label</key><string>greenlight-auto</string>
   <key>ProgramArguments</key><array><string>{exe}</string><string>{path}</string><string>tick</string></array>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{env_path}</string></dict>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{env_path}</string>{home}</dict>
   <key>StartInterval</key><integer>60</integer>
 </dict></plist>
 """
 
 
+_HOME_CONFLICT = "A timer is already installed for another state folder; run `auto.py tick` for this one from cron."
+_SYSTEMD_ERR = ("The timer needs systemd's user services, and `systemctl --user` doesn't work here. Turn systemd on (WSL: "
+                "systemd=true under [boot] in /etc/wsl.conf), or have cron run `auto.py tick` every minute.")
+
+
+def _sd_quote(s: object) -> str:
+    text = str(s)
+    if any(c in text for c in ("\n", "\r", "\0")):
+        raise ValueError(f"control char in systemd ExecStart path: {text!r}")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def _default_home() -> Path:
+    return (Path.home() / ".greenlight").resolve()
+
+
+def _own_home() -> str:
+    """GREENLIGHT_HOME to embed in generated timer units (matching #911 when env or STATE differs from ~/.greenlight)."""
+    return str(_state().absolute()) if os.environ.get("GREENLIGHT_HOME") or _state().resolve() != _default_home() else ""
+
+
+def _plist_home(path: Path) -> str | None:
+    """GREENLIGHT_HOME from a launchd plist (XML or binary): '' if unset, None if unreadable."""
+    try:
+        pl = plistlib.loads(path.read_bytes())
+    except Exception:  # noqa: BLE001 - corrupt/unreadable plist: fail closed
+        return None
+    if not isinstance(pl, dict):
+        return None
+    env = pl.get("EnvironmentVariables")
+    if env is None:
+        return ""
+    if not isinstance(env, dict):
+        return None
+    val = env.get("GREENLIGHT_HOME")
+    return "" if val is None else val if isinstance(val, str) else None
+
+
+def _systemd_home(path: Path) -> str | None:
+    """GREENLIGHT_HOME from a systemd [Service] section: '' if unset, None if unparseable or EnvironmentFile."""
+    try:
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    in_service, found = False, ""
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line == "[Service]"
+            continue
+        if not in_service or "=" not in line:
+            continue
+        key, val = (p.strip() for p in line.split("=", 1))
+        if key == "EnvironmentFile":
+            return None
+        if key != "Environment":
+            continue
+        if not val:
+            found = ""
+            continue
+        try:
+            tokens = shlex.split(val)
+        except ValueError:
+            return None
+        for tok in tokens:
+            if tok.startswith("GREENLIGHT_HOME="):
+                found = tok.split("=", 1)[1].replace("%%", "%")
+    return found
+
+
+def _unit_state_dir(got: str | None) -> Path | None:
+    if got is None:
+        return None
+    return Path(got).expanduser().resolve() if got else _default_home()
+
+
+def _home_matches(got: str | None) -> bool:
+    return _unit_state_dir(got) == _state().resolve()
+
+
+def _ticking_recently() -> bool:
+    tick_file = _dir() / "last_tick"
+    with contextlib.suppress(OSError):
+        if tick_file.exists() and time.time() - tick_file.stat().st_mtime < 600:
+            print("greenlight-auto already ticking")
+            return True
+    return False
+
+
+def _restore_files(prev: dict[Path, bytes | None]) -> None:
+    for p, old in prev.items():
+        if old is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.write_bytes(old)
+
+
+def _systemd_service_unit() -> str:
+    own_home = _own_home()
+    env = " ".join(_sd_quote(v) for v in (f"PATH={os.environ.get('PATH', '')}", own_home and f"GREENLIGHT_HOME={own_home}") if v)
+    return UNIT.format(exe=_sd_quote(sys.executable), path=_sd_quote(update.stable_script("auto.py", __file__)), env_path=env)
+
+
+def _install_launchd(if_missing: bool) -> None:
+    f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
+    if if_missing and f.exists():
+        if not _home_matches(_plist_home(f)):
+            sys.exit(_HOME_CONFLICT)
+        try:
+            if subprocess.run(["launchctl", "list", "greenlight-auto"], capture_output=True).returncode == 0:
+                print("greenlight-auto already installed")
+                return
+            subprocess.run(["launchctl", "load", "-w", str(f)], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            sys.exit(f"Couldn't load the launch agent ({f}).")
+        print(f"greenlight-auto launch agent loaded ({f})")
+        return
+    f.parent.mkdir(parents=True, exist_ok=True)
+    prev = {f: f.read_bytes() if f.exists() else None}
+    own_home = _own_home()
+    # launchd starts with a bare PATH: keep this shell's, so glab/gh/orca and the agents are found
+    plist = PLIST.format(exe=xml_escape(sys.executable), path=xml_escape(str(update.stable_script("auto.py", __file__))),
+                         env_path=xml_escape(os.environ.get("PATH", "")),
+                         home=f"<key>GREENLIGHT_HOME</key><string>{xml_escape(own_home)}</string>" if own_home else "")
+    f.write_text(plist)
+    unloaded = False
+    try:
+        unloaded = subprocess.run(["launchctl", "unload", str(f)], capture_output=True).returncode == 0
+        subprocess.run(["launchctl", "load", "-w", str(f)], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        _restore_files(prev)
+        if unloaded and prev[f] is not None:
+            with contextlib.suppress(OSError):
+                subprocess.run(["launchctl", "load", "-w", str(f)], capture_output=True)
+        sys.exit(f"Couldn't load the launch agent ({f}).")
+    print(f"greenlight-auto launch agent loaded ({f})")
+
+
+def _install_systemd(if_missing: bool) -> None:
+    d = Path.home() / ".config/systemd/user"
+    svc, tmr = d / "greenlight-auto.service", d / "greenlight-auto.timer"
+    if if_missing and svc.exists() and not _home_matches(_systemd_home(svc)):
+        sys.exit(_HOME_CONFLICT)
+    if if_missing and svc.exists() and tmr.exists():
+        try:
+            if subprocess.run(["systemctl", "--user", "is-active", "--quiet", "greenlight-auto.timer"],
+                              capture_output=True).returncode == 0:
+                print("greenlight-auto already installed")
+                return
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "--user", "enable", "--now", "greenlight-auto.timer"], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            sys.exit(_SYSTEMD_ERR)
+        print("greenlight-auto.timer enabled")
+        return
+    d.mkdir(parents=True, exist_ok=True)
+    prev: dict[Path, bytes | None] = {}
+    if not (if_missing and svc.exists()):
+        prev[svc] = svc.read_bytes() if svc.exists() else None
+        svc.write_text(_systemd_service_unit())
+    if not (if_missing and tmr.exists()):
+        prev[tmr] = tmr.read_bytes() if tmr.exists() else None
+        tmr.write_text(TIMER)
+    reloaded = False
+    try:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        reloaded = True
+        subprocess.run(["systemctl", "--user", "enable", "--now", "greenlight-auto.timer"], check=True)
+    except (OSError, subprocess.CalledProcessError):  # a container, or WSL without systemd
+        _restore_files(prev)
+        if reloaded:
+            with contextlib.suppress(OSError):
+                subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        sys.exit(_SYSTEMD_ERR)
+    print("greenlight-auto.timer enabled")
+    if not Path("/var/lib/systemd/linger", getpass.getuser()).exists():
+        print("It stops when you log out of this machine. To keep it running: loginctl enable-linger")
+
+
+def _install_timer(if_missing: bool) -> None:
+    if if_missing and _ticking_recently():
+        return
+    (_install_launchd if sys.platform == "darwin" else _install_systemd)(if_missing)
+
+
+def _one_editor(fn):
+    """Two changes saved together (two switches in Settings, the app and the chat) both stay."""
+    def run():
+        edits = sys.argv[1:2] in (["add"], ["edit"], ["rm"])
+        with state_io.file_lock(_file().with_suffix(".lock"), mode=0o600) if edits else contextlib.nullcontext():
+            fn()
+    return run
+
+
+@_one_editor
 def main():
     args = sys.argv[1:]
     cmd, name = (args or ["list"])[0], (args[1] if len(args) > 1 else None)
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    if cmd in ("show", "run", "rm", "edit", "add") and not name:
+        sys.exit(f"usage: auto.py {cmd} <name>{' --schedule ...' if cmd == 'add' else ''} (see `auto.py --help`)")
     opt = lambda k: args[i + 1] if f"--{k}" in args and (i := args.index(f"--{k}")) + 1 < len(args) else None
     try:
-        autos = load() if cmd != "tick" else {}  # tick reads it itself, and goes on without it
+        autos = load() if cmd not in ("tick", "install", "uninstall") else {}  # tick reads it itself, and goes on without it
     except ValueError as e:
         sys.exit(str(e))
     if cmd == "list":
+        if not autos:
+            print("no automations yet: `auto.py add` makes one (see `auto.py --help`)")
         for n, a in autos.items():
             if bad := faults(a):
                 print(f"{n:24} broken: check its {', '.join(bad)} (auto.py show {n})")
@@ -663,50 +914,36 @@ def main():
                 r = json.loads(line)
                 if (text := run_line(r)) and (not name or r["name"] == name):
                     shown.append(text)
-        if shown:
-            print("\n".join(shown[-20:]))
+        print("\n".join(shown[-20:]) or (f"no runs of {name} yet" if name else "no runs yet"))
     elif cmd == "tick":
         tick()
     elif cmd == "watch":
         import microtick
         with contextlib.suppress(KeyboardInterrupt):
             microtick.watch(float(microtick._arg(sys.argv[2:], "--interval", "2")))
-    elif cmd == "install" and sys.platform == "darwin":
-        f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
-        f.parent.mkdir(parents=True, exist_ok=True)
-        # launchd starts with a bare PATH: keep this shell's, so glab/gh/orca and the agents are found
-        f.write_text(PLIST.format(exe=xml_escape(sys.executable), path=xml_escape(str(update.stable_script("auto.py", __file__))),
-                                  env_path=xml_escape(os.environ.get("PATH", ""))))
-        subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
-        subprocess.run(["launchctl", "load", "-w", str(f)], check=True)
-        print(f"greenlight-auto launch agent loaded ({f})")
     elif cmd == "install":
-        def _sd_quote(s):
-            s = str(s)
-            if any(c in s for c in ("\n", "\r", "\0")):
-                raise ValueError(f"control char in systemd ExecStart path: {s!r}")
-            return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
-        d = Path.home() / ".config/systemd/user"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "greenlight-auto.service").write_text(
-            UNIT.format(exe=_sd_quote(sys.executable), path=_sd_quote(update.stable_script("auto.py", __file__)),
-                        env_path=_sd_quote(f"PATH={os.environ.get('PATH', '')}"))
-        )
-        (d / "greenlight-auto.timer").write_text(TIMER)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "--user", "enable", "--now", "greenlight-auto.timer"], check=True)
-        print("greenlight-auto.timer enabled")
+        _install_timer("--if-missing" in args)
     elif cmd == "uninstall" and sys.platform == "darwin":
         f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
         if f.exists():
+            unit_home = _unit_state_dir(_plist_home(f))
             subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
             f.unlink(missing_ok=True)
+            if unit_home is not None:
+                with contextlib.suppress(OSError):
+                    (unit_home / "auto/last_tick").unlink(missing_ok=True)
             print(f"greenlight-auto launch agent removed ({f})")
         else:
             print("greenlight-auto launch agent not installed")
+        import tmux_server
+        if said := tmux_server.uninstall(f.parent):
+            print(said)
     elif cmd == "uninstall":
         d = Path.home() / ".config/systemd/user"
-        subprocess.run(["systemctl", "--user", "disable", "--now", "greenlight-auto.timer"], capture_output=True)
+        svc = d / "greenlight-auto.service"
+        unit_home = _unit_state_dir(_systemd_home(svc)) if svc.exists() else None
+        with contextlib.suppress(OSError):  # no systemd: only the files are left to remove
+            subprocess.run(["systemctl", "--user", "disable", "--now", "greenlight-auto.timer"], capture_output=True)
         removed = False
         for unit in ("greenlight-auto.timer", "greenlight-auto.service"):
             p = d / unit
@@ -714,7 +951,11 @@ def main():
                 p.unlink(missing_ok=True)
                 removed = True
         if removed:
-            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+            if unit_home is not None:
+                with contextlib.suppress(OSError):
+                    (unit_home / "auto/last_tick").unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
             print("greenlight-auto.timer removed")
         else:
             print("greenlight-auto.timer not installed")

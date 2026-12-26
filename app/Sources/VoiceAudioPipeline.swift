@@ -114,8 +114,9 @@ extension Voice {
     /// The engine stopped itself (a headset in or out): start it again. If it won't, voice mode stops and says so, and the next start
     /// gets a new engine.
     func restart() {
-        hush()
-        do { try startEngine(); listen() }  // listen() is a no-op on GPT-Live, whose socket stays up
+        let left = isLive ? [] : lines.filter { $0 != waitWord }  // cut off by the change: said again, from the line that was playing
+        silence()
+        do { try startEngine(); listen(); left.forEach { say($0) } }  // listen() is a no-op on GPT-Live, whose socket stays up
         catch {
             liveLog.error("voice: audio restart failed: \(String(describing: error), privacy: .public)")
             core?.msgs.append(Msg(.note, "Voice mode stopped: the audio didn't restart after the devices changed (\(error.localizedDescription)). Start it again to pick it up."))
@@ -251,9 +252,10 @@ extension Voice {
 
     /// One line to the player: the voice's own audio if there is one, else Apple's.
     /// A filler line (the wait word) is dropped rather than said in Apple's voice when the chosen voice can't make it: one voice per turn.
-    func say(_ text: String, filler: Bool = false) {
+    /// `own`: Greenlight's line, not part of Chief's reply (a board command's result, a brief), so cutting a reply off doesn't silence it.
+    func say(_ text: String, filler: Bool = false, own: Bool = false) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard on, !muted, !t.isEmpty, t.rangeOfCharacter(from: .alphanumerics) != nil else { return }
+        guard on, own || !muted, !t.isEmpty, t.rangeOfCharacter(from: .alphanumerics) != nil else { return }
         lastSpoken = String((lastSpoken + " " + t).suffix(600))
         if !filler {
             clearStatus()
@@ -335,8 +337,14 @@ extension Voice {
 
     /// Stop talking (you cut in, or said stop); the turn itself goes on.
     func hush() {
-        gen += 1; muted = true
+        muted = true
         if isLive { liveDrop = true; dropReads() }
+        silence()
+    }
+
+    /// Drops what's playing and queued to play. The reply isn't muted: its next line is said.
+    func silence() {
+        gen += 1
         synth.stopSpeaking(at: .immediate)
         player.stop()
         speaking = 0; lines = []

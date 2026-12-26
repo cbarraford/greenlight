@@ -106,12 +106,13 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
     ui.start(on: "local"); mock.reset()
     let asks = ui.refusals
     ui.preview()
-    check("bug report: no title, nothing asked", ui.refusals == asks + 1 && !ui.titleError.isEmpty && mock.calls.isEmpty && !ui.unsaved)
+    check("bug report: no title, nothing asked", ui.refusals == asks + 1 && !ui.titleError.isEmpty && mock.calls.isEmpty && !ui.unsaved && ui.quitLoses == nil)
     ui.title = "T"; ui.add([shot]); spin { ui.busy.isEmpty }
     ui.preview()
     let held = ui.stage == .edit && mock.calls.isEmpty && ui.unsaved
     ui.looked = true; ui.add([shot]); spin { ui.busy.isEmpty }
     check("bug report: files wait for your tick, and one more takes it back", held && !ui.looked && ui.files.map(\.name) == ["screenshot-1.gif", "screenshot-2.gif"])
+    check("bug report: quitting asks first, and names the files", ui.quitLoses?.detail.contains("and the files you added") == true)
     let folder = ui.folder
     ui.closed()
     check("bug report: closing it deletes the copies", folder.map { FileManager.default.fileExists(atPath: $0.path) } == false && ui.title.isEmpty)
@@ -122,7 +123,7 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
           sends.count == 2 && sends[1].contains(" screenshot-2.gif ") && tokens.count == 1 && mock.calls.count == 2 && mock.calls[0].mux && !mock.calls[1].mux
           && asked(0)["app_events"] is [Any] && asked(1)["shown"] as? String == "W\n\n---\nadded" && asked(1)["token"] as? String == tokens.first
           && asked(1)["files"] as? [String] == ["screenshot-1.gif", "screenshot-2.gif"] && ui.stage == .done(.filed) && ui.body.words == "W" && ui.body.added == "added")
-    check("bug report: filed, nothing opens by itself", opened.isEmpty && shown.isEmpty && ui.issue?.path == "/o/r/issues/7")
+    check("bug report: filed, nothing opens by itself", opened.isEmpty && shown.isEmpty && ui.issue?.path == "/o/r/issues/7" && ui.quitLoses == nil)
     sendOK = false; run("attach", files: 1); sendOK = true
     check("bug report: a file that didn't arrive stops it before anything is public", mock.calls.count == 1 && ui.stage == .preview && ui.error.contains("nothing was filed"))
     run("attach", files: 2, json(#"{"ok": true, "filed": true, "url": "https://github.com/o/r/issues/7", "missing": ["screenshot-2.gif"]}"#))

@@ -280,7 +280,9 @@ def test_native_registry_and_create_launches_agent(home, repo, monkeypatch):
     with mock.patch.object(ade_basement, "launch", side_effect=FileNotFoundError("tmux")):
         out = ade_basement.create(str(repo), "feat-z", None, "Ship Z", "claude", "go")  # no tmux: the workspace stays
     assert "didn't start" in out["error"] and "terminal" not in out
+    ade_basement.ade_common.set_goal(path.replace("feat-x", "feat-u"), "A deleted workspace's goal")
     bad = ade_basement.create(str(repo), "feat-u", None, "", "no-such-agent", "go")  # harness.py raises ValueError
+    assert bad["worktree"]["path"] not in ade_basement.ade_common.goals()  # a new workspace never starts on it
     assert "didn't start" in bad["error"]
     assert ade_basement.ade_common.goals()[out["worktree"]["path"]] == "Ship Z"
     gadgets = repo.parent / "gadgets"  # a git repo in the cwd, never registered: a bare name is still not it
@@ -292,6 +294,9 @@ def test_native_registry_and_create_launches_agent(home, repo, monkeypatch):
     assert not (repo.parent / "gadgets.feat-q").exists() and str(gadgets.resolve()) not in ade_basement.saved()
     with pytest.raises(RuntimeError, match="not a git checkout"):
         ade_basement.create(str(home / "nowhere"), "feat-q")
+    git("branch", "kept", cwd=repo)
+    with pytest.raises(RuntimeError, match="^widgets already has a branch named kept: pick another name$"):
+        ade_basement.create(str(repo), "kept")
     other = home / "b" / "widgets"
     other.mkdir(parents=True)
     git("init", "-q", "-b", "main", cwd=other)
@@ -312,6 +317,31 @@ def test_repos_cli(home, repo, monkeypatch, capsys):
     assert greenlight.repos_cli(["rm", str(repo)]) == 0
     assert greenlight.repos_cli(["rm", str(repo)]) == 1  # not registered any more
     assert greenlight.repos_cli(["frob"]) == 2 and greenlight.repos_cli(["add"]) == 2
+
+
+def test_repos_add_names_a_server_greenlight_does_not_know(home, repo, monkeypatch, capsys):
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {})
+    for url, hint in (("https://git.example.com/a/b.git", True), ("https://gitlab.com/a/b.git", False), ("/srv/b.git", False)):
+        subprocess.run(["git", "-C", str(repo), "remote", "remove", "origin"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", url], check=True)
+        assert greenlight.repos_cli(["add", str(repo)]) == 0
+        assert ('"forges": {"git.example.com": "gitlab"}' in capsys.readouterr().out) is hint, url
+    subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin", "https://git.example.com/a/b.git"], check=True)
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"git.example.com": "gitlab"})
+    greenlight.repos_cli(["add", str(repo)])
+    assert "forges" not in capsys.readouterr().out
+
+
+def test_repos_add_and_cleanup_say_what_to_do_without_an_origin(home, repo, capsys):
+    import cleanup
+    subprocess.run(["git", "-C", str(repo), "remote", "remove", "origin"], capture_output=True)
+    for add, hint in ((None, None), ("github", "git remote rename github origin"), ("fork", "(fork, github) is called origin"),
+                      ("origin", None)):
+        if add:
+            subprocess.run(["git", "-C", str(repo), "remote", "add", add, f"{repo}-nowhere"], check=True)
+        greenlight.repos_cli(["add", str(repo)])
+        out, err = capsys.readouterr().out, cleanup.Repo(str(repo)).error
+        assert (hint in out and hint in err) if hint else "origin" not in out, (add, out, err)
 
 
 def test_cli_ade_native_end_to_end(home, repo):
@@ -337,6 +367,10 @@ def test_cli_ade_native_end_to_end(home, repo):
         assert bad.returncode == 2 and need in bad.stderr and "Traceback" not in bad.stderr, bad.stderr
     bad = run("ade", "terminal", "read")
     assert bad.returncode == 2 and "--terminal" in bad.stderr and "Traceback" not in bad.stderr, bad.stderr
+    for args, says in ((("worktree", "rm", "--worktree", "id:/nope"), "/nope"), (("terminal", "create"), "terminal list|read|send"),
+                       (("worktree", "create", "--repo", "nope", "--name", "x", "--change", "test"), "nope")):  # a refusal is an answer
+        bad = run("ade", *args)
+        assert bad.returncode == 1 and says in json.loads(bad.stdout)["error"] and "Traceback" not in bad.stderr, (bad.stdout, bad.stderr)
 
 
 def test_ade_missing_flag_is_a_usage_error(home, monkeypatch, capsys):
@@ -344,7 +378,8 @@ def test_ade_missing_flag_is_a_usage_error(home, monkeypatch, capsys):
     for args, need in ((("worktree", "create", "--repo", "r"), "--name"), (("worktree", "create", "--name", "n", "--repo"), "--repo"),
                        (("terminal", "read"), "--terminal"), (("terminal", "send", "--text", "hi"), "--terminal"),
                        (("terminal", "read", "--terminal="), "--terminal"), (("terminal", "send", "--terminal", ""), "--terminal"),
-                       (("worktree", "create", "--repo", "", "--name", "n"), "--repo")):  # empty: tmux reads "" as its current pane
+                       (("worktree", "create", "--repo", "", "--name", "n"), "--repo"), (("worktree", "set", "--comment", "x"), "--worktree"),
+                       (("worktree", "rm"), "--worktree"), (("agent", "launch"), "--worktree"), ((), "worktree ps"), (("worktree",), "terminal list")):  # empty: tmux reads "" as its current pane
         with pytest.raises(ade.Usage, match=need):
             ade.dispatch(object(), *args)  # a bare object: any backend call would fail with AttributeError instead
     monkeypatch.setattr(greenlight.sys, "argv", ["greenlight.py", "ade", "worktree", "create", "--repo", "r", "--change", "test"])

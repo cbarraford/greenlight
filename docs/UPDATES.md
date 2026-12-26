@@ -1,6 +1,6 @@
 # Over-the-air updates: design
 
-Status: backend updater and release pipeline built (`scripts/update.py`, `scripts/release.py`, `app/release.sh`, `.github/workflows/release.yml`); in-app update UI pending.
+Status: backend updater and release pipeline built (`scripts/update.py`, `scripts/release.py`, `app/release.sh`, `.github/workflows/release.yml`); version checks between the app and the backend built (`PROTOCOLS`, `app/Sources/Setup.swift`); the app's updater built (`app/Sources/Updater.swift`, `app/update.sh`) and proven from one real build to the next (`.github/workflows/update-proof.yml`), with test builds signed ad hoc: Developer ID and notarization still need a run with the owner's certificate.
 
 ## Goals (decided)
 
@@ -20,10 +20,33 @@ Today the Mac app and the backend (`scripts/`, `SKILL.md`, `lifecycles/`, `promp
 - **`Greenlight.app` carries its backend** in `Contents/Resources/backend/`, at the app's own version.
 - **The app installs that backend** where Greenlight runs: locally, or over ssh on `GREENLIGHT_HOST`. That replaces `sync.sh` for
   people who download the app.
-- **A checkout with `.git` is "managed by git"**: the app never overwrites it. It only tells you when the checkout is behind its
-  own version. Developers keep working as they do now.
-- **The two halves check each other's version.** `diag.py version` returns `{version, schema, protocol}`. An app that finds a
-  backend with a different `protocol` installs its own copy (after asking) before it sends any chat or dashboard command.
+- **A checkout with `.git` is "managed by git"**: the app never overwrites it. When the two are too far apart to work
+  together, the app says to update the checkout; nothing says so when it's merely behind. To keep one current by itself, set
+  `"self_update": {"source": "<the checkout>"}` in `~/.greenlight/config.json` and install the timer (`python3 scripts/auto.py install`):
+  the minute tick checks at most every 10 minutes and fast-forwards it to `origin/main`.
+  `diag.py doctor` fails its `self_update` check when it can't (your own edits or commits, another branch).
+- **The two halves check each other's version** before the app runs a command: see Compatibility below.
+
+## Compatibility
+
+Either half can be updated first, on every machine Greenlight runs on.
+
+- **The contract has a number.** `appProtocol` in `app/Sources/Config.swift` is the app's. The `PROTOCOLS` file at the root lists the
+  ones a backend serves. A backend without the file serves protocol 1.
+- **When to raise it**: a change to a command's input or output that the last release's app or backend would get wrong. A new field or a new
+  command isn't one. Raise `appProtocol`, add the number to `PROTOCOLS`, and keep the one before, still answered the old way.
+- **The check runs with the command.** The app puts a line of `sh` before each backend command, local or over ssh, that reads `PROTOCOLS`
+  on that machine (`protocolGate`). No match: nothing runs, and it exits 96. So it holds for a backend that changed a second ago, and
+  costs no extra round trip. `diag.py` and `update.py` always run, since they find and fix a mismatch.
+- **What isn't checked**: terminals. A pane talks to tmux, so it stays open and usable whatever the versions are.
+- **On a mismatch** the app opens the setup window once per host, which says which side is older. Exit 96 in a chat says the same.
+  - The backend is older: **Update Greenlight** installs the app's own copy, but only over a versioned install. A checkout, a copy or
+    a link belongs to whoever made it, so the window says how to update that instead. An app without a backend inside (a build of your
+    own) never installs one.
+  - The app is older: **Get the latest Greenlight** opens the releases page. The app never puts an older backend over a newer one.
+- **Saved state**: scripts that read or write it refuse with the same exit 96 when it's from a newer schema than they can read. See
+  State and schema.
+- **Agent hooks and briefs name `code/current`** (`update.stable_script`), not a version's folder, which is deleted a day after it's replaced.
 
 ## The first install
 
@@ -40,14 +63,15 @@ Built in `app/Sources/Setup.swift`. Only an app that carries a backend does any 
   and 22.04 containers.
 - **Installing** sends `Resources/backend.tar.gz` to that host, runs its own `update.py install` and `swap --fresh`, then a bounded first
   scan (a failed or timed-out scan doesn't undo the install). A checkout, a copy, a link, an already-active managed install, or anything
-  else at the skill path is left alone, and the window says so.
+  else at the skill path is left alone, and the window says so. An older versioned install is updated with a plain `swap`
+  (Compatibility above).
 - **Which Python**: when the host's plain `python3` is too old, the app remembers the folder of the one it found and puts it first in
   `PATH` for every later command there (`pythonPath`).
 - **Before setup**, commands for this Mac's scripts fail at once with a reason (`waitsForSetup`).
 
 ## Building and signing (CI)
 
-Built in step 5; `docs/RELEASING.md` has the setup and how to cut a release.
+Built in step 4 of the work below; `docs/RELEASING.md` has the setup and how to cut a release.
 
 - **`.github/workflows/release.yml`** runs on a fresh GitHub-hosted macOS runner (the `xcode-27` image), and only in this repo.
   - **Stable**: a `vX.Y.Z` tag on a commit that's on main.
@@ -73,63 +97,54 @@ Built in step 5; `docs/RELEASING.md` has the setup and how to cut a release.
 
 ## Checking and asking
 
-- **The app checks the feed** at launch and every 6 h. The request is an anonymous GET to GitHub with no identifiers in the URL or
-  headers. Settings › Updates can turn it off (and has the channel and a "Check now" button). A missing, unreachable or
-  unverifiable feed is "no update": no prompt, and the next check tries again.
-- **A newer build** is downloaded in the background and checked (sha256, Ed25519, then `SecStaticCodeCheckValidity` against
-  Greenlight's Team ID requirement). Then a quiet prompt:
-  **"Greenlight 0.5.0 is ready. Restarting is safe: your agents keep running, and your windows, terminals, chats and drafts come
-  back where you left them."** with **Restart now**, **When idle**, **Later** and the release notes.
-  - **The promise is tested, not assumed**: every thing the prompt names has a check in the update test (see Work), and the prompt
-    doesn't ship before that passes. Settings › Updates and the release notes say the same.
-  - **Port forwards** end with the app. When any is open, the prompt adds "Open port forwards will close."
-  - **When idle**: wait until nothing below holds the restart back, then restart without asking again. The user already said yes.
-  - **Skip this version**: the next build asks again.
-- **What holds a restart back**: an open voice session, an action still running (a merge just clicked, an answer being sent), an
-  open bug report, a backend migration the new version can't undo (see State), or keystrokes in the last 10 s. Chief turns and running automations don't hold it back, because they survive it.
-- **Changing channel**: `main` → `stable` moves only forward. It waits for a stable release newer than the installed main build,
-  unless the user picks "Install stable now". That is a downgrade, and it is allowed only when the state schema matches.
+Built in `app/Sources/Updater.swift`. Only a downloaded app updates itself: one built from a checkout carries no backend and says to pull and
+build again, and one macOS runs from a temporary place asks to be moved to Applications first.
+
+- **The app checks the feed** at launch and every 6 h, with an anonymous GET to GitHub: no version and no identifiers in the URL or
+  headers. Settings › Updates can turn it off, and has the channel and Check now. Greenlight › Check for Updates… opens it.
+- **What it believes**: the feed's Ed25519 signature, checked over the bytes before they're parsed, with the public key inside the app
+  (`app/feed-key.pub`). Then the zip's size and sha256. Then the unpacked app: its signature is whole, it's the build the feed
+  names, and it satisfies the running app's own designated requirement, so a Developer ID build takes only the same team's. The feed's
+  `signing` field changes none of this. An ad hoc build has no team, so there the feed's signature alone vouches for the maker.
+- **Where it looks** can't be changed while it runs. The feed's address is in the app's `Info.plist` (`GreenlightFeed`, for tests, or the
+  built-in one), which the app's signature covers.
+- **It never goes back**: only a higher build number counts. After `main` → `stable` the app waits for a stable release newer than the
+  installed main build.
+- **Hosts first**: before it asks, it looks at the scripts on every host the app uses. If one couldn't work with the new app and can't be
+  updated from here (a checkout, a copy), or doesn't answer, it doesn't ask; Settings says why.
+- **Then it asks**, in a small window that comes up behind what you're doing and never takes the keyboard:
+  **"Greenlight 0.5.0 is ready. Restarting is safe: your agents keep running, and your windows, terminals, chats and drafts come back where
+  you left them."** Open port forwards close, so it says so when there are any. **Later** (or closing it) asks again after a day, or
+  for the next build.
+- **What holds a restart back**: a voice session, a command that's still running (a merge, a scan), a bug report you haven't filed, and keys
+  pressed in the last 10 s. **When idle** also waits until nobody has touched the Mac for 5 minutes. The window says what it's
+  waiting for, with Don't restart. Chief turns, agents and automations don't hold it back, because they survive it.
 
 ## The restart
 
-1. **Save the session**:
-   - the existing `terminals*.json` (written now, not on the page's next save);
-   - a new `resume.json`: which floor, each window's frame and screen, the open hex card, the chat drafts and scroll positions,
-     and the running Chief turn ids per window (`chat`, `chat-<n>`).
-2. **Update the backend first** (Backend swap below), on the host where it runs. If that fails, stop: nothing was swapped.
-3. **Leave the app's helpers running.** The app writes `restart.planned` so the next launch doesn't log `prev_crash`, then
-   **detaches**: `chat.py` turns keep running (Chief turns). Tmux sessions are already separate from the app. The helpers that are
-   safe to restart (`dash.py stream`, outbox, trees, port tunnels, Kokoro) are terminated as they are today.
-4. **A helper** (`Contents/Resources/update.sh`, copied to a temp dir first) waits for the app's pid to exit. It moves the old
-   bundle to `~/Library/Application Support/Greenlight/previous/` and moves the new one into place (a rename on the same volume,
-   as `build.sh` does now). Then it runs `open` on the app.
-5. **The new app reads `resume.json`**: it restores the windows, reattaches the terminals with their history, starts the helpers
-   before the first frame (so the dashboard doesn't flash empty), and picks up the running Chief turns.
+1. **The download is checked again**, since it has been on the disk since the first check.
+2. **The scripts on each host** are installed and switched (Backend swap below). If one fails or is busy, the others go back and the
+   app stays as it was.
+3. **`Contents/Resources/update.sh` takes over**, and the app quits the normal way, which saves windows, floors, terminals and drafts as any
+   quit does. The script waits up to a minute for it to exit; if it doesn't, nothing changes. It copies the new app next to the
+   old one, swaps the two by renaming, and opens the new one.
+   launchd runs it, and it leaves the old app alone for 3 s first. When an app quits, macOS 27 looks it up to decide if the
+   processes it left may go on; it can't find one that's just been renamed, and then ends them all: this script, and a Chief turn.
+4. **The new app says it's up** after 10 s, or when you quit it before that. Only then is the old app deleted.
 
-## Chief turns survive the restart (new)
+Agents and terminals run in tmux, outside the app. `tests/test_uitest_relaunch.py` checks that windows, floors, tabs, splits and
+unsent drafts come back after a quit and after a crash.
 
-Today the app runs `ssh host chat.py send` and reads its stdout. If the app quits, ssh hangs up, and `chat.py`'s SIGHUP handler
-kills the turn. Instead:
+## Chief turns survive the restart
 
-- **`chat.py send` starts the turn as a separate process.** A runner (`start_new_session`, stdin from `/dev/null` once the message
-  is passed, SIGHUP ignored) writes each event as a line to `chat/turns/<id>.jsonl`, then a final `{"kind":"end"}`. The old pid file
-  and birth check stay as they are.
-- **The app follows the turn**: `chat.py follow <id> --from <offset>` streams lines from that file and exits at `end`. Today's
-  `send` becomes "start, then follow", so the app's event handling doesn't change.
-- **After a restart**, the app runs `follow` for each turn id in `resume.json`, from the offset it had already shown. A turn that
-  ended during the restart shows its reply as soon as the app is back.
-- **Old turn files** are deleted after 24 h. They hold message text, so they live under `chat/` (private, like the transcript) and
-  never go into a bundle.
-- `stop` and `new` still work, through the pid file.
+`chat.py send` runs the turn in a process of its own, which goes on when the app or ssh does not, and the next launch picks its reply up.
+On this Mac that holds while macOS lets Greenlight run in the background, its default. With that off in System Settings › General ›
+Login Items & Extensions, macOS probably ends a local turn when the app quits (not tried).
 
-## Terminal history (new)
+## Terminal history
 
-- **Before reattaching** a pane, the app runs `tmux capture-pane -p -e -J -S - -E -1 -t =<session>` (the history above the
-  screen, with colors), writes it into ghostty-web's scrollback, and then attaches. Tmux redraws the screen itself, so nothing
-  shows twice.
-- **This helps any reattach**, not only after an update: a relaunch or a reloaded page also brings the scrollback back. It replaces
-  the "current screen only" ponytail at `App.swift:1793`.
-- **Tmux's `history-limit` of 50000 lines** caps how much comes back. Fetching it is one ssh round trip per pane, done in parallel.
+A reattached pane shows tmux's screen, and the wheel and ⌘F reach the rest of its history in tmux (`history-limit`, 50000 lines). Nothing
+is copied into the page, so nothing shows twice. `tests/test_uitest_relaunch.py` scrolls back to a line from before a crash.
 
 ## Backend swap (local and remote)
 
@@ -164,47 +179,44 @@ Built in step 1: `scripts/update.py` (`version`, `status`, `install`, `swap`, `r
 
 ## State and schema
 
-- **`~/.greenlight/schema.json`** holds `{"schema": N}`. Each release declares the `schema` it needs and a `compat` range of
-  schemas it can read.
+- **`~/.greenlight/schema.json`** holds `{"schema": N}`. Each release declares the `schema` it writes and a `compat` range of
+  schemas it can read (`SCHEMA` and `COMPAT` in `scripts/diag.py`).
+- **`diag.install()` checks it** (`check_state`) at the start of every script that uses the state. State outside `compat`: the script
+  stops before it reads or writes anything. Older state it can read: it stamps its own schema.
+- **Raising `SCHEMA` is one-way for that home.** Once a script with the higher number has run on `~/.greenlight`, versions that can't read
+  it stop. Try such a branch with its own `GREENLIGHT_HOME`.
 - **Additive changes are the default**: new keys, old keys left in place. Most releases don't change `schema`.
 - **A real migration**: back up the files it touches to `~/.greenlight/backup/<from>-<to>/`, run it forward only, and record it.
   The prompt says "this update upgrades your saved data". Rolling back restores the backup.
 
 ## Rollback
 
-- **Crash check**: if the new app crashes within 60 s of starting, `restart.planned` is still there and `prev_crash` fires. If that
-  happens twice, the next launch (launchd's `KeepAlive` on the helper, or the user opening the app) swaps `previous/` back in,
-  switches the backend back, and marks the version as skipped. A notice then says what happened.
-- **Settings › Updates › Go back to <previous>** runs the same swap on purpose.
+- **Two crashes at launch** (the new app exits before it says it's up, twice) make `update.sh` put the old app back and open it. The old app
+  puts the hosts' scripts back, says what happened, and skips that build.
+- **By hand**: download an older release and replace the app. The setup window then says if the scripts are too new for it.
 
 ## Diagnostics (enum tokens only, per AGENTS.md)
 
-Events `update_check`, `update_download`, `update_apply` and `rollback`, with `channel` (`stable`/`main`), `outcome`
-(`ok`, `bad_sig`, `bad_team`, `net`, `smoke_failed`, `crash_loop`, `declined`) and `secs`. The version numbers are already in
-`v`. Never URLs, paths or host names. The new keys go in `diag.KEYS`.
+- Events `update_check`, `update_download`, `update_ask`, `update_apply` and `rollback`, with `channel` (`stable`/`main`), `outcome` and, for a
+  download, `secs`. Never URLs, paths or host names.
+- Outcomes: `ok`, `newer`, `unfit` (a host can't go along), `net`, `no_feed`, `bad_sig`, `bad_feed`, `bad_file`, `bad_team`, `disk`, `now`, `idle`,
+  `declined`, `busy`, `backend`, `spawn`, `no_quit`, `not_swapped`, `crash_loop`.
+- `update.sh` writes what it did to `~/Library/Application Support/Greenlight/update/update.log`, which stays on the Mac.
 
 ## Work, in order
 
 1. **Backend** (done in #139): `realpath` everywhere, the `auto.py` unit through `current`, the versioned install layout,
    `update.py` with a locked `swap`, `doctor --quick`, and `diag.py version`.
-2. **Chief turns survive** (built: `chat.py follow`): the separate turn runner, `chat.py follow`, and the app following turns and picking them up again.
-3. **Terminal history**: capture-pane on reattach.
-4. **Restart path**: `resume.json`, `restart.planned`, `update.sh`, crash-check rollback. Built and tested on the Mac mini.
-5. **CI release pipeline** (built; needs the owner's secrets, see `docs/RELEASING.md`): Developer ID signing, notarization,
-   the Ed25519-signed feed, `stable` and `main` channels.
-6. **First install**: the app installs the backend it carries, here or on the ssh host, and a setup screen lists what's missing
-   (Python 3.12+, tmux, Worktrunk, `gh`/`glab`, an agent CLI) from `diag.py doctor`. It asks to be moved to Applications.
-7. **Compatibility**: the `protocol` handshake with local and remote backends, each backend also serving the previous app's
-   protocol, tests on older versions' saved state (#781), and agent hooks through `current` (`hook_setup.py` writes the resolved
-   version folder today, which is deleted 24 h after a later swap). One updater per install: the app never touches a git
-   checkout, a copy, or an app you built yourself (`dev.greenlight.*`).
-8. **Updater UI**: Settings › Updates, the prompt, "when idle". A build older than the installed one is refused.
-9. **Proof, on the test Mac**: build N updates to N+1 from a local feed with a throwaway key while an agent, a Chief turn and a
-   terminal run; again over `tests/ssh_loopback.py`, with a bad signature, and with a build that crashes at launch.
-
-Steps 1–3 help even without an updater (a clean relaunch, a page reload), so they can merge first.
+2. **Chief turns survive** (done).
+3. **Terminal history** (done: tmux keeps it).
+4. **CI release pipeline** (built; needs the owner's secrets, see `docs/RELEASING.md`).
+5. **The updater** (built).
+6. **The proof** (built: `.github/update_proof.py`, on pull requests that touch the updater and every night). It drives the app from outside,
+   with a feed and a key of its own: a bad signature, a wrong hash, a build that crashes, then a real update, with an agent, a Chief
+   turn, a terminal, a draft and moved windows. Once with the backend on the same Mac, once on another host over ssh. The nightly Mac
+   runs macOS 15. What macOS 27 does to an app's leftover processes was tried by hand on the test Mac. `RELEASE_MAIN` stays off while it fails.
 
 ## Needs the owner
 
 - **The Developer ID certificate and a notary key**, from the owner's Apple Developer account (`docs/RELEASING.md`). Until they're
-  set, step 5 can ship only ad-hoc builds, and macOS warns on first open and re-asks for permissions after every update.
+  set, the pipeline can ship only ad-hoc builds, and macOS warns on first open and re-asks for permissions after every update.

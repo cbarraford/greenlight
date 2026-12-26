@@ -1,14 +1,33 @@
 """Finding the CLIs greenlight runs (wt, tmux, gh, glab, agents) when its PATH is a bare one.
 
 The app starts the backend over ssh or launchd, and the automations under systemd: none of those read the shell
-profile that puts ~/.local/bin (pipx, uv tool, the Worktrunk installer), Homebrew or ~/.cargo/bin on PATH.
+profile that puts ~/.local/bin (pipx, uv tool, the Worktrunk installer), Homebrew, ~/.cargo/bin or a Node version
+manager's folder (`npm i -g @openai/codex` under nvm) on PATH.
 ensure_path() appends those folders to os.environ's PATH, so every subprocess finds them; find() resolves one tool to
 an absolute path, config.json's "bins" ({"wt": "/path/to/wt"}) first.
 """
+import glob
 import json
 import os
+import re
 import shutil
 from pathlib import Path
+
+# Where `npm i -g` (or mise, asdf, `pnpm add -g`) puts an agent when Node isn't the system's own. A `*` is one folder per Node version. Setup.swift's nodeDirs
+# is the same list.
+NODE_DIRS = (
+    "~/.npm-global/bin",
+    "~/.volta/bin",
+    "~/.bun/bin",
+    "~/.local/share/fnm/aliases/default/bin",
+    "~/.nvm/versions/node/*/bin",
+    "~/.local/share/mise/shims",
+    "~/.asdf/shims",
+    "~/Library/pnpm/bin",  # pnpm 11 and later; before that, the folder itself
+    "~/Library/pnpm",
+    "~/.local/share/pnpm/bin",
+    "~/.local/share/pnpm",
+)
 
 # Per-user and package-manager bin folders a login shell usually adds. Appended after the PATH's own entries.
 DIRS = (
@@ -20,11 +39,26 @@ DIRS = (
     "~/.nix-profile/bin",
     "/nix/var/nix/profiles/default/bin",
     "~/bin",
+    *NODE_DIRS,
 )
 
 
+def _versions(pattern):
+    """The folders a `*` pattern matches: nvm's default version first when its alias names one, then the newest first."""
+    try:
+        default = Path("~/.nvm/alias/default").expanduser().read_text().strip().lstrip("v")
+    except (OSError, ValueError, RuntimeError):
+        default = ""
+
+    def key(d):
+        v = tuple(int(n) for n in re.findall(r"\d+", os.path.basename(os.path.dirname(d))))
+        return [str(n) for n in v[: default.count(".") + 1]] == default.split("."), v
+
+    return sorted(glob.glob(pattern), key=key, reverse=True)
+
+
 def _dirs():
-    return [os.path.expanduser(d) for d in DIRS]
+    return [d for p in map(os.path.expanduser, DIRS) for d in (_versions(p) if "*" in p else [p])]
 
 
 def is_executable(p):
@@ -68,8 +102,11 @@ def _lookup(name):
 
 
 def ensure_path(environ=None):
-    """Append DIRS that exist and are missing to PATH (in os.environ, or the dict given); returns the new PATH."""
+    """Append DIRS that exist and are missing to PATH (in os.environ, or the dict given); returns the new PATH.
+    Also drops the variables that make `gh` colour the JSON we read."""
     environ = os.environ if environ is None else environ
+    for name in ("CLICOLOR_FORCE", "GH_FORCE_TTY"):
+        environ.pop(name, None)
     cur = [p for p in (environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin").split(os.pathsep) if p]
     seen = {p.rstrip(os.sep) or os.sep for p in cur}
     extra = [d for d in dict.fromkeys(_dirs()) if (d.rstrip(os.sep) or os.sep) not in seen and os.path.isdir(d)]

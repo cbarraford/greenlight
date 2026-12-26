@@ -1,4 +1,5 @@
 """Offline protocol and workspace matrix. No provider logins or network."""
+import contextlib
 import hashlib
 import json
 import os
@@ -67,7 +68,8 @@ def interrupt_result(bindir):
         (bindir / tool).write_text(f"#!{sys.executable}\nraise SystemExit(1)\n")
         (bindir / tool).chmod(0o700)
     env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"])
-    cmd = "exec " + shlex.join([sys.executable, parity.__file__, "--live", "--interactive", "--engine", "codex"])
+    # A Ctrl-C drops output nobody has read yet and echoes ^C, either of which can spoil the report line: neither here.
+    cmd = "stty -echo noflsh; exec " + shlex.join([sys.executable, parity.__file__, "--live", "--interactive", "--engine", "codex"])
     # A press while the first one unwinds used to replace the report with a traceback.
     for answer, prompt, interactive in [(b"", b"or blocker: ", "untested"), (b"wrong\n", b"[yes/no", "fail")]:
         client = PtyClient(cmd, PATH=env["PATH"])
@@ -77,7 +79,8 @@ def interrupt_result(bindir):
             output += client.read(10, until=prompt) if answer else b""
             rc = None
             for _ in range(200):  # Keep pressing until it exits, so a press lands while the first one unwinds.
-                os.write(client.fd, b"\x03")
+                with contextlib.suppress(OSError):  # macOS: EIO once it closed its terminal, just before it exits
+                    os.write(client.fd, b"\x03")
                 output += client.read(0.02)
                 if (rc := exit_code(client.pid, 0)) is not None:
                     break

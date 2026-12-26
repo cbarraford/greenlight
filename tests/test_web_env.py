@@ -21,6 +21,7 @@ import ios
 import pane
 import verify_grade
 import web_env
+from _gl.quick_http import QuickHTTPServer
 
 
 def _mk(tmp_path: Path, name: str, files: dict[str, str]) -> Path:
@@ -81,7 +82,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture()
 def server():
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv = QuickHTTPServer(("127.0.0.1", 0), _Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
@@ -266,6 +267,26 @@ def test_probe_and_wait_healthy(server):
     seq = iter([True, True, False])
     h = web_env.wait_healthy("http://127.0.0.1:1/", timeout=60, interval=0, alive=lambda: next(seq), sleep=naps.append)
     assert h["ok"] is False and h["error"] == "server exited" and h["tries"] == 3
+
+
+def test_a_timeout_says_what_is_wrong(monkeypatch):
+    import dash
+
+    timeout = {"ok": False, "status": 0, "secs": 20.0, "error": "timeout"}
+    url = "http://127.0.0.1:4101/"
+    monkeypatch.setattr(dash, "ports", lambda path: [(3000, "node")] if path == "/ws" else [])
+    said = web_env.explain(timeout, "/ws", url)["error"]
+    assert url in said and "listen on 3000 instead" in said and "$PORT" in said and "{port}" in said
+    assert web_env.explain(timeout, "/quiet", url)["error"] == f"no healthy answer from {url} after 20 s"
+    assert web_env.explain({**timeout, "status": 500}, "/ws", url)["error"].endswith("it answers HTTP 500")
+    for other in ({"ok": True, "status": 200}, {"ok": False, "error": "server exited"}):
+        assert web_env.explain(other, "/ws", url) == other
+
+    def no_lsof(path):
+        raise FileNotFoundError("lsof")
+
+    monkeypatch.setattr(dash, "ports", no_lsof)
+    assert "no healthy answer" in web_env.explain(timeout, "/ws", url)["error"]
 
 
 def test_wait_healthy_succeeds_after_server_comes_up(monkeypatch):

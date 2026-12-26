@@ -52,7 +52,7 @@ def repo(tmp_path):
     (r / "scripts").mkdir(parents=True)
     (r / "tests").mkdir()
     for f, body in {"scripts/greenlight.py": "print(1)\n", "scripts/update.py": "x = 1\n", "scripts/diag.py": "y = 2\n",
-                    "SKILL.md": "# skill\n", "LICENSE": "MIT\n", "tests/test_x.py": "def test(): pass\n"}.items():
+                    "PROTOCOLS": "1\n", "SKILL.md": "# skill\n", "LICENSE": "MIT\n", "tests/test_x.py": "def test(): pass\n"}.items():
         (r / f).write_text(body)
     (r / "scripts" / "greenlight.py").chmod(0o755)
     sh(r, "init", "-q", "-b", "main")
@@ -166,7 +166,7 @@ def test_backend_holds_tracked_backend_files_only_and_is_reproducible(repo, tmp_
     with tarfile.open(a["path"]) as tf:
         members = {m.name: m for m in tf.getmembers()}
         assert sorted(members) == sorted(f"greenlight-main-1-abc1234/{f}" for f in
-                                         ("LICENSE", "SKILL.md", "VERSION", "scripts/diag.py", "scripts/greenlight.py", "scripts/update.py"))
+                                         ("LICENSE", "PROTOCOLS", "SKILL.md", "VERSION", "scripts/diag.py", "scripts/greenlight.py", "scripts/update.py"))
         top = "greenlight-main-1-abc1234/"
         assert members[top + "scripts/greenlight.py"].mode == 0o755 and members[top + "SKILL.md"].mode == 0o644
         assert {m.uid for m in members.values()} == {0} and tf.extractfile(top + "VERSION").read() == b"main-1-abc1234\n"

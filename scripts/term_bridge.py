@@ -49,6 +49,7 @@ import threading
 import time
 from typing import Any
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import bins
 import diag
 import host_metrics
@@ -571,7 +572,7 @@ class StandbyPool:
             "-s",
             name,
             "-c",
-            target,
+            target.replace("#", "##"),  # a format: ade_basement._spawn
             "-x",
             str(cols),
             "-y",
@@ -729,15 +730,17 @@ def _in_dir(cwd: str, cmd: str) -> str:
     """A tmux pane command that first moves into `cwd`. `-c` alone isn't enough: tmux 3.7 chdirs its own server into
     the pane's dir to fork, and when the server's cwd is gone (a fork that failed out of open files leaves it in that
     worktree, which is later removed) getcwd fails and it skips the chdir: every new pane started in the dead dir and its
-    shell hung (2026-12-08). A cd in the pane needs no server restart. `cwd` is absolute (resolve_cwd): no `--`, for fish."""
-    return f"cd {shlex.quote(cwd)} 2>/dev/null || cd; {cmd}"
+    shell hung (2026-12-08). A cd in the pane needs no server restart. `cwd` is absolute (resolve_cwd): no `--`, for fish.
+    No `2>/dev/null` either: csh and tcsh read the 2 as a second folder, and every pane started in the home folder."""
+    return f"cd {shlex.quote(cwd)} || cd; {cmd}"
 
 
 def _run_shell_cmd(shell: str, arg_expr: str, value: str) -> str:
-    body = f'trap : INT; eval "{arg_expr}"; exec {shlex.quote(shell)} -l'
+    # DISABLE_AUTO_UPDATE: as ade_basement._spawn, and not for the shell you get after the run
+    body = f'trap : INT; eval "{arg_expr}"; exec env -u DISABLE_AUTO_UPDATE {shlex.quote(shell)} -l'
     if os.path.basename(shell) in NON_POSIX_SHELLS:
         return f"exec /bin/sh -c {shlex.quote(body)} greenlight {shlex.quote(value)}"
-    return f"exec {shlex.quote(shell)} -lic {shlex.quote(body)} greenlight {shlex.quote(value)}"
+    return f"exec env DISABLE_AUTO_UPDATE=true {shlex.quote(shell)} -lic {shlex.quote(body)} greenlight {shlex.quote(value)}"
 
 
 class TermBridge:
@@ -929,7 +932,7 @@ class TermBridge:
         base = [self.tmux_bin, "-L", self.socket, "-f", "/dev/null"]
         prefix_fn = getattr(self.pool, "ensure_opts_prefix", None)
         prefix = prefix_fn() if callable(prefix_fn) else ["start-server", *self.pool.opts_argv, ";"]
-        argv = [*base, *prefix, "new-session", "-A", "-s", session, "-c", cwd]
+        argv = [*base, *prefix, "new-session", "-A", "-s", session, "-c", cwd.replace("#", "##")]  # a format: ade_basement._spawn
         argv.append(_in_dir(cwd, run_cmd or f"exec {shlex.quote(shell)} -l"))  # -A onto a live session: tmux ignores it
         return argv, False, marks, tmp_file
 

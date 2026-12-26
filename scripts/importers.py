@@ -27,6 +27,7 @@ import ade  # noqa: E402
 import ade_basement  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
+from _gl import repo_config  # noqa: E402
 
 SOURCES = ("orca", "t3", "cmux", "herdr", "folder")
 STATUS_LINE_RE = re.compile(r"dispatched \d{4}-\d\d-\d\d")  # an old status line, not a goal (greenlight.STATUS_LINE_RE)
@@ -96,9 +97,24 @@ def from_folder(root, skipped=None):
             if depth:  # a repo's own subfolders aren't other repos (submodules are the repo's); but the folder you
                 dirs[:] = []  # named may be a repo itself (dotfiles in ~) with your checkouts below it
                 continue
+        if (Path(here) / ".git").is_file() and (Path(here) / ".bare" / "HEAD").is_file():
+            out.append(str((Path(here) / ".bare").resolve()))  # a bare clone with its worktrees beside it
+            dirs[:] = []
+            continue
         dirs[:] = [] if depth >= MAX_DEPTH else [d for d in dirs if not d.startswith(".")  # never ~/.nvm, ~/.oh-my-zsh
                                                  and (d not in SKIP_DIRS or (Path(here) / d / ".git").is_dir())]  # a repo named build
-    return out
+    return out or _named_checkout(root)
+
+
+def _named_checkout(root):
+    """No repository under the folder the user named: when it's a linked worktree, that worktree's main checkout. Inside
+    a repository (~/code/app/src): RuntimeError naming the folder to add, never a guess (dotfiles make all of ~ one)."""
+    main = ade_basement.main_checkout(root)
+    if not main or not ((Path(main) / ".git").is_dir() or Path(main).name == ".bare"):
+        return []  # not in a repository, or in a bare clone or submodule: no main checkout to add
+    if not (root / ".git").exists():
+        raise RuntimeError(f"add the repository {main} instead: this folder is inside it, {root}")  # gather() cuts the end
+    return [main]
 
 
 def gather(sources, paths=()):
@@ -110,20 +126,29 @@ def gather(sources, paths=()):
             goals: dict = {}
             bad: list = []
             if s == "folder":
+                resolved_paths: list[str] = []
                 for p in paths:  # each on its own: a typo in one never drops the others
                     try:
-                        repos += from_folder(p, bad)
+                        got, here = from_folder(p, bad), Path(p).expanduser().resolve()
+                        repos += got
+                        # a linked worktree stands for its main checkout: that's the repo the user pointed at
+                        resolved_paths.append(got[0] if (here / ".git").is_file() and len(got) == 1 else str(here))
                     except (OSError, RuntimeError) as e:
                         bad.append(str(e)[:200])
             else:
                 repos, goals = from_backend(s)
             bad = list(dict.fromkeys(bad))  # overlapping folders name a skipped one once; and only the first few
             err = "; ".join(bad[:3]) + (f"; and {len(bad) - 3} more" if len(bad) > 3 else "")
-            out[s] = {"repos": list(dict.fromkeys(repos)), "goals": goals, **({"error": err} if bad else {})}
+            out[s] = {"repos": list(dict.fromkeys(repos)), "goals": goals,
+                      **({"resolved_paths": list(dict.fromkeys(resolved_paths))} if s == "folder" else {}),
+                      **({"error": err} if bad else {})}
         except Exception as e:  # noqa: BLE001 - an ADE that isn't running, or changed its CLI: report it, import the rest
             out[s] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
             diag.event("import", source=s, err=type(e).__name__, msg_class=diag.classify(str(e)))
     return out
+
+
+_REPO_NAME_RE = re.compile(r"[\w.-]{1,100}")
 
 
 def plan(found):
@@ -132,11 +157,20 @@ def plan(found):
     readable(ade_basement.REPOS, list)
     readable(ade_common.GOALS, dict)
     have_repos, have_goals = set(ade_basement.saved()), ade_common.goals()
-    repos, goals, kept = [], {}, {}
+    repos, existing, invalid_repos, goals, kept = [], [], [], {}, {}
     for s, f in found.items():
         for r in f.get("repos") or []:
             main = ade_basement.main_checkout(r)
-            if main and main not in have_repos and main not in repos:
+            if not main:
+                continue
+            if not _REPO_NAME_RE.fullmatch(repo_config.repo_name(main)):
+                if main not in invalid_repos:
+                    invalid_repos.append(main)
+                continue
+            if main in have_repos:
+                if main not in existing:
+                    existing.append(main)
+            elif main not in repos:
                 repos.append(main)
         for path, g in (f.get("goals") or {}).items():
             if have_goals.get(path):
@@ -144,7 +178,9 @@ def plan(found):
                     kept[path] = {"kept": have_goals[path], "from": s}  # never overwritten
             elif path not in goals:
                 goals[path] = g
-    return {"repos": repos, "goals": goals, "kept": kept,
+    resolved_paths = list(dict.fromkeys((found.get("folder") or {}).get("resolved_paths") or ()))
+    return {"repos": repos, "existing": existing, "invalid_repos": invalid_repos,
+            "resolved_paths": resolved_paths, "goals": goals, "kept": kept,
             "sources": {s: ({"repos": len(f.get("repos") or []), "goals": len(f.get("goals") or {}),
                              **({"error": f["error"]} if "error" in f else {})})
                         for s, f in found.items()}}

@@ -55,9 +55,14 @@
   --c1:var(--ds-signal-11); --c2:var(--ds-signal-8); --c3:var(--ds-signal-12); --c4:var(--ds-signal-6); --c-rest:var(--ds-signal-5); --bar:var(--ds-signal-8);
 }
 *{box-sizing:border-box}
-html,body{height:100%;margin:0}
-body{background:var(--bg);color:var(--text);font:var(--ds-type-body-copy);font-family:var(--font);letter-spacing:var(--ds-type-body-copy-track);-webkit-font-smoothing:antialiased;overflow:auto}
-#s{min-height:100%;padding:var(--ds-space-24);display:flex;flex-direction:column;justify-content:flex-start;gap:var(--ds-space-8);  /* top-aligned (issue 208): text grows down, never jumps */
+/* html scrolls and body clips, so a card that moves as it enters never overflows the stage: an always-on scrollbar would flash
+   and shift its links under a click. Sized from html's inner height (min-height:100%), not 100vh: a wide card's sideways
+   scrollbar takes height, and 100vh would then bring up a vertical one. Wide text can still be scrolled to, except while a
+   card slides in from the right. */
+html{height:100%;overflow:auto}
+body:has(#s[data-anim=slide-fwd]){overflow:clip}
+body{display:flex;flex-direction:column;min-height:100%;background:var(--bg);color:var(--text);font:var(--ds-type-body-copy);font-family:var(--font);letter-spacing:var(--ds-type-body-copy-track);-webkit-font-smoothing:antialiased;margin:0;overflow:visible clip}
+#s{flex:1 0 auto;min-height:0;padding:var(--ds-space-24);display:flex;flex-direction:column;justify-content:flex-start;gap:var(--ds-space-8);  /* top-aligned (issue 208): text grows down, never jumps */
   animation:in var(--ds-duration-base) var(--ds-easing-out)}
 @keyframes in{from{opacity:0;transform:translateY(4px)}}
 .eyebrow{font:var(--ds-type-label);font-family:var(--font);color:var(--dim)}
@@ -68,7 +73,7 @@ h1{margin:0 0 var(--ds-space-8);font:var(--ds-type-title-lg);font-family:var(--f
 .sub{font:var(--ds-type-body-copy);font-family:var(--font);color:var(--dim);max-width:var(--ds-layout-measure)}
 .stat{font:var(--ds-type-display);font-family:var(--font);letter-spacing:var(--ds-type-display-track);font-variant-numeric:tabular-nums;margin-bottom:var(--ds-space-8)}
 .items{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;counter-reset:n}
-.items li{padding:var(--ds-space-8) 0;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:var(--ds-space-2);counter-increment:n}
+.items li{overflow-wrap:anywhere;padding:var(--ds-space-8) 0;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:var(--ds-space-2);counter-increment:n}
 .items li:last-child{border-bottom:0}
 .items b{font:var(--ds-type-strong);font-family:var(--font)}
 .items span{color:var(--dim)}
@@ -96,8 +101,8 @@ h1{margin:0 0 var(--ds-space-8);font:var(--ds-type-title-lg);font-family:var(--f
 .track i.peak{background:var(--c1)}
 .bar b{font:var(--ds-type-strong);font-family:var(--font);text-align:right;font-variant-numeric:tabular-nums}
 .foot{margin-top:var(--ds-space-16);padding-top:var(--ds-space-8);border-top:1px solid var(--line);font:var(--ds-type-caption);font-family:var(--font);color:var(--dim);font-variant-numeric:tabular-nums}
-iframe{border:0;width:100%;height:100%;flex:1;min-height:0;display:block;background:var(--bg)}
-#s.frame{padding:0;height:100%}
+iframe{border:0;width:100%;height:0;flex:1 1 0px;min-height:0;display:block;background:var(--bg)}
+#s.frame{padding:0}
 svg.chart{width:100%;height:auto;max-height:62vh;overflow:visible;font:var(--ds-type-caption);font-family:var(--font);font-variant-numeric:tabular-nums}
 svg.chart text{fill:var(--dim)}
 svg.chart text.v{fill:var(--text);font:var(--ds-type-label);font-family:var(--font)}
@@ -267,14 +272,14 @@ body.past #s.frame::before{padding:var(--ds-space-8) var(--ds-space-24) 0}
 @keyframes spin{to{transform:rotate(360deg)}}
 body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 body.status #s{padding-bottom:calc(var(--ds-space-24) + var(--ds-space-32))}
-body.status #s.frame,[data-look] body.status #s.frame{height:calc(100% - var(--ds-space-32) - 1px);min-height:0;padding-bottom:0}  /* Chief's own page ends above it */
+body.status #s.frame,[data-look] body.status #s.frame{margin-bottom:calc(var(--ds-space-32) + 1px);min-height:0;padding-bottom:0}  /* Chief's own page ends above it */
 [data-look=phosphor] #status{border-top-style:dashed}
 [data-look=phosphor] #status svg.tone{display:none}
 [data-look=phosphor] #status span::before{content:"$ ";color:var(--faint)}
 [data-look=phosphor] #status span{color:inherit}
 @media (prefers-reduced-motion: reduce){ #status{animation:fade var(--ds-duration-fast) linear} .now svg.tone,#status svg.tone,svg[data-icon="working"]{animation:none} }
 /* Chief's own page fills the stage in every look. */
-[data-look] #s.frame{margin:0;padding:0;border:0;background:none;min-height:0;height:100%}
+[data-look] #s.frame{margin:0;padding:0;border:0;background:none;min-height:0}
 /* The thinking field (DESIGN.md §10.18): needles scatter from outgoing displays, drift while Chief works, form a rolling
    frontier for streaming text, land in place for cards, and breathe subtly in open canvas while listening or speaking. */
 #fx{position:fixed;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none}
@@ -284,6 +289,7 @@ body.status #s.frame,[data-look] body.status #s.frame{height:calc(100% - var(--d
 #s[data-anim=cross]{animation:fade var(--ds-duration-fast) var(--ds-easing-out)}
 #s[data-anim=slide-back]{animation:slideBack var(--ds-duration-fast) var(--ds-easing-out)}
 #s[data-anim=slide-fwd]{animation:slideFwd var(--ds-duration-fast) var(--ds-easing-out)}
+#s[data-anim=done]{animation:none}  /* entered: without this the base rise would play again */
 #s.thinking{animation:none;pointer-events:none}
 @media (prefers-reduced-motion: reduce){ #fx{display:none} }
 /* Settings' preview of one thinking visual (stage.html#preview=<id>): the visual alone, a still frame under reduced motion. */
@@ -366,9 +372,8 @@ const ghost = (() => {
   return { leave, clear };
 })();
 function animEl(el, name){
-  if (!name) { delete el.dataset.anim; return; }
   el.dataset.anim = name;
-  el.addEventListener("animationend", () => { if (el.dataset.anim === name) delete el.dataset.anim; }, { once: true });
+  el.onanimationend = e => { if (e.target === el) el.dataset.anim = "done"; };  // the card's own, not a line's inside it
 }
 function show(node, cls, keep = !/\b(wait|skeleton|thinking)\b/.test(cls || ""), anim = ""){
   if (streamEl) { streamEl.classList.remove("streaming"); caret(streamEl, false); streamEl = null; }  // anything drawn ends the stream, its card as it got
@@ -1307,9 +1312,9 @@ window.stage = {
     // drawn at the size it shows, so its type is the caption role, not scaled down
     const W = Math.round(Math.max(280, Math.min(900, innerWidth - 48))), H = Math.round(W / 2), T = 26, B = 28, g = S("svg", {viewBox: `0 0 ${W} ${H}`, class: "chart"}), y0 = H - B, h = y0 - T, legend = [];
     if (kind === "bar" && ser.length === 1 && labels.length <= 16) {  // Ledger rows: label, bar, value; the peak marked for looks that light it
-      const v = ser[0].v.map(x => Math.max(0, x)), max = Math.max(1e-9, ...v), peak = v.length ? v.indexOf(Math.max(...v)) : -1, rows = $("div", "bars");
+      const v = ser[0].v, max = Math.max(1e-9, ...v.map(Math.abs)), peak = v.length ? v.indexOf(Math.max(...v)) : -1, rows = $("div", "bars");
       labels.forEach((l, j) => { const r = $("div", "bar"), t = $("div", "track"), f = $("i", j === peak ? "peak" : null);
-        f.style.width = v[j] / max * 100 + "%"; if (Object.hasOwn(PAL, ser[0].c0) && !["green", "gray"].includes(ser[0].c0)) f.style.background = PAL[ser[0].c0];
+        f.style.width = Math.abs(v[j]) / max * 100 + "%"; if (Object.hasOwn(PAL, ser[0].c0) && !["green", "gray"].includes(ser[0].c0)) f.style.background = PAL[ser[0].c0];
         t.append(f); r.append($("span", "k", l), t, $("b", null, fmt(v[j]))); rows.append(r); });
       const tot = v.reduce((a, b) => a + b, 0);
       return show((o.sub ? [$("div", "eyebrow", str(o.sub))] : []).concat([$("h1", null, str(o.title)), rows,
@@ -1321,20 +1326,27 @@ window.stage = {
         g.append(x >= tot ? S("circle", {cx, cy, r: R, fill: c}) : S("path", {d: `M${cx} ${cy}L${p(a)}A${R} ${R} 0 ${b - a > Math.PI ? 1 : 0} 1 ${p(b)}Z`, fill: c}));
         legend.push([c, `${fmt(x)} ${labels[i]}`]); a = b; });
     } else {
-      const n = labels.length || 1, bw = (W - 20) / n, x = j => 10 + bw * (j + .5), stack = kind === "bar" && o.stacked && ser.length > 1;
-      const sums = labels.map((_, j) => ser.reduce((a, s) => a + Math.max(0, s.v[j]), 0)), max = Math.max(1e-9, ...(stack ? sums : ser.flatMap(s => s.v.map(v => Math.max(0, v))))), y = v => y0 - Math.max(0, v) / max * h;
-      if (kind === "line") [.5, 1].forEach(f => { g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y(max * f), y2: y(max * f), "stroke-dasharray": "3 4"}), S("text", {x: 10, y: y(max * f) - 4}, fmt(max * f))) });
-      g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y0, y2: y0}));
-      labels.forEach((l, j) => g.append(S("text", {x: x(j), y: H - 8, "text-anchor": "middle"}, l)));
+      const n = labels.length || 1, x = j => L + bw * (j + .5), every = ser.flatMap(s => s.v), lo = Math.min(0, ...every), stack = kind === "bar" && o.stacked && ser.length > 1 && !lo;  // below zero there's nothing to stack on: side by side
+      const sums = labels.map((_, j) => ser.reduce((a, s) => a + Math.max(0, s.v[j]), 0)), max = Math.max(lo ? 0 : 1e-9, ...(stack ? sums : every)), y = v => y0 - (v - lo) / (max - lo) * h;
+      let L = 10, bw = (W - 20) / n;
+      // Type that would run into its neighbour: a long label is cut (whole on hover) and a crowded axis names every 2nd, 3rd… column, counted
+      // back from the last; bars too narrow for their values get the line chart's guides instead. ponytail: 6.4 px a character, not measured
+      const wide = ts => Math.max(0, ...ts.map(t => t.length)) * 6.4 + 8, vals = kind !== "bar" || wide((stack ? sums : every).map(fmt)) - 6 <= (stack ? bw : bw * .8 / (ser.length || 1));
+      const guides = lo ? [lo, max].filter(Boolean) : [max * .5, max];
+      if (!vals) { L += wide(guides.map(fmt)); bw = (W - 10 - L) / n }  // the guides' numbers get a gutter: bars would cover them
+      const step = Math.max(1, Math.ceil(Math.min(wide(labels), 56) / bw)), room = Math.max(1, Math.floor((bw * step - 8) / 6.4));
+      if (kind === "line" || !vals) guides.forEach(v => { g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y(v), y2: y(v), "stroke-dasharray": "3 4"}), S("text", {x: 10, y: y(v) - 4}, fmt(v))) });
+      g.append(S("line", {class: "axis", x1: 10, x2: W - 10, y1: y(0), y2: y(0)}));
+      labels.forEach((l, j) => { if ((n - 1 - j) % step) return; const cut = l.length > room, e = S("text", {x: x(j), y: H - 8, "text-anchor": "middle"}, cut ? l.slice(0, Math.max(1, room - 1)) + "…" : l); if (cut) e.append(S("title", {}, l)); g.append(e) });
       if (kind === "line" && labels.length) ser.forEach(s => { g.append(S("polyline", {points: s.v.map((v, j) => `${x(j)},${y(v)}`).join(" "), fill: "none", stroke: s.c, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round"}));
         s.v.forEach((v, j) => g.append(S("circle", {cx: x(j), cy: y(v), r: 4, fill: s.c, stroke: "var(--bg)", "stroke-width": 2}))); g.append(S("text", {class: "v", x: x(n - 1) + 6, y: y(s.v[n - 1]) + 4}, fmt(s.v[n - 1]))) });
       else if (kind === "bar" && ser.length) labels.forEach((_, j) => {
-        const w = stack ? bw * .62 : bw * .8 / ser.length; let top = y0;
-        ser.forEach((s, i) => { const hh = Math.max(0, s.v[j]) / max * h, bx = stack ? x(j) - w / 2 : x(j) - bw * .4 + i * w;
-          g.append(S("rect", {x: bx, y: stack ? top - hh : y0 - hh, width: Math.max(1, w - (stack ? 0 : 2)), height: hh, fill: s.c}));
-          if (!stack) g.append(S("text", {class: "v", x: bx + w / 2, y: y0 - hh - 6, "text-anchor": "middle"}, fmt(s.v[j])));
+        const w = stack ? bw * .62 : bw * .8 / ser.length, at0 = y(0); let top = y0;
+        ser.forEach((s, i) => { const hh = Math.abs(s.v[j]) / (max - lo) * h, up = at0 - Math.max(0, s.v[j]) / (max - lo) * h, bx = stack ? x(j) - w / 2 : x(j) - bw * .4 + i * w;
+          g.append(S("rect", {x: bx, y: stack ? top - hh : up, width: Math.max(1, w - (stack ? 0 : 2)), height: hh, fill: s.c}));
+          if (!stack && vals) g.append(S("text", {class: "v", x: bx + w / 2, y: up - 6, "text-anchor": "middle"}, fmt(s.v[j])));
           if (stack) top -= hh; });
-        if (stack) g.append(S("text", {class: "v", x: x(j), y: top - 6, "text-anchor": "middle"}, fmt(sums[j])));
+        if (stack && vals) g.append(S("text", {class: "v", x: x(j), y: top - 6, "text-anchor": "middle"}, fmt(sums[j])));
       });
       ser.forEach(s => legend.push([s.c, (kind === "bar" ? fmt(s.v.reduce((a, b) => a + b, 0)) + " " : "") + s.name]));
     }
@@ -1355,7 +1367,6 @@ window.stage = {
     }
     const now = wasStreaming ? s : document.getElementById("s");
     now.classList.toggle("streaming", live); streamEl = live ? now : null;
-    if (!live) animEl(now, "");
     caret(now, live);
     if (wasStreaming && now === document.getElementById("s")) {
       if (live) fx.frontier(now); else fx.settle(now);
@@ -1376,7 +1387,7 @@ window.stage = {
       const cur = document.getElementById("s"), next = liveEl;
       ghost.leave(cur, "fwd");
       next.classList.remove("born");
-      animEl(next, next.classList.contains("thinking") ? "" : "slide-fwd");
+      if (!next.classList.contains("thinking")) animEl(next, "slide-fwd");
       cur.replaceWith(next); liveEl = null;
       freeze(next);
       next.querySelectorAll(".chip").forEach(c => Object.hasOwn(REFS, c.dataset.ref) ? c.replaceWith(chipFor(c.dataset.ref, REFS[c.dataset.ref])) : c.remove());

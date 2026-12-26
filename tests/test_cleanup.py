@@ -781,6 +781,19 @@ def test_last_turn_reads_every_transcript_shape(gl_home, tmp_path, monkeypatch):
     assert cleanup._turn_ms(agy) == 7000 * 1000  # agy's own stamp, not the mtime
 
 
+def test_last_turn_reads_subagents_of_a_long_path(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    # the folder Claude Code 2.1.358 made for this path
+    ws = "/private/tmp/gl-folder-name/" + "fix-\U0001f680" * 18 + "/" + "b" * 90
+    proj = tmp_path / ".claude/projects" / ("-private-tmp-gl-folder-name-" + "fix---" * 18 + "-" + "b" * 63 + "-j8yoxd")
+    (proj / "s1/subagents").mkdir(parents=True)
+    (proj / "s1.jsonl").write_text(json.dumps({"type": "user", "timestamp": _iso(5000)}) + "\n")
+    assert cleanup.last_turn_ms(ws) == 5000 * 1000
+    (proj / "s1/subagents/agent-a.jsonl").write_text(json.dumps({"timestamp": _iso(6000)}) + "\n")
+    assert cleanup.last_turn_ms(ws) == 6000 * 1000
+
+
 def test_idle_since_reads_signed_head_moves(gl_home, tmp_path, monkeypatch):
     # log.showSignature prints "No signature" on stdout ahead of the reflog selector for a signed commit
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -1594,3 +1607,29 @@ def test_cleanup_seed_safety_fallbacks(gl_home, monkeypatch):
     cleanup.clear_caches()
     assert _evaluate(world2, {"path": "/w/just-merged", "branch": "refs/heads/just-merged"}, _gh_repo()) == ("keep", "MR #22 is open")
     assert any(c[0] == "gh" for c in world2.calls)
+
+
+def test_a_reused_name_or_a_strangers_fork_never_deletes_the_workspace(gl_home, tmp_path, monkeypatch):
+    """An MR/PR found only by the branch's name counts when this checkout's branch is its work: not one merged before the
+    branch was made, nor a stranger's from their fork. A number the workspace names itself is always kept."""
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "octo")
+    monkeypatch.setattr(cleanup.greenlight, "gh", lambda *_a: [[]])  # the PR's commits: none known
+    wt, who = str(tmp_path / "wt"), ["-c", "user.name=tester", "-c", "user.email=tester"]
+    for a in (["init", "-q", "-b", "main", wt], ["-C", wt, *who, "commit", "-q", "--allow-empty", "-m", "base"],
+              ["-C", wt, "update-ref", "refs/remotes/origin/develop", "HEAD"], ["-C", wt, "checkout", "-q", "-b", "docs"]):
+        subprocess.run(["git", *a], check=True, capture_output=True)
+    tip = cleanup.git(wt, "rev-parse", "HEAD")
+    pr = {"label": "#7", "iid": 7, "sha": "old", "state": "merged", "merged_at": None, "target": "develop", "ended_at": None, "strangers": False}
+    rp = _repo()
+    rp.host = "github.com"
+
+    def verdict(m, **more):
+        rp.mrs = lambda branch, iids=(): [m]
+        return cleanup.evaluate({"id": wt, "path": wt, "branch": "refs/heads/docs", **more}, rp, set())[1]
+
+    old, later = 1_000, 32_503_680_000_000
+    assert "#7" not in verdict({**pr, "ended_at": old})
+    assert "#7" in verdict({**pr, "ended_at": later})
+    assert "#7" not in verdict({**pr, "ended_at": later, "strangers": True})
+    assert "#7" in verdict({**pr, "sha": tip, "state": "open", "strangers": True})  # its head is checked out here
+    assert "#7" in verdict({**pr, "ended_at": old}, linkedPR=7)

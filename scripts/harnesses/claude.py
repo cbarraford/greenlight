@@ -3,20 +3,48 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+import unicodedata
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 from harnesses.protocol import BaseAdapter
-from harnesses.screen_parse import OPTION_RE, OUTPUT_RE, RULE_RE
+from harnesses.screen_parse import OPTION_RE, OUTPUT_RE, RULE_RE, plain
 
 CLAUDE_PROMPTS: tuple[tuple[str, str, str], ...] = (
     ("claude", "trust", r"Do you trust the files in this folder\?"),
     ("claude", "trust", r"(?:Quick safety check:\s*)?Is this a project you created or one you trust\?"),
+    ("claude", "trust", r"Trust this repository\?"),  # 2.1.357, in a git checkout
     # the one-time bypass-mode warning (Enter picks "No, exit"): answered in the terminal like a trust prompt
     ("claude", "trust", r"WARNING:\s*Claude Code running in Bypass Permissions mode"),
     ("claude", "permission", r"Do you want to (?:proceed|make this edit|create|allow|run)\b.*\?"),
     ("claude", "plan", r"(?:Claude has written up a plan\b.*)?Would you like to proceed\?"),
 )
+
+# Claude Code's own first-run screens (2.1.358): text style, sign-in, security notes. Its first message waits behind them.
+SETUP_TEXT = "Claude Code's first-time setup isn't finished: answer its questions in the terminal, then the agent starts on its task"
+_SETUP_BANNER_RE = re.compile(r"Welcome to Claude Code v\d")
+_SETUP_RE = re.compile(r"\s*(?:Choose the text style that looks best|Select login method:|Paste code here if prompted|Security notes:"
+                       r"|Use Claude Code's terminal setup\?|\W*(?:Login successful\.\s*)?Press Enter to continue)", re.I)
+
+
+def project_folder(path: str) -> str:
+    """The folder under ~/.claude/projects where Claude Code (2.1.358) keeps a directory's transcripts. It counts as
+    JavaScript does, so an emoji is two characters, and a name over 200 is cut there and given a hash of the path."""
+    if sys.platform == "darwin":
+        path = unicodedata.normalize("NFC", path)  # as Claude does there, not on Linux: a decomposed é is one character
+    name = re.sub(r"[^A-Za-z0-9]", lambda m: "--" if m[0] > "\uffff" else "-", path)
+    if len(name) <= 200:
+        return name
+    raw, h, tail = path.encode("utf-16-le", "surrogatepass"), 0, ""
+    for i in range(0, len(raw), 2):
+        h = (h * 31 + raw[i] + (raw[i + 1] << 8)) & 0xFFFFFFFF
+    h = min(h, (1 << 32) - h)  # abs() of it as a signed 32-bit number
+    while h:
+        h, digit = divmod(h, 36)
+        tail = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + tail
+    return f"{name[:200]}-{tail or '0'}"
+
 
 TABS_RE = re.compile(r"^\s*←.*(?:☐|☒)")  # Claude Code's picker for several questions
 CLAUDE_SPIN_RE = re.compile(r"^[·✢✳✶✻✽*]\s\S.*…\s*\(\d+[hms]\b")
@@ -27,6 +55,16 @@ _BASH_HEAD_RE = re.compile(r"\s*Bash command\s*", re.I)
 # user lines Claude Code writes itself: a background task that finished, a local command (/usage; /goal starts a turn) and
 # what it printed. A skill you ran starts with <command-message> instead.
 _NOT_YOU_RE = re.compile(r"\s*(?:<task-notification|<command-name>(?!/goal\b)|<local-command-|\Z)")
+
+
+def claude_setup(lines: Sequence[object]) -> bool:
+    """Whether the screen is one of Claude Code's first-run setup screens: its banner, a known question, and no input box,
+    reply or rule at the left edge below them (a session that quotes these words has one).
+    ponytail: needs the banner on screen, so a pane too short to show it (under about 22 rows) isn't recognised."""
+    rows = [t for x in lines if (t := plain(str(x)).rstrip())]
+    top = max((i for i, x in enumerate(rows) if _SETUP_BANNER_RE.match(x)), default=-1)
+    under = rows[top + 1:]
+    return top >= 0 and any(_SETUP_RE.match(x) for x in under) and not any(x[0] in "❯›>⏺●─╭" for x in under)
 
 
 def claude_prompted(d: dict[str, Any]) -> bool:

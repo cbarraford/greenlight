@@ -463,6 +463,108 @@ def verify_agent_resume(ui1: uitest.UITestSession) -> None:
     assert ui1.action("floor", to="center")["ok"]  # the steps after this one start upstairs, as before
 
 
+CHIEF_ACTS = r"""
+import json, pathlib, subprocess, sys, time
+PANE, OUT = @PANE@, @OUT@
+log = []
+
+def pane(*a):
+    r = subprocess.run([sys.executable, PANE, *a], capture_output=True, text=True)  # the env chat.py gave Chief, nothing added
+    log.append([list(a), r.returncode, r.stdout, r.stderr[-600:]])
+    pathlib.Path(OUT + ".tmp").write_text(json.dumps(log))  # how far it got
+    return r.returncode, r.stdout
+
+def tabs():
+    return [t for w in json.loads(pane("app", "ls")[1])["windows"] for t in w["tabs"]]
+
+def read(ses, seen):  # the terminal's text once `seen` is in it (or after 10 s)
+    for _ in range(40):
+        rc, text = pane("on", @HOST@, "capture", ses, "--unwrap")
+        if rc == 0 and seen in text:
+            break
+        time.sleep(0.25)
+
+try:
+    first = tabs()[0]["tab"]
+    new = json.loads(pane("app", "new", @WS@)[1])["now"]
+    tab, ses = new["tab"], new["panes"][0]["session"]
+    pane("app", "rename", tab, "audit tab")
+    pane("app", "show", first)
+    pane("app", "open", ses)
+    pane("app", "split", ses, "--down")
+    pane("app", "show", "0:99999")
+    pane("app", "open", "no-such-place")
+    read(ses, "")  # the page names a session before tmux has it
+    pane("on", @HOST@, "send", ses, "--text", "echo up$((3+4))", "--enter")
+    read(ses, "up7")  # its shell takes commands now: a prompt can show long before that
+    pane("on", @HOST@, "send", ses, "--text", "echo one$((1+1));")
+    read(ses, "$((1+1));")
+    time.sleep(1)  # a ready shell that got an Enter has run it by then
+    pane("on", @HOST@, "capture", ses, "--unwrap")
+    pane("on", @HOST@, "key", ses, "Enter")
+    read(ses, "one2")
+    pane("on", "nowhere", "ls")
+    pane("app", "ls")
+    pane("app", "close", tab)
+    pane("app", "ls")
+except Exception as e:
+    log.append([["crashed"], 1, "", repr(e)])
+pathlib.Path(OUT + ".tmp").write_text(json.dumps(log))
+pathlib.Path(OUT + ".tmp").rename(OUT)
+"""
+
+
+def verify_chief_acts(ui1: uitest.UITestSession, ws: str = "fix-auth", host: str = "local") -> None:
+    """Chief works the Basement for real (#961): the agent chat.py started runs `pane.py app …` and `pane.py on HOST …`, the app
+    does each and answers with what its terminal page shows, and one that can't be done fails the command."""
+    bindir, out = ui1.root / "bin", ui1.root / "chief-acts.json"
+    code = CHIEF_ACTS.replace("@PANE@", repr(str(ROOT / "scripts" / "pane.py"))).replace("@OUT@", repr(str(out)))
+    code = code.replace("@WS@", repr(ws)).replace("@HOST@", repr(host))
+    (bindir / "chief-acts.py").write_text(code)
+    part = Path(f"{out}.tmp")
+    for f in (out, part):
+        f.unlink(missing_ok=True)
+    assert ui1.action("sendChat", text="uitest-chief-acts: try the Basement")["ok"]
+    began = moved = time.time()
+    while not out.exists() and time.time() - moved < 60 and time.time() - began < 600:  # 60 s since its last command: a loaded Mac is slow, not stuck
+        time.sleep(0.2)
+        with contextlib.suppress(FileNotFoundError):  # not there yet, or just renamed to `out`
+            moved = max(moved, part.stat().st_mtime)
+    assert out.exists(), f"Chief's commands stopped: {part.read_text()[-3000:] if part.exists() else ui1.state().get('lastChatText')!r}"
+    log = json.loads(out.read_text())
+    shown = "\n".join(f"{' '.join(a)} -> {rc} {o[-300:]} {e}" for a, rc, o, e in log)
+    print(shown, flush=True)
+
+    def of(*a: str) -> tuple[int, str, str]:
+        return next((rc, o, e) for args, rc, o, e in log if args[:len(a)] == list(a))
+
+    assert log[-1][0] == ["app", "ls"], shown
+    assert all(of("app", op)[0] == 0 for op in ("new", "rename", "show", "open", "split", "close")), shown
+    now = json.loads(of("app", "new")[1])["now"]
+    assert now["ws"].endswith("/" + ws) and now["host"] == host, shown
+    assert now["tab"] not in [t["tab"] for w in json.loads(log[0][2])["windows"] for t in w["tabs"]], shown
+    assert json.loads(of("app", "rename")[1])["now"]["name"] == "audit tab", shown
+    asked = next(a[2] for a, *_ in log if a[:2] == ["app", "show"])
+    assert json.loads(of("app", "show")[1])["now"]["tab"] == asked != now["tab"], shown
+    assert json.loads(of("app", "open")[1])["now"]["tab"] == now["tab"], shown
+    both = json.loads(of("app", "split")[1])["now"]
+    assert both["tab"] == now["tab"] and len(both["panes"]) == 2, shown
+    assert of("app", "show", "0:99999")[0] == 1 and "no tab has that id" in of("app", "show", "0:99999")[2], shown
+    assert of("app", "open", "no-such-place")[0] == 1 and "within 8 s" in of("app", "open", "no-such-place")[2], shown
+    assert of("on", "nowhere")[0] == 1 and "no such host" in of("on", "nowhere")[2], shown
+    assert all(rc == 0 for a, rc, _, _ in log if a[:3] in (["on", host, "send"], ["on", host, "key"])), shown
+    entered = next(i for i, (a, *_) in enumerate(log) if a[:3] == ["on", host, "key"])
+    waiting, ran = ([o for a, _, o, _ in half if a[:3] == ["on", host, "capture"]][-1] for half in (log[:entered], log[entered:]))
+    assert "up7" in waiting and "$((1+1));" in waiting and "one2" not in waiting, waiting  # typed whole, its `;` too, and left for the user to check
+    assert "$((1+1));" in ran and "one2" in ran, ran  # and run by the Enter
+    last = [json.loads(o) for a, _, o, _ in log if a == ["app", "ls"]][-2:]
+    ids = [[t["tab"] for w in ls["windows"] for t in w["tabs"]] for ls in last]
+    assert now["tab"] in ids[0] and now["tab"] not in ids[1], shown
+    wait_state(ui1, lambda s: s["lastChatText"] == "Did it." and not s["coreBusy"], "Chief's reply ends")
+    assert ui1.action("floor", to="center")["ok"]  # the steps after this one start upstairs, as before
+    print("ok  Chief listed, opened, named, split, typed in and closed Basement terminals, and was told what failed")
+
+
 def _outside_claude(ui1: uitest.UITestSession, ws: str) -> tuple[int, int]:
     """A claude on a terminal of its own (another ADE's, a plain one), not under our tmux, idle at its prompt: its tty last
     printed 2 minutes ago (past ade_basement.EXTERNAL_BUSY_S). Only this driver holds its pty: a killed driver hangs it up."""
@@ -863,7 +965,7 @@ def verify_live_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
 GEMINI_ROWS_Y = 1250  # points down the Chat & voice pane to Voice mode's Speaking voice row (at 900pt it wraps less, so sits higher)
 SETTINGS_MIN_W = 820  # app/Sources/App.swift settingsWindow.minSize: Repositories' three columns (#372)
-SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal", "Hosts",
+SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal", "Hosts", "Updates",
                   "Automation", "Autonomy", "Projects", "Repositories", "Instructions", "Import", "Memory")
 LONG_MODEL = ("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Extended Beta", "opencode:openrouter/anthropic/claude-sonnet-5-5-thinking-extended-beta")
 PICKER_MODELS = (("Claude Opus 5.5 (High) · agy", "agy:claude-opus-5-5-high"), ("Claude Opus 5.5 (Low) · agy", "agy:claude-opus-5-5-low"),
@@ -992,6 +1094,12 @@ def verify_repo_subviews(ui: uitest.UITestSession, left: float, shot_dir: Path |
                 p.write_text(prev)
 
 
+def reflowed() -> None:
+    """A change that moves a window's rows shows in its state a moment before SwiftUI takes clicks at the new places: a click in between
+    is lost (7 failed CI jobs, 2026-12). Nobody clicks that fast."""
+    time.sleep(0.5)
+
+
 def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     """Drive the native choices, links, disclosures and search by their actual hit targets and keyboard commands."""
     def wait_for_settings(why, predicate):
@@ -1045,6 +1153,7 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     wait_for_settings("Use the theme's colours clears overrides", lambda s: not s["custom"] and not s.get("contrastWarning"))
     click_form(6)  # and closed again
     wait_for_settings("Advanced colours closed", lambda s: s["formHeight"] == picked["formHeight"] and s["formKeys"] == picked["formKeys"])
+    reflowed()
     click_form(-3)  # Fonts, immediately before Terminal theme and Dashboard
     expanded = wait_for_settings("both font menus open", lambda s: s["formKeys"] >= picked["formKeys"] + 2)
     click_form(10)  # Show preview
@@ -1054,6 +1163,7 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui.action("textSize", to=17)["ok"]
     assert ui.action("restyle", colors=json.dumps({"dark": {"canvas": "102030"}}))["ok"]
     wait_for_settings("custom colour populated before reset", lambda s: s["custom"] == {"dark": {"canvas": "102030"}})
+    reflowed()
     press(ui, "click:SettingsWindowView~0@settings")  # Reset appearance stays pinned while scrolling
     wait_for_settings("reset appearance", lambda s: s["accent"] == "signal" and s["appearance"] == "auto" and s["size"] == 13
                       and s["theme"] == "forest" and not s["custom"])
@@ -1096,19 +1206,58 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui.action("setAppearance", to="auto")["ok"]
 
     assert ui.action("openSettings", path="+")["ok"]
-    wait_for_settings("first repository without a project", lambda s: s["fields"] == 2 and s["formKeys"] == 2)
+    wait_for_settings("first repository without a project", lambda s: s["fields"] == 2 and s["formKeys"] == 3)
     press(ui, "find@settings", *[f"key:{c}@settings" for c in "repositories"])
     wait_for_settings("only Repositories matches", lambda s: s["paneKeys"] == 1)
     press(ui, "key:return@settings")
-    wait_for_settings("reselecting keeps Add repository open", lambda s: s["paneKeys"] == len(SETTINGS_PANES) and s["fields"] == 2 and s["formKeys"] == 2)
+    wait_for_settings("reselecting keeps Add repository open", lambda s: s["paneKeys"] == len(SETTINGS_PANES) and s["fields"] == 2 and s["formKeys"] == 3)
     capture("first-repository")
-    click_form(0)  # New project, the first control before a project picker is available
-    wait_for_settings("new project appears in the picker", lambda s: s["formKeys"] == 3)
+    click_form(1)  # New project: after Choose…, which opens the system's folder picker and would block here
+    wait_for_settings("new project appears in the picker", lambda s: s["formKeys"] == 4)
     assert ui.home
     projects = json.loads((ui.home / "app-support" / "projects.json").read_text())
     assert len(projects) == 1 and projects[0]["name"] == "New project", projects
+    verify_add_repository(ui)
     assert ui.action("closeSettings")["ok"]
     print("ok  Settings launch and appearance choices, links, fonts, preview, reset, search, built-in stages and first project")
+
+
+def verify_add_repository(ui: uitest.UITestSession) -> None:
+    """The open Add repository form takes a folder and registers it, or no scan ever looks in it; a bare name is refused."""
+    assert ui.home and ui.root
+    repo = ui.root / "repos" / "first-repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    registered = ui.home / "repos.json"
+    projects_file = ui.home / "app-support" / "projects.json"
+    before = json.loads(registered.read_text())
+    before_projects = projects_file.read_text()
+
+    def submit(text: str) -> None:
+        press(ui, "find@settings")
+        time.sleep(0.5)  # Find moves the keyboard on a later turn: a Tab right behind it is lost
+        press(ui, "key:tab@settings")  # to the form's first text field, its text selected
+        time.sleep(0.5)
+        press(ui, *[f"key:{c}@settings" for c in text], "key:return@settings")
+
+    try:
+        submit("first-repo")
+        time.sleep(1.5)
+        assert ui.action("settingsFit")["fields"] == 2, "a bare name closed the form"
+        assert json.loads(registered.read_text()) == before
+        submit(str(repo))
+        deadline = time.time() + 20
+        now, projects = [], []
+        while time.time() < deadline:
+            now = json.loads(registered.read_text())
+            projects = json.loads(projects_file.read_text())
+            if str(repo.resolve()) in now and projects and projects[0].get("repos") == ["first-repo"]:
+                break
+            time.sleep(0.3)
+        assert set(now) == {*before, str(repo.resolve())}, now
+        assert projects[0]["repos"] == ["first-repo"], projects
+    finally:
+        registered.write_text(json.dumps(before))
+        projects_file.write_text(before_projects)
 
 
 def verify_repo_config_typing(ui: uitest.UITestSession, shot_dir: Path) -> None:
@@ -1300,7 +1449,9 @@ def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     # Each click shows at once, in the same open window
     opus, sonnet, haiku = "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"
     picker_draws(ui1, opus)
+    ui1.action("modelPicker", more=True)  # an older version than the family's newest is under "Show more models"
     clicked("add:claude-sonnet-5.5")
+    ui1.action("modelPicker", more=False)  # in the chain, its row stays
     picker_draws(ui1, opus, sonnet)
     r = clicked("add:claude-haiku-5.5")
     picker_draws(ui1, opus, sonnet, haiku)
@@ -1312,6 +1463,7 @@ def verify_picker_clicks(ui1: uitest.UITestSession) -> None:
     assert r["chain"][0] == ["claude-opus-5-5", "high"] and len(r["chain"]) == 3 and not r["automatic"], r
     assert ui1.action("modelPicker", favorites=[])["ok"]  # a favorite of a model in the chain draws its own check or number
     picker_draws(ui1, opus, haiku, sonnet)
+    reflowed()
     clicked("drop:claude-haiku-5.5")
     picker_draws(ui1, opus, sonnet)
     assert ui1.action("models", fallbacks=[["claude", haiku, "low"]])["ok"]  # changed elsewhere while the picker is open
@@ -1381,7 +1533,9 @@ def verify_picker_effort(ui1: uitest.UITestSession) -> None:
     if was != "medium":  # as the checks before left it
         step(f"segment:{medium}", (opus, "medium"))
     reopen((opus, "medium"))
+    ui1.action("modelPicker", more=True)
     step("id:add:claude-sonnet-5.5", (opus, "medium"), (sonnet, "medium"))
+    ui1.action("modelPicker", more=False)
     step(f"id:entry:2:{sonnet}", (opus, "medium"), (sonnet, "medium"))  # opens its effort
     step(f"segment:{high}", (opus, "medium"), (sonnet, "high"))
     reopen((opus, "medium"), (sonnet, "high"))
@@ -1506,6 +1660,33 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     shot("installing")
     until("installed", lambda r: r["stage"] == "done" and "setup:reopen" in r["drawn"])
     shot("done")
+
+    speaks = 'code {}\nspeaks {{"protocol": {}, "serves": [{}], "compat": [1, 1], "state": 1}}\n'
+    r = found(ready + speaks.format("versions", 1, 1), protocol=2, installs='{"ok": true}', secs=2)
+    assert r["canInstall"], r
+    until("Update", lambda r: "setup:install" in r["drawn"])
+    shot("older-there")
+    click("setup:install")
+    until("updating", lambda r: r["busy"])
+    shot("updating")
+    until("updated", lambda r: r["stage"] == "done")
+    shot("updated")
+    found(ready + speaks.format("versions", 1, 1), protocol=2, installs='{"ok": false, "reason": "smoke_failed", "detail": "doctor gave no answer"}')
+    until("Update again", lambda r: "setup:install" in r["drawn"])
+    click("setup:install")
+    until("not updated", lambda r: r["detail"] == "smoke_failed: doctor gave no answer" and "setup:install" in r["drawn"])
+    shot("update-failed")
+    r = found(ready + speaks.format("git", 1, 1), protocol=2)
+    assert not r["canInstall"], r
+    until("only its owner updates a checkout", lambda r: "setup:close" in r["drawn"] and "setup:install" not in r["drawn"])
+    shot("older-checkout")
+    r = found(ready + speaks.format("versions", 3, "2, 3"), protocol=1)
+    assert not r["canInstall"], r
+    until("an older app never replaces a newer install", lambda r: "setup:releases" in r["drawn"] and "setup:install" not in r["drawn"])
+    shot("older-app")
+    assert found(ready + speaks.format("versions", 2, "1, 2"), protocol=1)["visible"]
+    until("one that serves both fits", lambda r: "setup:close" in r["drawn"])
+
     ui1.action("setup", stage="move")
     until("move it", lambda r: "setup:quit" in r["drawn"])
     shot("move")
@@ -1513,6 +1694,71 @@ def verify_setup(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     until("checks here instead", lambda r: r["stage"] == "check" and not r["busy"])
     assert ui1.action("press", steps=["key:escape@setup"])["ok"]
     until("closed", lambda r: not r["visible"])
+
+
+def verify_update(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """The update prompt and Settings › Updates, every state in light and dark, with an updater that checks nothing here
+    (app/Tests/UpdaterTests.swift runs it for real, tests/test_app_update.py swaps real apps)."""
+    def until(what: str, ok) -> dict:
+        deadline = time.time() + 20
+        while not ok(r := ui1.action("update")):
+            assert time.time() < deadline, (what, r)
+            time.sleep(0.15)
+        return r
+
+    def click(tag: str) -> None:
+        until(tag, lambda r: tag in r["drawn"])
+        r = ui1.action("press", steps=[f"click:id:{tag}@update"])
+        assert r["ok"], (tag, r)
+
+    def shot(name: str, window: str = "update") -> None:
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            time.sleep(0.4)
+            p = shot_dir / f"{window}-{name}-{theme}.png"
+            assert ui1.screenshot(p, window=window)["ok"], p.name
+            assert_png(p)
+
+    notes = "\n".join(["Changes since v0.1.0:", "", "- Greenlight updates itself, and asks first.", "- Terminals reopen faster (#812)."] + [f"- Fixed: a thing that went wrong, number {n}." for n in range(1, 16)])
+    asking = {"update:later", "update:idle", "update:now"}
+    r = ui1.action("update", stage="ready", version="0.2.0", notes=notes)
+    assert r["visible"], r
+    until("asks", lambda r: asking | {"update:notes"} <= set(r["drawn"]))
+    shot("ready")
+    ui1.action("update", stage="ready", version="main-1234-abcdef0", forwards=1,
+               notes="A build of main at abcdef0: Terminals reopen faster (#812)\n\nCommit: https://github.com/cbarraford/greenlight/commit/abcdef0\n")
+    until("asks for a main build", lambda r: asking | {"update:notes"} <= set(r["drawn"]))
+    shot("ready-main")
+    click("update:later")
+    until("Later closes it and keeps the update", lambda r: not r["visible"] and r["stage"] == "ready")
+    ui1.action("update", stage="ready", version="0.2.0", notes=notes, forwards=2)
+    shot("ready-forwards")
+    click("update:idle")
+    until("When idle waits for you to go", lambda r: "inUse" in r["stage"] and "update:cancel" in r["drawn"])
+    shot("waiting")
+    click("update:cancel")
+    until("called off", lambda r: not r["visible"] and r["stage"] == "ready")
+    ui1.action("update", stage="applying", version="0.2.0")
+    until("no way out halfway", lambda r: not [t for t in r["drawn"] if t.startswith("update:")])
+    shot("applying")
+    ui1.action("update", stage="ready", version="0.2.0")
+    click("update:now")  # there's no download behind it: the check just before the swap turns it down
+    until("turned down", lambda r: "changed after it was checked" in r["stage"] and {"update:close", "update:again"} <= set(r["drawn"]))
+    shot("failed")
+    click("update:close")
+    until("closed", lambda r: not r["visible"])
+
+    assert ui1.action("openSettings", tab="Updates")["ok"]
+    for name, more in (("current", {"stage": "idle"}), ("downloading", {"stage": "idle", "version": "0.2.0", "busy": "Downloading Greenlight 0.2.0…"}),
+                       ("offline", {"stage": "idle", "title": "Couldn’t check for updates", "note": "GitHub didn’t answer. Greenlight tries again later."}),
+                       ("ready", {"stage": "ready", "version": "0.2.0"}), ("waiting", {"stage": "voice", "version": "0.2.0"}), ("applying", {"stage": "applying", "version": "0.2.0"}),
+                       ("failed", {"stage": "failed", "version": "0.2.0", "note": "Couldn’t update Greenlight’s scripts on mybox (no space left on the disk)."})):
+        ui1.action("update", **more)
+        time.sleep(0.2)
+        shot(f"updates-{name}", "settings")
+    ui1.action("update", stage="idle")
+    assert ui1.action("closeSettings")["ok"]
+    print("ok  Update: the prompt's buttons, every state of it and of Settings › Updates")
 
 
 def verify_bug_report(ui1: uitest.UITestSession, shot_dir: Path) -> None:
@@ -3471,7 +3717,9 @@ def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
         t = settle("a held fetch in flight", lambda x: x["inFlight"])
         assert ui1.action("ageTrees", secs=61, stream=False)["ok"]
         assert ui1.action("frame", server=True)["ok"]
-        settle("a fresh frame doesn't keep a hung fetch alive", lambda x: x["ends"] > t["ends"] and not x["inFlight"])
+        settle("a fresh frame doesn't keep a hung fetch alive", lambda x: x["ends"] > t["ends"])
+        # one asked for meanwhile runs next and is held too (#854): let it go, whenever it starts
+        settle("no fetch in flight", lambda x: not x["inFlight"] or ui1.action("treesEnd") is None)
         print("ok  one feed: a fetch hung over 60 s is still killed while frames come")
 
         assert ui1.action("frame", server=True)["ok"]
@@ -3920,6 +4168,8 @@ def verify_dual_host(binary: Path) -> None:
         verify_two_host_feed(ui3)
         verify_two_host_inbox(ui3)
         verify_answer_round_trip(ui3)
+        verify_chief_acts(ui3, "remote-payments", uitest.DUAL_HOST_REMOTE)  # Chief on the server, the app here
+        verify_chief_acts(ui3, "local-auth")  # and that Chief in a terminal on this Mac
 
 
 def main() -> None:
@@ -3982,6 +4232,7 @@ def main() -> None:
         # 3. Chat send -> stub reply -> clear -> toggleChat, plus Inbox ping -> confirm -> clear -> close
         verify_chat_and_inbox(ui1, shot_dir)
         verify_agent_resume(ui1)
+        verify_chief_acts(ui1)
         verify_outside_idle_agent(ui1)
         verify_dashboard_min_width(ui1)
         verify_batch_keys(ui1)
@@ -3991,6 +4242,7 @@ def main() -> None:
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_bug_report(ui1, shot_dir)
         verify_setup(ui1, shot_dir)
+        verify_update(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
         verify_repo_config_typing(ui1, shot_dir)
         verify_repo_config_layered_edit(ui1, shot_dir)

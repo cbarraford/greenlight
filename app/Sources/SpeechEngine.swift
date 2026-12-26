@@ -120,11 +120,20 @@ final class Speech {
         }
     }
 
+    /// Runs `go` on q once Kokoro has loaded or failed to, or at `by` if it's still loading (its first start downloads about 1 GB).
+    private func whenLoaded(by: Date, _ go: @escaping () -> Void) {
+        q.async {
+            if self.kind != "kokoro" || self.ready || self.proc == nil || Date() > by { return go() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { self.whenLoaded(by: by, go) }
+        }
+    }
+
     /// Settings' Test: one line in the chosen voice, played now (voice mode needn't be on). done(nil) when it played, else why.
     var tester: AVAudioPlayer?
     func test(_ line: String, _ done: @escaping (String?) -> Void) {
-        q.async {
-            self.stuck = nil; self.status = ""
+        if kind == "kokoro" { warm() }  // not running (it failed, or was never started): try again, so what's shown is why it can't
+        whenLoaded(by: Date() + 20) {
+            self.stuck = nil; if self.kind != "kokoro" || self.ready { self.status = "" }
             let d = self.data(line), errStatus = self.status
             DispatchQueue.main.async {
                 guard let d else { return done(errStatus.isEmpty ? "No audio" : errStatus) }
@@ -164,7 +173,7 @@ final class Speech {
         } catch {  // it died: restart it once it had been working (a failed start stays failed, no respawn loop)
             let was = ready
             if proc === p {
-                ready = false; status = was ? "Kokoro stopped, restarting" : "Kokoro didn't start"
+                ready = false; status = was ? "Kokoro stopped, restarting" : "Kokoro didn't start: ~/Library/Logs/Greenlight-kokoro.log says why"
                 proc?.terminate(); try? self.kin?.close(); try? self.kout?.close()
                 proc = nil; self.kin = nil; self.kout = nil
             }
@@ -182,8 +191,7 @@ final class Speech {
             if let a = LiveAPI.of(k) { _ = a.key(); return }
             if k == "eleven" { _ = keychain("elevenlabs"); return }  // any Keychain prompt at launch, not with the first line
             guard k == "kokoro", self.proc == nil else { return }
-            let uv = ["/opt/homebrew/bin/uv", "/usr/local/bin/uv", NSHomeDirectory() + "/.local/bin/uv"].first { FileManager.default.isExecutableFile(atPath: $0) }
-            guard let uv, let script = Bundle.main.path(forResource: "kokoro", ofType: "py") else { self.status = "Kokoro needs uv (brew install uv)"; return }
+            guard let uv = toolPath("uv"), let script = Bundle.main.path(forResource: "kokoro", ofType: "py") else { self.status = "Kokoro needs uv (brew install uv)"; return }
             let p = Process(), i = Pipe(), o = Pipe()
             p.executableURL = URL(fileURLWithPath: uv)
             p.arguments = ["run", "-q", script]
@@ -209,7 +217,7 @@ final class Speech {
                         self.status = ""
                     } else {
                         self.ready = false
-                        self.status = "Kokoro didn't start"
+                        self.status = "Kokoro didn't start: ~/Library/Logs/Greenlight-kokoro.log says why"
                         self.proc?.terminate(); try? wIn.close(); try? wOut.close()
                         self.proc = nil; self.kin = nil; self.kout = nil
                     }

@@ -156,6 +156,9 @@ func encodeJSONLiteral(_ obj: Any) -> ValidatedJSON? {
     return ValidatedJSON(raw: json)
 }
 
+/// Optional test observer for `WKWebView.callJS` / `callJSRawJSON` calls (`(web, fn, json)`).
+var callJSObserver: ((WKWebView, String, String) -> Void)?
+
 extension WKWebView {
     /// Forwards a `callAsyncJavaScript` result to an `evaluateJavaScript`-compatible callback, mapping JS `undefined` to `nil`.
     private static func forwardAsyncJSResult(_ result: Result<Any, Error>, to done: ((Any?, Error?) -> Void)?) {
@@ -179,6 +182,7 @@ extension WKWebView {
     /// function body instead of compiling large JSON literals as JS source code.
     func callJS(_ fn: String, _ args: [Any] = [], done: ((Any?, Error?) -> Void)? = nil) {
         if args.isEmpty {
+            callJSObserver?(self, fn, "[]")
             let body = done == nil
                 ? "const __gl_fn = (\(fn)); if (typeof __gl_fn === 'function') __gl_fn();"
                 : "const __gl_fn = (\(fn)); return typeof __gl_fn === 'function' ? __gl_fn() : undefined;"
@@ -190,6 +194,7 @@ extension WKWebView {
         guard JSONSerialization.isValidJSONObject(args),
               let data = try? JSONSerialization.data(withJSONObject: args),
               let json = String(data: data, encoding: .utf8) else { return }
+        callJSObserver?(self, fn, json)
         let body = done == nil
             ? "const __gl_fn = (\(fn)); if (typeof __gl_fn === 'function') __gl_fn(...JSON.parse(__gl_json));"
             : "const __gl_fn = (\(fn)); return typeof __gl_fn === 'function' ? __gl_fn(...JSON.parse(__gl_json)) : undefined;"
@@ -202,6 +207,7 @@ extension WKWebView {
     /// Passes the JSON string via `callAsyncJavaScript` arguments + `JSON.parse` so JSC uses its native C++ JSON parser
     /// instead of compiling multi-MB JSON literals as JS source AST/bytecode.
     func callJSRawJSON(_ fn: String, _ payload: ValidatedJSON, done: ((Any?, Error?) -> Void)? = nil) {
+        callJSObserver?(self, fn, payload.raw)
         let body = done == nil
             ? "const __gl_fn = (\(fn)); if (typeof __gl_fn === 'function') __gl_fn(JSON.parse(__gl_json));"
             : "const __gl_fn = (\(fn)); return typeof __gl_fn === 'function' ? __gl_fn(JSON.parse(__gl_json)) : undefined;"
@@ -257,12 +263,43 @@ func posixLoginShell() -> String {
     return nonPosixShells.contains(base) ? "/bin/zsh" : sh
 }
 
+/// The app <-> backend command contract this app speaks (docs/UPDATES.md). The backend lists the ones it serves in its PROTOCOLS file.
+nonisolated(unsafe) var appProtocol = 1  // the tests change it
+/// Exit code of a command the backend there can't serve: it's a different version from this app, or from the state saved there (diag.MISFIT).
+let misfit: Int32 = 96
+
+/// What goes before a command that runs the backend's scripts: exit `misfit` unless that backend serves this app's protocol. It
+/// travels with the command, so there's no round trip and no answer to go stale when a host is updated under a running app. A
+/// backend from before the file serves 1. No scripts there at all is the command's own to report. `diag.py` and `update.py`
+/// run whatever the versions are: they say what's wrong and fix it.
+func protocolGate(_ remote: String, on h: String, code: String? = nil) -> String {
+    let code = shellPath(code ?? hostPaths(for: h).code)
+    guard remote.components(separatedBy: "python3 \(code)/scripts/").dropFirst().contains(where: { !$0.hasPrefix("diag.py") && !$0.hasPrefix("update.py") }) else { return "" }
+    let says = shellQuote("echo 'greenlight: this app and the Greenlight here are different versions: Help > Set Up Greenlight' >&2; exit 1")
+    return "[ ! -f \(code)/\(appProtocol == 1 ? "PROTOCOLS" : "scripts/greenlight.py") ] || grep -qsx \(appProtocol) \(code)/PROTOCOLS || sh -c \(says) || exit \(misfit); "
+}
+
+/// What goes before a command that runs python3 on this Mac. A login shell reads .zprofile and not .zshrc, so a PATH set only there
+/// leaves Apple's Python 3.9, too old for the scripts, while a newer one sits in a usual folder: that folder goes first then, which
+/// brings the gh, tmux and agents beside it too. Nothing is run to find out.
+func findPython(_ remote: String, dirs: [String] = SetupFacts.dirs, apple: String = "/usr/bin/python3") -> String {
+    guard remote.contains("python3 ") else { return "" }
+    return "case \"$(command -v python3)\" in ''|\(apple)) for gl_p in \(dirs.map(shellPath).joined(separator: " ")); do "
+        + "if [ -x \"$gl_p/python3\" ]; then PATH=\"$gl_p:$PATH\"; export PATH; break; fi; done;; esac; "
+}
+
+/// Printed right before a command's own output: whatever a login profile or a host's .bashrc printed comes before it ("Agent pid 123",
+/// a welcome), and is no part of the answer.
+let replyMark = "greenlight-reply-starts"
+
 func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
+    let marked = "echo \(replyMark); " + remote
     if host.isEmpty || host == "local" {
-        if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
+        if uitest || selftest { return ("/bin/sh", ["-c", marked]) }
         if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
-        return (posixLoginShell(), ["-lc", localBackendPrefix() + remote])
+        return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + marked])
     }
+    let remote = shLine(protocolGate(remote, on: host) + marked)
     if let muxSocket {
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }
@@ -324,12 +361,28 @@ func warmSshHostsAsync(configPath: String = NSHomeDirectory() + "/.ssh/config", 
         if let onChange, prev != cur { onChange(cur) }
     }
 }
+
+/// ~/.ssh/config's path, made first (empty, for this user only, as ssh wants it) on a Mac that has none: `open` can't open a missing file.
+func ensureSshConfig(home: String = NSHomeDirectory()) -> String {
+    let dir = home + "/.ssh", f = dir + "/config", fm = FileManager.default
+    if !fm.fileExists(atPath: dir) { try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+    let fd = open(f, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+    if fd >= 0 {
+        fchmod(fd, 0o600)
+        close(fd)
+    }
+    return f
+}
+
+/// Greenlight's page in System Settings › Notifications.
+let notificationSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(Bundle.main.bundleIdentifier ?? "")")!
+
 /// Whether a Basement tab's home runs greenlight's scripts (dash.py turn can read its pane there): a workspace or the home on
 /// the scripts' host (also as @<host>, a tab saved before GREENLIGHT_HOST moved there), and @local (this Mac). Another @host has none. terminal.html's scriptsOn is the same rule.
 func runsScripts(_ ws: String) -> Bool { !ws.hasPrefix("@") || ws == "@local" || ws == "@" + host }
 /// A pane's host and folder: "@name" is a host's home (the Hosts rows), anything else a folder on GREENLIGHT_HOST.
 func paneWhere(_ ws: String) -> (host: String, cwd: String)? {
     if ws.hasPrefix("@") { return ws.range(of: #"^@\w[\w.-]{0,63}$"#, options: .regularExpression) != nil ? (String(ws.dropFirst()), "") : nil }
-    return ws.isEmpty || (ws.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil && !ws.contains("..")) ? (host, ws) : nil
+    return ws.isEmpty || isValidPosixPath(ws) ? (host, ws) : nil
 }
 

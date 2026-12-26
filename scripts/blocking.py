@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag  # noqa: E402
 import greenlight  # noqa: E402
 
 ROSTER = greenlight.CONFIG["blocking"] or {}
@@ -209,9 +210,9 @@ def cached(max_age=6 * 3600):
         return {}
     try:
         c = json.loads(_file().read_text())
-    except (OSError, ValueError):
+        return dict(c["blocks"]) if time.time() - c["ts"] <= max_age else None
+    except (OSError, ValueError, KeyError, TypeError):  # damaged: the next roster scan writes it again
         return None
-    return c.get("blocks") if time.time() - c.get("ts", 0) <= max_age else None
 
 
 def main():
@@ -233,4 +234,5 @@ def main():
 
 
 if __name__ == "__main__":
+    diag.check_state()
     main()

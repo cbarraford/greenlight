@@ -267,6 +267,7 @@ final class UITestServer {
         case "modelPicker": return app.modelPickerWindow
         case "bugReport": return app.bugReportWindow.attachedSheet ?? app.bugReportWindow  // "Discard this report?" is in front
         case "setup": return app.setupWindow
+        case "update": return app.updateWindow
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
         case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
@@ -702,7 +703,7 @@ final class UITestServer {
                 let chain = ui.request?.chain()  // what's saved; `drawn` is what the window shows
                 var drawn = [String]()
                 _ = UITestServer.firstView(in: app.modelPickerWindow) { v in
-                    if v is UITestTag.TagView, let id = v.identifier?.rawValue { drawn.append(id) }
+                    if v is UITestTag.TagView, !v.isHiddenOrHasHiddenAncestor, let id = v.identifier?.rawValue { drawn.append(id) }  // SwiftUI's lazy list keeps a removed row's views, hidden
                     return false
                 }
                 done(["ok": true, "open": ui.request != nil || ui.chain != nil, "visible": app.modelPickerWindow.isVisible, "title": app.modelPickerWindow.title,
@@ -732,10 +733,11 @@ final class UITestServer {
                 done(["ok": true, "visible": app.bugReportWindow.isVisible, "stage": stage, "busy": ui.busy, "error": ui.error, "titleError": ui.titleError, "wordsError": ui.wordsError,
                       "title": ui.title, "files": ui.files.map(\.name), "looked": ui.looked, "can": ui.can, "sheet": app.bugReportWindow.attachedSheet != nil, "drawn": drawn])
             case "setup":  // --open true: Help › Set Up Greenlight…; --facts "os Darwin\n…": what the host answers (Setup.swift), "" for no answer;
-                // --installs JSON: what an install answers; --secs N: after how long; --stage move|check; --archive PATH. Always: where it is, and `drawn`
+                // --installs JSON: what an install answers; --secs N: after how long; --stage move|check; --archive PATH; --protocol N: the one this app speaks. Always: where it is, and `drawn`
                 let ui = SetupState.shared
                 if let f = req["facts"] as? String { ui.executor = SetupStub(facts: f, installs: req["installs"] as? String ?? "", secs: (req["secs"] as? NSNumber)?.doubleValue ?? 0) }
                 if let a = req["archive"] as? String { ui.archive = URL(fileURLWithPath: a) }
+                if let n = (req["protocol"] as? NSNumber)?.intValue { appProtocol = n }
                 if let s = req["stage"] as? String { ui.stage = s == "move" ? .move : .check }
                 if req["open"] as? Bool == true { app.appSetup() }
                 var drawn = [String]()
@@ -745,6 +747,26 @@ final class UITestServer {
                 }
                 done(["ok": true, "visible": app.setupWindow.isVisible, "stage": "\(ui.stage)", "busy": ui.busy, "error": ui.error, "detail": ui.detail, "code": ui.facts?.code ?? "",
                       "canInstall": ui.canInstall, "command": ui.facts?.command ?? "", "missing": ui.facts?.rows.filter { !$0.ok }.map(\.id) ?? [], "drawn": drawn])
+            case "update":  // --stage ready|voice|action|report|typing|inUse|applying|failed|idle, with --version V --notes T --busy T --title T --note T
+                // --forwards N: the updater in that state (it checks nothing here). Always: the stage it's in, and `drawn`
+                let ui = Updater.shared, text = { (k: String) in req[k] as? String ?? "" }
+                if let s = req["stage"] as? String {
+                    let r = Release(channel: text("version").hasPrefix("main") ? "main" : "stable", version: text("version"), build: 1234, notes: text("notes"),
+                                    app: .init(url: URL(fileURLWithPath: "/"), sha256: "", size: 1))
+                    app.wireUpdater()
+                    let n = (req["forwards"] as? NSNumber)?.intValue ?? 0
+                    ui.forwards = { n }
+                    ui.held = { _, away in away ? .inUse : nil }  // not this Mac's real idle time
+                    ui.stub(Updater.Hold(rawValue: s).map { .waiting($0) } ?? ["ready": .ready, "applying": .applying, "failed": .failed(text("note"))][s] ?? .idle,
+                            text("version").isEmpty ? nil : r, busy: text("busy"), title: text("title"), note: text("note"))
+                    s == "idle" ? ui.close() : app.showUpdate(key: false)
+                }
+                var drawn = [String]()
+                _ = UITestServer.firstView(in: app.updateWindow) { v in
+                    if v is UITestTag.TagView, let id = v.identifier?.rawValue { drawn.append(id) }
+                    return false
+                }
+                done(["ok": true, "visible": app.updateWindow.isVisible, "stage": "\(ui.stage)", "drawn": drawn])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)
@@ -1058,7 +1080,7 @@ final class UITestServer {
                 done(["ok": true])
             case "close":  // --window l1:<id>, view:<name>, modelPicker, bugReport, setup, dashboard or terminal (the main ones hide): its close button
                 let t = req["window"] as? String ?? ""
-                guard t.contains(":") || ["dashboard", "terminal", "modelPicker", "bugReport", "setup"].contains(t), let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
+                guard t.contains(":") || ["dashboard", "terminal", "modelPicker", "bugReport", "setup", "update"].contains(t), let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
                 w.performClose(nil)
                 done(["ok": true, "l1": UITestServer.l1State(app)])
             case "activate":  // --window W: the app active with W key, as a click on W leaves it on a desktop (--uitest never is otherwise)
