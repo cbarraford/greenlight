@@ -154,6 +154,8 @@ def test_a_diff_that_deletes_or_moves_a_test_gets_a_verifier(tmp_path):
     git("rm", "-q", "--cached", "tests/test_a.py")
     git("commit", "-qm", "gone, but still on disk")
     assert (wt / "tests/test_a.py").is_file() and tests_only() is False
+    git("add", "tests/test_a.py")  # put back, but not committed
+    assert tests_only() is False
 
 
 def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):

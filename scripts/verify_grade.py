@@ -98,8 +98,8 @@ PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's
 _MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*(?:[:)\]]|[-–—]\s)", re.I)  # a tag, not "low-level …"
 _NO_DEFECT_RE = re.compile(r"\W*(?:none|n/?a|no defects?(?: found)?)\W*\Z", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
-# Text an agent acts on, so a change to it is a change in behaviour: instruction files, prompts, lifecycles, and hidden folders (skills, CI).
-_AGENT_TEXT_RE = re.compile(r"(?:.*/)?(?:\.[^/]+/.*|(?:lifecycles|prompts)/.*|\.?(?:agents|claude|gemini|skill)(?:\.[^/]+)?\.md)", re.I)
+# Text an agent acts on, so a change to it is a change in behaviour: instruction files, prompts, skills, lifecycles, and hidden folders (CI).
+_AGENT_TEXT_RE = re.compile(r"(?:.*/)?(?:\.[^/]+/.*|(?:lifecycles|prompts|skills)/.*|\.?(?:agents|claude|gemini|skill)(?:\.[^/]+)?\.md)", re.I)
 # Tests the tier's own gates run: not the app-launching UI suites, which test-py leaves out, nor a nested Swift file, never compiled.
 _TEST_FILE_RE = re.compile(r"tests/(?:conftest\.py|test_(?!uitest(?!_unit\.py$))[^/]+\.(?:py|cjs))|app/Tests/[^/]+\.swift")
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -312,11 +312,11 @@ def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str
 
 
 def deletes_files(cwd: str | Path, base: str) -> bool:
-    """Whether the branch or its uncommitted changes delete, move or retype a file of `base`. Git's word, not the disk's: a leftover
+    """Whether the branch's commits, or those plus uncommitted changes, delete, move or retype a file of `base`. Git's word, not the disk's: a leftover
     copy or a case-only rename on a Mac still looks present there. True when git can't say."""
-    argv = ["git", "-C", str(cwd), "diff", "--merge-base", "--name-only", "--no-renames", "--diff-filter=DT", base, "--"]
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
-    return p.returncode != 0 or bool(p.stdout.strip())
+    argv = ["git", "-C", str(cwd), "diff", "--merge-base", "--name-only", "--no-renames", "--diff-filter=DT", base]
+    runs = [subprocess.run([*argv, *head, "--"], capture_output=True, text=True, timeout=30) for head in (["HEAD"], [])]
+    return any(p.returncode != 0 or p.stdout.strip() for p in runs)
 
 
 def parse_score_arg(item: str) -> tuple[str, dict[str, Any]]:
