@@ -13,8 +13,6 @@ import time
 from pathlib import Path
 from unittest import mock
 
-import pytest
-
 if not os.environ.get("GREENLIGHT_HOME"):
     _tmp_home = tempfile.mkdtemp(prefix="gl-prompt-tests-")
     os.environ["GREENLIGHT_HOME"] = _tmp_home
@@ -1511,6 +1509,7 @@ def test_the_scan_sees_codex_sign_in_menu_under_scrollback():
     """The scan reads 60 lines back, so a shell's history sat above the menu and its pane read as finished. A session that quotes the
     menu keeps its history and its draft. Real tmux: the split between history and screen is the pane's own."""
     if not shutil.which("tmux"):
+        import pytest  # here, not at the top: test_dash.py loads this file and runs without pytest
         pytest.skip("tmux not installed")
     sock = f"gl-test-signin-{os.getpid()}-{secrets.token_hex(4)}"
     menu = [*CODEX_SIGN_IN[:5], *(x for x in CODEX_SIGN_IN[5:] if x and not x.startswith("     "))]  # as an 80x12 pane shows it
