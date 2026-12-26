@@ -10,7 +10,9 @@ Set up a host first, then put the app on your phone, then pair the two.
 ## Set up a host
 
 Do this on each host you want on your phone. You need [Tailscale](https://tailscale.com) on the host and on the phone, signed in to the
-same tailnet, with HTTPS certificates turned on for the tailnet.
+same tailnet as the same person, with HTTPS certificates turned on for the tailnet. The host answers only devices signed in to Tailscale as its
+owner. A host with Tailscale tags has no owner, so name one in `~/.greenlight/config.json`: `"phone": {"enabled": true, "owner": "you@example.com"}`.
+`"owner": "*"` lets every device your tailnet's access rules allow ask to pair.
 
 `python3 scripts/phone_api.py check` says what's set up and the next thing to do. The steps are:
 
@@ -68,7 +70,11 @@ python3 scripts/phone_api.py pair
 
 This prints a link and a code that work once, for 10 minutes, and a QR code if `qrencode` is installed. On the phone, scan the QR code with
 the camera, or open the link, or tap **Pair a host…** in Greenlight and type the address and the code. Check the address it shows, then tap
-**Pair**. Do this again for each host.
+**Pair**.
+
+The phone can do nothing yet. A Mac asks whether to allow it; click **Allow** if the name is your phone's. On a host with no screen, or if you
+missed the question, `phone_api.py devices` lists the phone and `phone_api.py allow <id>` allows it. A phone nobody allows within 10 minutes is
+forgotten. Do this again for each host.
 
 ## Take a phone off
 
@@ -78,6 +84,8 @@ python3 scripts/phone_api.py revoke <id>   # its next request is refused
 ```
 
 Or on the phone: the hosts button at the top right, then **Unpair…**.
+
+A pairing also ends by itself 90 days after you made it, or after 30 days without use. Pair again then.
 
 To turn the whole thing off, set `"enabled": false`; the server stops within a minute. `phone_api.py uninstall` removes the service, and
 `tailscale serve --https=8443 off` removes the address.
@@ -95,8 +103,13 @@ Chief has to act on, such as one in your own words.
 
 ## How it's protected
 
+- Greenlight on the phone opens with Face ID, Touch ID or the passcode, and asks again after a minute away. It doesn't open on a phone without a
+  passcode.
+- A new phone can do nothing until you allow it on the host.
+- The host checks who Tailscale says is asking, on every request, and refuses anyone but its owner.
 - It listens on 127.0.0.1 only. `tailscale serve` is the way in, over HTTPS.
-- Each phone has its own 256-bit token. The host keeps only its hash, in `~/.greenlight/phone.json` (mode 0600).
+- Each phone has its own 256-bit token. The host keeps only its hash, in `~/.greenlight/phone.json` (mode 0600). The token stops working 90 days after
+  pairing, or after 30 days without use.
 - There are no cookies, and requests from web pages or from Funnel are refused.
 - Ten wrong pairing codes in a minute stop pairing for everyone until the minute is up.
 - The phone keeps its tokens in the Keychain, on that device only. It accepts `https://` addresses only, and follows no redirects.

@@ -3,12 +3,14 @@ import SwiftUI
 @main struct GreenlightApp: App {
     @State private var store = GreenlightApp.makeStore()
 
+    init() { Lock.shared.start() }
+
     var body: some Scene {
         WindowGroup { Root().environment(store).preferredColorScheme(GreenlightApp.look) }
     }
 
     /// A UI test's launch argument: `-poll 600` is "600". Nothing in a release build.
-    private static func argument(_ name: String) -> String? {
+    static func argument(_ name: String) -> String? {
         #if DEBUG
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "-" + name), args.count > i + 1 { return args[i + 1] }
@@ -16,7 +18,7 @@ import SwiftUI
         return nil
     }
 
-    private static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
+    static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
 
     private static func makeStore() -> Store {
         guard let vault = argument("vault") else { return Store() }

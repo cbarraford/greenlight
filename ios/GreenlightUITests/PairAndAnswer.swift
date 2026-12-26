@@ -24,6 +24,7 @@ import XCTest
 
     func testPairByTypingAndAWrongCode() throws {
         launch()
+        see(app.buttons["Pair a host…"])
         app.buttons["Pair a host…"].tap()
         let c = try host("code"), code = try XCTUnwrap(c["code"] as? String)
         app.textFields["Address"].tap()
@@ -42,6 +43,19 @@ import XCTest
         app.buttons["pair"].tap()
         title("Nothing needs you")
         XCTAssertEqual(try host.phones, 1)
+    }
+
+    func testANewPhoneWaitsUntilTheHostAllowsIt() throws {
+        try host.ask("job")
+        try host("ask_first")
+        launch()
+        try pair()
+        see(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Allow this phone on'")).firstMatch)
+        XCTAssertFalse(app.buttons["Retry it"].exists, "a phone nobody allowed shows no question")
+        shot("waiting")
+        try host("allow")
+        title("One answer needed")
+        see(app.buttons["Retry it"])
     }
 
     private func retype(_ field: String, _ text: String) {
@@ -224,6 +238,7 @@ import XCTest
 
         // Re-pairing the same host revokes the prior device token (phones stays 1)
         try pair()
+        XCTAssertTrue(app.staticTexts["Pair a host"].waitForNonExistence(timeout: 15))  // it closes once the old pairing is off the host
         title("Two answers needed")
         XCTAssertEqual(try host.phones, 1)
 
