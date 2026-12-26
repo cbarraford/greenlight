@@ -86,8 +86,9 @@ import Observation
     var reached: [String] { hosts.filter { $0.updated != nil && $0.trouble == nil }.map(\.host.device) }
     /// What the notifications, the badge and the widget go by.
     var shown: [[String]] { [asked.map(\.id), hosts.map(\.host.device), reached, count.map { ["\($0)"] } ?? []] }
-    /// How many answers are needed, or nil while a host that was never reached could have more.
-    var count: Int? { hosts.allSatisfy { $0.updated != nil || $0.trouble == .unpaired } ? asked.count : nil }
+    /// How many answers are needed, or nil while a host that was never reached could have more, or the pairings can't be read.
+    /// So `shown` changes when a corrupt vault is reset, though it has no hosts before or after.
+    var count: Int? { vaultError == nil && hosts.allSatisfy { $0.updated != nil || $0.trouble == .unpaired } ? asked.count : nil }
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
     func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix(Asked.id($0.host, "")) } }
 
@@ -174,8 +175,7 @@ import Observation
         switch got {
         case .success(let new):
             if let new {
-                var seenIDs = Set<String>()
-                hosts[i].questions = new.questions.filter { seenIDs.insert($0.id).inserted }
+                hosts[i].questions = new.questions
                 hosts[i].etag = new.etag
             }
             hosts[i].updated = .now
@@ -221,7 +221,12 @@ import Observation
             }
             return false
         }
-        guard hosts.contains(where: { $0.host == a.host }) else { return false }
+        guard hosts.contains(where: { $0.host == a.host }) else {  // unpaired or paired again meanwhile: what the host did still stands
+            return switch outcome {
+            case .recorded, .closed: true
+            case .changed, .held: false
+            }
+        }
         switch outcome {
         case .recorded: settle(a, "Answered: \(text)")
         case .closed: settle(a, "That was already settled.")

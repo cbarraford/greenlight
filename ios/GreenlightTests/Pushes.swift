@@ -40,6 +40,16 @@ import Testing
         }
     }
 
+    @Test func aQuestionListedTwiceCountsOnceEverywhere() async throws {
+        let a = try server(["q-1", "q-1"])
+        defer { a.stop() }
+        let push = came("a", ["q-1"]), store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        await Alerts.fill(push, hosts: [host(a, "a")])
+        await store.refresh()
+        #expect(push.badge == 1 && store.count == 1)
+        #expect(Glance.look(await API.questions([host(a, "a")]), was: [:]).glance.count == 1)
+    }
+
     @Test func aPushFromAHostThatIsDownStaysAsItCame() async throws {
         let a = try server([]), b = try server([])
         defer { a.stop() }
@@ -273,7 +283,7 @@ import Testing
             if r.method == "POST", saves.next() == 1 { gate.blockRequest() }
             return reply
         }
-        defer { a.stop() }
+        defer { gate.openAll(); a.stop() }
         let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
         let save = Task { await store.setAway(away(300, at: 0)) }
         try await gate.waitEntered()
@@ -283,6 +293,7 @@ import Testing
         gate.open()
         await save.value
         await sync.value
+        #expect(!gate.timedOut)
         #expect(hours.now.start == 90 && store.away?.start == 90)
     }
 
@@ -294,7 +305,7 @@ import Testing
             gate.blockRequest()
             return .json(500, "{}")
         }
-        defer { a.stop() }
+        defer { gate.openAll(); a.stop() }
         let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
         let first = Task { await store.setAway(away(300, at: 0)) }
         try await gate.waitEntered()
@@ -303,6 +314,7 @@ import Testing
         gate.open()
         await first.value
         await second.value
+        #expect(!gate.timedOut)
         #expect(hours.now.start == 320 && store.away == hours.now && !store.awayUnsaved)
     }
 

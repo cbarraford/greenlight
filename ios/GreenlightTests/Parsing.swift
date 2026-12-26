@@ -351,7 +351,9 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect((out as? Data) == rawCorrupt)
 
         // Explicit reset deletes the corrupt item and allows pairing again
+        let before = store.shown
         #expect(store.resetVault())
+        #expect(store.count == 0 && store.shown != before, "or the old pairings' notifications, reminders, badge and widget would stay")
         #expect(store.vaultError == nil && vault.load() == .success([]))
         try await store.pair(link, phone: "iPhone")
         #expect(store.hosts.map(\.host.token) == ["tok-ok"])
@@ -547,6 +549,52 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
             #expect(!storeD.isStale(ad))
             #expect(storeD.notes[ad.id]?.contains("Try again") == true)
         }
+    }
+
+    /// The first refresh after .changed fails, and the next one that works no longer lists the question.
+    @Test @MainActor func storeChangedThenDownThenGoneLeavesNothingBehind() async throws {
+        let phase = Counter()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") { return .json(409, #"{"did":"changed"}"#) }
+            switch phase.next() {
+            case 1: return .json(200, #"{"questions":[\#(questionJSON(id: "q-1", seen: "v1"))]}"#)
+            case 2: return .json(503, #"{"error":"down"}"#)
+            default: return .json(200, #"{"questions":[]}"#)
+            }
+        }
+        defer { srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t1", device: "d")])), every: .seconds(600))
+        await store.refresh()
+        let a = try #require(store.asked.first)
+        #expect(await store.answer(a, "Retry it") == false)
+        #expect(store.isStale(a) && store.notes[a.id] != nil)
+        await store.refresh()
+        #expect(store.asked.isEmpty && store.notes.isEmpty && store.staleSeen.isEmpty)
+    }
+
+    /// Push.act says "Your answer wasn't recorded" on false, so what the host did has to outlive its pairing here.
+    @Test(arguments: [(200, "tick", true), (409, "stale", true), (409, "changed", false), (409, "held", false)])
+    @MainActor func anAnswerKeepsItsOutcomeWhenItsHostIsUnpairedMeanwhile(code: Int, did: String, settled: Bool) async throws {
+        let gate = AsyncGate()
+        let srv = try LocalHTTP { req in
+            if req.path.hasSuffix("/answer") {
+                gate.blockRequest()
+                return .json(code, #"{"did":"\#(did)"}"#)
+            }
+            if req.method == "DELETE" { return .json(200, #"{"ok":true}"#) }
+            return .json(200, #"{"questions":[\#(questionJSON())]}"#)
+        }
+        defer { gate.openAll(); srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "t1", device: "d")
+        let store = Store(vault: StubVault(.success([host])), every: .seconds(600))
+        await store.refresh()
+        let a = try #require(store.asked.first)
+        let sent = Task { await store.answer(a, "Retry it") }
+        try await gate.waitEntered()
+        await store.unpair(host)
+        gate.open()
+        #expect(await sent.value == settled)
+        #expect(!gate.timedOut && store.hosts.isEmpty && store.notes.isEmpty && store.sending.isEmpty)
     }
 
     @Test @MainActor func storeChangedFromReplacedPairingDoesNotDisableNewPairing() async throws {

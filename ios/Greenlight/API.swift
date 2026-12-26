@@ -151,13 +151,14 @@ enum API {
         return Host(url: link.url, name: p.name, token: p.token, device: p.device)
     }
 
-    /// The host's open questions, or nil when they're the ones `etag` came with.
+    /// The host's open questions, each id once so the app, the badge and the widget count the same, or nil when they're the ones `etag` came with.
     static func questions(_ h: Host, etag: String?) async throws(Trouble) -> (questions: [Question], etag: String?)? {
         struct Page: Decodable { let questions: [Question] }
         let (code, data, tag) = try await call("GET", h.url.appending(path: "v1/questions"), token: h.token, etag: etag)
         if code == 304 { return nil }
         guard code == 200 else { throw fault(code, data) }
-        return (try decode(Page.self, data).questions, tag)
+        var ids = Set<String>()
+        return (try decode(Page.self, data).questions.filter { ids.insert($0.id).inserted }, tag)
     }
 
     /// Safe to send again: the same answer from this phone is recorded once.
