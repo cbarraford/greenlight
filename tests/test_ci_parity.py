@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -120,6 +121,44 @@ def test_cached_tmux_keeps_homebrew_link_state_and_recovery():
     assert "brew link --overwrite tmux" in swift
 
 
+@pytest.mark.parametrize("start, fixed_by, runner, calls", [
+    ("ok", "", "github-hosted", []),  # a good cached copy
+    ("missing", "install", "github-hosted", ["install tmux"]),
+    ("broken", "reinstall", "github-hosted", ["install tmux", "reinstall tmux"]),  # a cached copy that lacks a dependency
+    ("missing", "link", "github-hosted", ["install tmux", "reinstall tmux", "link --overwrite tmux"]),
+    ("missing", "", "github-hosted", ["install tmux", "reinstall tmux", "link --overwrite tmux"]),  # nothing helps: fails
+    ("missing", "", "self-hosted", []),  # never installs on our own Mac
+])
+def test_the_tmux_step_repairs_a_bad_cached_copy(tmp_path, start, fixed_by, runner, calls):
+    step = textwrap.dedent(job("macos-swift").split("        name: Ensure tmux\n        run: |\n", 1)[1].split("\n      - ", 1)[0])
+    brew_bin, log = tmp_path / "homebrew/bin", tmp_path / "calls"
+    brew_bin.mkdir(parents=True)
+    step = step.replace("/opt/homebrew", str(tmp_path / "homebrew"))
+    assert "/opt/" not in step  # the real step deletes Homebrew's tmux: never run it on this machine
+    log.write_text("")
+    tmux = brew_bin / "tmux"
+    good = "#!/bin/bash\necho tmux 3.7b\n"
+    if start != "missing":
+        tmux.write_text(good if start == "ok" else "#!/bin/bash\nexit 134\n")
+        tmux.chmod(0o755)
+    brew = brew_bin / "brew"
+    brew.write_text(f'''#!/bin/bash
+echo "$*" >> "{log}"
+[ "$1" = "{fixed_by}" ] || exit 0
+printf '{good.encode("unicode_escape").decode()}' > "{tmux}"
+chmod 755 "{tmux}"
+''')
+    brew.chmod(0o755)
+    tools = tmp_path / "tools"  # not /usr/bin: a system tmux there would hide the missing one
+    tools.mkdir()
+    for tool in ("rm", "chmod"):
+        (tools / tool).symlink_to(shutil.which(tool))
+    env = {"PATH": f"{brew_bin}:{tools}", "RUNNER_ENVIRONMENT": runner}
+    p = subprocess.run([shutil.which("bash"), "-e", "-c", step], env=env, capture_output=True, text=True)
+    assert log.read_text().splitlines() == calls
+    assert (p.returncode == 0) is (start == "ok" or bool(fixed_by)), p.stdout + p.stderr
+
+
 def test_gate_requires_both_jobs():
     gate = job("ci-gate")
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
@@ -171,7 +210,7 @@ def _gate_env(api_url="", **overrides):
     return env
 
 
-def _superseded_routes(job_names, *, cur_steps=(), newer_runs=((2002, 102, "queued"),)):
+def _superseded_routes(job_names, *, cur_steps=(), newer_runs=((2002, 102, None),)):
     routes = {
         "/repos/cbarraford/greenlight/actions/runs/1001/jobs?per_page=100": (
             200,
@@ -213,7 +252,8 @@ def test_gate_excuses_only_a_mac_job_a_newer_main_push_replaced(mac_job, job_nam
     ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
 ])
 @pytest.mark.parametrize("scenario", [
-    "older_push_only", "newer_push_skipped", "newer_push_cancelled", "started_before_cancel", "api_error", "missing_context",
+    "older_push_only", "newer_push_skipped", "newer_push_cancelled", "newer_push_action_required",
+    "started_before_cancel", "api_error", "missing_context",
 ])
 def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, scenario):
     script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
@@ -223,6 +263,8 @@ def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, sce
         routes = _superseded_routes(job_names, newer_runs=((2002, 102, "skipped"),))
     elif scenario == "newer_push_cancelled":
         routes = _superseded_routes(job_names, newer_runs=((2002, 102, "cancelled"),))
+    elif scenario == "newer_push_action_required":
+        routes = _superseded_routes(job_names, newer_runs=((2002, 102, "action_required"),))
     elif scenario == "started_before_cancel":
         routes = _superseded_routes(job_names, cur_steps=[{"name": "Set up job"}])
     else:
@@ -233,9 +275,9 @@ def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, sce
     assert p.returncode != 0, p.stdout + p.stderr
 
 
-def test_gate_handles_chained_cancellations_and_many_doc_pushes_after_replacement():
+def test_gate_finds_the_replacement_behind_a_cancelled_run_and_many_that_skipped_the_mac_jobs():
     script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
-    # Run 102 cancelled, run 103 succeeded, followed by 20 newer doc-only (skipped) runs (newest-first, like GitHub API).
+    # Run 102 cancelled, run 103 succeeded, then 20 newer runs skipped their Mac jobs (newest first, like GitHub's API).
     newer = [(2023 - i, 123 - i, "skipped") for i in range(20)] + [(2003, 103, "success"), (2002, 102, "cancelled")]
     with _fake_github_api(_superseded_routes(["macos-swift (swift)"], newer_runs=newer)) as api_url:
         p = subprocess.run(["bash", "-e", "-c", script], env=_gate_env(api_url, SWIFT="cancelled"),
@@ -259,63 +301,60 @@ def test_gate_rejects_partial_native_shard_supersession_and_app_false_cancel():
         assert p2.returncode != 0, p2.stdout + p2.stderr
 
 
-def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp_path):
+def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_every_mac_job(tmp_path):
+    shards = {f"macos-swift (native-ui-{s})"
+              for s in re.findall(r"^ +- name: (\S+)\n +suites:", job("macos-native-ui"), re.M)}
+    mac_jobs = re.search(r"mac_jobs = (\{[^}]+\})", job("changes"))
+    assert mac_jobs and set(re.findall(r'"([^"]+)"', mac_jobs.group(1))) == {"macos-swift (swift)", *shards}
+
     flt = textwrap.dedent(WORKFLOW.split("      - id: filter", 1)[1].split("run: |\n", 1)[1].split("\n  python-and-lint:", 1)[0])
-    origin, work = tmp_path / "origin.git", tmp_path / "work"
-    base_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
 
-    def git(cwd, *args):
-        return subprocess.run(
-            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
-            cwd=cwd, env=base_env, capture_output=True, text=True, check=True,
-        ).stdout.strip()
-
-    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
-    git(tmp_path, "clone", str(origin), str(work))
-    git(work, "commit", "--allow-empty", "-m", "base")
-    sha_a = git(work, "rev-parse", "HEAD")
-
-    def commit_and_push(rel, content, msg):
-        p = work / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
-        git(work, "add", rel)
-        git(work, "commit", "-m", msg)
-        git(work, "push", "-q", "origin", "main")
-        return git(work, "rev-parse", "HEAD")
-
-    sha_b = commit_and_push("app/Sources/App.swift", "v1\n", "B touches app and native")
-    sha_c_docs = commit_and_push("README.md", "doc\n", "C docs only")
-    sha_e = commit_and_push("app/Sources/App.swift", "v2\n", "E touches native app")
-    git(work, "checkout", "-q", sha_b)
-
-    def run_filter(workflow_runs, *, attempt="1"):
-        routes = {
-            "/repos/cbarraford/greenlight/actions/workflows/tests.yml/runs?branch=main&event=push&per_page=100": (
-                200,
-                {"workflow_runs": workflow_runs},
-            ),
-        }
+    def run_filter(jobs_by_run, *, attempt="1", runs_status=200, error_runs=()):
+        # Newest first, like GitHub's API. Run N has id 2000+N; this push is run 101.
+        numbers = sorted({*jobs_by_run, *error_runs}, reverse=True)
+        repo = "/repos/cbarraford/greenlight/actions"
+        routes = {f"{repo}/workflows/tests.yml/runs?branch=main&event=push&per_page=100":
+                  (runs_status, {"workflow_runs": [{"id": 2000 + n, "run_number": n} for n in numbers]})}
+        for n, jobs in jobs_by_run.items():
+            listed = [{"name": name, "conclusion": conclusion} for name, conclusion in jobs.items()]
+            routes[f"{repo}/runs/{2000 + n}/jobs?per_page=100"] = (200, {"jobs": listed})
+        for n in error_runs:
+            routes[f"{repo}/runs/{2000 + n}/jobs?per_page=100"] = (500, {"message": "boom"})
         out = tmp_path / "out"
         out.write_text("")
         with _fake_github_api(routes) as api_url:
-            env = {**base_env, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": attempt,
-                   "GITHUB_REF_NAME": "main", "GITHUB_REPOSITORY": "cbarraford/greenlight", "GITHUB_RUN_NUMBER": "101",
-                   "GITHUB_API_URL": api_url, "GH_TOKEN": "test-token", "GITHUB_SHA": sha_b}
-            subprocess.run(["bash", "-ec", flt], cwd=work, env=env, check=True)
-        return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+            env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GITHUB_OUTPUT": str(out),
+                   "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": attempt, "GITHUB_REF_NAME": "main",
+                   "GITHUB_REPOSITORY": "cbarraford/greenlight", "GITHUB_RUN_NUMBER": "101",
+                   "GITHUB_API_URL": api_url, "GH_TOKEN": "test-token"}
+            subprocess.run(["bash", "-ec", flt], cwd=tmp_path, env=env, check=True)
+        return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
     every = {"app": "true", "page": "true", "perf": "true"}
-    # No newer run ([skip ci]), a cancelled one, or one that doesn't contain B: B runs everything.
-    assert run_filter([]) == every
-    assert run_filter([{"run_number": 104, "conclusion": "cancelled", "head_sha": sha_e}]) == every
-    assert run_filter([{"run_number": 102, "conclusion": None, "head_sha": sha_a}]) == every
+    no_mac = {**every, "app": "false"}
+    swift, core, multi = "macos-swift (swift)", "macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"
+    ok = {"changes": "success"}
+    waiting = {**ok, swift: None, core: None, multi: None}
 
-    # Any other newer run tests B's code on the Mac too, even for a docs commit. A rerun of B still runs everything.
-    for sha, conclusion in ((sha_c_docs, None), (sha_e, "success")):
-        newer = [{"run_number": 103, "conclusion": conclusion, "head_sha": sha}]
-        assert run_filter(newer) == {**every, "app": "false"}
-        assert run_filter(newer, attempt="2") == every
+    # No newer run ([skip ci]), an older one, or a newer one that didn't schedule every Mac job: this push runs them all.
+    for jobs_by_run in (
+        {}, {100: waiting}, {102: {"changes": None}}, {102: {**waiting, "changes": "failure"}},
+        {102: {**ok, swift: "skipped", "macos-swift (native-ui-${{ matrix.name }})": "skipped"}},
+        {102: {**waiting, swift: "cancelled"}}, {102: {**waiting, swift: "action_required"}}, {102: {**ok, swift: None, core: None}},
+    ):
+        assert run_filter(jobs_by_run) == every, jobs_by_run
+    assert run_filter({102: waiting}, runs_status=500) == every
+    assert run_filter({}, error_runs=(102,)) == every
+
+    # A newer run scheduled them all: this push skips its own. A rerun of it still runs everything.
+    for conclusion in (None, "success", "failure", "timed_out"):
+        assert run_filter({102: {**ok, swift: conclusion, core: conclusion, multi: conclusion}}) == no_mac, conclusion
+    assert run_filter({102: waiting}, attempt="2") == every
+
+    # Several newer runs may cover them between them, past an unreadable run or a long backlog.
+    assert run_filter({102: {**waiting, swift: "cancelled", core: "cancelled"}, 104: {**waiting, multi: "cancelled"}}, error_runs=(103,)) == no_mac
+    backlog = {n: {**ok, swift: "skipped"} for n in range(102, 132)}
+    assert run_filter({**backlog, 132: waiting}) == no_mac
 
 
 def _make_fake_setup_python(bin_dir, *, managed_py, log_file, with_flock=True):
@@ -374,8 +413,8 @@ def _make_fake_setup_python(bin_dir, *, managed_py, log_file, with_flock=True):
         exec "{real_exe}" "$@"
     """))
     py.chmod(0o755)
-    if with_flock:
-        # Portable flock stub so the self-hosted cache branch also runs on macOS (which lacks flock(1)).
+    if with_flock and shutil.which("flock") is None:
+        # Portable flock stub on macOS (which lacks flock(1)); Linux exercises the real flock -x 9 path.
         flock = bin_dir / "flock"
         flock.write_text("#!/bin/bash\nexit 0\n")
         flock.chmod(0o755)
@@ -435,11 +474,9 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
     no_flock_bin = tmp_path / "no-flock-bin"
     _make_fake_setup_python(no_flock_bin, managed_py=managed_py, log_file=log_file, with_flock=False)
     for tool in ("bash", "cat", "chmod", "dirname", "mkdir", "rm", "touch"):
-        for directory in os.environ["PATH"].split(os.pathsep):
-            candidate = Path(directory) / tool
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                (no_flock_bin / tool).symlink_to(candidate)
-                break
+        found = shutil.which(tool)
+        assert found, f"missing POSIX tool {tool}"
+        (no_flock_bin / tool).symlink_to(found)
     venv_no_flock = run_action(bin_dir=no_flock_bin, python_ver="3.14", runner_env="self-hosted",
                                path_override=str(no_flock_bin))
     assert venv_no_flock == tmp_path / "temp/venv/bin"

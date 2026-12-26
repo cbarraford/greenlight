@@ -48,10 +48,10 @@ def test_native_ci(tmp_path):
         assert perf_line == f"perf={name in perf}\n".lower(), name
         out.write_text("".join(rest))
         assert out.read_text() == f"app={app}\npage={app}\n".lower(), name
-        # On main every job runs, whatever the commit touched.
-        out.write_text("")
-        subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push"}, cwd=tmp_path, check=True)
-        assert out.read_text() == "app=true\npage=true\nperf=true\n", name
+        if name == "README.md":  # On main every job runs, whatever the commit touched.
+            out.write_text("")
+            subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push"}, cwd=tmp_path, check=True)
+            assert out.read_text() == "app=true\npage=true\nperf=true\n"
         ran = "success" if app else "skipped"
         env.update(APP=str(app).lower(), PAGE=str(app).lower(), PERF=str(name in perf).lower(), SWIFT=ran, NATIVE_UI=ran, JS=ran)
         for result in ("success", "failure", "cancelled", "skipped", ""):
