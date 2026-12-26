@@ -2275,18 +2275,40 @@ final class Core: ObservableObject {
     var outboxProc: Process?, localOutboxProc: Process?
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     /// `exec`: bash would keep tail as a child, and ending the shell (a quit) left it running until the next line.
-    func tailOutbox(on h: String = host) {
-        let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
-        let p = executor.stream("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n $(wc -l < \"$f\" | tr -d ' ')\"; exec tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
-            on: h, mux: false,
-            onLine: { [weak self] l in self?.ping(l, from: h) },
+    /// Fewer lines there than were seen: another file (the host was rebuilt), read from its start, or from after the last line
+    /// taken when that's in it (tail -F had moved on to the new file). One that's there but can't be read ends this, to try
+    /// again: tail would print all of it once it could.
+    /// awk, not wc: a last line without its newline (a killed append) counts, as it does here once the connection drops.
+    /// The backlog's end in #start is wc's: that line only comes with its newline.
+    func tailOutbox(on h: String = host, home: String? = nil) {
+        let n = seen(h), main = sameHost(h, host)
+        let dir = home ?? hostPaths(for: h).home
+        var prev: String?  // the line before, from #start on
+        let tail = [
+            "f=\(shellPath(dir))/outbox.jsonl; IFS= read -r last; touch \"$f\" 2>/dev/null; n=\(n < 0 ? "" : String(n)); t=0",
+            // a folder above it that's there but shut would pass for no file
+            #"d=$(dirname "$f"); while [ ! -d "$d" ]; do d=$(dirname "$d"); done; [ -x "$d" ] || exit 1"#,
+            #"if [ -e "$f" ]; then [ -r "$f" ] && t=$(LC_ALL=C awk 'END{print NR}' "$f" 2>/dev/null) && [ -n "$t" ] || exit 1; fi; n=${n:-$t}"#,
+            #"if [ "$n" -gt "$t" ]; then n=; [ -z "$last" ] || n=$(LC_ALL=C grep -nxF -e "$last" "$f" 2>/dev/null | tail -n 1 | cut -d: -f1 | grep -x '[0-9]*'); n=${n:-0}; fi"#,
+            ##"c=$(wc -l 2>/dev/null < "$f" | tr -d ' '); echo "#start $n ${c:-0}"; exec tail -n +$((n+1)) -F "$f" 2>/dev/null"##,
+        ].joined(separator: "; ")
+        let p = executor.stream(tail,
+            on: h, stdin: (ud.string(forKey: Self.lastLineKey(h)) ?? "") + "\n", mux: false,
+            onLine: { [weak self] l in
+                guard let self, prev != nil || l.hasPrefix("#start ") else { return }  // what a startup file printed when the command never ran
+                // counted past the last full line: the first thing in is the newline a killed append lacked
+                let owed = l.isEmpty && prev?.hasPrefix("#start ") == true && self.seen(h) > self.outboxEnd[hostNorm(h)] ?? 0
+                prev = l
+                if !owed { self.ping(l, from: h) }
+            },
             onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
                 self?.outboxExited(h)
                 if main { self?.serverConnected = false; self?.syncConnected() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h, home: home) }
             })
         if main { outboxProc = p } else { localOutboxProc = p }
     }
+    static func lastLineKey(_ h: String) -> String { "outbox-last-\(hostNorm(h))" }
 
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
@@ -2299,6 +2321,7 @@ final class Core: ObservableObject {
             return
         }
         setSeen(seen(h) + 1, h)
+        if !l.isEmpty { ud.set(l, forKey: Self.lastLineKey(h)) }  // where a replaced outbox was read to (tailOutbox)
         guard let d = l.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
@@ -3066,16 +3089,33 @@ final class Core: ObservableObject {
     }
 
     private func runBriefScript(kind: String, awayUntil: String?, done: @escaping (BriefPayload?) -> Void) {
-        var cmd = "\(py)/brief.py \(kind) --json --record"
-        if uitest { cmd += " --no-model" }
-        if let u = awayUntil, !u.isEmpty { cmd += " --away-until \(shellQuote(u))" }
-        executor.run(cmd) { result in
-            guard result.succeeded, let payload = result.decode(BriefPayload.self) else {
-                done(nil)
-                return
-            }
-            done(payload)
+        var args = "/brief.py \(kind) --json --record"
+        if uitest { args += " --no-model" }
+        if let u = awayUntil, !u.isEmpty { args += " --away-until \(shellQuote(u))" }
+        var server: BriefPayload?, mac: BriefPayload?
+        var left = macSide ? 2 : 1
+        func arrived() {  // both land on the main thread
+            left -= 1
+            if left == 0 { done(Self.mergeBriefs(server: server, mac: mac)) }
         }
+        executor.run(py + args) { result in
+            server = result.succeeded ? result.decode(BriefPayload.self) : nil
+            arrived()
+        }
+        guard macSide else { return }
+        executor.run(pyCmd(on: "local") + args, on: "local") { result in
+            mac = result.succeeded ? result.decode(BriefPayload.self) : nil
+            arrived()
+        }
+    }
+
+    /// One brief from the server's and this Mac's own. Without the server's there is none yet: checkBrief asks again.
+    static func mergeBriefs(server: BriefPayload?, mac: BriefPayload?) -> BriefPayload? {
+        guard let server, let mac, !mac.empty else { return server }
+        let body = mac.markdown.replacingOccurrences(of: #"^\*\*[^*\n]+\*\*\n+"#, with: "", options: .regularExpression)  // its own title line
+        return BriefPayload(kind: server.kind, headline: server.empty ? mac.headline : "\(server.headline); on this Mac: \(mac.headline)",
+                            markdown: server.markdown + "\n\n## On this Mac\n\n" + body,
+                            spoken: server.empty ? mac.spoken : "\(server.spoken) On this Mac: \(mac.spoken)", empty: false)
     }
 
     /// Delivers a brief/handoff to Center's chat, posts one notification (opening chat on click), and optionally speaks it on the voice stage.

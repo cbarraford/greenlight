@@ -209,18 +209,28 @@ def publish_brief(
     audit_script: Path,
     lost_question: str = "",
 ) -> str:
-    """Build the focused full-send publish brief for an unchanged local commit."""
-    flags = " --force-with-lease --recorded-rebase" if r.get("_publish_rebase") else ""
-    flags += " --full-send-generation " + shlex.quote(generation)
+    """Build the full-send publish brief: check, review once, fix and push in one turn. A rewritten branch goes out before any fix:
+    your "Push it" and a rewrite receipt cover that exact commit, and the gate refuses them for one on top."""
+    push = f"python3 {shlex.quote(str(audit_script))} gate push --execute"
+    generation = " --full-send-generation " + shlex.quote(generation)
+    fix = ("fix confirmed in-scope blocking defects with regression tests, in normal commits, then repeat only the checks "
+           "those fixes affect. ")
+    if r.get("_publish_rebase"):
+        steps = (f"Then push {head_sha} in this same turn, before you add any commit: refresh the workspace scan and use only "
+                 f"`{push} --force-with-lease --recorded-rebase{generation}`. If a failing check refuses it, fix that and push again "
+                 f"the same way. Once it's out, {fix}Refresh the scan and push those with only `{push}{generation}`. ")
+    else:
+        steps = (f"Then {fix}Push in this same turn, on the head you end up with: refresh the workspace scan and use only "
+                 f"`{push}{generation}`. ")
     return (
-        f"/goal Full send authorizes publishing only {head_sha} without asking for push approval. "
+        f"/goal Full send authorizes publishing {head_sha}, and normal commits you add on top of it in this turn, "
+        "without asking for push approval. "
         f"Confirm a clean checkout, unchanged PR head {r['mr']['sha']} and no hold. Never amend or rebase. "
-        "Run all repository checks and required independent reviews. Verify findings and fix confirmed "
-        "in-scope defects with regression tests. After any repair, repeat checks and reviews, commit normally "
-        "and stop for a fresh audited push turn on the new head. Stop on other changes or unresolved failures. "
-        "For the unchanged clean head, refresh the workspace scan. "
-        f"Use only `python3 {shlex.quote(str(audit_script))} gate push --execute{flags}`. "
-        "Report any refusal and stop. Do not merge." + lost_question
+        "Run the repository checks and get one independent review of the changes no earlier round covered. Verify its findings. "
+        + steps +
+        "List other findings in your final report and don't start another review round. "
+        "Stop without pushing only when someone else moved the PR head, on a hold, someone else's changes or a failure you can't "
+        "resolve. Report any refusal and stop. Do not merge." + lost_question
     )
 
 
@@ -255,6 +265,7 @@ def format_show(out: dict[str, Any], *, state_dir: Path, owners: list[str]) -> s
         f"{k} failed: {ph[k]['out'][-200:]}"
         for k in ("adopt", "intake", "scan", "intake_sync", "cleanup")
         if k in ph and not ph[k]["ok"]
+        and not (out.get("limited") and "API rate limit" in ph[k]["out"])  # `skipped` says why, and until when
     )
     created = [ln for ln in (ph.get("adopt", {}).get("out") or "").splitlines() if ln.startswith("- ✓")]
     lines += [f"adopted {ln[4:]}" for ln in created]

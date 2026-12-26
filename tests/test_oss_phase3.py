@@ -229,6 +229,14 @@ def test_enterprise_ai_env_vars_and_review_controls(tmp_path, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "full_send", {"allow_same_harness_review": True})
     assert rewrite_review.review({"path": str(tmp_path)}, "abc", "main") is True
     assert asks == [("claude",), None]
+    # the push gate takes the receipt that review wrote, for as long as the setting is on
+    head = "a" * 40
+    assert rewrite_review.review({"path": str(tmp_path)}, head, "main") is True
+    assert rewrite_review.matches({}, head, "main")
+    saved = (tmp_path / "config.json").read_text()
+    (tmp_path / "config.json").write_text("{}")
+    assert not rewrite_review.matches({}, head, "main")
+    (tmp_path / "config.json").write_text(saved)
     monkeypatch.setitem(greenlight.CONFIG, "full_send", "not-a-dict")
     assert rewrite_review.review({"path": str(tmp_path)}, "abc", "main") is None
 

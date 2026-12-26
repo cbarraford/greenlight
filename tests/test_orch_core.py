@@ -213,6 +213,9 @@ def test_briefs_rules_refs_and_prompts(tmp_path):
         lost_question="\nQ",
     )
     assert "--force-with-lease --recorded-rebase" in pb and "cafebabe" in pb
+    # an approval may cover only that commit: it goes out before any fix, and the fixes need no force
+    assert pb.index("push cafebabe in this same turn, before you add any commit") < pb.index("Once it's out, fix confirmed")
+    assert "push those with only `python3 " in pb and pb.count("--force-with-lease") == 1
     fs_note = briefs.apply_fullsend_push_note(
         "audit.py gate push --execute --force-with-lease",
         fullsend_script=tmp_path / "fullsend.py",

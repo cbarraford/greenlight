@@ -916,6 +916,7 @@ def _dashboard_puck(
         "changed": r.get("changed"),
         "agent": r["agent"],
         "mr": _puck_mr(r, frame, include_thumbs=include_thumbs),
+        **({"forge": r["forge"]} if r.get("forge") else {}),
         "branch": (w.get("branch") or (r.get("rebase") or {}).get("branch") or "").removeprefix("refs/heads/"),
         "host": placement.host_of(w, hosts.machines),
         "away": hosts.misplaced(r, w),

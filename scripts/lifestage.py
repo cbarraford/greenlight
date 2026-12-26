@@ -528,6 +528,9 @@ def _place_merge(mr, owner, why):
     if "nobody else reviews" in why:
         return spot("land", "merge-gate", "author", "you", "Review it, then merge",
                     f"{subject} is ready to merge and nobody else reviews this repo. Read the diff yourself, then merge it.", why)
+    if "approved and mergeable" in why:
+        return spot("land", "merge-gate", "author", "you", f"Merge {ref}?",
+                    f"{subject} is approved and ready to merge. Merge it when you're happy with it.", why)
     if "nothing blocks it" in why:
         return spot("land", "merge-gate", "author", "you", f"Merge {ref}?",
                     f"{subject} is ready to merge and nothing blocks it. Merge it when you're happy with it.", why)

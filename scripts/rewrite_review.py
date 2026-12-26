@@ -70,7 +70,9 @@ def matches(row, head, target):
     if not isinstance(receipt, dict):
         return False
     reviewer = receipt.get("reviewer")
-    if not isinstance(reviewer, str) or reviewer not in harness.H or reviewer == binding["builder"]:
+    if not isinstance(reviewer, str) or reviewer not in harness.H:
+        return False
+    if reviewer == binding["builder"] and not fullsend.allow_same_harness_review():
         return False
     try:
         return receipt == {"binding": binding, "reviewer": reviewer, "mac": _mac(binding, reviewer, _key())}

@@ -274,10 +274,10 @@ test("a sidebar count opens its workspaces as a usage meter opens its windows: r
   const rows = () => page.$$eval("#fspop .fsrow", rs => rs.map(r => [r.dataset.ws, ...[...r.querySelector(".fsgo").childNodes].map(c => c.textContent)]));
   assert.match(await page.textContent("#fspop .fshd"), /Needs you\s*4/);
   assert.deepEqual(await rows(), [["/w/greenlight", "greenlight", "on you · octo/greenlight", "agent is waiting on your answer"],
-    ["/w/sidebar", "sidebar#51", "Open MR · on you · octo/greenlight", "agent is waiting on your answer: which port?"],
+    ["/w/sidebar", "sidebar#51", "Open PR · on you · octo/greenlight", "agent is waiting on your answer: which port?"],
     ["/w/blocking", "blocking", "Reviewed · on you · octo/greenlight", "You're blocking: review requested"],
     ["/w/asked", "asked", "Reviewed · on you · octo/greenlight", "greenlight is asking about it"]], "lifted into Needs you: the row says so, not its scan's owner; nothing reads null");
-  assert.equal(await page.$eval("#fspop .fsrow[data-ws='/w/sidebar'] .fsgo", b => b.title), "Open sidebar\nOpen MR · on you · octo/greenlight\nSidebar fix\nagent is waiting on your answer: which port?",
+  assert.equal(await page.$eval("#fspop .fsrow[data-ws='/w/sidebar'] .fsgo", b => b.title), "Open sidebar\nOpen PR · on you · octo/greenlight\nSidebar fix\nagent is waiting on your answer: which port?",
     "its tooltip says the whole of it, the line a long repo ellipsizes too");
   const tone = await page.$eval("#sfoot .fst[data-k=needs]", e => [getComputedStyle(e).color, getComputedStyle(e).getPropertyValue("--tn").trim(), getComputedStyle(e.querySelector("svg")).color]);
   assert.ok(tone[1], "the count has its tone"); assert.equal(tone[0], tone[2], `the count's words keep its tone, as its hex: ${tone}`);
@@ -4379,6 +4379,10 @@ test("sidebar states: a skeleton until the workspaces come, then none; no worksp
   await fresh.evaluate(() => term.workspaces({trees: [], scanned: 0}));  // a new install: its first scan is still running
   assert.match(await fresh.textContent("#tree .nows"), /Looking for your workspaces/);
   assert.equal(await fresh.textContent("#tree .nows button"), "New workspace…");
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 100, hostsPending: true}));  // local scan finished, remote host still answering
+  assert.match(await fresh.textContent("#tree .nows"), /Looking for your workspaces/);
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 100, hostsPending: false}));
+  assert.match(await fresh.textContent("#tree .nows"), /No workspaces yet/, "every host has answered");
   await fresh.evaluate(() => term.workspaces({trees: []}));
   await fresh.click("#tree .nows button");
   assert.equal(await fresh.textContent("#dlg button.pri"), "Add repository…");
@@ -4392,6 +4396,50 @@ test("sidebar states: a skeleton until the workspaces come, then none; no worksp
   await fresh.evaluate(t => term.workspaces(t), TREES);
   assert.equal(await fresh.$("#tree .nows"), null, "gone once there are some");
   await fresh.close();
+});
+
+test("palette footer and stuck workspace card follow each workspace's forge even via mr.ref", async page => {
+  // All-GitHub fleet where forge is known only via mr.ref (e.g. older remote host), plus a main worktree with no forge
+  await page.evaluate(() => term.workspaces({trees: [
+    {ade: "orca", project: "octo/greenlight", name: "main", path: "/w/main", branch: "main", main: true},
+    {ade: "orca", project: "octo/greenlight", name: "gh-stuck", path: "/w/gh-stuck", branch: "gh-stuck",
+      state: "needs", step: "mr_open", steps: ["mr_open", "merge"], step_index: 0, owner: "me",
+      attempts: {stuck: true, count: 3, reason: "3 tries"}, mr: {ref: "#51", state: "opened", title: "Fix MR copy"}},
+  ]}));
+  await page.keyboard.press("Meta+j");
+  await page.fill("#pq", "gh");
+  assert.match(await page.textContent("#pft"), /then PR, title/, "all-GitHub palette says PR even when only mr.ref carries forge");
+  await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+  // Stuck card on GitHub workspace at mr_open says "Implement & open PR"
+  await page.click("#tree .ws[data-k='w/w/gh-stuck']", {button: "right"});
+  assert.match(await page.textContent("#card .rv.stuck small"), /Implement & open PR/);
+  await page.keyboard.press("Escape");
+  // Mixed fleet (local GitHub with top-level forge + older remote GitLab with only mr.ref): palette keeps MR
+  await page.evaluate(() => term.workspaces({trees: [
+    {ade: "orca", project: "octo/greenlight", name: "gh-only", path: "/w/gh-only", branch: "gh-only", forge: "github"},
+    {ade: "orca", project: "acme/core", name: "gl-old", path: "/w/gl-old", branch: "gl-old", mr: {ref: "!7", state: "opened"}},
+  ]}));
+  await page.keyboard.press("Meta+j");
+  await page.fill("#pq", "g");
+  assert.match(await page.textContent("#pft"), /then MR, title/, "mixed list with mr.ref-only GitLab row keeps MR");
+  await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+  await page.evaluate(t => term.workspaces(t), TREES);
+});
+
+test("the footer's open list follows a change of forge alone", async page => {
+  const show = forge => page.evaluate(f => term.workspaces({trees: [{ade: "orca", project: "octo/repo", name: "a", path: "/w/a", branch: "a", puck: "a", state: "quiet",
+    step: "mr_open", steps: ["mr_open", "merge"], step_index: 0, owner: "dependency", why: "", agent: "idle", mr: {web_url: "https://forge.example/1"}, ...(f ? {forge: f} : {})}]}), forge);
+  const text = () => page.locator("#fspop .fsrow").innerText();
+  await show(null);
+  await page.evaluate(() => fsToggle("quiet"));
+  assert.match(await text(), /Open MR[\s\S]*on another MR/);
+  await show("github");
+  assert.match(await text(), /Open PR[\s\S]*on another PR/);
+  assert.equal(await page.getAttribute("#fspop .fsurl", "aria-label"), "Open PR");
+  await show("gitlab");
+  assert.match(await text(), /Open MR[\s\S]*on another MR/);
+  await page.evaluate(() => fsClose());
+  await page.evaluate(t => term.workspaces(t), TREES);
 });
 
 test("sidebar states: a failed scan can retry in the empty tree and recovers on the same revision", async page => {

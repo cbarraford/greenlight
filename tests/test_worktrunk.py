@@ -246,3 +246,29 @@ def test_git_fallback_doesnt_track_the_base(tmp_path, monkeypatch):
     monkeypatch.setattr(worktrunk, "_git_wt_dest", lambda _repo, _branch: str(dest))
     assert worktrunk.create(str(repo), "docs", "origin/develop") == str(dest)
     assert subprocess.run(["git", "-C", str(repo), "config", "branch.docs.merge"], capture_output=True, text=True, check=False).stdout == ""
+
+
+def test_git_fallback_starts_from_the_default_branch(tmp_path, monkeypatch):
+    """Without wt and with no base named, the branch the main checkout is on doesn't end up in the new workspace."""
+    def missing(*a, **k):
+        raise worktrunk._WtMissing("wt")
+
+    def git(*a):
+        return subprocess.run(["git", "-C", str(repo), "-c", "user.name=tester", "-c", "user.email=tester", *a],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    git("checkout", "-q", "-b", "other-work")
+    git("commit", "-q", "--allow-empty", "-m", "unrelated")
+    monkeypatch.setattr(worktrunk, "run", missing)
+    monkeypatch.setattr(worktrunk, "_git_wt_dest", lambda _repo, branch: str(tmp_path / branch))
+    worktrunk.create(str(repo), "local-only")
+    assert git("rev-parse", "local-only") == git("rev-parse", "main")
+    git("update-ref", "refs/remotes/origin/trunk", "main")
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+    git("branch", "-f", "main", "other-work")  # unpushed work on the local default branch
+    worktrunk.create(str(repo), "with-remote")
+    assert git("rev-parse", "with-remote") == git("rev-parse", "origin/trunk")

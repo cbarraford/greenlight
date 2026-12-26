@@ -331,10 +331,77 @@ assert precheck("ci")[0] == 1 and not (greenlight.STATE / "scan_error.json").exi
 with _cl.redirect_stdout(_out), _cl.redirect_stderr(_io.StringIO()):
     assert precheck("ci", scan=KeyError("rows"))[0] == 2
 assert _out.getvalue().strip().splitlines()[-1] == "scan failed (crashed): 'rows'"
-_gl_err = RuntimeError("glab api projects/acme%2Fsecret/merge_requests: ERROR: Oauth2: invalid_grant")
-_gl_err._gl_tool, _gl_err._gl_class = "glab", "auth"  # as run() raises it: the argv before ": " stays out of the line
+_gl_err = greenlight._cmd_error(
+    "glab api projects/acme%2Fsecret/merge_requests: ERROR: Oauth2: invalid_grant",
+    tool="glab", msg_class="auth", err="ERROR: Oauth2: invalid_grant",
+)  # as run() raises it: the argv before ": " stays out of the line
 assert greenlight.scan_cause(_gl_err, {"msg": "GitLab sign-in needed"}) == "scan failed (GitLab sign-in needed): ERROR: Oauth2: invalid_grant"
 (greenlight.STATE / "scan_error.json").unlink()
+# precheck_cli formats adopt.plan's real signed-out gh failure in one line without leaking GraphQL query (which has ": ")
+_out, _err = _io.StringIO(), _io.StringIO()
+_pre_row = row("ws-a", "ci") | {"id": "w1", "project": "acme/widgets", "branch": "main"}
+_gh_calls = []
+def _fake_gh_run(cmd, *_a, **_kw):
+    _gh_calls.append(list(cmd))
+    return subprocess.CompletedProcess(cmd, 4, "", "To get started with GitHub CLI, please run:  gh auth login\n")
+with _cl.redirect_stdout(_out), _cl.redirect_stderr(_err), \
+        mock.patch.object(greenlight, "scan", return_value={"rows": [_pre_row], "ts": 1}), \
+        mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "precheck"]), \
+        mock.patch.object(adopt, "repo_map", return_value={"acme/widgets": {"id": "r-gh", "path": "/w/widgets", "forge": "github"}}), \
+        mock.patch.object(greenlight.subprocess, "run", side_effect=_fake_gh_run), \
+        mock.patch.object(cleanup, "scan", return_value=[{"verdict": "keep"}]), \
+        mock.patch("session_reaper.count_if_enabled", return_value=0):
+    try:
+        greenlight.main()
+        raise AssertionError("must exit")
+    except SystemExit as _e:
+        assert _e.code == 1, _e.code
+assert _gh_calls and "graphql" in _gh_calls[0], _gh_calls
+assert _err.getvalue().strip() == (
+    "adopt plan failed (GitHub sign-in needed; run gh auth login, then ↻): "
+    "To get started with GitHub CLI, please run:  gh auth login"
+), _err.getvalue()
+assert "0 actionable workspace(s) or adoption(s)" in _out.getvalue(), _out.getvalue()
+# scan_cause uses _gl_err (not partition(": ")) so real GraphQL queries with ": " never leak on empty stderr or timeout
+_gql_cmd = ["gh", "api", "graphql", "-f", f"query={greenlight.GH_PR_QUERY}"]
+with mock.patch.object(greenlight.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 4, "", "")):
+    try:
+        greenlight.run(_gql_cmd)
+        raise AssertionError("must raise")
+    except RuntimeError as _e:
+        assert greenlight.scan_cause(_e, what="adopt plan failed") == "adopt plan failed (GitHub failed): exit 4"
+with mock.patch.object(greenlight.subprocess, "run", side_effect=subprocess.TimeoutExpired(_gql_cmd, 30)):
+    try:
+        greenlight.run(_gql_cmd)
+        raise AssertionError("must raise")
+    except subprocess.TimeoutExpired as _tmo:
+        assert getattr(_tmo, "_gl_tool", None) == "gh"
+        assert greenlight.scan_cause(_tmo, what="adopt plan failed") == "adopt plan failed (GitHub timed out; try ↻ again): timed out after 30s"
+# SlotBusy, OSError, and orca_cli also populate _gl_err so args with ": " never leak through scan_cause
+with mock.patch.object(greenlight._proc, "forge_slot", side_effect=greenlight._proc.SlotBusy("all slots busy")), \
+        mock.patch.dict(greenlight._proc._slots, {"starved": False}):
+    try:
+        greenlight.run(_gql_cmd)
+        raise AssertionError("must raise")
+    except RuntimeError as _e:
+        assert greenlight.scan_cause(_e, what="adopt plan failed") == (
+            "adopt plan failed (GitHub calls queued too long on this machine; try ↻ again): all slots busy"
+        )
+with mock.patch.object(greenlight.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory")):
+    try:
+        greenlight.run(["/opt/private/bin/gh", "api", "graphql", "-f", f"query={greenlight.GH_PR_QUERY}"])
+        raise AssertionError("must raise")
+    except RuntimeError as _e:
+        assert greenlight.scan_cause(_e, what="adopt plan failed") == (
+            "adopt plan failed (GitHub CLI isn't installed (or not on PATH); "
+            "install it or put it on the scan's PATH, then ↻): gh: No such file or directory"
+        )
+with mock.patch.object(greenlight, "run", return_value=json.dumps({"ok": False, "error": "daemon stopped"})):
+    try:
+        greenlight.orca_cli("worktree", "set", "--comment", "a: b")
+        raise AssertionError("must raise")
+    except RuntimeError as _e:
+        assert greenlight.scan_cause(_e) == "scan failed (Orca failed; check Orca is running, then ↻): daemon stopped"
 # a scan that dies says why in scan_error.json (the dashboard footer shows it): tool, class and fix only, never the argv; a good scan clears it
 def scan_dies(exc):
     with mock.patch.object(greenlight, "scan", side_effect=exc), mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan"]):

@@ -379,6 +379,17 @@ def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
         assert "launch agent loaded" in run_cli("install")
         assert (gl_home / "Library/LaunchAgents/greenlight-auto.plist").is_file()
         assert m_run.call_count == 2
+        tmux_plist = gl_home / "Library/LaunchAgents/dev.greenlight.tmux.plist"
+        tmux_plist.write_text("x")
+        m_run.reset_mock()
+        m_run.return_value = auto.subprocess.CompletedProcess([], 113, "", "")
+        out = run_cli("uninstall")
+        assert "greenlight-auto launch agent removed" in out
+        assert "dev.greenlight.tmux launch agent removed" in out
+        assert not (gl_home / "Library/LaunchAgents/greenlight-auto.plist").exists()
+        assert not tmux_plist.exists()
+        out2 = run_cli("uninstall")
+        assert "greenlight-auto launch agent not installed" in out2 and "dev.greenlight.tmux" not in out2
 
     with (
         mock.patch.object(auto.Path, "home", return_value=gl_home),

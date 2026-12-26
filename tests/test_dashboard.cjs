@@ -1585,6 +1585,287 @@ test("Loft: one MR open in two workspaces is one part, and search works while a 
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Loft: a board that hasn't loaded says so, never that nothing needs you", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const now = Math.floor(Date.now() / 1000), head = () => p.textContent(".lfthead h1");
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: 0, pucks: [], trees: []});
+    assert.equal(await head(), "Looking for your workspaces");
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "devbox couldn’t load its workspaces", why: "Greenlight needs Python 3.12", ts: now}});
+    assert.equal(await head(), "Couldn’t load your workspaces");
+    assert.equal(await p.locator("#lft-first").count(), 0, "error state doesn't prompt New goal inside the failure card");
+    // Python first-scan failure (msg + fix, no `why`): still says couldn't check, never "Nothing needs you"
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: 0, pucks: [], trees: [], scan_error: {msg: "GitLab login expired", fix: "run glab auth login, then ↻", ts: now}});
+    assert.equal(await head(), "Couldn’t check your workspaces");
+    assert.equal(await p.textContent(".lftnone p"), "The last scan failed: GitLab login expired · run glab auth login, then ↻");
+    assert.equal(await p.locator("#lft-first").count(), 0, "failed scan doesn't prompt New goal inside the failure card");
+    // Error with only msg (no `why`, no `fix`) after a prior scan still avoids a false all-clear
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "Host unavailable", ts: now}});
+    assert.equal(await head(), "Couldn’t check your workspaces");
+    assert.equal(await p.textContent(".lftnone p"), "The last scan failed: Host unavailable");
+    // Same error in Center Overview shows Couldn't check rather than No workspaces yet
+    await p.evaluate(() => mc.floor("center"));
+    assert.equal(await p.textContent("#main .empty h2"), "Couldn’t check your workspaces");
+    assert.equal(await p.textContent("#main .empty .ep"), "The last scan failed: Host unavailable");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("a host yet to answer: the Mac's own scanned board never passes for all of them", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const now = Math.floor(Date.now() / 1000), head = () => p.textContent(".lfthead h1");
+    const mac = {host: "local", label: "Mac", ts: now, scanned: now}, box = {host: "devbox", label: "devbox", ts: now, scanned: now};
+    const board = (halves, extra = {}) => ({ts: now, scanned: now, pucks: [], trees: [], halves, ...extra});  // the app's merge: only hosts that sent a board have a half
+    const update = s => p.evaluate(s => mc.update(s), s);
+    await update(board([mac]));
+    assert.equal(await head(), "Looking for your workspaces");
+    assert.equal(await p.textContent(".lftnone p"), "A host has yet to answer.");
+    await p.evaluate(() => mc.floor("center"));
+    assert.equal(await p.textContent("#main .empty h2"), "Looking for your workspaces");
+    assert.equal(await p.textContent("#main .empty .ep"), "A host has yet to answer. Workspaces it finds appear here as hexes.");
+    // the host answers with an empty board too, from a dash.py that sends no rev: only the halves differ
+    await update(board([box, mac]));
+    assert.equal(await p.textContent("#main .empty h2"), "No workspaces yet");
+    await p.evaluate(() => mc.floor("loft"));
+    assert.equal(await head(), "Nothing needs you");
+    // the Mac has a workspace of its own: still not an all-clear for the host's
+    const own = {...puck("own", "Tidy the docs", "idle"), _runHost: "local"};
+    await update(board([mac], {pucks: [own]}));
+    assert.equal(await head(), "Looking for the rest of your workspaces");
+    await update(board([box, mac], {pucks: [own]}));
+    assert.equal(await head(), "Nothing needs you");
+    // it answered, but has never scanned: the Mac's scan time doesn't stand for its own
+    await update(board([{...box, scanned: 0}, mac], {pucks: [own]}));
+    assert.equal(await head(), "Looking for the rest of your workspaces");
+    await update(board([{...box, scanned: 0}, mac]));
+    assert.equal(await head(), "Looking for your workspaces");
+    assert.equal(await p.textContent(".lftnone p"), "The first scan takes about a minute.");
+    await update(board([box, {...mac, scanned: 0}]));  // nor the host's for a new Mac
+    assert.equal(await head(), "Looking for your workspaces");
+    await update({ts: now, scanned: 0, pucks: [own], trees: []});  // one machine: a goal shows before its first scan ends
+    assert.equal(await head(), "Looking for the rest of your workspaces");
+    // the host fails: its reason wins, though the Mac's own rev is the same as before (the app adds the error itself)
+    const down = {scan_error: {msg: "devbox couldn’t load its workspaces", why: "Connection refused", ts: now}}, rev = {...mac, rev: "a:1"};
+    await update(board([rev]));
+    assert.equal(await head(), "Looking for your workspaces");
+    await update(board([rev], down));
+    assert.equal(await head(), "Couldn’t load your workspaces");
+    await update(board([mac], {pucks: [own], ...down}));
+    assert.equal(await head(), "Couldn’t load all your workspaces");
+    // rows but no goal among them, and a note in the queue: neither makes it an all-clear
+    await p.evaluate(ts => mc.decisions({pings: [{id: "note", tier: "info", kind: "info", text: "The nightly run passed", ws: [], ts}]}), now);
+    const review = {...own, name: "rev", goal: "", mr: {iid: 7, ref: "!7", role: "review", state: "opened", title: "Theirs"}};
+    await update(board([mac], {pucks: [review]}));
+    assert.equal(await head(), "Looking for the rest of your workspaces");
+    assert.equal(await p.textContent(".lftnone h2"), "Your goals appear here");
+    assert.equal(await p.textContent(".lftnone p"), "A host has yet to answer.");
+    assert.equal(await p.locator(".lfthead > div:first-child p").count(), 0);
+    await update(board([mac], {pucks: [review], ...down}));
+    assert.equal(await head(), "Couldn’t load all your workspaces");
+    assert.equal(await p.textContent(".lftnone h2"), "No goals to show");
+    assert.equal(await p.textContent(".lftnone p"), "Connection refused");
+    assert.equal(await p.locator("#lft-first").count(), 0);
+    await update(board([box, mac], {pucks: [review]}));
+    assert.equal(await head(), "No goal needs you");  // the note was in the queue
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("full send: what's off and the column heads say the forge's word, also after the forge changes", async page => {
+  const p = await boot(page.context().browser(), {});
+  try {
+    const now = Math.floor(Date.now() / 1000), steps = ["mr_open", "ci_green", "merge"];
+    const activity = [{ts: now - 20000, kind: "stage", step: "mr_open", summary: "(new) → 1.0 mr_open/agent"}];
+    const titles = forge => p.evaluate(([activity, steps, now, forge]) =>
+      fsOff(activity, fsSpans(activity, now), {mr_open: 600}, steps, false, {forge}).map(o => o.title), [activity, steps, now, forge]);
+    assert.match((await titles("github")).join(), /^Open PR taking /);
+    assert.match((await titles("gitlab")).join(), /^Open MR taking /);
+    const slow = forge => ({...puck("slow", "Ship it", "working"), path: "/w/slow", state: "working", step: "mr_open", steps, step_index: 0, forge,
+      owner: "agent", full_send: true, full_send_since: now - 20000, activity});
+    // five finished rows give the step its usual time
+    const done = [1, 2, 3, 4, 5].map(i => ({...puck("d" + i, "Done " + i, "idle"), path: "/w/d" + i, state: "working", step: "ci_green", steps, step_index: 1, forge: "github", owner: "agent", full_send: true, full_send_since: now - 9000,
+      activity: [{ts: now - 9000, kind: "stage", step: "mr_open", summary: "(new) → 1.0 mr_open/agent"}, {ts: now - 8400, kind: "stage", step: "ci_green", summary: "1.0 mr_open/agent → 2.0 ci_green/agent"}]}));
+    await p.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, {ts: now, scanned: now, pucks: [slow("github"), ...done]});
+    const main = () => p.textContent("#main");
+    assert.match(await main(), /Open PR taking /);
+    assert.doesNotMatch(await main(), /Open MR taking /);
+    // the same stage, steps and counts on another forge: its column heads follow
+    const heads = () => p.locator(".fssec:has([id='fs-d1']) .fscols").textContent();
+    const github = await heads();
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [slow("github"), ...done.map(d => ({...d, forge: "gitlab"}))]});
+    assert.match(github, /PR/);
+    assert.doesNotMatch(github, /MR/);
+    assert.equal(await heads(), github.replace(/PR/g, "MR"));
+    // the fleet log and the group's name follow a change of forge alone
+    const forge = f => p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [slow(f), ...done]});
+    const group = () => p.locator(".fssec:has([id='fs-slow'])").getAttribute("aria-label");
+    await forge("gitlab");
+    assert.match(await main(), /Open MR taking /);
+    assert.equal(await group(), "Open MR");
+    await forge("github");
+    assert.equal(await group(), "Open PR");
+    // its own log names it too, and follows a change of forge without waiting for the next minute
+    await p.click(".fsfl[data-fs='slow'] .fsfn");
+    assert.match(await p.textContent(".fsoffs"), /Open PR taking /);
+    await forge("gitlab");
+    assert.match(await p.textContent(".fsoffs"), /Open MR taking /);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, and a title is never rewritten", async page => {
+  const p = await boot(page.context().browser(), {});
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const mk = (name, goal, extra) => ({...puck(name, goal, "idle"), state: "queued", step: "mr_open",
+      steps: ["mr_open", "ci_green", "merge"], owner: "agent", ...extra});
+    const ghPre = mk("gh-pre", "Open MR for billing", {forge: "github", project: "octo/repo"});
+    const ghOpen = mk("gh-open", "Ship billing", {forge: "github", project: "octo/repo",
+      steps: ["mr_open", "ci_green", "ready", "merge"], owner: "dependency",
+      mr: {iid: 42, ref: "#42", forge: "github", state: "opened", title: "Fix MR link in footer", web_url: "https://github.com/octo/repo/pull/42", sha: "abc1234", target_branch: "main"},
+      activity: [{ts: now - 30, kind: "stage", step: "mr_open", summary: "Opened PR"}]});
+    const fsActs = [
+      {ts: now - 1000, kind: "stage", step: "mr_open", summary: "(new) → 1.0 mr_open/agent"},
+      {ts: now - 900, kind: "dispatch", agent: "claude", step: "mr_open", summary: "Dispatched claude (claude via autorun)"},
+      {ts: now - 60, kind: "stage", step: "ready", summary: "1.0 mr_open/agent → 2.0 ready/dependency"},
+    ];
+    const ghFs = {...ghOpen, name: "gh-fs", path: "/w/gh-fs", full_send: true, full_send_since: now - 300, activity: fsActs};
+    const glPre = mk("gl-pre", "Open MR for gitlab", {forge: "gitlab", project: "acme/core"});
+    const glFs = {...glPre, name: "gl-fs", path: "/w/gl-fs", full_send: true, full_send_since: now - 300, activity: fsActs};
+
+    // All-GitHub board: pre-PR hex says "No PR", hover card says "Implement & open PR", "on another PR", and its log is an "Activity log" on either forge
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [ghPre, ghOpen, ghFs]});
+    assert.equal(await p.textContent(".cell[data-name='gh-pre'] .hin span"), "No PR");
+    await p.hover(".cell[data-name='gh-open']");
+    await p.waitForSelector("#hcard");
+    await p.click("#hcard .sbar");
+    const cardText = await p.textContent("#hcard");
+    assert.match(cardText, /Fix MR link in footer/, "hover card keeps PR title verbatim");
+    assert.match(cardText, /Implement & open PR/);
+    assert.match(cardText, /on another PR/);
+    assert.doesNotMatch(cardText, /Implement & open MR|on another MR/);
+    await p.click("#hcard [role=tab]:has-text('Log')");
+    assert.equal(await p.getAttribute("#hcard .hclog", "aria-label"), "Activity log");
+
+    // Switch to List via real click: all-GitHub column says "Pull request", pre-PR row says "No PR yet" & "Open PR", goal & PR title keep "MR"
+    await p.click("#bar .seg button[data-view=list]");
+    assert.match(await p.textContent(".lrow.lhead"), /Pull request/);
+    assert.match(await p.textContent("article.lrow[data-name='gh-pre']"), /Open MR for billing/, "goal containing MR is never rewritten");
+    assert.match(await p.textContent("article.lrow[data-name='gh-pre']"), /No PR yet/);
+    assert.match(await p.textContent("article.lrow[data-name='gh-pre']"), /Open PR/);
+    assert.match(await p.textContent("article.lrow[data-name='gh-open']"), /Fix MR link in footer/, "PR title containing MR is never rewritten");
+
+    // Open gh-open's workspace page via real click: says "PR open" and "Pull request", title stays "Fix MR link in footer"
+    await p.click("article.lrow[data-name='gh-open']");
+    const pageText = await p.textContent("#main .wp");
+    assert.match(pageText, /Fix MR link in footer/, "workspace page keeps PR title verbatim");
+    assert.match(pageText, /PR open/);
+    assert.match(pageText, /Pull request/);
+    assert.doesNotMatch(pageText, /MR open|Merge request/);
+    await p.click("#bar .back");
+
+    // Full send view via real click: fleet bar, stage bar, agent run tooltip, stage tooltip, and activity log step metadata say PR on GitHub
+    await p.click("#fsbox");
+    assert.match(await p.locator(".fsfl[data-fs='gh-fs'] .fsbar").first().textContent(), /Open PR/);
+    await p.click(".fsfl[data-fs='gh-fs'] .fsfn");
+    const stageBar = p.locator(".fsl[data-lane='stage'] .fsbar").first();
+    assert.match(await stageBar.textContent(), /Open PR/);
+    await stageBar.hover();
+    const tipText = await p.textContent("#fstip");
+    assert.match(tipText, /with another PR/, `expected dependency owner in tooltip to say PR, got: ${tipText}`);
+    assert.doesNotMatch(tipText, /another MR/);
+    await p.keyboard.press("Escape");
+    await p.locator(".fsl[data-lane='agents'] .fsbar").first().hover();
+    assert.match(await p.textContent("#fstip"), /Claude Code on Open PR/);
+    assert.match(await p.textContent("#fs-actlog"), /Open PR/);
+    assert.doesNotMatch(await p.textContent("#fs-actlog"), /Open MR/);
+
+    // Mixed board (GitHub + GitLab): GitLab keeps "No MR" & Full send log keeps "Open MR", GitHub keeps "No PR", mixed List header reverts to "Merge request"
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [ghPre, ghOpen, glPre, glFs]});
+    await p.click(".fsfl[data-fs='gl-fs'] .fsfn");
+    assert.match(await p.textContent("#fs-actlog"), /Open MR/);
+    await p.click("#bar .seg button[data-view=overview]");
+    assert.equal(await p.textContent(".cell[data-name='gh-pre'] .hin span"), "No PR");
+    assert.equal(await p.textContent(".cell[data-name='gl-pre'] .hin span"), "No MR");
+    await p.click("#bar .seg button[data-view=list]");
+    assert.match(await p.textContent(".lrow.lhead"), /Merge request/);
+    assert.match(await p.textContent("article.lrow[data-name='gl-pre']"), /No MR yet/);
+    assert.match(await p.textContent("article.lrow[data-name='gh-pre']"), /No PR yet/);
+
+    // Helper edge cases including plural MRs
+    const say = (a, b) => p.evaluate(([a, b]) => forgeSay(a, b), [a, b]);
+    assert.equal(await say({forge: "github"}, "2 MRs · MR"), "2 PRs · PR");
+    assert.equal(await say([{forge: "github"}, {forge: "gitlab"}], "2 MRs · MR"), "2 MRs · MR", "a mixed list keeps MR");
+    assert.equal(await say(null, "MR"), "MR");
+    assert.equal(await say({forge: "github"}, undefined), undefined);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("a change of forge alone redraws the hex, the list row, the agent card and the output strip", async page => {
+  const p = await boot(page.context().browser(), {});
+  try {
+    const now = Math.floor(Date.now() / 1000), since = Date.now() - 600000;
+    const row = (name, state, agent, forge, extra = {}) => ({...puck(name, "Goal " + name, agent), state, project: "octo/repo", step: "mr_open",
+      steps: ["mr_open", "ci_green", "merge"], owner: "agent", agent: {...puck(name, "", agent).agent, since}, ...(forge ? {forge} : {}), ...extra});
+    const board = forge => p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [row("pre-q", "queued", "idle", forge), row("pre-w", "working", "working", forge),
+      row("pre-g", "queued", "idle", forge, {step: "freeform", steps: ["freeform"]})]});
+    const says = async (sel, was, then) => {
+      for (const from of [null, "gitlab"]) {  // an older host's row without one, and a repo that moved
+        await board(from);
+        assert.match(await p.locator(sel).innerText(), was);
+        await board("github");
+        assert.match(await p.locator(sel).innerText(), then);
+        assert.doesNotMatch(await p.locator(sel).innerText(), /\bMR\b/);
+      }
+    };
+    await says(".cell[data-name='pre-q']", /No MR/, /No PR/);
+    await says("article.acard[data-name='pre-w']", /MR/, /PR/);
+    await board("gitlab");
+    await p.hover(".cell[data-name='pre-q']");
+    await p.waitForSelector("#hcard");
+    await p.click("#hcard .sbar");
+    await says("#hcard", /MR/, /PR/);
+    await p.keyboard.press("Escape");
+    await p.click("#bar .seg button[data-view=list]");
+    await says("article.lrow[data-name='pre-q']", /No MR yet/, /No PR yet/);
+    await p.evaluate(() => openOut("pre-g"));
+    await says("#aout-strip", /No MR/, /No PR/);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("a stack's name and a step group's heading say PR only when every workspace in them is on GitHub", async page => {
+  const p = await boot(page.context().browser(), {listBy: "step"});
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const board = last => p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: ["github", "github", last].map((forge, i) => ({...puck("s" + i, "Goal " + i, "idle"),
+      state: "queued", step: "mr_open", steps: ["mr_open", "merge"], owner: "agent", project: "octo/repo", forge}))});
+    const stack = () => p.locator(".fan [aria-label*='3 workspaces']").first().getAttribute("aria-label");
+    const group = () => p.locator("h2.lsec").innerText();
+    await board("github");
+    assert.match(await stack(), /Open PR/);
+    await p.click("#bar .seg button[data-view=list]");
+    assert.match(await group(), /Open PR/i);
+    await board("gitlab");
+    assert.match(await group(), /Open MR/i);
+    await p.click("#bar .seg button[data-view=overview]");
+    assert.match(await stack(), /Open MR/);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("a question that waits is the Loft's heading even before the board has loaded, or when it couldn't", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const now = Math.floor(Date.now() / 1000), head = () => p.textContent(".lfthead h1");
+    const boards = [[{scanned: 0}, "Looking for your workspaces"], [{scanned: 0, scan_error: {msg: "GitLab login expired", ts: now}}, "Couldn’t check your workspaces"],
+      [{scanned: now, scan_error: {msg: "devbox is down", why: "Connection refused", ts: now}}, "Couldn’t load your workspaces"]];
+    for (const [extra, gap] of boards) {
+      await p.evaluate(s => { mc.decisions({pings: []}); mc.update(s) }, {ts: now, pucks: [], trees: [], ...extra});
+      assert.equal(await head(), gap);
+      await p.evaluate(() => mc.decisions({pings: [{id: "q1", text: "Deploy now?", options: ["Yes", "No"], ws: [], ts: 1}]}));
+      assert.equal(await head(), "One answer needed", gap);
+      assert.equal(await p.locator(".lftcards > *").count(), 1);
+    }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Loft: the keys stay in the page when their control goes, and a goal's list comes back where it was", async page => {
   const p = await boot(page.context().browser(), {view: "loft"});
   try {

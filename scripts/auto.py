@@ -935,6 +935,9 @@ def main():
             print(f"greenlight-auto launch agent removed ({f})")
         else:
             print("greenlight-auto launch agent not installed")
+        import tmux_server
+        if said := tmux_server.uninstall(f.parent):
+            print(said)
     elif cmd == "uninstall":
         d = Path.home() / ".config/systemd/user"
         svc = d / "greenlight-auto.service"

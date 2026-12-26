@@ -568,6 +568,11 @@ def test_checks_use_canonical_path_and_then_name_without_leaking_self_test(gl_ho
     assert lifestage.checks({**row, "goal": "different"})["done_condition"] is None
 
 
+def test_an_approved_merge_that_asks_first_says_so():
+    spot = lifestage._place_merge({"ref": "#70", "target_branch": "main"}, "me", "approved and mergeable: merge it?")
+    assert (spot["by"], spot["suggestion"]["label"]) == ("you", "Merge #70?") and "is approved and ready to merge" in spot["do"]
+
+
 def test_a_pr_in_the_merge_queue_waits_on_github():
     """It has been sent to merge already: the scan must not offer or run the merge again."""
     owner, why, cmd = greenlight._evaluator.blocked_merge({"detailed_merge_status": "in_merge_queue"}, {})

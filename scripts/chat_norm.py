@@ -13,6 +13,8 @@ import sys
 import time
 from typing import Any
 
+from chat_core.runner import said_text
+
 CODEX_SESSIONS = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")
 
 THINKING = (
@@ -231,7 +233,10 @@ class Norm:
         self.images: list[str] = []
         self.stored: list[dict[str, Any]] = []  # the files this message attached, its images among them
         self.unfinished = False  # an image turn's CLI exited cleanly with no final event
+        self.plain_exit = False  # ended with no result, in a way that is no lost session unless the CLI's words say so
+        self.acted = False  # emitted assistant text, tool steps, plan, or background shells
         self.pending_done: dict[str, Any] | None = None
+        self.last_failure = ""  # its last failed event's words: Codex can send two, and `pending_done` keeps the first
         self.image_marker = ""
         self.image_refused = False  # the reply held the marker, in any of its messages
         self.image_partial = ""
@@ -262,6 +267,8 @@ class Norm:
         self.agy_finished: set[int] = set()
         self.agy_ambiguous = False
         self.error: Any = None
+        self.resumed = ""  # the session this run was asked to resume
+        self.notice = ""  # agy's last error event: it may go on after one, so only a run that ends with no reply and no work done failed by it
 
     def more(self, e, **kw):
         if self.verbose:
@@ -304,6 +311,8 @@ class Norm:
         out = []
         for e in evs:
             out.append(e)
+            if e["e"] in ("step", "step_done", "text", "bg", "plan"):
+                self.acted = True
             if e["e"] == "step":
                 self.running.append((e["id"], e["title"]))
             elif e["e"] == "step_done":
@@ -400,7 +409,9 @@ class Norm:
             self.cost = (self.cost or 0) + d["total_cost_usd"]
         raw_denials = d.get("permission_denials")
         self.denials = raw_denials if isinstance(raw_denials, list) else []
-        return [{"e": "done", "ok": not d.get("is_error"), "text": d.get("result") or self.text,
+        errors = d.get("errors") if d.get("is_error") else None  # one that never started has no result, only these
+        said = "\n".join(x for x in errors if isinstance(x, str) and x.strip()) if isinstance(errors, list) else ""
+        return [{"e": "done", "ok": not d.get("is_error"), "text": d.get("result") or said or self.text,
                  "context": self.context, "window": self.window, "ms": d.get("duration_ms")}]
 
     def claude(self, d):
@@ -695,7 +706,9 @@ class Norm:
             out.append({"e": "done", "ok": ok, "text": reply if ok else reason or reply or "agy failed",
                         "context": self.context, "window": None, "ms": round(duration * 1000) if isinstance(duration, int | float) else None})
         elif event == "error":
-            out.append({"e": "status", "text": short(str(d.get("message") or d.get("error") or "agy error"), 80)})
+            said = next(filter(None, (said_text(d.get(k)).strip() for k in ("message", "error"))), "")
+            self.notice = said or self.notice
+            out.append({"e": "status", "text": short(said or "agy error", 80)})
         return out
 
     def pi(self, d):

@@ -1191,3 +1191,12 @@ def test_removing_a_deleted_checkout_spares_a_hook_it_cant_tell_whose_it_is(gl_h
     assert first.exists() and second.exists()
     second.unlink()
     assert dash_admin._purge_repo_overrides("demo", {"demo", "team__demo"}, "team/demo", None) == ["config"] and not first.exists()
+
+
+def test_a_playbook_flag_written_as_off_shows_as_off():
+    value = repo_config._playbook_value
+    for off in ("false", "no", "off", "0"):
+        opts = {"automerge": off, "no_human_approval": off}
+        assert value("auto_merge", opts) == value("auto_ready", opts) == (True, False)
+        assert value("human_approval", opts)[0] is False  # not set here: the next source decides
+    assert value("auto_merge", {"automerge": ""}) == (True, True) and value("human_approval", {"no_human_approval": ""}) == (True, False)

@@ -954,6 +954,7 @@ def test_every_ssh_launch_takes_ssh_bin():
 FAKE_APP = r'''
 import json, os, signal, socket, subprocess, sys
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.alarm(300)  # a test run killed outright can't stop it: end by itself, not days later
 sock = sys.argv[sys.argv.index("--uitest-socket") + 1]
 writer = "import os, time\nfor _ in range(1200):\n    os.makedirs(os.environ['GREENLIGHT_HOME'], exist_ok=True)\n    time.sleep(0.05)"
 kid = subprocess.Popen([sys.executable, "-c", writer], start_new_session=True)
