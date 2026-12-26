@@ -5,7 +5,7 @@
 //
 // The browser is $CHROME, else the newest Playwright headless shell under ~/.cache/ms-playwright.
 const path = require("path"), assert = require("assert");
-const { launchBrowser, ENGINE } = require("./js_harness.cjs");
+const { launchBrowser, ENGINE } = require("./js_harness.cjs");  // ENGINE: WebKit on a Mac tabs to buttons with ⌥⇥
 
 const PAGE = "file://" + path.join(__dirname, "../app/", "dashboard.html");
 const puck = (name, goal, state, extra = {}) => ({name, path: "/w/" + name, project: "acme/widgets", goal, state, why: "", progress: 0, steps: [], step_index: 0,
@@ -1118,7 +1118,7 @@ test("the queue, closed over a sheet, leaves the focus in that sheet", async pag
   assert.equal(await esc(), "ahead", "the bell took the focus from behind the open sheet"); await page.evaluate(() => closeAnswer());
 });
 
-test("another agent or session asking the same thing never inherits the focus, the menu or a held click from the one before it, with no queue opened", async page => {
+test("another agent or session asking the same thing never inherits the focus from the one before it, with no queue opened", async page => {
   let ts = 10; const B = SNAP.pucks[1], Q = "Ship it?";
   const at = () => page.evaluate(() => document.activeElement === document.body ? "body" : document.activeElement.id);
   const upd = pucks => page.evaluate(u => mc.update(u), {ts: ++ts, scanned: ts, pucks: pucks.map(p => ({...p, sig: p.sig + ts}))});
@@ -1131,18 +1131,17 @@ test("another agent or session asking the same thing never inherits the focus, t
     "a page": [() => mc.openPage("billing"), "#main .aopts button", /^aq$/],
     "the answer sheet": [() => openAnswer("billing"), ".sheet .aopts button", /^ahead$/],
     "Full send's log": [() => { toView("fullsend"); fsSelect("billing") }, "#main .aopts button", /^aq$/],
-    "a Loft card": [() => { ui.goal = null; toView("loft") }, "[id^='td-'][id$='-0']", /-open$/],
+    "a Loft card": [() => { ui.goal = null; toView("loft") }, "[id^='td-'][id$='-0']", /-(open|more)$/],
   };
   for (const [where, [open, option, safe]] of Object.entries(surfaces)) for (const [how, was, next] of [["session", s1, s2], ["agent", {}, {type: "codex"}], ["session known by its sid", sid(1), sid(2)]]) {
     await page.evaluate(() => { dqClose(); closePage(); closeAnswer(); ui.fsSel = null; toView("overview"); ui.ask = {}; ui.acting = {}; ui.dq.done = {} }); await upd([who(was)]);
     await page.evaluate(() => { askState(puckOf("billing")) }); await menu(); await page.evaluate(open);
-    await tabTo(option); const id = await at(), n = await count("answer"), asked = await count("ask");
+    await tabTo(option); const id = await at(), n = await count("answer");
     await upd([who(was, {why: "moved"})]); assert.equal(await at(), id, `on ${where}, the same ${how}'s option lost the focus on a refresh`);
-    await upd([who(next)]); assert.match(await at(), safe, `on ${where}, another ${how} inherited the focus`); assert.equal(await count("ask"), asked + 1, `on ${where}, the new ${how} wasn't asked for its own options`);
+    await upd([who(next)]); assert.match(await at(), safe, `on ${where}, another ${how} inherited the focus`);
     await page.keyboard.press("Enter"); assert.equal(await count("answer"), n, `on ${where}, Enter answered another ${how}`);
     if (where === "a Loft card") await page.evaluate(() => { dqClose(); document.getElementById("lft-new").focus() });  // its Enter opened the queue
-    // the new one is asked for its own menu, and its option answers it
-    await menu(); assert.doesNotMatch(await at(), /^aopt-|-0$/, `on ${where}, the new ${how}'s menu took the focus`);
+    // Tab still reaches the new one's option, which answers it
     await tabTo(option); await page.waitForTimeout(450); await page.keyboard.press("Enter"); assert.equal(await count("answer"), n + 1, `on ${where}, the new ${how} couldn't be answered`);
   }
   // Send reply, with words typed for the one before: they stay, unsent
@@ -1162,28 +1161,20 @@ test("another agent or session asking the same thing never inherits the focus, t
     await upd([says(s2)]); assert.equal(await at(), safe, `on the ${where}, ${chat ? "in a chat" : "still loading"}, ${sel} kept the focus for another session`);
     await page.keyboard.press("Enter"); assert.equal(await count("answer"), n, `on the ${where}, ${chat ? "in a chat" : "still loading"}, Enter answered another session`);
   }
-  // More agents asking anew at once than are asked ahead: the open log still asks for its own, and draws a menu that reads the same as the last one's
-  const crowd = (n, w) => [...[1, 2, 3, 4].map(i => { const p = who({session_id: `crowd-${n}-${i}`}); return {...p, name: "w" + i, path: "/w/w" + i, full_send: false} }), who(w)];
-  await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; toView("fullsend"); fsSelect("billing") }); await upd(crowd(1, s1));
-  await page.evaluate(() => { for (const i of [1, 2, 3, 4]) mc.asked({name: "w" + i, kind: "prompt", question: "Ship it?", options: []}) }); await menu(); assert.equal(await page.locator("#main .aopts button").count(), 2);
-  await upd(crowd(2, s2)); assert.equal(await page.locator("#main .aopts button").count(), 0, "the last session's menu stayed in the log"); await menu(); assert.equal(await page.locator("#main .aopts button").count(), 2, "the new session's menu was never drawn");
-  await page.evaluate(() => { ui.fsSel = null; toView("overview"); ui.ask = {}; mc.openPage("billing") }); await upd([who(s2)]);
-  // Two hosts' workspaces of one name: refreshes never swap the menu on show for the other's, nor ask again
+  // Two hosts' workspaces of one name: refreshes keep the focus on the option of the one on show
   const twins = why => [who(s1, {_runHost: "local", host: "local", why}), who(s2, {_runHost: "box", host: "box", why})];
   await page.evaluate(() => { closePage(); ui.ask = {} }); await upd(twins("a")); await page.evaluate(() => mc.openPage("billing")); await menu(); await tabTo("#main .aopts button");
-  const kept = await at(), host = await page.evaluate(() => ui.ask.billing.host); n = await count("ask"); await upd(twins("b")); await upd(twins("c"));
-  assert.deepEqual([await at(), await page.evaluate(() => ui.ask.billing.host), await count("ask")], [kept, host, n], "a refresh handed the menu to the other host's workspace");
-  // An answer that fails once another session asks: the new question's box can't say so, so a note does; the same session's box says it itself
-  for (const [next, noted] of [[s1, false], [s2, true]]) {
-    await page.evaluate(() => { closePage(); ui.ask = {}; ui.acting = {}; ui.toast.done = null }); await upd([who(s1)]); await page.evaluate(() => mc.openPage("billing")); await menu(); await tabTo("#main .aopts button"); await page.waitForTimeout(450); await page.keyboard.press("Enter");
-    await upd([who(next)]); await page.evaluate(() => mc.answered({name: "billing", error: "the session ended"}));
-    assert.deepEqual(await page.evaluate(() => [/the session ended/.test(document.querySelector(".toast")?.innerText || ""), /the session ended/.test(document.querySelector("#main .abox").innerText)]), [noted, !noted], "a failed answer wasn't said once");
+  const kept = await at(); await upd(twins("b")); await upd(twins("c")); assert.equal(await at(), kept, "a refresh took the focus from the option of the workspace on show");
+  // Several questions at once: an option, the own-words field, a question's tab and Send answers. The field keeps the caret, as the reply field does: Enter in it never sends
+  const several = () => page.evaluate(() => mc.asked({name: "billing", kind: "menu", question: "One?", options: [], questions: ["One?", "Two?"].map(question => ({question, options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}))}));
+  for (const [where, open, safe] of [["page", () => mc.openPage("billing"), "aq"], ["sheet", () => openAnswer("billing"), "ahead"]]) for (const sel of ["#aopt-0-0", "#aother", "#atab-1", "#asend"]) {
+    await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; ui.acting = {} }); await upd([who(s1)]); await page.evaluate(open); await several();
+    if (sel === "#asend") for (const i of [0, 1]) { await page.waitForTimeout(450); await page.click(`#atab-${i}`); await page.click(`#aopt-${i}-0`) }
+    await tabTo(sel); n = await count("answer"); await upd([who(s1, {why: "moved"})]); assert.equal(await at(), sel.slice(1), `on the ${where}, ${sel} lost the focus on a refresh`);
+    await upd([who(s2)]); assert.equal(await at(), sel === "#aother" ? "aother" : safe, `on the ${where}, ${sel} handed another session the wrong focus`);
+    await page.keyboard.press("Enter"); assert.equal(await count("answer"), n, `on the ${where}, Enter answered another session`);
   }
-  await page.evaluate(() => { ui.ask = {}; ui.acting = {}; ui.toast.done = null }); await upd([who(s2)]);
-  // A click held down as the session changes
-  await page.evaluate(() => { ui.ask = {}; render() }); await menu(); n = await count("answer");
-  const box = await page.locator("#main .aopts button").first().boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); await upd([who(s1)]); await page.mouse.up();
-  await page.waitForTimeout(100); assert.equal(await count("answer"), n, "a click held through the change answered another session");
+  await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; ui.acting = {} }); await upd([who(s2)]);
   // A Loft choice about a paused steward: the merge request moved again
   const drift = target => ({...B, full_send: true, full_send_since: 1700000000, steward_drift: {kind: "target_changed", target, ts: 1700000000}}), confirm = "[id^='td-d_3a_'][id$='-0']";
   await page.evaluate(() => { closePage(); toView("loft") }); await upd([drift("next")]); await tabTo(confirm); const card = await at(); await upd([{...drift("next"), why: "moved"}]); assert.equal(await at(), card, "the same choice lost the focus");

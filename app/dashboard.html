@@ -5559,11 +5559,10 @@ function fsPanelSig(all){
         x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "", onGithub(x),
         arr(x.steps), arr(x.activity)])]);
   }
-  // the box's own state, asked for before this is signed: built after, a new wait's menu that reads as the last one's would never be drawn
-  const askSt = asking(p) && !pingAsks(p) && !ui.answering && fsByName(p) ? askState(p) : ui.ask[p.name], pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
+  const askSt = ui.ask[p.name], pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
   const wpCopied = ui.copiedSid && ui.copiedSid.key === `wp:${p.name}` ? [ui.copiedSid.text, ui.copiedSid.kind] : null;
   return JSON.stringify(["ws", min, !!ui.fsLogOpen, fsId(p), p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
-    fsWhere(p), onGithub(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? askKey(p) : "",
+    fsWhere(p), onGithub(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? [agentAsk(p), askerOf(p)] : "",
     !!ui.answering, !!ui.afull, ui.fsFilter, ui.fsWin || "", ui.fsRanges[fsId(p)] || null, ui.fsCardWin || null, wpCopied,
     askSt ? [!!askSt.loading, !!askSt.suggesting, !!askSt.sending, !!askSt.sent, !!askSt.failed, askSt.err || "", askSt.draft || "", askSt.resp || null, askSt.chat || null, askSt.b || null] : null,
     pa ? [!!pa.sending, pa.draft || ""] : null,
@@ -6384,8 +6383,7 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
-// Which wait this is. Who asks counts too: a new session can ask the same words at the same time, and its menu, its options' focus and a held click are never the last one's
-const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost, a.type, a.session_id || a.sid]);
+const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
 const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
@@ -6490,7 +6488,7 @@ function batchBox(p, st, qs, onPage){
   const done = qs.filter((q, i) => bDone(b, i)).length, mins = a.since ? Math.round((Date.now() - since(a.since)) / 60000) : null;
   const tab = (label, i, lead) => h("button", {type: "button", role: "tab", id: `atab-${i}`, class: "atab" + (i === step ? " on" : "") + (i < n && bDone(b, i) ? " done" : ""), "aria-selected": String(i === step),
     onclick: () => { b.step = i; bNext() }}, lead, label);
-  return h("div", {class: "abox batch"},
+  return Object.assign(h("div", {class: "abox batch"},
     h("div", {class: "shd"}, onPage ? null : statusPill("wait", "Needs you"), agentAv(a.type, 12, "av sm"),
       h("small", {style: "flex-grow:1"}, `${agentMeta(a.type).name} asked ${n === 1 ? "a question" : n + " questions"}`, mins != null ? h("span", {class: "el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
     h("div", {class: "atabs", role: "tablist", "aria-label": "Questions"},
@@ -6503,7 +6501,7 @@ function batchBox(p, st, qs, onPage){
       h("span", {class: "acount"}, `${done} of ${n} answered`),
       h("button", {type: "button", class: "btn primary", id: "asend", disabled: busy || done < n, onclick: () => bSend(p, st, qs)},
         st.sending ? "Sending…" : "Send answers", onPage ? null : h("kbd", {}, "⌘↵"))),
-    st.err ? h("div", {class: "ast err"}, st.err) : st.sent && asking(p) ? h("div", {class: "ast"}, `Sent ${nAns(n)}. Waiting for the agent to pick ${n === 1 ? "it" : "them"} up…`) : null);
+    st.err ? h("div", {class: "ast err"}, st.err) : st.sent && asking(p) ? h("div", {class: "ast"}, `Sent ${nAns(n)}. Waiting for the agent to pick ${n === 1 ? "it" : "them"} up…`) : null), {_asker: JSON.stringify(askerOf(p))});
 }
 function batchQuestion(st, qs, i, busy){
   const b = bState(st), q = qs[i], os = qOpts(q), mine = arr(b.picks[i]), multi = !!q.multiSelect;
@@ -6594,8 +6592,8 @@ function answerBox(p, onPage){
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
   const folds = lean && (lean !== full || full !== whole), val = o => menu ? o.key : o.label;
   const reply = () => sendAnswer(p.name, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
-  const askSig = `${askKey(p)}\0${q}`, ak = h32(askSig), seenOpt = new Set();
-  return h("div", {class:"abox"},
+  const askSig = `${st.key || askKey(p)}\0${q}`, ak = h32(askSig), seenOpt = new Set();
+  return Object.assign(h("div", {class:"abox"},
     h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),  // the page title already carries the pill
       agentAv(a.type, 12, "av sm"),
       h("small", {style:"flex-grow:1"}, `${ag.name} ${a.state === "done" ? "replied" : "is waiting"}`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null),
@@ -6624,7 +6622,7 @@ function answerBox(p, onPage){
         }}, st.draft || ""),
       h("div", {class:"srow"}, Object.assign(h("button", {type:"submit", class:"btn primary", id:"asend", title:"Enter sends · Shift+Enter for a new line", disabled: locked || !String(st.draft || "").trim()}, talking ? "Send" : "Send reply"), {_focusKey: askKey(p)}))),
     st.err ? h("div", {class:"ast err"}, st.err) : st.sending ? h("div", {class:"ast"}, "Sending…") : sent ? h("div", {class:"ast"}, `Sent “${short(st.sentText, 60)}”. Waiting for the agent to pick it up…`) : null,
-    onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
+    onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null), {_asker: JSON.stringify(askerOf(p))});
 }
 /* greenlight's question about a workspace (a bell ping that names it): the question, what led to it, its answers with what each does
    (asks.py's "If you pick:" section), and a reply field; answering = answering in the bell. On its page and in the answer sheet */
@@ -7810,6 +7808,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
 // A dialog's refresh (the Decision Queue, an answer sheet) waits the same way: keysHere(f) runs its refocus f now, or once they're back.
 let keysAway = false, ringLater = "", ringKeyLater = null, focusLater = null, lastRinged = "";
 const keysHere = f => { if (keysAway) focusLater = f; else f() };
+const askerAt = e => ["areply", "preply", "aother"].includes(e.id) ? null : e.closest(".abox")?._asker;  // who asks in the box this control is in: another session's box, asking the same, never gets its focus. A text field keeps it, with your words, as render() does
 function refocusIn(box, id, ok, fallback){
   if (!id) return;
   keysHere(() => {
@@ -7848,7 +7847,7 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
   if (ui.view !== "loft" && ui.goalAway) ui.goal = ui.goalAway = null;
   const {same: sameScreen, screen, wasPage, curPage} = sc;
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
-  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = sameScreen && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fsel = fid && [fe.selectionStart, fe.selectionEnd];
+  const wasLoft = main.classList.contains("lftmode"), fe = document.activeElement, fid = sameScreen && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const drillAct = ui._drillAct || null;
   const fsName = fid && fe.closest(".fsrow")?._fsKey;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const rowKey = fid && fe.closest("article.lrow")?._key, cardKey = fid && fe.closest("article.acard")?._cardKey;
@@ -7928,7 +7927,8 @@ function renderMain(hasFullSend = fsPucks().length > 0, sc = syncScreen()){
   if (fid) keysHere(() => {
     if (main._screen !== screen || focusBlocked()) return;
     let fi = document.getElementById(fid);
-    if (fi && fi._focusKey !== fFocusKey) fi = null;
+    if (fi && (fi._focusKey !== fFocusKey || askerAt(fi) !== fAsker)) fi = null;
+    if (!fi && fAsker) fi = document.getElementById("aq");
     const back = {"wp-mergeno": "wp-merge", "wp-goalno": "wp-goal", "wp-delno": "wp-del"}[fid];
     if (!fi && back) fi = document.getElementById(back);
     if (!fi && fid === "wp-next") fi = document.getElementById("ci-link");
@@ -8126,7 +8126,7 @@ function sheetSpec(){
       const st = askState(p), a = p.agent, mins = waitMins(p);
       const chat = st.chat ? [st.chat.thread.length, !!st.chat.tried, st.chat.thread[st.chat.thread.length - 1]?.text || ""] : null;
       return {key: "ans:" + p.name, sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
-        askKey(p), a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
+        askerOf(p), a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
         st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull, st.b || null, !!st.suggesting,
         ui.answerNote ? [ui.answerNote.name, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(x => x.name), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
         ui.fsWrite[p.name] || null])};
@@ -8137,7 +8137,7 @@ function sheetSpec(){
 function syncSheet(){  // keep the open sheet mounted across renders so .sheet's open animation doesn't replay or drop hover/clicks
   const spec = sheetSpec(), oldBg = document.querySelector("body > .sheetbg:not(#stats)");
   if (!spec) { if (oldBg) oldBg.remove(); return false }
-  const ae = document.activeElement, inside = !oldBg ? false : !ae || ae === document.body ? "" : oldBg.contains(ae) ? ae.id : false, insideKey = inside && ae ? ae._focusKey : undefined;  // focus in the sheet (or dropped to the body: WebKit's click takes none) stays in it, so its keys still reach it
+  const ae = document.activeElement, inside = !oldBg ? false : !ae || ae === document.body ? "" : oldBg.contains(ae) ? ae.id : false, insideKey = inside && ae ? ae._focusKey : undefined, insideAsker = inside && ae ? askerAt(ae) : undefined;  // focus in the sheet (or dropped to the body: WebKit's click takes none) stays in it, so its keys still reach it
   const own = id => id !== false && !["q", "areply", "preply", "aother"].includes(id);  // render() puts a text field back itself, caret and all
   if (oldBg && oldBg.dataset.sheetKey === spec.key) {
     if (oldBg._sheetSig === spec.sig) return false;
@@ -8153,7 +8153,7 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
       const th = fresh.querySelector(".athread"); if (th && tTop) th.scrollTop = tTop;
       if (own(inside) && (inside || !focusLater) && !fresh.contains(document.activeElement)) keysHere(() => {
         const el = inside && document.getElementById(inside);
-        const okEl = el && !el.disabled && el.closest(".sheetbg") && el._focusKey === insideKey;
+        const okEl = el && !el.disabled && el.closest(".sheetbg") && el._focusKey === insideKey && askerAt(el) === insideAsker;
         (okEl ? el : document.getElementById("ahead"))?.focus({preventScroll: true});
       });  // a pick rebuilt it: the keys still reach the sheet (dropped to the body with them away: a refocus already waiting knows better)
       return true;
@@ -9809,8 +9809,7 @@ function reconcilePending(snap, fromHeartbeat = false){
   }
   if (ui.rescanErr && ((snap.scan_error && snap.scan_error.ts >= ui.rescanErr.ts) || snap.scanned > ui.rescanErr.prevScanned)) ui.rescanErr = null;
   settle(snap);
-  const named = {}; for (const p of ui.snap.pucks) named[p.name] = (named[p.name] || 0) + 1;
-  for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && (!ui.ask[p.name] || named[p.name] === 1 && ui.ask[p.name].key !== askKey(p))).slice(0, 4)) {  // fetched as it starts waiting, and again as it asks anew: the sheet opens on its options, and Loft keeps its choices. Two of one name share ui.ask: neither takes it from the one on show
+  for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && !ui.ask[p.name]).slice(0, 4)) {  // fetched as it starts waiting: the sheet opens on its options
     askState(p);
   }
 }
@@ -10209,9 +10208,8 @@ window.mc = {
     const nt = ui.answerNote && ui.answerNote.name === r.name ? ui.answerNote : null;
     if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
-    const p = puckOf(r.name), anew = p?.agent?.state === "waiting" && askKey(p) !== st.key;  // it asks anew, so its box is the new question's and never shows this error
-    const shownInline = !anew && (ui.answering === r.name || ui.page?.name === r.name) || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
-      || !anew && (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
+    const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
+      || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
     if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
