@@ -456,7 +456,7 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
     assert (venv_314.parent / "python-source").read_text().strip() == "managed-3.14"
     assert not (venv_314.parent.parent / f"{venv_314.parent.name}.uv").exists()
     calls_after_314 = log_file.read_text().splitlines()
-    assert any(line.startswith("uv python install -q --no-bin 3.14") for line in calls_after_314)
+    assert any(line.startswith("uv python install -q --no-bin --upgrade 3.14") for line in calls_after_314)
     assert any(line.startswith("uv python find --managed-python --no-project 3.14") for line in calls_after_314)
     assert any(line.startswith("managed-pip ") for line in calls_after_314)
 
