@@ -64,6 +64,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self.wfile.write(b"<script>setTimeout(() => location.replace('/missing'), 50)</script>")
             return
+        if self.path == "/leave":  # loads here, then its own script goes to another origin
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(f"<script>setTimeout(() => location.replace('http://localhost:{self.server.server_port}/'), 50)</script>".encode())
+            return
         if self.path in ("/away", "/home"):
             self.send_response(302)
             self.send_header("Location", f"http://localhost:{self.server.server_port}/" if self.path == "/away" else "/")
@@ -723,14 +729,15 @@ def test_doctor_and_pane_rc_file_wrapper(gl_home, tmp_path, monkeypatch, capsys)
 @pytest.mark.skipif(not _playwright_ready(), reason="needs node + playwright-core + a Chromium")
 def test_real_driver_dedupes_colliding_route_names_and_blocks_cross_origin(gl_home, tmp_path, server):
     plan = {
-        "base_url": server + "/", "routes": ["/a/b", "/a-b", "//evil.invalid/phish", "/away", "/home", "/client", "/history"],
+        "base_url": server + "/", "routes": ["/a/b", "/a-b", "//evil.invalid/phish", "/leave", "/away", "/home", "/client", "/history"],
         "out_dir": str(tmp_path / "shots"), "schemes": ["light"],
         "viewports": {"desktop": web_env.VIEWPORTS["desktop"]},
         "settle_ms": 500, "timeout_ms": 15000, "executable": web_env._browser_path(),
     }
     drv = web_env.run_driver(plan, tmp_path, timeout=60)
     assert drv["ok"] is True
-    away, home, client, history = drv["shots"][-4:]
+    leave, away, home, client, history = drv["shots"][-5:]
+    assert leave["status"] == 200 and not leave["path"] and "origin" in leave["error"]
     assert history["url"] == server + "/history" and history["status"] == 200 and Path(history["path"]).is_file()
     assert client["url"] == server + "/missing" and client["status"] == 404
     assert away["status"] == 200 and not away["path"] and "origin" in away["error"]
@@ -767,6 +774,17 @@ def test_verify_rejects_an_unrelated_healthy_listener(gl_home, tmp_path, monkeyp
     bundle = json.loads(Path(external["grade_file"]).read_text())
     assert bundle["web"]["source"] == "external" and bundle["web"]["run_target"] == server
     assert bundle["revision_verified"] is False and "sha" not in bundle
+
+
+def test_a_pane_owns_its_port_only_when_no_other_process_listens_on_it(monkeypatch):
+    """Two processes can share a port on different addresses, and then a screenshot could come from either."""
+    listening = ["p11", "cnode", "n127.0.0.1:20091"]
+    monkeypatch.setattr(ade_basement, "tmux", lambda *_args: "10")
+    monkeypatch.setattr(ios, "_run", lambda argv, **_kw: subprocess.CompletedProcess(
+        argv, 0, "10 1\n11 10\n99 1\n" if argv[0] == "ps" else "\n".join(listening), ""))
+    assert web_env._pane_listens("%1", 20091)
+    listening += ["p99", "cother", "n[::1]:20091"]
+    assert not web_env._pane_listens("%1", 20091)
 
 
 @pytest.mark.parametrize("format_lines", [False, True])
