@@ -393,6 +393,11 @@ def test_the_iphone_app_needs_test_ios_and_never_the_mac_apps_gates(gl_home, tmp
     assert r["verdict"] == "pass" and r["grade"]["missing_gates"] == []
 
 
+def test_this_repo_has_the_iphone_suites_make_target():
+    root = Path(vg.__file__).resolve().parent.parent
+    assert vg.repo_runs_gates(root, ["lint", "test-ios"]) and "test-ios" in vg.repo_make_targets(root)
+
+
 def test_a_rename_counts_both_sides(gl_home, tmp_path):
     wt, git, commit = _repo(tmp_path)
     commit("scripts/x.py", "code")
