@@ -840,3 +840,72 @@ def test_board_json_marks_incomplete_when_scan_predates_fullsend_enrollment(gl_h
     (gl_home / "last.json").write_text(json.dumps({"started": now + 1, "ts": now + 10, "rows": [pre_row]}))
     fresh_board = dash.board_json()
     assert fresh_board["full_send_incomplete"] is False and len(fresh_board["rows"]) == 1
+
+
+def _ticks(tmp_path, monkeypatch, gl_home, age, **more):
+    """A peer whose board says its last tick was `age` s ago, and the questions a fresh listing of it sends."""
+    import greenlight
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    (tmp_path / "board.json").write_text(json.dumps({"host": "buildbox", "rows": [], "full_send_incomplete": False, "tick_age": age, **more}))
+    before = len(greenlight.outbox_events())
+    peers.boards(refresh=True)
+    return greenlight.outbox_events()[before:]
+
+
+def test_a_peer_that_stopped_ticking_gives_one_ping(net, gl_home, tmp_path, monkeypatch, capsys):
+    """A host can't report its own dead timer: one was off for 9 h with nothing said."""
+    assert not _ticks(tmp_path, monkeypatch, gl_home, 60)
+    ping, = _ticks(tmp_path, monkeypatch, gl_home, 7200)
+    assert "buildbox" in ping["text"] and "2 h" in ping["text"] and ping["kind"] == "automation-failed"
+    assert not _ticks(tmp_path, monkeypatch, gl_home, 9000)  # one, not one per scan
+    import greenlight
+    greenlight.resolve(ping["key"], "answered")  # "ignore" is an answer: the next scan doesn't ask it again
+    assert not _ticks(tmp_path, monkeypatch, gl_home, 9100)
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["down"]}))
+    peers.boards(refresh=True)
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox", "down"]}))
+    assert not _ticks(tmp_path, monkeypatch, gl_home, 9200)  # a run that doesn't list it (the app names one by env) forgets nothing
+    assert capsys.readouterr().out == ""  # `peers.py boards --json` prints only its JSON
+
+
+def test_a_peer_that_ticks_again_closes_its_ping(net, gl_home, tmp_path, monkeypatch):
+    ping, = _ticks(tmp_path, monkeypatch, gl_home, 7200)
+    was = peers.read_cache()["peers"]["buildbox"]
+    monkeypatch.setenv("BOARD_JSON", "/nonexistent")  # a listing that fails says nothing about the timer
+    peers.boards(refresh=True)
+    assert "err" in peers.read_cache()["peers"]["buildbox"] and was["rows"] == []
+    monkeypatch.setenv("BOARD_JSON", str(tmp_path / "board.json"))
+    assert not _ticks(tmp_path, monkeypatch, gl_home, 7500)
+    closed, = _ticks(tmp_path, monkeypatch, gl_home, 5)
+    assert closed["resolve"] == ping["key"]
+    assert len(_ticks(tmp_path, monkeypatch, gl_home, 7200)) == 1  # stopped a second time: a new question
+    assert _ticks(tmp_path, monkeypatch, gl_home, None)[0]["resolve"] == ping["key"]  # its automations were switched off
+
+
+def test_only_one_of_two_watching_hosts_pings(net, gl_home, tmp_path, monkeypatch):
+    late = {"host": "buildbox", "rows": [], "tick_age": 7200}
+    other = {"host": "alpha", "rows": [], "peers": ["buildbox"], "tick_age": 30}
+    assert peers._told_by_another("buildbox", late, {"buildbox": late, "alpha": other})  # it comes before devbox
+    for change in ({"host": "zeta"}, {"peers": []}, {"tick_age": 7200}, {"tick_age": None}):  # later, can't see it, or doesn't tick
+        assert not peers._told_by_another("buildbox", late, {"buildbox": late, "alpha": other | change})
+    assert not peers._told_by_another("buildbox", late, {"buildbox": late, "alpha": {"at": 1, "err": "unreachable"}})
+
+
+def test_the_board_says_how_long_ago_this_host_ticked(gl_home, monkeypatch):
+    import dash
+    import diag
+    import greenlight
+    monkeypatch.setattr(greenlight, "orca", mock.Mock(side_effect=RuntimeError("no ADE")))
+    monkeypatch.setattr(diag, "_awake_secs", lambda: 1e9)
+    assert dash.board_json()["tick_age"] is None  # no automation: nothing to miss
+    (gl_home / "automations.json").write_text(json.dumps({"a": {"schedule": "* * * * *", "enabled": True}}))
+    assert dash.board_json()["tick_age"] < 60  # switched on just now, never ticked yet
+    (gl_home / "auto").mkdir()
+    beat = gl_home / "auto/last_tick"
+    beat.touch()
+    os.utime(beat, (time.time() - 7200,) * 2)
+    assert 7190 < dash.board_json()["tick_age"] < 7260
+    monkeypatch.setattr(diag, "_awake_secs", lambda: 40.0)
+    assert dash.board_json()["tick_age"] == 40  # it slept, or just started: no tick was missed
+    (gl_home / "automations.json").write_text(json.dumps({"a": {"schedule": "* * * * *", "enabled": False}}))
+    assert dash.board_json()["tick_age"] is None

@@ -519,14 +519,16 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
     detail = (d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else "\n".join(harness.diagnostic_lines(p.stdout))
     err_text = f"{p.stderr}\n{detail}".strip()
     limited, logged_out = harness.is_limit_error(err_text), _login_failed(err_text)
-    if not (limited or logged_out):
+    never_ran = harness.cli_never_ran(p.returncode, p.stdout)
+    if not (limited or logged_out or (never_ran and not c.get("_pinned"))):
         raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {_login_line(err_text)}")
     if limited:
         harness.record_limit("claude", err_text, model=api_model)
+    skip_claude = logged_out or not limited  # signed out, or it never ran: asking it again gives the same
     try:
-        return agent_answer(h, api_model, text, schema, qs, keys, c, exclude=("claude",) if logged_out else ())
+        return agent_answer(h, api_model, text, schema, qs, keys, c, exclude=("claude",) if skip_claude else ())
     except Exception as e:
-        if logged_out:
+        if skip_claude:
             raise RuntimeError(f"{e}; claude -p: {_login_line(err_text)}") from None
         raise
 

@@ -240,14 +240,20 @@ def agent(a, engine, log):
 
         env = subscriptions.child_env({**os.environ, "GREENLIGHT_REQUEST": a["prompt"]}, engine, a.get("_subscription") or "default")
         p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, errors="replace", env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=int(a.get("timeout") or 120) * 60)
-        out, code = p.stdout, p.returncode
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=int(a.get("timeout") or 120) * 60)
+        out, err, code = p.stdout or "", p.stderr or "", p.returncode
+        if harness.cli_never_ran(code, out):
+            a["_never_ran_rc"] = code
     except subprocess.TimeoutExpired as e:
-        out, code = (e.stdout or b"").decode(errors="replace") + "\n[timed out]", 124
+        out, err = (x.decode(errors="replace") if isinstance(x, bytes) else x or "" for x in (e.stdout, e.stderr))
+        err, code = f"{err}\n[timed out]", 124
     except (ValueError, OSError) as e:  # an unusable harness: unknown, pi without bypass, binary missing
-        out, code = str(e), 127
+        out, err, code = str(e), "", 127
+        a["_never_ran_rc"] = 127 if isinstance(e, FileNotFoundError) else 1
     out, tokens, failed = reply(engine, out)
-    code = code or int(failed)
+    code, err = code or int(failed), reply(engine, err)[0]  # stderr's JSON log lines aren't errors: "HTTP 429" in one is no limit
+    # the summary, ping and error class come from the end of the text: a failed run's error goes there, else its reply
+    out = "\n".join(x.strip() for x in ((out, err) if code else (err, out)) if x.strip())
     log.write(f"$ {engine}\n{out}\n[exit {code}]\n")
     return out, code, tokens
 
@@ -398,7 +404,7 @@ def _run_candidates(a, log):
         if code == 0:
             harness.clear_limit(keyed, model, started=started)
             break
-        why = harness.fallback_reason(out, missing=code == 127)
+        why = harness.fallback_reason(out, returncode=args.get("_never_ran_rc"), stdout="")
         if why == "rate_limit":
             harness.record_limit(keyed, out, model=model)
             candidates[idx + 1:], _ = harness.order_by_availability(candidates[idx + 1:])
@@ -751,6 +757,9 @@ def _install_launchd(if_missing: bool) -> None:
     if if_missing and f.exists():
         if not _home_matches(_plist_home(f)):
             sys.exit(_HOME_CONFLICT)
+        if not _paths.own_home():
+            print(f"{f} is already there. {_paths.FILES_ONLY}")
+            return
         try:
             if subprocess.run(["launchctl", "list", "greenlight-auto"], capture_output=True).returncode == 0:
                 print("greenlight-auto already installed")
@@ -768,6 +777,9 @@ def _install_launchd(if_missing: bool) -> None:
                          env_path=xml_escape(os.environ.get("PATH", "")),
                          home=f"<key>GREENLIGHT_HOME</key><string>{xml_escape(own_home)}</string>" if own_home else "")
     f.write_text(plist)
+    if not _paths.own_home():
+        print(f"{f} written. {_paths.FILES_ONLY}")
+        return
     unloaded = False
     try:
         unloaded = subprocess.run(["launchctl", "unload", str(f)], capture_output=True).returncode == 0
@@ -787,6 +799,9 @@ def _install_systemd(if_missing: bool) -> None:
     if if_missing and svc.exists() and not _home_matches(_systemd_home(svc)):
         sys.exit(_HOME_CONFLICT)
     if if_missing and svc.exists() and tmr.exists():
+        if not _paths.own_home():
+            print(f"{tmr} is already there. {_paths.FILES_ONLY}")
+            return
         try:
             if subprocess.run(["systemctl", "--user", "is-active", "--quiet", "greenlight-auto.timer"],
                               capture_output=True).returncode == 0:
@@ -806,6 +821,9 @@ def _install_systemd(if_missing: bool) -> None:
     if not (if_missing and tmr.exists()):
         prev[tmr] = tmr.read_bytes() if tmr.exists() else None
         tmr.write_text(TIMER)
+    if not _paths.own_home():
+        print(f"{tmr} written. {_paths.FILES_ONLY}")
+        return
     reloaded = False
     try:
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
@@ -826,6 +844,47 @@ def _install_timer(if_missing: bool) -> None:
     if if_missing and _ticking_recently():
         return
     (_install_launchd if sys.platform == "darwin" else _install_systemd)(if_missing)
+
+
+def _forget_tick(unit_home: Path | None) -> None:
+    if unit_home is not None:
+        with contextlib.suppress(OSError):
+            (unit_home / "auto/last_tick").unlink(missing_ok=True)
+
+
+def _uninstall_launchd() -> None:
+    f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
+    if f.exists():
+        unit_home = _unit_state_dir(_plist_home(f))
+        if _paths.own_home():
+            subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
+        f.unlink(missing_ok=True)
+        _forget_tick(unit_home)
+        print(f"greenlight-auto launch agent removed ({f})")
+    else:
+        print("greenlight-auto launch agent not installed")
+    import tmux_server
+    if said := tmux_server.uninstall(f.parent):
+        print(said)
+
+
+def _uninstall_systemd() -> None:
+    d = Path.home() / ".config/systemd/user"
+    svc, tmr = d / "greenlight-auto.service", d / "greenlight-auto.timer"
+    unit_home = _unit_state_dir(_systemd_home(svc)) if svc.exists() else None
+    if _paths.own_home():
+        with contextlib.suppress(OSError):  # no systemd: only the files are left to remove
+            subprocess.run(["systemctl", "--user", "disable", "--now", "greenlight-auto.timer"], capture_output=True)
+    if not (svc.exists() or tmr.exists()):
+        print("greenlight-auto.timer not installed")
+        return
+    tmr.unlink(missing_ok=True)
+    svc.unlink(missing_ok=True)
+    _forget_tick(unit_home)
+    if _paths.own_home():
+        with contextlib.suppress(OSError):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+    print("greenlight-auto.timer removed")
 
 
 def _one_editor(fn):
@@ -923,42 +982,10 @@ def main():
             microtick.watch(float(microtick._arg(sys.argv[2:], "--interval", "2")))
     elif cmd == "install":
         _install_timer("--if-missing" in args)
-    elif cmd == "uninstall" and sys.platform == "darwin":
-        f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
-        if f.exists():
-            unit_home = _unit_state_dir(_plist_home(f))
-            subprocess.run(["launchctl", "unload", str(f)], capture_output=True)
-            f.unlink(missing_ok=True)
-            if unit_home is not None:
-                with contextlib.suppress(OSError):
-                    (unit_home / "auto/last_tick").unlink(missing_ok=True)
-            print(f"greenlight-auto launch agent removed ({f})")
-        else:
-            print("greenlight-auto launch agent not installed")
-        import tmux_server
-        if said := tmux_server.uninstall(f.parent):
-            print(said)
     elif cmd == "uninstall":
-        d = Path.home() / ".config/systemd/user"
-        svc = d / "greenlight-auto.service"
-        unit_home = _unit_state_dir(_systemd_home(svc)) if svc.exists() else None
-        with contextlib.suppress(OSError):  # no systemd: only the files are left to remove
-            subprocess.run(["systemctl", "--user", "disable", "--now", "greenlight-auto.timer"], capture_output=True)
-        removed = False
-        for unit in ("greenlight-auto.timer", "greenlight-auto.service"):
-            p = d / unit
-            if p.exists():
-                p.unlink(missing_ok=True)
-                removed = True
-        if removed:
-            if unit_home is not None:
-                with contextlib.suppress(OSError):
-                    (unit_home / "auto/last_tick").unlink(missing_ok=True)
-            with contextlib.suppress(OSError):
-                subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
-            print("greenlight-auto.timer removed")
-        else:
-            print("greenlight-auto.timer not installed")
+        (_uninstall_launchd if sys.platform == "darwin" else _uninstall_systemd)()
+        if not _paths.own_home():
+            print(_paths.FILES_ONLY)
     else:
         sys.exit(__doc__)
 

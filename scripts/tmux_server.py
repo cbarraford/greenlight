@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag
+from _gl import paths
 
 LABEL = "dev.greenlight.tmux"
 SOCKET = "greenlight"
@@ -250,8 +251,11 @@ def uninstall(agents=None, socket=SOCKET):
     """Undo `start`: remove the LaunchAgent and end its server, unless a terminal still runs in it (an agent may be at
     work): then only the plist goes and the server is left to the user. -> what to tell them, "" when nothing was there."""
     f = (agents or Path.home() / "Library" / "LaunchAgents") / f"{LABEL}.plist"
-    state, pid = _launchd_job()
     had = f.exists()
+    if not paths.own_home():  # the loaded job is the account's, not this HOME's
+        f.unlink(missing_ok=True)
+        return f"{f} removed" if had else ""
+    state, pid = _launchd_job()
     if state == "absent" and not had:
         return ""
     f.unlink(missing_ok=True)

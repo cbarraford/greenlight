@@ -324,6 +324,7 @@ def test_cli_says_when_theres_nothing_to_show_and_what_a_command_takes(gl_home, 
 
 
 def test_execute_orchestrator_permissions_and_cli(gl_home, monkeypatch, capsys):
+    monkeypatch.setattr(auto._paths, "own_home", lambda: True)  # this temporary home plays the account's own
     import stat
     import sys
 
@@ -454,6 +455,7 @@ def test_tick_removes_pid_files_of_killed_runs(gl_home):
 
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(platform, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(auto._paths, "own_home", lambda: True)  # this temporary home plays the account's own
     state = tmp_path / "my state & more"
     state.mkdir()
     (state / "automations.json").write_text("{")
@@ -471,7 +473,33 @@ def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(pla
         assert "loginctl enable-linger" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("script", ["auto.py", "phone_api.py"])
+def test_a_temporary_home_never_reaches_the_real_service_manager(script, tmp_path):
+    """The service manager is the account's, whatever HOME says: verifying an uninstall in a temporary HOME turned the host's
+    real timer off (#870)."""
+    home, state, bin_, log = (tmp_path / d for d in ("home", "state", "bin", "calls"))
+    for d in (home, state, bin_):
+        d.mkdir()
+    (state / "config.json").write_text(json.dumps({"phone": {"enabled": True}}))
+    for tool in ("systemctl", "launchctl"):
+        (bin_ / tool).write_text(f'#!/bin/sh\necho "{tool} $*" >> "{log}"\n')
+        (bin_ / tool).chmod(0o755)
+    env = {**os.environ, "HOME": str(home), "GREENLIGHT_HOME": str(state), "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}"}
+
+    def run(*args):
+        p = subprocess.run([sys.executable, str(Path(auto.__file__).with_name(script)), *args], env=env, capture_output=True, text=True, timeout=60, check=False)
+        assert not log.exists(), log.read_text()
+        assert p.returncode == 0 and "isn't this account's home" in p.stdout, p
+        return [f for f in home.rglob("greenlight-*") if f.is_file()]
+    assert not run("uninstall")  # nothing there: still says why the real one is left alone
+    assert run("install")
+    if script == "auto.py":
+        assert run("install", "--if-missing")
+    assert not run("uninstall")
+
+
 def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(auto._paths, "own_home", lambda: True)  # this temporary home plays the account's own
     monkeypatch.delenv("GREENLIGHT_HOME", raising=False)
     fake_home = tmp_path / "user"
     fake_home.mkdir()
@@ -671,3 +699,56 @@ def test_automations_added_together_are_all_kept(gl_home):
                               cwd=script.parent, env=env, stdout=subprocess.DEVNULL) for n in names]
     assert [p.wait(timeout=60) for p in procs] == [0] * len(names)
     assert sorted(json.loads((gl_home / "automations.json").read_text())) == names
+
+
+def test_automation_falls_back_when_claude_never_ran(signed_in_agents, gl_home, tmp_path, monkeypatch):
+    import io
+
+    claude = tmp_path / "claude"
+    codex = tmp_path / "codex"
+    codex.write_text("#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+                     "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'auto codex ok'}}))\n"
+                     "print(json.dumps({'type': 'turn.completed'}))\n")
+    codex.chmod(0o755)
+    monkeypatch.setitem(auto.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setitem(auto.CONFIG, "harnesses", {
+        "claude": {"bin": str(claude), "bypass": True},
+        "codex": {"bin": str(codex), "bypass": True},
+    })
+
+    def run_case(body):
+        claude.write_text("#!/bin/sh\n" + body + "\n")
+        claude.chmod(0o755)
+        return auto._run_candidates({"prompt": "check", "provider": "claude", "cwd": str(tmp_path)}, io.StringIO())
+
+    for body in (
+        'echo "error: unknown option \'--include-partial-messages\'" >&2; exit 1',
+        "echo 'TypeError: undefined is not a function' >&2; exit 1",
+        "echo 'env: node: No such file or directory' >&2; exit 127",
+    ):
+        rec = run_case(body)
+        assert rec["status"] == "ok" and rec["engine"] == "codex", (body, rec)
+
+    for body in ("echo 'API Error: 500'; exit 1", "echo 'partial work'; exit 127", "kill -TERM $$"):
+        rec = run_case(body)
+        assert rec["status"] == "failed" and rec["engine"] == "claude", (body, rec)
+
+    # A run that did some work and then failed keeps its error in the summary, which is only the end of the output
+    step = json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "true", "description": "Check another repository for changes"}}]}})
+    rec = run_case(f"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo '{step}'; done; echo 'Error: connection timed out' >&2; exit 1")
+    assert rec["status"] == "failed" and rec["summary"].endswith("Error: connection timed out"), rec
+    # a JSON log line on stderr is no rate limit: the run had started, so nothing else may repeat it
+    rec = run_case(f"echo '{step}'; echo '{{\"level\": \"debug\", \"message\": \"retry succeeded after HTTP 429\"}}' >&2; exit 1")
+    assert rec["status"] == "failed" and rec["engine"] == "claude", rec
+    # a run that worked keeps its reply there, whatever it warned about on stderr
+    done = json.dumps({"type": "result", "is_error": False, "result": "all clear"})
+    rec = run_case(f"echo '{done}'; echo 'npm warn deprecated' >&2")
+    assert rec["status"] == "ok" and rec["engine"] == "claude" and rec["summary"].endswith("all clear"), rec
+
+    # A timeout keeps both streams, and a final JSON line without a trailing newline stays parseable
+    partial_json = json.dumps({"type": "result", "is_error": False, "result": "partial reply", "usage": {"input_tokens": 7, "output_tokens": 3}})
+    monkeypatch.setattr(auto.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(
+        subprocess.TimeoutExpired(a[0], 1, output=partial_json.encode(), stderr=b"stderr warning")))
+    out, code, toks = auto.agent({"prompt": "check", "provider": "claude", "cwd": str(tmp_path)}, "claude", io.StringIO())
+    assert code == 124 and "partial reply" in out and "stderr warning" in out and toks.get("in_tokens") == 7, (out, code, toks)
