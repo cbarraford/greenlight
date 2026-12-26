@@ -821,8 +821,8 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fsx>.fsleg,#fs-swim-body>.fsoffs,#fs-swim-body>.fsleg{margin-top:var(--sp-2)}
 .fsl{display:grid;grid-template-columns:112px minmax(0,1fr);align-items:center;min-height:32px;border-top:1px solid var(--ds-border-subtle)}
 .fsl>span{font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fsl.ax{min-height:16px;border:0} .fslt{position:relative;height:32px} .fsl.ax .fslt{height:16px}
-.fsax{position:absolute;top:0;transform:translateX(-50%);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.fsl.ax{min-height:16px;border:0} .fslt{position:relative;height:32px} .fsl.ax .fslt{height:16px} .fsl.ax.days .fslt{height:32px} .fsl.ax.days .fsax{top:auto;bottom:0}
+.fsax{position:absolute;top:0;transform:translateX(-50%);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:center} .fsaxd{display:block}
 .fsbar{position:absolute;top:8px;height:16px;min-width:2px;box-sizing:border-box;padding:0 var(--sp-1);border-radius:var(--ds-radius-xs);background:var(--ds-element-active);font:var(--ds-type-caption);line-height:16px;color:var(--ds-fg-default);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsbar.q{background:var(--ds-element-rest);color:var(--ds-fg-muted)}  /* held, fixing, or a wait */
 .fsbar.q:not(.off),.fsleg i.q{border-bottom:1px dashed var(--ds-fg-muted)}
@@ -4736,6 +4736,13 @@ const fsAsc = acts => acts.slice().reverse().sort((a, b) => num(a.ts) - num(b.ts
 const fsClock = t => new Date(t * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
 const fsPinAt = pct => `left:clamp(var(--sp-2),${pct}%,calc(100% - var(--sp-2)))`;  // keep both halves inside the lane at its ends
 const fsStageLabel = (s, p) => [s.at && h("span", {class: "fsordinal"}, s.at + " "), fsStepName(s.step, p)];
+const fsDay = (t, now) => {  // the day's name, "" for today
+  const d = new Date(t * 1000), n = now == null ? new Date() : new Date(now * 1000);
+  if (d.toDateString() === n.toDateString()) return "";
+  const days = Math.round((Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()) - Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+  return d.toLocaleDateString([], days > 0 && days < 7 ? {weekday: "short"} : {month: "short", day: "numeric"});
+};
+const fsDayClock = (t, now) => [fsDay(t, now), fsClock(t)].filter(Boolean).join(" ");
 const fsWaiting = s => FS_WAIT_OWN.has(s.own) || s.step === "no_conflicts" && s.own === "ci";
 const fsN = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const fsNorm = a => { const s = String(a || "").trim().toLowerCase(); return Object.hasOwn(HARNESS_ALIAS, s) ? HARNESS_ALIAS[s] : s };
@@ -5245,12 +5252,12 @@ function fsSwimBody(p, acts, data){
     you: [...measured("human", "approval"),
       ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark("you", e, "needs-fill", "needs")),
       (asking(p) || p.asked) && atNow ? tipOn(h("span", {class: "fsmk needs", style: "left:100%"}, icon("needs-fill", 16, "")), "you-now", short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you", () => fsTipAsk(c)) : null]};
-  const span = Math.max(1, w1 - w0), step = [60, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= 6) || 86400, ticks = [];
-  for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push(t);
+  const span = Math.max(1, w1 - w0), step = [60, 120, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= (now - w0 > 514800 ? 5 : 6)) || Math.ceil(span / 216000) * 43200, ticks = [];  // six days back (less an hour, for clocks going forward) the labels can be dates, wider than a time in some languages: five at most
+  for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push([t, fsDay(t)]);
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), fsTrack(label, [...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)),
     atNow ? h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"}) : null]));
-  const wa = acts.filter(inW), rangeText = `${fsClock(w0)} to ${atNow ? "now" : fsClock(w1)}`;
+  const wa = acts.filter(inW), rangeText = `${fsDayClock(w0)} to ${atNow ? "now" : fsDayClock(w1)}`;
   const nodes = [
     h("div", {class: "fslanes"},
       h("div", {class: "fslh"}, h("h4", {id: "fs-wrange"}, rangeText),
@@ -5258,7 +5265,8 @@ function fsSwimBody(p, acts, data){
         h("div", {class: "seg", role: "group", "aria-label": "Window"}, FS_WIN.map(([k, , t]) =>
           h("button", {type: "button", id: "fsw-" + k, "aria-pressed": String(!custom && win[0] === k), onclick: () => { ui.fsCardWin = null; delete ui.fsRanges[fsId(p)]; ui.fsWin = k; renderMain() }}, t)))),
       h("div", {class: "fslsc"}, h("div", {class: "fslin", role: "group", "aria-label": `Timeline from ${rangeText}`},
-        h("div", {class: "fsl ax", "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, fsClock(t))))),
+        h("div", {class: "fsl ax" + (ticks.some(([, day]) => day) ? " days" : ""), "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(([t, day]) =>
+          h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, day ? h("span", {class: "fsaxd"}, day + " ") : null, fsClock(t))))),  // the day above its time takes no more width
         lane("stage", "Stage"), lane("chief", "Chief"), lane("agents", "Agents"), lane("ci", "CI and test Mac"), lane("you", "You")))),
     inWin.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, inWin.map(o => h("div", {class: "fsoff", id: "fsoff-" + pin.get(o), "data-off": fsOffKey(o), tabindex: "-1", role: "listitem"},
       h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, o.ev)),
@@ -5280,18 +5288,18 @@ function fsBrushSync(b, strip = document.getElementById("fs-strip"), br = docume
   const l = fsPos(b.effW0, b.r0, b.r1), w = Math.max(0, fsPos(b.w1, b.r0, b.r1) - l);
   strip.style.setProperty("--bl", `min(${l}%,calc(100% - ${FS_BR_MIN_PX}px))`);
   strip.style.setProperty("--bw", `max(${w}%,${FS_BR_MIN_PX}px)`);
-  const rangeText = `${fsClock(b.w0)} to ${b.atNow ? "now" : fsClock(b.w1)}`;
+  const rangeText = `${fsDayClock(b.w0)} to ${b.atNow ? "now" : fsDayClock(b.w1)}`;
   const maxStart = Math.round(b.r1 - Math.max(0, b.w1 - b.effW0));
   br.dataset.w0 = String(b.effW0); br.dataset.w1 = String(b.w1); br.dataset.r0 = String(b.r0); br.dataset.r1 = String(b.r1);
   br.setAttribute("aria-valuemin", String(Math.round(b.r0))); br.setAttribute("aria-valuemax", String(maxStart));
   br.setAttribute("aria-valuenow", String(Math.round(b.effW0))); br.setAttribute("aria-valuetext", rangeText);
   if (bl) {
     bl.setAttribute("aria-valuemin", String(Math.round(b.r0))); bl.setAttribute("aria-valuemax", String(Math.round(b.w1)));
-    bl.setAttribute("aria-valuenow", String(Math.round(b.effW0))); bl.setAttribute("aria-valuetext", fsClock(b.effW0));
+    bl.setAttribute("aria-valuenow", String(Math.round(b.effW0))); bl.setAttribute("aria-valuetext", fsDayClock(b.effW0));
   }
   if (bh) {
     bh.setAttribute("aria-valuemin", String(Math.round(b.effW0))); bh.setAttribute("aria-valuemax", String(Math.round(b.r1)));
-    bh.setAttribute("aria-valuenow", String(Math.round(b.w1))); bh.setAttribute("aria-valuetext", b.atNow ? "now" : fsClock(b.w1));
+    bh.setAttribute("aria-valuenow", String(Math.round(b.w1))); bh.setAttribute("aria-valuetext", b.atNow ? "now" : fsDayClock(b.w1));
   }
 }
 function fsApplyRange(ws){
@@ -5403,10 +5411,10 @@ function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a wor
     br, bl, bh);
   fsBrushSync(b, strip, br, bl, bh);
   return [h("section", {class: "fsx", "aria-label": "Timeline"},
-    h("div", {class: "fswh"}, h("b", {}, timing ? `${dur(timing.elapsed)} observed` : full ? `${dur(now - r0)} in the last ${FS_KEPT} moves` : `${dur(now - r0)} in full send`),
+    h("div", {class: "fswh"}, h("b", {}, timing ? `${dur(timing.elapsed)} observed` : full ? `${dur(now - r0)} in the last ${FS_KEPT} moves` : `${dur(now - (since || r0))} in full send`),
       h("span", {class: "r", id: "fs-sum"}, `agents working ${dur(working)} · ${fsN(runs, "run")} · ${offs.length} off`)),
     timing?.details, strip,
-    h("div", {class: "fsstripc", "aria-hidden": "true"}, h("span", {}, fsClock(r0)), h("span", {}, "now")),
+    h("div", {class: "fsstripc", "aria-hidden": "true"}, h("span", {}, fsDayClock(r0)), h("span", {}, "now")),
     h("div", {id: "fs-swim-body"}, ...nodes)),
     {pins, listW0, listW1}];
 }
@@ -5429,7 +5437,7 @@ function fsAskSecs(p, sp, acts, now){  // how long a workspace has waited on you
 }
 function fsNowText(p, sp, now, wait){  // the fleet row's Now: who's on it this minute and for how long
   if (fsAsks(p)) return [wait != null ? (wait < 60 ? "Asked you just now" : `Asked you ${dur(wait)} ago`) : "Asked you", "ask"];
-  if (p.state === "done") { const m = newest(arr(p.activity)).find(e => e.kind === "merge"); return [m ? `Merged ${fsClock(num(m.ts))}` : "Done", ""] }
+  if (p.state === "done") { const m = newest(arr(p.activity)).find(e => e.kind === "merge"); return [m ? `Merged ${fsDayClock(num(m.ts))}` : "Done", ""] }
   if (p.agent.state === "working") { const t = since(p.agent.since) ?? since(p.agent.run_since); return [`${fsWho(p.agent.type)}${t ? " · " + dur(Math.max(0, now - (t + hostSkewMs(p)) / 1000)) : ""}`, ""] }  // this working spell, on our clock
   if (p.full_send_status) return [String(p.full_send_status).split(" · ")[0], ""];
   if (fsChecking(p)) return ["Checking conflicts", ""];
@@ -5485,10 +5493,10 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     h("p", {class: "fsfsum", id: "fs-fsum"}, [`${asks.length} need${asks.length === 1 ? "s" : ""} you`, `${offs.length} off` + (offs.length ? ` in ${fsN(new Set(offs.map(x => fsId(x.r.p))).size, "workspace")}` : ""),
       busyEl, `${mac} waiting for the test Mac`, `${fsN(moves, "move")} in ${win[0]}`].flatMap((x, i) => i ? [" · ", x] : [x])),
     h("section", {class: "fslanes"},
-      h("div", {class: "fslh"}, h("h4", {}, `${fsClock(w0)} to now`), h("span", {class: "muted"}, fsN(all.length, "workspace")),
+      h("div", {class: "fslh"}, h("h4", {}, `${fsDayClock(w0)} to now`), h("span", {class: "muted"}, fsN(all.length, "workspace")),
         h("div", {class: "seg", role: "group", "aria-label": "Window"}, FS_FWIN.map(([k]) =>
           h("button", {type: "button", id: "fsfw-" + k, "aria-pressed": String(win[0] === k), onclick: () => { ui.fsFWin = k; renderMain() }}, k)))),
-      h("div", {class: "fslsc"}, h("div", {class: "fslin fsfleet", role: "group", "aria-label": `Every workspace from ${fsClock(w0)} to now`},
+      h("div", {class: "fslsc"}, h("div", {class: "fslin fsfleet", role: "group", "aria-label": `Every workspace from ${fsDayClock(w0)} to now`},
         h("div", {class: "fsfl ax", "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => h("span", {class: "fsax", style: `left:${pos(t)}%`}, fsClock(t)))), h("span", {class: "fsfnow"}, "Now")),
         ...list))),
     offs.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, offs.slice(0, 6).map(({o, r}) => h("div", {class: "fsoff fsfc", id: "fsoff-" + pin.get(o), role: "listitem",
@@ -6684,9 +6692,8 @@ function closeAnswer(){
    Every rate sits beside its n; Claude's cost is its own exact figure and nobody else's tokens are priced (DESIGN.md §11). */
 const STATS_WAIT = 30000;
 const statsNum = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
-function fmtTokens(n){ n = num(n); return n >= 1e9 ? statsNum.format(n / 1e9) + "B" : n >= 1e6 ? statsNum.format(n / 1e6) + "M" : n >= 1e4 ? statsNum.format(n / 1e3) + "k" : String(Math.round(n)) }
 function fmtUSD(cents){ return cents == null ? "—" : "$" + (num(cents) / 100).toFixed(num(cents) < 100 ? 3 : 2).replace(/(\.\d\d)0$/, "$1") }
-function fmtSecs(x){ if (x == null) return "—"; const v = num(x); return v < 60 ? `${Math.round(v)}s` : ago(v / 3600) }
+function fmtSecs(x){ if (x == null) return "—"; const v = num(x), m = Math.round(v / 60), hr = Math.round(v / 3600); return v < 59.5 ? `${Math.round(v)}s` : m < 60 ? `${m}m` : hr < 48 ? `${hr}h` : `${Math.round(v / 86400)}d` }
 function fmtPct(r){ return r == null ? "—" : `${Math.round(num(r) * 100)}%` }
 const statsRepo = r => r.repo || (r.repo_h ? "Unnamed repo" : "No repo");
 const statsWho = r => r.model && r.model !== "default" ? `${r.harness} · ${r.model}` : r.harness;
@@ -7591,7 +7598,10 @@ function gotExtras(r){
   const n = document.getElementById("aout-files-n"), files = r.files && !r.files.error ? arr(r.files.files) : null;
   if (n) { n.hidden = !files; n.textContent = files ? String(files.length) : "" }
 }
-function fmtTokens(n){ return n < 1000 ? String(n) : n < 1e6 ? `${(n / 1e3).toFixed(n < 1e4 ? 1 : 0)}k` : `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M` }
+function fmtTokens(n){  // the unit is picked after rounding: 999,600 is 1.00M, not 1000k
+  n = num(n); const k = n / 1e3, m = n / 1e6;
+  return n < 999.5 ? String(Math.round(n)) : k < 999.5 ? `${k.toFixed(k < 9.95 ? 1 : 0)}k` : m < 999.95 ? `${m.toFixed(m < 9.995 ? 2 : 1)}M` : `${(n / 1e9).toFixed(2)}B`;
+}
 function outCost(o){  // [text, title] for the strip, or null
   const u = o.extras && o.extras.usage; if (!u || !(u.sessions || u.missing || u.in_tokens || u.out_tokens)) return null;
   const total = arr(u.breakdown).filter(s => s.harness !== "claude-sub").length;
