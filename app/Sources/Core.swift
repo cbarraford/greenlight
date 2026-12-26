@@ -3066,16 +3066,33 @@ final class Core: ObservableObject {
     }
 
     private func runBriefScript(kind: String, awayUntil: String?, done: @escaping (BriefPayload?) -> Void) {
-        var cmd = "\(py)/brief.py \(kind) --json --record"
-        if uitest { cmd += " --no-model" }
-        if let u = awayUntil, !u.isEmpty { cmd += " --away-until \(shellQuote(u))" }
-        executor.run(cmd) { result in
-            guard result.succeeded, let payload = result.decode(BriefPayload.self) else {
-                done(nil)
-                return
-            }
-            done(payload)
+        var args = "/brief.py \(kind) --json --record"
+        if uitest { args += " --no-model" }
+        if let u = awayUntil, !u.isEmpty { args += " --away-until \(shellQuote(u))" }
+        var server: BriefPayload?, mac: BriefPayload?
+        var left = macSide ? 2 : 1
+        func arrived() {  // both land on the main thread
+            left -= 1
+            if left == 0 { done(Self.mergeBriefs(server: server, mac: mac)) }
         }
+        executor.run(py + args) { result in
+            server = result.succeeded ? result.decode(BriefPayload.self) : nil
+            arrived()
+        }
+        guard macSide else { return }
+        executor.run(pyCmd(on: "local") + args, on: "local") { result in
+            mac = result.succeeded ? result.decode(BriefPayload.self) : nil
+            arrived()
+        }
+    }
+
+    /// One brief from the server's and this Mac's own. Without the server's there is none yet: checkBrief asks again.
+    static func mergeBriefs(server: BriefPayload?, mac: BriefPayload?) -> BriefPayload? {
+        guard let server, let mac, !mac.empty else { return server }
+        let body = mac.markdown.replacingOccurrences(of: #"^\*\*[^*\n]+\*\*\n+"#, with: "", options: .regularExpression)  // its own title line
+        return BriefPayload(kind: server.kind, headline: server.empty ? mac.headline : "\(server.headline); on this Mac: \(mac.headline)",
+                            markdown: server.markdown + "\n\n## On this Mac\n\n" + body,
+                            spoken: server.empty ? mac.spoken : "\(server.spoken) On this Mac: \(mac.spoken)", empty: false)
     }
 
     /// Delivers a brief/handoff to Center's chat, posts one notification (opening chat on click), and optionally speaks it on the voice stage.
