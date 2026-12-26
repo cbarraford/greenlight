@@ -60,12 +60,12 @@ import Testing
             await checks.hit()
             return .yes
         }
-        let stale = lock.scheduleAsk()
+        lock.scheduleAsk()
         lock.leave(t)  // scene backgrounds synchronously before the queued Task starts
-        await stale?.value
+        await lock.waitForAsk()
         #expect(await checks.n == 0 && lock.isShut, "a stale queued ask must not run or uncover after backgrounding")
-        let fresh = lock.scheduleAsk()
-        await fresh?.value
+        lock.scheduleAsk()
+        await lock.waitForAsk()
         #expect(await checks.n == 1 && !lock.isShut)
     }
 
@@ -94,13 +94,22 @@ import Testing
         }
         let box = GateBox()
         let lock = Lock { await box.enter() }
-        let inflight = lock.scheduleAsk()
+        lock.scheduleAsk()
         await box.waitUntilEntered()
         #expect(lock.asking && lock.isShut)
         lock.leave(t)  // scene backgrounds while authentication is still in flight
         #expect(!lock.asking && lock.isShut)
         await box.resume(.yes)
-        await inflight?.value
+        await lock.waitForAsk()
         #expect(lock.isShut && !lock.asking, "a yes that arrives after backgrounding must not uncover")
+    }
+
+    @Test @MainActor func leavingAfterFailureClearsLockedState() async {
+        let lock = Lock { .no("no passcode") }
+        lock.scheduleAsk()
+        await lock.waitForAsk()
+        #expect(lock.isShut && lock.locked && lock.problem == "no passcode")
+        lock.leave(t)  // app switcher and next foreground prompt must not show stale failure words
+        #expect(lock.isShut && !lock.locked && lock.problem == nil && !lock.asking)
     }
 }

@@ -4,13 +4,13 @@ import SwiftUI
 /// When Greenlight is open and when it asks who's there: at launch, and after a minute away. The clock counts while the phone sleeps.
 struct Gate {
     enum Step { case wait, open, ask }
-    static let away: Duration = .seconds(60)
+    static let defaultAway: Duration = .seconds(60)
     let away: Duration
     private(set) var shut = true
     private var left: ContinuousClock.Instant?  // when it was last open, if that may still count
     private var due = false
 
-    init(away: Duration = Self.away) { self.away = away }
+    init(away: Duration = Self.defaultAway) { self.away = away }
 
     mutating func leave(_ now: ContinuousClock.Instant) {
         if !shut { left = now }
@@ -36,7 +36,7 @@ struct Gate {
 /// typing stays, and iOS's picture of the app for the app switcher shows the cover.
 @MainActor @Observable final class Lock {
     enum Said: Sendable { case yes, no(String?) }
-    private actor Scripted {
+    private actor Scripted {  // "yes,no,none": one answer per ask; the last one repeats
         private var steps: [String]
         init(_ raw: String) { steps = raw.split(separator: ",").map(String.init) }
         func next() -> Said {
@@ -44,7 +44,7 @@ struct Gate {
             return said == "yes" ? .yes : .no(said == "none" ? Lock.noPasscode : nil)
         }
     }
-    static let shared = Lock(away: GreenlightApp.argument("away").flatMap(Double.init).flatMap { $0.isFinite && $0 >= 0 ? .seconds($0) : nil } ?? Gate.away)
+    static let shared = Lock(away: GreenlightApp.argument("away").flatMap(Double.init).flatMap { $0.isFinite && $0 >= 0 && $0 <= 86_400 ? .seconds($0) : nil } ?? Gate.defaultAway)
     private(set) var asking = false
     private(set) var locked = false  // it asked and didn't get a yes; before that the cover has no words
     private(set) var problem: String?
@@ -55,7 +55,7 @@ struct Gate {
     @ObservationIgnored private var watching: [any NSObjectProtocol] = []
     @ObservationIgnored private let check: @Sendable () async -> Said
 
-    init(away: Duration = Gate.away, check: (@Sendable () async -> Said)? = nil) {
+    init(away: Duration = Gate.defaultAway, check: (@Sendable () async -> Said)? = nil) {
         self.gate = Gate(away: away)
         self.check = check ?? Lock.makeDefaultCheck()
     }
@@ -82,18 +82,17 @@ struct Gate {
 
     func leave(_ now: ContinuousClock.Instant = .now) {
         gate.leave(now)
-        asking = false
+        (asking, locked, problem) = (false, false, nil)
         task?.cancel()
-        task = nil
     }
 
-    @discardableResult func scheduleAsk() -> Task<Void, Never>? {
-        guard gate.shut, !asking else { return nil }
+    func scheduleAsk() {
+        guard gate.shut, !asking else { return }
         task?.cancel()
-        let next = Task { await self.ask() }
-        task = next
-        return next
+        task = Task { await self.ask() }
     }
+
+    func waitForAsk() async { await task?.value }
 
     private func on(_ name: Notification.Name, _ act: @escaping @MainActor (Lock, UIWindowScene) -> Void) {
         watching.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
@@ -110,7 +109,7 @@ struct Gate {
         asking = false
         task = nil
         switch why {
-        case .yes: gate.pass(); uncover()
+        case .yes: (locked, problem) = (false, nil); gate.pass(); uncover()
         case .no(let words): (locked, problem) = (true, words)
         }
     }
@@ -141,11 +140,11 @@ struct Gate {
     nonisolated private static let noPasscode = "This iPhone has no passcode. Set one in Settings › Face ID & Passcode, then come back."
 
     private func cover(_ scene: UIWindowScene) {
-        (locked, problem) = (false, nil)
         if let old = window {
             guard old.windowScene !== scene else { return }
             old.isHidden = true  // iOS dropped the scene it covered, and this is a new one
         }
+        (locked, problem) = (false, nil)
         for w in scene.windows {  // its words and its keyboard belong to nobody yet
             w.endEditing(true)
             w.accessibilityElementsHidden = true

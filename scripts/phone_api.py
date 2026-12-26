@@ -172,15 +172,6 @@ def _touch_seen(dev: dict[str, Any]) -> None:
                     d["seen"] = int(time.time())
 
 
-def device_of(token: str) -> str | None:
-    """The paired phone this token belongs to."""
-    dev = _holder(token)
-    if dev is None or dev.get("pending"):
-        return None
-    _touch_seen(dev)
-    return str(dev["id"])
-
-
 def revoke(device: str, waiting: bool = False) -> bool:
     """Take a phone off. `waiting`: only while nobody has allowed it."""
     with _devices(write=True) as doc:
@@ -309,11 +300,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         scheme, _, token = (self.headers.get("Authorization") or "").partition(" ")
         return token.strip() if scheme.lower() == "bearer" else ""
 
-    def _device(self) -> str | None:
+    def _known(self) -> dict[str, Any] | None:
         token = self._token()
         dev = _holder(token) if token else None
         if dev is None:
             self._refuse(401, "unpaired", "This phone isn't paired with this host.")
+        return dev
+
+    def _device(self) -> str | None:
+        dev = self._known()
+        if dev is None:
             return None
         if dev.get("pending"):
             where = "your Mac." if sys.platform == "darwin" else f"the host: phone_api.py allow {dev['id']}"
@@ -429,10 +425,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self._reject_body():
             return
         if path == "/v1/device":
-            token = self._token()
-            dev = _holder(token) if token else None
-            if dev is None:
-                return self._refuse(401, "unpaired", "This phone isn't paired with this host.")
+            if not (dev := self._known()):
+                return
             revoke(str(dev["id"]))  # allowed or still waiting: a phone may always take itself off
             return self._reply(200, {"did": "revoked"})
         if not self._device():
