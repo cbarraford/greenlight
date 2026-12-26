@@ -1024,8 +1024,9 @@ _fs = {m["kind"]: m for m in dash.moves(mine, full_send=True)}
 assert _fs["conflicts"]["auto"].startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease") and _fs["ci"]["auto"].startswith(dash.AUTO_HEAD + "You have my OK")
 assert _fs["threads"]["auto"].startswith(dash.AUTO_HEAD + "Push, post your replies")
 assert not any("until I say so" in m["auto"] or "When I say so" in m["auto"] for m in _fs.values() if m["kind"] in ("conflicts", "ci", "threads")), _fs
-# a red job that isn't the diff's: full send may rebase or retry once, where the dashboard's own run may not retry at all
+# a red job that isn't the diff's: full send may merge the target in or retry once, where the dashboard's own run may not retry at all
 assert "retry only the failed jobs, once" in _fs["ci"]["auto"] and "--force-with-lease" in _fs["ci"]["auto"], _fs["ci"]["auto"]
+assert ", merge origin/" in _fs["ci"]["auto"] and ", rebase onto" not in _fs["ci"]["auto"], _fs["ci"]["auto"]  # merging is the default; a rebase is for stacks
 assert "don't retry jobs" not in _fs["ci"]["auto"] and "Retry a flaky job only when I say so" not in _fs["ci"]["auto"]
 _ci = {m["kind"]: m for m in dash.moves(mine)}["ci"]
 assert "retry only the failed jobs" not in str(_ci.get("auto") or "") + _ci["prompt"]

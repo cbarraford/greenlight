@@ -458,6 +458,7 @@ marker = str(HOME / "job output")
 for kind, status, reason in (
     ("busy", "unsent", "request not sent"),
     ("network", "unknown", "request outcome unknown"),
+    ("timeout", "unknown", "request outcome unknown"),
     ("other", "rejected", "retry rejected"),
     ("argv", "unknown", "request outcome unknown"),
 ):
