@@ -2062,11 +2062,8 @@ def screen(ws, terminals):
         return None
     lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail]
     agent_name = ws["agent"].get("type") or terms[0].get("agentIdentity") or ""
-    matched_pane = bool(pane and f"{terms[0].get('tabId')}:{terms[0].get('leafId')}" == pane)
-    if matched_pane and ws["agent"].get("shells_checked"):
-        seen = ade_common.agent_state(lines, agent_name, live_shells=bool(ws["agent"].get("shells")))
-    else:
-        seen = ade_common.agent_state(lines, agent_name)
+    live = bool(ws["agent"].get("shells")) if pane and ws["agent"].get("shells_checked") else None  # pane: terms holds only its terminal
+    seen = ade_common.agent_state(lines, agent_name, live_shells=live)
     shown = ade_common._trim_tail(lines)  # use the same view of the composer as the state classifier
     seen["spinner"] = ade_common.spinner_above(shown)  # agy's under a wrapped tray row: only this and the model see it
     rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below
@@ -3559,9 +3556,9 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
 
 
 def _after_allows(r, nxt):
-    """Preparation steps that still run while an `(after #N)` dependency is open: reviews, review fixes and verification fixes."""
+    """Preparation steps that still run while an `(after #N)` dependency is open: reviews (asking the bot for one too), review fixes and verification fixes."""
     step = nxt.get("step")
-    if step in ("reviewed", "threads"):
+    if step in ("review_bot", "reviewed", "threads"):
         return True
     return step == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix"
 

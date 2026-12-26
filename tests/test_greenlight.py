@@ -1816,7 +1816,7 @@ _dep, _base = _ar("cleanup", 326, "Clean up redraws (after #346)"), _ar("bg", 34
 greenlight.after_holds([_dep, _base])
 assert _dep["next"]["owner"] == "dependency" and _dep["next"]["cmd"] is None and "#346" in _dep["next"]["action"], _dep["next"]
 assert _dep["next"]["step"] == "merge" and _base["next"]["owner"] == "agent"
-for _step, _verify in (("reviewed", None), ("threads", None), ("verified", {"phase": "fix"})):
+for _step, _verify in (("review_bot", None), ("reviewed", None), ("threads", None), ("verified", {"phase": "fix"})):
     _prep = _ar("cleanup", 326, "Clean up redraws (after #346)", step=_step, verify=_verify)
     greenlight.after_holds([_prep, _ar("bg", 346)])
     assert _prep["next"]["owner"] == "agent" and _prep["next"]["cmd"] == ["x"], (_step, _verify, _prep["next"])

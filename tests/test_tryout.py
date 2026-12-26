@@ -479,7 +479,7 @@ def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolate
         with mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
             assert run("free")["ok"]
     waits = [c.kwargs["wait_secs"] for c in acquire.call_args_list]
-    assert waits == [600, 4200] and waits[1] > tryout.GATE_SECS["test-ios"]
+    assert waits == [600, 12600] and waits[1] > tryout.GATE_SECS["test-ios"]
 
 
 def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
@@ -1502,6 +1502,15 @@ else:
     shots, tel, unp = tryout._capture_uitest_shots(repo, tmp_path / "out")
     assert len(shots) == 1 and Path(shots[0]).is_file() and tel.get("page_errors") == 0 and not unp, (shots, tel, unp)
 
+    # An older checkout's uitest.py has no `build` (argparse refuses it): `start` builds, under both limits together.
+    older = "import argparse, sys\nif sys.argv[1] == 'build':\n    p = argparse.ArgumentParser()\n" \
+        "    p.add_subparsers(dest='cmd').add_parser('start')\n    p.parse_args()\n"
+    legacy = fake_uitest.replace('if cmd == "build":\n    time.sleep(1.3)', 'if cmd == "never":\n    pass').replace(
+        'assert "--binary" in sys.argv and sys.argv[sys.argv.index("--binary") + 1] == ' + repr(str(fake_bin)), 'time.sleep(1.3)\n    assert "--binary" not in sys.argv')
+    (repo / "scripts" / "uitest.py").write_text(older + legacy)
+    shots, tel, unp = tryout._capture_uitest_shots(repo, tmp_path / "out-older")
+    assert len(shots) == 1 and not unp, (shots, tel, unp)
+
     # Real uitest.py `build` subcommand prints the compiled binary path as JSON.
     with mock.patch.object(uitest, "build_test_binary", return_value=fake_bin), \
          mock.patch.object(sys, "argv", ["uitest.py", "build"]), \
@@ -1526,16 +1535,16 @@ def test_bughunt_fuzz_gets_1500s_and_outlasts_prebake_budget(isolated_env, tmp_p
         assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["bughunt-fuzz"], orchestrate.GATE_BUDGET) is False
 
 
-def test_ios_slot_queues_fifo_and_waits_for_live_holders_up_to_cap(isolated_env, tmp_path):
-    """Two waiters on a held `ios` slot get it in arrival order; a live holder extends wait up to the overall cap."""
+def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):
+    """Two waiters on a held `ios` slot get it in arrival order; the wait outlasts one suite ahead and has an overall cap."""
     from concurrent.futures import ThreadPoolExecutor
 
     _, _, tryout, *_ = isolated_env
     folder = tmp_path / "locks/ios"
     order: list[str] = []
 
-    def enter(label, wait_secs=10.0, max_wait_secs=None):
-        with tryout.acquire_slot(folder, wait_secs=wait_secs, max_wait_secs=max_wait_secs, label=label):
+    def enter(label):
+        with tryout.acquire_slot(folder, wait_secs=10, label=label):
             order.append(label)
 
     def queued(n):
@@ -1556,22 +1565,12 @@ def test_ios_slot_queues_fifo_and_waits_for_live_holders_up_to_cap(isolated_env,
         f2.result()
     assert order == ["holder", "ios-1", "ios-2"] and not tryout.gui_waiters(folder)
 
-    # A waiter whose slot holder is alive keeps waiting past one suite's length (`wait_secs`) up to `max_wait_secs`.
-    order.clear()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with tryout.acquire_slot(folder, label="holder"):
-            fut = pool.submit(enter, "patient", 0.15, 5.0)
-            queued(1)
-            time.sleep(0.35)  # past wait_secs (0.15s), still under max_wait_secs (5.0s)
-            assert not fut.done()
-            order.append("holder")
-        fut.result()
-    assert order == ["holder", "patient"]
-
-    # Overall cap still stops a waiter when the holder never finishes.
+    # The default wait covers more than one whole suite ahead, and still ends when the holder never finishes.
+    assert 2 * tryout.GATE_SECS["test-ios"] < tryout.IOS_WAIT_SECS
     with (
         tryout.acquire_slot(folder, label="stuck"),
         pytest.raises(TimeoutError, match="after 0.3s"),
-        tryout.acquire_slot(folder, wait_secs=0.1, max_wait_secs=0.3, label="capped"),
+        tryout.acquire_slot(folder, wait_secs=0.3, label="capped"),
     ):
-        pytest.fail("should have timed out at overall cap")
+        pytest.fail("should have timed out at the cap")
+    assert not tryout.gui_waiters(folder)

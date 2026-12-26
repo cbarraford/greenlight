@@ -81,8 +81,7 @@ GATE_SECS = {
     "test-ios": 3900,  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
     "bughunt-fuzz": 1500,  # full UI fuzz runs take ~500-900 s; 600 s cut off passing runs
 }
-IOS_WAIT_SECS = GATE_SECS["test-ios"] + 300  # one whole suite ahead in its single slot, and its cleanup
-IOS_MAX_WAIT_SECS = IOS_WAIT_SECS * 3  # overall cap while live iPhone runs ahead in the queue finish
+IOS_WAIT_SECS = (GATE_SECS["test-ios"] + 300) * 3  # up to three whole suites (and their cleanup) ahead in its queue
 UITEST_BUILD_SECS = 600
 UITEST_START_SECS = 180
 MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
@@ -251,18 +250,10 @@ def gui_waiters(folder: Path) -> list[dict[str, Any]]:
     return [{**w, "position": i} for i, w in enumerate(waiting, 1)]
 
 
-def _slot_holder_alive(slot: Path) -> bool:
-    active = state_io.read_json(slot / "meta.json", {})
-    pid = active.get("pid") if isinstance(active, dict) else None
-    return isinstance(pid, int) and state_io.pid_alive(pid)
-
-
 @contextlib.contextmanager
-def _gui_slot(folder: Path, label: str, wait: float, first: bool = False, max_wait: float | None = None):
+def _gui_slot(folder: Path, label: str, wait: float, first: bool = False):
     folder.mkdir(parents=True, exist_ok=True)
-    now = time.monotonic()
-    deadline = now + wait
-    cap = now + max(wait, max_wait) if max_wait is not None else deadline
+    deadline = time.monotonic() + wait
     slot = folder / "slot-1.lock"
     with state_io.file_lock(folder / "queue.lock"):
         waiting = gui_waiters(folder)
@@ -282,39 +273,28 @@ def _gui_slot(folder: Path, label: str, wait: float, first: bool = False, max_wa
                         ticket.unlink(missing_ok=True)
                         yield slot
                         return
-            now = time.monotonic()
-            remaining = deadline - now
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
-                ahead = bool(queue) and queue[0]["number"] != number
-                if cap > now and (_slot_holder_alive(slot) or ahead):
-                    remaining = cap - now
-                else:
-                    raise TimeoutError(f"{folder.name} slot busy")
+                raise TimeoutError(f"{folder.name} slot busy")
             time.sleep(min(remaining, 1))
     finally:
         ticket.unlink(missing_ok=True)
 
 
 @contextlib.contextmanager
-def acquire_slot(
-    lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: float = DEFAULT_SLOT_WAIT_SECS,
-    label: str = "", first: bool = False, max_wait_secs: float | None = None,
-):
+def acquire_slot(lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: float = DEFAULT_SLOT_WAIT_SECS, label: str = "", first: bool = False):
     """Acquire one of `max_slots` atomic lock directories, reclaiming dead PIDs automatically.
 
-    `first` (the desktop only) queues ahead of every waiter without it; the slot's holder still finishes.
-    `max_wait_secs` caps how long a queued `ios` waiter keeps waiting past `wait_secs` while a live holder or waiter is ahead."""
+    The desktop and the iPhone slot are first come, first served; `first` (the desktop only) queues ahead of every
+    waiter without it, and the slot's holder still finishes."""
     stack = contextlib.ExitStack()
     try:  # only the wait is "busy": a TimeoutError from the caller's body passes through as itself
-        if lock_dir.name == "gui":
+        if lock_dir.name in ("gui", "ios"):
             held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs, first))
-        elif lock_dir.name == "ios":
-            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs, first=False, max_wait=max_wait_secs))
         else:
             held = stack.enter_context(state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
     except TimeoutError as e:
-        waited = max(wait_secs, max_wait_secs) if lock_dir.name == "ios" and max_wait_secs is not None else wait_secs
-        raise TimeoutError(f"all {max_slots} tryout slot(s) busy in {lock_dir} after {waited}s") from e
+        raise TimeoutError(f"all {max_slots} tryout slot(s) busy in {lock_dir} after {wait_secs}s") from e
     with stack:
         yield held
 
@@ -744,7 +724,7 @@ def _capture_uitest_shots(
         start_cmd = [*prefix, "start", "--fixture", "default"]
         if bin_path:
             start_cmd.extend(["--binary", bin_path])
-        start_to = _remaining_timeout(deadline, UITEST_START_SECS)
+        start_to = _remaining_timeout(deadline, UITEST_START_SECS if bin_path else UITEST_BUILD_SECS + UITEST_START_SECS)  # no path: it builds too
         if start_to is not None and start_to <= 0:
             telemetry["budget_exceeded"] = True
             unproven.append("screenshots skipped (tryout budget exhausted)")
@@ -918,14 +898,10 @@ def _capture_shots_budgeted(
 @contextlib.contextmanager
 def _try_acquire_slot(
     slot_dir: Path, max_slots: int, wait_secs: int, label: str, deadline: float | None,
-    max_wait_secs: int | None = None,
 ) -> Iterator[bool]:
     with contextlib.ExitStack() as stack:
         try:
-            kw: dict[str, Any] = {"max_slots": max_slots, "wait_secs": wait_secs, "label": label}
-            if max_wait_secs is not None:
-                kw["max_wait_secs"] = max_wait_secs
-            stack.enter_context(acquire_slot(slot_dir, **kw))
+            stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
         except TimeoutError:
             if deadline is not None or slot_dir.name in ("gui", "ios"):  # after other pools: keep what they passed
                 yield False
@@ -937,14 +913,11 @@ def _try_acquire_slot(
 def _run_pool_phase(
     pool_dir: Path, batch: list[str], cwd: Path, max_slots: int, slot_wait_secs: int,
     fail_fast: bool, extra_env: dict[str, str] | None, gate_timeout: int | None, deadline: float | None,
-    max_wait_secs: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], bool, bool]:
     rem_wait = _remaining_timeout(deadline, slot_wait_secs)
     if rem_wait is not None and rem_wait <= 0:
         return [], [], ["tryout budget exhausted before pool slot acquisition"], list(batch), True, True
-    rem_max = _remaining_timeout(deadline, max_wait_secs) if max_wait_secs is not None else None
-    with _try_acquire_slot(pool_dir, max_slots=max_slots, wait_secs=rem_wait or max(1, slot_wait_secs),
-                           label=cwd.name, deadline=deadline, max_wait_secs=rem_max) as acquired:
+    with _try_acquire_slot(pool_dir, max_slots=max_slots, wait_secs=rem_wait or max(1, slot_wait_secs), label=cwd.name, deadline=deadline) as acquired:
         if not acquired:
             return [], [], ["tryout slot busy within budget"], list(batch), True, True
         r, d, u, sk, failed = _run_gate_batch(cwd, batch, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout, deadline=deadline)
@@ -992,7 +965,6 @@ def _exec_split_pools(
     want_screenshots: bool, fail_fast: bool, extra_env: dict[str, str] | None,
     slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS, gate_timeout: int | None = None,
     deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS, ios_wait_secs: int = IOS_WAIT_SECS,
-    ios_max_wait_secs: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
     """Run CPU gates (`typecheck`, `test-swift`), the iPhone suite and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
     cpu_gates = [g for g in gate_list if g in CPU_REMOTE_GATES]
@@ -1006,17 +978,12 @@ def _exec_split_pools(
     shots: list[str] = []
     tel: dict[str, Any] = {"split_pools": True}
     aborted = False
-    for pool_dir, batch, wait, max_wait in (
-        (slot_dir, other_gates, slot_wait_secs, None),
-        (slot_dir / "cpu", cpu_gates, slot_wait_secs, None),
-        (slot_dir / "ios", ios_gates, ios_wait_secs, ios_max_wait_secs),
-    ):
+    for pool_dir, batch, wait in ((slot_dir, other_gates, slot_wait_secs), (slot_dir / "cpu", cpu_gates, slot_wait_secs),
+                                  (slot_dir / "ios", ios_gates, ios_wait_secs)):
         if not batch or aborted:
             skipped.extend(batch if aborted else [])
             continue
-        r, d, u, sk, failed, over = _run_pool_phase(
-            pool_dir, batch, cwd, max_slots, wait, fail_fast, extra_env, gate_timeout, deadline, max_wait_secs=max_wait,
-        )
+        r, d, u, sk, failed, over = _run_pool_phase(pool_dir, batch, cwd, max_slots, wait, fail_fast, extra_env, gate_timeout, deadline)
         results.extend(r)
         defects.extend(d)
         unproven.extend(u)
@@ -1068,7 +1035,6 @@ def exec_local(
 
     gui_wait = GUI_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
     ios_wait = IOS_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
-    ios_max_wait = IOS_MAX_WAIT_SECS if slot_wait_secs is None else None
     if slot_wait_secs is None:
         slot_wait_secs = DEFAULT_SLOT_WAIT_SECS
     gate_list = list(gates)
@@ -1087,7 +1053,7 @@ def exec_local(
             results, defects, unproven, skipped, shots, extra_tel = _exec_split_pools(
                 cwd, out_dir, gate_list, slot_dir, max_slots, want_screenshots, fail_fast,
                 swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait, ios_wait_secs=ios_wait,
-                ios_max_wait_secs=ios_max_wait, gate_timeout=gate_timeout, deadline=deadline,
+                gate_timeout=gate_timeout, deadline=deadline,
             )
             telemetry.update(extra_tel)
         else:
@@ -1724,7 +1690,7 @@ def _execute_pending_gates(
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
     ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(GATE_SECS.get(g, 0) for g in pending)
     if eff_budget is None and split_pools and IOS_REMOTE_GATES.intersection(pending):
-        ssh_to += slot_wait or IOS_MAX_WAIT_SECS  # its own pool's wait, up to the queue cap
+        ssh_to += slot_wait or IOS_WAIT_SECS  # its own pool's wait
     if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
         # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
         cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))

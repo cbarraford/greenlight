@@ -334,9 +334,8 @@ def agent_type(title, cmd=""):
 
 
 def _claude_shells(lines, live_shells=None):
-    """Process check decides when readable (`True`/`False`); `None` falls back to the screen clock."""
-    live = live_shells() if callable(live_shells) else live_shells
-    return bg_shells(lines, live_shells=live)
+    """`live_shells()` (the pane's processes) decides when it can read them; None, or no way to look, falls back to the screen clock."""
+    return bg_shells(lines, live_shells=live_shells() if live_shells else None)
 
 
 def _state(title, tail=None, cmd="", _ask_checked=False, live_shells=None):
@@ -1357,15 +1356,12 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     if ask := prompt_ask(tail or []):  # the pane's own agent names it: Gemini 0.72's trust question is word for word Claude's
         return kind, "waiting", {**ask, "agent": kind}, False, False
     p.pop("_shells_checked", None)
-    probed: list[bool | None] = []
 
     def _check_live():
-        if not probed:
-            res = _live_shells(p["handle"], p.get("pid"))
-            probed.append(res)
-            if res is not None:
-                p["_shells_checked"] = True
-        return probed[0]
+        live = _live_shells(p["handle"], p.get("pid"))
+        if live is not None:
+            p["_shells_checked"] = True
+        return live
 
     s, shells = _state(title, tail, kind, _ask_checked=True, live_shells=_check_live if kind == "claude" else None)
     hard_stop = False
@@ -1377,6 +1373,8 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
         if (fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ())
                 and seen_st not in ("rate_limited", "logged_out")):
             s = "working"
+    if s == "done" and kind == "claude" and not p.get("_shells_checked") and _check_live():  # a draft or an error on screen hid them from _state
+        s, shells = "working", True
     if kind == "claude" and s == "waiting" and owner:  # an AskUserQuestion picker: its question, from the transcript
         return kind, s, ade_common.claude_ask(owner, tail or [], _claude_home(p.get("session"))), False, False
     return kind, s, None, shells, False
@@ -1558,7 +1556,7 @@ def _pane_working_or_starting(p, now):
     scr = screen(p["handle"])
     if scr is None:
         return None
-    st, _ = _state(p.get("title"), scr, cmd)
+    st, _ = _state(p.get("title"), scr, cmd, live_shells=lambda: _live_shells(p["handle"], p.get("pid")))  # as the scan reads it
     if st == "working":
         return kind, p["handle"]
     if st == "waiting":
