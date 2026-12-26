@@ -1510,7 +1510,7 @@ def _apply_warm_sentinel(p, d, stderr_buf):
 
 def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None, on_pid=None):
     sid, private = None, set[str]()
-    state = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": ""}
+    state: dict[str, Any] = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": ""}
     for sid_, _ in norm.running:  # a rerun is a new process: steps the last one left open ended with it
         emit(e="step_done", id=sid_, ok=False, out="interrupted")
     if norm.plan_keys is not None:  # …and its plan and pace aren't this one's
@@ -1535,6 +1535,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
         except ValueError:
             d = None
         if not isinstance(d, dict):
+            norm.saw_stdout = norm.saw_stdout or bool(line.strip())
             state["plain"] = (state["plain"] + line)[-2000:]  # words instead of events: often why it can't run
             state["lost"] = state["lost"] or _names_lost(engine, line, norm.resumed)  # kept however much it prints after
             continue
@@ -1545,6 +1546,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
             continue
         if _apply_warm_sentinel(p, d, stderr_buf):
             break
+        norm.saw_stdout = True
         TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
         state["heard"] = True
         sid = _extract_sid(d, sid)
@@ -1605,6 +1607,8 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
             emit(**event)
         done, norm.reply = True, norm.text
     if not done and p.returncode:
+        if not norm.saw_stdout and harness.cli_never_ran(p.returncode, ""):
+            norm.never_ran_rc = p.returncode
         return sid, cli_error or f"exit {p.returncode}"
     if state["failed_done"]:
         norm.error = cli_error
@@ -2665,7 +2669,7 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     TURN["norm"], norm.base = norm, codex_base(sid) if engine == "codex" and sid else (0, 0)
 
     def invoke(session_id, message, *, first=False):
-        norm.notice, norm.resumed = "", session_id or ""
+        norm.notice, norm.resumed, norm.never_ran_rc = "", session_id or "", None
         if norm.images:  # nothing a failed run said, or failed on, belongs to the next one
             if norm.text:  # it's on screen
                 emit(e="text_reset")
@@ -2698,7 +2702,10 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
         emit(e="status", text="Reply ignored your message, asking again")
         norm.text, norm.denials = "", []
         return invoke(result.new_sid or sid, RETRY_PREFIX + text)
-    if sid and not request.compact and not norm.denials and not TURN.get("allow") and _session_lost(result, sid):
+    if (sid and not request.compact and not norm.denials and not TURN.get("allow")
+            and norm.never_ran_rc != 127 and _session_lost(result, sid)):  # 127: no Node, so a new session can't start either
+        refused = norm.images and IMAGE_REJECTION.search(_attempt_err_text(result.err, norm))
+        first_never_ran_rc = None if refused else norm.never_ran_rc
         emit(e="status", text="Session lost, starting a new one")
         norm.error = norm.pending_done = None
         key = f"{engine}:new"
@@ -2706,7 +2713,10 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
         seen = seen_load(key)
         norm.base = (0, 0)
         norm.denials = []
-        return invoke(None, request.message(engine, None, key, seen, handoff, norm.image_marker))
+        result = invoke(None, request.message(engine, None, key, seen, handoff, norm.image_marker))
+        if first_never_ran_rc is None:
+            result.norm.never_ran_rc = None
+        return result
     return result
 
 
@@ -2809,7 +2819,9 @@ def _run_chat_candidates(ordered, proactive, request):
         if result.err == "another turn running":
             raise _TurnRejected("Another message is still running in this chat.")
         err_text = _attempt_err_text(result.err, result.norm)
-        why = harness.fallback_reason(err_text, missing=result.missing_bin) or ("unavailable" if result.unusable else None)
+        never_ran_rc = None if (result.norm.images and IMAGE_REJECTION.search(err_text)) else getattr(result.norm, "never_ran_rc", None)
+        why = (harness.fallback_reason(err_text, missing=result.missing_bin, returncode=never_ran_rc, stdout="")
+               or ("unavailable" if result.unusable else None))
         if why == "rate_limit":
             harness.record_limit(keyed, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])

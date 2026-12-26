@@ -2325,15 +2325,29 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
     if ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):  # wt's own error is a command line to type
         raise RuntimeError(f"{_repo_config.repo_name(main)} already has a branch named {name}: pick another name")
+    hook_warn = None
     pre = harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
-    if pre:
-        harness.flag_untrusted_branch(main, name)
+    flagged = pre and harness.flag_untrusted_branch(main, name)
     try:
         path = worktrunk.create(main, name, base)
-    except Exception:
-        if pre:
-            harness.unflag_missing_branch(main, name)
-        raise
+    except Exception as e:
+        path = worktrunk.made_despite_hook(main, name, e)
+        if not path:
+            ref = f"refs/heads/{name}"
+            if worktrunk.made_branch(e, name):
+                gone = ade_common.git(main, "for-each-ref", "--format=%(worktreepath)", ref)
+                if gone and not os.path.lexists(gone):  # the hook deleted the folder: git's record of it holds the name too
+                    ade_common.git(main, "worktree", "remove", "--", gone)  # not one git is still making: that's locked
+            # git made the branch, then lost the checkout: free its name, unless a worktree is on it. Only the ref: `branch -D`
+            # drops its config too, an untrusted flag or an upstream that adopt.py's restored branch still needs. An untrusted
+            # one stays, flagged, when git stopped at a held .git/config.lock: its flag can't be taken back either
+            if (worktrunk.made_branch(e, name) and not (pre and "could not lock config file" in getattr(e, "said", ""))
+                    and ade_common.git(main, "for-each-ref", "--format=%(refname)%(worktreepath)", ref) == ref):
+                ade_common.git(main, "update-ref", "-d", ref)
+            if flagged:
+                harness.unflag_missing_branch(main, name)
+            raise
+        hook_warn = f"The workspace was made, but the repo's post-checkout git hook {worktrunk.hook_said(e)}"
     remember(main)
     if harness.is_untrusted_create(main, path, name=name, base=base, comment=comment):
         try:
@@ -2352,9 +2366,11 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
                 ios.bootstrap_worktree(path)
     ade_common.set_goal(path, comment)  # none too: a deleted workspace's goal may still be stored under this path
     out: dict = {"worktree": {"id": path, "path": path}}
+    if hook_warn:
+        out["warn"] = hook_warn
     ran, err = trust.repo_hook("setup", path, main) if hooks else (False, None)
     if not ran and err == "untrusted":
-        out["warn"] = "the repo's setup isn't approved (trust.py status), so it didn't run"
+        out["warn"] = (f"{out['warn']}; " if "warn" in out else "") + "the repo's setup isn't approved (trust.py status), so it didn't run"
     elif err:
         out["error"] = f"the workspace was made, but the repo's setup failed ({err}): no agent started"
         return out

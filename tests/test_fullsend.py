@@ -3286,6 +3286,78 @@ def test_a_me_row_waiting_to_push_gets_the_publish_question_not_the_waiting_ping
     assert audit._recorded_push_allowed(r, head, target)
 
 
+@pytest.mark.parametrize("push", [{"label": "Push it", "pushes": True}, {"label": "Push the rebased branch"}, {"label": "Finish it", "pushes": True}])
+@pytest.mark.parametrize("first", ["agent", "publish"])
+def test_a_push_answer_waits_for_the_yes_the_gate_reads(waiting, monkeypatch, first, push):
+    """An agent asks to push a rewritten branch among other words, so its own question goes out beside the publish question,
+    the only one whose yes the gate takes. "Push it" on both, in either order, sends the agent once, when the gate takes it."""
+    import asks
+    import audit
+    import dash
+    import harness
+    r, git, scan = waiting
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    _record_launches(monkeypatch)
+    monkeypatch.setattr(asks, "_spent", [0.0])
+    sent = []
+    monkeypatch.setattr(dash, "answer", lambda name, say, *a, **kw: sent.append(say) or {})
+    monkeypatch.setattr(dash, "run", lambda name, say, *a, **kw: sent.append(say) or {})
+    say = {"question": "Replace the PR's commits?", "confidence": 0.5, "answers": [
+        {"id": "tell", "say": "Push the branch through the audit.", **push},
+        {"id": "tell", "label": "Compare both first, don't push", "say": "Do not push yet. Compare both heads."}, {"id": "leave", "label": "Leave it"}]}
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: json.dumps(say))
+    said = "Rebased onto main. May I replace the old commits, or would you rather compare them first?"
+    scan(said=said)
+    assert r["next"]["owner"] == "me" and not orchestrate._waits_on_push(r)
+    assert orchestrate.phase_me([r], {}) == [r["name"]]
+    d, = _open(r["id"])
+    assert asks.PUSH_ELSEWHERE in d["question"] and d["acts"][0]["label"] == push["label"]
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: "")
+    publish = fullsend.hold_key(r, head, "diverged")
+
+    def answer(which):
+        if which == "agent":
+            _edit(r["id"], picked=0, choice=0, answer=push["label"], answered=int(time.time()), answer_via=next(iter(decisions.REPLY)))
+        else:
+            _plan_act(r)  # still asked while the agent's own question is answered and waits
+            assert _open(publish)[0]["options"] == ["Push it", "Leave it"] and asks.PUSH_ELSEWHERE not in _open(publish)[0]["question"]
+            _reply("Push it")
+        scan(said=said)
+    answer(first)
+    assert asks.run_answers([r]) == [] and not sent and not _publishes(r)
+    answer("publish" if first == "agent" else "agent")
+    assert len(asks.run_answers([r])) == 1 and len(sent) == 1 and sent[0].startswith("Push the branch through the audit.")
+    scan(agent={"state": "working", "type": "codex", "terminal": "%7"}, screen={"state": "working", "prob": 1})
+    assert audit._recorded_push_allowed(r, head, target)
+    assert asks.run_answers([r]) == [] and len(sent) == 1
+
+
+def test_only_an_answer_that_pushes_a_rewritten_branch_waits(waiting, monkeypatch):
+    """"Leave it" on the publish question keeps the push waiting. An answer that doesn't push, one on the publish question
+    itself, one whose PR moved and one a day old don't wait, nor does any on a branch that wasn't rewritten or without Full send."""
+    import asks
+    r, git, scan = waiting
+    head = git("rev-parse", "HEAD")
+    scan(said="Rebased onto main. May I replace the old commits, or would you rather compare them first?")
+    push, look = {"id": "tell", "label": "Push it", "pushes": True}, {"id": "tell", "label": "Compare first, don't push"}
+    rec = {"key": r["id"], "sha": r["mr"]["sha"], "goal": r.get("goal"), "answered": int(time.time())}
+    assert asks._awaits_push_yes(rec, r, push) and not asks._awaits_push_yes(rec, r, look)
+    assert not asks._awaits_push_yes(rec | {"key": fullsend.hold_key(r, head, "diverged")}, r, push)
+    assert not asks._awaits_push_yes(rec | {"sha": "0" * 40}, r, push)
+    assert not asks._awaits_push_yes(rec | {"answered": int(time.time()) - asks.LATE_SECS - 5}, r, push)
+    _plan_act(r)
+    _reply("Leave it")
+    assert asks._awaits_push_yes(rec, r, push)
+    with monkeypatch.context() as m:
+        m.setattr(fullsend, "relation", lambda row: "ahead")
+        assert not asks._awaits_push_yes(rec, r, push)
+    with monkeypatch.context() as m:  # a checkout that can't be read never stops the answers behind it: the gate still refuses this push
+        m.setattr(fullsend, "relation", lambda row: 1 / 0)
+        assert not asks._awaits_push_yes(rec, r, push)
+    monkeypatch.setattr(fullsend, "is_member", lambda row: False)
+    assert not asks._awaits_push_yes(rec, r, push)
+
+
 def test_a_parked_rewritten_row_asks_push_it_launches_and_the_gate_takes_it(waiting, monkeypatch):
     """The row's own question is open (asking_holds makes it yours): the publish question still goes out, only for you to
     answer, never while its agent works; your "Push it" un-parks it, the push launches and the real gate takes the running
@@ -5598,6 +5670,40 @@ def test_rewrite_review_rejects_custom_merge_driver(rewrite_review_case, monkeyp
     monkeypatch.setattr(rewrite_review.diag, "event", lambda *a, **kw: events.append(kw))
     assert rewrite_review.review(r, head, target) is None
     assert events and events[-1]["reason"] == "merge_driver" and not fullsend.rebase_matches(r, head, target)
+
+
+def test_rewrite_review_reads_a_union_merge(rewrite_review_case, monkeypatch):
+    """merge=union keeps both sides, so the reviewer still sees the line a rewrite dropped."""
+    import rewrite_review
+    r, git, _, _, _ = rewrite_review_case
+    root, first = Path(r["path"]), r["mr"]["sha"]
+    git("checkout", "-q", "-B", "tip", "origin/main")
+    (root / ".gitattributes").write_text("notes merge=union\n")
+    (root / "notes").write_text("theirs\n")
+    git("add", "-A")
+    git("commit", "-m", "Union notes")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    target = git("rev-parse", "HEAD")
+    git("checkout", "-q", "-B", "b7", first)
+    (root / "big").write_text("line\n" * 30000)
+    (root / "notes").write_text("ours\n")
+    git("add", "-A")
+    git("commit", "-m", "Big")
+    old = r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", old)
+    git("reset", "--hard", target)
+    git("checkout", old, "--", "big", "flake")
+    git("commit", "-m", "Dropped our note")
+    calls = _asks_compact(monkeypatch, [NO])
+    assert rewrite_review.review(r, git("rev-parse", "HEAD"), target) == "Dropped work"
+    seen = _evidence(calls[0])
+    assert "CONFLICT" not in seen["merge notes"] and "-ours" in seen["changes"] and "-theirs" not in seen["changes"]
+
+
+def test_checklist_merges_keep_both_sides():
+    out = subprocess.run(["git", "check-attr", "merge", ".greenlight/checklist.md"], cwd=Path(__file__).resolve().parents[1],
+                         capture_output=True, text=True, check=True).stdout
+    assert out.strip().endswith(": union")
 
 
 def test_rewrite_review_shows_both_sides_of_a_conflict(rewrite_review_case, monkeypatch):
