@@ -71,6 +71,63 @@ def test_fast_entry_constants_match_chat_and_scope(tmp_path):
     assert not (tmp_path / "chat" / "scope.lock").exists()
 
 
+def test_fast_entry_tells_a_turn_which_stop_came_before_it(tmp_path):
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    stub = tmp_path / "stub_chat.py"
+    stub.write_text("import json, os\nprint(json.dumps({'e': 'done', 'stop': os.environ['GREENLIGHT_TURN_STOP']}))\nprint(json.dumps({'e': 'end'}))\n")
+    code = f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); from chat_core import fast_entry; sys.exit(fast_entry.maybe_run_fast({str(stub)!r}, ['send']))"
+    for stop in ("", "s1"):
+        if stop:
+            (chat_dir / fast_entry.LAST_STOP).write_text(stop)
+        out = subprocess.check_output([sys.executable, "-c", code], input="hello", text=True, env=os.environ | {"CHAT_DIR": str(chat_dir)})
+        assert next(e for e in map(json.loads, out.splitlines()) if e["e"] == "done")["stop"] == stop
+
+
+def test_fast_entry_captures_stop_before_stdin_upload(tmp_path):
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    (chat_dir / fast_entry.LAST_STOP).write_text("s1")
+    stub = tmp_path / "stub_chat.py"
+    stub.write_text("import json, os\nprint(json.dumps({'e': 'done', 'stop': os.environ['GREENLIGHT_TURN_STOP']}))\nprint(json.dumps({'e': 'end'}))\n")
+    code = f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); from chat_core import fast_entry; sys.exit(fast_entry.maybe_run_fast({str(stub)!r}, ['send']))"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=os.environ | {"CHAT_DIR": str(chat_dir)},
+    )
+    try:
+        # _read_markers snapshots markers and releases conversation.lock before turns/ is created and sys.stdin.read() blocks.
+        deadline = time.monotonic() + 5.0
+        while not (chat_dir / fast_entry.TURNS).is_dir():
+            assert time.monotonic() < deadline, "maybe_run_fast did not snapshot markers before stdin"
+            time.sleep(0.01)
+        (chat_dir / fast_entry.LAST_STOP).write_text("s2")
+        out, err = proc.communicate("hello", timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 0, err
+    assert next(e for e in map(json.loads, out.splitlines()) if e["e"] == "done")["stop"] == "s1"
+
+
+def test_fast_entry_last_stop_ignores_corrupt_contents(tmp_path):
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    stub = tmp_path / "stub_chat.py"
+    stub.write_text("import json, os\nprint(json.dumps({'e': 'done', 'stop': os.environ['GREENLIGHT_TURN_STOP']}))\nprint(json.dumps({'e': 'end'}))\n")
+    code = f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); from chat_core import fast_entry; sys.exit(fast_entry.maybe_run_fast({str(stub)!r}, ['send']))"
+    for raw in (b"\xff\xfe", b"\x00" * 32, b"s1\x00s2", b"a" * 200):
+        (chat_dir / fast_entry.LAST_STOP).write_bytes(raw)
+        assert fast_entry.last_stop(str(chat_dir)) == ""
+        out = subprocess.check_output([sys.executable, "-c", code], input="hello", text=True, env=os.environ | {"CHAT_DIR": str(chat_dir)})
+        assert next(e for e in map(json.loads, out.splitlines()) if e["e"] == "done")["stop"] == ""
+
+
 def test_fast_entry_maybe_run_fast_send_and_follow(tmp_path, monkeypatch):
     chat_dir = tmp_path / "chat"
     chat_dir.mkdir()

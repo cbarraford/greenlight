@@ -23,6 +23,8 @@ from _gl import proc as _gl_proc
 TURNS = "turns"
 TURN_ID = re.compile(r"[0-9a-f]{32}")
 TURN_GEN = "GREENLIGHT_TURN_GEN"
+TURN_STOP = "GREENLIGHT_TURN_STOP"  # the runner's environment: the last Stop before it was started
+LAST_STOP = "last.stop"
 TURN_KEEP = 86400
 TURN_GRACE = 10
 GENERATION = "conversation.gen"
@@ -77,7 +79,17 @@ def _prune_old_turns(chat_dir: str) -> None:
                         os.remove(f)
 
 
-def _read_generation(chat_dir: str) -> str:
+def last_stop(chat_dir: str) -> str:
+    """Which Stop was the last one here; "" before the first. A turn that finds another one than it was started with was stopped too."""
+    try:
+        with open(os.path.join(chat_dir, LAST_STOP), encoding="utf-8") as fh:
+            val = fh.read(65).strip()
+    except (OSError, ValueError):
+        return ""
+    return val if len(val) <= 64 and "\x00" not in val else ""
+
+
+def _read_markers(chat_dir: str) -> tuple[str, str]:
     os.makedirs(chat_dir, mode=0o700, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(chat_dir, 0o700)
@@ -86,20 +98,24 @@ def _read_generation(chat_dir: str) -> str:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         gen_path = os.path.join(chat_dir, GENERATION)
+        gen = ""
         try:
-            with open(gen_path) as fh:
-                val = fh.read().strip()
-            if val:
-                return val
-        except OSError:
+            with open(gen_path, encoding="utf-8") as fh:
+                gen = fh.read().strip()
+        except (OSError, ValueError):
             pass
-        val = uuid.uuid4().hex
-        _write_private(gen_path, val)
-        return val
+        if not gen:
+            gen = uuid.uuid4().hex
+            _write_private(gen_path, gen)
+        return gen, last_stop(chat_dir)
     finally:
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def _read_generation(chat_dir: str) -> str:
+    return _read_markers(chat_dir)[0]
 
 
 class FileWaiter:
@@ -219,6 +235,7 @@ def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
         os.chmod(chat_dir, 0o700)
     if cmd == "follow":
         return follow_stream(chat_dir, argv[1] if len(argv) > 1 else "")
+    gen, stop = _read_markers(chat_dir)
     turns_dir = os.path.join(chat_dir, TURNS)
     os.makedirs(turns_dir, mode=0o700, exist_ok=True)
     with contextlib.suppress(OSError):
@@ -229,7 +246,6 @@ def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
     log, meta, inp = _turn_paths(chat_dir, tid)
     with os.fdopen(os.open(inp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
         fh.write(data)
-    gen = _read_generation(chat_dir)
     out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
     try:
         p = subprocess.Popen(
@@ -239,7 +255,7 @@ def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
             stderr=subprocess.DEVNULL,
             cwd=chat_dir,
             start_new_session=True,
-            env=os.environ | {TURN_GEN: gen},
+            env=os.environ | {TURN_GEN: gen, TURN_STOP: stop},
         )
     finally:
         os.close(out)
