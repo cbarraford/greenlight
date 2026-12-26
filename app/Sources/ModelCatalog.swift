@@ -57,7 +57,7 @@ func helperCallPath(bin: String, home: String = NSHomeDirectory(), inherited: St
     let tail = inherited.flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin:/bin"
     let base = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(tail)"
     let dir = (bin as NSString).deletingLastPathComponent
-    return dir.hasPrefix("/") ? "\(dir):\(base)" : base
+    return dir.hasPrefix("/") && !dir.contains(":") ? "\(dir):\(base)" : base
 }
 // The tool-free controls harness.TEXT_CONTROLS gives each writer: the desktop helpers send untrusted text (terminal output)
 // too. tests/test_harness.py checks these lists against the Python ones (both generated from contracts/harnesses.json).

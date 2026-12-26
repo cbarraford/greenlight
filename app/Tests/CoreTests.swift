@@ -3378,10 +3378,12 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         let nvmPath = helperCallPath(bin: "/h/.nvm/versions/node/v22.4.0/bin/claude", home: "/h", inherited: "/usr/bin:/bin")
         let barePath = helperCallPath(bin: "claude", home: "/h", inherited: "/usr/bin:/bin")
         let relPath = helperCallPath(bin: "./claude", home: "/h", inherited: "")
-        check("helperCallPath puts an absolute CLI folder before Homebrew/local and omits empty or relative folders",
+        let colonPath = helperCallPath(bin: "/h/tools:/tmp/claude", home: "/h", inherited: "/usr/bin:/bin")
+        check("helperCallPath puts a clean absolute CLI folder before Homebrew/local and omits empty, relative, or colon folders",
               nvmPath == "/h/.nvm/versions/node/v22.4.0/bin:/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
               && barePath == "/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-              && relPath == "/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+              && relPath == "/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+              && colonPath == "/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
         // Claude Code 1.0.100, still in ~/.claude/local: it refuses --safe-mode, and on a newer Node it dies with a stack trace
         func restyle(_ body: String) throws -> String? {
             try install("claude", body)
