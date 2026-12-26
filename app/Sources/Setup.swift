@@ -230,11 +230,13 @@ func toolPath(_ name: String, home: String = NSHomeDirectory(), dirs: [String] =
 private func versionDirs(_ dir: String, home: String) -> [String] {
     guard let star = dir.range(of: "/*/") else { return [dir] }
     let root = dir[..<star.lowerBound], rest = dir[star.upperBound...]
+    let entries = ((try? FileManager.default.contentsOfDirectory(atPath: String(root))) ?? []).filter { !$0.hasPrefix(".") }
+    guard !entries.isEmpty else { return [] }
     let alias = (try? String(contentsOfFile: home + "/.nvm/alias/default", encoding: .utf8)) ?? ""
-    let want = alias.trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "v" }.split(separator: ".", omittingEmptySubsequences: false)
-    return ((try? FileManager.default.contentsOfDirectory(atPath: String(root))) ?? []).filter { !$0.hasPrefix(".") }.map { name in
+    let want = alias.trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "v" }.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+    return entries.map { name in
         let v = name.split { !("0"..."9").contains($0) }.compactMap { Int($0) }
-        return (name: name, isDefault: v.prefix(want.count).map(String.init) == want.map(String.init), v: v)
+        return (name: name, isDefault: v.prefix(want.count).map(String.init) == want, v: v)
     }.sorted { $0.isDefault != $1.isDefault ? $0.isDefault : $1.v.lexicographicallyPrecedes($0.v) }.map { "\(root)/\($0.name)/\(rest)" }
 }
 /// This Mac's Python for what's started without a shell.

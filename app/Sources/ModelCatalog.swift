@@ -52,6 +52,13 @@ func localHarnessBin(_ name: String, home: String = NSHomeDirectory(), exists: (
     return toolPath(name, home: home, dirs: ["~/.local/bin", "~/.\(name)/bin"] + SetupFacts.dirs + SetupFacts.nodeDirs, exists: exists)
         ?? "\(home)/.local/bin/\(name)"
 }
+/// PATH for a local helper CLI: its own folder first so an nvm-installed CLI finds its paired `node` ahead of any other.
+func helperCallPath(bin: String, home: String = NSHomeDirectory(), inherited: String? = ProcessInfo.processInfo.environment["PATH"]) -> String {
+    let tail = inherited.flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin:/bin"
+    let base = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(tail)"
+    let dir = (bin as NSString).deletingLastPathComponent
+    return dir.hasPrefix("/") ? "\(dir):\(base)" : base
+}
 // The tool-free controls harness.TEXT_CONTROLS gives each writer: the desktop helpers send untrusted text (terminal output)
 // too. tests/test_harness.py checks these lists against the Python ones (both generated from contracts/harnesses.json).
 let codexToolFeatures = HarnessesGen.codexToolFeatures
