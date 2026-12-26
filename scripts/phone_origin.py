@@ -73,6 +73,7 @@ SHORT_FLAG_MAX = 64  # cap single-dash prefix scan before failing closed (guards
 PREFIX_WRAPPERS = frozenset({
     "xargs", "env", "nice", "nohup", "time", "timeout", "stdbuf", "command", "exec",
     "sudo", "doas", "builtin", "eval", "watch", "parallel",
+    "noglob", "nocorrect", "repeat", "foreach", "function", "always", "-",
     "!", "if", "then", "elif", "else", "do", "while", "until", "for", "case", "select", "coproc",
 })
 
@@ -238,7 +239,7 @@ def _word_paths(word: str) -> list[str] | None:
 
 def _follows_links(cmd_name: str, args: list[str], cwd: str) -> bool:
     if cmd_name == "diff":
-        if any(re.match(r"--rec|-[^-]*r|--(?:from|to)(?:-file)?(?:=|$)", a) for a in args):
+        if any(re.match(r"--rec|-[^-]*r|--(?:fr|to)", a) for a in args):
             return True
         return any(os.path.isdir(os.path.join(cwd, p)) for a in args for p in (_word_paths(a) or ()))
     return (cmd_name == "rg" and any(a == "--follow" or re.match(r"-[^-]*L", a) for a in args)
