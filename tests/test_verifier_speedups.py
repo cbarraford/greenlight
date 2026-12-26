@@ -178,12 +178,12 @@ def test_tryout_ci_reuse_clean_only_and_custom_map(isolated, tmp_path):
 def test_reuse_of_split_mac_checks_follows_the_suite(isolated):
     _, tryout, *_ = isolated
     native_ui, swift = "macos-swift (native-ui)", "macos-swift (swift)"
-    core, multi = "macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"
+    shards = [f"macos-swift (native-ui-{name})" for name in ("floors", "settings", "multi")]
 
     assert tryout.ci_reusable_gates({native_ui}) == {"test-ui": native_ui}
-    assert tryout.ci_reusable_gates({core, multi}) == {"test-ui": f"{core} + {multi}"}
-    assert "test-ui" not in tryout.ci_reusable_gates({core})
-    assert "test-ui" not in tryout.ci_reusable_gates({multi})
+    assert tryout.ci_reusable_gates(set(shards)) == {"test-ui": " + ".join(shards)}
+    for missing in shards:
+        assert "test-ui" not in tryout.ci_reusable_gates(set(shards) - {missing})
     assert tryout.ci_reusable_gates({swift}) == {"typecheck": swift, "test-swift": swift}
     assert tryout.ci_reusable_gates({"macos-swift"})["test-ui"] == "macos-swift"
 
@@ -213,7 +213,7 @@ def test_split_suites_collect_every_case_exactly_once(name):
     serial = rpt._suite_commands([], [suite], 1, False)
     parallel = rpt._suite_commands([], [suite], 2, False)
     assert len(serial) == 1 and "-k" not in serial[0][1]
-    assert len(parallel) == 2
+    assert len(parallel) == len(rpt.OWN_JOBS[name]) > 1
     expected = collected(serial)
     if name == "test_tmux_scroll.py":
         assert any("[vim]" in case for case in expected) and any("[nano]" in case for case in expected)
@@ -229,8 +229,8 @@ def test_a_slow_suite_never_shares_a_batch():
     import run_py_tests as rpt
 
     suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
-    split = {"test_home_migration.py": ["damaged", "not damaged"], "test_tmux_scroll.py": ["vim", "not vim"],
-             "test_repo_config.py": ["port", "not port"]}
+    split = {name: list(rpt.OWN_JOBS[name])
+             for name in ("test_home_migration.py", "test_tmux_scroll.py", "test_repo_config.py")}
     for workers in (1, 2, 4):
         jobs = [cmd for _, cmd in rpt._suite_commands([], suites, workers, True)]
         own = {name: exprs if workers > 1 else [None] for name, exprs in split.items()}

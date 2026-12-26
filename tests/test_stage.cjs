@@ -33,6 +33,73 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   const f = p.frameLocator("iframe");
   assert.equal(await f.locator("#h").textContent(), "Hi");
   assert.equal(await p.evaluate(() => document.body.dataset.pwned), undefined);
+  {  // and it opens no connection; on WebKit, a sandboxed CSP srcdoc control proves unstripped <link> does (headless Chromium makes no early connections)
+    const net = require("net");
+    const openDoor = () => new Promise((resolve, reject) => {
+      const d = { hits: 0, srv: null };
+      const srv = net.createServer(c => { d.hits++; c.on("error", () => {}); c.destroy(); });
+      d.srv = srv;
+      srv.once("error", reject).listen(0, "127.0.0.1", () => resolve(d));
+    });
+    const probe = u => `<LiNk\nREL='PreConnect' href='${u}'><svg><LINK rel=preconnect href='${u}'/></svg>`
+      + `<iframe srcdoc="<link rel=preconnect href='${u}'>"></iframe>`
+      + `<iframe srcdoc="&lt;link rel=preconnect href='${u}'&gt;"></iframe>`
+      + `<svg><foreignObject><iframe srcdoc="&lt;link rel=preconnect href='${u}'&gt;"></iframe></foreignObject></svg>`
+      + `<div id="dsd"><template shadowrootmode="open"><link rel="preconnect" href="${u}"><span id="sh">S</span></template></div>`
+      + `<svg><template><link rel="preconnect" href="${u}"></template></svg>`
+      + `<noscript><link rel="preconnect" href="${u}"></noscript>`
+      + `<form><math><mtext></form><form><mglyph><style></math><link rel="preconnect" href="${u}">`
+      + `<p id="said">Hi</p>`;
+    const stageDoor = await openDoor();
+    const plainDoor = ENGINE === "webkit" ? await openDoor() : null;
+    let q = null;
+    try {
+      if (plainDoor) {
+        q = await b.newPage();
+        const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:";
+        const ctrl = `<meta http-equiv="Content-Security-Policy" content="${csp}"><link rel="preconnect" href="http://127.0.0.1:${plainDoor.srv.address().port}"><p>ctrl</p>`;
+        await q.setContent(`<iframe sandbox="" srcdoc="${ctrl.replace(/"/g, "&quot;")}"></iframe>`);
+      }
+      await p.evaluate(h => stage.html(h), probe(`http://127.0.0.1:${stageDoor.srv.address().port}`));
+      assert.equal(await f.locator("#said").textContent(), "Hi");
+      assert.equal(await f.locator("link, iframe, frame, frameset").count(), 0);
+      assert.deepEqual(await f.locator("#dsd").evaluate(d => [d.shadowRoot?.querySelector("#sh")?.textContent ?? "", d.shadowRoot?.querySelectorAll("link, iframe").length ?? -1]), ["S", 0]);
+      if (plainDoor) {
+        for (let i = 0; i < 100 && !plainDoor.hits; i++) await p.waitForTimeout(100);
+        await p.waitForTimeout(1000);
+        assert.ok(plainDoor.hits > 0, "the sandboxed CSP control connects on WebKit");
+      }
+      assert.equal(stageDoor.hits, 0, "Chief's own page connected");
+      // Stripping <link> must not leak raw tag text or corrupt <style> strings, <link-*> custom elements, or SVG CDATA
+      await p.evaluate(() => stage.html(
+        `<!DOCTYPE html><html><head><link rel="stylesheet" href="http://127.0.0.1:1/x.css">`
+        + `<style>p::after{content:"<LinkedIn>"}</style></head>`
+        + `<body><p id="bio">Bio</p><link-card id="lc">Card</link-card><svg><text id="st"><![CDATA[<LinkedIn>]]></text></svg></body></html>`));
+      assert.equal(await f.locator("link").count(), 0);
+      assert.ok(!(await f.locator("body").innerText()).includes("<link"), "stripped <link> must not render as visible text");
+      assert.equal(await f.locator("#bio").evaluate(e => getComputedStyle(e, "::after").content), '"<LinkedIn>"');
+      assert.equal(await f.locator("link-card#lc").textContent(), "Card");
+      assert.equal(await f.locator("#st").textContent(), "<LinkedIn>");
+      // DOM-clobbering names on <form>/<img> must not break scrubbing or drop <head>/CSP/content (WebKit exposes Document named items)
+      const u = `http://127.0.0.1:${stageDoor.srv.address().port}`;
+      await p.evaluate(url => stage.html(
+        `<form name="querySelectorAll"><link rel="preconnect" href="${url}"></form><p id="kept1">K1</p>`), u);
+      const clobSrc = await p.getAttribute("#s iframe", "srcdoc");
+      assert.ok(clobSrc.includes('http-equiv="Content-Security-Policy"') && clobSrc.includes('<p id="kept1">K1</p>') && !/<link\b/i.test(clobSrc),
+        "form[name=querySelectorAll] must not break scrubbing or drop CSP/body");
+      await p.evaluate(url => stage.html(
+        `<form name="documentElement"><input name="outerHTML"><link rel="preconnect" href="${url}"></form>`
+        + `<img name="documentElement"><p id="kept2">K2</p>`), u);
+      assert.equal(await f.locator("#kept2").textContent(), "K2");
+      assert.equal(await f.locator("link").count(), 0);
+      assert.equal(await f.locator('meta[http-equiv="Content-Security-Policy"]').count(), 1);
+      assert.equal(stageDoor.hits, 0, "DOM-clobbered page connected");
+    } finally {
+      await q?.close();
+      stageDoor.srv.close();
+      plainDoor?.srv.close();
+    }
+  }
   await p.evaluate(() => stage.chart({ chart: "bar", title: "CI runs", stacked: true, labels: ["Oct 20", "<i>x</i>"], note: "n",
     series: [{ name: "success", values: [44, 30], color: "green" }, { name: "failed", values: [31, "nope"], color: "red" }] }));
   assert.equal(await p.locator("svg.chart rect").count(), 4);
