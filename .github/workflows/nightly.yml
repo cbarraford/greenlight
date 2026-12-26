@@ -41,7 +41,7 @@ jobs:
     # PRs run the Python suites on Linux only; Mac-only failures (#348, #280) surfaced only in the local bug hunt.
     # No coverage gate here: macOS-only skips would skew it, and Linux already gates it.
     runs-on: xcode-27
-    timeout-minutes: 25
+    timeout-minutes: 40  # ~21 min of tests, two jobs at a time, and one that hangs takes 13 (run_py_tests.py's JOB_TIMEOUT)
     env:
       PYTEST_ADDOPTS: --durations=10 -o faulthandler_timeout=60
       GIT_AUTHOR_NAME: ci
