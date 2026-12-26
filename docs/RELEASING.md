@@ -111,7 +111,7 @@ git fetch origin && git tag v0.1.0 origin/main && git push origin v0.1.0
 Push one tag at a time, and the next once the first is running: GitHub keeps only one pending run per channel, so a third
 tag pushed while one builds and one waits replaces the waiting one (re-run it from the Actions tab once the others finish, if
 it's still the newest). The notes say that restarting to update is safe, then list the commit subjects since the
-previous stable tag. To fix them after the release, edit them on GitHub (a re-run leaves them alone); the feed keeps the notes it
+previous stable tag: the latest 200, with the full count when there are more. To fix them after the release, edit them on GitHub (a re-run leaves them alone); the feed keeps the notes it
 was built with, without the line about restarting, which the app's update window says itself.
 
 ## Building locally (a dry run, nothing published)

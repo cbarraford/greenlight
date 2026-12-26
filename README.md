@@ -58,7 +58,8 @@ For a Mac with Apple silicon and macOS 15 or later:
 1. Download `Greenlight-<version>.zip` from the [latest release](https://github.com/cbarraford/greenlight/releases/latest) and unzip it.
 2. Move Greenlight to your Applications folder and open it.
 3. The setup window lists the tools that are missing, with the commands that install them, then installs Greenlight's
-   scripts on this Mac or on a host you reach over ssh.
+   scripts on this Mac. To run it on another machine instead, pick it in **Settings › Hosts** (any `Host` in
+   `~/.ssh/config`) and relaunch: the setup window then opens for it. `ssh <host>` must connect without asking for a password or a yes.
 
 You need an account with a coding agent (such as Claude Code) and with GitHub or GitLab.
 
