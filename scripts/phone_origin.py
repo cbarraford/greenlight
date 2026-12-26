@@ -66,6 +66,8 @@ UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uf
 # Chief's own shell is zsh, which reads two more things than bash outside quotes: =name as that program's file, and ^ in file names
 ZSH = re.compile(r"\^|(?:^|[\s;&|'])=")
 QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""")
+# A redirect that writes and reads nothing, whole and outside quotes. Never across a newline: that would join two commands into one
+QUIET = re.compile(rf"({QUOTED.pattern})|[ \t]+(?:2>&1|2>/dev/null|</dev/null)(?=[ \t\n;|]|$)")
 GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
 
 
@@ -83,14 +85,53 @@ def secret(path: str) -> bool:
     """Whether a file in the state folder holds a token or key (chief_perms._secret_rules says the same to Claude)."""
     import chief_perms  # noqa: PLC0415
     rel = os.path.relpath(os.path.realpath(path).lower(), os.path.realpath(chief_perms.home()).lower()).split(os.sep)  # macOS ignores case
-    return rel[0] != ".." and (rel[0] in ("secrets", "webhooks") or rel[-1] == "salt" or rel[-1].endswith((".token", ".key", ".p8")))
+    return rel[0] != ".." and (rel[0] in chief_perms.SECRET_DIRS or rel[-1] in chief_perms.SECRET_NAMES or rel[-1].endswith(chief_perms.SECRET_EXTS))
 
 
-def in_reach(path: str) -> bool:
+def _has_secret(real: str) -> bool:
+    """Whether `real` is an ancestor of the state folder, `diag`, or a folder inside the state folder containing any secret."""
+    import chief_perms  # noqa: PLC0415
+    home_real = os.path.realpath(chief_perms.home())
+    low, home_low = real.lower(), home_real.lower()
+    common = os.path.commonpath([low, home_low])
+    if common == low or low == os.path.join(home_low, "diag"):
+        return True
+    if common != home_low:
+        return False
+    if secret(real):
+        return True
+    if not os.path.isdir(real):
+        return False
+    seen, failed = 0, False
+
+    def fail(_err: OSError) -> None:
+        nonlocal failed
+        failed = True
+
+    for root, dirs, files in os.walk(real, followlinks=False, onerror=fail):
+        if failed:
+            return True
+        seen += len(dirs) + len(files)
+        if seen > 5000:
+            return True  # fail closed on huge subtrees inside the state folder
+        for name in (*files, *dirs):
+            p = os.path.join(root, name)
+            if os.path.islink(p):
+                if secret(p):
+                    return True
+            else:
+                low_name = name.lower()
+                if low_name in chief_perms.SECRET_NAMES or low_name.endswith(chief_perms.SECRET_EXTS):
+                    return True
+    return failed
+
+
+def in_reach(path: str, roots: list[str] | None = None) -> bool:
     """Whether this is in one of Chief's own folders at all, a secret or not: where a key of the user's own doesn't belong."""
     import chief_perms  # noqa: PLC0415 - it imports this module
     real = os.path.realpath(path)
-    return any(os.path.commonpath([real, r]) == r for r in map(os.path.realpath, chief_perms.profile()["permissions"]["additionalDirectories"]))
+    dirs = chief_perms.profile()["permissions"]["additionalDirectories"] if roots is None else roots
+    return any(os.path.commonpath([real, r]) == r for r in map(os.path.realpath, dirs))
 
 
 def readable(path: str, deep: bool = False) -> bool:
@@ -99,10 +140,11 @@ def readable(path: str, deep: bool = False) -> bool:
     import chief_perms  # noqa: PLC0415 - it imports this module
     real = os.path.realpath(path)
     within = lambda p, r: os.path.commonpath([p, r]) == r
-    kept_out = [os.path.realpath(r) for r in chief_perms.excluded_dirs(chief_perms.profile()["permissions"])]
-    if deep and any(within(r, real) for r in (*kept_out, os.path.realpath(os.path.join(chief_perms.home(), "diag")))):
+    perms = chief_perms.profile()["permissions"]
+    kept_out = [os.path.realpath(r) for r in chief_perms.excluded_dirs(perms)]
+    if deep and (any(within(r, real) for r in kept_out) or _has_secret(real)):
         return False
-    return in_reach(real) and not any(within(real, r) for r in kept_out) and not secret(real)
+    return in_reach(real, perms["additionalDirectories"]) and not any(within(real, r) for r in kept_out) and not secret(real)
 
 
 def _plain_ok(argv: list[str], cwd: str) -> bool:
@@ -120,12 +162,12 @@ def _plain_ok(argv: list[str], cwd: str) -> bool:
     if head in GREPS:
         if any(re.match(r"--de|--di|-[^-]*[RSd]", a) for a in flags):  # follows links out of the folder it searches
             return False
-        if files and all(GREP_BARE.fullmatch(a) for a in flags):
+        bare = all(GREP_BARE.fullmatch(a) for a in flags)
+        recursive = any(re.match(r"--rec|-[^-]*r", a) for a in flags)
+        if files and bare:
             files = files[1:]  # what it looks for. With any other flag that could be a file, so it's checked as one
-        elif any(re.match(r"--rec|-[^-]*r", a) for a in flags):
+        if recursive and (not files or not bare):
             files.append(cwd)
-        if not files and any(re.match(r"--rec|-[^-]*r", a) for a in flags):
-            files = [cwd]
     return all(".." not in a.split("/") and readable(os.path.join(cwd, a), deep=head in GREPS) for a in files)
 
 
@@ -162,28 +204,50 @@ def free(cmd: object, cwd: str) -> bool:
         forge_read(argv) or argv[0] in PLAIN and _plain_ok(argv, cwd) for argv, _ in parts or [])
 
 
+def _word_paths(word: str) -> list[str]:
+    """Candidate file paths inside a command argument, including attached flag values like -f../x, -bfsecrets/x or --file=x."""
+    if not word:
+        return []
+    if word.startswith("--"):
+        if "=" in word:
+            val = word.split("=", 1)[1]
+            return [val] if val else []
+        return [word]
+    if word.startswith("-") and len(word) > 2:
+        slash = word.find("/", 2)
+        vals = [word[i:] for i in range(2, slash + 1 if slash != -1 else len(word))]
+        if "=" in word:
+            vals.append(word.split("=", 1)[1])
+        return list(dict.fromkeys(v for v in vals if v))
+    return [word]
+
+
+def _quiet(cmd: str) -> str:
+    return QUIET.sub(lambda m: m[1] or "", cmd)
+
+
 def may_tell(cmd: object, cwd: str) -> bool:
     """Whether a command could print a secret from the state folder. Claude runs what only reads without asking, and its rules see a file's
     name but not a search of the folder it's in. One we can't read plainly might."""
     import chief_perms  # noqa: PLC0415
     if not isinstance(cmd, str) or not cmd.strip():
         return False
-    text = re.sub(r"\s+(?:2>\s?/dev/null|2>&1)(?=\s|$)", "", cmd)
+    text = _quiet(cmd)
     parts = chief_perms._segments(text) if LITERAL.fullmatch(text) and not ZSH.search(QUOTED.sub("'", text)) else None
     if parts is None:
         return True
-    home = os.path.realpath(chief_perms.home()).lower()
     moves = [argv for argv, _ in parts if argv[0] == "cd"]
     if len(moves) > 1 or any(len(argv) != 2 or argv[1].startswith("-") for argv in moves):
         return True  # what follows could be read from anywhere
     for argv, _ in parts:
+        if os.path.basename(argv[0]) == "xargs":
+            return True  # stdin can build a secret path that no argument names
         here_too = argv[0] == "rg" or argv[0] in GREPS and any(re.match(r"--rec|--di|-[^-]*[rRd]", a) for a in argv)
         for word in (*argv[1:], *(["."] if here_too else [])):
-            name = re.sub(r"^-[^/=]*=?", "", word)  # -f/a/file, --file=a
-            real = os.path.realpath(os.path.join(cwd, name))
-            above = os.path.commonpath([real.lower(), home]) == real.lower() or real.lower() == os.path.join(home, "diag")
-            if name and (secret(real) or above and argv[0] not in ("ls", "du", "stat", "echo")):
-                return True
+            for name in _word_paths(word):
+                real = os.path.realpath(os.path.join(cwd, name))
+                if secret(real) or _has_secret(real) and argv[0] not in ("ls", "du", "stat", "echo"):
+                    return True
         if argv[0] == "cd":
             cwd = os.path.realpath(os.path.join(cwd, argv[1]))
     return False

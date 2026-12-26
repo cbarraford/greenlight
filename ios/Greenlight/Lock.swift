@@ -32,14 +32,20 @@ struct Gate {
 /// Covers the whole app, sheets and all, until Face ID, Touch ID or the passcode says it's you. In a window of its own, so what you were
 /// typing stays, and iOS's picture of the app for the app switcher shows the cover.
 @MainActor @Observable final class Lock {
+    enum Said: Sendable { case yes, no(String?) }
     static let shared = Lock()
     private(set) var asking = false
     private(set) var locked = false  // it asked and didn't get a yes; before that the cover has no words
     private(set) var problem: String?
+    var isShut: Bool { gate.shut }
     @ObservationIgnored private var gate = Gate()
     @ObservationIgnored private var window: UIWindow?
     @ObservationIgnored private var asked = 0
+    @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var watching: [any NSObjectProtocol] = []
+    @ObservationIgnored private let check: @Sendable () async -> Said
+
+    init(check: @escaping @Sendable () async -> Said = Lock.check) { self.check = check }
 
     /// Never in a release build, and never on a phone with its real pairings: a UI test's vault holds none.
     private static var off: Bool {
@@ -54,14 +60,36 @@ struct Gate {
         guard !Self.off, watching.isEmpty else { return }
         on(UIScene.willConnectNotification) { $0.cover($1) }
         on(UIScene.willEnterForegroundNotification) { $0.gate.enter(); $0.cover($1) }
-        on(UIScene.didEnterBackgroundNotification) { $0.gate.leave(.now); $0.asked += 1; $0.asking = false; $0.cover($1) }
+        on(UIScene.didEnterBackgroundNotification) { $0.leave(.now); $0.cover($1) }
         on(UIScene.didActivateNotification) { me, _ in
             switch me.gate.activate(.now) {
             case .wait: break
             case .open: me.uncover()
-            case .ask: Task { await me.ask() }
+            case .ask: me.scheduleAsk()
             }
         }
+    }
+
+    func leave(_ now: ContinuousClock.Instant = .now) {
+        gate.leave(now)
+        asked += 1
+        asking = false
+        task?.cancel()
+        task = nil
+    }
+
+    @discardableResult
+    func scheduleAsk() -> Task<Void, Never>? {
+        guard gate.shut, !asking else { return nil }
+        (asking, problem) = (true, nil)
+        asked += 1
+        let mine = asked
+        task?.cancel()
+        let next: Task<Void, Never> = Task { [weak self] in
+            await self?.runAsk(mine)
+        }
+        task = next
+        return next
     }
 
     private func on(_ name: Notification.Name, _ act: @escaping @MainActor (Lock, UIWindowScene) -> Void) {
@@ -71,21 +99,16 @@ struct Gate {
         })
     }
 
-    func ask() async {
-        guard gate.shut, !asking else { return }
-        (asking, problem) = (true, nil)
-        asked += 1
-        let mine = asked
-        let why = await Self.check()
-        guard mine == asked else { return }  // the app was left meanwhile: that yes was for then
-        asking = false
+    private func runAsk(_ mine: Int) async {
+        guard mine == asked, !Task.isCancelled, gate.shut else { return }
+        let why = await check()
+        guard mine == asked, !Task.isCancelled else { return }  // the app was left meanwhile: that yes was for then
+        (asking, task) = (false, nil)
         switch why {
         case .yes: gate.pass(); uncover()
         case .no(let words): (locked, problem) = (true, words)
         }
     }
-
-    private enum Said { case yes, no(String?) }
 
     private static func check() async -> Said {
         if let said = GreenlightApp.argument("lock") { return said == "yes" ? .yes : .no(said == "none" ? noPasscode : nil) }  // UI tests can't show a face
@@ -145,7 +168,7 @@ struct Locked: View {
                     Text("Greenlight is locked").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
                         .multilineTextAlignment(.center).accessibilityAddTraits(.isHeader).accessibilityIdentifier("locked")
                     if let problem = lock.problem { Note(words: problem) }
-                    Button("Unlock") { Task { await lock.ask() } }.buttonStyle(.ds(.primary)).disabled(lock.asking).accessibilityIdentifier("unlock")
+                    Button("Unlock") { lock.scheduleAsk() }.buttonStyle(.ds(.primary)).disabled(lock.asking).accessibilityIdentifier("unlock")
                 }
             }
             .padding(DS.Space.s16)
