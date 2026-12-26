@@ -54,6 +54,9 @@ WRAPPERS = frozenset({"bash", "sh", "zsh", "fish", "dash", "env", "xargs", "sudo
                       "timeout", "command", "builtin", "source", ".", "ssh", "watch", "parallel", "find", "awk", "sed", "perl", "ruby"})
 INTERPRETERS = frozenset({"python", "python3", "node", "uv", "deno", "bun"})
 SPLIT_OPS = frozenset({"&&", "||", ";", "|"})
+SECRET_DIRS = ("secrets", "webhooks")
+SECRET_NAMES = ("salt",)
+SECRET_EXTS = (".token", ".key", ".p8")
 
 
 def home():
@@ -116,7 +119,9 @@ def _secret_rules():
     """What's in the state folder that Chief never reads: tokens, keys and what the diagnostics' hashes are made with."""
     if not _safe_dir(home()):
         return []
-    return [f"Read(/{home()}/{p})" for p in ("*.token", "*.key", "*.p8", "secrets/**", "webhooks/**", "diag/salt")]
+    pats = [*(f"*{ext}" for ext in SECRET_EXTS), *(f"**/*{ext}" for ext in SECRET_EXTS),
+            *(f"{d}/**" for d in SECRET_DIRS), *(f"**/{n}" for n in SECRET_NAMES), *SECRET_NAMES, "diag/salt"]
+    return [f"Read(/{home()}/{p})" for p in dict.fromkeys(pats)]
 
 
 def _deny_rules(wts, extra):
@@ -157,7 +162,9 @@ def hook(event):
     nobody there to ask, that's a no), and leave every other call to the rules."""
     if not phone_origin.here() or not isinstance(event, dict) or event.get("tool_name") != "Bash":
         return None
-    cmd, cwd = (event.get("tool_input") or {}).get("command"), str(event.get("cwd") or home())
+    tool_input = event.get("tool_input")
+    cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
+    cwd = str(event.get("cwd") or home())
     says = "allow" if phone_origin.free(cmd, cwd) else "ask" if phone_origin.may_tell(cmd, cwd) else None
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": says}} if says else None
 
@@ -385,6 +392,9 @@ def chief_args(engine, settings):
 
 if __name__ == "__main__" and sys.argv[1:] == ["hook"]:
     diag.install("chief_perms")
-    answer = hook(json.load(sys.stdin))
+    try:
+        answer = hook(json.load(sys.stdin))
+    except Exception:  # noqa: BLE001 - fail closed so Claude asks instead of auto-allowing
+        answer = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
     if answer:
         print(json.dumps(answer))

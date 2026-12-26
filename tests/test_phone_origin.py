@@ -83,6 +83,9 @@ def test_what_was_denied_is_stored_to_approve_only_if_the_phone_may(phone):
     held = chief_perms.denial_item("Bash", {"command": "gh pr merge 5"})
     assert (held["kind"], "command" in held) == ("blocked", False)
     assert chief_perms.denial_item("mcp__forge__merge", {})["kind"] == "blocked"
+    assert chief_perms.denial_item("Read", {"file_path": "/etc/passwd"})["kind"] == "blocked"
+    assert chief_perms.denial_item("Grep", {"path": "/etc"})["kind"] == "blocked"
+    assert chief_perms.denial_item("Glob", {"path": "/etc"})["kind"] == "blocked"
     assert chief_perms.denial_item("WebFetch", {"url": "https://example.com/x"})["kind"] == "rule"
 
 
@@ -186,15 +189,75 @@ def test_what_could_print_a_secret_is_asked_about(phone):
     (phone / "chat").mkdir()
     (phone / "auto").mkdir()
     (phone / "auto" / "up").symlink_to(phone)
-    asks = lambda cmd: (chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": f"{phone}/chat"}) or {}).get(
+    (phone / "verify" / "copy" / "diag").mkdir(parents=True)
+    (phone / "verify" / "copy" / "diag" / "salt").touch()
+    (phone / "auto" / "d1").mkdir()
+    (phone / "auto" / "d2").mkdir()
+    (phone / "auto" / "d2" / "f").touch()
+    asks = lambda cmd, cwd=f"{phone}/chat": (chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}) or {}).get(
         "hookSpecificOutput", {}).get("permissionDecision") == "ask"
-    for cmd in (f"grep -r x {phone}", f"rg x {phone}", "grep -r x ..", f"grep -r x {phone.parent}", f"grep -r x {phone}/diag", f"cat {phone}/*", f"cat {phone}/web{{-,}}terminal.token",
+    for cmd in (f"grep -r x {phone}", f"rg x {phone}", "grep -r x ..", f"grep -r x {phone.parent}", f"grep -r x {phone}/diag", f"grep -r x {phone}/verify",
+                f"grep -R x {phone}/auto", "grep -R x /w", f"rg -L x {phone}/auto", f"diff -r {phone}/auto /nonexistent",
+                f"diff {phone}/auto/d1 {phone}/auto/d2", f"cd {phone}/auto && diff d1 d2", f"diff --from-file={phone}/auto/d1 {phone}/auto/d2/f",
+                f"diff --to-file={phone}/auto/d1 {phone}/auto/d2/f", "diff --from-fi=/w/d /w/f", "diff --to-f=/w/d /w/f",
+                f"find -L {phone}/auto -exec cat '{{}}' +",
+                f"cd {phone}/auto && grep --dereference-recursive x",
+                f"timeout 5 grep -R x {phone}/auto", f"nice grep -R x {phone}/auto", f"cd {phone}/auto && nice rg -L x",
+                "LC_ALL=C grep -R x /w", "printf '../web-terminal.%s' token | LC_ALL=C xargs head",
+                "printf '../web-terminal.%s' token | noglob xargs head", "printf '../web-terminal.%s' token | - xargs head",
+                "nocorrect grep -R x /w", "repeat 1 grep -R x /w",
+                "! grep -R x /w", "if grep -R x /w; then echo hi; fi",
+                f"cat {phone}/*", f"cat {phone}/web{{-,}}terminal.token",
                 f"cd {phone} && grep -r x", f"cd {phone}/auto && cat ../x.token", f"cd {phone}/auto && cat up/x.token", f"cd {phone}/auto; cd ..; cat x.token",
-                "cd; ls", "cd - && cat x", f"cat {phone}/secrets/typesafe 2>/dev/null", f"echo {phone}/secrets/x | xargs cat", f"jq --slurpfile x {phone}/webhooks/a.secret .",
+                "cd; ls", "cd - && cat x", f"cat {phone}/secrets/typesafe 2>/dev/null", f"echo {phone}/secrets/x | xargs cat",
+                "printf '../web-terminal.%s' token | xargs head", "printf '../web-terminal.%s' token | /usr/bin/xargs head",
+                "printf '../web-terminal.%s' token | timeout 5 xargs head", "printf '../web-terminal.%s' token | env xargs head",
+                "file -f../web-terminal.token", "grep -rf../web-terminal.token x",
+                "grep -2f../secrets/typesafe x", "file -f../secrets/a=b", "file -0f../secrets/typesafe",
+                "file -" + "v" * 20000,
+                f"jq --slurpfile x {phone}/webhooks/a.secret .",
+                "echo hi\n2>/dev/null xargs cat", f"cat {phone}/x 2>&1.token", f"cat {phone}/x 2>/dev/null.token",
                 f"head -c9 {str(phone).upper()}/X.TOKEN", f"diff -r {phone} /tmp", f"for f in {phone}; do cat $f; done", f"cd {phone}/auto && rg x up"):
         assert asks(cmd), cmd
-    for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"ls {phone}", f"ls -la {phone}/chat 2>&1", "rg x", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "ps | grep x", "pwd"):
+    for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"cat {phone}/note 2> /dev/null", f"ls {phone}", f"ls -la {phone}/chat 2>&1",
+                "rg x", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "diff /w/a.py /w/b.py", "ps | grep x", "pwd"):
         assert not asks(cmd), cmd
+    for cmd in ("file -bfsecrets/typesafe", "grep -ifwebhooks/foo x", "file -fsecrets/a=b", "nice rg x", "LC_ALL=C rg x"):
+        assert asks(cmd, str(phone)), cmd
+    assert not asks("cat --flag= note", str(phone))
+
+
+def test_has_secret_fails_closed_on_unreadable_dir_and_secret_dir_symlink(phone):
+    (phone / "chat").mkdir()
+    (phone / "secrets").mkdir()
+    (phone / "secrets" / "typesafe").touch()
+    notes = phone / "notes"
+    notes.mkdir()
+    (notes / "sec").symlink_to(phone / "secrets")
+    assert phone_origin._has_secret(str(notes))
+    assert phone_origin.may_tell(f"grep -r x {notes}", f"{phone}/chat")
+    sub = phone / "sub"
+    locked = sub / "locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0o000)
+    try:
+        if os.geteuid() != 0:
+            assert phone_origin._has_secret(str(sub))
+            assert phone_origin.may_tell(f"grep -r x {sub}", f"{phone}/chat")
+            assert not phone_origin.readable(str(sub), deep=True)
+    finally:
+        locked.chmod(0o700)
+
+
+def test_hook_cli_fails_closed_on_bad_input(phone):
+    import os
+    import subprocess
+    import sys
+    env = os.environ | {phone_origin.ENV: "phone", "GREENLIGHT_HOME": str(phone)}
+    r = subprocess.run([sys.executable, chief_perms.__file__, "hook"], input="{bad json", text=True, capture_output=True, env=env, check=False)
+    assert r.returncode == 0
+    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert chief_perms.hook({"tool_name": "Bash", "tool_input": "not-a-dict"}) is None
 
 
 def test_a_link_out_of_a_workspace_is_not_followed(phone, tmp_path_factory):
@@ -242,11 +305,11 @@ def test_chief_never_reads_a_secret_in_the_state_folder(phone):
             assert phone_origin.held_command(f"cat {f}") == phone_origin.WHY and not phone_origin.free(f"gh pr view 5; cat {f}", "/w"), f
         assert phone_origin.in_reach(str(phone / name))  # so a key isn't accepted there either
     (phone / "notes").mkdir()
-    for where in (phone, phone / "diag", phone / "secrets"):  # a search reads all that's below
+    for where in (phone, phone / "diag", phone / "secrets", phone / "verify"):  # a search reads all that's below
         assert phone_origin.held_command(f"grep -r x {where}") == phone_origin.WHY and not phone_origin.free("gh pr view 5; grep -r x", str(where)), where
     assert phone_origin.held_command(f"grep -r x {phone}/notes") is None and phone_origin.held_command(f"cat {phone}/events") is None
     deny = chief_perms.profile(["/w"])["permissions"]["deny"]
-    assert {f"Read(/{phone}/{p})" for p in ("*.token", "secrets/**", "webhooks/**", "diag/salt")} <= set(deny)
+    assert {f"Read(/{phone}/{p})" for p in ("*.token", "**/*.token", "**/*.key", "**/*.p8", "**/salt", "secrets/**", "webhooks/**", "diag/salt")} <= set(deny)
 
 
 @pytest.mark.parametrize("hidden", ["\u200b", "\u200d", "\u2060", "\ufeff", "\U000e0041", "\U000e0101", "\u3164", "\u2800", "\u115f", "\ufe0f", "\ufe00", "\u202e"])

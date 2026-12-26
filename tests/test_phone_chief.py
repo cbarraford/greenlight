@@ -37,9 +37,9 @@ def say(srv, token, text, mid):  # noqa: F811
     return call(srv, "POST", "/v1/chief/send", {"id": mid, "text": text}, token)
 
 
-def said(mid, *, stopped=False, **reply):
+def said(mid, *, stopped: object = False, **reply):
     """An answer in thread.json whose turn failed before any model took it, but for what `reply` says."""
-    return {"id": mid, "kind": "answer", "text": "Hi", "about": "It?", "at": 1, "turn": "c" * 32, **({"stopped": True} if stopped else {}),
+    return {"id": mid, "kind": "answer", "text": "Hi", "about": "It?", "at": 1, "turn": "c" * 32, **({"stopped": stopped} if stopped else {}),
             "reply": {"turn": "c" * 32, "rev": 1, "state": "failed", "text": "", "status": "", "steps": [], "options": [], "approvals": [], "model": "",
                       "accepted": False, "took": False} | reply}
 
@@ -400,7 +400,8 @@ def test_a_removed_phones_work_that_cannot_be_stopped_is_said_and_tried_again(sr
     device, turn = phone_api.device_of(token), working(srv, token)
     with monkeypatch.context() as m:
         m.setattr(phone_chief, "CHAT", chief / "missing.py")
-        assert phone_api.main(["revoke", device]) == 2 and "couldn't be stopped" in capsys.readouterr().err
+        assert phone_api.main(["revoke", device]) == 2 and "Revoked, but what Chief is doing" in capsys.readouterr().err
+        assert phone_api.main(["revoke", device]) == 2 and "No paired phone has that id, and what Chief is doing" in capsys.readouterr().err
         assert phone_chief._alive(turn)
     assert phone_api.main(["revoke", device]) == 1  # gone already, and this time its work goes too
     assert phone_chief.worker() is None
@@ -569,8 +570,8 @@ def test_starting_over_keeps_an_answer_no_model_took_but_not_what_you_denied(srv
 
 def test_starting_over_forgets_no_answer_you_stopped_or_a_model_took(srv, chief):  # noqa: F811
     with phone_chief._thread() as doc:
-        doc["ids"] = ["stopped", "took", "neither"]
-        doc["messages"] = [said("stopped", stopped=True), said("took", took=True), said("neither")]
+        doc["ids"] = ["stopped", "took", "neither", "revoked"]
+        doc["messages"] = [said("stopped", stopped=True), said("took", took=True), said("neither"), said("revoked", stopped="revoked")]
     assert phone_chief.clear() == {"did": "cleared"}
     assert phone_chief._load(phone_chief.folder() / "thread.json")["ids"] == ["stopped", "took"]
 
@@ -678,3 +679,280 @@ def test_what_the_mac_must_answer_is_held_in_words_too(srv, question, options, t
     token = paired(srv)
     r = send(srv, token, listed(srv, token)[0], text)
     assert (r.code, r.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None and "chief" not in rec_of(q["id"])
+
+
+def test_relay_reads_pairing_after_loading_decisions(srv, chief):  # noqa: F811
+    q, token = ask(), paired(srv)
+    send(srv, token, listed(srv, token)[0], "Only the lint job")
+    order: list[str] = []
+    real_load = decisions.load
+
+    def tracked_load():
+        order.append("decisions")
+        return real_load()
+
+    def tracked_paired():
+        order.append("paired")
+        return phone_api._paired()
+
+    decisions.load = tracked_load
+    try:
+        phone_chief.relay(tracked_paired)
+    finally:
+        decisions.load = real_load
+    assert order == ["decisions", "paired"]
+    assert rec_of(q["id"])["answer"] == "Only the lint job"
+
+
+def test_revoking_after_dispatch_does_not_reopen_already_delivered_answer(srv, chief):  # noqa: F811
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "Only the lint job")
+    phone_chief.relay(phone_api._paired)
+    settled(srv, kept)  # Chief took and finished the answer
+    phone_api.revoke(phone_api.device_of(lost))
+    phone_chief.relay(phone_api._paired)
+    rec = rec_of(q["id"])
+    assert rec["answer"] == "Only the lint job" and rec["chief"] == {"state": "sent"}
+
+
+def test_worker_falls_back_to_decision_device_for_legacy_answer(srv, chief):  # noqa: F811
+    _, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired)
+    settled(srv, kept, "running")
+    with phone_chief._thread() as doc:
+        doc["messages"][-1].pop("by", None)  # simulate turn started before `by` existed
+    assert phone_chief.worker() == phone_api.device_of(lost)
+    phone_api.revoke(phone_api.device_of(lost))
+    assert phone_api._let_go()
+    settled(srv, kept, "failed")
+    assert phone_chief.worker() is None
+
+
+def _stall_before_text(chief, *, ignore_sigterm: bool = False) -> None:
+    """Replace the stand-in claude so it stays running before emitting any text/step (guarantees took=False until stopped)."""
+    trap = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_sigterm else ""
+    script = (f"#!{sys.executable}\nimport json, pathlib, signal, sys, time\n"
+              f"if '--help' in sys.argv: sys.exit()\n"
+              f"{trap}"
+              f"sys.stdin.read()\n"
+              f"print(json.dumps({{'type': 'system', 'subtype': 'init', 'session_id': 's-1'}}), flush=True)\n"
+              f"while not (pathlib.Path({str(chief)!r}) / 'go').exists(): time.sleep(0.02)\n")
+    (chief / "claude").write_text(script)
+    (chief / "claude").chmod(0o755)
+
+
+def test_revoking_in_flight_answer_waits_then_reopens_when_stopped_before_model_took_it(srv, chief):  # noqa: F811
+    _stall_before_text(chief)
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired_lock)
+    settled(srv, kept, "running")
+    phone_api.revoke(phone_api.device_of(lost))
+    # While the turn is still running (heard is None), relay leaves the decision waiting
+    phone_chief.relay(phone_api._paired_lock)
+    assert rec_of(q["id"])["chief"] == {"state": "waiting"}
+    # Stopping the revoked phone before the model took it lets relay reopen the question
+    assert phone_api._let_go()
+    settled(srv, kept, "failed")
+    phone_chief.relay(phone_api._paired_lock)
+    rec = rec_of(q["id"])
+    assert rec["answer"] is None and "chief" not in rec
+
+
+def test_clear_after_revoked_untaken_answer_still_reopens_question(srv, chief):  # noqa: F811
+    _stall_before_text(chief)
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired_lock)
+    settled(srv, kept, "running")
+    phone_api.revoke(phone_api.device_of(lost))
+    assert phone_api._let_go()
+    settled(srv, kept, "failed")
+    assert call(srv, "POST", "/v1/chief/clear", {}, token=kept).code == 200
+    phone_chief.relay(phone_api._paired_lock)
+    rec = rec_of(q["id"])
+    assert rec["answer"] is None and "chief" not in rec and heard(chief) == []
+
+
+def test_relay_skips_dispatch_when_revoked_after_heard_check(srv, chief, monkeypatch):  # noqa: F811
+    q, lost = ask(), paired(srv, "Lost")
+    send(srv, lost, listed(srv, lost)[0], "Only the lint job")
+    dev = phone_api.device_of(lost)
+    real_heard = phone_chief._heard
+
+    def revoke_after_heard(mid):
+        res = real_heard(mid)
+        phone_api.revoke(dev)
+        assert phone_api._let_go()
+        return res
+
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "_heard", revoke_after_heard)
+        phone_chief.relay(phone_api._paired_lock)
+    assert heard(chief) == [] and rec_of(q["id"])["answer"] is None and "chief" not in rec_of(q["id"])
+
+
+def test_first_relay_serializes_revocation_before_thread_json_exists(srv, chief, monkeypatch):  # noqa: F811
+    _stall_before_text(chief)
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    dev = phone_api.device_of(lost)
+    assert not (phone_chief.folder() / "thread.json").exists()
+    real_start = phone_chief._start
+    revoked = threading.Event()
+    let_go_done = threading.Event()
+    let_go_ok: list[bool] = []
+    racer_thread: threading.Thread | None = None
+
+    def revoke_before_first_write(doc, m, body, args):
+        nonlocal racer_thread
+        assert not (phone_chief.folder() / "thread.json").exists()  # fresh install: thread.json does not exist yet
+
+        def racer():
+            phone_api.revoke(dev)
+            revoked.set()
+            let_go_ok.append(phone_api._let_go())
+            let_go_done.set()
+
+        racer_thread = threading.Thread(target=racer)
+        racer_thread.start()
+        assert revoked.wait(5)  # revoke succeeded while thread.lock is still held (phone.lock already released)
+        assert not let_go_done.wait(0.05)  # worker() must wait on thread.lock even before thread.json exists
+        return real_start(doc, m, body, args)
+
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "_start", revoke_before_first_write)
+        phone_chief.relay(phone_api._paired_lock)
+    assert let_go_done.wait(10) and let_go_ok == [True]
+    assert racer_thread is not None
+    racer_thread.join(timeout=5)
+    settled(srv, kept, "failed")
+    assert phone_chief.worker() is None
+    phone_chief.relay(phone_api._paired_lock)
+    assert rec_of(q["id"])["answer"] is None and "chief" not in rec_of(q["id"])
+
+
+def test_manual_stop_after_revocation_preserves_revoked_state_and_reopens(srv, chief):  # noqa: F811
+    _stall_before_text(chief, ignore_sigterm=True)
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired_lock)
+    settled(srv, kept, "running")
+    phone_api.revoke(phone_api.device_of(lost))
+    assert phone_api._let_go()
+    # Deterministically verify the cancelled runner has NOT settled yet when another paired phone taps Stop
+    m_before = phone_chief._load(phone_chief.folder() / "thread.json")["messages"][-1]
+    assert m_before.get("stopped") == "revoked" and "reply" not in m_before
+    assert phone_chief.stop() == {"did": "stopped"}
+    m_after = phone_chief._load(phone_chief.folder() / "thread.json")["messages"][-1]
+    assert m_after.get("stopped") == "revoked"
+    (chief / "go").touch()
+    settled(srv, kept, "failed")
+    phone_chief.relay(phone_api._paired_lock)
+    rec = rec_of(q["id"])
+    assert rec["answer"] is None and "chief" not in rec
+
+
+def _seed_booting_turn(tid: str, meta: dict[str, object], log: str = "") -> None:
+    turns = phone_chief.folder() / "turns"
+    turns.mkdir(parents=True, exist_ok=True)
+    (turns / f"{tid}.jsonl").write_text(log)
+    (turns / f"{tid}.json").write_text(json.dumps(meta))
+    with phone_chief._thread() as doc:
+        doc["messages"] = [{"id": "dev1:m1", "kind": "you", "text": "hi", "at": 1, "turn": tid, "by": "dev1"}]
+        doc["ids"] = ["dev1:m1"]
+
+
+def _sleeper(*, leader: bool = True):
+    import contextlib
+
+    @contextlib.contextmanager
+    def _run():
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=leader)
+        try:
+            yield p
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+    return _run()
+
+
+def test_kill_booting_real_process_identity_guards(srv, chief, monkeypatch):  # noqa: F811
+    tid = "b" * 32
+    # 1. Real session-leader process with matching birth is terminated by SIGTERM
+    with _sleeper(leader=True) as p1:
+        birth1 = phone_chief.auto.process_start(p1.pid)
+        assert birth1
+        _seed_booting_turn(tid, {"pid": p1.pid, "birth": birth1})
+        with monkeypatch.context() as m:
+            m.setattr(phone_chief, "_quick", lambda _cmd: True)
+            assert phone_chief.stop("dev1") == {"did": "stopped"}
+        assert p1.wait(timeout=5) != 0 and phone_chief.worker() is None
+
+    # 2. Wrong birth leaves a live process untouched and treats it as already exited (PID reuse)
+    with _sleeper(leader=True) as p2:
+        _seed_booting_turn(tid, {"pid": p2.pid, "birth": "wrong-birth"})
+        assert phone_chief._kill_booting(tid) is True and p2.poll() is None
+
+    # 3. Real process that is NOT a session/group leader returns False and stays alive
+    with _sleeper(leader=False) as p3:
+        birth3 = phone_chief.auto.process_start(p3.pid)
+        assert birth3 and os.getpgid(p3.pid) != p3.pid
+        _seed_booting_turn(tid, {"pid": p3.pid, "birth": birth3})
+        with monkeypatch.context() as m:
+            m.setattr(phone_chief, "_quick", lambda _cmd: True)
+            assert phone_chief.stop("dev1")["did"] == "failed" and p3.poll() is None and phone_chief.worker() == "dev1"
+
+    # 4. Lookup returning None while process is still alive fails closed through stop("dev1"); dead pid succeeds
+    with _sleeper(leader=True) as p4:
+        birth4 = phone_chief.auto.process_start(p4.pid)
+        _seed_booting_turn(tid, {"pid": p4.pid, "birth": birth4})
+        with monkeypatch.context() as m:
+            m.setattr(phone_chief, "_quick", lambda _cmd: True)
+            m.setattr(phone_chief.auto, "process_start", lambda _pid: None)
+            assert phone_chief.stop("dev1")["did"] == "failed" and p4.poll() is None and phone_chief.worker() == "dev1"
+    assert phone_chief._kill_booting(tid) is True  # now dead: pid_alive False -> True
+
+
+def test_stop_turn_cancelled_and_failure_propagation(srv, chief, monkeypatch):  # noqa: F811
+    tid = "a" * 32
+    _seed_booting_turn(tid, {"pid": 424242})
+    # Already cancelled in turn.active: no killpg, no second _quick("stop")
+    (phone_chief.folder() / "turn.active").write_text(json.dumps({"turn": tid, "cancelled": True}))
+    calls: list[str] = []
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "_alive", lambda _t: True)
+        m.setattr(phone_chief, "_quick", lambda cmd: calls.append(cmd) or True)
+        assert phone_chief._stop_turn(tid) is True and calls == []
+    (phone_chief.folder() / "turn.active").unlink()
+
+    # Missing birth metadata: never calls killpg, stop() fails and keeps worker retryable
+    killed: list[int] = []
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "_alive", lambda _t: True)
+        m.setattr(phone_chief, "_quick", lambda _cmd: True)
+        m.setattr(phone_chief.os, "killpg", lambda pid, _sig: killed.append(pid))
+        assert phone_chief.stop("dev1")["did"] == "failed" and killed == [] and phone_chief.worker() == "dev1"
+
+    # PermissionError on killpg: stop() fails and keeps worker retryable
+    _seed_booting_turn(tid, {"pid": 424242, "birth": "b1"})
+    with monkeypatch.context() as m:
+        def deny(_pid, _sig):
+            raise PermissionError("denied")
+
+        m.setattr(phone_chief, "_alive", lambda _t: True)
+        m.setattr(phone_chief, "_quick", lambda _cmd: True)
+        m.setattr(phone_chief.auto, "process_start", lambda _pid: "b1")
+        m.setattr(phone_chief.os, "getpgid", lambda pid: pid)
+        m.setattr(phone_chief.os, "killpg", deny)
+        assert phone_chief.stop("dev1")["did"] == "failed" and phone_chief.worker() == "dev1"
+
+    # Raced past boot (_events non-empty) and second _quick("stop") fails: stop() fails and keeps worker retryable
+    _seed_booting_turn(tid, {"pid": 424242, "birth": "b1"}, json.dumps({"e": "start", "engine": "claude", "model": "x"}) + "\n")
+    quick_results = iter([True, False])
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "_alive", lambda _t: True)
+        m.setattr(phone_chief, "_quick", lambda _cmd: next(quick_results))
+        assert phone_chief.stop("dev1")["did"] == "failed" and phone_chief.worker() == "dev1"
