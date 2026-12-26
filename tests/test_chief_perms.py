@@ -100,3 +100,28 @@ def test_always_store(home):
     assert cp.load_always() == ["Bash(ok:*)"]  # a tampered store keeps only valid Bash rules
     (home / "chat-allow.json").write_text("[]")
     assert cp.load_always() == []
+
+
+def test_reading_a_pane_and_the_usage_need_no_approval(home, monkeypatch, tmp_path):
+    skill = tmp_path / ".claude/skills/greenlight/scripts"
+    skill.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(cp, "SCRIPTS", os.path.realpath(skill))
+    allow = cp.profile([])["permissions"]["allow"]
+    for d in (os.path.realpath(skill), "~/.claude/skills/greenlight/scripts"):  # a rule matches the command as typed
+        for s in ("ade --help", "ade terminal read", "ade worktree list"):
+            assert f"Bash(python3 {d}/greenlight.py {s}:*)" in allow
+    assert not any(v in r for r in allow for v in ("worktree create", "worktree rm", "agent launch", "terminal send"))
+    monkeypatch.setattr(cp, "window_only", lambda: {"repos": ["x"]})  # a scoped window can't read the others' panes
+    scoped = cp.profile([])["permissions"]["allow"]
+    assert not any("ade terminal" in r or "ade worktree" in r for r in scoped) and any("ade --help" in r for r in scoped)
+    # An unsafe real SCRIPTS dir suppresses every spelling, even when ~/.claude/skills/... is a clean symlink to it
+    unsafe = tmp_path / "bad (dir)"
+    unsafe.mkdir()
+    link_home = tmp_path / "home2"
+    (link_home / ".claude/skills/greenlight").mkdir(parents=True)
+    (link_home / ".claude/skills/greenlight/scripts").symlink_to(unsafe)
+    monkeypatch.setenv("HOME", str(link_home))
+    monkeypatch.setattr(cp, "SCRIPTS", os.path.realpath(unsafe))
+    monkeypatch.setattr(cp, "window_only", lambda: None)
+    assert not any("greenlight.py" in r for r in cp.profile([])["permissions"]["allow"])
