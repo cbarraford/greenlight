@@ -4433,16 +4433,7 @@ function fsDial(){
 }
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
-const toView = v => {
-  const main = document.getElementById("main"), had = v !== "loft" && (main.contains(document.activeElement) || document.activeElement.id === "fsbox");
-  ui.page = null; ui.view = v; localSet("view", v); render();
-  // the control that switched the view went with the old one (WebKit leaves the focus on a hidden button): the keys go to the view's own segment, or its first control
-  const screen = main._screen;
-  const ae = document.activeElement;
-  if (had && (ae === document.body || ae.hidden) && !ringLater && !focusLater) keysHere(() => {
-    if (main._screen === screen && !focusBlocked()) (document.querySelector("#bar .seg [aria-pressed='true']") || main.querySelector("button:not(:disabled), a[href]"))?.focus({preventScroll: true});
-  });
-};
+const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
 function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
   const sent = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
   for (const [i, n] of names.entries()) {
@@ -5739,7 +5730,7 @@ function loftGoals(){  // {goals, reviews}: every goal of yours in this window's
     reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length,
     ps: all.filter(mine)};
 }
-const loftKeys = id => document.getElementById(id.replace(/^th-/, "tg-"))?.closest("#main [id]") || document.querySelector('#main :is(.lftcard [id$="-more"], .lftcard [id$="-open"], #lft-back, .lftname)');  // the control in use is gone: the nearest that can't answer or hand over anything
+const loftKeys = id => document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.lftcard [id$="-more"], .lftcard [id$="-open"], #lft-back, .lftname)');  // the control in use is gone: the nearest that can't answer or hand over anything
 function openGoal(id){
   const main = document.getElementById("main"), was = ui.goal;
   if (id && !was) ui.goalTop = searching() ? 0 : main.scrollTop;
@@ -6593,7 +6584,7 @@ function answerBox(p, onPage){
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
   const folds = lean && (lean !== full || full !== whole), val = o => menu ? o.key : o.label;
   const reply = () => sendAnswer(p.name, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
-  const askSig = `${st.key || askKey(p)}\0${q}`, ak = h32(askSig), seenOpt = new Set();
+  const askSig = `${st.key || askKey(p)}\0${q}`, asker = JSON.stringify(askerOf(p)), ak = h32(askSig + asker), seenOpt = new Set();
   return Object.assign(h("div", {class:"abox"},
     h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),  // the page title already carries the pill
       agentAv(a.type, 12, "av sm"),
@@ -6623,7 +6614,7 @@ function answerBox(p, onPage){
         }}, st.draft || ""), {_focusKey: reviewKey(p)}),
       h("div", {class:"srow"}, Object.assign(h("button", {type:"submit", class:"btn primary", id:"asend", title:"Enter sends · Shift+Enter for a new line", disabled: locked || !String(st.draft || "").trim()}, talking ? "Send" : "Send reply"), {_focusKey: askKey(p)}))),
     st.err ? h("div", {class:"ast err"}, st.err) : st.sending ? h("div", {class:"ast"}, "Sending…") : sent ? h("div", {class:"ast"}, `Sent “${short(st.sentText, 60)}”. Waiting for the agent to pick it up…`) : null,
-    onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null), {_asker: JSON.stringify(askerOf(p))});
+    onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null), {_asker: asker});
 }
 /* greenlight's question about a workspace (a bell ping that names it): the question, what led to it, its answers with what each does
    (asks.py's "If you pick:" section), and a reply field; answering = answering in the bell. On its page and in the answer sheet */
@@ -7791,7 +7782,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
   const fs = !none && !busy && ui.snap.pucks.every(fsOn) && fsPucks().length;  // every workspace is Chief's (none mid-action, none filtered out): say where they went
   if (fs) return main.append(h("div", {class:"empty"}, icon("bolt", 20, "ehx"),
     h("h2", {class:"eh"}, "Everything is in full send"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
-    h("button", {id:"none-fs", class:"btn", onclick: () => toView("fullsend")}, "Go to Full send")));
+    h("button", {id:"none-fs", class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
   const {empty, lost, bad, say} = boardGap();
@@ -7824,7 +7815,7 @@ function caretBack(el, [from, to, top]){  // a text field drawn again and focuse
 function refocusBar(id, ok, fallback){  // the bar's control was drawn again: the focus goes back to it, or to the fallback if it went or is off now
   if (!id) return;
   keysHere(() => {
-    if (focusBlocked() || !ok()) return;
+    if (inDialog(false) || !ok()) return;
     let el = document.getElementById(id);
     if ((!el || el.disabled) && fallback) el = fallback();
     if (el && !el.disabled && el !== document.activeElement) el.focus({preventScroll: true});
@@ -7861,7 +7852,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
   // Loft's cards and Full send's fleet go by place, not by whose they are: as before, only a page that has the focus gives theirs back
   const wasLoft = main.classList.contains("lftmode"), byPlace = wasLoft || !!document.getElementById("fs-fsum"), fe = document.activeElement, fid = sameScreen && (!byPlace || document.hasFocus()) && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && caretOf(fe);
-  const drillAct = ui._drillAct || null;
+  const leftStack = !ui.drill && main._ov?.drill;  // the stack you just went out of (one that dissolved is still ui.drill here)
   const fsName = fid && fe.closest(".fsrow")?._fsKey;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const rowKey = fid && fe.closest("article.lrow")?._key, cardKey = fid && fe.closest("article.acard")?._cardKey;
   const fname = !wasPage && !curPage && !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh or board view switch, focused or not (followUp rings it before Center is up)
@@ -7938,7 +7929,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   }  // ponytail: matched by order; key them if a layout ever reorders logs
   // a Full send row, Retry: never focus() with the keys in the composer; a Connect that now waits hands it to its Copy beside it
   if (fid) keysHere(() => {
-    if (main._screen !== screen || focusBlocked()) return;
+    if (main._screen !== screen || inDialog(false)) return;
     let fi = document.getElementById(fid);
     if (fi && (fi._focusKey !== fFocusKey || otherAsker(fi, fAsker))) fi = null;
     if (!fi && fAsker) fi = document.getElementById("aq");
@@ -7948,8 +7939,8 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     if (!fi && fid.startsWith("wa-q-")) fi = main.querySelector("ol.act button.quiet") || document.getElementById("wa-" + (ui.actF || "all"));
     if (!fi && fid.startsWith("lc-")) fi = main.querySelector(".lchips button, #lg-state");
     if (!fi && fid === "lm-done") fi = [...main.querySelectorAll("article.lrow")].at(-1) || main.querySelector(".lchips button, #lg-state");
-    if (!fi && fid.startsWith("hub-") && drillAct?.dir === "in") fi = document.getElementById("ov-crumb");
-    if (!fi && fid === "ov-crumb" && drillAct?.dir === "out") fi = (drillAct.from && document.getElementById("hub-" + cssId(drillAct.from))) || main.querySelector(".hub, .cell, .chip");
+    if (!fi && fid.startsWith("hub-")) fi = document.getElementById("ov-crumb");
+    if (!fi && fid === "ov-crumb" && leftStack) fi = document.getElementById("hub-" + cssId(leftStack)) || main.querySelector(".hub, .cell, .chip");
     if (!fi && fid.startsWith("qn-")) fi = main.querySelector(".lchips button, #lg-state, .cell, .hub, article.lrow, .fsrow");
     if (!fi && fid === "ag-clear") fi = main.querySelector("article.acard .open");
     if (!fi && fid === "none-clear") fi = main.querySelector(".cell, .hub, article.lrow, .lchips button, #none-fs");
@@ -8202,6 +8193,8 @@ function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
   const ae = document.activeElement, q = keysAway && document.hasFocus() && ae?.id === "q" && caretOf(ae), bar = document.getElementById("bar"), board = bar._board;
+  const main = document.getElementById("main"), leftView = main._shown !== ui.view && ui.view !== "loft" && !!ae && (main.contains(ae) || ae.id === "fsbox");
+  main._shown = ui.view;
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "loft" ? "loft" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
@@ -8214,8 +8207,13 @@ function render(){
   // Every other field is redrawn by renderMain or syncSheet, which know whose it was
   if (q && bar._board === board) {
     ae.blur();
-    keysHere(() => { if (bar._board === board && !focusBlocked()) { ae.focus(); caretBack(ae, q) } });
+    keysHere(() => { if (bar._board === board && !inDialog(false)) { ae.focus(); caretBack(ae, q) } });
   }
+  // The control that switched the view went with the old one (WebKit leaves the focus on a hidden button): the keys go to the view's own segment, or its first control
+  const now = document.activeElement, screen = main._screen;
+  if (leftView && !ui.page && (now === document.body || now.hidden) && !ringLater && !focusLater) keysHere(() => {
+    if (main._screen === screen && !inDialog(false)) (document.querySelector("#bar .seg [aria-pressed='true']") || main.querySelector("button:not(:disabled), a[href]"))?.focus({preventScroll: true});
+  });
 }
 
 /* ---------- pages ---------- */
@@ -8270,7 +8268,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   render();
 }
 function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; if (ui.view === "loft") (document.getElementById("tp-" + cssId(name || "")) || loftKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
-function drill(name){ const prev = ui.drill; ui.drill = name; ui.openStack = null; ui._drillAct = name ? {dir: "in"} : {dir: "out", from: prev}; try { render() } finally { ui._drillAct = null } }
+function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */
 const CI_SAY = {success: ["Passed", "--green"], failed: ["Failed", "--red"], canceled: ["Canceled", null], skipped: ["Skipped", null], manual: ["Manual", "--yellow"],
@@ -9704,8 +9702,7 @@ function navMove(d){
   return true;
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
-const inDialog = () => !!ui.fsConfPop || focusBlocked();
-const focusBlocked = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within,#bugpop:focus-within,#fs-conf-pop:focus-within"));
+const inDialog = (note = ui.fsConfPop) => !!(ui.out || ui.answering || ui.stats || ui.dq.open || note || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within,#bugpop:focus-within"));  // note: Full send's, which leaves the focus where it is, so a refresh passes false
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;

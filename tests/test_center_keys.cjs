@@ -537,6 +537,11 @@ test("the Desk's Overview and List: a control that goes as it is used, or on a r
   await page.evaluate(u => mc.update(u), tickSnap(RICH));
   assert.equal(await page.evaluate(() => document.activeElement === document.body && !document.getElementById("hcard")), true, "dissolving a stack on refresh jumped focus to an unrelated workspace or opened a hover card");
   await page.evaluate(u => mc.update(u), STACK_SNAP);
+  // ... nor one that dissolves while you're inside it
+  await page.focus("#" + hubId); await page.keyboard.press("Enter"); assert.equal((await active(page)).id, "ov-crumb");
+  await page.evaluate(u => mc.update(u), tickSnap(RICH));
+  assert.equal(await page.evaluate(() => !document.getElementById("ov-crumb") && document.activeElement === document.body && !document.getElementById("hcard")), true, "a stack that dissolved around you jumped the focus to an unrelated workspace");
+  await page.evaluate(u => mc.update(u), STACK_SNAP);
   await page.fill("#q", "parked");
   await page.focus("#qn-parked");
   await page.keyboard.press("Enter");
@@ -918,9 +923,12 @@ test("another agent or session asking the same thing never inherits the focus fr
   await page.focus("#fsf-answer"); await upd([who(s2, {name: "next", path: "/w/next"})]);
   assert.ok(await page.$("#fsf-answer"), "no Answer… for the next one"); assert.equal(await at(), "body", "an unfocused window put the focus back on Answer…, which is the next workspace's now");
   await page.evaluate(() => toView("overview"));
-  await page.evaluate(() => { ui.ask = {} }); await upd([who(s1)]); await page.evaluate(() => openAnswer("billing")); await menu(); await page.focus(".sheet .aopts button"); const option = await at();
-  await page.evaluate(() => dqOpen()); await upd([who(s2)]); assert.ok(await page.$("#" + option), "the option was drawn under another id"); await page.evaluate(() => dqClose());
-  assert.notEqual(await at(), option, "a sheet's option handed its focus to a new session's");
+  for (const view of ["overview", "loft"]) {
+    await page.evaluate(v => { closeAnswer(); ui.ask = {}; toView(v) }, view); await upd([who(s1)]); await page.evaluate(() => openAnswer("billing")); await menu(); await page.focus(".sheet .aopts button");
+    await page.evaluate(() => dqOpen()); await upd([who(s2)]); assert.ok(await page.$(".sheet .aopts button"), "the new session's options aren't drawn"); await page.evaluate(() => dqClose()); n = await count("answer");
+    assert.equal(await page.evaluate(() => !!document.activeElement.closest(".aopts")), false, `over ${view}, a sheet's option handed its focus to a new session's`);
+    await page.keyboard.press("Enter"); assert.equal(await count("answer"), n, `over ${view}, Enter answered the new session`); await page.evaluate(() => dqClose());
+  }
   await page.evaluate(() => { delete document.hasFocus; closeAnswer(); toView("overview") });
   // Two hosts' workspaces of one name: refreshes keep the focus on the option of the one on show
   const twins = why => [who(s1, {_runHost: "local", host: "local", why}), who(s2, {_runHost: "box", host: "box", why})];
