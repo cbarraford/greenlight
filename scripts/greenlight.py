@@ -3344,7 +3344,9 @@ class RowScanner:
         """Ask GitHub once per repo, not once per branch, for the PRs of the branches by_branch() has no answer for."""
         want: dict[str, set[str]] = {}
         for r in rows:
-            branch = r["forge"] == "github" and not r["linked_mr"] and lookup_branch(r)[0]
+            if r["forge"] != "github" or r["linked_mr"]:
+                continue
+            branch = lookup_branch(r)[0]
             if branch and (r["project"], branch) not in self.open_by_branch and \
                     self.cache.get_branch("github", r["project"], branch, _local_head_sha(r)) is _BRANCH_MISS:
                 want.setdefault(r["project"], set()).add(branch)
@@ -3511,20 +3513,26 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     heads_cache: dict[str, dict[str, str]] = {}
     branch_cache = _batch_repo_branch_info(live_rows, heads_out=heads_cache) if len(live_rows) > 1 else {}
 
-    def _eval_one(r, do=scanner.one):
+    @contextlib.contextmanager
+    def _branch_info_scope():
         prev_cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
         prev_heads = getattr(_SCAN_BRANCH_INFO, "heads_by_repo", None)
         _SCAN_BRANCH_INFO.by_repo = branch_cache
         _SCAN_BRANCH_INFO.heads_by_repo = heads_cache
         try:
-            return do(r)
+            yield
         finally:
             _SCAN_BRANCH_INFO.by_repo = prev_cache
             _SCAN_BRANCH_INFO.heads_by_repo = prev_heads
 
+    def _eval_one(r):
+        with _branch_info_scope():
+            return scanner.one(r)
+
     if len(live_rows) > 1:
         from concurrent.futures import ThreadPoolExecutor
-        _eval_one(live_rows, scanner.look_up_branches)
+        with _branch_info_scope():
+            scanner.look_up_branches(live_rows)
         with ThreadPoolExecutor(min(8, len(live_rows))) as ex:
             rows = list(ex.map(_eval_one, live_rows)) + stale
     else:
@@ -3647,7 +3655,9 @@ def _own_open_pr(rows):
     if r.get("forge") != "github":
         return None
     mr = (_previous_scan()[1].get(r["id"]) or {}).get("mr") or {}
-    return r.get("linked_mr") or (mr.get("iid") if mr.get("state") == "opened" else None)
+    if linked := r.get("linked_mr"):
+        return None if mr.get("iid") == linked and mr.get("state") in ("merged", "closed") else linked
+    return mr.get("iid") if mr.get("state") == "opened" else None
 
 
 def _scan(save=True, only=None, fresh=False, _backfill_retries=0):

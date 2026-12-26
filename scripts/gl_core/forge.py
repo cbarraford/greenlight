@@ -28,7 +28,7 @@ RENEW_TTL = 6 * 3600  # an open PR gh_renew() keeps current is still read in ful
 LIVE_PIPELINE: frozenset[str] = frozenset({"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"})
 LIVE_MERGE_STATUS: frozenset[str] = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing", "in_merge_queue"})
 
-GH_THREADS = """pageInfo { hasNextPage endCursor } nodes { isResolved
+GH_THREADS = """pageInfo { hasNextPage endCursor } nodes { id isResolved
         first: comments(first: 1) { nodes { author { login } body path line } } last: comments(last: 1) { totalCount nodes { author { login } } } }"""
 GH_THREADS_QUERY = """query($owner: String!, $name: String!, $n: Int!, $after: String!) { repository(owner: $owner, name: $name) {
   pullRequest(number: $n) { reviewThreads(first: 100, after: $after) { """ + GH_THREADS + """ } } } }"""
@@ -45,25 +45,37 @@ GH_LIVE_FIELDS = """state isDraft url updatedAt headRefOid baseRefName mergeable
 GH_LIVE_BATCH = 20  # five lists each: 20 PRs are one point
 # GitHub charges a point per 100 lists a query could open, rounded up. Each thread opens two, so 40 threads keep this at one
 # point (100 made it two), and gh_pr() pages on when a PR has more.
+GH_LIST_SCALARS = ("number", "headRefName", "baseRefName", "updatedAt", "headRefOid", "isDraft", "reviewDecision", "isCrossRepository")
 GH_OPEN_PRS = 60  # ... and with this many open PRs listed beside it, still one
-GH_OPEN_PRS_FIELDS = """openPrs: pullRequests(states: OPEN, first: """ + str(GH_OPEN_PRS) + """, orderBy: {field: CREATED_AT, direction: DESC}) { pageInfo { hasNextPage }
-      nodes { number headRefName baseRefName updatedAt headRefOid isDraft reviewDecision isCrossRepository author { login }
-        closingIssuesReferences(first: 100) { nodes { number } } } }"""
-GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
-  viewer { login }
-  repository(owner: $owner, name: $name) {
-    """ + GH_REPO_FIELDS + """
-    pullRequest(number: $n) {
-      """ + GH_LIVE_FIELDS + """
-      number title body createdAt mergedAt closedAt author { login avatarUrl } headRefName isCrossRepository
+GH_OPEN_PRS_FIELDS = (
+    f"openPrs: pullRequests(states: OPEN, first: {GH_OPEN_PRS}, orderBy: {{field: CREATED_AT, direction: DESC}}) "
+    f"{{ pageInfo {{ hasNextPage }} nodes {{ {' '.join(GH_LIST_SCALARS)} author {{ login }} "
+    "closingIssuesReferences(first: 100) { nodes { number } } } }"
+)
+GH_PR_FIELDS = """number title body createdAt mergedAt closedAt author { login avatarUrl } headRefName isCrossRepository
       labels(first: 30) { nodes { name } }
       milestone { title }
       assignees(first: 20) { nodes { login avatarUrl } }
       myReviews: reviews(last: 30) { totalCount nodes { author { login } commit { oid } } }
-      reviewThreads(first: 40) { """ + GH_THREADS + """ }
-    }
-  }
-}"""
+      reviewThreads(first: 40) { """ + GH_THREADS + """ }"""
+
+
+def _gh_pr_query(extra_repo_fields: str = "") -> str:
+    extra = f"\n    {extra_repo_fields}" if extra_repo_fields else ""
+    return f"""query($owner: String!, $name: String!, $n: Int!) {{
+  viewer {{ login }}
+  repository(owner: $owner, name: $name) {{
+    {GH_REPO_FIELDS}{extra}
+    pullRequest(number: $n) {{
+      {GH_LIVE_FIELDS}
+      {GH_PR_FIELDS}
+    }}
+  }}
+}}"""
+
+
+GH_PR_QUERY = _gh_pr_query()
+GH_OPEN_PRS_WITH_QUERY = _gh_pr_query(GH_OPEN_PRS_FIELDS)
 GH_STATE: dict[str, str] = {"OPEN": "opened", "MERGED": "merged", "CLOSED": "closed"}
 GH_ROLLUP: dict[str, str] = {"SUCCESS": "success", "PENDING": "running", "EXPECTED": "running", "FAILURE": "failed", "ERROR": "failed"}
 
@@ -396,7 +408,10 @@ class MrCache:
         e = self.entries.get(self.key("github", project, iid))
         if not (isinstance(e, dict) and e.get("fp") == fp and isinstance(e.get("mr"), dict)):
             return None
-        return e["mr"] if time.time() - _count(e.get("read")) < RENEW_TTL else None
+        read = e.get("read")
+        if not isinstance(read, int | float) or isinstance(read, bool):
+            return None
+        return e["mr"] if 0 <= time.time() - read < RENEW_TTL else None
 
     def put(self, forge: str, project: str, iid: Any, fp: Any, mr: dict[str, Any], *, live: bool = False) -> None:
         k = self.key(forge, project, iid)
@@ -408,7 +423,8 @@ class MrCache:
             if fp and (reusable or (forge == "github" and mr.get("state") == "opened")):
                 # at 0: its CI or merge check is still moving, so only a renewal (gh_renew) makes it usable again
                 now = int(time.time())
-                read = (self.entries.get(k) or {}).get("read") if live else now  # a renewal isn't a full read
+                prev = self.entries.get(k)
+                read = prev.get("read") if live and isinstance(prev, dict) else now  # a renewal isn't a full read
                 entry = {"fp": fp, "at": now if reusable else 0, "read": read, "mr": json.loads(json.dumps(mr))}
                 self.entries[k] = entry
                 self.written[k] = entry
@@ -460,9 +476,10 @@ def cached_mr_details(project: str, iid: Any, forge: str, listed: Any, cache: An
     fp = mr_fingerprint(listed) if cache is not None else None
     if cache is not None and listed is None and forge == "github":
         fp = MERGED_FP
+    full = listed.pop("_full", None) if isinstance(listed, dict) else None
     if fp and (hit := cache.get(forge, project, iid, fp)) is not None:
         return hit
-    mr = (listed or {}).get("_full") or mr_details_fn(project, iid, forge)
+    mr = full or mr_details_fn(project, iid, forge)
     if cache is not None and fp and (fp != MERGED_FP or mr.get("state") == "merged"):
         cache.put(forge, project, iid, fp, mr)
     return mr
@@ -473,7 +490,7 @@ def gh_api(*args: Any, gl: Any) -> Any:
 
 
 def gh_open_prs(project: str, *, gl: Any) -> Any:
-    fields = "number,headRefName,baseRefName,updatedAt,headRefOid,isDraft,reviewDecision,isCrossRepository,author"
+    fields = ",".join((*GH_LIST_SCALARS, "author"))
     args = ("pr", "list", "-R", gl.forge_repo(project), "--state", "open", "--limit", "500", "--json")
     try:
         return gl.gh(*args, f"{fields},closingIssuesReferences")
@@ -486,9 +503,8 @@ def gh_open_prs(project: str, *, gl: Any) -> Any:
 def gh_open_prs_with(project: str, number: Any, *, gl: Any) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
     """(gh_open_prs(), gh_pr(number)) from one question: a one-workspace scan needs both. None for what it couldn't answer (over
     GH_OPEN_PRS open PRs, no such PR, an error), for the caller to ask by itself."""
-    query = GH_PR_QUERY.replace("pullRequest(number: $n) {", GH_OPEN_PRS_FIELDS + "\n    pullRequest(number: $n) {", 1)
     try:
-        d = _gh_pr_ask(project, number, query, gl=gl)
+        d = _gh_pr_ask(project, number, GH_OPEN_PRS_WITH_QUERY, gl=gl)
         listing = d["repository"]["openPrs"]
         prs = None if listing["pageInfo"]["hasNextPage"] else [  # as `gh pr list` says it, so both make the same fingerprint
             p | {"reviewDecision": p["reviewDecision"] or "", "closingIssuesReferences": p["closingIssuesReferences"]["nodes"]}
@@ -676,10 +692,26 @@ def _gh_pr_ask(project: str, number: Any, query: str, *extra: str, gl: Any) -> A
     return json.loads(gl.run(cmd, timeout=45, tries=3))["data"]
 
 
-def _gh_seen(p: dict[str, Any], reviews: str) -> list[int]:
-    """[reviews, thread comments] on a PR: neither moves its updatedAt for sure, so gh_renew() compares the counts."""
-    return [_count((p.get(reviews) or {}).get("totalCount")),
-            sum(_count((t.get("last") or t.get("comments") or {}).get("totalCount")) for t in p["reviewThreads"]["nodes"])]
+def _nn_int(v: Any) -> int | None:
+    return v if type(v) is int and v >= 0 else None
+
+
+def _gh_seen(p: dict[str, Any], reviews: str, comments: str) -> list[Any] | None:
+    """[reviews, [[thread id, comment count], ...]]: neither moves updatedAt for sure, so gh_renew() compares both.
+    None when any count or thread id is missing or malformed, so renewal fails closed to a full read."""
+    rc = _nn_int((p.get(reviews) or {}).get("totalCount"))
+    nodes = (p.get("reviewThreads") or {}).get("nodes")
+    if rc is None or not isinstance(nodes, list):
+        return None
+    threads: list[list[Any]] = []
+    for t in nodes:
+        if not isinstance(t, dict):
+            return None
+        tid, cc = t.get("id"), _nn_int((t.get(comments) or {}).get("totalCount"))
+        if not isinstance(tid, str) or not tid or cc is None:
+            return None
+        threads.append([tid, cc])
+    return [rc, threads]
 
 
 def gh_pr(project: str, number: Any, *, gl: Any, d: Any = None) -> dict[str, Any]:
@@ -717,7 +749,7 @@ def gh_pr(project: str, number: Any, *, gl: Any, d: Any = None) -> dict[str, Any
             None,
         ),
         "_forge": "github",
-        "_seen": _gh_seen(p | {"reviewThreads": {"nodes": all_threads}}, "myReviews"),
+        "_seen": _gh_seen(p | {"reviewThreads": {"nodes": all_threads}}, "myReviews", "last"),
     } | _gh_live_shape(project, p, repo, user, gl=gl)
 
 
@@ -728,7 +760,7 @@ def gh_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]
     out: dict[int, dict[str, Any]] = {}
     for i in range(0, len(todo), GH_LIVE_BATCH):
         batch = todo[i:i + GH_LIVE_BATCH]
-        threads = "reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved comments { totalCount } } }"
+        threads = "reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved comments { totalCount } } }"
         prs = "\n".join(f"pr{n}: pullRequest(number: {n}) {{ {GH_LIVE_FIELDS} reviews {{ totalCount }} {threads} }}" for n in batch)
         query = f"query($owner: String!, $name: String!) {{ viewer {{ login }} repository(owner: $owner, name: $name) {{ {GH_REPO_FIELDS}\n{prs} }} }}"
         with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError):  # the caller reads those PRs one by one
@@ -753,15 +785,25 @@ def gh_branch_prs(project: str, branches: Any, *, gl: Any) -> dict[str, Any]:
         with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError):  # the caller asks for those one by one
             repo = json.loads(gl.run(["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
                                       "-f", f"query={query}"], timeout=45))["data"]["repository"]
-            hits = {b: repo[f"b{k}"]["nodes"] for k, b in enumerate(batch)}
-            out |= {b: n[0]["number"] if n else None for b, n in hits.items()}
+            if not isinstance(repo, dict):
+                continue
+            for k, b in enumerate(batch):
+                conn = repo.get(f"b{k}")
+                nodes = conn.get("nodes") if isinstance(conn, dict) else None
+                if nodes == []:
+                    out[b] = None
+                elif isinstance(nodes, list) and nodes and isinstance(nodes[0], dict):
+                    num = nodes[0].get("number")
+                    if type(num) is int and num > 0:
+                        out[b] = num
     return out
 
 
 def _gh_renew_one(cache: MrCache, project: str, n: int, fp: Any, mr: dict[str, Any], p: dict[str, Any], *, gl: Any) -> None:
     threads, old = p["reviewThreads"], mr.get("_discussions") or []
     same = (p["state"], p["updatedAt"], p["headRefOid"], len(threads["nodes"])) == ("OPEN", mr.get("updated_at"), mr.get("sha"), len(old))
-    if not same or threads["pageInfo"]["hasNextPage"] or _gh_seen(p, "reviews") != mr.get("_seen"):
+    seen = _gh_seen(p, "reviews", "comments")
+    if not same or threads["pageInfo"]["hasNextPage"] or seen is None or seen != mr.get("_seen"):
         return
     resolved = [t["isResolved"] for t in threads["nodes"]]
     cache.put("github", project, n, fp, mr | _gh_live_shape(project, p, p["_repo"], _gh_user(p["_me"], gl._me()), gl=gl) | {

@@ -17,8 +17,15 @@ def _pr(n, **kw):
             "createdAt": "2026-01-01", "updatedAt": "u1", "author": {"login": "me"}, "headRefName": f"b{n}", "headRefOid": f"sha{n}",
             "baseRefName": "main", "baseRef": {"target": {"oid": "base1"}}, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
             "reviewDecision": None, "labels": {"nodes": []}, "milestone": None, "assignees": {"nodes": []},
-            "reviewRequests": {"nodes": []}, "latestOpinionatedReviews": {"nodes": []}, "myReviews": {"nodes": []},
+            "reviewRequests": {"nodes": []}, "latestOpinionatedReviews": {"nodes": []},
+            "myReviews": {"totalCount": 0, "nodes": []}, "reviews": {"totalCount": 0},
             "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}, "commits": _checks("COMPLETED", "SUCCESS")} | kw
+
+
+def _thread(tid, replies, *, resolved=False, first_author="bob", last_author=None, body="why?"):
+    return {"id": tid, "isResolved": resolved, "comments": {"totalCount": replies},
+            "first": {"nodes": [{"author": {"login": first_author}, "body": body}]},
+            "last": {"totalCount": replies, "nodes": [{"author": {"login": last_author or first_author}}]}}
 
 
 def _checks(status, conclusion=None, more=False):
@@ -28,7 +35,10 @@ def _checks(status, conclusion=None, more=False):
 
 
 class FakeGitHub:
-    """`gh`, answering the two GraphQL queries about PRs and counting them."""
+    """`gh`, answering the two GraphQL queries about PRs with distinct full vs live response shapes and counting them."""
+
+    _LIVE_KEYS = ("state", "isDraft", "url", "updatedAt", "headRefOid", "baseRefName", "mergeable", "mergeStateStatus",
+                  "isInMergeQueue", "reviewDecision", "baseRef", "reviewRequests", "latestOpinionatedReviews", "commits")
 
     def __init__(self):
         self.prs: dict[int, dict] = {}
@@ -37,23 +47,75 @@ class FakeGitHub:
         self.listings: list[str] = []
         self.more = False
         self.down = False
+        self.combined_down = False
 
     def listing(self):
         keep = ("number", "headRefName", "baseRefName", "updatedAt", "headRefOid", "isDraft", "reviewDecision", "author")
         return [{k: p[k] for k in keep} | {"isCrossRepository": False} for p in self.prs.values() if p["state"] == "OPEN"]
 
+    @staticmethod
+    def _full_pr(p, query):
+        if p is None:
+            return None
+        out = {k: v for k, v in p.items() if k != "reviews"}
+        my_rev = dict(p.get("myReviews") or {})
+        if not re.search(r"myReviews:\s*reviews\([^)]*\)\s*\{[^}]*\btotalCount\b", query):
+            my_rev.pop("totalCount", None)
+        out["myReviews"] = my_rev
+        rt = p.get("reviewThreads")
+        if isinstance(rt, dict):
+            want_id = bool(re.search(r"reviewThreads\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*nodes\s*\{[^{}]*\bid\b", query))
+            want_tc = bool(re.search(r"last:\s*comments\([^)]*\)\s*\{[^{}]*\btotalCount\b", query))
+            nodes = []
+            for t in rt.get("nodes") or []:
+                node = {k: v for k, v in t.items() if k != "comments"}
+                if not want_id:
+                    node.pop("id", None)
+                if isinstance(node.get("last"), dict) and not want_tc:
+                    node["last"] = {k: v for k, v in node["last"].items() if k != "totalCount"}
+                nodes.append(node)
+            out["reviewThreads"] = rt | {"nodes": nodes}
+        return out
+
+    @classmethod
+    def _live_pr(cls, p, query):
+        out = {k: p[k] for k in cls._LIVE_KEYS if k in p}
+        if re.search(r"\breviews\s*\{\s*totalCount\s*\}", query) and "reviews" in p:
+            out["reviews"] = p["reviews"]
+        rt = p.get("reviewThreads")
+        if isinstance(rt, dict):
+            want_id = bool(re.search(r"reviewThreads\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*nodes\s*\{[^{}]*\bid\b", query))
+            want_cc = bool(re.search(r"\bcomments\s*\{\s*totalCount\s*\}", query))
+            nodes = []
+            for t in rt.get("nodes") or []:
+                node = {"isResolved": t["isResolved"]}
+                if want_id and "id" in t:
+                    node["id"] = t["id"]
+                if want_cc and "comments" in t:
+                    node["comments"] = t["comments"]
+                nodes.append(node)
+            out["reviewThreads"] = {"pageInfo": rt.get("pageInfo") or {"hasNextPage": False}, "nodes": nodes}
+        else:
+            out["reviewThreads"] = rt
+        return out
+
     def run(self, cmd, **_kw):
         if cmd[1:3] == ["pr", "list"]:
             self.listings.append("alone")
-            return json.dumps([p | {"reviewDecision": p["reviewDecision"] or "", "closingIssuesReferences": [{"number": 70}]} for p in self.listing()])
+            fields = set(cmd[cmd.index("--json") + 1].split(","))
+            rows = [p | {"reviewDecision": p["reviewDecision"] or "", "closingIssuesReferences": [{"number": 70}]} for p in self.listing()]
+            return json.dumps([{k: v for k, v in r.items() if k in fields} for r in rows])
         if "graphql" not in cmd:
             return "[]"
         query = next(a for a in cmd if a.startswith("query=query"))
         if one := next((int(a[2:]) for a in cmd if a.startswith("n=")), None):
             self.full.append(one)
-            repo = REPO | {"pullRequest": self.prs.get(one)}
             if "openPrs:" in query:
                 self.listings.append("with a PR")
+                if self.combined_down:
+                    raise RuntimeError("Could not resolve to a PullRequest")
+            repo = REPO | {"pullRequest": self._full_pr(self.prs.get(one), query)}
+            if "openPrs:" in query:
                 nodes = [p | {"closingIssuesReferences": {"nodes": [{"number": 70}]}} for p in self.listing()]
                 repo["openPrs"] = {"pageInfo": {"hasNextPage": self.more}, "nodes": nodes}
         else:
@@ -61,7 +123,7 @@ class FakeGitHub:
             self.together.append(numbers)
             if self.down:
                 raise RuntimeError("HTTP 502")
-            repo = REPO | {f"pr{n}": self.prs[n] for n in numbers}
+            repo = REPO | {f"pr{n}": self._live_pr(self.prs[n], query) for n in numbers}
         return json.dumps({"data": {"viewer": {"login": "me"}, "repository": repo}})
 
     def scan(self, numbers, every=0, **cache):
@@ -96,7 +158,7 @@ def test_open_prs_are_renewed_in_one_question(github, gl_home):
     assert len(github.full) == 25 and github.together == []
     _age(gl_home, 5 * 3600)
     # nothing here moves updatedAt: main moved, CI failed, a conflict, a review
-    thread = {"isResolved": False, "first": {"nodes": [{"author": {"login": "bob"}, "body": "why?"}]}, "last": {"nodes": [{"author": {"login": "bob"}}]}}
+    thread = _thread("t1", 1)
     github.prs[2] = _pr(2, commits=_checks("COMPLETED", "FAILURE"), baseRef={"target": {"oid": "base2"}})
     github.prs[3] = _pr(3, mergeable="CONFLICTING", mergeStateStatus="DIRTY")
     github.prs[4] = _pr(4, latestOpinionatedReviews={"nodes": [{"state": "APPROVED", "author": {"login": "bob"}}]})
@@ -154,36 +216,75 @@ def test_one_prs_odd_answer_does_not_stop_the_scan(github, gl_home, monkeypatch)
 
 
 def test_the_periodic_full_scan_asks_together_too(github, gl_home):
+    cache_file = gl_home / greenlight.MR_CACHE
     github.prs = {n: _pr(n) for n in range(1, 4)}
     github.scan(github.prs)
+    # age read halfway through RENEW_TTL: a renewal must keep that read timestamp, never bumping it to now
+    d = json.loads(cache_file.read_text())
+    half = greenlight._forge.RENEW_TTL // 2
+    for e in d["mrs"].values():
+        e["read"] -= half
+    before = {k: e["read"] for k, e in d["mrs"].items()}
+    cache_file.write_text(json.dumps(d))
     github.prs[2] = _pr(2, commits=_checks("COMPLETED", "FAILURE"))
     got = github.scan(github.prs, every=1)  # every=1: each scan is the periodic one
     assert github.full == [] and github.together == [[1, 2, 3]] and got[2]["head_pipeline"]["status"] == "failed"
-    github.scan(github.prs, force_refresh=True)
-    assert github.full == [1, 2, 3] and github.together == [], "a forced scan still reads each PR"
-    # ... and a renewal never puts off the next full read
-    for e in (d := json.loads((gl_home / greenlight.MR_CACHE).read_text()))["mrs"].values():
-        e["read"] -= greenlight._forge.RENEW_TTL + 1
-    (gl_home / greenlight.MR_CACHE).write_text(json.dumps(d))
+    after = {k: e["read"] for k, e in json.loads(cache_file.read_text())["mrs"].items()}
+    assert after == before, "a renewal must not bump the full-read timestamp"
+    # once past RENEW_TTL, the next scan reads in full
+    d = json.loads(cache_file.read_text())
+    for e in d["mrs"].values():
+        e["read"] -= greenlight._forge.RENEW_TTL
+    cache_file.write_text(json.dumps(d))
     github.scan(github.prs, every=1)
     assert github.full == [1, 2, 3] and github.together == []
+    # a forced scan always reads each PR in full
+    github.scan(github.prs, force_refresh=True)
+    assert github.full == [1, 2, 3] and github.together == [], "a forced scan still reads each PR"
+    # a future read timestamp (clock rollback / hand edit) never postpones full reads
+    d = json.loads(cache_file.read_text())
+    for e in d["mrs"].values():
+        e["read"] = int(time.time()) + 3600
+    cache_file.write_text(json.dumps(d))
+    github.scan(github.prs, every=1)
+    assert github.full == [1, 2, 3] and github.together == []
+    assert all(e["read"] <= time.time() for e in json.loads(cache_file.read_text())["mrs"].values())
 
 
 def test_a_review_or_a_reply_that_leaves_updated_at_alone_is_noticed(github, gl_home):
-    def thread(replies):
-        return {"pageInfo": {"hasNextPage": False}, "nodes": [{
-            "isResolved": False, "comments": {"totalCount": replies}, "first": {"nodes": [{"author": {"login": "bob"}, "body": "why?"}]},
-            "last": {"totalCount": replies, "nodes": [{"author": {"login": "bob" if replies == 1 else "me"}}]}}]}
-    github.prs = {1: _pr(1, reviewThreads=thread(1)), 2: _pr(2)}
+    def threads(*specs):
+        return {"pageInfo": {"hasNextPage": False}, "nodes": [_thread(tid, n, last_author=who) for tid, n, who in specs]}
+
+    github.prs = {1: _pr(1, reviewThreads=threads(("t1", 2, "bob"), ("t2", 1, "bob"))), 2: _pr(2)}
     github.scan([1, 2])
     _age(gl_home, 600)
     mine = {"totalCount": 1, "nodes": [{"author": {"login": "me"}, "commit": {"oid": "sha2"}}]}
-    github.prs = {1: _pr(1, reviewThreads=thread(2)), 2: _pr(2, myReviews=mine, reviews={"totalCount": 1})}
+    github.prs = {1: _pr(1, reviewThreads=threads(("t1", 2, "bob"), ("t2", 2, "me"))), 2: _pr(2, myReviews=mine, reviews={"totalCount": 1})}
     got = github.scan([1, 2])
-    assert github.full == [1, 2] and got[1]["_discussions"][0]["notes"][1]["author"]["login"] == "me" and got[2]["_reviewed_sha"] == "sha2"
+    assert github.full == [1, 2] and got[1]["_discussions"][1]["notes"][1]["author"]["login"] == "me" and got[2]["_reviewed_sha"] == "sha2"
+    # steady state: live renewal succeeds without full reads
     _age(gl_home, 600)
     github.scan([1, 2])
-    assert github.full == []
+    assert github.full == [] and github.together == [[1, 2]]
+    # equal-sum reply shift (+1 on t1, -1 on t2) is still noticed
+    _age(gl_home, 600)
+    github.prs[1] = _pr(1, reviewThreads=threads(("t1", 3, "me"), ("t2", 1, "bob")))
+    got = github.scan([1, 2])
+    assert github.full == [1] and got[1]["_discussions"][0]["notes"][1]["author"]["login"] == "me"
+    # replacing a thread with another of the same comment count is noticed by thread id
+    _age(gl_home, 600)
+    github.prs[1] = _pr(1, reviewThreads=threads(("t1", 3, "me"), ("t3", 1, "alice")))
+    got = github.scan([1, 2])
+    assert github.full == [1] and got[1]["_discussions"][1]["notes"][1]["author"]["login"] == "alice"
+    # missing or null counts in the live response never match a cached zero count
+    github.prs[3] = _pr(3)
+    github.scan([1, 2, 3])
+    _age(gl_home, 600)
+    github.prs[3] = _pr(3, reviews=None)
+    github.prs[1] = _pr(1, reviewThreads={"pageInfo": {"hasNextPage": False}, "nodes": [
+        _thread("t1", 3, last_author="me"), _thread("t3", 1, last_author="alice") | {"comments": None}]})
+    github.scan([1, 2, 3])
+    assert github.full == [1, 3]
 
 
 def test_a_one_workspace_scan_reads_the_listing_and_its_pr_in_one_question(github):
@@ -200,7 +301,7 @@ def test_a_one_workspace_scan_reads_the_listing_and_its_pr_in_one_question(githu
     assert github.listings == ["alone"] and github.full == [2]
     together, same, cache = scan(2)
     assert github.listings == ["with a PR"] and github.full == [2] and same == mr
-    together[3]["o/r", 2].pop("_full")
+    assert "_full" not in together[3]["o/r", 2]
     keep = ("number", "headRefName", "updatedAt", "headRefOid", "reviewDecision")
     assert together[:3] == alone[:3] and together[4] == alone[4] and together[1] == {("o/r", 70): 1}
     assert [[p[k] for k in keep] for p in together[3].values()] == [[p[k] for k in keep] for p in alone[3].values()]
@@ -210,10 +311,14 @@ def test_a_one_workspace_scan_reads_the_listing_and_its_pr_in_one_question(githu
     assert scan(2)[1] == mr and github.listings == ["with a PR", "alone"] and github.full == [2]
     github.more = False
     assert scan(9)[1] == mr and github.listings == ["with a PR"] and github.full == [9, 2], "the PR it expected is gone"
+    github.combined_down = True  # GraphQL error (e.g. NOT_FOUND) falls back to separate listing and PR read
+    assert scan(9)[1] == mr and github.listings == ["with a PR", "alone"] and github.full == [9, 2]
+    github.combined_down = False
 
 
 def test_branches_without_a_known_pr_are_looked_up_together(gl_home, monkeypatch):
     prs, asked = {'odd"name': 7, "done": 5}, []
+    odd_replies: dict[str, object] = {}
 
     def run(cmd, **_kw):
         query = next(a[6:] for a in cmd if a.startswith("query="))
@@ -221,7 +326,14 @@ def test_branches_without_a_known_pr_are_looked_up_together(gl_home, monkeypatch
         asked.append([json.loads(b) for _k, b in names])
         if down:
             raise RuntimeError("HTTP 502")
-        return json.dumps({"data": {"repository": {k: {"nodes": [{"number": prs[json.loads(b)]}] if json.loads(b) in prs else []} for k, b in names}}})
+        repo = {}
+        for k, raw in names:
+            b = json.loads(raw)
+            if b in odd_replies:
+                repo[k] = odd_replies[b]
+            else:
+                repo[k] = {"nodes": [{"number": prs[b]}] if b in prs else []}
+        return json.dumps({"data": {"repository": repo}})
 
     alone = []
     monkeypatch.setattr(greenlight, "run", run)
@@ -245,6 +357,12 @@ def test_branches_without_a_known_pr_are_looked_up_together(gl_home, monkeypatch
     down = False
     assert look(rows) == [7, 5, None, 9] and asked == [["done", "new", 'odd"name']] and alone == []
     assert look(rows) == [7, 5, None, 9] and asked == [] == alone, "remembered"
+    # null/malformed aliases in a mixed batch fall back individually instead of caching a false negative
+    (gl_home / greenlight.MR_CACHE).unlink()
+    odd_replies.update({"null-nodes": {"nodes": None}, "null-num": {"nodes": [{"number": None}]}, "null-alias": None})
+    mixed = [{"forge": "github", "project": "o/r", "branch": b, "linked_mr": None, "path": ""}
+             for b in ("done", "new", "null-nodes", "null-num", "null-alias")]
+    assert look(mixed) == [5, None, None, None, None] and alone == ["null-nodes", "null-num", "null-alias"]
 
 
 def test_which_pr_a_one_workspace_scan_expects(gl_home, monkeypatch):
@@ -252,7 +370,10 @@ def test_which_pr_a_one_workspace_scan_expects(gl_home, monkeypatch):
     for prev, want in (({"iid": 3, "state": "opened"}, 3), ({"iid": 3, "state": "merged"}, None), (None, None)):
         monkeypatch.setattr(greenlight, "_previous_scan", lambda prev=prev: ({}, {"w": {"id": "w", "mr": prev}}))
         assert greenlight._own_open_pr([row]) == want
-    assert greenlight._own_open_pr([row | {"linked_mr": 8}]) == 8
+    for prev, want in (({"iid": 8, "state": "opened"}, 8), ({"iid": 8, "state": "merged"}, None),
+                       ({"iid": 8, "state": "closed"}, None), ({"iid": 3, "state": "merged"}, 8), (None, 8)):
+        monkeypatch.setattr(greenlight, "_previous_scan", lambda prev=prev: ({}, {"w": {"id": "w", "mr": prev}}))
+        assert greenlight._own_open_pr([row | {"linked_mr": 8}]) == want
     assert greenlight._own_open_pr([row | {"forge": "gitlab", "linked_mr": 8}]) is greenlight._own_open_pr([]) is None
 
 

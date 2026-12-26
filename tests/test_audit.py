@@ -1025,6 +1025,13 @@ with mock.patch.object(audit, "row_for", return_value=previous_scan), \
     code, out = cli("gate", "push", "--path", wt, "--execute")
 assert code == 4 and "source is a fork" in out and not pushed.called and not asked.called, (code, out)
 with mock.patch.object(audit, "row_for", return_value=previous_scan), \
+     mock.patch.object(audit, "forge_refs", return_value=audit._ForgeRefs(old_source, "main", target_source, ours=True)), \
+     mock.patch.object(audit, "source_is_origin") as asked, \
+     mock.patch.object(audit, "push_audited", return_value=0) as pushed:
+    code, out = cli("gate", "push", "--path", wt, "--execute")
+assert code == 0 and pushed.called and not asked.called, (code, out)
+g("update-ref", "refs/remotes/origin/feat", old_source)
+with mock.patch.object(audit, "row_for", return_value=previous_scan), \
      mock.patch.object(audit, "forge_refs", return_value=(old_source, "main", target_source)), \
      mock.patch.object(audit, "source_is_origin", return_value=True), \
      mock.patch.object(audit, "push_audited", return_value=0):
