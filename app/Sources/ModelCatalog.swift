@@ -49,7 +49,6 @@ func modelSupportsEffort(_ model: String) -> Bool {
 }
 func localHarnessBin(_ name: String, home: String = NSHomeDirectory(), exists: (String) -> Bool = isExecutableBinary) -> String {
     if let override = ud.string(forKey: "\(name)Bin"), !override.isEmpty { return override }
-    // ponytail: toolPath doesn't expand nvm's `*` folder; do it there if an nvm-only agent has to run these calls
     return toolPath(name, home: home, dirs: ["~/.local/bin", "~/.\(name)/bin"] + SetupFacts.dirs + SetupFacts.nodeDirs, exists: exists)
         ?? "\(home)/.local/bin/\(name)"
 }

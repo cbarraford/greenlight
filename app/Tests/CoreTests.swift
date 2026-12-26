@@ -3348,6 +3348,18 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         app.desktopAnswer("Restyle", chain: [agy, codex]) { noNode = $0 }
         check("desktop helpers move on from a CLI whose interpreter is missing", spin(until: { noNode != nil })
               && noNode?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette")
+        // an npm CLI under nvm: the interpreter its first line names is in its own folder, and on no PATH an app gets
+        let node = "gl-node-\(UUID().uuidString)"
+        try install(node, "echo beside")
+        ud.removeObject(forKey: node + "Bin")
+        let script = dir.appendingPathComponent("claude")
+        try Data("#!/usr/bin/env \(node)\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        ud.set(script.path, forKey: "claudeBin")
+        var beside: String?
+        app.desktopAnswer("Restyle", chain: [ModelFallback(harness: "claude", model: "claude-haiku-5-5", effort: "low")]) { beside = $0 }
+        check("desktop helpers find the interpreter beside the CLI", spin(until: { beside != nil })
+              && beside?.trimmingCharacters(in: .whitespacesAndNewlines) == "beside")
         // Claude Code 1.0.100, still in ~/.claude/local: it refuses --safe-mode, and on a newer Node it dies with a stack trace
         let claude = ModelFallback(harness: "claude", model: "claude-haiku-5-5", effort: "low")
         func restyle(_ body: String) throws -> String? {

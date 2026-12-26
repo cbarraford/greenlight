@@ -223,7 +223,19 @@ func appleTools(_ exists: (String) -> Bool = FileManager.default.fileExists) -> 
 private func expandTilde(_ p: String, home: String) -> String { p.hasPrefix("~/") ? home + p.dropFirst(1) : p }
 /// Where a command-line tool is on this Mac, for what's started without a shell: the first of `dirs` that has it.
 func toolPath(_ name: String, home: String = NSHomeDirectory(), dirs: [String] = SetupFacts.dirs, exists: (String) -> Bool = isExecutableBinary) -> String? {
-    dirs.lazy.map { expandTilde($0, home: home) + "/" + name }.first(where: exists)
+    dirs.lazy.flatMap { versionDirs(expandTilde($0, home: home), home: home) }.map { $0 + "/" + name }.first(where: exists)
+}
+/// The folders a `*` in `dir` stands for, in bins.py's order (_versions): nvm's default version first when its alias names
+/// one, then the newest first. A folder without a `*` is itself.
+private func versionDirs(_ dir: String, home: String) -> [String] {
+    guard let star = dir.range(of: "/*/") else { return [dir] }
+    let root = dir[..<star.lowerBound], rest = dir[star.upperBound...]
+    let alias = (try? String(contentsOfFile: home + "/.nvm/alias/default", encoding: .utf8)) ?? ""
+    let want = alias.trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "v" }.split(separator: ".", omittingEmptySubsequences: false)
+    return ((try? FileManager.default.contentsOfDirectory(atPath: String(root))) ?? []).filter { !$0.hasPrefix(".") }.map { name in
+        let v = name.split { !("0"..."9").contains($0) }.compactMap { Int($0) }
+        return (name: name, isDefault: v.prefix(want.count).map(String.init) == want.map(String.init), v: v)
+    }.sorted { $0.isDefault != $1.isDefault ? $0.isDefault : $1.v.lexicographicallyPrecedes($0.v) }.map { "\(root)/\($0.name)/\(rest)" }
 }
 /// This Mac's Python for what's started without a shell.
 func localPython(home: String = NSHomeDirectory(), exists: ((String) -> Bool)? = nil) -> String? {

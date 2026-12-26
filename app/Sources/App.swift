@@ -2271,7 +2271,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 defer { if made { try? FileManager.default.removeItem(at: scratch) } }
                 p.currentDirectoryURL = made ? scratch : FileManager.default.temporaryDirectory  // never a "missing CLI" for a failed mkdir
                 var env = ProcessInfo.processInfo.environment
+                // the CLI's own folder last: under nvm, the node its first line asks env for is only there
                 env["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+                    + ":" + (inv.bin as NSString).deletingLastPathComponent
                 p.environment = env
                 p.standardInput = inPipe; p.standardOutput = out; p.standardError = err
                 final class DataBuf { var d = Data() }

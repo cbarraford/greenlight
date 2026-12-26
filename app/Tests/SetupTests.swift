@@ -200,6 +200,20 @@ func checkSetup(check: (String, Bool) -> Void) {
           && localHarnessBin("claude", home: "/h", exists: ["/h/.claude/local/claude", "/h/.npm-global/bin/claude"].contains) == "/h/.npm-global/bin/claude"
           && localHarnessBin("claude", home: "/h", exists: ["/h/.npm-global/bin/claude", "/usr/local/bin/claude"].contains) == "/usr/local/bin/claude"
           && localHarnessBin("claude", home: "/h", exists: { _ in false }) == "/h/.local/bin/claude")
+    // the cases of test_bins.py's test_find_sees_agents_installed_with_a_node_version_manager, on real folders
+    let nvmHome = dir + "/nvm-home", nvm = nvmHome + "/.nvm/versions/node"
+    func underNvm() -> String { localHarnessBin("claude", home: nvmHome) { $0.hasPrefix(nvmHome) && isExecutableBinary($0) } }
+    tool("\(nvmHome)/.claude/local/claude", "exit 0")
+    let noNvm = underNvm()
+    tool("\(nvm)/v9.11.2/bin/claude", "exit 0"); tool("\(nvm)/v22.4.0/bin/claude", "exit 0"); tool("\(nvm)/v24.1.0/bin/node", "exit 0")
+    tool("\(nvm)/.v24.0.0/bin/claude", "exit 0")  // hidden, as a backup is: bins.py's glob skips it
+    check("setup: the app's own helper calls find an npm Claude under nvm, the newest by number, before the older install",
+          noNvm == "\(nvmHome)/.claude/local/claude" && underNvm() == "\(nvm)/v22.4.0/bin/claude")
+    try? fm.createDirectory(atPath: "\(nvmHome)/.nvm/alias", withIntermediateDirectories: true)
+    for (alias, want) in [("v9\n", "v9.11.2"), ("9.11\n", "v9.11.2"), ("22\n", "v22.4.0"), ("2\n", "v22.4.0"), ("lts/*\n", "v22.4.0")] {
+        try? alias.write(toFile: "\(nvmHome)/.nvm/alias/default", atomically: true, encoding: .utf8)
+        check("setup: nvm's default version comes first (\(alias.dropLast()))", underNvm() == "\(nvm)/\(want)/bin/claude")
+    }
     if let savedClaudeBin { ud.set(savedClaudeBin, forKey: "claudeBin") }
     // Persisted /usr/bin/python3 still respects appleTools() if Command Line Tools are later removed
     setLocalPythonPath(apple)
