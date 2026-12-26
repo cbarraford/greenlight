@@ -93,7 +93,9 @@ def test_the_docs_fasttrack_is_for_code_callers_only(gl_home):
     assert greenlight.verifications()["acme/docs#2"]["verdict"] == "uncertain"
 
 
-def test_a_tests_only_diff_with_a_gate_the_repo_lacks_gets_a_verifier(tmp_path):
+def test_a_tests_only_diff_with_a_gate_the_repo_lacks_gets_a_verifier(gl_home, tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("repo")
+
     def git(*args):
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=tmp_path, check=True, capture_output=True)
 
@@ -111,7 +113,13 @@ def test_a_tests_only_diff_with_a_gate_the_repo_lacks_gets_a_verifier(tmp_path):
     (tmp_path / "Makefile").write_text("lint test-py test-js test-webkit:\n\t@true\n")
     git("commit", "-qam", "gates")
     git("branch", "-qf", "main")
-    assert tryout.make_plan(tmp_path, "main", runnable=True)["tests_only"] is True
+    for i in range(61):  # more than the bundle lists
+        (tmp_path / "tests" / f"test_n{i}.py").write_text("")
+    git("add", ".")
+    git("commit", "-qm", "tests")
+    out = tryout.run_tryout(cwd=tmp_path, host="local", base="main", use_cache=False, record_target="acme/w#9",
+                            gates_override=["lint", "test-py", "test-js", "test-webkit"], out_dir=str(gl_home / "out"))
+    assert (out["recorded"]["verdict"], out["grade_report"]["docs_fasttrack"]) == ("pass", "tests"), out["recorded"]
 
 
 def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
