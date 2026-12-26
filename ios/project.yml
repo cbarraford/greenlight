@@ -1,0 +1,70 @@
+# The iPhone app. `xcodegen generate` in this folder writes Greenlight.xcodeproj (not committed); docs/iphone.md has the steps.
+name: Greenlight
+options:
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "27.0"
+configFiles:
+  Debug: Config/App.xcconfig
+  Release: Config/App.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  Greenlight:
+    type: application
+    platform: iOS
+    sources:
+      - Greenlight
+      - path: ../app/Sources/Tokens.swift  # the Mac app's, so there is one copy
+        group: Greenlight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID)
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Greenlight/Info.plist
+      properties:
+        CFBundleDisplayName: Greenlight
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true  # 127.0.0.1 in tests; HostAddress refuses http:// to anything else
+        CFBundleURLTypes:
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
+            CFBundleURLSchemes: [greenlight]
+  GreenlightTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [GreenlightTests]
+    dependencies:
+      - target: Greenlight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID).tests
+        GENERATE_INFOPLIST_FILE: YES
+  GreenlightUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [GreenlightUITests]
+    dependencies:
+      - target: Greenlight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID).uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Greenlight:
+    build:
+      targets: {Greenlight: all}
+    test:
+      targets: [GreenlightTests, GreenlightUITests]

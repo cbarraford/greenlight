@@ -518,12 +518,17 @@ def swift_source(spec):
     """app/Sources/Tokens.swift."""
     base, hc = resolve(spec), increased(spec, resolve(spec))
     lines = [f"// {NOTE}.", "// Do not edit by hand. `tokens.py check` fails when this file and the spec disagree.",
-             "import AppKit", "",
+             "#if canImport(AppKit)", "import AppKit", "#else", "import UIKit", "#endif", "",  # the iPhone app builds this file too (ios/project.yml)
              "/// One colour token: its sRGB value in the light and the dark appearance.",
              "struct DSColor: Sendable {", "    let light: UInt32, dark: UInt32",
+             "    #if canImport(AppKit)",
              "    func ns(dark isDark: Bool) -> NSColor {", "        let v = isDark ? dark : light",
              "        return NSColor(srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, "
-             "blue: CGFloat(v & 255) / 255, alpha: 1)", "    }", "}", "",
+             "blue: CGFloat(v & 255) / 255, alpha: 1)", "    }",
+             "    #else",
+             "    func ui(dark isDark: Bool) -> UIColor {", "        let v = isDark ? dark : light",
+             "        return UIColor(red: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, "
+             "blue: CGFloat(v & 255) / 255, alpha: 1)", "    }", "    #endif", "}", "",
              "/// A type role: point size, line height, weight and tracking (CSS only; SF tracks itself).",
              "struct DSType: Sendable {", "    let size: CGFloat, line: CGFloat, weight: Int, track: CGFloat", "}", "",
              *theme_structs(spec), "enum DS {"]

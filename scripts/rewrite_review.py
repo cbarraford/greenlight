@@ -102,8 +102,18 @@ class _Unsendable(Exception):
     """This evidence can't go to a reviewer; str() is why."""
 
 
+COMPACT = ("too_big", "old_merge", "target_text")
+
+
+def _flagged(*blobs):
+    """Why no reviewer may see this evidence, or ""."""
+    if any(re.search(r"(?m)^(?:    (?:[ +-] ?)?)?Binary files ", blob) for blob in blobs):
+        return "binary"
+    return "unsafe_text" if any("\ufffd" in blob or audit.secrets(blob) for blob in blobs) else ""
+
+
 def _prompt(path, binding):
-    """The question with the whole evidence, or _Unsendable(why). Only "too_big" and "old_merge" may fall back to _compact()."""
+    """The question with the whole evidence, or _Unsendable(why). Only COMPACT's reasons may fall back to _compact()."""
     old, head, target = binding["remote"], binding["head"], binding["onto"]
     if audit.git(path, "merge-base", "--is-ancestor", target, head) is None:
         raise _Unsendable("target_moved")
@@ -131,10 +141,11 @@ def _prompt(path, binding):
         evidence["range-diff"] = audit.git(path, "-c", "diff.ignoreSubmodules=none", "range-diff", "--no-color", before, after)
         if not evidence["range-diff"]:
             raise _Unsendable("unreadable")
-    if any(re.search(r"(?m)^(?:    (?:[ +-] ?)?)?Binary files ", blob) for blob in (*evidence.values(), per_commit)):
-        raise _Unsendable("binary")
-    if any("\ufffd" in blob or audit.secrets(blob) for blob in (*evidence.values(), per_commit)):
-        raise _Unsendable("unsafe_text")
+    tree = evidence["tree diff"]
+    if why := _flagged(*(blob for label, blob in evidence.items() if label != "tree diff"), per_commit):
+        raise _Unsendable(why)
+    if _flagged(tree):  # nothing of the branch's own is: it's what the target gained
+        raise _Unsendable("target_text")
     if before_merges != "":
         raise _Unsendable("old_merge")
     data = json.dumps(evidence, ensure_ascii=False)
@@ -352,7 +363,7 @@ def review(row, head, target):
         try:
             prompts = [_prompt(row["path"], binding)]
         except _Unsendable as e:
-            if str(e) not in ("too_big", "old_merge"):
+            if str(e) not in COMPACT:
                 return _unavailable(str(e))
             prompts, why = _compact(row["path"], binding)
             if why:

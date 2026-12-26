@@ -111,7 +111,7 @@ def pin_push(text: str, generation: str) -> str:
     )
 
 
-def repeat_conflict_prompt(
+def conflict_prompt(
     text: str,
     *,
     generation: str,
@@ -119,20 +119,21 @@ def repeat_conflict_prompt(
     sha: str,
     fullsend_script: Path,
 ) -> str:
-    """Rewrite a conflict-fix prompt for recurring conflicts using `fullsend.py integrate`."""
+    """Rewrite a member's conflict-fix prompt to use `fullsend.py integrate`."""
     command = (
         f"python3 {shlex.quote(str(fullsend_script))} integrate "
         f"--full-send-generation {shlex.quote(generation)} --head {shlex.quote(sha)}"
     )
     text = text.replace("OK to git push --force-with-lease", "Use the audited push gate")
     text = text.replace(
-        f"Rebase onto origin/{target}. Merge instead if this repo's rules say so.",
+        f"Merge origin/{target}. Rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack.",
         f"Run `{command}`.",
     )
     text = text.replace("gate push --execute --force-with-lease", "gate push --execute")
     return (
         text
-        + f"\nConflicts recurred. For the integration step use only `{command}` once after fetching. "
+        + f"\nFor the integration step use only `{command}`, after fetching. If it says the source or target changed, run "
+        f"`python3 {shlex.quote(str(fullsend_script.with_name('greenlight.py')))} scan --workspace .`, fetch and run it once more. "
         "It merges the target when allowed, otherwise uses the managed rebase or stops. Respect stricter repository rules. "
         "On a merge conflict preserve both histories, resolve and commit the merge normally. Push it without force flags. "
         "Only for a managed rebase use fullsend.py rebase --continue, then add --force-with-lease --recorded-rebase "
@@ -289,12 +290,12 @@ __all__ = [
     "NO_PUSH_LINES",
     "apply_fullsend_push_note",
     "brief_rules",
+    "conflict_prompt",
     "custom_hint",
     "format_show",
     "lifecycle_ref",
     "pin_push",
     "publish_brief",
-    "repeat_conflict_prompt",
     "tryout_prebake_context",
     "verify_fix_extra",
 ]

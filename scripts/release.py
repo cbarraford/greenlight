@@ -87,6 +87,12 @@ def tag_num(tag: str) -> tuple[int, ...]:
     return tuple(int(x) for x in m.groups()) if m else ()
 
 
+# On every release page. The feed leaves it out: the app's own update window says it above the notes.
+SAFE = ("Restarting to update is safe: your agents keep running, and your windows, terminals, chats and drafts come back "
+        "where you left them. Open port forwards close.\n\n")
+NOTES_MAX = 200  # commits a stable release's notes list
+
+
 def notes(channel: str, ref: str | None = None, repo: str = "", root: Path = ROOT) -> str:
     """Each commit's subject (its PR number links on GitHub by itself), newest first."""
     if channel == "stable":
@@ -97,14 +103,18 @@ def notes(channel: str, ref: str | None = None, repo: str = "", root: Path = ROO
         prev = max(older, key=tag_num, default=None)  # the release before this one, by version: not just any other tag
         span = f"{prev}..{tag}" if prev else tag
         head = f"Changes since {prev}:" if prev else "The first stable release."
-        lines = git("log", "--no-merges", "--format=%s", "-n", "200", span, root=root).splitlines()
+        total = int(git("rev-list", "--count", "--no-merges", span, root=root))
+        if total > NOTES_MAX:  # said up front: the feed cuts long notes at the end
+            some = f"the latest {NOTES_MAX} of {total:,} commits"
+            head = f"Changes since {prev}, {some}:" if prev else f"The first stable release. These are {some}:"
+        lines = git("log", "--no-merges", "--format=%s", "-n", str(NOTES_MAX), span, root=root).splitlines()
         body = [head, "", *(f"- {s}" for s in lines if s)]
     else:
         commit = git("rev-parse", "HEAD", root=root)
         subject = git("log", "-1", "--format=%s", root=root)
         link = f"https://github.com/{repo}/commit/{commit}" if repo else commit
         body = [f"A build of main at {commit[:7]}: {subject}", "", f"Commit: {link}"]
-    return "\n".join(body) + "\n"
+    return SAFE + "\n".join(body) + "\n"
 
 
 def committed(root: Path = ROOT) -> list[tuple[str, int, str]]:
@@ -207,7 +217,7 @@ def feed(a: argparse.Namespace) -> dict[str, Any]:
         raise ReleaseError(f"unknown channel {a.channel!r}")
     if not a.base_url.startswith("https://"):
         raise ReleaseError("--base-url must be https")
-    notes = Path(a.notes).read_text()[:20000] if a.notes else ""
+    notes = Path(a.notes).read_text().removeprefix(SAFE)[:20000] if a.notes else ""
     app, tgz = Path(a.app), Path(a.backend)
     base = a.base_url.rstrip("/")
     body = {"format": 1, "channel": a.channel, "version": a.version, "build": a.build, "commit": a.commit,

@@ -34,3 +34,9 @@ for variant in default debug; do
   iconutil -c icns -o "$out/$name.icns" "$iconset"
   echo "build_icons.sh: wrote $out/$name.icns"
 done
+
+# The iPhone icon: the same layers, square and opaque, since iOS cuts the corners itself.
+layers="$root/brand/icon/layers"
+{ echo '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">'; for f in "$layers"/*.svg; do cat "$f"; done; echo '</svg>'; } >"$work/ios.svg"
+rsvg-convert -w 1024 -h 1024 --background-color=black -o "$root/ios/Greenlight/Assets.xcassets/AppIcon.appiconset/AppIcon.png" "$work/ios.svg"
+echo "build_icons.sh: wrote ios/Greenlight/Assets.xcassets/AppIcon.appiconset/AppIcon.png"

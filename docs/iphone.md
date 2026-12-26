@@ -1,9 +1,11 @@
 # Greenlight on your iPhone
 
-`scripts/phone_api.py` lets a paired iPhone see a host's open questions and answer them. The app itself isn't here yet: this page
-covers the host's side, which the app will use.
+The Greenlight app for iPhone (`ios/`) shows the questions your hosts have for you and sends your answers back. It talks to
+`scripts/phone_api.py` on each host over Tailscale. There is no account and nothing in between.
 
 It is separate from the [web terminal](web-terminal.md), which stays read-only.
+
+Set up a host first, then put the app on your phone, then pair the two.
 
 ## Set up a host
 
@@ -35,11 +37,38 @@ same tailnet, with HTTPS certificates turned on for the tailnet.
    If your tailnet's access rules list ports, allow 8443 from your phone to this host. Never use `tailscale funnel` for it: that puts the
    address on the public internet. The server refuses Funnel requests, and `check` warns about it.
 
-4. **Pair the phone.** This prints a link and a code that work once, for 10 minutes:
+## Put the app on your iPhone
+
+You need a Mac with Xcode 27 and [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an iPhone on iOS 27 or later with Tailscale
+turned on.
+
+1. In Xcode, sign in under Settings › Accounts with the Apple developer account you want to use.
+2. Copy your team ID from developer.apple.com › Account › Membership details into `ios/Config/Local.xcconfig`. Git ignores that file:
+
+   ```
+   DEVELOPMENT_TEAM = ABCDE12345
+   ```
+
+   Bundle IDs are unique across Apple, so add your own if you aren't building with this project's team:
+   `GL_BUNDLE_ID = com.example.greenlight`.
+3. Connect the iPhone with a cable, tap Trust, and turn on Settings › Privacy & Security › Developer Mode.
+4. Build and install it:
 
    ```bash
-   python3 scripts/phone_api.py pair
+   (cd ios && xcodegen generate) && python3 scripts/ios.py device deploy --cwd ios
    ```
+
+## Pair it
+
+On the host:
+
+```bash
+python3 scripts/phone_api.py pair
+```
+
+This prints a link and a code that work once, for 10 minutes, and a QR code if `qrencode` is installed. On the phone, scan the QR code with
+the camera, or open the link, or tap **Pair a host…** in Greenlight and type the address and the code. Check the address it shows, then tap
+**Pair**. Do this again for each host.
 
 ## Take a phone off
 
@@ -47,6 +76,8 @@ same tailnet, with HTTPS certificates turned on for the tailnet.
 python3 scripts/phone_api.py devices       # their ids, and when each was last seen
 python3 scripts/phone_api.py revoke <id>   # its next request is refused
 ```
+
+Or on the phone: the hosts button at the top right, then **Unpair…**.
 
 To turn the whole thing off, set `"enabled": false`; the server stops within a minute. `phone_api.py uninstall` removes the service, and
 `tailscale serve --https=8443 off` removes the address.
@@ -68,3 +99,12 @@ Chief has to act on, such as one in your own words.
 - Each phone has its own 256-bit token. The host keeps only its hash, in `~/.greenlight/phone.json` (mode 0600).
 - There are no cookies, and requests from web pages or from Funnel are refused.
 - Ten wrong pairing codes in a minute stop pairing for everyone until the minute is up.
+- The phone keeps its tokens in the Keychain, on that device only. It accepts `https://` addresses only, and follows no redirects.
+
+## Test the app
+
+```bash
+make test-ios   # unit and UI tests in a simulator, against a real phone server with a throwaway GREENLIGHT_HOME
+```
+
+`python3 tests/ios_fixture.py --keep --shots DIR` keeps the simulator for the next run and saves the screenshots. With your own `GL_BUNDLE_ID`, `ios.py crashes` needs `--bundle-id`.

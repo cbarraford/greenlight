@@ -1,0 +1,3 @@
+*.xcodeproj/
+Greenlight/Info.plist
+Config/Local.xcconfig

@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def swift_files(root=ROOT):
     src_dir = Path(root) / "app" / "Sources"
     if src_dir.is_dir():
-        files = sorted(src_dir.glob("*.swift"))
+        files = sorted([*src_dir.glob("*.swift"), *(Path(root) / "ios").glob("*/*.swift")])  # the Mac app and the iPhone app
         if files:
             return files
     single = Path(root) / "app" / "Greenlight.swift"
@@ -142,10 +142,12 @@ SWIFTUI_MACRO_RE = re.compile(r"@(State|Observable)\b(?!Object)")
 
 
 def check_swift_macros(root=ROOT):
-    """`@State` / `@Observable` are macros in the macOS 27 SDK; the Command Line Tools swiftc can't expand them."""
+    """`@State` / `@Observable` are macros in the macOS 27 SDK; the Command Line Tools swiftc can't expand them. ios/ needs Xcode anyway."""
     errs = []
     root = Path(root)
     for path in swift_files(root):
+        if path.is_relative_to(root / "ios"):
+            continue
         for i, line in enumerate(path.read_text().splitlines(), 1):
             if SWIFTUI_MACRO_RE.search(line.split("//", 1)[0]):
                 errs.append(f"{path.relative_to(root)}:{i}: SwiftUI macro (@State/@Observable) breaks the CLT build (use @StateObject)")
@@ -309,11 +311,11 @@ DRIFT_HTML = {
     "shadow": r"box-shadow:(?![^;}]*var\()\s*(?!none)[^;}]+|drop-shadow\((?![^)]*var\()",
 }
 DRIFT_SWIFT = {
-    "colour": r'"#?(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})"|\bColor\((?:red|white|hue):|NSColor\((?:srgbRed|red|white|calibrated\w*|device\w*):',
+    "colour": r'"#?(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})"|\bColor\((?:red|white|hue):|(?:NS|UI)Color\((?:srgbRed|red|white|displayP3Red|calibrated\w*|device\w*):',
     "font_size": r"\.system\(size:|\b(?:system|monospacedSystem|monospacedDigitSystem|boldSystem)Font\(ofSize:\s*\d",
     "radius": r"cornerRadius:\s*[\d.]+",
 }
-DRIFT_SWIFT_EXEMPT = {"ThemeBridge.swift", "Tokens.swift"}  # where the tokens and theme bridge live
+DRIFT_SWIFT_EXEMPT = {"ThemeBridge.swift", "Tokens.swift", "Theme.swift"}  # where the tokens, the theme bridge and the iPhone's type roles live
 TOKEN_BLOCK = re.compile(r'<style id="ds-tokens">.*?</style><!-- /ds-tokens -->', re.S)
 DRIFT_OK_BLOCK = re.compile(r"/\*\s*drift-ok:start\b.*?\*/.*?/\*\s*drift-ok:end\s*\*/", re.S)
 

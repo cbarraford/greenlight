@@ -1,0 +1,4 @@
+// Yours go in Local.xcconfig beside this file (gitignored): DEVELOPMENT_TEAM, and GL_BUNDLE_ID to use another one.
+GL_BUNDLE_ID = io.github.cbarraford.greenlight.ios
+CODE_SIGN_STYLE = Automatic
+#include? "Local.xcconfig"
