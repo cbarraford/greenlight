@@ -501,6 +501,597 @@ def test_github_adopt_and_renamed_repo(gl_home):
     assert p["create"][0]["repo"]["path"] == "/w/r" and not p["pings"]
 
 
+def test_repo_cloned_in_another_letter_case(gl_home):
+    with mock.patch.object(greenlight, "gh", side_effect=lambda *_a: {"full_name": "Acme/Kapp"}):
+        assert adopt.gh_renamed({"acme/kapp": {"forge": "github"}}, now=NOW) == {"Acme/Kapp": "acme/kapp"}
+
+
+def test_roles_setting(gl_home, monkeypatch):
+    for value, want in (
+        ("author", ["author"]),
+        (["reviewer", "typo"], ["reviewer"]),
+        (None, []),
+        (["reviewer", "author"], ["author", "reviewer"]),
+        (True, []),
+        (1, []),
+        ({}, []),
+        ({"author": False}, []),
+    ):
+        monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": value})
+        assert adopt._roles() == want, value
+    monkeypatch.setitem(greenlight.CONFIG, "adopt", {})
+    assert adopt._roles() == ["author", "reviewer"]
+
+    # Misspelled or invalid adopt.roles (including dicts) warns and marks scan incomplete so seen/dismissed history is preserved
+    adopt.save(adopt.STATE_FILE, {"seen": {"acme/widgets!5": {"id": "w5", "name": "ws5"}}})
+    adopt.save(adopt.DISMISSED, {"acme/widgets!9": {"ts": NOW, "why": "manual"}})
+    for bad_roles in ("review", ["typo"], True, {}, {"author": False}):
+        monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": bad_roles})
+        p, _ = _run_plan([], [])
+        assert "acme/widgets!5" in p["seen"] and "acme/widgets!9" in p["dismissed"], bad_roles
+
+
+def test_self_hosted_server(gl_home, monkeypatch):
+    """Self-hosted GitLab server: per-host username, approvals, reviewers (rerequested), blocking scan, case-insensitive
+    project match, and graceful failure without repeated retries or losing tombstones."""
+    host = "git.corp.example"
+    corp_me = "corp-alice"
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "gitlab"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
+    monkeypatch.setattr(greenlight, "orca", lambda *_a: {"repos": [
+        {"id": "r-svc", "path": "/w/svc", "gitRemoteIdentity": {"canonicalKey": f"{host}/team/svc"}}]})
+    monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+    blocking_called = []
+    # !1 is both mixed-case (Team/Svc) in discovery and lowercase (team/svc) in blocking: must dedupe to one create with block
+    monkeypatch.setattr(adopt.blocking, "blocks", lambda: (
+        blocking_called.append(1),
+        {"team/svc!1": {"reason": "pipeline"}, "team/svc!4": {"reason": "approval"}},
+    )[1])
+    adopt.gl_login.cache_clear()
+    calls = []
+
+    def run(cmd, **_kw):
+        calls.append(cmd)
+        url = cmd[-1]
+        if url == "user":
+            return json.dumps({"username": corp_me})
+        if "/approvals" in url:
+            return json.dumps({"approved_by": [], "user_can_approve": True})
+        if "/reviewers" in url:
+            return json.dumps([{"user": {"username": corp_me}, "state": "unreviewed"}])
+        if url.endswith("/merge_requests/4"):
+            return json.dumps({"state": "opened", **_mr(4, author="bob", proj="team/svc")})
+        if f"author_username={corp_me}" in url:
+            return json.dumps([_mr(1, author=corp_me, proj="Team/Svc")])  # different letter case from ADE's team/svc
+        if f"reviewer_username={corp_me}" in url:
+            return json.dumps([
+                _mr(2, author="ann", proj="team/svc"),
+                _mr(3, author="ann", proj="team/svc", updated="2033-05-18T04:00:00Z"),
+            ])
+        raise AssertionError(f"unexpected glab url: {url}")
+
+    monkeypatch.setattr(greenlight, "run", run)
+    adopt.save(adopt.DISMISSED, {
+        "team/svc!3": {"ts": NOW - 3600, "why": "manual"},  # re-requested: cleared
+        "team/svc!9": {"ts": NOW, "why": "manual"},  # closed: pruned
+    })
+    try:
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert _verdicts(p) == {
+            "1": ("create", "author MR with no workspace"),
+            "2": ("create", "review MR with no workspace"),
+            "3": ("create", "review MR with no workspace"),
+            "4": ("create", "review MR with no workspace"),
+        }
+        assert len(p["create"]) == 4 and next(c for c in p["create"] if c["iid"] == 1)["block"] == "pipeline"
+        assert blocking_called == [1]
+        assert calls and all(c[:4] == ["glab", "api", "--hostname", host] for c in calls), calls
+        assert any("/merge_requests/2/approvals" in c[-1] for c in calls), calls
+        assert any("/merge_requests/3/reviewers" in c[-1] for c in calls), calls
+        assert p["dismissed"] == {}
+
+        # Partial failure: /reviewers re-requests a dismissed MR, then /approvals fails -> dismissal MUST NOT be cleared!
+        adopt.gl_login.cache_clear()
+        adopt.save(adopt.DISMISSED, {
+            "team/svc!2": {"ts": NOW - 3600, "why": "manual"},
+            "team/svc!9": {"ts": NOW, "why": "manual"},
+        })
+
+        def fail_approvals(cmd, **_kw):
+            url = cmd[-1]
+            if url == "user":
+                return json.dumps({"username": corp_me})
+            if "/reviewers" in url:
+                return json.dumps([{"user": {"username": corp_me}, "state": "unreviewed"}])
+            if "/approvals" in url:
+                raise RuntimeError("503 service unavailable")
+            return json.dumps([_mr(2, author="ann", proj="team/svc", updated="2033-05-18T04:00:00Z")] if "reviewer_username" in url else [])
+
+        monkeypatch.setattr(greenlight, "run", fail_approvals)
+        monkeypatch.setattr(adopt.blocking, "blocks", dict)
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert _verdicts(p) == {"2": ("skip", f"{host} didn't answer")}
+        assert not p["items"][0].get("cleared")
+        assert "team/svc!2" in p["dismissed"] and "team/svc!9" in p["dismissed"]
+
+        # Down server: queried once (not once per role, and cached blocks on down host are skipped too)
+        adopt.gl_login.cache_clear()
+        fail_calls = []
+
+        def fail_run(cmd, **_kw):
+            fail_calls.append(cmd)
+            raise RuntimeError("no route to host")
+
+        monkeypatch.setattr(greenlight, "run", fail_run)
+        monkeypatch.setattr(adopt.blocking, "blocks", lambda: {"team/svc!4": {"reason": "approval"}})
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert p["items"] == [] and "team/svc!9" in p["dismissed"]
+        assert len(fail_calls) == 1, fail_calls
+
+        # Blocked-only mode (adopt.roles=None) with failing self-hosted gl_login: marks scan incomplete, keeps history
+        adopt.gl_login.cache_clear()
+        adopt.save(adopt.STATE_FILE, {"seen": {"team/svc!8": {"id": "w8", "name": "ws8"}}})
+        monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": None})
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert p["items"] == [] and "team/svc!9" in p["dismissed"] and "team/svc!8" in p["seen"]
+
+        # Partial discovery failure: author succeeds, reviewer fails (marking host down) -> block reason still attaches to seen MR
+        adopt.gl_login.cache_clear()
+        monkeypatch.setitem(greenlight.CONFIG, "adopt", {})
+
+        def author_ok_reviewer_down(cmd, **_kw):
+            url = cmd[-1]
+            if url == "user":
+                return json.dumps({"username": corp_me})
+            if f"author_username={corp_me}" in url:
+                return json.dumps([_mr(1, author=corp_me, proj="team/svc")])
+            raise RuntimeError("no route to host")
+
+        monkeypatch.setattr(greenlight, "run", author_ok_reviewer_down)
+        monkeypatch.setattr(adopt.blocking, "blocks", lambda: {"team/svc!1": {"reason": "pipeline"}, "team/svc!4": {"reason": "approval"}})
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert [c["key"] for c in p["create"]] == ["team/svc!1"] and p["create"][0]["block"] == "pipeline"
+    finally:
+        adopt.gl_login.cache_clear()
+
+
+def test_self_hosted_github_enterprise_and_cross_host_isolation(gl_home, monkeypatch):
+    """Self-hosted GitHub Enterprise: GraphQL discovery, rename/case cache isolated per host, review_done and rerequested
+    fallbacks with host-qualified -R, and cross-host project collisions cannot adopt into the wrong checkout."""
+    host = "ghe.corp.example"
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "github"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
+    monkeypatch.setattr(greenlight, "orca", lambda *_a: {"repos": [
+        {"id": "r-pub", "path": "/w/pub-app", "gitRemoteIdentity": {"canonicalKey": "github.com/team/app"}},
+        {"id": "r-ghe", "path": "/w/ghe-old", "gitRemoteIdentity": {"canonicalKey": f"{host}/corp/old"}},
+    ]})
+    monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+    adopt.gh_login.cache_clear()
+    gh_calls = []
+
+    def pr_node(n, repo_name, *, updated="2033-05-18T04:00:00Z", paginated=False):
+        return {
+            "number": n, "title": f"PR {n}", "isDraft": False, "isCrossRepository": False,
+            "headRefName": f"b{n}", "headRefOid": f"sha{n}", "updatedAt": updated,
+            "url": f"https://{host}/{repo_name}/pull/{n}", "author": {"login": "dev"},
+            "repository": {"nameWithOwner": repo_name},
+            "latestReviews": {"pageInfo": {"hasNextPage": paginated}, "nodes": []},
+            "reviewRequests": {"pageInfo": {"hasNextPage": paginated}, "nodes": []},
+        }
+
+    def fake_gh(*a):
+        gh_calls.append(a)
+        is_ghe = "--hostname" in a and host in a
+        if a[0] == "api" and "graphql" in a:
+            q = next(x for x in a if x.startswith("q="))
+            if is_ghe:
+                if "author:@me" in q:
+                    # corp/new is renamed from corp/old; team/app!42 collides with github.com/team/app (must NOT adopt!)
+                    return {"data": {"viewer": {"login": "corp-me"}, "search": {"nodes": [
+                        pr_node(10, "corp/new"),
+                        pr_node(42, "team/app"),
+                    ]}}}
+                return {"data": {"viewer": {"login": "corp-me"}, "search": {"nodes": [
+                    pr_node(11, "corp/new", paginated=True),
+                ]}}}
+            if "author:@me" in q:
+                return {"data": {"viewer": {"login": "pub-me"}, "search": {"nodes": [pr_node(42, "team/app")]}}}
+            return {"data": {"viewer": {"login": "pub-me"}, "search": {"nodes": []}}}
+        if a[0] == "api" and a[-1].startswith("repos/"):
+            if is_ghe and a[-1] == "repos/corp/old":
+                return {"full_name": "corp/new"}
+            return {"full_name": a[-1].removeprefix("repos/")}
+        if a[:2] == ("pr", "view"):
+            assert f"{host}/corp/old" in a, a
+            if "reviewRequests" in a:
+                return {"reviewRequests": [{"login": "corp-me"}]}
+            return {"latestReviews": []}
+        raise AssertionError(f"unexpected gh call: {a}")
+
+    monkeypatch.setattr(greenlight, "gh", fake_gh)
+    adopt.save(adopt.DISMISSED, {"corp/old!11": {"ts": NOW - 3600, "why": "manual"}})
+    p = adopt.plan([], NOW - 60, now=NOW)
+    created = {(c["project"], c["iid"]): (c.get("host") or "", c["repo"]["id"]) for c in p["create"]}
+    assert created == {
+        ("corp/old", 10): (host, "r-ghe"),
+        ("corp/old", 11): (host, "r-ghe"),
+        ("team/app", 42): ("", "r-pub"),
+    }, created
+    # GHE's team/app!42 was not adopted into r-pub and did not clobber PROJECT_HOST
+    assert greenlight.PROJECT_HOST.get("team/app", "") == ""
+    assert any(a[:3] == ("api", "--hostname", host) and "graphql" in a for a in gh_calls)
+    assert any(a[:4] == ("api", "--hostname", host, "repos/corp/old") for a in gh_calls)
+    assert any(a[:4] == ("pr", "view", "11", "-R") and a[4] == f"{host}/corp/old" and "reviewRequests" in a for a in gh_calls)
+    assert any(a[:4] == ("pr", "view", "11", "-R") and a[4] == f"{host}/corp/old" and "latestReviews" in a for a in gh_calls)
+
+    # Rename cache isolates hosts: caching public team/app -> team/pub-new doesn't poison GHE team/app
+    adopt.save(adopt._renamed_cache_file(), {"team/app": {"full_name": "team/pub-new", "at": NOW}})
+    with mock.patch.object(greenlight, "gh", return_value={"full_name": "team/ghe-new"}) as m_gh:
+        got = adopt.gh_renamed({"team/app": {"forge": "github", "host": host}}, now=NOW)
+    assert got == {f"{host}/team/ghe-new": "team/app"}
+    m_gh.assert_called_once_with("api", "--hostname", host, "repos/team/app")
+
+    # Case-ambiguous GitHub clones (Org/App and org/app -> ORG/APP) stay ambiguous in either dict order AND keep history;
+    # exact-match PR on Org/App that is cleared & deferred must NOT keep stale seen entry (no zombie re-tombstone)
+    adopt.save(adopt._renamed_cache_file(), {})
+    for order in (
+        {"Org/App": {"id": "r1", "path": "/w/1", "forge": "github"}, "org/app": {"id": "r2", "path": "/w/2", "forge": "github"}},
+        {"org/app": {"id": "r2", "path": "/w/2", "forge": "github"}, "Org/App": {"id": "r1", "path": "/w/1", "forge": "github"}},
+    ):
+        with mock.patch.object(greenlight, "gh", return_value={"full_name": "ORG/APP"}):
+            assert adopt.gh_renamed(order, now=NOW) == {}, order
+        adopt.save(adopt.STATE_FILE, {"seen": {"Org/App!8": {"id": "w8", "name": "ws8"}}})
+        adopt.save(adopt.DISMISSED, {"org/app!7": {"ts": NOW, "why": "manual"}})
+        with (
+            mock.patch.object(adopt, "repo_map", return_value=order),
+            mock.patch.object(adopt, "candidates", return_value=([
+                {"key": "ORG/APP!7", "project": "ORG/APP", "project_id": None, "iid": 7, "forge": "github", "title": "t",
+                 "source_branch": "b7", "draft": False, "role": "author", "author": "me", "fork": False,
+                 "updated_at": "2033-05-18T03:00:00Z", "sha": "s7", "web_url": "https://github.com/ORG/APP/pull/7"},
+            ], True)),
+        ):
+            p_amb = adopt.plan([], NOW - 60, now=NOW)
+        assert p_amb["create"] == [] and "org/app!7" in p_amb["dismissed"] and "Org/App!8" in p_amb["seen"], order
+
+    # Exact-match PR on a case-ambiguous clone: cleared & deferred does not retain stale seen entry or re-tombstone next tick
+    case_repos = {"Org/App": {"id": "r1", "path": "/w/1", "forge": "github"}, "org/app": {"id": "r2", "path": "/w/2", "forge": "github"}}
+    exact_pr = {"key": "Org/App!7", "project": "Org/App", "project_id": None, "iid": 7, "forge": "github", "title": "t",
+                "source_branch": "b7", "draft": False, "role": "review", "author": "other", "fork": False,
+                "updated_at": "2033-05-18T04:00:00Z", "sha": "s7", "web_url": "https://github.com/Org/App/pull/7",
+                "_gh_login": "me", "_latest_reviews": [], "_review_requests": [{"login": "me"}]}
+    adopt.save(adopt.STATE_FILE, {"seen": {"Org/App!7": {"id": "w7", "name": "ws7"}}})
+    adopt.save(adopt.DISMISSED, {"Org/App!7": {"ts": NOW - 3600, "why": "manual"}})
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=case_repos),
+        mock.patch.object(adopt, "candidates", return_value=([dict(exact_pr)], True)),
+        mock.patch.object(adopt, "checked_out", return_value={}),
+    ):
+        p1 = adopt.plan([], NOW - 60, cap=0, now=NOW)
+    assert p1["items"][0]["verdict"] == "deferred" and "Org/App!7" not in p1["dismissed"] and "Org/App!7" not in p1["seen"]
+    adopt.save(adopt.STATE_FILE, {"seen": p1["seen"]})
+    adopt.save(adopt.DISMISSED, p1["dismissed"])
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=case_repos),
+        mock.patch.object(adopt, "candidates", return_value=([dict(exact_pr)], True)),
+        mock.patch.object(adopt, "checked_out", return_value={}),
+    ):
+        p2 = adopt.plan([], NOW - 60, cap=10, now=NOW + 60)
+    assert [c["key"] for c in p2["create"]] == ["Org/App!7"] and p2["dismissed"] == {}
+
+    # Distinct old GitHub clones redirecting to one current name (old1/r & old2/r -> new/r): preserve_out preserves both histories
+    adopt.save(adopt._renamed_cache_file(), {})
+    ren_amb = {"old1/r": {"id": "r1", "path": "/w/1", "forge": "github"}, "old2/r": {"id": "r2", "path": "/w/2", "forge": "github"}}
+    adopt.save(adopt.STATE_FILE, {"seen": {"old1/r!5": {"id": "w5", "name": "ws5"}}})
+    adopt.save(adopt.DISMISSED, {"old2/r!6": {"ts": NOW, "why": "manual"}})
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=ren_amb),
+        mock.patch.object(adopt, "candidates", return_value=([
+            {"key": "new/r!5", "project": "new/r", "project_id": None, "iid": 5, "forge": "github", "title": "t",
+             "source_branch": "b5", "draft": False, "role": "author", "author": "me", "fork": False,
+             "updated_at": "2033-05-18T03:00:00Z", "sha": "s5", "web_url": "https://github.com/new/r/pull/5"},
+        ], True)),
+        mock.patch.object(greenlight, "gh", return_value={"full_name": "new/r"}),
+    ):
+        p_ren_amb = adopt.plan([], NOW - 60, now=NOW)
+    assert p_ren_amb["create"] == [] and "old1/r!5" in p_ren_amb["seen"] and "old2/r!6" in p_ren_amb["dismissed"]
+
+    # Case ambiguity on GitHub (Org/App + org/app) must NOT suppress case-matching or drop history on GitLab (Org/app <- ORG/APP)
+    cross_case = {
+        "Org/App": {"id": "r1", "path": "/w/1", "forge": "github"},
+        "org/app": {"id": "r2", "path": "/w/2", "forge": "github"},
+        "Org/app": {"id": "r3", "path": "/w/3", "forge": "gitlab"},
+    }
+    adopt.save(adopt.STATE_FILE, {"seen": {"Org/app!5": {"id": "w5", "name": "ws5"}}})
+    adopt.save(adopt.DISMISSED, {"Org/app!5": {"ts": NOW, "why": "manual"}})
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=cross_case),
+        mock.patch.object(adopt, "candidates", return_value=([
+            {"key": "ORG/APP!5", "project": "ORG/APP", "project_id": 9, "iid": 5, "forge": "gitlab", "title": "t",
+             "source_branch": "b5", "draft": False, "role": "author", "author": "me", "fork": False,
+             "updated_at": "2033-05-18T03:00:00Z", "sha": "s5", "web_url": "https://gitlab.com/ORG/APP/-/merge_requests/5"},
+        ], True)),
+    ):
+        p_gl = adopt.plan([], NOW - 60, now=NOW)
+    assert p_gl["items"][0]["key"] == "Org/app!5" and "tombstoned" in p_gl["items"][0]["reason"]
+    assert "Org/app!5" in p_gl["dismissed"]
+
+    # When both old/r and new/r are cloned, an exact-match PR on new/r is NOT rewritten to old/r
+    adopt.save(adopt._renamed_cache_file(), {})
+    both_repos = {
+        "old/r": {"id": "r-old", "path": "/w/old", "forge": "github"},
+        "new/r": {"id": "r-new", "path": "/w/new", "forge": "github"},
+    }
+    with (
+        mock.patch.object(adopt, "repo_map", return_value=both_repos),
+        mock.patch.object(adopt, "candidates", return_value=([
+            {"key": "new/r!1", "project": "new/r", "project_id": None, "iid": 1, "forge": "github", "title": "t",
+             "source_branch": "b1", "draft": False, "role": "author", "author": "me", "fork": False,
+             "updated_at": "2033-05-18T03:00:00Z", "sha": "s1", "web_url": "https://github.com/new/r/pull/1"},
+            {"key": "other/r!2", "project": "other/r", "project_id": None, "iid": 2, "forge": "github", "title": "t2",
+             "source_branch": "b2", "draft": False, "role": "author", "author": "me", "fork": False,
+             "updated_at": "2033-05-18T03:00:00Z", "sha": "s2", "web_url": "https://github.com/other/r/pull/2"},
+        ], True)),
+        mock.patch.object(greenlight, "gh", return_value={"full_name": "new/r"}),
+        mock.patch.object(adopt, "checked_out", return_value={}),
+    ):
+        p_both = adopt.plan([], NOW - 60, now=NOW)
+    assert [(c["project"], c["repo"]["id"]) for c in p_both["create"]] == [("new/r", "r-new")]
+
+    # Host-specific gh_login fallback when viewer.login is absent: uses --hostname, caches per host, retries after failure
+    adopt.gh_login.cache_clear()
+    login_calls = []
+
+    def fake_user(*a):
+        login_calls.append(a)
+        if len(login_calls) == 1:
+            raise RuntimeError("transient")
+        return {"login": "corp-fallback" if host in a else "pub-fallback"}
+
+    monkeypatch.setattr(greenlight, "gh", fake_user)
+    with pytest.raises(RuntimeError):
+        adopt.gh_login(host)
+    assert adopt.gh_login(host) == "corp-fallback"
+    assert adopt.gh_login(host) == "corp-fallback"  # cached
+    assert adopt.gh_login("") == "pub-fallback"
+    assert login_calls == [("api", "--hostname", host, "user"), ("api", "--hostname", host, "user"), ("api", "user")]
+    adopt.gh_login.cache_clear()
+
+
+def test_a_down_github_server_is_not_asked_for_every_repo(gl_home, monkeypatch):
+    """A GitHub Enterprise server that's down, beside a github.com PR in a repo the ADE doesn't have (a fork's): the
+    rename lookup asks github.com only. One that goes down after its first answer is asked for two repos, not each."""
+    host = "ghe.corp.example"
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "github"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
+    monkeypatch.setattr(greenlight, "orca", lambda *_a: {"repos": [
+        {"id": "r-pub", "path": "/w/pub", "gitRemoteIdentity": {"canonicalKey": "github.com/old/pub"}},
+        *({"id": f"r{n}", "path": f"/w/{n}", "gitRemoteIdentity": {"canonicalKey": f"{host}/corp/app{n}"}} for n in range(5)),
+    ]})
+    monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+    calls: list[list[str]] = []
+    up = {"author:@me": False}
+
+    def answer(cmd):
+        q = next((a for a in cmd if a.startswith("q=")), "")
+        if host in cmd:
+            if up["author:@me"] and "author:@me" in q:
+                return [{"number": 3, "repository": {"nameWithOwner": "corp/unknown"}}]
+            raise greenlight._cmd_error("gh api: dial tcp: connect: no route to host", tool="gh", msg_class="network", rc=1)
+        if cmd[-1] == "repos/old/pub":
+            return {"full_name": "new/pub"}
+        return [{"number": n, "repository": {"nameWithOwner": r}} for n, r in ((1, "new/pub"), (2, "someone/fork"))] if "author:@me" in q else []
+
+    def run(cmd, **_kw):
+        calls.append(cmd)
+        got = answer(cmd)
+        if isinstance(got, dict):
+            return json.dumps(got)
+        base = {"title": "t", "isDraft": False, "isCrossRepository": False, "headRefName": "b", "headRefOid": "s",
+                "updatedAt": "2033-05-18T04:00:00Z", "url": "https://x.example/1", "author": {"login": "me"}}
+        return json.dumps({"data": {"viewer": {"login": "me"}, "search": {"nodes": [{**base, **n} for n in got]}}})
+
+    monkeypatch.setattr(greenlight, "run", run)
+    p = adopt.plan([], NOW - 60, now=NOW)
+    assert [c["key"] for c in p["create"]] == ["old/pub!1"], p["items"]  # the rename on the server that's up still matches
+    assert [c[-1] for c in calls if c[-1].startswith("repos/")] == ["repos/old/pub"], calls
+    assert len([c for c in calls if host in c]) == 1, calls  # its one search
+
+    calls.clear()
+    up["author:@me"] = True
+    p = adopt.plan([], NOW - 60, now=NOW)
+    assert [c["key"] for c in p["create"]] == ["old/pub!1"], p["items"]
+    assert len([c for c in calls if host in c and c[-1].startswith("repos/")]) == 2, calls
+
+
+def test_a_failed_rename_lookup_keeps_dismissals_and_seen(gl_home, monkeypatch):
+    """Both searches answer, then every rename lookup times out: neither the clones asked nor the one skipped
+    after them can be matched to its open PR, so what was dismissed or seen there stays."""
+    repos = {f"old/{n}": {"id": f"r-{n}", "path": f"/w/{n}", "forge": "github"} for n in ("a", "a2", "b")}
+    pr = {"key": "new/b!7", "project": "new/b", "project_id": None, "iid": 7, "forge": "github", "title": "t",
+          "source_branch": "b7", "draft": False, "role": "author", "author": "me", "fork": False,
+          "updated_at": "2033-05-18T03:00:00Z", "sha": "s7", "web_url": "https://github.com/new/b/pull/7"}
+    monkeypatch.setattr(adopt, "repo_map", lambda: repos)
+    monkeypatch.setattr(adopt, "candidates", lambda _f: ([dict(pr)], True))
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+    adopt.save(adopt.DISMISSED, {"old/a!6": {"ts": NOW, "why": "manual"}, "old/b!7": {"ts": NOW, "why": "manual"},
+                                 "other/c!1": {"ts": NOW, "why": "manual"}})
+    adopt.save(adopt.STATE_FILE, {"seen": {"old/b!8": {"id": "w8", "name": "ws8"}}})
+    asked = []
+
+    def slow(*a):
+        asked.append(a[-1])
+        raise subprocess.TimeoutExpired(["gh", *a], 45)
+
+    monkeypatch.setattr(greenlight, "gh", slow)
+    p = adopt.plan([], NOW - 60, now=NOW)
+    assert asked == ["repos/old/a", "repos/old/a2"]
+    assert set(p["dismissed"]) == {"old/a!6", "old/b!7"} and set(p["seen"]) == {"old/b!8"} and p["create"] == []
+
+
+def test_a_rename_is_not_taken_as_the_only_one_while_a_clone_is_unasked(gl_home):
+    """old/a and old/e are both new/app now, but the server goes away in between: new/app isn't old/a's until both answer."""
+    repos = {f"old/{n}": {"forge": "github"} for n in "abcde"}
+    up = {"up": False}
+
+    def fake_gh(*a):
+        if a[-1] in ("repos/old/b", "repos/old/c") and not up["up"]:
+            raise subprocess.TimeoutExpired(["gh", *a], 45)
+        return {"full_name": "new/app" if a[-1] in ("repos/old/a", "repos/old/e") else a[-1].removeprefix("repos/")}
+
+    with mock.patch.object(greenlight, "gh", side_effect=fake_gh):
+        for ok in (False, True):
+            up["up"] = ok
+            kept: set[str] = set()
+            assert adopt.gh_renamed(repos, now=NOW, preserve_out=kept) == {}
+            assert kept == ({"old/a", "old/e"} if ok else {"old/a", "old/b", "old/c", "old/d", "old/e"})
+
+
+def test_one_repo_that_never_answers_does_not_stop_the_other_renames(gl_home):
+    def fake_gh(*a):
+        if a[-1] == "repos/old/slow":
+            raise subprocess.TimeoutExpired(["gh", *a], 45)
+        return {"full_name": a[-1].replace("repos/old/", "new/")}
+
+    for order in (("slow", "a", "b"), ("a", "b", "slow")):
+        adopt.save(adopt._renamed_cache_file(), {})
+        kept: set[str] = set()
+        with mock.patch.object(greenlight, "gh", side_effect=fake_gh):
+            got = adopt.gh_renamed({f"old/{n}": {"forge": "github"} for n in order}, now=NOW, preserve_out=kept)
+        assert got == {"new/a": "old/a", "new/b": "old/b"} and kept == {"old/slow"}, order
+
+
+def test_a_busy_machine_counts_as_no_answer(gl_home):
+    """Every gh slot taken by another scan: the repo wasn't looked up, so its history stays."""
+    busy = greenlight._cmd_error("gh api: all 4 forge slots busy", tool="gh", msg_class="busy", rc=1)
+    kept: set[str] = set()
+    with mock.patch.object(greenlight, "gh", side_effect=busy) as gh:
+        assert adopt.gh_renamed({f"old/{n}": {"forge": "github"} for n in "abc"}, now=NOW, preserve_out=kept) == {}
+    assert kept == {"old/a", "old/b", "old/c"} and gh.call_count == adopt.SERVER_DOWN
+
+
+@pytest.mark.parametrize(("said", "cls"), [("Not Found (HTTP 404)", "not_found"), ("Resource not accessible (HTTP 403)", "auth")])
+def test_rename_lookup_goes_on_past_a_repo_that_is_gone_or_refused(gl_home, said, cls):
+    def fake_gh(*a):
+        if a[-1] == "repos/gone/a":
+            raise greenlight._cmd_error(f"gh api: {said}", tool="gh", msg_class=cls, rc=1)
+        return {"full_name": "new/b"}
+
+    with mock.patch.object(greenlight, "gh", side_effect=fake_gh):
+        assert adopt.gh_renamed({"gone/a": {"forge": "github"}, "old/b": {"forge": "github"}}, now=NOW) == {"new/b": "old/b"}
+
+
+def test_blocked_mr_in_another_letter_case_asks_its_own_server(gl_home, monkeypatch):
+    """The roster's Team/Svc is the clone's team/svc on a self-hosted GitLab: the real blocking scan and adopt both
+    ask that server, never gitlab.com."""
+    host = "git.corp.example"
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "gitlab"})
+    monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": None})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
+    monkeypatch.setattr(greenlight, "ME", "me")
+    clones = [{"id": "r-svc", "path": "/w/svc", "gitRemoteIdentity": {"canonicalKey": f"{host}/team/svc"}}]
+    monkeypatch.setattr(greenlight, "orca", lambda *_a: {"repos": clones})
+    monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+    monkeypatch.setattr(adopt.blocking, "REPOS", {"Team/Svc": None})
+    monkeypatch.setattr(adopt.blocking, "PEOPLE", {"me"})
+    mr = {"state": "opened", "target_branch": "main", "has_conflicts": True, **_mr(4, author="me", proj="team/svc")}
+    calls: list[list[str]] = []
+
+    def run(cmd, **_kw):
+        calls.append(cmd)
+        if cmd[-1] == "user":
+            return json.dumps({"username": "me"})
+        if "merge_requests?state=opened" in cmd[-1]:
+            return json.dumps([mr])
+        return json.dumps(mr if cmd[-1].endswith("/merge_requests/4") else {"id": mr["project_id"]})
+
+    monkeypatch.setattr(greenlight, "run", run)
+    adopt.gl_login.cache_clear()
+    try:
+        assert greenlight.gitlab_host("Team/Svc") == ""  # asked before the clones are known: that answer mustn't stick
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert [(c["key"], c["host"], c["block"]) for c in p["create"]] == [("team/svc!4", host, "conflict")], p["items"]
+        assert calls and all(c[:4] == ["glab", "api", "--hostname", host] for c in calls), calls
+
+        # Which clone's server a GitLab project takes, with others of the same name about
+        monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "gitlab", "ghe.corp.example": "github"})
+        own, pub, hub, ghe = f"{host}/team/svc", "gitlab.com/Team/Svc", "github.com/Team/Svc", "ghe.corp.example/Team/Svc"
+        for have, asked, want in (
+            ([own, pub], "team/svc", host), ([own, pub], "Team/Svc", ""),
+            ([own, pub], "TEAM/SVC", ""),  # either could be meant: as for a project with no clone
+            ([own, hub], "Team/Svc", host), ([own, ghe], "Team/Svc", host), ([own, ghe], "TEAM/SVC", host),  # GitHub's don't count
+            ([ghe], "Team/Svc", ""), ([ghe], "team/svc", ""),
+            (["gitlab.com/team/svc", "github.com/team/svc", f"{host}/Team/Svc"], "team/svc", ""),
+        ):
+            greenlight.PROJECT_HOST.clear()
+            clones[:] = [{"id": f"r{n}", "path": f"/w/{n}", "gitRemoteIdentity": {"canonicalKey": k}} for n, k in enumerate(have)]
+            adopt.repo_map()
+            assert greenlight.gitlab_host(asked) == want, (have, asked)
+            assert greenlight._forge.with_host(["glab", "api", f"projects/{greenlight.pid(asked)}"], gl=greenlight)[2:-1] == (
+                ["--hostname", want] if want else []), (have, asked)
+    finally:
+        adopt.gl_login.cache_clear()
+        greenlight.set_gitlab_clones({})
+
+
+def test_repo_map_ssh_alias_fallback_and_cross_host_ambiguity(gl_home, monkeypatch):
+    """repo_map resolves SSH aliases when gitRemoteIdentity is absent, marks cross-host duplicate paths ambiguous,
+    preserves history for ambiguous projects, and skips cross-host GitLab collisions without harmful pings."""
+    from types import SimpleNamespace
+
+    import ade_common
+
+    host = "ghe.corp.example"
+    gl_host = "git.corp.example"
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "github", gl_host: "gitlab"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
+    monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
+    monkeypatch.setattr(ade_common.ssh_util.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(
+        returncode=0, stdout="hostname github.com\n" if cmd[-1] == "github-work" else f"hostname {cmd[-1]}\n"))
+    ade_common.ssh_util.ssh_hostname.cache_clear()
+    try:
+        repos = {"repos": [
+            {"id": "r-alias", "path": "/w/alias"},
+            {"id": "r-gl-pub", "path": "/w/gl-pub", "gitRemoteIdentity": {"canonicalKey": "gitlab.com/team/app"}},
+            {"id": "r-dup-pub", "path": "/w/dup-pub", "gitRemoteIdentity": {"canonicalKey": "github.com/org/dup"}},
+            {"id": "r-dup-ghe", "path": "/w/dup-ghe", "gitRemoteIdentity": {"canonicalKey": f"{host}/org/dup"}},
+            {"id": "r-exact-gl", "path": "/w/exact-gl", "gitRemoteIdentity": {"canonicalKey": "gitlab.com/Org/Dup"}},
+        ]}
+        monkeypatch.setattr(greenlight, "orca", lambda *_a: repos)
+        monkeypatch.setattr(adopt, "git", lambda path, *a, check=True: "git" + "@github-work:acme/work.git" if path == "/w/alias" else "")
+        rm = adopt.repo_map()
+        assert rm["acme/work"] == {"id": "r-alias", "path": "/w/alias", "forge": "github"}
+        assert rm["org/dup"]["ambiguous"] is True
+        assert "org/dup" not in greenlight.PROJECT_HOST
+        assert not rm["Org/Dup"].get("ambiguous")
+
+        # plan() skips ambiguous (including case variants) and cross-host GitLab collisions without @no-repo pings,
+        # preserves history for ambiguous projects, while still adopting an exact non-ambiguous match (gitlab.com/Org/Dup)
+        adopt.save(adopt.STATE_FILE, {"seen": {"org/dup!8": {"id": "w8", "name": "ws8"}}})
+        adopt.save(adopt.DISMISSED, {"org/dup!7": {"ts": NOW, "why": "manual"}})
+        amb_cand = {"key": "ORG/DUP!7", "project": "ORG/DUP", "project_id": 1, "iid": 7, "forge": "gitlab",
+                    "title": "t", "source_branch": "b7", "draft": False, "role": "author", "author": "me",
+                    "fork": False, "updated_at": "2033-05-18T03:00:00Z", "sha": "s7", "web_url": "https://example.com/7"}
+        exact_gl = {"key": "Org/Dup!9", "project": "Org/Dup", "project_id": 3, "iid": 9, "forge": "gitlab",
+                    "title": "t9", "source_branch": "b9", "draft": False, "role": "author", "author": "me",
+                    "fork": False, "updated_at": "2033-05-18T03:00:00Z", "sha": "s9", "web_url": "https://gitlab.com/Org/Dup/-/merge_requests/9"}
+        cross_gl = {"key": "team/app!5", "project": "team/app", "project_id": 2, "iid": 5, "forge": "gitlab", "host": gl_host,
+                    "title": "t5", "source_branch": "b5", "draft": False, "role": "author", "author": "me",
+                    "fork": False, "updated_at": "2033-05-18T03:00:00Z", "sha": "s5", "web_url": f"https://{gl_host}/team/app/-/merge_requests/5"}
+        monkeypatch.setattr(adopt, "candidates", lambda *_a: ([amb_cand, exact_gl, cross_gl], True))
+        monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert [c["key"] for c in p["create"]] == ["Org/Dup!9"] and p["pings"] == []
+        skipped = [i for i in p["items"] if i["key"] != "Org/Dup!9"]
+        assert all(i["verdict"] == "skip" and "ambiguous" in i["reason"] for i in skipped), skipped
+        assert "org/dup!8" in p["seen"] and "org/dup!7" in p["dismissed"]
+    finally:
+        ade_common.ssh_util.ssh_hostname.cache_clear()
+
+
 def test_sec1_branch_validation_and_ensure_branch_rejection(gl_home):
     bad_branches = ["-flag", "--upload-pack=id", "a..b", "bad space", "bad\x00nul", "bad\nline", "a//b", "a/.hidden", "a.lock", "@", "a@{0}", "a:b", ""]
     for bad in bad_branches:
