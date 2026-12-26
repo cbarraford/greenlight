@@ -187,6 +187,9 @@ def test_lifecycle_options_helpers_and_urls() -> None:
     assert lifecycle.repo_human_approval({"human_approval": "false"}, require_human_approval=True) is False
     assert lifecycle.repo_human_approval({"no_human_approval": ""}, require_human_approval=True) is False
     assert lifecycle.repo_human_approval({}, require_human_approval=True) is True
+    for no in ("false", "no", "off", "0"):  # a flag written as off is off, not on because its name is there
+        assert lifecycle.repo_auto_opt({"automerge": no}, "auto_merge", config={"auto_merge": True}) is False
+        assert lifecycle.repo_human_approval({"no_human_approval": no}, require_human_approval=True) is True
 
     assert lifecycle.scp_url("git@github.com:Org/Repo.git") == "ssh://git@github.com/~/Org/Repo.git"
     assert lifecycle.scp_url("host:/abs/path") == "ssh://host/abs/path"

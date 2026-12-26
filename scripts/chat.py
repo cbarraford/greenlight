@@ -1372,7 +1372,7 @@ def _spawn_run_proc(cmd, env=None):
         with contextlib.suppress(OSError):
             os.remove(PIDFILE)
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, errors="replace", cwd=DIR, start_new_session=True,
+                             text=True, encoding="utf-8", errors="replace", cwd=DIR, start_new_session=True,
                              **({"env": env} if env else {}))
         birth = auto.process_start(p.pid)
         if not birth:
@@ -1409,6 +1409,8 @@ def _emit_run_events(evs, engine, sid, norm, defer_done, hiding, needles, state)
         if e["e"] == "bg":  # not for the stream: `chat.py bg` serves it
             _write_bg_shells(e["shells"], hiding, needles)
             continue
+        if e["e"] == "done" and not e["ok"]:
+            norm.last_failure = str(e["text"] or "")
         if e["e"] == "done" and state["done"]:  # opencode can report one failure twice
             continue
         if e["e"] == "done":
@@ -1508,7 +1510,7 @@ def _apply_warm_sentinel(p, d, stderr_buf):
 
 def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None, on_pid=None):
     sid, private = None, set[str]()
-    state: dict[str, Any] = {"done": False, "failed_done": None}
+    state: dict[str, Any] = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": ""}
     for sid_, _ in norm.running:  # a rerun is a new process: steps the last one left open ended with it
         emit(e="step_done", id=sid_, ok=False, out="interrupted")
     if norm.plan_keys is not None:  # …and its plan and pace aren't this one's
@@ -1531,11 +1533,11 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
         try:
             d = json.loads(line)
         except ValueError:
-            if line.strip():
-                norm.saw_stdout = True
-            continue
+            d = None
         if not isinstance(d, dict):
-            norm.saw_stdout = True
+            norm.saw_stdout = norm.saw_stdout or bool(line.strip())
+            state["plain"] = (state["plain"] + line)[-2000:]  # words instead of events: often why it can't run
+            state["lost"] = state["lost"] or _names_lost(engine, line, norm.resumed)  # kept however much it prints after
             continue
         wpid = d.get("_warm_pid")
         if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
@@ -1546,6 +1548,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
             break
         norm.saw_stdout = True
         TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
+        state["heard"] = True
         sid = _extract_sid(d, sid)
         raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
         _mask_attachment_events(raw, hiding, needles, private)
@@ -1566,13 +1569,34 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     cli_error = "\n".join(filter(None, (str(norm.error or ""), "".join(stderr_buf).strip())))
     if not done and p.returncode in (-15, 143):  # SIGTERM from `chat.py stop`
         return sid, "Stopped"
+    norm.plain_exit = False
+    heard = state.get("heard")
+    cut_off = heard and engine in LOST_SESSION_RES and not norm.images and not _turn_progressed(norm)
+    if not done and (cut_off or not heard):
+        plain = str(state.get("plain") or "").strip()
+        if (lost := str(state.get("lost") or "")) and not _names_lost(engine, plain, norm.resumed):
+            plain = f"{lost}\n{plain}"
+        cli_error = "\n".join(filter(None, (cli_error, plain)))
+        if norm.notice and not _names_lost(engine, cli_error, norm.resumed):  # a lost session it ended on outranks an earlier error
+            cli_error = "\n".join(filter(None, (norm.notice, cli_error)))
+        if not heard:
+            norm.plain_exit = bool((plain and engine in LOST_SESSION_RES) or (not p.returncode and cli_error))
+        elif p.returncode or cli_error:
+            norm.plain_exit = True  # these say so when the session is gone: anything else isn't that
+    if cli_error == "retry":  # the CLI's word, not run()'s signal to ask again
+        cli_error = f"{engine} failed: retry"
     norm.unfinished = bool(not done and norm.images and not p.returncode)
     if not done and harness.fallback_reason(cli_error):  # some harnesses omit the final event or exit 0 after a provider error
         return sid, cli_error
+    if not done and not p.returncode and norm.plain_exit:
+        return sid, cli_error
     if not done and not p.returncode and state.get("input_closed"):
-        return sid, "model closed its input before reading the prompt"
+        return sid, INPUT_CLOSED_ERR
     if norm.unfinished:
         return sid, cli_error or attach.IMAGE_ERROR
+    if not done and not p.returncode and engine in LOST_SESSION_RES and heard and not norm.text.strip():
+        norm.plain_exit = True
+        return sid, cli_error or NO_REPLY_ERR  # these end with a result event: a clean exit after others, with no reply, was cut off
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
         if sid:
             session(engine, sid)
@@ -1719,7 +1743,7 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
         )
         if early:
             return sid, early
-        if not state["done"] and not norm.text and not norm.chars and not norm.running and not norm.cmds:
+        if not state["done"] and not state["heard"] and not state["plain"].strip() and not state["lost"]:
             with scope_lock():
                 stale = not scope_current_unlocked()
             if stale or wp.returncode in (-15, 143):
@@ -1960,14 +1984,18 @@ def run_approved(cmd):
     except (OSError, ValueError, subprocess.SubprocessError):
         out, errs = "", ""
     finally:
+        with scope_lock():
+            rec = pid_record()
+            stopped = not scope_current_unlocked() or not (rec and rec["pid"] == p.pid and rec["birth"] == birth)
         _cleanup_run_proc(p, birth, old, _kill)
     rc = p.returncode
     text = _cap_output((out or "") + (("\n" if out else "") + errs if errs else ""))
     if timed_out:
         text += f"\n(timed out after {RUN_TIMEOUT}s)"
-    diag.event("chat_approval_run", ok=rc == 0 and not timed_out, rc=rc if isinstance(rc, int) else None, secs=round(time.monotonic() - t0, 2))
-    emit(e="step_done", id=sid, ok=rc == 0 and not timed_out, out=short(text or f"exit {rc}", 120))
-    return (None if rc is None or (rc < 0 and not timed_out) else rc), text
+    ok = rc == 0 and not timed_out and not stopped
+    diag.event("chat_approval_run", ok=ok, rc=rc if isinstance(rc, int) else None, secs=round(time.monotonic() - t0, 2))
+    emit(e="step_done", id=sid, ok=ok, out=short(text or f"exit {rc}", 120))
+    return (None if rc is None or stopped else rc), text
 
 
 def _run_approved(execs, text, reservation, always=False):
@@ -2351,11 +2379,12 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         return False
 
 
-def _attempt_err_text(err, norm):
-    text = str(err or "")
+def _attempt_err_text(err, norm, final=False):
+    """What a failed attempt said, without its images' names. `final`: only its last event's words, "" when it sent none."""
+    text = "" if final else str(err or "")
     if err == "model failed" and isinstance(getattr(norm, "pending_done", None), dict):
-        said = norm.pending_done.get("text") or ""
-        text = "\n".join(filter(None, (_reason_text(said) if norm.images else str(said), str(norm.error or ""))))
+        said = (norm.last_failure if final else norm.pending_done.get("text")) or ""
+        text = "\n".join(filter(None, (_reason_text(said) if norm.images else str(said), "" if final else str(norm.error or ""))))
     return attach.without_names(DIR, text, norm.stored, harness.REASON_RES) if norm.images else text
 
 
@@ -2572,6 +2601,17 @@ class _ChatRequest:
         return done_note(TURN.get("done")) + self.stale_note + handoff + history + board + WRAP + self.text + files
 
 
+INPUT_CLOSED_ERR = "model closed its input before reading the prompt"
+NO_REPLY_ERR = "model stopped before it replied"
+
+# Claude, Codex, and Antigravity, when the session they're asked to resume is gone.
+LOST_SESSION_RES = {
+    "claude": re.compile(r"No conversation found with session ID:\s*(\S+)", re.I),
+    "codex": re.compile(r"no rollout found for thread id[:\s]+(\S+)", re.I),
+    "agy": re.compile(r'conversation\s+["\']?([^\s"\']+)["\']?\s+not found', re.I),
+}
+
+
 @dataclass(repr=False)
 class _ChatAttempt:
     engine: str
@@ -2582,6 +2622,38 @@ class _ChatAttempt:
     missing_bin: bool = False
     unusable: bool = False
     start_failed: bool = False
+
+
+def _turn_progressed(norm):
+    """Whether the attempt already emitted assistant text or tool activity."""
+    return bool(norm.acted or norm.text or norm.chars)
+
+
+def _names_lost(engine, text, sid):
+    """The CLI's words in `text` that say session `sid` is gone, or ""."""
+    rx = LOST_SESSION_RES.get(engine)
+    return next((m.group(0) for m in rx.finditer(text) if m.group(1).strip(".,;:'\"()[]{}") == sid), "") if rx and sid else ""
+
+
+def _session_lost(result, sid):
+    """Whether the CLI couldn't resume conversation `sid`. One that named it or already made progress had resumed
+    it, whatever broke later: a new session would forget the conversation and could do the work twice."""
+    if not result.err or result.err in ("Stopped", "another turn running", "retry", INPUT_CLOSED_ERR):
+        return False
+    text = _attempt_err_text(result.err, result.norm)
+    lost, why = _names_lost(result.engine, text, sid), harness.fallback_reason(text)
+    # A rate limit it warned about on the way isn't why it ended, unless its last event says so. A sign-in error is.
+    warned = (lost and why == "rate_limit" and not harness.is_unavailable_error(text)
+              and not harness.fallback_reason(_attempt_err_text(result.err, result.norm, final=True)))
+    if why and not warned:
+        return False
+    progressed = _turn_progressed(result.norm)
+    rx = LOST_SESSION_RES.get(result.engine)
+    if rx and rx.search(text):
+        return not progressed and bool(lost)
+    if progressed and not result.norm.images:
+        return False
+    return not result.norm.plain_exit and result.err != "model failed" and result.new_sid != sid
 
 
 def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
@@ -2597,7 +2669,7 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     TURN["norm"], norm.base = norm, codex_base(sid) if engine == "codex" and sid else (0, 0)
 
     def invoke(session_id, message, *, first=False):
-        norm.never_ran_rc = None
+        norm.notice, norm.resumed, norm.never_ran_rc = "", session_id or "", None
         if norm.images:  # nothing a failed run said, or failed on, belongs to the next one
             if norm.text:  # it's on screen
                 emit(e="text_reset")
@@ -2611,7 +2683,13 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
             new_sid, err = run(cmd, engine, payload, norm, check=first and not request.compact, guard=request.guard, defer_done=True)
         except (ValueError, OSError) as exc:
             seen_forget()
-            return _ChatAttempt(engine, norm, seen, err=str(exc), missing_bin=isinstance(exc, FileNotFoundError),
+            missing = False
+            said = str(exc)
+            if isinstance(exc, FileNotFoundError):
+                missing = True
+                if exc.filename not in (None, DIR):
+                    said = f"{engine} isn't installed where Greenlight runs, or isn't on its PATH."
+            return _ChatAttempt(engine, norm, seen, err=said, missing_bin=missing,
                                 unusable=isinstance(exc, ValueError), start_failed=True)
         return _ChatAttempt(engine, norm, seen, new_sid, err)
 
@@ -2624,12 +2702,12 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
         emit(e="status", text="Reply ignored your message, asking again")
         norm.text, norm.denials = "", []
         return invoke(result.new_sid or sid, RETRY_PREFIX + text)
-    if (result.err and sid and not request.compact and result.err not in ("Stopped", "another turn running", "model failed")
-            and norm.never_ran_rc != 127
-            and not norm.denials and not TURN.get("allow")
-            and not harness.fallback_reason(first_err := _attempt_err_text(result.err, norm))):
-        first_never_ran_rc = None if (norm.images and IMAGE_REJECTION.search(first_err)) else norm.never_ran_rc
+    if (sid and not request.compact and not norm.denials and not TURN.get("allow")
+            and norm.never_ran_rc != 127 and _session_lost(result, sid)):  # 127: no Node, so a new session can't start either
+        refused = norm.images and IMAGE_REJECTION.search(_attempt_err_text(result.err, norm))
+        first_never_ran_rc = None if refused else norm.never_ran_rc
         emit(e="status", text="Session lost, starting a new one")
+        norm.error = norm.pending_done = None
         key = f"{engine}:new"
         seen_forget()
         seen = seen_load(key)
@@ -2792,14 +2870,22 @@ def _store_turn_files(files, reservation):
         raise _TurnRejected(f"The attached files couldn't be saved where greenlight runs ({exc.strerror or exc}).") from exc
 
 
+def _read_text_lossy(path):
+    """Read a user-edited text file in UTF-8/UTF-16 (or another encoding), stripping NULs so it is safe in argv."""
+    with open(path, "rb") as rf:
+        raw = rf.read()
+    enc = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    return raw.decode(enc, errors="replace").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _turn_prompt(name):
     prompt = PROMPT
     if name and name.lower() != "greenlight":
         prompt += f" The user has named you {name} in the app; answer to that name."
     rules = os.path.expanduser(os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "instructions.md"))
     # A change in Settings takes effect on the next turn.
-    with contextlib.suppress(FileNotFoundError), open(rules) as rf:
-        prompt += "\n\nThe user's standing instructions, which override the defaults above:\n" + rf.read().strip()
+    with contextlib.suppress(FileNotFoundError):
+        prompt += "\n\nThe user's standing instructions, which override the defaults above:\n" + _read_text_lossy(rules).strip()
     return prompt
 
 

@@ -99,6 +99,16 @@ harness_limits.note_screen_limit("pi", AGY_SCREEN[2], now=after)
 harness_limits.clear_limit("pi")
 assert harness_limits.note_screen_limit("pi", AGY_SCREEN[2], printed=after - 10, now=after) == 0.0 and not harness.is_capped("pi")
 harness_limits.clear_limit("pi")
+# a resized pane rewraps the same message and redraws: neither moves its reset, before or after it passes
+t0 = time.time()
+wide = "⚠ Individual quota reached. Please upgrade your subscription. Resets in 58h32m9s."
+armed = harness_limits.note_screen_limit("pi", wide, now=t0, pane="w1")
+for narrow in ("⚠ Individual quota reached. Please\nupgrade your subscription. Resets in 58h32m9s.",
+               "⚠ Individual quota reached.\nPlease upgrade your subscription. Resets\nin 58h32m9s.\n> draft"):
+    for at in (t0 + 7200, armed + 60):
+        assert harness_limits.note_screen_limit("pi", narrow, printed=at, now=at, pane="w1") == armed, (narrow, at)
+assert harness_limits.note_screen_limit("pi", wide, now=armed + 60, pane="w2") > armed  # another pane's is a new limit
+harness_limits.clear_limit("pi")
 # round 4: two panes showing agy's limit, read with no output time: each is recorded once, nothing re-arms after the reset
 t1 = time.time()
 a = harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 58h32m9s.", now=t1, pane="p1")

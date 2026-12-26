@@ -605,6 +605,12 @@ enum PaletteBuilder {
         }
     }
 
+    /// scoped: hits outside the window's projects are dropped here afterwards, so ask for the script's most (its MAX_LIMIT).
+    /// ponytail: a project whose hits all rank past 100 still shows none; pass the projects to the script if that happens.
+    static func transcriptCommand(query: String, scoped: Bool, on h: String) -> String {
+        "\(pyCmd(on: h))/transcript_search.py \(query.isEmpty ? "recent" : "search --stdin") --limit \(scoped ? 100 : 25) --budget 0.4 --sync-ttl 5"
+    }
+
     static func parseTranscriptHits(_ obj: [String: Any], host: String) -> (hits: [PaletteTranscriptHit], pending: Int) {
         let pending = (obj["pending"] as? Int) ?? 0
         guard let rawHits = obj["hits"] as? [[String: Any]] else { return ([], pending) }

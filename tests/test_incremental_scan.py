@@ -89,6 +89,7 @@ for err, sends in (("GraphQL: API rate limit already exceeded for user ID 1.", 1
                    ("You have exceeded a secondary rate limit. Please wait a few minutes", greenlight.RATE_LIMIT_TRIES)):
     greenlight._backoff["spent"] = 0.0
     with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err=err)) as ran, \
+            mock.patch.object(greenlight.forge_limit, "_refused_reset", return_value=None), \
             mock.patch.object(greenlight.time, "sleep") as slept:
         try:
             greenlight.run(["gh", "pr", "list"], tries=3)
@@ -301,8 +302,8 @@ def empty_scan(repos):
 
 
 assert "repos add" in empty_scan([]) and "wt switch --create" in empty_scan(["/r"])
-_no = RuntimeError("gh pr list -R acme/x: To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable")
-_no._gl_tool, _no._gl_class = "gh", "auth"
+_no_err = "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable"
+_no = greenlight._cmd_error(f"gh pr list -R acme/x: {_no_err}", tool="gh", msg_class="auth", rc=4, err=_no_err)
 _err, _hook = io.StringIO(), sys.excepthook
 try:
     with mock.patch.object(greenlight, "scan", side_effect=_no), mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan"]):

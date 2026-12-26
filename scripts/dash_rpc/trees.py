@@ -588,6 +588,8 @@ def _apply_sidebar_scan(
         item["moves"] = mv
         if any("auto" in m for m in mv):
             item["pushed"] = _git_upstream_sha(w["path"])
+    if r.get("forge"):
+        item["forge"] = r["forge"]  # GitHub's PR or GitLab's MR, before there is one
     if mr := r.get("mr"):
         if mr.get("state") in ("merged", "closed"):
             item.pop("parked", None)
