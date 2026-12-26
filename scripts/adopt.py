@@ -123,6 +123,7 @@ def repo_map():
     """{project path: {"id", "path", "forge", ...}} for every repo the ADE knows on a configured forge, worktrees or not.
     Same path on two different hosts/forges is marked ambiguous so adopt won't pick the wrong checkout."""
     out: dict = {}
+    gitlab: dict[str, set[str]] = {}
     for r in greenlight.orca("repo", "list")["repos"]:
         if r.get("path") and not os.path.isdir(r["path"]):  # a moved/renamed checkout Orca still lists shares its remote
             continue
@@ -136,6 +137,8 @@ def repo_map():
         if host and proj and (forge := greenlight.forge_for_host(host)):
             host = greenlight.ade_common.SSH_HOST_ALIASES.get(host.lower(), host.lower())
             own_host = "" if host in ("github.com", "gitlab.com") else host
+            if forge == "gitlab":
+                gitlab.setdefault(proj, set()).add(own_host)
             if proj not in out:
                 entry = {"id": r["id"], "path": r["path"], "forge": forge}
                 if own_host:
@@ -147,6 +150,7 @@ def repo_map():
                     print(f"adopt: ignoring ambiguous project {proj} (present on multiple hosts/forges)", file=sys.stderr)
                 out[proj]["ambiguous"] = True
                 greenlight.PROJECT_HOST.pop(proj, None)
+    greenlight.set_gitlab_clones(gitlab)
     return out
 
 
@@ -201,6 +205,7 @@ GH_SEARCH = """query($q: String!) {
 }"""
 GH_ROLES = {"author": "author:@me", "reviewer": "review-requested:@me"}
 GH_RENAMED_TTL = 86400
+SERVER_DOWN = 2  # rename lookups in a row without an answer
 INTERVAL_GRACE_S = 120
 _SAVE_SCAN = False
 @functools.lru_cache(maxsize=32)
@@ -258,17 +263,39 @@ def gl_cands(role, host=""):
     return [cand(m, me=who if host else None) for m in mrs]
 
 
-def gh_renamed(repos, *, now=None, ambiguous_out=None):
+def _gh_full_name(host, proj, outages, preserve):
+    """GitHub's current name of `proj`, or None: gone, no access, or no answer (then it's added to `preserve`).
+    `outages` counts each server's failures in a row: at SERVER_DOWN its other repos aren't asked, so they don't each
+    wait out the retries. One failure can be that repo's own."""
+    if outages.get(host, 0) < SERVER_DOWN:
+        try:
+            name = greenlight.gh("api", *(["--hostname", host] if host else []), f"repos/{proj}")["full_name"]
+            outages[host] = 0
+            return name
+        except Exception as e:  # noqa: BLE001 - its PRs stay unmatched
+            # not "auth": that can be one organization refusing this token; signed out altogether, the search failed first
+            if greenlight.scan_failure(e)["class"] not in greenlight.RETRYABLE_FORGE_CLASSES:
+                outages[host] = 0
+                return None
+            outages[host] = outages.get(host, 0) + 1
+    preserve.add(proj)
+    return None
+
+
+def gh_renamed(repos, *, now=None, preserve_out=None):
     """{GitHub's current owner/name (or '<host>/owner/name' when self-hosted): the ADE's} for GitHub repos renamed
     or cloned in another letter case. Search reports a PR under the current name, the ADE's remote (and greenlight's
-    rows) keeps the cloned one, and GitHub redirects the old to the new."""
+    rows) keeps the cloned one, and GitHub redirects the old to the new. `preserve_out` gets the repos whose new name
+    is ambiguous or couldn't be asked: their history must be kept."""
     now = time.time() if now is None else now
     ttl = float((greenlight.CONFIG.get("adopt") or {}).get("renamed_ttl", GH_RENAMED_TTL))
     cache_f = _renamed_cache_file()
     raw = load(cache_f, {})
     cache = raw if isinstance(raw, dict) else {}
     dirty = False
-    groups: dict[str, list[str]] = {}
+    outages: dict[str, int] = {}
+    preserve = set() if preserve_out is None else preserve_out
+    groups: dict[tuple[str, str], list[str]] = {}
     for proj, r in repos.items():
         if r["forge"] != "github" or r.get("ambiguous"):
             continue
@@ -278,24 +305,25 @@ def gh_renamed(repos, *, now=None, ambiguous_out=None):
         if ttl > 0 and isinstance(ent, dict) and isinstance(ent.get("full_name"), str) and now - float(ent.get("at") or 0) <= ttl:
             name = ent["full_name"]
         else:
-            try:
-                name = greenlight.gh("api", *(["--hostname", host] if host else []), f"repos/{proj}")["full_name"]
-            except Exception:  # noqa: BLE001 - gone or no access: its PRs stay unmatched, as before
+            name = _gh_full_name(host, proj, outages, preserve)
+            if name is None:
                 continue
             cache[ck] = {"full_name": name, "at": now}
             dirty = True
         if name != proj:  # another letter case too: GitHub ignores it, but the rows are matched by exact name
-            groups.setdefault(f"{host}/{name}" if host else name, []).append(proj)
+            groups.setdefault((host, name), []).append(proj)
     if dirty and ttl > 0:
         with contextlib.suppress(OSError):
             save(cache_f, cache)
     out: dict[str, str] = {}
-    for new_key, projs in groups.items():
-        if len(projs) == 1:
+    for (host, name), projs in groups.items():
+        new_key = f"{host}/{name}" if host else name
+        if outages.get(host, 0) >= SERVER_DOWN:  # a clone left unasked may have the same new name: the next run tells
+            preserve.update(projs)
+        elif len(projs) == 1:
             out[new_key] = projs[0]
         else:
-            if ambiguous_out is not None:
-                ambiguous_out.update(projs)
+            preserve.update(projs)
             print(f"adopt: ignoring ambiguous GitHub rename target {new_key}", file=sys.stderr)
     return out
 
@@ -340,7 +368,7 @@ def _add_blocked(seen, blocks, down):
     """Merge blocking.blocks() entries into `seen`, fetching opened MRs not already discovered."""
     for key, b in sorted((blocks or {}).items()):
         proj, iid = key.rsplit("!", 1)
-        host = greenlight.forge_host(proj) or ""
+        host = greenlight.gitlab_host(proj)
         sk = ("gitlab", host, key.lower())
         if sk not in seen:
             if host and ("gitlab", host) in down:
@@ -518,7 +546,9 @@ def _reconcile_projects(cands, repos, now, ambig_low, preserve_projs):
             c.update(project=matched, key=f"{matched}!{c['iid']}")
         elif c["forge"] == "github":
             unmatched_gh.append(c)
-    if renamed := (gh_renamed(repos, now=now, ambiguous_out=preserve_projs) if unmatched_gh else {}):
+    asked = {c.get("host") or "" for c in unmatched_gh}  # only servers with a PR left to match
+    on_asked = {p: r for p, r in repos.items() if r["forge"] == "github" and (r.get("host") or "") in asked}
+    if renamed := (gh_renamed(on_asked, now=now, preserve_out=preserve_projs) if on_asked else {}):
         for c in unmatched_gh:
             rk = f"{c['host']}/{c['project']}" if c.get("host") else c["project"]
             if rk in renamed:

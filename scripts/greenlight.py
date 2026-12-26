@@ -515,6 +515,14 @@ def forge_host(project):
     return _forge.forge_host(project, gl=_SELF)
 
 
+def gitlab_host(project):
+    return _forge.gitlab_host(project, gl=_SELF)
+
+
+def set_gitlab_clones(clones):
+    _forge.GITLAB_CLONES = clones
+
+
 def forge_repo(project):
     return _forge.forge_repo(project, gl=_SELF)
 

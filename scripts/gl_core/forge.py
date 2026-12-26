@@ -58,6 +58,7 @@ GH_ROLLUP: dict[str, str] = {"SUCCESS": "success", "PENDING": "running", "EXPECT
 APPROVAL_RULES_TTL = 3600
 APPROVAL_RULES_MISS_TTL = 300
 _APPROVAL_RULES_LOCK = threading.Lock()
+GITLAB_CLONES: dict[str, set[str]] = {}  # adopt.repo_map()'s GitLab projects -> their servers ("" is gitlab.com)
 
 
 def forge_host(project: Any, *, gl: Any) -> str:
@@ -79,6 +80,23 @@ def forge_host(project: Any, *, gl: Any) -> str:
             return str(h)
     gl.PROJECT_HOST[key] = ""
     return ""
+
+
+def gitlab_host(project: Any, *, gl: Any) -> str:
+    """forge_host() for a GitLab project, never a GitHub server. A name no GitLab clone has takes the server of the one
+    that differs only in letter case (GitLab ignores it); clones on several servers don't tell."""
+    key = str(project or "").strip()
+    h = gl.forge_host(project)
+    if h and gl.forge_for_host(h) != "github":
+        return str(h)
+    clones = GITLAB_CLONES
+    hosts = clones.get(key) or {s for p, servers in clones.items() if p.lower() == key.lower() for s in servers}
+    host = next(iter(hosts)) if len(hosts) == 1 else ""
+    return host if gl.forge_for_host(host) == "gitlab" else ""
+
+
+def _host_for(tool: str, project: str, *, gl: Any) -> str:
+    return gitlab_host(project, gl=gl) if tool == "glab" else gl.forge_host(project)
 
 
 def forge_repo(project: str, *, gl: Any) -> str:
@@ -120,12 +138,12 @@ def with_host(cmd: list[str], *, gl: Any) -> list[str]:
             return cmd
         found = next((m for a in cmd[2:] if (m := _API_PROJECT_RE.match(a))), None)
         project = urllib.parse.unquote(found[1] or found[2]) if found else ""
-        h = gl.forge_host(project) or _public_host(tool, project, gl=gl)
+        h = _host_for(tool, project, gl=gl) or _public_host(tool, project, gl=gl)
         return [*cmd[:2], "--hostname", h, *cmd[2:]] if h else cmd
     i = next((n + 1 for n, a in enumerate(cmd) if a in ("-R", "--repo")), len(cmd))
     if i >= len(cmd):
         return cmd
-    h = gl.forge_host(cmd[i]) or _public_host(tool, cmd[i], gl=gl)
+    h = _host_for(tool, cmd[i], gl=gl) or _public_host(tool, cmd[i], gl=gl)
     return [*cmd[:i], f"{h}/{cmd[i]}", *cmd[i + 1:]] if h else cmd
 
 
@@ -133,7 +151,7 @@ def host_for_gl_path(path: str, *, gl: Any) -> str:
     if path.startswith("projects/"):
         parts = path.split("/", 2)
         if len(parts) >= 2:
-            return str(gl.forge_host(urllib.parse.unquote(parts[1].split("?", 1)[0])))
+            return gitlab_host(urllib.parse.unquote(parts[1].split("?", 1)[0]), gl=gl)
     return ""
 
 

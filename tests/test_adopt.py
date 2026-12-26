@@ -780,7 +780,7 @@ def test_self_hosted_github_enterprise_and_cross_host_isolation(gl_home, monkeyp
         p2 = adopt.plan([], NOW - 60, cap=10, now=NOW + 60)
     assert [c["key"] for c in p2["create"]] == ["Org/App!7"] and p2["dismissed"] == {}
 
-    # Distinct old GitHub clones redirecting to one current name (old1/r & old2/r -> new/r): ambiguous_out preserves both histories
+    # Distinct old GitHub clones redirecting to one current name (old1/r & old2/r -> new/r): preserve_out preserves both histories
     adopt.save(adopt._renamed_cache_file(), {})
     ren_amb = {"old1/r": {"id": "r1", "path": "/w/1", "forge": "github"}, "old2/r": {"id": "r2", "path": "/w/2", "forge": "github"}}
     adopt.save(adopt.STATE_FILE, {"seen": {"old1/r!5": {"id": "w5", "name": "ws5"}}})
@@ -857,6 +857,184 @@ def test_self_hosted_github_enterprise_and_cross_host_isolation(gl_home, monkeyp
     assert adopt.gh_login("") == "pub-fallback"
     assert login_calls == [("api", "--hostname", host, "user"), ("api", "--hostname", host, "user"), ("api", "user")]
     adopt.gh_login.cache_clear()
+
+
+def test_a_down_github_server_is_not_asked_for_every_repo(gl_home, monkeypatch):
+    """A GitHub Enterprise server that's down, beside a github.com PR in a repo the ADE doesn't have (a fork's): the
+    rename lookup asks github.com only. One that goes down after its first answer is asked for two repos, not each."""
+    host = "ghe.corp.example"
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "github"})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
+    monkeypatch.setattr(greenlight, "orca", lambda *_a: {"repos": [
+        {"id": "r-pub", "path": "/w/pub", "gitRemoteIdentity": {"canonicalKey": "github.com/old/pub"}},
+        *({"id": f"r{n}", "path": f"/w/{n}", "gitRemoteIdentity": {"canonicalKey": f"{host}/corp/app{n}"}} for n in range(5)),
+    ]})
+    monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+    calls: list[list[str]] = []
+    up = {"author:@me": False}
+
+    def answer(cmd):
+        q = next((a for a in cmd if a.startswith("q=")), "")
+        if host in cmd:
+            if up["author:@me"] and "author:@me" in q:
+                return [{"number": 3, "repository": {"nameWithOwner": "corp/unknown"}}]
+            raise greenlight._cmd_error("gh api: dial tcp: connect: no route to host", tool="gh", msg_class="network", rc=1)
+        if cmd[-1] == "repos/old/pub":
+            return {"full_name": "new/pub"}
+        return [{"number": n, "repository": {"nameWithOwner": r}} for n, r in ((1, "new/pub"), (2, "someone/fork"))] if "author:@me" in q else []
+
+    def run(cmd, **_kw):
+        calls.append(cmd)
+        got = answer(cmd)
+        if isinstance(got, dict):
+            return json.dumps(got)
+        base = {"title": "t", "isDraft": False, "isCrossRepository": False, "headRefName": "b", "headRefOid": "s",
+                "updatedAt": "2033-05-18T04:00:00Z", "url": "https://x.example/1", "author": {"login": "me"}}
+        return json.dumps({"data": {"viewer": {"login": "me"}, "search": {"nodes": [{**base, **n} for n in got]}}})
+
+    monkeypatch.setattr(greenlight, "run", run)
+    p = adopt.plan([], NOW - 60, now=NOW)
+    assert [c["key"] for c in p["create"]] == ["old/pub!1"], p["items"]  # the rename on the server that's up still matches
+    assert [c[-1] for c in calls if c[-1].startswith("repos/")] == ["repos/old/pub"], calls
+    assert len([c for c in calls if host in c]) == 1, calls  # its one search
+
+    calls.clear()
+    up["author:@me"] = True
+    p = adopt.plan([], NOW - 60, now=NOW)
+    assert [c["key"] for c in p["create"]] == ["old/pub!1"], p["items"]
+    assert len([c for c in calls if host in c and c[-1].startswith("repos/")]) == 2, calls
+
+
+def test_a_failed_rename_lookup_keeps_dismissals_and_seen(gl_home, monkeypatch):
+    """Both searches answer, then every rename lookup times out: neither the clones asked nor the one skipped
+    after them can be matched to its open PR, so what was dismissed or seen there stays."""
+    repos = {f"old/{n}": {"id": f"r-{n}", "path": f"/w/{n}", "forge": "github"} for n in ("a", "a2", "b")}
+    pr = {"key": "new/b!7", "project": "new/b", "project_id": None, "iid": 7, "forge": "github", "title": "t",
+          "source_branch": "b7", "draft": False, "role": "author", "author": "me", "fork": False,
+          "updated_at": "2033-05-18T03:00:00Z", "sha": "s7", "web_url": "https://github.com/new/b/pull/7"}
+    monkeypatch.setattr(adopt, "repo_map", lambda: repos)
+    monkeypatch.setattr(adopt, "candidates", lambda _f: ([dict(pr)], True))
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+    adopt.save(adopt.DISMISSED, {"old/a!6": {"ts": NOW, "why": "manual"}, "old/b!7": {"ts": NOW, "why": "manual"},
+                                 "other/c!1": {"ts": NOW, "why": "manual"}})
+    adopt.save(adopt.STATE_FILE, {"seen": {"old/b!8": {"id": "w8", "name": "ws8"}}})
+    asked = []
+
+    def slow(*a):
+        asked.append(a[-1])
+        raise subprocess.TimeoutExpired(["gh", *a], 45)
+
+    monkeypatch.setattr(greenlight, "gh", slow)
+    p = adopt.plan([], NOW - 60, now=NOW)
+    assert asked == ["repos/old/a", "repos/old/a2"]
+    assert set(p["dismissed"]) == {"old/a!6", "old/b!7"} and set(p["seen"]) == {"old/b!8"} and p["create"] == []
+
+
+def test_a_rename_is_not_taken_as_the_only_one_while_a_clone_is_unasked(gl_home):
+    """old/a and old/e are both new/app now, but the server goes away in between: new/app isn't old/a's until both answer."""
+    repos = {f"old/{n}": {"forge": "github"} for n in "abcde"}
+    up = {"up": False}
+
+    def fake_gh(*a):
+        if a[-1] in ("repos/old/b", "repos/old/c") and not up["up"]:
+            raise subprocess.TimeoutExpired(["gh", *a], 45)
+        return {"full_name": "new/app" if a[-1] in ("repos/old/a", "repos/old/e") else a[-1].removeprefix("repos/")}
+
+    with mock.patch.object(greenlight, "gh", side_effect=fake_gh):
+        for ok in (False, True):
+            up["up"] = ok
+            kept: set[str] = set()
+            assert adopt.gh_renamed(repos, now=NOW, preserve_out=kept) == {}
+            assert kept == ({"old/a", "old/e"} if ok else {"old/a", "old/b", "old/c", "old/d", "old/e"})
+
+
+def test_one_repo_that_never_answers_does_not_stop_the_other_renames(gl_home):
+    def fake_gh(*a):
+        if a[-1] == "repos/old/slow":
+            raise subprocess.TimeoutExpired(["gh", *a], 45)
+        return {"full_name": a[-1].replace("repos/old/", "new/")}
+
+    for order in (("slow", "a", "b"), ("a", "b", "slow")):
+        adopt.save(adopt._renamed_cache_file(), {})
+        kept: set[str] = set()
+        with mock.patch.object(greenlight, "gh", side_effect=fake_gh):
+            got = adopt.gh_renamed({f"old/{n}": {"forge": "github"} for n in order}, now=NOW, preserve_out=kept)
+        assert got == {"new/a": "old/a", "new/b": "old/b"} and kept == {"old/slow"}, order
+
+
+def test_a_busy_machine_counts_as_no_answer(gl_home):
+    """Every gh slot taken by another scan: the repo wasn't looked up, so its history stays."""
+    busy = greenlight._cmd_error("gh api: all 4 forge slots busy", tool="gh", msg_class="busy", rc=1)
+    kept: set[str] = set()
+    with mock.patch.object(greenlight, "gh", side_effect=busy) as gh:
+        assert adopt.gh_renamed({f"old/{n}": {"forge": "github"} for n in "abc"}, now=NOW, preserve_out=kept) == {}
+    assert kept == {"old/a", "old/b", "old/c"} and gh.call_count == adopt.SERVER_DOWN
+
+
+@pytest.mark.parametrize(("said", "cls"), [("Not Found (HTTP 404)", "not_found"), ("Resource not accessible (HTTP 403)", "auth")])
+def test_rename_lookup_goes_on_past_a_repo_that_is_gone_or_refused(gl_home, said, cls):
+    def fake_gh(*a):
+        if a[-1] == "repos/gone/a":
+            raise greenlight._cmd_error(f"gh api: {said}", tool="gh", msg_class=cls, rc=1)
+        return {"full_name": "new/b"}
+
+    with mock.patch.object(greenlight, "gh", side_effect=fake_gh):
+        assert adopt.gh_renamed({"gone/a": {"forge": "github"}, "old/b": {"forge": "github"}}, now=NOW) == {"new/b": "old/b"}
+
+
+def test_blocked_mr_in_another_letter_case_asks_its_own_server(gl_home, monkeypatch):
+    """The roster's Team/Svc is the clone's team/svc on a self-hosted GitLab: the real blocking scan and adopt both
+    ask that server, never gitlab.com."""
+    host = "git.corp.example"
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "gitlab"})
+    monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": None})
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {})
+    monkeypatch.setattr(greenlight, "ME", "me")
+    clones = [{"id": "r-svc", "path": "/w/svc", "gitRemoteIdentity": {"canonicalKey": f"{host}/team/svc"}}]
+    monkeypatch.setattr(greenlight, "orca", lambda *_a: {"repos": clones})
+    monkeypatch.setattr(adopt.os.path, "isdir", lambda _p: True)
+    monkeypatch.setattr(adopt, "checked_out", lambda _p: {})
+    monkeypatch.setattr(adopt.blocking, "REPOS", {"Team/Svc": None})
+    monkeypatch.setattr(adopt.blocking, "PEOPLE", {"me"})
+    mr = {"state": "opened", "target_branch": "main", "has_conflicts": True, **_mr(4, author="me", proj="team/svc")}
+    calls: list[list[str]] = []
+
+    def run(cmd, **_kw):
+        calls.append(cmd)
+        if cmd[-1] == "user":
+            return json.dumps({"username": "me"})
+        if "merge_requests?state=opened" in cmd[-1]:
+            return json.dumps([mr])
+        return json.dumps(mr if cmd[-1].endswith("/merge_requests/4") else {"id": mr["project_id"]})
+
+    monkeypatch.setattr(greenlight, "run", run)
+    adopt.gl_login.cache_clear()
+    try:
+        assert greenlight.gitlab_host("Team/Svc") == ""  # asked before the clones are known: that answer mustn't stick
+        p = adopt.plan([], NOW - 60, now=NOW)
+        assert [(c["key"], c["host"], c["block"]) for c in p["create"]] == [("team/svc!4", host, "conflict")], p["items"]
+        assert calls and all(c[:4] == ["glab", "api", "--hostname", host] for c in calls), calls
+
+        # Which clone's server a GitLab project takes, with others of the same name about
+        monkeypatch.setitem(greenlight.CONFIG, "forges", {host: "gitlab", "ghe.corp.example": "github"})
+        own, pub, hub, ghe = f"{host}/team/svc", "gitlab.com/Team/Svc", "github.com/Team/Svc", "ghe.corp.example/Team/Svc"
+        for have, asked, want in (
+            ([own, pub], "team/svc", host), ([own, pub], "Team/Svc", ""),
+            ([own, pub], "TEAM/SVC", ""),  # either could be meant: as for a project with no clone
+            ([own, hub], "Team/Svc", host), ([own, ghe], "Team/Svc", host), ([own, ghe], "TEAM/SVC", host),  # GitHub's don't count
+            ([ghe], "Team/Svc", ""), ([ghe], "team/svc", ""),
+            (["gitlab.com/team/svc", "github.com/team/svc", f"{host}/Team/Svc"], "team/svc", ""),
+        ):
+            greenlight.PROJECT_HOST.clear()
+            clones[:] = [{"id": f"r{n}", "path": f"/w/{n}", "gitRemoteIdentity": {"canonicalKey": k}} for n, k in enumerate(have)]
+            adopt.repo_map()
+            assert greenlight.gitlab_host(asked) == want, (have, asked)
+            assert greenlight._forge.with_host(["glab", "api", f"projects/{greenlight.pid(asked)}"], gl=greenlight)[2:-1] == (
+                ["--hostname", want] if want else []), (have, asked)
+    finally:
+        adopt.gl_login.cache_clear()
+        greenlight.set_gitlab_clones({})
 
 
 def test_repo_map_ssh_alias_fallback_and_cross_host_ambiguity(gl_home, monkeypatch):
