@@ -175,7 +175,8 @@ def test_gate_excuses_only_a_mac_job_a_newer_main_push_replaced(mac_job, job_nam
     ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
 ])
 @pytest.mark.parametrize("scenario", [
-    "older_push_only", "newer_push_skipped", "newer_push_cancelled", "started_before_cancel", "api_error", "missing_context",
+    "older_push_only", "newer_push_skipped", "newer_push_cancelled", "newer_push_action_required",
+    "started_before_cancel", "api_error", "missing_context",
 ])
 def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, scenario):
     script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
@@ -185,6 +186,8 @@ def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, sce
         routes = _superseded_routes(job_names, newer_runs=((2002, 102, "skipped"),))
     elif scenario == "newer_push_cancelled":
         routes = _superseded_routes(job_names, newer_runs=((2002, 102, "cancelled"),))
+    elif scenario == "newer_push_action_required":
+        routes = _superseded_routes(job_names, newer_runs=((2002, 102, "action_required"),))
     elif scenario == "started_before_cancel":
         routes = _superseded_routes(job_names, cur_steps=[{"name": "Set up job"}])
     else:
@@ -251,7 +254,7 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_scheduled_mac_
     git("commit", "-qm", "B touches app and native")
     sha_b = git("rev-parse", "HEAD")
 
-    def run_filter(runs_payload, jobs_by_run=None, *, attempt="1", runs_status=200):
+    def run_filter(runs_payload, jobs_by_run=None, *, attempt="1", runs_status=200, error_runs=()):
         routes = {
             "/repos/cbarraford/greenlight/actions/workflows/tests.yml/runs?branch=main&event=push&per_page=100": (
                 runs_status,
@@ -260,6 +263,8 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_scheduled_mac_
         }
         for rid, jobs in (jobs_by_run or {}).items():
             routes[f"/repos/cbarraford/greenlight/actions/runs/{rid}/jobs?per_page=100"] = (200, {"jobs": jobs})
+        for rid in error_runs:
+            routes[f"/repos/cbarraford/greenlight/actions/runs/{rid}/jobs?per_page=100"] = (500, {"message": "boom"})
         out = tmp_path / "out"
         out.write_text("")
         with _fake_github_api(routes) as api_url:
@@ -273,16 +278,19 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_scheduled_mac_
     chg_fail = {"name": "changes", "status": "completed", "conclusion": "failure"}
     chg_running = {"name": "changes", "status": "in_progress", "conclusion": None}
 
-    # [skip ci] (no newer run), API 500 error, cancelled run, failed changes, in-progress changes, or skipped Swift: keep both true.
+    # [skip ci] (no newer run), API 500, cancelled Mac jobs, failed/in-progress changes, skipped or action_required Swift: keep both true.
     for payload, jobs, status in [
         ({"workflow_runs": []}, {}, 200),
         ({"message": "boom"}, {}, 500),
-        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "cancelled"}]}, {}, 200),
+        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "cancelled"}]},
+         {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "cancelled"}]}, 200),
         ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "failure"}]}, {2002: [chg_fail]}, 200),
         ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": None}]},
          {2002: [chg_running, {"name": "macos-swift (swift)", "conclusion": None}]}, 200),
         ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "success"}]},
          {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "skipped"}]}, 200),
+        ({"workflow_runs": [{"id": 2002, "run_number": 102, "conclusion": "action_required"}]},
+         {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "action_required"}]}, 200),
     ]:
         res = run_filter(payload, jobs, runs_status=status)
         assert res["app"] == "true" and res["native"] == "true", (payload, jobs, res)
@@ -294,6 +302,23 @@ def test_changes_filter_skips_stale_main_push_only_when_newer_run_scheduled_mac_
     assert r1["app"] == "false" and r1["native"] == "true"
     r2 = run_filter(swift_payload, swift_jobs, attempt="2")
     assert r2["app"] == "true" and r2["native"] == "true"
+
+    # Partial API failure on run 103 must not discard Swift coverage already confirmed on run 102 (including partially-cancelled runs).
+    partial_err_payload = {"workflow_runs": [{"id": 2003, "run_number": 103, "conclusion": None},
+                                             {"id": 2002, "run_number": 102, "conclusion": "cancelled"}]}
+    partial_err_jobs = {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "success"},
+                               {"name": "macos-swift (native-ui-core)", "conclusion": "cancelled"}]}
+    r_err = run_filter(partial_err_payload, partial_err_jobs, error_runs=(2003,))
+    assert r_err["app"] == "false" and r_err["native"] == "true"
+
+    # 26 intervening docs-only pushes before a newer Swift run must still find the replacement without truncating at 25.
+    backlog_runs = [{"id": 2028, "run_number": 128, "conclusion": None}] + [
+        {"id": 2002 + i, "run_number": 102 + i, "conclusion": "success"} for i in range(26)
+    ]
+    backlog_jobs = {2002 + i: [chg_ok, {"name": "macos-swift (swift)", "conclusion": "skipped"}] for i in range(26)}
+    backlog_jobs[2028] = [chg_ok, {"name": "macos-swift (swift)", "conclusion": None}]
+    r_backlog = run_filter({"workflow_runs": backlog_runs}, backlog_jobs)
+    assert r_backlog["app"] == "false" and r_backlog["native"] == "true"
 
     # Partial native shards (only core) keeps native=true; full coverage across runs skips both app and native.
     partial_jobs = {2002: [chg_ok, {"name": "macos-swift (swift)", "conclusion": None},

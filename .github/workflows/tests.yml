@@ -65,7 +65,7 @@ jobs:
              && [ -n "${GITHUB_API_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_NUMBER:-}" ] && [ -n "${GH_TOKEN:-}" ] \
              && { [ "$app" = "true" ] || [ "$native" = "true" ]; }; then
             superseded=$(python3 - "$app" "$native" <<'PY' || true
-          import json, os, sys, urllib.parse, urllib.request
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
           need_app, need_native = sys.argv[1] == "true", sys.argv[2] == "true"
           api = os.environ["GITHUB_API_URL"].rstrip("/")
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -80,12 +80,15 @@ jobs:
           q = urllib.parse.urlencode({"branch": branch, "event": "push", "per_page": 100})
           runs = get_json(f"/repos/{repo}/actions/workflows/tests.yml/runs?{q}").get("workflow_runs", [])
           newer = sorted(
-              (r for r in runs if int(r.get("run_number") or 0) > run_num and r.get("conclusion") not in ("cancelled", "skipped", "startup_failure")),
+              (r for r in runs if int(r.get("run_number") or 0) > run_num and r.get("conclusion") not in ("skipped", "startup_failure")),
               key=lambda r: int(r["run_number"]),
-          )[:25]
+          )
           swift_ok, native_ok = False, set()
           for r in newer:
-              rjobs = get_json(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100").get("jobs", [])
+              try:
+                  rjobs = get_json(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100").get("jobs", [])
+              except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                  continue
               chg = [j for j in rjobs if j.get("name") == "changes"]
               if not (chg and chg[0].get("status") == "completed" and chg[0].get("conclusion") == "success"):
                   continue
