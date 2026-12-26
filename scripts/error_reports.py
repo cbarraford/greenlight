@@ -24,7 +24,7 @@ import diag
 from _gl import state_io
 
 KINDS = ("uncaught", "js_error")
-ENVIRONMENT = {"auth", "sso", "rate_limit", "timeout", "network", "transient"}  # the machine's or the forge's trouble, not our code's
+ENVIRONMENT = {"auth", "sso", "rate_limit", "timeout", "network", "transient", "disk_full"}  # the machine's or the forge's trouble, not our code's
 DEV_TOOLS = ("run_", "test", "probe", "fuzz_", "tryout")  # components the test suites run as
 PAGES = {"dashboard": ("dashboard.html", "The dashboard"), "terminal": ("terminal.html", "The Basement")}
 NAMES = {"greenlight": "The workspace scan", "chat": "Greenlight's chat", "dash": "The dashboard's data"}
@@ -190,20 +190,23 @@ def file(s, j, app_events, now):
 def run(j):
     app = j.get("app_events") if isinstance(j.get("app_events"), list) else []
     now, op = time.time(), j.get("op")
-    with state_io.file_lock(state_path().with_suffix(".lock")):  # two windows, or two Macs, never file one error twice
-        s = load(now)
-        if op == "status":
-            return status(s, j, app, now)
-        if op == "file":
-            try:
-                return file(s, j, app, now)
-            except (OSError, ValueError, subprocess.SubprocessError) as e:
-                return {"ok": False, "reason": str(e)[-300:] if isinstance(e, OSError) else "GitHub didn't answer. Try again."}
-        g = next((g for g in found(s, app, now, j.get("upto")) if g["id"] == j.get("id")), None) if op == "skip" else None
-        if g:
-            s["done"][g["id"]] = {"v": g["e"].get("v"), "at": now}
-            save(s)
-        return {"ok": op == "skip"}
+    try:
+        with state_io.file_lock(state_path().with_suffix(".lock")):  # two windows, or two Macs, never file one error twice
+            s = load(now)
+            if op == "status":
+                return status(s, j, app, now)
+            if op == "file":
+                try:
+                    return file(s, j, app, now)
+                except (ValueError, subprocess.SubprocessError):
+                    return {"ok": False, "reason": "GitHub didn't answer. Try again."}
+            g = next((g for g in found(s, app, now, j.get("upto")) if g["id"] == j.get("id")), None) if op == "skip" else None
+            if g:
+                s["done"][g["id"]] = {"v": g["e"].get("v"), "at": now}
+                save(s)
+            return {"ok": op == "skip"}
+    except OSError as e:
+        return {"ok": False, "reason": str(e)[-300:]}
 
 
 def main():
