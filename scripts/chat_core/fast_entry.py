@@ -23,6 +23,8 @@ from _gl import proc as _gl_proc
 TURNS = "turns"
 TURN_ID = re.compile(r"[0-9a-f]{32}")
 TURN_GEN = "GREENLIGHT_TURN_GEN"
+TURN_STOP = "GREENLIGHT_TURN_STOP"  # the runner's environment: the last Stop before it was started
+LAST_STOP = "last.stop"
 TURN_KEEP = 86400
 TURN_GRACE = 10
 GENERATION = "conversation.gen"
@@ -75,6 +77,15 @@ def _prune_old_turns(chat_dir: str) -> None:
                 for f in _turn_paths(chat_dir, tid):
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(f)
+
+
+def last_stop(chat_dir: str) -> str:
+    """Which Stop was the last one here; "" before the first. A turn that finds another one than it was started with was stopped too."""
+    try:
+        with open(os.path.join(chat_dir, LAST_STOP)) as fh:
+            return fh.read()
+    except OSError:
+        return ""
 
 
 def _read_generation(chat_dir: str) -> str:
@@ -239,7 +250,7 @@ def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
             stderr=subprocess.DEVNULL,
             cwd=chat_dir,
             start_new_session=True,
-            env=os.environ | {TURN_GEN: gen},
+            env=os.environ | {TURN_GEN: gen, TURN_STOP: last_stop(chat_dir)},
         )
     finally:
         os.close(out)

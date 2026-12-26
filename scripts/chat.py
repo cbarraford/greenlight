@@ -2047,6 +2047,8 @@ def _check_turn_ready_unlocked(path, model, approve_ids):
         return None, "This chat's Clear was interrupted; clear it again before sending."
     if (sent_in := os.environ.pop(TURN_GEN, "")) and sent_in != generation_unlocked():  # a Clear came after send started it
         return None, "Cleared before it started."
+    if (stopped := os.environ.pop(_cc_fast.TURN_STOP, None)) is not None and stopped != _cc_fast.last_stop(DIR):
+        return None, "Stopped"
     adopt_legacy_scope_unlocked()
     if _turn_running_unlocked(path):
         return None, "Another message is still running in this chat."
@@ -3175,7 +3177,7 @@ def start_turn(args, data):
     try:
         p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "_run", tid, *args], stdin=subprocess.DEVNULL,
                              stdout=out, stderr=subprocess.DEVNULL, cwd=DIR, start_new_session=True,
-                             env=os.environ | {TURN_GEN: gen})
+                             env=os.environ | {TURN_GEN: gen, _cc_fast.TURN_STOP: _cc_fast.last_stop(DIR)})
     finally:
         os.close(out)
     tmp = f"{meta}.{os.getpid()}.tmp"
@@ -3293,6 +3295,7 @@ def clear_chat():
 
 def stop_chat():
     with scope_lock():
+        _write_private(os.path.join(DIR, _cc_fast.LAST_STOP), uuid.uuid4().hex)  # for a turn still starting, which has nothing to cancel yet
         try:
             active_path = os.path.join(DIR, ACTIVE_TURN)
             with open(active_path) as fh:

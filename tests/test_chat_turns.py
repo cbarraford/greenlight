@@ -219,6 +219,23 @@ def test_a_turn_cleared_after_send_started_it_never_runs(gl_home, turns, capsys,
     assert (out[:1] == [{"e": "done", "ok": False, "text": "Cleared before it started.", "context": 0, "window": None, "ms": None}]) is cleared
 
 
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_turn_stopped_while_it_starts_never_runs(gl_home, turns, capsys, monkeypatch, when):
+    if when == "before":
+        chat.stop_chat()  # an earlier Stop is not about this one
+    with mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, mock.patch.object(chat.auto, "process_start", return_value="b1"):
+        chat.start_turn(["send"], "m")
+    key = chat._cc_fast.TURN_STOP
+    monkeypatch.setenv(key, popen.call_args.kwargs["env"][key])
+    if when == "after":
+        chat.stop_chat()
+    with mock.patch.object(chat, "_turn_owned", return_value=None) as owned:
+        chat.turn("hello", "claude", None)
+    out = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert owned.called is (when == "before") and key not in os.environ
+    assert (out[:1] == [{"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}]) is (when == "after")
+
+
 def test_start_turn_passes_the_conversation_generation_to_its_runner(turns):
     proc = mock.Mock(pid=4242)
     with mock.patch.object(chat.subprocess, "Popen", return_value=proc) as popen, \

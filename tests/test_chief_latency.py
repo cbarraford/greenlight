@@ -71,6 +71,19 @@ def test_fast_entry_constants_match_chat_and_scope(tmp_path):
     assert not (tmp_path / "chat" / "scope.lock").exists()
 
 
+def test_fast_entry_tells_a_turn_which_stop_came_before_it(tmp_path):
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    stub = tmp_path / "stub_chat.py"
+    stub.write_text("import json, os\nprint(json.dumps({'e': 'done', 'stop': os.environ['GREENLIGHT_TURN_STOP']}))\nprint(json.dumps({'e': 'end'}))\n")
+    code = f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); from chat_core import fast_entry; sys.exit(fast_entry.maybe_run_fast({str(stub)!r}, ['send']))"
+    for stop in ("", "s1"):
+        if stop:
+            (chat_dir / fast_entry.LAST_STOP).write_text(stop)
+        out = subprocess.check_output([sys.executable, "-c", code], input="hello", text=True, env=os.environ | {"CHAT_DIR": str(chat_dir)})
+        assert next(e for e in map(json.loads, out.splitlines()) if e["e"] == "done")["stop"] == stop
+
+
 def test_fast_entry_maybe_run_fast_send_and_follow(tmp_path, monkeypatch):
     chat_dir = tmp_path / "chat"
     chat_dir.mkdir()
