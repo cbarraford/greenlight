@@ -102,6 +102,13 @@ with tempfile.TemporaryDirectory() as td:
     )
     macro_errs = check_safety.check_swift_macros(root)
     assert [e.split(":")[1] for e in macro_errs] == ["1", "2"], macro_errs
+    # the iPhone app always builds with Xcode, so its macros pass, but every other Swift check covers it
+    phone = root / "ios" / "Greenlight" / "App.swift"
+    phone.parent.mkdir(parents=True)
+    phone.write_text("@State private var a = false\n")
+    assert phone in check_safety.swift_files(root)
+    assert check_safety.check_swift_macros(root) == macro_errs
+    phone.unlink()
     (root / "app" / "Sources" / "Views.swift").unlink()
 
     # 4. Catches WKScriptMessageHandler attached to stageWeb or StageWebViewFactory (allowing addUserScript)
