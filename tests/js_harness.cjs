@@ -45,10 +45,52 @@ function browserPath() {
 
 let covSeq = 0;
 
+function emulatedMediaQueries(opts) {
+  if (!opts || typeof opts !== "object") return [];
+  const qs = [];
+  if (opts.media === "screen" || opts.media === "print") qs.push(opts.media);
+  if (opts.colorScheme === "light" || opts.colorScheme === "dark") qs.push(`(prefers-color-scheme: ${opts.colorScheme})`);
+  if (opts.reducedMotion === "reduce" || opts.reducedMotion === "no-preference") qs.push(`(prefers-reduced-motion: ${opts.reducedMotion})`);
+  if (opts.forcedColors === "active" || opts.forcedColors === "none") qs.push(`(forced-colors: ${opts.forcedColors})`);
+  if (opts.contrast === "more" || opts.contrast === "no-preference") qs.push(`(prefers-contrast: ${opts.contrast})`);
+  return qs;
+}
+
+// WebKit's Page.overrideUserPreference resolves before its WebProcess finishes
+// RenderingUpdateStep::MediaQueryEvaluation and Style::Scope invalidation, so an immediate
+// getComputedStyle() can read stale @media rules. Wait until matchMedia agrees, plus two frames when
+// stylesheets are loaded. waitForFunction polls on the real requestAnimationFrame, so a test's paused
+// page.clock can't stall it, and it has a timeout. Playwright passes every poll the same `w`: it counts them.
+function wrapEmulateMedia(page) {
+  if (page._glEmulateMediaWrapped) return page;
+  page._glEmulateMediaWrapped = true;
+  const orig = page.emulateMedia.bind(page);
+  page.emulateMedia = async opts => {
+    await orig(opts);
+    if (!opts || page.isClosed()) return;
+    await page.waitForFunction(
+      w => w.queries.every(q => matchMedia(q).matches) && (!document.styleSheets.length || w.frames++ >= 2),
+      { queries: emulatedMediaQueries(opts), frames: 0 },
+    );
+  };
+  return page;
+}
+
 async function launchBrowser() {
   const browser = ENGINE === "webkit"
     ? await webkit.launch()
     : await chromium.launch({ executablePath: browserPath() });
+
+  if (ENGINE === "webkit") {
+    // Every page starts in a context (browser.newPage() makes its own), and "page" also fires for popups.
+    const origNewContext = browser.newContext.bind(browser);
+    browser.newContext = async (...args) => {
+      const ctx = await origNewContext(...args);
+      ctx.on("page", wrapEmulateMedia);
+      return ctx;
+    };
+    return browser;
+  }
 
   const covDir = process.env.JS_COV_DIR;
   if (!covDir || ENGINE !== "chromium") return browser;
@@ -112,4 +154,15 @@ function strayNull() {
   }
 }
 
-module.exports = { strayNull, pw, chromium, webkit, ENGINE, browserPath, launchBrowser, shard };
+module.exports = {
+  strayNull,
+  pw,
+  chromium,
+  webkit,
+  ENGINE,
+  browserPath,
+  launchBrowser,
+  shard,
+  emulatedMediaQueries,
+  wrapEmulateMedia,
+};

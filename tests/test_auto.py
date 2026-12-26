@@ -463,6 +463,9 @@ def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(pla
     monkeypatch.setattr(auto.Path, "home", classmethod(lambda cls: tmp_path / "user"))
     monkeypatch.setattr(auto.sys, "platform", platform)
     monkeypatch.setattr(auto.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    linger_dir = tmp_path / "linger"
+    monkeypatch.setattr(auto, "LINGER_DIR", linger_dir)
+    monkeypatch.setattr(auto.getpass, "getuser", lambda: "alice")
     monkeypatch.setattr(auto.sys, "argv", ["auto.py", "install"])
     auto.main()
     if platform == "darwin":
@@ -471,6 +474,10 @@ def test_install_keeps_greenlight_home_and_ignores_a_broken_automations_file(pla
     else:
         assert f'"GREENLIGHT_HOME={state}"' in (tmp_path / "user/.config/systemd/user/greenlight-auto.service").read_text()
         assert "loginctl enable-linger" in capsys.readouterr().out
+        linger_dir.mkdir()
+        (linger_dir / "alice").write_text("")
+        auto.main()
+        assert "loginctl enable-linger" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("script", ["auto.py", "phone_api.py"])
@@ -597,6 +604,7 @@ def test_install_if_missing_and_custom_home(tmp_path, monkeypatch, capsys):
         mock.patch.object(auto.Path, "home", return_value=fake_home),
         mock.patch.object(auto.subprocess, "run", return_value=ok_cp) as m_run,
         mock.patch.object(auto.sys, "platform", "linux"),
+        mock.patch.object(auto, "LINGER_DIR", tmp_path / "linger"),
     ):
         unit_dir = fake_home / ".config/systemd/user"
         svc, tmr = unit_dir / "greenlight-auto.service", unit_dir / "greenlight-auto.timer"
@@ -699,3 +707,56 @@ def test_automations_added_together_are_all_kept(gl_home):
                               cwd=script.parent, env=env, stdout=subprocess.DEVNULL) for n in names]
     assert [p.wait(timeout=60) for p in procs] == [0] * len(names)
     assert sorted(json.loads((gl_home / "automations.json").read_text())) == names
+
+
+def test_automation_falls_back_when_claude_never_ran(signed_in_agents, gl_home, tmp_path, monkeypatch):
+    import io
+
+    claude = tmp_path / "claude"
+    codex = tmp_path / "codex"
+    codex.write_text("#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+                     "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'auto codex ok'}}))\n"
+                     "print(json.dumps({'type': 'turn.completed'}))\n")
+    codex.chmod(0o755)
+    monkeypatch.setitem(auto.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setitem(auto.CONFIG, "harnesses", {
+        "claude": {"bin": str(claude), "bypass": True},
+        "codex": {"bin": str(codex), "bypass": True},
+    })
+
+    def run_case(body):
+        claude.write_text("#!/bin/sh\n" + body + "\n")
+        claude.chmod(0o755)
+        return auto._run_candidates({"prompt": "check", "provider": "claude", "cwd": str(tmp_path)}, io.StringIO())
+
+    for body in (
+        'echo "error: unknown option \'--include-partial-messages\'" >&2; exit 1',
+        "echo 'TypeError: undefined is not a function' >&2; exit 1",
+        "echo 'env: node: No such file or directory' >&2; exit 127",
+    ):
+        rec = run_case(body)
+        assert rec["status"] == "ok" and rec["engine"] == "codex", (body, rec)
+
+    for body in ("echo 'API Error: 500'; exit 1", "echo 'partial work'; exit 127", "kill -TERM $$"):
+        rec = run_case(body)
+        assert rec["status"] == "failed" and rec["engine"] == "claude", (body, rec)
+
+    # A run that did some work and then failed keeps its error in the summary, which is only the end of the output
+    step = json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "true", "description": "Check another repository for changes"}}]}})
+    rec = run_case(f"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo '{step}'; done; echo 'Error: connection timed out' >&2; exit 1")
+    assert rec["status"] == "failed" and rec["summary"].endswith("Error: connection timed out"), rec
+    # a JSON log line on stderr is no rate limit: the run had started, so nothing else may repeat it
+    rec = run_case(f"echo '{step}'; echo '{{\"level\": \"debug\", \"message\": \"retry succeeded after HTTP 429\"}}' >&2; exit 1")
+    assert rec["status"] == "failed" and rec["engine"] == "claude", rec
+    # a run that worked keeps its reply there, whatever it warned about on stderr
+    done = json.dumps({"type": "result", "is_error": False, "result": "all clear"})
+    rec = run_case(f"echo '{done}'; echo 'npm warn deprecated' >&2")
+    assert rec["status"] == "ok" and rec["engine"] == "claude" and rec["summary"].endswith("all clear"), rec
+
+    # A timeout keeps both streams, and a final JSON line without a trailing newline stays parseable
+    partial_json = json.dumps({"type": "result", "is_error": False, "result": "partial reply", "usage": {"input_tokens": 7, "output_tokens": 3}})
+    monkeypatch.setattr(auto.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(
+        subprocess.TimeoutExpired(a[0], 1, output=partial_json.encode(), stderr=b"stderr warning")))
+    out, code, toks = auto.agent({"prompt": "check", "provider": "claude", "cwd": str(tmp_path)}, "claude", io.StringIO())
+    assert code == 124 and "partial reply" in out and "stderr warning" in out and toks.get("in_tokens") == 7, (out, code, toks)

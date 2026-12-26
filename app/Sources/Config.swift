@@ -255,7 +255,7 @@ extension WKWebView {
 /// The process that runs a command where greenlight lives: a login shell here (so PATH and the user's exported tokens reach
 /// glab/gh/orca and the agents), or ssh (via ControlMaster when `muxSocket` is ready).
 /// Under --uitest/--selftest/--attachtest on local host, use plain `/bin/sh -c` so profile path_helper cannot reorder stub or Homebrew binaries on PATH.
-private let nonPosixShells: Set<String> = ["fish", "csh", "tcsh", "nu", "xonsh"]
+let nonPosixShells: [String] = ["fish", "csh", "tcsh", "nu", "xonsh"]
 
 func posixLoginShell() -> String {
     let sh = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
@@ -288,6 +288,24 @@ func findPython(_ remote: String, dirs: [String] = SetupFacts.dirs, apple: Strin
         + "if [ -x \"$gl_p/python3\" ]; then PATH=\"$gl_p:$PATH\"; export PATH; break; fi; done;; esac; "
 }
 
+private let remoteShBootstrap = #"exec /bin/sh -c '_gl=$(printf %s "$1" | base64 -d 2>/dev/null || printf %s "$1" | base64 -D) && { shift; eval "$_gl"; }' gl '"#
+
+/// Wraps a POSIX sh command for `ssh` so any remote login shell (sh, bash, zsh, fish, csh, tcsh, nu, xonsh) runs it intact:
+/// only single-quoted ASCII with no `'`, `\`, `!`, or newlines reaches the login shell, and stdin stays untouched.
+func remoteShWrap(_ cmd: String) -> String {
+    remoteShBootstrap + Data(cmd.utf8).base64EncodedString() + "'"
+}
+
+#if GREENLIGHT_TESTS
+/// Decodes a `remoteShWrap` command back to its original POSIX sh text (used by tests).
+func remoteShUnwrap(_ wrapped: String) -> String? {
+    guard wrapped.hasPrefix(remoteShBootstrap), wrapped.hasSuffix("'") else { return nil }
+    let b64 = String(wrapped.dropFirst(remoteShBootstrap.count).dropLast())
+    guard let data = Data(base64Encoded: b64) else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+#endif
+
 /// Printed right before a command's own output: whatever a login profile or a host's .bashrc printed comes before it ("Agent pid 123",
 /// a welcome), and is no part of the answer.
 let replyMark = "greenlight-reply-starts"
@@ -299,7 +317,7 @@ func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = n
         if waitsForSetup(remote) { return ("/bin/sh", ["-c", "echo \"greenlight: this Mac isn't set up yet: Help > Set Up Greenlight\" >&2; exit 1"]) }
         return (posixLoginShell(), ["-lc", localBackendPrefix() + findPython(remote) + protocolGate(remote, on: host) + marked])
     }
-    let remote = shLine(protocolGate(remote, on: host) + marked)
+    let remote = remoteShWrap(protocolGate(remote, on: host) + marked)
     if let muxSocket {
         return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
     }
@@ -309,7 +327,7 @@ func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = n
 private let sshHostsLock = NSLock()
 private struct SshHostsCache {
     var path = ""
-    var key: (ino: UInt64, mtimeSec: Int, mtimeNsec: Int, size: Int64)?
+    var keys: [String: String] = [:]  // the config, what it includes and those files' folders: each one's stat
     var hosts: [String] = []
     var loaded = false
 }
@@ -325,27 +343,109 @@ func invalidateSshHostsCache() {
     sshHostsLock.lock(); sshHostsCache = SshHostsCache(); sshHostsLock.unlock()
 }
 
+private func readRegularFile(_ path: String) -> String? {
+    let fd = open(path, O_RDONLY | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n > 0 { data.append(buf, count: n) } else if n == 0 { break } else if errno != EINTR { return nil }
+    }
+    return String(data: data, encoding: .utf8)
+}
+
+private func isDirectory(_ path: String) -> Bool {
+    var st = stat()
+    return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+}
+
+private func sshConfigTokens(_ line: Substring) -> [String] {
+    var out = [String](), cur = "", inToken = false, quote: Character? = nil, escaped = false, sawEq = false
+    for ch in line {
+        if escaped {
+            if !(ch == "'" || ch == "\"" || ch == "\\" || (quote == nil && (ch == " " || ch == "\t"))) { cur.append("\\") }
+            cur.append(ch); inToken = true; escaped = false; continue
+        }
+        if let q = quote {
+            if ch == q { quote = nil } else if ch == "\\" { escaped = true } else { cur.append(ch) }
+            continue
+        }
+        if ch == "#" && !inToken { break }
+        if ch == "\"" || ch == "'" { quote = ch; inToken = true; continue }
+        if ch == "\\" { escaped = true; continue }
+        if ch == " " || ch == "\t" {
+            if inToken { out.append(cur); cur = ""; inToken = false }
+        } else if ch == "=" && !sawEq && (out.isEmpty || (out.count == 1 && !inToken)) {
+            if inToken { out.append(cur); cur = ""; inToken = false }
+            sawEq = true
+        } else {
+            cur.append(ch); inToken = true
+        }
+    }
+    if escaped { cur.append("\\"); inToken = true }
+    if inToken { out.append(cur) }
+    return out
+}
+
 /// The terminal sidebar's Hosts: ~/.ssh/config's Host names, minus wildcards, git hosts and the -ts (Tailscale) twin of a listed host.
-/// Cached in memory keyed on `(path, ino, mtime_ns, size)` to avoid repeated synchronous disk reads on MainActor.
+/// Follows `Include`. Cached in memory keyed on each file's `(ino, mtime_ns, size)` to avoid repeated synchronous disk reads on MainActor.
 func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [String] {
-    let curKey = fileStatKey(configPath)
+    func stamp(_ p: String) -> String { fileStatKey(p).map { "\($0)" } ?? "" }
+    func globMatches(_ pattern: String) -> [String] {
+        var g = glob_t()
+        defer { globfree(&g) }
+        guard glob(pattern, 0, nil, &g) == 0, let paths = g.gl_pathv else { return [] }
+        return (0..<Int(g.gl_pathc)).compactMap { paths[$0].map { String(cString: $0) } }
+    }
     sshHostsLock.lock()
-    if sshHostsCache.loaded && sshHostsCache.path == configPath && sshHostsCache.key.map({ k in curKey.map { $0 == k } ?? false }) ?? (curKey == nil) {
-        let hit = sshHostsCache.hosts
-        sshHostsLock.unlock()
-        return hit
-    }
+    let cached = (sshHostsCache.loaded && sshHostsCache.path == configPath)
+        ? (keys: sshHostsCache.keys, hosts: sshHostsCache.hosts) : nil
     sshHostsLock.unlock()
-    let cfg = (try? String(contentsOfFile: configPath, encoding: .utf8)) ?? ""  // ponytail: Include files aren't followed
-    var names = [String]()
-    for l in cfg.split(separator: "\n") {
-        let w = l.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        guard w.first?.lowercased() == "host" else { continue }
-        for n in w.dropFirst() where !names.contains(n) && !n.hasPrefix("git") && n.range(of: #"^\w[\w.-]{0,63}$"#, options: .regularExpression) != nil { names.append(n) }
+    if let cached, cached.keys.allSatisfy({ stamp($0.key) == $0.value }) {
+        return cached.hosts
     }
+    var names = [String](), keys = [String: String]()
+    let baseDir = (configPath as NSString).deletingLastPathComponent
+    func trackGlobDirs(_ pattern: String) {
+        var dir = (pattern as NSString).deletingLastPathComponent, chain = [String]()
+        while dir.contains("*") || dir.contains("?") || dir.contains("[") {
+            chain.append(dir)
+            let up = (dir as NSString).deletingLastPathComponent
+            if up == dir { break }
+            dir = up
+        }
+        if keys[dir] == nil { keys[dir] = stamp(dir) }  // stamp ancestor before enumerating children, keeping earliest stamp
+        for pat in chain.reversed() {
+            for m in globMatches(pat) where keys[m] == nil && isDirectory(m) { keys[m] = stamp(m) }
+        }
+    }
+    func read(_ path: String, depth: Int) {
+        keys[path] = stamp(path)
+        guard let text = readRegularFile(path) else { return }
+        for l in text.split(whereSeparator: \.isNewline) {
+            let w = sshConfigTokens(l)
+            guard let kw = w.first?.lowercased() else { continue }
+            if kw == "include", depth < 16 {  // ssh's own limit; a relative path is from ~/.ssh
+                for raw in w.dropFirst() where !raw.isEmpty {
+                    let q = (raw as NSString).expandingTildeInPath
+                    let p = q.hasPrefix("/") ? q : baseDir + "/" + q
+                    trackGlobDirs(p)
+                    for f in globMatches(p) where keys[f] == nil { read(f, depth: depth + 1) }
+                }
+                continue
+            }
+            guard kw == "host" else { continue }
+            for n in w.dropFirst() where !names.contains(n) && !n.hasPrefix("git") && n.range(of: #"^\w[\w.-]{0,63}$"#, options: .regularExpression) != nil { names.append(n) }
+        }
+    }
+    read(configPath, depth: 0)
     let result = names.filter { !($0.hasSuffix("-ts") && names.contains(String($0.dropLast(3)))) }
     sshHostsLock.lock()
-    sshHostsCache = SshHostsCache(path: configPath, key: curKey, hosts: result, loaded: true)
+    sshHostsCache = SshHostsCache(path: configPath, keys: keys, hosts: result, loaded: true)
     sshHostsLock.unlock()
     return result
 }

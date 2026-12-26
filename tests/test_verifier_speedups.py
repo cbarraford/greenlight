@@ -178,12 +178,12 @@ def test_tryout_ci_reuse_clean_only_and_custom_map(isolated, tmp_path):
 def test_reuse_of_split_mac_checks_follows_the_suite(isolated):
     _, tryout, *_ = isolated
     native_ui, swift = "macos-swift (native-ui)", "macos-swift (swift)"
-    core, multi = "macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"
+    shards = [f"macos-swift (native-ui-{name})" for name in ("floors", "settings", "multi")]
 
     assert tryout.ci_reusable_gates({native_ui}) == {"test-ui": native_ui}
-    assert tryout.ci_reusable_gates({core, multi}) == {"test-ui": f"{core} + {multi}"}
-    assert "test-ui" not in tryout.ci_reusable_gates({core})
-    assert "test-ui" not in tryout.ci_reusable_gates({multi})
+    assert tryout.ci_reusable_gates(set(shards)) == {"test-ui": " + ".join(shards)}
+    for missing in shards:
+        assert "test-ui" not in tryout.ci_reusable_gates(set(shards) - {missing})
     assert tryout.ci_reusable_gates({swift}) == {"typecheck": swift, "test-swift": swift}
     assert tryout.ci_reusable_gates({"macos-swift"})["test-ui"] == "macos-swift"
 
@@ -213,7 +213,7 @@ def test_split_suites_collect_every_case_exactly_once(name):
     serial = rpt._suite_commands([], [suite], 1, False)
     parallel = rpt._suite_commands([], [suite], 2, False)
     assert len(serial) == 1 and "-k" not in serial[0][1]
-    assert len(parallel) == 2
+    assert len(parallel) == len(rpt.OWN_JOBS[name]) > 1
     expected = collected(serial)
     if name == "test_tmux_scroll.py":
         assert any("[vim]" in case for case in expected) and any("[nano]" in case for case in expected)
@@ -229,9 +229,9 @@ def test_a_slow_suite_never_shares_a_batch():
     import run_py_tests as rpt
 
     suites = [p for p in sorted((ROOT / "tests").glob("test_*.py")) if not rpt.is_ui_suite(p.name)]
-    split = {"test_home_migration.py": ["damaged", "not damaged"], "test_tmux_scroll.py": ["vim", "not vim"],
-             "test_repo_config.py": ["port", "not port"]}
-    for workers in (1, 4):
+    split = {name: list(rpt.OWN_JOBS[name])
+             for name in ("test_home_migration.py", "test_tmux_scroll.py", "test_repo_config.py")}
+    for workers in (1, 2, 4):
         jobs = [cmd for _, cmd in rpt._suite_commands([], suites, workers, True)]
         own = {name: exprs if workers > 1 else [None] for name, exprs in split.items()}
         for name, exprs in own.items():
@@ -241,6 +241,8 @@ def test_a_slow_suite_never_shares_a_batch():
             assert max(mine) < sum(map(len, own.values())), "it starts first"
             assert not any(str(other) in jobs[i] for i in mine for other in suites if other != path)
         assert all(sum(str(p) in cmd for cmd in jobs) == 1 for p in suites if p.name not in own), "the rest run once"
+        size = [sum(p.stat().st_size for p in suites if str(p) in cmd) for cmd in jobs]
+        assert max(size) < sum(size) / workers / 2, "a batch as big as a worker's whole share runs past JOB_TIMEOUT on two workers"
 
 
 def test_local_slots_default_jobs_batching_and_multislot_lock(isolated, tmp_path, monkeypatch):
@@ -558,6 +560,33 @@ def test_docs_fasttrack_and_prebake_orchestration(signed_in_agents, isolated, tm
         out = orch.act_one(r_docs, "wt-docs", {"do": "dispatch", "sig": orch.sig(r_docs)}, {})
     assert out == ["auto-verified wt-docs (docs fast-track): pass"] and launched == []
     assert gl.verify_status("acme/repo", 7, docs_sha)["verdict"] == "pass"
+
+    # A tests-only diff does too, on its own tier's gates; without one of them, or beside code, a verifier still runs.
+    py_gates = [{"name": g, "ok": True, "secs": 0.1} for g in ("lint", "test-py")]
+    # The run's own `tests_only` decides (20): it's False when the repo has no target for a gate these tests need.
+    for iid, files, gates, only, fast in ((17, ["tests/test_x.py"], py_gates, True, True), (18, ["tests/test_x.py"], py_gates[:1], True, False),
+                                          (19, ["tests/test_x.py", "scripts/x.py"], py_gates, False, False),
+                                          (20, ["tests/test_x.py"], py_gates, False, False)):
+        ws = f"wt-tests-{iid}"
+        t_repo, t_sha = _init_git_repo(tmp_path / ws, {"Makefile": "lint:\n\t@true\ntest-py:\n\t@true\n", "README.md": "v1\n"},
+                                       {f: "a = 1\n" for f in files})
+        r_t = {**r_docs, "id": ws, "name": ws, "card": ws, "path": str(t_repo), "linked_mr": iid,
+               "mr": {**r_docs["mr"], "iid": iid, "sha": t_sha}}
+        ws_state.observe(r_t)
+        bundle = {**fake_docs_bundle, "tier": "python", "sha": t_sha, "gates": gates, "required_gates": ["lint", "test-py"],
+                  "tests_only": only}
+        launched.clear()
+        with mock.patch.object(orch, "live_worktree", return_value={**live, "worktreeId": ws, "linkedPR": iid}), \
+             mock.patch.object(orch, "current_mr_state", side_effect=orch.scanned_mr_state), \
+             mock.patch.object(gl, "orca", return_value={"worktrees": []}), \
+             mock.patch.object(gl, "note"), \
+             mock.patch.object(orch, "local_gate_failure", return_value=None), \
+             mock.patch.object(tryout, "run_tryout", return_value=bundle), \
+             mock.patch.object(orch, "launch", side_effect=lambda a, w, p, **kw: launched.append((a, p))):
+            out = orch.act_one(r_t, ws, {"do": "dispatch", "sig": orch.sig(r_t)}, {})
+        assert (out == [f"auto-verified {ws} (tests fast-track): pass"]) is fast and bool(launched) is not fast, (iid, out)
+        assert (gl.verify_status("acme/repo", iid, t_sha) or {}).get("verdict") == ("pass" if fast else None)
+    launched.clear()
 
     # Code diff where pre-bake hard gate fails -> routes to builder at zero verifier cost.
     code_repo, code_sha = _init_git_repo(

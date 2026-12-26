@@ -214,6 +214,9 @@ def _dispatch_diag(entry, row):
 
 
 def log(entry, row=None):
+    """One log.jsonl line. With its scan row it names the repo too: two repos can each have a workspace of one name."""
+    if row and row.get("project"):
+        entry = {"repo": row["project"]} | entry
     _orch_ctx.append_log_jsonl(_log_file(), entry)
     raw_step = entry.get("step")
     if raw_step is None or raw_step in KNOWN_STEPS:
@@ -709,13 +712,13 @@ def prebake_tryout(r):
             cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
             fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
         )
-        return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs}
+        return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs, "tests_only": bundle.get("tests_only") is True and not plan.get("scenarios")}
     except Exception:  # noqa: BLE001 - pre-bake is best-effort; verifier still runs if it errors
         return None
 
 
-def _try_docs_fasttrack(r, name, key, ref, bundle):
-    """Auto-verify a pure docs-tier diff when hard gates are green, skipping a full LLM verifier session."""
+def _try_docs_fasttrack(r, name, key, ref, bundle, kind="docs"):
+    """Auto-verify a pure docs or tests-only diff (`kind`) when hard gates are green, skipping a full LLM verifier session."""
     mr = r.get("mr") or {}
     sha, iid, proj = mr.get("sha") or "", mr.get("iid"), r.get("project")
     gates = [g for g in (bundle.get("gates") or ()) if isinstance(g, dict)]
@@ -724,24 +727,25 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
             and not (bundle.get("required_scenarios") or bundle.get("scenarios"))
             and bundle.get("revision_verified", True) is True):
         return None
+    tier, fast = ("docs", True) if kind == "docs" else (bundle.get("tier") or "", "tests")
     import verify_grade  # noqa: PLC0415 - a gate it needed that didn't run: a fresh verifier's, never an uncertain receipt
-    if verify_grade.evaluate_grade(gates=gates, tier="docs", required_gates=bundle.get("required_gates"),
-                                   docs_fasttrack=True)["verdict"] != "pass":
+    if verify_grade.evaluate_grade(gates=gates, tier=tier, required_gates=bundle.get("required_gates"),
+                                   docs_fasttrack=fast)["verdict"] != "pass":
         return None
     rec = greenlight.verify_record(
         proj, iid, "auto", sha=sha,
-        summary="docs-only fast-track: all hard gates green",
-        gates=bundle.get("gates"), tier="docs", runner=bundle.get("runner") or "local",
-        telemetry=bundle.get("telemetry"), provider="docs-fasttrack",
-        workspace=r.get("path") or "", required_gates=bundle.get("required_gates"), docs_fasttrack=True,
+        summary=f"{kind}-only fast-track: all hard gates green",
+        gates=bundle.get("gates"), tier=tier, runner=bundle.get("runner") or "local",
+        telemetry=bundle.get("telemetry"), provider=f"{kind}-fasttrack",
+        workspace=r.get("path") or "", required_gates=bundle.get("required_gates"), docs_fasttrack=fast,
     )
     if not rec or rec.get("verdict") != "pass":
         return None
-    log({"ws": name, "mr": ref, "did": "auto-verified (docs fast-track)", "ok": True, "step": "verified"}, row=r)
-    ws_state.record_activity(key, "Auto-verified pure docs diff via tryout fast-track", kind="verify",
+    log({"ws": name, "mr": ref, "did": f"auto-verified ({kind} fast-track)", "ok": True, "step": "verified"}, row=r)
+    ws_state.record_activity(key, f"Auto-verified {kind}-only diff via tryout fast-track", kind="verify",
                              step="verified", sha=sha, target=mr.get("target_branch") or "", ok=True, verdict="pass")
-    greenlight.note(name, f"{ref} verified: docs-only fast-track pass (orchestrator)")
-    return [f"auto-verified {name} (docs fast-track): pass"]
+    greenlight.note(name, f"{ref} verified: {kind}-only fast-track pass (orchestrator)")
+    return [f"auto-verified {name} ({kind} fast-track): pass"]
 
 
 def launch(agent, wid, prompt, model=None, effort=None, subscription=None):
@@ -1622,7 +1626,7 @@ def _act_rereview(r, name, a, peers=()):
                                      step=r["next"].get("step", ""), sha=sha, target=target, detail=detail, ok=True)
             ws_state.save(c)
         _resolve_rereview_ping(key, f"re-review passed at {sha[:8]}")
-        log({"ws": name, "mr": ref, "did": "re-reviewed diff", "ok": True})
+        log({"ws": name, "mr": ref, "did": "re-reviewed diff", "ok": True}, row=r)
         return [f"re-reviewed {name} at {sha[:8]}: ok"]
     summary = audit.summary(verdict) if not verdict.get("unverified") else "audit unverified (local fallback)"
     if verdict.get("inconclusive"):
@@ -1942,7 +1946,7 @@ def _before_nonagent(r, card, nxt, records):
     if records is None:
         records = ws_state.decision_records()
     if _agent_waits(r) or parked(r, {r["card"]: card}, records) or open_question(r):
-        return waiting_publish(r, card, parked_row=True) or {"do": "skip", "why": "Waiting for your answer", "state": "human"}, records
+        return waiting_publish(r, card, parked_row=True) or {"do": "skip", "why": "Waiting for your answer", "state": "human", "unasked": True}, records
     recovery = _recover_local(r, card)
     if recovery and working:
         return {"do": "skip", "why": "Agent is still working"}, records
@@ -2151,7 +2155,7 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
         return recovery, recovery["do"] == "dispatch", records
     if generation and _conflict_turn(r):
         if r.get("_unpublished") or open_question(r):
-            return {"do": "skip", "state": "human", "why": "Waiting for your answer before touching local work"}, False, records
+            return {"do": "skip", "state": "human", "why": "Waiting for your answer before touching local work", "unasked": True}, False, records
         if _same_conflict(r, card):
             return _plan_agent_fork(r, card, nxt, s, why, judge, records, max(attempts, 1), generation)
         if not card["forks"].get(s) and fullsend.conflict_history(r, card)["attempts"] and attempts < MAX_AUTO_ATTEMPTS:
@@ -2181,7 +2185,7 @@ def plan(rows, cards, judge=True):
         generation = fullsend.generation(r, snapshot=members)
         act = lambda r=r, gen=generation, **a: acts.append({"ws": r["name"], "id": r["id"]} | ({"generation": gen} if gen else {}) | a)
         if r.get("rebase"):
-            act(do="skip", why="Rebase in progress")
+            act(do="skip", why="Rebase in progress", **({"unasked": True} if generation else {}))
             continue
         if r.get("_fs_generation") and generation != r["_fs_generation"]:
             act(do="skip", why="Full send handoff changed while scanning")
@@ -3223,7 +3227,7 @@ def _act_goal(r, name, a, ref, snapshot):
             ws_state.observe(r, contract(r))  # its first dispatch gets the generated goal without erasing a verdict
         finally:
             r.pop("_goal_backfill", None)
-        log({"ws": name, "mr": ref, "did": "backfilled goal", "old_comment": old_comment})
+        log({"ws": name, "mr": ref, "did": "backfilled goal", "old_comment": old_comment}, row=r)
         greenlight.note(name, f"{ref} goal backfilled in Greenlight → {a['goal']} (orchestrator)")
         return [f"backfilled {name}: {a['goal'][:80]}"]
     except Exception as e:  # noqa: BLE001
@@ -3631,6 +3635,31 @@ def _ask_local_hold(r, a):
     diag.event("guard", guard="recovery", did="ask")
 
 
+def _ask_unasked(r):
+    """A skip that waits on your answer needs an open question to wait on: a rebase left halfway, or the question an agent
+    asked before its session ended. Asked once; again only when an agent sent since your answer left it as it was."""
+    stuck, rebase, q = f"@stuck:{r['card']}:", r.get("rebase"), open_question(r)
+    if (r.get("agent") or {}).get("state") == "working" or not (rebase or q and not _agent_waits(r)):
+        return  # at work, or at its own prompt: phase_me asks that one
+    if rebase:
+        import local_gates  # noqa: PLC0415
+        tip = (local_gates._git(r["path"], "rev-parse", f"refs/heads/{rebase['branch']}") or "").strip()  # stays put until the rebase ends
+        key, text = f"{stuck}rebase@{tip}", fullsend.hold_question(r, "rebase", tip)
+    else:
+        key = f"{stuck}asked@{greenlight.asked()[r['id']]['ts']}"
+        text = f"{r['name']}: an agent here asked you this, and its session ended before you answered:\n\n{q}"
+    recs = greenlight.decisions.load()
+    if any(greenlight.decisions.is_open(d) and (d.get("key") == r["id"] or str(d.get("key")).startswith(stuck)) for d in recs):
+        return
+    rec = next((d for d in reversed(recs) if d.get("key") == key), None)
+    sent = max((d.get("ts", 0) for d in ws_state.load(r["card"])["dispatches"]), default=0)
+    if rec and not str(rec.get("closed") or "").startswith(("resolved:", "superseded")) and (
+            sent <= (rec.get("answered") or rec["ts"]) or time.time() - sent < 120):
+        return  # you answered or dismissed it, or the agent sent for your answer is only starting
+    greenlight.ping(text, key=key, ws=[r["id"]], kind="agent-stuck" if rebase else "agent-waiting", ask=True, verbatim=bool(rebase))
+    diag.event("guard", guard="recovery", did="ask")
+
+
 def _prepare_verified_turn(r, name, key, ref, v):
     if r["next"].get("step") != "verified" or ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
         return r, None, [], None
@@ -3665,7 +3694,8 @@ def _prepare_verified_turn(r, name, key, ref, v):
                 return r, None, [], [f"left {name}: waiting for test Mac"]
         if not (not pb.get("ok") or pb.get("error") or pb_tel.get("budget_exceeded")
                 or any(isinstance(g, dict) and not g.get("ok") for g in pb_gates)):
-            if prebake.get("pure_docs") and not left_it(v) and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
+            kind = "docs" if prebake.get("pure_docs") else "tests" if prebake.get("tests_only") else ""
+            if kind and not left_it(v) and (fast := _try_docs_fasttrack(r, name, key, ref, pb, kind)):
                 return r, None, [], fast
             return {**r, "_tryout_prebake": pb}, None, [], None
     return r, None, [], None
@@ -4011,6 +4041,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 return [f"asked {name}: retry the blocked diff re-review"]
         if a.get("local_hold"):
             _ask_local_hold(r, a)
+        if a.get("unasked"):
+            _ask_unasked(r)
         if a.get("recheck_at"):
             fullsend.wake(r, a["recheck_at"])
         return [f"left {name}: {a.get('why')}"]
@@ -4108,7 +4140,7 @@ def _act_ci_retry(r, name, a):
         fullsend.wake(r, time.time() + 60)
     ok = all(s == "accepted" for s in outcomes.values())
     log({"ws": name, "mr": ref_of(r), "did": "ci-retry", "step": "ci_green", "jobs": [jobs[jid]["name"] for jid in outcomes],
-         "sigs": [jobs[jid].get("sig") for jid in outcomes], "why": a["why"], "sha": a["sha"], "ok": ok})
+         "sigs": [jobs[jid].get("sig") for jid in outcomes], "why": a["why"], "sha": a["sha"], "ok": ok}, row=r)
     with contextlib.suppress(Exception):
         summary = (f"auto-retried {', '.join(jobs[jid]['name'] for jid in outcomes)} ({a['why']})" if ok else
                    "CI retry " + ", ".join(f"{jobs[jid]['name']} {status}" for jid, status in outcomes.items()))

@@ -17,7 +17,7 @@ from chat import Norm
 @pytest.fixture()
 def harness_env(gl_home, monkeypatch):
     monkeypatch.setattr(harness, "binary", lambda n: n)
-    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag: True)  # the installed CLI's --help: see test_claude_snapshot_probe
+    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag, sub="": not sub)  # the installed CLI's --help: see test_claude_snapshot_probe
     monkeypatch.setattr(harness.diag, "version", lambda: "deadbeef")
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))  # no models cache: an effort passes as asked
     return harness.CONFIG.setdefault("harnesses", {})
@@ -1296,7 +1296,9 @@ else:
     for directory in (answer, result):
         assert not Path(directory.strip()).exists()
     (gl_home / "claude").write_text("#!/bin/sh\necho 'unknown option --safe-mode' >&2\nexit 1\n")
-    assert harness.ask(prompt, "claude", fallbacks=["agy"]) == ""
+    assert harness.ask(prompt, "claude", fallbacks=[]) == ""
+    assert harness.ask(prompt, "claude", fallbacks=["gemini"]) == ""  # a fallback without tool-free controls: still nothing
+    assert Path(harness.ask(prompt, "claude", fallbacks=["agy"]).strip()).name.startswith("greenlight-llm-")  # moves on to tool-free agy
     assert review(["claude", "codex"])[1:] == (1, "claude")
     harness.record_limit("claude", "You've hit your weekly usage limit")
     assert harness.ask(prompt, "claude", fallbacks=["gemini"]) == ""  # a fallback without tool-free controls: still nothing
@@ -1588,3 +1590,87 @@ def test_default_agy_model_and_bughunt_slot(harness_env, gl_home, monkeypatch):
     harness_env["agy"] = {"bypass": True, "model": "gemini-4-neon-high", "effort": "high"}
     assert harness.default_agy_model() == "gemini-4-neon-high"
     assert harness.default_model_for("agy", "bughunt") == ("gemini-4-neon-high", "high")
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_codex_effort_uses_the_flag_its_cli_has(gl_home, monkeypatch, supported):
+    # Real _takes_flag subcommand probe + cli-caps.json cache: top-level `codex --help` has no --effort; `exec --help` may.
+    harness._takes_flag.cache_clear()
+    fake = gl_home / ("codex-new" if supported else "codex-old")
+    exec_help = "  --effort <EFFORT>  Reasoning effort" if supported else "  -c <key=value>"
+    fake.write_text(f"#!/bin/sh\nif [ \"$1\" = \"exec\" ]; then\n  printf '%s\\n' '{exec_help}'\nelse\n  printf '%s\\n' '  -c <key=value>'\nfi\n")
+    fake.chmod(0o700)
+    monkeypatch.setattr(harness, "binary", lambda n: str(fake))
+    monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))
+    cmd = harness.argv("codex", "x", model="m", effort="low", sid="t1")[0]
+    if supported:
+        assert cmd[cmd.index("--effort") + 1] == "low" and not any("model_reasoning_effort" in a for a in cmd)
+    else:
+        assert "--effort" not in cmd and "model_reasoning_effort=low" in cmd
+    assert "-c" in harness.model_args("codex", "m", "low")  # the interactive CLI has no --effort
+    assert harness._takes_flag(str(fake), "--effort <") is False
+    assert harness._takes_flag(str(fake), "--effort <", "exec") is supported
+    # Subcommand and top-level capabilities cache under distinct keys in cli-caps.json
+    caps = json.loads((gl_home / "cli-caps.json").read_text())
+    assert any(k.endswith(":exec --effort <") and v is supported for k, v in caps.items())
+    assert any(k.endswith(":--effort <") and v is False for k, v in caps.items())
+    harness._takes_flag.cache_clear()
+    monkeypatch.setattr(harness.subprocess, "run", lambda *a, **kw: pytest.fail("should not spawn"))
+    assert harness._takes_flag(str(fake), "--effort <", "exec") is supported
+    assert harness._takes_flag(str(gl_home / "missing-codex"), "--effort <", "exec") is False
+
+
+def test_ask_falls_back_when_older_claude_fails_before_model(gl_home, tmp_path, monkeypatch):
+    """A Claude binary in ~/.claude/local that fails without stdout moves on to Codex."""
+    assert harness.cli_never_ran(1, "") is True
+    assert harness.cli_never_ran(127, "  \n") is True
+    assert harness.cli_never_ran(0, "") is False
+    assert harness.cli_never_ran(128, "") is False
+    assert harness.cli_never_ran(-15, "") is False
+    assert harness.cli_never_ran(True, "") is False
+    assert harness.cli_never_ran(1, None) is False
+    assert harness.cli_never_ran(1, "API Error: 500\n") is False
+
+    home = tmp_path / "home"
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    claude = home / ".claude" / "local" / "claude"
+    codex = home / ".local" / "bin" / "codex"
+    claude.parent.mkdir(parents=True)
+    codex.parent.mkdir(parents=True)
+    claude.write_text("#!/bin/sh\nexit 1\n")
+    claude.chmod(0o755)
+    codex.write_text(f"#!{sys.executable}\nimport json, sys\nsys.stdin.read()\n"
+                     "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'from codex'}}))\n"
+                     "print(json.dumps({'type': 'turn.completed'}))\n")
+    codex.chmod(0o755)
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.setattr(harness.bins, "DIRS", tuple(d for d in harness.bins.DIRS if d.startswith("~")))
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {})
+    reasons = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a: reasons.append(a[-1]))
+
+    def run_case(body):
+        claude.write_text("#!/bin/sh\n" + body + "\n")
+        claude.chmod(0o755)
+        reasons.clear()
+        harness.clear_limit("claude")
+        return harness.ask("hi", model="claude-haiku-5-5")
+
+    assert harness.binary("claude") == str(claude)
+    assert harness.binary("codex") == str(codex)
+    assert run_case('echo "error: unknown option \'--safe-mode\'" >&2; exit 1') == "from codex"
+    assert reasons == ["unavailable"] and harness.is_capped("claude") is None
+    assert run_case("echo 'TypeError: undefined is not a function' >&2; exit 1") == "from codex"
+    assert reasons == ["unavailable"] and harness.is_capped("claude") is None
+    assert run_case("echo 'env: node: No such file or directory' >&2; exit 127") == "from codex"
+    assert reasons == ["missing"] and harness.is_capped("claude") is None
+    assert run_case("echo \"You've hit your 5-hour limit.\" >&2; exit 1") == "from codex"
+    assert reasons == ["rate_limit"] and harness.is_capped("claude") == "cooldown"
+
+    assert run_case("echo 'API Error: 500'; exit 1") == "" and reasons == []
+    assert run_case("kill -TERM $$") == "" and reasons == []
+    assert run_case("exit 0") == "" and reasons == []

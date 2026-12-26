@@ -26,22 +26,54 @@ def test_parse_remote_url_handles_ssh443_userinfo_ports_and_self_hosted():
 
 def test_a_remote_through_an_ssh_config_alias_is_its_real_forge(monkeypatch):
     """Two GitHub accounts usually means `github-work` in ~/.ssh/config: its repos looked local, so their PRs never showed."""
+    from types import SimpleNamespace
+
     import ade_common
 
     at, asked = "@", []
-    config = {"github-work": "github.com", "gl443": "altssh.gitlab.com", "Corp-Git": "git.corp.example", "buildbox": "10.0.0.7"}
-    monkeypatch.setattr(ade_common.ssh_util, "ssh_hostname", lambda a: asked.append(a) or config.get(a, a))
+    # OpenSSH Host patterns are case-sensitive: only exact-case matches resolve
+    config = {
+        "github-work": "ssh.github.com",
+        "GitHub-Work": "github.com",
+        "gl443": "altssh.gitlab.com",
+        "github+work": "github.com",
+        "Corp-Git": "git.corp.example",
+        "buildbox": "10.0.0.7",
+    }
+
+    def fake_ssh(cmd, **_kw):
+        alias = cmd[-1]
+        asked.append(alias)
+        if alias == "broken-alias":
+            return SimpleNamespace(returncode=255, stdout="hostname github.com\n")
+        return SimpleNamespace(returncode=0, stdout=f"user git\nhostname {config.get(alias, alias)}\nport 22\n")
+
+    monkeypatch.setattr(ade_common.ssh_util.subprocess, "run", fake_ssh)
     monkeypatch.setattr(ade_common.repo_config, "global_config", lambda: {"forges": {"git.corp.example": "gitlab"}})
-    assert ade_common.parse_remote_url(f"git{at}github-work:octo/repo.git") == ("github.com", "octo/repo")
-    assert ade_common.parse_remote_url(f"ssh://git{at}github-work/octo/repo.git") == ("github.com", "octo/repo")
-    assert ade_common.parse_remote_url("gl443:acme/widgets.git") == ("gitlab.com", "acme/widgets")
-    assert ade_common.parse_remote_url(f"git{at}Corp-Git:team/app.git") == ("git.corp.example", "team/app")
-    assert ade_common.parse_remote_url(f"git{at}buildbox:srv/app.git") == ("buildbox", "srv/app"), "no forge: as written"
-    asked.clear()  # nothing to look up: a known server, or not ssh
-    assert ade_common.parse_remote_url(f"git{at}github.com:octo/repo.git") == ("github.com", "octo/repo")
-    assert ade_common.parse_remote_url(f"git{at}git.corp.example:team/app.git") == ("git.corp.example", "team/app")
-    assert ade_common.parse_remote_url("https://github-work/octo/repo.git") == ("github-work", "octo/repo")
-    assert asked == []
+    ade_common.ssh_util.ssh_hostname.cache_clear()
+    try:
+        assert ade_common.parse_remote_url(f"git{at}github-work:octo/repo.git") == ("github.com", "octo/repo")
+        assert ade_common.parse_remote_url(f"ssh://git{at}github-work/octo/repo.git") == ("github.com", "octo/repo")
+        assert ade_common.project_id(f"ssh://git{at}github-work/octo/repo") == "git:github.com/octo/repo"
+        assert ade_common.parse_remote_url(f"git{at}GitHub-Work:octo/repo.git") == ("github.com", "octo/repo")
+        assert ade_common.parse_remote_url(f"ssh://git{at}GitHub-Work:22/octo/repo.git") == ("github.com", "octo/repo")
+        assert ade_common.parse_remote_url(f"git+ssh://git{at}Corp-Git:22/team/app.git") == ("git.corp.example", "team/app")
+        assert ade_common.parse_remote_url("gl443:acme/widgets.git") == ("gitlab.com", "acme/widgets")
+        assert ade_common.parse_remote_url(f"git{at}Corp-Git:team/app.git") == ("git.corp.example", "team/app")
+        assert ade_common.parse_remote_url(f"git{at}buildbox:srv/app.git") == ("buildbox", "srv/app"), "no forge: as written"
+        assert ade_common.parse_remote_url(f"git{at}broken-alias:octo/repo.git") == ("broken-alias", "octo/repo")
+        assert ade_common.parse_remote_url(f"git{at}github+work:octo/repo.git") == ("github.com", "octo/repo")
+        assert ade_common.parse_remote_url(f"ssh://git{at}github+work/octo/repo.git") == ("github.com", "octo/repo")
+        assert asked == ["github-work", "GitHub-Work", "Corp-Git", "gl443", "buildbox", "broken-alias", "github+work"]
+        asked.clear()  # nothing to look up: a known server, option-like host, or not ssh
+        assert ade_common.parse_remote_url(f"git{at}github.com:octo/repo.git") == ("github.com", "octo/repo")
+        assert ade_common.parse_remote_url(f"git{at}git.corp.example:team/app.git") == ("git.corp.example", "team/app")
+        assert ade_common.parse_remote_url("https://github-work/octo/repo.git") == ("github-work", "octo/repo")
+        assert ade_common.parse_remote_url(f"git{at}-oProxyCommand=x:a/b") == ("-oproxycommand=x", "a/b")
+        assert ade_common.parse_remote_url(f"ssh://git{at}[2001:db8::1]:2222/team/app.git") == ("2001:db8::1", "team/app")
+        assert asked == []
+    finally:
+        ade_common.ssh_util.ssh_hostname.cache_clear()
 
 
 def test_self_hosted_forge_map_works_across_greenlight_and_adopt(monkeypatch):

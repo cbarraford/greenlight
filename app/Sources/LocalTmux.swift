@@ -107,7 +107,7 @@ final class LocalTmux: Sendable {
             "-c", App.tmuxFormatEscape(dir),  // tmux expands it as a format: a "#(…)" in a folder's name would run
             "-e", "GREENLIGHT_SESSION=\(session)",
             "-e", "GREENLIGHT_TMUX_SOCKET=\(socket)",
-            paneShellCmd,
+            "/bin/sh", "-c", paneShellCmd,  // separate words: tmux runs a lone string through $SHELL -c, and xonsh and nu can't read it
         ]
     }
 

@@ -1153,7 +1153,7 @@ def _carried_out_at(r):
 
 def _targets(r):
     """The workspaces a decision is about, each with its names hashed once for the diag trail."""
-    keys = ("workspace", "worktree_id", "repo", "branch", "step", "mr", "role", "key", "forge", "kind")
+    keys = ("workspace", "worktree_id", "repo", "branch", "step", "mr", "role", "key", "forge", "kind", "sha")
     raw = r.get("workspaces")
     if isinstance(raw, list) and raw:
         ts = [{k: t.get(k) if t.get(k) is not None else r.get(k) for k in keys} for t in raw if isinstance(t, dict)]
@@ -1535,9 +1535,6 @@ def _classify(rec_id, t, t0, until, ev, row, rows):
     mr = _dict((row or {}).get("mr"))
     if mr.get("state") == "reverted" or any(_is_revert_entry(e) for e in logs) or any(e.get("to") == "reverted" for e in events):
         return "reverted"
-    for ots, ot, oid in asks:
-        if oid != rec_id and t0 < ots <= until and _same_target(t, ot["workspace"], ot["wid_raw"], ot["repo"], ot["mr_id"], ot["branch"], ot["forge"]):
-            return "restuck"
     # the scan credits a merge only by the forge's own time, inside the window, of an MR it names (a row's bare
     # {"state": "merged"} could be anyone's): an untimed snapshot taken later can't say the merge came in time
     merged_at = _ts_secs(mr.get("merged_at")) if mr.get("state") == "merged" else None
@@ -1548,6 +1545,10 @@ def _classify(rec_id, t, t0, until, ev, row, rows):
             timed or any(_cleanup_merged(e) and _named(t, e) and _in_window(e.get("merged_at"), t0, until) for e in logs)
             or any(_merge_log(t, e) for e in logs)):
         return "merged"
+    for ots, ot, oid in asks:  # asked over another PR head, it's about what came after this answer, not the answer
+        if oid != rec_id and t0 < ots <= until and not (t["sha"] and ot["sha"] and t["sha"] != ot["sha"]) \
+                and _same_target(t, ot["workspace"], ot["wid_raw"], ot["repo"], ot["mr_id"], ot["branch"], ot["forge"]):
+            return "restuck"
     if t["mr"] and t["step"] == "review" and not t["cleanup"] and any(e.get("removed") is True and _APPROVED_RE.search(str(e.get("reason") or ""))
                                               for e in logs):
         return "advanced"  # cleanup took a review you approved ("MR !7 approved by me")

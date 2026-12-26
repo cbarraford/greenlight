@@ -57,6 +57,8 @@ DEFAULT_MIN_FREE_GB = 5.0
 DEFAULT_GC_HOURS = 24.0
 DEFAULT_SLOT_WAIT_SECS = 600
 GUI_WAIT_SECS = 30 * 60  # The single desktop serves CI first, then local suites in arrival order.
+# Hang guards for nightly coverage UI suites (measured: core 759 s passing, >900 s / ~1080 s projected; _l1 227 s).
+CI_UI_SECS = {"": 1500, "_l1": 600, "_palette": 300, "_relaunch": 300}
 SYNC_EXCLUDES = (
     ".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage",
     "*.xcresult", ".DS_Store", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
@@ -92,7 +94,7 @@ CI_CHECK_GATE_MAP: dict[str | tuple[str, ...], tuple[str, ...]] = {
     "js-playwright (webkit)": ("test-webkit",),
     "macos-swift": ("typecheck", "test-swift", "test-ui"),
     "macos-swift (native-ui)": ("test-ui",),
-    ("macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"): ("test-ui",),
+    ("macos-swift (native-ui-floors)", "macos-swift (native-ui-settings)", "macos-swift (native-ui-multi)"): ("test-ui",),
     "macos-swift (swift)": ("typecheck", "test-swift"),
 }
 
@@ -1508,6 +1510,7 @@ def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", 
     info = verify_grade.classify_diff(files)
     if runnable and not {"swift", "macos"} & set(info["tiers"]):
         have = verify_grade.repo_make_targets(root)
+        info["tests_only"] = info["tests_only"] and have >= set(info["required_gates"])  # no fast-track past a test nothing runs
         info["required_gates"] = [g for g in info["required_gates"] if g in have]
         info["needs_mac"] = any(g in MAC_ONLY_GATES for g in info["required_gates"])
     # A configured host takes the Mac-only gates even on a Mac: agents on a laptop must not launch the app there.
@@ -1577,7 +1580,7 @@ def _record_tryout_result(record_target: str, sha: str, tier: str, chosen_host: 
         workspace=workspace, required_gates=src.get("required_gates") or bundle.get("required_gates"),
         required_scenarios=bundle.get("required_scenarios") or (),
         revision_verified=bundle.get("revision_verified", True) is True,
-        docs_fasttrack=bool(grade_rep and grade_rep.get("docs_fasttrack") is True),  # grade_bundle's own, in this process
+        docs_fasttrack=(grade_rep or {}).get("docs_fasttrack") or False,  # grade_bundle's own, in this process
     )
 
 
@@ -1829,6 +1832,8 @@ def run_tryout(
     bundle["diff_files"] = plan["files"]
     if "pure_docs" in plan:
         bundle["pure_docs"] = bool(plan["pure_docs"])
+    if "tests_only" in plan:
+        bundle["tests_only"] = bool(plan["tests_only"])
     if "file_count" in plan:
         bundle["file_count"] = int(plan["file_count"])
     if plan["scenarios"]:
@@ -2086,7 +2091,7 @@ def _ci_ui() -> int:
     folder = Path(REMOTE_GUI_DIR).expanduser()
     print("Waiting for the native test desktop")
     with acquire_slot(folder, wait_secs=GUI_WAIT_SECS, label=f"ci-{os.getpid()}", first=True):
-        for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300), ("_relaunch", 300)):
+        for suffix, timeout in CI_UI_SECS.items():
             suite = f"tests/test_uitest{suffix}.py"
             print(f"Running {suite}")
             rc, _, _, timed_out = run_in_group([sys.executable, "-u", suite], timeout=timeout, stream=True)

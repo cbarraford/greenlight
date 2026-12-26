@@ -517,6 +517,14 @@ def forge_host(project):
     return _forge.forge_host(project, gl=_SELF)
 
 
+def gitlab_host(project):
+    return _forge.gitlab_host(project, gl=_SELF)
+
+
+def set_gitlab_clones(clones):
+    _forge.GITLAB_CLONES = clones
+
+
 def forge_repo(project):
     return _forge.forge_repo(project, gl=_SELF)
 
@@ -4539,6 +4547,11 @@ def stuck_moot(key, rec, row, card):
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
         return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
+    if ":rebase@" in key:
+        return working if row.get("rebase") else "the rebase is over"
+    if ":asked@" in key:
+        saved = asked().get(row.get("id")) or {}
+        return working if key.endswith(f"@{saved.get('ts')}") else "its agent's question was answered"
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)
@@ -5213,7 +5226,24 @@ def _ade_launch_busy(cleaned):
     return ""
 
 
+def _ade_wants_help(raw_args):
+    if not raw_args or raw_args[0] == "help":
+        return True
+    args = iter(raw_args)
+    for a in args:
+        if a == "--":
+            return False
+        if a in ("--help", "-h"):
+            return True
+        if a.startswith("--") and "=" not in a and (a[2:] in ade_common.VALUE_FLAGS or a == "--change"):  # --change: stripped by without_change
+            next(args, None)
+    return False
+
+
 def _run_ade_cli(raw_args):
+    if _ade_wants_help(raw_args):
+        print(ade.HELP)
+        return
     if why := create_refused(raw_args):
         print(why, file=sys.stderr)
         sys.exit(3)

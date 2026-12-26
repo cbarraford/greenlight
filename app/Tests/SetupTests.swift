@@ -37,6 +37,21 @@ func checkSetup(check: (String, Bool) -> Void) {
     if let viaNvm {
         check("setup: finds an agent npm installed under nvm (\(viaNvm))", a?.at[viaNvm] == "\(home)/.nvm/versions/node/v22.4.0/bin/\(viaNvm)")
     }
+    // no other claude in reach of the probe, so only where this machine has none in a system folder
+    if !SetupFacts.dirs.contains(where: { $0.hasPrefix("/") && fm.isExecutableFile(atPath: "\($0)/claude") }) {
+        try? fm.removeItem(atPath: "\(dir)/first/claude")
+        tool("\(home)/.claude/local/claude", "exit 0")
+        let older = probe()
+        tool("\(home)/.claude/bin/claude", "exit 0")
+        let current = probe()
+        tool("\(home)/.npm-global/bin/claude", "exit 0")
+        let newer = probe()
+        check("setup: finds Claude Code's older install, and any other one before it",
+              older?.at["claude"] == "\(home)/.claude/local/claude" && current?.at["claude"] == "\(home)/.claude/bin/claude"
+              && newer?.at["claude"] == "\(home)/.npm-global/bin/claude")
+        try? fm.removeItem(atPath: home + "/.claude/local"); try? fm.removeItem(atPath: home + "/.claude/bin"); try? fm.removeItem(atPath: home + "/.npm-global")
+        tool("\(dir)/first/claude", "exit 0")
+    }
     // A hanging glab (normal sleep) is cut off by authTimeout while gh and python3 still report cleanly, and its child sleep exits
     let childPidFile = "\(dir)/glab-child.pid"
     tool("\(dir)/first/glab", "sleep 30 & echo $! > \(shellQuote(childPidFile)); wait")
@@ -178,6 +193,14 @@ func checkSetup(check: (String, Bool) -> Void) {
           toolPath("uv", home: "/h", exists: ["/h/.cargo/bin/uv", "/opt/local/bin/uv"].contains) == "/h/.cargo/bin/uv"
           && toolPath("uv", home: "/h", exists: ["/opt/homebrew/bin/uv"].contains) == "/opt/homebrew/bin/uv"
           && toolPath("uv", home: "/h", exists: ["/elsewhere/uv"].contains) == nil)
+    let savedClaudeBin = ud.object(forKey: "claudeBin")
+    ud.removeObject(forKey: "claudeBin")
+    check("setup: the app's own helper calls find Claude Code's older install, after any other one",
+          localHarnessBin("claude", home: "/h", exists: ["/h/.claude/local/claude"].contains) == "/h/.claude/local/claude"
+          && localHarnessBin("claude", home: "/h", exists: ["/h/.claude/local/claude", "/h/.npm-global/bin/claude"].contains) == "/h/.npm-global/bin/claude"
+          && localHarnessBin("claude", home: "/h", exists: ["/h/.npm-global/bin/claude", "/usr/local/bin/claude"].contains) == "/usr/local/bin/claude"
+          && localHarnessBin("claude", home: "/h", exists: { _ in false }) == "/h/.local/bin/claude")
+    if let savedClaudeBin { ud.set(savedClaudeBin, forKey: "claudeBin") }
     // Persisted /usr/bin/python3 still respects appleTools() if Command Line Tools are later removed
     setLocalPythonPath(apple)
     check("setup: persisted /usr/bin/python3 is rejected once Command Line Tools are absent",
@@ -207,13 +230,13 @@ func checkSetup(check: (String, Bool) -> Void) {
     ui.activated(after: -1)
     check("setup: coming back asks a host that didn't answer again", ui.error.isEmpty && ui.facts != nil)
     check("setup: later commands there use the Python it found: \(pyCmd(on: "box"))", ui.canInstall && pyCmd(on: "box").contains(" PATH='/o p/bin':\"$PATH\" python3 ") && !pyCmd(on: "other").contains(" PATH="))
-    let boxBridge = TermBridgePool.launchSpec(for: "box")?.args.last ?? ""
-    let otherBridge = TermBridgePool.launchSpec(for: "other")?.args.last ?? ""
+    let boxBridge = remoteShUnwrap(TermBridgePool.launchSpec(for: "box")?.args.last ?? "") ?? ""
+    let otherBridge = remoteShUnwrap(TermBridgePool.launchSpec(for: "other")?.args.last ?? "") ?? ""
     let boxHooks = App.paneRecorderHooks(for: "box")
     let otherHooks = App.paneRecorderHooks(for: "other")
     let boxHookToks = LocalTmux.splitTmuxCommands(boxHooks)
     check("setup: remote TermBridgePool and paneRecorderHooks use the host's pythonPath",
-          boxBridge.contains(#"PATH='\''/o p/bin'\'':"$PATH" exec python3 "#) && !otherBridge.contains("/o p/bin")
+          boxBridge.contains(#"PATH='/o p/bin':"$PATH" exec python3 "#) && !otherBridge.contains("/o p/bin")
           && boxHookToks.filter { $0 == ";" }.count == boxHooks.count
           && boxHookToks.filter { $0.contains(#"PATH='/o p/bin':\\\"\\\$PATH\\\" exec python3 "#) }.count == boxHooks.count
           && otherHooks.allSatisfy { !$0.contains("/o p/bin") })
@@ -280,7 +303,7 @@ func checkSetup(check: (String, Bool) -> Void) {
     reply = RPCResult(stdout: "\(SetupFacts.tag)os Linux\n\(SetupFacts.tag)oldpython /usr/bin/python3\n\(SetupFacts.tag)end yes\n", exitCode: 0)
     ui.stage = .check; ui.check(on: "box")
     check("setup: a negative probe clears stale pythonDir on remote host", !pyCmd(on: "box").contains(" PATH=")
-          && !(TermBridgePool.launchSpec(for: "box")?.args.last ?? "").contains("/o p/bin")
+          && !(remoteShUnwrap(TermBridgePool.launchSpec(for: "box")?.args.last ?? "") ?? "").contains("/o p/bin")
           && App.paneRecorderHooks(for: "box").allSatisfy { !$0.contains("/o p/bin") })
     reply = RPCResult(stdout: "\(SetupFacts.tag)os Linux\n\(SetupFacts.tag)code git\n\(SetupFacts.tag)python3 /usr/bin/python3\n\(SetupFacts.tag)bare yes\n\(SetupFacts.tag)end yes\n", exitCode: 0)
     ui.stage = .check; ui.check(on: "box"); ex.reset(); ui.install()
@@ -402,5 +425,29 @@ private func checkProtocolGate(dir: String, check: (String, Bool) -> Void) {
     check("compat: a backend runs the commands of the apps it lists", rc(1) == misfit && rc(2) == 0 && rc(3) == 0 && rc(4) == misfit)
     check("compat: what reports on a backend or updates it always runs", rc(4, "diag.py") == 0 && rc(4, "update.py") == 0 && protocolGate("echo hi", on: "box").isEmpty)
     let args = remoteArgv("python3 \(shellPath(greenlightCode))/scripts/dash.py x", on: "box").1
-    check("compat: every command over ssh carries it", args.last?.hasPrefix("exec sh -c '[ ! -f ") == true)
+    let gated = args.last ?? ""
+    check("compat: every command over ssh carries it", remoteShUnwrap(gated)?.hasPrefix("[ ! -f ") == true)
+    // sshd hands remoteCmd to the remote login shell: the outer wrap must avoid \' / \\ (fish, xonsh), '\'' (nu), ! and newlines (tcsh)
+    let tricky = "X=it\\'s\nY='a\\\\b !foo'\nprintf '%s|%s|%s\\n' \"$X\" \"$Y\" \"$(cat)\" 2>/dev/null"
+    let odd = remoteArgv(tricky, on: "box").1.last ?? ""
+    let shellSafe: (String) -> Bool = { s in
+        !s.contains("\\") && !s.contains("!") && !s.contains("\n") && s.filter { $0 == "'" }.count == 4
+    }
+    check("ssh: remote wrap carries only plain single-quoted ASCII (safe for fish, nu, xonsh, csh/tcsh) even with protocolGate and tricky chars",
+          shellSafe(gated) && shellSafe(odd) && remoteShUnwrap(odd) == "echo \(replyMark); " + tricky)
+    // Exercise both the tricky multiline/quote/bang/stdin payload and a real protocolGate command through tcsh (and fish when installed)
+    appProtocol = 1
+    let gateCmd = "python3 \(shellPath(dir))/scripts/dash.py x"
+    let gateRun = remoteShWrap(protocolGate(gateCmd, on: "box", code: dir) + "exit 0; " + gateCmd)
+    var shells: [(String, String, [String])] = [("tcsh", "/bin/tcsh", ["-f"])]
+    if let fish = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"].first(where: { fm.isExecutableFile(atPath: $0) }) {
+        shells.append(("fish", fish, ["--no-config"]))
+    }
+    for (label, exe, flags) in shells {
+        let oddRes = Subprocess.runBounded(exe: exe, args: flags + ["-c", odd], stdin: "stdin-ok", timeout: 10)
+        let gateRes = Subprocess.runBounded(exe: exe, args: flags + ["-c", gateRun], timeout: 10)
+        check("ssh: \(label) login shell runs tricky multiline sh commands and protocolGate intact",
+              oddRes.exitCode == 0 && oddRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "\(replyMark)\nit's|a\\\\b !foo|stdin-ok"
+              && gateRes.exitCode == misfit)
+    }
 }

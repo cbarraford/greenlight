@@ -61,6 +61,7 @@ from harness_limits import (
     USAGE_STALE as USAGE_STALE,
     _window_applies as _window_applies,
     clear_limit as clear_limit,
+    cli_never_ran as cli_never_ran,
     emit_fallback as emit_fallback,
     effective_model as effective_model,
     fallback_reason as fallback_reason,
@@ -187,18 +188,20 @@ def _read_cli_caps() -> dict[str, bool]:
 
 
 @functools.lru_cache(maxsize=8)
-def _takes_flag(b, flag):
-    """Whether the CLI at `b` lists `flag` in its --help (cached on disk by binary mtime+size)."""
-    key = _cli_cap_key(b, flag)
-    caps = _read_cli_caps() if key else {}
-    if key and isinstance(caps.get(key), bool):
+def _takes_flag(b, flag, sub=""):
+    """Whether the CLI at `b` (or its subcommand `sub`) lists `flag` in its --help (cached on disk by binary mtime+size)."""
+    key = _cli_cap_key(b, f"{sub} {flag}" if sub else flag)
+    if not key:
+        return False
+    caps = _read_cli_caps()
+    if isinstance(caps.get(key), bool):
         return caps[key]
     try:
-        res = subprocess.run([b, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
+        res = subprocess.run([b, *([sub] if sub else []), "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
     supported = flag in (res.stdout or "")
-    if key and (res.returncode == 0 or supported):
+    if res.returncode == 0 or supported:
         caps[key] = supported
         if len(caps) > 64:
             caps = dict(list(caps.items())[-32:])
@@ -295,8 +298,10 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
                *(["--allowedTools", *allow] if allow and tools else [])]  # last: it takes every argument after it
     elif name == "codex":
         eff = codex_effort(model, effort)
+        # Codex 0.180 warns on every run that the -c form is deprecated; older ones have no --effort
+        effort_args = [] if not eff else ["--effort", eff] if _takes_flag(b, "--effort <", "exec") else ["-c", f"model_reasoning_effort={eff}"]
         cmd = [b, "exec", *(["resume", sid] if sid else []), "--skip-git-repo-check", *perms, *(["--json"] if stream else []),
-               *opt("-m", model), *opt("-c", eff and f"model_reasoning_effort={eff}"),
+               *opt("-m", model), *effort_args,
                *[f"--image={p}" for p in images or ()], "-"]  # --image=: its bare form takes every argument after it
     elif name == "opencode":
         cmd = [b, "run", *perms, *(["--format", "json"] if stream else []), *opt("-m", model), *opt("--variant", effort), *opt("-s", sid)]
@@ -1074,7 +1079,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
-    providers on usage/rate limits, auth errors, or missing binaries. "" when it fails.
+    providers on usage/rate limits, auth errors, or a CLI that's missing or fails before it reaches a model. "" when it fails.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
@@ -1127,7 +1132,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             clear_limit(keyed, m, started=started)
             return ans
         combined = failure_text(h, p, timed=True)
-        why = fallback_reason(combined)
+        why = fallback_reason(combined, returncode=p.returncode, stdout=p.stdout)
         if why == "rate_limit":
             record_limit(keyed, combined, model=m)
             ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])

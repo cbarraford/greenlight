@@ -1818,6 +1818,15 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         appLocal.dashStream.replayInitialBoard(to: localBoardWeb)
         let localReplayBoard = (recordedJS[ObjectIdentifier(localBoardWeb)] ?? []).contains { $0.contains("mc.update") && $0.contains("\"pucks\"") && !$0.contains("Greenlight needs Python 3.12") }
 
+        // a stream that can't start says why, on a cloned build in words it can act on (quoting spaced/metacharacter paths)
+        let why2 = { (h: String, rc: Int32, b: Bool, c: String?) in DashboardStreamCoordinator.streamFailure(h, rc, bundled: b, code: c) ?? "" }
+        check("stream: no scripts, another version, no python3 and no ssh each say so and what to do; an ordinary end says nothing",
+              why2("devbox", 2, false, nil).contains("README") && why2("devbox", 2, true, nil).contains("Set Up Greenlight")
+              && why2("devbox", misfit, false, "~/.claude/skills/greenlight").contains("git -C ~/.claude/skills/greenlight pull")
+              && why2("devbox", misfit, false, "~/my's dir/greenlight").contains(#"git -C "$HOME"/'my'\''s dir/greenlight' pull"#)
+              && why2("local", 127, false, nil).contains("python3") && why2("devbox", 255, false, nil).contains("ssh")
+              && why2("local", 255, false, nil).isEmpty && why2("devbox", 0, false, nil).isEmpty && why2("devbox", 1, false, nil).isEmpty)
+
         // a lost frame restarts both server and local streams immediately, and the dying process's exit leaves the replacement alone
         final class TestBox<T>: @unchecked Sendable { var v: T; init(_ v: T) { self.v = v } }
         let appR = App(); appR.dashStream.primaryHost = "devbox"; appR.dashStream.macSideOverride = true
@@ -2134,10 +2143,45 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && pBareTildeDirect == .apply(assign: ["rootdir"], pick: "rootdir", note: nil)
               && pDirectFallback == .apply(assign: ["a"], pick: "a", note: nil)
               && pInvalidOnly == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/My$Code/app"]], typedPath: "/My$Code/app", hasProject: hasProj)
+                  == .failed("Greenlight can’t open /My$Code/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/my repo/.bare"]], typedPath: "/code/my repo/.bare", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/My$Code/app/.bare"]], typedPath: "/My$Code/app/.bare", hasProject: hasProj)
+                  == .failed("Greenlight can’t open /My$Code/app/.bare: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/repos/app..v2"]], typedPath: "/repos/app..v2", hasProject: hasProj)
+                  == .failed("Greenlight can’t open /repos/app..v2: paths with “..” aren’t supported.")
+              && {
+                  let longPath = "/" + String(repeating: "a/", count: 150) + "app"
+                  return SettingsView.resolveAddRepo(response: ["invalid_repos": [longPath]], typedPath: longPath, hasProject: hasProj)
+                      == .failed("Greenlight can’t open \(longPath): the path is over 301 characters.")
+              }()
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/cafe\u{0301}"]], typedPath: "/code/cafe\u{0301}", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/my\u{ff3f}repo"]], typedPath: "/code/my\u{ff3f}repo", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/app\n"]], typedPath: "/code/app\n", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
+              && SettingsView.resolveAddRepo(response: ["invalid_repos": ["/"]], typedPath: "/", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of letters, digits and ._- only.")
               && pMixed == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo: folder names must be letters, digits and ._- only.")
               && pHints == .apply(assign: ["c"], pick: "c", note: "Skipped my repo: folder names must be letters, digits and ._- only.\nc: rename it")
               && pFolderErr == .failed("not a folder: /nope")
               && pEmpty == .failed("There’s no git repository at /empty."))
+        let longName = String(repeating: "a", count: 101)
+        check("SettingsView.resolveAddRepo gives each skipped invalid repo its exact reason instead of lumping names with paths",
+              SettingsView.resolveAddRepo(response: ["invalid_repos": ["/code/\(longName)"]], typedPath: "/code/\(longName)", hasProject: hasProj)
+                  == .failed("Greenlight needs a folder name of 100 characters or fewer.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo", "/code/\(longName)"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo (folder names must be letters, digits and ._- only); \(longName) (the folder name is over 100 characters).")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/My$Sub/a", "/code/My$Sub/b"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped /code/My$Sub/a, /code/My$Sub/b: a folder above them has a character other than letters, digits, spaces and ._@+~(),#=%-.")
+              && SettingsView.resolveAddRepo(response: ["repos": ["/code/good-repo"], "invalid_repos": ["/code/my repo", "/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
+                  == .apply(assign: ["good-repo"], pick: "good-repo", note: "Skipped my repo (folder names must be letters, digits and ._- only); /code/My$Sub/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-).")
+              && SettingsView.resolveAddRepo(response: ["repos": [], "invalid_repos": ["/code/my repo", "/code/My$Sub/app"]], typedPath: "/code", hasProject: hasProj)
+                  == .failed("Skipped my repo (folder names must be letters, digits and ._- only); /code/My$Sub/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-)."))
 
         // Exercise SettingsView.assigningProject: valid move, unassign (""), and missing/deleted target project (nil, preserves assignments)
         let projFixture: [[String: Any]] = [
@@ -2159,8 +2203,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let impStore = RulesStore(executor: impMock)
         impStore.importPaths = "/code"
         impStore.importRun(apply: true)
+        let longA = "/" + String(repeating: "a/", count: 150) + "app1"
+        let longB = "/" + String(repeating: "a/", count: 150) + "app2"
         check("RulesStore.importRun surfaces invalid_repos in importDone",
-              impStore.importDone.contains("Imported 1 repo") && impStore.importDone.contains("Skipped a repo with unsupported folder names: my repo"))
+              impStore.importDone.contains("Imported 1 repo") && impStore.importDone.contains("Skipped my repo: folder names must be letters, digits and ._- only.")
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/My$Projects/app"]]) == "Skipped /My$Projects/app: a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-."
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/code/my repo", "/My$Projects/app"]]) == "Skipped my repo (folder names must be letters, digits and ._- only); /My$Projects/app (a folder above it has a character other than letters, digits, spaces and ._@+~(),#=%-)."
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": ["/repos/app..v2", longA]]) == "Skipped /repos/app..v2 (paths with “..” aren’t supported); \(longA) (the path is over 301 characters)."
+              && RulesStore.skippedRepoNamesNote(["invalid_repos": [longA, longB]]) == "Skipped \(longA), \(longB): paths over 301 characters aren’t supported.")
     }
     check("mergeSnapshots preserves scan_error across dual-host merges, picks the newer error, and omits scan_started",
           (mergedSnapPrimaryErr?["scan_error"] as? [String: Any])?["msg"] as? String == "GitLab login expired"
@@ -2346,8 +2396,51 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           attach.contains("unset TMUX; printf") && attach.contains("new-session -A -s 'mc-agent'")
           && attach.contains("set -g status off") && !attach.contains("attach -r"))
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
-          attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ") + shellQuote("exec $SHELL -l"))
+          attach.hasSuffix(" /bin/sh -c " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ") + shellQuote("exec $SHELL -l"))
           && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#))
+    do {  // tmux runs a lone command string through $SHELL -c, separate words itself: a stand-in tmux does the same, for a
+          // stand-in xonsh that refuses every -c, as the real one does a POSIX line
+        let dir = NSTemporaryDirectory() + "gl-xonsh-\(getpid())", work = dir + "/it's work", fm = FileManager.default
+        let script = { (name: String, body: String) in
+            try? "#!/bin/sh\n\(body)\n".write(toFile: "\(dir)/\(name)", atomically: true, encoding: .utf8)
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: "\(dir)/\(name)")
+        }
+        for d in [work, dir + "/tmp"] { try? fm.createDirectory(atPath: d, withIntermediateDirectories: true) }
+        defer { try? fm.removeItem(atPath: dir) }
+        script("xonsh", "[ \"$1\" = -l ] || { echo SyntaxError; exit 1; }; echo \"login shell in $PWD\"")
+        script("tmux", #"for a; do [ "$a" != has-session ] || exit 1; done; while [ "$1" != new-session ]; do [ $# != 0 ] || exit 0; shift; done; shift; "#
+            + #"while :; do case "$1" in -A) shift;; -s|-c|-e) shift 2;; *) break;; esac; done; "#
+            + #"cd /; if [ $# = 1 ]; then exec "$SHELL" -c "$1"; else exec "$@"; fi"#)
+        let pane = { (run: String) in
+            Subprocess.runBounded(exe: "/usr/bin/env",
+                args: ["-i", "SHELL=\(dir)/xonsh", "PATH=\(dir):/usr/bin:/bin", "HOME=\(dir)", "TMPDIR=\(dir)/tmp", "GREENLIGHT_NO_MICROTICK=1", "/bin/sh", "-c",
+                       delegate.paneCmd(session: "mc-xonsh", cwd: work, on: "local", run: run).replacingOccurrences(of: App.fastPathPrefix, with: "")], timeout: 30)
+        }
+        let plain = pane(""), ran = pane("echo \"brief ran\"")
+        check("pane: with xonsh as the login shell, tmux's pane command opens it in the folder, runs the brief and leaves no temp file",
+              plain.exitCode == 0 && plain.stdout.contains("login shell in ") && plain.stdout.contains("/it's work")
+              && ran.exitCode == 0 && ran.stdout.contains("brief ran") && ran.stdout.contains("/it's work")
+              && !(plain.stdout + ran.stdout).contains("SyntaxError")
+              && (try? fm.contentsOfDirectory(atPath: dir + "/tmp")) == [])
+    }
+    do {  // a login shell that isn't POSIX (or is empty) still runs paneCmd's plain-shell command (goNoTmux) cleanly
+        let runNoTmux = delegate.paneCmd(session: "mc-odd", cwd: NSTemporaryDirectory(), on: "local", run: "X='a b'; echo \"got $X $GREENLIGHT_SESSION\" 2>/dev/null")
+            .replacingOccurrences(of: App.fastPathPrefix, with: "")
+        let runWith = { (shell: String) in
+            Subprocess.runBounded(exe: "/usr/bin/env",
+                args: ["-i", "SHELL=\(shell)", "PATH=/usr/bin:/bin", "HOME=\(NSTemporaryDirectory())", "TMPDIR=\(NSTemporaryDirectory())", "/bin/sh", "-c", runNoTmux], timeout: 10)
+        }
+        let tcshPane = runWith("/bin/tcsh"), emptyPane = runWith("")
+        check("pane: a tcsh or empty-SHELL pane runs paneCmd's agent command via goNoTmux and exits 0",
+              tcshPane.exitCode == 0 && tcshPane.stdout.contains("got a b mc-odd")
+              && emptyPane.exitCode == 0 && emptyPane.stdout.contains("got a b mc-odd"))
+        // oh-my-zsh's "Would you like to update?" is off for the run, and asked as usual in the shell you get after it
+        let go = App.goCmd("$1") + shellQuote("echo \"run=$DISABLE_AUTO_UPDATE.\"")
+        let quiet = Subprocess.runBounded(exe: "/usr/bin/env",
+            args: ["-i", "SHELL=/bin/bash", "PATH=/usr/bin:/bin", "HOME=\(NSTemporaryDirectory())", "/bin/sh", "-c", go],
+            stdin: "echo \"after=$DISABLE_AUTO_UPDATE.\"\n", timeout: 10).stdout
+        check("pane: a login shell runs the agent with DISABLE_AUTO_UPDATE set, and the shell after it without", quiet.contains("run=true.") && quiet.contains("after=."))
+    }
     let beside = delegate.paneCmd(session: "mc-new", cwd: "/w/agent", on: "local", from: "mc-src")
     let ask = beside.range(of: "d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null && printf x)")
     let guardAt = beside.range(of: "tmux_server.py ensure"), startAt = beside.range(of: "unset TMUX; printf")
@@ -2489,6 +2582,19 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           missing.contains("aren't on this Mac") && missing.contains("srv") && !missing.contains("Lost the connection")
           && gone == "Lost the connection to srv (exit 2)." && allLocal == "Lost the connection to this Mac (exit 2).")
     check("project host: tests never prefix Mac-side commands with a backend copy", localBackendPrefix(server: "srv").isEmpty)
+    do {  // the copy itself: the server's login shell reads the line first, and tcsh stops at a `!` even inside quotes
+        let code = NSTemporaryDirectory() + "gl-pack-it's!x-\(getpid())", fm = FileManager.default
+        try? fm.createDirectory(atPath: code + "/scripts", withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: code) }
+        try? "x".write(toFile: code + "/scripts/chat.py", atomically: true, encoding: .utf8)
+        let argv = localBackendPack(server: "srv", serverCode: code), line = argv.last ?? ""
+        let shells = ["/bin/sh", "/bin/zsh", "/bin/tcsh", "/opt/homebrew/bin/fish"].filter { fm.isExecutableFile(atPath: $0) }
+        check("project host: the backend copy reaches the server wrapped, so any login shell there packs the checkout",
+              argv.first == "/usr/bin/ssh" && remoteShUnwrap(line)?.hasPrefix("tar -C ") == true
+              && shells.allSatisfy {
+                  Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "\"$0\" -c \"$1\" | tar -tzf -", $0, line], timeout: 10).stdout.contains("./scripts/chat.py")
+              })
+    }
     // resumeOf accepts a validated ASCII agent sessionId and rejects metacharacters, leading dashes, newlines, non-ASCII, or oversized tokens.
     let okRes = delegate.resumeOf(["harness": "claude", "sessionId": "0eb62452-d4f6-4e8d-a381-64ec2d0e3137", "bin": "/opt/bin/claude"])
     let badRes = delegate.resumeOf(["harness": "claude", "sessionId": "bad;whoami", "bin": "/bad/../bin"])
@@ -2737,19 +2843,18 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         check("paneLaunch: remote muxed pane runs /usr/bin/ssh directly over muxSocket with sh -c (no $SHELL -lc)",
               mux.exe == "/usr/bin/ssh" && mux.args.contains("-S") && mux.args.contains(s1)
               && mux.args.contains("ControlMaster=no") && mux.args.contains("ControlPersist=no")
-              && (mux.args.last ?? "").hasPrefix("exec sh -c ") && !(mux.args.last ?? "").contains("$SHELL -lc"))
+              && (mux.args.last ?? "").hasPrefix("exec /bin/sh -c ") && !(mux.args.last ?? "").contains("$SHELL -lc"))
 
-        // A host's login shell reads the whole line first, and fish reads `\\\\` and `\\'` inside single quotes as escapes
+        // A host's login shell reads the whole line first: remoteShWrap keeps quotes, backslashes, ! and newlines out of it
         let odd = "a=1; printf '%s|' \"$a\" $((a+1)) 'it'\\''s' 'a\\\\b' 'x\\'", shells = ["/bin/sh", "/bin/zsh", "/bin/tcsh", "/opt/homebrew/bin/fish"].filter { FileManager.default.isExecutableFile(atPath: $0) }
-        check("shLine: sh runs the command whatever the login shell (\(shells.count) here), and no quoted part holds a backslash",
-              shells.allSatisfy { Subprocess.runBounded(exe: $0, args: ["-c", shLine(odd)], timeout: 10).stdout == "1|2|it's|a\\\\b|x\\|" }
-              && shLine("a\\'b") == "exec sh -c 'a'\\\\''\\''b'"
-              && [mux.args.last ?? "", remoteArgv("printf 'a\\n'", on: "box").1.last ?? ""].allSatisfy { $0.hasPrefix("exec sh -c '") && !$0.contains("\\n") })
+        check("remoteShWrap: sh runs the command whatever the login shell (\(shells.count) here), and no backslash or newline reaches it",
+              shells.allSatisfy { Subprocess.runBounded(exe: $0, args: ["-c", remoteShWrap(odd)], timeout: 10).stdout == "1|2|it's|a\\\\b|x\\|" }
+              && [mux.args.last ?? "", remoteArgv("printf 'a\\n'", on: "box").1.last ?? ""].allSatisfy { $0.hasPrefix("exec /bin/sh -c '") && !$0.contains("\\") && !$0.contains("\n") })
 
         let dirLaunch = delegate.paneLaunch(session: "mc-fast3", cwd: "/w/a", on: "box", muxSocket: nil)
-        check("paneLaunch: remote direct fallback uses ControlPath=none and exec sh -c",
+        check("paneLaunch: remote direct fallback uses ControlPath=none and exec /bin/sh -c",
               dirLaunch.exe == "/usr/bin/ssh" && dirLaunch.args.contains("ControlPath=none")
-              && dirLaunch.args.contains("ControlMaster=no") && (dirLaunch.args.last ?? "").hasPrefix("exec sh -c "))
+              && dirLaunch.args.contains("ControlMaster=no") && (dirLaunch.args.last ?? "").hasPrefix("exec /bin/sh -c "))
 
         let dArgs = SshMux.directArgs(host: "box", devArgs: ["-o", "ProxyCommand=nc -U x"], remoteCmd: "exec sh -c true")
         let ctIdx = dArgs.firstIndex(of: "ConnectTimeout=10")
@@ -2810,7 +2915,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               spec?.exe == "/usr/bin/ssh" && (spec?.args.contains("-T") ?? false)
               && (spec?.args.contains("BatchMode=yes") ?? false) && (spec?.args.contains("ClearAllForwardings=yes") ?? false)
               && (spec?.args.contains("ServerAliveInterval=5") ?? false)
-              && (spec?.args.last ?? "").contains("term_bridge.py"))
+              && (remoteShUnwrap(spec?.args.last ?? "") ?? "").contains("term_bridge.py"))
     }
 
     // 15. Host resource metrics merge, parsing, Core sync, and level classification (#5)
@@ -3117,7 +3222,7 @@ func runSettingsChoiceAccessibilityTest(check: (String, Bool) -> Void) {
 /// Use real pipes, exit codes and stream framing without relying on a signed-in CLI.
 func runDesktopAnswerTests(check: (String, Bool) -> Void) {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let saved = ["codexBin", "agyBin"].map { ($0, ud.object(forKey: $0)) }
+    let saved = ["claudeBin", "codexBin", "agyBin"].map { ($0, ud.object(forKey: $0)) }
     defer {
         try? FileManager.default.removeItem(at: dir)
         for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } }
@@ -3238,6 +3343,25 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         app.desktopAnswer("Restyle", chain: [agy, codex]) { signedOut = $0 }
         check("desktop helpers move on from a signed-out Antigravity", spin(until: { signedOut != nil })
               && signedOut?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette" && !app.greenlight.isLocallyCapped("agy"))
+        try install("agy", "exit 127")
+        var noNode: String?
+        app.desktopAnswer("Restyle", chain: [agy, codex]) { noNode = $0 }
+        check("desktop helpers move on from a CLI whose interpreter is missing", spin(until: { noNode != nil })
+              && noNode?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette")
+        // Claude Code 1.0.100, still in ~/.claude/local: it refuses --safe-mode, and on a newer Node it dies with a stack trace
+        let claude = ModelFallback(harness: "claude", model: "claude-haiku-5-5", effort: "low")
+        func restyle(_ body: String) throws -> String? {
+            try install("claude", body)
+            var got: String?
+            app.desktopAnswer("Restyle", chain: [claude, codex]) { got = $0 }
+            return spin(until: { got != nil }) ? got?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        }
+        let refused = try restyle("echo \"error: unknown option '--safe-mode'\" >&2; exit 1")
+        let crashed = try restyle("echo 'TypeError: undefined is not a function' >&2; exit 1")
+        check("desktop helpers move on from a Claude too old for their flags or its Node", refused == "palette" && crashed == "palette")
+        let failed = try restyle("echo 'API Error: 500'; exit 1")
+        let killed = try restyle("kill -TERM $$")
+        check("desktop helpers stop at a run that started and failed, or was killed", failed == "" && killed == "")
     } catch { check("desktop helper CLI setup", false) }
 }
 

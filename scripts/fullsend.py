@@ -320,27 +320,28 @@ def _rebase_done(record, row):
     return bool(orig and mr_sha != orig)
 
 
+def is_over(key, entry, row):
+    """A member whose work is over, given the scan row at its path (None when the scan has none). See prune()."""
+    import greenlight  # noqa: PLC0415
+
+    if row is not None:
+        return (
+            (row.get("mr") or {}).get("state") in ("merged", "closed")
+            or bool(greenlight.PARKED_RE.search(row.get("goal") or row.get("comment") or ""))
+            or not _same(entry, row.get("id"), _branch(row))
+        )
+    return bool(entry.get("local", True)) and not os.path.exists(key)
+
+
 def prune(rows):
     """Drop members whose work is over: its scan row shows the MR merged or closed, another worktree or branch now at its path,
     or (a worktree on this Mac's disk) the folder gone. A member on another host is never dropped for missing from one scan
     (an offline host, a detached HEAD). Returns the dropped keys."""
-    import greenlight  # noqa: PLC0415
-
     by_path = {norm(r.get("path")): r for r in rows if r.get("path")}
-
-    def over(k, v):
-        r = by_path.get(k)
-        if r is not None:
-            return (
-                (r.get("mr") or {}).get("state") in ("merged", "closed")
-                or bool(greenlight.PARKED_RE.search(r.get("goal") or r.get("comment") or ""))
-                or not _same(v, r.get("id"), _branch(r))
-            )
-        return bool(v.get("local", True)) and not os.path.exists(k)
 
     with _lock():
         data = load()
-        gone = [k for k, v in data["members"].items() if over(k, v)]
+        gone = [k for k, v in data["members"].items() if is_over(k, v, by_path.get(k))]
         removed = [data["members"].pop(k) for k in gone]
         cleaned = False
         for k, v in data["members"].items():
@@ -642,6 +643,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     answers that do something. `blocked`: a hold or an Auto-run setting that stops Greenlight pushing even with your yes.
     waiting: Full send would push it, but its agent waits on you (or its workspace on your answer), so it asks first."""
     import dash  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
     mr, name = row.get("mr") or {}, row["name"]
@@ -672,11 +674,11 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
                  f"{ref} can't move: Greenlight won't push, or send another agent, over uncommitted changes.{_listed(files)}"]
         options = f"I'll commit or undo them | {LEAVE_IT}"
     else:
-        parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref} can't move until the rebase in its worktree is finished or aborted."]
+        parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref if mr else 'Its PR'} can't move until the rebase in its worktree is finished or aborted."]
         options = f"I'll finish it | {LEAVE_IT}"
-    said = ""
+    said = greenlight.prompt_text(row.get("agent")) or (row.get("rebase") or {}).get("question") or ""
     with contextlib.suppress(Exception):  # an unreadable transcript costs the quote, never the question
-        said = dash.last_said(row["path"])
+        said = said or dash.last_said(row["path"])
     parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
     return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 
