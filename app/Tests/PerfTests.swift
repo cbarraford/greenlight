@@ -761,6 +761,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             && !dArgs.contains("start-server") && !dArgs.contains("status")
             && (dArgs.last?.contains("cd '/tmp/o'\\''brien/ws#(x)'") == true) && dArgs.contains("/tmp/o'brien/ws##(x)")
             && (dArgs.last?.contains("exec '/bin/zsh' -l") == true)
+            && Array(dArgs.suffix(3).prefix(2)) == ["/bin/sh", "-c"]  // never a lone string, which tmux hands to $SHELL -c
         check("perf: LocalTmux.directSessionArgs builds direct tmux -N argv without shell wrapper or repeated server opts", hasDirectFlags)
 
         // containsTerminalInit distinguishes tmux ESC init from plain-text stderr failure

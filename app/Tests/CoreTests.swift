@@ -2079,8 +2079,33 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           attach.contains("unset TMUX; printf") && attach.contains("new-session -A -s 'mc-agent'")
           && attach.contains("set -g status off") && !attach.contains("attach -r"))
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
-          attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ") + shellQuote("exec $SHELL -l"))
+          attach.hasSuffix(" /bin/sh -c " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ") + shellQuote("exec $SHELL -l"))
           && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#))
+    do {  // tmux runs a lone command string through $SHELL -c, separate words itself: a stand-in tmux does the same, for a
+          // stand-in xonsh that refuses every -c, as the real one does a POSIX line
+        let dir = NSTemporaryDirectory() + "gl-xonsh-it's-\(getpid())", fm = FileManager.default
+        let script = { (name: String, body: String) in
+            try? "#!/bin/sh\n\(body)\n".write(toFile: "\(dir)/\(name)", atomically: true, encoding: .utf8)
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: "\(dir)/\(name)")
+        }
+        try? fm.createDirectory(atPath: dir + "/tmp", withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: dir) }
+        script("xonsh", "[ \"$1\" = -l ] || { echo SyntaxError; exit 1; }; echo \"login shell in $PWD\"")
+        script("tmux", #"for a; do [ "$a" != has-session ] || exit 1; done; while [ "$1" != new-session ]; do [ $# != 0 ] || exit 0; shift; done; shift; "#
+            + #"while :; do case "$1" in -A) shift;; -s|-c|-e) shift 2;; *) break;; esac; done; "#
+            + #"if [ $# = 1 ]; then exec "$SHELL" -c "$1"; else exec "$@"; fi"#)
+        let pane = { (run: String) in
+            Subprocess.runBounded(exe: "/usr/bin/env",
+                args: ["-i", "SHELL=\(dir)/xonsh", "PATH=\(dir):/usr/bin:/bin", "HOME=\(dir)", "TMPDIR=\(dir)/tmp", "/bin/sh", "-c",
+                       delegate.paneCmd(session: "mc-xonsh", cwd: dir, on: "local", run: run).replacingOccurrences(of: App.fastPathPrefix, with: "")], timeout: 10)
+        }
+        let plain = pane(""), ran = pane("echo \"brief ran\"")
+        check("pane: with xonsh as the login shell, tmux's pane command opens it in the folder, runs the brief and leaves no temp file",
+              plain.exitCode == 0 && plain.stdout.contains("login shell in ") && plain.stdout.contains("gl-xonsh-it's-")
+              && ran.exitCode == 0 && ran.stdout.contains("brief ran") && ran.stdout.contains("login shell in ")
+              && !(plain.stdout + ran.stdout).contains("SyntaxError")
+              && (try? fm.contentsOfDirectory(atPath: dir + "/tmp")) == [])
+    }
     do {  // a login shell that isn't POSIX (or is empty) still runs paneCmd's plain-shell command (goNoTmux) cleanly
         let runNoTmux = delegate.paneCmd(session: "mc-odd", cwd: NSTemporaryDirectory(), on: "local", run: "X='a b'; echo \"got $X $GREENLIGHT_SESSION\" 2>/dev/null")
             .replacingOccurrences(of: App.fastPathPrefix, with: "")
@@ -2240,6 +2265,19 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           missing.contains("aren't on this Mac") && missing.contains("srv") && !missing.contains("Lost the connection")
           && gone == "Lost the connection to srv (exit 2)." && allLocal == "Lost the connection to this Mac (exit 2).")
     check("project host: tests never prefix Mac-side commands with a backend copy", localBackendPrefix(server: "srv").isEmpty)
+    do {  // the copy itself: the server's login shell reads the line first, and tcsh stops at a `!` even inside quotes
+        let code = NSTemporaryDirectory() + "gl-pack-it's!x-\(getpid())", fm = FileManager.default
+        try? fm.createDirectory(atPath: code + "/scripts", withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: code) }
+        try? "x".write(toFile: code + "/scripts/chat.py", atomically: true, encoding: .utf8)
+        let argv = localBackendPack(server: "srv", serverCode: code), line = argv.last ?? ""
+        let shells = ["/bin/sh", "/bin/zsh", "/bin/tcsh", "/opt/homebrew/bin/fish"].filter { fm.isExecutableFile(atPath: $0) }
+        check("project host: the backend copy reaches the server wrapped, so any login shell there packs the checkout",
+              argv.first == "/usr/bin/ssh" && remoteShUnwrap(line)?.hasPrefix("tar -C ") == true
+              && shells.allSatisfy {
+                  Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "\"$0\" -c \"$1\" | tar -tzf -", $0, line], timeout: 10).stdout.contains("./scripts/chat.py")
+              })
+    }
     // resumeOf accepts a validated ASCII agent sessionId and rejects metacharacters, leading dashes, newlines, non-ASCII, or oversized tokens.
     let okRes = delegate.resumeOf(["harness": "claude", "sessionId": "0eb62452-d4f6-4e8d-a381-64ec2d0e3137", "bin": "/opt/bin/claude"])
     let badRes = delegate.resumeOf(["harness": "claude", "sessionId": "bad;whoami", "bin": "/bad/../bin"])
