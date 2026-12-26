@@ -1444,10 +1444,11 @@ window.stage = {
   // Live voice state and audio energy (listen | speak | think | muted | off, 0..1) for the subtle reactive field.
   voice(state, energy){ fx.voice(state, energy); },
   // Chief's own page (a ```stage block): sandboxed, so it can't run scripts, reach the app or load anything.
+  // No <link> either: nothing in it may open a connection.
   html(body){
     const f = $("iframe"); f.setAttribute("sandbox", "");
     f.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">`
-      + `<style>:root{${vars()}}body{margin:0;padding:24px;background:var(--bg);color:var(--text);font:var(--ds-type-body-copy)}</style>` + str(body);
+      + `<style>:root{${vars()}}body{margin:0;padding:24px;background:var(--bg);color:var(--text);font:var(--ds-type-body-copy)}</style>` + str(body).replace(/<link/gi, "&lt;link");
     show(f, "frame");
   },
 };

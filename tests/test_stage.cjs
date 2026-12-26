@@ -33,6 +33,24 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
   const f = p.frameLocator("iframe");
   assert.equal(await f.locator("#h").textContent(), "Hi");
   assert.equal(await p.evaluate(() => document.body.dataset.pwned), undefined);
+  {  // and it opens no connection; the control, the same markup in a plain page, does (headless Chromium makes no early connections)
+    const knocks = { plain: 0, stage: 0 };
+    const doors = await Promise.all(Object.keys(knocks).map(k => new Promise(done => {
+      const d = require("net").createServer(c => { knocks[k]++; c.destroy(); }).listen(0, "127.0.0.1", () => done(d));
+    })));
+    const tries = doors.map(d => `http://127.0.0.1:${d.address().port}`).map(u => `<LiNk\nREL='PreConnect' href='${u}'><svg><LINK rel=preconnect href='${u}'/></svg><p id="said">Hi</p>`);
+    const q = await b.newPage();
+    await q.setContent(tries[0]);
+    await p.evaluate(h => stage.html(h), tries[1]);
+    assert.equal(await f.locator("#said").textContent(), "Hi");
+    assert.equal(await f.locator("link").count(), 0);
+    for (let i = 0; i < 100 && !knocks.plain && ENGINE === "webkit"; i++) await p.waitForTimeout(100);
+    await p.waitForTimeout(1000);
+    if (ENGINE === "webkit") assert.ok(knocks.plain > 0, "the control connects");
+    assert.equal(knocks.stage, 0, "Chief's own page connected");
+    await q.close();
+    doors.forEach(d => d.close());
+  }
   await p.evaluate(() => stage.chart({ chart: "bar", title: "CI runs", stacked: true, labels: ["Oct 20", "<i>x</i>"], note: "n",
     series: [{ name: "success", values: [44, 30], color: "green" }, { name: "failed", values: [31, "nope"], color: "red" }] }));
   assert.equal(await p.locator("svg.chart rect").count(), 4);
