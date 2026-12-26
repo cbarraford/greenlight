@@ -43,7 +43,7 @@ def host(tmp_path, monkeypatch, key):
         return h.says
     monkeypatch.setattr(phone_push, "_curl", curl)
     with phone_api._devices(write=True) as doc:
-        doc["devices"] = [{"id": "phone1", "name": "iPhone", "hash": "x", "paired": 1, "seen": 1}]
+        doc["devices"] = [{"id": "phone1", "name": "iPhone", "hash": "x", "paired": time.time(), "seen": time.time()}]
     assert phone_push.register(phone_api._devices, "phone1", {"token": TOKEN, "topic": "com.example.app", "sandbox": True})
     return h
 
@@ -219,6 +219,21 @@ def test_the_test_push(host, capsys):
     host.says = (403, '{"reason": "InvalidProviderToken"}')
     assert phone_push.test(phone_api._devices) == 1
     assert "InvalidProviderToken" in capsys.readouterr().out
+
+
+def test_a_phone_whose_pairing_ended_gets_no_push(host):
+    ask(1)
+    with phone_api._devices(write=True) as doc:
+        doc["devices"][0]["paired"] -= phone_api.PAIRED_SECS + 1
+    tick()
+    assert host.sent == []
+
+
+def test_a_phone_nobody_allowed_gets_no_push_and_is_named_as_such(host, capsys):
+    got = phone_api.redeem(phone_api.new_code(), "New phone")
+    assert got["pending"]
+    assert phone_push.test(phone_api._devices) == 1
+    assert f"New phone: not sent, it isn't allowed yet; run phone_api.py allow {got['device']}" in capsys.readouterr().out
 
 
 def test_curl_gets_everything_on_stdin(tmp_path, monkeypatch):

@@ -1508,6 +1508,7 @@ def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", 
     cfg = load_config(root)
     files = verify_grade.diff_files_git(root, base=base)
     info = verify_grade.classify_diff(files)
+    info["tests_only"] = info["tests_only"] and not verify_grade.deletes_files(root, base)  # green gates can't miss a deleted test
     if runnable and not {"swift", "macos"} & set(info["tiers"]):
         have = verify_grade.repo_make_targets(root)
         info["tests_only"] = info["tests_only"] and have >= set(info["required_gates"])  # no fast-track past a test nothing runs

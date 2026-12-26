@@ -4,6 +4,8 @@ import SwiftUI
     static let store = makeStore()  // a push can start the app with no screen to own one
     @UIApplicationDelegateAdaptor private var push: Push
 
+    init() { Lock.shared.start() }
+
     var body: some Scene {
         WindowGroup { Root(push: push).environment(GreenlightApp.store).preferredColorScheme(GreenlightApp.look) }
     }
@@ -17,7 +19,7 @@ import SwiftUI
         return nil
     }
 
-    private static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
+    static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
 
     private static func makeStore() -> Store {
         #if DEBUG && targetEnvironment(simulator)

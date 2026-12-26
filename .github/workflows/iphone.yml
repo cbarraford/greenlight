@@ -1,5 +1,5 @@
 name: iphone
-# Thirteen of the iPhone app's UI tests, pairing and answering, in a simulator on GitHub's own Mac. The shared test Mac is often
+# The iPhone app's pairing and answering UI tests, in a simulator on GitHub's own Mac. The shared test Mac is often
 # too busy for them; `make test-ios` runs the whole suite there.
 # Notifications/testATapOpensTheQuestionAndAMergeHasNoButton isn't here: the simulator on GitHub's Mac can't get a push token,
 # which that test's setup needs. Run it on the test Mac.

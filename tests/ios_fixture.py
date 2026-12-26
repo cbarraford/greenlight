@@ -62,9 +62,16 @@ def _load_backend(home: Path, host_label: str):
     return decisions, phone_api
 
 
+def waiting(phone_api) -> list[str]:
+    """The phones that brought a code and that nobody has allowed yet."""
+    with phone_api._devices() as doc:
+        return [d["id"] for d in doc["devices"] if d.get("pending")]
+
+
 def _make_handler(phone_api):
     class Handler(phone_api.Handler):
-        """The real one, except `cut` drops an answer reply, `delay` slows one request, and `fail` returns one 503."""
+        """The real one, except `cut` drops an answer reply, `delay` slows one request, `fail` returns one 503, and a click on Allow
+        lands before the phone hears that it paired."""
         cut = False
         delay_path = ""
         delay_secs = 0.0
@@ -93,6 +100,12 @@ def _make_handler(phone_api):
             if Handler.cut and self.command == "POST" and self.path.endswith("/answer"):
                 Handler.cut = False
                 raise ConnectionResetError
+            if self.path == "/v1/pair" and code == 200 and self.server.confirm:
+                end = time.monotonic() + 5
+                while obj["device"] in waiting(phone_api):
+                    if time.monotonic() > end:
+                        raise RuntimeError("nobody clicked Allow")
+                    time.sleep(0.01)
             super()._reply(code, obj, etag)
 
     return Handler
@@ -107,15 +120,21 @@ class Control:
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port, self.pushed = None, 0, []
+        self.somebody_here = True  # to click Allow
         self.start()
 
     def start(self, **_):
         if not self.srv:
             self.srv = self.phone_api.Server(self.port)
             self.srv.RequestHandlerClass = self.handler_cls
+            self.srv.confirm = self._click_allow if self.somebody_here else None
             self.port = self.srv.server_address[1]
             threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
             threading.Thread(target=self.phone_api._push, args=(self.srv,), daemon=True).start()
+
+    def _click_allow(self, device, _name):
+        """The person at the host, asked through the hook the Mac's dialog uses."""
+        self.phone_api.allow(device)
 
     def stop(self, **_):
         if self.srv:
@@ -130,6 +149,7 @@ class Control:
         self.stop()
         self.pushed = []
         self.handler_cls.cut = False
+        self.somebody_here = True
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
@@ -143,6 +163,15 @@ class Control:
 
     def code(self, **_):
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
+
+    def ask_first(self, **_):
+        """Nobody is at the host: a new phone waits until `allow`. Until the next `reset`."""
+        self.somebody_here = False
+        if self.srv:
+            self.srv.confirm = None
+
+    def allow(self, **_):
+        return {"allowed": [d for d in waiting(self.phone_api) if self.phone_api.allow(d)]}
 
     def ask(self, name, mins="12", id="", **_):  # noqa: A002
         kind, question, acts = ASKS[name]

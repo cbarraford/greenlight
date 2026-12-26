@@ -1486,6 +1486,16 @@ test("Loft: a row is a goal: stacked parts are one, reviews and quiet goals are 
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Loft: a decision's icon keeps its size beside a goal too long for the card", async page => {
+  const p = await boot(page.context().browser(), {view: "loft"});
+  try {
+    const s = loftSnap(); s.pucks[0].goal = s.pucks[0].goal_live = "Pick a store " + "that keeps every order ".repeat(12);
+    await p.evaluate(s => mc.update(s), s);
+    const g = await p.$eval(".lfthold", e => { const t = e.querySelector("span"); return {icon: e.querySelector("svg").getBoundingClientRect().width, cut: t.scrollWidth > t.clientWidth} });
+    assert.deepEqual(g, {icon: 14, cut: true});
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Loft: a goal opens on its parts, Esc closes it, and handing it over or changing the confidence tells the app", async page => {
   const p = await boot(page.context().browser(), {view: "loft"});
   try {
@@ -3894,6 +3904,7 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
     assert.equal(await p2.textContent(".fslog h3"), long);
     assert.ok(await p2.evaluate(() => { const ph = document.querySelector(".fsph"), b = ph.getBoundingClientRect(), t = document.querySelector(".fstog span");
       return ph.scrollWidth <= ph.clientWidth && t.scrollWidth > t.clientWidth && ["#fs-pret", "#fs-close"].every(q => document.querySelector(q).getBoundingClientRect().right <= b.right + 1) }), "a long name pushes the log's header past its edge, or isn't cut");
+    assert.equal(await p2.$eval(".fstog .ic", e => e.getBoundingClientRect().width), 16, "a long name squeezes its icon");
     await p2.click("#fs-close");  // a real click at its centre: not under the dock, not squeezed
     assert.equal(await p2.textContent(".fslog h3"), "Chief's moves", "the close button can't be clicked beside a long name");
     assert.deepEqual(p2._errs, []);
@@ -4017,6 +4028,18 @@ test("a window resize's redraw landing between a press and its release keeps the
   await page.waitForFunction(() => press.owed.length > 0, null, {timeout: 900, polling: 20});  // its redraw is due, and held
   await page.mouse.up();
   await page.waitForFunction(() => ui.page?.name === "plan-a" && !press.owed.length, null, {timeout: 3000});  // the click opened its page
+});
+test("full send: a window resize under a long press keeps the click", async page => {
+  await page.setViewportSize({width: 1300, height: 900});
+  const s = fsSnap(); s.pucks.at(-1).agent.state = "waiting";
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const b = await page.locator("#fsans-plan-c").boundingBox();
+  await page.evaluate(() => { window.__hits = 0; addEventListener("click", e => { if (e.target.closest?.("#fsans-plan-c")) __hits++ }, true) });
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+  await page.setViewportSize({width: 1300, height: 880});
+  await page.waitForFunction(() => press.id == null && !press.owed.length, null, {timeout: 3000});  // past the second a press holds redraws for: the resize's has run
+  await page.mouse.up();
+  assert.equal(await page.evaluate(() => __hits), 1, "the resize replaced the pressed button");
 });
 test("refresh: a snapshot that came before the click doesn't end the refresh it asked for", async page => {
   const s = JSON.parse(JSON.stringify(SNAP)); s.scanned = s.ts - 600;
@@ -6442,12 +6465,12 @@ test("search: a workspace changed in place (steward on, a goal saved) is found w
   assert.deepEqual(page._errs, []);
 });
 
-const FIT_PS = n => [  // n of each kind the note counts: 1 is the least it says, 12 its two-digit labels
+const FIT_PS = (n, activity = []) => [  // n of each kind the note counts: 1 is the least it says, 12 its two-digit labels
   puck("center-search-fuzzy", "Make the Center search fuzzy", "working"),
   {...puck("login-retry", "Retry the login after a token expires", "working"), mr: {iid: 412, ref: "#412", forge: "github", state: "opened", title: "Retry login on 401"}},
   {...puck("zz-done-login", "Login done", "done"), state: "done"},
   ...Array.from({length: n}, (_, i) => [puck(`ask-login-${i}`, "Login question", "waiting"), {...puck(`parked-login-${i}`, "Login later", "working"), hidden: true},
-    {...puck(`fs-login-${i}`, "Login by Chief", i ? "working" : "waiting"), full_send: true}]).flat(),
+    {...puck(`fs-login-${i}`, "Login by Chief", i ? "working" : "waiting"), full_send: true, activity}]).flat(),
 ];
 const noteFit = page => page.evaluate(() => {  // the heading row the note sits in: every label on one line, every button whole and clickable, nothing past the edge
   const q = document.querySelector("#main .qnote"); if (!q) return {head: "no note"};
@@ -6485,7 +6508,7 @@ test("search: at 480, 560 and 640 wide the note fits its heading row in Overview
   assert.equal(await headH(), h0, "wide: the note's buttons sit in the board heading's own line, a search never moves the hexes");
   for (const [wide, n] of [[false, 1], [true, 12]]) {  // the least the note says; then its two-digit labels with every glyph wider (another machine's fonts must not bring the break back)
     if (wide) await page.addStyleTag({content: "body,button,input{letter-spacing:.4px}"});
-    await page.evaluate(ps => mc.update({ts: Date.now(), scanned: 2, pucks: ps}), FIT_PS(n));
+    await page.evaluate(ps => mc.update({ts: Date.now(), scanned: 2, pucks: ps}), FIT_PS(n, [{ts: Math.floor(Date.now() / 1000) - 60, kind: "merge", summary: "Merged", ok: true}]));  // "merged today": Full send's longest count
     for (const width of [640, 560, 480]) {
       const at = `${width}px${wide ? ", wider glyphs" : ""}, ${n} of each`;
       await resizeTo(page, width, 760);
@@ -6507,6 +6530,15 @@ test("search: at 480, 560 and 640 wide the note fits its heading row in Overview
   assert.equal(await page.textContent("#lshow"), `2 of ${3 + 12}`, "no search: the row's own count is back");
   assert.equal(await page.evaluate(() => { const g = document.querySelector(".lgrp"); return g.scrollWidth <= g.clientWidth && main.scrollWidth <= main.clientWidth }), true, "and it fits at 480 too");
   assert.deepEqual(page._errs, []);
+});
+test("overview: the board's heading grows when its counts wrap, never over the board", async page => {
+  await page.addStyleTag({content: "body,button,input{letter-spacing:.4px}"});
+  await resizeTo(page, 640, 760);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["needs", "crashed", "raised", "working", "queued"].flatMap(state => Array.from({length: 12}, (_, i) => ({...puck(`${state}-${i}`, `Goal ${state} ${i}`, "idle"), state}))));
+  const g = await page.$eval(".whead", e => { const bs = [...e.children].map(c => c.getBoundingClientRect()).filter(b => b.width && b.height);
+    return {lines: new Set(bs.map(b => Math.round((b.top + b.bottom) / 2))).size, over: Math.max(...bs.map(b => b.bottom)) - e.getBoundingClientRect().bottom} });
+  assert.ok(g.lines > 1, `the counts never wrapped: nothing tried (${JSON.stringify(g)})`);
+  assert.ok(g.over <= .5, `the counts' last line runs out of the heading: ${JSON.stringify(g)}`);
 });
 test("full send: a heading that wraps never squeezes the rows under their least: with the log dragged to the top the log gives up the lines, and a whole row and its button still show", async page => {
   await resizeTo(page, 480, 760);
@@ -6532,10 +6564,13 @@ test("full send: a heading that wraps never squeezes the rows under their least:
 test("full send: wide, with the log dragged to the top, the first group's head and a whole first row still show, whatever the group: mixed, one lifecycle, Goal only, a step off it; ↓ and ↑ keep every row whole", async page => {
   await resizeTo(page, 1300, 600);
   let ts = 10; const s = fsStageSnap(), only = (...ns) => ({...s, ts: ++ts, pucks: s.pucks.filter(p => ns.includes(p.name))});
+  const but = (n, o) => { const t = only(n); return {...t, pucks: t.pucks.map(p => ({...p, ...o, sig: p.sig + "b"}))} };
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   const grip = await page.locator("#fs-grip").boundingBox(), x = grip.x + grip.width / 2;
   await page.mouse.move(x, grip.y + grip.height / 2); await page.mouse.down(); await page.mouse.move(x, 200, {steps: 4}); await page.mouse.move(x, 0, {steps: 4}); await page.mouse.up();
-  for (const [what, snap] of [["mixed lifecycles (Needs you)", s], ["one lifecycle, with its columns", only("box-ci", "box-merge")], ["Goal only", only("box-goal")], ["a step off its lifecycle, under columns", only("mac-odd")]]) {
+  for (const [what, snap] of [["mixed lifecycles (Needs you)", s], ["one lifecycle, with its columns", only("box-ci", "box-merge")], ["Goal only", only("box-goal")], ["a step off its lifecycle, under columns", only("mac-odd")],
+    ["a long status and repo name", but("box-goal", {full_send_status: "Rebase interrupted ".repeat(20), repo: "widgets-and-more ".repeat(12)})],
+    ["a long step name over its columns", but("box-ci", {steps: ["mr_open", "ci_green", "security_and_compliance_sign_off", "merge"]})]]) {
     const g = await page.evaluate(s => { mc.update(s); const r = q => document.querySelector(q).getBoundingClientRect(), tw = r(".fstw"), row = r(".fsrow");
       return {rows: tw.height, head: r(".fsgh").height, row: row.height, over: Math.round(row.bottom - tw.bottom), headTop: r(".fsgh").top - tw.top, under: Math.round(r(".fsgh").bottom - row.top)} }, snap);
     assert.ok(Math.abs(g.rows - 94) <= .5, `${what}: the drag never took the rows down to their least: ${JSON.stringify(g)}`);
@@ -9943,18 +9978,20 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
       assert.equal(await w2.evaluate(() => ui.view), "overview", "down from the Loft to its own Overview (" + drop.join("+") + ")");
       assert.equal(await w2.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true");
     }
-    // A corrupt/hand-edited seg: "loft" must not overwrite a valid way down and trap the window in the Loft
-    await w2.reload();
-    await w2.evaluate(({st, s}) => { mc.mode({}); mc.restoreState(st); mc.update(s) }, {st: {...savedLoft, seg: "loft"}, s: SNAP});
-    assert.equal(await w2.evaluate(() => ui.view), "loft");
-    await w2.evaluate(() => mc.floor("greenlight"));
-    assert.equal(await w2.evaluate(() => ui.view), "overview", "corrupt seg: loft does not trap the Loft window");
+    // A corrupt/hand-edited seg must not overwrite a valid way down: "loft" traps the window in the Loft, an unknown one opens no view
+    for (const seg of ["loft", "nowhere"]) {
+      await w2.reload();
+      await w2.evaluate(({st, s}) => { mc.mode({}); mc.restoreState(st); mc.update(s) }, {st: {...savedLoft, seg}, s: SNAP});
+      assert.equal(await w2.evaluate(() => ui.view), "loft");
+      await w2.evaluate(() => mc.floor("greenlight"));
+      assert.equal(await w2.evaluate(() => ui.view), "overview", `corrupt seg: ${seg} does not trap the Loft window`);
+    }
 
     const bigSnap = {...SNAP, pucks: Array.from({length: 30}, (_, i) => puck(`ws-${i}`, `Goal ${i}`, i % 2 ? "working" : "idle"))};
     await w1.evaluate(s => window.mc.update(s), bigSnap);
     await w1.evaluate(() => { document.getElementById("main").scrollTop = 260; document.getElementById("main").dispatchEvent(new Event("scroll")) });
     await w1.locator(".list .lrow[data-name='ws-5']").focus();
-    await w1.evaluate(() => mc.flushState());
+    await w1.evaluate(() => { ui.listBy = "step"; ui.agentsFolded = true; mc.flushState() });
     const savedList = (await posts(w1, "saveState")).at(-1)?.state;
     assert.ok(savedList && savedList.view === "list" && savedList.sel === "ws-5" && savedList.scroll.main >= 200, JSON.stringify(savedList));
 
@@ -9969,6 +10006,7 @@ test("relaunch state: saveState + mc.restoreState restore view, list scroll, sel
       await r1.evaluate(({st, s}) => { window.mc.restoreState(st); window.mc.update(s) }, {st: savedList, s: bigSnap});
       await r1.waitForTimeout(50);
       assert.equal(await r1.evaluate(() => ui.view), "list");
+      assert.deepEqual(await r1.evaluate(() => [ui.listBy, ui.agentsFolded]), ["step", true], "the list's grouping and the folded Agents strip, with localStorage lost");
       assert.ok(await r1.evaluate(() => document.getElementById("main").scrollTop) >= 200, "list scroll restored");
       assert.equal(await r1.evaluate(() => ringNow() || lastRinged), "ws-5", "list selection restored");
       assert.deepEqual(r1Errs, []);

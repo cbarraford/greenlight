@@ -454,6 +454,25 @@ test("reopen at file and line, explicit file wins, superseded loads cannot navig
   assert.equal(await page.getAttribute("#wp-tab-overview", "aria-selected"), "true");
 });
 
+test("reopen where Back left it: the last scroll, not the last one saved, and a removed line, not the new one of its number", async page => {
+  const big = {...DIFF, files: [["a.py", "60", "60"]], status: ["M"], patch: "diff --git a/a.py b/a.py\n@@ -1,60 +1,60 @@\n" + "-a\n".repeat(60) + "+b\n".repeat(60)};
+  await page.click("#bar .seg button[data-view=list]");
+  await openDiff(page, "feat-x", big);
+  const top = (n, scroll) => page.evaluate(([n, scroll]) => {
+    const view = document.querySelector(".dfv"), row = view.querySelector(`.dl[data-at="${n}"][data-s="old"]`);
+    if (scroll) view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - 60;
+    return row.getBoundingClientRect().top - view.getBoundingClientRect().top;
+  }, [n, scroll]);
+  await top(40, true);
+  await page.evaluate(() => dashSnapState());  // what a pause in the scrolling saves
+  const before = await top(20, true);
+  await page.click("#bar .back");
+  await page.click('#main [data-name="feat-x"]');
+  await reply(page, big);
+  const after = await top(20);
+  assert.ok(Math.abs(after - before) < 3, `removed line 20 was at ${before}, came back at ${after}`);
+});
+
 test("changed head, base, worktree and missing file keep drafts blocked until re-anchored", async page => {
   await openDiff(page);
   await page.click(".dl.ad >> nth=0");

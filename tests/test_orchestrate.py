@@ -834,6 +834,7 @@ sc["dispatches"] = [{"ts": 1, "agent": "codex", "step": "ci_green", "sig": "ci_g
 sc["forks"]["ci_green@third"] = {"choice": "dispatch again", "done": True, "ts": 2}
 v = orchestrate.plan([st], {"stall": sc})[0]["verdict"]
 assert v["choice"] == "ask the user" and not v.get("done") and v["why"] == "greenlight's judged 'dispatch again' didn't move it either", v  # judged retry that also failed must escalate
+assert v["ci"] == orchestrate.ci_jobs(st) != "", v  # it names the run it judged, so a re-run is judged afresh
 sc["forks"]["ci_green@third"] = v | {"done": True, "ping_key": "@stuck:stall:answer-test"}
 with (HOME / "decisions.jsonl").open("a") as f:
     f.write(json.dumps({"key": "@stuck:stall:answer-test", "answered": int(time.time()), "choice": 0}) + "\n")
@@ -1712,6 +1713,11 @@ with mock.patch.object(orchestrate, "live_worktree", return_value=_rr_live_ok), 
     assert "couldn't re-read MR state" in orchestrate._rereview_live_ready(_rr, ())
 with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda x: _rr_live_ok if x["id"] == _rr["id"] else (_ for _ in ()).throw(RuntimeError("peer down"))):
     assert "couldn't recheck linked workspace" in orchestrate._rereview_live_ready(_rr, [_rr, _rr_peer])
+_slow = subprocess.TimeoutExpired(["orca", "secret-arg"], 5)
+with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda x: _rr_live_ok if x["id"] == _rr["id"] else (_ for _ in ()).throw(_slow)), \
+     mock.patch.object(orchestrate.fullsend, "wake") as _wake:
+    assert orchestrate._rereview_live_ready(_rr, [_rr, _rr_peer]).endswith(": TimeoutExpired")  # its type, never its argv
+    _wake.assert_called_once()  # and a transient read is tried again soon
 with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda x: _rr_live_ok if x["id"] == _rr["id"] else {"agents": [{"state": "working"}]}):
     assert "active agent" in orchestrate._rereview_live_ready(_rr, [_rr, _rr_peer])
 ws_state.save(ws_state.blank("rr-peer") | {"dispatches": [{"pending": True}]})

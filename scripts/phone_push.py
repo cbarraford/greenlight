@@ -204,6 +204,8 @@ def test(devices: Any) -> int:
     bad = not phones
     for d in phones:
         try:
+            if d.get("pending"):
+                raise NotSent(f"it isn't allowed yet; run phone_api.py allow {d['id']}")
             if not d.get("push"):
                 raise NotSent("notifications are off on that phone, or Greenlight hasn't been opened there since it was paired")
             send(cfg, d["push"], {"aps": {"alert": {"title": "Greenlight", "body": "Push works."}, "sound": "default"}}, "test")
