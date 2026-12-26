@@ -4,7 +4,7 @@ Used for any repo without its own `lifecycles/<repo>.md`. Same as `examples/life
 
 1. `mr_open` — An MR exists for the branch. Owner: agent. Implement the goal, run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan --workspace .`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute` from the clean worktree to audit and push the exact commit (add `--target <base branch>` when the PR will target a nondefault branch). Put the draft MR's exact title and body in a JSON file outside the worktree as `{ "title": "...", "body": "...", "target": "<base branch>" }`, then run `python3 ~/.claude/skills/greenlight/scripts/audit.py gate pr <metadata.json> --execute` to audit and create the draft. Use the push gate for later agent pushes.
 2. `ci_green` — The head pipeline succeeded (or there's no CI). Owner: CI while it's running; agent when it failed.
-3. `no_conflicts` — No merge conflicts. Owner: agent (rebase).
+3. `no_conflicts` — No merge conflicts. Owner: agent (merge the target in; rebase a stack or a linear-history repo).
 4. `ready` — Not a draft. Owner: me (asks you first by default; opt in with `auto_ready` in `Options:` or `"auto_ready": true` in config.json so greenlight marks it ready automatically unless the goal says to keep it as a draft).
 5. `threads` — No unresolved threads. Owner: agent (verify, then fix or reply, and resolve).
 6. `approved` — The required approvals are in. Owner: reviewers.
