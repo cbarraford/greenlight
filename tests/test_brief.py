@@ -777,6 +777,10 @@ def test_handoff_names_everything_greenlight_may_decide():
     assert "will not decide anything alone" not in promo_out["spoken"]
     assert "agent-stuck (acme/api)" in promo_out["headline"]
 
+    # Two promotions in a short headline are counted, not cut to the first
+    two = _handoff({"autonomy.json": {"promotions": [{"kind": "agent-stuck", "repo": r, "risk": "low"} for r in ("acme/api", "acme/web")]}})
+    assert brief._render_handoff_template(two)["headline"] == "2 repo promotions"
+
     # Auto kinds + multiple promotions + deadline + Full send + running + held:
     # headline mentions promotions alongside auto kinds, keeps held count intact within MAX_HEADLINE_CHARS,
     # spoken notes overflow, and _diag_counts deduplicates overlapping auto/deadline kinds.
@@ -833,6 +837,9 @@ def test_handoff_leaves_out_full_send_members_whose_work_is_over():
     assert count({"branch": "other"}) == 0
     assert count({"mr": {"iid": 1, "state": "merged"}}) == 0
     assert count(local=True) == 0  # its folder is gone
+    assert count({"goal": "Fix it (parked)"}) == 0
+    for bad in ({"goal": 42}, {"comment": 42}, {"branch": 42}, {"mr": "x"}, {"mr": {"source_branch": 42}}):
+        assert count(bad) == 1, bad  # a damaged row never loses the handoff
 
 
 def test_spoken_handoff_keeps_the_held_count_with_long_repo_names():
@@ -955,9 +962,6 @@ def test_moves_the_orchestrator_logs_stay_apart_by_repo():
         log = Path(td) / "log.jsonl"
         with (mock.patch.object(orchestrate, "LOG", log, create=True), mock.patch.object(orchestrate, "record_dispatch", return_value="tok"),
               mock.patch.object(orchestrate, "live_worktree", side_effect=lambda r, *_a: dict(r)),
-              mock.patch.object(orchestrate, "branch_changed", return_value=False),
-              mock.patch.object(orchestrate, "link_changed", return_value=False),
-              mock.patch.object(orchestrate, "store_backfill"), mock.patch.object(orchestrate, "_review_current", return_value=True),
               mock.patch.object(audit, "merge_audit", return_value={"ok": True, "failed": []})):
             for act in (dispatched, backfilled, reviewed):
                 for repo in ("acme/api", "acme/web"):

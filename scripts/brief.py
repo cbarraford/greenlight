@@ -37,7 +37,6 @@ DAY_SECS = 24 * 3600
 SMALL_HOURS_END = 4  # a handoff before 04:00 belongs to the evening before
 MAX_WAITING_DECISIONS = 3
 MAX_HIGHLIGHTS = 5
-MAX_PROMOTIONS = 5
 MAX_MARKDOWN_CHARS = 6000
 MAX_HEADLINE_CHARS = 180
 MAX_SPOKEN_CHARS = 600
@@ -835,7 +834,12 @@ def _full_send_count(state: Path, rows: list[dict[str, Any]]) -> int:
     """Active workspaces in Full send, whose questions Greenlight may answer alone: not those the next tick prunes."""
     import fullsend  # noqa: PLC0415
     members = _as_dict(_read_json_obj(state / "fullsend.json").get("members"))
-    by_path = {fullsend.norm(r["path"]): {**r, "mr": _as_dict(r.get("mr"))} for r in rows if r.get("path")}
+
+    def text(d: dict[str, Any], *keys: str) -> dict[str, Any]:  # a damaged last.json: a field of another type is no field
+        return {**d, **{k: d[k] if isinstance(d.get(k), str) else "" for k in keys}}
+
+    by_path = {fullsend.norm(r["path"]): {**text(r, "goal", "comment", "branch"), "mr": text(_as_dict(r.get("mr")), "source_branch")}
+               for r in rows if r.get("path")}
     return sum(1 for k, v in members.items()
                if fullsend._is_member(v) and not v.get("joining") and not fullsend.is_over(k, v, by_path.get(k)))
 
@@ -878,7 +882,7 @@ def collect_handoff_facts(
 
     will_decide = {
         "auto_kinds": auto_kinds,
-        "promotions": promotions[:MAX_PROMOTIONS],
+        "promotions": promotions[:MAX_HIGHLIGHTS],
         "promotions_total": len(promotions),
         "deadline_kinds": deadline_kinds,
         "full_send_workspaces": full_send,
@@ -1103,8 +1107,8 @@ def _handoff_held_lines(hm: dict[str, Any], until: str) -> list[str]:
     for t in hm["tasks"][:5]:
         tag = "stalled" if t["stalled"] else f"due {t['due']}"
         lines.append(f"- Task ({tag}): {t['text']}")
-    shown = len(hm["tasks"][:5])
-    lines.extend(_more(hm["tasks_total"], shown, "task" if hm["tasks_total"] - shown == 1 else "tasks"))
+    if rest := hm["tasks_total"] - len(hm["tasks"]):
+        lines.append(f"+{_count(rest, 'more task')}.")
     return lines
 
 
