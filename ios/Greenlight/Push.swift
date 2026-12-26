@@ -9,6 +9,7 @@ import WidgetKit
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        Lock.shared.start()
         #if DEBUG && targetEnvironment(simulator)
         if let from = GreenlightApp.argument("pushes").flatMap(URL.init) { Task { await collect(from) } }
         #endif

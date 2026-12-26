@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 
+import chief_perms
 import chief_read
 
 
@@ -17,13 +18,17 @@ def test_read_tool_stdio(gl_home, tmp_path):
     gh.write_text('#!/bin/sh\nprintf "%s " "$@"\n')
     gh.chmod(0o700)
     denied = [f"cat {root}/outside/bin/gh", f"ls {root}/..", "gh pr merge 1", "gh pr view 1 ; echo hi",
+              f"cat {gl_home}/web-terminal.token", f"cat {gl_home}/secrets/key",
               "gh pr view --web", "glab mr view -R", "cat '", f"touch {root}/edit", "gh pr view --repo -x"]
+    (gl_home / "secrets").mkdir()
+    for name in ("web-terminal.token", "secrets/key"):
+        (gl_home / name).write_text("s3cret")
     commands = [f"cat {root}/file", f"ls {root}", "gh pr view 544 --repo a/b --json title", *denied]
     requests = [{"method": "initialize", "params": {"protocolVersion": "2025-06-18"}}, {"method": "tools/list"}]
     requests += [{"method": "tools/call", "params": {"name": "chief_read", "arguments": {"command": cmd}}} for cmd in commands]
     requests += [{"method": "unknown"}, {"method": "tools/call", "params": {"name": "chief_read"}}]
     data = ["{broken", "[]"] + [json.dumps({"id": i, **req}) for i, req in enumerate(requests)]
-    proc = subprocess.run([sys.executable, chief_read.__file__, json.dumps([str(root)]), "[]"],
+    proc = subprocess.run([sys.executable, chief_read.__file__, json.dumps([str(root), str(gl_home)]), "[]"],
                           env=dict(os.environ, PATH=str(bin_dir) + ":" + os.environ["PATH"], GREENLIGHT_HOME=str(gl_home)),
                           input='{"method":"notifications/initialized"}\n' + "\n".join(data), text=True, capture_output=True, check=True)
     results = [json.loads(line) for line in proc.stdout.splitlines()]
@@ -31,6 +36,7 @@ def test_read_tool_stdio(gl_home, tmp_path):
     assert "tools" in results[0]["result"]["capabilities"] and str(root) in results[1]["result"]["tools"][0]["description"]
     assert [r["result"]["content"][0]["text"] for r in results[2:5]] == ["hello", "file\noutside", commands[2][3:] + " "]
     assert all(r["result"]["isError"] for r in results[5:-2]) and not (root / "edit").exists()
+    assert "s3cret" not in proc.stdout
     assert [r["error"]["code"] for r in results[-2:]] == [-32601, -32602]
 
 
@@ -67,10 +73,10 @@ def test_nested_exclusion_and_utf8_page(gl_home, tmp_path, monkeypatch):
     child.mkdir(parents=True)
     (gl_home / "last.json").write_text(json.dumps({"rows": [{"path": str(path)} for path in (parent, child)]}))
     monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps([str(parent)]))
-    monkeypatch.setattr(chief_read.chief_perms, "home", lambda: str(gl_home))
-    profile = chief_read.chief_perms.profile()
+    monkeypatch.setattr(chief_perms, "home", lambda: str(gl_home))
+    profile = chief_perms.profile()
     assert f"Read(/{child}/**)" in profile["permissions"]["deny"]
-    flags = chief_read.chief_perms.chief_args("codex", profile)
+    flags = chief_perms.chief_args("codex", profile)
     assert f'"{child}"="none"' in " ".join(flags)
     args = next(flag for flag in flags if flag.startswith("mcp_servers.chief.args="))
     _, roots, excluded = json.loads(args.split("=", 1)[1])
@@ -88,7 +94,7 @@ def test_transcript_link_pinned_at_launch(tmp_path, monkeypatch):
     (logs / "turn").write_text("answer")
     link = tmp_path / "sessions"
     link.symlink_to(logs)
-    roots = chief_read.chief_perms.profile([])["permissions"]["additionalDirectories"]
+    roots = chief_perms.profile([])["permissions"]["additionalDirectories"]
     assert str(logs.resolve()) in roots
     link.unlink()
     assert chief_read.call({"command": f"cat {logs.resolve()}/turn"}, roots)["content"][0]["text"] == "answer"

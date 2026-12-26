@@ -21,8 +21,8 @@ NOON = {"enabled": True, "start": 0, "end": 0, "tz": "UTC", "interrupt": [], "at
 
 
 @pytest.fixture
-def key(tmp_path):
-    p = tmp_path / "push.p8"
+def key(tmp_path_factory):
+    p = tmp_path_factory.mktemp("keys") / "push.p8"  # Chief reads the home
     subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(p)], check=True, capture_output=True)
     p.chmod(0o600)
     return p
@@ -43,7 +43,7 @@ def host(tmp_path, monkeypatch, key):
         return h.says
     monkeypatch.setattr(phone_push, "_curl", curl)
     with phone_api._devices(write=True) as doc:
-        doc["devices"] = [{"id": "phone1", "name": "iPhone", "hash": "x", "paired": 1, "seen": 1}]
+        doc["devices"] = [{"id": "phone1", "name": "iPhone", "hash": "x", "paired": int(time.time()), "seen": int(time.time())}]
     assert phone_push.register(phone_api._devices, "phone1", {"token": TOKEN, "topic": "com.example.app", "sandbox": True})
     return h
 
@@ -150,7 +150,7 @@ def test_a_dead_token_is_dropped_and_a_blip_is_tried_again_later(host):
 
 def test_one_phone_apple_refuses_does_not_quiet_the_others(host):
     with phone_api._devices(write=True) as doc:
-        doc["devices"].append({"id": "phone2", "name": "iPhone", "hash": "y", "paired": 1, "seen": 1})
+        doc["devices"].append({"id": "phone2", "name": "iPhone", "hash": "y", "paired": int(time.time()), "seen": int(time.time())})
     phone_push.register(phone_api._devices, "phone2", {"token": "cd" * 32, "topic": "com.example.app", "sandbox": True})
     ask(1)
     now = time.time()

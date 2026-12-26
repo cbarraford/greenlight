@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 
 ENV = "GREENLIGHT_FROM"
 WHY = "This stays on your Mac: ask Chief there."
 PROMPT = (" In this conversation the user is on their iPhone, away from the Mac: keep replies short, in plain words, with no tables, visuals or "
           "[hexes], [stage], [console] or [open] marks. From here nobody can merge, approve or sign off an MR, promote autonomy, accept a "
           "verifier's verdict, trust a folder, start full send or steward, or lift a hold, and Greenlight refuses it. Asked for one of those, "
-          "say it stays on the Mac and they can ask you there; never look for another way to do it.")
+          "say it stays on the Mac and they can ask you there; never look for another way to do it. Read GitHub and GitLab with one plain gh or "
+          "glab command: numbers, --repo, --json, --search, --state and --limit work, --jq, --template, redirects and variables don't.")
 ENGINES = ("claude", "codex")  # whose safe mode is known to hold: Claude runs with our rules only, Codex with no shell at all
 
 # Our own scripts, by "<script> <subcommand>". Not dash.py answer or tree goal|hold|cfg|rm, ade terminal send, peers.py, audit.py,
@@ -40,9 +42,15 @@ FORGE = {
              "issue": {"close", "create", "list", "note", "reopen", "update", "view"}, "ci": {"list", "retry", "status", "view"}},
 }
 GIT = frozenset({"diff", "log", "rev-parse", "show", "status"})
-# Only ones that can't write: not uniq (its second file), printf (-v sets a variable, and runs code) or date (-s)
-PLAIN = frozenset({"cat", "cut", "column", "df", "du", "echo", "egrep", "fgrep", "grep", "head", "jq", "ls", "ps", "pwd",
+# Only ones that can't write: not uniq (its second file), printf (-v sets a variable, and runs code) or date (-s). Nor jq and ps:
+# both can print the environment
+PLAIN = frozenset({"cat", "cut", "column", "df", "du", "echo", "egrep", "fgrep", "grep", "head", "ls", "pwd",
                    "stat", "tail", "tr", "uname", "wc", "whoami"})
+NO_FILES = frozenset({"df", "echo", "pwd", "tr", "uname", "whoami"})  # their arguments are never a file's name
+GREPS = frozenset({"egrep", "fgrep", "grep"})
+FORGE_VERBS = frozenset({"cancel", "close", "reopen", "rerun", "retry"})  # they take a number and a repository, nothing else
+FORGE_DATA = frozenset({"--repo", "-R", "--json", "--limit", "-L", "--state", "--author", "--assignee", "--base", "--branch", "--head", "--label",
+                        "--milestone", "--status", "--workflow"})
 SLASH = re.compile(r"(?:^|=|^-\w)\s*/\w+(?:\s|$)")  # "/merge" in a comment is an order to the forge
 MERGES = re.compile(r"--?[\w-]*(?:merge|approve|admin|auto\b)", re.I)  # a forge flag that merges or approves
 BOT = re.compile(r"(?:/|@[\w\[\]-]+\s.*?)\b(?:merge|approve|squash)\b", re.I)  # words a forge or its bots act on: "/merge", "@dependabot merge"
@@ -53,6 +61,12 @@ FLAGS = frozenset({"-a", "-B", "-b", "-d", "-H", "-l", "-m", "-R", "-r", "-s", "
 # A command bash reads just as chief_perms._segments does: outside quotes nothing it would expand, escape or take for a comment, no
 # expansion in double quotes, and no quoted text that is only an operator. Without this, what is checked isn't what runs.
 LITERAL = re.compile(r"""(?:[^\s'"\\$`#{}*?\[\]~\x00-\x1f\x7f]|[ \t]|'(?![();<>&|]+')[^']*'|"(?![();<>&|]+")(?:[^"\\$`]|\\["\\])*")*""")
+# Text a phone shows as nothing at all, which could split or hide a word: besides Unicode's format characters (Cf)
+UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0e\uffa0\U000e0100-\U000e01ef]|(?<=\\w)\ufe0f")
+# Chief's own shell is zsh, which reads two more things than bash outside quotes: =name as that program's file, and ^ in file names
+ZSH = re.compile(r"\^|(?:^|[\s;&|'])=")
+QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""")
+GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
 
 
 def here() -> bool:
@@ -63,6 +77,144 @@ def refuse() -> None:
     """Stop this process: for a CLI's own entry point."""
     if here():
         raise SystemExit(WHY)
+
+
+def secret(path: str) -> bool:
+    """Whether a file in the state folder holds a token or key (chief_perms._secret_rules says the same to Claude)."""
+    import chief_perms  # noqa: PLC0415
+    rel = os.path.relpath(os.path.realpath(path).lower(), os.path.realpath(chief_perms.home()).lower()).split(os.sep)  # macOS ignores case
+    return rel[0] != ".." and (rel[0] in ("secrets", "webhooks") or rel[-1] == "salt" or rel[-1].endswith((".token", ".key", ".p8")))
+
+
+def in_reach(path: str) -> bool:
+    """Whether this is in one of Chief's own folders at all, a secret or not: where a key of the user's own doesn't belong."""
+    import chief_perms  # noqa: PLC0415 - it imports this module
+    real = os.path.realpath(path)
+    return any(os.path.commonpath([real, r]) == r for r in map(os.path.realpath, chief_perms.profile()["permissions"]["additionalDirectories"]))
+
+
+def readable(path: str, deep: bool = False) -> bool:
+    """Whether Chief may read this file or folder without asking: one of its own folders, and no secret or other window's workspace.
+    Links are followed first. `deep`: everything below it too."""
+    import chief_perms  # noqa: PLC0415 - it imports this module
+    real = os.path.realpath(path)
+    within = lambda p, r: os.path.commonpath([p, r]) == r
+    kept_out = [os.path.realpath(r) for r in chief_perms.excluded_dirs(chief_perms.profile()["permissions"])]
+    if deep and any(within(r, real) for r in (*kept_out, os.path.realpath(os.path.join(chief_perms.home(), "diag")))):
+        return False
+    return in_reach(real) and not any(within(real, r) for r in kept_out) and not secret(real)
+
+
+def _plain_ok(argv: list[str], cwd: str) -> bool:
+    """A command that only prints. The files it names must be ones Chief may read."""
+    head, rest = argv[0], argv[1:]
+    if head in NO_FILES:
+        return True
+    if head in GREPS:  # "-A 3" is "-A3"
+        rest = [a + after if re.fullmatch("-[ABCm]", a) and after.isdecimal() else a for before, a, after in zip(["", *rest], rest, [*rest[1:], ""], strict=False)
+                if not (a.isdecimal() and re.fullmatch("-[ABCm]", before))]
+    flags = [a for a in rest if a.startswith("-") and a != "-"]
+    if head not in ("cut", "column") and any("/" in a or ".." in a for a in flags):  # grep -f/a/file, wc --files0-from=/a/file
+        return False
+    files = [a for a in rest if a not in flags and a != "-"]
+    if head in GREPS:
+        if any(re.match(r"--de|--di|-[^-]*[RSd]", a) for a in flags):  # follows links out of the folder it searches
+            return False
+        if files and all(GREP_BARE.fullmatch(a) for a in flags):
+            files = files[1:]  # what it looks for. With any other flag that could be a file, so it's checked as one
+        elif any(re.match(r"--rec|-[^-]*r", a) for a in flags):
+            files.append(cwd)
+        if not files and any(re.match(r"--rec|-[^-]*r", a) for a in flags):
+            files = [cwd]
+    return all(".." not in a.split("/") and readable(os.path.join(cwd, a), deep=head in GREPS) for a in files)
+
+
+def forge_read(argv: list[str]) -> bool:
+    """A gh or glab command that only reads, with nothing but data after it: no --jq or --template (both read the environment), no
+    browser, plugin or file. What Chief may run without asking, from the phone and in Codex (chief_read.py)."""
+    import chief_perms  # noqa: PLC0415
+    if tuple(argv[:3]) not in {(cli, group, verb) for cli, group, verbs in chief_perms.FORGE_READS for verb in verbs}:
+        return False
+    rest = iter(argv[3:])
+    named = 0
+    for word in rest:
+        flag, eq, value = word.partition("=") if word.startswith("--") else (word, "", "")
+        if flag in FORGE_DATA or flag == "--search":
+            value = value if eq else next(rest, "")
+            repo = flag in ("--repo", "-R")
+            if not re.fullmatch(r"[\w@][\w.,/@-]*" if repo else r"[^\s-].*", value) or repo and argv[0] == "gh" and value.count("/") > 1:  # a/b/c names another host
+                return False
+        elif not word.startswith("-"):  # a number, a branch or a repository; never a link, which can name another host
+            named += 1
+            if named > 1 or not re.fullmatch(r"\w[\w./-]*", word) or argv[1] == "repo" and word.count("/") > 1:
+                return False
+        elif word not in ("--comments", "--name-only", "--patch", "--log", "--log-failed"):
+            return False
+    return True
+
+
+def free(cmd: object, cwd: str) -> bool:
+    """Whether the phone's Chief may run this without a tap (chief_perms.hook): forge reads, and what only prints them."""
+    import chief_perms  # noqa: PLC0415
+    plain = isinstance(cmd, str) and LITERAL.fullmatch(cmd) and not ZSH.search(QUOTED.sub("'", cmd))
+    parts = chief_perms._segments(cmd) if plain else None
+    return bool(parts) and any(argv[0] in FORGE for argv, _ in parts or []) and all(
+        forge_read(argv) or argv[0] in PLAIN and _plain_ok(argv, cwd) for argv, _ in parts or [])
+
+
+def may_tell(cmd: object, cwd: str) -> bool:
+    """Whether a command could print a secret from the state folder. Claude runs what only reads without asking, and its rules see a file's
+    name but not a search of the folder it's in. One we can't read plainly might."""
+    import chief_perms  # noqa: PLC0415
+    if not isinstance(cmd, str) or not cmd.strip():
+        return False
+    text = re.sub(r"\s+(?:2>\s?/dev/null|2>&1)(?=\s|$)", "", cmd)
+    parts = chief_perms._segments(text) if LITERAL.fullmatch(text) and not ZSH.search(QUOTED.sub("'", text)) else None
+    if parts is None:
+        return True
+    home = os.path.realpath(chief_perms.home()).lower()
+    moves = [argv for argv, _ in parts if argv[0] == "cd"]
+    if len(moves) > 1 or any(len(argv) != 2 or argv[1].startswith("-") for argv in moves):
+        return True  # what follows could be read from anywhere
+    for argv, _ in parts:
+        here_too = argv[0] == "rg" or argv[0] in GREPS and any(re.match(r"--rec|--di|-[^-]*[rRd]", a) for a in argv)
+        for word in (*argv[1:], *(["."] if here_too else [])):
+            name = re.sub(r"^-[^/=]*=?", "", word)  # -f/a/file, --file=a
+            real = os.path.realpath(os.path.join(cwd, name))
+            above = os.path.commonpath([real.lower(), home]) == real.lower() or real.lower() == os.path.join(home, "diag")
+            if name and (secret(real) or above and argv[0] not in ("ls", "du", "stat", "echo")):
+                return True
+        if argv[0] == "cd":
+            cwd = os.path.realpath(os.path.join(cwd, argv[1]))
+    return False
+
+
+def _forge_ok(argv: list[str]) -> bool:
+    cli, group, verb, args = argv[0], argv[1], argv[2], argv[3:]
+    if verb not in FORGE[cli].get(group, ()):
+        return False
+    if verb in WRITES:
+        return _says_all(verb, args) and not any(MERGES.match(a) or BOT.search(a) for a in args)
+    if verb in FORGE_VERBS:
+        repo = [i for i, a in enumerate(args) if a in ("-R", "--repo")]
+        words = [a for i, a in enumerate(args) if i not in repo and i - 1 not in repo]
+        return all(re.fullmatch(r"[\w][\w./-]*", args[i + 1]) if i + 1 < len(args) else False for i in repo) and \
+            all(w.isdecimal() or w == "--failed" and verb == "rerun" for w in words)
+    return forge_read(argv)
+
+
+def _git_ok(argv: list[str]) -> bool:
+    """git -C <a workspace> <verb> …. Only a workspace itself: any other folder's git config can name a program for git to run."""
+    import chief_perms  # noqa: PLC0415
+    if len(argv) < 4 or argv[1] != "-C" or argv[2] not in chief_perms.worktrees():
+        return False
+    verb, args = argv[3], argv[4:]
+    if verb == "fetch":  # a remote's name and branches; no refspec, path, transport or --upload-pack
+        names = [a for a in args if not a.startswith("-")]
+        return all(re.fullmatch(r"[\w./-]+", a) and (not a.startswith("-") or a in ("--prune", "--all", "--tags")) for a in args) \
+            and not any("/" in a or a.startswith(".") for a in names[:1])
+    # git takes shortened flags, and compares any two files when one is outside the workspace or --no-index says so
+    return verb in GIT and not any(a.startswith(("--o", "--e", "--te", "--no-i", "-O", "/")) and a != "--oneline" or ".." in a.split("/") for a in args)
 
 
 def _says_all(verb: str, args: list[str]) -> bool:
@@ -76,15 +228,12 @@ def _says_all(verb: str, args: list[str]) -> bool:
 def _part_ok(argv: list[str], scripts_dir: str) -> bool:
     head, rest = argv[0], argv[1:]
     if head in PLAIN:
-        return True
+        import chief_perms  # noqa: PLC0415
+        return _plain_ok(argv, chief_perms.home())  # chat.py runs it in a folder of its own in there
     if head in FORGE and len(rest) > 1:
-        if rest[1] in WRITES and not _says_all(rest[1], rest[2:]):
-            return False
-        return rest[1] in FORGE[head].get(rest[0], ()) and not any(MERGES.match(a) or BOT.search(a) for a in rest[2:])
-    if head == "git" and len(rest) > 2 and rest[0] == "-C":
-        if rest[2] == "fetch":  # a remote and branches; no refspec, transport or --upload-pack
-            return all(re.fullmatch(r"[\w./-]+", a) and (not a.startswith("-") or a in ("--prune", "--all", "--tags")) for a in rest[3:])
-        return rest[2] in GIT and not any(a.startswith(("--o", "--e", "--te")) and a != "--oneline" for a in rest[3:])  # git takes shortened flags
+        return _forge_ok(argv)
+    if head == "git":
+        return _git_ok(argv)
     if head == "python3" and rest and os.path.dirname(rest[0]) == scripts_dir:
         mine = [os.path.basename(rest[0]), *rest[1:]]
         if mine[:2] == ["dash.py", "park"]:
@@ -98,9 +247,13 @@ def held_command(cmd: str) -> str | None:
     import asks  # noqa: PLC0415 - these import this module
     import chief_perms  # noqa: PLC0415
     import phone_answers  # noqa: PLC0415
+    if UNSEEN.search(cmd) or any(unicodedata.category(c) == "Cf" for c in cmd):
+        return WHY  # what the phone shows isn't all there is
     parts = chief_perms._segments(cmd) if LITERAL.fullmatch(cmd) else None
     if parts is None or not all(_part_ok(argv, chief_perms.SCRIPTS) for argv, _ in parts):
         return WHY
+    if any(piped and argv[0] == "python3" and before[0] != "echo" for (before, _), (argv, piped) in zip(parts, parts[1:], strict=False)):
+        return WHY  # a script of ours would act on words the phone doesn't show
     words = [a for argv, _ in parts for a in argv]
     if any(argv[0] in FORGE for argv, _ in parts) and any(SLASH.search(a) for a in words):
         return WHY

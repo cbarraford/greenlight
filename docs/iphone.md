@@ -10,7 +10,9 @@ Set up a host first, then put the app on your phone, then pair the two.
 ## Set up a host
 
 Do this on each host you want on your phone. You need [Tailscale](https://tailscale.com) on the host and on the phone, signed in to the
-same tailnet, with HTTPS certificates turned on for the tailnet.
+same tailnet as the same person, with HTTPS certificates turned on for the tailnet. The host answers only devices signed in to Tailscale as its
+owner. A host with Tailscale tags has no owner, so name one in `~/.greenlight/config.json`: `"phone": {"enabled": true, "owner": "you@example.com"}`.
+`"owner": "*"` lets every device your tailnet's access rules allow ask to pair.
 
 `python3 scripts/phone_api.py check` says what's set up and the next thing to do. The steps are:
 
@@ -109,7 +111,11 @@ python3 scripts/phone_api.py pair
 
 This prints a link and a code that work once, for 10 minutes, and a QR code if `qrencode` is installed. On the phone, scan the QR code with
 the camera, or open the link, or tap **Pair a host…** in Greenlight and type the address and the code. Check the address it shows, then tap
-**Pair**. Do this again for each host.
+**Pair**.
+
+The phone can do nothing yet. A Mac asks whether to allow it; click **Allow** if the name is your phone's. On a host with no screen, or if you
+missed the question, `phone_api.py devices` lists the phone and `phone_api.py allow <id>` allows it. A phone nobody allows within 10 minutes is
+forgotten. Do this again for each host.
 
 ## Notifications
 
@@ -127,13 +133,15 @@ Pushes need a key from your Apple developer account. Without the key, everything
 2. Copy it to each host, readable only by you:
 
    ```bash
-   mv AuthKey_*.p8 ~/.greenlight/apns.p8 && chmod 600 ~/.greenlight/apns.p8
+   mkdir -p ~/.config/greenlight && mv AuthKey_*.p8 ~/.config/greenlight/apns.p8 && chmod 600 ~/.config/greenlight/apns.p8
    ```
+
+   Not in `~/.greenlight` or a project: Chief can read those, so the server refuses a key kept there.
 
 3. Add it to `~/.greenlight/config.json`, with the key ID and your team ID:
 
    ```json
-   "phone": {"enabled": true, "push": {"key": "~/.greenlight/apns.p8", "key_id": "ABCDE12345", "team_id": "ABCDE12345"}}
+   "phone": {"enabled": true, "push": {"key": "~/.config/greenlight/apns.p8", "key_id": "ABCDE12345", "team_id": "ABCDE12345"}}
    ```
 
 4. Open Greenlight on the phone once and allow notifications. Then send a test, which also says what Apple answered:
@@ -153,16 +161,16 @@ thinking, in the same conversation as the typed chat. Answers also show as text,
 It needs a key from [OpenAI](https://platform.openai.com/api-keys) or [Google AI Studio](https://aistudio.google.com/apikey), and calls cost what
 that service charges.
 
-1. Put the key in a file on the host that only you can read:
+1. Put the key in a file on the host that only you can read, outside `~/.greenlight` and your projects, as above:
 
    ```bash
-   (umask 077; cat > ~/.greenlight/live.key)   # paste the key, then press Return and Control-D
+   (umask 077; mkdir -p ~/.config/greenlight; cat > ~/.config/greenlight/live.key)   # paste the key, then press Return and Control-D
    ```
 
 2. Say which service it's for in `~/.greenlight/config.json`, `"openai"` or `"gemini"`:
 
    ```json
-   "phone": {"enabled": true, "live": {"provider": "openai", "key": "~/.greenlight/live.key"}}
+   "phone": {"enabled": true, "live": {"provider": "openai", "key": "~/.config/greenlight/live.key"}}
    ```
 
 3. Open the Chief tab and tap **Live Chat**, at the top right. Without a key it says what's missing.
@@ -193,10 +201,14 @@ that was. iOS hides what it holds up while the phone is locked if you turn that 
 
 ```bash
 python3 scripts/phone_api.py devices       # their ids, and when each was last seen
-python3 scripts/phone_api.py revoke <id>   # its next request is refused
+python3 scripts/phone_api.py revoke <id>   # its next request is refused, and Chief stops what it was doing for it
 ```
 
 Or on the phone: the hosts button at the top right, then **Unpair…**.
+
+Either way Chief stops the reply it was working on for that phone. Agents it had already started in a workspace keep going: stop those on the Mac.
+
+A pairing also ends by itself 90 days after you made it, or after 30 days without use. Pair again then.
 
 To turn the whole thing off, set `"enabled": false`; the server stops within a minute. `phone_api.py uninstall` removes the service, and
 `tailscale serve --https=8443 off` removes the address.
@@ -220,7 +232,8 @@ verdict, trusting a folder, and any kind of question that isn't on the list in `
 
 ## What Chief may do from your phone
 
-Chief can look things up, keep your tasks, and start or message agents. Anything else it wants to run shows on the phone with **Allow once** and
+Chief can look things up, keep your tasks, and start or message agents. Looking things up covers your workspaces, Greenlight's own files, and
+`gh` and `glab` commands that only read. Anything else it wants to run shows on the phone with **Allow once** and
 **Deny**. Allowing runs exactly the command shown, one time. For a page on the web or a file, it covers the site or folder shown until that
 reply ends. There is no "always allow" on the phone.
 
@@ -228,12 +241,20 @@ What stays on the Mac stays there when Chief is asked too: Greenlight's own comm
 phone's conversation, and Chief runs without your Claude settings, so nothing you allowed on the Mac is allowed here. An agent Chief starts or messages
 for you works with that agent's usual permissions, but Chief can't tell it to merge or land something.
 
-Chief runs on Claude or Codex here. Codex can only read: it can't ask you for a permission from the phone.
+Chief runs on Claude or Codex here, and both ask you the same way.
 
 ## How it's protected
 
+A paired phone can start agents and tell them what to do, and those agents work on your host with their usual permissions. Treat a paired phone
+like the keyboard of that host.
+
+- Greenlight on the phone opens with Face ID, Touch ID or the passcode, and asks again after a minute away. It doesn't open on a phone without a
+  passcode. A notification can be answered without opening Greenlight: iOS asks for the phone itself to be unlocked, not for your face again.
+- A new phone can do nothing until you allow it on the host. Chief refuses to do that from a phone's conversation.
+- The host checks who Tailscale says is asking, on every request, and refuses anyone but its owner.
 - It listens on 127.0.0.1 only. `tailscale serve` is the way in, over HTTPS.
-- Each phone has its own 256-bit token. The host keeps only its hash, in `~/.greenlight/phone.json` (mode 0600).
+- Each phone has its own 256-bit token. The host keeps only its hash, in `~/.greenlight/phone.json` (mode 0600). The token stops working 90 days after
+  pairing, or after 30 days without use.
 - There are no cookies, and requests from web pages or from Funnel are refused.
 - Ten wrong pairing codes in a minute stop pairing for everyone until the minute is up.
 - A push carries no question text, no names and no paths. The push key stays on the host.

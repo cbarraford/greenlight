@@ -4,7 +4,7 @@ A phone hears about a question once, when it starts to hold you up: its kind rai
 config.json) and away hours don't hold it. The push names the question by id and says nothing about it; the phone fetches the words over
 Tailscale. When a question it was told about closes, a silent push lets the phone take the notification down.
 
-config.json `phone.push`: {"key": "~/.greenlight/apns.p8", "key_id": "…", "team_id": "…"}, from developer.apple.com › Keys. Without it
+config.json `phone.push`: {"key": "~/.config/greenlight/apns.p8", "key_id": "…", "team_id": "…"}, from developer.apple.com › Keys. Without it
 nothing is sent. Apple needs HTTP/2 and an ES256 signature, which Python's standard library has neither of: curl and openssl do them."""
 from __future__ import annotations
 

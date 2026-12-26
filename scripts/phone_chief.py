@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -102,7 +102,7 @@ def _unspent(doc: dict[str, Any]) -> None:
 
 @contextlib.contextmanager
 def _thread() -> Iterator[dict[str, Any]]:
-    """thread.json, under its lock and written back: {"messages": [{id, kind, text, at, about?, turn?, reply?, lost?, decided?, why?, stopped?, denied?}],
+    """thread.json, under its lock and written back: {"messages": [{id, kind, text, at, by?, about?, turn?, reply?, lost?, decided?, why?, stopped?, denied?}],
     "ids": [...], "denied": [...]}. A message being started holds the lock, so one still `starting` here was cut off by a restart."""
     folder().mkdir(mode=0o700, parents=True, exist_ok=True)
     f = folder() / "thread.json"
@@ -327,14 +327,15 @@ def _asking(doc: dict[str, Any]) -> bool:
         return False
 
 
-def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str | None = None) -> dict[str, Any]:
-    """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed": nothing was sent."""
+def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str | None = None, by: str = "") -> dict[str, Any]:
+    """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed": nothing was sent.
+    `by`: the phone it's from, when `mid` doesn't start with it."""
     with _thread() as doc:
         if mid in doc["ids"]:
             return {"did": "sent"}
         if _running(doc) or kind == "answer" and _asking(doc):
             return dict(BUSY)
-        return _start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {})}, body if body is not None else text, [])
+        return _start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {}), **({"by": by} if by else {})}, body if body is not None else text, [])
 
 
 def decide(mid: str, asked: str, ids: list[str], yes: bool) -> dict[str, Any]:
@@ -375,12 +376,31 @@ def _quick(cmd: str) -> bool:
     return p.returncode == 0
 
 
-def stop() -> dict[str, Any]:
+def _worker(doc: dict[str, Any]) -> str | None:
+    """The phone Chief is working for: the one that sent the last message, or allowed it, until its turn is over or was stopped.
+    One that never said whether it started (`lost`) may be going too."""
+    m = doc["messages"][-1] if doc["messages"] else {}
+    if not m or m.get("stopped") or m.get("reply") and not _alive(m["turn"]):
+        return None
+    return m.get("by") or (m["id"].partition(":")[0] if m["kind"] != "answer" else None)
+
+
+def worker() -> str | None:
+    if not (folder() / "thread.json").exists():
+        return None
+    with _thread() as doc:
+        return _worker(doc)
+
+
+def stop(only: str | None = None) -> dict[str, Any]:
+    """`only`: just what this phone started."""
     with _thread() as doc:  # held throughout, or this could stop a turn that started meanwhile
+        if only is not None and _worker(doc) != only:
+            return {"did": "stopped"}  # it ended by itself
         if not _quick("stop"):
             return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
         for m in doc["messages"][-1:]:
-            if m.get("turn") and not m.get("reply"):
+            if only is not None or m.get("turn") and not m.get("reply"):
                 m["stopped"] = True  # relay doesn't try this one again
     return {"did": "stopped"}
 
@@ -418,18 +438,21 @@ def _heard(mid: str) -> bool | None:
         return False
 
 
-def relay() -> None:
-    """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land), and mark it once a model has it."""
+def relay(paired: Container[str]) -> None:
+    """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land), and mark it once a model has it. One from
+    a phone that is no longer paired goes nowhere: its question is open again."""
     waiting = [r for r in decisions.load() if (r.get("chief") or {}).get("state") == "waiting"]
     if not waiting:
         return
     r = min(waiting, key=lambda r: r.get("answered_ns") or 0)
-    if r.get("answer") and not r.get("undone"):
+    live = r.get("answer") and not r.get("undone")
+    trusted = r.get("device") in paired
+    if live and trusted:
         mid = f"answer-{r['id']}-{r['answered_ns']}"
         heard = _heard(mid)
         if heard is False:
             body = f"{decisions.REPLY['notification']}{r['question']}\")\n{r['answer']}"
-            if send(mid, r["answer"], kind="answer", about=r["question"], body=body)["did"] == "failed":
+            if send(mid, r["answer"], kind="answer", about=r["question"], body=body, by=r["device"])["did"] == "failed":
                 raise OSError("Chief couldn't be started")
         if not heard:
             return
@@ -437,3 +460,7 @@ def relay() -> None:
         for x in recs:
             if x["id"] == r["id"] and x.get("answered_ns") == r.get("answered_ns") and x.get("chief"):
                 x["chief"] = {"state": "sent"}
+                if live and not trusted:
+                    x.update(answer=None, answered=None, answer_via=None, choice=None)
+                    for k in ("answered_ns", "chief", "device", "picked"):
+                        x.pop(k, None)

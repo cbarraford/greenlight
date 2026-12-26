@@ -20,7 +20,10 @@ import sys
 import time
 import urllib.parse
 import uuid
+from typing import Any
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import diag
 import phone_origin
 import subscriptions
 from _gl import paths as _gl_paths
@@ -100,12 +103,20 @@ def valid_rule(rule):
 
 
 def _read_rules(wts):
-    allow = [f"Bash({cli} {grp} {verb}:*)" for cli, grp, verbs in FORGE_READS for verb in verbs]
-    # a prefix rule lets through every flag: --output writes a file and branch -D deletes, so from a phone those reads are asked about
+    # a prefix rule lets through every flag: --jq prints the environment, --output writes a file and branch -D deletes. So from a phone
+    # the forge's reads go through hook(), and git's are asked about
+    allow = [] if phone_origin.here() else [f"Bash({cli} {grp} {verb}:*)" for cli, grp, verbs in FORGE_READS for verb in verbs]
     git = ("status", "rev-parse") if phone_origin.here() else GIT_READS
     allow += [f"Bash(git -C {wt} {verb}:*)" for wt in wts for verb in git]
     allow += [f"Bash(python3 {SCRIPTS}/{s}:*)" for s in SCRIPT_READS] if _safe_dir(SCRIPTS) else []
     return allow
+
+
+def _secret_rules():
+    """What's in the state folder that Chief never reads: tokens, keys and what the diagnostics' hashes are made with."""
+    if not _safe_dir(home()):
+        return []
+    return [f"Read(/{home()}/{p})" for p in ("*.token", "*.key", "*.p8", "secrets/**", "webhooks/**", "diag/salt")]
 
 
 def _deny_rules(wts, extra):
@@ -128,8 +139,27 @@ def profile(wts=None):
     dirs = list(dict.fromkeys(d for d in (SKILL, home(), *wts, *logs) if _safe_dir(d) and os.path.isdir(d)))
     always = () if phone_origin.here() else load_always()  # "Always" was said on the Mac, about the Mac
     allow = [r for r in (*_read_rules(wts), *always) if valid_rule(r)]
-    deny = _deny_rules(wts, logs) + [f"Read(/{wt}/**)" for wt in excluded]
-    return {"permissions": {"allow": list(dict.fromkeys(allow)), "deny": deny, "additionalDirectories": dirs}}
+    deny = _deny_rules(wts, logs) + [f"Read(/{wt}/**)" for wt in excluded] + _secret_rules()
+    out: dict[str, Any] = {"permissions": {"allow": list(dict.fromkeys(allow)), "deny": deny, "additionalDirectories": dirs}}
+    if phone_origin.here():
+        cmd = shlex.join([sys.executable, os.path.join(SCRIPTS, "chief_perms.py"), "hook"])
+        out["hooks"] = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}]}
+    return out
+
+
+def excluded_dirs(permissions):
+    """The folders this profile keeps Chief out of: other windows' workspaces, and those that hold secrets."""
+    return [r[6:-4] for r in permissions.get("deny", ()) if r.startswith("Read(/") and r.endswith("/**)")]
+
+
+def hook(event):
+    """Claude's PreToolUse answer for a Bash call from the phone: allow a plain forge read, ask about what could print a secret (with
+    nobody there to ask, that's a no), and leave every other call to the rules."""
+    if not phone_origin.here() or not isinstance(event, dict) or event.get("tool_name") != "Bash":
+        return None
+    cmd, cwd = (event.get("tool_input") or {}).get("command"), str(event.get("cwd") or home())
+    says = "allow" if phone_origin.free(cmd, cwd) else "ask" if phone_origin.may_tell(cmd, cwd) else None
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": says}} if says else None
 
 
 def _segments(cmd):
@@ -239,7 +269,7 @@ def denial_item(tool, inp, dirs=()):
         return item
     if item["kind"] == "exec" and not phone_origin.held_command(item["command"]):
         return item | {"always": []}
-    if item["kind"] == "rule" and not MCP_TOOL_RE.fullmatch(item["rule"]):
+    if item["kind"] == "rule" and not MCP_TOOL_RE.fullmatch(item["rule"]) and not item["rule"].startswith("Read("):  # it has its folders
         return item
     return {"kind": "blocked", "what": item["what"][:600]}
 
@@ -333,7 +363,7 @@ def remove_always(rule):
 def chief_args(engine, settings):
     """Translate the read profile at each attempt, including resume and fallback. Only Claude understands stored Bash rules."""
     roots = settings["permissions"]["additionalDirectories"]
-    excluded = [rule.removeprefix("Read(/").removesuffix("/**)") for rule in settings["permissions"].get("deny", ()) if rule.startswith("Read(/") and rule.endswith("/**)")]
+    excluded = excluded_dirs(settings["permissions"])
     if engine == "agy":
         reads = [f"command({cli} {group} {verb})" for cli, group, verbs in FORGE_READS for verb in verbs]
         # The provider may auto-read temporary directories, even outside --add-dir.
@@ -344,10 +374,17 @@ def chief_args(engine, settings):
     # Scoped read-only filesystem, no general shell. The MCP child alone can contact the forge.
     fs = ", ".join(f'{json.dumps(root)}="read"' for root in [":minimal", *roots])
     nested = sorted({wt for wt in excluded if any(wt.startswith(root.rstrip("/") + "/") for root in roots)})
-    fs += "".join(f', {json.dumps(wt)}="none"' for wt in nested)
+    fs += "".join(f', {json.dumps(wt)}="none"' for wt in nested if os.path.isdir(wt))  # chief_read refuses one made later
     args = [os.path.join(SCRIPTS, "chief_read.py"), json.dumps(roots), json.dumps(nested)]
     config = ['default_permissions="chief"', f"permissions.chief.filesystem={{{fs}}}",
               "features.shell_tool=false", "features.unified_exec=false", "features.apps=false",
               f"mcp_servers.chief.command={json.dumps(sys.executable)}", f"mcp_servers.chief.args={json.dumps(args)}",
-              "mcp_servers.chief.required=true"]
+              f"mcp_servers.chief.env.GREENLIGHT_HOME={json.dumps(home())}", "mcp_servers.chief.required=true"]
     return ["--ignore-user-config", *[a for setting in config for a in ("-c", setting)]]
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["hook"]:
+    diag.install("chief_perms")
+    answer = hook(json.load(sys.stdin))
+    if answer:
+        print(json.dumps(answer))
