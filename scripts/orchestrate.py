@@ -4419,6 +4419,10 @@ def tick_and_auth(workspace=None, generation=None):
     except Exception as e:  # noqa: BLE001 - an outage ping that can't be sent never stops the tick
         out["phases"]["auth_end"] = {"ok": False, "error": str(e)[:200]}
     diag.event("phase", phase="auth_end", ok=out["phases"]["auth_end"]["ok"])
+    if not workspace:
+        import peers  # noqa: PLC0415
+        with contextlib.suppress(Exception):  # also after a scan that failed, or with no PR open: another host's timer may be dead
+            peers.boards()
     return out
 
 
