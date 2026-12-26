@@ -2,6 +2,8 @@ import SwiftUI
 
 @main struct GreenlightApp: App {
     static let store = makeStore()  // a push can start the app with no screen to own one
+    /// What @AppStorage keeps. The app's own, or a UI test's: the last test's project and List aren't this one's.
+    private static let kept = UserDefaults(suiteName: argument("vault").map { "test-" + $0 }) ?? UserDefaults()
     @UIApplicationDelegateAdaptor private var push: Push
 
     init() {  // the count on Loft is of things that need you, so it isn't the system's red
@@ -16,7 +18,9 @@ import SwiftUI
     }
 
     var body: some Scene {
-        WindowGroup { Root(push: push).environment(GreenlightApp.store).preferredColorScheme(GreenlightApp.look) }
+        WindowGroup {
+            Root(push: push).environment(GreenlightApp.store).defaultAppStorage(GreenlightApp.kept).preferredColorScheme(GreenlightApp.look)
+        }
     }
 
     /// A UI test's launch argument: `-poll 600` is "600". Nothing in a release build.
