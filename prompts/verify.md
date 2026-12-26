@@ -16,6 +16,7 @@ Diff-triggered reliability checklist (run every item whose trigger matches the d
    - If pre-baked try-out evidence (`bundle.json` / screenshot paths) for `{sha}` is already attached in your brief with all required hard gates green, do NOT re-run those already-passed gates — inspect the bundle/screenshots and jump straight to step 3 (Drive) and step 5 (Grade, passing `--grade-file <bundle.json>`).
    - Otherwise run `python3 {scripts_dir}/tryout.py run --base origin/{target} --reuse-ci --json` to execute (or reuse from tree cache / green CI checks) the diff-matched hard gates and repository `## Local Checks`, collecting the raw evidence bundle.
    - Boot the real app, service, or CLI cleanly using the repo's verification scripts or shortcuts.
+   - Never install, uninstall, stop or restart the host's own Greenlight services (`auto.py`, `phone_api.py`, `systemctl`, `launchctl`): they run this machine's work, and a temporary `HOME` doesn't isolate them. Use a throwaway machine, or record it under `--unproven`.
    - If a required tool, remote build host (`tryout.host`), browser engine, or integration identity is missing, record the exact gap under `--unproven` rather than silently downgrading to a unit test or claiming pass.
 
 3. Drive (at the real user surface).

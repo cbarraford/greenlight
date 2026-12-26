@@ -943,6 +943,30 @@ def _doctor_timer(add, self_update_on=False):
     return autos
 
 
+def _awake_secs():
+    """Seconds this machine has been awake since it last started or, on a Mac, last woke."""
+    up = time.monotonic()  # it stands still in sleep
+    if sys.platform == "darwin":
+        with contextlib.suppress(OSError, subprocess.SubprocessError, AttributeError):
+            out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.waketime"], capture_output=True, text=True, timeout=2).stdout
+            if woke := int(re.search(r"sec = (\d+)", out)[1]):  # 0: never slept
+                up = min(up, max(0.0, time.time() - woke))
+    return up
+
+
+def tick_age():
+    """Seconds this host has gone without the tick its automations need (since they were last saved, when it never ticked);
+    None when none is on. Another host reads it (peers.py): a timer that died can't report itself. Time asleep doesn't count."""
+    f, beat = home() / "automations.json", home() / "auto" / "last_tick"
+    try:
+        autos = json.loads(f.read_text())
+        if not isinstance(autos, dict) or not any(automation_on(a) for a in autos.values()):
+            return None
+        return round(max(0, min(time.time() - (beat if beat.exists() else f).stat().st_mtime, _awake_secs())))
+    except (OSError, ValueError):
+        return None
+
+
 def _doctor_self_update(add):
     """config.json's self_update is on, but the checkout can't be moved forward: it stays on old code and says nothing."""
     try:
@@ -1044,7 +1068,10 @@ def _doctor_driver(add, autos, now=None, quick=False):
                 late += bool(now - float(rec.get("due") or now) > 300)
     if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
         need_driver = bool(autos) or pending > 0
-        ok_driver: bool | None = True if (timed or watch) else (False if need_driver else None)
+        ok_driver: bool | None = True if watch else (False if need_driver else None)
+        if timed:  # as auto_timer has it: an automation that's on drives nothing while its timer is dead
+            beat = home() / "auto" / "last_tick"
+            ok_driver = beat.exists() and time.time() - beat.stat().st_mtime < 600
         add("tick_driver", ok_driver, state="timer" if timed else "watch" if watch else "none")
     add("microticks_overdue", late == 0, n=late)
     stray = 0

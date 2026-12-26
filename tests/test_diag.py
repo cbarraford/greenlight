@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -1062,6 +1063,19 @@ def test_doctor_driver_flags_no_driver_overdue_microticks_and_stray_uitest_apps(
     out.clear()
     diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), {}, now=1400.0)
     assert not {"tick_driver", "stray_uitest_apps"} & {c["check"] for c in out}  # no process list: no verdict
+
+
+def test_tick_driver_is_not_ok_while_the_timer_is_stale(diag_env, monkeypatch):
+    """An automation switched on is no driver when nothing has ticked: doctor said ok for 9 h beside a stale auto_timer."""
+    monkeypatch.setattr(diag.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "  1 01:00 /bin/zsh\n", ""))
+    (diag_env / "automations.json").write_text(json.dumps({"t": {"schedule": "* * * * *", "enabled": True}}))
+    (diag_env / "auto").mkdir(exist_ok=True)
+    beat = diag_env / "auto/last_tick"
+    for age, ok in ((7200, False), (30, True)):
+        beat.touch()
+        os.utime(beat, (time.time() - age,) * 2)
+        d = {c["check"]: c for c in diag.doctor(quick=True)["checks"]}
+        assert d["auto_timer"]["ok"] is ok and d["tick_driver"]["ok"] is ok, d
 
 
 def test_doctor_flags_a_tmux_server_near_its_open_file_limit(diag_env, monkeypatch):
