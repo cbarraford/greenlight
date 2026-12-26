@@ -191,27 +191,28 @@ def test_what_could_print_a_secret_is_asked_about(phone):
     (phone / "auto" / "up").symlink_to(phone)
     (phone / "verify" / "copy" / "diag").mkdir(parents=True)
     (phone / "verify" / "copy" / "diag" / "salt").touch()
-    asks = lambda cmd: (chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": f"{phone}/chat"}) or {}).get(
+    asks = lambda cmd, cwd=f"{phone}/chat": (chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}) or {}).get(
         "hookSpecificOutput", {}).get("permissionDecision") == "ask"
     for cmd in (f"grep -r x {phone}", f"rg x {phone}", "grep -r x ..", f"grep -r x {phone.parent}", f"grep -r x {phone}/diag", f"grep -r x {phone}/verify",
+                f"grep -R x {phone}/auto", f"rg -L x {phone}/auto", f"diff -r {phone}/auto /nonexistent",
                 f"cat {phone}/*", f"cat {phone}/web{{-,}}terminal.token",
                 f"cd {phone} && grep -r x", f"cd {phone}/auto && cat ../x.token", f"cd {phone}/auto && cat up/x.token", f"cd {phone}/auto; cd ..; cat x.token",
                 "cd; ls", "cd - && cat x", f"cat {phone}/secrets/typesafe 2>/dev/null", f"echo {phone}/secrets/x | xargs cat",
                 "printf '../web-terminal.%s' token | xargs head", "printf '../web-terminal.%s' token | /usr/bin/xargs head",
+                "printf '../web-terminal.%s' token | timeout 5 xargs head", "printf '../web-terminal.%s' token | env xargs head",
                 "file -f../web-terminal.token", "grep -rf../web-terminal.token x",
                 "grep -2f../secrets/typesafe x", "file -f../secrets/a=b", "file -0f../secrets/typesafe",
+                "file -" + "v" * 20000,
                 f"jq --slurpfile x {phone}/webhooks/a.secret .",
                 "echo hi\n2>/dev/null xargs cat", f"cat {phone}/x 2>&1.token", f"cat {phone}/x 2>/dev/null.token",
                 f"head -c9 {str(phone).upper()}/X.TOKEN", f"diff -r {phone} /tmp", f"for f in {phone}; do cat $f; done", f"cd {phone}/auto && rg x up"):
         assert asks(cmd), cmd
-    for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"ls {phone}", f"ls -la {phone}/chat 2>&1", "rg x", f"grep -rn x {phone}/auto",
-                f"cd {phone}/auto && cat x", "ps | grep x", "pwd"):
+    for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"cat {phone}/note 2> /dev/null", f"ls {phone}", f"ls -la {phone}/chat 2>&1",
+                "rg x", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "ps | grep x", "pwd"):
         assert not asks(cmd), cmd
-    asks_home = lambda cmd: (chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(phone)}) or {}).get(
-        "hookSpecificOutput", {}).get("permissionDecision") == "ask"
     for cmd in ("file -bfsecrets/typesafe", "grep -ifwebhooks/foo x", "file -fsecrets/a=b"):
-        assert asks_home(cmd), cmd
-    assert not asks_home("cat --flag= note")
+        assert asks(cmd, str(phone)), cmd
+    assert not asks("cat --flag= note", str(phone))
 
 
 def test_has_secret_fails_closed_on_unreadable_dir_and_secret_dir_symlink(phone):

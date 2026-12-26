@@ -84,7 +84,6 @@ struct Gate {
         (asking, problem) = (true, nil)
         asked += 1
         let mine = asked
-        task?.cancel()
         let next: Task<Void, Never> = Task { [weak self] in
             await self?.runAsk(mine)
         }
@@ -100,9 +99,9 @@ struct Gate {
     }
 
     private func runAsk(_ mine: Int) async {
-        guard mine == asked, !Task.isCancelled, gate.shut else { return }
+        guard mine == asked else { return }
         let why = await check()
-        guard mine == asked, !Task.isCancelled else { return }  // the app was left meanwhile: that yes was for then
+        guard mine == asked else { return }  // the app was left meanwhile: that yes was for then
         (asking, task) = (false, nil)
         switch why {
         case .yes: gate.pass(); uncover()

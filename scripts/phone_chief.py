@@ -421,7 +421,7 @@ def _worker(doc: dict[str, Any]) -> str | None:
 
 
 def worker() -> str | None:
-    if not (folder() / "thread.json").exists():
+    if not (folder() / "thread.lock").exists() and not (folder() / "thread.json").exists():
         return None
     with _thread() as doc:
         return _worker(doc)
@@ -435,19 +435,34 @@ def _cancelled(tid: str) -> bool:
         return False
 
 
-def _stop_turn(tid: str) -> None:
-    """Stop a runner that was still booting before chat.py wrote turn.active when `chat.py stop` ran."""
+def _kill_booting(tid: str) -> bool:
+    """Signal a runner's own process group only after verifying pid, birth time, and group leader identity."""
+    try:
+        rec = json.loads(_log(tid).with_suffix(".json").read_text())
+        pid, birth = int(rec["pid"]), rec.get("birth")
+        if pid <= 0 or not birth:
+            return False
+        if auto.process_start(pid) != birth:
+            return True  # already exited (or PID reused)
+        if os.getpgid(pid) != pid:
+            return False
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
+def _stop_turn(tid: str) -> bool:
+    """Ensure a runner that was still booting before chat.py wrote turn.active is stopped. False: still live and not cancelled."""
     if not _alive(tid) or any(e.get("e") == "done" for e in _events(tid)) or _cancelled(tid):
-        return
+        return True
     if not _events(tid):
-        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-            rec = json.loads(_log(tid).with_suffix(".json").read_text())
-            pid = int(rec["pid"])
-            if not rec.get("birth") or auto.process_start(pid) == rec["birth"]:
-                os.killpg(pid, signal.SIGTERM)
+        killed = _kill_booting(tid)
         if not _events(tid):
-            return
-    _quick("stop")  # raced past boot before SIGTERM: cancel it cleanly now that turn.active exists
+            return killed
+    return _quick("stop")  # raced past boot before SIGTERM: cancel cleanly now that turn.active exists
 
 
 def stop(only: str | None = None) -> dict[str, Any]:
@@ -458,12 +473,12 @@ def stop(only: str | None = None) -> dict[str, Any]:
         if not _quick("stop"):
             return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
         for m in doc["messages"][-1:]:
-            if m.get("turn") and not m.get("reply"):
-                _stop_turn(m["turn"])
+            running = bool(m.get("turn") and not m.get("reply"))
+            if running and not _stop_turn(m["turn"]):
+                return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
             if only is not None:
-                m["stopped"] = True
-                m["revoked"] = True  # untaken answers from a revoked phone reopen instead of closing
-            elif m.get("turn") and not m.get("reply"):
+                m["stopped"] = "revoked"  # untaken answers from a revoked phone reopen instead of closing
+            elif running:
                 m["stopped"] = True  # relay doesn't try this one again
     return {"did": "stopped"}
 
@@ -476,7 +491,7 @@ def clear() -> dict[str, Any]:
         if not _quick("new"):
             return {"did": "failed", "why": "The host couldn't start this over."}
         for m in doc["messages"]:
-            if m["kind"] == "answer" and (not m.get("stopped") or m.get("revoked")) and m.get("reply") and not m["reply"]["took"]:
+            if m["kind"] == "answer" and m.get("stopped") in (None, False, "revoked") and m.get("reply") and not m["reply"]["took"]:
                 _forget(doc, m["id"])
         doc["messages"], doc["denied"] = [], []
     return {"did": "cleared"}
@@ -491,12 +506,12 @@ def _heard(mid: str) -> bool | None:
         if not m.get("turn"):
             return mid in doc["ids"]  # cleared, or cut off as it started: it may have been heard, and is never said twice
         r = m.get("reply") or read_turn(m["turn"])
-        if r["took"] or m.get("stopped") and not m.get("revoked"):
+        if r["took"] or m.get("stopped") and m.get("stopped") != "revoked":
             _tries.pop(mid, None)
             return True
         if r["state"] == "running":
             return None
-        if m.get("revoked"):
+        if m.get("stopped") == "revoked":
             _tries.pop(mid, None)
             _forget(doc, mid)
             return False

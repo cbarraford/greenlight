@@ -67,8 +67,10 @@ UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uf
 ZSH = re.compile(r"\^|(?:^|[\s;&|'])=")
 QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""")
 # A redirect that writes and reads nothing, whole and outside quotes. Never across a newline: that would join two commands into one
-QUIET = re.compile(rf"({QUOTED.pattern})|[ \t]+(?:2>&1|2>/dev/null|</dev/null)(?=[ \t\n;|]|$)")
+QUIET = re.compile(rf"({QUOTED.pattern})|[ \t]+(?:2>&1|2>[ \t]?/dev/null|<[ \t]?/dev/null)(?=[ \t\n;|]|$)")
 GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
+SHORT_FLAG_MAX = 64  # cap single-dash prefix scan before failing closed (guards against O(N^2) long-arg DoS)
+XARGS_WRAPPERS = frozenset({"nice", "nohup", "time", "exec", "stdbuf"})
 
 
 def here() -> bool:
@@ -81,14 +83,24 @@ def refuse() -> None:
         raise SystemExit(WHY)
 
 
+def _secret_name(name: str) -> bool:
+    import chief_perms  # noqa: PLC0415
+    low = name.lower()
+    return low in chief_perms.SECRET_NAMES or low.endswith(chief_perms.SECRET_EXTS)
+
+
 def secret(path: str) -> bool:
     """Whether a file in the state folder holds a token or key (chief_perms._secret_rules says the same to Claude)."""
     import chief_perms  # noqa: PLC0415
     rel = os.path.relpath(os.path.realpath(path).lower(), os.path.realpath(chief_perms.home()).lower()).split(os.sep)  # macOS ignores case
-    return rel[0] != ".." and (rel[0] in chief_perms.SECRET_DIRS or rel[-1] in chief_perms.SECRET_NAMES or rel[-1].endswith(chief_perms.SECRET_EXTS))
+    return rel[0] != ".." and (rel[0] in chief_perms.SECRET_DIRS or _secret_name(rel[-1]))
 
 
-def _has_secret(real: str) -> bool:
+def _raise_oserror(err: OSError) -> None:
+    raise err
+
+
+def _has_secret(real: str, *, follow: bool = False, _visited: frozenset[str] = frozenset()) -> bool:
     """Whether `real` is an ancestor of the state folder, `diag`, or a folder inside the state folder containing any secret."""
     import chief_perms  # noqa: PLC0415
     home_real = os.path.realpath(chief_perms.home())
@@ -102,28 +114,23 @@ def _has_secret(real: str) -> bool:
         return True
     if not os.path.isdir(real):
         return False
-    seen, failed = 0, False
-
-    def fail(_err: OSError) -> None:
-        nonlocal failed
-        failed = True
-
-    for root, dirs, files in os.walk(real, followlinks=False, onerror=fail):
-        if failed:
-            return True
-        seen += len(dirs) + len(files)
-        if seen > 5000:
-            return True  # fail closed on huge subtrees inside the state folder
-        for name in (*files, *dirs):
-            p = os.path.join(root, name)
-            if os.path.islink(p):
-                if secret(p):
+    seen, visited = 0, _visited | {low}
+    try:
+        for root, dirs, files in os.walk(real, followlinks=False, onerror=_raise_oserror):
+            seen += len(dirs) + len(files)
+            if seen > 5000:
+                return True  # fail closed on huge subtrees inside the state folder
+            for name in (*files, *dirs):
+                p = os.path.join(root, name)
+                if os.path.islink(p):
+                    target = os.path.realpath(p)
+                    if secret(target) or follow and target.lower() not in visited and _has_secret(target, follow=True, _visited=visited):
+                        return True
+                elif _secret_name(name):
                     return True
-            else:
-                low_name = name.lower()
-                if low_name in chief_perms.SECRET_NAMES or low_name.endswith(chief_perms.SECRET_EXTS):
-                    return True
-    return failed
+    except OSError:
+        return True  # fail closed on unreadable subtrees inside the state folder
+    return False
 
 
 def in_reach(path: str, roots: list[str] | None = None) -> bool:
@@ -204,8 +211,9 @@ def free(cmd: object, cwd: str) -> bool:
         forge_read(argv) or argv[0] in PLAIN and _plain_ok(argv, cwd) for argv, _ in parts or [])
 
 
-def _word_paths(word: str) -> list[str]:
-    """Candidate file paths inside a command argument, including attached flag values like -f../x, -bfsecrets/x or --file=x."""
+def _word_paths(word: str) -> list[str] | None:
+    """Candidate file paths inside a command argument, including attached flag values like -f../x, -bfsecrets/x or --file=x.
+    None means a single-dash flag cluster exceeded SHORT_FLAG_MAX and callers should fail closed."""
     if not word:
         return []
     if word.startswith("--"):
@@ -215,15 +223,21 @@ def _word_paths(word: str) -> list[str]:
         return [word]
     if word.startswith("-") and len(word) > 2:
         slash = word.find("/", 2)
-        vals = [word[i:] for i in range(2, slash + 1 if slash != -1 else len(word))]
+        end = slash + 1 if slash != -1 else len(word)
+        if end > SHORT_FLAG_MAX:
+            return None
+        vals = [word[i:] for i in range(2, end)]
         if "=" in word:
             vals.append(word.split("=", 1)[1])
         return list(dict.fromkeys(v for v in vals if v))
     return [word]
 
 
-def _quiet(cmd: str) -> str:
-    return QUIET.sub(lambda m: m[1] or "", cmd)
+def _follows_links(cmd_name: str, args: list[str]) -> bool:
+    return (cmd_name == "diff"
+            or cmd_name == "rg" and any(a == "--follow" or re.match(r"-[^-]*L", a) for a in args)
+            or cmd_name in GREPS and any(re.match(r"--de|--di|-[^-]*[RSd]", a) for a in args)
+            or cmd_name == "find" and any(a == "-L" for a in args))
 
 
 def may_tell(cmd: object, cwd: str) -> bool:
@@ -232,21 +246,27 @@ def may_tell(cmd: object, cwd: str) -> bool:
     import chief_perms  # noqa: PLC0415
     if not isinstance(cmd, str) or not cmd.strip():
         return False
-    text = _quiet(cmd)
+    text = QUIET.sub(lambda m: m[1] or "", cmd)
     parts = chief_perms._segments(text) if LITERAL.fullmatch(text) and not ZSH.search(QUOTED.sub("'", text)) else None
     if parts is None:
         return True
     moves = [argv for argv, _ in parts if argv[0] == "cd"]
     if len(moves) > 1 or any(len(argv) != 2 or argv[1].startswith("-") for argv in moves):
         return True  # what follows could be read from anywhere
+    wrappers = chief_perms.WRAPPERS | XARGS_WRAPPERS
     for argv, _ in parts:
-        if os.path.basename(argv[0]) == "xargs":
+        cmd_name = os.path.basename(argv[0])
+        if cmd_name == "xargs" or cmd_name in wrappers and any(os.path.basename(a) == "xargs" for a in argv[1:]):
             return True  # stdin can build a secret path that no argument names
-        here_too = argv[0] == "rg" or argv[0] in GREPS and any(re.match(r"--rec|--di|-[^-]*[rRd]", a) for a in argv)
+        here_too = cmd_name == "rg" or cmd_name in GREPS and any(re.match(r"--rec|--di|-[^-]*[rRd]", a) for a in argv[1:])
+        follow = _follows_links(cmd_name, argv[1:])
         for word in (*argv[1:], *(["."] if here_too else [])):
-            for name in _word_paths(word):
+            paths = _word_paths(word)
+            if paths is None:
+                return True
+            for name in paths:
                 real = os.path.realpath(os.path.join(cwd, name))
-                if secret(real) or _has_secret(real) and argv[0] not in ("ls", "du", "stat", "echo"):
+                if secret(real) or _has_secret(real, follow=follow) and cmd_name not in ("ls", "du", "stat", "echo"):
                     return True
         if argv[0] == "cd":
             cwd = os.path.realpath(os.path.join(cwd, argv[1]))
