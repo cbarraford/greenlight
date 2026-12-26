@@ -64,7 +64,7 @@ jobs:
              && git remote get-url origin >/dev/null 2>&1; then
             if git fetch --no-tags --quiet origin "refs/heads/$GITHUB_REF_NAME" 2>/dev/null; then
               covering_sha=$(python3 - "$head_sha" <<'PY' || true
-          import json, os, re, subprocess, sys, urllib.parse, urllib.request
+          import json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
           head_sha = sys.argv[1]
           api = os.environ["GITHUB_API_URL"].rstrip("/")
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -91,8 +91,11 @@ jobs:
                   continue
               if subprocess.run(["git", "merge-base", "--is-ancestor", head_sha, nsha], stderr=subprocess.DEVNULL).returncode != 0:
                   continue
-              jobs = get_json(f"/repos/{repo}/actions/runs/{rid}/jobs?per_page=100").get("jobs", [])
-              if not any(j.get("name") == "changes" and j.get("conclusion") == "success" for j in jobs):
+              try:
+                  jobs = get_json(f"/repos/{repo}/actions/runs/{rid}/jobs?per_page=100").get("jobs", [])
+              except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                  continue
+              if not any(j.get("name") == "changes" and j.get("status") == "completed" and j.get("conclusion") == "success" for j in jobs):
                   continue
               allowed = executed if r.get("conclusion") is not None else (None, *executed)
               covered = {j.get("name") for j in jobs if j.get("name") in required_mac and j.get("conclusion") in allowed}
@@ -409,7 +412,7 @@ jobs:
                   rjobs = get_json(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100").get("jobs", [])
                   for j in rjobs:
                       jname = j.get("name", "")
-                      if jname in needed and j.get("conclusion") not in ("skipped", "cancelled"):
+                      if jname in needed and j.get("conclusion") in (None, "success", "failure", "timed_out"):
                           covered[jname] = r["run_number"]
                   if len(covered) == len(needed):
                       break

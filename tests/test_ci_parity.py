@@ -1,16 +1,17 @@
 """CI runs what the Makefile runs: a check in `make lint`, `typecheck-py` or `test-ui` can't be missing from tests.yml."""
 import ast
-from contextlib import contextmanager
 import fnmatch
 import http.server
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -172,7 +173,7 @@ def _gate_env(api_url="", **overrides):
     return env
 
 
-def _superseded_routes(job_names, *, cur_steps=(), newer_runs=((2002, 102, "queued"),)):
+def _superseded_routes(job_names, *, cur_steps=(), newer_runs=((2002, 102, None),)):
     routes = {
         "/repos/cbarraford/greenlight/actions/runs/1001/jobs?per_page=100": (
             200,
@@ -214,7 +215,8 @@ def test_gate_excuses_only_a_mac_job_a_newer_main_push_replaced(mac_job, job_nam
     ("NATIVE_UI", ["macos-swift (native-ui-core)", "macos-swift (native-ui-multi)"]),
 ])
 @pytest.mark.parametrize("scenario", [
-    "older_push_only", "newer_push_skipped", "newer_push_cancelled", "started_before_cancel", "api_error", "missing_context",
+    "older_push_only", "newer_push_skipped", "newer_push_cancelled", "newer_push_action_required",
+    "started_before_cancel", "api_error", "missing_context",
 ])
 def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, scenario):
     script = textwrap.dedent(job("ci-gate").split("        run: |\n", 1)[1])
@@ -224,6 +226,8 @@ def test_gate_rejects_unverified_main_push_cancellations(mac_job, job_names, sce
         routes = _superseded_routes(job_names, newer_runs=((2002, 102, "skipped"),))
     elif scenario == "newer_push_cancelled":
         routes = _superseded_routes(job_names, newer_runs=((2002, 102, "cancelled"),))
+    elif scenario == "newer_push_action_required":
+        routes = _superseded_routes(job_names, newer_runs=((2002, 102, "action_required"),))
     elif scenario == "started_before_cancel":
         routes = _superseded_routes(job_names, cur_steps=[{"name": "Set up job"}])
     else:
@@ -310,15 +314,17 @@ def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp
     sha_e = commit_and_push("app/Sources/App.swift", "v2\n", "E touches native app")
     assert subprocess.run(["git", "cat-file", "-e", f"{sha_e}^{{commit}}"], cwd=runner, env=base_env).returncode != 0
 
-    def run_filter(workflow_runs, *, jobs_by_run=None, attempt="1"):
+    def run_filter(workflow_runs, *, jobs_by_run=None, attempt="1", runs_status=200, error_runs=()):
         routes = {
             "/repos/cbarraford/greenlight/actions/workflows/tests.yml/runs?branch=main&event=push&per_page=100": (
-                200,
-                {"workflow_runs": workflow_runs},
+                runs_status,
+                {"workflow_runs": workflow_runs} if runs_status == 200 else {"message": "boom"},
             ),
         }
         for rid, jobs in (jobs_by_run or {}).items():
             routes[f"/repos/cbarraford/greenlight/actions/runs/{rid}/jobs?per_page=100"] = (200, {"jobs": jobs})
+        for rid in error_runs:
+            routes[f"/repos/cbarraford/greenlight/actions/runs/{rid}/jobs?per_page=100"] = (500, {"message": "boom"})
         out = tmp_path / "out"
         out.write_text("")
         with _fake_github_api(routes) as api_url:
@@ -330,14 +336,15 @@ def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp
 
     every = {"app": "true", "page": "true", "perf": "true"}
     ran_mac_jobs = [
-        {"name": "changes", "conclusion": "success"},
+        {"name": "changes", "status": "completed", "conclusion": "success"},
         {"name": "macos-swift (swift)", "conclusion": "success"},
         {"name": "macos-swift (native-ui-core)", "conclusion": "success"},
         {"name": "macos-swift (native-ui-multi)", "conclusion": "success"},
     ]
-    # No newer run ([skip ci]), non-executing conclusions, waiting/action_required, or non-descendant: B runs everything.
+    # No newer run ([skip ci]), API 500, non-executing conclusions, waiting/action_required, or non-descendant: B runs everything.
     # Supply valid jobs_by_run on every negative case so deleting any guard flips app=false instead of passing via 404.
     assert run_filter([]) == every
+    assert run_filter([], runs_status=500) == every
     for bad_conclusion in ("cancelled", "skipped", "startup_failure", "stale", "action_required", "neutral"):
         assert run_filter([{"id": 2004, "run_number": 104, "conclusion": bad_conclusion, "head_sha": sha_e}],
                           jobs_by_run={2004: ran_mac_jobs}) == every
@@ -349,21 +356,24 @@ def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp
 
     # A newer run without completed changes + every required Mac job (skipped, cancelled, pending changes, or missing shard) never covers B.
     skipped_cases = [
-        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"},
+        ("success", [{"name": "changes", "status": "completed", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"},
                      {"name": "macos-swift (native-ui-${{ matrix.name }})", "conclusion": "skipped"}]),
-        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "cancelled"},
+        ("success", [{"name": "changes", "status": "completed", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "cancelled"},
                      {"name": "macos-swift (native-ui-core)", "conclusion": "success"}, {"name": "macos-swift (native-ui-multi)", "conclusion": "success"}]),
-        ("failure", [{"name": "changes", "conclusion": "failure"}]),
+        ("failure", [{"name": "changes", "status": "completed", "conclusion": "failure"}]),
         (None, []),
-        (None, [{"name": "changes", "conclusion": None}]),
-        (None, [{"name": "changes", "conclusion": "failure"}]),
-        (None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": None},
+        (None, [{"name": "changes", "status": "in_progress", "conclusion": None}]),
+        (None, [{"name": "changes", "status": "in_progress", "conclusion": "success"},
+                {"name": "macos-swift (swift)", "conclusion": None}, {"name": "macos-swift (native-ui-core)", "conclusion": None},
+                {"name": "macos-swift (native-ui-multi)", "conclusion": None}]),
+        (None, [{"name": "changes", "status": "completed", "conclusion": "failure"}]),
+        (None, [{"name": "changes", "status": "completed", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": None},
                 {"name": "macos-swift (native-ui-core)", "conclusion": None}]),
-        (None, [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"},
+        (None, [{"name": "changes", "status": "completed", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"},
                 {"name": "macos-swift (native-ui-core)", "conclusion": None}, {"name": "macos-swift (native-ui-multi)", "conclusion": None}]),
-        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"},
+        ("success", [{"name": "changes", "status": "completed", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"},
                      {"name": "macos-swift (native-ui-core)", "conclusion": "success"}]),
-        ("success", [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"},
+        ("success", [{"name": "changes", "status": "completed", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "success"},
                      {"name": "macos-swift (native-ui-core)", "conclusion": "success"}, {"name": "macos-swift (native-ui-multi)", "conclusion": None}]),
     ]
     for conclusion, jobs in skipped_cases:
@@ -374,14 +384,14 @@ def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp
     # or a completed run where all required Mac jobs executed, covers B; a rerun of B still runs everything.
     covering_cases = [
         (sha_c_docs, "in_progress", None, [
-            {"name": "changes", "conclusion": "success"},
+            {"name": "changes", "status": "completed", "conclusion": "success"},
             {"name": "macos-swift (swift)", "conclusion": None},
             {"name": "macos-swift (native-ui-core)", "conclusion": None},
             {"name": "macos-swift (native-ui-multi)", "conclusion": None},
         ]),
         (sha_e, "completed", "success", ran_mac_jobs),
         (sha_e, "completed", "failure", [
-            {"name": "changes", "conclusion": "success"},
+            {"name": "changes", "status": "completed", "conclusion": "success"},
             {"name": "macos-swift (swift)", "conclusion": "failure"},
             {"name": "macos-swift (native-ui-core)", "conclusion": "success"},
             {"name": "macos-swift (native-ui-multi)", "conclusion": "timed_out"},
@@ -392,17 +402,29 @@ def test_changes_filter_skips_the_mac_jobs_of_a_main_push_a_newer_run_covers(tmp
         assert run_filter(newer, jobs_by_run={2003: jobs}) == {**every, "app": "false"}, (sha, status, conclusion)
         assert run_filter(newer, jobs_by_run={2003: jobs}, attempt="2") == every
 
-    # When a newer run skipped its Mac jobs, scanning continues to another newer run that actually covers B.
+    # When a newer run skipped its Mac jobs or its /jobs lookup failed, scanning continues to another covering run.
     mixed = [
         {"id": 2005, "run_number": 105, "status": "completed", "conclusion": "success", "head_sha": sha_e},
         {"id": 2004, "run_number": 104, "status": "completed", "conclusion": "success", "head_sha": sha_c_docs},
     ]
     mixed_jobs = {
-        2005: [{"name": "changes", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"}],
+        2005: [{"name": "changes", "status": "completed", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"}],
         2004: ran_mac_jobs,
     }
     assert run_filter(mixed, jobs_by_run=mixed_jobs) == {**every, "app": "false"}
-    # A missing/failing /jobs lookup fails safe (runs Mac jobs).
+    assert run_filter(mixed, jobs_by_run={2004: ran_mac_jobs}, error_runs=(2005,)) == {**every, "app": "false"}
+    # 26 intervening runs with skipped Mac jobs before a covering run must not truncate at 25.
+    backlog = [
+        {"id": 2002 + i, "run_number": 102 + i, "status": "completed", "conclusion": "success", "head_sha": sha_e}
+        for i in range(26)
+    ] + [{"id": 2028, "run_number": 128, "status": "completed", "conclusion": "success", "head_sha": sha_e}]
+    backlog_jobs = {
+        2002 + i: [{"name": "changes", "status": "completed", "conclusion": "success"}, {"name": "macos-swift (swift)", "conclusion": "skipped"}]
+        for i in range(26)
+    }
+    backlog_jobs[2028] = ran_mac_jobs
+    assert run_filter(backlog, jobs_by_run=backlog_jobs) == {**every, "app": "false"}
+    # A missing/failing /jobs lookup on the only newer run fails safe (runs Mac jobs).
     assert run_filter([{"id": 2099, "run_number": 109, "status": "completed", "conclusion": "success", "head_sha": sha_e}]) == every
 
 
@@ -462,8 +484,8 @@ def _make_fake_setup_python(bin_dir, *, managed_py, log_file, with_flock=True):
         exec "{real_exe}" "$@"
     """))
     py.chmod(0o755)
-    if with_flock:
-        # Portable flock stub so the self-hosted cache branch also runs on macOS (which lacks flock(1)).
+    if with_flock and shutil.which("flock") is None:
+        # Portable flock stub on macOS (which lacks flock(1)); Linux exercises the real flock -x 9 path.
         flock = bin_dir / "flock"
         flock.write_text("#!/bin/bash\nexit 0\n")
         flock.chmod(0o755)
@@ -523,11 +545,9 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
     no_flock_bin = tmp_path / "no-flock-bin"
     _make_fake_setup_python(no_flock_bin, managed_py=managed_py, log_file=log_file, with_flock=False)
     for tool in ("bash", "cat", "chmod", "dirname", "mkdir", "rm", "touch"):
-        for directory in os.environ["PATH"].split(os.pathsep):
-            candidate = Path(directory) / tool
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                (no_flock_bin / tool).symlink_to(candidate)
-                break
+        found = shutil.which(tool)
+        assert found, f"missing POSIX tool {tool}"
+        (no_flock_bin / tool).symlink_to(found)
     venv_no_flock = run_action(bin_dir=no_flock_bin, python_ver="3.14", runner_env="self-hosted",
                                path_override=str(no_flock_bin))
     assert venv_no_flock == tmp_path / "temp/venv/bin"
