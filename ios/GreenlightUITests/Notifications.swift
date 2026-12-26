@@ -6,14 +6,18 @@ import XCTest
     private let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")
 
     /// Paired and allowed to notify. Each test calls it: a check that fails inside an async `setUp` hangs XCTest for good.
-    private func start(remind: Int = 3600) throws {
+    private func start(remind: Int = 3600, lock: String = "yes") throws {
         vault = ""
-        launch("-fresh", "1", "-pushes", host.base.absoluteString, "-remind", "\(remind)")
+        launch("-fresh", "1", "-pushes", host.base.absoluteString, "-remind", "\(remind)", "-lock", lock)
         try pair()
-        let allow = phone.alerts.buttons["Allow"]  // asked once for each install
-        if allow.waitForExistence(timeout: 5) { allow.tap() }
+        allowNotifications()
         title("Nothing needs you")
         try until("the host knows where to push") { try host("state")["pushes"] as? Int == 1 }
+    }
+
+    private func allowNotifications() {
+        let allow = phone.alerts.buttons["Allow"]  // asked once for each install
+        if allow.waitForExistence(timeout: 5) { allow.tap() }
     }
 
     override func tearDown() async throws {
@@ -33,6 +37,37 @@ import XCTest
         attach("push-actions")
         phone.buttons["Retry it"].tap()
         try until("the answer is on the host") { try host.answers == ["Retry it, phone"] }
+    }
+
+    func testAPhoneThatLostItsPasscodeAnswersNothing() throws {
+        try start(lock: "yes,none")
+        lock()
+        try host.ask("job")
+        let n = notification("The nightly job failed twice")
+        see(n, 30)
+        open(n)
+        phone.buttons["Retry it"].tap()
+        see(notification("Your answer wasn't recorded"), 30)
+        XCTAssertEqual(try host.answers, [])
+    }
+
+    /// iOS asks about notifications in an alert over everything, so the app asks for it only once it's open.
+    func testNothingIsRegisteredBehindTheLock() throws {
+        vault = ""
+        try host("ask_first")
+        launch("-fresh", "1", "-pushes", host.base.absoluteString)
+        try pair()
+        see(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Allow this phone on'")).firstMatch)
+        app.terminate()
+        try host("allow")
+        relaunch(["-pushes", host.base.absoluteString, "-lock", "no,yes"])
+        see(app.staticTexts["locked"])
+        Thread.sleep(forTimeInterval: 4)
+        XCTAssertFalse(phone.alerts.firstMatch.exists)
+        XCTAssertEqual(try host("state")["pushes"] as? Int, 0, "the host was told where to push before anybody unlocked the app")
+        app.buttons["unlock"].tap()
+        allowNotifications()
+        try until("the host knows where to push") { try host("state")["pushes"] as? Int == 1 }
     }
 
     func testAnAnswerOnTheMacTakesItDown() throws {

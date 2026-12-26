@@ -66,8 +66,8 @@ struct Root: View {
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .task(id: "\(phase) \(store.reached)") {  // again for a host just paired, or back after it couldn't be told
-            guard phase == .active else { return }
+        .task(id: "\(phase) \(store.reached) \(Lock.shared.isShut)") {  // again for a host just paired, or back after it couldn't be told
+            guard phase == .active, !Lock.shared.isShut else { return }  // iOS's question about notifications would come up over the lock
             await push.register()
             await store.syncAway()
         }

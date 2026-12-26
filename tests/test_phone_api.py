@@ -189,6 +189,8 @@ def test_a_phone_nobody_allowed_can_do_nothing_and_goes(srv, monkeypatch):
         time.sleep(0.01)
     assert asked == [(r.doc["device"], "Evil phone")]
     for method, path, body in (("GET", "/v1/questions", None), ("GET", "/v1/host", None), ("DELETE", "/v1/host", None),
+                               ("GET", "/v1/away", None), ("POST", "/v1/away", {"enabled": False}),
+                               ("POST", "/v1/device/push", {"token": "ab" * 32, "topic": "com.example.app", "sandbox": True}),
                                ("POST", f"/v1/questions/{q['id']}/answer", {"seen": "x", "answer": "Retry it"})):
         got = call(srv, method, path, body, r.doc["token"])
         assert (got.code, got.doc["error"]) == (403, "unconfirmed"), path

@@ -118,6 +118,7 @@ import WidgetKit
             store.opened = about.id.map { Store.Asked.id(host, $0) }
             return
         }
+        if let why = Lock.refusal { return await Alerts.notSent(about, why: why) }
         let a = Store.Asked(host: host, q: q)
         if !store.asked.contains(where: { $0.id == a.id }) { await store.refresh(host) }  // it came while the app was closed or asleep
         let settled = await store.answer(a, String(action.dropFirst(Alerts.answer.count)))

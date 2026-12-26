@@ -83,7 +83,8 @@ A phone gets a push when a question starts to hold you up: one whose kind raises
 your away hours. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
 phone fetches the words over Tailscale before it shows them. With Tailscale off, you see only that line.
 
-Touch and hold a notification to answer it. The phone asks you to unlock it first. **Remind me in an hour** needs no unlocking.
+Touch and hold a notification to answer it. The phone asks you to unlock it first, and Greenlight doesn't ask for Face ID again: anyone holding your
+unlocked phone can use the buttons. A phone without a passcode can't answer this way. **Remind me in an hour** needs no unlocking.
 
 Pushes need a key from your Apple developer account. Without the key, everything else works.
 
@@ -131,7 +132,8 @@ python3 scripts/phone_api.py revoke <id>   # its next request is refused
 
 Or on the phone: the hosts button at the top right, then **Unpair…**.
 
-A pairing also ends by itself 90 days after you made it, or after 30 days without use. Pair again then.
+A pairing also ends by itself 90 days after you made it, or after 30 days in which the host didn't hear from the phone. The
+widget asks the host by itself, so it counts. Pair again then.
 
 To turn the whole thing off, set `"enabled": false`; the server stops within a minute. `phone_api.py uninstall` removes the service, and
 `tailscale serve --https=8443 off` removes the address.
@@ -155,7 +157,7 @@ Chief has to act on, such as one in your own words.
 - The host checks who Tailscale says is asking, on every request, and refuses anyone but its owner.
 - It listens on 127.0.0.1 only. `tailscale serve` is the way in, over HTTPS.
 - Each phone has its own 256-bit token. The host keeps only its hash, in `~/.greenlight/phone.json` (mode 0600). The token stops working 90 days after
-  pairing, or after 30 days without use.
+  pairing, or after 30 days in which the host didn't hear from the phone.
 - There are no cookies, and requests from web pages or from Funnel are refused.
 - Ten wrong pairing codes in a minute stop pairing for everyone until the minute is up.
 - A push carries no question text, no names and no paths. The push key stays on the host.
