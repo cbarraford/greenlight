@@ -3,6 +3,7 @@
 
   phone_api.py serve [--service]     listen on 127.0.0.1 only (`tailscale serve` in front gives it HTTPS on your tailnet)
   phone_api.py pair [--url U]        a one-time link that pairs one phone, good for 10 minutes
+  phone_api.py allow <id>            let in a phone that brought the code (on a Mac a dialog asks)
   phone_api.py devices               the paired phones
   phone_api.py revoke <id>           forget a phone: its next request is refused
   phone_api.py check [--json]        what's set up, and the next thing to do
@@ -11,7 +12,8 @@
 Setup, step by step: docs/iphone.md. What a phone may answer is phone_answers.py's to say.
 
 A phone proves itself with a 256-bit token kept in its Keychain; only the token's hash is stored here. There are no cookies, and a
-request a web page could have made (Origin, Sec-Fetch-Site) or that came in from the public internet (Tailscale Funnel) is refused."""
+request a web page could have made (Origin, Sec-Fetch-Site), that came in from the public internet (Tailscale Funnel) or from somebody
+else's device on the tailnet is refused. A phone is unpaired 90 days after it was paired, or 30 days after it was last heard from."""
 from __future__ import annotations
 
 import argparse
@@ -33,7 +35,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +56,10 @@ MAX_BODY = 16 * 1024
 CODE_SECS = 600
 CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"  # nothing that reads as something else
 CODE_LEN = 10
+UNUSED_SECS = 30 * 86400  # a phone not heard from for this long is unpaired
+PAIRED_SECS = 90 * 86400  # and so is every phone, this long after it was paired
+OWNER_SECS = 600  # how long who owns this Tailscale node is remembered
+OWNER_RETRY = 60  # and how long until Tailscale is asked again when it didn't say
 SEEN_EVERY = 60  # how often a phone's "last seen" is written
 WATCH_SECS = 15
 UPDATED = 75  # the service's exit code for "start me again on the new code"; 0 is "turned off"
@@ -78,9 +84,16 @@ def settings() -> dict[str, Any]:
 
 # ---- paired phones
 
+def _lasts(d: dict[str, Any], now: float) -> bool:
+    """Whether this phone's pairing still holds. One nobody allowed goes when its code would have."""
+    paired, seen = (v if isinstance(v := d.get(k), int | float) else 0 for k in ("paired", "seen"))
+    return now - paired <= CODE_SECS if d.get("pending") else now - paired <= PAIRED_SECS and now - seen <= UNUSED_SECS
+
+
 @contextlib.contextmanager
 def _devices(write: bool = False) -> Iterator[dict[str, Any]]:
-    """phone.json: {"devices": [{id, name, hash, paired, seen}], "code": {hash, until}}. Written back when `write`."""
+    """phone.json: {"devices": [{id, name, hash, paired, seen, pending?}], "code": {hash, until}}. Written back when `write`.
+    A phone whose time is up isn't in it."""
     paths.ensure_home()
     f = paths.state_path("phone.json")
     with open(paths.state_path("phone.lock"), "a+") as lock:
@@ -91,6 +104,8 @@ def _devices(write: bool = False) -> Iterator[dict[str, Any]]:
         devices = doc.setdefault("devices", [])
         if not isinstance(devices, list) or any(not isinstance(d, dict) for d in devices):
             raise ValueError("phone.json devices must be a list of objects")
+        now = time.time()
+        doc["devices"] = [d for d in devices if _lasts(d, now)]
         yield doc
         if write:
             state_io.write_private_atomic(f, json.dumps(doc))
@@ -108,8 +123,9 @@ def new_code(now: float | None = None) -> str:
     return code
 
 
-def redeem(code: str, name: str, now: float | None = None) -> dict[str, str] | None:
-    """{"device", "token"} for a phone that brought the live code, which is then spent. None: wrong, used or expired."""
+def redeem(code: str, name: str, now: float | None = None, held: str = "") -> dict[str, Any] | None:
+    """{"device", "token", "name", "pending"} for a phone that brought the live code, which is then spent. None: wrong, used or expired. The
+    token opens nothing until somebody at the host allows the phone (allow), unless it also holds the token of a pairing already allowed."""
     now = time.time() if now is None else now
     given = _hash(re.sub(r"[\s-]", "", code).upper())
     with _devices(write=True) as doc:
@@ -124,31 +140,91 @@ def redeem(code: str, name: str, now: float | None = None) -> dict[str, str] | N
             return None
         doc.pop("code")
         token, device = secrets.token_urlsafe(32), secrets.token_hex(4)
-        doc["devices"].append({"id": device, "name": " ".join(name.split())[:60] or "iPhone", "hash": _hash(token), "paired": int(now), "seen": int(now)})
-    return {"device": device, "token": token}
+        name = " ".join("".join(c if c.isprintable() else " " for c in name).split())[:60] or "iPhone"
+        mine = _hash(held)
+        old = next((d for d in doc["devices"] if hmac.compare_digest(str(d.get("hash") or ""), mine) and not d.get("pending")), None)
+        doc["devices"].append({"id": device, "name": name, "hash": _hash(token), "paired": int(now), "seen": int(now)}
+                              | ({} if old else {"pending": True}))
+    return {"device": device, "token": token, "name": name, "pending": not old}
 
 
-def device_of(token: str) -> str | None:
-    """The paired phone this token belongs to."""
+def allow(device: str) -> bool:
+    """Let a phone that brought the code in: said at the host, by the dialog or `phone_api.py allow`."""
+    with _devices(write=True) as doc:
+        d = next((d for d in doc["devices"] if d.get("id") == device), None)
+        if d:
+            d.pop("pending", None)
+    return d is not None
+
+
+def _holder(token: str) -> dict[str, Any] | None:
+    """The phone this token belongs to, allowed yet or not."""
     given = _hash(token)
     with _devices() as doc:
-        dev = next((d for d in doc["devices"] if (h := d.get("hash")) and hmac.compare_digest(str(h), given)), None)
-    if dev is None:
-        return None
+        return next((d for d in doc["devices"] if (h := d.get("hash")) and hmac.compare_digest(str(h), given)), None)
+
+
+def _touch_seen(dev: dict[str, Any]) -> None:
     if time.time() - dev.get("seen", 0) > SEEN_EVERY:
         with _devices(write=True) as doc:
             for d in doc["devices"]:
                 if d.get("id") == dev.get("id"):
                     d["seen"] = int(time.time())
-    return str(dev["id"])
 
 
-def revoke(device: str) -> bool:
+def revoke(device: str, waiting: bool = False) -> bool:
+    """Take a phone off. `waiting`: only while nobody has allowed it."""
     with _devices(write=True) as doc:
-        kept = [d for d in doc["devices"] if d["id"] != device]
+        kept = [d for d in doc["devices"] if d["id"] != device or waiting and not d.get("pending")]
         gone = len(kept) < len(doc["devices"])
         doc["devices"] = kept
     return gone
+
+
+def _ask_here(device: str, name: str) -> None:
+    """Ask on this Mac's screen whether to let the phone in. No answer in time leaves it waiting for `phone_api.py allow`."""
+    words = f"\u201c{name}\u201d wants to use Greenlight on this Mac.\n\nIt could see and answer the questions waiting for you. Allow it only if you are pairing this phone right now."
+    script = ('on run argv', 'activate', 'display dialog (item 1 of argv) with title "Greenlight" buttons {"Don\u2019t Allow", "Allow"} '
+              'default button 1 with icon caution giving up after 540', 'if gave up of result then return "late"', 'return button returned of result', 'end run')
+    try:
+        r = subprocess.run(["osascript", *[a for line in script for a in ("-e", line)], words], capture_output=True, text=True, timeout=560)
+    except (subprocess.TimeoutExpired, OSError):
+        diag.event("phone", op="allow", outcome="failed")
+        return
+    said = r.stdout.strip()
+    if r.returncode != 0:
+        outcome = "failed"
+    elif said == "Allow":
+        allow(device)
+        outcome = "ok"
+    elif said == "late":
+        outcome = "late"
+    else:
+        revoke(device, waiting=True)  # it may have been allowed with the command meanwhile
+        outcome = "denied"
+    diag.event("phone", op="allow", outcome=outcome)
+
+
+# ---- whose tailnet
+
+_owner: tuple[float, str | None] = (0.0, None)  # (until when, login)
+
+
+def owner() -> str | None:
+    """The Tailscale login whose devices may talk to this server: config.json `phone.owner`, else whoever this node belongs to. "*" is
+    anyone who can reach it. None: a tagged node belongs to nobody, or Tailscale didn't say, and then nobody may."""
+    global _owner
+    said = (get_section("phone") or {}).get("owner")
+    if said is not None:
+        return (said.strip().lower() or None) if isinstance(said, str) else None
+    if time.monotonic() >= _owner[0]:
+        doc = _tailscale_doc("status", "--json")
+        me = s if isinstance(s := doc.get("Self"), dict) else {}
+        users = u if isinstance(u := doc.get("User"), dict) else {}
+        user = {} if me.get("Tags") else users.get(str(me.get("UserID"))) or {}
+        login = str(user.get("LoginName") or "").lower() or None
+        _owner = (time.monotonic() + (OWNER_SECS if login else OWNER_RETRY), login)
+    return _owner[1]
 
 
 # ---- the server
@@ -163,6 +239,7 @@ class Server(QuickHTTPServer):
         self.tries = LoginRateLimiter()
         self.pair_lock = threading.Lock()
         self.updated = False
+        self.confirm: Callable[[str, str], None] | None = None  # how somebody here is asked about a new phone (serve)
         super().__init__(("127.0.0.1", port), Handler)
 
 
@@ -202,18 +279,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
             why = "browser"
         elif not is_allowed_host(h.get("Host") or "", bind_addr="127.0.0.1"):
             why = "host"
+        elif not self._owners():
+            why = "owner"
         else:
             return True
         diag.event("phone", op="guard", outcome=why)
         self._refuse(403, "refused", "This server only answers the Greenlight app on your tailnet.")
         return False
 
-    def _device(self) -> str | None:
+    def _owners(self) -> bool:
+        """Whether this came from the owner's own device. `tailscale serve` names the login, drops the header a caller made up, and always
+        says it forwarded; a request without either was made on this host."""
+        login = self.headers.get("Tailscale-User-Login")
+        if login is None and not any(self.headers.get(f"X-Forwarded-{h}") for h in ("For", "Host", "Proto")):
+            return True
+        mine = owner()
+        return mine == "*" or bool(mine and login) and str(login).strip().lower() == mine
+
+    def _token(self) -> str:
         scheme, _, token = (self.headers.get("Authorization") or "").partition(" ")
-        dev = device_of(token.strip()) if scheme.lower() == "bearer" and token.strip() else None
+        return token.strip() if scheme.lower() == "bearer" else ""
+
+    def _known(self) -> dict[str, Any] | None:
+        token = self._token()
+        dev = _holder(token) if token else None
         if dev is None:
             self._refuse(401, "unpaired", "This phone isn't paired with this host.")
         return dev
+
+    def _device(self) -> str | None:
+        dev = self._known()
+        if dev is None:
+            return None
+        if dev.get("pending"):
+            where = "your Mac." if sys.platform == "darwin" else f"the host: phone_api.py allow {dev['id']}"
+            self._refuse(403, "unconfirmed", f"Allow this phone on {where}")
+            return None
+        _touch_seen(dev)
+        return str(dev["id"])
+
+    def _said(self) -> dict[str, Any] | None:
+        """The body of a paired phone's request, or None once refused: a phone revoked while its body was on the way is refused too."""
+        doc = self._body()
+        return doc if doc is not None and self._device() else None
 
     def _reject_body(self) -> bool:
         """Refuse GET/DELETE requests carrying a body so persistent HTTP/1.1 framing cannot desync."""
@@ -285,7 +393,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         if not (m := ANSWER_PATH.fullmatch(path)):
             return self._refuse(404, "not_found", "No such page.")
-        if (doc := self._body()) is None:
+        if (doc := self._said()) is None:
             return None
         shown, answer = doc.get("seen"), doc.get("answer")
         if not isinstance(shown, str) or not isinstance(answer, str) or not 0 < len(answer.strip()) <= phone_answers.MAX_TEXT:
@@ -304,23 +412,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with self.server.pair_lock:
             if self.server.tries.blocked("pair"):
                 return self._refuse(429, "slow_down", "Too many tries. Wait a minute.")
-            got = redeem(str(doc.get("code") or ""), str(doc.get("name") or ""))
+            got = redeem(str(doc.get("code") or ""), str(doc.get("name") or ""), held=self._token())
             diag.event("phone", op="pair", outcome="ok" if got else "denied")
             if not got:
                 self.server.tries.record_failure("pair")
                 return self._refuse(403, "bad_code", "That code is wrong, used or older than 10 minutes. Make a new one on the host.")
-        return self._reply(200, {**got, "api": API, "name": host_name()})
+        if self.server.confirm and got["pending"]:
+            threading.Thread(target=self.server.confirm, args=(got["device"], got["name"]), daemon=True).start()
+        return self._reply(200, {"device": got["device"], "token": got["token"], "api": API, "name": host_name()})
 
     def _delete(self, path: str) -> None:
         if self._reject_body():
             return
-        device = self._device()
-        if not device:
+        if path == "/v1/device":
+            if not (dev := self._known()):
+                return
+            revoke(str(dev["id"]))  # allowed or still waiting: a phone may always take itself off
+            return self._reply(200, {"did": "revoked"})
+        if not self._device():
             return
-        if path != "/v1/device":
-            return self._refuse(404, "not_found", "No such page.")
-        revoke(device)
-        return self._reply(200, {"did": "revoked"})
+        return self._refuse(404, "not_found", "No such page.")
 
 
 def host_name() -> str:
@@ -362,6 +473,8 @@ def serve(service: bool = False) -> int:
         print('The phone server is off. Turn it on with `"phone": {"enabled": true}` in config.json.', file=sys.stderr)
         return 0 if service else 2
     srv = Server(cfg["port"])
+    if sys.platform == "darwin":
+        srv.confirm = _ask_here
     threading.Thread(target=_watch, args=(srv, service), daemon=True).start()
     diag.event("phone", op="serve", outcome="listening")
     print(f"Greenlight's phone server is listening on 127.0.0.1:{srv.server_address[1]}", flush=True)
@@ -421,7 +534,8 @@ def check() -> dict[str, Any]:
     cfg = settings()
     url, funnel = tailnet_url(cfg["port"], _tailscale_doc("serve", "status", "--json"))
     with _devices() as doc:
-        n = len(doc["devices"])
+        waiting = [str(d["id"]) for d in doc["devices"] if d.get("pending")]
+        n = len(doc["devices"]) - len(waiting)
     up = _listening(cfg["port"])
     if not cfg["enabled"]:
         todo = 'Turn it on: "phone": {"enabled": true} in config.json.'
@@ -431,8 +545,10 @@ def check() -> dict[str, Any]:
         todo = "Funnel opens this address to the internet. Turn it off: tailscale funnel reset"
     elif not url:
         todo = f"Give it an address on your tailnet: tailscale serve --bg --https=8443 http://127.0.0.1:{cfg['port']}"
+    elif not owner():
+        todo = 'Say whose devices may connect: "phone": {"owner": "you@example.com"} in config.json, your Tailscale login. This host belongs to a tag, or Tailscale did not answer.'
     elif not n:
-        todo = "Pair your phone: phone_api.py pair"
+        todo = f"Allow your phone: phone_api.py allow {waiting[-1]}" if waiting else "Pair your phone: phone_api.py pair"
     else:
         todo = ""
     return {"enabled": cfg["enabled"], "listening": up, "port": cfg["port"], "url": url, "funnel": funnel, "phones": n, "next": todo}
@@ -455,7 +571,8 @@ def pair(url: str | None) -> int:
         subprocess.run([qr, "-t", "ANSIUTF8"], input=link, text=True, check=False)  # through stdin: argv is visible to other users
     print(f"Open this link on your iPhone (or copy it there and tap Paste link in Greenlight):\n\n"
           f"  {link}\n\n"
-          f"Or type them in:\n  Address  {url}\n  Code     {code[:5]}-{code[5:]}\n\nIt works once, for the next {CODE_SECS // 60} minutes.")
+          f"Or type them in:\n  Address  {url}\n  Code     {code[:5]}-{code[5:]}\n\nIt works once, for the next {CODE_SECS // 60} minutes. "
+          + ("Then allow the phone in the dialog on this Mac." if sys.platform == "darwin" else "Then run the command the phone shows, to allow it."))
     return 0
 
 
@@ -523,7 +640,8 @@ def _show_devices() -> int:
     with _devices() as doc:
         for d in doc["devices"]:
             print(f"{d['id']}  {d['name']}  paired {time.strftime('%Y-%m-%d', time.localtime(d['paired']))}, "
-                  f"last seen {time.strftime('%Y-%m-%d %H:%M', time.localtime(d['seen']))}")
+                  f"last seen {time.strftime('%Y-%m-%d %H:%M', time.localtime(d['seen']))}"
+                  + (f"  not allowed yet: phone_api.py allow {d['id']}" if d.get("pending") else ""))
         if not doc["devices"]:
             print("No phones are paired.")
     return 0
@@ -535,11 +653,16 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve").add_argument("--service", action="store_true", help="started by the service manager, which starts it again after an update")
     sub.add_parser("pair").add_argument("--url", help="the server's https address, when `tailscale serve` isn't what gives it one")
     sub.add_parser("check").add_argument("--json", action="store_true")
+    sub.add_parser("allow").add_argument("device")
     sub.add_parser("revoke").add_argument("device")
     for name in ("devices", "install", "uninstall"):
         sub.add_parser(name)
     a = ap.parse_args(argv)
     try:
+        if a.cmd == "allow":
+            ok = allow(a.device)
+            print("Allowed. It can use Greenlight now." if ok else "No phone is waiting with that id; pair it again: phone_api.py pair.")
+            return 0 if ok else 1
         if a.cmd == "serve":
             return serve(a.service)
         if a.cmd == "pair":

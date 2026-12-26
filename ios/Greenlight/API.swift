@@ -130,9 +130,10 @@ enum API {
         return v
     }
 
-    static func pair(_ link: PairLink, phone: String) async throws(Trouble) -> Host {
+    /// `held`: this phone's token for that address, if it has one. A host that already allowed this phone doesn't ask about it again.
+    static func pair(_ link: PairLink, phone: String, held: String? = nil) async throws(Trouble) -> Host {
         struct Paired: Decodable { let token: String, name: String }
-        let (code, data, _) = try await call("POST", link.url.appending(path: "v1/pair"), body: ["code": link.code, "name": phone])
+        let (code, data, _) = try await call("POST", link.url.appending(path: "v1/pair"), token: held, body: ["code": link.code, "name": phone])
         guard code == 200 else { throw fault(code, data) }
         let p = try decode(Paired.self, data)
         return Host(url: link.url, name: p.name, token: p.token)
