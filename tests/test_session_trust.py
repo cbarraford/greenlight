@@ -501,6 +501,12 @@ class SessionTrustTests(unittest.TestCase):
             ade_basement.create(str(self.repo), "keep-me", self.sha, "Try the fork", hooks=False)
         self.assertEqual(_git(self.repo, "rev-parse", "keep-me"), self.sha)
         self.assertEqual(_git(self.repo, "config", "--get", "branch.keep-me.greenlightUntrusted", check=False), "")
+        # A flag that was there before the adoption isn't its to take back, though the branch is gone
+        _git(self.repo, "branch", "-D", "feature-from-fork")
+        _git(self.repo, "config", "branch.feature-from-fork.greenlightUntrusted", "true")
+        with mock.patch.object(greenlight, "orca", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+            adopt.create(fork)
+        self.assertEqual(_git(self.repo, "config", "--get", "branch.feature-from-fork.greenlightUntrusted"), "true")
 
     def test_gemini_interactive_skip_trust_gating(self) -> None:
         own_wt = ade_basement.create(str(self.repo), "gem-own", "origin/main", "Own work", hooks=False)["worktree"]["path"]
