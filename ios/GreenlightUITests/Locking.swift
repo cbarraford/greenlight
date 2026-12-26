@@ -27,13 +27,39 @@ import XCTest
         try host.ask("job")
         launch()
         try pair()
-        relaunch(["-lock", "yes"])
+        // Launch consumes `yes`; a quick return must stay open (not consume `no`); waiting past `-away` asks and consumes `no`, then Unlock consumes `yes`.
+        relaunch(["-lock", "yes,no,yes", "-away", "10"])
         title("One answer needed")
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Details for'")).firstMatch.tap()
-        see(app.buttons["send"])
+        app.buttons["Hosts"].tap()
+        see(app.buttons["Pair another host…"])
+        app.buttons["Pair another host…"].tap()
+        let address = app.textFields["Address"]
+        let code = app.textFields["Code"]
+        see(address)
+        address.tap()
+        app.typeText("https://draft.example.com")
+        code.tap()
+        app.typeText("ABCDE-FGHJK")
+
         XCUIDevice.shared.press(.home)
         app.activate()
-        see(app.buttons["send"])
-        app.buttons["send"].tap()  // the cover is gone, not just clear
+        see(address)
+        XCTAssertFalse(app.staticTexts["locked"].exists, "a quick return must not re-authenticate")
+        XCTAssertEqual(address.value as? String, "https://draft.example.com")
+        XCTAssertEqual(code.value as? String, "ABCDE-FGHJK")
+
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 12.0)
+        app.activate()
+        see(app.staticTexts["locked"])
+        XCTAssertFalse(address.exists || app.buttons["pair"].exists, "the cover must hide a presented sheet and its fields")
+
+        app.buttons["unlock"].tap()
+        XCTAssertTrue(app.staticTexts["locked"].waitForNonExistence(timeout: 10))
+        see(address)
+        XCTAssertEqual(address.value as? String, "https://draft.example.com")
+        XCTAssertEqual(code.value as? String, "ABCDE-FGHJK")
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(address.waitForNonExistence(timeout: 10))
     }
 }

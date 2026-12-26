@@ -164,16 +164,20 @@ def _holder(token: str) -> dict[str, Any] | None:
         return next((d for d in doc["devices"] if (h := d.get("hash")) and hmac.compare_digest(str(h), given)), None)
 
 
-def device_of(token: str) -> str | None:
-    """The paired phone this token belongs to."""
-    dev = _holder(token)
-    if dev is None or dev.get("pending"):
-        return None
+def _touch_seen(dev: dict[str, Any]) -> None:
     if time.time() - dev.get("seen", 0) > SEEN_EVERY:
         with _devices(write=True) as doc:
             for d in doc["devices"]:
                 if d.get("id") == dev.get("id"):
                     d["seen"] = int(time.time())
+
+
+def device_of(token: str) -> str | None:
+    """The paired phone this token belongs to."""
+    dev = _holder(token)
+    if dev is None or dev.get("pending"):
+        return None
+    _touch_seen(dev)
     return str(dev["id"])
 
 
@@ -197,16 +201,16 @@ def _ask_here(device: str, name: str) -> None:
         diag.event("phone", op="allow", outcome="failed")
         return
     said = r.stdout.strip()
-    if said == "Allow":
+    if r.returncode != 0:
+        outcome = "failed"
+    elif said == "Allow":
         allow(device)
         outcome = "ok"
-    elif r.returncode == 0 and said == "late":
+    elif said == "late":
         outcome = "late"
-    elif r.returncode == 0:
+    else:
         revoke(device, waiting=True)  # it may have been allowed with the command meanwhile
         outcome = "denied"
-    else:
-        outcome = "failed"
     diag.event("phone", op="allow", outcome=outcome)
 
 
@@ -221,7 +225,7 @@ def owner() -> str | None:
     global _owner
     said = (get_section("phone") or {}).get("owner")
     if said is not None:
-        return said.lower() if isinstance(said, str) and said else None
+        return (said.strip().lower() or None) if isinstance(said, str) else None
     if time.monotonic() >= _owner[0]:
         doc = _tailscale_doc("status", "--json")
         me = s if isinstance(s := doc.get("Self"), dict) else {}
@@ -307,14 +311,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _device(self) -> str | None:
         token = self._token()
-        dev = device_of(token) if token else None
+        dev = _holder(token) if token else None
         if dev is None:
-            if token and (waiting := _holder(token)):
-                where = "your Mac." if sys.platform == "darwin" else f"the host: phone_api.py allow {waiting['id']}"
-                self._refuse(403, "unconfirmed", f"Allow this phone on {where}")
-            else:
-                self._refuse(401, "unpaired", "This phone isn't paired with this host.")
-        return dev
+            self._refuse(401, "unpaired", "This phone isn't paired with this host.")
+            return None
+        if dev.get("pending"):
+            where = "your Mac." if sys.platform == "darwin" else f"the host: phone_api.py allow {dev['id']}"
+            self._refuse(403, "unconfirmed", f"Allow this phone on {where}")
+            return None
+        _touch_seen(dev)
+        return str(dev["id"])
 
     def _said(self) -> dict[str, Any] | None:
         """The body of a paired phone's request, or None once refused: a phone revoked while its body was on the way is refused too."""
@@ -422,16 +428,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _delete(self, path: str) -> None:
         if self._reject_body():
             return
-        if path == "/v1/device" and (waiting := _holder(self._token())) and waiting.get("pending"):
-            revoke(waiting["id"])  # one nobody has allowed yet may still take itself off
+        if path == "/v1/device":
+            token = self._token()
+            dev = _holder(token) if token else None
+            if dev is None:
+                return self._refuse(401, "unpaired", "This phone isn't paired with this host.")
+            revoke(str(dev["id"]))  # allowed or still waiting: a phone may always take itself off
             return self._reply(200, {"did": "revoked"})
-        device = self._device()
-        if not device:
+        if not self._device():
             return
-        if path != "/v1/device":
-            return self._refuse(404, "not_found", "No such page.")
-        revoke(device)
-        return self._reply(200, {"did": "revoked"})
+        return self._refuse(404, "not_found", "No such page.")
 
 
 def host_name() -> str:

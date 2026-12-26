@@ -5,9 +5,12 @@ import SwiftUI
 struct Gate {
     enum Step { case wait, open, ask }
     static let away: Duration = .seconds(60)
+    let away: Duration
     private(set) var shut = true
     private var left: ContinuousClock.Instant?  // when it was last open, if that may still count
     private var due = false
+
+    init(away: Duration = Self.away) { self.away = away }
 
     mutating func leave(_ now: ContinuousClock.Instant) {
         if !shut { left = now }
@@ -21,7 +24,7 @@ struct Gate {
         guard shut, due else { return .wait }
         due = false
         defer { left = nil }
-        guard let left, now - left < Self.away else { return .ask }
+        guard let left, now - left < away else { return .ask }
         shut = false
         return .open
     }
@@ -33,26 +36,33 @@ struct Gate {
 /// typing stays, and iOS's picture of the app for the app switcher shows the cover.
 @MainActor @Observable final class Lock {
     enum Said: Sendable { case yes, no(String?) }
-    static let shared = Lock()
+    private actor Scripted {
+        private var steps: [String]
+        init(_ raw: String) { steps = raw.split(separator: ",").map(String.init) }
+        func next() -> Said {
+            let said = steps.count > 1 ? steps.removeFirst() : (steps.first ?? "no")
+            return said == "yes" ? .yes : .no(said == "none" ? Lock.noPasscode : nil)
+        }
+    }
+    static let shared = Lock(away: GreenlightApp.argument("away").flatMap(Double.init).flatMap { $0.isFinite && $0 >= 0 ? .seconds($0) : nil } ?? Gate.away)
     private(set) var asking = false
     private(set) var locked = false  // it asked and didn't get a yes; before that the cover has no words
     private(set) var problem: String?
     var isShut: Bool { gate.shut }
-    @ObservationIgnored private var gate = Gate()
+    @ObservationIgnored private var gate: Gate
     @ObservationIgnored private var window: UIWindow?
-    @ObservationIgnored private var asked = 0
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var watching: [any NSObjectProtocol] = []
     @ObservationIgnored private let check: @Sendable () async -> Said
 
-    init(check: @escaping @Sendable () async -> Said = Lock.check) { self.check = check }
+    init(away: Duration = Gate.away, check: (@Sendable () async -> Said)? = nil) {
+        self.gate = Gate(away: away)
+        self.check = check ?? Lock.makeDefaultCheck()
+    }
 
     /// Never in a release build, and never on a phone with its real pairings: a UI test's vault holds none.
     private static var off: Bool {
         if GreenlightApp.argument("lock") != nil { return false }
-        #if targetEnvironment(simulator)
-        if GreenlightApp.argument("unlocked") != nil { return true }
-        #endif
         return GreenlightApp.argument("vault") != nil
     }
 
@@ -72,17 +82,17 @@ struct Gate {
 
     func leave(_ now: ContinuousClock.Instant = .now) {
         gate.leave(now)
-        asked += 1
         asking = false
         task?.cancel()
         task = nil
     }
 
-    func scheduleAsk() {
-        guard gate.shut, !asking else { return }
-        let gen = asked
+    @discardableResult func scheduleAsk() -> Task<Void, Never>? {
+        guard gate.shut, !asking else { return nil }
         task?.cancel()
-        task = Task { await self.ask(for: gen) }
+        let next = Task { await self.ask() }
+        task = next
+        return next
     }
 
     private func on(_ name: Notification.Name, _ act: @escaping @MainActor (Lock, UIWindowScene) -> Void) {
@@ -92,22 +102,28 @@ struct Gate {
         })
     }
 
-    func ask(for gen: Int? = nil) async {
-        guard gen == nil || gen == asked, !Task.isCancelled, gate.shut, !asking else { return }
+    private func ask() async {
+        guard !Task.isCancelled, gate.shut, !asking else { return }
         (asking, problem) = (true, nil)
-        asked += 1
-        let mine = asked
         let why = await check()
-        guard mine == asked, !Task.isCancelled else { return }  // the app was left meanwhile: that yes was for then
+        guard !Task.isCancelled else { return }  // the app was left meanwhile: that yes was for then
         asking = false
+        task = nil
         switch why {
         case .yes: gate.pass(); uncover()
         case .no(let words): (locked, problem) = (true, words)
         }
     }
 
-    private static func check() async -> Said {
-        if let said = GreenlightApp.argument("lock") { return said == "yes" ? .yes : .no(said == "none" ? noPasscode : nil) }  // UI tests can't show a face
+    private static func makeDefaultCheck() -> @Sendable () async -> Said {
+        if let raw = GreenlightApp.argument("lock") {  // UI tests can't show a face
+            let scripted = Scripted(raw)
+            return { await scripted.next() }
+        }
+        return { await authenticate() }
+    }
+
+    nonisolated private static func authenticate() async -> Said {
         let context = LAContext()
         var missing: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &missing) else {
@@ -122,14 +138,14 @@ struct Gate {
         }
     }
 
-    private static let noPasscode = "This iPhone has no passcode. Set one in Settings › Face ID & Passcode, then come back."
+    nonisolated private static let noPasscode = "This iPhone has no passcode. Set one in Settings › Face ID & Passcode, then come back."
 
     private func cover(_ scene: UIWindowScene) {
+        (locked, problem) = (false, nil)
         if let old = window {
             guard old.windowScene !== scene else { return }
             old.isHidden = true  // iOS dropped the scene it covered, and this is a new one
         }
-        (locked, problem) = (false, nil)
         for w in scene.windows {  // its words and its keyboard belong to nobody yet
             w.endEditing(true)
             w.accessibilityElementsHidden = true

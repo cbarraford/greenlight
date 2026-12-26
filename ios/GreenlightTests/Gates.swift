@@ -51,20 +51,56 @@ import Testing
     }
 
     @Test @MainActor func backgroundingBeforeQueuedAskNeverChecksOrUncovers() async {
-        final class Counter: @unchecked Sendable { var n = 0 }
+        actor Counter {
+            private(set) var n = 0
+            func hit() { n += 1 }
+        }
         let checks = Counter()
         let lock = Lock {
-            checks.n += 1
+            await checks.hit()
             return .yes
         }
-        lock.scheduleAsk()
+        let stale = lock.scheduleAsk()
         lock.leave(t)  // scene backgrounds synchronously before the queued Task starts
-        await Task.yield()
-        await Task.yield()
-        #expect(checks.n == 0 && lock.isShut, "a stale queued ask must not run or uncover after backgrounding")
-        lock.scheduleAsk()
-        await Task.yield()
-        await Task.yield()
-        #expect(checks.n == 1 && !lock.isShut)
+        await stale?.value
+        #expect(await checks.n == 0 && lock.isShut, "a stale queued ask must not run or uncover after backgrounding")
+        let fresh = lock.scheduleAsk()
+        await fresh?.value
+        #expect(await checks.n == 1 && !lock.isShut)
+    }
+
+    @Test @MainActor func backgroundingDuringInFlightAskNeverUncovers() async {
+        actor GateBox {
+            private var waiting: CheckedContinuation<Lock.Said, Never>?
+            private var arrived: CheckedContinuation<Void, Never>?
+            private var entered = false
+
+            func enter() async -> Lock.Said {
+                entered = true
+                arrived?.resume()
+                arrived = nil
+                return await withCheckedContinuation { waiting = $0 }
+            }
+
+            func waitUntilEntered() async {
+                if entered { return }
+                await withCheckedContinuation { arrived = $0 }
+            }
+
+            func resume(_ said: Lock.Said) {
+                waiting?.resume(returning: said)
+                waiting = nil
+            }
+        }
+        let box = GateBox()
+        let lock = Lock { await box.enter() }
+        let inflight = lock.scheduleAsk()
+        await box.waitUntilEntered()
+        #expect(lock.asking && lock.isShut)
+        lock.leave(t)  // scene backgrounds while authentication is still in flight
+        #expect(!lock.asking && lock.isShut)
+        await box.resume(.yes)
+        await inflight?.value
+        #expect(lock.isShut && !lock.asking, "a yes that arrives after backgrounding must not uncover")
     }
 }

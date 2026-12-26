@@ -194,7 +194,7 @@ def test_a_phone_nobody_allowed_can_do_nothing_and_goes(srv, monkeypatch):
     assert not phone_api.allow(r.doc["device"]) and call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 401
 
 
-@pytest.mark.parametrize("says,rc,code", [("Allow", 0, 200), ("Don\u2019t Allow", 0, 401), ("late", 0, 403), ("", 1, 403)])
+@pytest.mark.parametrize("says,rc,code", [("Allow", 0, 200), ("Allow", 1, 403), ("Don\u2019t Allow", 0, 401), ("late", 0, 403), ("", 1, 403)])
 def test_the_dialog_on_the_mac_decides(srv, monkeypatch, says, rc, code):
     r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
     seen = []
@@ -300,7 +300,8 @@ def test_only_the_owners_devices_get_in(srv, home, tailnet, monkeypatch):
     def code(login=None, **more):
         sent = {"X-Forwarded-For": "100.64.0.2"} | ({"Tailscale-User-Login": login} if login is not None else {}) | more
         got = call(srv, "GET", "/v1/host", token=token, headers=sent).code
-        assert call(srv, "POST", "/v1/pair", {"code": "wrong"}, headers=sent).code == 403
+        pair = call(srv, "POST", "/v1/pair", {"code": "wrong"}, headers=sent)
+        assert (pair.code, pair.doc["error"]) == (403, "bad_code" if got == 200 else "refused")
         srv.tries = type(srv.tries)()
         return got
     assert code("me@example.com") == 200 and code("other@example.com") == code("") == code() == 403
@@ -309,7 +310,8 @@ def test_only_the_owners_devices_get_in(srv, home, tailnet, monkeypatch):
     monkeypatch.setattr(phone_api, "_owner", (0.0, None))
     tailnet["Self"]["Tags"] = ["tag:box"]
     assert phone_api.owner() is None and code("me@example.com") == code() == 403
-    for said, me, other in (("ME@example.com", 200, 403), ("*", 200, 200), ("", 403, 403), (["me@example.com"], 403, 403)):
+    for said, me, other in (("ME@example.com", 200, 403), ("  ME@example.com  ", 200, 403), ("*", 200, 200), (" * ", 200, 200),
+                            ("", 403, 403), ("   ", 403, 403), (["me@example.com"], 403, 403)):
         (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "owner": said}}))
         assert (code("me@example.com"), code("other@example.com")) == (me, other), said
 
@@ -587,11 +589,12 @@ def test_it_is_off_until_config_says_so(home, capsys):
 
 def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
     port = srv.server_address[1]
-    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port, "owner": "me@example.com"}}))
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port}}))
     web = {"Web": {"box.tail1.ts.net:8443": {"Handlers": {"/": {"Proxy": f"http://127.0.0.1:{port}"}}},
                    "box.tail1.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:1"}}}}}
     served = {"doc": {}}
     monkeypatch.setattr(phone_api, "_tailscale_doc", lambda *a: served["doc"])
+    monkeypatch.setattr(phone_api, "_owner", (0.0, None))
     assert phone_api.check()["next"].startswith("Give it an address")
     served["doc"] = {
         "Web": {
@@ -602,6 +605,10 @@ def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
     }
     assert "Funnel" in phone_api.check()["next"] and phone_api.main(["pair"]) == 2
     served["doc"] = web
+    assert "owner" in phone_api.check()["next"] and phone_api.main(["check"]) != 0
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port, "owner": "   "}}))
+    assert "owner" in phone_api.check()["next"] and phone_api.main(["check"]) != 0
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port, "owner": "me@example.com"}}))
     assert phone_api.check()["url"] == "https://box.tail1.ts.net:8443" and phone_api.check()["next"].startswith("Pair")
     capsys.readouterr()
     assert phone_api.main(["pair", "--url", "http://x"]) == 2 and phone_api.main(["pair", "--url", "https://"]) == 2 and phone_api.main(["pair"]) == 0
