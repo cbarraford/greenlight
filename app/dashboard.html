@@ -5559,10 +5559,11 @@ function fsPanelSig(all){
         x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "", onGithub(x),
         arr(x.steps), arr(x.activity)])]);
   }
-  const askSt = ui.ask[p.name], pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
+  // the box's own state, asked for before this is signed: built after, a new wait's menu that reads as the last one's would never be drawn
+  const askSt = asking(p) && !pingAsks(p) && !ui.answering && fsByName(p) ? askState(p) : ui.ask[p.name], pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
   const wpCopied = ui.copiedSid && ui.copiedSid.key === `wp:${p.name}` ? [ui.copiedSid.text, ui.copiedSid.kind] : null;
   return JSON.stringify(["ws", min, !!ui.fsLogOpen, fsId(p), p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
-    fsWhere(p), onGithub(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? agentAsk(p) : "",
+    fsWhere(p), onGithub(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? askKey(p) : "",
     !!ui.answering, !!ui.afull, ui.fsFilter, ui.fsWin || "", ui.fsRanges[fsId(p)] || null, ui.fsCardWin || null, wpCopied,
     askSt ? [!!askSt.loading, !!askSt.suggesting, !!askSt.sending, !!askSt.sent, !!askSt.failed, askSt.err || "", askSt.draft || "", askSt.resp || null, askSt.chat || null, askSt.b || null] : null,
     pa ? [!!pa.sending, pa.draft || ""] : null,
@@ -5736,7 +5737,7 @@ function loftGoals(){  // {goals, reviews}: every goal of yours in this window's
     reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length,
     ps: all.filter(mine)};
 }
-const loftKeys = id => document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.lftcard [id$="-more"], .lftcard [id$="-open"], #lft-back, .lftname)');  // the control in use is gone: the nearest that can't answer or hand over anything
+const loftKeys = id => id.startsWith("th-") && document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.lftcard [id$="-more"], .lftcard [id$="-open"], #lft-back, .lftname)');  // the control in use is gone: the nearest that can't answer or hand over anything
 function openGoal(id){
   const main = document.getElementById("main"), was = ui.goal;
   if (id && !was) ui.goalTop = searching() ? 0 : main.scrollTop;
@@ -5762,18 +5763,19 @@ function loftDecision(it, goal, primary, alone){  // one decision, answered here
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, ""), land = it.tier === "land";
   const who = p || puckOf(it.ws);
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
+  const own = JSON.stringify(it.tier === "agent" ? [askerOf(who), askKey(who)] : [who && reviewKey(who), land || it.sig]);
   return Object.assign(h("section", {class: "lftcard", "aria-label": it.title},
     h("div", {class: "lfthold" + (land ? " land" : "")}, icon(land ? "your-move" : "needs", 14), h("span", {}, alone ? land ? "Ready for you" : p ? goalTitle({...p, campaign: null}) : it.meta : goal ? `Holds up ${goal.title}` : it.meta)),
     h("h3", {}, (land || it.tier === "drift") && p ? goalTitle({...p, campaign: null}) : short(plain(it.tier === "agent" ? it.text : it.title), 160)), why ? h("p", {}, short(plain(why), 220)) : null,
     it.deadline ? h("p", {class: "lftdue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
     h("div", {class: "lftacts"}, it.sending ? h("span", {class: "muted"}, "Sending…")
-      : [...(safe.length ? safe.map((a, i) => Object.assign(h("button", {type: "button", id: `${id}-${i}`, class: "btn sm" + (primary && i === sug ? " primary" : ""), title: a.detail || null, onclick: () => run(a)}, a.label), {_focusKey: JSON.stringify([a.label, a.detail])}))
+      : [...(safe.length ? safe.map((a, i) => Object.assign(h("button", {type: "button", id: `${id}-${i}`, class: "btn sm" + (primary && i === sug ? " primary" : ""), title: a.detail || null, onclick: () => run(a)}, a.label), {_focusKey: JSON.stringify([own, a.label, a.detail])}))
         : [h("button", {type: "button", id: id + "-open", class: "btn sm" + (primary ? " primary" : ""), onclick: open}, land ? "Review…" : "Answer…")]),
       safe.length ? h("button", {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open}, left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…") : null,
       it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
         : h("button", {type: "button", id: id + "-ask", class: "btn quiet sm", onclick: () => goalAsk(p, `Help me decide: ${it.title}`,
           `I have to decide something${it.ws ? ` for workspace ${it.ws}` : ""}. Explain what each choice means and what you recommend. Don't act on it.`,
-          `Options: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nThe decision: "${it.title}". ${it.text || ""}`)}, "Ask Chief…")])), {_own: JSON.stringify(it.tier === "agent" ? [askerOf(who), askKey(who)] : [who && reviewKey(who), it.tier === "land" || it.sig])});
+          `Options: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nThe decision: "${it.title}". ${it.text || ""}`)}, "Ask Chief…")])), {_own: own});
 }
 const goalPill = k => h("span", {class: "pill lft-" + k}, icon(GOAL_KINDS[k][0], 12, "pg"), GOAL_KINDS[k][1]);
 const goalBar = g => !g.cur.of ? null : h("div", {class: "lftdone", title: `${g.cur.n} of ${g.cur.of} ${g.cur.unit} done`}, h("span", {class: "lftbar", "aria-hidden": "true"}, Array.from({length: g.cur.of}, (_, i) => h("i", {class: i < g.cur.n ? "d" : i === g.cur.n && g.kind === "needs" ? "c" : null}))),
@@ -6382,7 +6384,8 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return !!(p && p.agent && (p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)))) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
-const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
+// Which wait this is. Who asks counts too: a new session can ask the same words at the same time, and its menu, its options' focus and a held click are never the last one's
+const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost, a.type, a.session_id || a.sid]);
 const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
@@ -6591,7 +6594,7 @@ function answerBox(p, onPage){
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
   const folds = lean && (lean !== full || full !== whole), val = o => menu ? o.key : o.label;
   const reply = () => sendAnswer(p.name, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
-  const askSig = `${st.key || askKey(p)}\0${q}`, ak = h32(askSig), seenOpt = new Set();
+  const askSig = `${askKey(p)}\0${q}`, ak = h32(askSig), seenOpt = new Set();
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),  // the page title already carries the pill
       agentAv(a.type, 12, "av sm"),
@@ -6619,7 +6622,7 @@ function answerBox(p, onPage){
           if (e.key !== "Enter" || imeKey(e) || e.shiftKey || e.altKey || e.ctrlKey) return;
           e.preventDefault(); reply();
         }}, st.draft || ""),
-      h("div", {class:"srow"}, h("button", {type:"submit", class:"btn primary", id:"asend", title:"Enter sends · Shift+Enter for a new line", disabled: locked || !String(st.draft || "").trim()}, talking ? "Send" : "Send reply"))),
+      h("div", {class:"srow"}, Object.assign(h("button", {type:"submit", class:"btn primary", id:"asend", title:"Enter sends · Shift+Enter for a new line", disabled: locked || !String(st.draft || "").trim()}, talking ? "Send" : "Send reply"), {_focusKey: askKey(p)}))),
     st.err ? h("div", {class:"ast err"}, st.err) : st.sending ? h("div", {class:"ast"}, "Sending…") : sent ? h("div", {class:"ast"}, `Sent “${short(st.sentText, 60)}”. Waiting for the agent to pick it up…`) : null,
     onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
 }
@@ -8123,7 +8126,7 @@ function sheetSpec(){
       const st = askState(p), a = p.agent, mins = waitMins(p);
       const chat = st.chat ? [st.chat.thread.length, !!st.chat.tried, st.chat.thread[st.chat.thread.length - 1]?.text || ""] : null;
       return {key: "ans:" + p.name, sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
-        a.type, a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
+        askKey(p), a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
         st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull, st.b || null, !!st.suggesting,
         ui.answerNote ? [ui.answerNote.name, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(x => x.name), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
         ui.fsWrite[p.name] || null])};
@@ -9806,7 +9809,8 @@ function reconcilePending(snap, fromHeartbeat = false){
   }
   if (ui.rescanErr && ((snap.scan_error && snap.scan_error.ts >= ui.rescanErr.ts) || snap.scanned > ui.rescanErr.prevScanned)) ui.rescanErr = null;
   settle(snap);
-  for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && !ui.ask[p.name]).slice(0, 4)) {  // fetched as it starts waiting: the sheet opens on its options
+  const named = {}; for (const p of ui.snap.pucks) named[p.name] = (named[p.name] || 0) + 1;
+  for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && (!ui.ask[p.name] || named[p.name] === 1 && ui.ask[p.name].key !== askKey(p))).slice(0, 4)) {  // fetched as it starts waiting, and again as it asks anew: the sheet opens on its options, and Loft keeps its choices. Two of one name share ui.ask: neither takes it from the one on show
     askState(p);
   }
 }
@@ -10205,8 +10209,9 @@ window.mc = {
     const nt = ui.answerNote && ui.answerNote.name === r.name ? ui.answerNote : null;
     if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
-    const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
-      || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
+    const p = puckOf(r.name), anew = p?.agent?.state === "waiting" && askKey(p) !== st.key;  // it asks anew, so its box is the new question's and never shows this error
+    const shownInline = !anew && (ui.answering === r.name || ui.page?.name === r.name) || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
+      || !anew && (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
     if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
