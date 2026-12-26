@@ -185,6 +185,8 @@ def _merge_advice(a, mr):
         return "Merge from here when the hold is over, or take the hold out of the goal."
     if "nobody else reviews" in a:
         return "Read the diff yourself, then merge from here."
+    if "approved and mergeable" in a:
+        return "It's approved: merge from here when you're happy with it."
     if "nothing blocks it" in a:
         return "Nothing blocks it: merge from here when you're happy with it."
     if "rebase" in a:

@@ -449,8 +449,12 @@ def pair(url: str | None) -> int:
         print("The address must start with https://", file=sys.stderr)
         return 2
     code = new_code()
+    link = f"greenlight://pair?{urllib.parse.urlencode({'url': url, 'code': code})}"
+    if sys.stdout.isatty() and (qr := shutil.which("qrencode")):  # optional: the link and the code below work without it
+        print("Scan this with your iPhone's camera:\n", flush=True)
+        subprocess.run([qr, "-t", "ANSIUTF8"], input=link, text=True, check=False)  # through stdin: argv is visible to other users
     print(f"Open this link on your iPhone (or copy it there and tap Paste link in Greenlight):\n\n"
-          f"  greenlight://pair?{urllib.parse.urlencode({'url': url, 'code': code})}\n\n"
+          f"  {link}\n\n"
           f"Or type them in:\n  Address  {url}\n  Code     {code[:5]}-{code[5:]}\n\nIt works once, for the next {CODE_SECS // 60} minutes.")
     return 0
 

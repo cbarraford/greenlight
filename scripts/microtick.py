@@ -513,17 +513,37 @@ def orchestrator_enabled() -> bool:
                                            for a in autos.values())
 
 
-def ci_settled(r: dict[str, Any]) -> str | None:
-    """The head SHA once the pipeline or GitHub conflict check the row waits on has finished, else None."""
+def _ask_together(items: list[tuple[str, dict[str, Any]]]):
+    """ci_settled() with the GitHub PRs of these rows read in one question per repo, not one each."""
+    by_repo: dict[str, set[int]] = {}
+    for _, r in items:
+        mr, project = r.get("mr") or {}, r.get("project")
+        if (mr.get("forge") or r.get("forge")) == "github" and mr.get("iid") and project:
+            by_repo.setdefault(project, set()).add(int(mr["iid"]))
+    live: dict[tuple[str, int], dict[str, Any]] = {}
+    for project, iids in by_repo.items():
+        if len(iids) > 1:
+            import greenlight  # noqa: PLC0415 - heavy, as in ci_settled
+            for n, p in greenlight.gh_live(project, iids).items():
+                roll = ((p["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {}
+                ctx = roll.get("contexts") or {}
+                if not (ctx.get("pageInfo") or {}).get("hasNextPage"):  # over 100 checks: `gh pr view` reads every page
+                    live[project, n] = p | {"statusCheckRollup": ctx.get("nodes") or []}
+    return lambda r: ci_settled(r, live.get((r.get("project"), int((r.get("mr") or {}).get("iid") or 0))))
+
+
+def ci_settled(r: dict[str, Any], live: dict[str, Any] | None = None) -> str | None:
+    """The head SHA once the pipeline or GitHub conflict check the row waits on has finished, else None. `live`: the GitHub PR,
+    when _ask_together() already read it."""
     import greenlight  # noqa: PLC0415 - heavy (reads config, may call the forge); pane_log imports this module
     mr, project = r.get("mr") or {}, r.get("project")
     if not (mr.get("iid") and project):
         return None
     if (mr.get("forge") or r.get("forge")) == "github":
         if (r.get("next") or {}).get("step") == "no_conflicts":
-            p = greenlight.gh("pr", "view", str(mr["iid"]), "-R", project, "--json", "mergeable,mergeStateStatus,headRefOid")
+            p = live or greenlight.gh("pr", "view", str(mr["iid"]), "-R", project, "--json", "mergeable,mergeStateStatus,headRefOid")
             return p.get("headRefOid") if greenlight.gh_conflicts(p) is not None else None
-        p = greenlight.gh("pr", "view", str(mr["iid"]), "-R", project, "--json", "statusCheckRollup,headRefOid")
+        p = live or greenlight.gh("pr", "view", str(mr["iid"]), "-R", project, "--json", "statusCheckRollup,headRefOid")
         checks = p.get("statusCheckRollup") or []  # CheckRun: status/conclusion (GitHub can leave status!=COMPLETED after conclusion); StatusContext: state
         busy = any(((c.get("status") or "COMPLETED") != "COMPLETED" and not c.get("conclusion"))
                    or c.get("state") in ("PENDING", "EXPECTED") for c in checks)
@@ -565,7 +585,7 @@ def _check_one_ci(item: tuple[str, dict[str, Any]], settled) -> tuple[str, str |
         return p, None, e
 
 
-def _ci_edges(rows: dict[str, Any], prev: dict[str, Any], settled) -> tuple[list[tuple[str, str]], dict[str, str]]:
+def _ci_edges(rows: dict[str, Any], prev: dict[str, Any], settled=None) -> tuple[list[tuple[str, str]], dict[str, str]]:
     """([(path, "ci")] for each `ci`-owned row whose pipeline finished at a head not queued for yet, {path: that head})."""
     fired, out = {p: s for p, s in (prev.get("ci") or {}).items() if p in rows}, []
     ci_items: list[tuple[str, dict[str, Any]]] = []
@@ -575,6 +595,7 @@ def _ci_edges(rows: dict[str, Any], prev: dict[str, Any], settled) -> tuple[list
             fired.pop(p, None)  # not waiting on CI now: when it is again (a retry at the same head), its finish queues
         elif not _github_hold(p, rows):  # held: GitHub can't say before its reset, so nothing is asked or changed
             ci_items.append((p, r))
+    settled = settled or _ask_together(ci_items)
     if len(ci_items) > 1:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
         with ThreadPoolExecutor(max_workers=min(4, len(ci_items))) as pool:
@@ -646,7 +667,7 @@ def poll(states: dict[str, set[str]] | None = None, settled=None, now: float | N
         states = _agent_states() if states is None else states
         out, busy, idle = ([], prev.get("busy") or [], prev.get("idle") or {}) if states is None else \
             _agent_edges(rows, states, prev, now, _num(cfg, "settle"))
-        ci, fired = _ci_edges(rows, prev, settled or ci_settled)
+        ci, fired = _ci_edges(rows, prev, settled)
         _write(".poll", {"busy": busy, "idle": idle, "ci": fired, "ts": now if states is not None else prev.get("ts")})
     _reconcile_active_pings(rows, busy, prev_busy)
     for p, reason in out + ci:

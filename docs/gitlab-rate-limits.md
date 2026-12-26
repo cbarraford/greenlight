@@ -19,6 +19,9 @@ Investigation for issue #150. No code changes; this is the measured picture and 
   merge status, conflicts, draft, blocking discussions, target branch, title, milestone, labels, assignees, reviewers)
   is unchanged and no pipeline/merge check is live, for `mr_cache_ttl` seconds, with a full refetch every
   `mr_cache_full_every` scans (`--fresh` and `--workspace` always refetch live).
+  On GitHub, a full scan first asks one question per 20 cached open PRs (`gh_renew`) for what moves without touching
+  `updatedAt` (CI, conflicts, reviews, resolved threads, the target's tip), so only a PR that changed is read in full. A merged
+  PR is read once a day. Measured on 148 workspaces, half an hour apart: 59 `gh` calls a scan became 9.
 - Fix 7 (in part): cleanup, audit, orchestrate and `diag.py doctor` trace their glab/gh calls.
 
 ## TL;DR

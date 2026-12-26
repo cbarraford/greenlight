@@ -176,6 +176,8 @@ OWNERS = _evaluator.OWNERS
 def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_TRIES):
     # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff; a forge's 429 is tried `limit_tries` times
     sub = cmd[1] if len(cmd) > 1 and re.fullmatch(r"[a-z][a-z-]{0,20}", cmd[1]) else None  # "api", "mr": never an argument
+    if sub == "api" and "graphql" in cmd:
+        sub = "graphql"  # GitHub counts these against another hourly allowance than the rest of `gh api`
     with diag.span("cmd", tool=Path(cmd[0]).name, sub=sub) as d:
         return _run(cmd, timeout, tries, d, cwd=cwd, pass_fds=pass_fds, limit_tries=limit_tries)
 
@@ -390,7 +392,7 @@ def orca_cli(*args, timeout=120):
     out = json.loads(run([exe, *args, *env, "--json"], timeout=timeout))
     if not out.get("ok"):
         err = str(out.get("error") or "")
-        raise _cmd_error(f"orca {' '.join(args)}: {err}", tool="orca", msg_class=diag.classify(err))
+        raise _cmd_error(f"orca {' '.join(args)}: {err}", tool="orca", msg_class=diag.classify(err), err=err)
     return out["result"]
 
 
@@ -1100,6 +1102,7 @@ def mr_reusable(mr, forge=None):
 
 
 _BRANCH_MISS: Any = object()
+BY_BRANCH_FOUND_TTL = 86400  # ... and a PR it found: the branch's next PR is in the open listing, which wins
 BY_BRANCH_CACHE_TTL = 300  # seconds to reuse by_branch() results (including None misses) while HEAD is unchanged
 
 
@@ -1122,13 +1125,18 @@ class MrCache(_forge.MrCache):
     def branch_key(forge, project, branch):
         return f"{forge}:{project}:{branch}"
 
+    def _branch_live(self, e: Any, now: float | None = None) -> bool:
+        if not isinstance(e, dict) or self.branch_ttl <= 0:
+            return False
+        limit = max(self.branch_ttl, BY_BRANCH_FOUND_TTL) if e.get("iid") else self.branch_ttl
+        return (now or time.time()) - float(e.get("at") or 0) <= limit
+
     def get_branch(self, forge, project, branch, head_sha):
         k = self.branch_key(forge, project, branch)
         with self.lock:
             self.branch_seen.add(k)
             e = self.branch_entries.get(k)
-            if (self.refresh or self.branch_ttl <= 0 or not head_sha or not isinstance(e, dict)
-                    or e.get("sha") != head_sha or time.time() - float(e.get("at") or 0) > self.branch_ttl):
+            if self.refresh or not head_sha or e is None or not self._branch_live(e) or e.get("sha") != head_sha:
                 self.branch_misses += 1
                 return _BRANCH_MISS
             self.branch_hits += 1
@@ -1159,9 +1167,7 @@ class MrCache(_forge.MrCache):
             merged.pop(k, None)
         merged.update(snap_written)
         now = time.time()
-        limit = max(self.branch_ttl, 0.0)
-        return {k: e for k, e in merged.items()
-                if isinstance(e, dict) and (limit <= 0 or now - float(e.get("at") or 0) <= limit)}
+        return {k: e for k, e in merged.items() if isinstance(e, dict) and (self.branch_ttl <= 0 or self._branch_live(e, now))}
 
     def save(self, prune=True, spare=()):
         with self.lock:
@@ -1186,7 +1192,7 @@ class MrCache(_forge.MrCache):
                     keep_b = {
                         k: e for k, e in snap_b_entries.items()
                         if k not in snap_b_deleted and (k in snap_b_seen or k.startswith(kept_b))
-                        and isinstance(e, dict) and now - float(e.get("at") or 0) <= max(self.branch_ttl, 0.0)
+                        and self._branch_live(e, now)
                     }
                     out: dict[str, Any] = {"scans": scans, "mrs": keep_mrs, "branches": keep_b}
                 else:
@@ -1215,6 +1221,10 @@ GH_ROLLUP = _forge.GH_ROLLUP
 
 def gh(*args):
     return _forge.gh_api(*args, gl=_SELF)
+
+
+def gh_live(project, numbers):
+    return _forge.gh_live(project, numbers, gl=_SELF)
 
 
 def gh_open_prs(project):
@@ -3634,6 +3644,8 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     with diag.span("scan_phase", name="listings", one=only is not None):
         open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
+    with diag.span("scan_phase", name="renew", one=only is not None):
+        _forge.gh_renew(mr_cache, listed, gl=_SELF)
     prev, prev_rows = _previous_scan()
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
                          _mod("lifestage").blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
@@ -4733,14 +4745,21 @@ def scan_failed(e, started_ns=None):
     return out
 
 
-def scan_cause(e, info, what="scan failed"):
+def scan_cause(e, info=None, what="scan failed"):
     """One line for a precheck whose scan died: scan_failed()'s summary and fix, then the error's last line
     (without run()'s argv prefix: it has project paths, and it pushed the summary out of auto.py's 200 chars)."""
-    text = str(e).partition(": ")[2] if getattr(e, "_gl_tool", None) is not None else str(e)
+    info = scan_failure(e) if info is None else info
+    if (err := getattr(e, "_gl_err", None)) is not None:
+        text = err
+    elif isinstance(e, subprocess.TimeoutExpired):
+        text = f"timed out after {e.timeout}s"
+    else:
+        text = str(e)
+    fallback = f"exit {rc}" if (rc := getattr(e, "_gl_rc", None)) is not None else type(e).__name__
     tail = next((ln.strip() for ln in reversed(text.splitlines())  # gh's own last line is a second way to sign in
-                 if ln.strip() and not ln.startswith("Alternatively,")), type(e).__name__)
-    head = (info or {}).get("msg") or "crashed"
-    fix = (info or {}).get("fix")
+                 if ln.strip() and not ln.startswith("Alternatively,")), fallback)
+    head = info.get("msg") or "crashed"
+    fix = info.get("fix")
     return f"{what} ({head}{f'; {fix}' if fix else ''}): {tail[:200]}"
 
 
@@ -4905,7 +4924,7 @@ def precheck_cli(res):
         import adopt
         n += len(adopt.plan(res["rows"], res.get("ts"))["create"])
     except Exception as e:
-        print(scan_cause(e, scan_failure(e), "adopt plan failed"), file=sys.stderr)
+        print(scan_cause(e, what="adopt plan failed"), file=sys.stderr)
     if not n and keep(res):  # no run follows its scan, so this is the freshest snapshot the dashboard will get
         _mark_scan_done(res)
     suffix = f" ({held} held awaiting user)" if held else ""

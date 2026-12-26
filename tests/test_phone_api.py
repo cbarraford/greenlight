@@ -1,13 +1,20 @@
 """The phone server (phone_api.py) and what it lets a phone answer (phone_answers.py): a real server on 127.0.0.1, a throwaway home."""
 from __future__ import annotations
 
+import contextlib
 import http.client
+import importlib.util
 import json
 import os
+import shutil
+import signal
 import socket
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -84,6 +91,20 @@ def rec_of(rid):
 
 
 # ---- pairing
+
+def test_pair_draws_a_qr_code_when_qrencode_is_there(monkeypatch, home, tmp_path, capfd):
+    monkeypatch.setattr(phone_api, "check", lambda: {"enabled": True, "listening": True, "funnel": False, "url": "https://h.ts.net:8443", "next": ""})
+    tool = tmp_path / "bin" / "qrencode"
+    tool.parent.mkdir()
+    tool.write_text('#!/bin/sh\necho "args: $*"; echo "qr of: $(cat)"\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:/usr/bin:/bin")
+    monkeypatch.setattr(phone_api.sys.stdout, "isatty", lambda: True, raising=False)
+    assert phone_api.pair(None) == 0
+    out = capfd.readouterr().out
+    link = next(x.strip() for x in out.splitlines() if x.startswith("  greenlight://"))
+    assert f"qr of: {link}\n" in out and "args: -t ANSIUTF8\n" in out
+
 
 def test_a_code_pairs_one_phone_once(srv, home):
     code = phone_api.new_code()
@@ -507,3 +528,165 @@ def test_the_background_service(home, monkeypatch, platform, name):
     with pytest.raises(ValueError):
         phone_api._unit_text(["a\nb"], {})
     assert 'ExecStart="a b" "100%%" "$$x"' in phone_api._unit_text(["a b", "100%", "$x"], {})
+
+
+def _load_ios_fixture(name: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "ios_fixture.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_ios_fixture_is_safe_to_import_and_never_wipes_unowned_home(tmp_path):
+    """Importing ios_fixture or running --help never touches an existing GREENLIGHT_HOME or leaks temp dirs."""
+    repo_root = Path(__file__).resolve().parent.parent
+    sentinel_home = tmp_path / "real-home"
+    sentinel_home.mkdir()
+    sentinel = sentinel_home / "phone.json"
+    sentinel.write_text('{"devices": [{"id": "keep"}]}', encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_HOME"} | {"TMPDIR": str(tmp_path)}
+    # importing without GREENLIGHT_HOME succeeds and creates no temp dir
+    p = subprocess.run([sys.executable, "-c", "import importlib.util; "
+                        "s = importlib.util.spec_from_file_location('ios_fixture', 'tests/ios_fixture.py'); "
+                        "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                        "assert m.OWNED_MARKER"], cwd=repo_root, env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == 0, p.stderr
+    assert not list(tmp_path.glob("gl-phone-*"))
+    # --help exits 0 and leaves an existing GREENLIGHT_HOME completely untouched
+    env_with_home = env | {"GREENLIGHT_HOME": str(sentinel_home)}
+    p_help = subprocess.run([sys.executable, "tests/ios_fixture.py", "--help"], cwd=repo_root, env=env_with_home, capture_output=True, text=True, check=False)
+    assert p_help.returncode == 0
+    assert sentinel.read_text(encoding="utf-8") == '{"devices": [{"id": "keep"}]}'
+    assert not list(tmp_path.glob("gl-phone-*"))
+    # _assert_owned refuses any directory missing the fixture ownership marker
+    mod = _load_ios_fixture("ios_fixture_test")
+    with pytest.raises(RuntimeError, match="unowned"):
+        mod._assert_owned(sentinel_home)
+
+
+def test_ios_fixture_kills_workers_that_ignore_eof():
+    mod = _load_ios_fixture("ios_fixture_stop_test")
+    stubborn = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    mod._stop_workers([stubborn], timeout=0.1)
+    assert stubborn.poll() is not None
+
+
+FAKE_IOS = """
+import json, os, subprocess, sys, time
+from pathlib import Path
+SIM = Path(os.environ["SIM"])
+def cleanup_workspace(project):
+    time.sleep(float(os.environ.get("CLEAN_SECS", "0")))
+    SIM.with_name("cleaned").write_text(f"{os.getcwd()} {os.environ['GREENLIGHT_HOME']}")
+    SIM.rename(SIM.with_name("deleted"))
+if __name__ == "__main__":
+    out = {"ok": bool(os.environ.get("PASSES")), "log": "the.log", "result_bundle": os.environ.get("BUNDLE", ""), **json.loads(os.environ.get("RESULT", "{}"))}
+    if not os.environ.get("RUN_ENDS"):
+        SIM.with_name("pids").write_text(f"{subprocess.Popen(['sleep', '120']).pid} {os.getpid()}")
+    SIM.write_text("booted")
+    if not os.environ.get("RUN_ENDS"):
+        time.sleep(120)
+    print(json.dumps(out))
+"""
+
+
+def _fixture_checkout(tmp_path, **env):
+    """A checkout with the real fixture and scripts, but a stand-in for ios.py and Xcode's tools (this runs off a Mac too)."""
+    repo, co = Path(__file__).resolve().parent.parent, tmp_path / "checkout"
+    for d in ("tests", "scripts", "ios", "bin", "../temp"):
+        (co / d).mkdir(parents=True)
+    shutil.copy(repo / "tests/ios_fixture.py", co / "tests")
+    for f in (repo / "scripts").iterdir():
+        if f.name not in ("ios.py", "__pycache__"):
+            (co / "scripts" / f.name).symlink_to(f)
+    (co / "scripts/ios.py").write_text(FAKE_IOS)
+    for tool, rc in (("xcodegen", 0), ("xcrun", 64)):
+        (co / "bin" / tool).write_text(f"#!/bin/sh\necho 'no manifest in the bundle' >&2\nexit {rc}\n")
+        (co / "bin" / tool).chmod(0o755)
+    return co, os.environ | {"PATH": f"{co / 'bin'}:{os.environ['PATH']}", "TMPDIR": str(tmp_path / "temp"), "GREENLIGHT_HOME": str(tmp_path / "home"), "SIM": str(tmp_path / "simulator")} | env
+
+
+def _eventually(what, secs=30):
+    end = time.monotonic() + secs
+    while not what():
+        assert time.monotonic() < end, "it never happened"
+        time.sleep(0.05)
+
+
+def _running(pid):
+    p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    return bool(p.stdout.strip()) and not p.stdout.strip().startswith("Z")
+
+
+@pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGKILL, "gate"])
+def test_ios_fixture_cleans_up_when_it_is_killed(tmp_path, how):
+    """A gate that ran out of time left its simulator booted. Its whole tree is killed 5 s after the SIGTERM, and here the cleanup takes longer."""
+    co, env = _fixture_checkout(tmp_path, CLEAN_SECS="7" if how == "gate" else "0")
+    sim, argv = tmp_path / "simulator", [sys.executable, "tests/ios_fixture.py"]
+    if how == "gate":
+        from run_py_tests import _stop_group
+        p = subprocess.Popen(["sh", "-c", '"$0" "$@"; exit $?', *argv], cwd=co, env=env, start_new_session=True)
+    else:
+        p = subprocess.Popen(argv, cwd=co, env=env, start_new_session=True)
+    try:
+        _eventually(sim.exists)
+        assert list((tmp_path / "temp").glob("gl-phone-*"))
+        if how == "gate":
+            _stop_group(p)
+            assert sim.exists(), "the cleanup was meant to outlast the kill"
+            shutil.rmtree(co)  # as tryout does next
+        else:
+            p.send_signal(how)
+            p.wait(30)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+    _eventually((tmp_path / "deleted").exists)
+    _eventually(lambda: not list((tmp_path / "temp").glob("gl-phone-*")))
+    for pid in map(int, (tmp_path / "pids").read_text().split()):
+        if how == signal.SIGKILL:  # nothing is left to stop them; on a Mac they end with their simulator
+            os.kill(pid, signal.SIGKILL)
+        _eventually(lambda pid=pid: not _running(pid))
+
+
+@pytest.mark.parametrize("passes", ["", "1"])
+def test_ios_fixture_reports_a_run_whose_shots_cant_be_read(tmp_path, passes):
+    bundle = tmp_path / "run.xcresult"
+    bundle.mkdir()
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES=passes, BUNDLE=str(bundle))
+    argv = [sys.executable, "tests/ios_fixture.py"]
+    p = subprocess.run([*argv, "--shots", str(tmp_path / "shots")], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == 1, p.stderr
+    doc = json.loads(p.stdout[:p.stdout.rindex("}") + 1])
+    assert doc["log"] == "the.log" and doc["shots_error"] == "no manifest in the bundle"
+    assert "iPhone tests failed: no manifest in the bundle" in p.stderr
+    assert bundle.exists() and doc["result_bundle"] == str(bundle), "the only copy of the screenshots"
+    assert (tmp_path / "deleted").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))  # before it returns
+    p = subprocess.run(argv, cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert (p.returncode, bundle.exists()) == ((0, False) if passes else (1, True)), "a passing run's bundle is only disk"
+
+
+@pytest.mark.parametrize("result,said", [({"build_errors": [{"message": "cannot find 'foo' in scope"}]}, "cannot find 'foo' in scope"),
+                                         ({"tests": {"failures": [{"message": ""}, {"message": "the title is gone"}]}}, "the title is gone"), ({}, "see the.log")])
+def test_ios_fixture_says_why_and_returns_once_it_has_cleaned_up(tmp_path, result, said):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", CLEAN_SECS="1", RESULT=json.dumps(result), GREENLIGHT_HOME="own-home")
+    err = tmp_path / "stderr"
+    with err.open("w") as f:  # a file: a pipe would wait for the cleanup process, which shares it
+        subprocess.run([sys.executable, str(co / "tests/ios_fixture.py")], cwd=tmp_path / "temp", env=env, stdout=subprocess.DEVNULL, stderr=f, check=False)
+    assert (tmp_path / "cleaned").read_text() == f"/ {co.resolve() / 'own-home'}"  # the home ios.py used, from a folder that can't be deleted under it
+    assert (tmp_path / "deleted").exists() and f"iPhone tests failed: {said}" in err.read_text()
+
+
+@pytest.mark.parametrize("xcrun,said", [("exit 7", "CalledProcessError"), ("""echo '[{"attachments": [{"suggestedHumanReadableName": null}]}]' > "$7/manifest.json" """, "AttributeError")])
+def test_ios_fixture_survives_any_trouble_with_the_shots(tmp_path, xcrun, said):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", BUNDLE="run.xcresult")
+    (co / "bin/xcrun").write_text(f"#!/bin/sh\n{xcrun}\n")
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--shots", str(tmp_path / "shots")], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == 1 and '"log": "the.log"' in p.stdout and f"iPhone tests failed: {said}" in p.stderr
+
+
+def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
+    subprocess.run([sys.executable, "tests/ios_fixture.py", "--keep"], cwd=co, env=env, capture_output=True, check=False)
+    assert (tmp_path / "simulator").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))

@@ -82,9 +82,8 @@ python3 scripts/auto.py install        # the scheduler (systemd user timer, or l
 app/build.sh                           # optional: ~/Applications/Greenlight.app, a few minutes to compile (set GREENLIGHT_SIGN=adhoc to skip keychain setup)
 ```
 
-**Update** a checkout with `git pull`, on each host Greenlight runs on (and `app/build.sh` again for the app). **Uninstall**: `auto.py uninstall`, quit the app and delete it, then
-`launchctl bootout gui/$(id -u)/dev.greenlight.tmux` and delete `~/Library/LaunchAgents/dev.greenlight.tmux.plist` on a Mac. `tmux -L greenlight kill-server` ends
-every agent still running. Your repos and workspaces stay; settings and history are in `~/.greenlight`.
+**Update** a checkout with `git pull`, on each host Greenlight runs on (and `app/build.sh` again for the app). **Uninstall**: quit the app and delete it, then
+`auto.py uninstall`. It never ends an agent that's still running: `tmux -L greenlight kill-server` does. Your repos and workspaces stay; settings and history are in `~/.greenlight`.
 **Linux without systemd** (some WSL2 setups, containers): `auto.py install` can't set the timer, so have cron run `auto.py tick` every minute.
 **Before you delete a checkout**, take out what you added from it: `python3 scripts/hook_setup.py remove` (the Codex and Antigravity hooks) and
 `python3 scripts/phone_api.py uninstall` (the phone service).
@@ -549,6 +548,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/web_env.py` | web & full-stack workbench: deterministic per-worktree ports and `COMPOSE_PROJECT_NAME`, `.env.greenlight`, dev servers in Basement panes with healthchecks, and Playwright light/dark × desktop/mobile screenshots with console, page-error and network-failure evidence packs (`greenlight.py web …`; driver `scripts/web_snap.cjs`) |
 | `scripts/ios_bridge.py` | Linux ↔ Mac SSH bridge for `ios.py` and `macos_app.py`: syncs a Linux worktree to your Mac, runs Xcode/Simulator/macOS commands there, and pulls back screenshots and evidence |
 | `app/` | the macOS menubar app (Swift + `dashboard.html`, `terminal.html`) |
+| `ios/` | the iPhone app (SwiftUI, built with XcodeGen from `ios/project.yml`): pair with a host and answer its questions. `make test-ios` tests it in a simulator against a throwaway host; see [docs/iphone.md](docs/iphone.md) |
 | `app/Sources/HostRouting.swift`, `app/Sources/DashboardWork.swift` | per-host stream state, background page and suggestion queues |
 | `app/diff.js` | the Diff workbench both pages share; `scripts/web_build.py generate` inlines it (and `app/web/shared/*.js`) into them after an edit (`check` runs in `make lint`) |
 | `lifecycles/`, `prompts/` | bundled defaults (including `lifecycles/ios.md`, `lifecycles/macos.md` and `lifecycles/web.md`); yours in `~/.greenlight/` override them |

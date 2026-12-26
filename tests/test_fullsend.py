@@ -1628,6 +1628,7 @@ def test_fullsend_push_ignores_ordinary_autorun_settings(gl_home, git_repo, monk
     message = orchestrate.brief({**row, "_publish_head": head}, {})
     assert head in message and "gate push --execute" in message and "--force" not in message
     assert "without asking" in message and "fix confirmed" in message
+    assert "in this same turn" in message and "fresh audited push turn" not in message  # a fix never ends it unpushed
     assert "--full-send-generation " + fullsend.generation(row) in message
     import audit
     (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
@@ -1746,6 +1747,27 @@ def test_a_publish_turn_launches_and_is_bounded_while_main_moves(unpublished, mo
     assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS  # a moved target gets a fresh audit, within the attempt limit
     assert len([k for k in greenlight.pinged() if k.startswith("@stuck:")]) == 1  # and one question, not one per move
     assert asked and len(asked) <= orchestrate.MAX_AUTO_ATTEMPTS and not any(others for _, others in asked)  # never two at once
+
+
+def test_the_publish_limit_spans_the_commits_its_workers_add(unpublished):
+    row, launches, tick, git, _ = unpublished
+    for _ in range(4):
+        tick()
+        row["agent"]["state"] = "done"  # it committed a fix and stopped without pushing
+        git("commit", "--allow-empty", "-qm", "another fix")
+    assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS
+    assert len([k for k in greenlight.pinged() if k.startswith("@stuck:")]) == 1  # then you're asked, once
+    card = {"dispatches": ws_state.load(row["card"])["dispatches"]}
+    row["mr"]["sha"] = git("rev-parse", "HEAD~1")  # a push landed: the count starts again
+    assert orchestrate._recover_local(row, card)["do"] == "dispatch"
+
+
+def test_older_publish_attempts_count_for_their_own_commit_only(unpublished):
+    row, _, _, git, _ = unpublished
+    target = git("rev-parse", "origin/main")
+    old = [{"sig": f"publish@{c * 40}:{row['mr']['sha']}:{target}", "ts": 1, "agent": "codex"} for c in "ab"]
+    assert orchestrate._recover_local(row, {"dispatches": old})["do"] == "dispatch"
+    assert orchestrate._recover_local(row, {"dispatches": [{**d, "one_turn": True} for d in old]})["do"] == "skip"
 
 
 @pytest.mark.parametrize(("step", "owner"), [("ci_green", "ci"), ("ready", "greenlight"), ("merge", "greenlight")])
@@ -2465,6 +2487,56 @@ def test_fullsend_proves_git_rebases_from_the_unchanged_pr_head(gl_home, git_rep
     git("reset", "--hard", remote)
     commit("extra")
     git("rebase", "--onto", target, remote)  # successful Git operation, but it omitted the PR's feature
+    assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), target)
+
+
+def test_a_stack_cascades_rebase_may_leave_out_only_its_merged_parents_commits(gl_home, git_repo):
+    import stacks
+    root = git_repo()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+    def commit(name, text=""):
+        (root / name).write_text(text or name)
+        git("add", name)
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    base = git("rev-parse", "HEAD")
+    git("checkout", "-qb", "parent")
+    commit("parent-1")
+    parent = commit("parent-2")
+    git("checkout", "-qb", "b7")
+    commit("feature")
+    remote = commit("feature-2")
+    git("checkout", "-q", "--detach", base)
+    (root / "parent-1").write_text("parent-1")
+    git("add", "parent-1")
+    target = commit("parent-2")  # stands in for the squash: the parent's work, as one new commit
+    git("update-ref", "refs/remotes/origin/main", target)
+    git("update-ref", "refs/remotes/origin/b7", remote)
+    git("checkout", "-q", "b7")
+    r = _row(str(root), step="no_conflicts")
+    r["mr"].update(role="author", sha=remote)
+    fullsend.set_member(str(root), r["name"], r["card"], True, wid=r["id"], branch="b7")
+    k = stacks.key("github", "octo/greenlight", 7)
+
+    def cascade(**kw):
+        stacks._file().write_text(json.dumps({"edges": {k: {"cascade": {"parent": 6, "parent_sha": parent, "target": "main", "sha": remote, **kw}}}}))
+
+    git("rebase", "-q", "--onto", "origin/main", parent[:12])
+    head = git("rev-parse", "HEAD")
+    assert not fullsend.rebase_matches(r, head, target)  # nothing says the parent merged
+    cascade()
+    assert fullsend.rebase_matches(r, head, target)
+    for wrong in ({"target": "side"}, {"sha": base}, {"parent_sha": parent[:12]}, {"parent_sha": base}, {"parent_sha": None}):
+        cascade(**wrong)
+        assert not fullsend.rebase_matches(r, head, target), wrong
+    cascade()
+    git("reset", "-q", "--hard", remote)
+    git("reflog", "expire", "--expire=now", "--all")
+    git("rebase", "-q", "--onto", "origin/main", f"{remote}~1")  # left out one of its own commits as well
     assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), target)
 
 
@@ -5647,6 +5719,9 @@ def test_repair_push_settles_and_refunds_quota(rewritten, gl_home, monkeypatch):
     r["next"] = {"step": "no_conflicts", "owner": "agent", "action": "codex out of tokens; hand off to claude"}
     retry = orchestrate._blocked_push(r, card, "diverged", head, block, 0, False)
     assert retry["do"] == "dispatch" and retry["sig"] == token
+    # With no push left, what a repair commits couldn't go out: you're asked instead.
+    spent = orchestrate._blocked_push(r, card, "diverged", head, block, orchestrate.MAX_AUTO_ATTEMPTS, False)
+    assert spent["do"] == "skip" and spent["hold"]["human"]
 
 
 def test_stack_root_and_rebase_only_repo_stay_on_managed_rebase(monkeypatch):
