@@ -1714,6 +1714,261 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let whyShown = safe.repoError == "host is down" && safe.repoUnloaded && wrote.isEmpty
     down = false; safe.retryRepo()
     check("settings: a repo that didn't load says why, and Retry loads it", whyShown && !safe.repoUnloaded && safe.repoError == "" && safe.rules == "Widgets only")
+    // Reopening the already-selected repo skips redundant GETs so edits typed right after aren't overwritten,
+    // while prompt-kind switches and failed-load retries still run.
+    do {
+        var failOps = Set<String>(), gets = [String](), delayed = [() -> Void](), reopenAsked = [String](), allowDrop = false
+        let flush: () -> Void = { let q = delayed; delayed = []; q.forEach { $0() } }
+        let reopenExec = CfgExec { cmd, _, _, done in
+            let op = cmd.components(separatedBy: "task '").last?.components(separatedBy: "'").first ?? ""
+            if op.hasSuffix("-get") { gets.append(op) }
+            let isCiPrompt = cmd.contains("/ci'")
+            let answers = [
+                "lifecycle-get": #"{"stages":[{"key":"ci","req":"ci"}],"options":{"solo":""},"rules":"Old","source":"yours","builtins":{"ci":"CI"}}"#,
+                "prompt-get": isCiPrompt
+                    ? #"{"kind":"ci","text":"CI prompt","default":"Def","own":true,"vars":["mr"]}"#
+                    : #"{"kind":"review","text":"Old","default":"Def","own":true,"vars":["mr"]}"#,
+                "autorun-get": #"{"on":{"ci":0},"kinds":[{"kind":"ci","when":"fail","gates":["a"]}]}"#,
+                "repo-config-get": #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text"}],"warnings":[],"files":[".greenlight/config.json"]}"#,
+            ]
+            let answer = RPCResult(stdout: failOps.contains(op) ? #"{"error":"host is down"}"# : answers[op] ?? "{}", exitCode: 0)
+            if op.hasSuffix("-get") { delayed.append { done(answer) } } else { done(answer) }
+        }
+        let reopen = RulesStore(executor: reopenExec)
+        reopen.targetHost = "devbox.example"
+        reopen.askDrop = { reopenAsked.append($0); return allowDrop }
+        reopen.open("widgets"); flush()
+        gets = []
+        reopen.open("widgets")  // already selected & clean: must not re-fetch
+        reopen.rules = "Draft rules"; reopen.review = "Draft prompt"; reopen.cfgDraft["name"] = "Draft cfg"
+        flush()
+        let keptAfterReopen = gets.isEmpty && reopen.rules == "Draft rules" && reopen.review == "Draft prompt"
+            && reopen.cfgDraft["name"] == "Draft cfg"
+            && reopen.lifecycleEdited && reopen.promptEdited && reopen.repoEdits == ["lifecycle and rules", "prompt", "config"]
+        check("settings: reopening the selected clean repo skips redundant reloads and keeps edits typed after the click", keptAfterReopen)
+
+        // Same-repo prompt-kind switch still loads only the new prompt and preserves Rules edits
+        reopen.review = "Old"; reopen.cfgDraft = [:]  // leave only Rules edited
+        gets = []; reopenAsked = []
+        reopen.open("widgets", kind: "ci")
+        let onlyPromptFetched = gets == ["prompt-get"] && reopen.kind == "ci" && !reopen.promptLoaded && reopenAsked.isEmpty
+        flush()
+        let switchedKindKeptRules = onlyPromptFetched && reopen.promptLoaded && reopen.review == "CI prompt"
+            && reopen.rules == "Draft rules" && reopen.lifecycleEdited
+        // Prompt edits still guard a prompt-kind switch on the same repo
+        reopen.review = "Dirty CI"; gets = []; reopenAsked = []; allowDrop = false
+        reopen.open("widgets", kind: "review")
+        let guardedKindSwitch = gets.isEmpty && reopen.kind == "ci" && reopen.review == "Dirty CI" && reopenAsked == ["prompt of widgets"]
+        check("settings: same-repo prompt-kind change loads only the prompt while keeping Rules edits and prompt dirty checks",
+              switchedKindKeptRules && guardedKindSwitch)
+
+        // Clicking the same repo while its initial load is still in flight does not fire duplicate GETs
+        allowDrop = true; gets = []
+        reopen.open("gadgets")
+        let initialCount = gets.count
+        reopen.open("gadgets")
+        let noDupInFlight = initialCount == 4 && gets.count == 4
+        flush()
+        check("settings: reopening a repo while its load is in flight does not fire duplicate GETs",
+              noDupInFlight && reopen.repo == "gadgets" && !reopen.repoUnloaded && reopen.rules == "Old")
+
+        // Full failed-load retry via reopening the same repo
+        failOps = ["lifecycle-get", "prompt-get", "autorun-get", "repo-config-get"]
+        reopen.open("gizmos", kind: "review"); flush()
+        let fullFailed = reopen.repoUnloaded && reopen.repoError == "host is down" && reopen.cfgError == "host is down"
+        failOps = []; gets = []
+        reopen.open("gizmos"); flush()
+        let fullRetried = fullFailed && Set(gets) == Set(["lifecycle-get", "prompt-get", "autorun-get", "repo-config-get"])
+            && !reopen.repoUnloaded && reopen.repoError == "" && reopen.cfgError == ""
+            && reopen.rules == "Old" && reopen.review == "Old" && reopen.cfgKeys.first?.value == "Widgets"
+
+        // Partial failed-load retry via reopening the same repo retries only what failed and keeps edits in loaded parts
+        failOps = ["prompt-get"]
+        reopen.open("sprockets"); flush()
+        let partialFailed = reopen.lifecycleLoaded && !reopen.promptLoaded && reopen.repoUnloaded && reopen.repoError == "host is down"
+        reopen.rules = "Edited before retry"
+        failOps = []; gets = []
+        reopen.open("sprockets")
+        let onlyPromptRetried = gets == ["prompt-get"]
+        reopen.rules = "Edited during retry"
+        flush()
+        let partialRetried = partialFailed && onlyPromptRetried && !reopen.repoUnloaded && reopen.repoError == ""
+            && reopen.promptLoaded && reopen.rules == "Edited during retry" && reopen.lifecycleEdited
+
+        // Config-only failed-load retry via reopening the same repo retries only repo-config-get
+        failOps = ["repo-config-get"]
+        reopen.open("cogs"); flush()
+        let cfgFailed = !reopen.repoUnloaded && reopen.cfgError == "host is down" && reopen.cfgKeys.isEmpty
+        failOps = []; gets = []
+        reopen.open("cogs")
+        let onlyCfgRetried = gets == ["repo-config-get"]
+        flush()
+        let cfgRetried = cfgFailed && onlyCfgRetried && reopen.cfgError == "" && reopen.cfgKeys.first?.value == "Widgets"
+        check("settings: reopening a repo after a failed or partial load retries only what failed without clobbering edits",
+              fullRetried && partialRetried && cfgRetried)
+    }
+    // Replies out of order: each request is held, and answered by hand with its own text.
+    do {
+        var asks = [(op: String, arg: String, done: (String) -> Void)]()
+        let store = RulesStore(executor: CfgExec { cmd, _, _, done in
+            let parts = cmd.components(separatedBy: "task '").last?.components(separatedBy: "'") ?? []
+            asks.append((op: parts.first ?? "", arg: parts.count > 2 ? parts[2] : "", done: { done(RPCResult(stdout: $0, exitCode: 0)) }))
+        })
+        store.targetHost = "devbox.example"
+        store.askDrop = { _ in true }
+        func body(_ op: String, _ arg: String, _ text: String) -> String {
+            if op.hasPrefix("lifecycle") {
+                return #"{"stages":[{"key":"ci","req":"ci"}],"options":{},"rules":"\#(text)","source":"yours","builtins":{"ci":"CI"}}"#
+            }
+            if op.hasPrefix("autorun") { return #"{"on":{"\#(text)":0},"kinds":[]}"# }
+            if op.hasPrefix("prompt") {
+                return #"{"kind":"\#(arg.components(separatedBy: "/").last ?? "")","text":"\#(text)","default":"Def","own":true,"vars":[]}"#
+            }
+            return #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text"}],"warnings":[],"files":[]}"#
+        }
+        /// Answer the oldest held request for op (and arg); false: there's none.
+        func reply(_ op: String, _ arg: String, _ text: String, fails: Bool = false) -> Bool {
+            guard let i = asks.firstIndex(where: { $0.op == op && $0.arg == arg }) else { return false }
+            asks.remove(at: i).done(fails ? #"{"error":"\#(text)"}"# : body(op, arg, text)); return true
+        }
+        func replyAll(_ text: String) { while let a = asks.first { _ = reply(a.op, a.arg, text) } }
+
+        // widgets → gadgets → widgets: the first visit's replies come late, some before the second's and some after
+        store.open("widgets"); store.open("gadgets"); store.open("widgets")
+        var sent = reply("lifecycle-get", "widgets", "stale") && reply("prompt-get", "widgets/review", "stale", fails: true)
+        let early = sent && !store.lifecycleLoaded && store.repoError.isEmpty && store.rules.isEmpty
+        store.open("widgets")  // the second visit's requests are still out: nothing to ask again
+        let noneTwice = asks.filter { $0.op == "lifecycle-get" && $0.arg == "widgets" }.count == 1
+            && asks.filter { $0.op == "prompt-get" && $0.arg == "widgets/review" }.count == 1
+        let oldAuto = asks.firstIndex { $0.op == "autorun-get" && $0.arg == "widgets" }.map { asks.remove(at: $0) }
+        sent = reply("autorun-get", "widgets", "fresh")
+        oldAuto?.done(body("autorun-get", "widgets", "stale"))
+        replyAll("fresh")
+        check("settings: replies from an earlier visit to a repo are ignored, before and after this visit's",
+              early && noneTwice && sent && oldAuto != nil && Set(store.autoOn.keys) == ["fresh"]
+                  && store.rules == "fresh" && store.review == "fresh" && store.repoError.isEmpty && store.repoEdits.isEmpty)
+        store.open("widgets")
+        check("settings: a repo with no auto-run jobs counts as loaded, and isn't asked for again", store.autoKinds.isEmpty && asks.isEmpty)
+
+        /// Answers every request for op and arg but the newest with older text; false: there was no newer one.
+        func dropOlder(_ op: String, _ arg: String) -> Bool {
+            let n = asks.filter { $0.op == op && $0.arg == arg }.count
+            for _ in 1 ..< max(n, 1) { _ = reply(op, arg, "stale") }
+            return n > 1
+        }
+        // Saved, left and come back to: the save's reply lands on a blank page, which nobody typed. It's loaded again, now that it's saved
+        store.rules = "Mine"; store.save()
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-set", "widgets", "Mine")
+        let blank = sent && !store.lifecycleLoaded && !store.lifecycleEdited
+        sent = dropOlder("lifecycle-get", "widgets") && !store.lifecycleLoaded && reply("lifecycle-get", "widgets", "Mine")
+        check("settings: a save answered after you left the repo and came back shows what was saved, never a blank page as your edit",
+              blank && sent && store.rules == "Mine" && store.stages.count == 1 && !store.lifecycleEdited)
+        replyAll("Mine"); store.rules = "Mine"
+
+        store.review = "My prompt"; store.saveReview()
+        sent = reply("prompt-agent-set", "widgets/review", "")
+        store.pickKind("ci"); store.pickKind("review")
+        sent = reply("prompt-set", "widgets/review", "My prompt") && sent
+        let promptBlank = sent && !store.promptLoaded && !store.promptEdited
+        sent = dropOlder("prompt-get", "widgets/review") && !store.promptLoaded && reply("prompt-get", "widgets/review", "My prompt")
+        check("settings: so does a prompt's save after you switched prompts and back",
+              promptBlank && sent && store.review == "My prompt" && store.reviewOwn && !store.promptEdited)
+        replyAll("My prompt"); store.review = "My prompt"
+
+        // The same trips, but this visit's load read the host before the save did, and is answered first: its older text isn't yours
+        store.rules = "New"; store.save()
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-get", "widgets", "Mine") && reply("lifecycle-set", "widgets", "New")
+        check("settings: a reload's older rules, answered before the save, don't replace the saved ones", sent && store.rules == "New" && !store.lifecycleEdited)
+        replyAll("New")
+        store.review = "New"; store.saveReview()
+        sent = reply("prompt-agent-set", "widgets/review", "")
+        store.pickKind("ci"); store.pickKind("review")
+        sent = reply("prompt-get", "widgets/review", "My prompt") && reply("prompt-set", "widgets/review", "New") && sent
+        check("settings: nor does a reload's older prompt", sent && store.review == "New" && !store.promptEdited)
+        replyAll("New")
+
+        store.rules = "Sent"; store.save()
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-get", "widgets", "New")
+        store.rules = "New, typed after"
+        sent = reply("lifecycle-set", "widgets", "Sent") && sent
+        check("settings: text typed on the reloaded page outlives the earlier save's reply", sent && store.rules == "New, typed after" && store.lifecycleEdited)
+        replyAll("Sent"); store.rules = "Sent"
+        store.review = "Sent"; store.saveReview()
+        sent = reply("prompt-agent-set", "widgets/review", "")
+        store.pickKind("ci"); store.pickKind("review")
+        sent = reply("prompt-get", "widgets/review", "New") && sent
+        store.review = "New, typed after"
+        sent = reply("prompt-set", "widgets/review", "Sent") && sent
+        check("settings: and so does a prompt typed on its reloaded page", sent && store.review == "New, typed after" && store.promptEdited)
+        replyAll("Sent"); store.review = "Sent"
+
+        // A save or Use default answered after you came back, and the host picked before you left, or since: neither brings back the last one
+        func answer(_ op: String, host mode: String) -> Bool {
+            guard let i = asks.firstIndex(where: { $0.op == op && $0.arg == "widgets" }) else { return false }
+            asks.remove(at: i).done(#"{"stages":[{"key":"ci","req":"ci"}],"options":{"host":"\#(mode)"},"host_info":{"mode":"\#(mode)"},"mode":"\#(mode)","rules":"Sent","source":"yours","builtins":{"ci":"CI"}}"#)
+            return true
+        }
+        func shows(_ mode: String) -> Bool { store.options["host"] == mode && store.repoHostMode == mode }
+        for op in ["lifecycle-set", "lifecycle-reset"] {
+            if op == "lifecycle-set" { store.save() } else { store.reset() }
+            store.setHost("auto"); sent = answer("host-set", host: "auto")
+            store.open("gadgets"); store.open("widgets")
+            sent = answer(op, host: "mac") && dropOlder("lifecycle-get", "widgets") && answer("lifecycle-get", host: "auto") && sent
+            check("settings: \(op) answered after you came back keeps the host picked before you left",
+                  sent && store.lifecycleLoaded && shows("auto") && !store.lifecycleEdited && !store.status.isEmpty)
+            replyAll("Sent")
+
+            if op == "lifecycle-set" { store.save() } else { store.reset() }
+            store.open("gadgets"); store.open("widgets")
+            store.setHost("auto")
+            sent = answer(op, host: "mac") && dropOlder("lifecycle-get", "widgets") && answer("lifecycle-get", host: "mac")
+            check("settings: \(op) answered after you came back keeps the host picked since", sent && store.lifecycleLoaded && shows("auto") && !store.lifecycleEdited)
+            replyAll("Sent")
+        }
+
+        // Use default on a page whose load failed, after a host pick: the default's host shows, and counts as your change
+        var cleared = [Bool]()
+        store.hostSync.update = { _, _, clear in cleared.append(clear) }
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-get", "widgets", "host is down", fails: true)
+        store.setHost("mac"); sent = answer("host-set", host: "mac") && sent
+        store.reset(); cleared = []
+        sent = answer("lifecycle-reset", host: "server") && answer("lifecycle-get", host: "server") && sent
+        check("settings: Use default on a page that didn't load drops the host you picked", sent && store.lifecycleLoaded && shows("server") && cleared == [true])
+        replyAll("Sent")
+
+        // Two auto-run switches saved, the second answered first, then away and back: the first's answer is no longer the latest
+        store.setAuto("ci", 0); store.setAuto("threads", 0)
+        let firstAuto = asks.firstIndex { $0.op == "autorun-set" }.map { asks.remove(at: $0) }
+        sent = reply("autorun-set", "widgets", "both")
+        store.open("gadgets"); store.open("widgets")
+        firstAuto?.done(body("autorun-set", "widgets", "first"))
+        sent = dropOlder("autorun-get", "widgets") && !store.autoLoaded && reply("autorun-get", "widgets", "both") && sent
+        check("settings: an older auto-run save answered before the page you came back to loads never hides a newer one", firstAuto != nil && sent && Set(store.autoOn.keys) == ["both"])
+        replyAll("x")
+
+        // An auto-run switch flipped while an older load is out: the load's reply doesn't flip it back
+        store.pick("widgets"); store.setAuto("ci", 0)
+        sent = reply("autorun-get", "widgets", "stale")
+        check("settings: an auto-run switch isn't flipped back by a load that was already on its way", sent && store.autoOn["ci"] == 0 && store.autoOn["stale"] == nil)
+        replyAll("x")
+
+        // A failed prompt's error goes when another prompt is opened; a config save that fails mid-load leaves a reopen able to load it
+        store.open("gizmos")
+        sent = reply("lifecycle-get", "gizmos", "R") && reply("autorun-get", "gizmos", "ci") && reply("prompt-get", "gizmos/review", "host is down", fails: true)
+        let said = sent && store.repoError == "host is down"
+        store.open("gizmos", kind: "ci")
+        check("settings: opening another prompt clears the last one's load error", said && store.repoError.isEmpty && !store.promptLoaded)
+        store.setConfig("name", "x")
+        sent = reply("repo-config-set", "gizmos", "host is down", fails: true) && reply("repo-config-get", "gizmos", "")
+        let dropped = sent && store.cfgKeys.isEmpty
+        store.open("gizmos")
+        check("settings: a config load dropped by a save that failed is asked for again on reopening",
+              dropped && reply("repo-config-get", "gizmos", "") && store.cfgKeys.count == 1)
+    }
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
     mainC.dockIcon = "Default"
     // Legacy gemini-4-neon migration on session 0 (uses isolated unittest UserDefaults)
