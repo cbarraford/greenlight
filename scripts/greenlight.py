@@ -4546,7 +4546,12 @@ def stuck_moot(key, rec, row, card):
             return "publication handoff changed"
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
-        return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
+        head = local_gates.head_sha(row["path"])
+        if key.startswith(fullsend.hold_key(row, head, status)):
+            return ""
+        if rec.get("answered") and fullsend.publish_answer_covers(row, rec, head, status):
+            return ""
+        return "its local work changed"
     if ":rebase@" in key:
         return working if row.get("rebase") else "the rebase is over"
     if ":asked@" in key:

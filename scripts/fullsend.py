@@ -594,17 +594,89 @@ def publication_undo(row, sha, status):
     return None
 
 
-def left_local(row, sha, status):
-    """Your newest answer about this commit over this PR head, in this state, during this hand-off, was anything that
-    doesn't push ("Leave it", "I'll push them myself", or a non-pushing reply): no automatic retry takes it back when the
-    target moves (a new commit, PR head or state asks afresh). Only your reply counts: a model answering for you never
-    stops the work for good."""
+_PUBLISH_REST_RE = re.compile(r"([0-9a-f]+):([0-9a-f]+):([a-z]+)(?::(\d+))?")
+
+
+def parse_publish_key(key, card):
+    """Parse `@stuck:<card>:publish@<head>:<pr_sha>:<status>[:<n>]` into `(head, pr_sha, status)`,
+    or None for non-publish keys or audit-refusal holds (`:audit:...`)."""
+    if not card or not isinstance(key, str):
+        return None
+    prefix = f"@stuck:{card}:publish@"
+    if not key.startswith(prefix):
+        return None
+    m = _PUBLISH_REST_RE.fullmatch(key[len(prefix):])
+    return (m[1], m[2], m[3]) if m else None
+
+
+def _is_override_answer(rec, act=None):
+    """Whether an answered record overrides a block, accepts a failed check, or discards work."""
     import asks  # noqa: PLC0415
-    m, prefix = entry(row), hold_key(row, sha, status)
-    if not m or not sha:
+    chosen_act = act if act is not None else asks.chosen(rec)
+    if chosen_act is not None:
+        return bool(asks.overrides(chosen_act, rec.get("raw") or "") or asks.risky_say(chosen_act.get("say")))
+    ans = str(rec.get("answer") or "")
+    return bool(asks.OVERRIDE_RE.search(ans) or asks.risky_say(ans))
+
+
+def publish_answer_covers(row, rec, head, status, *, act=None, allow_same_override=False):
+    """Whether an answered `publish@` record applies to `(head, status)` for `row`: exact match on the same commit and
+    state, or a fast-forward follow-up commit on top of the answered `ahead` head with the same PR head, target, goal,
+    branch, and hand-off. Never carries across a rewrite, a changed PR head or target, an audit refusal, or an answer
+    that overrides a block, accepts a failed check, or discards work."""
+    import local_gates  # noqa: PLC0415
+    m, mr = entry(row), row.get("mr") or {}
+    if not m or not head or not status or not rec:
         return False
-    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone" and not d.get("undone")
-                and str(d.get("key") or "").startswith(prefix)), None)
+    if rec.get("answer") is None or rec.get("undo_of") or rec.get("undone") or rec.get("did") == "undone":
+        return False
+    parsed = parse_publish_key(rec.get("key"), row.get("card"))
+    if not parsed or not publication_current(row, rec):
+        return False
+    ans_head, ans_pr_sha, ans_status = parsed
+    if ans_pr_sha != mr.get("sha") or (rec.get("answered") or 0) < (m.get("since") or 0):
+        return False
+    same = head == ans_head and status == ans_status
+    if not same:
+        if ans_status != "ahead" or status != "ahead" or not row.get("path"):
+            return False
+        if local_gates._git(row["path"], "merge-base", "--is-ancestor", ans_head, head) is None:
+            return False
+    return bool((same and allow_same_override) or not _is_override_answer(rec, act=act))
+
+
+def _newest_publish_record(row, *, recs=None):
+    """The newest effective publish answer for this workspace, PR head, and hand-off, or None if none or withdrawn."""
+    card = row.get("card")
+    if not card:
+        return None
+    prefix = f"@stuck:{card}:publish@"
+    for d in reversed(recs if recs is not None else decisions.load()):
+        if not str(d.get("key") or "").startswith(prefix):
+            continue
+        if d.get("undone") or d.get("did") == "undone":
+            continue
+        if not publication_current(row, d):
+            continue
+        if d.get("undo_of") and d.get("answer") is None:
+            return None
+        if d.get("answer") is None or d.get("did") in ("failed", "stale", "late"):
+            continue
+        return d
+    return None
+
+
+def publish_carried_answer(row, head, status, *, recs=None):
+    """The newest effective publish answer covering `(head, status)` for an `ahead` branch (including fast-forward
+    follow-up commits on top of the answered head), or None."""
+    if status != "ahead" or not head:
+        return None
+    rec = _newest_publish_record(row, recs=recs)
+    return rec if rec and publish_answer_covers(row, rec, head, status) else None
+
+
+def _is_non_pushing_user_reply(row, rec, m):
+    import asks  # noqa: PLC0415
     said = " ".join(str((rec or {}).get("answer") or "").split()).lower()
     pushes = bool(rec and (said == PUSH_IT.lower()
                            or rec.get("choice") == 0 and (rec.get("options") or [""])[0] == PUSH_IT
@@ -612,6 +684,26 @@ def left_local(row, sha, status):
     return bool(rec and said and not pushes and rec.get("answer_via") in decisions.REPLY
                 and (rec.get("answered") or 0) >= (m.get("since") or 0) and rec.get("worktree_id") in (None, row.get("id"))
                 and ("fs_generation" not in rec or publication_current(row, rec)))
+
+
+def left_local(row, sha, status):
+    """Your newest answer about this commit over this PR head, in this state, during this hand-off, was anything that
+    doesn't push ("Leave it", "I'll push them myself", or a non-pushing reply): no automatic retry takes it back when the
+    target moves, and on an `ahead` branch it carries over to fast-forward follow-up commits over the same PR head and
+    target (never across a rewrite, a changed PR head or target, or an override). Only your reply counts: a model
+    answering for you never stops the work for good."""
+    m, prefix = entry(row), hold_key(row, sha, status)
+    if not m or not sha:
+        return False
+    recs = decisions.load()
+    rec = next((d for d in reversed(recs) if d.get("answer") is not None and d.get("did") != "undone" and not d.get("undone")
+                and str(d.get("key") or "").startswith(prefix)), None)
+    if rec is not None:
+        return _is_non_pushing_user_reply(row, rec, m)
+    if status != "ahead":
+        return False
+    carried = publish_carried_answer(row, sha, status, recs=recs)
+    return _is_non_pushing_user_reply(row, carried, m) if carried is not None else False
 
 
 WAITING = "Its agent is waiting on you, or its workspace waits on your answer, so Full send doesn't push it by itself."
