@@ -17,6 +17,7 @@ import pytest
 from conftest import ROOT
 
 import fullsend
+import greenlight
 import microtick
 import orchestrate
 import osc
@@ -489,7 +490,7 @@ def test_a_waiting_marker_its_owner_stopped_touching_expires(gl_home):
     assert not microtick.scheduled_waiting(now=time.time() + 11)
 
 
-# ---- Phase 1: pane_log / osc transitions
+# ---- pane_log / osc transitions
 
 
 def test_finish_transition_edges():
@@ -867,3 +868,25 @@ def test_run_tick_timeout_kills_a_child_in_its_own_session(tmp_path, monkeypatch
     assert time.monotonic() - t < 10
     time.sleep(3.5)
     assert not marker.exists()
+
+
+def test_merge_audit_mr_reason_survives_and_removed_webhook_reasons_drain(gl_home, tmp_path):
+    """audit.py merge still queues reason='mr'; removed webhook-only reasons ('review', 'comment')
+    are no longer valid for new enqueues, while entries already queued under them still drain."""
+    ws = _ws(tmp_path, "mr-wake")
+    assert greenlight._trigger_verify_microtick("octo/x", 1, workspace=ws, spawn=False, reason="mr") is True
+    q = microtick.entries()
+    assert len(q) == 1 and q[0]["reasons"] == {"mr": 1}
+
+    assert "review" not in microtick.REASONS and "comment" not in microtick.REASONS
+    rec = microtick.enqueue(_ws(tmp_path, "legacy"), "review", now=100.0)
+    assert rec is not None and rec["reasons"] == {"manual": 1}
+    # A pre-upgrade entry already on disk with a removed webhook reason still drains normally.
+    k = microtick.key(rec["path"])
+    rec["reasons"] = {"review": 1, "comment": 1}
+    microtick._write(k, rec)
+    ran = microtick.run_due(now=time.time() + 100.0, runner=lambda _p, _t: 0)
+    by_key = {r["key"]: r for r in ran}
+    assert by_key[microtick.key(ws)]["reason"] == "mr" and by_key[microtick.key(ws)]["rc"] == 0
+    assert by_key[k]["reason"] in ("review", "comment") and by_key[k]["rc"] == 0
+    assert not any(e["pending"] for e in microtick.entries())
