@@ -81,7 +81,7 @@ def build_for_row(
             pred["local_head_sha"] = local_sha
     kind_s = str(kind or "").strip().lower()
     step_s = str(nxt.get("step") or "").strip().lower()
-    want_threads = kind_s in THREAD_KINDS if kind_s else step_s in THREAD_KINDS
+    want_threads = (kind_s or step_s) in THREAD_KINDS
     if want_threads and mr.get("threads_fingerprint"):
         pred["threads_fingerprint"] = str(mr["threads_fingerprint"])
         threads_val = mr.get("threads")

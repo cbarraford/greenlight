@@ -1960,7 +1960,6 @@ def moved_on(d, row, dispatches=()):
     return False
 
 
-
 def _local_work_v2(path: str, mr_sha: str) -> dict:
     """Single-fork fast path using `git status --porcelain=v2 --branch`."""
     out = git(path, "status", "--porcelain=v2", "--branch", "--untracked-files=normal")

@@ -223,10 +223,10 @@ def test_diag_reader_and_llm_parser():
         shutil.rmtree(tmp, ignore_errors=True)
 
     sample = 'Some prose\n```bughunt-json\n[{"title":"Broken filter","oracle":"commit_regression","summary":"Filter throws"}]\n```\nDone.'
-    parsed = bughunt.parse_bughunt_result(sample)[1]
-    assert len(parsed) == 1 and parsed[0]["oracle"] == "commit_regression"
-    assert bughunt.parse_bughunt_result("no json here")[1] == []
-    assert bughunt.parse_bughunt_result("```bughunt-json\n{bad\n```")[1] == []
+    ok, parsed, _ = bughunt.parse_bughunt_result(sample)
+    assert ok and len(parsed) == 1 and parsed[0]["oracle"] == "commit_regression"
+    assert bughunt.parse_bughunt_result("no json here") == (False, [], {})
+    assert bughunt.parse_bughunt_result("```bughunt-json\n{bad\n```") == (False, [], {})
 
 
 def test_launchd_plist_and_report_and_trace_io():
