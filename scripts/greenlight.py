@@ -4425,6 +4425,20 @@ def resolve(key, why, only=None):
         pinged({k: t for k, t in pinged().items() if k not in keys})
 
 
+def release_closed_key(key):
+    """Remove `key` from `pinged.json` under `ping.lock` only when no open record owns it (never closes a newly opened question)."""
+    _ensure_state_dir()
+    dec = _mod("decisions")
+    with (STATE / "ping.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if any(r.get("key") == key and dec.is_open(r) for r in dec.load()):
+            return False
+        cur = pinged()
+        if key in cur:
+            pinged({k: t for k, t in cur.items() if k != key})
+        return True
+
+
 def grouped_moot(names, asked, rows):
     """A grouped question is moot once every workspace it names has finished or gone since it was asked.
     asked: their situations in its decision record, which is the last scan's view of them. One already finished then (a deploy,
@@ -4498,7 +4512,12 @@ def stuck_moot(key, rec, row, card):
             return "publication handoff changed"
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
-        return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
+        head = local_gates.head_sha(row["path"])
+        if key.startswith(fullsend.hold_key(row, head, status)):
+            return ""
+        if fullsend.publish_answer_covers(row, rec, head, status):
+            return ""
+        return "its local work changed"
     if ":rebase@" in key:
         return working if row.get("rebase") else "the rebase is over"
     if ":asked@" in key:
