@@ -1819,17 +1819,31 @@ test("Runway: same-named agents each keep their own draft, answer and failure", 
   assert.equal(await page.locator(".rwycard [role=alert]").count(), 0);
 });
 
-test("Runway: with same-named agents' answers both on their way, one that failed still says so after the other went", async page => {
-  for (const replies of [["error", "ok"], ["ok", "error"]]) {
-    await load(page, [twinAsks("mac"), twinAsks("box")]);
-    const told = await page.evaluate(replies => {
-      ui.dq.done = {}; ui.dq.told = {}; ui.dqOut = {}; ui.ask = {};
-      for (const it of dqAll().filter(it => it.key === "w:twin")) { dqTold(it, "Yes"); dqResolve(it) }
-      for (const r of replies) window.mc.answered({name: "twin", ...(r === "ok" ? {ok: true} : {error: "pane closed"})});
-      return Object.values(ui.dq.told).map(t => t.why);
-    }, replies);
-    assert.deepEqual(told, ["pane closed", "pane closed"], replies + ": which one failed isn't said, so both do");
-  }
+test("Runway: same-named agents on one host: an answer from one's sheet leaves the other's failure", async page => {
+  const at = (path, last, since) => ({...twinAsks("box"), path, agent: {...twinAsks("box").agent, last, since}});
+  await load(page, [at("/b/twin", "Which one on b?", 1700000001000), at("/a/twin", "Which one on a?", 1700000002000)]);
+  await page.evaluate(() => window.mc.floor("runway"));
+  await page.fill(".rwyreply input", "for b"); await page.locator(".rwyreply input").press("Enter");
+  await page.evaluate(() => window.mc.answered({name: "twin", error: "pane closed"}));
+  const alert = page.locator(".rwycard [role=alert]");
+  assert.match(await alert.textContent(), /“for b”: pane closed/);
+  const sheet = path => page.evaluate(path => { ui.ask = {}; askState(ui.snap.pucks.find(p => p.path === path)); window.mc.answered({name: "twin", ok: true}) }, path);
+  await sheet("/a/twin");
+  assert.equal(await alert.count(), 1, "a's answer says nothing of b's");
+  await sheet("/b/twin");
+  assert.equal(await alert.count(), 0);
+});
+
+test("Runway: with same-named cards, an answer never moves the focus onto the other one's button", async page => {
+  await load(page, [drifts("mac"), drifts("box")]);
+  await page.evaluate(() => window.mc.floor("runway"));
+  await page.waitForTimeout(450);
+  const stop = page.locator(".rwycard button", {hasText: "Stop watching"}), focused = () => page.evaluate(() => document.activeElement.textContent);
+  await stop.focus(); await page.keyboard.press("Enter");
+  assert.match(await page.textContent(".rwycard"), /Stop watching/, "the other one's card took its place");
+  assert.doesNotMatch(await focused(), /Stop watching/);
+  await page.waitForTimeout(450); await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "steward")).length, 1, "a second Enter doesn't answer the other one");
 });
 
 (async () => {

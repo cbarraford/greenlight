@@ -5777,14 +5777,14 @@ addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
 const newGoal = () => post({cmd: "newGoal"});
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
 function runwayDecision(it, goal, first){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a trust prompt)
-  const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
+  const id = "td-" + cssId(it.id), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
   const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
   const sent = label => { ui.rwySent = {id: it.id, label, at: Date.now()}; ui.rwyAsk = null };
   const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.id); if (!it.key.startsWith("a:")) { sent(a.label); dqTold(it, a.label) } dqResolve(it) };
   const read = () => it.read?.();  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)
   const say = () => { const t = dqDraft(it).trim(); if (!t) return; read(); if (!dqStill(it)) return; ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; ui.rwyAsk = it.id; renderMain() } };
-  const told = ui.dq.told[it.id], err = told?.why && isAsk(told.ask, it) ? `Didn’t send ${told.label ? `“${short(told.label, 60)}”` : "your answer"}: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(it.id + askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
+  const told = ui.dq.told[it.id], err = told?.why && isAsk(told.ask, it) ? `Didn’t send ${told.label ? `“${short(told.label, 60)}”` : "your answer"}: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, "");
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note, lines = q ? q.parts.flatMap(x => safeHttpUrl(x) ? [x] : x.split("\n")).filter(x => x.trim()) : [];
   const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle({...p, campaign: null}) : it.meta;
@@ -6542,7 +6542,7 @@ function askState(p){
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
   if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
-    ui.ask[p.name] = {key, host: p._runHost, loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};  // another copy asks: what you typed was for the first
+    ui.ask[p.name] = {key, id: dqWsId("w", p), host: p._runHost, loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};  // another copy asks: what you typed was for the first
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
   }
   return ui.ask[p.name] || {};
@@ -9284,7 +9284,7 @@ function dqAwait(k, id){ const o = ui.dqOut[k] ||= {ids: new Map(), left: 0}; o.
 function dqHeard(k, error){  // two same-named ones at once: which one a reply is for isn't said, so a failure brings both back
   const o = ui.dqOut[k]; if (!o) return;  // sent from a card or a page, not from here
   for (const [id, n] of o.ids) {
-    if (k.startsWith("w:") && (error || o.left < 2 && !ui.dq.told[id]?.why)) dqWent(id, error, error);  // Runway's card says so too; one of two that failed isn't cleared by the other's ok
+    if (k.startsWith("w:")) dqWent(id, error, error);  // Runway's card says so too
     if (!error) { delete ui.dq.sent[id]; continue }  // it went: if a later option pick fails, these words don't come back
     delete ui.dq.done[id]; dqFailed(id, error);
     if (n) { dqUnanswer(id); o.ids.set(id, n - 1) }  // never more than are on their way: an earlier one that went through stays counted
@@ -10387,9 +10387,9 @@ window.mc = {
     const t = st.chat && ui.answering === r.name && document.getElementById("areply"); if (t && !t.disabled) t.focus();  // the reply came: back to the composer
   },
   answered(r){
-    const here = !!ui.dqOut["w:" + r.name]; dqHeard("w:" + r.name, r.error);  // here: sent from the queue or Runway
+    dqHeard("w:" + r.name, r.error);
     const st = ui.ask[r.name]; if (!st) return;
-    if (!here && !r.error) for (const p of arr(ui.snap?.pucks)) if (p.name === r.name && (p._runHost || "") === (st.host || "")) dqWent(dqWsId("w", p));  // answered on its sheet instead: an earlier failure is over
+    if (!r.error) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
     st.sending = false;
     const nt = ui.answerNote && ui.answerNote.name === r.name ? ui.answerNote : null;
     if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
