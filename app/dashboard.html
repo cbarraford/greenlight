@@ -501,8 +501,8 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .cell:hover .halo{stroke:var(--line-hover)} .cell:focus-visible .halo,.cell.hl .halo,.fan:not(.open) .hub.hl .halo,.fp.hl .halo{stroke:var(--accent)}
 /* needs you or crashed: three pulses when it arrives, then it rests (DESIGN.md §7) */
 .hx .pulse{fill:none;stroke-width:2;transform-box:fill-box;transform-origin:center;animation:hpulse 2.4s var(--ease) 3 both}
-/* the step being worked on breathes; its phase follows the clock, as a refresh re-inserts every cell. Its own <svg>, so the GPU fades it */
-.hx .step{animation:hstep 1.4s ease-in-out var(--hph,0s) infinite} .hx .step polygon{fill:none;stroke:var(--hprog);stroke-linejoin:round}
+/* the step being worked on breathes; running hstep animations share startTime = 0 so reused and rebuilt cells stay in phase. Its own <svg>, so the GPU fades it */
+.hx .step{animation:hstep 1.4s ease-in-out infinite} .hx .step polygon{fill:none;stroke:var(--hprog);stroke-linejoin:round}
 @keyframes hstep{0%,100%{opacity:0}50%{opacity:1}}
 /* board motion: a cell's old face, its outline as it arrives, and the layer where leaving cells play out (hexAfter) */
 .hx .body{transform-box:fill-box;transform-origin:center}
@@ -2759,70 +2759,8 @@ function ringCells(k){
   for (let d = 0; d < 6; d++) for (let j = 0; j < k; j++) { out.push([q, r]); q += DIRS[d][0]; r += DIRS[d][1] }
   return out;
 }
-function stackFan(st, hx, hy, R, WW, HH, prevFan){
-  // hx,hy: the hub's centre in the field. Members open into rings 1..K around a flat-top panel.
-  const cells = []; let K = 0;
-  while (cells.length < st.members.length) cells.push(...ringCells(++K));
-  // open, the stack grows to at least 2x its hex (as far as the field allows) and the members scale up to fill it
-  const ring = K * SQ3 + 1.2, ext = Math.max(ring * 27, Math.min(2 * R, (WW - 8) / 2, (HH - 8) / SQ3)), rs = ext / ring, mr = Math.round(rs * .89);
-  const cx = Math.max(ext + 4, Math.min(WW - ext - 4, hx)), cy = Math.max(ext * .9 + 4, Math.min(HH - ext * .9 - 4, hy));
-  const label = stackTitle(st), n = st.members.length, cut = sharedLead(st.members.map(m => m.name)), stName = st.name;
-  const sx = hx - (cx - ext) - R, sy = hy - (cy - ext) - R;  // hub's collapsed spot, in fan coordinates
-  const geoSig = `${hx}|${hy}|${R}|${ext}|${cx}|${cy}|${mr}|${cut}|${n}|${st.dup ? 1 : 0}`;
-  const hubSub = st.dup ? hexLabel(st).sub : STATE[boardState(st)].label;
-  const hubSig = `${label}\u0000${n}\u0000${hubSub}\u0000${st.dup ? 1 : 0}\u0000${cellSig(st, R, false)}`;
-  const hubAria = `${label}, ${n} workspaces${st.dup ? forgeSay(st, " on the same MR") : ""}. Hover to fan out, click to open.`;
-  const fpAria = p => `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`;
-  const makeFp = (p, i) => {
-    const [q, r] = cells[i], x = ext + rs * SQ3 * (q + r / 2) - mr, y = ext + rs * 1.5 * r - mr;
-    const fp = h("div", {class:`fp${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, style:`--x:${x}px;--y:${y}px;--hx:${sx + R - mr}px;--hy:${sy + R - mr}px;--d:${i * 10}ms`,
-      "aria-label": fpAria(p), onclick: () => { const cp = fp._p; if (ui.picked.has(cp.name)) unpick(); openPuck(cp) }, role:"button", tabindex:"0",
-      onmouseenter: () => hl(fp._p.name, true), onmouseleave: () => hl(fp._p.name, false),
-      onkeydown: e => e.key === "Enter" && openPuck(fp._p)}, hexEl(p, mr, {compact: true, who: st.dup, cut}));  // an MR's fan: the number is the hub's, so each says which workspace
-    fp._key = hexKey(p); fp._p = p; fp._fpSig = cellSig(p, mr, st.dup);
-    return fp;
-  };
-  const makeHub = () => {
-    const hub = h("div", {id: "hub-" + cssId(stName), class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
-      role:"button", tabindex:"0", "aria-label": hubAria,
-      onclick: () => drill(stName), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); drill(stName) } }},
-      hexEl(st, R, {live: true, stacked: true, num: label, sub: hubSub}),
-      h("span", {class:"badge"}, `×${n}`));
-    hub._hubSig = hubSig;
-    return hub;
-  };
-  if (prevFan && prevFan._geoSig === geoSig) {
-    prevFan.classList.toggle("open", ui.openStack === stName);
-    const oldFps = [...prevFan.querySelectorAll(":scope > .fp")];
-    const nextFps = st.members.map((p, i) => {
-      const old = oldFps[i], sig = cellSig(p, mr, st.dup);
-      if (old && old._key === hexKey(p) && old._fpSig === sig) {
-        dockable(p); old._p = p;
-        old.classList.toggle("dim", !matches(p));
-        old.classList.toggle("picked", ui.picked.has(p.name));
-        old.classList.toggle("indock", inDock(p));
-        const aria = fpAria(p);
-        if (old.getAttribute("aria-label") !== aria) old.setAttribute("aria-label", aria);
-        return old;
-      }
-      return makeFp(p, i);
-    });
-    const oldHub = prevFan.querySelector(":scope > .hub");
-    let hub = oldHub;
-    if (oldHub && oldHub._hubSig === hubSig) {
-      dockable(st);
-      oldHub.classList.toggle("dim", !st.members.some(matches));
-      oldHub.classList.toggle("picked", st.members.some(m => ui.picked.has(m.name)));
-      oldHub.classList.toggle("indock", inDock(st));
-      if (oldHub.getAttribute("aria-label") !== hubAria) oldHub.setAttribute("aria-label", hubAria);
-    } else hub = makeHub();
-    const backdrop = prevFan.querySelector(":scope > svg.backdrop");
-    reconcileList(prevFan, [backdrop, ...nextFps, hub].filter(Boolean));
-    prevFan._x = hx; prevFan._y = hy; prevFan._R = R;
-    return prevFan;
-  }
-  const fan = h("div", {class:"fan" + (ui.openStack === stName ? " open" : ""), style:`left:${cx - ext}px;top:${cy - ext}px;width:${2 * ext}px;height:${2 * ext}px;transform-origin:${hx - cx + ext}px ${hy - cy + ext}px`});
-  Object.assign(fan, {_key: `stack\u0000${stName}`, _geoSig: geoSig, _x: hx, _y: hy, _R: R});
+const fanFpAria = p => `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`;
+function wireFan(fan, stName){
   const set = on => {
     clearTimeout(ui.stackT);
     ui.openStack = on ? stName : null;
@@ -2841,10 +2779,77 @@ function stackFan(st, hx, hy, R, WW, HH, prevFan){
   };
   fan.addEventListener("mouseenter", open); fan.addEventListener("mouseleave", close);
   fan.addEventListener("focusin", open); fan.addEventListener("focusout", close);
+}
+function makeFanFp(p, i, x, y, sx, sy, mr, dup, cut){
+  const fp = h("div", {class:`fp${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, style:`--x:${x}px;--y:${y}px;--hx:${sx}px;--hy:${sy}px;--d:${i * 10}ms`,
+    "aria-label": fanFpAria(p), onclick: () => { const cp = fp._p; if (ui.picked.has(cp.name)) unpick(); openPuck(cp) }, role:"button", tabindex:"0",
+    onmouseenter: () => hl(fp._p.name, true), onmouseleave: () => hl(fp._p.name, false),
+    onkeydown: e => e.key === "Enter" && openPuck(fp._p)}, hexEl(p, mr, {compact: true, who: dup, cut}));  // an MR's fan: the number is the hub's, so each says which workspace
+  fp._key = hexKey(p); fp._p = p; fp._fpSig = cellSig(p, mr, dup);
+  return fp;
+}
+function makeFanHub(st, stName, label, n, hubSub, hubCls, hubAria, R, sx, sy, ext, rs, hubSig){
+  const hub = h("div", {id: "hub-" + cssId(stName), class: hubCls, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
+    role:"button", tabindex:"0", "aria-label": hubAria,
+    onclick: () => drill(stName), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); drill(stName) } }},
+    hexEl(st, R, {live: true, stacked: true, num: label, sub: hubSub}),
+    h("span", {class:"badge"}, `×${n}`));
+  hub._hubSig = hubSig;
+  return hub;
+}
+function stackFan(st, hx, hy, R, WW, HH, prevFan){
+  // hx,hy: the hub's centre in the field. Members open into rings 1..K around a flat-top panel.
+  const cells = []; let K = 0;
+  while (cells.length < st.members.length) cells.push(...ringCells(++K));
+  // open, the stack grows to at least 2x its hex (as far as the field allows) and the members scale up to fill it
+  const ring = K * SQ3 + 1.2, ext = Math.max(ring * 27, Math.min(2 * R, (WW - 8) / 2, (HH - 8) / SQ3)), rs = ext / ring, mr = Math.round(rs * .89);
+  const cx = Math.max(ext + 4, Math.min(WW - ext - 4, hx)), cy = Math.max(ext * .9 + 4, Math.min(HH - ext * .9 - 4, hy));
+  const label = stackTitle(st), n = st.members.length, cut = sharedLead(st.members.map(m => m.name)), stName = st.name;
+  const sx = hx - (cx - ext) - R, sy = hy - (cy - ext) - R;  // hub's collapsed spot, in fan coordinates
+  const geoSig = `${hx}|${hy}|${R}|${ext}|${cx}|${cy}|${mr}|${cut}|${n}|${st.dup ? 1 : 0}`;
+  const hubSub = st.dup ? hexLabel(st).sub : STATE[boardState(st)].label;
+  const hubSig = `${label}\u0000${n}\u0000${hubSub}\u0000${st.dup ? 1 : 0}\u0000${cellSig(st, R, false)}`;
+  const hubCls = `hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`;
+  const hubAria = `${label}, ${n} workspaces${st.dup ? forgeSay(st, " on the same MR") : ""}. Hover to fan out, click to open.`;
+  const fpAt = (p, i) => {
+    const [q, r] = cells[i];
+    return makeFanFp(p, i, ext + rs * SQ3 * (q + r / 2) - mr, ext + rs * 1.5 * r - mr, sx + R - mr, sy + R - mr, mr, st.dup, cut);
+  };
+  if (prevFan && prevFan._geoSig === geoSig) {
+    prevFan.classList.toggle("open", ui.openStack === stName);
+    const oldFps = [...prevFan.querySelectorAll(":scope > .fp")];
+    const nextFps = st.members.map((p, i) => {
+      const old = oldFps[i], sig = cellSig(p, mr, st.dup);
+      if (old && old._key === hexKey(p) && old._fpSig === sig) {
+        dockable(p); old._p = p;
+        old.classList.toggle("dim", !matches(p));
+        old.classList.toggle("picked", ui.picked.has(p.name));
+        old.classList.toggle("indock", inDock(p));
+        const aria = fanFpAria(p);
+        if (old.getAttribute("aria-label") !== aria) old.setAttribute("aria-label", aria);
+        return old;
+      }
+      return fpAt(p, i);
+    });
+    const oldHub = prevFan.querySelector(":scope > .hub");
+    let hub = oldHub;
+    if (oldHub && oldHub._hubSig === hubSig) {
+      dockable(st);
+      oldHub.classList.toggle("dim", !st.members.some(matches));
+      oldHub.classList.toggle("picked", st.members.some(m => ui.picked.has(m.name)));
+      oldHub.classList.toggle("indock", inDock(st));
+    } else hub = makeFanHub(st, stName, label, n, hubSub, hubCls, hubAria, R, sx, sy, ext, rs, hubSig);
+    const backdrop = prevFan.querySelector(":scope > svg.backdrop");
+    reconcileList(prevFan, [backdrop, ...nextFps, hub].filter(Boolean));
+    return prevFan;
+  }
+  const fan = h("div", {class:"fan" + (ui.openStack === stName ? " open" : ""), style:`left:${cx - ext}px;top:${cy - ext}px;width:${2 * ext}px;height:${2 * ext}px;transform-origin:${hx - cx + ext}px ${hy - cy + ext}px`});
+  Object.assign(fan, {_key: `stack\u0000${stName}`, _geoSig: geoSig, _x: hx, _y: hy, _R: R});
+  wireFan(fan, stName);
   const flat = hpts(ext).map(([x, y]) => `${(y + ext).toFixed(1)},${(x + ext).toFixed(1)}`).join(" ");  // rotate 90°: flat-top
   fan.append(s("svg", {class:"backdrop", width: 2 * ext, height: 2 * ext}, s("polygon", {points: flat, "stroke-width": 1})));
-  st.members.forEach((p, i) => fan.append(makeFp(p, i)));
-  fan.append(makeHub());
+  st.members.forEach((p, i) => fan.append(fpAt(p, i)));
+  fan.append(makeFanHub(st, stName, label, n, hubSub, hubCls, hubAria, R, sx, sy, ext, rs, hubSig));
   return fan;
 }
 
@@ -2893,6 +2898,11 @@ function hl(name, on){
   const q = `[data-name="${CSS.escape(name)}"]`;  // its own nodes, not a walk over every hex and row on each enter and leave
   document.querySelectorAll(`.cell${q},.fp${q},.acard${q},.lrow${q}`).forEach(e => e.classList.toggle("hl", on));
   document.querySelectorAll(".fan").forEach(f => { const hub = f.querySelector(".hub"); if (hub) hub.classList.toggle("hl", !!f.querySelector(".fp.hl")) });
+}
+function reconcileHl(main){  // clear transient .hl whose hovered source (.acard/.cell/.fp) was removed or replaced without mouseleave
+  const hot = new Set([...main.querySelectorAll(".acard:hover,.cell:hover,.fp:hover")].map(e => e.dataset.name).filter(Boolean));
+  main.querySelectorAll(".cell.hl,.fp.hl,.acard.hl").forEach(e => { if (!hot.has(e.dataset.name)) e.classList.remove("hl") });
+  main.querySelectorAll(".fan").forEach(f => { const hub = f.querySelector(".hub"); if (hub) hub.classList.toggle("hl", !!f.querySelector(".fp.hl")) });
 }
 const DOING = {mr_open:"Opening MR", ci_green:"Fixing CI", no_conflicts:"Resolving conflicts", verified:"Verifying", review_bot:"Adding review bot", milestone:"Setting milestone",
   ready:"Undrafting", threads:"Answering threads", approved:"Awaiting approval", merge:"Merging", review:"Reviewing"};
@@ -4126,8 +4136,8 @@ function renderOverview(main, prevCells){
         cached.classList.toggle("picked", ui.picked.has(p.name));
         cached.classList.toggle("indock", inDock(p));
         if (cached.getAttribute("aria-label") !== aria) cached.setAttribute("aria-label", aria);
-        if (cached._x !== x || cached._R !== R) cached.style.left = `${x - R}px`;
-        if (cached._y !== y || cached._R !== R) cached.style.top = `${y - R}px`;
+        if (cached._x !== x) cached.style.left = `${x - R}px`;
+        if (cached._y !== y) cached.style.top = `${y - R}px`;
         cached._x = x; cached._y = y;
         return cached;
       }
@@ -4142,7 +4152,7 @@ function renderOverview(main, prevCells){
       return el;
     });
     prevCells = null;  // the hexes' handlers close over it: kept, each redraw would hold the board before it
-    wrap = prevWrap || h("div", {class: wrapCls, style:`width:${WW}px;height:${HH}px;--hph:${-Math.round(performance.now() % 1400)}ms`});
+    wrap = prevWrap || h("div", {class: wrapCls, style:`width:${WW}px;height:${HH}px`});
     if (prevWrap) {
       if (wrap.className !== wrapCls) wrap.className = wrapCls;
       if (wrap._w !== WW) wrap.style.width = `${WW}px`;
@@ -4152,6 +4162,8 @@ function renderOverview(main, prevCells){
     reconcileList(wrap, nextItems);
   } else if (prevWrap) prevWrap.remove();
   reconcileList(main, [strip, head, wrap, shelfEl].filter(Boolean));
+  if (wrap) for (const a of wrap.getAnimations({subtree: true})) if (a.animationName === "hstep" && a.playState !== "paused" && a.startTime !== 0) a.startTime = 0;
+  reconcileHl(main);
   if (main.clientWidth < cw && !main.style.overflowY) {
     const nextPrev = hexCells(main);
     main.style.overflowY = "scroll"; main.replaceChildren(); renderOverview(main, nextPrev);
@@ -4174,20 +4186,21 @@ function listSignals(p){
     need ? sig("pips", [pips(appr, need), `${appr}/${need} approvals`], appr >= need ? "--green" : null) : null);
 }
 const stepTag = p => p.state === "crashed" ? "Crashed" : faceOf(p) === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || forgeSay(p, STEP_NAMES[p.step] || p.step || "");
-function listAgent(p, row){
-  const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPuck(row ? row._p : p) }, bid = "lb-" + cssId(hexKey(p));
-  const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
-  const sub = (...k) => h("span", {class:"lsub"}, ...k), el = () => h("span", {class:"el", "data-since": t0}, clock(t0));
-  if (asking(p)) return h("div", {class:"lag"}, sub(av(), "waiting ", el()),
-    trustAsking(p) ? h("button", {id: bid, class:"lbtn", onclick: go, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
-      : h("button", {id: bid, class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer((row ? row._p : p).name) }}, "Answer"));
+const listPlainSay = p => p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
+const listRowOpenClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openPuck(r._p) };
+const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p.name) };
+const toggleShowDone = () => { ui.showDone = !ui.showDone; renderMain() };
+function listAgent(p){
+  const a = p.agent, t0 = agentSince(p), bid = "lb-" + cssId(hexKey(p)), avEl = a.type ? agentAv(a.type, 9, "av xs") : null;
+  if (asking(p)) return h("div", {class:"lag"}, h("span", {class:"lsub"}, avEl, "waiting ", h("span", {class:"el", "data-since": t0}, clock(t0))),
+    trustAsking(p) ? h("button", {id: bid, class:"lbtn", onclick: listRowOpenClick, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
+      : h("button", {id: bid, class:"lbtn", onclick: listRowAnswerClick}, "Answer"));
   if (a.state === "working") { const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : forgeSay(p, DOING[p.step]);  // nothing to add: "working" alone says it
-    return h("div", {class:"lag"}, sub(av(), "working ", el()), act ? sub(h("span", {class:"mono", title: act}, act)) : null) }
+    return h("div", {class:"lag"}, h("span", {class:"lsub"}, avEl, "working ", h("span", {class:"el", "data-since": t0}, clock(t0))), act ? h("span", {class:"lsub"}, h("span", {class:"mono", title: act}, act)) : null) }
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
-    a.type ? sub(av(), p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : sub(p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
-    h("button", {id: bid, class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: go}, askLabel(p)));
-  const say = p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
-  return h("div", {class:"lag"}, sub(say));
+    a.type ? h("span", {class:"lsub"}, avEl, p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : h("span", {class:"lsub"}, p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
+    h("button", {id: bid, class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: listRowOpenClick}, askLabel(p)));
+  return h("div", {class:"lag"}, h("span", {class:"lsub"}, listPlainSay(p)));
 }
 // Delegate shared interactions once per list. Action buttons handle their own click
 // and stop propagation. Only the row itself handles Space and Enter.
@@ -4218,11 +4231,11 @@ function listParts(p){
   const stepName = forgeSay(p, showFixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || p.step || "");
   const idleRow = !asking(p) && a.state !== "working" && ["needs", "raised", "crashed"].includes(p.state);
   const plainLag = !asking(p) && a.state !== "working" && !["needs", "raised", "crashed"].includes(p.state);
-  const plainSay = plainLag ? (p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60)) : null;
+  const plainSay = plainLag ? listPlainSay(p) : null;
   return {
     stName, dimHex, title, why, age, steps, i, n, stepName, plainLag, plainSay,
     hexSig: `${stName}\u0000${dimHex ? 1 : 0}`,
-    mainStructSig: JSON.stringify([!!mr.draft, stepTag(p), p.name, mr.iid && mrRef(mr), p.project, mr.author, why != null]),
+    mainStructSig: JSON.stringify([!!mr.draft, stepTag(p), p.name, mr.iid && mrRef(mr), p.project, mr.author, !!why]),
     cycSig: JSON.stringify([steps.length, i, n, stName, stepName]),
     sigSig: JSON.stringify([mr.iid || "", onGithub(p), stName === "ci", pipelineOf(p), showFixCI(p), mr.conflicts, mr.threads, mr.approvals, mr.approvals_required, p.step === "milestone"]),
     lagSig: JSON.stringify([p.name, p._runHost || "", p.state, p.step, onGithub(p), asking(p), trustAsking(p), askLabel(p), rawAgentSince(p),
@@ -4260,7 +4273,7 @@ function fillListRow(row){
   const pt = listParts(p), st = STATE[pt.stName], col = c(st.color);
   const hex = s("svg", {class:"lhex", width:44, height:44, viewBox:"-22 -22 44 44", role:"img", "aria-label": st.label},
     s("polygon", {points: hpoly(20), fill: col, "fill-opacity": pt.dimHex ? .06 : .14, stroke: col, "stroke-width": 2.5}));
-  const mainEl = listMainEl(p, pt), cycEl = listCycEl(pt), sigEl = listSignals(p), lagEl = listAgent(p, row);
+  const mainEl = listMainEl(p, pt), cycEl = listCycEl(pt), sigEl = listSignals(p), lagEl = listAgent(p);
   const ageEl = h("span", {class:"lage"}, pt.age);
   row._parts = pt;
   row._els = {hex, main: mainEl, cyc: cycEl, sig: sigEl, lag: lagEl, age: ageEl};
@@ -4271,9 +4284,6 @@ function patchListRow(row, p){
   row.classList.toggle("needs", p.state === "needs" || asking(p));
   row.classList.toggle("mine", MINE.includes(p.state));
   row.classList.toggle("indock", inDock(p));
-  if (row.dataset.path !== (p.path || "")) row.dataset.path = p.path || "";
-  if (p._runHost) { if (row.dataset.host !== p._runHost) row.dataset.host = p._runHost }
-  else if (row.hasAttribute("data-host")) row.removeAttribute("data-host");
   const pt = listParts(p), prev = row._parts, els = row._els;
   if (prev.hexSig !== pt.hexSig) {
     const st = STATE[pt.stName], col = c(st.color), poly = els.hex.firstChild;
@@ -4282,7 +4292,7 @@ function patchListRow(row, p){
   }
   if (prev.mainStructSig === pt.mainStructSig) {
     if (prev.title !== pt.title) { const b = els.main.querySelector(".t b"); if (b) { b.title = pt.title; b.textContent = pt.title } }
-    if (prev.why !== pt.why && pt.why != null) { const w = els.main.querySelector(".lwhy"); if (w) { w.title = pt.why; w.textContent = pt.why } }
+    if (prev.why !== pt.why && pt.why) { const w = els.main.querySelector(".lwhy"); if (w) { w.title = pt.why; w.textContent = pt.why } }
   } else {
     const nextMain = listMainEl(p, pt);
     els.main.replaceWith(nextMain); els.main = nextMain;
@@ -4316,7 +4326,7 @@ function patchListRow(row, p){
       const sub = els.lag.firstElementChild;
       if (sub && sub.textContent !== pt.plainSay) sub.textContent = pt.plainSay;
     } else {
-      const nextLag = listAgent(p, row);
+      const nextLag = listAgent(p);
       els.lag.replaceWith(nextLag); els.lag = nextLag;
     }
   } else syncSinceEl(els.lag, p);
@@ -4330,8 +4340,8 @@ function watchListRows(main){
 }
 function prepareListRow(list, p, oldRows, oldByKey, eager){
   const sig = listRowSig(p), key = hexKey(p), cached = list._filtered.get(p);
-  let row = oldRows.get(sig), matchedSig = !!row;
-  if (!row && cached?._rowSig === sig && !cached.isConnected) { row = cached; matchedSig = true }
+  let row = oldRows.get(sig);
+  if (!row && cached?._rowSig === sig && !cached.isConnected) row = cached;
   if (row) {
     oldRows.delete(sig);
     if (oldByKey.get(key) === row) oldByKey.delete(key);
@@ -4342,8 +4352,8 @@ function prepareListRow(list, p, oldRows, oldByKey, eager){
       const elapsed = row.querySelector("[data-since]");
       if (elapsed) {
         const t0 = agentSince(p);
-        if (t0 != null) elapsed.dataset.since = String(t0);
-        elapsed.textContent = clock(Number(elapsed.dataset.since) || null);
+        if (t0 == null) delete elapsed.dataset.since; else elapsed.dataset.since = String(t0);
+        elapsed.textContent = clock(t0);
       }
     } else syncSinceEl(row, p);
   } else if ((row = oldByKey.get(key))) {
@@ -4356,7 +4366,6 @@ function prepareListRow(list, p, oldRows, oldByKey, eager){
       row.classList.toggle("needs", p.state === "needs" || asking(p));
       row.classList.toggle("mine", MINE.includes(p.state));
       row.classList.toggle("indock", inDock(p));
-      if (row.dataset.path !== (p.path || "")) row.dataset.path = p.path || "";
       const aria = listRowAria(p);
       if (row.getAttribute("aria-label") !== aria) row.setAttribute("aria-label", aria);
     } else patchListRow(row, p);
@@ -4469,7 +4478,7 @@ function renderList(main, live, all){
   }
   const next = [listSummary(all, by, ps.length, prevSum), lhead];
   const groups = new Map();
-  if (by === "state" && !q) ORDER.forEach(k => groups.set(k, []));
+  if (by === "state" && !q) for (const k of ORDER) groups.set(k, []);
   for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
   for (const [k, rows] of groups) {
     if (!rows.length) continue;
@@ -4483,7 +4492,7 @@ function renderList(main, live, all){
     if (!sec || sec._secSig !== secSig) {
       sec = h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
         secTitle, h("b", {}, rows.length), h("span", {class:"rule"}),
-        hasFoldable ? h("button", {id:"lm-done", class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null);
+        hasFoldable ? h("button", {id:"lm-done", class:"lmore", onclick: toggleShowDone}, fold ? "Show" : "Hide") : null);
       sec._secKey = secKey; sec._secSig = secSig;
     }
     next.push(sec);
@@ -8271,8 +8280,9 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const liveFs = ui.snap && !ui.page && shows("hex") && ui.view === "fullsend"
     && wasFs && main.firstElementChild?.classList.contains("fsv") ? main.firstElementChild : null;
   ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a refresh
-  const prevGap = (liveList || liveOv || liveAgentsOnly || liveFs) ? main.querySelector(":scope > .fsgap") : null;
-  if (liveList || liveOv || liveAgentsOnly || liveFs) { if (prevGap) prevGap.remove() }
+  const liveView = liveList || liveOv || liveAgentsOnly || liveFs;
+  const prevGap = liveView ? main.querySelector(":scope > .fsgap") : null;
+  if (liveView) { if (prevGap) prevGap.remove() }
   else {
     main.firstElementChild?._observer?.disconnect();
     main.replaceChildren();

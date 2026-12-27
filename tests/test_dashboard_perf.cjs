@@ -390,7 +390,7 @@ test("h() sets inline styles via setAttribute under CSP without touching style.c
 });
 
 test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across redraws, clock skew, and text/tool updates", async page => {
-  const now = Math.floor(Date.now() / 1000) - 20;  // 20s behind local clock so hostSkewMs is active (>= 3s)
+  const now = Math.floor(Date.now() / 1000) - 5;  // 5s behind local clock so hostSkewMs is active (>= 3s) while footer stays Live (< 45s)
   const base = {
     ts: now, scanned: now, rev: "ovm:1",
     pucks: [
@@ -415,6 +415,7 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
     const fps0 = [...fan0.querySelectorAll(":scope > .fp")];
     const cell0 = wrap0.querySelector(":scope > .cell[data-name='solo-hex']");
     const card0 = main.querySelector(".acard[data-name='ag-live']");
+    const since0 = Number(card0.querySelector("[data-since]").dataset.since);
     const segsHaveNoInlineStyle = [...card0.querySelectorAll(".segs i")].every(i => !i.hasAttribute("style"));
 
     let createdEl = 0, createdNS = 0, cssTextSets = 0;
@@ -430,10 +431,10 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
     });
 
     try {
-      // 1. Redraw with shifted snapshot ts (skew changes), updated why/action on cell & fan member, and updated agent tool/input/last
+      // 1. Redraw with shifted snapshot ts (+30s more skew, still < 45s so footer stays Live), updated why/action on cell & fan member, and updated agent tool/input/last
       const s2 = structuredClone(baseSnap);
       s2.rev = "ovm:2";
-      s2.ts = baseSnap.ts - 5;  // shifts ui.skew further
+      s2.ts = baseSnap.ts - 30;  // shifts ui.skew by +30s so data-since & displayed clock must adjust in place
       s2.pucks[0].agent.tool = "Edit";
       s2.pucks[0].agent.input = "app/dashboard.html";
       s2.pucks[0].agent.last = "Updated renderOverview";
@@ -442,6 +443,8 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
       mc.update(s2);
 
       const fps1 = [...fan0.querySelectorAll(":scope > .fp")];
+      const since1 = Number(card0.querySelector("[data-since]").dataset.since);
+      const clockText1 = card0.querySelector("[data-since]").textContent;
       const afterUpdate = {
         createdEl, createdNS, cssTextSets,
         sameWrap: main.querySelector(":scope > .fieldwrap") === wrap0,
@@ -455,6 +458,8 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
         fpAriaUpdated: fps1[0].getAttribute("aria-label").includes("updated stack member status"),
         cardLineUpdated: card0.querySelector(".aline .mono").textContent === "Edit: app/dashboard.html",
         freshDockRef: ui.dk["st-1"]?.why === "updated stack member status" && ui.dk["solo-hex"]?.why === "updated solo status",
+        skewShiftMs: since1 - since0,
+        clockMatches: clockText1 === clock(since1),
       };
 
       // 2. Search toggle (keeping ag-live matched so strip height stays constant) dims non-matching stacks without rebuilding DOM
@@ -477,11 +482,14 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
   }, base);
 
   assert.equal(res.segsHaveNoInlineStyle, true, "agentCard .segs i must use CSS classes, not inline width styles");
-  assert.deepEqual(res.afterUpdate, {
+  assert.ok(res.afterUpdate.skewShiftMs >= 28_000 && res.afterUpdate.skewShiftMs <= 32_000, `expected ~+30000ms skew shift on reused card, got ${res.afterUpdate.skewShiftMs}`);
+  assert.equal(res.afterUpdate.clockMatches, true, "reused agent card clock text must match updated data-since");
+  assert.deepEqual({...res.afterUpdate, skewShiftMs: 30_000}, {
     createdEl: 0, createdNS: 0, cssTextSets: 0,
     sameWrap: true, sameFan: true, sameHub: true, sameBackdrop: true,
     sameFps: true, sameCell: true, sameCard: true,
     cellAriaUpdated: true, fpAriaUpdated: true, cardLineUpdated: true, freshDockRef: true,
+    skewShiftMs: 30_000, clockMatches: true,
   });
   assert.equal(res.searchRes.cssTextSets, 0);
   assert.equal(res.searchRes.sameWrap, true);
@@ -489,7 +497,42 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
   assert.equal(res.searchRes.cellDim, true);
   assert.equal(res.searchRes.hubDim, true);
 
-  // Real click on a reused stack member opens its workspace page
+  // Hovering an agent card lights its hex; filtering the card out without mouseleave must clear stale .hl on the reused hex
+  await page.hover(".acard[data-name='ag-live']");
+  assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), true);
+  await page.evaluate(() => setSearch("solo-hex"));
+  assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), false, "stale .hl must clear when hovered source card disappears");
+  await page.evaluate(() => setSearch(""));
+
+  // Working-step pulse stays in phase when a second working hex is rebuilt later into the reused .fieldwrap
+  const now2 = Math.floor(Date.now() / 1000);
+  const sPulse = {
+    ts: now2, scanned: now2, rev: "pulse:1",
+    pucks: [
+      mkPuck("w-1", "working", {step_index: 1, mr: {iid: 21, ref: "#21", title: "W1", state: "opened", pipeline: "running"}}),
+      mkPuck("w-2", "working", {step_index: 1, mr: {iid: 22, ref: "#22", title: "W2", state: "opened", pipeline: "running"}}),
+    ],
+  };
+  await page.evaluate(s => mc.update(s), sPulse);
+  await page.waitForTimeout(350);
+  const pulseSync = await page.evaluate(s => {
+    const s2 = structuredClone(s);
+    s2.rev = "pulse:2";
+    s2.pucks[1].step_index = 2;  // rebuilds w-2's cell inside the reused .fieldwrap
+    mc.update(s2);
+    const anims = ["w-1", "w-2"].map(n => document.querySelector(`.cell[data-name='${n}'] .step`)?.getAnimations().find(a => a.animationName === "hstep"));
+    return {
+      both: anims.every(Boolean),
+      starts: anims.map(a => a?.startTime),
+      diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
+    };
+  }, sPulse);
+  assert.equal(pulseSync.both, true);
+  assert.deepEqual(pulseSync.starts, [0, 0], "rebuilt working hex must share startTime = 0");
+  assert.ok(pulseSync.diff < 1, `working hex pulses drifted by ${pulseSync.diff}ms`);
+
+  // Restore original board and verify real click on a reused stack member opens its workspace page
+  await page.evaluate(s => mc.update(s), {...base, rev: "ovm:3"});
   await page.hover("#main .fan .hub");
   await page.waitForSelector("#main .fan.open");
   await page.click("#main .fan .fp[data-name='st-1']");
@@ -497,7 +540,7 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
 });
 
 test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws, clock skew, and in-place row updates", async page => {
-  const now = Math.floor(Date.now() / 1000) - 25;
+  const now = Math.floor(Date.now() / 1000) - 5;
   const base = {
     ts: now, scanned: now, rev: "lm:1",
     pucks: [
@@ -528,6 +571,7 @@ test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws,
     const rWork0 = main.querySelector("article.lrow[data-name='row-work']");
     const rNeeds0 = main.querySelector("article.lrow[data-name='row-needs']");
     const rQuiet0 = main.querySelector("article.lrow[data-name='row-quiet']");
+    const workSince0 = Number(rWork0.querySelector("[data-since]").dataset.since);
     const needsMineClass = rNeeds0.classList.contains("mine") && !rWork0.classList.contains("mine");
     const doneSegsHaveClass = rWork0.querySelector(".lsegs span")?.classList.contains("done") && !rWork0.querySelector(".lsegs span")?.hasAttribute("style");
 
@@ -544,11 +588,12 @@ test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws,
     });
 
     try {
-      // 1. Unchanged redraw with shifted clock skew: zero elements allocated
+      // 1. Unchanged redraw with shifted clock skew (+30s, still < 45s Live): zero elements allocated, data-since & clock text sync in place
       const s2 = structuredClone(baseSnap);
       s2.rev = "lm:2";
-      s2.ts = baseSnap.ts - 6;
+      s2.ts = baseSnap.ts - 30;
       mc.update(s2);
+      const workSince1 = Number(rWork0.querySelector("[data-since]").dataset.since);
       const unchanged = {
         createdEl, createdNS, cssTextSets,
         sameSum: main.querySelector(".lsum") === sum0,
@@ -557,6 +602,8 @@ test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws,
         sameRows: main.querySelector("article.lrow[data-name='row-work']") === rWork0
           && main.querySelector("article.lrow[data-name='row-needs']") === rNeeds0
           && main.querySelector("article.lrow[data-name='row-quiet']") === rQuiet0,
+        skewShiftMs: workSince1 - workSince0,
+        clockMatches: rWork0.querySelector("[data-since]").textContent === clock(workSince1),
       };
 
       // 2. In-place row updates: title, why, quiet reason, step_index, and age all update with 0 element creations!
@@ -579,7 +626,32 @@ test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws,
         age: rWork0.querySelector(".lage").textContent,
         quietLag: rQuiet0.querySelector(".lag").textContent,
       };
-      return {needsMineClass, doneSegsHaveClass, unchanged, patched};
+
+      // 3. Empty-string reason transitions ("" -> text -> "") must create and remove .lwhy cleanly
+      const s4 = structuredClone(s3);
+      s4.rev = "lm:4"; s4.pucks[0].why = ""; s4.pucks[0].action = "";
+      mc.update(s4);
+      const afterClearWhy = rWork0.querySelector(".lwhy");
+      const s5 = structuredClone(s4);
+      s5.rev = "lm:5"; s5.pucks[0].why = "Waiting for approval";
+      mc.update(s5);
+      const afterRestoreWhy = rWork0.querySelector(".lwhy")?.textContent || null;
+
+      // 4. Filter out and restore row-work after a skew shift updates its detached clock too
+      setSearch("row-needs");
+      ui.skew = (ui.skew || 0) + 40;
+      setSearch("");
+      const restoredSince = Number(rWork0.querySelector("[data-since]").dataset.since);
+      const restoredClockMatches = rWork0.querySelector("[data-since]").textContent === clock(restoredSince);
+
+      // 5. Update row-needs snapshot with a new mr.title while keeping lagSig identical, then verify row._p is fresh
+      const s6 = structuredClone(s5);
+      s6.rev = "lm:6";
+      s6.pucks[1].mr.title = "Needs PR fresh";
+      mc.update(s6);
+      const freshNeedsPuckTitle = rNeeds0._p?.mr?.title;
+      return {needsMineClass, doneSegsHaveClass, unchanged, patched, afterClearWhy: !!afterClearWhy, afterRestoreWhy,
+        restoredSkewShiftMs: restoredSince - workSince1, restoredClockMatches, freshNeedsPuckTitle};
     } finally {
       document.createElement = origCreate;
       document.createElementNS = origCreateNS;
@@ -589,9 +661,12 @@ test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws,
 
   assert.equal(res.needsMineClass, true);
   assert.equal(res.doneSegsHaveClass, true);
-  assert.deepEqual(res.unchanged, {
+  assert.ok(res.unchanged.skewShiftMs >= 28_000 && res.unchanged.skewShiftMs <= 32_000, `expected ~+30000ms skew shift on reused row, got ${res.unchanged.skewShiftMs}`);
+  assert.equal(res.unchanged.clockMatches, true, "reused list row clock text must match updated data-since");
+  assert.deepEqual({...res.unchanged, skewShiftMs: 30_000}, {
     createdEl: 0, createdNS: 0, cssTextSets: 0,
     sameSum: true, sameHead: true, sameSecs: true, sameRows: true,
+    skewShiftMs: 30_000, clockMatches: true,
   });
   assert.deepEqual(res.patched, {
     createdEl: 0, createdNS: 0, cssTextSets: 0,
@@ -602,10 +677,15 @@ test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws,
     age: "3h",
     quietLag: "waiting on Bob",
   });
+  assert.equal(res.afterClearWhy, false, "clearing why to empty string must remove .lwhy");
+  assert.equal(res.afterRestoreWhy, "Waiting for approval", "restoring why from empty string must render .lwhy");
+  assert.ok(res.restoredSkewShiftMs >= 38_000 && res.restoredSkewShiftMs <= 42_000, `expected ~+40000ms skew shift on restored row, got ${res.restoredSkewShiftMs}`);
+  assert.equal(res.restoredClockMatches, true, "restored list row clock text must match updated data-since");
+  assert.equal(res.freshNeedsPuckTitle, "Needs PR fresh", "reused row._p must reference the latest snapshot puck");
 
-  // Real click on a reused row's action button opens the workspace page using the latest snapshot
+  // Real click on a reused row's action button opens the workspace page with the latest puck
   await page.click("article.lrow[data-name='row-needs'] .lbtn");
-  assert.equal(await page.evaluate(() => ui.page?.name), "row-needs");
+  assert.deepEqual(await page.evaluate(() => [ui.page?.name, pagePuck()?.mr?.title]), ["row-needs", "Needs PR fresh"]);
 });
 
 (async () => {
