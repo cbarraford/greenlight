@@ -2959,6 +2959,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ex.next = RPCResult(stdout: "", stderrTail: "Connection closed by UNKNOWN port 65535\n", exitCode: 255)
         c.send("proxy silent drop")
         let proxyDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: " \t\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy blank drop")
+        let proxyBlankDropMsg = c.msgs.last?.text ?? ""
         ex.next = RPCResult(stdout: "", stderrTail: "kex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
         c.send("proxy kex drop")
         let proxyKexDropMsg = c.msgs.last?.text ?? ""
@@ -3019,6 +3022,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && proxyAuthMsg == "SSH authentication to srv failed (exit 255)."
               && proxyTimeoutMsg == "Connection to srv timed out (exit 255)."
               && proxyDropMsg == "Lost the connection to srv (exit 255)."
+              && proxyBlankDropMsg == "Lost the connection to srv (exit 255)."
               && proxyKexDropMsg == "Lost the connection to srv (exit 255)."
               && proxyMissingMsg == "SSH to srv failed (exit 255)."
               && proxyErrMsg == "SSH to srv failed (exit 255)."
