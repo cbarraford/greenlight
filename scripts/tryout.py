@@ -1290,7 +1290,7 @@ def _sync_file(root: Path, rel: Path) -> bool:
         return False
 
 
-def _collect_sync_files(root: Path) -> list[Path]:
+def _collect_sync_files(root: Path, excludes: tuple[str, ...] = SYNC_EXCLUDES) -> list[Path]:
     p = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                        capture_output=True, text=True, timeout=30)
     if p.returncode == 0 and p.stdout:
@@ -1298,7 +1298,7 @@ def _collect_sync_files(root: Path) -> list[Path]:
     out: list[Path] = []
     for dp, dirs, names in os.walk(root):
         rel = Path(dp).relative_to(root)
-        dirs[:] = [d for d in dirs if d not in SYNC_EXCLUDES and not d.endswith(".xcresult")]
+        dirs[:] = [d for d in dirs if d not in excludes and not d.endswith(".xcresult")]
         for n in names:
             if n == ".DS_Store":
                 continue
