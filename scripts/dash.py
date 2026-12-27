@@ -625,6 +625,21 @@ def _cli_log_op(a: list[str]) -> None:
     _cli_json(a, fn, base)
 
 
+def _read_merge_expected() -> dict[str, Any] | None:
+    if sys.stdin.isatty():
+        return None
+    raw = sys.stdin.read(4097).strip()
+    if not raw:
+        return None
+    if len(raw) > 4096:
+        return {"_invalid": "merge target payload too large"}
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"_invalid": "invalid merge target payload"}
+    return obj if isinstance(obj, dict) else {"_invalid": "invalid merge target payload"}
+
+
 def _cli_tree(a: list[str]) -> None:
     from dash_rpc import run_ops, trees as tmod  # noqa: PLC0415
 
@@ -638,7 +653,7 @@ def _cli_tree(a: list[str]) -> None:
 
     dispatch: dict[str, Any] = {
         "info": lambda: {**_resolve("tree_info", tmod.tree_info)(arg), **_resolve("tree_session", tmod.tree_session)(arg)},
-        "merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=False),
+        "merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=False, expected=_read_merge_expected()),
         "auto-merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=True),
         "ready": lambda: _resolve("tree_ready", tmod.tree_ready)(arg),
         "signoff": lambda: _resolve("tree_signoff", tmod.tree_signoff)(arg),

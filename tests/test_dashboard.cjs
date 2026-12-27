@@ -739,12 +739,48 @@ test("hover card: the smart button on top replaces the next step; Also runs the 
   await page.click("#hcard .mg .go");
   assert.equal((await posts(page, "merge")).length, 0, "one click merged");
   await page.click("#hcard .mg .go");
-  assert.deepEqual((await posts(page, "merge")).pop(), {cmd: "merge", path: "/w/plan-a"});
+  assert.deepEqual((await posts(page, "merge")).pop(), {
+    cmd: "merge", path: "/w/plan-a",
+    expected: {project: "acme/widgets", iid: 12, ref: "!12", target: "main", how: "Squash"},
+  });
   await page.evaluate(() => window.mc.merged({path: "/w/plan-a", error: "405: Branch cannot be merged"}));
   assert.equal(await page.textContent(".toast.bad .tmsg b"), "Didn't merge !12");
   assert.equal(await page.textContent(".toast.bad .tmsg code"), "405: Branch cannot be merged");
   await page.click(".toast .btn.x");  // a success never covers an error: dismiss it first
   assert.equal(await page.$(".toast"), null);
+  // Hover card armed merge: unchanged refresh stays armed, while a replacement MR or head drift disarms (#1050)
+  await page.evaluate(() => {
+    const p = puckOf("plan-a");
+    p.mr = {...p.mr, iid: 12, ref: "!12", sha: "head-a"};
+    p.moves = [{kind: "merge", how: "Squash", target: "main"}];
+    hideCard(); document.body.append(hoverCard(p));
+  });
+  await page.click("#hcard .mg .go");
+  assert.match(await page.textContent("#hcard .mg .go b"), /Confirm merge !12/);
+  const beforeDrift = (await posts(page, "merge")).length;
+  await page.evaluate(() => {
+    const s = JSON.parse(JSON.stringify(ui.raw));
+    const p = s.pucks.find(x => x.name === "plan-a");
+    p.mr = {...p.mr, iid: 12, ref: "!12", sha: "head-a"};
+    p.moves = [{kind: "merge", how: "Squash", target: "main"}];
+    window.mc.update({...s, ts: (s.ts || 1) + 1, scanned: (s.scanned || 1) + 1});
+  });
+  assert.match(await page.textContent("#hcard .mg .go b"), /Confirm merge !12/, "unchanged refresh keeps hover card merge armed");
+  await page.evaluate(() => {
+    const s = JSON.parse(JSON.stringify(ui.raw));
+    const p = s.pucks.find(x => x.name === "plan-a");
+    p.mr = {...p.mr, iid: 13, ref: "!13", sha: "head-b"};
+    p.moves = [{kind: "merge", how: "Squash", target: "main"}];
+    window.mc.update({...s, ts: (s.ts || 1) + 2, scanned: (s.scanned || 1) + 2});
+  });
+  assert.match(await page.textContent("#hcard .mg .go b"), /^Merge !13$/, "replacement MR disarms hover card merge");
+  await page.click("#hcard .mg .go");
+  assert.equal((await posts(page, "merge")).length, beforeDrift, "first click after replacement MR only re-arms");
+  await page.evaluate(() => {
+    const p = puckOf("plan-a");
+    p.mr = {...p.mr, iid: 12, ref: "!12"};
+    delete p.mr.sha;
+  });
   await page.evaluate(() => { const p = puckOf("plan-a"); p.moves = [{kind: "review", prompt: "rv", own: true, repo: "widgets"}, {kind: "merge", how: "Squash", target: "main"}]; hideCard(); document.body.append(hoverCard(p)) });
   assert.match(await page.textContent("#hcard .mv .go"), /^Review/); assert.match(await page.textContent("#hcard .mg .go"), /^Merge !12/, "a review doesn't hide Merge");
   await page.evaluate(() => { const p = puckOf("plan-a"); p.moves = [{kind: "ready"}]; hideCard(); document.body.append(hoverCard(p)) });
@@ -842,7 +878,10 @@ test("card actions: the hex leaves on the click, comes back when its state moves
   assert.equal(await hex(), true);
   // Merge: gone the moment it's confirmed, before the host answers
   await card(); await page.click("#hcard .mg .go"); await page.click("#hcard .mg .go");
-  assert.deepEqual((await posts(page, "merge")).pop(), {cmd: "merge", path: "/w/plan-a"});
+  assert.deepEqual((await posts(page, "merge")).pop(), {
+    cmd: "merge", path: "/w/plan-a",
+    expected: {project: "acme/widgets", iid: 12, ref: "!12", target: "main", how: "Squash"},
+  });
   assert.equal(await hex(), false, "the hex lags the merge");
   assert.equal(await page.$("#hcard"), null, "the card goes with its hex");
   assert.equal(await page.evaluate(() => shown().some(p => p.name === "plan-a")), false, "counts and the list skip it too");

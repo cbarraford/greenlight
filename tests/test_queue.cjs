@@ -161,6 +161,83 @@ test("Merge needs a second press: the first arms it, Esc disarms, Enter again co
   assert.equal((await sel(page)).key, "q:p-i", "on to the next");
 });
 
+test("armed merge expires on replacement MR, same-named twin, or target drift, while surviving unchanged refreshes (#1050)", async page => {
+  const mkMergePuck = (o = {}) => ({
+    ...puck("land-ws", "Land it", "raised"),
+    forge: "gitlab",
+    _runHost: "local",
+    mr: {...MR(42), forge: "gitlab", sha: "aaa111222333", ...(o.mr || {})},
+    moves: [{kind: "merge", how: "Squash", target: "main", ...(o.move || {})}],
+    ...(o.puck || {}),
+  });
+  const load = async (p, ts = 10) => {
+    await page.evaluate(([s]) => {
+      window.mc.decisions({busy: false, pings: [], approvals: []});
+      window.mc.update(s);
+    }, [{ts, scanned: ts, host: "local", pucks: [p]}]);
+  };
+  await load(mkMergePuck(), 10);
+  await open(page);
+  assert.equal((await sel(page)).key, "m:land-ws");
+
+  // 1. Replacement eligible MR at the same path expires confirmation; Enter within 5s does NOT merge !43
+  await page.keyboard.press("Enter");
+  assert.match(await page.textContent("#dq .dqarm"), /Press Enter again to confirm Merge !42/);
+  await load(mkMergePuck({mr: {...MR(43), forge: "gitlab", sha: "bbb444555666"}, puck: {sig: "land-ws-43"}}), 11);
+  assert.equal(await page.$("#dq .dqarm"), null, "replacement MR at same path must expire armed confirmation");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "Enter within 5s must not confirm replacement MR !43");
+  assert.match(await page.textContent("#dq .dqarm"), /Press Enter again to confirm Merge !43/, "Enter only arms !43 freshly");
+
+  // Flipping back to !42 must NOT revive an expired confirmation
+  await load(mkMergePuck(), 12);
+  assert.equal(await page.$("#dq .dqarm"), null, "switching back after drift stays disarmed");
+
+  // 2. Same-named twin replacement (different path or different host, even with same MR !42) expires confirmation
+  await page.keyboard.press("Enter");
+  assert.ok(await page.$("#dq .dqarm"));
+  await load(mkMergePuck({puck: {path: "/w2/land-ws", sig: "land-ws-twin-path"}}), 13);
+  assert.equal(await page.$("#dq .dqarm"), null, "same-named twin at different path must disarm");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "Enter within 5s must not merge different-path twin");
+
+  // Different host twin
+  await load(mkMergePuck({puck: {path: "/w2/land-ws", _runHost: "remote", sig: "land-ws-twin-host"}}), 14);
+  assert.equal(await page.$("#dq .dqarm"), null, "same-named twin on different host must disarm");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "Enter within 5s must not merge different-host twin");
+
+  // 3. Head SHA drift, target branch drift, project drift, and merge action drift all expire confirmation
+  for (const [label, patch] of [
+    ["head SHA", {mr: {sha: "ccc777888999"}}],
+    ["target branch", {mr: {sha: "ccc777888999", target_branch: "release"}, move: {target: "release"}}],
+    ["project", {mr: {sha: "ccc777888999", target_branch: "release"}, move: {target: "release"}, puck: {project: "acme/other"}}],
+    ["merge action", {mr: {sha: "ccc777888999", target_branch: "release"}, move: {target: "release", how: "Merge"}, puck: {project: "acme/other"}}],
+  ]) {
+    const base = {puck: {path: "/w2/land-ws", _runHost: "remote", ...(patch.puck || {})}, mr: patch.mr, move: patch.move};
+    await load(mkMergePuck(base), 20);
+    assert.equal(await page.$("#dq .dqarm"), null, `drifted ${label} must disarm`);
+    await page.keyboard.press("Enter");
+    assert.equal((await posts(page, "merge")).length, 0, `Enter within 5s after ${label} drift must only re-arm`);
+  }
+
+  // 4. Unchanged snapshot refresh keeps confirmation armed and dispatches full expected identity + host
+  const stable = mkMergePuck({puck: {path: "/w/land-ws", _runHost: "local"}});
+  await load(stable, 30);
+  await page.keyboard.press("Enter");
+  assert.match(await page.textContent("#dq .dqarm"), /Press Enter again to confirm Merge !42/);
+  // Unchanged target with bumped timestamp & updated non-merge text/sig
+  await load({...stable, why: "ready now", sig: "land-ws-refreshed"}, 31);
+  assert.match(await page.textContent("#dq .dqarm"), /Press Enter again to confirm Merge !42/, "unchanged refresh keeps confirmation armed");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await posts(page, "merge"), [{
+    cmd: "merge",
+    path: "/w/land-ws",
+    host: "local",
+    expected: {project: "acme/widgets", forge: "gitlab", iid: 42, ref: "!42", sha: "aaa111222333", target: "main", how: "Squash"},
+  }]);
+});
+
 test("one held key or a double-click acts once: it never confirms a merge or answers the question that comes next", async page => {
   const ask = (id, ts) => ({id, text: id + "?", options: ["Yes", "No"], ts, ws: [], ping: true});
   await page.evaluate(ps => window.mc.decisions({busy: false, pings: ps, approvals: []}), [ask("one", 1), ask("two", 2), ask("three", 3)]);

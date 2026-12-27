@@ -1092,6 +1092,46 @@ assert json.loads(_lj.read_text())["rows"][0]["mr"]["state"] == "merged"
 assert json.loads(_lj.read_text())["rows"][1]["mr"]["state"] == "merged"
 assert json.loads(_lj.read_text())["scan_id"] not in ("before", "other-merge")
 dash.greenlight.run = _stub_run
+# Expected merge identity drift guard (#1050): reject changed head/MR/project/forge/target/how before running merge
+_exp_row = {**mine, "forge": "gitlab", "mr": {**mine["mr"], "iid": 58, "ref": "!58", "sha": "abc123", "target_branch": "main",
+            "conflicts": False, "pipeline": "success", "todo_threads": []}}
+_lj.write_text(json.dumps({"ts": 1, "rows": [_exp_row]}))
+_good_exp = {"project": _exp_row["project"], "forge": "gitlab", "iid": 58, "ref": "!58", "sha": "abc123", "target": "main", "how": "Squash"}
+_ran_before = len(_ran)
+for _bad_exp in (
+    {**_good_exp, "sha": "oldhead999"},
+    {**_good_exp, "iid": 42, "ref": "!42"},
+    {**_good_exp, "ref": "!99"},
+    {**_good_exp, "project": "acme/other"},
+    {**_good_exp, "forge": "github"},
+    {**_good_exp, "target": "release"},
+    {**_good_exp, "how": "Merge"},
+    {**_good_exp, "iid": True},
+    {"_invalid": "invalid merge target payload"},
+):
+    _drift = dash.tree_merge("/w/b", expected=_bad_exp)
+    assert "error" in _drift and len(_ran) == _ran_before, (_bad_exp, _drift)
+assert dash.tree_merge("/w/b", expected=_good_exp)["ok"] and len(_ran) == _ran_before + 1
+_ran.pop()
+# CLI `dash.py tree merge` reads expected JSON from stdin and rejects drift or malformed JSON
+import io as _io
+_lj.write_text(json.dumps({"ts": 1, "rows": [_exp_row]}))
+with mock.patch.object(sys, "stdin", _io.StringIO(json.dumps({**_good_exp, "sha": "stalehead"}))), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+    _cli_drift = json.loads(_out.getvalue())
+assert "error" in _cli_drift and "head" in _cli_drift["error"] and len(_ran) == _ran_before
+with mock.patch.object(sys, "stdin", _io.StringIO("{not-json")), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+    _cli_bad = json.loads(_out.getvalue())
+assert "error" in _cli_bad and len(_ran) == _ran_before
+with mock.patch.object(sys, "stdin", _io.StringIO(json.dumps(_good_exp))), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+    _cli_ok = json.loads(_out.getvalue())
+assert _cli_ok.get("ok") is True and len(_ran) == _ran_before + 1
+_ran.pop()
 # Deploy: a merged MR's step after the merge runs its lifecycle Run command in the worktree, then signs off; a failure signs nothing off
 import tempfile
 _wt = tempfile.mkdtemp()

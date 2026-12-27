@@ -6135,11 +6135,14 @@ function reviewFor(p){
 function pageBar(p){
   const pg = ui.page, mv = arr(p.moves), mr = p.mr || {}, ref = mr.iid ? mrRef(mr) : "", busy = !!ui.acting[p.name];
   const merge = mv.find(y => y.kind === "merge"), ready = mv.find(y => y.kind === "ready"), so = mv.find(y => y.kind === "signoff");
-  const no = (y, none) => busy ? "Greenlight is on it" : y ? null : none, armed = pg.arm === "merge" && !!merge;
+  const no = (y, none) => busy ? "Greenlight is on it" : y ? null : none;
+  const mergeTarget = merge ? mergeTargetKey(p, merge) : null;
   const disarm = () => { clearTimeout(pg.armT); pg.arm = null };
+  if (pg.arm && pg.arm !== mergeTarget) disarm();
+  const armed = !!mergeTarget && pg.arm === mergeTarget;
   const mergeGo = () => {
-    if (!armed) { pg.arm = "merge"; clearTimeout(pg.armT); pg.armT = setTimeout(() => { if (ui.page === pg && pg.arm) { pg.arm = null; render() } }, 5000); render(); return }
-    disarm(); act(p, `Didn't merge ${ref}`, {cmd: "merge", path: p.path});
+    if (!armed) { pg.arm = mergeTarget; clearTimeout(pg.armT); pg.armT = setTimeout(() => { if (ui.page === pg && pg.arm === mergeTarget) { pg.arm = null; render() } }, 5000); render(); return }
+    disarm(); act(p, `Didn't merge ${ref}`, mergeCmd(p, merge));
   };
   const held = HOLD_RE.test(pageGoal(p)), parked = isParked(p), open = mr.state === "opened", t = so ? stepTitle(so.step) : "";
   const tog = (id, on, ic, label, title, onclick, dis) => h("button", {type:"button", id, class:"btn sm tog" + (on ? " on" : ""), "aria-pressed": String(!!on), title, disabled: !!dis, onclick}, icon(ic, 13), label);
@@ -8502,20 +8505,51 @@ function signoffEl(p, x){
     h("b", {}, x.run ? `${t} ${ref}` : `Sign off ${x.step.replace(/_/g, " ")}`), h("small", {}, x.run ? `Runs ${short(x.run, 60)}, then signs it off` : "Done: marks the step finished")));
   return box;
 }
+// Expected merge identity: binds an armed confirmation and the backend RPC to this exact host, path, project, MR, head, target and action.
+function mergeExpected(p, y){
+  const mr = p?.mr || {}, forge = p?.forge || mr.forge || "", target = y?.target || mr.target_branch || "", how = y?.how || "";
+  return {
+    ...(p?.project ? {project: String(p.project)} : {}),
+    ...(forge ? {forge: String(forge)} : {}),
+    ...(mr.iid != null ? {iid: mr.iid} : {}),
+    ...(mr.ref ? {ref: String(mr.ref)} : {}),
+    ...(mr.sha ? {sha: String(mr.sha)} : {}),
+    ...(target ? {target: String(target)} : {}),
+    ...(how ? {how: String(how)} : {}),
+  };
+}
+function mergeTargetKey(p, y){
+  const mr = p?.mr || {};
+  return JSON.stringify([
+    reviewHost(p), p?.path || "", p?.project || "", p?.forge || mr.forge || "",
+    mr.iid ?? null, mr.ref || "", mr.sha || "", y?.target || mr.target_branch || "",
+    y?.kind || "merge", y?.how || "",
+  ]);
+}
+function mergeCmd(p, y){
+  const expected = mergeExpected(p, y);
+  return {cmd: "merge", path: p.path, ...onHost(p), ...(Object.keys(expected).length ? {expected} : {})};
+}
 // Merge: the first click arms it for 5s, the second merges (dash.py tree merge, pinned to the head greenlight saw)
 function mergeEl(p, x){
-  const box = h("div", {class: "mg"}), ref = mrRef(p.mr);
+  const box = h("div", {class: "mg"}), ref = mrRef(p.mr), target = mergeTargetKey(p, x);
   let t = 0;
   const idle = () => { clearTimeout(t); box.className = "mg"; box.replaceChildren(h("button", {class: "go", onclick: arm}, h("b", {}, `Merge ${ref}`), h("small", {}, `${x.how} into ${x.target || "its target"}`))) };
   const arm = () => { box.className = "mg arm"; t = setTimeout(idle, 5000);
     box.replaceChildren(h("button", {class: "go", "data-once": "", onclick: go}, h("b", {}, `Confirm merge ${ref}`), h("small", {}, "Can't be undone · click again within 5s"), h("i", {})),
       h("button", {class: "lnk", onclick: idle}, "Cancel")) };
-  const go = () => { clearTimeout(t); act(p, `Didn't merge ${ref}`, {cmd: "merge", path: p.path}) };
+  const go = () => {
+    clearTimeout(t);
+    const live = arr(ui.snap?.pucks).find(q => q.path === p.path && reviewHost(q) === reviewHost(p));
+    const liveMove = live && arr(live.moves).find(y => y.kind === "merge");
+    if (live && (!liveMove || mergeTargetKey(live, liveMove) !== target)) { idle(); syncCard(); return }
+    act(p, `Didn't merge ${ref}`, mergeCmd(p, x));
+  };
   idle(); return box;
 }
 // dash.py tree merge / ready / signoff answered: the outcome in the toast (the hex left with the click)
 function merged(o){
-  const name = Object.keys(ui.acting).find(n => ui.acting[n].path === o.path), t = stepTitle(o.step || "step");
+  const name = Object.keys(ui.acting).find(n => ui.acting[n].path === o.path && (!o.host || !ui.acting[n].host || ui.acting[n].host === o.host)), t = stepTitle(o.step || "step");
   if (!name) { if (o.error) note(o.op === "signoff" ? `${t} didn't finish` : o.op === "ready" ? "Didn't mark it ready" : "Didn't merge", o.error, true); return }  // a reply after ACT_LOST: still say so
   acted(name, o.error, o.op === "signoff" ? [`${t} signed off`, o.ran ? `Ran ${o.ran}` : o.ref || ""]
     : o.op === "ready" ? [`${o.ref} is ready for review`, "Out of draft"] : [`Merged ${o.ref} into ${o.target}`, o.how]);
@@ -9031,7 +9065,7 @@ const hostNow = () => Date.now() / 1000 - ui.skew;
 function act(p, fail, msg){
   if (msg && msg.path != null && badTreePath(msg.path))
     return note(fail, "Greenlight can't act on a workspace at this path (unusual characters).", true);
-  hideCard(); ui.acting[p.name] = {fail, path: p.path, sig: p.sig, at: Date.now(), done: 0};
+  hideCard(); ui.acting[p.name] = {fail, path: p.path, host: reviewHost(p), sig: p.sig, at: Date.now(), done: 0};
   if (msg) post(msg);
   render();
 }
@@ -9222,13 +9256,13 @@ function dqDriftItem(p){
 function dqLandItem(p){
   const mv = arr(p.moves), ref = p.mr && p.mr.iid ? mrRef(p.mr) : p.name, acts = [];
   for (const y of mv) {
-    if (y.kind === "merge") acts.push({label: `Merge ${ref}`, danger: true, detail: `${y.how || "merge"} into ${y.target || "its target"}`, run: () => act(p, `Didn't merge ${ref}`, {cmd: "merge", path: p.path})});
+    if (y.kind === "merge") acts.push({label: `Merge ${ref}`, danger: true, target: mergeTargetKey(p, y), detail: `${y.how || "merge"} into ${y.target || "its target"}`, run: () => act(p, `Didn't merge ${ref}`, mergeCmd(p, y))});
     else if (y.kind === "ready") acts.push({label: `Mark ${ref} ready`, run: () => act(p, `Didn't mark ${ref} ready`, {cmd: "undraft", path: p.path})});
     else if (y.kind === "signoff") acts.push({label: y.run ? `${stepTitle(y.step || "step")} ${ref}` : `Sign off ${String(y.step || "step").replace(/_/g, " ")}`, run: () => act(p, `${stepTitle(y.step || "step")} didn't finish`, {cmd: "signoff", path: p.path})});
   }
   acts.push({label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }});
   return {key: "m:" + p.name, sig: p.sig, tier: "land", mr: !!(p.mr && p.mr.iid), glyph: "your-move", tone: "--yellow", title: mrTitle(p), text: p.why || p.action || sayOf(p) || "",
-    meta: [p.mr && p.mr.iid ? ref : null, p.name].filter(Boolean).join(" · "), ts: num(p.mr && p.mr.updated_ts), ws: p.name, path: p.path, actions: acts};
+    meta: [p.mr && p.mr.iid ? ref : null, p.name].filter(Boolean).join(" · "), ts: num(p.mr && p.mr.updated_ts), ws: p.name, path: p.path, host: reviewHost(p), actions: acts};
 }
 function dqAll(){  // every item, in queue order, before skips and snoozes
   const out = [...dqPings().map(dqPingItem), ...(ui.decisions ? arr(ui.decisions.approvals) : []).map(dqApprovalItem)];
@@ -9418,13 +9452,20 @@ function dqResolve(it){  // gone from the queue until its source moves on (a new
   dqRoundSettle();
   render(); if (ui.dq.open) dqFocus();
 }
+const dqActionTarget = (it, a) => a && (a.target || JSON.stringify([it.key, it.sig, a.label, a.detail || ""]));
+function dqArmedIndex(it){
+  const armed = ui.dq.armed;
+  if (!armed || !it || armed.key !== it.key) return -1;
+  const a = it.actions[armed.i];
+  return a && a.danger && !a.disabled && armed.target === dqActionTarget(it, a) ? armed.i : -1;
+}
 function dqDisarm(){ clearTimeout(ui.dq.armT); if (ui.dq.armed) { ui.dq.armed = null; syncQueue(); dqFocus() } }
 function dqPick(i){
   const it = dqCur(dqItems()), a = it && it.actions[i];
   if (!a || a.disabled) return;
-  const armed = ui.dq.armed;
-  if (a.danger && !(armed && armed.key === it.key && armed.i === i)) {  // the first press only arms it
-    clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
+  const target = dqActionTarget(it, a);
+  if (a.danger && dqArmedIndex(it) !== i) {  // the first press (or after target drift) only arms it
+    clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i, target}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
   }
   if (!a.keep && !dqStill(it)) return dqDisarm();
   if (!a.keep || it.key.startsWith("a:")) dqAnswered(it, a.label);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
@@ -9444,7 +9485,7 @@ function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; del
   dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
 function dqRow(it, on, inRound){
-  const armed = on && ui.dq.armed && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
+  const armed = on ? dqArmedIndex(it) : -1;
   const draftIdx = inRound ? dqDraftIndex(it) : -1, draftAct = draftIdx >= 0 ? it.actions[draftIdx] : null;
   const glyph = h("span", {class: "dqg", style: it.tone ? `color:${ink(it.tone)}` : null}, icon(it.glyph, 12, ""));
   const dlTag = it.deadline ? h("span", {class: "dqdl", "data-dl-at": String(it.deadline.at), "data-dl-label": it.deadline.label, "data-dl-choice": it.deadline.choice, title: dqDeadlineNote(it.deadline)},
@@ -9489,6 +9530,7 @@ function queueEl(){
     items = inRound ? rv.items : dqItems();
     cur = dqCur(items);
   }  // selected just now: its answers load (askState)
+  if (ui.dq.armed && dqArmedIndex(cur) < 0) { clearTimeout(ui.dq.armT); ui.dq.armed = null }  // target drifted or vanished: confirmation expires
   const rollover = inRound ? rv.rollover : 0, sendN = items.filter(it => it.sending).length, dqN = items.length - sendN;
   const n = items.filter(it => it.tier !== "info").length, snzN = dqSnoozedCount();
   const skipped = it => ui.dq.skip.includes(it.key);  // skipped ones sit last, in their own group, so the list reads in j/k order
@@ -9514,7 +9556,7 @@ function queueEl(){
       inRound && rollover && !gapHead ? h("button", {type: "button", class: "btn sm", onclick: () => dqOpenRound({settled: 0, slot: r.slot})}, `Start next ${Math.min(rollover, r.limit)}`) : null,
       !inRound && snzN ? h("button", {type: "button", class: "btn sm", onclick: dqUnsnooze}, `Show ${snzN} snoozed`) : null);
   // the footer says what Return and Esc do now: confirm and cancel an armed pick, else accept a draft only where there is one
-  const armedAct = cur && ui.dq.armed && ui.dq.armed.key === cur.key ? cur.actions[ui.dq.armed.i] : null;
+  const armedI = dqArmedIndex(cur), armedAct = armedI >= 0 ? cur.actions[armedI] : null;
   const enterHint = armedAct ? h("span", {}, KBD("↵"), ` confirm ${short(armedAct.label, 40)}`) : inRound && cur && dqDraftIndex(cur) >= 0 ? h("span", {}, KBD("↵"), " accept draft") : null;
   const modeBtn = inRound
     ? h("button", {type: "button", class: "btn sm dqmode", onclick: dqExitRound}, "Show all")
@@ -9579,7 +9621,7 @@ function dqKeys(e){
   const keys = {Escape: () => ui.dq.armed ? dqDisarm() : dqClose(), j: () => dqMove(1), ArrowDown: () => dqMove(1), k: () => dqMove(-1), ArrowUp: () => dqMove(-1),
     Enter: () => {
       if (t && t.tagName === "BUTTON" && t.closest("#dq")) return t.click();
-      const armedI = ui.dq.armed && it && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
+      const armedI = dqArmedIndex(it);
       const pickI = armedI >= 0 ? armedI : (ui.dq.round ? dqDraftIndex(it) : 0);
       if (pickI >= 0) dqPick(pickI);
     },
@@ -9858,7 +9900,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
     // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
     if (hadSnap && (!stateChanged || (JSON.stringify(pp || null) === prevPagePuck
         && Object.keys(ui.acting).join(",") === prevAct && ui.rescan === prevRescan && ui.rescanErr === prevRescanErr))) {
-      renderDock(true); renderPark(true); footer(); outHead(); return;
+      renderDock(true); renderPark(true); footer(); outHead(); if (ui.dq.open && stateChanged) syncQueue(); return;
     }
   }
   if (document.body.classList.contains("paused")) {
