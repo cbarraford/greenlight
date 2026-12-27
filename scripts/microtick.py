@@ -7,17 +7,17 @@
     microtick.py poll                           queue one for each agent that stopped working or pipeline that finished, then drain
     microtick.py list                           the queue, as JSON (paths shown: it's your own machine)
 
-Triggers (a local agent pane going working → done/waiting or exiting, see pane_log.py; a verified forge webhook,
-see webhooks.py; poll(), which auto.py runs every minute: any scanned workspace's agent going working → done/waiting,
-whatever its ADE or harness, and a `ci`-owned row's pipeline finishing; the user answering a question, decisions.py;
+Triggers (a local agent pane going working → done/waiting or exiting, see pane_log.py; poll(), which auto.py runs every
+minute: any scanned workspace's agent going working → done/waiting, whatever its ADE or harness, and a `ci`-owned row's
+pipeline finishing; the user answering a question, decisions.py;
 and greenlight's own re-queues, at most CHAIN_MAX in a row: a mechanical step or CI retry the orchestrator just ran,
 "step", a step or dispatch it left because the scan went stale, "stale", and an answer greenlight gave itself,
 "auto_answer") call enqueue(). The poll and the answer triggers need an enabled orchestrator automation
-(orchestrator_enabled); a micro-tick already queued drains either way, as a verify or webhook one always has.
+(orchestrator_enabled); a micro-tick already queued drains either way, as a verify one always has.
 Each workspace has one entry in $GREENLIGHT_HOME/microticks/<key>.json, changed
 only under its flock:
-  - debounce: a trigger is due `debounce` seconds after the last one; a burst (pane redraws, a webhook storm) folds
-    into one run, but never waits more than `max_wait` past its first trigger.
+  - debounce: a trigger is due `debounce` seconds after the last one; a burst (pane redraws) folds into
+    one run, but never waits more than `max_wait` past its first trigger.
   - cooldown: a workspace never runs twice within `cooldown` seconds of its last run's start.
 drain()/run_due() runs due entries one at a time (one drainer at a time, .drain.lock) as
 `orchestrate.py tick --workspace <path>`. A run never collides with a scheduled tick: when orchestrate.lock is held,
@@ -26,10 +26,10 @@ The drainer journals each claim until the tick succeeds. Failures trigger bounde
 While GitHub's hourly allowance is used up (_gl/forge_limit.py), its workspaces' entries wait for the reset, uncounted.
 
 config.json "microticks": {"local": false, "poll": true, "settle": 120, "debounce": 8, "max_wait": 60, "cooldown": 30,
-                           "retry": 10, "timeout": 900, "lock_wait": 600, "webhooks": {...}}   (webhooks: see webhooks.py)
-"local" turns on pane_log.py's triggers, "poll": false turns off poll(); enqueue() itself always queues (a webhook is
-its own opt-in). "lock_wait": how long a scheduled tick waits for a running micro-tick (orchestrate.take_tick_lock, at
-most a third of its automation's timeout) before skipping to the next schedule.
+                           "retry": 10, "timeout": 900, "lock_wait": 600}
+"local" turns on pane_log.py's triggers, "poll": false turns off poll(); enqueue() itself always queues.
+"lock_wait": how long a scheduled tick waits for a running micro-tick (orchestrate.take_tick_lock, at most a third of its
+automation's timeout) before skipping to the next schedule.
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ from _gl import forge_limit  # noqa: E402
 HERE = Path(__file__).resolve().parent
 DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900, "settle": 120,
                            "lock_wait": 600}
-REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "verify", "manual", "step",
+REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "verify", "manual", "step",
                      "stale", "agent_done", "agent_waiting", "answer", "auto_answer", "deadline", "full_send", "recheck", "sibling"})
 CHAINED = frozenset({"step", "stale", "auto_answer", "recheck", "sibling"})  # greenlight's own re-queues are bounded
 CHAIN_MAX = 6  # CHAINED: a step that went through (or went stale, or greenlight answered itself) queues the next; this many in
@@ -487,7 +487,7 @@ def watch(interval: float = 2.0, once: bool = False) -> None:
 
 
 def scanned_rows() -> list[dict[str, Any]]:
-    """The last scan's workspace rows that have a path (poll() and webhooks.py), [] when there's no readable scan."""
+    """The last scan's workspace rows that have a path (poll()), [] when there's no readable scan."""
     try:
         with open(home() / "last.json", encoding="utf-8") as fh:
             rows = json.load(fh).get("rows") or []
