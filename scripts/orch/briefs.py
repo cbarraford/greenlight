@@ -68,8 +68,8 @@ TEST_RIG_SAFETY_RULE = (
 
 
 def with_test_rig_safety(text: str) -> str:
-    """Append `TEST_RIG_SAFETY_RULE` once if `text` does not already carry the `${VAR:?}` test-rig rule."""
-    if not text or "${VAR:?}" in text:
+    """Append `TEST_RIG_SAFETY_RULE` once if `text` does not already carry the full canonical rule."""
+    if not text or TEST_RIG_SAFETY_RULE in text:
         return text
     return f"{text.rstrip()}\n\n{TEST_RIG_SAFETY_RULE}"
 

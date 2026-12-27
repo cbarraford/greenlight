@@ -3590,7 +3590,8 @@ Strict 4-gate contract (do NOT skip any gate):
 2. **Minimal fix:** Implement the smallest, cleanest fix respecting `AGENTS.md` (stdlib-only Python, functions <= 100 lines, C901 <= 15, privacy rules, no raw quoted interpolation in Swift `evaluateJavaScript`).
 3. **Verify:** Confirm your new test passes, `make lint`, `make check-diff`, and `make test-py` pass (and if you changed `app/`, `make typecheck`, `make test-swift`, `make test-js`, `make test-webkit`, and `make test-ui` pass).
 4. **Safety & privacy:** Confirm `python3 scripts/check_safety.py` and `python3 tests/test_release.py` pass.
-5. **{TEST_RIG_SAFETY_RULE}**
+
+{TEST_RIG_SAFETY_RULE}
 
 Leave your fix cleanly committed on branch `{branch}` with a concise commit message (do NOT push; the orchestrator verifies and opens the Draft PR).
 """

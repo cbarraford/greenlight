@@ -343,12 +343,17 @@ def ask_hook(name):
 
 
 def _claude_rm_guard_hook(hook: str | None = None) -> dict[str, Any]:
-    """PreToolUse Bash hook blocking recursive rm on ~/.greenlight, unguarded variable paths, and root paths."""
+    """PreToolUse Bash hook blocking recursive rm on ~/.greenlight, unguarded variable paths, and root paths.
+
+    Fails open only if the script file was removed (a missing checkout must not wedge every Bash call with exit 2);
+    a live script's exit 2 denial is preserved via `exec`.
+    """
     path = hook or str(update.stable_script("agent_hook.py", __file__))
-    return {"type": "command", "command": shlex.join(["python3", path, "--claude-guard-rm"])}
+    cmd = shlex.join(["sh", "-c", 'if [ -f "$1" ]; then exec python3 "$1" --claude-guard-rm; fi', "_", path])
+    return {"type": "command", "command": cmd}
 
 
-def _with_claude_rm_guard(settings: Mapping[str, Any] | None) -> dict[str, Any]:
+def _with_claude_rm_guard(settings: Mapping[str, Any] | None, *, hook: str | None = None) -> dict[str, Any]:
     """Merge the PreToolUse Bash rm-guard hook into Claude's `--settings` without mutating caller state."""
     merged: dict[str, Any] = dict(settings) if settings else {}
     hooks = dict(merged.get("hooks") or {})
@@ -358,7 +363,7 @@ def _with_claude_rm_guard(settings: Mapping[str, Any] | None) -> dict[str, Any]:
         and any("--claude-guard-rm" in str(h.get("command") or "") for h in (g.get("hooks") or ()) if isinstance(h, dict))
         for g in pre
     ):
-        pre.append({"matcher": "^Bash$", "hooks": [_claude_rm_guard_hook()]})
+        pre.append({"matcher": "^Bash$", "hooks": [_claude_rm_guard_hook(hook)]})
     hooks["PreToolUse"] = pre
     merged["hooks"] = hooks
     return merged
@@ -374,17 +379,14 @@ def _hook_settings(bypass: bool) -> str:
         command = shlex.join(["python3", hook, "--relay", event])
         return {"type": "command", "command": command + " || true", "timeout": 2}
 
-    settings: dict[str, Any] = {"hooks": {
+    settings: dict[str, Any] = _with_claude_rm_guard({"hooks": {
         "SessionStart": [{"hooks": [relay("start")]}],
         "UserPromptSubmit": [{"hooks": [relay("submit")]}],
         "PermissionRequest": [{"hooks": [relay("permission")]}],
-        "PreToolUse": [
-            {"matcher": "^AskUserQuestion$", "hooks": [relay("question")]},
-            {"matcher": "^Bash$", "hooks": [_claude_rm_guard_hook(hook)]},
-        ],
+        "PreToolUse": [{"matcher": "^AskUserQuestion$", "hooks": [relay("question")]}],
         "PostToolUse": [{"matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$", "hooks": [relay("edit"), relay("artifact")]}],
         "Stop": [{"hooks": [{"type": "command", "command": cmd}, relay("stop")]}],
-    }}
+    }}, hook=hook)
     if bypass:
         settings["skipDangerousModePermissionPrompt"] = True
     return json.dumps(settings)

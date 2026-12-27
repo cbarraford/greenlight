@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hook_relay
@@ -172,6 +173,14 @@ def _split_rm_args(text):
     return re.sub(r"[\"'\\]", "", text).split()
 
 
+def _strip_trailing_glob(path: str) -> str:
+    """Linear-time removal of trailing slashes and trailing `/*`, `/.*`, `/**` globs (no regex backtracking)."""
+    s = path.rstrip("/")
+    while s.endswith(("/*", "/.*", "/**")):
+        s = s.rsplit("/", 1)[0].rstrip("/")
+    return s or ("/" if path.startswith("/") else "")
+
+
 def detect_home_delete(cmd, environ=None):
     """Return a denial reason if `cmd` recursively removes Greenlight's own folder, all of its contents, or a folder above it.
 
@@ -194,7 +203,7 @@ def detect_home_delete(cmd, environ=None):
             path = _expand_tilde(VAR_RE.sub(lambda v: env.get(v[1] or v[2]) or v[0], word.rstrip(")`")), home_dir)
             if not os.path.isabs(path) or "$" in path or path == "/":  # rm itself refuses a bare /
                 continue
-            target = os.path.realpath(re.sub(r"/+(?:\.?\*+/*)?$", "", path) or "/")
+            target = os.path.realpath(_strip_trailing_glob(path) or "/")
             if any(h == target or fnmatch.fnmatch(h, target) or h.startswith(target.rstrip("/") + "/") for h in homes):
                 return ("This would delete the user's real Greenlight folder. GREENLIGHT_HOME points there in every new shell "
                         "(an export from an earlier call is gone). Delete a temp folder by its own path, not by that variable.")
@@ -204,36 +213,77 @@ def detect_home_delete(cmd, environ=None):
 SHELL_NAMES = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
 RM_WRAPPERS = frozenset({"env", "command", "nohup", "time", "nice", "sudo", "doas", "exec"})
 SHELL_PREFIX_WORDS = frozenset({"if", "then", "do", "else", "elif", "while", "until", "!", "{"})
+COND_PREFIX_WORDS = frozenset({"if", "elif", "while", "until"})
 BARE_TEMP_ROOTS = frozenset({"/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"})  # noqa: S108 - denylist of shared temp roots refused for recursive rm
-HEREDOC_RE = re.compile(r"<<(-?)\s*(?:(['\"])([A-Za-z_][A-Za-z0-9_]*)\2|([A-Za-z_][A-Za-z0-9_]*))")
-REDIR_FILE_RE = re.compile(r"(?:^|[\s;|&])(?:1?>\s*|\|\s*tee(?:\s+-[a-zA-Z]+)*\s+)([^\s;&|<>]+)")
+HEREDOC_DELIM_RE = re.compile(r"(-?)\s*(?:(['\"])([A-Za-z_][A-Za-z0-9_]*)\2|\\([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))")
+REDIR_FILE_RE = re.compile(r"(?:^|[\s;|&])(?:1?>>?\s*|\|\s*tee(?:\s+-[a-zA-Z]+)*\s+)([^\s;&|<>]+)")
 SHELL_OPT_VAL_FLAGS = frozenset({"-o", "+o", "-O", "+O"})
 MAX_RM_CHECK_DEPTH = 6
 MAX_TEMP_SCRIPT_BYTES = 65536
 
 
-def _extract_heredocs(script: str) -> tuple[str, list[tuple[str, str]]]:
-    """Strip heredoc bodies from `script` and return `(stripped_script, [(header_line, body), ...])`."""
+def _scan_line_heredocs(line: str) -> list[tuple[bool, bool, str]]:
+    """Find real `<<` / `<<-` heredoc redirects on `line`, ignoring quotes, comments, `<<<`, and `$((...))`."""
+    found: list[tuple[bool, bool, str]] = []
+    i, n, in_sq, in_dq, arith = 0, len(line), False, False, 0
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq and not in_dq:
+            if ch == "#" and (i == 0 or line[i - 1] in " \t;|&("):
+                break
+            if line.startswith("$((", i):
+                arith += 1
+                i += 3
+                continue
+            if arith and line.startswith("))", i):
+                arith -= 1
+                i += 2
+                continue
+            if not arith and line.startswith("<<", i):
+                if (i > 0 and line[i - 1] == "<") or (i + 2 < n and line[i + 2] == "<"):
+                    while i < n and line[i] == "<":
+                        i += 1
+                    continue
+                if m := HEREDOC_DELIM_RE.match(line, i + 2):
+                    strip_tabs = bool(m[1])
+                    quoted = bool(m[2] or m[4])
+                    delim = m[3] or m[4] or m[5]
+                    found.append((strip_tabs, quoted, delim))
+                    i = m.end()
+                    continue
+        i += 1
+    return found
+
+
+def _extract_heredocs(script: str) -> tuple[str, list[tuple[str, str, bool]]]:
+    """Strip closed heredoc bodies from `script`; return `(stripped, [(header, body, quoted), ...])`.
+
+    Unclosed heredocs (no matching delimiter line) are left intact in `stripped` so no line can swallow commands.
+    """
     lines = script.splitlines()
     out: list[str] = []
-    docs: list[tuple[str, str]] = []
+    docs: list[tuple[str, str, bool]] = []
     i = 0
     while i < len(lines):
         line = lines[i]
         out.append(line)
         i += 1
-        if line.lstrip().startswith("#"):
-            continue
-        for m in HEREDOC_RE.finditer(line):
-            strip_tabs, delim = bool(m[1]), m[3] or m[4]
-            body_lines: list[str] = []
-            while i < len(lines):
-                cand = lines[i].lstrip("\t") if strip_tabs else lines[i]
-                i += 1
+        for strip_tabs, quoted, delim in _scan_line_heredocs(line):
+            j = i
+            while j < len(lines):
+                cand = lines[j].lstrip("\t") if strip_tabs else lines[j]
                 if cand == delim:
+                    docs.append((line, "\n".join(lines[i:j]), quoted))
+                    i = j + 1
                     break
-                body_lines.append(lines[i - 1])
-            docs.append((line, "\n".join(body_lines)))
+                j += 1
     return "\n".join(out), docs
 
 
@@ -291,43 +341,119 @@ def _extract_cmd_subs(script: str) -> list[str]:
     return subs
 
 
-_SHELL_PUNCT = frozenset("|&;()\n")
+def _read_shell_word(text: str, i: int) -> tuple[str, int]:
+    """Read one shell word preserving quotes, escapes, `$(...)`, and backticks."""
+    start, n, in_sq, in_dq = i, len(text), False, False
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = True
+        elif ch == '"':
+            in_dq = not in_dq
+        elif text.startswith("$(", i) and not text.startswith("$((", i):
+            _, i = _read_paren_sub(text, i + 2)
+            continue
+        elif ch == "`":
+            end = text.find("`", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        elif not in_dq and ch in " \t\r\n;|&()":
+            break
+        i += 1
+    return text[start:i], i
 
 
-def _tokenize_shell_units(script: str) -> list[str | list[str]]:
-    """Split shell script into `(` / `)` scope markers and simple command token lists."""
-    cleaned = re.sub(r"\\\r?\n", "", script or "")
-    lex = shlex.shlex(cleaned, posix=True, punctuation_chars=";|&()\n")
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    try:
-        tokens = list(lex)
-    except ValueError:
-        tokens = [t for part in re.split(r"([;|&()\n]+)", cleaned) for t in ([part] if part and set(part) <= _SHELL_PUNCT else part.split())]
-    units: list[str | list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok and set(tok) <= _SHELL_PUNCT:
-            if cur:
-                units.append(cur)
-                cur = []
-            units.extend(ch for ch in tok if ch in ("(", ")"))
+def _lex_shell(script: str) -> list[tuple[str, str]]:
+    """Lex shell script into `('OP', op)` and `('WORD', raw)` tokens, keeping quotes, `$(...)`, and comment newlines."""
+    text = re.sub(r"\\\r?\n", "", script or "")
+    out: list[tuple[str, str]] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r":
+            i += 1
+            continue
+        if ch == "#":
+            nl = text.find("\n", i)
+            if nl < 0:
+                break
+            out.append(("OP", "\n"))
+            i = nl + 1
+            continue
+        if text[i : i + 2] in ("&&", "||", ";;"):
+            out.append(("OP", text[i : i + 2]))
+            i += 2
+            continue
+        if ch in ";|&()\n":
+            out.append(("OP", ch))
+            i += 1
+            continue
+        word, i = _read_shell_word(text, i)
+        if word:
+            out.append(("WORD", word))
+    return out
+
+
+def _unquote_word(raw: str) -> str:
+    """Remove shell quoting/escapes from a single raw word (outside `$(...)`)."""
+    out: list[str] = []
+    i, n, in_sq, in_dq = 0, len(raw), False, False
+    while i < n:
+        ch = raw[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            else:
+                out.append(ch)
+        elif ch == "\\" and i + 1 < n and (not in_dq or raw[i + 1] in '"\\$`\n'):
+            out.append(raw[i + 1])
+            i += 1
+        elif ch == "'" and not in_dq:
+            in_sq = True
+        elif ch == '"':
+            in_dq = not in_dq
         else:
-            cur.append(tok)
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _tokenize_shell_units(script: str) -> list[tuple[str, Any]]:
+    """Split shell script into `('OP', op)` markers and `('CMD', [(raw, unquoted), ...])` commands."""
+    units: list[tuple[str, Any]] = []
+    cur: list[tuple[str, str]] = []
+    for kind, val in _lex_shell(script):
+        if kind == "OP":
+            if cur:
+                units.append(("CMD", cur))
+                cur = []
+            units.append(("OP", val))
+        else:
+            cur.append((val, _unquote_word(val)))
     if cur:
-        units.append(cur)
+        units.append(("CMD", cur))
     return units
 
 
-def _strip_shell_prefixes(seg: list[str]) -> list[str]:
-    """Strip leading control keywords and trailing block closers from a simple command segment."""
-    i = 0
-    while i < len(seg) and seg[i] in SHELL_PREFIX_WORDS:
+def _strip_shell_prefixes(seg: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], bool]:
+    """Strip leading control keywords and trailing block closers; return `(seg, is_conditional_clause)`."""
+    i, cond = 0, False
+    while i < len(seg) and seg[i][1] in SHELL_PREFIX_WORDS:
+        if seg[i][1] in COND_PREFIX_WORDS:
+            cond = True
         i += 1
     end = len(seg)
-    while end > i and seg[end - 1] in ("}", "done", "fi"):
+    while end > i and seg[end - 1][1] in ("}", "done", "fi"):
         end -= 1
-    return seg[i:end]
+    return seg[i:end], cond
 
 
 _WRAPPER_VAL_OPTS = {
@@ -338,21 +464,22 @@ _WRAPPER_VAL_OPTS = {
 }
 
 
-def _skip_wrapper_opts(seg: list[str], i: int, val_opts: frozenset[str]) -> int:
-    while i < len(seg) and seg[i].startswith("-"):
-        i += 2 if seg[i] in val_opts and i + 1 < len(seg) else 1
+def _skip_wrapper_opts(seg: list[tuple[str, str]], i: int, val_opts: frozenset[str]) -> int:
+    while i < len(seg) and seg[i][1].startswith("-"):
+        i += 2 if seg[i][1] in val_opts and i + 1 < len(seg) else 1
     return i
 
 
-def _strip_rm_wrappers(seg: list[str]) -> list[str]:
-    """Strip env assignments and wrapper commands before `rm` or a shell executable."""
+def _strip_rm_wrappers(seg: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Strip env assignments and wrapper commands (including path-qualified wrappers) before `rm` or a shell."""
     i = 0
     while i < len(seg):
-        tok = seg[i]
-        if tok in RM_WRAPPERS:
-            i = _skip_wrapper_opts(seg, i + 1, _WRAPPER_VAL_OPTS.get(tok, frozenset()))
+        tok = seg[i][1]
+        base = Path(tok).name
+        if base in RM_WRAPPERS:
+            i = _skip_wrapper_opts(seg, i + 1, _WRAPPER_VAL_OPTS.get(base, frozenset()))
             continue
-        if tok == "timeout" and i + 1 < len(seg):
+        if base == "timeout" and i + 1 < len(seg):
             i = _skip_wrapper_opts(seg, i + 1, _WRAPPER_VAL_OPTS["timeout"])
             i += int(i < len(seg))  # duration
             continue
@@ -363,21 +490,21 @@ def _strip_rm_wrappers(seg: list[str]) -> list[str]:
     return seg[i:]
 
 
-def _set_nounset_delta(seg: list[str]) -> bool | None:
+def _set_nounset_delta(words: list[str]) -> bool | None:
     """Return True if `set` enables nounset (`-u`/`-o nounset`), False if disabled (`+u`/`+o nounset`), else None."""
-    if not seg or seg[0] != "set":
+    if not words or words[0] != "set":
         return None
     state: bool | None = None
     i = 1
-    while i < len(seg) and seg[i] != "--":
-        tok = seg[i]
+    while i < len(words) and words[i] != "--":
+        tok = words[i]
         on = tok.startswith("-") and not tok.startswith("--")
         off = tok.startswith("+")
         if (on or off) and len(tok) > 1:
             if "u" in tok[1:]:
                 state = on
-            if tok.endswith("o") and i + 1 < len(seg):
-                if seg[i + 1] == "nounset":
+            if tok.endswith("o") and i + 1 < len(words):
+                if words[i + 1] == "nounset":
                     state = on
                 i += 2
                 continue
@@ -432,93 +559,185 @@ def _find_matching_brace(text: str, start: int) -> int:
     return -1
 
 
-def _check_rm_var_exprs(word: str) -> tuple[bool, bool]:
-    """Inspect `$` variable expansions in `word`. Returns `(has_var, all_guarded_with_colon_question)`."""
-    has_var = False
-    i, n = 0, len(word)
+def _inspect_rm_raw_word(raw: str) -> tuple[bool, bool, bool, bool]:
+    """Inspect a raw shell word for `$(...)`/backticks, variables, `${VAR:?}` guarding, and double-quoting.
+
+    Returns `(has_cmd_sub, has_var, all_vars_guarded, all_vars_quoted)`.
+    """
+    has_sub, has_var, all_guarded, all_quoted = False, False, True, True
+    i, n, in_sq, in_dq = 0, len(raw), False, False
     while i < n:
-        if word[i] != "$" or i + 1 >= n:
+        ch = raw[i]
+        if in_sq:
+            in_sq = ch != "'"
             i += 1
             continue
-        nxt = word[i + 1]
-        if nxt == "{":
-            has_var = True
-            close = _find_matching_brace(word, i + 2)
-            if close < 0 or not re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+):\?", word[i + 2 : close]):
-                return True, False
-            i = close + 1
+        if ch == "\\" and i + 1 < n:
+            i += 2
             continue
-        if nxt.isalnum() or nxt in "_@*#?-!$":
-            return True, False
+        if ch == "'" and not in_dq:
+            in_sq = True
+        elif ch == '"':
+            in_dq = not in_dq
+        elif raw.startswith("$(", i) and not raw.startswith("$((", i):
+            has_sub = True
+            _, i = _read_paren_sub(raw, i + 2)
+            continue
+        elif ch == "`":
+            has_sub = True
+            end = raw.find("`", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        elif ch == "$" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt == "{":
+                has_var = True
+                all_quoted = all_quoted and in_dq
+                close = _find_matching_brace(raw, i + 2)
+                if close < 0 or not re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+):\?", raw[i + 2 : close]):
+                    all_guarded = False
+                i = n if close < 0 else close + 1
+                continue
+            if nxt.isalnum() or nxt in "_@*#?-!$":
+                has_var, all_guarded, all_quoted = True, False, all_quoted and in_dq
         i += 1
-    return has_var, has_var
+    return has_sub, has_var, has_var and all_guarded, has_var and all_quoted
 
 
-def _check_rm_target(word: str, nounset: bool) -> str | None:
-    """Check one target path argument to recursive `rm`."""
-    if "$(" in word or "`" in word:
-        return ("Never run recursive rm on a command-substituted path ($(...) or backticks): "
-                "assign it to a variable under 'set -u' and guard it with '${VAR:?}'.")
-    has_var, all_guarded = _check_rm_var_exprs(word)
-    if has_var:
-        if not all_guarded:
-            return ("Never run recursive rm on a variable-built path without both 'set -u' and '${VAR:?}' on every "
-                    "variable (e.g. 'set -euo pipefail; rm -rf \"${DIR:?}/sub\"'). Build test rigs inside a fresh 'mktemp -d' directory.")
-        if not nounset:
-            return ("Recursive rm on a variable-built path requires 'set -u' (or 'set -o nounset') before rm in addition "
-                    "to '${VAR:?}', so earlier unset variables cannot produce a partial root path.")
-        return None
-    if word.startswith("/"):
-        cleaned = re.sub(r"/+(?:\.?\*+/*)?$", "", word) or "/"
-        norm = os.path.normpath(cleaned)
-        parts = [p for p in norm.split("/") if p]
-        if len(parts) <= 1:
-            return (f"Refusing recursive rm on root or top-level path {word!r}. "
-                    "Put test rigs inside a fresh 'mktemp -d' directory and delete only that subdirectory.")
-        if norm in BARE_TEMP_ROOTS:
-            return f"Refusing recursive rm on shared temp root {word!r}. Delete only your own 'mktemp -d' subdirectory."
+def _check_literal_rm_path(word: str, cur_dir: Path | None) -> str | None:
+    """Reject literal root, top-level, or shared-temp paths (also resolving relative targets when `cur_dir` is known)."""
+    if not word.startswith("/"):
+        if cur_dir is None:
+            return None
+        joined = os.path.normpath(os.path.join(str(cur_dir), _strip_trailing_glob(word) or "."))
+        word_for_check = joined
+    else:
+        word_for_check = os.path.normpath(_strip_trailing_glob(word) or "/")
+    parts = [p for p in word_for_check.split("/") if p]
+    if len(parts) <= 1:
+        return (f"Refusing recursive rm on root or top-level path {word!r}. "
+                "Put test rigs inside a fresh 'mktemp -d' directory and delete only that subdirectory.")
+    if word_for_check in BARE_TEMP_ROOTS:
+        return f"Refusing recursive rm on shared temp root {word!r}. Delete only your own 'mktemp -d' subdirectory."
     return None
 
 
-def _check_rm_segment(seg: list[str], nounset: bool) -> str | None:
-    """Return a denial reason if `seg` is a recursive `rm` with an unsafe target, else None."""
-    seg = _strip_rm_wrappers(seg)
-    if not seg or Path(seg[0]).name != "rm":
+def _check_rm_target(raw: str, unquoted: str, nounset: bool, cur_dir: Path | None = None, cd_unsafe: bool = False) -> str | None:
+    """Check one target path argument to recursive `rm`."""
+    has_sub, has_var, all_guarded, all_quoted = _inspect_rm_raw_word(raw)
+    if has_sub:
+        return ("Never run recursive rm on a command-substituted path ($(...) or backticks): "
+                "assign it to a variable under 'set -u' and guard it with '\"${VAR:?}\"'.")
+    if has_var:
+        if not all_guarded or not all_quoted:
+            return ("Never run recursive rm on a variable-built path without 'set -u' and double-quoted '${VAR:?}' on every "
+                    "variable (e.g. 'set -euo pipefail; rm -rf \"${DIR:?}/sub\"'). Build test rigs inside a fresh 'mktemp -d' directory.")
+        if not nounset:
+            return ("Recursive rm on a variable-built path requires an unconditional 'set -u' (or 'set -o nounset') before rm "
+                    "in addition to '\"${VAR:?}\"', so earlier unset variables cannot produce a partial root path.")
         return None
+    if cd_unsafe and not unquoted.startswith("/"):
+        return ("Refusing relative recursive rm after `cd` into an unguarded variable path: "
+                "guard the directory with 'set -u' and '\"${VAR:?}\"' inside a fresh 'mktemp -d' directory.")
+    return _check_literal_rm_path(unquoted, cur_dir)
+
+
+def _rm_is_recursive(seg: list[tuple[str, str]]) -> tuple[bool, list[tuple[str, str]]]:
+    """If `seg` (wrappers stripped) invokes `rm`, return `(is_recursive, target_pairs)`."""
+    if not seg or Path(seg[0][1]).name != "rm":
+        return False, []
     recursive, after_dd = False, False
-    targets: list[str] = []
-    for tok in seg[1:]:
-        if not after_dd and tok == "--":
+    targets: list[tuple[str, str]] = []
+    for raw, unq in seg[1:]:
+        if not after_dd and unq == "--":
             after_dd = True
-        elif not after_dd and tok.startswith("-"):
-            if tok == "--recursive" or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", tok):
+        elif not after_dd and unq.startswith("-"):
+            if unq == "--recursive" or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", unq):
                 recursive = True
         else:
-            targets.append(tok)
+            targets.append((raw, unq))
+    return recursive, targets
+
+
+def _check_rm_segment(seg: list[tuple[str, str]], nounset: bool, cur_dir: Path | None = None, cd_unsafe: bool = False) -> str | None:
+    """Return a denial reason if `seg` is a recursive `rm` with an unsafe target, else None."""
+    recursive, targets = _rm_is_recursive(_strip_rm_wrappers(seg))
     if not recursive:
         return None
-    for target in targets:
-        if reason := _check_rm_target(target, nounset):
+    for raw, unq in targets:
+        if reason := _check_rm_target(raw, unq, nounset, cur_dir=cur_dir, cd_unsafe=cd_unsafe):
             return reason
     return None
 
 
-def _check_find_or_xargs_rm(seg: list[str], nounset: bool) -> str | None:
-    """Check `find ... -exec rm ...` and `xargs ... rm ...` segments."""
+def _find_roots(seg: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Return the starting path arguments of a `find` command (before the first predicate/expression)."""
+    roots: list[tuple[str, str]] = []
+    i = 1
+    while i < len(seg) and seg[i][1] in ("-H", "-L", "-P", "-D", "-O"):
+        i += 2 if seg[i][1] == "-D" and i + 1 < len(seg) else 1
+    while i < len(seg):
+        unq = seg[i][1]
+        if unq.startswith("-") or unq in ("!", "(", ")"):
+            break
+        roots.append(seg[i])
+        i += 1
+    return roots
+
+
+def _xargs_child_seg(seg: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Return the wrapped command slice invoked by `xargs`."""
+    i = 1
+    val_opts = frozenset({"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--replace", "--delimiter"})
+    while i < len(seg) and seg[i][1].startswith("-"):
+        tok = seg[i][1]
+        if tok == "--":
+            i += 1
+            break
+        i += 2 if tok in val_opts and i + 1 < len(seg) else 1
+    return seg[i:]
+
+
+def _check_find_or_xargs_rm(
+    seg: list[tuple[str, str]],
+    *,
+    nounset: bool,
+    cur_dir: Path | None,
+    cd_unsafe: bool,
+    inline_scripts: dict[str, str],
+    depth: int,
+    seen: frozenset[str],
+) -> str | None:
+    """Check `find ... -exec/-delete` and `xargs ...` for recursive `rm` or nested shells."""
     seg = _strip_rm_wrappers(seg)
     if not seg:
         return None
-    head = Path(seg[0]).name
+    head = Path(seg[0][1]).name
     if head == "find":
-        for i, tok in enumerate(seg[1:], 1):
+        destructive = any(u == "-delete" for _, u in seg[1:])
+        for i, (_, tok) in enumerate(seg[1:], 1):
             if tok in ("-exec", "-execdir") and i + 1 < len(seg):
-                end = next((j for j in range(i + 1, len(seg)) if seg[j] in (";", "+")), len(seg))
-                if reason := _check_rm_segment(seg[i + 1 : end], nounset):
+                end = next((j for j in range(i + 1, len(seg)) if seg[j][1] in ("+", ";")), len(seg))
+                sub = seg[i + 1 : end]
+                if _rm_is_recursive(_strip_rm_wrappers(sub))[0]:
+                    destructive = True
+                if reason := _check_rm_segment(sub, nounset, cur_dir, cd_unsafe) or _check_shell_invocation(
+                    _strip_rm_wrappers(sub), nounset=nounset, cur_dir=cur_dir, inline_scripts=inline_scripts, depth=depth, seen=seen
+                ):
+                    return reason
+        if destructive:
+            for raw, unq in _find_roots(seg):
+                if reason := _check_rm_target(raw, unq, nounset, cur_dir=cur_dir, cd_unsafe=cd_unsafe):
                     return reason
     elif head == "xargs":
-        for i, tok in enumerate(seg[1:], 1):
-            if Path(tok).name == "rm":
-                return _check_rm_segment(seg[i:], nounset)
+        sub = _strip_rm_wrappers(_xargs_child_seg(seg))
+        if _rm_is_recursive(sub)[0]:
+            return ("Never pipe paths into `xargs rm -rf`: empty or whitespace input can target unexpected paths. "
+                    "Delete a specific `mktemp -d` path with `set -u` and '\"${VAR:?}\"' instead.")
+        if sub:
+            return _check_shell_invocation(
+                sub, nounset=nounset, cur_dir=cur_dir, inline_scripts=inline_scripts, depth=depth, seen=seen
+            )
     return None
 
 
@@ -569,22 +788,27 @@ def _shebang_nounset(text: str) -> tuple[bool, bool]:
 
 
 def _heredoc_shell_checks(
-    docs: list[tuple[str, str]], cur_dir: Path | None, depth: int, seen: frozenset[str]
+    docs: list[tuple[str, str, bool]], cur_dir: Path | None, nounset: bool, depth: int, seen: frozenset[str]
 ) -> tuple[str | None, dict[str, str]]:
-    """Inspect heredocs fed directly to shells and map redirected file paths to inline script bodies."""
+    """Inspect heredocs fed to shells, command substitutions in unquoted heredocs, and redirected file bodies."""
     inline_scripts: dict[str, str] = {}
-    for header, body in docs:
+    for header, body, quoted in docs:
+        if not quoted:
+            for sub in _extract_cmd_subs(body):
+                if reason := detect_unsafe_rm(sub, cwd=cur_dir, nounset=nounset, _depth=depth + 1, _seen=seen):
+                    return reason, inline_scripts
         if m := REDIR_FILE_RE.search(header):
             target = m[1].strip("'\"")
             inline_scripts[target] = body
             if cur_dir is not None and not os.path.isabs(target):
                 inline_scripts[str((cur_dir / target).resolve())] = body
-        for unit in _tokenize_shell_units(HEREDOC_RE.sub("", header)):
-            if not isinstance(unit, list):
+        for kind, val in _tokenize_shell_units(header):
+            if kind != "CMD":
                 continue
-            seg = _strip_rm_wrappers(_strip_shell_prefixes(unit))
-            if seg and Path(seg[0]).name in SHELL_NAMES:
-                child_u, inline_c, _ = _shell_flags(seg[1:])
+            seg, _ = _strip_shell_prefixes(val)
+            seg = _strip_rm_wrappers(seg)
+            if seg and Path(seg[0][1]).name in SHELL_NAMES:
+                child_u, inline_c, _ = _shell_flags([u for _, u in seg[1:]])
                 if inline_c is None and (
                     reason := detect_unsafe_rm(body, cwd=cur_dir, nounset=child_u, _depth=depth + 1, _seen=seen)
                 ):
@@ -600,6 +824,7 @@ def _check_script_ref(
     depth: int,
     seen: frozenset[str],
 ) -> str | None:
+    """Inspect a script invoked via `bash file` / `source file` (shebang flags are ignored by explicit shells)."""
     keys = [script_file]
     if cur_dir is not None and not os.path.isabs(script_file):
         keys.append(str((cur_dir / script_file).resolve()))
@@ -609,13 +834,28 @@ def _check_script_ref(
     if loaded := _read_temp_script(script_file, cur_dir):
         rpath, text = loaded
         if rpath not in seen:
-            _, sb_u = _shebang_nounset(text)
-            return detect_unsafe_rm(text, cwd=cur_dir, nounset=child_u or sb_u, _depth=depth + 1, _seen=seen | {rpath})
+            return detect_unsafe_rm(text, cwd=cur_dir, nounset=child_u, _depth=depth + 1, _seen=seen | {rpath})
     return None
 
 
+def _trap_action(args: list[str]) -> str | None:
+    """Extract the command body from `trap [opts] <action> <sig...>`, or None for queries/resets."""
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "-":
+        if args[i] == "--":
+            i += 1
+            break
+        if any(ch in args[i][1:] for ch in ("l", "p")):
+            return None
+        i += 1
+    if i + 1 >= len(args):
+        return None
+    action = args[i]
+    return None if action in ("", "-") else action
+
+
 def _check_shell_invocation(
-    seg: list[str],
+    seg: list[tuple[str, str]],
     *,
     nounset: bool,
     cur_dir: Path | None,
@@ -623,21 +863,27 @@ def _check_shell_invocation(
     depth: int,
     seen: frozenset[str],
 ) -> str | None:
-    """Check nested shell (`bash -c`, `sh /tmp/...`, `source`, `eval`, or direct `/tmp/...` script execution)."""
-    head = Path(seg[0]).name
+    """Check nested shells (`bash -c`, `sh /tmp/...`, `source`, `eval`, `trap`, or direct `/tmp/...` script execution)."""
+    if not seg:
+        return None
+    words = [u for _, u in seg]
+    head = Path(words[0]).name
     if head in SHELL_NAMES:
-        child_u, inline_c, script_file = _shell_flags(seg[1:])
+        child_u, inline_c, script_file = _shell_flags(words[1:])
         if inline_c is not None:
             return detect_unsafe_rm(inline_c, cwd=cur_dir, nounset=child_u, _depth=depth + 1, _seen=seen)
         return _check_script_ref(script_file, child_u, cur_dir, inline_scripts, depth, seen) if script_file else None
-    if head in ("source", ".") and len(seg) >= 2:
-        return _check_script_ref(seg[1], nounset, cur_dir, inline_scripts, depth, seen)
-    if head == "eval" and len(seg) >= 2:
-        return detect_unsafe_rm(" ".join(seg[1:]), cwd=cur_dir, nounset=nounset, _depth=depth + 1, _seen=seen)
-    if "/" in seg[0]:
-        if seg[0] in inline_scripts:
-            return detect_unsafe_rm(inline_scripts[seg[0]], cwd=cur_dir, nounset=False, _depth=depth + 1, _seen=seen)
-        if loaded := _read_temp_script(seg[0], cur_dir):
+    if head in ("source", ".") and len(words) >= 2:
+        return _check_script_ref(words[1], nounset, cur_dir, inline_scripts, depth, seen)
+    if head == "eval" and len(words) >= 2:
+        return detect_unsafe_rm(" ".join(words[1:]), cwd=cur_dir, nounset=nounset, _depth=depth + 1, _seen=seen)
+    if head == "trap" and (action := _trap_action(words[1:])):
+        return detect_unsafe_rm(action, cwd=cur_dir, nounset=nounset, _depth=depth + 1, _seen=seen)
+    if "/" in words[0]:
+        if words[0] in inline_scripts:
+            _, sb_u = _shebang_nounset(inline_scripts[words[0]])
+            return detect_unsafe_rm(inline_scripts[words[0]], cwd=cur_dir, nounset=sb_u, _depth=depth + 1, _seen=seen)
+        if loaded := _read_temp_script(words[0], cur_dir):
             rpath, text = loaded
             is_sh, sb_u = _shebang_nounset(text)
             if rpath not in seen and (is_sh or rpath.endswith(".sh")):
@@ -645,15 +891,42 @@ def _check_shell_invocation(
     return None
 
 
-def _resolve_cd(seg: list[str], cur_dir: Path | None) -> Path | None:
-    if len(seg) < 2 or seg[1].startswith("-") or "$" in seg[1]:
-        return cur_dir
-    cand = Path(os.path.expanduser(seg[1]))
-    return cand if cand.is_absolute() else (cur_dir / cand if cur_dir else None)
+def _resolve_cd(seg: list[tuple[str, str]], cur_dir: Path | None, nounset: bool) -> tuple[Path | None, bool]:
+    """Track `cd` target path and whether `cd` used an unguarded variable path."""
+    i = 1
+    while i < len(seg) and seg[i][1] in ("-L", "-P", "-e", "--"):
+        if seg[i][1] == "--":
+            i += 1
+            break
+        i += 1
+    if i >= len(seg):
+        return Path(os.path.expanduser("~")), False
+    raw, unq = seg[i]
+    if unq == "-":
+        return None, False
+    has_sub, has_var, all_guarded, all_quoted = _inspect_rm_raw_word(raw)
+    if has_sub or (has_var and not (nounset and all_guarded and all_quoted)):
+        return None, True
+    if has_var:
+        return None, False
+    cand = Path(os.path.expanduser(unq))
+    resolved = Path(os.path.normpath(str(cand if cand.is_absolute() else (cur_dir / cand if cur_dir else cand))))
+    return (resolved if cand.is_absolute() or cur_dir is not None else None), False
+
+
+def _check_cmd_subs_in_seg(
+    seg: list[tuple[str, str]], cur_u: bool, cur_dir: Path | None, depth: int, seen: frozenset[str]
+) -> str | None:
+    """Check command substitutions inside a command's words using the `cur_u` and `cur_dir` active at that point."""
+    for raw, _ in seg:
+        for sub in _extract_cmd_subs(raw):
+            if reason := detect_unsafe_rm(sub, cwd=cur_dir, nounset=cur_u, _depth=depth + 1, _seen=seen):
+                return reason
+    return None
 
 
 def _check_shell_units(
-    units: list[str | list[str]],
+    units: list[tuple[str, Any]],
     *,
     nounset: bool,
     cur_dir: Path | None,
@@ -661,34 +934,37 @@ def _check_shell_units(
     depth: int,
     seen: frozenset[str],
 ) -> str | None:
-    """Walk tokenized shell units tracking subshell-scoped `set -u` and `cd`."""
-    scope: list[tuple[bool, Path | None]] = []
-    cur_u = nounset
-    for unit in units:
-        if unit == "(":
-            scope.append((cur_u, cur_dir))
+    """Walk tokenized shell units tracking subshell-scoped `set -u`, `cd`, and conditional operators."""
+    scope: list[tuple[bool, Path | None, bool]] = []
+    cur_u, cd_unsafe, prev_op = nounset, False, ""
+    for kind, val in units:
+        if kind == "OP":
+            if val == "(":
+                scope.append((cur_u, cur_dir, cd_unsafe))
+            elif val == ")" and scope:
+                cur_u, cur_dir, cd_unsafe = scope.pop()
+            prev_op = val
             continue
-        if unit == ")":
-            if scope:
-                cur_u, cur_dir = scope.pop()
-            continue
-        assert isinstance(unit, list)
-        seg = _strip_shell_prefixes(unit)
+        seg, is_cond = _strip_shell_prefixes(val)
         if not seg:
             continue
-        if (delta := _set_nounset_delta(seg)) is not None:
-            cur_u = delta
-        elif seg[0] == "cd":
-            cur_dir = _resolve_cd(seg, cur_dir)
+        if reason := _check_cmd_subs_in_seg(seg, cur_u, cur_dir, depth, seen):
+            return reason
+        unconditional = not is_cond and prev_op in ("", ";", "\n", "(")
+        if (delta := _set_nounset_delta([u for _, u in seg])) is not None:
+            if delta is False or unconditional:
+                cur_u = delta
+        elif seg[0][1] == "cd":
+            cur_dir, cd_unsafe = _resolve_cd(seg, cur_dir, cur_u)
         elif reason := (
-            _check_rm_segment(seg, cur_u)
-            or _check_find_or_xargs_rm(seg, cur_u)
-            or (
-                _check_shell_invocation(
-                    wrapped, nounset=cur_u, cur_dir=cur_dir, inline_scripts=inline_scripts, depth=depth, seen=seen
-                )
-                if (wrapped := _strip_rm_wrappers(seg))
-                else None
+            _check_rm_segment(seg, cur_u, cur_dir=cur_dir, cd_unsafe=cd_unsafe)
+            or _check_find_or_xargs_rm(
+                seg, nounset=cur_u, cur_dir=cur_dir, cd_unsafe=cd_unsafe,
+                inline_scripts=inline_scripts, depth=depth, seen=seen,
+            )
+            or _check_shell_invocation(
+                _strip_rm_wrappers(seg), nounset=cur_u, cur_dir=cur_dir,
+                inline_scripts=inline_scripts, depth=depth, seen=seen,
             )
         ):
             return reason
@@ -707,22 +983,21 @@ def detect_unsafe_rm(
 
     On 2026-12-27 a verifier ran `rm -rf $E/srv ...` with `E` empty, expanding to `rm -rf /srv /main /wt /gl` and
     deleting user data under `/srv/data`. This blocks:
-      - recursive `rm` on any variable-built path unless both `set -u` (`set -o nounset`) is active and every variable
-        in the path uses `${VAR:?}` (which catches both unset and empty values);
-      - recursive `rm` on command-substituted paths (`$(...)` or backticks);
+      - recursive `rm` on any variable-built path unless unconditional `set -u` (`set -o nounset`) is active and every
+        variable in the path is double-quoted with `${VAR:?}` (catching unset, empty, and whitespace-splitting values);
+      - recursive `rm` on command-substituted paths (`$(...)` or backticks) or piped via `xargs`;
       - recursive `rm` on root, top-level paths (`/srv`, `/main`, `/tmp`, ...), or shared temp roots (`/tmp/*`, `/var/tmp/*`);
-      - the same inside `bash -c`/`sh -c`, shell heredocs, `$(...)`, and scratch scripts under `/tmp`.
+      - the same inside `bash -c`/`sh -c`, `trap`, `eval`, `find -exec`/`-delete`, shell heredocs, `$(...)`, and `/tmp` scripts.
     """
-    if not cmd or _depth >= MAX_RM_CHECK_DEPTH:
+    if not cmd:
         return None
+    if _depth >= MAX_RM_CHECK_DEPTH:
+        return "Refusing deeply nested shell command (cannot verify recursive rm safety past nesting limit)."
     cur_dir = Path(cwd).resolve() if cwd else None
     stripped, docs = _extract_heredocs(cmd)
-    reason, inline_scripts = _heredoc_shell_checks(docs, cur_dir, _depth, _seen)
+    reason, inline_scripts = _heredoc_shell_checks(docs, cur_dir, nounset, _depth, _seen)
     if reason:
         return reason
-    for sub in _extract_cmd_subs(stripped):
-        if reason := detect_unsafe_rm(sub, cwd=cur_dir, nounset=nounset, _depth=_depth + 1, _seen=_seen):
-            return reason
     return _check_shell_units(
         _tokenize_shell_units(stripped),
         nounset=nounset, cur_dir=cur_dir, inline_scripts=inline_scripts, depth=_depth, seen=_seen,
@@ -779,23 +1054,21 @@ def _fast_lint(cwd):
     return errs
 
 
+def _rm_guard_reason(cmd: str, cwd: str | Path | None = None, *, check_git_hooks: bool = False) -> str | None:
+    return (detect_hook_bypass(cmd) if check_git_hooks else None) or detect_home_delete(cmd) or detect_unsafe_rm(cmd, cwd=cwd)
+
+
 def handle_agy_pre_tool(payload):
     args = ((payload.get("toolCall") or {}).get("args")) or {}
-    cmd = str(args.get("CommandLine") or "")
-    reason = detect_hook_bypass(cmd) or detect_home_delete(cmd) or detect_unsafe_rm(cmd, cwd=payload.get("cwd"))
-    if reason:
-        return {"decision": "deny", "reason": reason}
-    # Never auto-approve arbitrary commands; defer to permission prompts/cache.
-    return {"decision": "ask"}
+    reason = _rm_guard_reason(str(args.get("CommandLine") or ""), payload.get("cwd"), check_git_hooks=True)
+    return {"decision": "deny", "reason": reason} if reason else {"decision": "ask"}
 
 
 def handle_agy_guard_rm(payload):
     args = ((payload.get("toolCall") or {}).get("args")) or {}
-    cmd = str(args.get("CommandLine") or "")
-    reason = detect_home_delete(cmd) or detect_unsafe_rm(cmd, cwd=payload.get("cwd"))
-    if reason:
-        return {"decision": "deny", "reason": reason}
-    return {"decision": "ask"}
+    reason = _rm_guard_reason(str(args.get("CommandLine") or ""), payload.get("cwd"))
+    # Never return {} (which defaults to auto-approve "allow"); "ask" defers to normal permissions / bypass mode.
+    return {"decision": "deny", "reason": reason} if reason else {"decision": "ask"}
 
 
 def _workspace_is_merged(cwd):
@@ -883,18 +1156,14 @@ def handle_claude_stop_ask(payload):
 
 def handle_claude_pre_bash(payload):
     cmd = str(((payload.get("tool_input") or {}).get("command")) or "")
-    reason = detect_hook_bypass(cmd) or detect_home_delete(cmd) or detect_unsafe_rm(cmd, cwd=payload.get("cwd"))
-    if reason:
-        return 2, f"Blocked: {reason}"
-    return 0, ""
+    reason = _rm_guard_reason(cmd, payload.get("cwd"), check_git_hooks=True)
+    return (2, f"Blocked: {reason}") if reason else (0, "")
 
 
 def handle_claude_guard_rm(payload):
     cmd = str(((payload.get("tool_input") or {}).get("command")) or "")
-    reason = detect_home_delete(cmd) or detect_unsafe_rm(cmd, cwd=payload.get("cwd"))
-    if reason:
-        return 2, f"Blocked: {reason}"
-    return 0, ""
+    reason = _rm_guard_reason(cmd, payload.get("cwd"))
+    return (2, f"Blocked: {reason}") if reason else (0, "")
 
 
 def handle_claude_post_edit(payload, root=ROOT):

@@ -101,7 +101,8 @@ def test_claude_interactive_sends_plain_text_questions_to_ask_tool(harness_env):
     assert hooks["PreToolUse"][0]["matcher"] == "^AskUserQuestion$"
     assert hooks["PreToolUse"][1]["matcher"] == "^Bash$"
     guard_cmd = hooks["PreToolUse"][1]["hooks"][0]["command"]
-    assert guard_cmd.endswith("agent_hook.py --claude-guard-rm") and Path(shlex.split(guard_cmd)[1]).is_file(), guard_cmd
+    guard_script = next(w for w in shlex.split(guard_cmd) if w.endswith("agent_hook.py"))
+    assert "--claude-guard-rm" in guard_cmd and Path(guard_script).is_file(), guard_cmd
     assert hooks["PostToolUse"][0]["matcher"] == "^(Edit|Write|MultiEdit|NotebookEdit)$"
     assert any("--relay artifact" in h["command"] for h in hooks["PostToolUse"][0]["hooks"])
     for event, token in (("SessionStart", "start"), ("UserPromptSubmit", "submit"),
@@ -1223,6 +1224,23 @@ def test_argv_claude_settings_before_allowed_tools(harness_env):
     assert plain.count("--settings") == 1
     plain_settings = json.loads(plain[plain.index("--settings") + 1])
     assert list(plain_settings.keys()) == ["hooks"] and plain_settings["hooks"]["PreToolUse"][0]["matcher"] == "^Bash$"
+
+
+def test_claude_rm_guard_fails_open_when_script_deleted(harness_env, tmp_path, monkeypatch):
+    """A removed checkout must not wedge Bash calls with python's exit code 2."""
+    gone = tmp_path / "removed checkout" / "agent_hook.py"
+    monkeypatch.setattr(harness.update, "stable_script", lambda *_: gone)
+    harness._hook_settings.cache_clear()
+    try:
+        headless_cmd, _ = harness.argv("claude", "hi")
+        headless_s = json.loads(headless_cmd[headless_cmd.index("--settings") + 1])
+        interactive_s = json.loads(harness.ask_hook("claude")[1])
+    finally:
+        harness._hook_settings.cache_clear()
+    for settings in (headless_s, interactive_s):
+        bash_hook = next(g for g in settings["hooks"]["PreToolUse"] if g["matcher"] == "^Bash$")["hooks"][0]["command"]
+        res = subprocess.run(["sh", "-c", bash_hook], input='{"tool_input":{"command":"ls"}}', text=True, capture_output=True, check=False)
+        assert res.returncode == 0, res.stderr
 
 
 def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch):

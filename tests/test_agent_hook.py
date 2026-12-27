@@ -387,14 +387,25 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         'set -u; set +u; rm -rf "${E:?}/srv"',  # set +u turns nounset off
         'set -o nounset; set +o nounset; rm -rf "${E:?}/srv"',
         '(set -u; echo ok); rm -rf "${E:?}/srv"',  # set -u scoped to subshell
+        'false && set -u; rm -rf "${E:?}/srv"',  # conditional set -u never runs
+        'if set -u; then rm -rf "${E:?}/srv"; fi',  # conditional clause
+        'set -u; E=" "; rm -rf ${E:?}/srv',  # unquoted ${E:?} still word-splits whitespace to /srv
         'set -u; rm -rf "$E/srv"',  # missing ${E:?}
         'set -u; rm -rf "${E:?}/$SUB"',  # second variable unguarded
         'set -u; rm -rf "${E?}/srv"',  # ? without : allows empty string
-        # Command substitution in target or wrapping unsafe rm
+        # Comments and mid-word # must not swallow newlines or following commands
+        "E=''; echo cleanup # reset\nrm -rf $E/srv",
+        "set -e # strict\nrm -rf $E/srv",
+        "echo PR#12; rm -rf $E/srv",
+        '[ $# -gt 0 ] && rm -rf "$1/srv"',
+        "echo ${P#/}; rm -rf $E/srv",
+        # Command substitution (quoted & unquoted) in target or wrapping unsafe rm
         'set -u; rm -rf "$(mktemp -d)/srv"',
+        'rm -rf $(printf %s "$E")/srv',
+        "rm -rf $(cat /tmp/rigpath)/srv",
         'set -u; rm -rf "`pwd`/srv"',
         'echo "$(rm -rf $E/srv)"',
-        # Literal root, top-level, and shared temp roots
+        # Literal root, top-level, shared temp roots, and relative targets after cd
         "rm -rf /",
         "rm -rf /*",
         "rm -rf /srv",
@@ -406,34 +417,55 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "rm -rf /var/tmp/*",
         "rm -rf /tmp/verify-abc/..",
         "rm -rf /tmp/a/../../srv",
-        # Wrappers, loops, subshells, find/xargs, eval, and nested shells
+        "cd / && rm -rf srv",
+        'cd "$E/srv" && rm -rf *',
+        # Wrappers (bare & path-qualified), loops, subshells, find/xargs, eval, trap, and nested shells
         "bash -c 'rm -rf $E/srv'",
         'sh -c "rm -rf $E/srv"',
         'set -u; bash -c \'rm -rf "${E:?}/srv"\'',  # child bash does not inherit parent set -u
         "sudo rm -rf $E/srv",
+        "/usr/bin/sudo rm -rf $E/srv",
+        "/usr/bin/env rm -rf $E/srv",
         "FOO=1 env -u BAR rm -rf $E/srv",
         "timeout 5 rm -rf $E/srv",
         "eval 'rm -rf $E/srv'",
+        'trap \'rm -rf "$E/srv"\' EXIT',
         "(cd /tmp && rm -rf $E/srv)",
         'for d in a b; do rm -rf "$d/srv"; done',
         "find /tmp/x -exec rm -rf $E/srv +",
+        'find "$E/srv" -mindepth 1 -exec rm -rf {} +',
+        "find /srv -delete",
+        r"find . -exec sh -c 'rm -rf $E/srv' \;",
         "xargs rm -rf $E/srv",
+        'echo "$E/srv" | xargs rm -rf',
+        "echo a | xargs sh -c 'rm -rf $E/srv' _",
         "rm -rf -- \"$E/srv\"",
         "/bin/rm --recursive --force $E/srv",
-        # Heredoc fed to shell or written and run in the same command
+        # Heredocs, here-strings, bit-shifts, quoted <<EOF, unclosed heredocs, and >> append
         "bash <<'EOF'\nrm -rf $E/srv\nEOF",
         "cat > /tmp/setup-rig.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/setup-rig.sh",
         "cat >/tmp/setup-rig2.sh <<'EOF'\nrm -rf $E/srv\nEOF\nsh /tmp/setup-rig2.sh",
+        "cat >> /tmp/setup-rig3.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/setup-rig3.sh",
+        "E=''; echo '<<EOF'\nrm -rf $E/srv",
+        'grep -q ok <<< "ready"\nrm -rf $E/srv',
+        "echo $((1<<n))\nrm -rf $E/srv",
+        "cat <<EOF\n$(rm -rf $E/srv)\nEOF",
+        "cat <<EOF\nrm -rf $E/srv",  # unclosed heredoc must not swallow lines
         "if rm -rf $E/srv; then echo ok; fi",
         'set -u\nrm -rf "$E/srv"',
         'rm -rf "${E:?}/srv"\nset -u',
+        # Fail-closed nesting limit
+        "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c \\\\\\\\\\\\\\\"sh -c \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"echo hi\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"\\\\\\\\\\\\\\\"\\\\\\\"\\\"'\"",
     ]
     for cmd in blocked:
         assert agent_hook.detect_unsafe_rm(cmd), f"expected block: {cmd!r}"
 
     allowed = [
         'set -u; rm -rf "${E:?}/srv"',
+        'set -u && rm -rf "${E:?}/srv"',
         'set -euo pipefail\nE=$(mktemp -d /tmp/verify-XXXXXX)\nrm -rf "${E:?}/srv" "${E:?}"',
+        'set -euo pipefail; out="$(rm -rf "${D:?}/sub" 2>&1)"',
+        'set -u; trap \'rm -rf "${E:?}/srv"\' EXIT',
         'set -o nounset; rm -rf "${E:?must be set}/${SUB:?}"',
         'set -u; for d in /tmp/a /tmp/b; do rm -rf "${d:?}"; done',
         "bash -eu -c 'E=$(mktemp -d); rm -rf \"${E:?}/srv\"'",
@@ -448,10 +480,17 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         'grep -rn "rm -rf" prompts/verify.md',
         "python3 -c 'assert detect_unsafe_rm(\"rm -rf $E/srv\")'",
         "cat > /tmp/test_only.py <<'EOF'\nCMD = 'rm -rf $E/srv'\nEOF",
+        "cat <<'EOF'\n$(rm -rf $E/srv)\nEOF",  # quoted heredoc does not expand $(...)
         "",
     ]
     for cmd in allowed:
         assert agent_hook.detect_unsafe_rm(cmd) is None, f"unexpected block: {cmd!r}"
+
+    # Linear-time trailing-slash handling (no quadratic regex backtracking).
+    import time
+    t0 = time.monotonic()
+    assert agent_hook.detect_unsafe_rm("rm -rf /tmp/" + "/" * 8000 + "x") is None
+    assert time.monotonic() - t0 < 0.2
 
     # Pre-written temp rig scripts under a temp root are inspected; repo scripts outside temp roots are not.
     rig_dir = tmp_path / "rig"
@@ -459,8 +498,10 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     bad_script = rig_dir / "setup.sh"
     bad_script.write_text("#!/usr/bin/env bash\nrm -rf $E/srv /main /wt /gl\n")
+    shebang_only = rig_dir / "shebang_only.sh"
+    shebang_only.write_text('#!/bin/bash -eu\nE=$(mktemp -d)\nrm -rf "${E:?}/srv"\n')
     good_script = rig_dir / "safe.sh"
-    good_script.write_text('#!/bin/bash -eu\nE=$(mktemp -d)\nrm -rf "${E:?}/srv"\n')
+    good_script.write_text('#!/usr/bin/env bash\nset -euo pipefail\nE=$(mktemp -d)\nrm -rf "${E:?}/srv"\n')
     loop_script = rig_dir / "self.sh"
     loop_script.write_text(f"#!/bin/bash\nsource {loop_script}\n")
 
@@ -468,9 +509,13 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     assert agent_hook.detect_unsafe_rm("bash setup.sh", cwd=rig_dir)
     assert agent_hook.detect_unsafe_rm(f"cd {rig_dir} && sh setup.sh")
     assert agent_hook.detect_unsafe_rm(str(bad_script))
+    # Explicit `bash script` ignores `#!` flags; direct exec or `bash -u` honors nounset.
+    assert agent_hook.detect_unsafe_rm(f"bash {shebang_only}")
+    assert agent_hook.detect_unsafe_rm(f"bash -u {shebang_only}") is None
+    assert agent_hook.detect_unsafe_rm(str(shebang_only)) is None
     assert agent_hook.detect_unsafe_rm(f"bash {good_script}") is None
     assert agent_hook.detect_unsafe_rm(str(good_script)) is None
-    assert agent_hook.detect_unsafe_rm(f"bash {loop_script}") is None  # recursion guard terminates
+    assert agent_hook.detect_unsafe_rm(f"bash {loop_script}") is None  # self-source stops cleanly
 
     # Outside temp roots: repo scripts like app/build.sh are not falsely blocked.
     monkeypatch.setattr(agent_hook, "_temp_roots", lambda: (tmp_path / "other-tmp",))
@@ -555,14 +600,12 @@ def test_all_verifier_reviewer_and_dispatch_prompts_enforce_test_rig_safety(tmp_
         "prompts/ci.md",
         "prompts/conflicts.md",
         "prompts/threads.md",
-        "SKILL.md",
         ".greenlight/lifecycle.md",
-        "AGENTS.md",
     ):
+        assert briefs.TEST_RIG_SAFETY_RULE in (root / rel).read_text(), rel
+    for rel in ("SKILL.md", "AGENTS.md"):
         text = (root / rel).read_text()
-        assert "mktemp -d" in text, rel
-        assert "set -u" in text and "${VAR:?}" in text, rel
-        assert "subagent" in text.lower(), rel
+        assert "mktemp -d" in text and "set -u" in text and "${VAR:?}" in text and "subagent" in text.lower(), rel
 
     # Python brief builders and idempotency helper.
     for text in (
@@ -573,11 +616,13 @@ def test_all_verifier_reviewer_and_dispatch_prompts_enforce_test_rig_safety(tmp_
         bughunt._build_repair_prompt({"title": "t"}, tmp_path, "b", "notes", 1, 2),
         bughunt._build_review_repair_prompt({"title": "t"}, tmp_path, "b", "feedback"),
     ):
-        assert "mktemp -d" in text and "set -u" in text and "${VAR:?}" in text and "subagent" in text.lower()
+        assert briefs.TEST_RIG_SAFETY_RULE in text
 
-    # with_test_rig_safety appends once and never duplicates when already present.
+    # with_test_rig_safety appends once, never duplicates, and is NOT fooled by incidental `${VAR:?}` mentions.
     once = briefs.with_test_rig_safety("Custom verifier prompt")
-    assert "${VAR:?}" in once and briefs.with_test_rig_safety(once) == once
+    assert briefs.TEST_RIG_SAFETY_RULE in once and briefs.with_test_rig_safety(once) == once
+    incidental = briefs.with_test_rig_safety("Document `${VAR:?}` handling in the shell guide")
+    assert briefs.TEST_RIG_SAFETY_RULE in incidental
 
     # orchestrate.brief injects the safety rule even when a user overrides verify.md without it.
     monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path / "gl"))
