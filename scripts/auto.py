@@ -238,26 +238,22 @@ _PGRP_POLL_INTERVAL = 0.02
 
 def _owned_groups(root: int, tree: bool) -> set[int]:
     """The process groups of the run led by `root`: every group in its session (`timeout` and job control make their own),
-    and with `tree` those of its live descendants too, since agent CLIs run each tool command in a session of its own."""
+    and with `tree` those of its live descendants and their sessions too, since agent CLIs run each tool command in a
+    session of its own."""
     try:
         listing = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=5).stdout
-        rows = [tuple(map(int, line.split()[:3])) for line in listing.splitlines()]
+        rows = [(int(pid), int(parent), int(group)) for pid, parent, group in map(str.split, listing.splitlines())]
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {root}
-    children: dict[int, list[int]] = {}
-    for pid, parent, _ in rows:
-        children.setdefault(parent, []).append(pid)
-    owned, pending = {root}, [root] if tree else []
-    while pending:
-        kids = children.get(pending.pop(), [])
-        owned.update(kids)
-        pending.extend(kids)
-    groups = {root}
-    for pid, _, group in rows:
+    session = {}
+    for pid, _, _ in rows:
         with contextlib.suppress(OSError):  # gone since ps
-            if pid in owned or os.getsid(pid) == root:
-                groups.add(group)
-    return groups
+            session[pid] = os.getsid(pid)
+    owned, new = set(), {root}
+    while new:
+        owned |= new
+        new = {pid for pid, parent, _ in rows if pid not in owned and (session.get(pid) in owned or tree and parent in owned)}
+    return {root, *(group for pid, _, group in rows if pid in owned)}
 
 
 def _signal_group(group: int, sig: int) -> bool:
@@ -269,15 +265,22 @@ def _signal_group(group: int, sig: int) -> bool:
     return True
 
 
-def _kill_run(root: int, tree: bool) -> set[int]:
-    _signal_group(root, signal.SIGSTOP)  # it can't start anything while its groups are listed
-    groups = {root}
+def _kill_run(root: int, tree: bool, groups: set[int]) -> None:
+    """Kill the run, adding each group it finds to `groups`. A group is stopped, then the list is read again until it shows
+    nothing new: a command still running could start another group while `ps` reads."""
+    found = {root}
     try:
-        groups = _owned_groups(root, tree)
+        for _ in range(10):
+            for group in found - groups:
+                _signal_group(group, signal.SIGSTOP)
+            groups |= found
+            found = _owned_groups(root, tree)
+            if found <= groups:
+                break
     finally:  # a second interrupt mustn't leave it stopped for ever
+        groups |= found
         for group in groups:
             _signal_group(group, signal.SIGKILL)
-    return groups
 
 
 def _reap(p: subprocess.Popen[str], groups: set[int]) -> None:
@@ -307,18 +310,18 @@ def _run_isolated(cmd, *, timeout, input=None, cwd=None, env=None, shell=False, 
     try:
         out, err = p.communicate(input, timeout=timeout)
         return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    except UnicodeDecodeError:  # it finished, but its output isn't text: what it left in the background may run on
+        raise
     except BaseException as e:
-        if p.returncode is not None:  # it finished, but its output isn't text: what it left in the background may run on
-            raise
-        groups = _kill_run(p.pid, tree)
+        groups: set[int] = set()
         try:
+            _kill_run(p.pid, tree, groups)
             if isinstance(e, subprocess.TimeoutExpired):
+                p.universal_newlines = False  # drain bytes: strict decoding would lose all of it over one bad byte
                 try:
                     e.stdout, e.stderr = p.communicate(timeout=_KILL_DRAIN_TIMEOUT)
                 except subprocess.TimeoutExpired as drain:  # a detached service holds the pipes
-                    e.stdout, e.stderr = drain.stdout, drain.stderr
-                except ValueError:  # not text: `e` still has the bytes
-                    pass
+                    e.stdout, e.stderr = drain.stdout or e.stdout, drain.stderr or e.stderr
         finally:
             _reap(p, groups)
         raise
