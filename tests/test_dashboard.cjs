@@ -1851,8 +1851,7 @@ test("Runway: a goal opens on its parts, Esc closes it, and handing one over tel
     await p.click("#rwy-goals");
     await p.click(".rwyt tbody tr:first-child .rwyc-by button");
     assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["ask", "on"]]);
-    await p.click("#rwy-new");
-    assert.equal((await posts(p, "newGoal")).length, 1);
+    assert.doesNotMatch(await p.evaluate(() => document.body.innerText), /New goal/, "goals start in Chief's chat");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1972,12 +1971,12 @@ test("Runway: a board that hasn't loaded says so, never that nothing needs you",
     assert.equal(await head(), "Looking for your workspaces");
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "devbox couldn’t load its workspaces", why: "Greenlight needs Python 3.12", ts: now}});
     assert.equal(await head(), "Couldn’t load your workspaces");
-    assert.equal(await p.locator("#rwy-first").count(), 0, "error state doesn't prompt New goal inside the failure card");
+    assert.equal(await p.locator(".rwynone button").count(), 0, "error state has no button inside the failure card");
     // Python first-scan failure (msg + fix, no `why`): still says couldn't check, never "Nothing needs you"
     await p.evaluate(s => mc.update(s), {ts: now, scanned: 0, pucks: [], trees: [], scan_error: {msg: "GitLab login expired", fix: "run glab auth login, then ↻", ts: now}});
     assert.equal(await head(), "Couldn’t check your workspaces");
     assert.equal(await p.textContent(".rwynone p"), "The last scan failed: GitLab login expired · run glab auth login, then ↻");
-    assert.equal(await p.locator("#rwy-first").count(), 0, "failed scan doesn't prompt New goal inside the failure card");
+    assert.equal(await p.locator(".rwynone button").count(), 0, "failed scan has no button inside the failure card");
     // Error with only msg (no `why`, no `fix`) after a prior scan still avoids a false all-clear
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "Host unavailable", ts: now}});
     assert.equal(await head(), "Couldn’t check your workspaces");
@@ -2007,6 +2006,8 @@ test("a host yet to answer: the Mac's own scanned board never passes for all of 
     assert.equal(await p.textContent("#main .empty h2"), "No workspaces yet");
     await p.evaluate(() => mc.floor("runway"));
     assert.equal(await head(), "Nothing needs you");
+    assert.equal(await p.textContent(".rwynone h2"), "No goals yet");
+    assert.equal(await p.locator(".rwynone button").count(), 0);
     // the Mac has a workspace of its own: still not an all-clear for the host's
     const own = {...puck("own", "Tidy the docs", "idle"), _runHost: "local"};
     await update(board([mac], {pucks: [own]}));
@@ -2038,14 +2039,17 @@ test("a host yet to answer: the Mac's own scanned board never passes for all of 
     assert.equal(await head(), "Looking for the rest of your workspaces");
     assert.equal(await p.textContent(".rwynone h2"), "Your goals appear here");
     assert.equal(await p.textContent(".rwynone p"), "A host has yet to answer.");
+    assert.equal(await p.locator(".rwynone button").count(), 0);
     assert.equal(await p.locator(".rwyhead > div:first-child p").count(), 0);
     await update(board([mac], {pucks: [review], ...down}));
     assert.equal(await head(), "Couldn’t load all your workspaces");
     assert.equal(await p.textContent(".rwynone h2"), "No goals to show");
     assert.equal(await p.textContent(".rwynone p"), "Connection refused");
-    assert.equal(await p.locator("#rwy-first").count(), 0);
+    assert.equal(await p.locator(".rwynone button").count(), 0);
     await update(board([box, mac], {pucks: [review]}));
     assert.equal(await head(), "No goal needs you");  // the note was in the queue
+    assert.equal(await p.textContent(".rwynone h2"), "No goals yet");
+    assert.equal(await p.locator(".rwynone button").count(), 0);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -7526,11 +7530,9 @@ test("usage meters sit at the footer's right edge, on the board and on a workspa
     await page.click("#foot .um[data-id=pi]");
     const b = await page.$eval("#umpop", p => ({l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, b: p.offsetTop + p.offsetHeight, f: document.getElementById("foot").getBoundingClientRect().top}));  // its box, not mid-way through the grow-in
     assert.ok(b.l >= 8 && b.r <= width - 8 && b.b <= b.f, `${width}px: the popover stays inside the window, above the footer: ${JSON.stringify(b)}`);
-    if (width === 1280) assert.ok(Math.abs(b.r - (width - 8)) < 1, `no orb: the last meter's popover hugs the right edge: ${JSON.stringify(b)}`);
+    if (width === 1280) assert.ok(Math.abs(b.r - (width - 8)) < 1, `the last meter's popover hugs the right edge: ${JSON.stringify(b)}`);
     await page.keyboard.press("Escape");
   }
-  // the orb (Swift sets --orb-w to 72px while it shows) sits at the window's bottom right, above the footer: a popover keeps clear of it
-  await page.evaluate(() => document.documentElement.style.setProperty("--orb-w", "72px"));
   for (const width of [1280, 480]) {
     await resize(width);
     for (const id of ["claude", "codex", "opencode", "pi"]) {  // all four fit once the footer settles, at 480 too
@@ -7538,7 +7540,7 @@ test("usage meters sit at the footer's right edge, on the board and on a workspa
       const b = await page.$eval("#umpop", (p, id) => { const r = document.querySelector(`#foot .um[data-id=${id}]`).getBoundingClientRect();  // the meter as it is now, beside the popover
         return {l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, o: getComputedStyle(p).transformOrigin, mid: (r.left + r.right) / 2} }, id);
       assert.ok(b.l >= 8, `${width}px ${id}: inside the window`);
-      if (width === 1280) assert.ok(b.r <= width - (76 + 72 + 8), `${width}px ${id}: clear of the orb's spot: ${JSON.stringify(b)}`);
+      assert.ok(b.r <= width - 8, `${width}px ${id}: inside the window's right edge`);
       assert.ok(Math.abs(parseFloat(b.o) - (b.mid - b.l)) < 1, `${width}px ${id}: grows from its meter: ${JSON.stringify(b)}`);
       await page.keyboard.press("Escape");
     }

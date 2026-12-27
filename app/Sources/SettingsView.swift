@@ -149,7 +149,7 @@ struct SettingsView: View {
                       ("Appearance", "contrast", "theme dark light system accent color colour contrast font size text chat look phosphor terminal theme dashboard source custom preview"),
                       ("Chat & voice", "chat", "model effort dictation voice whisper engine shortcut microphone mic input output speakers headphones audio device speak daily briefs morning handoff"),
                       ("Keyboard", "keyboard", "vim shortcuts keys"),
-                      ("Terminal", "terminal", "tab names model effort basement orbs floors sidebar slide ride animation up button"),
+                      ("Terminal", "terminal", "tab names model effort basement floors sidebar slide ride animation"),
                       ("Hosts", "server", "ssh host state code relaunch connection test host laptop worker wake pmset battery plugged"),
                       ("Updates", "refresh", "version check for updates channel stable main release restart new")]
     static let gl = [("Automation", "bolt", "subscriptions usage sign in scan interval background agents pages suggestions model effort system one jev haiku typesafe decisions full send opus neon"),

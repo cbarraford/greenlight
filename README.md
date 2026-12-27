@@ -466,7 +466,7 @@ clear them, or press **Hide** to keep them folded to a count until **Show** (sea
 
 ## Full send
 
-Start dragging a workspace to reveal the **Full send** box at the bottom right, beside the orb. Drop it there to hand it to
+Start dragging a workspace to reveal the **Full send** box at the bottom right. Drop it there to hand it to
 Chief. The box stays while Chief is driving work, with how many need you: click it to open **Full send**.
 The workspace moves from the Overview and List into **Full send**. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
 (the fresh verifier keeps its own, different agent). The merge that would be yours ("merge it?", or your solo review) is
