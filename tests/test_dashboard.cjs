@@ -3081,7 +3081,7 @@ test("landing strip: dragging one that asks you something onto it opens its ques
 test("landing strip: R lands the focused hexagon as a ⌘-click does", async page => {
   await page.focus("#main .cell[data-name='plan-b']"); await page.keyboard.press("r");
   await page.waitForSelector("#strip:not([hidden])"); assert.deepEqual(await fsOps(page), ["on plan-b"]);
-  assert.match(await page.textContent("#toast"), /Sent to the Runway/);
+  assert.match(await page.textContent(".toast"), /Sent to the Runway/);
 });
 test("Tell Chief: “send …” lights what it names and sends it; anything it can't read whole is Chief's", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...threeWs, puck("plan-a", "Alpha", "waiting")]);
