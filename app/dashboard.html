@@ -6010,8 +6010,7 @@ function renderGoal(main, g){
     h("section", {class: "rwysec"}, h("h2", {}, g.cur.unit === "parts" ? "Parts" : "Steps", goalBar(g)),
       h("table", {class: "rwyt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
         h("tbody", {}, g.ps.map(p => h("tr", {class: "rwyrow", onclick: e => { if (!e.target.closest("button, a")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "rwyname", onclick: () => openPuck(p)}, goalTitle(p)), prLink(p.mr)),
-          h("td", {class: "rwysay"}, g.part.get(p).say, g.chief.includes(p) && rwyFor(p) ? `, with Chief ${rwyFor(p)}` : null), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
-      more > 0 ? h("p", {class: "rwyrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
+          h("td", {class: "rwysay"}, g.part.get(p).say, g.chief.includes(p) && rwyFor(p) ? `, with Chief ${rwyFor(p)}` : null), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))))));
 }
 function mrTitle(p){ return String((p.mr && p.mr.title) || p.goal || p.name).replace(/^Draft:\s*/i, "") }
 function hm(ts){ const d = String(ts || ""), t = new Date(d.slice(0, 16).replace(" ", "T"));  // "YYYY-MM-DD HH:MM", local
