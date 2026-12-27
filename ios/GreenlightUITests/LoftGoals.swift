@@ -122,8 +122,8 @@ import XCTest
         XCTAssertEqual(found, [])
     }
 
-    /// Scrolled words stop at the top edge of the floating tab bar on Loft, Center, Hosts and Terminal,
-    /// in dark, light and accessibility text sizes, while the last row of each page still scrolls fully clear of the bar.
+    /// Scrolled words stop at the top edge of the floating tab bar on Loft, Center, Terminal (dark, light and large)
+    /// and Hosts (dark and light at large text, where it overflows), while the last row of each page still scrolls clear of the bar.
     func testScrolledContentStopsAtTheTabBar() throws {
         try host("board", ["name": "two"])
         try host("ask", ["name": "job", "workspace": "sign-in"])
@@ -151,7 +151,6 @@ import XCTest
             stopsAtTabBar("loft-" + look)
             for _ in 0..<5 { app.swipeUp() }
             let decidedQuery = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Kept the old address book format'"))
-            see(decidedQuery.firstMatch)
             try until("loft-\(look): both decisions loaded and bottommost clears the tab bar") {
                 let rows = decidedQuery.allElementsBoundByIndex
                 guard rows.count == 2, let last = rows.max(by: { $0.frame.maxY < $1.frame.maxY }) else { return false }
@@ -161,18 +160,21 @@ import XCTest
             try until("loft-\(look): back at top") { self.app.buttons["Hosts"].isHittable }
 
             if look == "large" {
-                try verifyHostsStopsAtTabBar("hosts-" + look, barTop: barTop)
+                try verifyHostsStopsAtTabBar("hosts-" + look)
             }
 
             app.tabBars.buttons["Center"].tap()
             title("Center")
-            if app.buttons["List"].exists { app.buttons["List"].tap() }
+            if look != "large" {
+                see(app.buttons["List"])
+                app.buttons["List"].tap()
+            }
             see(text("Answer its agent"))  // List rows show each workspace's next action; hexes don't
             stopsAtTabBar("center-" + look)
             for _ in 0..<6 { app.swipeUp() }
-            let foot = text("Connected over Tailscale")
-            see(foot)
-            try until("center-\(look): last row clears the tab bar") { foot.frame.maxY <= barTop + 1 }
+            let updated = text("Updated ")  // bottommost line even when the footer stacks at large text
+            see(updated)
+            try until("center-\(look): last row clears the tab bar") { updated.frame.maxY <= barTop + 1 }
             for _ in 0..<6 { app.swipeDown(velocity: .fast) }
             try until("center-\(look): back at top") { self.text("Make sign-in faster").isHittable }
 
@@ -191,10 +193,11 @@ import XCTest
         // Also check Hosts in light appearance at accessibility text size, where it overflows past the tab bar.
         relaunch(["-look", "light", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])
         title("Two answers needed")
-        try verifyHostsStopsAtTabBar("hosts-light-large", barTop: app.tabBars.firstMatch.frame.minY)
+        try verifyHostsStopsAtTabBar("hosts-light-large")
     }
 
-    private func verifyHostsStopsAtTabBar(_ name: String, barTop: CGFloat) throws {
+    private func verifyHostsStopsAtTabBar(_ name: String) throws {
+        let barTop = app.tabBars.firstMatch.frame.minY
         app.buttons["Hosts"].tap()
         see(app.staticTexts["studio"])
         see(app.staticTexts["From"])  // wait for Away hours to load so the full page is laid out
@@ -204,6 +207,24 @@ import XCTest
         see(awayNote)
         try until("\(name): last row clears the tab bar") { awayNote.frame.maxY <= barTop + 1 }
         app.navigationBars.buttons.firstMatch.tap()
+    }
+
+    private func field() -> XCUIElement {
+        app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+    }
+
+    private func verifyKeyboardHides(_ page: String, send: XCUIElement, barTop: CGFloat) throws {
+        let restingMaxY = send.frame.maxY
+        field().tap()
+        see(app.buttons["Hide keyboard"])
+        see(app.keyboards.firstMatch)
+        try until("\(page): Send clears the keyboard") { send.frame.maxY <= self.app.keyboards.firstMatch.frame.minY + 1 }
+        app.buttons["Hide keyboard"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "\(page): keyboard stayed up")
+        XCTAssertFalse(app.buttons["Hide keyboard"].exists, "\(page): Hide keyboard button stayed visible")
+        try until("\(page): Composer returned to its resting position") {
+            abs(send.frame.maxY - restingMaxY) <= 2 && send.frame.maxY <= barTop + 1
+        }
     }
 
     /// Answer, Workspace and Chief keep their bottom inset controls clear of the tab bar, handle keyboard
@@ -216,23 +237,24 @@ import XCTest
         try pair()
         title("One answer needed")
 
-        // Seed three Chief turns (two long replies + one follow-up) so the conversation overflows in every look.
+        // Seed seven Chief turns (four long replies + three follow-ups) so Chief overflows by well over two drags in every look.
         app.tabBars.buttons["Chief"].tap()
         title("Chief")
-        func askChief(_ words: String) {
-            let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
-            see(field)
-            field.tap()
-            field.typeText(words)
+        func sayToChief(_ words: String) {
+            let input = field()
+            see(input)
+            input.tap()
+            input.typeText(words)
             app.buttons["Send"].tap()
         }
-        askChief("Where are we?")
+        sayToChief("Where are we?")
         see(app.buttons["Leave it"])
-        app.buttons["Leave it"].tap()
-        see(app.buttons["Yes"])
-        askChief("Where are we?")
-        see(app.buttons["Leave it"])
-        try until("chief finished third reply") { try self.host.heard == 3 }
+        for _ in 0..<3 {
+            app.buttons["Leave it"].tap()
+            see(app.buttons["Yes"])
+            sayToChief("Where are we?")
+            see(app.buttons["Leave it"])
+        }
 
         for (look, args) in Self.looks {
             relaunch(args)
@@ -247,9 +269,9 @@ import XCTest
             if look == "large" {
                 stopsAtTabBar("answer-" + look)
                 for _ in 0..<4 { app.swipeUp() }
-                let askChief = app.buttons["Ask Chief about this…"]
-                see(askChief)
-                try until("answer-\(look): last row clears Send") { askChief.isHittable && askChief.frame.maxY <= send.frame.minY + 1 }
+                let lastRow = app.buttons["Ask Chief about this…"]
+                see(lastRow)
+                try until("answer-\(look): last row clears Send") { lastRow.isHittable && lastRow.frame.maxY <= send.frame.minY + 1 }
             }
             app.navigationBars.buttons.firstMatch.tap()
 
@@ -264,12 +286,7 @@ import XCTest
             see(wsSend)
             XCTAssertLessThanOrEqual(wsSend.frame.maxY, barTop + 1, "workspace-\(look): Composer sat behind the tab bar")
             if look == "dark" {
-                let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
-                field.tap()
-                see(app.buttons["Hide keyboard"])
-                app.buttons["Hide keyboard"].tap()
-                XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "workspace: keyboard stayed up")
-                XCTAssertLessThanOrEqual(wsSend.frame.maxY, barTop + 1, "workspace: Composer stayed clear after hiding keyboard")
+                try verifyKeyboardHides("workspace", send: wsSend, barTop: barTop)
             }
             if look == "large" {
                 stopsAtTabBar("workspace-" + look)
@@ -287,12 +304,7 @@ import XCTest
             see(app.buttons["Leave it"])
             XCTAssertLessThanOrEqual(chiefSend.frame.maxY, barTop + 1, "chief-\(look): Composer sat behind the tab bar")
             if look == "dark" {
-                let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
-                field.tap()
-                see(app.buttons["Hide keyboard"])
-                app.buttons["Hide keyboard"].tap()
-                XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "chief: keyboard stayed up")
-                XCTAssertLessThanOrEqual(chiefSend.frame.maxY, barTop + 1, "chief: Composer stayed clear after hiding keyboard")
+                try verifyKeyboardHides("chief", send: chiefSend, barTop: barTop)
             }
             try until("chief-\(look): last choice clears Composer") { self.app.buttons["Leave it"].isHittable && self.app.buttons["Leave it"].frame.maxY <= chiefSend.frame.minY + 1 }
             stopsAtTabBar("chief-" + look, down: true)
