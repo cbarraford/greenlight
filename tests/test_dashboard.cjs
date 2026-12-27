@@ -2100,6 +2100,28 @@ test("Runway: a workspace is Chief's whichever host's copy shows, and taking a g
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a track's hexagon sends it back to Center with every copy of its MR, a double-click only the one, and Undo hands it over again", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const base = runwaySnap().pucks.find(x => x.name === "base"), s = {...runwaySnap(), pucks: [base, {...base, name: "base-2", path: "/w/base-2"}, {...puck("solo", "Solo", "working"), full_send: true}, {...puck("duo", "Duo", "working"), full_send: true}]};
+    const sent = async () => (await posts(p, "fullsend")).map(m => [m.name, m.op]), names = () => p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), clear = () => p.evaluate(() => { window.__posts = [] });
+    await p.evaluate(s => mc.update(s), s);
+    assert.equal((await names()).length, 3);
+    await p.click('[aria-label="Return Part 1 to Center"]');
+    assert.deepEqual(await sent(), [["base", "off"], ["base-2", "off"]]);
+    assert.deepEqual((await names()).sort(), ["Duo", "Solo"]);
+    assert.equal(await p.evaluate(() => document.activeElement.id), "rwy-back-undo", "the keys go to Undo");
+    const off = {...s, scanned: 9, pucks: s.pucks.map(x => x.mr && x.name.startsWith("base") ? {...x, full_send: false} : x)};
+    await p.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, off);
+    assert.match(await p.textContent(".rwyundo"), /^Part 1 is back in Center/, "still offered once the board agrees");
+    await clear(); await p.click("#rwy-back-undo");
+    assert.deepEqual((await sent())[0], ["base", "on"]);
+    assert.deepEqual([(await names()).includes("Part 1"), await p.locator(".rwyundo").count()], [true, 0]);
+    await clear(); await p.locator('li.rwytrack [aria-label^="Return "]').first().dblclick();
+    assert.equal(new Set((await sent()).map(m => m[0].replace("-2", ""))).size, 1, "the row that slid up stays");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: only what Chief chose itself is listed, and a merge is as old as its merge", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {

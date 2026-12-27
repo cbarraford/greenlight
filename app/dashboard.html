@@ -757,7 +757,7 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwynext{display:flex;flex-direction:column;align-items:flex-start;margin-top:var(--ds-space-8)!important} .rwynext .btn{max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .rwypr{flex-shrink:0;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap} a.rwypr{color:var(--ds-accent-fg);text-decoration:none;border-radius:var(--ds-radius-xs)} a.rwypr:hover{text-decoration:underline} a.rwypr:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 /* a change on its way: a line from Build to Merge, bright where it moved since you last looked */
-.rwytrack{display:grid;grid-template-columns:minmax(120px,1.1fr) minmax(180px,1.6fr) minmax(130px,1fr) 64px;align-items:center;column-gap:var(--ds-space-24);min-height:36px;margin:0 calc(-1 * var(--ds-space-8));padding:0 var(--ds-space-8);border-radius:var(--ds-radius-sm)} li.rwytrack:hover{background:var(--ds-element-rest)}
+.rwytrack{display:grid;grid-template-columns:minmax(120px,1.1fr) minmax(180px,1.6fr) minmax(130px,1fr) 64px 28px;align-items:center;column-gap:var(--ds-space-24);min-height:36px;margin:0 calc(-1 * var(--ds-space-8));padding:0 var(--ds-space-8);border-radius:var(--ds-radius-sm)} li.rwytrack:hover{background:var(--ds-element-rest)}
 .rwytrack.hd{min-height:28px} .rwytrack.hd,.rwytrack.hd .rwyfor{font:var(--ds-type-caption);color:var(--ds-fg-muted)} .rwytrack .rwyt0{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0} .rwytrack .rwyfor{text-align:right;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .rwysince{display:flex;flex-wrap:wrap;gap:0 var(--ds-space-12)} .rwysince span{white-space:nowrap}
 .rwystages{display:grid;grid-template-columns:repeat(5,1fr)} .rwystages span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -765,7 +765,7 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwyline{position:relative;height:36px} .rwyline i{position:absolute;top:16px;left:0;height:4px;border-radius:var(--ds-radius-full)} .rwyline .a{right:0;background:var(--ds-neutral-4)} .rwyline .b{background:var(--ds-neutral-7)} .rwyline .c{background:var(--ds-neutral-11);transition:width var(--ds-duration-slow) var(--ds-easing-out)}
 .rwyline::after{content:"";position:absolute;top:16px;left:0;right:0;height:4px;background:repeating-linear-gradient(to right,transparent 0 calc(20% - 2px),var(--ds-bg-canvas) calc(20% - 2px) 20%)} .rwyline .d{z-index:1;top:12px;width:12px;height:12px;margin-left:-6px;background:var(--ds-neutral-11);box-shadow:0 0 0 3px var(--ds-bg-canvas)} .rwyline .d.k-back{box-sizing:border-box;border:3px solid var(--ds-neutral-11);background:var(--ds-bg-canvas)} .rwyline .d.k-needs,.rwyline .d.k-move{border-radius:calc(var(--ds-radius-xs) / 2);transform:rotate(45deg);background:var(--ds-status-needs-solid)} .rwyline .d.k-move{background:var(--ds-status-your-move-solid)} .rwyline .d.k-off{background:var(--ds-status-crashed-solid)}
 /* what merged, and why Chief was sure */
-.rwym{border-bottom:1px solid var(--ds-border-subtle)} .rwym:last-child{border-bottom:0} .rwymrow{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,180px) 96px 24px;align-items:center;column-gap:var(--ds-space-12);min-height:40px;cursor:default}
+.rwym{border-bottom:1px solid var(--ds-border-subtle)} .rwym:last-child{border-bottom:0} .rwymrow{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,180px) 96px 28px;align-items:center;column-gap:var(--ds-space-12);min-height:40px;cursor:default}
 .rwymrow .rwyt0{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0} .rwymrow .rwysum,.rwymrow time{font:var(--ds-type-label);color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .rwymrow time{text-align:right;font-variant-numeric:tabular-nums}
 .rwymarks{display:flex;gap:3px;min-width:85px} .rwymark{flex:none;box-sizing:border-box;width:8px;height:14px;border:1px solid var(--ds-neutral-9);border-radius:calc(var(--ds-radius-xs) / 2)} .rwymark.full{background:var(--ds-neutral-11);border-color:var(--ds-neutral-11)} .rwymark.part{background:linear-gradient(to top,var(--ds-neutral-11) 50%,transparent 50%)}
 .rwyproof{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:var(--ds-space-8) var(--ds-space-24);padding:var(--ds-space-4) 0 var(--ds-space-16)!important} .rwyproof li{display:flex;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-body-copy)} .rwyproof .rwymark{margin-top:3px} .rwyproof b{display:block;font:var(--ds-type-strong)} .rwyproof div{min-width:0;color:var(--ds-fg-muted);overflow-wrap:anywhere} .rwyproof b{color:var(--ds-fg-default)}
@@ -787,8 +787,8 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwycalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .rwycalls li:last-child{border-bottom:0} .rwycalls div{min-width:0} .rwycalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .rwycalls span{font:var(--ds-type-label);overflow-wrap:anywhere} .rwycalls .btn{flex-shrink:0}
 .rwynone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .rwynone .ic{color:var(--ds-fg-faint)} .rwynone h2{font:var(--ds-type-title-sm)} .rwynone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 @container (max-width:860px){.rwyt:not(.parts) .rwyc-done{display:none}}
-@container (max-width:760px){.rwytrack{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px;padding-block:var(--ds-space-4)} .rwytrack .rwyline{grid-column:1/-1;grid-row:2;height:20px;margin:0 var(--ds-space-8)} .rwytrack .rwyline i,.rwytrack .rwyline::after{top:8px} .rwytrack .rwyline .d{top:4px} .rwystages{display:none}
-  .rwymrow{grid-template-columns:minmax(0,1fr) auto 24px} .rwymrow{padding-block:var(--ds-space-4)} .rwymrow .rwysum{grid-column:1/-1;grid-row:2} .rwymrow time{display:none}}
+@container (max-width:760px){.rwytrack{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px 28px;padding-block:var(--ds-space-4)} .rwytrack .rwyline{grid-column:1/-1;grid-row:2;height:20px;margin:0 var(--ds-space-8)} .rwytrack .rwyline i,.rwytrack .rwyline::after{top:8px} .rwytrack .rwyline .d{top:4px} .rwystages{display:none}
+  .rwymrow{grid-template-columns:minmax(0,1fr) auto 28px} .rwymrow{padding-block:var(--ds-space-4)} .rwymrow .rwysum{grid-column:1/-1;grid-row:2} .rwymrow time{display:none}}
 @container (max-width:640px){.rwyt .rwyc-at{display:none}}
 @media (prefers-reduced-motion:reduce){.rwyline .c{transition:none}}
 @container (max-width:520px){.rwyt:not(.parts) .rwyc-by{display:none}}
@@ -5904,7 +5904,19 @@ function rwyTrackEl({p, g, t}, since){
   return h("li", {class: "rwytrack"},
     h("div", {class: "rwyt0"}, h("button", {type: "button", id: "tr-" + cssId(fsTwin(p)), "data-goal": cssId(g.id), class: "rwyname", title: g.ps.length > 1 ? `${title}\nPart of ${g.title}` : title, onclick: () => openGoal(g.id)}, title), prLink(p.mr)),
     h("div", {class: "rwyline", role: "img", "aria-label": `In ${RWY_STAGES[t.stage]}${moved ? `, moved since ${fsDayClock(since)}` : ""}`}, h("i", {class: "a"}), h("i", {class: "b", style: `width:${pc(t.was)}`}), moved ? h("i", {class: "c", style: `left:${pc(t.was)};width:${pc(t.now - t.was)}`}) : null, h("i", {class: "d" + (dot && " k-" + dot), style: `left:${pc(t.now)}`})),
-    h("div", {class: "rwysay", title: text}, held ? `${text}, ${held}` : text), h("div", {class: "rwyfor", title: had ? `Chief has had it since ${fsDayClock(num(p.full_send_since))}` : null}, had));
+    h("div", {class: "rwysay", title: text}, held ? `${text}, ${held}` : text), h("div", {class: "rwyfor", title: had ? `Chief has had it since ${fsDayClock(num(p.full_send_since))}` : null}, had),
+    h("button", {type: "button", id: "tb-" + cssId(fsTwin(p)), class: "btn ico", "aria-label": `Return ${title} to Center`, title: "Return to Center. Chief stops driving it", onclick: e => { if (e.detail < 2) rwyReturn(p, g, title) }}, icon("hex", 16)));  // a double-click's second would send back the row that slid up
+}
+function rwyReturn(p, g, title){  // off the runway, every held copy of its MR with it; the work itself isn't touched
+  const k = mrKey(p), ps = g.held.filter(q => fsTwin(q) === fsTwin(p) || k && mrKey(q) === k);
+  ui.rwyBack = {title, ks: ps.map(fsTwin), at: Date.now()};
+  fullSend(ps.map(q => q.name), false, ps); document.getElementById("rwy-back-undo")?.focus({preventScroll: true});
+}
+function rwyBackEl(){  // for five minutes, or until Chief has it again
+  const b = ui.rwyBack, ps = b && Date.now() - b.at < 300e3 ? arr(ui.snap?.pucks).filter(p => b.ks.includes(fsTwin(p))) : [];
+  if (!ps.length || ps.some(isFS)) return null;
+  return h("div", {class: "rwyundo", role: "status"}, h("span", {}, `${short(b.title, 80)} is back in Center. Chief has stopped driving it.`),
+    h("button", {type: "button", id: "rwy-back-undo", class: "btn quiet sm", onclick: () => { ui.rwyBack = null; fullSend(ps.map(p => p.name), true, ps); runwayKeys("tb-" + cssId(b.ks[0]))?.focus({preventScroll: true}) }}, "Undo"));
 }
 const COUNT = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
 const dayOf = ts => { const d = new Date(ts * 1000); return d.toDateString() === new Date().toDateString() ? "Today" : d.toLocaleDateString([], {weekday: "short"}) };
@@ -5960,6 +5972,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
       next.length > 3 ? h("button", {type: "button", id: "rwy-queue", class: "btn quiet sm", onclick: () => window.mc.queue(true)}, `${next.length - 3} more waiting…`) : null) : null,
     T ? h("section", {class: "rwysec", "aria-label": "On the way"}, h("div", {class: "rwytrack hd", "aria-hidden": "true"}, h("span", {class: "rwysince"}, "On the way", h("span", {}, h("i", {class: "rwykey"}), `moved since ${fsDayClock(since)}`)), h("div", {class: "rwystages"}, RWY_STAGES.map(s => h("span", {}, s))), h("span", {}, "Now"), h("span", {class: "rwyfor"}, "With Chief")),
       h("ul", {}, tracks.map(x => rwyTrackEl(x, since)))) : null,
+    find ? null : rwyBackEl(),
     merged.length || undo && !find ? h("section", {class: "rwysec", id: "rwy-merged"}, h("h2", {}, clearedAt ? `Merged since ${fsDayClock(clearedAt)}` : "Merged", merged.length ? h("span", {class: "muted"}, String(merged.length)) : null,
         merged.length && !find ? h("button", {type: "button", id: "rwy-clear", class: "btn quiet sm", onclick: () => rwyClear(merged, true)}, "Clear all") : null),
       undo && !find ? h("div", {class: "rwyundo", role: "status"}, `Cleared ${undo.ks.length} merged change${undo.ks.length > 1 ? "s" : ""}.`, h("button", {type: "button", id: "rwy-undo", class: "btn quiet sm", onclick: rwyUndo}, "Undo")) : null,
