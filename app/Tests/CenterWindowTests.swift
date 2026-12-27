@@ -131,5 +131,30 @@ func runCenterWindowUnitTests(check: (String, Bool) -> Void) {
 
         check("App.centers: unified registry ordering, lookup, and forwarding accessors",
               primaryRegistered && ordered && lookups && syncForward && invalidated)
+
+        // 6. Cross-window retirement: forwardResolveRecord retires secondary Center open questions and refreshes both bell and decisions sync state.
+        var qPrimary = Question(text: "Ship release?", options: ["Ship", "Hold"], ping: true)
+        qPrimary.record = "rec-ship-1"
+        app.greenlight.questions = [qPrimary]
+        var qSec = Question(text: "Fix verifiers?", options: ["Yes", "No"], ping: false)
+        qSec.decisionID = "dec-ver-1"
+        c2.core.questions = [qSec]
+        app.syncQuestionsUI()
+        let beforeBell = app.primaryCenter.sync.bell
+        let beforeC2Decisions = c2.sync.decisions
+        let hadBefore = beforeBell.hasPrefix("1, ") && beforeC2Decisions.contains("Fix verifiers?") && beforeC2Decisions.contains("Ship release?")
+
+        app.forwardResolveRecord("dec-ver-1", from: "", answer: "Yes", reason: "", dismissed: false, superseded: false)
+        let secRetired = c2.core.waiting.isEmpty && c2.core.questions.first?.answer == "Yes"
+        let secDecisionCleared = !c2.sync.decisions.contains("Fix verifiers?") && c2.sync.decisions.contains("Ship release?")
+
+        _ = app.greenlight.retireRecord("rec-ship-1", on: "", answer: "Ship", reason: "", dismissed: false, superseded: false)
+        app.syncQuestionsUI()
+        let primaryClearedBoth = app.primaryCenter.sync.bell.hasPrefix("0, ")
+            && !app.primaryCenter.sync.decisions.contains("Ship release?")
+            && !c2.sync.decisions.contains("Ship release?")
+
+        check("App: forwardResolveRecord and syncQuestionsUI retire open questions across primary and secondary Centers",
+              hadBefore && secRetired && secDecisionCleared && primaryClearedBoth)
     }
 }

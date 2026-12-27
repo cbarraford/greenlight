@@ -337,11 +337,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         greenlight.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
         greenlight.onResolveRecord = { [weak self] rid, fromHost, answer, reason, dismissed, superseded, ts in
-            guard let self else { return }
-            for c in self.allCenters where !c.isPrimary {
-                _ = c.core.retireRecord(rid, on: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)
-            }
-            self.syncQuestionsUI()
+            self?.forwardResolveRecord(rid, from: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)
         }
         greenlight.unattach = { [weak self] key in
             self?.mainWebs.forEach { $0.dashboardJS.undock(key) }
@@ -2915,6 +2911,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 let asked = askedWorkspaces.sorted(); termWebs.forEach { $0.terminalJS.asked(asked) }
             }
         }
+    }
+
+    func forwardResolveRecord(_ rid: String, from fromHost: String, answer: String?, reason: String, dismissed: Bool, superseded: Bool, ts: Date = Date()) {
+        for c in allCenters where !c.isPrimary {
+            c.core.retireRecord(rid, on: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)
+        }
+        syncQuestionsUI()
     }
 
     func syncQuestionsUI() {

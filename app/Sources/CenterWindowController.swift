@@ -463,7 +463,7 @@ extension App {
             self.syncQuestionsUI()
             let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
                                           "why": why as Any? ?? NSNull()].merging(l.core.hostFields(q)) { $1 }
-            self.centerWebs(for: l).forEach { $0.dashboardJS.answerState(payload) }
+            l.web.dashboardJS.answerState(payload)
         }
         c.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
         c.popoverShown = { [weak l] in NSApp.isActive && l?.chatShown == true }  // as the main chat's: on screen while you're in the app is seen

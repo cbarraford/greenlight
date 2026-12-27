@@ -46,22 +46,22 @@ def env(tmp_path, monkeypatch):
 
 
 def test_real_verifiers_repeat_supersedes_earlier_open_question(env, monkeypatch):
-    """Real Chief example #1: repeating the 'fix the verifiers' question supersedes the earlier open copy."""
+    """Repeating a pending 'fix the verifiers' question supersedes the earlier open copy."""
     monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow({
-        "fork-pr-lookup": ("github", "cbarraford/greenlight", "#1133", "aaa111", "Fix fork lookup", "main",
-                           "id-fork", "fork-pr-lookup", "verified/me"),
+        "fix-pr-lookup": ("github", "acme/app", "#42", "aaa111", "Fix fork lookup", "main",
+                          "id-fork", "fix-pr-lookup", "verified/me"),
     })))
     replies = iter([
         (
-            "I've started a fresh `agy` agent in `fork-pr-lookup` to cut [#1133](https://github.com/cbarraford/greenlight/pull/1133) "
+            "I've started a fresh agent in `fix-pr-lookup` to cut [#42](https://github.com/acme/app/pull/42) "
             "down to the basic fork lookup.\n\n"
-            "That safety rule only covers this agent. Should I also dispatch a fix so every Greenlight verifier gets it?\n"
+            "That safety rule only covers this agent. Should I also dispatch a fix so every verifier gets it?\n"
             "Options: Yes, fix the verifiers | No"
         ),
         (
             "Got it, no recovery. I'd already taken that answer and started a fresh agent cutting down "
-            "[#1133](https://github.com/cbarraford/greenlight/pull/1133).\n\n"
-            "One thing still open: should I dispatch a fix so every Greenlight verifier gets the `rm -rf` safety rule, not only this agent?\n"
+            "[#42](https://github.com/acme/app/pull/42).\n\n"
+            "One thing still open: should I dispatch a fix so every verifier gets the safety rule, not only this agent?\n"
             "Options: Yes, fix the verifiers | No"
         ),
         "Dispatched the verifier safety fix.",
@@ -77,7 +77,7 @@ def test_real_verifiers_repeat_supersedes_earlier_open_question(env, monkeypatch
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
 
     # First turn asks about fixing the verifiers; a separate open data-recovery question is also waiting.
-    chat.turn("Cut down #1133", "claude-haiku-5-5", None)
+    chat.turn("Cut down #42", "claude-haiku-5-5", None)
     first_id = events[-1]["question_id"]
     recovery_id = decisions.said(
         "The deleting has stopped. Do you need either of those back?\n"
@@ -114,15 +114,15 @@ def test_real_verifiers_repeat_supersedes_earlier_open_question(env, monkeypatch
 
 
 def test_real_data_recovery_repeat_with_unrelated_pr_preamble(env):
-    """Real Chief example #2: second reply has an unrelated #1145 preamble, then repeats the data-recovery question."""
+    """Second reply has an unrelated PR preamble, then repeats the pending data-recovery question."""
     q1 = decisions.said(
         "The deleting has stopped. Do you need either of those back?\n"
         "Options: Yes, try to recover | No, I don't need them"
     )
     q2 = decisions.said(
-        "OK, leaving `86518e789` unpushed. [#1145](https://github.com/cbarraford/greenlight/pull/1145) waits for the split to merge.\n\n"
-        "**The deleted files still need your call**, and it matters more the longer `/srv/data` keeps being written to. "
-        "Do you need `rdata-compression` or `root.img` recovered?\n"
+        "OK, leaving `abc1234` unpushed. [#99](https://github.com/acme/app/pull/99) waits for the split to merge.\n\n"
+        "**The deleted files still need your call**, and it matters more the longer `/tmp/work` keeps being written to. "
+        "Do you need `archive-a` or `disk.img` recovered?\n"
         "Options: Yes, try to recover | No, I don't need them"
     )
     recs = {r["id"]: r for r in decisions.load()}
@@ -177,16 +177,115 @@ def test_mid_turn_answered_repeat_is_not_reopened(env, monkeypatch):
 
 
 def test_distinct_chat_questions_stay_independently_open(env):
-    """Distinct questions (different runs, different PRs, different topics, different windows) never supersede each other."""
-    a = decisions.said("First run?\nOptions: yes | no")
-    b = decisions.said("Second run?\nOptions: yes | no")
-    c = decisions.said("Merge #10?\nOptions: Yes, merge it | No")
-    d = decisions.said("Merge #11?\nOptions: Yes, merge it | No")
-    e = decisions.said("Should I merge the auth PR?\nOptions: Yes, merge it | No")
-    f = decisions.said("Should I merge the billing PR?\nOptions: Yes, merge it | No")
-    g = decisions.said("Merge #10?\nOptions: Yes, merge it | No", chat="chat-1")
-    open_ids = {r["id"] for r in decisions.load() if decisions.is_open(r)}
-    assert open_ids == {a, b, c, d, e, f, g}
+    """Distinct questions (different runs, PRs, subjects, identical options on different topics, different windows) never supersede each other."""
+    pairs = [
+        ("First run?\nOptions: yes | no", "Second run?\nOptions: yes | no"),
+        ("Merge #10?\nOptions: Yes, merge it | No", "Merge #11?\nOptions: Yes, merge it | No"),
+        ("Should I merge the auth PR?\nOptions: Yes, merge it | No, hold off",
+         "Should I merge the billing PR?\nOptions: Yes, merge it | No, hold off"),
+        ("Deploy the website?\nOptions: Run now | Schedule tonight",
+         "Back up the database?\nOptions: Run now | Schedule tonight"),
+        ("Drop the old staging database?\nOptions: Yes, go ahead | No, leave it alone",
+         "Publish the release notes?\nOptions: Yes, go ahead | No, leave it alone"),
+        ("Which environment should the auth service go to?\nOptions: Staging | Production",
+         "Which environment should the billing service go to?\nOptions: Staging | Production"),
+        ("Who should review the parser change?\nOptions: Codex | Claude",
+         "Who should write the release notes?\nOptions: Codex | Claude"),
+        ("Dispatch an agent to fix the login page on Safari?\nOptions: Yes | No",
+         "Dispatch an agent to fix the login page on Android?\nOptions: Yes | No"),
+        ("Delete the staging database?\nOptions: Delete it | Keep a backup",
+         "Delete the production database?\nOptions: Delete it | Keep a backup"),
+        ("Restart the runner on hedwig?\nOptions: Yes, restart it now | Leave it alone",
+         "Restart the runner on harry?\nOptions: Yes, restart it now | Leave it alone"),
+        ("I rebased the auth branch. Should I push it?\nOptions: Yes | No",
+         "The billing branch has a fix. Should I push it?\nOptions: Yes | No"),
+        ("PR #10 is ready.\n\nShould I merge it?\nOptions: Yes | No",
+         "PR #11 is ready.\n\nShould I merge it?\nOptions: Yes | No"),
+        ("Which one first?\nOptions: branch-a | branch-b",
+         "Which one first?\nOptions: branch-c | branch-d"),
+    ]
+    for q_a, q_b in pairs:
+        rec_a, rec_b = decisions.record(q_a, "chat"), decisions.record(q_b, "chat")
+        assert not decisions.same_chat_question(rec_a, rec_b), (q_a, q_b)
+    # Same workspace with different subjects must also stay distinct.
+    ws_a = decisions.record("Push the rename?\nOptions: Yes, push it | No", "chat") | {"worktree_id": "wt-1", "workspace": "ws-1"}
+    ws_b = decisions.record("Push the migration?\nOptions: Yes, push it | No", "chat") | {"worktree_id": "wt-1", "workspace": "ws-1"}
+    assert not decisions.same_chat_question(ws_a, ws_b)
+    # Different chat windows never supersede each other even with identical wording.
+    main_id = decisions.said("Merge #10?\nOptions: Yes, merge it | No")
+    l1_id = decisions.said("Merge #10?\nOptions: Yes, merge it | No", chat="chat-1")
+    assert {r["id"] for r in decisions.load() if decisions.is_open(r)} == {main_id, l1_id}
+
+
+def test_short_reminder_with_matching_target_supersedes(env):
+    """Short reminder ('Merge #10?' -> 'Still open: merge #10?') supersedes the earlier open copy."""
+    q1 = decisions.said("Merge #10?\nOptions: Yes | No")
+    q2 = decisions.said("Still open: merge #10?\nOptions: Yes | No")
+    recs = {r["id"]: r for r in decisions.load()}
+    assert recs[q1]["closed"] == "superseded" and recs[q1]["superseded_by"] == q2
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
+
+
+def test_queued_answer_follows_superseded_by_chain_to_open_successor(env):
+    """If an in-flight turn supersedes Q1 with Q2 before the app's queued reply for Q1 arrives, heard() settles Q2."""
+    q1 = decisions.said(
+        "Should I also dispatch a fix so every Greenlight verifier gets it?\n"
+        "Options: Yes, fix the verifiers | No"
+    )
+    q1_text = next(r["question"] for r in decisions.load() if r["id"] == q1)
+    q2 = decisions.said(
+        "One thing still open: should I dispatch a fix so every Greenlight verifier gets the rm -rf safety rule?\n"
+        "Options: Yes, fix the verifiers | No"
+    )
+    # Queued reply from the app still names q1 (which the host superseded with q2 before the reply arrived).
+    settled = decisions.heard(f'(Replying to your chat question #1@{q1}: "{q1_text}")\nYes, fix the verifiers')
+    assert settled is not None and settled["id"] == q2 and settled["answer"] == "Yes, fix the verifiers"
+    assert [r for r in decisions.load() if decisions.is_open(r)] == []
+    assert any(ev.get("resolve_record") == q2 and ev.get("answered") == "Yes, fix the verifiers" for ev in _outbox(env))
+
+
+def test_markdown_link_regex_is_linear_on_unmatched_brackets():
+    """Malformed input with thousands of unmatched '[' must normalize in linear time without backtracking stalls."""
+    t0 = time.monotonic()
+    bad = "[" * 8000
+    assert not decisions.same_chat_question({"question": bad, "options": []}, {"question": "abc", "options": []})
+    assert time.monotonic() - t0 < 0.2
+
+
+def test_chief_handled_ping_retires_on_failed_turn_too(env, monkeypatch):
+    """Once chat.py receives a deliver()-recorded ping answer, outbox retires it even if Chief's turn fails."""
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow({})))
+    rid = decisions.asked("ws-fail: keep or drop?\nOptions: Keep | Drop", via="ping", key="ws-fail", kind="other")
+    msg = '(Replying to your question: "ws-fail: keep or drop?")\nKeep'
+    assert decisions.deliver(msg) == {"did": "chief", "id": rid}
+    assert not any(ev.get("resolve_record") == rid for ev in _outbox(env))
+
+    def fail_run(cmd, engine, text, norm, **kw):
+        return None, "model failed"
+
+    monkeypatch.setattr(chat, "run", fail_run)
+    monkeypatch.setattr(chat, "emit", lambda **e: None)
+    chat.turn(msg, "claude-haiku-5-5", None)
+    assert any(ev.get("resolve_record") == rid and ev.get("answered") == "Keep" for ev in _outbox(env))
+
+
+def test_fleet_review_running_second_tap_does_not_retire_prematurely(env):
+    """A second tap while a fleet-review proposal is still applying ('Already applying.') must not emit resolve_record."""
+    rid = decisions.asked(
+        "Weekly fleet review\nOptions: Apply fix | Dismiss",
+        via="ping",
+        key="@fleet-review:1",
+        kind="fleet-review",
+        extra={
+            "review_proposals": [{"label": "Apply fix", "proposal_id": "p1"}, {"label": "Dismiss", "action": "dismiss"}],
+            "did": "running",
+            "did_at": int(time.time()),
+            "did_token": "tok1",
+        },
+    )
+    res = decisions.deliver('(Replying to your question: "Weekly fleet review")\nApply fix')
+    assert res == {"did": "tick", "id": rid, "said": "Already applying.", "agent": False}
+    assert not any(ev.get("resolve_record") == rid for ev in _outbox(env))
 
 
 def test_answering_ping_retires_across_outbox_and_phone_push(env, monkeypatch):

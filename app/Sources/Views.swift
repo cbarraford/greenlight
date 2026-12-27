@@ -346,6 +346,13 @@ struct MsgView: View, Looked {
         if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(name.lowercased())> ").font(prose).foregroundColor(dim); col } } else { col }
     }
 
+    static func closedAnswerPresentation(_ answer: String) -> (icon: String, label: String, value: String?) {
+        if answer == "(dismissed)" { return ("close", "Dismissed without an answer", nil) }
+        if answer == "(superseded)" { return ("close", "Asked again", nil) }
+        if answer.hasPrefix("(resolved:") { return ("close", "No longer open", nil) }
+        return ("done", "You answered", answer)
+    }
+
     /// The choices a reply ends on. Open: a needs banner (§10.21: tint, glyph, the question) with the choices as buttons, the
     /// first primary. Answered: a hairline box with the choice made.
     func choices(_ open: Bool, _ q: String?) -> some View {
@@ -358,15 +365,11 @@ struct MsgView: View, Looked {
                 if let q { question(q) }  // the question sits with its answers
             }
             if !open, let a = ask?.answer {  // answered, dismissed, superseded, or resolved: the choices fold away
-                let closed = a == "(dismissed)" || a == "(superseded)" || a.hasPrefix("(resolved:")
-                let label = a == "(dismissed)" ? "Dismissed without an answer"
-                    : a == "(superseded)" ? "Asked again below"
-                    : a.hasPrefix("(resolved:") ? "No longer open"
-                    : "You answered"
+                let view = Self.closedAnswerPresentation(a)
                 HStack(spacing: DS.Space.s8) {
-                    Image(ds: closed ? "close" : "done", size: iconSize(DS.TypeRole.label.size)).foregroundColor(dim)
-                    Text(label)
-                    if !closed { Text(a).fontWeight(.semibold).foregroundColor(fg).lineLimit(2) }
+                    Image(ds: view.icon, size: iconSize(DS.TypeRole.label.size)).foregroundColor(dim)
+                    Text(view.label)
+                    if let val = view.value { Text(val).fontWeight(.semibold).foregroundColor(fg).lineLimit(2) }
                 }.font(ui(DS.TypeRole.label)).foregroundColor(dim)
             } else {
                 ViewThatFits(in: .horizontal) {

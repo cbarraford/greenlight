@@ -822,47 +822,71 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.onQuestionsChanged = { changedHits += 1 }
     let rVer1 = Run("status", on: host)
     mainC.finish(rVer1, ok: true,
-                 text: "Started a fresh agent in fork-pr-lookup.\n\nThat safety rule only covers this agent. Should I also dispatch a fix so every Greenlight verifier gets it?\nOptions: Yes, fix the verifiers | No",
-                 questionStatus: "saved", questionID: "18f538da59826501-28819d")
+                 text: "Started a fresh agent in fix-pr-lookup.\n\nThat safety rule only covers this agent. Should I also dispatch a fix so every verifier gets it?\nOptions: Yes, fix the verifiers | No",
+                 questionStatus: "saved", questionID: "ver-copy-1")
     let qVer1 = mainC.waiting.last
     let ver1Banner = mainC.lastBanner?["bannerID"] as? String ?? ""
     let rVer2 = Run("follow-up", on: host)
     mainC.finish(rVer2, ok: true,
-                 text: "Got it, no recovery.\n\nOne thing still open: should I dispatch a fix so every Greenlight verifier gets the rm -rf safety rule, not only this agent?\nOptions: Yes, fix the verifiers | No",
-                 questionStatus: "saved", questionID: "18f538dd009d84b0-28f26c",
-                 supersededQuestionIDs: ["18f538da59826501-28819d"])
+                 text: "Got it, no recovery.\n\nOne thing still open: should I dispatch a fix so every verifier gets the safety rule, not only this agent?\nOptions: Yes, fix the verifiers | No",
+                 questionStatus: "saved", questionID: "ver-copy-2",
+                 supersededQuestionIDs: ["ver-copy-1"])
     let ver1Superseded = mainC.questions.first { $0.id == qVer1?.id }?.answer == "(superseded)"
     let ver1BannerRetracted = !ver1Banner.isEmpty && ver1Banner.hasPrefix("chat:") && mainC.retractedBannerIDs.contains(ver1Banner)
     ud.set(prevQuietRetire, forKey: "quiet"); mainC.popoverShown = prevPopoverShown
-    let onlyOneVerifierOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "18f538dd009d84b0-28f26c"
+    let onlyOneVerifierOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-2"
     let rVer3 = Run("in-flight", on: host)  // started before qVer2 was answered
     if let qVer2 = mainC.waiting.first { mainC.answer(qVer2, "Yes, fix the verifiers", send: false) }
     let verifierZeroOpen = mainC.waiting.isEmpty
-    // Mid-turn answered repeat (local answeredAt >= r.start) creates no new open question
+    // Mid-turn answered repeat (supersededQuestionIDs names qVer2, answered after rVer3.start): creates no new open question and disables notification reply
+    mainC.lastBanner = nil
+    let prevQuietMid = ud.bool(forKey: "quiet"); ud.set(false, forKey: "quiet")
+    let prevPopMid = mainC.popoverShown; mainC.popoverShown = { false }
     mainC.finish(rVer3, ok: true,
-                 text: "Reminder: should I dispatch a fix so every Greenlight verifier gets the rm -rf safety rule?\nOptions: Yes, fix the verifiers | No",
-                 questionStatus: "saved", questionID: "18f538ee00000000-299999")
-    let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true
-    // Backend already_answered status also drops options without marking questionExpired
+                 text: "Reminder: should I dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No",
+                 questionStatus: "saved", questionID: "ver-copy-3",
+                 supersededQuestionIDs: ["ver-copy-2"])
+    let midTurnNoReply = mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
+    let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && midTurnNoReply
+    // Backend already_answered status also drops options without marking questionExpired and without reply-enabled banner
+    mainC.lastBanner = nil
     let rVer4 = Run("in-flight-backend", on: host)
     mainC.finish(rVer4, ok: true,
                  text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
                  questionStatus: "already_answered", questionID: nil)
-    let backendAlreadyHandled = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false
+    let backendNoReply = mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
+    ud.set(prevQuietMid, forKey: "quiet"); mainC.popoverShown = prevPopMid
+    let backendAlreadyHandled = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false && backendNoReply
     // Distinct questions remain independently open
     mainC.questions = []
     mainC.finish(Run("q-a", on: host), ok: true, text: "Merge #10?\nOptions: Yes, merge it | No", questionStatus: "saved", questionID: "aa-1")
     mainC.finish(Run("q-b", on: host), ok: true, text: "Merge #11?\nOptions: Yes, merge it | No", questionStatus: "saved", questionID: "bb-1")
     let distinctKept = mainC.waiting.count == 2
-    // Data-recovery real example: preamble mentions #1145 while question is about deleted files with identical specific options
+    // Data-recovery example: host sends supersededQuestionIDs so Swift supersedes the older copy cleanly without duplicating fuzzy heuristics
     mainC.questions = []
     mainC.finish(Run("rec-1", on: host), ok: true,
                  text: "The deleting has stopped. Do you need either of those back?\nOptions: Yes, try to recover | No, I don't need them",
-                 questionStatus: "saved", questionID: "18f538aabb7b86bd-2618ae")
+                 questionStatus: "saved", questionID: "rec-copy-1")
     mainC.finish(Run("rec-2", on: host), ok: true,
-                 text: "OK, leaving 86518e789 unpushed. #1145 waits for the split to merge.\n\nThe deleted files still need your call. Do you need rdata-compression or root.img recovered?\nOptions: Yes, try to recover | No, I don't need them",
-                 questionStatus: "saved", questionID: "18f538ac20f37a99-26f4e1")
-    let recoveryDeduped = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "18f538ac20f37a99-26f4e1"
+                 text: "OK, leaving abc1234 unpushed. #99 waits for the split to merge.\n\nThe deleted files still need your call. Do you need archive-a or disk.img recovered?\nOptions: Yes, try to recover | No, I don't need them",
+                 questionStatus: "saved", questionID: "rec-copy-2",
+                 supersededQuestionIDs: ["rec-copy-1"])
+    let recoveryDeduped = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "rec-copy-2"
+    // MsgView closed answer presentation + Inbox sections (chat resolved excluded from autoCleared, superseded excluded from answered)
+    let pDismiss = MsgView.closedAnswerPresentation("(dismissed)")
+    let pSuper = MsgView.closedAnswerPresentation("(superseded)")
+    let pRes = MsgView.closedAnswerPresentation("(resolved: stale)")
+    let pAns = MsgView.closedAnswerPresentation("Yes, fix the verifiers")
+    let viewsOk = pDismiss.icon == "close" && pDismiss.label == "Dismissed without an answer" && pDismiss.value == nil
+        && pSuper.icon == "close" && pSuper.label == "Asked again" && pSuper.value == nil
+        && pRes.icon == "close" && pRes.label == "No longer open" && pRes.value == nil
+        && pAns.icon == "done" && pAns.label == "You answered" && pAns.value == "Yes, fix the verifiers"
+    var qChatRes = Question(text: "Stale chat?", options: ["a"], ping: false); qChatRes.answer = "(resolved: stale)"
+    var qPingRes = Question(text: "Stale ping?", options: ["a"], ping: true); qPingRes.answer = "(resolved: merged)"
+    var qSup = Question(text: "Old copy?", options: ["a"], ping: false); qSup.answer = "(superseded)"
+    var qDone = Question(text: "Real?", options: ["a"], ping: false); qDone.answer = "a"
+    let secs = Inbox.sections(from: [qChatRes, qPingRes, qSup, qDone])
+    let inboxSectionsOk = secs.answered.map(\.id) == [qDone.id] && secs.autoCleared.map(\.id) == [qPingRes.id]
     // Outbox resolve_record retires both pings and chat questions with exact answer/dismissed/superseded state and forwards to L1
     mainC.questions = []; mainC.retractedBannerIDs = []
     var forwardedRIDs = [String]()
@@ -873,7 +897,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     l1C.questions.append(l1ChatQ)
     mainC.onResolveRecord = { rid, fromHost, ans, why, dis, sup, ts in
         forwardedRIDs.append(rid)
-        _ = l1C.retireRecord(rid, on: fromHost, answer: ans, reason: why, dismissed: dis, superseded: sup, ts: ts)
+        l1C.retireRecord(rid, on: fromHost, answer: ans, reason: why, dismissed: dis, superseded: sup, ts: ts)
     }
     mainC.ping(#"{"ts": 1798406100, "record": "ping-ans-1", "text": "ws-x: retry CI?\nOptions: Retry | Skip", "key": "ws-x", "ping_kind": "agent-stuck"}"#)
     mainC.ping(#"{"resolve_record": "ping-ans-1", "reason": "answered", "answered": "Retry"}"#)
@@ -882,10 +906,10 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let l1ChatRetired = forwardedRIDs.contains("l1-dec-1")
         && l1C.questions.first { $0.decisionID == "l1-dec-1" }?.answer == "Yes, deploy L1" && l1C.waiting.isEmpty
     mainC.onQuestionsChanged = {}; mainC.onResolveRecord = { _, _, _, _, _, _, _ in }
-    check("core: repeated chat questions supersede older copies, mid-turn repeats are dropped, and outbox resolve_record retires pings and L1 chat questions",
+    check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
           ver1Superseded && ver1BannerRetracted && onlyOneVerifierOpen && verifierZeroOpen
           && midTurnSuppressed && backendAlreadyHandled && distinctKept && recoveryDeduped
-          && pingRetiredWithAnswer && l1ChatRetired && changedHits > 0)
+          && viewsOk && inboxSectionsOk && pingRetiredWithAnswer && l1ChatRetired && changedHits > 0)
     let msgWithOpts = Msg(.greenlight, "Pick one"); msgWithOpts.options = ["a", "b"]
     mainC.msgs.append(msgWithOpts)
     mainC.choose(msgWithOpts, "a")

@@ -1125,7 +1125,7 @@ def has_request_question():
 
 def clear_stale_question_unlocked():
     """Close a stale or undelivered chat question and drop `asked`, keeping the chat session intact."""
-    decisions.forget_chat(chat=chat_identity())
+    decisions.forget_chat(chat=chat_identity(), reason="stale")
     with contextlib.suppress(OSError):
         os.remove(asked_path())
     TURN["stale_cleared"] = True
@@ -2324,14 +2324,16 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
                 return False
         with contextlib.suppress(OSError):
             os.remove(_stale_reason_path())
-        if turn_started and decisions.chat_already_answered(question, chat=chat_identity(), since=turn_started, exclude_id=answered_id):
+        target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
+                      for name, identity in targets.items()]
+        if turn_started and decisions.chat_already_answered(
+            question, chat=chat_identity(), since=turn_started, exclude_id=answered_id, ws=target_ids
+        ):
             with contextlib.suppress(OSError):
                 os.remove(asked)
             return "already_answered"
         _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
         _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
-        target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
-                      for name, identity in targets.items()]
         record_id = decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
         if record_id and superseded_out is not None:
             superseded_out.extend(r["id"] for r in decisions.load() if r.get("superseded_by") == record_id)
@@ -3083,8 +3085,11 @@ def _commit_turn(request, result):
 def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, files=None, reservation=None):
     """Prepare the reserved turn, run the providers and commit only while we still own the chat."""
     stale_note = str(TURN.pop("stale_note", "") or "")
-    if not compact and not files and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values())) and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
+    is_reply = not compact and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values()))
+    if is_reply and not files and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
         return {"e": "done", "ok": True, "text": said, "context": 0, "window": None, "ms": None}
+    if is_reply:
+        decisions.quiet("retire_delivered_ping", text)  # deliver() succeeded before this turn started: retire on other clients even if this turn later fails
     try:
         ordered, proactive = _chat_candidates(model, effort, compact)
     except subscriptions.ConfigError as exc:

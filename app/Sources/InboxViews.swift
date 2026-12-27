@@ -42,6 +42,17 @@ struct ReopenFailure: Equatable {
 /// then the last few answered, and a footer of keys and Clear all.
 struct Inbox: View {
     @ObservedObject var c: Core
+    /// Splits closed questions into the Answered and Auto-cleared (ping-only, reopenable) sections.
+    static func sections(from questions: [Question], now: Date = Date()) -> (answered: [Question], autoCleared: [Question]) {
+        let isResolved: (Question) -> Bool = { $0.answer?.hasPrefix("(resolved:") == true }
+        let cutoff = now.addingTimeInterval(-86400)
+        let answeredAll = questions.filter { $0.answer != nil && !isResolved($0) && $0.answer != "(superseded)" }
+        let last = Set(answeredAll.suffix(3).map(\.id))
+        let done = Array(answeredAll.filter { last.contains($0.id) || ($0.auto != nil && $0.ts > cutoff) }.reversed())
+        // Only pings support decisions.py reopen: never show cleared/stale chat questions with a Reopen button.
+        let autoCleared = Array(questions.filter { $0.ping && isResolved($0) && $0.ts > cutoff }.suffix(5).reversed())
+        return (done, autoCleared)
+    }
     var body: some View {
         let w = c.inboxWaiting, otherN = c.otherProjectWaitingCount, open = c.inboxFocus?.id
         VStack(alignment: .leading, spacing: 0) {
@@ -87,10 +98,7 @@ struct Inbox: View {
                 }
             }
             // the last few answered, and every answer greenlight gave for you in the last day (each with its Undo)
-            let isResolved: (Question) -> Bool = { $0.answer?.hasPrefix("(resolved:") == true }
-            let answered = c.questions.filter { $0.answer != nil && !isResolved($0) && $0.answer != "(superseded)" }, last = Set(answered.suffix(3).map(\.id))
-            let done = answered.filter { last.contains($0.id) || ($0.auto != nil && $0.ts > Date().addingTimeInterval(-86400)) }.reversed()
-            let autoCleared = c.questions.filter { isResolved($0) && $0.ts > Date().addingTimeInterval(-86400) }.suffix(5).reversed()
+            let (done, autoCleared) = Self.sections(from: c.questions)
             if !autoCleared.isEmpty {
                 Divider().overlay(line)
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
