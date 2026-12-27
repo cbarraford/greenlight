@@ -249,14 +249,22 @@ def transcript_files(path: str) -> list[tuple[Path, str]]:
     return [(f, kind) for _, f, kind in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
 
 
-def last_said(path: str, limit: int = 700, *, source: DashDataSource | None = None) -> str:
-    """The end of the last reply of the newest agent session in ``path``, as plain text: whole paragraphs where they fit."""
+def last_said(path: str, limit: int | None = 700, *, source: DashDataSource | None = None) -> str:
+    """The last reply of the newest agent session in ``path``, as plain text.
+
+    When ``limit`` is ``None`` or ``<= 0``, returns the whole reply (all paragraphs) without slicing.
+    Otherwise keeps whole trailing paragraphs within ``limit`` characters.
+    """
     files_fn = resolve("transcript_files", transcript_files, source=source)
     for f, kind in files_fn(path)[:1]:
         said = next((t for role, t, _ in reversed(_entries_with_ts(f, kind, source=source)) if role == "assistant"), "")
         said = re.sub(r"\[([^\]\n]+)\]\([^)\s]+\)", r"\1", re.sub(r"```\w*|\*\*|`", "", said))
         paras = [p.strip() for p in re.split(r"\n\s*\n", re.sub(r"\s*\bNext: none\.?\s*$", "", said, flags=re.I)) if p.strip()]
-        out = paras.pop() if paras else ""
+        if not paras:
+            return ""
+        if limit is None or limit <= 0:
+            return "\n\n".join(paras)
+        out = paras.pop()
         while paras and len(out) + len(paras[-1]) + 2 <= limit:
             out = paras.pop() + "\n\n" + out
         return out if len(out) <= limit else "…" + out[-(limit - 1):]

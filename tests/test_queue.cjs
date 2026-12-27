@@ -1997,6 +1997,75 @@ test("Runway: with same-named cards, an answer never moves the focus onto the ot
   assert.equal((await posts(page, "steward")).length, 1, "a second Enter doesn't answer the other one");
 });
 
+test("Decision Queue: shows workspace context, switches to composed ping when it arrives, and expands long text in place", async page => {
+  const longBody = "OPENING_QUEUE_CONTEXT: Reviewed every rm guard path carefully. " + "Detailed finding notes and test coverage. ".repeat(45) + "QUEUE_TAIL_MARKER.";
+  assert.ok(longBody.length > 1800);
+  const t0 = 1798411740;
+  const guardPuck = {
+    name: "guard-verifier-rm", path: "/w/guard-verifier-rm", project: "octo/greenlight", full_send: true,
+    goal: "Guard verifiers against unsafe recursive rm", state: "needs", step: "reviewed",
+    steps: ["mr_open", "reviewed", "ci_green", "merge"], step_index: 1, owner: "me", why: "agent is waiting on your answer",
+    mr: {iid: 1160, ref: "#1160", forge: "github", state: "opened", draft: true, pipeline: "success", conflicts: false, target_branch: "main", title: "Guard verifiers"},
+    agent: {state: "waiting", type: "codex", last: longBody, since: t0 * 1000},
+  };
+  const longPing = {
+    id: "q-long", kind: "agent-waiting",
+    text: `Add reviewed label to PR #1160?\n\nGoal: Guard verifiers\nStage: reviewed (stage 2 of 4)\nPR: #1160 (draft) · CI passed\n\n${longBody}`,
+    options: ["Add reviewed label", "Inspect first"],
+    ws: ["guard-verifier-rm"],
+    ts: t0 + 60,  // arrives a minute after the agent started waiting
+  };
+
+  // 1. Before composed ping arrives: waiting-agent row carries workspace context (.dqctx) and expands long message in place
+  await page.evaluate(([p, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [], approvals: []});
+    window.mc.queue(true);
+  }, [guardPuck, t0]);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["w:guard-verifier-rm"]);
+  assert.match(await page.textContent("#dq .dqsel .dqctx"), /Stage:.*Reviewed \(stage 2 of 4\).*PR:.*#1160 \(draft\).*CI passed/);
+  const agBefore = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(agBefore.startsWith("OPENING_QUEUE_CONTEXT") && !agBefore.startsWith(","));
+  await page.click("#dq .dqsel .rwyexp");
+  assert.ok((await page.textContent("#dq .dqsel .dqx")).includes("QUEUE_TAIL_MARKER"), "waiting-agent item expands whole in place");
+
+  // 2. Composed ping arrives later: supersedes the raw waiting-agent item (no duplicate) and expands past old 1600-char cutoff
+  await page.evaluate(q => window.mc.decisions({pings: [q], approvals: []}), longPing);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-long"], "composed ping replaces raw agent item");
+  const before = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(before.startsWith("Goal: Guard verifiers") && !before.includes("QUEUE_TAIL_MARKER"));
+  await page.click("#dq .dqsel .rwyexp");
+  const after = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(after.includes("OPENING_QUEUE_CONTEXT") && after.includes("QUEUE_TAIL_MARKER"), "Show more reveals full ping text past 1600 chars");
+  await page.click("#dq .dqsel .rwyexp");
+  assert.equal((await page.textContent("#dq .dqsel .dqx")).includes("QUEUE_TAIL_MARKER"), false, "Show less collapses again");
+
+  // 3. Non-Full-send workspace: an unrelated ping (e.g. kind: "ci") or an interactive permission prompt never hides the agent's wait,
+  // while an agent-waiting ping for a reply wait switches cleanly to the composed ping.
+  const boardPuck = {...guardPuck, name: "board-ws", path: "/w/board-ws", full_send: false,
+    agent: {state: "waiting", type: "codex", last: "Approve rm?", since: t0 * 1000, asking: {agent: "codex", kind: "reply", text: "Should we continue?"}}};
+  const ciPing = {...longPing, id: "q-ci", kind: "ci", ws: ["board-ws"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [boardPuck, ciPing, t0 + 70]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-ci", "w:board-ws"], "unrelated non-agent ping does not hide waiting agent on board");
+
+  const permPuck = {...boardPuck, agent: {...boardPuck.agent, asking: {agent: "codex", kind: "permission", text: "Approve command?"}}};
+  const agPing = {...longPing, id: "q-ag", kind: "agent-waiting", ws: ["board-ws"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [permPuck, agPing, t0 + 80]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-ag", "w:board-ws"], "interactive permission prompt is not hidden by ping on board");
+
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [boardPuck, agPing, t0 + 90]);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-ag"], "agent-waiting ping replaces raw reply wait on board");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

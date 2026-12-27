@@ -83,7 +83,7 @@ def state_of(r, blk=None):
         is_trust = isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
         what = greenlight.prompt_text(ag)
         lead = "agent is waiting on a trust prompt" if is_trust else "agent is waiting on your answer"
-        return "needs", f"{lead}: {what[:200]}" if what else lead
+        return "needs", f"{lead}: {greenlight._clip_words(what, 200)}" if what else lead
     if r.get("local"):
         return ("done" if nxt["step"] == "done" else "quiet"), nxt["action"]
     if nxt["step"] == "error" or "logged out" in nxt.get("action", ""):
@@ -309,8 +309,16 @@ def update_agent(r, w, ag, now, full):
                 and (not agent.get("pane_key") or ag.get("paneKey") == agent.get("pane_key"))
                 and scanned_at is not None and w.get("lastOutputAt") == scanned_at):
             state = "done"  # same exhausted pane whose menu native inventory still calls waiting
+        raw_last = ag.get("lastAssistantMessage") or ag.get("said") or agent["last"] or ""
+        waiting_reply = bool(
+            reply and (ag.get("state") == "done" or ag.get("shells"))
+            and reply.get("said_h") == ade_common.said_hash(ag.get("said"))
+        )
+        # Keep the full opening of any waiting agent's message so no surface cuts mid-sentence or drops context.
+        keep_full = full or state == "waiting" or waiting_reply
+        last_text = raw_last[:20000] if keep_full else raw_last[-400:]
         agent.update(state=state, type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
-                     last=(ag.get("lastAssistantMessage") or ag.get("said") or agent["last"] or "")[-(20000 if full else 400):],
+                     last=last_text,
                      task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",
                      input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"), run_since=ag.get("runStartedAt"))
     elif isinstance(w.get("agents"), list):

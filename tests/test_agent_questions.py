@@ -143,7 +143,7 @@ def test_a_long_closing_paragraph_keeps_its_question():
         ws = _ws("Done.\n\n" + para)
         greenlight.agent_overlay(ws, {})
     text = ws["agent"]["asking"]["text"]
-    assert len(text) == 200 and text.startswith("…") and text.endswith("Should I use seconds?")  # the card shows the ask, not its start
+    assert text == para and text.startswith("I compared both units") and text.endswith("Should I use seconds?")  # keeps full closing paragraph without mid-sentence truncation
     assert rem.call_args.args == ("w", greenlight.prompt_text(ws["agent"]))  # the brief keeps what the card shows
 
 

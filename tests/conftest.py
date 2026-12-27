@@ -4,6 +4,7 @@ Ensures GREENLIGHT_HOME and GREENLIGHT_DEV_HOME are isolated in temporary direct
 BEFORE any Greenlight script module is imported, so tests never touch real `~/.greenlight`.
 """
 import atexit
+import contextlib
 import copy
 import os
 import shutil
@@ -75,6 +76,9 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
     if cfg is not None and cfg_store is not None:
         monkeypatch.setattr(cfg_store, "_SHARED_CONFIG", cfg)
 
+    if "asks" not in sys.modules:
+        with contextlib.suppress(Exception):
+            import asks as _asks  # noqa: PLC0415, F401
     bindings: dict[str, dict[str, object]] = {
         "asks": {"_spent": [float("inf")]},  # no model call from a test that didn't ask for one
         "autonomy": {"MEMORY": home / "MEMORY.md"},

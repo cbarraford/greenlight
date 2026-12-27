@@ -2201,3 +2201,168 @@ def test_ask_model_records_timeout_op_when_deadline_elapsed(member, monkeypatch)
     with pytest.raises(subprocess.SubprocessError):
         asks._ask_model({"goal": "g", "stage": "s"}, [{"id": "leave", "label": "Leave", "does": ""}], "k-err", "raw")
     assert asks._spent[0] == pytest.approx(2.5)
+
+
+def test_non_full_send_workspace_gets_full_format_and_is_never_auto_answered(member, gl_home, monkeypatch):
+    """A workspace outside Full send still goes through asks.compose for full context, and never auto-answers even at 1.0 confidence."""
+    import phone_answers
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["name"] = "guard-verifier-rm"
+    r["goal"] = "Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm"
+    r["next"] = {"owner": "me", "step": "reviewed", "action": "agent is waiting on your answer"}
+    r["mr"] = {"iid": 1160, "ref": "#1160", "sha": "e26ab7ee1234", "target_branch": "main", "draft": True,
+               "pipeline": "success", "conflicts": False, "approvals": 0, "approvals_required": 1,
+               "web_url": "https://github.com/octo/greenlight/pull/1160"}
+    long_msg = (
+        "I fixed all four review findings: safe symlink resolution, empty-var expansion"
+        ", cd - handling, exponential possible_dirs growth, and false blocking on bash scripts/post.sh <<'EOF'. "
+        + "Every edge case now has unit coverage across POSIX and bash modes. " * 14
+        + "\n\nAll of those findings (and upgraded nits) are fixed, tested, verified, pushed in e26ab7ee, and documented in the PR #1160 body. "
+        "Would you like me to add the reviewed label to PR #1160 (so CI + a fresh verifier can proceed to verified / ready / merge), or inspect e26ab7ee first?"
+    )
+    assert len(long_msg) > 1200
+    r["agent"] = {"state": "waiting", "type": "codex", "last": long_msg, "said": long_msg}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": [{"key": k} for k in ("mr_open", "reviewed", "no_conflicts", "ci_green", "verified", "ready", "merge")]})
+    monkeypatch.setattr(dash, "last_said", lambda *a: long_msg)
+    say["out"] = _reply(
+        question="Add the reviewed label to PR #1160 or inspect e26ab7ee first?",
+        about="Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm.",
+        now="All four review findings (symlink resolution, empty-var expansion, cd - handling, exponential possible_dirs growth, and heredoc false blocking) were fixed and pushed in e26ab7ee.",
+        checked="CI passed on e26ab7ee; no conflicts; 0/1 approvals.",
+        agent="Asks whether to add the reviewed label now or inspect e26ab7ee first.",
+        answers=[
+            {"id": "tell", "label": "Add reviewed label", "does": "Tells Codex to add the reviewed label so CI and verification proceed.", "say": "Add the reviewed label to PR #1160."},
+            {"id": "leave", "label": "Inspect e26ab7ee first", "does": "Leaves the PR as-is so you can inspect e26ab7ee first."},
+        ],
+        because="All findings are fixed and CI is green.",
+        confidence=1.0,
+    )
+    sent = greenlight.ping(f"{r['name']}: agent is waiting on your answer", key=r["id"], ws=[r["id"]], kind="agent-waiting")
+    assert sent and sent.get("asked") and "auto" not in sent
+    assert len(say["prompts"]) == 1
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec["answer"] is None
+    assert rec["asked_why"]["reason"] == "not_full_send"
+    for expected in (
+        "Goal: Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm",
+        "Stage: reviewed (stage 2 of 7)",
+        "PR: #1160 (draft) · CI success · no conflicts · 0/1 approved → main",
+        "Checks: CI passed on e26ab7ee",
+        "If you pick:\n- Add reviewed label:",
+        "https://github.com/octo/greenlight/pull/1160",
+    ):
+        assert expected in rec["question"], expected
+    ev = greenlight.outbox_events()[-1]
+    assert "auto" not in ev
+    # iPhone API exposes the full composed question and option descriptions without truncation.
+    phone_qs = phone_answers.questions()
+    assert len(phone_qs) == 1
+    assert phone_qs[0]["question"] == rec["question"]
+    assert phone_qs[0]["options"][0]["does"] == "Tells Codex to add the reviewed label so CI and verification proceed."
+
+
+def test_non_full_send_plain_fallback_includes_goal_stage_pr_and_whole_agent_message(member, gl_home, monkeypatch):
+    """When the model writer is unavailable, plain fallback still carries goal, stage, PR state, and the agent's whole message."""
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["name"] = "guard-verifier-rm"
+    r["goal"] = "Guard verifiers against unsafe recursive rm"
+    r["next"] = {"owner": "me", "step": "reviewed", "action": "agent is waiting on your answer"}
+    r["mr"] = {"iid": 1160, "ref": "#1160", "sha": "e26ab7ee1234", "target_branch": "main", "draft": True,
+               "pipeline": "failed", "failed_jobs": [{"name": "lint"}, {"name": "test-py"}],
+               "conflicts": True, "threads": 2, "approvals": 0, "approvals_required": 1,
+               "web_url": "https://github.com/octo/greenlight/pull/1160"}
+    opening = "OPENING_CONTEXT: I reviewed every rm guard path including symlink dereference"
+    closing = "Would you like me to add the reviewed label to PR #1160, or inspect e26ab7ee first?"
+    whole_msg = opening + ", cd - handling, exponential possible_dirs growth. " + ("Detailed audit note. " * 60) + "\n\n" + closing
+    assert len(whole_msg) > 1400  # strictly longer than the old 400- and 900-char caps
+    r["agent"] = {"state": "waiting", "type": "codex", "last": whole_msg, "said": whole_msg}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": [{"key": k} for k in ("mr_open", "reviewed", "merge")]})
+    monkeypatch.setattr(dash, "last_said", lambda *a: whole_msg)
+    say["out"] = ""  # model writer unavailable
+    sent = greenlight.ping(f"{r['name']}: agent is waiting on your answer", key=r["id"], ws=[r["id"]], kind="agent-waiting")
+    assert sent and sent.get("asked") and "auto" not in sent
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec["answer"] is None
+    assert "Goal: Guard verifiers against unsafe recursive rm" in rec["question"]
+    assert "Stage: reviewed (stage 2 of 3)" in rec["question"]
+    assert "PR: #1160 (draft) · CI failed (lint, test-py) · has conflicts · 2 unresolved threads · 0/1 approved → main" in rec["question"]
+    assert f"Its agent says: {whole_msg}" in rec["question"]
+    assert opening in rec["question"] and closing in rec["question"]
+
+
+def test_verbatim_and_proactive_pings_get_structured_context_safely(member, gl_home, monkeypatch):
+    """Verbatim pings keep exact findings/options with zero model calls; held proactive pings avoid compose and allowed ones never auto-answer."""
+    import autonomy
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["mr"]["draft"] = True
+    r["mr"]["pipeline"] = "success"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+
+    # 1. Verbatim ping: 0 model calls, exact findings & options preserved, Goal/Stage/PR/agent included, no acts synthesized
+    sent = greenlight.ping(
+        "footer: Independent review found a dropped migration.\nOptions: Push it | Leave it",
+        key="@stuck:verbatim-ctx", ws=[r["id"]], kind="agent-stuck", ask=True, verbatim=True,
+    )
+    assert sent and sent.get("asked") and "auto" not in sent
+    assert not say["prompts"]
+    rec = decisions.load()[-1]
+    assert rec["options"] == ["Push it", "Leave it"] and not rec.get("acts")
+    assert "Independent review found a dropped migration." in rec["question"]
+    assert "Goal: Add a footer" in rec["question"] and "Stage: verified (stage 3 of 4)" in rec["question"]
+    assert "PR: #7 (draft) · CI success" in rec["question"]
+    assert "Its agent says: I need a decision about the footer." in rec["question"]
+
+    # 2. Held proactive ping: spends zero model calls
+    monkeypatch.setattr(autonomy, "gate", lambda *a, **kw: {"ok": False, "kind": "proactive", "score": 0, "threshold": 1, "acted": 0, "dismissed": 0, "waiting": 0})
+    held = greenlight.ping("footer: quiet check-in?\nOptions: Check | Ignore", key="@pro-held", ws=[r["id"]], proactive=True)
+    assert "held" in held and not say["prompts"]
+
+    # 3. Allowed proactive ping: composes with full context and never auto-answers even at confidence 1.0
+    monkeypatch.setattr(autonomy, "gate", lambda *a, **kw: {"ok": True, "kind": "proactive", "score": 1, "threshold": 0.5, "acted": 5, "dismissed": 0, "waiting": 0})
+    say["out"] = _reply(confidence=1.0)
+    allowed_res = greenlight.ping("footer: quiet check-in?\nOptions: Check | Ignore", key="@pro-ok", ws=[r["id"]], proactive=True)
+    assert allowed_res and allowed_res.get("asked") and "auto" not in allowed_res
+    assert len(say["prompts"]) == 1
+    assert decisions.is_open(decisions.load()[-1])
+
+
+def test_dashboard_rows_and_last_said_preserve_full_opening_for_waiting_agents(tmp_path, monkeypatch):
+    """update_agent(..., full=False) keeps the full message for waiting and hold_reply agents instead of slicing [-400:]."""
+    import ade_common
+    import dashboard_rows
+    from dash_rpc import transcripts
+
+    opening = "OPENING_SUMMARY: Fixed symlink checks, empty-var expansion"
+    body = ", cd - handling, exponential possible_dirs growth, and heredoc false blocking. " + " ".join(["Verification detail."] * 40)
+    closing = "Would you like me to add the reviewed label to PR #1160, or inspect e26ab7ee first?"
+    whole = f"{opening}{body}\n\n{closing}"
+    assert len(whole) > 900
+
+    # 1. Direct waiting state on live board snapshot (full=False)
+    row_wait = {"name": "guard-verifier-rm", "agent": {"state": "none", "type": None, "last": ""}, "next": {"step": "reviewed", "owner": "me", "action": ""}}
+    dashboard_rows.update_agent(row_wait, {}, {"state": "waiting", "agentType": "codex", "lastAssistantMessage": whole}, 0, False)
+    assert row_wait["agent"]["last"] == whole and row_wait["agent"]["last"].startswith(opening)
+
+    # 2. Finished turn held on a reply-ask (hold_reply flips done -> waiting after agent.update)
+    row_reply = {
+        "name": "guard-verifier-rm",
+        "agent": {"state": "waiting", "type": "codex", "last": "",
+                  "asking": {"agent": "codex", "kind": "reply", "text": closing, "cmd": "", "said_h": ade_common.said_hash(whole)}},
+        "next": {"step": "reviewed", "owner": "me", "action": ""},
+    }
+    dashboard_rows.update_agent(row_reply, {}, {"state": "done", "agentType": "codex", "said": whole}, 0, False)
+    assert row_reply["agent"]["state"] == "waiting"
+    assert row_reply["agent"]["last"] == whole and row_reply["agent"]["last"].startswith(opening)
+
+    # 3. transcripts.last_said(path, 0) returns all paragraphs without truncating the opening
+    tfile = tmp_path / "session.jsonl"
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p: [(tfile, "claude")])
+    monkeypatch.setattr(transcripts, "_entries_with_ts", lambda _f, _k, source=None: [("assistant", whole, 1.0)])
+    assert transcripts.last_said(str(tmp_path), 0) == whole
+    assert transcripts.last_said(str(tmp_path), None) == whole
+

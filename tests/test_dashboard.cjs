@@ -11562,6 +11562,118 @@ test("CI hex: its words read at 4.5:1 and its outline and track aren't the worki
   }
 });
 
+test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question context without mid-sentence cuts", async page => {
+  const opening = "Reviewed all four security findings including symlink traversal and empty-variable expansion";
+  const mid = ", cd - handling, exponential possible_dirs growth, and false blocking on bash scripts/post.sh <<'EOF'. "
+    + "Verified unit and integration checks across every shell parser edge case. ".repeat(12);
+  const closing = "Would you like me to add the reviewed label to PR #1160, or inspect e26ab7ee first?";
+  const longAgentMsg = `${opening}${mid}\n\nAll findings are fixed, tested, verified, and pushed in e26ab7ee.\n\n${closing}`;
+  const guardPuck = {
+    ...puck("guard-verifier-rm", "Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm", "waiting"),
+    state: "needs", owner: "me", step: "reviewed", steps: ["mr_open", "reviewed", "ci_green", "verified", "merge"], step_index: 1,
+    why: "agent is waiting on your answer",
+    mr: {iid: 1160, ref: "#1160", forge: "github", state: "opened", draft: true, pipeline: "success", conflicts: false,
+      approvals: 0, approvals_required: 1, target_branch: "main", title: "Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm",
+      web_url: "https://github.com/octo/greenlight/pull/1160"},
+    agent: {state: "waiting", type: "codex", last: longAgentMsg, since: Date.now() - 60000,
+      asking: {agent: "codex", kind: "reply", text: closing, cmd: ""}},
+  };
+
+  // 1. Runway card for a waiting agent (before composed ping arrives at 17:49, Full send or not) shows closing question in h2,
+  // opening of message (never ", cd - handling"), Stage + PR facts in dl, and Show more / Show less expands whole in place.
+  const rp = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const t0 = 1798411740;  // 17:49:00
+    const fsGuard = {...guardPuck, full_send: true, agent: {...guardPuck.agent, since: t0 * 1000}};
+    await rp.evaluate(s => { mc.update(s); mc.decisions({pings: []}) }, {ts: t0, scanned: t0, pucks: [fsGuard]});
+    assert.equal(await rp.textContent(".rwycard h2"), closing);
+    const bodyBefore = await rp.textContent(".rwycard .rwybody");
+    assert.ok(bodyBefore.startsWith(opening), `Runway card must start at opening, got: ${bodyBefore.slice(0, 80)}`);
+    assert.ok(!bodyBefore.startsWith(","), "never starts mid-sentence");
+    const dlText = await rp.textContent(".rwycard dl");
+    assert.match(dlText, /Stage.*Reviewed \(stage 2 of 5\)/);
+    assert.match(dlText, /PR.*#1160 \(draft\).*CI passed.*no conflicts.*0\/1 approved.*main/);
+    await rp.click(".rwycard .rwyexp");
+    const bodyAfter = await rp.textContent(".rwycard .rwybody");
+    assert.ok(bodyAfter.startsWith(opening) && bodyAfter.includes(closing) && bodyAfter.includes("cd - handling"), "Show more reveals full message in place");
+    assert.equal(await rp.textContent(".rwycard .rwyexp"), "Show less");
+
+    // 2. One minute later (17:50:00, newer ts than the 17:49 agent wait): composed ping arrives and REPLACES the raw
+    // agent card on Runway immediately (no stale raw card stuck ahead of it, no duplicate Next: item).
+    const longAgentFact = "Opening agent note about the patch. " + "Extra diagnostic line covering every edge case. ".repeat(14) + "TAIL_AGENT_MARKER.";
+    const richPing = {
+      id: "q-rich",
+      kind: "agent-waiting",
+      text: [
+        "Add the reviewed label to PR #1160?",
+        "Goal: Guard verifiers against unsafe recursive rm\nStage: reviewed (stage 2 of 5)\nPR: #1160 (draft) · CI passed · no conflicts · 0/1 approved → main",
+        "Para 1 context.", "Para 2 context.", "Para 3 context.", "Para 4 context.", "Para 5 EXTRA_PARAGRAPH_MARKER.",
+        `Its agent says: ${longAgentFact}`,
+        "If you pick:\n- Add reviewed label: Adds the reviewed label now.\n- Inspect first: Leaves the PR for your review.",
+      ].join("\n\n"),
+      options: ["Add reviewed label", "Inspect first"],
+      ws: ["guard-verifier-rm"],
+      ts: t0 + 60,  // strictly later than the waiting agent's ts
+    };
+    await rp.evaluate(q => mc.decisions({pings: [q]}), richPing);
+    assert.equal(await rp.textContent(".rwyhead h1"), "One answer needed", "no duplicate raw+composed answer count");
+    assert.equal(await rp.textContent(".rwycard h2"), "Add the reviewed label to PR #1160?", "Runway switched immediately to composed card");
+    assert.equal(await rp.locator(".rwynext").count(), 0, "raw agent card is not duplicated under Next:");
+    assert.match(await rp.textContent(".rwycard dl"), /PR.*#1160 \(draft\)/);
+    assert.equal((await rp.textContent(".rwycard")).includes("EXTRA_PARAGRAPH_MARKER"), false, "5th paragraph starts collapsed");
+    await rp.click(".rwycard button:has-text('Show 1 more detail')");
+    assert.ok((await rp.textContent(".rwycard")).includes("EXTRA_PARAGRAPH_MARKER"), "Show more details reveals 5th paragraph in place");
+    const ddExp = rp.locator(".rwycard dd .rwyexp").first();
+    assert.equal(await ddExp.textContent(), "Show more");
+    await ddExp.click();
+    assert.ok((await rp.textContent(".rwycard dl")).includes("TAIL_AGENT_MARKER"), "long dd fact expands whole in place");
+    assert.deepEqual(rp._errs, []);
+  } finally { await rp.close() }
+
+  // 3. Answer Sheet, Overview Agent Card, and Hover Card preserve opening and expand all 5 paragraphs in place (no .slice(-3) loss).
+  const fiveParas = [
+    "PARA_ONE_OPENING: First paragraph explaining why the agent paused.",
+    "PARA_TWO: Second paragraph with review findings.",
+    "PARA_THREE: Third paragraph with test results. " + "Coverage detail. ".repeat(60),
+    "PARA_FOUR: Fourth paragraph with PR state. " + "Check summary. ".repeat(60),
+    "PARA_FIVE_CLOSING: Should we add the reviewed label now?",
+  ].join("\n\n");
+  const fivePuck = {...guardPuck, agent: {...guardPuck.agent, last: fiveParas, asking: {agent: "codex", kind: "reply", text: "PARA_FIVE_CLOSING: Should we add the reviewed label now?", cmd: ""}}};
+  await page.evaluate(s => { ui.view = "overview"; ui.agentsFolded = false; window.mc.update(s) }, {ts: 200, scanned: 200, pucks: [fivePuck]});
+
+  // Agent card starts at PARA_ONE_OPENING and Full question reveals all 5 paragraphs
+  const acText = await page.textContent(".acard[data-name='guard-verifier-rm'] .ask");
+  assert.ok(acText.startsWith("PARA_ONE_OPENING"), `Agent card must keep opening, got: ${acText.slice(0, 60)}`);
+  await page.click(".acard[data-name='guard-verifier-rm'] .fullq");
+  const acFull = await page.textContent(".acard[data-name='guard-verifier-rm'] .ask");
+  assert.ok(acFull.includes("PARA_ONE_OPENING") && acFull.includes("PARA_FIVE_CLOSING"), "Agent card Full question has all 5 paragraphs");
+
+  // Hover card keeps opening and More expands full message in place
+  await page.evaluate(() => document.body.append(hoverCard(puckOf("guard-verifier-rm"))));
+  const hcBefore = await page.textContent("#hcard .say");
+  assert.ok(hcBefore.startsWith("PARA_ONE_OPENING"), "Hover card starts at opening");
+  await page.click("#hcard .sayexp");
+  const hcAfter = await page.textContent("#hcard .say");
+  assert.ok(hcAfter.includes("PARA_ONE_OPENING") && hcAfter.includes("PARA_FIVE_CLOSING"), "Hover card More reveals whole message in place");
+  await page.evaluate(() => document.getElementById("hcard")?.remove());
+
+  // Answer Sheet shows workspace context (.actx) and Full message reveals all 5 paragraphs (including PARA_ONE_OPENING)
+  await page.evaluate(() => openAnswer("guard-verifier-rm"));
+  await page.evaluate(q => mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}), fiveParas);
+  assert.match(await page.textContent(".sheet .actx"), /Stage:.*Reviewed.*PR:.*#1160 \(draft\)/);
+  await page.click(".sheet #afull");
+  const sheetFull = await page.textContent(".sheet #aq");
+  assert.ok(sheetFull.includes("PARA_ONE_OPENING") && sheetFull.includes("PARA_FIVE_CLOSING"), "Answer Sheet Full message keeps paragraph 1 through 5");
+
+  // Single giant paragraph (>1600 chars) keeps opening on word boundary (never "…" + tail slice) and Full message shows whole
+  const giantPara = "GIANT_OPENING: " + "Every single shell edge case was audited and verified cleanly. ".repeat(35) + "GIANT_ENDING?";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, giantPara);
+  const giantCollapsed = await page.textContent(".sheet #aq");
+  assert.ok(giantCollapsed.startsWith("GIANT_OPENING:") && !giantCollapsed.startsWith("…"), `Giant paragraph must keep opening, got: ${giantCollapsed.slice(0, 60)}`);
+  await page.click(".sheet #afull");
+  assert.equal(await page.textContent(".sheet #aq"), giantPara);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

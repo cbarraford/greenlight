@@ -1926,7 +1926,8 @@ def test_answer_keeps_the_host_after_workspace_cleanup(gl_home, forge, ref, path
         rows = [reused, other] if grouped else [reused]
         (gl_home / "last.json").write_text(json.dumps({"rows": rows}))
         greenlight.ping(f"Proceed on {answer}?\nOptions: Yes | No", key=f"@probe-{answer}", ws=[r["name"] for r in rows], kind="custom")
-        decisions.deliver(f'(Replying to your question: "Proceed on {answer}?")\n{answer}')
+        asked_q = decisions.load()[-1]["question"]
+        decisions.deliver(f'(Replying to your question: "{asked_q}")\n{answer}')
         (gl_home / "last.json").unlink()
         _check([], decisions.load()[-1]["ts"] + 5)
         if grouped and answer == "Yes":

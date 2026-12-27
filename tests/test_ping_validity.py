@@ -25,6 +25,9 @@ import trust  # noqa: E402
 
 @pytest.fixture()
 def isolated_home(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(gl_home / "claude"))
+    monkeypatch.setenv("AGY_HOME", str(gl_home / "agy"))
     monkeypatch.setattr(greenlight, "_OUTBOX_CACHE", None, raising=False)
     decisions.clear_cache()
     return gl_home
@@ -1038,14 +1041,17 @@ def test_damaged_last_json_ignores_non_text_project_and_keeps_healthy_twins(isol
         res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", ["widgets-id"], "threads", dedupe=False)
         assert res and res.get("asked")
         rec = decisions.load()[-1]
-        assert rec["question"] == "dark-mode: reply?"
+        assert rec["question"].splitlines()[0] == "dark-mode: reply?"
+        assert "Goal: ship it" in rec["question"]
         assert rec["repo"] is None
 
     _reset_ping_state(isolated_home)
     last_file.write_text(json.dumps({"rows": [_damaged_row_fixture("widgets"), _damaged_row_fixture("gadgets"), None, {"id": ["bad"], "name": 99}]}))
     res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", ["widgets-id"], "threads", dedupe=False)
     assert res and res.get("asked")
-    assert decisions.load()[-1]["question"] == "dark-mode (widgets): reply?"
+    rec2 = decisions.load()[-1]
+    assert rec2["question"].splitlines()[0] == "dark-mode (widgets): reply?"
+    assert "Goal: ship it" in rec2["question"]
 
 
 @pytest.mark.usefixtures("signed_in_agents")
@@ -1223,7 +1229,7 @@ def test_damaged_rows_direct_readers_and_cli_ws(isolated_home: Path, monkeypatch
 
     # Real CLI: both `--key` and `--ws` succeed when another row or the asked row's name/project is damaged
     cli_script = str(Path(__file__).resolve().parent.parent / "scripts" / "greenlight.py")
-    env = os.environ | {"GREENLIGHT_HOME": str(isolated_home)}
+    env = os.environ | {"GREENLIGHT_HOME": str(isolated_home), "HOME": str(isolated_home), "PATH": "/usr/bin:/bin"}
     cli_cases = [
         (["--key", "widgets-id", "--kind", "threads"], json.dumps({"rows": None})),
         (["--key", "widgets-id", "--kind", "threads"], json.dumps({"rows": [_damaged_row_fixture("widgets"), None]})),
