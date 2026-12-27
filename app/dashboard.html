@@ -2007,7 +2007,7 @@ const SEGS = ["overview", "list"], VIEWS = ["runway", "fullsend", ...SEGS];  // 
 const savedView = k => { const v = localGet(k); return v === "loft" ? "runway" : VIEWS.includes(v) ? v : "overview" };  // loft: Runway's name until 2026-12
 const ui = {view: savedView("view"),  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  goal: null, goalAway: null, runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyOpen: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the goal opened (a workspace of it), all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
+  goal: null, goalAway: null, runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: null, rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the goal opened (a workspace of it), all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
@@ -5766,15 +5766,24 @@ document.addEventListener("click", e => {
   const same = !e.detail || Math.hypot(e.clientX - RUNWAY_CLICK.x, e.clientY - RUNWAY_CLICK.y) < 8;  // no detail: a key
   if (same && Date.now() - (ui.runwayAt || 0) < 400 && e.target.closest?.(".rwy")) { e.preventDefault(); e.stopPropagation() } else Object.assign(RUNWAY_CLICK, {x: e.clientX, y: e.clientY});
 }, true);
+// The question on the card changed by itself (answered elsewhere, or a costlier one came): keys pressed for the old one never answer the new one
+function runwaySwapped(typing){ ui.rwyHold = Date.now() + (typing ? 1500 : 400) }
+addEventListener("keydown", e => {
+  const left = num(ui.rwyHold) - Date.now();
+  if (left <= 0 || ui.view !== "runway" || ui.page || ui.dq.open || ui.answering || inDialog() || e.metaKey || e.ctrlKey || e.altKey || e.key.length > 1 && !["Enter", "Backspace"].includes(e.key) || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) return;
+  e.preventDefault(); e.stopImmediatePropagation(); if (left > 400) ui.rwyHold = Date.now() + 1500;  // still typing the reply that lost its box
+}, true);
+addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
 const newGoal = () => post({cmd: "newGoal"});
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
 function runwayDecision(it, goal, first){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a trust prompt)
   const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.key), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
-  const land = it.tier === "land", q = it.asker && askParts(it.asker), best = q?.best || "", s = Math.max(0, can.findIndex(a => a.suggested)), sure = !!best || can.some(a => a.suggested);
+  const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
   const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
-  const sent = label => { ui.rwySent = {label, at: Date.now()}; ui.rwyAsk = null };
+  const sent = label => { ui.rwySent = {key: it.key, label, at: Date.now()}; ui.rwyAsk = null };
   const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.key); if (!it.key.startsWith("a:")) sent(a.label); dqResolve(it) };
-  const say = () => { const t = String(ui.dq.drafts[it.key] || "").trim(); if (!t || !dqStill(it)) return; ui.runwayAt = Date.now(); sent(t); dqSend(it, t) };
+  const say = () => { const t = String(ui.dq.drafts[it.key] || "").trim(); if (!t || !dqStill(it)) return; ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; ui.dq.drafts[it.key] = t; ui.rwyAsk = it.key; renderMain() } };
+  const hold = () => { ui.rwyAsk = it.key }, lost = Object.values(ui.ansd).find(a => a.state === "failed" && "q:" + a.id === it.key), err = lost ? ansSay(lost) : ui.dq.sent[it.key]?.why ? `Didn't send your answer: ${short(ui.dq.sent[it.key].why, 160)}` : "";  // hold: a costlier question doesn't take the card from under a reply being typed
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, "");
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note, lines = q ? q.parts.flatMap(x => safeHttpUrl(x) ? [x] : x.split("\n")).filter(x => x.trim()) : [];
   const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle({...p, campaign: null}) : it.meta;
@@ -5783,13 +5792,14 @@ function runwayDecision(it, goal, first){  // one decision, answered here when a
       h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
       h("h2", {}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
       q ? rest.slice(0, 4).map(l => safeHttpUrl(l) ? askPara(l) : h("p", {}, short(plain(l), 400))) : why ? h("p", {}, short(plain(why), 400)) : null,
-      facts.length || best ? h("dl", {}, [...facts.map(l => [ASK_PART.exec(l)[1], l.replace(ASK_PART, "")]), ...(best ? [["Chief suggests", `${can[0]?.label || ""}: ${best}`]] : [])].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, short(plain(v), 400))])) : null,
-      it.deadline ? h("p", {class: "rwydue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null),
+      facts.length || best ? h("dl", {}, [...facts.map(l => [ASK_PART.exec(l)[1], l.replace(ASK_PART, "")]), ...(best ? [["Chief suggests", `${can[0].label}: ${best}`]] : [])].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, short(plain(v), 400))])) : null,
+      it.deadline ? h("p", {class: "rwydue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
+      err ? h("p", {class: "rwydue", role: "alert"}, err) : null),
     h("div", {class: "rwyans"}, it.sending ? h("span", {class: "muted"}, "Sending…")
-      : [...safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
+      : [...safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
           h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null))),
         it.reply && !(it.actions.length && !can.length) ? h("form", {class: "rwyreply", onsubmit: e => { e.preventDefault(); say() }}, h("input", {type: "text", id: id + "-say", autocomplete: "off", placeholder: safe.length ? "Or tell Chief something else" : "Write your answer", "aria-label": `Your answer: ${short(it.title, 80)}`,
-          value: ui.dq.drafts[it.key] || "", oninput: e => { ui.dq.drafts[it.key] = e.target.value }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
+          value: ui.dq.drafts[it.key] || "", onfocus: hold, oninput: e => { hold(); ui.dq.drafts[it.key] = e.target.value }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
         h("div", {class: "rwyacts"}, h("button", safe.length ? {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open} : {type: "button", id: id + "-open", class: "btn sm" + (first ? " primary" : ""), onclick: open},
             safe.length ? left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…" : land ? "Review…" : "Answer…"),
           it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
@@ -5856,7 +5866,7 @@ function runwayMerged(){  // every merge of yours still here, newest first: a cl
 function rwyClear(rows, all){
   const m = rwyMem(), ks = rows.map(r => r.k);
   ui.rwyUndo = {ks, clearedAt: m.clearedAt};
-  rwyKeep({...m, cleared: [...m.cleared, ...ks], clearedAt: all ? Math.floor(Date.now() / 1000) : m.clearedAt});
+  rwyKeep({...m, cleared: [...m.cleared, ...ks], clearedAt: all && !ui.paths ? Math.floor(Date.now() / 1000) : m.clearedAt});
   renderMain(); document.getElementById("rwy-undo")?.focus({preventScroll: true});
 }
 function rwyUndo(){
@@ -5866,7 +5876,7 @@ function rwyUndo(){
 }
 const RWY_PROOF = [["goal", "Does the job"], ["bugs", "Bugs"], ["reliability", "Reliability"], ["security", "Security"], ["speed", "Speed"], ["design", "Design"], ["clean_code", "Clean code"], ["ux", "Look and feel"]];
 function rwyProof(p){  // [{name, state: full|part|none, note}]: only what was recorded. A quality nobody recorded is "not checked", never assumed
-  const mr = p.mr || {}, v = mr.verify, rec = v?.quality || {}, sure = !!v && (v.phase === "pass" || v.verdict === "pass" || !!v.accepted), sc = k => v?.scores?.[k];
+  const mr = p.mr || {}, v = mr.verify, rec = v?.quality || {}, sure = v?.phase === "pass", sc = k => v?.scores?.[k];
   const gap = arr(v?.unproven).length, gates = arr(v?.gates).filter(g => g?.ok).map(g => String(g.name)), by = n => n >= 4 ? "full" : n >= 3 ? "part" : "none", ci = mr.pipeline === "success", ok = num(mr.approvals);
   const from = {
     goal: sc("goal_fit") && [by(num(sc("goal_fit").score)), sc("goal_fit").note],
@@ -5877,8 +5887,8 @@ function rwyProof(p){  // [{name, state: full|part|none, note}]: only what was r
   };
   return RWY_PROOF.filter(([k]) => k !== "ux" || rec.ux || from.ux).map(([k, name]) => {
     const r = rec[k], [st, note] = r && ["full", "part", "none"].includes(r.state) ? [r.state, r.note] : from[k] || ["none", ""];
-    const cap1 = st === "full" && v && !sure && k !== "bugs";
-    return {name, state: cap1 ? "part" : st, note: cap1 ? `Merged before its try-out passed. ${note || ""}`.trim() : note || (st === "none" ? "Not checked" : "")};
+    const cap1 = st === "full" && v && !sure && (k !== "bugs" || !!r);  // bugs from CI and approvals stand without a try-out
+    return {name, state: cap1 ? "part" : st, note: cap1 ? `${v.phase === "verify" ? "Changed after its try-out" : "Merged before its try-out passed"}. ${note || ""}`.trim() : note || (st === "none" ? "Not checked" : "")};
   });
 }
 function rwySum(ps){
@@ -5887,18 +5897,18 @@ function rwySum(ps){
 }
 const rwyMark = s => h("i", {class: "rwymark " + s});
 function rwyMergedEl({k, p, ts}, rows){
-  const proof = rwyProof(p), on = ui.rwyOpen === k, id = "rm-" + cssId(k), title = goalTitle({...p, campaign: null}), flip = () => { ui.rwyOpen = on ? null : k; renderMain() }, when = ts ? [dayOf(ts) === "Today" ? "" : dayOf(ts), fsClock(ts)].filter(Boolean).join(" ") : "";
+  const proof = rwyProof(p), on = ui.rwyOpen === k, id = "rm-" + cssId(k), title = goalTitle({...p, campaign: null}), flip = () => { ui.rwyOpen = on ? null : k; renderMain() }, when = ts ? fsDayClock(ts) : "";
   return h("li", {class: "rwym"}, h("div", {class: "rwymrow", onclick: e => { if (!e.target.closest("a, button")) flip() }},
       h("div", {class: "rwyt0"}, h("button", {type: "button", id, class: "rwyname", "aria-expanded": String(on), title, onclick: flip}, title), prLink(p.mr)),
       h("span", {class: "rwymarks", "aria-hidden": "true"}, proof.map(x => rwyMark(x.state))), h("span", {class: "rwysum"}, rwySum(proof)), h("time", {}, when),
-      h("button", {type: "button", id: id + "-x", class: "btn ico", "aria-label": `Clear ${title}`, title: "Clear from this list", onclick: () => rwyClear(rows.filter(r => r.k === k))}, icon("close", 12))),
+      h("button", {type: "button", id: id + "-x", class: "btn ico", "aria-label": `Clear ${title}`, title: "Clear from this list", onclick: e => { if (e.detail < 2) rwyClear(rows.filter(r => r.k === k)) }}, icon("close", 12))),
     on ? h("ul", {class: "rwyproof"}, proof.map(x => h("li", {}, rwyMark(x.state), h("div", {}, h("b", {}, x.name + {full: "", part: ": partly checked", none: ": not checked"}[x.state]), x.note && x.note !== "Not checked" ? short(x.note, 240) : null)))) : null);
 }
 const rwyFor = p => num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";  // how long Chief has had it
 const RWY_URGENT = ["needs", "off", "move"];
 const rwyPart = (g, p) => RWY_URGENT.includes(g.kind) && !g.live.some(q => RWY_URGENT.includes(g.part.get(q)?.kind)) ? g : g.part.get(p);  // what waits can be about a part that merged, with no track: the goal's own say it
 function rwyTrackEl({p, g, t}, since){
-  const {kind, say} = rwyPart(g, p), title = goalTitle({...p, campaign: null}), now = Date.now() / 1000, asks = g.items.map(it => num(it.ts)).filter(Boolean), from = kind === "track" ? t.at : kind === "needs" && asks.length ? Math.min(...asks) : 0, held = from ? dur(now - from) : "", had = rwyFor(p);  // a question counts from when it was asked
+  const {kind, say} = rwyPart(g, p), title = goalTitle({...p, campaign: null}), now = Date.now() / 1000, own = g.items.filter(it => it.tier !== "land"), asks = (own.some(it => askOn(it, p)) ? own.filter(it => askOn(it, p)) : own).map(it => num(it.ts)).filter(Boolean), from = kind === "track" ? t.at : kind === "needs" && asks.length ? Math.min(...asks) : 0, held = from ? dur(now - from) : "", had = rwyFor(p);  // a question counts from when it was asked
   const back = t.back && kind === "track", dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", pc = x => `${(x * 100).toFixed(1)}%`, moved = t.now - t.was > .001;
   const text = back ? `Sent back to ${RWY_STAGES[t.stage]}` : say;
   return h("li", {class: "rwytrack"},
@@ -5909,17 +5919,16 @@ function rwyTrackEl({p, g, t}, since){
 }
 function rwyReturn(p, g, title){  // off the runway, every held copy of its MR with it; the work itself isn't touched
   const k = mrKey(p), ps = g.held.filter(q => fsTwin(q) === fsTwin(p) || k && mrKey(q) === k);
-  ui.rwyBack = {title, ks: ps.map(fsTwin), at: Date.now()};
+  ui.rwyBack = {title, ks: ps.map(fsTwin), at: Date.now(), had: arr(ui.snap?.pucks).filter(q => isFS(q) && ps.some(x => fsTwin(x) === fsTwin(q))).map(parkKey)};  // had: the hosts' copies Chief drove, and Undo hands back only those
   fullSend(ps.map(q => q.name), false, ps); document.getElementById("rwy-back-undo")?.focus({preventScroll: true});
 }
 function rwyBackEl(){  // for five minutes, or until Chief has it again
   const b = ui.rwyBack, ps = b && Date.now() - b.at < 300e3 ? arr(ui.snap?.pucks).filter(p => b.ks.includes(fsTwin(p))) : [];
   if (!ps.length || ps.some(isFS)) return null;
   return h("div", {class: "rwyundo", role: "status"}, h("span", {}, `${short(b.title, 80)} is back in Center. Chief has stopped driving it.`),
-    h("button", {type: "button", id: "rwy-back-undo", class: "btn quiet sm", onclick: () => { ui.rwyBack = null; fullSend(ps.map(p => p.name), true, ps); runwayKeys("tb-" + cssId(b.ks[0]))?.focus({preventScroll: true}) }}, "Undo"));
+    h("button", {type: "button", id: "rwy-back-undo", class: "btn quiet sm", onclick: () => { ui.rwyBack = null; const back = ps.filter(p => b.had.includes(parkKey(p))); fullSend(back.map(p => p.name), true, back); runwayKeys("tb-" + cssId(b.ks[0]))?.focus({preventScroll: true}) }}, "Undo"));
 }
 const COUNT = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
-const dayOf = ts => { const d = new Date(ts * 1000); return d.toDateString() === new Date().toDateString() ? "Today" : d.toLocaleDateString([], {weekday: "short"}) };
 function runwayCalls(goals){  // the choices Chief made without you in the last day, a goal that shipped since included
   const since = Date.now() / 1000 - 86400;
   return goals.flatMap(g => g.every.flatMap(p => arr(p.activity).filter(e => e?.kind === "decided" && e.ok !== false && num(e.ts) >= since && fsBy(e, p).startsWith("Chief")).map(e => ({g, p, e})))).sort((a, b) => num(b.e.ts) - num(a.e.ts));
@@ -5939,7 +5948,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
   if (open && !searching()) { renderGoal(main, open); return away ? away.top : keep }  // a search looks through the goals: clearing it goes back to this one
   const find = searching(), q = ui.q.trim().toLowerCase(), hit = g => g.title.toLowerCase().includes(q) || g.ps.some(matches), now = Date.now() / 1000, since = rwyLooked(now);
   const order = RWY_URGENT, urgent = k => (order.indexOf(k) + 4) % 4, seen = find ? goals.filter(hit) : goals;
-  const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))).filter(({p, g}) => g.part.has(p)), tracks = driven.filter(({g}) => seen.includes(g)).sort((a, b) => urgent(rwyPart(a.g, a.p).kind) - urgent(rwyPart(b.g, b.p).kind) || b.t.now - a.t.now);
+  const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))), tracks = driven.filter(({g}) => seen.includes(g)).sort((a, b) => urgent(rwyPart(a.g, a.p).kind) - urgent(rwyPart(b.g, b.p).kind) || b.t.now - a.t.now);
   const rows = seen.filter(g => g.chief.length < g.live.length), folds = tracks.length > 0 && !find, shut = folds && !ui.rwyGoals;  // the goals Chief hasn't got (all of): a count while he has others, the list when he has none
   if (find) SEARCH.top = (tracks[0]?.g || rows[0])?.id || null;
   const n = asks.length, T = tracks.length, calls = runwayCalls(all), merged = runwayMerged().filter(r => !find || `${goalTitle({...r.p, campaign: null})} ${mrRef(r.p.mr)}`.toLowerCase().includes(q)), drives = driven.length > 0, judged = drives ? goals.filter(g => g.chief.length) : goals;  // a search narrows the lists, never the heading
@@ -5948,7 +5957,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
   const {empty, part, bad, say} = boardGap(), noGoals = empty || part && !goals.length;  // no board to judge by: say that, never "Nothing needs you"
   const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
     || count("needs", "goal needs you", "goals need you") || empty || part || (bad ? "Couldn’t check your workspaces" : look || more ? drives ? "Chief needs nothing from you" : "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
-  const free = tracks.filter(({p, g}) => !order.includes(rwyPart(g, p).kind)).length, landed = merged.filter(r => r.ts > since).length, went = tracks.filter(({t}) => t.now - t.was > .001).length, sent = ui.rwySent && Date.now() - ui.rwySent.at < 300e3 ? ui.rwySent : null;
+  const free = tracks.filter(({p, g}) => !order.includes(rwyPart(g, p).kind)).length, landed = merged.filter(r => r.ts > since).length, went = tracks.filter(({t}) => t.now - t.was > .001).length, sent = ui.rwySent && Date.now() - ui.rwySent.at < 300e3 && !asks.some(it => it.key === ui.rwySent.key) ? ui.rwySent : null;
   const has = !free ? "" : free < T ? `Chief has the other ${free === 1 ? "change" : `${free} changes`}` : `Chief has ${T === 1 ? "the one change" : T === 2 ? "both changes" : `all ${T} changes`}`;
   const sub = find ? "" : [bad && `${say.replace(/[.\s]+$/, "")}.`, sent && `Sent: “${short(sent.label, 80)}”.`, has && `${has}${sent && !n ? ", and will ask if that changes" : ""}.`, !T && goals.length && "Chief isn't driving anything yet.",
     (landed || went) && `${[landed && `${landed} merged`, went && `${went} moved forward`].filter(Boolean).join(" and ")} since you last looked.`, look && T && `${look} goal${look > 1 ? "s" : ""} without Chief could use a look.`].filter(Boolean).join(" ");
@@ -5964,6 +5973,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
       : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", newBtn()];
     return h("div", {class: "rwynone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
   };
+  ui.rwyCard = ask && !find ? ask.key : null;
   const some = ui.rwyAll || find ? merged : merged.slice(0, 10), undo = ui.rwyUndo, clearedAt = rwyMem().clearedAt;
   main.append(h("div", {class: "rwy"},
     h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, head), sub && !noGoals ? h("p", {role: "status"}, sub) : null)),
@@ -8052,7 +8062,10 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     }
   }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main, liveFs);  // its own empty state; never the list's narrow fallback
-  else if (ui.view === "runway") top = renderRunway(main, keep);
+  else if (ui.view === "runway") {
+    const card = ui.rwyCard; top = renderRunway(main, keep);
+    if (wasRunway && card !== ui.rwyCard && Date.now() - num(ui.runwayAt) > 400) runwaySwapped(!!fid && fid.startsWith("td-") && fid.endsWith("-say"));  // not by your own answer or pick
+  }
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || narrowList) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
@@ -9588,7 +9601,7 @@ function dqFailed(key, why){  // a typed reply that didn't go: back in its box, 
   const text = ui.dq.sent[key]?.text; if (!text) return;
   ui.dq.sent[key] = {why: String(why || "")}; ui.dq.drafts[key] ||= text; }
 function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim()); ui.dq.sent[it.key] = {text: String(text).trim()};
-  if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return }  // refused (its last answer is still sending): not answered, and it stays
+  if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return false }  // refused (its last answer is still sending): not answered, and it stays
   dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
 function dqRow(it, on, inRound){
@@ -10282,6 +10295,7 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
+    if (ANS_BACK.includes(r.state) && ui.rwySent?.key === "q:" + r.id) ui.rwySent = null;
     if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
@@ -10327,7 +10341,7 @@ window.mc = {
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
     const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
       || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
-    if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    if (r.error) { if (ui.rwySent?.key === "w:" + r.name) ui.rwySent = null; delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply

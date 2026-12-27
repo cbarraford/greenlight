@@ -793,6 +793,25 @@ def test_runs_harness_reads_the_real_process_tree(tmp_path):
     ade_basement._KIDS = (0.0, {})
 
 
+def test_removing_a_merged_workspace_by_hand_keeps_its_change_for_runway(home, monkeypatch, tmp_path):
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    row = lambda n, state: {"name": f"w{n}", "path": f"/repo.{n}", "project": "acme/repo", "mr": {"iid": n, "state": state, "title": f"Change {n}"}}
+    (tmp_path / "last.json").write_text(json.dumps({"rows": [row(1, "merged"), row(2, "opened")]}))
+    monkeypatch.setattr(ade_basement, "worktrees", lambda: [
+        {"id": f"/repo.{n}", "path": f"/repo.{n}", "repoId": "/repo", "repo": "repo", "isMainWorktree": False} for n in (1, 2)])
+    monkeypatch.setattr(ade_basement, "panes", lambda cmd=False: [])
+    monkeypatch.setattr(ade_basement, "outside", lambda *a, **k: None)
+    monkeypatch.setattr(ade_basement.ade_common, "set_goal", lambda path, goal: None)
+    monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dirty")))
+    with pytest.raises(RuntimeError, match="dirty"):
+        ade_basement.remove("/repo.1", hooks=False)
+    assert greenlight.merged_rows() == []  # still there
+    monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: None)
+    for n in (1, 2):
+        ade_basement.remove(f"/repo.{n}", hooks=False)
+    assert [(r["name"], r["repo"]) for r in greenlight.merged_rows()] == [("w1", "repo")]
+
+
 def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkeypatch):
     import osc
 

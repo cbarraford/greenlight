@@ -1565,6 +1565,95 @@ test("Runway: merges stay, newest first, until you clear them; each links to its
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: keys typed for a question that left the card never answer the one that took its place", async page => {
+  const q1 = {id: "q1", text: "Where should refunds go?", options: ["Card", "Credit"], ws: ["base"], ts: 1}, q2 = {id: "q2", text: "Delete the old table?", options: ["Keep it", "Delete it"], ws: ["base"], ts: 2};
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const show = pings => p.evaluate(pings => mc.decisions({pings}), pings), h2 = () => p.textContent(".rwycard h2"), told = async () => (await posts(p, "answerPing")).map(m => [m.id, m.text]);
+    await p.evaluate(s => mc.update(s), {...runwaySnap(), pucks: runwaySnap().pucks.slice(1)});
+    await show([q1]);
+    await p.click(".rwyreply input"); await p.keyboard.type("Ask ");
+    await show([{...q2, kind: "merge-held"}, q1]);  // a costlier one
+    assert.equal(await h2(), "Where should refunds go?", "the question being answered in words stays");
+    await p.keyboard.type("2 buyers");
+    assert.equal(await p.inputValue(".rwyreply input"), "Ask 2 buyers");
+    await show([q2]);  // q1 was answered elsewhere, mid-word
+    assert.equal(await h2(), "Delete the old table?");
+    await p.keyboard.type(" 1 more day");
+    assert.deepEqual([await told(), await p.locator("#dq").count()], [[], 0], "nothing answered, nothing opened");
+    await p.waitForTimeout(1600);
+    await show([q1]); await p.keyboard.press("1");  // a digit on its way as the card changes
+    assert.deepEqual(await told(), []);
+    await p.waitForTimeout(450); await p.keyboard.press("1");
+    assert.deepEqual(await told(), [["q1", "Card"]], "a moment later the keys are the new question's");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: an answer that didn't go isn't called sent: the question is back, with why", async page => {
+  for (const how of [p => p.click(".rwyopt:has-text('Card')"), async p => { await p.fill(".rwyreply input", "Ask buyers"); await p.keyboard.press("Enter") }]) {
+    const p = await boot(page.context().browser(), {view: "runway"});
+    try {
+      await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Where?", options: ["Card", "Credit"], ws: ["base"], ts: 1}]}) }, {...runwaySnap(), pucks: runwaySnap().pucks.slice(1)});
+      await p.waitForTimeout(450); await how(p);
+      assert.match(await p.textContent(".rwyhead p"), /^Sent: /);
+      await p.evaluate(() => mc.answerState({id: "q1", state: "failed", why: "host unreachable", text: "x", ws: ["base"]}));
+      assert.doesNotMatch(await p.textContent(".rwyhead"), /Sent:/);
+      assert.match(await p.textContent(".rwycard [role=alert]"), /Didn.t send.*host unreachable/);
+      assert.deepEqual(p._errs, []);
+    } finally { await p.close() }
+  }
+  const p = await boot(page.context().browser(), {view: "runway"});  // refused before it left: the agent's last answer is still sending
+  try {
+    await p.evaluate(s => mc.update(s), runwaySnap());
+    await p.evaluate(() => { ui.ask.ask = {...ui.ask.ask, sending: true}; renderMain() });
+    await p.fill(".rwyreply input", "Go ahead"); await p.keyboard.press("Enter");
+    assert.deepEqual([await p.evaluate(() => ui.rwySent), await p.inputValue(".rwyreply input"), (await posts(p, "answer")).length], [null, "Go ahead", 0], "still in its box");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: the answer Chief recommends is the one its reason is about", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Where?\n\nRecommended: buyers expect the card\n\nIf you pick:\n- Card: Free.", options: ["Card", "Credit"], ws: ["base"], ts: 1, suggest: {choice: "Credit"}}]}) }, {...runwaySnap(), pucks: runwaySnap().pucks.slice(1)});
+    assert.match(await p.textContent(".rwycard dl"), /Chief suggestsCard: buyers expect the card/);
+    assert.deepEqual(await p.$$eval(".rwyopt.pri b", es => es.map(e => e.textContent)), ["Card (recommended)"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a try-out that failed, or passed on an earlier commit, is never full proof; an old merge has its date", async page => {
+  const now = Math.floor(Date.now() / 1000), p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const quality = Object.fromEntries(["bugs", "reliability", "security", "speed", "design", "clean_code"].map(k => [k, {state: "full", note: k + " note"}])), scores = {goal_fit: {score: 5, note: "Works"}};
+    const m = (iid, ago, verify) => ({...puck("m" + iid, "Change " + iid, "idle"), mr: {iid, title: "Change " + iid, state: "merged", merged_at: new Date((now - ago) * 1000).toISOString(), verify: {scores, quality, ...verify}}});
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], merged: [m(1, 60, {phase: "pass", verdict: "pass"}), m(2, 120, {phase: "verify", verdict: "pass", stale: true}), m(3, 40 * 86400, {phase: "fix", verdict: "fail"})]});
+    assert.deepEqual(await p.$$eval(".rwysum", es => es.map(e => e.textContent)), ["All checked", "7 partly checked", "7 partly checked"]);
+    await p.click(".rwym:nth-child(3) .rwyname");
+    assert.match(await p.textContent(".rwyproof"), /Bugs: partly checkedMerged before its try-out passed\. bugs note/);
+    await p.click(".rwym:nth-child(2) .rwyname");
+    assert.match(await p.textContent(".rwyproof"), /Bugs: partly checkedChanged after its try-out\. bugs note/);
+    assert.match(await p.textContent(".rwym:nth-child(3) time"), new RegExp(new Date((now - 40 * 86400) * 1000).toLocaleDateString([], {month: "short"})), "not a bare weekday");
+    await p.evaluate(() => mc.paths(["/w/m1", "/w/m2", "/w/m3"], []));
+    await p.click("#rwy-clear");
+    await p.evaluate(() => mc.paths(null));
+    assert.equal(await p.evaluate(() => rwyMem().clearedAt), 0, "one project's Clear all doesn't date every project's list");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: Undo hands a change back only to the host that had it, and each part waits from its own question", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), s = runwaySnap(), base = s.pucks.find(x => x.name === "base"), sent = async () => (await posts(p, "fullsend")).map(m => [m.op, m.host]);
+    s.pucks = [{...base, _runHost: "srv"}, {...base, full_send: false, path: "/mac/base", _runHost: "local"}];
+    await p.evaluate(s => mc.update(s), s);
+    await p.click("li.rwytrack button[aria-label^=Return]"); await p.click("#rwy-back-undo");
+    assert.deepEqual(await sent(), [["off", "srv"], ["on", "srv"]]);
+    const two = runwaySnap(), top = two.pucks.find(x => x.name === "top");
+    Object.assign(top, {full_send: true, full_send_since: now - 7200, state: "working", activity: []}); top.mr.state = "opened";
+    await p.evaluate(([s, now]) => { mc.update({...s, scanned: 5}); mc.decisions({pings: [{id: "a", text: "A?", options: ["Y", "N"], ws: ["base"], ts: now - 10800}, {id: "b", text: "B?", options: ["Y", "N"], ws: ["top"], ts: now - 300}]}) }, [two, now]);
+    assert.deepEqual((await p.$$eval("li.rwytrack .rwysay", es => es.map(e => e.textContent))).sort(), ["Waiting on your answer, 3h", "Waiting on your answer, 5m"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a decision's icon keeps its size beside a goal too long for the card", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
@@ -2369,7 +2458,7 @@ test("Runway: a direct answer goes through the queue, once; a workspace's text i
     const s = runwaySnap(); s.pucks[0].goal = "<img src=x onerror=window.bad=1>";
     await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Which store?", options: ["Redis", "SQLite"], ws: ["ask"], ts: 1}]}) }, s);
     assert.equal(await p.evaluate(() => window.bad), undefined);
-    assert.equal(await p.locator(".rwycard .btn.primary:has-text('Redis')").count(), 0, "nothing suggested it: no answer is pushed");
+    assert.equal(await p.locator(".rwycard .rwyopt.pri").count(), 0, "nothing suggested it: no answer is pushed");
     await p.click(".rwycard button:has-text('Redis')");
     assert.deepEqual((await posts(p, "answerPing")).map(m => [m.id, m.text]), [["q1", "Redis"]]);
     assert.equal(await p.locator(".rwycard button:has-text('Redis')").count(), 0, "answered: it doesn't ask again");

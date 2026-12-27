@@ -12,6 +12,8 @@ import time
 import urllib.parse
 from unittest import mock
 
+import pytest
+
 import cleanup
 
 
@@ -736,8 +738,12 @@ def test_merged_removal_logs_the_forge_merge_time(gl_home, tmp_path, monkeypatch
     assert "merged_at" not in logged["stale"]
 
 
-def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("saved", [True, False])
+def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path, monkeypatch, capsys, saved):
     import sys
+
+    if not saved:  # the disk is full: the receipt is the only proof left, so it stays
+        monkeypatch.setattr(cleanup.greenlight, "merged_save", mock.Mock(side_effect=OSError("disk full")))
 
     state = cleanup.greenlight.STATE
     state.mkdir(parents=True, exist_ok=True)
@@ -748,7 +754,7 @@ def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path,
     for name, key in (("done", "octo/app#7"), ("closed", None)):
         (tmp_path / name).mkdir()
         rows.append({"id": name, "ids": [name], "name": name, "path": str(tmp_path / name), "tip": "tip", "branch": "b",
-                     "verdict": "candidate", "reason": "MR #7 merged" if key else "MR #8 closed", "verify_key": key, "merged_at": 1_796_947_200_000 if key else None})
+                     "verdict": "candidate", "reason": "MR #7 merged" if key else "MR #8 closed", "verify_key": key, "merged_at": 1_796_947_200_000 if key else None, "repo": "app"})
     monkeypatch.setattr(cleanup, "scan", lambda: rows)
     monkeypatch.setattr(cleanup, "git", lambda _path, *args, **kw: "tip" if args[0] == "rev-parse" else "")
     monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
@@ -761,10 +767,25 @@ def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path,
     monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
     cleanup.main()
     assert all(r["removed"] for r in json.loads(capsys.readouterr().out))
+    if not saved:
+        assert "octo/app#7" in json.loads((state / "verify.json").read_text())
+        return
     assert json.loads((state / "verify.json").read_text()) == {"octo/app#8": {"verdict": "fail"}}  # a closed MR's stays
     kept = cleanup.greenlight.merged_rows()  # Runway still lists the merge, with its link and what was proved
-    assert [(r["name"], r["mr"]["web_url"], r["mr"]["state"], r["mr"]["merged_at"], r["mr"]["verify"]["verdict"]) for r in kept] == [
-        ("done", "https://x/7", "merged", "2026-12-11T00:00:00Z", "pass")]
+    assert [(r["name"], r["repo"], r["mr"]["web_url"], r["mr"]["state"], r["mr"]["merged_at"], r["mr"]["verify"]["verdict"]) for r in kept] == [
+        ("done", "app", "https://x/7", "merged", "2026-12-11T00:00:00Z", "pass")]
+
+
+def test_a_verified_change_the_last_scan_missed_keeps_its_proof(gl_home):
+    gl = cleanup.greenlight
+    gl.STATE.mkdir(parents=True, exist_ok=True)
+    (gl.STATE / "merged.json").unlink(missing_ok=True)
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": []}))
+    (gl.STATE / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass"}}))
+    known = {"name": "done", "path": "/w/done"}
+    assert gl.merged_save("octo/app", "7", 1_796_947_200_000, "app", known=known)
+    assert [(r["name"], r["mr"]["iid"], r["mr"]["verify"]["phase"]) for r in gl.merged_rows()] == [("done", 7, "pass")]
+    assert not gl.merged_save("octo/app", "8", None, "app", known=known)  # never verified: it may be someone else's, reviewed here
 
 
 def test_rescan_apply_backs_off_from_a_tick_and_holds_its_lock(gl_home, tmp_path, monkeypatch, capsys):

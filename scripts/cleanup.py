@@ -996,7 +996,7 @@ def scan():
         except Exception as e:
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
-                "path": w["path"], "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
+                "path": w["path"], "repo": w.get("repo") or "", "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
                 "project": getattr(repo, "project", None) if repo and not repo.error else None,
                 "forge": getattr(repo, "forge", None) if repo and not repo.error else None,
                 "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"), "verify_key": ew.get("verify_key"),
@@ -1291,8 +1291,8 @@ def main():
                 with contextlib.suppress(Exception):
                     if r.get("verify_key"):
                         project, iid = r["verify_key"].rsplit("#", 1)
-                        greenlight.merged_save(project, iid, r.get("merged_at"))  # Runway's merged list outlives the workspace
-                with contextlib.suppress(Exception):
+                        greenlight.merged_save(project, iid, r.get("merged_at"), r.get("repo") or "",  # Runway's merged list outlives the workspace
+                                               known={"name": r["name"], "path": r["path"]})
                     greenlight.verify_drop(r.get("verify_key"))  # a merged MR's verify receipt: nothing reads it again
                 for mod_name in ("ios", "macos_app", "web_env"):
                     with contextlib.suppress(Exception):

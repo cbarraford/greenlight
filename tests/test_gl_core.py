@@ -877,6 +877,13 @@ def test_merged_rows_outlive_their_workspace(tmp_path):
     assert rows[1]["mr"]["merged_at"] == "2026-12-11T00:00:00Z" and rows[1]["mr"]["state"] == "merged" and "secret" not in rows[1]
     assert rows[1]["mr"]["verify"]["quality"]["speed"]["state"] == "part" and rows[1]["mr"]["verify"]["unproven"] == ["no rig"]
     assert "verify" not in rows[0]["mr"], "nothing recorded is not a pass"
+    vs.clear()  # cleaned up with it: the same MR's second workspace has no receipt to bring
+    assert save(row(1, 10), 1_796_947_200_000)
+    kept = {r["mr"]["iid"]: r["mr"] for r in verify_store.merged_rows(state=tmp_path)}
+    assert kept[1]["verify"]["phase"] == "pass" and kept[1]["verify"]["unproven"] == ["no rig"]
+    vs["acme/app#5"] = {"verdict": "pass", "sha": "a" * 40}
+    assert save(row(5, 14, sha="b" * 40)) and save(row(1, 10, sha="a" * 40))
+    assert verify_store.merged_rows(state=tmp_path)[0]["mr"]["verify"]["phase"] == "verify", "a pass on an earlier commit isn't one on what merged"
     (tmp_path / "merged.json").write_text("{broken")
     assert verify_store.merged_rows(state=tmp_path) == []
 

@@ -107,35 +107,41 @@ def verify_drop(key: str, *, state: Path, verifications_fn: Any) -> None:
         _atomic_write_json(f, vs)
 
 
-MERGED_KEEP = 200  # ponytail: newest rows only; page the list if anyone lets more than this pile up uncleared
+MERGED_KEEP = 200  # ponytail: newest rows only, cleared ones too (the page alone knows which); page the list if that ever drops one still wanted
 
 
-def merged_save(row: dict[str, Any], merged_ms: Any, *, state: Path, verifications_fn: Any) -> bool:
+def merged_save(row: dict[str, Any], merged_ms: Any, repo: str = "", *, state: Path, verifications_fn: Any) -> bool:
     """Keep a merged change's row, shaped like the board's, once its workspace goes: Runway lists it until the user clears it.
-    `merged_ms` is cleanup's own look at the forge: the saved row can still say it's open."""
+    `merged_ms` is cleanup's own look at the forge: the saved row can still say it's open. `repo` is the worktree listing's name for
+    its repository, which a window's project filter goes by (`last.json` has only the forge's path)."""
     mr = row.get("mr") or {}
     if mr.get("role") == "review" or not (row.get("project") and mr.get("iid")):
         return False
-    key, v = f"{row['project']}#{mr['iid']}", verifications_fn().get(f"{row['project']}#{mr['iid']}")
-    rec = {
-        **{k: row[k] for k in ("name", "path", "project", "repo") if row.get(k)},
+    key = f"{row['project']}#{mr['iid']}"
+    v = verify_status(row["project"], mr["iid"], mr.get("sha"), verifications_fn=verifications_fn)
+    rec: dict[str, Any] = {
+        **{k: row[k] for k in ("name", "path", "project") if row.get(k)},
+        **({"repo": repo} if repo else {}),
         "goal": str(row.get("goal") or "")[:300],
         "state": "done",
         "mr": {**{k: mr[k] for k in ("iid", "ref", "forge", "web_url", "title", "pipeline", "approvals", "merged_at") if mr.get(k)}, "state": "merged"},
     }
     if merged_ms:
         rec["mr"]["merged_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(merged_ms / 1000))
-    if isinstance(v, dict):
-        ok = v.get("verdict") == "pass" or bool(v.get("accepted"))
+    if v:
         rec["mr"]["verify"] = {
-            "phase": "pass" if ok else "fix",
+            "phase": v["phase"],  # a pass on an earlier commit isn't one on what merged
             **{k: v[k] for k in ("verdict", "accepted", "scores", "quality", "gates") if v.get(k)},
             "unproven": [str(u)[:200] for u in (v.get("unproven") or ())[:5]],
         }
     f = state / "merged.json"
     with (state / "verify.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        rows = [r for r in merged_rows(state=state) if f"{r.get('project')}#{(r.get('mr') or {}).get('iid')}" != key]
+        old = {f"{r.get('project')}#{(r.get('mr') or {}).get('iid')}": r for r in merged_rows(state=state)}
+        was = old.pop(key, None)
+        if was and not v and was["mr"].get("verify"):  # its second workspace: the first one's cleanup took the receipt
+            rec["mr"]["verify"] = was["mr"]["verify"]
+        rows = list(old.values())
         rows = sorted([rec, *rows], key=lambda r: str((r.get("mr") or {}).get("merged_at") or ""), reverse=True)
         _atomic_write_json(f, {"rows": rows[:MERGED_KEEP]})
     return True
@@ -661,7 +667,7 @@ def _build_verify_parser() -> argparse.ArgumentParser:
     ap.add_argument("--screenshot", action="append", default=[], help="a screenshot image path to embed in the HTML dossier (repeatable)")
     ap.add_argument("--score", action="append", default=[], help="rubric score <dim>=<1..5>[:<note>] (repeatable)")
     ap.add_argument("--quality", action="append", default=[],
-                    help="what was checked of one quality: <area>=full|part|none[:<how, or why not>] (repeatable)")
+                    help="what was checked of one quality: <area>=full|part|none:<how, or why not> (repeatable)")
     ap.add_argument("--grade-file", action="append", default=[],
                     help="JSON grade/evidence report from tryout.py, web_env.py or verify_grade.py (repeatable: joined)")
     ap.add_argument("--tier", default="", help="verification tier (python|web|ios|swift|macos|full|docs)")
@@ -683,7 +689,7 @@ def parse_quality(raw: Any) -> dict[str, dict[str, str]]:
         state, _, note = rest.partition(":")
         area, state, note = area.strip(), state.strip(), " ".join(note.split())[:240]
         if area not in QUALITY or state not in ("full", "part", "none"):
-            raise ValueError(f"bad --quality {item!r}: expected <area>=full|part|none[:<note>], an area being one of {', '.join(QUALITY)}")
+            raise ValueError(f"bad --quality {item!r}: expected <area>=full|part|none:<note>, an area being one of {', '.join(QUALITY)}")
         if not note:
             raise ValueError(f"--quality {area}={state} needs a note: {'why it was not checked' if state == 'none' else 'what was run or read'}")
         out[area] = {"state": state, "note": note}

@@ -132,7 +132,7 @@ the title and description and ask `Options: file it | edit | cancel`. Only on "f
 
 ## Runway
 
-The app's top floor (Center's window, the page's `runway` view) lists goals, not workspaces. It works them out from the same snapshot and stores only which goal is open, when the user last looked and which merges they cleared. A merged change outlives its workspace in `~/.greenlight/merged.json`, written by cleanup. Its answers go through the Decision Queue's actions, "Hand to Chief" is `fullsend.py on` for each of the goal's workspaces, and "Change…" on something Chief decided asks Chief for the other choices first: explain them, and change nothing until the user picks.
+The app's top floor (Center's window, the page's `runway` view) lists goals, not workspaces. It works them out from the same snapshot and stores only which goal is open, when the user last looked and which merges they cleared. A merged change outlives its workspace in `~/.greenlight/merged.json`, written when the workspace is removed. Its answers go through the Decision Queue's actions, "Hand to Chief" is `fullsend.py on` for each of the goal's workspaces, and "Change…" on something Chief decided asks Chief for the other choices first: explain them, and change nothing until the user picks.
 
 ## Full send
 

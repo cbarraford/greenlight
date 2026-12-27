@@ -947,8 +947,22 @@ def verify_drop(key):
     _verify_store.verify_drop(key, state=STATE, verifications_fn=verifications)
 
 
-def merged_save(project, iid, merged_ms=None):
-    return _verify_store.merged_save(_mr_row(project, iid), merged_ms, state=STATE, verifications_fn=verifications)
+def merged_save(project, iid, merged_ms=None, repo="", known=None):
+    """`known`: the workspace's name and path, for a verified change the last scan has no row for."""
+    row = _mr_row(project, iid)
+    if not row and known and f"{project}#{iid}" in verifications():  # verified: a change of yours, never a review
+        row = {**known, "project": project, "mr": {"iid": int(iid)}}
+    return _verify_store.merged_save(row, merged_ms, repo, state=STATE, verifications_fn=verifications)
+
+
+def merged_keep(path, repo=""):
+    """A workspace deleted by hand, as cleanup does: Runway still lists its change if the last scan saw it merged."""
+    try:
+        rows = json.loads((STATE / "last.json").read_text()).get("rows") or ()
+    except (OSError, ValueError, AttributeError):
+        return False
+    row = next((r for r in rows if isinstance(r, dict) and r.get("path") == path and (r.get("mr") or {}).get("state") == "merged"), None)
+    return merged_save(row.get("project"), row["mr"].get("iid"), repo=repo) if row else False
 
 
 def merged_rows():
