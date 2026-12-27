@@ -46,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import diag  # noqa: E402
 import uitest  # noqa: E402
+from bughunt_quality import _gh_repo_args, _kill_tmux_socket  # noqa: E402
 
 bq: Any = None
 try:
@@ -469,18 +470,6 @@ def load_known_fingerprints(home_dir: Path | None = None) -> set[str]:
     except (OSError, ValueError):
         pass
     return set()
-
-
-def _gh_repo_args(repo_dir: Path = ROOT) -> list[str]:
-    """Resolve `owner/repo` from `origin` so `gh` works even in multi-remote checkouts."""
-    try:
-        p = subprocess.run(["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
-                           capture_output=True, text=True, timeout=5)
-        url = (p.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
-        return []
-    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", url)
-    return ["-R", m.group(1)] if m else []
 
 
 def _extract_pr_fingerprints(pr: dict[str, Any]) -> set[str]:
@@ -2958,22 +2947,6 @@ def _validate_repro_args(norm: str, rest: list[str]) -> bool:
 
 
 _EXCLUDED_REPRO_TESTS = frozenset({"test_uitest.py", "test_uitest_l1.py", "test_uitest_palette.py"})
-
-
-def _tmux_socket_exists(socket_name: str) -> bool:
-    uid = os.getuid()
-    dirs = [d for d in (os.environ.get("TMUX_TMPDIR"), "/tmp", tempfile.gettempdir()) if d]  # noqa: S108 - tmux default socket dir
-    return any((Path(d) / f"tmux-{uid}" / socket_name).exists() for d in dict.fromkeys(dirs))
-
-
-def _kill_tmux_socket(socket_name: str) -> None:
-    if not socket_name or not _tmux_socket_exists(socket_name):
-        return
-    tmux_bin = shutil.which("tmux")
-    if not tmux_bin:
-        return
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run([tmux_bin, "-L", socket_name, "kill-server"], capture_output=True, timeout=5)
 
 
 def _validate_repro_target(prog: str, target: str, rest: list[str], repo_dir: Path) -> tuple[str, str, str] | None:
