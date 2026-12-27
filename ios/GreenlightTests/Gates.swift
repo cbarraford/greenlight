@@ -1,3 +1,6 @@
+import Foundation
+import LocalAuthentication
+import Observation
 import Testing
 @testable import Greenlight
 
@@ -111,5 +114,22 @@ import Testing
         #expect(lock.isShut && lock.locked && lock.problem == "no passcode")
         lock.leave(t)  // app switcher and next foreground prompt must not show stale failure words
         #expect(lock.isShut && !lock.locked && lock.problem == nil && !lock.asking)
+    }
+
+    @Test func onlyAMissingPasscodeRefusesAnAnswer() {
+        func trouble(_ code: LAError.Code) -> NSError { NSError(domain: LAErrorDomain, code: code.rawValue) }
+        #expect(Lock.refusal(for: trouble(.passcodeNotSet))?.contains("no passcode") == true)
+        #expect(Lock.refusal(for: trouble(.biometryLockout)) == nil && Lock.refusal(for: trouble(.notInteractive)) == nil && Lock.refusal(for: nil) == nil)
+    }
+
+    /// Asking about notifications waits for the lock to open, so what watches `isShut` must hear of it.
+    @Test @MainActor func openingIsHeard() async {
+        let lock = Lock(check: { .yes })
+        await confirmation { heard in
+            withObservationTracking { _ = lock.isShut } onChange: { heard() }
+            lock.scheduleAsk()
+            await lock.waitForAsk()
+        }
+        #expect(!lock.isShut)
     }
 }

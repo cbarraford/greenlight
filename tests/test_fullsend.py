@@ -5065,23 +5065,25 @@ def test_parked_worker_on_an_unchanged_failure_is_not_redispatched_every_tick(re
 
 def test_a_members_worker_brief_says_not_to_ask_about_lifecycle_steps(gl_home: Path, tmp_path: Path) -> None:
     """Issue 667: Full send workers asked the user "start a fresh verifier?" or "push now?", steps Greenlight runs itself, and
-    each became an agent-waiting question. A member's brief tells it to finish the step and end its turn; a non-member's brief
-    is unchanged. Both keep the rule to ask with AskUserQuestion when only the user can answer."""
+    each became an agent-waiting question. A member's brief says not to ask: take the default, list it, finish the step and end its
+    turn. That replaces the "ask me, don't guess" rule, which a non-member's brief keeps."""
     wt = tmp_path / "wt7"
     wt.mkdir()
     r = _row(str(wt), step="freeform")
     r["mr"] = {}
     r["next"] = {"step": "freeform", "owner": "agent", "action": "work toward goal", "cmd": None}
     ws_state.observe(r)
-    ask = "ask me with the AskUserQuestion tool"
+    ask = next(x for x in orchestrate.brief(r, ws_state.load("ws-7")).splitlines() if x.startswith("- if only I can answer"))
     plain = orchestrate.brief(r, ws_state.load("ws-7"))
-    assert ask in plain and orchestrate.FULL_SEND_RULE not in plain and "Full send is on" not in plain
+    assert "ask me with the AskUserQuestion tool" in ask and ask.endswith("don't guess;") and orchestrate.FULL_SEND_RULE not in plain and "Full send is on" not in plain
     fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
     member = orchestrate.brief(r, ws_state.load("ws-7"))
-    assert ask in member and orchestrate.FULL_SEND_RULE in member
-    assert "starting a verifier" in member and "end your turn" in member and "product, scope or goal decision" in member
-    assert "Don't ask about a step the lifecycle already defines" in member  # the prohibition itself, not only the constant
-    assert plain.replace("gate push --execute", "") == member.replace(orchestrate.FULL_SEND_RULE + "\n", "").replace(
+    assert "don't guess" not in member and orchestrate.FULL_SEND_RULE in member
+    assert "starting a verifier" in member and "end your turn" in member and '"Decisions I made"' in member
+    assert "Don't ask questions: pick the most sensible default" in member  # the prohibition itself, not only the constant
+    for stop in ("irreversible", "costs money", "security or data-loss", "what the lifecycle says to ask me", "waste the whole task"):
+        assert stop in member, stop
+    assert plain.replace("gate push --execute", "") == member.replace(orchestrate.FULL_SEND_RULE, ask).replace(
         "gate push --execute --full-send-generation " + fullsend.generation(r), "")  # nothing else differs but the push pin
 
 
@@ -5099,12 +5101,12 @@ def test_a_members_lost_step_question_is_not_asked_again(gl_home: Path, tmp_path
     greenlight.remember_ask(r["id"], q)
     plain = orchestrate.brief(r, ws_state.load("ws-7"))
     again = "If the user's answer isn't in this brief, ask it again with the AskUserQuestion tool"
-    assert q in plain and again in plain and orchestrate.LOST_STEP_QUESTION not in plain
+    assert q in plain and again in plain and "act on the answer; don't guess." in plain and orchestrate.LOST_STEP_QUESTION not in plain
     fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
     member = orchestrate.brief(r, ws_state.load("ws-7"))
     assert q in member and again in member  # a genuine user question is still asked again
-    assert "don't ask it again: do only your own brief's part and end your turn" in member
-    assert "Still ask it when the lifecycle says to ask me" in member  # the lifecycle's own escalations survive
+    assert "don't ask it again: pick the most sensible default" in member and "don't guess" not in member
+    assert "ask it again only for something irreversible" in member and "what the lifecycle says to ask me" in member  # its escalations survive
     assert member.index("don't ask it again") > member.index(again)  # the exception follows the replay
 
 
@@ -5992,17 +5994,22 @@ def _outcome_history(good: int) -> list[dict[str, Any]]:
              "outcome": "advanced" if i < good else "restuck"} for i in range(20)]
 
 
-def test_full_send_auto_answer_honors_the_outcome_cap(outcome_home: Path) -> None:
+@pytest.mark.parametrize("kind", ["review-verdict", "agent-stuck"])
+def test_full_send_auto_answer_honors_the_outcome_cap(outcome_home: Path, kind: str) -> None:
+    """Held by its outcomes, or for agent-stuck by how often you took the pick, whatever came of it (autonomy.PICK_KINDS)."""
     text = "ws-z: the agent is stuck.\nOptions: dispatch again | leave it"
     q = {"text": text, "raw": "ws-z: the agent is stuck.", "options": ["dispatch again", "leave it"],
          "shown": ["dispatch again", "leave it"], "acts": [{"id": "o0", "label": "dispatch again"}, {"id": "o1", "label": "leave it"}],
          "auto": 0}
     for good, auto in ((2, False), (20, True)):
-        hist = [{**r, "kind": "agent-stuck", "answer": "dispatch again"} for r in _outcome_history(good)]
+        hist = [{**r, "kind": kind, "answer": "dispatch again"} for r in _outcome_history(good)]
+        if kind == "agent-stuck":  # the outcomes point the other way: only the picks decide
+            hist = [{**r, "acts": q["acts"], "sure": .9, "picked": 0 if i < good else 1} for i, r in enumerate(_outcome_history(22 - good))]
+            hist = [{**r, "kind": kind, "answer": "dispatch again"} for r in hist]
         _write(outcome_home / "decisions.jsonl", hist)
         _write(outcome_home / "autonomy.jsonl", [])
         (outcome_home / "outbox.jsonl").write_text("")
-        got = greenlight._ping(text, key="@stuck:ws-z", ws=["ws-z"], kind="agent-stuck", q=dict(q))
+        got = greenlight._ping(text, key="@stuck:ws-z", ws=["ws-z"], kind=kind, q=dict(q))
         assert bool(got.get("auto")) is auto, (good, got)
         assert bool(autonomy.audit_log()) is auto and bool(greenlight.outbox_events()[-1].get("auto")) is auto, good
         assert decisions.load()[-1].get("answer_via") == ("auto" if auto else None), good

@@ -340,12 +340,6 @@ struct ModelFavorite: Codable, Equatable, Hashable, Sendable {
     let effort: String
 }
 
-/// The favorite starring `choice` at `desiredEffort` would save: the concrete id and the effort it resolves to.
-func modelFavorite(for choice: ModelChoice, desiredEffort: String) -> ModelFavorite {
-    let r = choice.resolve(desiredEffort: desiredEffort)
-    return ModelFavorite(model: r.modelId, effort: choice.supportedEfforts.isEmpty ? "" : r.effort)
-}
-
 /// `favs` with `f` removed if it's there, else appended (favorites keep the order you starred them in).
 func togglingFavorite(_ f: ModelFavorite, in favs: [ModelFavorite]) -> [ModelFavorite] {
     favs.contains(f) ? favs.filter { $0 != f } : favs + [f]
@@ -355,14 +349,6 @@ func togglingFavorite(_ f: ModelFavorite, in favs: [ModelFavorite]) -> [ModelFav
 func savedModelFavorites(_ key: String = "modelFavorites") -> [ModelFavorite] {
     guard let data = ud.data(forKey: key), let favs = try? JSONDecoder().decode([ModelFavorite].self, from: data) else { return [] }
     return favs.filter { !$0.model.isEmpty }
-}
-
-/// A favorite's chip label: the model's name from `catalog` (else the id) and its effort ("Opus 5.5 · High").
-func modelFavoriteLabel(_ f: ModelFavorite, in catalog: [ModelGroup]) -> String {
-    let known = models.first { $0.1 == f.model }?.0 ?? f.model  // not offered now: the built-in name, its effort dropped
-    let name = catalog.lazy.flatMap(\.choices).first { $0.matches(modelId: f.model) }?.name
-        ?? splitBakedEffort(id: f.model, name: known).baseName
-    return f.effort.isEmpty ? name : "\(name) · \(effortName(f.effort))"
 }
 
 /// Picks `desired` when supported; otherwise the closest lower level in `efforts`, else the lowest supported level.
@@ -390,7 +376,6 @@ struct ModelChoice: Identifiable, Equatable, Sendable {
     let supportedEfforts: [String]
 
     var hasBakedEffort: Bool { !bakedVariants.isEmpty }
-    var supportsEffortSlider: Bool { supportedEfforts.count > 1 }
     var fixedEffort: String? { supportedEfforts.count == 1 ? supportedEfforts[0] : nil }
 
     func matches(modelId: String) -> Bool {
@@ -479,15 +464,6 @@ func buildModelCatalog(from rawOptions: [(String, String)], current: String, whe
         }.map(\.element)
         return ModelGroup(manufacturer: mfg, choices: ranked)
     }
-}
-
-/// Finds the active `(group, choice)` matching `modelId`, falling back to the first available entry.
-func activeModelSelection(in catalog: [ModelGroup], modelId: String) -> (group: ModelGroup, choice: ModelChoice)? {
-    for g in catalog {
-        if let ch = g.choices.first(where: { $0.matches(modelId: modelId) }) { return (g, ch) }
-    }
-    guard let firstGroup = catalog.first, let firstChoice = firstGroup.choices.first else { return nil }
-    return (firstGroup, firstChoice)
 }
 
 /// Resolves the effort value shown on the slider for `choice` given the current `modelId` and `storedEffort`.

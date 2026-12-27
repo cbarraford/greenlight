@@ -1086,6 +1086,40 @@ def test_outcome_hold_reads_the_kind_as_recorded_at_the_tier_one_line(ledger):
     assert autonomy.outcome_holds("keep-draft", decisions.calibrate(healthy + band))
     assert not autonomy.outcome_holds("keep-draft", decisions.calibrate(healthy + [{**r, "outcome": "advanced"} for r in band]))
 
+
+def test_waiting_and_stuck_agents_go_by_how_often_you_take_the_pick(ledger, monkeypatch):
+    """Their answers rarely move the work on within a day, yours included, so the outcome rate held them for good."""
+    import greenlight
+    now = 1_800_000_000.0
+    monkeypatch.setattr(autonomy.time, "time", lambda: now)
+
+    def recs(took, n, age=DAY, kind="agent-waiting", start=0, **kw):
+        return [_rec(f"{kind}{start + i}", f"ws-{i}", kind=kind, outcome="restuck", answered=now - age, sure=.8,
+                     acts=[{"id": "tell", "label": "A", "say": "Do A."}, {"id": "o1", "label": "B"}],
+                     picked=0 if i < took else 1) | kw for i in range(n)]
+
+    def held(rows, rid="ask", kind="agent-waiting"):
+        _write(ledger / "decisions.jsonl", [*rows, _rec(rid, "ws", kind=kind, answer=None, answered=None)])
+        return greenlight._outcome_held(rid, decisions)
+    for kind in autonomy.PICK_KINDS:
+        assert autonomy.outcome_holds(kind, decisions.calibrate(recs(20, 20, kind=kind)))  # the rule that held it
+        assert not held(recs(18, 20, kind=kind), kind=kind) and held(recs(17, 20, kind=kind), kind=kind)  # 90%
+    assert held(recs(20, 20, kind="review-verdict"), kind="review-verdict")  # any other kind still goes by its outcomes
+    own = [{"id": "o0", "label": "A"}, {"id": "o1", "label": "B"}]  # the caller's own option, which it can give too (auto_ok)
+    assert held(recs(0, 20, kind="agent-stuck", acts=own), kind="agent-stuck")
+    assert not held(recs(0, 9))  # too few to say
+    assert not held(recs(0, 20, age=8 * DAY) + recs(10, 10, start=20))  # what you picked before the window has lapsed
+    assert held(recs(0, 20, age=8 * DAY) + recs(9, 9, start=20) + recs(0, 1, start=29)) is False  # 9 of the last 10
+    assert held(recs(0, 20, age=8 * DAY) + recs(5, 5, start=20))  # too few in the window: the newest 10 decide
+    auto = recs(3, 3, start=20, answer_via="auto")
+    assert not held(recs(18, 18) + auto)  # its own answers are no evidence either way
+    _write(ledger / "autonomy.jsonl", [{"id": r["id"], "act": "auto", "record": r["id"], "undone": 1} for r in auto])
+    assert held(recs(18, 18) + auto)  # you undid them: 18 of 21
+    (ledger / "autonomy.jsonl").unlink()
+    (ledger / "autonomy.jsonl").mkdir()  # unreadable: can't vouch for an answer
+    assert held(recs(20, 20))
+
+
 def test_cleanup_merge_counts_only_when_its_merge_time_is_in_the_window(ledger):
     """A post-merge decision (deploy) that cleanup then removes: the merge came before it, so it isn't this decision's."""
     rec = _rec("1", "ws-a", step="deploy", mr="#7", forge="github", worktree_id="/w/gone/ws-a")  # a path that doesn't exist
