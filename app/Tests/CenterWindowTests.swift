@@ -132,4 +132,33 @@ func runCenterWindowUnitTests(check: (String, Bool) -> Void) {
         check("App.centers: unified registry ordering, lookup, and forwarding accessors",
               primaryRegistered && ordered && lookups && syncForward && invalidated)
     }
+
+    // 6. CenterWeb / CenterWindow symmetric key handoff: resignFirstResponder emits window.keysLeft (and blocks
+    // re-entry while leaving > 0), and becomeFirstResponder emits window.keysBack even in a non-key window.
+    do {
+        let savedJS = callJSObserver
+        var calls = [String]()
+        let w = App.CenterWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                                 styleMask: [.titled], backing: .buffered, defer: false)
+        let web = App.CenterWeb(frame: NSRect(x: 0, y: 0, width: 320, height: 400), configuration: WKWebViewConfiguration())
+        let tf = NSTextField(frame: NSRect(x: 320, y: 0, width: 320, height: 400))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+        root.addSubview(web)
+        root.addSubview(tf)
+        w.contentView = root
+        callJSObserver = { target, fn, _ in if target === web { calls.append(fn) } }
+        defer { callJSObserver = savedJS }
+
+        let initialWeb = w.makeFirstResponder(web)
+        let enteredBack = calls == ["window.keysBack"]
+        let movedToComposer = w.makeFirstResponder(tf)
+        let leftQueued = calls == ["window.keysBack", "window.keysLeft"] && web.leaving == 1
+        let blockedWhileLeaving = !w.makeFirstResponder(web) && calls.count == 2
+        web.resetLeaving()
+        let returnedToWeb = w.makeFirstResponder(web)
+        let backAfterReturn = calls == ["window.keysBack", "window.keysLeft", "window.keysBack"] && web.leaving == 0
+
+        check("CenterWeb: becomeFirstResponder emits window.keysBack symmetrically with resignFirstResponder keysLeft",
+              initialWeb && enteredBack && movedToComposer && leftQueued && blockedWhileLeaving && returnedToWeb && backAfterReturn)
+    }
 }

@@ -7991,17 +7991,18 @@ function syncScreen(){
   return {main, screen: main._screen, same, wasPage, curPage};
 }
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
+function keysBack(){  // the app says so when CenterWeb takes them back (a non-key window may get no DOM focus event), and window focus does too
+  const n = ringLater, rk = ringKeyLater, f = focusLater; keysAway = false; ringLater = ""; ringKeyLater = null; focusLater = null;
+  if (f && document.activeElement === document.body) f();  // f looks its element up now: a refresh meanwhile rebuilt it
+  else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
+}
 addEventListener("blur", keysLeft);
 addEventListener("focusin", e => {
   ringLater = ""; ringKeyLater = null; focusLater = null;
   const rn = navName(e.target);
   if (rn && rn !== lastRinged) { lastRinged = rn; scheduleDashSave() }
 });  // something else took the focus: nothing waits any more
-addEventListener("focus", () => {
-  const n = ringLater, rk = ringKeyLater, f = focusLater; keysAway = false; ringLater = ""; ringKeyLater = null; focusLater = null;
-  if (f && document.activeElement === document.body) f();  // f looks its element up now: a refresh meanwhile rebuilt it
-  else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
-});
+addEventListener("focus", keysBack);
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
 function renderMain(hasFullSend = fsPucks().length > 0){
   const sc = syncScreen(), main = sc.main;

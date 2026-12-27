@@ -590,9 +590,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return v
     }
 
-    /// A Center page that hears at once when the keys leave it (a click in the chat composer): WebKit's window `blur` reaches
-    /// the page only later, and a redraw in between would focus() the ringed hex, and WebKit would take the keys back for
-    /// it (dashboard.html keysAway). Until the page has run keysLeft, its CenterWindow won't hand it the keys.
+    /// A Center page that hears at once when the keys leave it (a click in the chat composer) and when they come back:
+    /// WebKit's window `blur` reaches the page only later (a redraw in between would focus() the ringed hex, and WebKit
+    /// would take the keys back for it), and in a background/non-key window WebKit may not fire DOM `focus` on
+    /// `becomeFirstResponder` at all. Until the page has run keysLeft, its CenterWindow won't hand it the keys.
     final class CenterWeb: WKWebView {
         private(set) var leaving = 0  // keysLeft calls the page hasn't run yet
         private var leavingGen: UInt64 = 0
@@ -605,6 +606,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 guard let self, self.leavingGen == gen else { return }
                 self.leaving = max(0, self.leaving - 1)
             }  // run, or failed (no page, a crash): done either way
+            return true
+        }
+        override func becomeFirstResponder() -> Bool {
+            guard super.becomeFirstResponder() else { return false }
+            dashboardJS.keysBack()
             return true
         }
     }

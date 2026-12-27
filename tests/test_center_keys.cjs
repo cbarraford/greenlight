@@ -1148,6 +1148,32 @@ test("? toggles a calm shortcuts sheet: it lists only Center's keys, traps the f
   assert.equal(await page.$(".kdlg"), null); assert.equal(await bellHasFocus(page), true);
 });
 
+test("keysBack restores deferred ring and control focus without a DOM focus event and stays idempotent on duplicate focus", async page => {
+  // Ring a workspace, leave keys (keysLeft), refresh so activeElement drops to body with ringLater armed, then return via keysBack() alone (no DOM window focus event)
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
+  await page.evaluate(u => { keysLeft(); mc.update(u) }, moved(SNAP, 2));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing");
+  await page.evaluate(() => keysBack());
+  assert.equal((await active(page)).name, "billing", "keysBack() alone did not restore the waiting ring");
+  // A subsequent refresh keeps the ring (keysAway was cleared), and a late DOM focus event after focus moved to #q does not overwrite #q
+  await page.evaluate(u => mc.update(u), moved(SNAP, 3));
+  assert.equal((await active(page)).name, "billing", "keysBack() left keysAway true");
+  await page.focus("#q");
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  assert.equal((await active(page)).id, "q", "duplicate focus event after keysBack() moved focus off #q");
+  // Deferred focusLater (Decision Queue) also restores via keysBack() alone without a DOM focus event
+  await page.evaluate(u => { mc.queue(); keysLeft(); mc.update(u) }, moved(SNAP, 4));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "refresh with keys away focused Decision Queue");
+  await page.evaluate(() => keysBack());
+  assert.equal(await page.evaluate(() => ui.dq.open && document.getElementById("dq").contains(document.activeElement)), true, "keysBack() alone did not restore Decision Queue focus");
+  await page.evaluate(() => dqClose(true));
+  // If another control (e.g. #q) already took focus before keysBack() runs, keysBack() leaves it alone
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/auth-login")), true);
+  await page.evaluate(u => { keysLeft(); mc.update(u); document.getElementById("q").focus(); keysBack() }, moved(SNAP, 5));
+  assert.equal((await active(page)).id, "q", "keysBack() overwrote focus that already landed on #q");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
