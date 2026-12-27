@@ -46,6 +46,8 @@ def test_rate_limiter() -> None:
     rl.record_failure("100.64.0.2", now=t + 2)
     assert rl.blocked("100.64.0.2", now=t + 3)
     assert not rl.blocked("100.64.0.2", now=t + 63)
-    rl.record_failure("100.64.0.2", now=t + 63)
+    for i in range(3):
+        rl.record_failure("100.64.0.2", now=t + 63 + i)
+    assert rl.blocked("100.64.0.2", now=t + 66)
     rl.clear("100.64.0.2")
-    assert not rl.blocked("100.64.0.2", now=t + 64)
+    assert not rl.blocked("100.64.0.2", now=t + 66)
