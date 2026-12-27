@@ -53,16 +53,19 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     func start(on h: String) {
         turn += 1; on = h
         title = ""; words = ""; diagnostics = true; files = []; stage = .edit; tab = .words; busy = ""; error = ""; report = [:]; extras = []
-        let fm = FileManager.default, tmp = tempDir()
-        let d = tmp.appendingPathComponent("\(Self.folderPrefix)\(UUID().uuidString)")
-        let created = (try? fm.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil
-        if created, fm.createFile(atPath: d.appendingPathComponent(Self.folderMarker).path, contents: nil, attributes: [.posixPermissions: 0o600]) {
-            folder = d
-        } else {
-            if created { try? fm.removeItem(at: d) }
-            folder = nil
-        }
+        let tmp = tempDir()
+        folder = Self.makeReportFolder(in: tmp)
         Self.sweepStaleFolders(in: tmp)
+    }
+
+    static func makeReportFolder(in tmp: URL, mark: (URL) -> Bool = { FileManager.default.createFile(atPath: $0.path, contents: nil, attributes: [.posixPermissions: 0o600]) }) -> URL? {
+        let fm = FileManager.default
+        let d = tmp.appendingPathComponent("\(folderPrefix)\(UUID().uuidString)")
+        guard (try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)) != nil,
+              (try? fm.createDirectory(at: d, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])) != nil else { return nil }
+        if mark(d.appendingPathComponent(folderMarker)) { return d }
+        _ = rmdir(d.path)  // empty-directory rollback only: never recursively delete unexpected contents
+        return nil
     }
 
     /// Removes marked report folders left for you to drag in, over a day before this call: a sweep that runs late (the Mac slept) never
