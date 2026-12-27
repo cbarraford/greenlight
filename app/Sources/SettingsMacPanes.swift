@@ -469,10 +469,8 @@ extension SettingsView {
     }
 
     @ViewBuilder var terminal: some View {
-        box("Floating orbs") {
-            toggleRow("Show floating orbs", "The buttons bottom right that ride between floors. Off: ⌘↑ / ⌘↓ still ride.",
-                      Binding(get: { !c.orbsHidden }, set: { c.orbsHidden = !$0 }))
-            row("Ride animation", "The orb's flip between floors. 0: you're just there.") { seconds("Ride animation", $c.rideTime) }
+        box("Floors") {
+            row("Ride animation", "How long the ride between floors takes. 0: you're just there.") { seconds("Ride animation", $c.rideTime) }
             row("Sidebar slide", "How long the Basement's sidebar takes to slide in. 0: it's just there.") { seconds("Sidebar slide", $c.sidebarSlide) }
         }
         box("Tab names") {
