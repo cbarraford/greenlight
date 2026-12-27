@@ -2237,9 +2237,13 @@ test("Runway: your place holds on a board with only merged changes, and through 
     await p.waitForTimeout(120);
     await put(s(5, live)); assert.equal(await at(), deep, "place returns once live work is back");
     await put(s(6, []));
-    await wheel(-300);
+    for (let i = 0; i < 20; i++) await wheel(-1);
+    const nudgedTop = await at();
+    assert.ok(nudgedTop <= emptyEnd - 15 && nudgedTop < deep, "successive 1px upward wheel steps moved off the bottom");
+    assert.equal(await saved(), nudgedTop, "slow 1px upward scroll releases the held place");
+    await wheel(-200);
     const upTop = await at();
-    assert.ok(upTop < emptyEnd - 20, "wheeled up on the empty board");
+    assert.ok(upTop < nudgedTop - 20, "wheeled further up on the empty board");
     await wheel(500);
     const backBottom = await at();
     assert.ok(backBottom >= emptyEnd - 1 && backBottom < deep, "wheeled back to the bottom of the empty board");
@@ -2289,6 +2293,7 @@ test("Runway: your place holds on a board with only merged changes, and through 
       fresh._errs = [];
       fresh.on("pageerror", e => fresh._errs.push(e.message));
       await fresh.setViewportSize({width: 1300, height: 400});
+      await fresh.addInitScript(strayNull);
       await fresh.addInitScript(() => { window.webkit = {messageHandlers: {mc: {postMessage: () => {}}}} });
       await fresh.goto(PAGE);
       await fresh.evaluate(st => mc.restoreState(st), snapState);
