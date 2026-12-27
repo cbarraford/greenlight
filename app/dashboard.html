@@ -738,7 +738,7 @@ main.fsmode{overflow:hidden}
   .fsv .fsrow .fsseg span.c.s-working::after{background:var(--ds-status-working-solid)} .fsv .fsrow .fsseg span.c.s-your-move::after{background:var(--ds-status-your-move-solid)}
 }
 /* Runway (DESIGN.md §10.19a): your goals, the floor above Center */
-.rwynew{flex-shrink:0} .bar:not(.runway) .rwynew,.bar.runway :is(.title,.seg){display:none}
+.bar.runway :is(.title,.seg){display:none}
 main.rwymode{background:var(--ds-bg-canvas)}
 .rwy{container-type:inline-size;box-sizing:border-box;width:100%;max-width:1200px;margin:0 auto;padding:var(--ds-space-24) var(--ds-space-24) var(--ds-space-48);color:var(--ds-fg-default)}
 .rwy h1,.rwy h2,.rwy h3,.rwy p,.rwy ul{margin:0;padding:0} .rwy ul{list-style:none}
@@ -3289,7 +3289,7 @@ function topBar(fsAll){
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, deskEl, segEl, h("button", {type:"button", class:"btn rwynew", id:"rwy-new", onclick: newGoal}, icon("plus", 14), "New goal…"), qWrap, tailEl);
+    bar.append(titleEl, deskEl, segEl, qWrap, tailEl);
     bar._mode = "board"; bar._page = null;
     bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", deskSig: ""};
   }
@@ -6033,7 +6033,6 @@ addEventListener("keydown", e => {
   e.preventDefault(); e.stopImmediatePropagation(); if (left > 400) ui.rwyHold = Date.now() + 1500;  // still typing the reply that lost its box
 }, true);
 addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
-const newGoal = () => post({cmd: "newGoal"});
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
 function runwayDecision(it, goal, first){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a trust prompt)
   const id = "td-" + cssId(it.id), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
@@ -6227,11 +6226,10 @@ function renderRunway(main, keep){  // returns where to leave the scroll
     h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "rwyname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "rwysay"}, g.ps.length === 1 && g.ps[0].mr?.iid ? [prLink(g.ps[0].mr), " "] : null, g.say)),
     h("td", {}, goalPill(g.kind)), h("td", {class: "rwyc-done"}, goalBar(g)), h("td", {class: "rwyc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "rwyc-at"}, g.at ? ago(Math.max(0, now - g.at) / 3600) : ""));
   const runwayEmpty = () => {
-    const newBtn = () => h("button", {type: "button", id: "rwy-first", class: "btn", onclick: newGoal}, "New goal…");
     const [ic, h2, body, btn] = find
       ? ["search", "No goals match", "Center's search looks through every workspace.", h("button", {type: "button", id: "rwy-center", class: "btn", onclick: () => toView("overview")}, "Search in Center")]
-      : noGoals ? (bad ? ["bolt", "No goals to show", say, null] : ["bolt", "Your goals appear here", say, newBtn()])
-      : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", newBtn()];
+      : noGoals ? ["bolt", bad ? "No goals to show" : "Your goals appear here", say, null]
+      : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", null];
     return h("div", {class: "rwynone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
   };
   const some = ui.rwyAll || find ? merged : merged.slice(0, 10), undo = ui.rwyUndo, clearedAt = rwyMem().clearedAt;

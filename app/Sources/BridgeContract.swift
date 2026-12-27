@@ -217,7 +217,6 @@ enum DashboardCommand {
     case answerPing(id: String, text: String, dismiss: Bool)
     case toggleChat
     case floor(at: String)
-    case newGoal
     case queue
     case approve(id: String, always: Bool)
     case deny(id: String, always: Bool)
@@ -336,8 +335,6 @@ enum DashboardCommand {
         case "floor":
             guard let at = d.string("at"), ["runway", "greenlight"].contains(at) else { return nil }
             return .floor(at: at)
-        case "newGoal":
-            return .newGoal
         case "queue":
             return .queue
         case "approve":
