@@ -52,9 +52,7 @@ def build_for_row(
     row: dict[str, Any] | None,
     *,
     kind: str | None = None,
-    include_threads: bool | None = None,
     include_asking: bool | None = None,
-    include_local_head: bool = True,
 ) -> dict[str, Any]:
     """Capture a compact, kind-scoped `valid_while` snapshot for a workspace row."""
     if not isinstance(row, dict):
@@ -78,16 +76,12 @@ def build_for_row(
         pred["mr_state"] = str(mr["state"]).lower()
     if isinstance(mr.get("sha"), str) and mr["sha"]:
         pred["head_sha"] = mr["sha"]
-    if include_local_head and isinstance(row.get("path"), str) and row["path"]:
+    if isinstance(row.get("path"), str) and row["path"]:
         if local_sha := local_head_sha(row["path"]):
             pred["local_head_sha"] = local_sha
     kind_s = str(kind or "").strip().lower()
     step_s = str(nxt.get("step") or "").strip().lower()
-    want_threads = (
-        include_threads
-        if include_threads is not None
-        else (kind_s in THREAD_KINDS if kind_s else step_s in THREAD_KINDS)
-    )
+    want_threads = (kind_s or step_s) in THREAD_KINDS
     if want_threads and mr.get("threads_fingerprint"):
         pred["threads_fingerprint"] = str(mr["threads_fingerprint"])
         threads_val = mr.get("threads")

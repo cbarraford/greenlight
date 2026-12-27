@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 import decisions
+import yolo
 from _gl import paths as _paths
 
 
@@ -163,7 +164,8 @@ def _prompt(f, acts):
         "Nobody, the developer included, can push past a refused audit or a failed gate: never offer it. If the same attempt already failed, do not recommend repeating it unless something changed. A choice between product options needs one answer per option. "
         "Set pushes true for a tell answer whose instructions end in a push, and say so in does. Set loses_work true for an answer that discards work, skips a failed check or overrides a block. confidence: 0 to 1, how sure you are that the developer "
         "would pick the first answer; under 0.9 when it turns on their preference or on a fact you don't have. State only facts from the situation, and leave a field "
-        "\"\" when there is nothing to say. Plain words: no internal ids, no step@sha, short commit ids only.")
+        "\"\" when there is nothing to say. Plain words: no internal ids, no step@sha, short commit ids only."
+        + (f" {yolo.RULE}" if yolo.on() else ""))
 
 
 def _parse(out, acts):
@@ -240,7 +242,8 @@ def _ask_model(f, acts, key, raw, sha=None):
     import fullsend  # noqa: PLC0415
     import harness  # noqa: PLC0415
     cache = _state() / "asks" / (hashlib.sha256(json.dumps([key, raw, sha, f.get("goal"), f.get("stage"), f.get("verification"),
-                                                                     (f.get("agent") or {}).get("state"), [a["id"] for a in acts]]).encode()).hexdigest()[:24] + ".json")
+                                                                     (f.get("agent") or {}).get("state"), [a["id"] for a in acts],
+                                                                     *([yolo.RULE] if yolo.on() else [])]).encode()).hexdigest()[:24] + ".json")
     with contextlib.suppress(OSError, ValueError):
         if time.time() - cache.stat().st_mtime < CACHE_SECS:
             return json.loads(cache.read_text())

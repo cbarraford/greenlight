@@ -957,6 +957,7 @@ def _board_snapshot(
     *,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
+    import greenlight  # noqa: PLC0415
     import placement  # noqa: PLC0415
 
     have = {p["path"] for p in pucks}
@@ -980,12 +981,14 @@ def _board_snapshot(
     hm = resolve("host_metrics_now", host_metrics_now, source=source)()
     ug = resolve("usage_now", usage_now, source=source)(since=snap.get("started") or snap.get("ts") or 0)
     cap = _max_concurrent_agents()
+    merged = greenlight.merged_rows()
     return {
         "ts": int(time.time()),
         "scanned": snap["ts"],
         "scan_started": snap.get("started"),
         "pucks": pucks,
         "trees": trees_list,
+        **({"merged": merged} if merged else {}),
         "usage": ug,
         **({"hostMetrics": hm} if hm else {}),
         "full_send": _full_send_conf(),

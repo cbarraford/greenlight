@@ -436,7 +436,7 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 - **Radii** are 4 (tags, kbd), 6 (controls, rows), 8 (cards, menus), 12 (sheets, popovers), and full only for pills, avatars and dots. Corners are concentric: inner = outer − padding.
 - **Hairlines** are 1px, `border.subtle`, drawn once. Where two surfaces meet, one of them owns the edge.
 - **Focus ring:** `0 0 0 2px bg.canvas, 0 0 0 4px accent.ring`, via `:focus-visible` only. In Swift use the system focus ring tinted with the accent.
-- **The hexagon** is Greenlight's one signature shape. It's used only for the workspace cell on the board, its mini version in list rows, and the app mark's geometry (§8). It never decorates anything else.
+- **The hexagon** is Greenlight's one signature shape. It's used only for the workspace cell on the board, its mini version in list rows, the button that returns a change to that board (§10.19a), and the app mark's geometry (§8). It never decorates anything else.
 
 ## 7. Motion
 
@@ -513,7 +513,7 @@ Each concept gets a greyscale sketch at 32px. Pick three, render them in Icon Co
   - The mark's light is Signal on L1 and the terminal glyph on B1/B2.
   - Hover raises it to elevation 2+ with no animation; pressed is scale .97.
   - The three faces (matte, traffic light, terminal disc) are retired.
-- **Floor badges:** "Loft", "Greenlight Center", "Basement" and "Pipe" in sentence case, each with a 16px glyph (loft = the bolt, center = the mark, basement = terminal, pipe = a single pane). No colour of their own: the selected floor uses `element.active` with `fg.default`.
+- **Floor badges:** "Runway", "Greenlight Center", "Basement" and "Pipe" in sentence case, each with a 16px glyph (runway = the bolt, center = the mark, basement = terminal, pipe = a single pane). No colour of their own: the selected floor uses `element.active` with `fg.default`.
 
 ### 8.5 Production pipeline
 1. Draw the icon layers as vector in `brand/icon/layers/NN-name.svg`, numbered back to front, square and unmasked. Text is outlined.
@@ -561,7 +561,7 @@ Each concept gets a greyscale sketch at 32px. Pick three, render them in Icon Co
   - Delete the duplicates: x/close, svg16 search vs ICONS search, and three spinner glyphs.
 - **Domain:** workspace (the hex cell), mr (merge request), branch, merge, rebase, conflict, threads, review, ci, flag (milestone), deploy, host, terminal (shell), bell, bell-filled, keyboard, mic, waveform, play, pause, stop.
 - **Status** (§9.4): needs, your-move, working, crashed, queued, waiting, done, plus the CI-specific ci-pass, ci-fail, ci-run and ci-skip (dashed circle).
-- **Floors:** loft (the bolt), center (the mark), basement, pipe.
+- **Floors:** runway (the bolt), center (the mark), basement, pipe.
 
 ### 9.4 Status glyphs (shape carries the meaning)
 | Glyph | Shape |
@@ -891,7 +891,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 
 ### 10.19 Floor bar and orb
 - **Floor bar:** the §10.3 segmented control, the same track as the dashboard's Overview/List. No glass behind it.
-  - Segments: Loft, Center, Basement and Pipe, top floor first, each with a 16 glyph. Loft and Center are one window, so moving between them doesn't ride. Only the current floor shows its name, in sentence case and `fg.default`; the others are glyphs in `fg.muted` with a "Go to …" tooltip and their name as the accessibility label. No floor colours, no glow.
+  - Segments: Runway, Center, Basement and Pipe, top floor first, each with a 16 glyph. Runway and Center are one window, so moving between them doesn't ride. Only the current floor shows its name, in sentence case and `fg.default`; the others are glyphs in `fg.muted` with a "Go to …" tooltip and their name as the accessibility label. No floor colours, no glow.
   - The highlight is always the window's floor, never the last click: a click that doesn't move the window leaves it where it was.
   - Settings › Open on launch shows three labelled previews (§10.20).
   - The Auto/Light/Dark track moves to Settings and the View menu. It doesn't belong in the titlebar.
@@ -899,16 +899,16 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - **Project chip:** up to 4 project colour squares are replaced by the project's monogram tag, its name in `label` and a chevron, as a quiet button.
 - **Orb:** see §8.4. Draggable within its area; hover raises its elevation; pressed is .97; the ride animation is §7.
 
-### 10.19a Loft
-The top floor: your goals, and the answers they need. **The test for anything here:** if you need to know a lifecycle step, a check or an agent's name to act on it, it belongs in Center.
-- **Row = a goal**, not a workspace: your own live work, joined by campaign, by MR and by stacked branches. Quiet goals and reviews are one count line with a way to Center; parked work and automations aren't here.
-- **Column:** centred on `bg.canvas`, in this order: heading, up to two decision cards, the goal table, the count line, "Shipped lately", "Decided for you in the last day". An empty section isn't drawn.
-- **Heading:** a `title` sentence that counts questions ("Two answers needed"), else goals ready for you, else goals off track, else goals that need you (a snoozed question). "Nothing needs you" only when the Decision Queue is empty too; else "No goal needs you". A merge or a sign-off is its goal's "Your move", not a question. The Confidence control sits at its right, with what the picked level does in `caption` under it.
-- **Status:** a §10.5 pill with its §9.4 glyph and a word. Only "Needs you" is solid; "Off track" and "Your move" are tinted; "On track" and "Quiet" are neutral, so only what wants you has colour.
-- **Done:** a segmented track and its count, in parts for a goal with several and in steps for one.
-- **Decision card:** a §10.7 card with its safe answers as buttons. At most one button on the page is `primary`, and an answer only when it's the suggested one. A choice with a risky or locked option, or a written answer, is one "Answer…" that opens the Decision Queue: never half the options. The suggested answer is always among the three shown, and a deadline is written out on the card. A long answer wraps inside its button, at any width: never cut, never past the card.
-- **A goal, opened:** a page of its own under a "Goals" breadcrumb; Esc goes back to its row, where the list was. When a board comes without its workspace (a relaunch, a host that dropped out) the list stands in, and the goal opens again once it's back, unless you've done something meanwhile. Its parts are MRs: one open in two workspaces is one part.
-- **Narrow:** the Done column goes first (860), then Moved (640) and Driven by (520), so the goal's name keeps its room.
+### 10.19a Runway
+The top floor, for work you've handed to Chief. A visit answers three things in order: **does anything need you, is it moving, is it good?** Then it ends. **The test for anything here:** it helps you answer the open question, or trust that you can leave. Everything else belongs in Center.
+- **Column:** centred on `bg.canvas`, in this order: heading, one decision card, "Next", "On the way", "Merged since …", the count lines. An empty section isn't drawn. Say each thing once: no row repeats the heading.
+- **Heading:** a `title` sentence that counts questions ("Two answers needed"), else what Chief's work needs from you. "Nothing needs you" only when the Decision Queue is empty and no goal needs you either; when only goals without Chief do, "Chief needs nothing from you" and the line under it counts them. A failed scan is never calm: it says so, with the fix under it.
+- **Decision card:** a §10.7 card with one question, written whole: what it's about, its context, and every safe answer with what it does. Answers are numbered (keys 1–9), and the suggested one says so. Picking one sends it from here. A choice with a risky or locked option is one "Answer…" that opens the Decision Queue: never half the options. A deadline is written out. Long answers wrap: never cut, never past the card.
+- **Next:** the questions after it, by name. A click brings one up; the rest are a count that opens the queue.
+- **Track:** one per change Chief drives, over five plain parts: Build, Review, Check, Try it out, Merge. These five are the only lifecycle words here, whatever the repo calls its steps. The stretch covered since you last looked is the stronger neutral, the rest a faint one, so colour stays in the dot. Beside it: the change's name, its PR link, a status in words, how long that has lasted (a question counts from when it was asked), and how long Chief has had it. Only a change that wants you or is off track has colour in its dot; one sent back is a hollow ring, since Chief has it in hand. Gaps in the line mark the five parts. The hexagon button at the end returns the change to Center: Chief stops driving it, the work isn't touched, and a line under the tracks offers Undo.
+- **Merged:** newest first, and it stays until you clear it (a row's ✕, or "Clear all", both with Undo); each host keeps the newest 200. A row has its PR link and what was proved: bugs, reliability, security, speed, design, clean code, UI. What wasn't checked is shown as a gap, never left out.
+- **Goals:** a goal without Chief is a row in a folded table with **Hand to Chief**. Opened, a goal is a page of its own under a breadcrumb; Esc goes back to where the list was. Its parts are MRs: one open in two workspaces is one part.
+- **Narrow:** the track goes under its name; then the goal table's Done (860), Moved (640) and Driven by (520) columns go, so names keep their room.
 
 ### 10.20 Settings
 - The 220pt sidebar is `bg.chrome`, so it wears the theme (§2.6) like the Basement's sidebar. Group panes under “This Mac” and “Greenlight on [host]”. Use a shared icon and a `body` label. Selection uses `element.active`, `fg.default`, the heavier icon and a `strong` label.
@@ -1060,5 +1060,5 @@ Each step is one PR with its own screenshots.
 The owner answered these after the first review, keeping the spec as written:
 - **Chat and stage looks:** Default and Phosphor only. The other five are parked.
 - **Accents:** three, Signal, Teal and Graphite. Old choices migrate per §2.3.
-- **Floor names:** Loft, Center, Basement and Pipe in the floor bar. "Greenlight Center" stays in the window title.
+- **Floor names:** Runway, Center, Basement and Pipe in the floor bar. "Greenlight Center" stays in the window title.
 - **Native icons:** the shared SVG set everywhere. SF Symbols stay only inside system controls.

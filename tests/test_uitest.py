@@ -1044,7 +1044,8 @@ def verify_repo_subviews(ui: uitest.UITestSession, left: float, shot_dir: Path |
         for p, text in files.items():
             p.parent.mkdir(exist_ok=True)
             p.write_text(text)
-        assert ui.action("openSettings", tab="General")["ok"]  # ensure tab change reloads projects.json into Settings
+        assert ui.action("closeSettings")["ok"]  # drops the page, so these files load: an open repo isn't fetched again (#1054)
+        assert ui.action("openSettings", tab="General")["ok"]
         assert ui.action("openSettings", path="widgets/stages")["ok"]
         deadline = time.time() + 15  # search field + each custom stage's key, requirement and done field
         while (r := ui.action("settingsFit"))["fields"] < 10 and time.time() < deadline:
@@ -1310,7 +1311,8 @@ def verify_repo_config_typing(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
     try:
         for width in (1000, SETTINGS_MIN_W, 1400):
-            assert ui.action("openSettings", tab="General")["ok"]  # leaving the pane, so each width loads the repo afresh
+            assert ui.action("closeSettings")["ok"]  # drops the page, so each width loads the repo afresh: an open one isn't fetched again (#1054)
+            assert ui.action("openSettings", tab="General")["ok"]
             assert ui.action("resize", window="settings", width=width, height=720)["width"] == width
             assert ui.action("openSettings", path="widgets/config")["ok"]
             deadline = time.time() + 25
@@ -1579,6 +1581,7 @@ def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
         for f, m in files.items():
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(json.dumps({"review": {"model": m, "effort": "high"}}))
+        assert ui1.action("closeSettings")["ok"]  # drops the page, so these files load: an open repo isn't fetched again (#1054)
         assert ui1.action("openSettings", path="widgets/review")["ok"]
         deadline, y = time.time() + 20, 0  # the row is under the prompt, there once `prompt-get` answers
         while not (r := ui1.action("modelPicker"))["open"] and time.time() < deadline:
@@ -1814,8 +1817,18 @@ esac
             assert ui1.screenshot(p, window="bugReport")["ok"], p.name
             assert_png(p)
 
+    def dash_bug_hangs() -> list[dict]:
+        return [e for e in _jsonl(ui1.home / "diag" / "app.jsonl") if e.get("kind") == "hang" and e.get("op") == "dash:bug"]
+
     try:
-        r = ui1.action("bugReport", open=True)
+        # #1102: the first click on #bug-btn must open Report a bug promptly without blocking the main thread
+        # past the 2 s hang threshold or logging a dash:bug hang.
+        ui1.wait_for("dashboard", "Boolean(document.querySelector('#bug-btn'))", timeout=10)
+        t0 = time.monotonic()
+        assert ui1.click("dashboard", "#bug-btn")["ok"]
+        r = until("Report a bug opened from #bug-btn", lambda r: r["visible"])
+        first_open_s = time.monotonic() - t0
+        assert first_open_s < 2.0, f"first #bug-btn click blocked for {first_open_s:.2f}s (hang limit 2.0s)"
         assert r["visible"] and r["stage"] == "edit" and not r["files"], r
         shot("empty")
         click("bug:preview")
@@ -1881,13 +1894,14 @@ esac
         assert ui1.action("press", steps=["click:id:bug:discard@bugReport"])["ok"]
         r = until("discarded", lambda r: not r["visible"])
         assert not r["title"], r
+        assert not (hangs := dash_bug_hangs()), f"bug report triggered hang detector: {hangs}"
     finally:
         gh.unlink(missing_ok=True)
         if was is not None:
             gh.write_text(was)
             gh.chmod(0o755)
         ui1.action("setAppearance", to="system")
-    print("ok  Bug report: title needed, Escape asks, ticked picture sent under a neutral name and removed from the host, GitHub's form without gh")
+    print(f"ok  Bug report: first open {first_open_s:.2f}s, title needed, Escape asks, ticked picture sent under a neutral name and removed from the host, GitHub's form without gh")
 
 
 def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:

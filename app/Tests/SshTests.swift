@@ -48,13 +48,59 @@ func sshTest() -> Never {
     func said(_ c: Call) -> String { "\(c.out) rc \(c.result?.exitCode ?? -99) finishes \(c.finishes) replaced \(c.replaced) \(c.result?.stderrTail ?? "")" }
 
     // 1. The shared connection (SshMux)
-    let pool = SshMux()
+    let pool = SshMux(name: "rpc")
     sshRpcMux = pool
     func warm() -> Bool { guard let s = pool.acquire(host: host) else { return false }; pool.release(s); return true }  // acquire starts one when there's none
     let warmed = spin(until: warm), n0 = logins()
     let one = rpc("echo one"), two = rpc("echo two")
     check("ssh mux: commands run over one shared connection", warmed && one.out == ["one"] && two.out == ["two"] && logins() == n0,
           "warmed \(warmed) \(said(one)) \(said(two)) logins \(n0)→\(logins())")
+
+    // Two pools (term and rpc) for the same host must use distinct socket paths so one never unlinks the other (#986)
+    let termPool = SshMux(name: "term")
+    let termWarmed = spin(until: { guard let s = termPool.acquire(host: host) else { return false }; termPool.release(s); return true })
+    let rpcSlotCheck = pool.acquire(host: host), termSlotCheck = termPool.acquire(host: host)
+    let distinctSockets = rpcSlotCheck != nil && termSlotCheck != nil && rpcSlotCheck?.sockPath != termSlotCheck?.sockPath
+        && SshMux.socketReady(rpcSlotCheck?.sockPath ?? "") && SshMux.socketReady(termSlotCheck?.sockPath ?? "")
+    if let s = rpcSlotCheck { pool.release(s) }
+    if let s = termSlotCheck { termPool.release(s) }
+    let rpcSockPath = rpcSlotCheck?.sockPath ?? ""
+    termPool.stopAll()
+    let nAfterTermStop = logins(), stillWarm = rpc("echo still-warm")
+    check("ssh mux: term and rpc pools keep separate sockets and stopping one leaves the other warm (#986)",
+          termWarmed && distinctSockets && SshMux.socketReady(rpcSockPath) && stillWarm.out == ["still-warm"] && logins() == nAfterTermStop,
+          "termWarmed \(termWarmed) distinct \(distinctSockets) ready \(SshMux.socketReady(rpcSockPath)) \(said(stillWarm)) logins \(nAfterTermStop)→\(logins())")
+
+    // Direct (mux: false) RPCs must bypass ControlMaster auto in ssh_config and record cmd_bytes on ssh_exit (#986)
+    let netRoot = ((log as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+    let sshCfgPath = "\(netRoot)/ssh_config", userCmSock = "\(netRoot)/user-cm.sock"
+    if let origCfg = try? String(contentsOfFile: sshCfgPath, encoding: .utf8) {
+        let cmCfg = origCfg.replacingOccurrences(of: "Host \(host)\n",
+                                                 with: "Host \(host)\n  ControlMaster auto\n  ControlPath \(userCmSock)\n  ControlPersist 30\n")
+        try? cmCfg.write(toFile: sshCfgPath, atomically: true, encoding: .utf8)
+        defer {
+            try? origCfg.write(toFile: sshCfgPath, atomically: true, encoding: .utf8)
+            unlink(userCmSock)
+        }
+        // The user's own master, already up: ControlMaster=no alone would still go through it
+        let userMaster = Subprocess.runBounded(exe: sshBin, args: ["-o", "BatchMode=yes", host, "true"], timeout: 30)
+        let userUp = userMaster.succeeded && SshMux.socketReady(userCmSock)
+        defer { _ = Subprocess.runBounded(exe: sshBin, args: ["-O", "exit", host], timeout: 10) }
+        let nDirect = logins()
+        let directCmd = "echo direct-no-cm"
+        let directRpc = rpc(directCmd, mux: false)
+        Diag.q.sync {}
+        let diagLines = (try? String(contentsOf: Diag.url, encoding: .utf8))?.split(separator: "\n") ?? []
+        let lastSshExit = diagLines.reversed().compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+            .first { $0["kind"] as? String == "ssh_exit" }
+        let expectedBytes = remoteArgv(directCmd, on: host).1.last?.utf8.count
+        check("ssh direct: mux:false signs in by itself beside a live ssh_config ControlMaster and logs cmd_bytes on ssh_exit (#986)",
+              directRpc.out == ["direct-no-cm"] && directRpc.result?.exitCode == 0 && userUp && logins() == nDirect + 1
+              && (lastSshExit?["cmd_bytes"] as? Int) == expectedBytes,
+              "\(said(directRpc)) userUp \(userUp) logins \(nDirect)→\(logins()) cmd_bytes \(String(describing: lastSshExit?["cmd_bytes"])) expected \(String(describing: expectedBytes))")
+    } else {
+        check("ssh direct: readable loopback ssh_config", false, sshCfgPath)
+    }
 
     // A host whose .bashrc prints, its last line left open: none of it reaches the command's reader, streamed or whole
     _ = rpc("printf 'Welcome back\\n{\"motd\":1}\\nAgent pid 7' > ~/.startup-prints")
@@ -279,6 +325,16 @@ func sshTest() -> Never {
     let new = c.msgs.dropFirst(before).map(\.text)
     check("chat: a turn whose connection drops goes on there, and its reply arrives once", running && reconnecting && new.filter { $0.contains("Loopback reply.") }.count == 1
           && !new.contains { $0.contains("Lost the connection") }, "running \(running) reconnecting \(reconnecting) \(new)")
+
+    // 7b. An oversized --done payload (>256 KB) is bounded before hitting ssh mux packet / argv limits (#986)
+    let beforeHuge = c.msgs.count
+    c.doneSince = ["Denied: " + String(repeating: "x", count: 300_000)]
+    c.send("after oversized done")
+    spin(60, until: { c.run == nil && c.queue.isEmpty })
+    let afterHuge = c.msgs.dropFirst(beforeHuge).map(\.text)
+    check("chat: an oversized --done still succeeds over ssh instead of failing with exit 255 (#986)",
+          afterHuge.contains { $0.contains("Loopback reply.") } && !afterHuge.contains { $0.contains("Lost the connection") } && c.doneSince.isEmpty,
+          "\(afterHuge) doneSince \(c.doneSince.count)")
 
     // 8. Setup: this checkout's backend, packed as a release packs it, onto the machine without one
     let link = "\(there)/.claude/skills/greenlight", fm = FileManager.default

@@ -104,6 +104,13 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     check("palette builder: generates workspaces/MRs, tabs, projects, hosts (with metrics tone), ports, settings, saved commands, and cross-floor actions",
           hasNeeds && hasTab && hasProject && hasHosts && hasPort && hasSetting && hasSavedCmd && hasCrossFloor)
 
+    let settingRows = items.filter { $0.kind == .setting }.map { item in
+        "\(item.title)|\(item.subtitle)|\(item.shortcut)|" + item.facts.map { "\($0.label)=\($0.value)" }.joined(separator: ",")
+    }
+    let expectedRows = SettingsView.mac.map { "Settings: \($0.0)|This Mac|\($0.0 == "General" ? "⌘," : "")|Section=This Mac,Pane=\($0.0)" }
+        + SettingsView.gl.map { "Settings: \($0.0)|Greenlight on devbox||Section=Greenlight on devbox,Pane=\($0.0)" }
+    check("palette builder: each setting's title, subtitle, shortcut and facts, This Mac's first", settingRows == expectedRows)
+
     let panes = SettingsView.mac + SettingsView.gl
     func matchingPanes(_ query: String) -> [String] { SettingsView.matches(panes, query: query).map(\.0) }
     check("settings: the sidebar keeps the palette's pane order until a search and prefers names to keywords",

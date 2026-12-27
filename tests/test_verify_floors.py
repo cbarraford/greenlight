@@ -733,7 +733,7 @@ def test_a_dirty_checkout_counts_every_make_target(gl_home, tmp_path):
     (wt / ".greenlight-tryout.json").write_text("{}")
     sha = commit("app/dashboard.html", "a page")  # the commit opts into every make target
     (wt / ".greenlight-tryout.json").unlink()  # locally gone: the tree no longer matches the commit
-    assert not greenlight._checkout_at(str(wt), sha)
+    assert not greenlight._verify_store.checkout_at(str(wt), sha)
     web = list(vg.WEB_ENV_GATES)
     r = _record(wt, sha, {"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}, gl_home)
     assert r["verdict"] == "uncertain" and {"lint", "test-js", "test-webkit"} <= set(r["grade"]["missing_gates"])
