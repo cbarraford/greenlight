@@ -931,13 +931,17 @@ _FREE_TARGET_HEAD_RE = re.compile(
 _FREE_DESCRIBED_HEAD_RE = re.compile(
     r"look (into|at)|investigat\w*|"
     r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?")
-_MD_LINK_RE = re.compile(r"\[([^\[\]\n]*)\]\([^)\s]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\[\]\n]*)\]\([^()\s]*\)")
 _AGENT_BUILD_VERBS = frozenset((
-    "address", "fix", "add", "build", "implement", "write", "debug", "diagnose", "design", "prototype",
+    "address", "fix", "add", "build", "implement", "write", "debug", "diagnose", "find", "design", "prototype",
     "test", "improve", "refactor", "rework", "tidy", "polish", "document", "explain", "research",
     "reproduce", "repro", "clarify", "rename", "split", "simplify",
 ))
+_AGENT_LANDING_NOUNS = frozenset((
+    "fast-forward", "fast-forwarding", "lifecycle", "lifecycles", "pipeline", "pipelines", "rollout", "rollouts",
+))
 _AGENT_REF_RE = rf"(?:it|them|the agent|an agent|that agent|this agent|the worker|that worker|{'|'.join(re.escape(h) for h in sorted(harness.H))})"
+_AGENT_DIRECT_RE = rf"(?:have|tell|ask|let|get|send) {_AGENT_REF_RE}(?: to)? "
 _AGENT_COMPLETE_WORK_RE = (
     r"take (?:(?:the|this|that|its|their) )?(?:change|pr|mr|work|fix|branch|feature|patch|diff|it|[#!]\d+) "
     r"through (?:review|reviews|ci|tests|testing|checks|the (?:review|checks))\b|"
@@ -945,14 +949,14 @@ _AGENT_COMPLETE_WORK_RE = (
     r"run (?:the )?(?:tests?|checks?|ci|lint|linter|suite)\b"
 )
 _AGENT_OBJECT_WORK_RE = rf"work on\b|continue with\b|(?:{'|'.join(sorted(_AGENT_BUILD_VERBS))})\b"
-_FREE_AGENT_COMPLETE_RE = re.compile(rf"(?:have|tell|ask|let|get|send) {_AGENT_REF_RE}(?: to)? (?:{_AGENT_COMPLETE_WORK_RE})")
-_FREE_AGENT_OBJECT_RE = re.compile(rf"(?:have|tell|ask|let|get|send) {_AGENT_REF_RE}(?: to)? (?:{_AGENT_OBJECT_WORK_RE})")
-_FREE_AGENT_HEAD_RE = re.compile(
-    rf"(?:have|tell|ask|let|get|send) {_AGENT_REF_RE}(?: to)? (?:{_AGENT_COMPLETE_WORK_RE}|{_AGENT_OBJECT_WORK_RE})")
+_FREE_AGENT_COMPLETE_RE = re.compile(rf"{_AGENT_DIRECT_RE}(?:{_AGENT_COMPLETE_WORK_RE})")
+_FREE_AGENT_OBJECT_RE = re.compile(rf"{_AGENT_DIRECT_RE}(?:{_AGENT_OBJECT_WORK_RE})")
+_FREE_AGENT_HEAD_RE = re.compile(rf"{_AGENT_DIRECT_RE}(?:{_AGENT_COMPLETE_WORK_RE}|{_AGENT_OBJECT_WORK_RE})")
 # Narrowing option ("Just finish this change") only stays commit-free when the ask itself directs an agent on work, never
 # when paired with "watch #42", "investigate #42", or "when green" (which means merge/land when green).
 _NARROW_WORK_OPT_RE = re.compile(
     r"(?:(?:yes|yeah|yep|ok|okay|sure),?\s+)?(?:just|only)\s+finish\s+(?:this|the)\s+(?:change|fix|task|work|review)")
+_DECLINE_OPT_RE = re.compile(r"(?:no|nope|nah|neither|none|nothing|leave it|leave both|leave all|cancel|wait|skip|never mind)")
 _LEAD_WORDS = frozenset((
     "i", "we", "you", "me", "us", "it", "they", "them", "can", "could", "would", "will", "shall", "should", "may", "might",
     "also", "just", "only", "then", "now", "please", "want", "wanna", "like", "to", "does", "ok",
@@ -971,7 +975,7 @@ _NOUN_LEAD = frozenset((
 ))
 _ANAPHORIC_OBJ_WORDS = _LEAD_WORDS | _NOUN_LEAD | frozenset(("one", "ones", "out", "up", "on", "of", "for", "with", "about", "at", "in"))
 _BUILD_VERBS = _AGENT_BUILD_VERBS | frozenset((
-    "find", "figure", "work", "handle", "cover", "support", "track", "sort", "make", "speed",
+    "figure", "work", "handle", "cover", "support", "track", "sort", "make", "speed",
     "fixing", "adding", "building", "implementing", "writing", "debugging", "diagnosing", "finding", "designing",
     "prototyping", "testing", "improving", "refactoring", "reworking", "documenting", "researching", "reproducing",
     "handling", "making",
@@ -983,11 +987,20 @@ _STATEMENT_PLAN_RE = re.compile(
     r"\b(?:plan|recommendation|suggestion|proposal|next step)s?\s+(?:is|are)\s+to\b|"
     r"\b(?:on your (?:yes|say[- ]?so|ok|okay|approval|go[- ]?ahead)|(?:once|if|when) you (?:say|approve|confirm))\b")
 _PRESENT_COMMIT_VERB_RE = re.compile(
-    r"\b(merges|approves|lands|ships|(?:force[- ]?)?pushes|deletes|removes|prunes|closes|reopens|archives|discards|"
-    r"drops|resets|reverts|rebases|squashes|commits|undrafts|automerges|releases|deploys|tags|publishes|finishes|"
-    r"verifies|kills|trashes|nukes|wipes|destroys|abandons|amends|retargets|updates)\b")
+    r"\b(merges|approves|accepts|signs[- ]?off|lands|ships|(?:force[- ]?)?pushes|deletes|removes|prunes|"
+    r"cleans[- ]?up|closes|reopens|archives|discards|drops|resets|reverts|rebases|squashes|cherry[- ]?picks|"
+    r"commits|undrafts|drafts|automerges|releases|deploys|tags|publishes|finishes|verifies|kills|trashes|nukes|"
+    r"wipes|destroys|tears ?down|abandons|rolls(?: (?:it|them|this|that|those|these))?[- ]?back|amends|retargets|"
+    r"updates (?:the |its |their )?branch\w*)\b")
+_PLURAL_NOUN_PRE_RE = re.compile(
+    r"(?:(?<![#!])\b(?:the|these|those|my|your|our|their|its|his|her|no|zero|two|three|four|five|six|seven|eight|nine|ten|"
+    r"both|all|any|some|few|many|several|more|most|other|extra|new|old|last|latest|recent|prior|previous|earlier|"
+    r"open|pending|remaining|failed|failing|passing|\d+)\s+)$")
 _STATUS_MERGEABLE_RE = re.compile(r"\bmerges\s+(?:cleanly|without\s+(?:any\s+)?conflicts?)\b")
-_FIRST_PERSON_PROG_RE = re.compile(r"\b(?:i'm|we're|i\s+am|we\s+are)\b")
+_FIRST_PERSON_PROG_COMMIT_RE = re.compile(r"\b(?:i'm|we're|i\s+am|we\s+are)\s+(?:still\s+|now\s+|currently\s+)?([a-z-]+ing)\b")
+_PAST_COMMIT_LEAD_RE = re.compile(
+    r"^(?:merged|pushed|landed|approved|accepted|deleted|removed|pruned|closed|reopened|archived|discarded|"
+    r"dropped|reverted|rebased|squashed|committed|undrafted|released|deployed|tagged|published|finished|verified)\b")
 _BINDING_PREPS = frozenset(("into", "onto", "through", "toward", "towards", "in-to"))
 _TARGET_RE = re.compile(r"[#!]?\d+('s)?")
 _CLAUSE_SPLIT_RE = re.compile(
@@ -999,11 +1012,11 @@ _OFFER_RE = re.compile(
     r"\b(i|we)( (can|could|would|will|should|might|may|recommend|suggest|propose|plan|intend|want|wanna)|'d|'ll)\b(?!'t|n't| not)|"
     r"\b(want|shall|should|can) (me|i|we)\b|\b(would|do) you (like|want) me\b|\blet me\b")
 _STATEMENT_LEAD_RE = re.compile(
-    r"[\"'“]|((?:pr|mr)s?\s+[#!]?\d+\S*|the|this|that|these|those|it|its|it's|they|they're|there|i|i'm|we|you|he|she|a|an|"
-    r"my|your|our|their|nothing|both|neither|ci|tests|checks|merged|pushed|landed|"
+    r"[\"'“]|((?:pr|mr)s?\s+[#!]?\d+\S*|the|this|that|these|those|it|its|it's|they|they're|there|i|i'm|we|we're|you|he|she|a|an|"
+    r"my|your|our|their|nothing|both|neither|all|still|no|green|ci|tests|checks|merged|pushed|landed|"
     r"(?!let's\b)[a-z0-9][a-z0-9._/-]*'s|[#!]?\d+\S*)\b")
-_STATUS_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*\s*\([#!]\d+\)\s*:\s*(.+)$")
-_COLON_PREFIX_RE = re.compile(r"^([^:\n]{1,40}):\s+(.+)$")
+_STATUS_LABEL_PREFIX_RE = re.compile(r"[a-z0-9][a-z0-9._/-]*\s*\([#!]\d+\)\s*:\s*")
+_COLON_PREFIX_RE = re.compile(r"([^:\n]{1,40}):\s+")
 _OPTIONS_LINE_RE = re.compile(r"(?:^|(?<=[.?!])\s+)options:\s*(.+)$")
 _INLINE_ASK_SPLIT_RE = re.compile(
     r"(?:[—–;:,]|\.{3}|…)\s*(?=(?:(?:do|would|could|can|shall|should|will)\s+(?:you|i|we)\b|want\s+(?:me|us)\s+to\b))")
@@ -1047,9 +1060,13 @@ def _clause_free(clause, after_kind):
         m = head_re.match(joined)
         if m and (m.end() == len(joined) or joined[m.end()] == " "):
             tail = joined[m.end():].split()
+            if kind == "agent" and any(w in _AGENT_LANDING_NOUNS for w in tail):
+                return None
             ok = _object_ok(tail, kind != "action") and (not need_obj or _has_concrete_object(tail))
             return kind if ok else None
     verbs = _AGENT_BUILD_VERBS if after_kind == "agent" else _BUILD_VERBS
+    if after_kind == "agent" and any(w in _AGENT_LANDING_NOUNS for w in rest):
+        return None
     if after_kind in ("described", "agent") and (
         (rest[0] in _NOUN_LEAD and len(rest) <= 3) or (rest[0] in verbs and _has_concrete_object(rest[1:]))
     ) and _object_ok(rest[1:], True):  # "… to fix the panel and the button", "… and add a test"
@@ -1072,25 +1089,49 @@ def _norm_ask_text(text):
 
 
 def _strip_status_labels(s):
-    """Iteratively peel leading workspace or colon labels ('ws (#1): ...', '#42: ...') without recursion."""
-    while s:
-        if m := _STATUS_LABEL_RE.match(s):
-            s = m.group(1).strip()
+    """Iteratively peel leading workspace or benign colon labels ('ws (#1): ...', '#42: ...') in O(n) without recursion."""
+    pos, n = 0, len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if m := _STATUS_LABEL_PREFIX_RE.match(s, pos):
+            pos = m.end()
             continue
-        if _STATEMENT_LEAD_RE.match(s) and (cm := _COLON_PREFIX_RE.match(s)) and len(cm.group(1).split()) <= 4:
-            s = cm.group(2).strip()
-            continue
+        if _STATEMENT_LEAD_RE.match(s, pos) and (cm := _COLON_PREFIX_RE.match(s, pos)):
+            head = cm.group(1)
+            if len(head.split()) <= 4 and not (
+                _OFFER_RE.search(head) or _STATEMENT_PLAN_RE.search(head) or COMMIT_ACTION_RE.search(head)
+            ):
+                pos = cm.end()
+                continue
         break
-    return s
+    return s[pos:].strip()
+
+
+def _has_present_commit_verb(s):
+    cleaned = _STATUS_MERGEABLE_RE.sub(" ", s)
+    for m in _PRESENT_COMMIT_VERB_RE.finditer(cleaned):
+        before = cleaned[max(0, m.start() - 32):m.start()]
+        if not _PLURAL_NOUN_PRE_RE.search(before):
+            return True
+    return False
+
+
+def _has_comma_imperative(s):
+    for sub in re.split(r",\s*(?:(?:so|and|then)\s+)?", s)[1:]:
+        sub = sub.strip()
+        if sub and COMMIT_ACTION_RE.match(sub) and not _PAST_COMMIT_LEAD_RE.match(sub):
+            return True
+    return False
 
 
 def _is_status_clause(clause):
     s = _strip_status_labels((clause or "").strip())
     if not s or "?" in s or _OFFER_RE.search(s) or _STATEMENT_PLAN_RE.search(s):
         return False
-    if _FIRST_PERSON_PROG_RE.search(s) and COMMIT_ACTION_RE.search(s):
+    if any(COMMIT_ACTION_RE.fullmatch(m.group(1)) for m in _FIRST_PERSON_PROG_COMMIT_RE.finditer(s)):
         return False
-    if _PRESENT_COMMIT_VERB_RE.search(_STATUS_MERGEABLE_RE.sub(" ", s)):
+    if _has_present_commit_verb(s) or _has_comma_imperative(s):
         return False
     return bool(_STATEMENT_LEAD_RE.match(s))
 
@@ -1149,8 +1190,15 @@ def head_bound(text, options=()):
     all_opts = inline_opts + opts
     if not ask_sents and not all_opts:
         return True
-    has_work_ask = bool(_FREE_AGENT_HEAD_RE.search(" ".join(ask_sents)))
-    checked_opts = [o for o in all_opts if not (has_work_ask and _NARROW_WORK_OPT_RE.fullmatch(o.strip(" .!?")))]
+    has_agent_ask = bool(_FREE_AGENT_HEAD_RE.search(" ".join(ask_sents)))
+    has_ask_action = has_agent_ask or any(FREE_ACTION_RE.search(a) for a in ask_sents)
+    checked_opts = [o for o in all_opts if not (has_agent_ask and _NARROW_WORK_OPT_RE.fullmatch(o.strip(" .!?")))]
+    if not has_ask_action:
+        if not checked_opts or not all(
+            FREE_ACTION_RE.search(o) or _FREE_AGENT_HEAD_RE.search(o) or _DECLINE_OPT_RE.fullmatch(o.strip(" .!?"))
+            for o in checked_opts
+        ):
+            return True
     asks = ask_sents + checked_opts
     if not any(FREE_ACTION_RE.search(a) or _FREE_AGENT_HEAD_RE.search(a) for a in asks):
         return True
@@ -2411,10 +2459,13 @@ _OLD_SHA_PREFIX_RE = re.compile(
     re.I,
 )
 _UNREVIEWED_SHA_RE = re.compile(
-    r"\b(?:haven't|have not|hasn't|has not|didn't|did not|not yet|never)\s+"
-    r"(?:reviewed|looked|checked|seen|inspected|verified)\b|\bunreviewed\b",
+    r"\b(?:haven't|have not|hasn't|has not|didn't|did not|not yet|never)"
+    r"(?:\s+(?:yet|even|actually))?\s+"
+    r"(?:reviewed|looked(?:\s+at)?|checked|inspected|verified|read|"
+    r"seen\s+(?:it|that|this|them|the\s+(?:new|latest|updated|diff|commit|push|change|head)))\b|\bunreviewed\b",
     re.I,
 )
+_REVIEWED_SHA_RE = re.compile(r"\b(?:i|we)\s+(?:have\s+)?(?:reviewed|checked|inspected|audited|verified|looked\s+at)\b", re.I)
 _QUOTED_TITLE_RE = re.compile(r'["“][^"\n”]{1,200}["”]')
 _REF_TOKEN_RE = re.compile(r"(?<![\w#!])[#!]\d+(?!\d)")
 
@@ -2429,56 +2480,61 @@ def _mentions_target(seg, target_ref, target_label):
     return bool(len(target_label) > 3 and re.search(rf"(?<![\w/.-]){re.escape(target_label)}(?![\w/-])", seg, re.I))
 
 
+def _split_target_clauses(sent):
+    if len(_REF_TOKEN_RE.findall(sent)) > 1:
+        return [c for c in re.split(r",\s*|\s+and\s+", sent) if c.strip()]
+    return [sent]
+
+
 def _sha_segments(plain):
     """Yield clause-level segments of `plain` so multi-target SHA attributions stay scoped to their own target."""
     for sent in re.split(r"(?<=[.?!])\s+|\n+|;", plain):
-        if not sent.strip():
-            continue
-        if len(_REF_TOKEN_RE.findall(sent)) > 1:
-            yield from (c for c in re.split(r",\s*|\s+and\s+", sent) if c.strip())
-        else:
-            yield sent
+        if sent.strip():
+            yield from _split_target_clauses(sent)
 
 
-def _in_quoted_title(seg, start, end):
-    for qm in _QUOTED_TITLE_RE.finditer(seg):
-        if qm.start() <= start and end <= qm.end() and re.search(r"\s", qm.group(0)):
-            return True
-    return False
-
-
-def _segment_current_shas(seg):
+def _segment_current_shas(seg, *, skip_quoted=True):
     if _UNREVIEWED_SHA_RE.search(seg):
         return []
+    quoted = (
+        [(qm.start(), qm.end()) for qm in _QUOTED_TITLE_RE.finditer(seg) if re.search(r"\s", qm.group(0))]
+        if skip_quoted else []
+    )
+    qi, nq = 0, len(quoted)
     out: list[str] = []
     for m in _HEX_SHA_RE.finditer(seg):
+        while qi < nq and quoted[qi][1] <= m.start():
+            qi += 1
+        if qi < nq and quoted[qi][0] <= m.start() and m.end() <= quoted[qi][1]:
+            continue
         before = seg[max(0, m.start() - 48):m.start()]
-        if _OLD_SHA_PREFIX_RE.search(before) or _in_quoted_title(seg, m.start(), m.end()):
+        if _OLD_SHA_PREFIX_RE.search(before):
             continue
         out.append(m.group(0).lower())
     return out
 
 
-def _ask_cites_other_sha(question_plain, target, target_ref, target_label, multi_target):
-    """True when the ask itself names a current commit SHA for this target that disagrees with `target`."""
-    for seg in _sha_segments(question_plain):
-        if "?" not in seg and not _OFFER_RE.search(seg.lower()) and _is_status_statement(_norm_ask_text(seg)):
+def _ask_cites_other_sha(question_plain, target, target_ref, target_label):
+    """True when the ask (or a prior 'I reviewed <sha>' claim) names a different commit SHA for this target."""
+    for sent in re.split(r"(?<=[.?!])\s+|\n+|;", question_plain):
+        if not sent.strip():
             continue
-        shas = _segment_current_shas(seg)
-        if not shas:
+        is_ask = "?" in sent or bool(_OFFER_RE.search(sent.lower())) or not _is_status_statement(_norm_ask_text(sent))
+        if not is_ask and not _REVIEWED_SHA_RE.search(sent):
             continue
-        other_refs = [r for r in _REF_TOKEN_RE.findall(seg) if r != target_ref]
-        hits_target = _mentions_target(seg, target_ref, target_label)
-        if multi_target and other_refs and not hits_target:
-            continue
-        if not multi_target and other_refs and not hits_target:
-            continue
-        if any(not target.startswith(tok) for tok in shas):
-            return True
+        for seg in _split_target_clauses(sent):
+            shas = _segment_current_shas(seg, skip_quoted=False)
+            if not shas:
+                continue
+            other_refs = [r for r in _REF_TOKEN_RE.findall(seg) if r != target_ref]
+            if other_refs and not _mentions_target(seg, target_ref, target_label):
+                continue
+            if any(not target.startswith(tok) for tok in shas):
+                return True
     return False
 
 
-def _reply_reports_head(text, sha, *, question=None, target_ref="", target_label="", multi_target=False, _stripped=False):
+def _reply_reports_head(text, sha, *, question=None, target_ref="", target_label="", multi_target=False):
     """True when `text` visibly cites a 7-40 hex prefix of `sha` as the current/new head for this target, not only as an
     old/unreviewed/quoted-title SHA, and the ask does not cite a conflicting commit SHA."""
     if not text or not sha:
@@ -2486,13 +2542,16 @@ def _reply_reports_head(text, sha, *, question=None, target_ref="", target_label
     target = str(sha).strip().lower()
     if not re.fullmatch(r"[0-9a-f]{7,40}", target):
         return False
-    plain = str(text) if _stripped else _strip_md_links(text)
-    q_plain = (str(question) if _stripped else _strip_md_links(question)) if question is not None else plain
-    if _ask_cites_other_sha(q_plain, target, target_ref, target_label, multi_target):
+    plain = _strip_md_links(text)
+    q_plain = _strip_md_links(question) if question else plain
+    if _ask_cites_other_sha(q_plain, target, target_ref, target_label):
         return False
-    for seg in _sha_segments(plain):
+    segs = list(_sha_segments(plain))
+    for i, seg in enumerate(segs):
         shas = _segment_current_shas(seg)
         if not any(target.startswith(tok) for tok in shas):
+            continue
+        if i + 1 < len(segs) and not _HEX_SHA_RE.search(segs[i + 1]) and _UNREVIEWED_SHA_RE.search(segs[i + 1]):
             continue
         other_refs = [r for r in _REF_TOKEN_RE.findall(seg) if r != target_ref]
         hits_target = _mentions_target(seg, target_ref, target_label)
@@ -2504,18 +2563,17 @@ def _reply_reports_head(text, sha, *, question=None, target_ref="", target_label
     return False
 
 
-def _reported_new_head(fresh_id, identity, reply_plain, question_plain="", *, multi_target=False, name=""):
+def _reported_new_head(fresh_id, identity, reply_plain, question_plain, *, multi_target=False, name=""):
     """Single source of truth: True when `fresh_id` moved to a new head SHA that `reply_plain` reports for `identity`."""
     if not (isinstance(fresh_id, tuple) and isinstance(identity, tuple) and len(fresh_id) > 3 and len(identity) > 3):
         return False
     new_sha = fresh_id[3]
     if not new_sha or new_sha == identity[3]:
         return False
-    mr = identity[2] if len(identity) > 2 else ""
     label = name.split("@id-")[0] if name else ""
     return _reply_reports_head(
-        reply_plain, new_sha, question=question_plain or reply_plain, target_ref=mr, target_label=label,
-        multi_target=multi_target, _stripped=True,
+        reply_plain, new_sha, question=question_plain, target_ref=identity[2], target_label=label,
+        multi_target=multi_target,
     )
 
 
@@ -2564,12 +2622,13 @@ def _merge_question_targets(question, snapshot, reply=None):
     reply_plain = _strip_md_links(reply if reply is not None else question)
     question_plain = _strip_md_links(question)
     multi_target = len(all_targets) > 1
-    if _HEX_SHA_RE.search(reply_plain):
+    cited = _HEX_SHA_RE.findall(reply_plain)
+    if cited and any(not any(ident[3].lower().startswith(tok.lower()) for ident in raw.values()) for tok in cited):
         try:
             import dash
             fresh_pool = _allow_identities(dash.board(with_ids=True)[1])
         except Exception as e:
-            _log_question_stale("save", "board", "error", bound=True, exc=e)
+            diag.event("board_error", phase="save", **diag.failure(e))
             fresh_pool = {}
         for name, identity in list(raw.items()):
             fresh_id = fresh_pool.get(name)

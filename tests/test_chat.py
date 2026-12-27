@@ -6554,10 +6554,18 @@ def test_head_bound_ignores_status_prose_and_allows_agent_next_steps():
         "CI passed on your push and it merges cleanly. Should I have it keep working on the fix?",
         "Merged #41. Want me to watch #42?",
         "Pushed the fix to #42. Should I have it work on the audit?",
+        "The agent pushed 3 commits. Should I have it keep working on the fix?",
+        "The PR has two commits. Should I watch #42?",
+        "Your last two pushes landed. Want me to watch #42?",
+        "There are no updates yet. Should I watch #42?",
+        "Your push landed — all checks passed. Should I watch #42?",
+        "We're green and #41 merged. Want me to watch #42?",
+        "Should I have it find the flaky test on #42?",
         # Option-only commit-free asks and punctuated Options lines
         "#42?\nOptions: Watch #42 | Hold #42",
         "What next for #42?\nOptions: Watch #42 | Hold #42",
         "#42 is green. What next?\nOptions: Full send #42 | Hold #42",
+        "Your push landed on #42. What next?\nOptions: Watch #42 | Leave it",
         "Should I watch #42?\nOptions: Yes, watch it. | No, leave it.",
     ):
         assert not chat.head_bound(free_q), free_q
@@ -6599,17 +6607,23 @@ def test_head_bound_keeps_commit_bound_asks_and_options_protected():
         "Start a space for the flaky test?\nOptions: Start space | Just finish this PR",
         "Your push landed ... should I have it take the change through review?\nOptions: Yes | Just finish this PR",
         "#42?\nOptions: Just finish this change",
-        # Vague/anaphoric/lifecycle agent directions stay bound
+        # Elliptical merge ask with affirmative filler option must stay bound even beside a free option
+        "#42 is ready to merge. Want me to?\nOptions: Yes | Hold",
+        # Vague/anaphoric/lifecycle/landing agent directions stay bound
         "#42 is ready to merge. Should I have it handle that?",
         "PR #42 is ready to merge. Should I have it handle it?",
         "Should I have it handle the fast-forward of #42?",
+        "Should I have it work on the fast-forward of #42?",
         "Should I have it take #1145 through the lifecycle?",
         "Should I have it take #1145 through the pipeline?",
+        "Should I have it take the change through review and the lifecycle?",
+        "Should I have it run the tests and then the fast-forward?",
         "Should I have it make #42 live?",
         "Should I have it make it go in?",
         "Should I have it sort out #42?",
         "#42 is ready to merge. Should I have it fix that?",
         "#42 is ready to merge. Should I have it fix it?",
+        "Should I have it find that?",
         "#42 is ready to merge. Should I have it take the change through review and handle that?",
         "Should I have it take the change through review and handle the fast-forward of #42?",
         "Should I have it take the change through review and make #42 live?",
@@ -6619,13 +6633,24 @@ def test_head_bound_keeps_commit_bound_asks_and_options_protected():
         "Your push landed — merge #42. Should I watch #42?",
         "The PR is green; approve #42. Should I watch #42?",
         "Merged #41; merge #42. Want me to watch #43?",
+        "Merged #41, merge #42 next. Want me to watch #43?",
+        "#42 is green, merge it. Should I watch #43?",
+        "The PR is green, so approve #42. Should I watch #42?",
+        "I will merge #42: the checks passed. Watch #42?",
+        "I'll merge #42: CI is green. Watch #42?",
         "The plan is to merge #42 when green. Want me to watch it?",
         "My recommendation is to merge #42 now. Should I also watch #43?",
         "I intend to merge #42. Should I watch #42?",
         "I want to merge #42. Should I watch #42?",
         "I'm merging #42. Should I watch #42?",
         "#42 merges into main on your yes. Should I also watch #42?",
+        "The PR merges into main. Should I watch #42?",
         "That merges #42 into main. Turn full send on for #42?",
+        "That rolls back #42 on main. Should I watch #42?",
+        "That cherry-picks #42. Should I watch #42?",
+        "That cleans up feature-one. Should I watch #42?",
+        "That tears down feature-one. Should I watch #42?",
+        "That accepts #42. Should I watch #42?",
         "PR #42 lands on main once you say yes. Should I watch #43?",
         "Let's merge #42. Should I watch #43?",
         "#42: merge it.\nShould I watch #43?",
@@ -6712,14 +6737,13 @@ def test_incident_1161_reply_survives_head_move_during_compose_and_answer(gl_hom
 
 
 def test_reply_reports_head_matches_only_visible_current_sha_prefix():
-    import time
-
     sha_a = "aaaa111122223333444455556666777788889999"
     sha_b = "bbbb999988887777666655554444333322221111"
     sha_c = "cccc333344445555666677778888999900001111"
     assert chat._reply_reports_head("Your push landed at bbbb999. Merge #42?", sha_b)
     assert chat._reply_reports_head(f"Now at `{sha_b}`. Approve #42?", sha_b)
     assert chat._reply_reports_head("Moved from aaaa111 to bbbb999. Approve #42?", sha_b)
+    assert chat._reply_reports_head("I reviewed bbbb999 and haven't seen any problems. Approve #42?", sha_b)
     assert not chat._reply_reports_head("Moved from aaaa111 to bbbb999. Approve #42?", sha_a)
     assert not chat._reply_reports_head("Pushed bbbb999 (was aaaa111). Approve #42?", sha_a)
     assert not chat._reply_reports_head("Previous head: **BBBB999**. Approve #42 at aaaa111?", sha_b)
@@ -6730,13 +6754,17 @@ def test_reply_reports_head_matches_only_visible_current_sha_prefix():
         "I reviewed aaaa111; bbbb999 just landed and I haven't looked at it. Approve #42 at aaaa111?", sha_b
     )
     assert not chat._reply_reports_head("bbbb999 just landed and I haven't looked at it. Approve #42?", sha_b)
+    assert not chat._reply_reports_head(
+        "I reviewed aaaa111. bbbb999 just landed. I haven't looked at it. Approve #42?", sha_b
+    )
     assert not chat._reply_reports_head('PR #42 ("bump to bbbb999") is ready. Approve #42?', sha_b)
+    assert not chat._reply_reports_head('PR #42 is at BBBB999. Approve #42 at "commit aaaa111"?', sha_b)
     assert not chat._reply_reports_head("var dead_beef = 1. Approve #42?", "deadbeef11112222333344445555666677778888")
     assert not chat._reply_reports_head("Your push landed. Merge #42?", sha_b)
     assert not chat._reply_reports_head("Short sha bbbb99 doesn't count.", sha_b)
     assert not chat._reply_reports_head(f"Hidden in [link](https://example.com/{sha_b}). Merge #42?", sha_b)
     assert not chat._reply_reports_head("Merge #42 at B?", "B")
-    # Target attribution: cross-PR and multi-target scoping
+    # Target attribution: cross-PR and multi-target scoping + conflicting first-target SHA
     assert not chat._reply_reports_head("Pushed bbbb999 on #99. Approve #42?", sha_b, target_ref="#42", target_label="qa")
     assert not chat._reply_reports_head(
         "Pushed bbbb999. Approve #42 and #43?", sha_b, target_ref="#42", target_label="qa", multi_target=True
@@ -6751,10 +6779,16 @@ def test_reply_reports_head_matches_only_visible_current_sha_prefix():
     assert chat._reply_reports_head(multi, sha_b, target_ref="#42", target_label="qa", multi_target=True)
     assert chat._reply_reports_head(multi, sha_c, target_ref="#43", target_label="other", multi_target=True)
     assert not chat._reply_reports_head(multi, sha_c, target_ref="#42", target_label="qa", multi_target=True)
-    # Linear-time link stripping on pathological unmatched '[' runs
+    assert not chat._reply_reports_head(
+        "#42 at BBBB999 and #43 at CCCC333. #42 at AAAA111 and #43 at CCCC333?",
+        sha_b, target_ref="#42", target_label="qa", multi_target=True,
+    )
+    # Linear-time link stripping and quoted-span scanning on pathological inputs
     t0 = time.monotonic()
     assert chat._reply_reports_head("[" * 16000 + " Pushed bbbb999. Approve #42?", sha_b)
-    assert time.monotonic() - t0 < 0.5
+    assert chat._reply_reports_head("[](" * 8000 + " Pushed bbbb999. Approve #42?", sha_b)
+    assert chat._reply_reports_head(('"foo bar" abcdef0 ' * 2000) + "Pushed bbbb999. Approve #42?", sha_b)
+    assert time.monotonic() - t0 < 2.0
 
 
 def test_head_bound_question_accepts_new_head_reported_in_reply_and_pins_it(gl_home, monkeypatch):
