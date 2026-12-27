@@ -1,6 +1,18 @@
 import Foundation
 import Observation
 
+/// Where a workspace is: its host's id there, and its own.
+struct Place: Hashable, Sendable { let host: URL, id: String }
+
+/// What you've begun to tell a workspace's agent. The store keeps it, so it outlives the screen.
+struct Draft {
+    var words = ""
+    var about: String?    // the question on screen when the words were begun: they answer that one, not a later one
+    var note: String?     // why the last message didn't go, or that it did
+    var going: Message?   // on its way
+    var unsure: Message?  // sent, with no word back: the same again keeps its id
+}
+
 /// Everything the screens show: each paired host, its open questions, and the answers on their way.
 @Observable @MainActor final class Store {
     struct HostState: Identifiable {
@@ -9,13 +21,22 @@ import Observation
         var etag: String?
         var updated: Date?      // when the questions were last known to be right
         var trouble: Trouble?
-        var loft: LoftPage?
-        var loftEtag: String?
-        var loftFailed = false  // the host answers, but not with its goals
+        var loftPage = Paged<LoftPage>()
+        var boardPage = Paged<BoardPage>()
+        var loft: LoftPage? { loftPage.page }
         var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
-        var loftSeq = 0         // the same, for its goals
         var id: URL { host.id }
+    }
+
+    /// A page as the host last sent it. `failed`: the host answers, but not with this. `seq` goes up on each fetch, so an older one ending last is dropped.
+    struct Paged<T> { var page: T?, etag: String?, failed = false, updated: Date?, seq = 0 }
+
+    /// A workspace and the host it's on.
+    struct Spot: Identifiable, Hashable {
+        let host: Host, space: Space
+        var place: Place { Place(host: host.id, id: space.id) }
+        var id: Place { place }
     }
 
     /// A question and the host asking it: ids repeat across hosts.
@@ -55,8 +76,10 @@ import Observation
     var done: Notice?                                   // the last answer's result, shown for a few seconds
     var opened: String?                                 // the Asked.id of a notification that was tapped
     var muted = false                                   // notifications are turned off for Greenlight in Settings
+    var drafts: [Place: Draft] = [:]
     private(set) var away: Away?                        // as the hosts keep them; nil until one has said
-    private let vault: any HostVault, every: Duration
+    private let vault: any HostVault
+    let every: Duration  // between refreshes
 
     init(vault: any HostVault = Vault(), every: Duration = .seconds(4)) {
         (self.vault, self.every) = (vault, every)
@@ -84,7 +107,7 @@ import Observation
     // ---- the Loft, across hosts
 
     /// Nothing to show yet, and a host still to answer. The goals of one that has aren't kept back for the others.
-    var loadingGoals: Bool { goals.isEmpty && hosts.contains { $0.loft == nil && !$0.loftFailed && $0.trouble == nil } }
+    var loadingGoals: Bool { goals.isEmpty && hosts.contains { $0.loft == nil && !$0.loftPage.failed && $0.trouble == nil } }
 
     /// One goal per id. The same PR open on two hosts is one goal: the copy Chief drives, else the more urgent.
     var goals: [Goal] {
@@ -120,6 +143,30 @@ import Observation
         hosts.first { $0.id == a.host.id }?.loft?.goals.first { $0.asks.contains(a.q.id) }.map { "Holds up \($0.title)" } ?? a.q.headline
     }
 
+    /// The workspace a part's row opens, on the host this copy of it came from.
+    func place(_ p: Goal.Part, of goal: String) -> Place? {
+        guard let id = p.workspace, let h = hosts.first(where: { $0.loft?.goals.contains { $0.id == goal && $0.parts?.contains(p) == true } == true }) else { return nil }
+        return Place(host: h.id, id: id)
+    }
+
+    // ---- the Center, across hosts
+
+    var loadingBoard: Bool { hosts.contains { $0.boardPage.page == nil && !$0.boardPage.failed && $0.trouble == nil } }
+
+    /// Every workspace, the most urgent first. The same PR open on two hosts is shown from the one where it's more urgent, but a host with several on it keeps them all.
+    var spots: [Spot] {
+        let all = hosts.flatMap { h in (h.boardPage.page?.workspaces ?? []).map { Spot(host: h.host, space: $0) } }
+        func pr(_ s: Spot) -> String { s.space.project + s.space.ref }
+        var best: [String: Spot] = [:], count: [String: Int] = [:]
+        for s in all { count["\(s.host.id) \(pr(s))", default: 0] += 1 }
+        for s in all where !s.space.ref.isEmpty {
+            if let b = best[pr(s)], b.space.state.rank <= s.space.state.rank { continue }
+            best[pr(s)] = s
+        }
+        return all.filter { s in best[pr(s)].map { $0.host.id == s.host.id } ?? true || count["\(s.host.id) \(pr(s))", default: 0] > 1 }
+            .sorted { ($0.space.state.rank, $0.space.name, $0.host.name, $0.space.id) < ($1.space.state.rank, $1.space.name, $1.host.name, $1.space.id) }
+    }
+
     // ---- hosts
 
     func pair(_ link: PairLink, phone: String) async throws(Trouble) {
@@ -139,6 +186,7 @@ import Observation
             throw .refused("Your iPhone couldn't save the pairing. Restart it and pair again.")
         }
         hosts = kept
+        dropDrafts(host.id)
         hostNotice = nil
         pruneQuestionState(droppingHostURL: host.id)
         for old in replaced where old.token != host.token {
@@ -146,7 +194,7 @@ import Observation
                 hostNotice = "\(old.name) still lists an older pairing for this iPhone. Check it with phone_api.py devices."
             }
         }
-        Task { await refreshLoft(host.id) }  // the sheet closes on the questions, however long the board takes
+        Task { await refreshPages(host.id) }  // the sheet closes on the questions, however long the board takes
         await refreshHost(host.id)
     }
 
@@ -163,6 +211,7 @@ import Observation
             return .notSaved
         }
         hosts = remaining
+        dropDrafts(host.id)
         pruneQuestionState()
         if !told {
             hostNotice = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
@@ -172,13 +221,16 @@ import Observation
         return .done
     }
 
+    /// A new pairing is a new phone to the host, so it can't tell that a message was sent before.
+    private func dropDrafts(_ host: URL) { drafts = drafts.filter { $0.key.host != host } }
+
     // ---- questions
 
     /// Keeps the lists current while the app is open. Each at its own pace: a slow board never holds up a new question.
     func follow() async {
-        async let goals: Void = poll { await self.refreshGoals() }
+        async let pages: Void = poll { await self.refreshPages() }
         await poll { await self.refreshQuestions() }
-        await goals
+        await pages
     }
 
     private func poll(_ refresh: () async -> Void) async {
@@ -189,13 +241,13 @@ import Observation
     }
 
     func refresh() async {
-        async let goals: Void = refreshGoals()
+        async let pages: Void = refreshPages()
         await refreshQuestions()
-        await goals
+        await pages
     }
 
     private func refreshQuestions() async { await eachHost { await self.refreshHost($0) } }
-    private func refreshGoals() async { await eachHost { await self.refreshLoft($0) } }
+    private func refreshPages() async { await eachHost { await self.refreshPages($0) } }
 
     private func eachHost(_ refresh: @escaping @MainActor (URL) async -> Void) async {
         if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
@@ -204,21 +256,27 @@ import Observation
         }
     }
 
-    private func refreshLoft(_ id: URL) async {
-        guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return }
-        hosts[idx].loftSeq += 1
-        let was = hosts[idx]
-        let got: Result<(LoftPage, etag: String?)?, Trouble>
-        do throws(Trouble) { got = .success(try await API.loft(was.host, etag: was.loftEtag)) } catch { got = .failure(error) }
+    /// Its goals and its workspaces: the two pages read from its board.
+    private func refreshPages(_ id: URL) async {
+        async let goals: Void = refresh(id, \.loftPage) { h, etag throws(Trouble) in try await API.loft(h, etag: etag) }
+        await refresh(id, \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) }
+        await goals
+    }
+
+    private func refresh<T: Sendable>(_ id: URL, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
+        guard let at0 = hosts.firstIndex(where: { $0.id == id }) else { return }
+        hosts[at0][keyPath: at].seq += 1
+        let was = hosts[at0], seq = was[keyPath: at].seq
+        let got: Result<(T, etag: String?)?, Trouble>
+        do throws(Trouble) { got = .success(try await get(was.host, was[keyPath: at].etag)) } catch { got = .failure(error) }
         // as in refreshHost: revoked, answered or superseded meanwhile
         guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }),
-              hosts[i].round == was.round, hosts[i].loftSeq == was.loftSeq else { return }
+              hosts[i].round == was.round, hosts[i][keyPath: at].seq == seq else { return }
         switch got {
-        case .success(let new):
-            if let new { (hosts[i].loft, hosts[i].loftEtag) = (new.0, new.etag) }
-            hosts[i].loftFailed = false
+        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, updated: .now, seq: seq)
+        case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].updated) = (false, .now)
         case .failure(.unpaired): markUnpaired(was.host)
-        case .failure: hosts[i].loftFailed = true
+        case .failure: hosts[i][keyPath: at].failed = true
         }
     }
 
@@ -306,7 +364,7 @@ import Observation
             hosts[i].trouble = .unpaired
             hosts[i].questions = []
             hosts[i].etag = nil
-            (hosts[i].loft, hosts[i].loftEtag) = (nil, nil)
+            (hosts[i].loftPage, hosts[i].boardPage) = (Paged(), Paged())
             hosts[i].round += 1
         }
         pruneQuestionState()

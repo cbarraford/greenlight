@@ -283,9 +283,16 @@ import XCTest
             title("Two answers needed")
             shot("loft-" + look)
             found += try audit("loft", look)
+            for tab in ["Center", "Loft"] {  // it shows on both floors
+                app.tabBars.buttons[tab].tap()
+                title(tab == "Loft" ? "Two answers needed" : tab)
+                let count = badge()
+                XCTAssertTrue(count.amber > 200 && count.red == 0, "Loft's count is amber, not the system's red: \(count)")
+            }
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Details for'")).firstMatch.tap()
             see(app.buttons["send"])
             shot("answer-" + look)
+            XCTAssertFalse(app.tabBars.buttons["Center"].exists, "the answer's own button has the bottom to itself")
             found += try audit("answer", look)
             app.navigationBars.buttons.firstMatch.tap()
             app.buttons["Hosts"].tap()

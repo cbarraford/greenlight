@@ -92,9 +92,10 @@ def waiting_term(
     done_ok: bool = False,
     *,
     wid: str | None = None,
+    any_state: bool = False,
     source: DashDataSource | None = None,
 ) -> str | tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]]:
-    """``(worktree, agent, terminal handle, terminal read)`` for the workspace's waiting agent, or an error string."""
+    """``(worktree, agent, terminal handle, terminal read)`` for the workspace's waiting agent (any_state: whatever it's doing), or an error string."""
     import greenlight  # noqa: PLC0415
     from dashboard_rows import live_state  # noqa: PLC0415
 
@@ -110,11 +111,16 @@ def waiting_term(
         all_terms = None
     if not w:
         return f"no workspace {name}"
+    if any_state:
+        if (ag or {}).get("external"):  # another program's agent has no terminal here, and this one's isn't its
+            ag = greenlight.primary_agent([a for a in w.get("agents") or [] if not a.get("external")])
+        if not ag:
+            return "no agent is open there"  # a terminal one has left may be at a shell, which would run what's typed
     state = (ag or {}).get("state")
     if ag and state == "working" and ag.get("shells"):
         row = resolve("_scan_of", _default_scan_of, source=source)(w["worktreeId"])
         state = live_state(row.get("agent") if isinstance(row.get("agent"), dict) else {}, ag, w)
-    if state != "waiting" and not (done_ok and state == "done"):
+    if not any_state and state != "waiting" and not (done_ok and state == "done"):
         return "its agent isn't waiting on you any more"
     pane = (ag or {}).get("paneKey")
     term_list = all_terms if all_terms is not None else greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
@@ -953,9 +959,10 @@ def _note_answer(name: str, what: str, text: str) -> None:
     import greenlight  # noqa: PLC0415
 
     hf = greenlight.history_file(name)
-    hf.parent.mkdir(parents=True, exist_ok=True)
-    with hf.open("a") as f:
-        f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you {what}: {' '.join(text.split())[:300]}\n")
+    with contextlib.suppress(OSError):  # it's typed by now: a full disk must not make it look unsent
+        hf.parent.mkdir(parents=True, exist_ok=True)
+        with hf.open("a") as f:
+            f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you {what}: {' '.join(text.split())[:300]}\n")
 
 
 def _batch_options(
@@ -1092,6 +1099,8 @@ def _send_answer_input(
         greenlight.orca("terminal", "send", "--terminal", h, "--text", key or "\x1b")
         if not resolve("_picker_closed", _picker_closed, source=source)(h):
             return ag, {"error": "the agent's menu didn't close; answer it in its workspace"}
+        if (draft := resolve("draft_under_menu", source=source)) and draft(h):  # the phone's: nobody is at that terminal to see it
+            return ag, {"error": "there was unsent text under that agent's menu; answer it in its workspace"}
         if chat:
             ended = _turn_ended(name, ag.get("stateStartedAt"), source=source)
             if isinstance(ended, str):
