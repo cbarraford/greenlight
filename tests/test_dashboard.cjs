@@ -2191,6 +2191,33 @@ test("a question that waits is Runway's heading even before the board has loaded
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: your place holds on a board with only merged changes, and through an empty first board; Center opens at its own top", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), at = () => p.evaluate(() => document.getElementById("main").scrollTop), saved = () => p.evaluate(() => dashSnapState().scroll.main), put = s => p.evaluate(s => mc.update(s), s), to = y => p.evaluate(y => { document.getElementById("main").scrollTop = y }, y);
+    const merged = Array.from({length: 10}, (_, i) => ({...puck("m" + i, "Change " + i, "idle"), mr: {iid: i + 1, ref: "#" + (i + 1), forge: "github", title: "Change " + i, state: "merged", merged_at: new Date((now - i) * 1000).toISOString()}}));
+    const live = Array.from({length: 40}, (_, i) => ({...puck("s" + i, "Solo " + i, "working"), full_send: true})), s = (scanned, pucks) => ({ts: now, scanned, merged, pucks});
+    await p.setViewportSize({width: 1300, height: 400});
+    await put(s(1, [])); await to(120);
+    assert.deepEqual([await at(), await saved()], [120, 120], "only merged work: it scrolls, and is saved");
+    await put(s(2, [])); assert.equal(await at(), 120);
+    await put(s(3, live)); assert.equal(await at(), 120, "a change that arrives doesn't throw you to the top");
+    await to(900); await put(s(4, []));
+    assert.ok(await at() < 900); assert.equal(await saved(), 900, "too short for it: the place is kept");
+    await put(s(5, live)); assert.equal(await at(), 900);
+    await put(s(6, [])); await to(30); await put(s(7, live));
+    assert.equal(await at(), 30, "you scrolled meanwhile: that's your place now");
+    await p.evaluate(() => mc.floor("greenlight")); await p.evaluate(() => mc.paletteAction("view", "list")); assert.equal(await at(), 0, "Center opens at its own top");
+    await p.evaluate(() => mc.floor("runway")); await to(500);
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await at(), 0, "from further down Runway too");
+    await p.evaluate(() => mc.floor("runway"));
+    await p.evaluate(s => { ui.snap = null; mc.restoreState({view: "runway", scroll: {main: 700}}); mc.update(s) }, s(8, []));
+    await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await put(s(9, live)); assert.equal(await at(), 700, "a relaunch whose first host has nothing");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: the keys stay in the page when their control goes, and a goal's list comes back where it was", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
