@@ -152,8 +152,24 @@ def _default_base(repo):
     """The default branch, as wt starts a branch with no base from; None (git's HEAD) when the repo names none."""
     remote = repo_config.base_remote_name(repo)
     remotes = (remote, "origin") if remote != "origin" else ("origin",)
-    refs = (*(f"{r}/{b}" for r in remotes for b in ("HEAD", "main", "master")), "main", "master")
-    return next((r for r in refs if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{r}^{{commit}}")), None)
+    for rem in remotes:
+        for ref in (f"{rem}/HEAD", f"{rem}/main", f"{rem}/master"):
+            if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
+                return ref
+        if rem != "origin":
+            ohead = ade_common.git(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
+            cands = ([f"{rem}/{ohead.removeprefix('origin/')}"] if ohead and ohead.startswith("origin/") else []) + [f"{rem}/develop"]
+            for ref in dict.fromkeys(cands):
+                if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
+                    return ref
+            refs = [r for r in ade_common.git(repo, "for-each-ref", "--format=%(refname:short)", f"refs/remotes/{rem}/").splitlines()
+                    if r and r != f"{rem}/HEAD"]
+            if len(refs) == 1:
+                return refs[0]
+    for ref in ("main", "master"):
+        if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
+            return ref
+    return None
 
 
 def create(repo, branch, base=None):

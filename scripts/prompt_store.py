@@ -29,18 +29,38 @@ def own_prompt(repo, kind):
     return greenlight.STATE / "prompts" / repo / f"{kind}.md"  # yours, private to this host
 
 
+def _repo_keys(repo, project=None):
+    """Short repo names in priority order: `repo`, then (on a fork clone) origin repo basename and checkout folder."""
+    proj = project or repo
+    main = greenlight.repo_main(proj) if proj else None
+    names = [repo] if repo else []
+    if main:
+        names.extend(_repo_config.fallback_repo_names(main, proj))
+    return list(dict.fromkeys(n for n in names if n and re.fullmatch(r"[\w.-]{1,100}", n) and not n.startswith(".")))
+
+
+def own_prompt_file(repo, kind, project=None):
+    """Existing user prompt file across `repo` and any fork fallback names, else `own_prompt(repo, kind)`."""
+    primary = own_prompt(repo, kind)
+    if primary.exists() or not (greenlight.STATE / "prompts").is_dir():
+        return primary
+    for key in _repo_keys(repo, project):
+        f = own_prompt(key, kind)
+        if f.exists():
+            return f
+    return primary
+
+
 def prompt_of(repo, kind, project=None):
     """(template, yours): ~/.greenlight/prompts/<repo>/<kind>.md, else your per-repo override's prompts.<kind>, else the
     repo main checkout's .greenlight/prompts/<kind>.md / config prompts.<kind> (once approved), else bundled prompts/<kind>.md.
     {default} in yours pulls in the one below it."""
-    from _gl import repo_config  # noqa: PLC0415
-
     proj = project or repo
     d = greenlight.repo_prompt(proj, kind) or (PROMPTS / f"{kind}.md").read_text().strip()
-    f = own_prompt(repo, kind)
+    f = own_prompt_file(repo, kind, proj)
     if f.exists():
         return f.read_text().strip().replace("{default}", d), True
-    own_p = (repo_config.override_for(greenlight.repo_main(proj), proj).get("prompts") or {}).get(kind)
+    own_p = (_repo_config.override_for(greenlight.repo_main(proj), proj).get("prompts") or {}).get(kind)
     if isinstance(own_p, str) and own_p.strip():
         return own_p.strip().replace("{default}", d), True
     return d, False
@@ -50,13 +70,22 @@ def _agents_file(repo):
     return greenlight.STATE / "prompts" / repo / "agents.json"  # {kind: {model, effort}}: the agent each button's prompt runs on
 
 
-def prompt_agents(repo):
-    """Settings › Repositories › Prompts' agent picks for repo: {kind: {"model": id, "effort": level}}, {} when none."""
+def _read_agents_file(repo):
     try:
         d = json.loads(_agents_file(repo).read_text())
     except (OSError, ValueError):
         return {}
     return d if isinstance(d, dict) else {}
+
+
+def prompt_agents(repo, project=None):
+    """Settings › Repositories › Prompts' agent picks for repo: {kind: {"model": id, "effort": level}}, {} when none."""
+    if not (greenlight.STATE / "prompts").is_dir():
+        return {}
+    out = {}
+    for key in reversed(_repo_keys(repo, project)):
+        out.update(_read_agents_file(key))
+    return out
 
 
 MODEL_ID_RE = harness.MODEL_RE  # a model id harness.interactive() takes (it lands on a command line, argv-quoted)
@@ -73,8 +102,8 @@ def pick_of(c):
     return harness.canonical(h), m, c.get("effort") if c.get("effort") in harness.EFFORTS else None
 
 
-def prompt_agent(repo, kind):
-    return pick_of(prompt_agents(repo).get(kind))
+def prompt_agent(repo, kind, project=None):
+    return pick_of(prompt_agents(repo, project).get(kind))
 
 
 def workspace_chain(pick=None):
@@ -125,7 +154,7 @@ def _set_prompt_agent(repo, kind, raw):
         return "bad agent pick"
     f = _agents_file(repo)
     with state_io.file_lock(f.parent.parent / f".{repo}.agents.lock"):
-        d = prompt_agents(repo)
+        d = _read_agents_file(repo)
         state_io.set_aside(f)  # damaged, it read as empty
         if o.get("model"):
             if not pick_of(o):
@@ -185,6 +214,10 @@ def autorun_for(config, repo, project=None):
     some, else the repo config's approved automation.autorun (greenlight.repo_autorun), kinds Auto-run knows only."""
     if repo in config:
         return config[repo]
+    if config:
+        for key in _repo_keys(repo, project):
+            if key in config:
+                return config[key]
     if not repo and not project:
         return {}
     try:
@@ -335,7 +368,7 @@ def _agent_moves(r, mr, repo, on, card, attempts):
     out = []
     vals = prompt_vals(r, ci=on["ci"])
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
-    picks = prompt_agents(repo)
+    picks = prompt_agents(repo, r.get("project"))
     for kind in ("conflicts", "ci", "threads", "verify", "review"):
         if on[kind]:
             text, own = filled_prompt(r, kind, vals)

@@ -248,6 +248,7 @@ def current_mr_state(r):
     mr = r.get("mr") or {}
     if not mr.get("iid"):
         return None
+    greenlight.seed_row_main(r)
     live = greenlight.mr_details(r["project"], mr["iid"], r["forge"])
     candidate = greenlight.release_milestone(r["project"], r["forge"]) if not live.get("milestone") and "milestone" in greenlight.lifecycle(r["project"])[1] else None
     nxt = greenlight.evaluate(r, live, candidate)
@@ -555,6 +556,7 @@ def _fix_prompt(r, m):
     if m.get("own") and not member:
         return m.get("auto") or m["prompt"]
     import prompt_store  # noqa: PLC0415
+    greenlight.seed_row_main(r)
     gates = prompt_store.FULL_SEND_AUTO if member else prompt_store.autorun_for(prompt_store._effective_autorun(), m.get("repo"), r.get("project"))
     g = gates.get(m["kind"])
     g = g if isinstance(g, int) and 0 <= g < len(prompt_store.AUTO[m["kind"]][1]) else 1
@@ -638,6 +640,7 @@ def may_push(r):
                 and (r.get("next") or {}).get("owner") != "parked" and not (intents.get("is_held") or intents.get("is_parked"))
                 and not greenlight.publish_stop(r, mr))  # the gate's reading: a title with "(parked)" can't hide your own
     import prompt_store  # noqa: PLC0415
+    greenlight.seed_row_main(r)
     picked = prompt_store.autorun_for(prompt_store._effective_autorun(), (r.get("project") or "").rsplit("/", 1)[-1], r.get("project"))
     return not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
 
@@ -770,7 +773,8 @@ def prompt_pick(r):
     if kind == "verify" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
         return None  # builder fix after verify fail / local-gate fail: never run the verifier's own pick
     import prompt_store  # noqa: PLC0415 - as brief(): the dashboard's own buttons' picks
-    return prompt_store.prompt_agent(r["project"].rsplit("/", 1)[-1], kind)
+    greenlight.seed_row_main(r)
+    return prompt_store.prompt_agent(r["project"].rsplit("/", 1)[-1], kind, r["project"])
 
 
 def fresh_verifier(r):

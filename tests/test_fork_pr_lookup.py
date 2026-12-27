@@ -1452,16 +1452,147 @@ def test_worktrunk_default_base_and_create_use_upstream_on_fork(tmp_path: Path, 
     assert worktrunk.create(str(main), "new-up") == "/wt/new-up"
     assert "--base" in wt_calls[0] and wt_calls[0][wt_calls[0].index("--base") + 1] == "upstream/main"
 
-    # 2. When upstream has neither HEAD nor main/master (e.g. default is develop), do NOT pass stale --base origin/main to wt.
+    # 2. When upstream uses `develop` (no HEAD/main/master), select upstream/develop (not stale origin/main).
     _git(main, "update-ref", "-d", "refs/remotes/upstream/main")
     _git(main, "update-ref", "refs/remotes/upstream/develop", upstream_main_sha)
     wt_calls.clear()
+    assert worktrunk._default_base(str(main)) == "upstream/develop"
     assert worktrunk.create(str(main), "new-dev") == "/wt/new-up"
+    assert "--base" in wt_calls[0] and wt_calls[0][wt_calls[0].index("--base") + 1] == "upstream/develop"
+
+    # 3. When upstream has ambiguous non-standard branches (no HEAD/main/master/develop), do NOT pass stale --base origin/main to wt.
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/develop")
+    _git(main, "update-ref", "refs/remotes/upstream/trunk", upstream_main_sha)
+    _git(main, "update-ref", "refs/remotes/upstream/canary", upstream_main_sha)
+    wt_calls.clear()
+    assert worktrunk.create(str(main), "new-ambig") == "/wt/new-up"
     assert "--base" not in wt_calls[0]
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/trunk")
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/canary")
     _git(main, "update-ref", "refs/remotes/upstream/main", upstream_main_sha)
 
-    # 3. Git worktree fallback (no wt binary): starts from upstream/main, not stale origin/main.
+    # 4. Git worktree fallback (no wt binary): starts from upstream/main, not stale origin/main.
     monkeypatch.setattr(worktrunk, "run", mock.Mock(side_effect=worktrunk._WtMissing("no wt")))
     monkeypatch.setattr(worktrunk, "_git_wt_dest", lambda _r, b: str(tmp_path / f"wt-{b}"))
     dest = worktrunk.create(str(main), "new-up-git")
     assert _git(Path(dest), "rev-parse", "HEAD") == upstream_main_sha
+
+
+def test_saved_fork_lifecycle_stops_automerge_on_tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import dash_rpc.admin as admin
+    import dash_settings
+    import orchestrate
+
+    monkeypatch.setattr(greenlight, "ME", "you")
+    monkeypatch.setitem(greenlight.CONFIG, "auto_merge", True)
+    monkeypatch.setitem(greenlight.CONFIG, "auto_ready", True)
+    monkeypatch.setitem(greenlight.CONFIG, "require_human_approval", False)
+
+    env = _make_fork_checkout(tmp_path)
+    main, wt = env["main"], env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+    ade_basement.remember(str(main))
+
+    # Pre-upgrade saved private lifecycle under origin's project name (`you__app.md`) disables auto_merge.
+    lc_dir = greenlight.STATE / "lifecycles"
+    lc_dir.mkdir(parents=True, exist_ok=True)
+    lc_file = lc_dir / "you__app.md"
+    lc_file.write_text("# you/app\n\nOptions: `auto_merge=false`\n\n1. `merge` — Merge it.\n", encoding="utf-8")
+    greenlight.REPO_MAIN.clear()
+
+    prs = [_gh_pr_node(90, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, author="you")]
+    calls = _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    info = ade_common.git_info(str(wt))
+    wts = [{**info, "id": str(wt), "worktreeId": str(wt), "displayName": "feat", "comment": "Fix #90", "agents": []}]
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": wts})
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+
+    res = greenlight.scan(save=True)
+    row = res["rows"][0]
+    assert row["project"] == "org/app"
+    assert greenlight.lifecycle_doc("org/app")["source"] == "yours"
+    assert greenlight.lifecycle_opts("org/app").get("auto_merge") == "false"
+    # Saved auto_merge=false keeps merge owned by "me", so orchestrate must NOT auto-merge!
+    assert row["next"]["step"] == "merge" and row["next"]["owner"] == "me"
+    actions = orchestrate.plan([row], {}, judge=False)
+    assert not any(a.get("do") == "merge" for a in actions)
+    assert not any(c[:3] == ["gh", "pr", "merge"] for c in calls)
+
+    # Resetting via Settings clears the fallback lifecycle file cleanly when no org__app.md exists.
+    dash_settings._handle_lifecycle("lifecycle-reset", "org/app", "",
+                                    lifecycle_key_fn=admin._lifecycle_key, find_repo_path_fn=lambda _a: str(main))
+    assert not lc_file.exists()
+
+
+def test_renamed_fork_preserves_autorun_prompts_agent_picks_and_settings_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    import dash_settings
+    import orchestrate
+    import prompt_store
+
+    env = _make_fork_checkout(tmp_path)
+    # Rename local checkout folder to `app-fork` and origin URL to `you/app-fork`.
+    renamed_main = tmp_path / "app-fork"
+    env["main"].rename(renamed_main)
+    wt = env["wt"]
+    # Point linked worktree gitdir back to renamed_main cleanly.
+    _git(renamed_main, "worktree", "repair", str(wt))
+    _git(renamed_main, "remote", "set-url", "origin", "https://github.com/you/app-fork.git")
+    ade_basement.remember(str(renamed_main))
+    greenlight.REPO_MAIN.clear()
+
+    sha = _git(wt, "rev-parse", "HEAD")
+    # Save pre-upgrade Auto-run gate ("Stop before push"), custom prompt, and agent pick under `app-fork`.
+    (greenlight.STATE / "autorun.json").write_text(json.dumps({"app-fork": {"conflicts": 0}}), encoding="utf-8")
+    pdir = greenlight.STATE / "prompts" / "app-fork"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "conflicts.md").write_text("Custom fork conflict steps for {target} on origin/{target}\n", encoding="utf-8")
+    (pdir / "agents.json").write_text(json.dumps({"conflicts": {"model": "codex:gpt-5"}}), encoding="utf-8")
+
+    mr = {
+        "iid": 95, "ref": "#95", "web_url": "https://github.com/org/app/pull/95", "title": "Fix fork",
+        "source_branch": "feat", "target_branch": "main", "sha": sha, "role": "author", "state": "opened",
+        "conflicts": True, "fork": True, "head_repo": "you/app-fork",
+    }
+    row = {"id": str(wt), "name": "feat", "path": str(wt), "branch": "feat", "project": "org/app",
+           "forge": "github", "goal": "Fix #95", "mr": mr, "next": {"step": "no_conflicts", "owner": "agent"}}
+
+    assert prompt_store.autorun_for(prompt_store.autorun(), "app", "org/app") == {"conflicts": 0}
+    assert orchestrate.may_push(row) is False
+    assert orchestrate.prompt_pick(row) == ("codex", "gpt-5", None)
+    text, own = prompt_store.filled_prompt(row, "conflicts")
+    assert own is True and "Custom fork conflict steps for main on upstream/main" in text
+    mv = prompt_store.moves(row)
+    conf_move = next(m for m in mv if m["kind"] == "conflicts")
+    assert "Stop before pushing" in conf_move["auto"]
+    assert "OK to git push --force-with-lease" not in conf_move["auto"]
+
+    # Settings edits under `app-fork` take effect immediately on `org/app` rows.
+    dash_settings._handle_autorun("autorun-set", "app-fork", json.dumps({"conflicts": 1}))
+    assert prompt_store.autorun_for(prompt_store.autorun(), "app", "org/app") == {"conflicts": 1}
+    dash_settings._handle_prompt("prompt-set", "app-fork/conflicts", "Updated prompt for origin/{target}")
+    updated_text, _ = prompt_store.filled_prompt(row, "conflicts")
+    assert "Updated prompt for upstream/main" in updated_text
+
+
+def test_insteadof_shorthand_and_develop_default_upstream(tmp_path: Path):
+    import intake
+
+    env = _make_fork_checkout(tmp_path)
+    main, wt = env["main"], env["wt"]
+    upstream_main_sha = _git(main, "rev-parse", "upstream/main")
+
+    # 1. URL shorthand via git insteadOf on upstream (`gh:org/app.git`) agrees across repo_config, ade_common, and audit.
+    _git(main, "config", "url.https://github.com/.insteadOf", "gh:")
+    _git(main, "remote", "set-url", "upstream", "gh:org/app.git")
+    assert repo_config.base_remote_name(wt) == "upstream"
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+    assert ade_common.base_remote(str(wt))[0] == "upstream"
+    assert audit.target_remote(str(wt)) == "upstream"
+
+    # 2. `develop`-default upstream with missing upstream/HEAD resolves upstream/develop in intake.default_base.
+    _git(main, "symbolic-ref", "-d", "refs/remotes/upstream/HEAD")
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/main")
+    _git(main, "update-ref", "refs/remotes/upstream/develop", upstream_main_sha)
+    assert intake.default_base(str(main)) == "upstream/develop"

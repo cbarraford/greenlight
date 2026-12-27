@@ -363,10 +363,12 @@ def run(
         card = ws_state.load(card_key)
         if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True, live_agents=w.get("agents"))):
             prompt = f"{prompt}\n\n{note}"
+    if row:
+        greenlight.seed_row_main(row)
     pick = (
         fullsend.route()
         if (saved and kind != "verify" or source == "ask") and fullsend.is_member(row)
-        else prompt_agent(row["project"].rsplit("/", 1)[-1], kind)
+        else prompt_agent(row["project"].rsplit("/", 1)[-1], kind, row["project"])
         if kind in KINDS and row.get("project")
         else None
     )

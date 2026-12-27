@@ -619,7 +619,17 @@ def lifecycle_source(project):
 
 
 def _own_lifecycle(project):
-    return _lifecycle.own_lifecycle(project, state=STATE)
+    if hit := _lifecycle.own_lifecycle(project, state=STATE):
+        return hit
+    if not (STATE / "lifecycles").is_dir():
+        return None
+    fallback: list[str] = []
+    if main := repo_main(project):
+        if orig := _repo_config.origin_project_of(main):
+            fallback.extend(_lifecycle.lifecycle_names(orig))
+            if folder := _repo_config.repo_name(main):
+                fallback.append(f"{folder}.md")
+    return _lifecycle.own_lifecycle(project, state=STATE, fallback_names=fallback) if fallback else None
 
 
 def _base_source(project, repo=True):

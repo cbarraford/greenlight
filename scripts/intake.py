@@ -523,6 +523,16 @@ def default_base(path):
         for b in (f"{rem}/main", f"{rem}/master"):
             if adopt.git(path, "rev-parse", "--verify", "-q", b, check=False):
                 return b
+        if rem != "origin":
+            ohead = adopt.git(path, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", check=False)
+            cands = ([f"{rem}/{ohead.removeprefix('origin/')}"] if ohead and ohead.startswith("origin/") else []) + [f"{rem}/develop"]
+            for b in dict.fromkeys(cands):
+                if adopt._valid_branch(b) and adopt.git(path, "rev-parse", "--verify", "-q", b, check=False):
+                    return b
+            refs = [r for r in adopt.git(path, "for-each-ref", "--format=%(refname:short)", f"refs/remotes/{rem}/", check=False).splitlines()
+                    if r and r != f"{rem}/HEAD"]
+            if len(refs) == 1 and adopt._valid_branch(refs[0]):
+                return refs[0]
     raise IntakeError("no origin default branch")
 
 

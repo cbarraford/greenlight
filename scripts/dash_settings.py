@@ -35,16 +35,20 @@ def _handle_prompt(op: str, arg: str, stdin: str) -> dict[str, Any]:
     elif op == "prompt-set" and stdin.strip():
         state_io.atomic_write_text(f, stdin.strip() + "\n")
     elif op == "prompt-set":
-        f.unlink(missing_ok=True)
+        if f.exists():
+            f.unlink(missing_ok=True)
+        elif (fb := prompt_store.own_prompt_file(repo, kind)) != f:
+            fb.unlink(missing_ok=True)
     elif op != "prompt-get":
         return {"error": f"no op {op}"}
+    cur = prompt_store.own_prompt_file(repo, kind)
     c = prompt_store.prompt_agents(repo).get(kind)
     c = c if isinstance(c, dict) else {}
     return {
         "kind": kind,
-        "text": f.read_text() if f.exists() else "",
+        "text": cur.read_text() if cur.exists() else "",
         "default": greenlight.repo_prompt(repo, kind) or (prompt_store.PROMPTS / f"{kind}.md").read_text().strip(),
-        "own": f.exists(),
+        "own": cur.exists(),
         "vars": prompt_store.COMMON + prompt_store.KINDS[kind],
         "model": str(c.get("model") or ""),
         "effort": str(c.get("effort") or ""),
@@ -112,7 +116,10 @@ def _handle_lifecycle(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_r
                 return {"error": f"invalid Local Checks declaration: {local_gates.sanitize(invalid[0])}"}
         state_io.atomic_write_text(f, _lifecycle_set_md(arg, data))
     elif op == "lifecycle-reset":
-        f.unlink(missing_ok=True)
+        if f.exists():
+            f.unlink(missing_ok=True)
+        elif (own := greenlight._own_lifecycle(arg)) and own.parent == greenlight.STATE / "lifecycles":
+            own.unlink(missing_ok=True)
     elif op != "lifecycle-get":
         return {"error": f"no op {op}"}
     doc = greenlight.lifecycle_doc(arg)
@@ -197,7 +204,7 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
     own_prompts = {
         k: txt
         for k in prompt_store.KINDS
-        if (pf := prompt_store.own_prompt(short, k)).is_file() and (txt := pf.read_text().strip())
+        if (pf := prompt_store.own_prompt_file(short, k, proj)).is_file() and (txt := pf.read_text().strip())
     }
     prefix = f"{trust.PROMPTS}/"
     repo_prompt_files = {

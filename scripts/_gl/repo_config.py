@@ -23,6 +23,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -613,15 +614,33 @@ def _same_remote_host(url_a: str, url_b: str) -> bool:
     return False
 
 
-def _resolved_base(urls: dict[str, str], bases: list[str]) -> tuple[str, str]:
-    """(remote_name, url) for the highest-priority same-host gh-resolved=base remote, else ('', '')."""
+def _expand_remote_url(path: str | Path, name: str) -> str:
+    try:
+        p = subprocess.run(["git", "-C", str(path), "remote", "get-url", name],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _resolved_base(urls: dict[str, str], bases: list[str], path: str | Path | None = None) -> tuple[str, str, str]:
+    """(remote_name, base_url, eff_origin_url) for the highest-priority same-host gh-resolved=base remote."""
     origin_url = urls.get("origin") or ""
     ohost = _bare_host(origin_url)[0] if origin_url else ""
+    exp_origin: str | None = None
     for name in bases:
         if url := urls.get(name):
             if name == "origin" or not ohost or _same_remote_host(url, origin_url):
-                return name, url
-    return "", ""
+                return name, url, origin_url
+            if path is not None:
+                if exp_origin is None:
+                    exp_origin = _expand_remote_url(path, "origin") or origin_url
+                exp_url = _expand_remote_url(path, name) or url
+                if exp_url != url or exp_origin != origin_url:
+                    eh = _bare_host(exp_origin)[0] if exp_origin else ""
+                    if not eh or _same_remote_host(exp_url, exp_origin):
+                        return name, exp_url, exp_origin
+    return "", "", origin_url
 
 
 def base_remote_name(path: str | Path | None) -> str:
@@ -630,7 +649,7 @@ def base_remote_name(path: str | Path | None) -> str:
     if not files:
         return "origin"
     urls, bases = _read_git_remotes(files)
-    return _resolved_base(urls, bases)[0] or "origin"
+    return _resolved_base(urls, bases, path=path)[0] or "origin"
 
 
 def _remote_url(main: str | Path | None) -> str:
@@ -639,8 +658,8 @@ def _remote_url(main: str | Path | None) -> str:
     if not files:
         return ""
     urls, bases = _read_git_remotes(files)
-    _, base_url = _resolved_base(urls, bases)
-    return base_url or urls.get("origin") or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
+    _, base_url, origin_url = _resolved_base(urls, bases, path=main)
+    return base_url or origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
 
 
 def _remotes_of(main: str | Path | None) -> tuple[tuple[str, str], tuple[str, str]]:
@@ -650,8 +669,7 @@ def _remotes_of(main: str | Path | None) -> tuple[tuple[str, str], tuple[str, st
     if not files:
         return ("", ""), ("", "")
     urls, bases = _read_git_remotes(files)
-    origin_url = urls.get("origin") or ""
-    _, base_url = _resolved_base(urls, bases)
+    _, base_url, origin_url = _resolved_base(urls, bases, path=main)
     resolved = base_url or origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
     base_hp = _remote_host_path(resolved) if resolved else ("", "")
     if not origin_url or not base_url or base_url == origin_url:
@@ -660,6 +678,25 @@ def _remotes_of(main: str | Path | None) -> tuple[tuple[str, str], tuple[str, st
     if not orig_hp[1] or (orig_hp[0].lower() == base_hp[0].lower() and orig_hp[1].lower() == base_hp[1].lower()):
         return base_hp, ("", "")
     return base_hp, orig_hp
+
+
+def origin_project_of(main: str | Path | None) -> str:
+    """`org/repo` of main's `origin` remote when remote_of(main) resolved to another remote, else ''."""
+    return _remotes_of(main)[1][1] if main else ""
+
+
+def fallback_repo_names(main: str | Path | None, project: str | None = None) -> list[str]:
+    """Short repo names for a checkout (autorun.json / prompts/<repo>/), primary first: project basename,
+    then (on a fork clone) origin project basename and checkout folder name."""
+    out: list[str] = []
+    if project and (short := str(project).strip("/").rsplit("/", 1)[-1]):
+        out.append(short)
+    if main and (orig := origin_project_of(main)):
+        if oshort := orig.strip("/").rsplit("/", 1)[-1]:
+            out.append(oshort)
+        if folder := repo_name(main):
+            out.append(folder)
+    return list(dict.fromkeys(out))
 
 
 def remote_of(main: str | Path | None) -> tuple[str, str]:

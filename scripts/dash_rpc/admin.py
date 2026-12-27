@@ -126,6 +126,12 @@ def _repo_main_paths(tree_rows: list[dict[str, Any]] | None = None) -> dict[str,
             if slug:
                 paths.setdefault(slug, p)
                 paths.setdefault(slug.rsplit("/", 1)[-1], p)
+            from _gl import repo_config  # noqa: PLC0415
+            (_, bproj), (_, oproj) = repo_config._remotes_of(p)
+            for proj in (bproj, oproj):
+                if proj:
+                    paths.setdefault(proj, p)
+                    paths.setdefault(proj.rsplit("/", 1)[-1], p)
     except Exception:
         pass
     return paths
