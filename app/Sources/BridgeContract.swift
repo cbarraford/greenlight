@@ -240,14 +240,14 @@ enum DashboardCommand {
     case fullsend(DashboardFullSendOp)
     case suggest(name: String, retry: String)
     case merge(path: String, host: String?, expected: MergeTarget?)
-    case undraft(path: String)
-    case signoff(path: String)
+    case undraft(path: String, host: String?)
+    case signoff(path: String, host: String?)
     case tree(op: String, path: String, text: String, force: Bool, req: Int?, host: String?, comparison: String)
     case edit(path: String, host: String?)
     case editPrompt(repo: String, kind: String)
     case askChief(text: String, shown: String?)
     case resetAttempts(path: String)
-    case run(name: String, prompt: String, kind: String?, saved: Bool)
+    case run(name: String, prompt: String, kind: String?, saved: Bool, host: String?)
 
     static let maxTextBytes = 4 << 20
     static let maxTreeTextChars = 20_000
@@ -426,10 +426,10 @@ enum DashboardCommand {
             return .merge(path: path, host: d.string("host", maxLength: 120), expected: expected)
         case "undraft":
             guard let path = d.posixPath("path") else { return nil }
-            return .undraft(path: path)
+            return .undraft(path: path, host: d.string("host", maxLength: 120))
         case "signoff":
             guard let path = d.posixPath("path") else { return nil }
-            return .signoff(path: path)
+            return .signoff(path: path, host: d.string("host", maxLength: 120))
         case "tree":
             guard let op = d.string("op"), pageTreeOps.contains(op),
                   let path = d.posixPath("path") else { return nil }
@@ -461,7 +461,7 @@ enum DashboardCommand {
             guard let name = d.string("name"), let prompt = d.string("prompt"), !prompt.isEmpty else { return nil }
             let kind = d.string("kind")
             let saved = d.bool("saved") && ["ci", "conflicts", "threads"].contains(kind ?? "")
-            return .run(name: name, prompt: prompt, kind: d.moveKind("kind"), saved: saved)
+            return .run(name: name, prompt: prompt, kind: d.moveKind("kind"), saved: saved, host: d.string("host", maxLength: 120))
         default:
             return nil
         }

@@ -2901,7 +2901,7 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         poke_stream(ui)
         wait_state(ui, lambda s: all(s.get("agentStates", {}).get(n) == "waiting" for n in names), "both agents wait on the user", timeout=30)
         assert ui.native_click("dashboard", "button.open.ans")["ok"]  # a real click on Answer
-        ui.wait_for("dashboard", "Boolean(ui.answering && document.getElementById('anext') && !ui.ask[ui.answering]?.loading)", timeout=15)
+        ui.wait_for("dashboard", "Boolean(ui.answering && document.getElementById('anext') && !askOf(answeringPuck())?.loading)", timeout=15)
         for _ in range(20):  # Tab, as the user reaches it
             cur = ui.eval("dashboard", "(() => { window.__prev = document.activeElement; return window.__prev?.id })()")
             assert cur.get("ok"), cur
@@ -2923,7 +2923,7 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         for i, opts in enumerate(("Up/Down", "Yes/No/Later")):
             menu(sess, opts)
             poke_stream(ui)
-            ui.wait_for("dashboard", f"window.__sheets >= {2 * i + 2} && !ui.ask[ui.answering]?.loading", timeout=20)  # its refetch, then its reply
+            ui.wait_for("dashboard", f"window.__sheets >= {2 * i + 2} && !askOf(answeringPuck())?.loading", timeout=20)  # its refetch, then its reply
             for t in range(5):
                 k = ui.state()["keys"]
                 assert k == "text", f"rebuild {i + 1}, {t / 10:.1f} s: the sheet took the keys out of the composer (to {k})"
@@ -2958,9 +2958,9 @@ def open_answer_sheet(ui1: uitest.UITestSession, name: str) -> None:
     click = ui1.native_click("dashboard", f".acard[data-name={name}] .open")
     assert click["ok"], click
     try:
-        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && ui.ask[{name!r}] && !ui.ask[{name!r}].loading)", timeout=15)
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && askOf({name!r}) && !askOf({name!r}).loading)", timeout=15)
     except TimeoutError:
-        where = ui1.eval("dashboard", f"(() => {{ const a = ui.ask[{name!r}], e = document.elementFromPoint({click.get('x', 0)}, {click.get('y', 0)}); "
+        where = ui1.eval("dashboard", f"(() => {{ const a = askOf({name!r}), e = document.elementFromPoint({click.get('x', 0)}, {click.get('y', 0)}); "
                          "return {sheet: Boolean(document.querySelector('.sheet')), answering: ui.answering, page: ui.page && ui.page.name, "
                          f"card: Boolean(document.querySelector('.acard[data-name={name}] .open.ans')), hit: e && (e.id || String(e.className) || e.tagName), "
                          "ask: a ? {loading: Boolean(a.loading), err: a.err || null, sending: Boolean(a.sending)} : null} })()")
@@ -2981,9 +2981,9 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
 
     def wait_step(want: int, why: str) -> None:  # native key events reach the web process asynchronously
         try:
-            ui1.wait_for("dashboard", f"bState(ui.ask[{BATCH!r}]).step === {want}", timeout=3)
+            ui1.wait_for("dashboard", f"bState(askOf({BATCH!r})).step === {want}", timeout=3)
         except TimeoutError:
-            where = (f"[bState(ui.ask[{BATCH!r}]).step, document.activeElement && (document.activeElement.id || document.activeElement.tagName), "
+            where = (f"[bState(askOf({BATCH!r})).step, document.activeElement && (document.activeElement.id || document.activeElement.tagName), "
                      "Boolean(document.activeElement && document.activeElement.closest('.sheet')), keysAway, window.__sent && __sent.length]")
             raise AssertionError(f"{why} ({ui1.eval('dashboard', where)})") from None
 
@@ -2996,7 +2996,7 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
            "window.__sent = []; window.__post = post; post = m => m.cmd === 'answer' ? __sent.push(m) : __post(m); mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={BATCH}] .open.ans'))", timeout=10)
         # Let the initial ask RPC settle before clicking so mc.asked cannot re-render and replace the button mid-click.
-        ui1.wait_for("dashboard", f"Boolean(ui.ask[{BATCH!r}] && !ui.ask[{BATCH!r}].loading)", timeout=15)
+        ui1.wait_for("dashboard", f"Boolean(askOf({BATCH!r}) && !askOf({BATCH!r}).loading)", timeout=15)
         open_answer_sheet(ui1, BATCH)
         ok(f"mc.asked({{name: {BATCH!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'A'}}, {{key: '2', label: 'B'}}], "
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
@@ -3076,10 +3076,10 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ok(f"mc.asked({{name: {TRUST!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'Old A'}}, {{key: '2', label: 'Old B'}}], "
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
         ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)  # the picker, about to go stale
-        ok(f"Object.assign(bState(ui.ask[{TRUST!r}]), {{step: 2, picks: {{0: [0], 1: [0]}}}})")  # both answered, not sent: on a question sheet ⌘↵ would send it
+        ok(f"Object.assign(bState(askOf({TRUST!r})), {{step: 2, picks: {{0: [0], 1: [0]}}}})")  # both answered, not sent: on a question sheet ⌘↵ would send it
         ok(trusting)  # the puck turns trust under the stale batch (the ask's reply still holds it)
         ui1.wait_for("dashboard", trust_sheet, timeout=5)
-        assert ui1.eval("dashboard", f"Boolean(batchQs(ui.ask[{TRUST!r}]))")["result"] is True, "no stale batch left to guard"
+        assert ui1.eval("dashboard", f"Boolean(batchQs(askOf({TRUST!r})))")["result"] is True, "no stale batch left to guard"
         assert ui1.eval("dashboard", "document.querySelector('.sheet').getAttribute('aria-label')")["result"].startswith("Trust prompt")
         shots("sheet")
         assert ui1.native_click("dashboard", "#ahead")["ok"]
@@ -3089,7 +3089,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", "__keys.length >= 5", timeout=5)  # AppKit → WebKit delivery is async
         keys = ui1.eval("dashboard", "(() => { document.removeEventListener('keydown', __kd, true); return __keys })()")["result"]
         assert keys == ["1", "ArrowRight", "2", "ArrowLeft", "Meta+Enter"], f"the page saw {keys}"
-        step, picks = ui1.eval("dashboard", f"(b => [b.step || 0, Object.keys(b.picks || {{}}).length])(ui.ask[{TRUST!r}].b || {{}})")["result"]
+        step, picks = ui1.eval("dashboard", f"(b => [b.step || 0, Object.keys(b.picks || {{}}).length])(askOf({TRUST!r}).b || {{}})")["result"]
         assert ui1.eval("dashboard", trust_sheet)["result"] is True and not sent() and (step, picks) == (2, 2), \
             f"the trust sheet took an answer: step {step}, {picks} picks, {sent()}"
         opens = "[...document.querySelectorAll('.sheet button')].filter(b => b.textContent.trim() === 'Open workspace').length"
@@ -3111,10 +3111,10 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", "ui.dq.open && Boolean(document.querySelector('#dq'))", timeout=5)
         ui1.wait_for("dashboard", f"dqItems().some(i => i.key === 'w:{TRUST}')", timeout=5)
         for k in "j" * 12 + "k" * 24:  # j (then k) to the probe's item
-            if ui1.eval("dashboard", "dqSel()")["result"] == f"w:{TRUST}":
+            if ui1.eval("dashboard", "document.querySelector('#dq .dqsel')?.dataset.key")["result"] == f"w:{TRUST}":
                 break
             assert ui1.key("dashboard", k)["ok"]
-        assert ui1.eval("dashboard", "dqSel()")["result"] == f"w:{TRUST}", "j never reached the trust item"
+        assert ui1.eval("dashboard", "document.querySelector('#dq .dqsel')?.dataset.key")["result"] == f"w:{TRUST}", "j never reached the trust item"
         for k in ("r", "2", "3"):
             assert ui1.key("dashboard", k)["ok"]
         time.sleep(0.4)
@@ -4336,7 +4336,7 @@ def settings(binary: Path, shot_dir: Path) -> None:
         # Opening a workspace whose name fails App.swift's shell-safe regex must error cleanly, never spin forever
         ui2.eval("dashboard", "(() => { const p = ui.snap.pucks[0]; openPage(p.name); return p.name; })()")
         ui2.wait_for("dashboard", "Boolean(ui.page && !ui.page.loading && ui.page.resp && ui.page.resp.error)", timeout=8)
-        ui2.wait_for("dashboard", "Boolean(ui.ask[ui.page.name] && !ui.ask[ui.page.name].loading && ui.ask[ui.page.name].err)", timeout=8)
+        ui2.wait_for("dashboard", "Boolean(askOf(pagePuck()) && !askOf(pagePuck()).loading && askOf(pagePuck()).err)", timeout=8)
         print("ok  invalid workspace name returns error cleanly instead of hanging page/ask")
 
         # 6. Exercise clearErrors RPC and verify zero webErrors and zero consoleErrors in both instances

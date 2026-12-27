@@ -311,7 +311,8 @@ extension App {
         case .ask(let name, let text, let write, let seq, let suggest, let rawHost):
             // A waiting agent's question (ask), or Full send card's question (write: true -> mc.fsWrote).
             guard isValidWorkspaceName(name) else {
-                let err: [String: Any] = ["name": name, "error": badNameErr, "seq": seq]
+                var err: [String: Any] = ["name": name, "error": badNameErr, "seq": seq]
+                if let rawHost, !rawHost.isEmpty { err["host"] = rawHost }
                 if write { from.dashboardJS.fsWrote(err) } else { from.dashboardJS.asked(err) }
                 return
             }
@@ -334,7 +335,13 @@ extension App {
 
         case .answer(let name, let text, let chat, let pick, let batch, let rawHost):
             guard isValidWorkspaceName(name) else {
-                from.dashboardJS.answered(["name": name, "error": badNameErr, "seq": 0])
+                var err: [String: Any] = ["name": name, "error": badNameErr, "seq": 0]
+                if let rawHost, !rawHost.isEmpty { err["host"] = rawHost }
+                from.dashboardJS.answered(err)
+                return
+            }
+            if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil {
+                from.dashboardJS.answered(["name": name, "host": rawHost, "error": "target host changed"])
                 return
             }
             let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
@@ -343,7 +350,9 @@ extension App {
             defaultExecutor.run(remote, on: h, stdin: text, onFinish: { result in
                 chief.acted(name, "answer its agent", result.exitCode, result.stdout)
                 let fb: [String: Any] = ["name": name, "error": noAnswer(host: h, result: result)]
-                from.dashboardJS.answered(safeJSONPayload(result.stdout, fallback: fb))
+                var obj = result.jsonObject() ?? fb
+                obj["host"] = h
+                from.dashboardJS.answered(obj)
             })
 
         case .park(let name, let on, let rawHost):
@@ -439,17 +448,19 @@ extension App {
             // The hex card's, workspace page's or Decision Queue's Merge (confirmed): dash.py tree merge, answered with mc.merged
             let who = greenlight.wsName(path: path)
             if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil {
-                from.dashboardJS.merged(["op": "merge", "path": path, "error": "merge target host changed"])
+                from.dashboardJS.merged(["op": "merge", "path": path, "host": rawHost, "error": "merge target host changed"])
                 return
             }
             let h = resolvePageHost(rawHost) ?? workspaceHost(path: path, fallback: winHost)
             greenlight.log(.greenlight, who, .action, "merging")
             defaultExecutor.run("\(pyCmd(on: h))/dash.py tree merge \(shellQuote(path))", on: h, stdin: expected?.jsonString() ?? "", onFinish: { result in
                 chief.acted(who, actedVerb["merge"] ?? "merge", result.exitCode, result.stdout)
-                from.dashboardJS.merged(safeJSONPayload(result.stdout, fallback: ["op": "merge", "path": path, "error": noAnswer(host: h, result: result)]))
+                var obj = result.jsonObject() ?? ["op": "merge", "path": path, "error": noAnswer(host: h, result: result)]
+                obj["host"] = h
+                from.dashboardJS.merged(obj)
             })
 
-        case .undraft(let path), .signoff(let path):
+        case .undraft(let path, let rawHost), .signoff(let path, let rawHost):
             // The hex card's Mark ready / Sign off: dash.py tree ready|signoff, answered with mc.merged
             let op: String
             switch command {
@@ -457,12 +468,17 @@ extension App {
             default: op = "signoff"
             }
             let who = greenlight.wsName(path: path)
-            let h = workspaceHost(path: path, fallback: winHost)
+            if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil {
+                from.dashboardJS.merged(["op": op, "path": path, "host": rawHost, "error": "\(op) target host changed"])
+                return
+            }
+            let h = resolvePageHost(rawHost) ?? workspaceHost(path: path, fallback: winHost)
             greenlight.log(.greenlight, who, .action, ["ready": "marking ready", "signoff": "signing off"][op] ?? op)
             defaultExecutor.run("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))", on: h, onFinish: { result in
                 chief.acted(who, actedVerb[op] ?? op, result.exitCode, result.stdout)
-                let js = safeJSONPayload(result.stdout, fallback: ["op": op, "path": path, "error": noAnswer(host: h, result: result)])
-                from.dashboardJS.merged(js)
+                var obj = result.jsonObject() ?? ["op": op, "path": path, "error": noAnswer(host: h, result: result)]
+                obj["host"] = h
+                from.dashboardJS.merged(obj)
             })
 
         case .tree(let op, let path, let text, let force, let req, let rawHost, let comparisonRaw):
@@ -508,19 +524,26 @@ extension App {
                 self?.wantTrees(.action, only: treesSide(of: h))
             })
 
-        case .run(let name, let prompt, let kind, let saved):
+        case .run(let name, let prompt, let kind, let saved, let rawHost):
             guard isValidWorkspaceName(name) else {
-                from.dashboardJS.ran(["name": name, "error": badNameErr])
+                var err: [String: Any] = ["name": name, "error": badNameErr]
+                if let rawHost, !rawHost.isEmpty { err["host"] = rawHost }
+                from.dashboardJS.ran(err)
+                return
+            }
+            if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil {
+                from.dashboardJS.ran(["name": name, "host": rawHost, "error": "target host changed"])
                 return
             }
             let kindArg = kind.map { " --kind \($0)" } ?? ""
-            let h = workspaceHost(name: name, fallback: winHost)
+            let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost)
             let flags = saved ? " --saved" : ""
             greenlight.log(.greenlight, name, .action, saved ? "starting a saved fix" : "starting an agent: \(prompt)")
             defaultExecutor.run("\(pyCmd(on: h))/dash.py run \(shellQuote(name))\(kindArg)\(flags)", on: h, stdin: saved ? "" : prompt, onFinish: { result in
                 chief.acted(name, "start an agent", result.exitCode, result.stdout)
-                let js = safeJSONPayload(result.stdout, fallback: ["name": name, "error": noAnswer(host: h, result: result)])
-                from.dashboardJS.ran(js)
+                var obj = result.jsonObject() ?? ["name": name, "error": noAnswer(host: h, result: result)]
+                obj["host"] = h
+                from.dashboardJS.ran(obj)
             })
         }
     }
