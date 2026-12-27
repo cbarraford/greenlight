@@ -1156,10 +1156,14 @@ test("keysBack restores deferred ring and control focus without a DOM focus even
   assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing");
   await page.evaluate(() => keysBack());
   assert.equal((await active(page)).name, "billing", "keysBack() alone did not restore the waiting ring");
-  // A subsequent refresh keeps the ring (keysAway was cleared)
+  // A subsequent refresh keeps the ring (keysAway was cleared), and a duplicate DOM focus event after focus moves to #q leaves #q focused
   await page.evaluate(u => mc.update(u), moved(SNAP, 3));
   assert.equal((await active(page)).name, "billing", "keysBack() left keysAway true");
+  await page.focus("#q");
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  assert.equal((await active(page)).id, "q", "duplicate focus event after keysBack() moved focus off #q");
   // keysBack() itself clears ringLater even when blocked by a dialog (no focusin runs): closing the dialog to body and firing a duplicate focus event must not re-ring
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
   await page.evaluate(u => { keysLeft(); mc.update(u); ui.stats = {open: true, window: "7d", status: "ok", data: {}}; keysBack(); ui.stats = null; dispatchEvent(new Event("focus")) }, moved(SNAP, 4));
   assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "keysBack() failed to clear ringLater when blocked, allowing duplicate focus to re-ring");
   // Deferred focusLater (Decision Queue) also restores via keysBack() alone without a DOM focus event
@@ -1192,19 +1196,31 @@ test("keysBack restores deferred ring and control focus without a DOM focus even
     hex.click();
     dispatchEvent(new PointerEvent("pointerup", {button: 0, pointerId: 7, bubbles: true}));
   });
-  await page.waitForTimeout(20);
+  await page.waitForFunction(() => press.owed.length === 0);
   assert.equal(await page.evaluate(() => window.__fanDuringPress), false, "keysBack() opened the stack fan mid-press before click");
   assert.equal(await page.evaluate(() => ui.page?.name), "neighbor", "mid-press keysBack() prevented the clicked hex from opening");
-  // If keys leave again before release, the held keysBack restore is cancelled
+  // Releasing a press on empty background without selecting another target flushes the held keysBack restore
   await page.evaluate(s => { closePage(); mc.update(s); document.querySelector(".fp[data-name='s2']").focus(); keysLeft(); ui.openStack = null }, moved(STACK, 12));
   await page.evaluate(s => mc.update(s), moved(STACK, 13));
   await page.evaluate(() => {
     dispatchEvent(new PointerEvent("pointerdown", {button: 0, pointerId: 8, bubbles: true}));
     keysBack();
-    keysLeft();
+    window.__duringEmptyPress = {body: document.activeElement === document.body, fan: !!document.querySelector(".fan.open")};
     dispatchEvent(new PointerEvent("pointerup", {button: 0, pointerId: 8, bubbles: true}));
   });
-  await page.waitForTimeout(20);
+  await page.waitForFunction(() => press.owed.length === 0);
+  assert.deepEqual(await page.evaluate(() => window.__duringEmptyPress), {body: true, fan: false}, "keysBack() restored stack ring before pointer release");
+  assert.equal((await active(page)).name, "s2", "held keysBack() did not restore the waiting stack member after release");
+  // If keys leave again before release, the held keysBack restore is cancelled
+  await page.evaluate(() => { keysLeft(); ui.openStack = null });
+  await page.evaluate(s => mc.update(s), moved(STACK, 14));
+  await page.evaluate(() => {
+    dispatchEvent(new PointerEvent("pointerdown", {button: 0, pointerId: 9, bubbles: true}));
+    keysBack();
+    keysLeft();
+    dispatchEvent(new PointerEvent("pointerup", {button: 0, pointerId: 9, bubbles: true}));
+  });
+  await page.waitForFunction(() => press.owed.length === 0);
   assert.equal(await page.evaluate(() => document.activeElement === document.body && !document.querySelector(".fan.open")), true, "held keysBack() restored focus after keysLeft() ran before release");
 });
 

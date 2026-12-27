@@ -164,10 +164,11 @@ func runCenterWindowUnitTests(check: (String, Bool) -> Void) {
         web.resetLeaving()
         calls.removeAll()
         var duringClickCalls: [String]?
-        let clickTarget = ClickProbeView(frame: NSRect(x: 0, y: 0, width: 320, height: 400)) {
-            _ = w.makeFirstResponder(web)
+        let clickTarget = ClickProbeView(frame: NSRect(x: 0, y: 0, width: 320, height: 400)) { [weak w, weak web] in
+            if let w, let web { _ = w.makeFirstResponder(web) }
             duringClickCalls = calls
         }
+        defer { clickTarget.onDown = {} }
         root.addSubview(clickTarget)
         if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 50, y: 50), modifierFlags: [],
                                          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
@@ -183,9 +184,11 @@ func runCenterWindowUnitTests(check: (String, Bool) -> Void) {
         _ = w.makeFirstResponder(tf)
         web.resetLeaving()
         calls.removeAll()
-        clickTarget.onDown = {
-            _ = w.makeFirstResponder(web)
-            _ = w.makeFirstResponder(tf)
+        clickTarget.onDown = { [weak w, weak web, weak tf] in
+            if let w, let web, let tf {
+                _ = w.makeFirstResponder(web)
+                _ = w.makeFirstResponder(tf)
+            }
         }
         if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 50, y: 50), modifierFlags: [],
                                          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,

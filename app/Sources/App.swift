@@ -610,8 +610,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         override func becomeFirstResponder() -> Bool {
             guard super.becomeFirstResponder() else { return false }
-            let fromClick = (window as? CenterWindow)?.inMouseDown == true
-                || [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(NSApp.currentEvent?.type)
+            // Check both CenterWindow.inMouseDown (covers direct window.sendEvent) and NSApp.currentEvent (covers webviews outside CenterWindow).
+            let fromClick = (window as? CenterWindow)?.inMouseDown == true || CenterWindow.isMouseDown(NSApp.currentEvent?.type)
             if fromClick {
                 // Let mouseDown IPC reach WebKit before keysBack() so a waiting stack ring cannot fan open over the click.
                 DispatchQueue.main.async { [weak self] in
@@ -628,10 +628,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// doesn't get them back. WebKit's makeFirstResponder for a focus() made before then would take them from the
     /// composer (refusing in becomeFirstResponder is too late: the composer has resigned, and the window keeps them).
     final class CenterWindow: FloorWindow {
+        static func isMouseDown(_ type: NSEvent.EventType?) -> Bool {
+            type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+        }
         private var mouseDownDepth = 0
         var inMouseDown: Bool { mouseDownDepth > 0 }
         override func sendEvent(_ event: NSEvent) {
-            let press = event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown
+            let press = Self.isMouseDown(event.type)
             if press { mouseDownDepth += 1 }
             defer { if press { mouseDownDepth -= 1 } }
             super.sendEvent(event)

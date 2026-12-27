@@ -2346,15 +2346,12 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     except TimeoutError as e:
         if not str(e).startswith("wait_for("):
             raise
-        try:
+        diag = keys = None
+        with contextlib.suppress(Exception):
             diag = ui1.eval("dashboard", "({active: document.activeElement?.tagName, id: document.activeElement?.id || null, name: document.activeElement?.dataset?.name || null, hasFocus: document.hasFocus(), keysAway, ringLater, page: ui.page?.name || null})")
-        except Exception as diag_err:
-            diag = f"<eval failed: {diag_err}>"
-        try:
+        with contextlib.suppress(Exception):
             st = ui1.state()
             keys = st.get("keys", st) if isinstance(st, dict) else st
-        except Exception as st_err:
-            keys = f"<state failed: {st_err}>"
         raise TimeoutError(f"{e}; state.keys={keys!r} diag={diag}") from e
     print("ok  the keys back in the page (natively): the ring comes back with them")
     refreshed()
