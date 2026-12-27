@@ -784,7 +784,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   5. Stat tiles in a 4-up grid of `label` and value.
   6. Footer with quiet links.
 - **Sizing:** it never scrolls inside itself. If content overflows, drop the tiles first.
-- **Timeline tip** (Full send's swimlanes, `#fstip`): the popover recipe on every bar and mark, 320 wide, with no buttons in it.
+- **Timeline tip** (the swimlanes, in Full send and on a change opened from Runway, `#fstip`): the popover recipe on every bar and mark, 320 wide, with no buttons in it.
   - In order: what it is (`strong`) and how it ended (glyph and word); from, to and how long; why, in `body-copy`, at most 4 lines; `label` and value rows, empty ones left out; what happened inside it, at most 4 moves, failures first; anything off about it, on the needs tint. A pin on a bar opens the bar's tip.
   - Beside the pointer and under its bar, over it when there's no room, never past the window's edge. A neighbour's opens at once within 300ms.
   - On the keyboard a lane is one Tab stop: ←/→ along it, ↑/↓ to the next lane, and focus opens the tip.
