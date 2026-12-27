@@ -367,3 +367,238 @@ def test_quick_start_skill_discovery(tmp_path):
             assert description.strip() and ": " not in description
         installed = tmp_path / pane / "skills/greenlight-pane/SKILL.md"
         assert installed.read_bytes() == (repo / "prompts/pane-skill.md").read_bytes()
+
+
+def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, monkeypatch):
+    """Strings and temp-script files only: nothing destructive ever runs."""
+    blocked = [
+        # Exact 2026-12-27 incident pattern
+        "rm -rf $E/srv /main /wt /gl",
+        'rm -rf "$E/srv"',
+        'rm -rf "$E"/srv',
+        'rm -rf "${E}/srv"',
+        'rm -rf "${E?}/srv"',
+        'rm -rf "${E:-}/srv"',
+        'rm -rf "${E:-/tmp/x}/srv"',
+        'rm -rf "$1/srv"',
+        'rm -rf "$E"',
+        'rm -rf "${E:?}/srv"',  # missing set -u
+        'rm -rf "${E:?}/srv"; set -u',  # set -u after rm
+        'set -u; set +u; rm -rf "${E:?}/srv"',  # set +u turns nounset off
+        'set -o nounset; set +o nounset; rm -rf "${E:?}/srv"',
+        '(set -u; echo ok); rm -rf "${E:?}/srv"',  # set -u scoped to subshell
+        'set -u; rm -rf "$E/srv"',  # missing ${E:?}
+        'set -u; rm -rf "${E:?}/$SUB"',  # second variable unguarded
+        'set -u; rm -rf "${E?}/srv"',  # ? without : allows empty string
+        # Command substitution in target or wrapping unsafe rm
+        'set -u; rm -rf "$(mktemp -d)/srv"',
+        'set -u; rm -rf "`pwd`/srv"',
+        'echo "$(rm -rf $E/srv)"',
+        # Literal root, top-level, and shared temp roots
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -rf /srv",
+        "rm -rf /srv/",
+        "rm -rf /srv/*",
+        "rm -rf /srv /main /wt /gl",
+        "rm -rf /tmp",
+        "rm -rf /tmp/*",
+        "rm -rf /var/tmp/*",
+        "rm -rf /tmp/verify-abc/..",
+        "rm -rf /tmp/a/../../srv",
+        # Wrappers, loops, subshells, find/xargs, eval, and nested shells
+        "bash -c 'rm -rf $E/srv'",
+        'sh -c "rm -rf $E/srv"',
+        'set -u; bash -c \'rm -rf "${E:?}/srv"\'',  # child bash does not inherit parent set -u
+        "sudo rm -rf $E/srv",
+        "FOO=1 env -u BAR rm -rf $E/srv",
+        "timeout 5 rm -rf $E/srv",
+        "eval 'rm -rf $E/srv'",
+        "(cd /tmp && rm -rf $E/srv)",
+        'for d in a b; do rm -rf "$d/srv"; done',
+        "find /tmp/x -exec rm -rf $E/srv +",
+        "xargs rm -rf $E/srv",
+        "rm -rf -- \"$E/srv\"",
+        "/bin/rm --recursive --force $E/srv",
+        # Heredoc fed to shell or written and run in the same command
+        "bash <<'EOF'\nrm -rf $E/srv\nEOF",
+        "cat > /tmp/setup-rig.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/setup-rig.sh",
+        "cat >/tmp/setup-rig2.sh <<'EOF'\nrm -rf $E/srv\nEOF\nsh /tmp/setup-rig2.sh",
+        "if rm -rf $E/srv; then echo ok; fi",
+        'set -u\nrm -rf "$E/srv"',
+        'rm -rf "${E:?}/srv"\nset -u',
+    ]
+    for cmd in blocked:
+        assert agent_hook.detect_unsafe_rm(cmd), f"expected block: {cmd!r}"
+
+    allowed = [
+        'set -u; rm -rf "${E:?}/srv"',
+        'set -euo pipefail\nE=$(mktemp -d /tmp/verify-XXXXXX)\nrm -rf "${E:?}/srv" "${E:?}"',
+        'set -o nounset; rm -rf "${E:?must be set}/${SUB:?}"',
+        'set -u; for d in /tmp/a /tmp/b; do rm -rf "${d:?}"; done',
+        "bash -eu -c 'E=$(mktemp -d); rm -rf \"${E:?}/srv\"'",
+        "sh -c 'set -u; rm -rf \"${E:?}/srv\"'",
+        "bash -u <<'EOF'\nrm -rf \"${E:?}/srv\"\nEOF",
+        "rm -rf /tmp/verify-abc123",
+        "rm -rf /tmp/verify-abc123/srv",
+        "rm -rf build ./dist",
+        'rm -f "$E/file"',
+        "rm -- -rf",
+        'git commit -m "forbid rm -rf $E/srv without set -u"',
+        'grep -rn "rm -rf" prompts/verify.md',
+        "python3 -c 'assert detect_unsafe_rm(\"rm -rf $E/srv\")'",
+        "cat > /tmp/test_only.py <<'EOF'\nCMD = 'rm -rf $E/srv'\nEOF",
+        "",
+    ]
+    for cmd in allowed:
+        assert agent_hook.detect_unsafe_rm(cmd) is None, f"unexpected block: {cmd!r}"
+
+    # Pre-written temp rig scripts under a temp root are inspected; repo scripts outside temp roots are not.
+    rig_dir = tmp_path / "rig"
+    rig_dir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    bad_script = rig_dir / "setup.sh"
+    bad_script.write_text("#!/usr/bin/env bash\nrm -rf $E/srv /main /wt /gl\n")
+    good_script = rig_dir / "safe.sh"
+    good_script.write_text('#!/bin/bash -eu\nE=$(mktemp -d)\nrm -rf "${E:?}/srv"\n')
+    loop_script = rig_dir / "self.sh"
+    loop_script.write_text(f"#!/bin/bash\nsource {loop_script}\n")
+
+    assert agent_hook.detect_unsafe_rm(f"bash {bad_script}")
+    assert agent_hook.detect_unsafe_rm("bash setup.sh", cwd=rig_dir)
+    assert agent_hook.detect_unsafe_rm(f"cd {rig_dir} && sh setup.sh")
+    assert agent_hook.detect_unsafe_rm(str(bad_script))
+    assert agent_hook.detect_unsafe_rm(f"bash {good_script}") is None
+    assert agent_hook.detect_unsafe_rm(str(good_script)) is None
+    assert agent_hook.detect_unsafe_rm(f"bash {loop_script}") is None  # recursion guard terminates
+
+    # Outside temp roots: repo scripts like app/build.sh are not falsely blocked.
+    monkeypatch.setattr(agent_hook, "_temp_roots", lambda: (tmp_path / "other-tmp",))
+    assert agent_hook.detect_unsafe_rm(f"bash {bad_script}") is None
+
+
+def test_guard_rm_modes_and_wired_harness_hooks(tmp_path, monkeypatch):
+    """End-to-end check of --claude-guard-rm, --agy-guard-rm, harness.py settings, and hook_setup.py."""
+    import harness
+    import hook_setup
+
+    home = tmp_path / "home"
+    (home / ".greenlight").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home / ".greenlight"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bypass": True}})
+
+    # --claude-guard-rm blocks unsafe rm and ~/.greenlight deletion, but leaves git --no-verify to repo hooks.
+    code, msg = agent_hook.handle_claude_guard_rm({"tool_input": {"command": "rm -rf $E/srv /main /wt /gl"}})
+    assert code == 2 and "set -u" in msg and "${VAR:?}" in msg
+    code_h, _ = agent_hook.handle_claude_guard_rm({"tool_input": {"command": 'rm -rf "$GREENLIGHT_HOME"'}})
+    assert code_h == 2
+    assert agent_hook.handle_claude_guard_rm({"tool_input": {"command": "git commit -n -m x"}}) == (0, "")
+    assert agent_hook.handle_claude_guard_rm({"tool_input": {"command": 'set -u; rm -rf "${E:?}/srv"'}}) == (0, "")
+
+    # --agy-guard-rm denies unsafe rm and asks on safe commands.
+    deny = agent_hook.handle_agy_guard_rm({"toolCall": {"args": {"CommandLine": "rm -rf $E/srv"}}})
+    assert deny["decision"] == "deny" and "${VAR:?}" in deny["reason"]
+    assert agent_hook.handle_agy_guard_rm({"toolCall": {"args": {"CommandLine": 'set -u; rm -rf "${E:?}/srv"'}}}) == {"decision": "ask"}
+
+    # Execute the exact PreToolUse Bash guard commands wired by harness.argv (claude -p) and harness.ask_hook (interactive).
+    env = dict(os.environ, HOME=str(home), GREENLIGHT_HOME=str(home / ".greenlight"))
+    headless_cmd, _ = harness.argv("claude", "verify it")
+    headless_settings = json.loads(headless_cmd[headless_cmd.index("--settings") + 1])
+    interactive_settings = json.loads(harness.ask_hook("claude")[1])
+    for settings in (headless_settings, interactive_settings):
+        bash_group = next(g for g in settings["hooks"]["PreToolUse"] if g["matcher"] == "^Bash$")
+        hook_cmd = bash_group["hooks"][0]["command"]
+        blocked_res = subprocess.run(
+            ["sh", "-c", hook_cmd], input=json.dumps({"tool_input": {"command": "rm -rf $E/srv /main /wt /gl"}}),
+            env=env, text=True, capture_output=True, check=False,
+        )
+        assert blocked_res.returncode == 2 and "Blocked:" in blocked_res.stderr
+        ok_res = subprocess.run(
+            ["sh", "-c", hook_cmd], input=json.dumps({"tool_input": {"command": 'set -euo pipefail; rm -rf "${E:?}/srv"'}}),
+            env=env, text=True, capture_output=True, check=False,
+        )
+        assert ok_res.returncode == 0, ok_res.stderr
+
+    # Execute the exact global Codex and Antigravity guard commands installed by hook_setup.
+    hook_setup.main(["install"])
+    codex_hooks = json.loads(hook_setup.codex_path().read_text())["hooks"]["PreToolUse"]
+    codex_guard = next(g for g in codex_hooks if g["matcher"] == "^Bash$")["hooks"][0]["command"]
+    res_codex = subprocess.run(
+        ["sh", "-c", codex_guard], input=json.dumps({"tool_input": {"command": "rm -rf $E/srv"}}),
+        env=env, text=True, capture_output=True, check=False,
+    )
+    assert res_codex.returncode == 2 and "Blocked:" in res_codex.stderr
+
+    agy_hooks = json.loads(hook_setup.agy_path().read_text())[hook_setup.AGY_NAME]["PreToolUse"]
+    agy_guard = next(g for g in agy_hooks if g["matcher"] == "^run_command$")["hooks"][0]["command"]
+    res_agy = subprocess.run(
+        ["sh", "-c", agy_guard], input=json.dumps({"toolCall": {"args": {"CommandLine": "rm -rf $E/srv"}}}),
+        env=env, text=True, capture_output=True, check=False,
+    )
+    assert res_agy.returncode == 0 and json.loads(res_agy.stdout)["decision"] == "deny"
+
+
+def test_all_verifier_reviewer_and_dispatch_prompts_enforce_test_rig_safety(tmp_path, monkeypatch):
+    """Every bundled prompt, repo playbook, and dispatch brief builder carries mktemp -d, set -u + ${VAR:?}, and subagent rule."""
+    import bughunt
+    import greenlight
+    import orchestrate
+    from orch import briefs
+
+    root = agent_hook.ROOT
+    for rel in (
+        "prompts/verify.md",
+        ".greenlight/prompts/verify.md",
+        "prompts/review.md",
+        "prompts/ci.md",
+        "prompts/conflicts.md",
+        "prompts/threads.md",
+        "SKILL.md",
+        ".greenlight/lifecycle.md",
+        "AGENTS.md",
+    ):
+        text = (root / rel).read_text()
+        assert "mktemp -d" in text, rel
+        assert "set -u" in text and "${VAR:?}" in text, rel
+        assert "subagent" in text.lower(), rel
+
+    # Python brief builders and idempotency helper.
+    for text in (
+        briefs.brief_rules({"stages": []}),
+        briefs.publish_brief({"mr": {"sha": "abc1234"}}, head_sha="abc1234", generation="g1", audit_script=root / "scripts/audit.py"),
+        bughunt._build_llm_explorer_prompt("c1", tmp_path),
+        bughunt._build_patch_prompt({"priority": 1, "oracle": "o", "fixture": "f", "title": "t", "summary": "s"}, tmp_path, "origin/main", "b", "r"),
+        bughunt._build_repair_prompt({"title": "t"}, tmp_path, "b", "notes", 1, 2),
+        bughunt._build_review_repair_prompt({"title": "t"}, tmp_path, "b", "feedback"),
+    ):
+        assert "mktemp -d" in text and "set -u" in text and "${VAR:?}" in text and "subagent" in text.lower()
+
+    # with_test_rig_safety appends once and never duplicates when already present.
+    once = briefs.with_test_rig_safety("Custom verifier prompt")
+    assert "${VAR:?}" in once and briefs.with_test_rig_safety(once) == once
+
+    # orchestrate.brief injects the safety rule even when a user overrides verify.md without it.
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path / "gl"))
+    monkeypatch.setattr(greenlight, "STATE", tmp_path / "gl")
+    custom = tmp_path / "gl" / "prompts" / "widgets" / "verify.md"
+    custom.parent.mkdir(parents=True)
+    custom.write_text("Custom verify prompt for {mr} at {sha}.")
+    row = {
+        "id": "w1", "name": "feat", "card": "feat", "project": "acme/widgets", "branch": "feat",
+        "path": str(tmp_path), "goal": "Merge #1",
+        "next": {"step": "verified", "owner": "agent", "action": "Verify #1"},
+        "mr": {"iid": 1, "ref": "#1", "web_url": "https://example.test/1", "title": "t",
+               "source_branch": "feat", "target_branch": "main", "sha": "abc1234", "state": "opened", "role": "author"},
+    }
+    import ws_state
+
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda *_: {"file": "default.md", "rules": "", "checklist": "", "stages": []})
+    card = ws_state.load("feat")
+    out = orchestrate.brief(row, card)
+    assert "Custom verify prompt for #1" in out
+    assert "mktemp -d" in out and "set -u" in out and "${VAR:?}" in out and "subagent" in out.lower()
+
+    repair = orchestrate._repair_brief({**row, "_repair": {"summary": "fix", "push_only": False, "may_push": False}}, card, "")
+    assert "mktemp -d" in repair and "set -u" in repair and "${VAR:?}" in repair and "subagent" in repair.lower()

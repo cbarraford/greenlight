@@ -47,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import uitest  # noqa: E402
 from bughunt_quality import _gh_repo_args, _kill_tmux_socket  # noqa: E402
+from orch.briefs import TEST_RIG_SAFETY_RULE  # noqa: E402
 
 bq: Any = None
 try:
@@ -2837,6 +2838,7 @@ Instructions:
 1. Launch an isolated background app instance with:
    `python3 scripts/uitest.py start --fixture default` (and optionally `--fixture scale`, `--fixture adversarial`, `--fixture corrupt`, or `--fixture empty`).
    Save the returned socket path. NEVER touch the real `~/.greenlight`.
+   {TEST_RIG_SAFETY_RULE}
 2. Drive the app through `scripts/uitest.py` (`action`, `click`, `type`, `eval`, `state`, `screenshot`) to thoroughly test:
    - The UI/backend features touched by the recent commits above.
    - Tonight's deep-dive focus area and edge cases (empty states, narrow resizing, switching Pipe <-> Basement <-> Greenlight Center <-> Settings, opening/closing dialogs).
@@ -3588,6 +3590,7 @@ Strict 4-gate contract (do NOT skip any gate):
 2. **Minimal fix:** Implement the smallest, cleanest fix respecting `AGENTS.md` (stdlib-only Python, functions <= 100 lines, C901 <= 15, privacy rules, no raw quoted interpolation in Swift `evaluateJavaScript`).
 3. **Verify:** Confirm your new test passes, `make lint`, `make check-diff`, and `make test-py` pass (and if you changed `app/`, `make typecheck`, `make test-swift`, `make test-js`, `make test-webkit`, and `make test-ui` pass).
 4. **Safety & privacy:** Confirm `python3 scripts/check_safety.py` and `python3 tests/test_release.py` pass.
+5. **{TEST_RIG_SAFETY_RULE}**
 
 Leave your fix cleanly committed on branch `{branch}` with a concise commit message (do NOT push; the orchestrator verifies and opens the Draft PR).
 """
@@ -3607,6 +3610,7 @@ Fix ONLY the failing verification gate(s) above:
 - Do NOT weaken, delete, or skip any test assertions.
 - Ensure your regression test still fails on the unpatched base commit and passes with your fix.
 - Keep all changes minimal, clean, stdlib-only Python (functions <= 100 lines, C901 <= 15), and free of stray debug files.
+- {TEST_RIG_SAFETY_RULE}
 - Commit your repair cleanly on `{branch}` (do NOT push).
 """
 
@@ -3821,6 +3825,7 @@ Your patch for `{finding['title']}` passed automated verification gates, but cro
 Address ONLY the reviewer feedback above:
 - Do NOT weaken, delete, or skip any test assertions.
 - Keep all changes minimal, clean, stdlib-only Python (functions <= 100 lines, C901 <= 15), and free of stray debug files.
+- {TEST_RIG_SAFETY_RULE}
 - Commit your repair cleanly on `{branch}` (do NOT push).
 """
 

@@ -404,6 +404,7 @@ def _repair_brief(r, card, handoff):
             f"Original goal: {r.get('goal') or mr.get('title') or ''}\n"
             f"{repair.get('source', 'Diff re-review')} evidence: {repair['summary']}\n{instruction}{push}\n"
             "Stop after this repair. Do not record a verification verdict or merge. Independent verification follows.\n"
+            f"{_orch_briefs.TEST_RIG_SAFETY_RULE}\n"
             f"Follow {_lifecycle_ref(doc)} and the repository rules.\n{doc.get('rules') or ''}{_repo_brief_note(r)}\n"
             f"{handoff}\n{ws_state.brief(card)}" + _lost_question(r))
 
@@ -489,6 +490,7 @@ def brief(r, card, handoff=""):
                             lifecycle=_lifecycle_ref(doc), custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc, fullsend.is_member(r))), repo_rules=(f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else ""))
+    body = _orch_briefs.with_test_rig_safety(body)
     body += _repo_brief_note(r)
     if fresh_verifier(r) and yolo.on(r):
         body += _orch_briefs.YOLO_VERIFIER_RULE.format(script=yolo.__file__)

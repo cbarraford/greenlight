@@ -11,6 +11,7 @@ from typing import Any
 from _gl import state_io
 from dash_rpc.page_design import _clear_suggest_cache
 from dash_rpc.source import DashDataSource, _scanned_row_for, resolve
+from orch.briefs import with_test_rig_safety
 from prompt_store import KINDS, PUSH_RULE, filled_prompt, launch_flags, moves, prompt_agent
 
 
@@ -392,7 +393,7 @@ def run(
                 raise RuntimeError("The workspace changed before the fallback could start")
         return greenlight.orca(
             "agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
-            "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)),
+            "--prompt", with_test_rig_safety(prompt + push_rule), *launch_flags((engine, model, effort)),
             *(["--subscription", subscription] if subscription else []),
         )
 
@@ -535,7 +536,7 @@ def run_fresh(
             action = (current.get("next") or {}).get("action") or "move the workspace past this step"
             return greenlight.orca(
                 "agent", "launch", "--agent", engine, "--worktree", f"id:{worktree_id}",
-                "--prompt", prompt + f"\n\nNext step: {action}" + PUSH_RULE, *launch_flags((engine, model, effort)),
+                "--prompt", with_test_rig_safety(prompt + f"\n\nNext step: {action}" + PUSH_RULE), *launch_flags((engine, model, effort)),
                 *(["--subscription", subscription] if subscription else []),
             )
 

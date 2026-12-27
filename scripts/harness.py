@@ -294,7 +294,7 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
                *opt("--append-system-prompt", system),
                *(["--system-prompt-snapshot", "off"] if system and sid and system_follows_resume(name) else []),  # resumes only: no probe for a fresh call
                *opt("--model", model), *opt("--effort", effort), *opt("--resume", sid),
-               *(["--settings", json.dumps(settings)] if settings and tools else []),
+               *(["--settings", json.dumps(_with_claude_rm_guard(settings))] if tools else []),
                *(["--allowedTools", *allow] if allow and tools else [])]  # last: it takes every argument after it
     elif name == "codex":
         eff = codex_effort(model, effort)
@@ -342,6 +342,28 @@ def ask_hook(name):
     return ["--settings", _hook_settings(conf(name).get("bypass") is True)]
 
 
+def _claude_rm_guard_hook(hook: str | None = None) -> dict[str, Any]:
+    """PreToolUse Bash hook blocking recursive rm on ~/.greenlight, unguarded variable paths, and root paths."""
+    path = hook or str(update.stable_script("agent_hook.py", __file__))
+    return {"type": "command", "command": shlex.join(["python3", path, "--claude-guard-rm"])}
+
+
+def _with_claude_rm_guard(settings: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Merge the PreToolUse Bash rm-guard hook into Claude's `--settings` without mutating caller state."""
+    merged: dict[str, Any] = dict(settings) if settings else {}
+    hooks = dict(merged.get("hooks") or {})
+    pre = list(hooks.get("PreToolUse") or [])
+    if not any(
+        isinstance(g, dict) and g.get("matcher") == "^Bash$"
+        and any("--claude-guard-rm" in str(h.get("command") or "") for h in (g.get("hooks") or ()) if isinstance(h, dict))
+        for g in pre
+    ):
+        pre.append({"matcher": "^Bash$", "hooks": [_claude_rm_guard_hook()]})
+    hooks["PreToolUse"] = pre
+    merged["hooks"] = hooks
+    return merged
+
+
 @functools.lru_cache(maxsize=2)
 def _hook_settings(bypass: bool) -> str:
     # Only the bypass preference varies. Keep the cached string immutable and each argv fresh.
@@ -356,7 +378,10 @@ def _hook_settings(bypass: bool) -> str:
         "SessionStart": [{"hooks": [relay("start")]}],
         "UserPromptSubmit": [{"hooks": [relay("submit")]}],
         "PermissionRequest": [{"hooks": [relay("permission")]}],
-        "PreToolUse": [{"matcher": "^AskUserQuestion$", "hooks": [relay("question")]}],
+        "PreToolUse": [
+            {"matcher": "^AskUserQuestion$", "hooks": [relay("question")]},
+            {"matcher": "^Bash$", "hooks": [_claude_rm_guard_hook(hook)]},
+        ],
         "PostToolUse": [{"matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$", "hooks": [relay("edit"), relay("artifact")]}],
         "Stop": [{"hooks": [{"type": "command", "command": cmd}, relay("stop")]}],
     }}
