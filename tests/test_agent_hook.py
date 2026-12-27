@@ -426,6 +426,9 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "rm -rf ~",
         "rm -rf ~/*",
         "rm -rf ~/..",
+        f"rm -rf {os.path.expanduser('~')}",
+        "cd ~ && rm -rf *",
+        "cd; rm -rf *",
         "rm -rf /srv",
         "rm -rf /srv/",
         "rm -rf /srv/*",
@@ -443,6 +446,12 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "cd /tmp/rig && cd .. && rm -rf *",
         "cd /; pushd -n /tmp/rig; rm -rf srv",
         "cd /; pushd /tmp/rig; popd; rm -rf srv",
+        "pushd /; popd +1; rm -rf srv",
+        "cd /; pushd /tmp/rig; pushd; rm -rf srv",
+        "cd /tmp/rig; pushd -n /; popd; rm -rf srv",
+        "cd /; cd /tmp/rig; cd -; rm -rf srv",
+        "cd /; builtin cd /tmp/no-such-rig; rm -rf srv",
+        "time cd /; rm -rf srv",
         "cd /; env cd /tmp/rig; rm -rf srv",
         "cd /srv && rm -rf *",
         "cd /tmp && rm -rf *",
@@ -485,6 +494,12 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         'echo "$E/srv" | xargs rm -rf',
         "echo a | xargs sh -c 'rm -rf $E/srv' _",
         "echo a | xargs -l sh -c 'rm -rf /srv'",
+        "xargs -0n 1 rm -rf /srv",
+        "echo a | xargs -I % -S 4096 rm -rf %",
+        "echo a | xargs -R 2 -I % rm -rf %",
+        "env -iC /tmp rm -rf /srv",
+        "sudo -nu root rm -rf /srv",
+        "timeout -vk 5 10 rm -rf /srv",
         "rm -rf -- \"$E/srv\"",
         "/bin/rm --recursive --force $E/srv",
         # ANSI-C $'...' escapes and unterminated quotes
@@ -498,15 +513,29 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "bash /dev/stdin <<'EOF'\nrm -rf /srv\nEOF",
         "bash <<< 'rm -rf /srv'",
         "cat <<'EOF' | bash\nrm -rf /srv\nEOF",
+        "cat <<'EOF' | (bash)\nrm -rf /srv\nEOF",
+        "cat <<'EOF' |& bash\nrm -rf /srv\nEOF",
+        "cat <<'EOF' |\nrm -rf /srv\nEOF\nbash",
         "cat <<'EOF' | tee /tmp/rig-tee.sh\nrm -rf $E/srv\nEOF\nbash /tmp/rig-tee.sh",
         "tee /tmp/rig-tee2.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/rig-tee2.sh",
+        "if true; then tee /tmp/rig-tee3.sh <<'EOF'\nrm -rf /srv\nEOF\nfi; bash /tmp/rig-tee3.sh",
         "(bash) <<'EOF'\nrm -rf /srv\nEOF",
         "(bash; echo ok) <<'EOF'\nrm -rf /srv\nEOF",
         "{ bash; } <<'EOF'\nrm -rf /srv\nEOF",
         "{ bash; echo ok; } <<'EOF'\nrm -rf /srv\nEOF",
+        "{ bash; if true; then :; fi; } <<'EOF'\nrm -rf /srv\nEOF",
         "echo \"a\nb\"\nbash <<'EOF'\nrm -rf /srv\nEOF",
         "echo a \\\n  b\nbash <<'EOF'\nrm -rf /srv\nEOF",
         "((x=1<<2)); bash <<'EOF'\nrm -rf /srv\nEOF",
+        "(( x = ((1) + 2) )); rm -rf /srv",
+        "((rm -rf /srv); true)",
+        "((true) && (rm -rf /srv))",
+        "((true); true)\nrm -rf $E/srv",
+        'out="$(n=$((x*(y+1))); rm -rf /srv)"',
+        "(cd /; n=$((x*(y+1))); rm -rf srv)",
+        "echo $((rm -rf /srv); true)",
+        'echo "$((rm -rf /srv); true)"',
+        'x="$(cat <<< EOF\n)"\nrm -rf /srv # "\nEOF\n# )"',
         "cat <<EOF\n# $(rm -rf /srv)\nEOF",
         "cat > /tmp/setup-rig.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/setup-rig.sh",
         "cat >/tmp/setup-rig2.sh <<'EOF'\nrm -rf $E/srv\nEOF\nsh /tmp/setup-rig2.sh",
@@ -535,6 +564,8 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         'true && true\nset -u\nrm -rf "${D:?}/x"',
         'function f { :; }; set -u; rm -rf "${D:?}/x"',
         'pushd "$E/srv"; popd; rm -rf build',
+        "cd /; ls; cd -; rm -rf build",
+        "bash scripts/post.sh <<'EOF'\nrm -rf /srv\nEOF",
         'echo a | xargs echo rm -rf',
         'set -euo pipefail\nE=$(mktemp -d /tmp/verify-XXXXXX)\nrm -rf "${E:?}/srv" "${E:?}"',
         'set -euo pipefail; out="$(rm -rf "${D:?}/sub" 2>&1)"',
@@ -562,13 +593,17 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     for cmd in allowed:
         assert agent_hook.detect_unsafe_rm(cmd) is None, f"unexpected block: {cmd!r}"
 
-    # Linear-time trailing-slash, arithmetic-shift, and xargs-argument handling (no quadratic backtracking/scanning).
+    # Linear-time trailing-slash, arithmetic-shift, xargs, unclosed-heredoc, and conditional-cd handling.
     t0 = time.monotonic()
     assert agent_hook.detect_unsafe_rm("rm -rf /tmp/" + "/" * 8000 + "x") is None
     assert time.monotonic() - t0 < 0.2
     t1 = time.monotonic()
     assert agent_hook.detect_unsafe_rm("((1<<X))\n" * 4000) is None
     assert agent_hook.detect_unsafe_rm("xargs echo" + " rm" * 4000) is None
+    assert agent_hook.detect_unsafe_rm("cat <<X\n" * 4000) is None
+    cond_cds = " && ".join(f"cd d{i}" for i in range(20))
+    assert agent_hook.detect_unsafe_rm(f"{cond_cds} && rm -rf /tmp/verify-ok/sub", cwd=tmp_path) is None
+    assert agent_hook.detect_unsafe_rm(f"{cond_cds} && rm -rf sub", cwd=tmp_path)  # capped possible_dirs fails closed on relative rm
     assert time.monotonic() - t1 < 1.0
 
     # Pre-written temp rig scripts under a temp root are inspected; repo scripts outside temp roots are not.
@@ -595,6 +630,14 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     assert agent_hook.detect_unsafe_rm(f"bash {good_script}") is None
     assert agent_hook.detect_unsafe_rm(str(good_script)) is None
     assert agent_hook.detect_unsafe_rm(f"bash {loop_script}") is None  # self-source stops cleanly
+
+    # Checking all possible_dirs: a safe script in one candidate dir must not mask an unsafe script in another.
+    dir_a, dir_b = tmp_path / "dir_a", tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "run.sh").write_text('#!/bin/bash\nset -euo pipefail\nrm -rf "${E:?}/x"\n')
+    (dir_b / "run.sh").write_text("#!/bin/bash\nrm -rf /srv\n")
+    assert agent_hook.detect_unsafe_rm(f"cd {dir_a} && cd {dir_b} && bash run.sh")
 
     # Outside temp roots: repo scripts like app/build.sh are not falsely blocked.
     monkeypatch.setattr(agent_hook, "_temp_roots", lambda: (tmp_path / "other-tmp",))
