@@ -2932,6 +2932,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ex.next = RPCResult(stdout: "", stderrTail: "Unauthorized access is prohibited.\nConnection closed by remote host.\n", exitCode: 255)
         c.send("banner drop")
         let bannerDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Authentication failed attempts are logged.\nConnection closed by remote host.\n", exitCode: 255)
+        c.send("auth banner drop")
+        let authBannerDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "mux_client_request_session: write packet: Broken pipe\nShared connection to srv closed.\n", exitCode: 255)
+        c.send("mux closed")
+        let muxClosedMsg = c.msgs.last?.text ?? ""
         ex.next = RPCResult(stdout: "", stderrTail: "Permission denied (password).\n", exitCode: 255)
         c.send("pw auth")
         let pwAuthMsg = c.msgs.last?.text ?? ""
@@ -2965,6 +2971,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && otherMsg == "SSH to srv failed (exit 255)."
               && silentMsg == "SSH to srv failed (exit 255)."
               && bannerDropMsg == "Lost the connection to srv (exit 255)."
+              && authBannerDropMsg == "Lost the connection to srv (exit 255)."
+              && muxClosedMsg == "The shared SSH connection to srv failed (exit 255)."
               && pwAuthMsg == "SSH authentication to srv failed (exit 255)."
               && cfgPermMsg == "SSH to srv failed (exit 255)."
               && muxPermMsg == "The shared SSH connection to srv failed (exit 255)."

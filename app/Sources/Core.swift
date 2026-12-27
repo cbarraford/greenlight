@@ -2049,12 +2049,14 @@ final class Core: ObservableObject {
         let opts: String.CompareOptions = [.regularExpression, .caseInsensitive]
         let sshClasses: [(String, String)] = [
             ("ssh_mux", "mux_client_|muxclient:|muxserver_|ControlSocket\\b|Control socket connect\\(|ControlPath.*too long"),
-            ("timeout", "timed? ?out|timeout,|not responding"),
+            ("timeout", "\\btimed? +out\\b|\\btimeout,|not responding"),
             ("auth", "permission denied \\([^)]*\\)|permission denied, please try again|host key verification failed|remote host identification has changed|too many authentication failures|no more authentication methods to try|authentication failed"),
             ("network", "could not resolve|name or service not known|nodename nor servname|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network is unreachable|host is unreachable|host is down|unexpected eof|broken pipe"),
         ]
-        for (cls, pattern) in sshClasses where stderrTail.range(of: pattern, options: opts) != nil {
-            return cls
+        for line in stderrTail.split(whereSeparator: \.isNewline).reversed() {
+            for (cls, pattern) in sshClasses where line.range(of: pattern, options: opts) != nil {
+                return cls
+            }
         }
         return "other"
     }
