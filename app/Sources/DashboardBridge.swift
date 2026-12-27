@@ -524,15 +524,18 @@ extension App {
                 self?.wantTrees(.action, only: treesSide(of: h))
             })
 
-        case .run(let name, let prompt, let kind, let saved, let rawHost):
+        case .run(let name, let prompt, let kind, let saved, let rawHost, let path):
             guard isValidWorkspaceName(name) else {
                 var err: [String: Any] = ["name": name, "error": badNameErr]
                 if let rawHost, !rawHost.isEmpty { err["host"] = rawHost }
+                if let path { err["path"] = path }
                 from.dashboardJS.ran(err)
                 return
             }
             if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil {
-                from.dashboardJS.ran(["name": name, "host": rawHost, "error": "target host changed"])
+                var err: [String: Any] = ["name": name, "host": rawHost, "error": "target host changed"]
+                if let path { err["path"] = path }
+                from.dashboardJS.ran(err)
                 return
             }
             let kindArg = kind.map { " --kind \($0)" } ?? ""
@@ -543,6 +546,7 @@ extension App {
                 chief.acted(name, "start an agent", result.exitCode, result.stdout)
                 var obj = result.jsonObject() ?? ["name": name, "error": noAnswer(host: h, result: result)]
                 obj["host"] = h
+                if let path { obj["path"] = path }
                 from.dashboardJS.ran(obj)
             })
         }

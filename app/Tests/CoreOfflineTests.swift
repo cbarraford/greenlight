@@ -1156,20 +1156,20 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         replies = []
         app.dashMessage(["cmd": "undraft", "path": "/w/a b", "host": "local"], from: web)
         app.dashMessage(["cmd": "signoff", "path": "/w/a b", "host": "local"], from: web)
-        app.dashMessage(["cmd": "run", "name": "twin", "prompt": "Fix CI", "kind": "ci", "host": "local"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/a b", "prompt": "Fix CI", "kind": "ci", "host": "local"], from: web)
         app.dashMessage(["cmd": "answer", "name": "twin", "text": "yes", "host": "local"], from: web)
-        check("bridge: undraft, signoff, run and answer route to the named host and echo host in replies",
+        check("bridge: undraft, signoff, run and answer route to the named host and echo host (and run path) in replies",
               mock.calls.count == 4 && mock.calls.allSatisfy { $0.host == "local" }
               && replies.count == 2 && replies.allSatisfy { $0.contains("\"host\":\"local\"") }
-              && ranReplies.count == 1 && ranReplies[0].contains("\"host\":\"local\"")
+              && ranReplies.count == 1 && ranReplies[0].contains("\"host\":\"local\"") && ranReplies[0].contains("\"/w/a b\"")
               && ansReplies.count == 1 && ansReplies[0].contains("\"host\":\"local\""))
         mock.reset(); replies = []; ranReplies = []; ansReplies = []
         app.dashMessage(["cmd": "undraft", "path": "/w/a b", "host": "gone-host"], from: web)
-        app.dashMessage(["cmd": "run", "name": "twin", "prompt": "Fix CI", "host": "gone-host"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/a b", "prompt": "Fix CI", "host": "gone-host"], from: web)
         app.dashMessage(["cmd": "answer", "name": "twin", "text": "yes", "host": "gone-host"], from: web)
         check("bridge: undraft, run and answer on a removed host refuse without falling back to another host",
               mock.calls.isEmpty && replies.count == 1 && replies[0].contains("gone-host")
-              && ranReplies.count == 1 && ranReplies[0].contains("gone-host")
+              && ranReplies.count == 1 && ranReplies[0].contains("gone-host") && ranReplies[0].contains("\"/w/a b\"")
               && ansReplies.count == 1 && ansReplies[0].contains("gone-host"))
         check("bridge: a confirmation that names nothing still says so, and dash.py refuses it", MergeTarget.decode([:])?.jsonString() == "{}")
         mock.reset()

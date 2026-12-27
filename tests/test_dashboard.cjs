@@ -903,7 +903,7 @@ test("card actions: the hex leaves on the click, comes back when its state moves
   snap.pucks[0] = {...snap.pucks[0], state: "needs", sig: "a3", mr: {...snap.pucks[0].mr, state: "opened"}, moves: [{kind: "ci", jobs: ["lint"], prompt: "fix ci", own: true, repo: "widgets"}]};
   await page.evaluate(s => window.mc.update({...s, ts: Math.floor(Date.now() / 1000)}), snap);
   await card(); await page.click("#hcard .mv .go");
-  assert.deepEqual((await posts(page, "run")).pop(), {cmd: "run", name: "plan-a", prompt: "fix ci", kind: "ci"});
+  assert.deepEqual((await posts(page, "run")).pop(), {cmd: "run", name: "plan-a", path: "/w/plan-a", prompt: "fix ci", kind: "ci"});
   assert.equal(await hex(), false);
   await page.evaluate(() => window.mc.ran({name: "plan-a", error: "the workspace is gone"}));
   assert.equal(await hex(), true, "a failed action left the hex hidden");
@@ -11314,6 +11314,115 @@ test("Issues #1126, #1128: same-named workspaces isolate board acting, workspace
   });
   assert.match(await page.textContent(".sheet .anote"), /Sent “yes mac” to twin\./, "mac's success updates mac's banner");
   assert.match(await page.textContent(".sheet .ast.err"), /pane closed/, "box's failure shows inline on box's sheet");
+
+  // 3. Answer-sheet navigation across a third workspace ("other") preserves wsKey for twins (no 2-item loop or reopening answered twin)
+  const otherWait = {
+    ...puck("other", "Other task", "waiting"),
+    path: "/local/other",
+    host: "mac",
+    _runHost: "local",
+    state: "needs",
+    sig: "sig-other-1",
+    agent: {state: "waiting", type: "claude", last: "Other prompt?", since: Date.now() - 180000},
+  };
+  const macShort = {...mkTwin("mac", "local", 75, true), agent: {state: "waiting", type: "claude", last: "Mac prompt?", since: Date.now() - 30000}};
+  const boxMid = {...mkTwin("box", "devbox", 76, true), agent: {state: "waiting", type: "claude", last: "Box prompt?", since: Date.now() - 90000}};
+  await page.evaluate(([pucks, ts]) => {
+    closeAnswer(); ui.acting = {}; ui.ask = {}; __posts.length = 0;
+    // mac comes first in snap.pucks, so puckOf("twin") returns mac, while waitingQueue order is [other, box, mac]
+    window.mc.update({ts, scanned: ts, halves: [{host: "local", scan_started: ts}, {host: "devbox", scan_started: ts}], pucks});
+    openAnswer(ui.snap.pucks.find(p => p.name === "other"));
+    window.mc.asked({name: "other", host: "local", kind: "prompt", question: "Other prompt?", options: []});
+    window.mc.asked({name: "twin", host: "local", kind: "prompt", question: "Mac prompt?", options: []});
+    window.mc.asked({name: "twin", host: "devbox", kind: "prompt", question: "Box prompt?", options: []});
+  }, [[macShort, boxMid, otherWait], now + 20]);
+  assert.match(await page.textContent(".sheet #aq"), /Other prompt\?/);
+  await page.click(".sheet #anext");
+  assert.match(await page.textContent(".sheet #aq"), /Box prompt\?/, "#anext from other must open box (not mac via name fallback)");
+  await page.keyboard.press("j");
+  assert.match(await page.textContent(".sheet #aq"), /Mac prompt\?/, "J from box advances to mac");
+  await page.keyboard.press("j");
+  assert.match(await page.textContent(".sheet #aq"), /Other prompt\?/, "J from mac wraps back to other");
+  // Answering mac then other moves straight on to box (never reopening already-answered mac)
+  await page.evaluate(() => { openAnswer(ui.snap.pucks.find(p => p.path === "/mac/twin")); ui.answerAt = 0 });
+  await page.fill(".sheet #areply", "done mac"); await page.click(".sheet #asend");
+  assert.match(await page.textContent(".sheet #aq"), /Other prompt\?/);
+  await page.evaluate(() => { ui.answerAt = 0 });
+  await page.fill(".sheet #areply", "done other"); await page.click(".sheet #asend");
+  assert.match(await page.textContent(".sheet #aq"), /Box prompt\?/, "moveOn from other opens box, not already-answered mac");
+
+  // 4. Failed answer Retry never falls back to same-named twin when the failed workspace left the board
+  await page.evaluate(([pucks, ts]) => {
+    closeAnswer(); ui.acting = {}; ui.ask = {}; __posts.length = 0;
+    window.mc.update({ts, scanned: ts, halves: [{host: "local", scan_started: ts}, {host: "devbox", scan_started: ts}], pucks});
+    openAnswer(ui.snap.pucks.find(p => p.path === "/mac/twin"));
+    window.mc.asked({name: "twin", host: "local", kind: "prompt", question: "Mac prompt?", options: []});
+    window.mc.asked({name: "twin", host: "devbox", kind: "prompt", question: "Box prompt?", options: []});
+  }, [[macWait, boxWait], now + 30]);
+  await page.fill(".sheet #areply", "only for mac"); await page.click(".sheet #asend");
+  assert.match(await page.textContent(".sheet #aq"), /Box prompt\?/);
+  // Mac leaves the board before its failure lands
+  await page.evaluate(([pucks, ts]) => {
+    window.mc.update({ts, scanned: ts, halves: [{host: "local", scan_started: ts}, {host: "devbox", scan_started: ts}], pucks});
+    window.mc.answered({name: "twin", host: "local", error: "pane closed"});
+  }, [[boxWait], now + 31]);
+  assert.match(await page.textContent(".sheet .anote.bad"), /twin didn't get/);
+  const sentBeforeRetry = (await posts(page, "answer")).length;
+  await page.click(".sheet .anote.bad button:has-text('Retry')");
+  assert.equal((await posts(page, "answer")).length, sentBeforeRetry, "Retry must not send mac's answer to box after mac vanished");
+  assert.equal(await page.$(".sheet .anote"), null, "stale Retry banner clears cleanly");
+
+  // 5. Keyed workspace disappearing closes the sheet instead of silently swapping to its twin
+  await page.evaluate(([pucks, ts]) => {
+    closeAnswer(); ui.acting = {}; ui.ask = {};
+    window.mc.update({ts, scanned: ts, halves: [{host: "local", scan_started: ts}, {host: "devbox", scan_started: ts}], pucks});
+    openAnswer(ui.snap.pucks.find(p => p.path === "/box/twin"));
+  }, [[macWait, boxWait], now + 32]);
+  assert.ok(await page.$(".sheet"));
+  await page.evaluate(([pucks, ts]) => {
+    window.mc.update({ts, scanned: ts, halves: [{host: "local", scan_started: ts}, {host: "devbox", scan_started: ts}], pucks});
+  }, [[macWait], now + 33]);
+  assert.equal(await page.$(".sheet"), null, "removing the keyed twin closes the sheet instead of switching to mac");
+
+  // 6. Same-host twins: mc.ran carries path & kind so a run reply never settles another twin's merge/signoff or run
+  const runA = {
+    ...puck("twin", "Fix CI on A", "idle"),
+    path: "/a/twin", host: "box", _runHost: "devbox", state: "needs", sig: "run-a",
+    mr: {iid: 81, ref: "!81", title: "MR 81", state: "opened", forge: "gitlab", sha: "sha81"},
+    moves: [{kind: "ci", jobs: ["lint"], prompt: "fix lint", own: true, repo: "repo-a"}],
+  };
+  const signB = {
+    ...puck("twin", "Deploy B", "idle"),
+    path: "/b/twin", host: "box", _runHost: "devbox", state: "raised", sig: "sign-b",
+    mr: {iid: 82, ref: "!82", title: "MR 82", state: "merged", forge: "gitlab", sha: "sha82"},
+    moves: [{kind: "signoff", step: "deploy", run: "make deploy"}],
+  };
+  await page.evaluate(([pucks, ts]) => {
+    closeAnswer(); ui.acting = {}; ui.toast.done = null; __posts.length = 0;
+    window.mc.update({ts, scanned: ts, halves: [{host: "devbox", scan_started: ts}], pucks});
+  }, [[runA, signB], now + 40]);
+  await page.evaluate(() => {
+    const a = ui.snap.pucks.find(p => p.path === "/a/twin"), b = ui.snap.pucks.find(p => p.path === "/b/twin");
+    act(b, "Deploy didn't finish", {cmd: "signoff", path: b.path, ...onHost(b)});
+    act(a, "The agent didn't start", moveRequest(a, a.moves[0]));
+  });
+  assert.deepEqual((await posts(page, "run")).pop(), {cmd: "run", name: "twin", path: "/a/twin", host: "devbox", prompt: "fix lint", kind: "ci"});
+  await page.evaluate(() => window.mc.ran({name: "twin", host: "devbox", path: "/a/twin", error: "launch failed"}));
+  assert.deepEqual(await page.evaluate(() => Object.values(ui.acting).map(a => [a.path, a.kind, a.done])), [["/b/twin", "signoff", 0]], "failed run on /a/twin must leave /b/twin signoff in flight");
+  assert.equal(await page.textContent(".toast.bad .tmsg b"), "The agent didn't start");
+  // Two same-host runs in flight: first ok, second error still reports the second's failure
+  const runB = {...runA, path: "/b/twin", sig: "run-b", mr: {...runA.mr, iid: 83, ref: "!83"}};
+  await page.evaluate(([pucks, ts]) => {
+    ui.acting = {}; ui.toast.done = null;
+    window.mc.update({ts, scanned: ts, halves: [{host: "devbox", scan_started: ts}], pucks});
+    const a = ui.snap.pucks.find(p => p.path === "/a/twin"), b = ui.snap.pucks.find(p => p.path === "/b/twin");
+    act(a, "The agent didn't start", moveRequest(a, a.moves[0]));
+    act(b, "The agent didn't start", moveRequest(b, b.moves[0]));
+    window.mc.ran({name: "twin", host: "devbox", path: "/a/twin", ok: true});
+    window.mc.ran({name: "twin", host: "devbox", path: "/b/twin", error: "second failed"});
+  }, [[runA, runB], now + 41]);
+  assert.deepEqual(await page.evaluate(() => Object.values(ui.acting).map(a => [a.path, a.done > 0])), [["/a/twin", true]]);
+  assert.equal(await page.textContent(".toast.bad .tmsg code"), "second failed", "second same-host run failure must not be swallowed");
 });
 
 test("done/quiet working hexes render cleanly across desktop and narrow layouts in light and dark themes", async page => {

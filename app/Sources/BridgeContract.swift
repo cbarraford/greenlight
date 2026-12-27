@@ -247,7 +247,7 @@ enum DashboardCommand {
     case editPrompt(repo: String, kind: String)
     case askChief(text: String, shown: String?)
     case resetAttempts(path: String)
-    case run(name: String, prompt: String, kind: String?, saved: Bool, host: String?)
+    case run(name: String, prompt: String, kind: String?, saved: Bool, host: String?, path: String?)
 
     static let maxTextBytes = 4 << 20
     static let maxTreeTextChars = 20_000
@@ -459,9 +459,16 @@ enum DashboardCommand {
             return .resetAttempts(path: path)
         case "run":
             guard let name = d.string("name"), let prompt = d.string("prompt"), !prompt.isEmpty else { return nil }
+            let path: String?
+            if let rawPath = d.raw["path"], !(rawPath is NSNull) {
+                guard let validPath = d.posixPath("path") else { return nil }
+                path = validPath
+            } else {
+                path = nil
+            }
             let kind = d.string("kind")
             let saved = d.bool("saved") && ["ci", "conflicts", "threads"].contains(kind ?? "")
-            return .run(name: name, prompt: prompt, kind: d.moveKind("kind"), saved: saved, host: d.string("host", maxLength: 120))
+            return .run(name: name, prompt: prompt, kind: d.moveKind("kind"), saved: saved, host: d.string("host", maxLength: 120), path: path)
         default:
             return nil
         }
