@@ -66,7 +66,7 @@ def _groups(pucks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     def branches(p: dict[str, Any]) -> list[str]:
         mr = p.get("mr") or {}
         return [f"{p.get('project') or p.get('repo')}\n{mr[b]}" for b in ("source_branch", "target_branch") if mr.get(b) and not TRUNK.fullmatch(mr[b])]
-    heads = {b for p in pucks for b in branches(p)[:1] if (p.get("mr") or {}).get("source_branch")}
+    heads = {b for p in pucks for b in branches(p)[:1] if (s := (p.get("mr") or {}).get("source_branch")) and not TRUNK.fullmatch(s)}
     out: list[tuple[set[str], list[dict[str, Any]]]] = []
     for p in pucks:
         keys = {_key(p), *(b for b in branches(p) if b in heads)} | ({"c:" + str(p["campaign"]["id"])} if (p.get("campaign") or {}).get("id") else set())

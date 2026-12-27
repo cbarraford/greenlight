@@ -126,7 +126,7 @@ struct Draft {
     /// A host's goals are still to come.
     var awaitingGoals: Bool { hosts.contains { $0.loft == nil && !$0.loftPage.failed && $0.trouble == nil } }
 
-    /// Which of two hosts' copies stands for one PR, the lowest first: one that needs you, else Chief's, else the more urgent. As phone_loft._stand has it on one host.
+    /// Which of two copies of one PR stands for it, the lowest first: one that needs you, else Chief's, else the more urgent. As phone_loft._stand has it on one host.
     private static func stand(_ kind: Goal.Kind, _ driven: Bool) -> (Int, Int, Int) { (kind == .needs ? 0 : 1, driven ? 0 : 1, kind.rank) }
 
     private static func parts(_ copies: [Goal]) -> [Goal.Part] {
@@ -135,36 +135,66 @@ struct Draft {
             .sorted { ($0.kind.rank, $0.id) < ($1.kind.rank, $1.id) }
     }
 
-    /// One goal per id, with what every host knows of it: a PR stacked on it may be open on only one.
-    var goals: [Goal] {
-        Dictionary(grouping: hosts.flatMap { $0.loft?.goals ?? [] }, by: \.id).values.compactMap { copies in
-            guard var g = copies.min(by: { Self.stand($0.kind, $0.driven > 0) < Self.stand($1.kind, $1.driven > 0) }) else { return nil }
-            let parts = Self.parts(copies), told = copies.map(\.progress).filter { $0.unit == "parts" }
-            let of = max(parts.count, told.map(\.of).max() ?? 0)
-            if of > 1 { g.progress = .init(done: max(parts.count { $0.kind == .done }, told.map(\.done).max() ?? 0), of: of, unit: "parts") }
-            g.driven = copies.map(\.driven).max() ?? 0
-            return g
+    /// One goal as every host has it. Copies with the same id or a part in common are one: a campaign is known only to the host that has it,
+    /// and a PR stacked on another may be open on one.
+    private struct Joined { var keys: Set<String>, copies: [(host: Host, goal: Goal)] }
+    private var joined: [Joined] {
+        var out: [Joined] = []
+        for h in hosts {
+            for g in h.loft?.goals ?? [] {
+                var one = Joined(keys: Set([g.id] + (g.parts ?? []).map(\.id)), copies: [])
+                let met = out.filter { !$0.keys.isDisjoint(with: one.keys) }
+                out.removeAll { !$0.keys.isDisjoint(with: one.keys) }
+                one.keys = met.reduce(one.keys) { $0.union($1.keys) }
+                one.copies = met.flatMap(\.copies) + [(h.host, g)]
+                out.append(one)
+            }
         }
-        .sorted { ($0.kind.rank, -$0.moved, $0.id) < ($1.kind.rank, -$1.moved, $1.id) }
+        return out
     }
 
+    private static func goal(_ copies: [Goal]) -> Goal? {
+        guard var g = copies.min(by: { stand($0.kind, $0.driven > 0) < stand($1.kind, $1.driven > 0) }),
+              let name = copies.min(by: { ($0.id.hasPrefix("campaign ") ? 0 : 1, $0.id) < ($1.id.hasPrefix("campaign ") ? 0 : 1, $1.id) }) else { return nil }
+        (g.id, g.title) = (name.id, name.title)  // the same whichever copy is urgent
+        let parts = parts(copies), told = copies.map(\.progress).filter { $0.unit == "parts" }
+        if let first = parts.first, copies.allSatisfy({ $0.parts?.isEmpty == false }) { (g.kind, g.say) = (first.kind, first.say) }  // so it never disagrees with its page
+        let of = max(parts.count, told.map(\.of).max() ?? 0)
+        if of > 1 { g.progress = .init(done: max(parts.count { $0.kind == .done }, told.map(\.done).max() ?? 0), of: of, unit: "parts") }
+        (g.driven, g.moved) = (copies.map(\.driven).max() ?? 0, copies.map(\.moved).max() ?? 0)
+        return g
+    }
+
+    var goals: [Goal] {
+        joined.compactMap { Self.goal($0.copies.map(\.goal)) }.sorted { ($0.kind.rank, -$0.moved, $0.id) < ($1.kind.rank, -$1.moved, $1.id) }
+    }
+
+    private func copies(_ goal: String) -> [(host: Host, goal: Goal)] { joined.first { $0.copies.contains { $0.goal.id == goal } }?.copies ?? [] }
+
     /// A goal's workspaces on every host that has it, the most urgent first.
-    func parts(_ goal: String) -> [Goal.Part] { Self.parts(hosts.flatMap { $0.loft?.goals ?? [] }.filter { $0.id == goal }) }
+    func parts(_ goal: String) -> [Goal.Part] { Self.parts(copies(goal).map(\.goal)) }
 
     /// Where those are, every host's copy.
     func places(_ goal: String) -> Set<Place> {
-        Set(hosts.flatMap { h in (h.loft?.goals ?? []).filter { $0.id == goal }.flatMap { $0.parts ?? [] }.compactMap { $0.workspace.map { Place(host: h.id, id: $0) } } })
+        Set(copies(goal).flatMap { c in (c.goal.parts ?? []).compactMap { $0.workspace.map { Place(host: c.host.id, id: $0) } } })
     }
 
     /// The goal a page was opened for. Its id changes when its PR opens, say: then it's the one with a workspace this one `had`.
     func goal(_ id: String, had: Set<Place>) -> Goal? {
-        let all = goals
-        return all.first { $0.id == id } ?? all.first { !places($0.id).isDisjoint(with: had) }
+        let same = copies(id)
+        return same.isEmpty ? goals.first { !places($0.id).isDisjoint(with: had) } : Self.goal(same.map(\.goal))
     }
 
     /// The open questions a goal waits on, on any host.
     func asked(about goal: String) -> [Asked] {
-        asked.filter { a in hosts.first { $0.host == a.host }?.loft?.goals.contains { $0.id == goal && $0.asks.contains(a.q.id) } ?? false }
+        let copies = copies(goal)
+        return asked.filter { a in copies.contains { $0.host == a.host && $0.goal.asks.contains(a.q.id) } }
+    }
+
+    /// The workspace a part's row opens, on the host this copy of it came from.
+    func place(_ p: Goal.Part, of goal: String) -> Place? {
+        guard let id = p.workspace, let c = copies(goal).first(where: { $0.goal.parts?.contains(p) == true }) else { return nil }
+        return Place(host: c.host.id, id: id)
     }
 
     var shipped: [LoftPage.Shipped] {
@@ -172,17 +202,14 @@ struct Draft {
         return hosts.flatMap { $0.loft?.shipped ?? [] }.sorted { $0.at > $1.at }.filter { seen.insert($0.id).inserted }
     }
 
-    var decided: [LoftPage.Decided] { hosts.flatMap { $0.loft?.decided ?? [] }.sorted { $0.at > $1.at } }
+    var decided: [LoftPage.Decided] {
+        var seen: Set<LoftPage.Decided> = []  // a row's id is all it says, so the same one twice would open together
+        return hosts.flatMap { $0.loft?.decided ?? [] }.sorted { $0.at > $1.at }.filter { seen.insert($0).inserted }
+    }
 
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
         hosts.first { $0.id == a.host.id }?.loft?.goals.first { $0.asks.contains(a.q.id) }.map { "Holds up \($0.title)" } ?? a.q.headline
-    }
-
-    /// The workspace a part's row opens, on the host this copy of it came from.
-    func place(_ p: Goal.Part, of goal: String) -> Place? {
-        guard let id = p.workspace, let h = hosts.first(where: { $0.loft?.goals.contains { $0.id == goal && $0.parts?.contains(p) == true } == true }) else { return nil }
-        return Place(host: h.id, id: id)
     }
 
     // ---- the Center, across hosts

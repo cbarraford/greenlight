@@ -476,11 +476,28 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(try await store(campaign, stacked).goals.map(\.detail) == ["S. 3 of 5 parts done"])
     }
 
+    @Test @MainActor func aGoalWithPartsOnTwoHostsIsOneAndAsUrgentAsItsPage() async throws {
+        func part(_ id: String, _ kind: String, _ driven: Bool = false) -> String { partJSON(id, kind, workspace: id, driven: driven) }
+        // a campaign with one PR on each host: Chief's goes on, the other's agent stopped
+        for swap in [false, true] {
+            let a = loftJSON([goalJSON("campaign c", "track", parts: [part("#1", "track", true)], driven: 1)]), b = loftJSON([goalJSON("campaign c", "off", parts: [part("#2", "off")])])
+            let s = try await swap ? store(b, a) : store(a, b)
+            #expect(s.goals.map(\.kind) == [.off] && s.parts("campaign c").map(\.kind) == [.off, .track] && Loft.title(s) == "One goal off track")
+        }
+        // only one host knows the campaign, and the other has two of its PRs
+        let s = try await store(loftJSON([goalJSON("campaign c", "track", asks: ["q-1"], parts: [part("#1", "track"), part("#2", "done")], progress: (1, 4, "parts"))]),
+                                loftJSON([goalJSON("#1", "off", parts: [part("#1", "off")]), goalJSON("#3", "quiet", parts: [part("#3", "quiet")]), goalJSON("#2", "quiet", parts: [part("#2", "quiet")])]))
+        #expect(s.goals.map(\.id) == ["campaign c", "#3"] && s.goals.map(\.title) == ["campaign c", "#3"])
+        #expect(s.goals[0].kind == .off && s.goals[0].progress == .init(done: 1, of: 4, unit: "parts"))
+        #expect(s.goal("#1", had: [])?.id == "campaign c" && s.parts("#1") == s.parts("campaign c"), "a page opened before the first host answered")
+        #expect(s.places("campaign c").count == 4)
+    }
+
     @Test @MainActor func whatShippedShowsOnceAndDecisionsOfBothHostsByTime() async throws {
         func shipped(_ id: String, _ at: Int) -> String { #"{"id":"\#(id)","title":"\#(id)","at":\#(at)}"# }
         func decided(_ what: String, _ at: Int) -> String { #"{"what":"\#(what)","why":"","goal":"g","workspace":"w","at":\#(at)}"# }
         let s = try await store(loftJSON([], shipped: [shipped("a", 30), shipped("b", 10)].joined(separator: ","), decided: [decided("x", 9), decided("z", 1)].joined(separator: ",")),
-                                loftJSON([], shipped: [shipped("c", 20), shipped("a", 5)].joined(separator: ","), decided: decided("y", 5)))
+                                loftJSON([], shipped: [shipped("c", 20), shipped("a", 5)].joined(separator: ","), decided: [decided("y", 5), decided("x", 9)].joined(separator: ",")))
         #expect(s.shipped.map(\.id) == ["a", "c", "b"] && s.shipped.first?.at == 30)
         #expect(s.decided.map(\.what) == ["x", "y", "z"])
     }
@@ -497,14 +514,14 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
 
     @Test @MainActor func aGoalsWorkspaceOpensOnTheHostItCameFrom() async throws {
         @Sendable func part(_ id: String, _ kind: String, _ more: String = #","workspace":"w""#) -> String { #"{"id":"\#(id)","name":"n","title":"T","kind":"\#(kind)","say":"S"\#(more)}"# }
-        let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("other", "track", parts: [part("a", "off")]), goalJSON("g", "track", parts: [part("a", "track"), part("old", "done", "")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("other", "track", parts: [part("b", "track")]), goalJSON("g", "track", parts: [part("a", "track"), part("old", "done", "")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
         let two = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "off", parts: [part("a", "off")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
         defer { one.stop(); two.stop() }
         let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
         await store.refresh()
         let parts = store.parts("g")
         #expect(parts.map(\.id) == ["a", "old"])
-        #expect(store.place(parts[0], of: "g") == Place(host: two.url, id: "w"), "both hosts call it w, and the other goal has the same part")
+        #expect(store.place(parts[0], of: "g") == Place(host: two.url, id: "w"), "both hosts call it w, and so does the other goal")
         #expect(store.place(parts[1], of: "g") == nil, "an older host says no workspace")
     }
 
@@ -580,7 +597,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         utc.timeZone = .gmt
         utc.locale = Locale(identifier: "en_US")
         let noon = 1_798_027_200.0  // Wednesday 2026-12-23, 12:00 UTC
-        #expect([0, 11, 13, 72].map { day(noon - $0 * 3600, now: Date(timeIntervalSince1970: noon), in: utc) } == ["Today", "Today", "Yesterday", "Sunday"])
+        #expect([0, 11, 13, 72, 167].map { day(noon - $0 * 3600, now: Date(timeIntervalSince1970: noon), in: utc) } == ["Today", "Today", "Yesterday", "Sunday", "A week ago"])
     }
 
     @Test func timesReadLikeTheMacAppAndSurviveExtremeTimestamps() {

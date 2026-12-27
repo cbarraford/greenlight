@@ -209,7 +209,8 @@ def test_titles_and_groups_match_the_macs():
              puck("bb", mr={"title": "Merge PR #12: fix: the thing (parked: later)", "source_branch": "two", "target_branch": "one"}),
              puck("ccc", mr={"title": "WIP: draft: api, docs: tidy up", "source_branch": "main", "target_branch": "one"}), puck("dddd", goal="note: call Ada\nmore"),
              puck("eeeee", mr={"title": "Note 4: keep this", "source_branch": "solo", "target_branch": "main"}), puck("f" * 6, campaign={"id": "z", "title": "Big one"}),
-             puck("g" * 7, campaign={"id": "z", "title": "Big one"}, mr={"source_branch": "x", "target_branch": "solo"})]
+             puck("g" * 7, campaign={"id": "z", "title": "Big one"}, mr={"source_branch": "x", "target_branch": "solo"}),
+             *(puck(c * n, mr={"source_branch": s, "target_branch": "release-1"}) for c, n, s in (("h", 8, "main"), ("i", 9, "nine"), ("j", 10, "ten")))]  # main into a release is no stack
     def source(start):
         i = PAGE.index(start)
         return PAGE[i:i + re.search(r"^\}", PAGE[i:], re.M).end()]

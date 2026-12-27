@@ -114,7 +114,7 @@ import WidgetKit
         guard let host = store.hosts.first(where: { $0.host.device == about.device })?.host else { return }
         if action == Alerts.remind { return await Alerts.remindLater(about, after: GreenlightApp.argument("remind").flatMap(TimeInterval.init) ?? 3600) }
         guard action.hasPrefix(Alerts.answer), let q = about.question else {
-            await store.refreshQuestions()
+            await store.refreshQuestions(host)
             store.opened = about.id.map { Store.Asked.id(host, $0) }
             return
         }

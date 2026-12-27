@@ -66,12 +66,13 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
         var workspace: String?  // Space.id; an older host sends none
         var driven: Bool?       // by Chief; the same
     }
-    let id: String, title: String
-    let kind: Kind
-    let say: String
+    // var: what Store joins from every host's copy
+    var id: String, title: String
+    var kind: Kind
+    var say: String
     var progress: Progress
     var driven: Int             // workspaces Chief drives, of those still going
-    let moved: Double
+    var moved: Double
     let asks: [String]          // Question.id
     var parts: [Part]?          // most urgent first; an older host sends none
 

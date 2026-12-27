@@ -12,7 +12,7 @@ struct Goals: View {
         let shipped = store.shipped, decided = store.decided
         if store.loadingGoals {
             Section("Your goals") { Skeleton() }
-        } else if goals.isEmpty && shipped.isEmpty && store.hosts.contains(where: { $0.loft != nil }) {
+        } else if goals.isEmpty && shipped.isEmpty && decided.isEmpty && store.hosts.allSatisfy({ $0.loft != nil && !$0.loftPage.failed && $0.trouble == nil }) {
             Empty()
         } else if !goals.isEmpty {
             Section("Your goals") {
@@ -226,9 +226,9 @@ private struct DecidedRow: View {
     }
 }
 
-/// "Today", "Yesterday" or the weekday: these are never more than a week old.
+/// "Today", "Yesterday" or the weekday. A week ago is the oldest there is.
 func day(_ at: Double, now: Date = .now, in calendar: Calendar = .current) -> String {
     let then = Date(timeIntervalSince1970: at)
     let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: then), to: calendar.startOfDay(for: now)).day ?? 0
-    return days < 1 ? "Today" : days == 1 ? "Yesterday" : calendar.weekdaySymbols[calendar.component(.weekday, from: then) - 1]
+    return days < 1 ? "Today" : days == 1 ? "Yesterday" : days > 6 ? "A week ago" : calendar.weekdaySymbols[calendar.component(.weekday, from: then) - 1]
 }
