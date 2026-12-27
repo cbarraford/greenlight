@@ -174,21 +174,24 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
 
     // #1102 & #1130: stale report-folder cleanup runs off the main thread and only removes aged Greenlight-marked UUID directories.
     let fm = FileManager.default, sweepDir = dir.appendingPathComponent("sweep-\(UUID().uuidString)")
-    var setupOK = (try? fm.createDirectory(at: sweepDir, withIntermediateDirectories: true)) != nil
     let twoDaysAgo = Date(timeIntervalSinceNow: -2 * 86400), staleCutoff = Date(timeIntervalSinceNow: -86400)
+    func reportName() -> String { "\(BugReportState.folderPrefix)\(UUID().uuidString)" }
     func isStale(_ u: URL) -> Bool {
         ((try? fm.attributesOfItem(atPath: u.path))?[.modificationDate] as? Date).map { $0 < staleCutoff } == true
     }
     func fileType(_ u: URL) -> FileAttributeType? {
         (try? fm.attributesOfItem(atPath: u.path))?[.type] as? FileAttributeType
     }
+    var setupErrors = [String]()
+    func must(_ label: String, _ ok: Bool) { if !ok { setupErrors.append(label) } }
     func markedFolder(_ name: String, in parent: URL = sweepDir, at date: Date? = nil) -> URL {
         let u = parent.appendingPathComponent(name)
-        setupOK = setupOK && (try? fm.createDirectory(at: u, withIntermediateDirectories: true)) != nil
-            && fm.createFile(atPath: u.appendingPathComponent(BugReportState.folderMarker).path, contents: nil)
-        if let date { setupOK = setupOK && (try? fm.setAttributes([.modificationDate: date], ofItemAtPath: u.path)) != nil }
+        must("mkdir \(name)", (try? fm.createDirectory(at: u, withIntermediateDirectories: true)) != nil)
+        must("mark \(name)", fm.createFile(atPath: u.appendingPathComponent(BugReportState.folderMarker).path, contents: nil))
+        if let date { must("mtime \(name)", (try? fm.setAttributes([.modificationDate: date], ofItemAtPath: u.path)) != nil) }
         return u
     }
+    must("mkdir sweepDir", (try? fm.createDirectory(at: sweepDir, withIntermediateDirectories: true)) != nil)
     // Marker-creation failure rolls back an empty folder via rmdir, and refuses to recursively delete unexpected contents.
     let failDir = dir.appendingPathComponent("fail-\(UUID().uuidString)")
     let emptyFailed = BugReportState.makeReportFolder(in: failDir, mark: { _ in false })
@@ -211,35 +214,35 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
     let hasMarker = stale.map { fileType($0.appendingPathComponent(BugReportState.folderMarker)) == .typeRegular } == true
     ui.closed()
     BugReportState.cleanupQueue.sync {}
-    if let stale { setupOK = setupOK && (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: stale.path)) != nil }
-    let fresh = markedFolder("\(BugReportState.folderPrefix)\(UUID().uuidString)")
+    if let stale { must("mtime stale", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: stale.path)) != nil) }
+    let fresh = markedFolder(reportName())
     let other = sweepDir.appendingPathComponent("unrelated-old")
-    setupOK = setupOK && (try? Data("keep".utf8).write(to: other)) != nil
-        && (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: other.path)) != nil
+    must("write other", (try? Data("keep".utf8).write(to: other)) != nil)
+    must("mtime other", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: other.path)) != nil)
     // Unrelated items sharing the greenlight-report- prefix (all >24h old) that must never be deleted.
-    let prefixedFile = sweepDir.appendingPathComponent("\(BugReportState.folderPrefix)\(UUID().uuidString)")
-    setupOK = setupOK && (try? Data("keep".utf8).write(to: prefixedFile)) != nil
-        && (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: prefixedFile.path)) != nil
-    let unmarkedDir = sweepDir.appendingPathComponent("\(BugReportState.folderPrefix)\(UUID().uuidString)")
-    setupOK = setupOK && (try? fm.createDirectory(at: unmarkedDir, withIntermediateDirectories: true)) != nil
-        && (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: unmarkedDir.path)) != nil
+    let prefixedFile = sweepDir.appendingPathComponent(reportName())
+    must("write prefixedFile", (try? Data("keep".utf8).write(to: prefixedFile)) != nil)
+    must("mtime prefixedFile", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: prefixedFile.path)) != nil)
+    let unmarkedDir = sweepDir.appendingPathComponent(reportName())
+    must("mkdir unmarkedDir", (try? fm.createDirectory(at: unmarkedDir, withIntermediateDirectories: true)) != nil)
+    must("mtime unmarkedDir", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: unmarkedDir.path)) != nil)
     let nonUUIDMarked = markedFolder("\(BugReportState.folderPrefix)backup", at: twoDaysAgo)
-    let dirMarker = sweepDir.appendingPathComponent("\(BugReportState.folderPrefix)\(UUID().uuidString)")
+    let dirMarker = sweepDir.appendingPathComponent(reportName())
     let dirMarkerEntry = dirMarker.appendingPathComponent(BugReportState.folderMarker)
-    setupOK = setupOK && (try? fm.createDirectory(at: dirMarkerEntry, withIntermediateDirectories: true)) != nil
-        && (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: dirMarker.path)) != nil
-    let symlinkMarker = sweepDir.appendingPathComponent("\(BugReportState.folderPrefix)\(UUID().uuidString)")
+    must("mkdir dirMarker", (try? fm.createDirectory(at: dirMarkerEntry, withIntermediateDirectories: true)) != nil)
+    must("mtime dirMarker", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: dirMarker.path)) != nil)
+    let symlinkMarker = sweepDir.appendingPathComponent(reportName())
     let symlinkMarkerEntry = symlinkMarker.appendingPathComponent(BugReportState.folderMarker)
-    setupOK = setupOK && (try? fm.createDirectory(at: symlinkMarker, withIntermediateDirectories: true)) != nil
-        && (try? fm.createSymbolicLink(atPath: symlinkMarkerEntry.path, withDestinationPath: other.path)) != nil
-        && (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: symlinkMarker.path)) != nil
+    must("mkdir symlinkMarker", (try? fm.createDirectory(at: symlinkMarker, withIntermediateDirectories: true)) != nil)
+    must("link symlinkMarker", (try? fm.createSymbolicLink(atPath: symlinkMarkerEntry.path, withDestinationPath: other.path)) != nil)
+    must("mtime symlinkMarker", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: symlinkMarker.path)) != nil)
     let symlinkTarget = markedFolder("target-\(UUID().uuidString)", in: dir, at: twoDaysAgo)
-    let symlinkDir = sweepDir.appendingPathComponent("\(BugReportState.folderPrefix)\(UUID().uuidString)")
-    setupOK = setupOK && (try? fm.createSymbolicLink(atPath: symlinkDir.path, withDestinationPath: symlinkTarget.path)) != nil
+    let symlinkDir = sweepDir.appendingPathComponent(reportName())
+    must("link symlinkDir", (try? fm.createSymbolicLink(atPath: symlinkDir.path, withDestinationPath: symlinkTarget.path)) != nil)
     var oldTimes = [timespec(tv_sec: Int(twoDaysAgo.timeIntervalSince1970), tv_nsec: 0),
                     timespec(tv_sec: Int(twoDaysAgo.timeIntervalSince1970), tv_nsec: 0)]
-    setupOK = setupOK && utimensat(AT_FDCWD, symlinkDir.path, &oldTimes, AT_SYMLINK_NOFOLLOW) == 0
-    let fixturesReady = setupOK && stale.map(isStale) == true && isStale(prefixedFile) && isStale(unmarkedDir)
+    must("utimensat symlinkDir", utimensat(AT_FDCWD, symlinkDir.path, &oldTimes, AT_SYMLINK_NOFOLLOW) == 0)
+    let fixturesReady = setupErrors.isEmpty && stale.map(isStale) == true && isStale(prefixedFile) && isStale(unmarkedDir)
         && isStale(nonUUIDMarked) && fileType(nonUUIDMarked.appendingPathComponent(BugReportState.folderMarker)) == .typeRegular
         && isStale(dirMarker) && fileType(dirMarkerEntry) == .typeDirectory
         && isStale(symlinkMarker) && fileType(symlinkMarkerEntry) == .typeSymbolicLink
@@ -252,22 +255,26 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
     let created = ui.folder.map { fm.fileExists(atPath: $0.path) } ?? false
     let deferred = stale.map { fm.fileExists(atPath: $0.path) } == true
     // a day old by the time the sweep runs, but not when it was asked for
-    let late = markedFolder("\(BugReportState.folderPrefix)\(UUID().uuidString)", at: Date(timeIntervalSinceNow: -86400 + 0.5))
+    let late = markedFolder(reportName(), at: Date(timeIntervalSinceNow: -86400 + 0.5))
+    let lateReady = setupErrors.isEmpty && fileType(late.appendingPathComponent(BugReportState.folderMarker)) == .typeRegular && !isStale(late)
     Thread.sleep(forTimeInterval: 1)
     hold.signal()
     BugReportState.cleanupQueue.sync {}
-    check("bug report: a sweep that runs late keeps a folder that wasn't a day old when it was asked for", fm.fileExists(atPath: late.path))
+    check("bug report: a sweep that runs late keeps a folder that wasn't a day old when it was asked for (\(setupErrors))",
+          lateReady && fm.fileExists(atPath: late.path))
     check("bug report: stale cleanup runs off the main thread, removes only old marked report folders, and keeps the new folder",
           hasMarker && created && deferred && stale.map { !fm.fileExists(atPath: $0.path) } == true && fm.fileExists(atPath: fresh.path)
           && fm.fileExists(atPath: other.path) && (ui.folder.map { fm.fileExists(atPath: $0.path) } ?? false))
-    check("bug report: sweep leaves files, unmarked folders, non-UUID names, bogus markers and symlinks sharing the prefix intact",
+    check("bug report: sweep leaves files, unmarked folders, non-UUID names, bogus markers and symlinks sharing the prefix intact (\(setupErrors))",
           fixturesReady && fileType(prefixedFile) == .typeRegular && fileType(unmarkedDir) == .typeDirectory
           && fileType(nonUUIDMarked) == .typeDirectory && fileType(dirMarkerEntry) == .typeDirectory
           && fileType(symlinkMarkerEntry) == .typeSymbolicLink && fileType(symlinkDir) == .typeSymbolicLink
           && fileType(symlinkTarget) == .typeDirectory)
     ui.closed()
-    let stale2 = markedFolder("\(BugReportState.folderPrefix)\(UUID().uuidString)", at: twoDaysAgo)
+    let stale2 = markedFolder(reportName(), at: twoDaysAgo)
+    let stale2Ready = setupErrors.isEmpty && fileType(stale2) == .typeDirectory
+        && fileType(stale2.appendingPathComponent(BugReportState.folderMarker)) == .typeRegular && isStale(stale2)
     ui.start(on: "local")
     BugReportState.cleanupQueue.sync {}
-    check("bug report: every new report sweeps again", !fm.fileExists(atPath: stale2.path) && fm.fileExists(atPath: fresh.path))
+    check("bug report: every new report sweeps again (\(setupErrors))", stale2Ready && !fm.fileExists(atPath: stale2.path) && fm.fileExists(atPath: fresh.path))
 }
