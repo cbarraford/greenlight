@@ -493,12 +493,15 @@ final class Core: ObservableObject {
         }
         return out + ellipsis
     }
-    /// The line for a denied card. Its calls share the line's bytes evenly, so one long command never hides that another was denied too.
+    /// The line for a denied card. Its calls share the line's bytes evenly, so one long command never hides that another was denied too;
+    /// past about 55 calls, where a share would be too short to read, it names the first ones and counts the rest.
     static func deniedLine(_ whats: [String]) -> String {
         let head = "Denied: ", sep = ", ", whole = head + whats.joined(separator: sep)
         guard whole.utf8.count > doneLineMaxBytes, !whats.isEmpty else { return boundDoneLine(whole) }
-        let share = (doneLineMaxBytes - head.utf8.count) / whats.count - sep.utf8.count
-        return boundDoneLine(head + whats.map { boundDoneLine($0, limit: share) }.joined(separator: sep))
+        let room = doneLineMaxBytes - head.utf8.count - 24, named = min(whats.count, room / 18)  // 24: ", and N more"
+        let share = room / named - sep.utf8.count, rest = whats.count - named
+        return boundDoneLine(head + whats.prefix(named).map { boundDoneLine($0, limit: share) }.joined(separator: sep)
+                             + (rest > 0 ? ", and \(rest) more" : ""))
     }
     /// Caps `--done` by line count (`doneCap`) and total UTF-8 byte length (`doneMaxBytes`), keeping the newest lines.
     static func boundDone(_ all: [String]) -> [String] {

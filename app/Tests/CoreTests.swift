@@ -110,9 +110,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.deny(pairMsg)
     let pairLine = mainC.doneSince.last ?? ""
     let manyLine = Core.deniedLine((0..<40).map { "call\($0) " + String(repeating: "y", count: 200) })
+    let crowd = Core.deniedLine((0..<300).map { "echo \($0)" })  // too many to name them all: the rest are counted, never dropped unsaid
     check("core: a denied card names every call, however long the first is (#986)",
           pairLine.hasPrefix("Denied: cat <<EOF é") && pairLine.hasSuffix("…, git push origin main") && pairLine.utf8.count <= Core.doneLineMaxBytes
           && (0..<40).allSatisfy { manyLine.contains("call\($0) ") } && manyLine.utf8.count <= Core.doneLineMaxBytes
+          && crowd.hasPrefix("Denied: echo 0, echo 1, ") && crowd.hasSuffix(", echo 54, and 245 more") && crowd.utf8.count <= Core.doneLineMaxBytes
           && Core.deniedLine(["orca host list", "ls"]) == "Denied: orca host list, ls")
     mainC.doneSince = [hugeLine]
     mainC.send("after huge done")
