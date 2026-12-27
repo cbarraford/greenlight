@@ -284,6 +284,42 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && dwimCandidate("fix for CI #42") && dwimCandidate("put #42 on ice")
           && !dwimCandidate("what's on fire?") && !dwimCandidate("merge #42") && !dwimCandidate("parking lot ideas") && !dwimCandidate("")
           && !dwimCandidate("park\nthe auth ones") && voiceCommand("Undo that.") == .undo && voiceCommand("undo #42") == nil && voiceCommand("cancel #42") == nil && voiceCommand("undo the deploy") == nil)
+    check("runway: only one line starting “send …” goes to the page", sendWords("send tile-cache") && sendWords("  Send everything in review") && !sendWords("send")
+          && !sendWords("sender is wrong") && !sendWords("please send it") && !sendWords("send a\nand b") && !sendWords("send " + String(repeating: "x", count: 400)))
+    do {
+        let ask: [String: Any] = ["cmd": "offer", "items": [["key": "k1", "name": "a", "word": "In review", "on": true], ["key": "k2", "name": "b", "word": "In checks", "on": false], ["key": "k3", "name": "bad\nname"], ["name": "no-key"]]]
+        guard case .offer(let items)? = DashboardCommand.decode(ask) else { return check("runway: an offer decodes", false) }
+        check("runway: an offer keeps the workspaces it can name", items.map(\.id) == ["k1", "k2"] && items.map(\.on) == [true, false] && DashboardCommand.decode(["cmd": "offer"]) == nil)
+        let id = UUID().uuidString
+        if case .sendBack(let got)? = DashboardCommand.decode(["cmd": "sendBack", "id": id]) { check("runway: an Undo names its send", got == id) } else { check("runway: an Undo names its send", false) }
+        check("runway: an Undo without a real id is dropped", DashboardCommand.decode(["cmd": "sendBack", "id": "x"]) == nil && DashboardCommand.decode(["cmd": "sendBack"]) == nil)
+        let core = Core(), web = WKWebView(), savedJS = callJSObserver
+        var calls = [String]()
+        callJSObserver = { w, fn, json in if w === web { calls.append(fn + " " + json) } }
+        defer { callJSObserver = savedJS }
+        core.board = { web.dashboardJS }
+        core.offered(items)
+        let first = core.offerPicked
+        core.offerTick("k1", false); core.offerTick("k2", true)
+        core.offered(items)  // the page posts the list again after a scan
+        check("runway: one you kept back starts unticked, and a new list keeps your ticks", first == ["k1"] && core.offerPicked == ["k2"])
+        core.offered([]); core.offered(items)
+        check("runway: a card that went and came back starts from the page's ticks", core.offerPicked == ["k1"])
+        calls = []; core.offerOff = ["k1", "k2"]; core.offerSend()
+        check("runway: nothing ticked sends nothing", calls.isEmpty)
+        core.input = "send a"; core.input = "send a now"; core.input = "hello"; core.input = "hello there"
+        check("runway: the page hears “send …” as it's typed, and once that it stopped", calls.filter { $0.contains("sendMatch") }.count == 3 && calls.last?.contains("[\"\"]") == true)
+        core.msgs = []; let m = Msg(.greenlight, "Sent 2."); core.msgs = [m]; core.offerSaid = ["o": m.id]
+        core.sentBack("o"); let offerGone = core.msgs.isEmpty
+        core.sentBack("typed")
+        check("runway: Undo takes an offer's reply away, and leaves a line under what you typed", offerGone && core.msgs.count == 1 && core.msgs[0].role == .note)
+        let app = App(); var ran = [String](), done = [() -> Void]()
+        for n in ["on", "off"] { app.inOrder("h\na") { next in ran.append(n); done.append(next) } }
+        app.inOrder("h\nb") { _ in ran.append("other") }
+        let held = ran; done[0]()
+        let after = ran; done[1]()
+        check("runway: an Undo waits for its own send to finish, and holds no other workspace up", held == ["on", "other"] && after == ["on", "other", "off"] && app.fsRuns["h\na"] == nil)
+    }
     check("dwim: snapshot facts trimmed for dwim.py", dwimPucks([["name": "a", "page": ["big": 1], "agent": ["state": "working", "last": "x"]]]).first.map {
         $0["page"] == nil && ($0["agent"] as? [String: String]) == ["state": "working"] && $0["name"] as? String == "a" } == true)
     check("dwim: scope excludes other projects", dwimScopedPucks([["name": "a", "path": "/a", "repo": "A"], ["name": "b", "path": "/b", "repo": "B"]], #"{"paths":["/a"],"repos":["A"]}"#).count == 1)

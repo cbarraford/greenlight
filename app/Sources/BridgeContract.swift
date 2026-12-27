@@ -221,6 +221,8 @@ enum DashboardCommand {
     case approve(id: String, always: Bool)
     case deny(id: String, always: Bool)
     case context(items: [[String: Any]])
+    case offer(items: [RunwayOffer])  // ready for the Runway: Chief's card in the chat
+    case sendBack(id: String)  // Undo on what the chat sent
     case rescan
     case usageReset(raw: [String: Any])
     case page(name: String, path: String?, req: Int?, fresh: Bool, quick: Bool, host: String?)
@@ -263,7 +265,7 @@ enum DashboardCommand {
     ]
 
     static let silentCommands: Set<String> = [
-        "ready", "error", "context", "pingOpen", "roundDone", "saveState", "bug", "floor",
+        "ready", "error", "context", "offer", "pingOpen", "roundDone", "saveState", "bug", "floor",
     ]
 
     static func decode(_ body: [String: Any]) -> DashboardCommand? {
@@ -346,6 +348,12 @@ enum DashboardCommand {
         case "context":
             guard let items = d.dictArray("items") else { return nil }
             return .context(items: items)
+        case "offer":
+            guard let items = d.dictArray("items") else { return nil }
+            return .offer(items: items.compactMap(RunwayOffer.init))
+        case "sendBack":
+            guard let id = d.string("id"), UUID(uuidString: id) != nil else { return nil }
+            return .sendBack(id: id)
         case "rescan":
             return .rescan
         case "usageReset":
@@ -690,6 +698,15 @@ struct DashboardJS {
     func openPage(_ name: String, target: [String: Any]) { web.callJS("window.mc && mc.openPage", [name, target]) }
     func dock(_ name: String) { web.callJS("window.mc && mc.dock", [name]) }
     func undock(_ key: String) { web.callJS("window.mc && mc.undock", [key]) }
+    func sendMatch(_ text: String) { web.callJS("window.mc && mc.sendMatch", [text]) }
+    func sendSay(_ text: String, id: String, done: @escaping (String?) -> Void) {  // what Chief says about it; nil: not one the page can read
+        web.callJS("window.mc && mc.sendSay", [text, id]) { r, _ in done((r as? [String: Any])?["reply"] as? String) }
+    }
+    func offerPick(_ keys: [String]) { web.callJS("window.mc && mc.offerPick", [keys]) }
+    func offerNo() { web.callJS("window.mc && mc.offerNo") }
+    func offerSend(_ keys: [String], id: String, done: @escaping (String?) -> Void) {
+        web.callJS("window.mc && mc.offerSend", [keys, id]) { r, _ in done((r as? [String: Any])?["reply"] as? String) }
+    }
     func answerState(_ payload: [String: Any]) { web.callJS("window.mc && mc.answerState", [payload]) }
     func pick(_ names: [String], open: Bool) { web.callJS("window.mc && mc.pick", [names, open]) }
     func paths(paths: [String]?, repos: [String]?, dirs: [String]?) {

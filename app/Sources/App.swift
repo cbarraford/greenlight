@@ -39,6 +39,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let dashStream = DashboardStreamCoordinator()
     var checkIn = CheckInTracker()
     var fsConfQueue = FullSendConfQueue()
+    var fsRuns = [String: [() -> Void]]()  // full send on and off for one workspace, in the order they were asked: an Undo never overtakes its send
     var fsConfWebs = [String: WKWebView]()
 
     override init() {
@@ -337,6 +338,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                           "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }
             self.webs.forEach { $0.dashboardJS.answerState(payload) }
         }
+        greenlight.board = { [weak self] in self?.primaryCenter.web.dashboardJS }
         greenlight.unattach = { [weak self] key in
             self?.mainWebs.forEach { $0.dashboardJS.undock(key) }
         }

@@ -131,6 +131,10 @@ final class Core: ObservableObject {
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
+    @Published var offer: [RunwayOffer] = []  // what Chief offers to take to the Runway (RunwayOffer.swift), and what you unticked
+    @Published var offerOff: Set<String> = []
+    var offerSaid: [String: UUID] = [:], sendLit = false, sendAsking = false
+    var board: (() -> DashboardJS?)?  // this window's page
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
     @Published var msgs: [Msg] = [Msg(.note, "Ask me anything about your workspaces.")] {  // init reads the transcript
         didSet {
@@ -375,7 +379,7 @@ final class Core: ObservableObject {
         if pb.availableType(from: [.fileURL]) == nil && pb.string(forType: .string) != nil { return false }  // text pastes as text
         return dropped(pb)
     }
-    @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() } } }  // typing over a recalled prompt makes it the draft
+    @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() }; matchSend() } }  // typing over a recalled prompt makes it the draft
     // Prompt history (forwarded to shared AppSettings)
     var sent: [Sent] { get { settings.sent } set { settings.sent = newValue } }
     @Published var hp = -1  // ↑ position in `sent`; -1 = the draft
@@ -1636,6 +1640,11 @@ final class Core: ObservableObject {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines), fs = files
         guard !t.isEmpty || !fs.isEmpty else { return }  // files alone are a message
         if reading > 0 { return fileSays("Still reading your files: send in a moment.") }
+        if !sendSaid(t) { submitNow() }
+    }
+    func submitNow() {
+        let t = input.trimmingCharacters(in: .whitespacesAndNewlines), fs = files
+        guard !t.isEmpty || !fs.isEmpty else { return }
         newerMessage()  // a newer message, even one dwim answers itself or sends a moment later
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them

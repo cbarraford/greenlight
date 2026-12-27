@@ -235,7 +235,7 @@ const richRig = async page => {  // a board with every kind of control on it, an
       const sel = 'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
       window.__visFocusables = () => [...document.querySelectorAll(sel)].filter(el => {
         const r = el.getBoundingClientRect();
-        return el.closest("#bar, #main, #fsbox") && r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden";
+        return el.closest("#bar, #main") && r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden";
       });
       return window.__visFocusables().map((el, i) => ({
         i, tag: el.tagName.toLowerCase(), id: el.id || "", name: el.dataset?.name || "", host: el.dataset?.host || "",
@@ -672,7 +672,6 @@ test("a switch of the Desk's view, or the page on show opened again, keeps the k
   await press(".fsempty button"); assert.equal(await seg("overview"), true, "Go to Overview dropped the focus");
   await upd([A, fs("login-fs")]); await page.fill("#q", "login");
   await press("#qn-other"); assert.equal(await page.evaluate(() => ui.view === "fullsend" && !!document.activeElement.closest("#main")), true, "N in Full send dropped the focus");
-  await page.evaluate(() => toView("overview")); await press("#fsbox"); assert.equal(await page.evaluate(() => ui.view === "fullsend" && !!document.activeElement.closest("#main")), true, "the Full send box dropped the focus");
   await press("#qn-other"); assert.equal(await seg("overview"), true, "N on the board dropped the focus");
   await page.focus("#qn-other"); await upd([A, B]);
   assert.equal(await page.evaluate(() => !document.getElementById("qn-other") && !!document.activeElement.closest("#main")), true, "the search note's switch went on a refresh and dropped the focus");
@@ -984,7 +983,7 @@ test("a refresh with the keys in the composer never focus()es the search field, 
   assert.deepEqual(await page.evaluate(() => [document.activeElement.id, document.activeElement.value, document.activeElement.selectionStart]), ["q", "bil", 1], "the search field didn't get the keys back, caret and all");
   await page.fill("#q", "");
   const FS = {...SNAP, pucks: SNAP.pucks.map(p => ({...p, full_send: true, full_send_since: 1700000000}))};
-  await page.evaluate(u => mc.update(u), FS); await page.click("#fsbox"); await page.focus(".fsrow");
+  await page.evaluate(u => mc.update(u), FS); await page.evaluate(() => toView("fullsend")); await page.focus(".fsrow");
   const row = (await active(page)).id; assert.ok(row.startsWith("fs-"), row);
   await away(moved(FS, 4), moved(FS, 5));
   assert.equal((await active(page)).id, row, "the Full send row didn't get the keys back");

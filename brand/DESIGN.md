@@ -712,6 +712,15 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - The stack fan opens at `base`/`out` with a 30ms stagger (6 at most).
 - **Bell and agent dot:** the "Greenlight asked" bell (12, `status.needs.fg`) sits top-left and the working-agent dot top-right. Both use glyphs from the set.
 - **Shelf** (waiting / done): chips by the §10.5 filter-chip recipe, neutral.
+- **Landing strip** (`#strip`): how a workspace goes to the Runway.
+  - It sits above the board, `bg.raised` with a 1.5px dashed `border.hover` foot. The board slides down (transform only) to uncover it for a drag or a landing, then back.
+  - One 24 lane per workspace: its name in `label`, then a track of the five stages. Reached stages fill in `fg.muted`; the dot is `fg.default`. Stage names in `caption` head the lanes, and go under 520 wide.
+  - A drag adds an empty lane, "Drop to send". Over it, the strip is `accent.subtle` with an `accent.ring` foot.
+  - ⌘-click, R, a drop, "send …" in the chat and Chief's offer all play the same landing: the hex flies to its lane, touches down and rolls to its stage. Several leave one after the other.
+  - One that asks you something opens its question instead, and lands once you answer.
+  - No hover card opens on a hex that slid under a still pointer.
+  - Reduced motion: nothing flies or slides; the lanes fade in and out (150ms).
+- **Offered and named:** a hex Chief offers (§10.17), or one "send …" names, has a 2px `accent.solid` outline just outside its body, drawn once in 260ms. While you type a "send …", the rest dim to 40%. It is its own line; the hover, focus and picked outline is 4px over it, so it still shows.
 - **Dock and park rail:**
   - A workspace is on the floor, in the park rail or in Full send, never in two. Its copies on every host count as one: with one in Full send it is only there, also when it needs you; else with one on the floor it isn't in the rail. "Show parked" moves the rail's hexes to the floor.
   - A `ci` hex carries its hourglass (10) under the number: the 44px hexes have no room for the label.
@@ -792,7 +801,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 
 ### 10.14 Toast and tooltip
 - **Toast:**
-  - Bottom-centre, 8px above the footer; where it would cover the Full send box, 8px above the box. `bg.raised` inverted, i.e. `fg.default` background with `bg.canvas` text: the one inverted surface, so it reads as transient.
+  - Bottom-centre, 8px above the footer. `bg.raised` inverted, i.e. `fg.default` background with `bg.canvas` text: the one inverted surface, so it reads as transient.
   - Radius `md`, `label`, at most 1 quiet action plus close. Enters at `base`/`out`, rising 8px.
   - Lasts 5s, or 10s with an action, paused on hover. The error tone adds the crashed glyph; it never turns the toast red.
 - **Tooltip:**
@@ -882,6 +891,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - **Thinking visual** (Settings › Chat & voice › Thinking visual, sent as `data-visual`): while Chief works, the needles give way to the chosen mathematical visual: Phyllotaxis (the default; golden-angle seeds, a slow spin and a radial wave), Murmuration (a boids flock chasing a slow Lissajous target), Prime sieve (Eratosthenes crossing out a grid, primes left lit), Contour lines (marching squares over drifting hills) or Flow field (particle trails riding a slowly turning angle field). Same ink and caps as the needles, no accent; it fades in on scatter, dims under a reveal, and keeps clear of the frontier, a wait card's words, a card above its floor and the history strip. Listening and speaking keep the needles. Each choice in Settings is a 72×48 tile playing its own visual live (the stage page's `#preview=<id>`, a still frame under Reduce Motion); the chosen one has the `fg.default` ring of §10.20's swatches.
   - **Reduced motion & Settings:** Reduce Motion disables the field completely (150ms opacity fades only). Settings › Voice mode › Thinking motion turns it off (on by default, sent as `data-motion`). With the field off, `stage.hold()` falls back to a still skeleton of bars on `element.active` (12px lead, 8px lines, radius `xs`, no shimmer) so the stage is never blank.
 - **Iframes:** each one gets the theme variables, as today.
+- **Chief's offer:** one card (§10.7) after the last message when work needs nothing from you: a `title-sm` line, a checkbox row per workspace with its stage in `caption` `fg.muted`, then "Send N" (primary) and "Not now" (quiet). Past 6 rows the list scrolls, with half a row showing. "Not now" is quiet until something new is ready.
 - **Status line:** from a turn's start until it speaks or draws, and again while Chief works without speaking (about 20 s of quiet), a strip pinned to the stage's foot says what it's doing in one sentence of `label` in `status.working.fg` (under 12 words, ellipsis on overflow), after the working glyph spinning at the `spinner` period (still under reduced motion). It sits on `--bg` with a `border.subtle` top rule, updates in place, and clears when Chief speaks or the turn ends. It is never spoken. Phosphor drops the glyph for a `$ ` prompt and dashes the rule.
 
 ### 10.19 Floor bar

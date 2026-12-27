@@ -656,6 +656,7 @@ struct ChatView: View, Looked {
                         ForEach(Array(c.queue.enumerated()), id: \.offset) { i, q in
                             HStack { Spacer(minLength: DS.Space.s48); queued([q.display, q.files.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n"), i) }
                         }
+                        if !c.offer.isEmpty { OfferCard(c: c).transition(.opacity) }
                         Color.clear.frame(height: 1).id("bottom")
                     }.padding(DS.Space.s16)
                     .background(ChatScrollObserver(c: c))
@@ -669,8 +670,9 @@ struct ChatView: View, Looked {
                 .onChange(of: c.canvasTick) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after the panel's layout (#208)
                 .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: c.offer.isEmpty) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: c.queue.count) { sv.scrollTo("bottom", anchor: .bottom) }
-            }.overlay { if !shown.contains(where: { $0.role != .note }) && c.run == nil && c.queue.isEmpty { emptyState } }  // a note alone (New chat's) is still empty
+            }.overlay { if !shown.contains(where: { $0.role != .note }) && c.run == nil && c.queue.isEmpty && c.offer.isEmpty { emptyState } }  // a note alone (New chat's) is still empty
             if c.verbose { rule; FeedPanel(f: c.feed, c: c) }
             footer  // the composer's own border is its edge: no rule over it
             }.id(c.look)

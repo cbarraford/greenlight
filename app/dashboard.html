@@ -159,14 +159,29 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
   font-size:var(--fs-1);line-height:16px;font-weight:600;font-style:normal;text-align:center;box-shadow:0 0 0 2px var(--bar)}
 .btn.ico .badge.needs{background:var(--orange);color:var(--on-orange)}
 .back{background:none;color:var(--text2);padding:0 var(--sp-2) 0 var(--sp-1);font-size:var(--fs-3)} .back:hover:not(:disabled){color:var(--text)}
-main{flex-grow:1;position:relative;overflow:auto}
+main{flex-grow:1;position:relative;overflow:auto;background:var(--bg);transition:transform var(--strip-ms) var(--ds-easing-drawer)}
+/* the landing strip (DESIGN.md §10.9): under the board, which slides down to uncover it */
+:root{--strip-ms:320ms}
+body.stripon main{transform:translateY(var(--strip-h))}
+#strip{position:absolute;overflow:hidden;pointer-events:none;background:var(--ds-bg-raised);border-bottom:1.5px dashed var(--ds-border-hover);container-type:inline-size;transition:background-color var(--t-fast) ease}
+#strip[hidden]{display:none} body:not(.hasdock) #strip{--strip-dock:var(--dock-w)} body.striphot #strip{background:var(--ds-accent-subtle);border-bottom-color:var(--ds-accent-ring)}
+#strip .shead,#strip .slane{position:absolute;left:calc(var(--park-w) + var(--sp-3));right:calc(var(--strip-dock,0px) + var(--sp-3));display:grid;grid-template-columns:clamp(88px,24%,180px) 1fr;column-gap:var(--sp-4);align-items:center;height:24px}
+#strip .shead{top:8px;font:var(--ds-type-caption);color:var(--ds-fg-muted)} #strip .shead>div{display:grid;grid-template-columns:repeat(5,1fr);text-align:center;white-space:nowrap}
+@container (max-width:520px){#strip .shead{display:none}}
+#strip .sname{font:var(--ds-type-label);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#strip .strk{position:relative;height:12px;display:flex;align-items:center}
+#strip .sbar{flex:1;height:4px;background:var(--ds-neutral-4);-webkit-mask-image:linear-gradient(90deg,var(--ds-fg-default) calc(100% - 4px),transparent 0);mask-image:linear-gradient(90deg,var(--ds-fg-default) calc(100% - 4px),transparent 0);-webkit-mask-size:20% 100%;mask-size:20% 100%}
+#strip .sbar i{display:block;height:4px;background:var(--ds-neutral-11);transform-origin:left;transform:scaleX(0)}
+#strip .sdot{position:absolute;left:-6px;top:0;width:12px;height:12px;border-radius:var(--ds-radius-full);background:var(--ds-fg-default);opacity:0}
+#landfx{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:17} #landfx:empty{display:none} #landfx>*{position:absolute;margin:0;transform-origin:center}
+@media (prefers-reduced-motion:reduce){:root{--strip-ms:0ms}}
 body.hasdock main{padding-right:var(--dock-w)}
 
 /* footer: status only */
 .foot .fst{display:inline-flex;align-items:center;gap:var(--sp-1);white-space:pre} .foot .fst .sh,.foot.tight .fst .lbl{display:none} .foot.tight .fst .sh{display:inline} .foot.tighter .fst:not(.ask),.foot.tightest .scan,.foot.tightest .scanerr .scanfix{display:none}
 .foot .scanerr{flex-shrink:0;color:var(--red-ink)} .foot.tightest .scanerr{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .foot .fscope{color:var(--text3)} .foot.tighter .fscope .w{display:none}
-.foot{height:var(--foot-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-top:1px solid var(--hair);
+.foot{position:relative;height:var(--foot-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-top:1px solid var(--hair);
   font-size:var(--fs-1);color:var(--text3);white-space:nowrap;overflow:hidden}
 .foot .ic{width:12px;height:12px;vertical-align:-2px}
 /* usage-meters:start */
@@ -495,7 +510,11 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .hx .back{fill:var(--hexbody);stroke:var(--hexline);stroke-width:1}
 .hx .track{fill:none;stroke:var(--htrack);stroke-linejoin:round}
 .hx .prog{fill:none;stroke:var(--hprog);stroke-linejoin:round}
-.hx .halo{fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round;opacity:0;transition:opacity var(--t-fast) ease}
+main.naming [data-dock]:not(.named){opacity:.4}
+.hx .pickline{display:none;fill:none;stroke:var(--ds-accent-solid);stroke-width:2;stroke-linejoin:round;stroke-dasharray:640;pointer-events:none} .offered .hx .pickline,.named .hx .pickline{display:inline;animation:hdraw 260ms var(--ds-easing-out) backwards} .lrow.offered,.lrow.named{border-color:var(--ds-accent-solid)}
+@keyframes hdraw{from{stroke-dashoffset:640}}
+@media (prefers-reduced-motion:reduce){.offered .hx .pickline,.named .hx .pickline{animation:none}}
+.hx .halo{fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round;opacity:0;transition:opacity var(--t-fast) ease} .offered .hx .halo,.named .hx .halo{stroke-width:4}
 .cell:focus-visible{box-shadow:none}  /* the hex's halo is its focus ring */
 .cell:hover .halo,.cell:focus-visible .halo,.cell.hl .halo,.fan:not(.open) .hub.hl .halo,.fp:hover .halo,.fp.hl .halo{opacity:1}
 .cell:hover .halo{stroke:var(--line-hover)} .cell:focus-visible .halo,.cell.hl .halo,.fan:not(.open) .hub.hl .halo,.fp.hl .halo{stroke:var(--accent)}
@@ -577,20 +596,9 @@ body.dockhot #dock .dhint{color:var(--accent-fg)} body.parkhot #park .dhint{colo
 body.dragging .dedge,body.dragging .pedge{opacity:.5} body.dockhot .dedge,body.parkhot .pedge{opacity:1}
 body.haspark main{margin-left:var(--park-w)}
 body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
-/* Full send: the box at the bottom right (its way in, and the drop target), the view's rows and its log panel */
+/* Full send: the view's rows and its log panel */
 .fsgc{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5) */
 .fsgc.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
-#fsbox{position:fixed;right:calc(var(--dock-w) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
-  max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
-#fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
-#fsbox:hover{border-color:var(--ds-border-hover)}
-#fsbox .fsbi{color:var(--ds-fg-muted)}
-#fsbox .fsbt{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0}
-#fsbox .fsbt b{font:var(--ds-type-label);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#fsbox .fsbm{font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
-body.fsdrag #fsbox{border:1.5px dashed var(--ds-accent-ring);padding:0 calc(var(--sp-3) - .5px);background:var(--ds-accent-subtle);color:var(--ds-accent-fg)}  /* the drop socket (§10.9) */
-body.fsdrag #fsbox .fsbi{color:var(--ds-accent-fg)}
-body.fshot #fsbox{border-style:solid}
 main.fsmode{overflow:hidden}
 .fsv{display:flex;flex-direction:column;height:100%;min-height:0}  /* the rows on top, Chief's moves in a panel along the bottom */
 .fsmain{flex:1 0 auto;min-width:0;display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-2) var(--sp-5)}
@@ -2663,7 +2671,7 @@ function hexEl(p, R, opts = {}){
     const o = R * .06;
     return h("div", {class:"hx dockhx st-" + bst, style:`width:${2 * R}px;height:${2 * R}px`}, s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
       ...(opts.stacked ? [2, 1].map(k => s("polygon", {class:"back", points: hpoly(R * .9), transform: `translate(${k * o} ${-k * o})`})) : []),
-      s("polygon", {class:"halo", points: hpoly(R * 1.04)}),
+      s("polygon", {class:"pickline", points: hpoly(R * 1.04)}), s("polygon", {class:"halo", points: hpoly(R * 1.04)}),
       s("polygon", {class:"body", points: hpoly(R * .9)})),
       bst === "ci" ? h("span", {class:"cimark"}, icon(STATE.ci.glyph, 10, "")) : null);
   }
@@ -2673,7 +2681,7 @@ function hexEl(p, R, opts = {}){
   const svg = s("svg", {width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"},
     opts.stacked ? s("polygon", {class:"back", points: hpoly(R * .97), transform: `translate(${2 * o} ${-2 * o})`}) : null,
     opts.stacked ? s("polygon", {class:"back", points: hpoly(R * .97), transform: `translate(${o} ${-o})`}) : null,
-    s("polygon", {class:"halo", points: hpoly(R * 1.05)}),
+    s("polygon", {class:"pickline", points: hpoly(R * 1.05)}), s("polygon", {class:"halo", points: hpoly(R * 1.05)}),
     bst === "needs" || bst === "crashed" ? s("polygon", {class:"pulse", points: hpoly(R * .97), stroke: col}) : null,
     s("polygon", {class:"body", points: hpoly(R * .97)}),
     i ? s("polygon", {class:"track", points: hpoly(R * .92), "stroke-width": 2}) : null,  // no step done: one edge, no empty ring inside it (§10.9)
@@ -3972,7 +3980,7 @@ function hexAfter(main, was){
   if (!was || !main._ov || was.drill !== main._ov.drill) { fx.replaceChildren(); return }
   const still = lessMotion(), all = [...main.querySelectorAll(HEX_ON)], here = hexNames(main), at = fieldAt(main);
   const fresh = all.filter(el => !isStack(el) && !was.names.has(el._key)), left = [...was.cells].filter(([k, o]) => !isStack(o.el) && !here.has(k));  // into or out of a stack is still on the board
-  if (left.length) hexLeave(main, fx, left, still);
+  if (left.length) hexLeave(main, fx, left.filter(([k]) => !LAND.away.has(k)), still);  // on its way to the strip: that is its leaving
   for (const o of was.cells.values()) { o.x -= at.x; o.y -= at.y; o.x0 -= at.x; o.y0 -= at.y }  // from here on, in the field as it stands now
   const moved = [];
   let lead = null;
@@ -4739,7 +4747,7 @@ function fullSend(names, on, rows = [], exact){  // exact: to rows' own hosts, p
     if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host});
     else post({cmd: "fullsend", op: on ? "on" : "off", name: n});
   }
-  if (!on) for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k);
+  if (!on) { for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k); for (const p of rows) OFFER.no.add(wsKey(p)); offerKeep() }  // you took it back: Chief doesn't offer it straight away
   hideCard(); render();
   return sent;
 }
@@ -4747,23 +4755,6 @@ function fsDrop(...ids){ for (const id of ids) { delete ui.fsRanges[id]; if (id 
 function fsMergedToday(ps){
   const t = Date.now() / 1000 - 86400;
   return ps.reduce((n, p) => n + arr(p.activity).filter(e => e && e.kind === "merge" && e.ok !== false && num(e.ts) >= t).length, 0);
-}
-function renderFsBox(ps = fsPucks()){
-  let b = document.getElementById("fsbox");
-  if (!b) { b = h("button", {type: "button", id: "fsbox", onclick: () => { if (!ui.drag) toView("fullsend") }}); document.body.append(b) }
-  // Keep the idle list clear: shown while Chief drives something (it's the way into Full send) or a drag needs the drop target.
-  const dr = ui.drag?.fs ? ui.drag : null;
-  const on = !!ui.snap && !ui.page && shows("hex") && onBoard() && (!!dr || ps.length > 0);
-  b.hidden = !on;
-  if (!on) return;
-  const asks = dr ? 0 : ps.filter(fsNeeds).length, merged = dr || asks ? 0 : fsMergedToday(ps), need = `${asks} need${asks === 1 ? "s" : ""} you`;  // an ask takes the merges' room
-  const sig = dr ? "d:" + dr.it.name : `r:${ps.length}:${merged}:${asks}`;
-  if (b._sig === sig) return;
-  b._sig = sig;
-  const who = dr && (dr.it.members ? `${dr.it.members.length} workspaces` : dr.it.name);
-  b.title = dr ? "" : "Open Full send. Drag a workspace here, or ⌘-click it, to hand it to Chief";
-  b.replaceChildren(icon("bolt", 16, "fsbi"), dr ? h("span", {class: "fsbt"}, h("b", {}, `Drop to hand ${who} to Chief`))
-    : h("span", {class: "fsbt"}, h("b", {}, "Full send"), h("span", {class: "fsbm"}, `${ps.length} driving` + (merged ? ` · ${merged} merged today` : "")), asks ? h("span", {class: "fsgc asks", role: "img", title: need, "aria-label": need}, String(asks)) : null));
 }
 const FS_KEPT = 500;  // ws_state.CAPS["activity"]: a full-send workspace's whole kept log
 const FS_FILTER = {all: ["All", () => true], chief: ["Chief's calls", e => e.kind === "decided"],
@@ -5896,7 +5887,7 @@ function renderFullSend(main, liveFs){
     } else {
       main.replaceChildren(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, makeHead(), fsDial(),
         h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
-          h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
+          h("p", {}, "On the board, drag a workspace up to the landing strip or ⌘-click it. Chief drives it to merge and asks you only when it has to."),
           h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
     }
     if (ui.fsConfPop) fsConfPopRender();
@@ -6597,9 +6588,9 @@ function pageBar(p){
         onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; if (pg.goal) goalEdits.set(reviewKey(p), pg.goal); else goalEdits.delete(reviewKey(p)); render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
       tog("wp-steward", p.steward, "flag", "Steward", forgeSay(p, open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge"),
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
-      tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send",
-        fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? forgeSay(p, `MR is already ${mr.state}`) : p.step === "done" ? "Workspace is already done" : "Full send: hand it to Chief to drive to merge"),
-        () => fullSend([p.name], !fsOn(p), [p]), (mr.state === "merged" || mr.state === "closed" || p.step === "done") && !fsOn(p)),
+      tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "On the Runway" : "Send to the Runway",
+        fsOn(p) ? "Return to the board: you drive it again" : (mr.state === "merged" || mr.state === "closed" ? forgeSay(p, `MR is already ${mr.state}`) : p.step === "done" ? "Workspace is already done" : "Chief drives it to merge"),
+        () => fsOn(p) ? fullSend([p.name], false, [p]) : runwaySend([p]), (mr.state === "merged" || mr.state === "closed" || p.step === "done") && !fsOn(p)),
       p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
         : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
@@ -6864,7 +6855,7 @@ function sendAnswer(p0, text, said, batch, shown, pick){  // said: in a chat, th
   const ap = !ui.page && answeringPuck(), p = ap && wsKey(ap) === k ? ap : null;  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
   post({cmd: "answer", name, ...onHost({_runHost: st.host}), text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
-  if (p && !said) moveOn(p, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
+  if (p && !said && NEXT.k !== k) moveOn(p, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
   render();
   return true;
 }
@@ -7158,6 +7149,7 @@ function answerSheet(){
         trustSheet(p) ? null : h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPuck(p) }}, "Open workspace"),  // a trust sheet's body has it as its one action
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
       answerNoteEl(),
+      NEXT.k === wsKey(p) ? h("p", {class:"ast", id:"asend-next"}, "It goes to the Runway once you answer.") : null,
       ping ? pingBox(p.asked, p.name) : fsWrites(p) ? fsNeedsBox(p) : answerBox(p)));
 }
 function closeAnswer(){
@@ -8235,7 +8227,7 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
   main.classList.add("ov");
   const fs = !none && !busy && ui.snap.pucks.every(fsOn) && fsPucks().length;  // every workspace is Chief's (none mid-action, none filtered out): say where they went
   if (fs) return main.append(h("div", {class:"empty"}, icon("bolt", 20, "ehx"),
-    h("h2", {class:"eh"}, "Everything is in full send"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
+    h("h2", {class:"eh"}, "Everything is on the Runway"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
     h("button", {id:"none-fs", class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
@@ -8302,7 +8294,7 @@ addEventListener("focusin", e => {
 });  // something else took the focus: nothing waits any more
 addEventListener("focus", keysBack);
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
-function renderMain(hasFullSend = fsPucks().length > 0){
+function renderMain(){
   const sc = syncScreen(), main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   let top = keep;
@@ -8341,9 +8333,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     && wasFs && main.firstElementChild?.classList.contains("fsv") ? main.firstElementChild : null;
   ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a refresh
   const liveView = liveList || liveOv || liveAgentsOnly || liveFs;
-  const prevGap = liveView ? main.querySelector(":scope > .fsgap") : null;
-  if (liveView) { if (prevGap) prevGap.remove() }
-  else {
+  if (!liveView) {
     main.firstElementChild?._observer?.disconnect();
     main.replaceChildren();
   }
@@ -8380,8 +8370,8 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.fsDrag && (ui.view !== "fullsend" || ui.page || !ui.fsLogOpen || ui.fsSel !== ui.fsDrag.ws || !document.getElementById("fs-strip"))) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   fsTipSync();
-  if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(prevGap || h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = top;
+  offerSync(); offerMarks();
   hexAfter(main, was);
   const newAcards = main.querySelector(".acards");
   if (newAcards && keepAgents) newAcards.scrollTop = keepAgents;
@@ -8645,9 +8635,8 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
 function syncToast(){
   const d = ui.toast.done, key = d ? JSON.stringify(d) : "", old = document.querySelector(".toast");
   if (!key) { if (old) old.remove(); return }
-  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = el.offsetWidth / 2, x = Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half);
-    const fb = document.getElementById("fsbox"), b = fb && !fb.hidden && fb.getBoundingClientRect(), lift = b && x + half + 8 > b.left && x - half - 8 < b.right;  // the Full send box is the way in: a toast that would cover it sits above it
-    el.style.bottom = `${innerHeight - (lift ? b.top - 8 : m.bottom - 12)}px`;
+  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = (el.offsetWidth + 1) / 2, x = Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half);
+    const main = document.getElementById("main"); el.style.bottom = `${innerHeight - main.offsetTop - main.offsetHeight + 12}px`;  // not its rect: the board may be down for the landing strip
     el.style.left = `${x}px` };  // centred on the map, but 16px clear of both window edges: the parked rail moves the map's centre off the window's
   if (old && old._toastKey === key) { place(old); return }
   if (old) old.remove();
@@ -8663,12 +8652,12 @@ function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
   kickSuggest(answeringPuck()); kickSuggest(pagePuck());
   const ae = document.activeElement, q = keysAway && document.hasFocus() && ae?.id === "q" && caretOf(ae), bar = document.getElementById("bar"), board = bar._board;
-  const main = document.getElementById("main"), leftView = main._shown !== ui.view && ui.view !== "runway" && !!ae && (main.contains(ae) || ae.id === "fsbox");
+  const main = document.getElementById("main"), leftView = main._shown !== ui.view && ui.view !== "runway" && !!ae && (main.contains(ae));
   if (!ui.page) main._shown = ui.view;  // a page open over it hasn't drawn the view
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "runway" ? "runway" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
-  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
+  topBar(driving); renderDock(true); renderPark(true); renderMain(); footer(); stripSync(); sendNextDrop();
   syncToast();
   syncSheet();
   syncQueue();
@@ -9173,9 +9162,11 @@ function aiming(){
   const card = hcFrom && cardEl();
   return !!(card && aimingAtRect(hcFrom, hcPt, card.getBoundingClientRect(), 8));
 }
+const landStill = () => !!LAND.at && Math.hypot(hcPt[0] - LAND.at[0], hcPt[1] - LAND.at[1]) < 4;
 function wantCard(el, p, ms){ clearTimeout(hcT); hcT = setTimeout(() => { hcPend = null; showCard(el, p) }, ms) }
 addEventListener("pointermove", e => {
   hcPt = [e.clientX, e.clientY];
+  if (LAND.at && !landStill()) { LAND.at = null; const n = hcOn?.dataset.dock, el = n && hexOn(n), p = el && ui.dk[n]; if (p && !p.members) wantCard(el, p, HC.open) }
   if (hcPend) wantCard(hcPend.el, hcPend.p, aiming() ? HC.rest : (hcPend = null, HC.warm));  // still on course: wait for it to rest; off course: swap now
 }, {passive: true});
 const hexOn = n => document.querySelector(`.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`);  // a workspace's hex in the hive or a fan
@@ -9205,6 +9196,7 @@ document.addEventListener("mouseover", e => {
   // WebKit sends no mouseover for a node redrawn under a still pointer, so its later mouseout comes from an ancestor: count that as leaving the hex.
   if (!el) { if (hcOn) leaveHex(hcOn); return }
   hcOn = el;
+  if (landStill()) return;  // a hex left for the Runway and its neighbour slid under a still pointer: no card until it moves
   if (!p || p.members || el.contains(e.relatedTarget)) return;
   const card = cardEl();
   clearTimeout(hcT); hcPend = null;
@@ -9425,33 +9417,33 @@ document.addEventListener("pointerdown", e => {
         hexEl(it, DOCK_R, {num: "", sub: "", stacked: !!it.members, dock: true}),
         h("span", {class: "dlab", style: `height:${2 * DOCK_R}px`}, it.members ? `×${it.members.length}` : it.mr && it.mr.iid ? mrRef(it.mr) : "")), say)};
       ui.drag.fs = !out && !unpark && !auto;  // a hex, row or stack off the board can go to Chief; the chat's chips and the parked can't
-      document.body.append(ui.drag.ghost); document.body.classList.add("dragging"); document.body.classList.toggle("fsdrag", ui.drag.fs); renderDock(); renderPark(); renderFsBox(); syncToast();
+      document.body.append(ui.drag.ghost); document.body.classList.add("dragging"); renderDock(); renderPark(); stripSync(); syncToast();
     }
     const gw = ui.drag.ghost.offsetWidth || 160, flip = ev.clientX - DOCK_R + gw > innerWidth - 8;  // the hex stays under the pointer; near the right edge its caption goes to its left
     ui.drag.ghost.classList.toggle("flip", flip);
     const gx = Math.max(8, flip ? ev.clientX + DOCK_R - gw : ev.clientX - DOCK_R), gy = Math.max(52, Math.min(ev.clientY - DOCK_R, innerHeight - 32 - 2 * DOCK_R));  // drawn inside the window; the hit test below uses the pointer
-    ui.drag.ghost.style.transform = `translate(${gx}px,${gy}px)`;
+    ui.drag.ghost.style.transform = `translate(${gx}px,${gy}px)`; ui.drag.x = gx + DOCK_R; ui.drag.y = gy + DOCK_R;
     const over = id => { const r = document.getElementById(id), b = r && !r.hidden && r.getBoundingClientRect();  // the rail you can see is the drop target
       return !!b && ev.clientX >= b.left && ev.clientX <= b.right && ev.clientY >= b.top && ev.clientY <= b.bottom };
-    const hot = over("dock"), phot = over("park"), fshot = ui.drag.fs && !hot && !phot && over("fsbox");
+    const hot = over("dock"), phot = over("park"), fshot = ui.drag.fs && !hot && !phot && over("strip");
     const L = ui.drag.label, inChat = !out && ui.dock.some(x => x.key === it.name);  // what letting go here does, and nothing it doesn't
-    ui.drag.say.textContent = fshot ? `Release to hand ${L} to Chief` : phot ? (unpark || auto ? "Already parked" : `Release to park ${L}`) : hot ? (out || inChat ? "Already in chat" : `Release to add ${L} to chat`)
-      : out ? `Release to remove ${L} from chat` : unpark ? `Release to unpark ${L}` : auto ? "Drag to chat · Esc cancels" : "Drag to chat or Park · Esc cancels";
+    ui.drag.say.textContent = fshot ? `Release to send ${L} to the Runway` : phot ? (unpark || auto ? "Already parked" : `Release to park ${L}`) : hot ? (out || inChat ? "Already in chat" : `Release to add ${L} to chat`)
+      : out ? `Release to remove ${L} from chat` : unpark ? `Release to unpark ${L}` : auto ? "Drag to chat · Esc cancels" : "Drag to the Runway, chat or Park · Esc cancels";
     if (hot !== ui.drag.hot) { ui.drag.hot = hot; document.body.classList.toggle("dockhot", hot) }
     if (phot !== ui.drag.phot) { ui.drag.phot = phot; document.body.classList.toggle("parkhot", phot) }
-    if (fshot !== ui.drag.fshot) { ui.drag.fshot = fshot; document.body.classList.toggle("fshot", fshot) }
+    if (fshot !== ui.drag.fshot) { ui.drag.fshot = fshot; document.body.classList.toggle("striphot", fshot) }
   };
   let dead = false;
   const off = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", up); removeEventListener("pointercancel", cancelDrag); removeEventListener("blur", cancelDrag); removeEventListener("keydown", esc, true) };
   const cancelDrag = () => {
     off();
     if (!ui.drag) return;
-    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox(); syncToast();
+    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "striphot"); renderDock(); renderPark(); stripSync(); syncToast();
   };
   const esc = ev => {  // Esc drops it back where it came from: nothing moves
     if (ev.key !== "Escape" || !ui.drag) return;
     ev.preventDefault(); ev.stopImmediatePropagation(); removeEventListener("pointermove", move);
-    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox(); syncToast();
+    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "striphot"); renderDock(); renderPark(); stripSync(); syncToast();
   };
   const up = () => {
     off();
@@ -9459,9 +9451,9 @@ document.addEventListener("pointerdown", e => {
     const eat = ev => { ev.stopPropagation(); ev.preventDefault() };  // the drop isn't a click
     if (dead) { addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0) }
     if (!d) return;
-    ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot");
+    ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot", "striphot");
     addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0);
-    if (d.fshot) { renderDock(); renderPark(); return fsSent(d.it) }  // to Chief: one per workspace, a stack's each
+    if (d.fshot) { renderDock(); renderPark(); return runwaySend(d.it.members || [d.it], {at: {x: d.x, y: d.y}, title: d.it.members && stackTitle(d.it)}) }  // one per workspace, a stack's each
     if (d.phot && !d.unpark && !d.auto) park(d.it.members || [d.it], true);
     else if (!d.phot && !d.hot && d.unpark) park([d.it], false);  // onto the context dock: it joins the chat, still parked
     if (d.hot && !d.out && !ui.dock.some(x => x.key === d.it.name)) ui.dock.push({key: d.it.name, item: d.it});
@@ -9545,28 +9537,204 @@ function settle(snap){  // after mc.update: the hexes whose fresh state has land
   }
   if (Object.values(ui.acting).some(a => a.done)) rescanFor();  // a scan already running when it answered may predate it: one more
 }
-document.addEventListener("click", e => {  // on a board hex, stack or row: ⌘-click hands it to Chief (Full send), ⌘⌥-click puts it in the chat's context or takes it out
+document.addEventListener("click", e => {  // on a board hex, stack or row: ⌘-click sends it to the Runway, ⌘⌥-click puts it in the chat's context or takes it out
   const el = e.metaKey && !e.shiftKey && !e.ctrlKey && e.target.closest && e.target.closest("[data-dock]"), it = el && dkAt(el);
   if (!it || el.contains(e.target.closest("a,button"))) return;  // a row's own button (Answer, the next step) keeps its click
   e.preventDefault(); e.stopPropagation();
   if (e.altKey) return dockToggle(it);
   if (e.detail > 1) return;  // a double-click's second: the first already sent it, and what's under the pointer now is a neighbour that slid in
-  fsSent(it);
+  const r = el.getBoundingClientRect(), row = el.matches(".lrow");  // it lifts off from where it was clicked, a row from its hex's end
+  runwaySend(it.members || [it], {at: it.members || row ? {x: r.left + (row ? DOCK_R : r.width / 2), y: r.top + r.height / 2} : null, title: it.members && stackTitle(it)});
 }, true);
-function fsSent(it){  // a hex, row or stack to Chief (a ⌘-click, a drop on the Full send box), and a word on what went
-  const ms = it.members || [it], sent = fullSend(ms.map(p => p.name), true, ms), who = it.members ? stackTitle(it) : it.name;  // a stack: every member
-  if (!sent.length) return note("Already in Full send", `${who}: Chief drives its working copy. Return it from Full send.`);
-  note("Sent to Full send", `${sent.length > 1 ? `${sent.length} workspaces` : sent[0]}: Chief drives it to merge. Return it from Full send.`);
+/* ---------- the landing strip (DESIGN.md §10.9): every way to the Runway ends here ----------
+   A drag, ⌘-click, R, "send …" in the chat and Chief's offer all call runwaySend: the board slides down to uncover the strip, each
+   workspace flies to its own lane, touches down and rolls to the part it has reached. The send itself is fullSend's (dash.py fullsend). */
+const LAND = {lanes: [], runs: new Set(), away: new Set(), t: 0, at: null};  // away: hexKeys in flight, whose own leaving animation is this one
+const LAND_FLY = 380, LAND_HOLD = 1250, LANE_H = 24;
+const stripSeen = () => !!ui.snap && !ui.page && shows("hex") && onBoard();
+function stripSync(){  // as tall as its lanes need. While a drag can use it, a socket lane more
+  const main = document.getElementById("main"), body = document.body, held = !!ui.drag?.fs, up = stripSeen() && (held || LAND.runs.size > 0);
+  let box = document.getElementById("strip");
+  if (!up && !box) return;
+  if (!box) {
+    box = h("div", {id: "strip", hidden: true, "aria-hidden": "true"}, h("div", {class: "shead"}, h("span", {}), h("div", {}, RWY_STAGES.map(x => h("span", {}, x)))));  // the toast says it aloud
+    main.before(box);
+  }
+  const drop = box.querySelector(".slane.drop");
+  if (held && up && !drop) box.append(h("div", {class: "slane drop"}, h("span", {class: "sname"}, "Drop to send"), h("div", {class: "strk"}, h("div", {class: "sbar"}))));
+  else if (!held && drop) drop.remove();
+  const fx = document.getElementById("landfx"); if (fx) fx.hidden = !up;
+  if (!up) {
+    if (!body.classList.contains("stripon")) return;
+    body.classList.remove("stripon"); clearTimeout(LAND.t);
+    LAND.t = setTimeout(() => { box.hidden = true; laneClear() }, lessMotion() ? 0 : 320);  // under the board until it has closed
+    return;
+  }
+  clearTimeout(LAND.t);
+  const rows = [...box.querySelectorAll(".slane")], tall = 48 + LANE_H * Math.max(1, rows.length);
+  rows.forEach((e, i) => { e.style.top = `${34 + LANE_H * i}px` });
+  Object.assign(box.style, {left: `${main.offsetLeft}px`, top: `${main.offsetTop}px`, width: `${main.offsetWidth - (body.classList.contains("hasdock") ? parseFloat(getComputedStyle(main).paddingRight) || 0 : 0)}px`, height: `${tall}px`});
+  box.hidden = false; body.style.setProperty("--strip-h", `${tall}px`); body.classList.add("stripon");
+}
+function laneClear(){ for (const l of LAND.lanes) l.el.remove(); LAND.lanes = [] }
+function laneAdd(name){
+  const bar = h("i", {}), dot = h("span", {class: "sdot"}), trk = h("div", {class: "strk"}, h("div", {class: "sbar"}, bar), dot), l = {el: h("div", {class: "slane"}, h("span", {class: "sname"}, name), trk), trk, bar, dot, n: 0};
+  const box = document.getElementById("strip"); box.insertBefore(l.el, box.querySelector(".slane.drop")); LAND.lanes.push(l);
+  return l;
+}
+function landFrom(p, at){  // where it lifts off, and what flies: its own hex when it's on the board alone, else the 44px one
+  const main = document.getElementById("main"), m = main.getBoundingClientRect(), small = () => h("div", {style: `width:${2 * DOCK_R}px;height:${2 * DOCK_R}px`}, hexEl(p, DOCK_R, {num: "", sub: "", dock: true}));
+  if (at) return {x: at.x, y: at.y, size: 2 * DOCK_R, el: small()};
+  const el = [...main.querySelectorAll("[data-dock]")].find(e => { const it = dkAt(e); return it && (it.members || [it]).some(q => wsKey(q) === wsKey(p)) }), r = el?.getBoundingClientRect();
+  if (!r || !r.width) return {x: m.left + m.width / 2, y: m.top + m.height / 2, size: 2 * DOCK_R, el: small()};  // not drawn: a search or a stack hid it
+  const y = Math.max(m.top, Math.min(r.top + r.height / 2, m.bottom));  // scrolled away: from the edge it's behind
+  if (!el.matches(".cell")) return {x: el.matches(".lrow") ? r.left + DOCK_R : r.left + r.width / 2, y, size: 2 * DOCK_R, el: small()};
+  const c = el.cloneNode(true);
+  for (const e of [c, ...c.querySelectorAll("[id]")]) e.removeAttribute("id");
+  for (const a of [...c.attributes]) if (/^data-|^tabindex$|^role$/.test(a.name)) c.removeAttribute(a.name);
+  return {x: r.left + r.width / 2, y, size: r.width, w: r.width, h: r.height, el: c};
+}
+function land(ps, from){  // the motion alone: transform and opacity. Returns stop(back): back takes its lanes off too (an Undo)
+  const still = lessMotion(), main = document.getElementById("main"), wasUp = document.body.classList.contains("stripon"), max = Math.max(2, Math.floor((main.offsetHeight * .45 - 48) / LANE_H));
+  if (!LAND.runs.size) laneClear();
+  const run = {}, clones = [], mine = new Set(), anims = [], keys = ps.map(hexKey); LAND.runs.add(run);
+  stripSync();  // the box is there for the lanes
+  const lanes = ps.map((p, i) => {
+    let l = LAND.lanes.length < max - 1 || (LAND.lanes.length < max && i === ps.length - 1) ? laneAdd(p.name) : LAND.lanes.find(x => x.more);
+    if (!l) { l = laneAdd(""); l.more = true }
+    if (l.more) l.el.firstChild.textContent = `${++l.n} more`;
+    mine.add(l); return l;
+  });
+  stripSync();
+  let fx = document.getElementById("landfx"); if (!fx) document.body.append(fx = h("div", {id: "landfx", "aria-hidden": "true"}));
+  const drawer = getComputedStyle(document.documentElement).getPropertyValue("--ds-easing-drawer").trim() || "ease-out", gap = Math.min(140, 900 / ps.length), both = {fill: "both"};
+  let end = 0;
+  ps.forEach((p, i) => {
+    const l = lanes[i], f = from[i], r = l.trk.getBoundingClientRect(), t = rwyTrack(p, Date.now() / 1000), at = still ? 0 : (wasUp ? 0 : 260) + i * gap, down = at + (still ? 0 : LAND_FLY - 40), w = f.w || f.size, hgt = f.h || f.size;
+    Object.assign(f.el.style, {left: `${f.x - w / 2}px`, top: `${f.y - hgt / 2}px`, width: `${w}px`, height: `${hgt}px`}); fx.append(f.el); clones.push(f.el);
+    if (still) anims.push(play(f.el, {opacity: [1, 0]}, 150, {easing: "ease", ...both}));
+    else anims.push(play(f.el, {transform: ["none", `translate(${r.left - f.x}px,${r.top + r.height / 2 - f.y}px) scale(${12 / f.size})`]}, LAND_FLY, {delay: at, easing: drawer, ...both}),
+      play(f.el, {opacity: [1, 0]}, 300, {delay: at + 80, easing: "ease", ...both}));
+    const now = l.more ? 0 : t.now, ms = still || l.more ? 0 : 260 + t.stage * 160, roll = {delay: down + 100, easing: "cubic-bezier(.3,.3,.3,1)", ...both}, to = `translateX(${now * r.width}px)`;
+    anims.push(play(l.dot, {opacity: [0, 1]}, still ? 150 : 80, {delay: down, easing: "ease", ...both}), play(l.dot, {transform: [ms ? "none" : to, to]}, ms, roll), play(l.bar, {transform: [`scaleX(${ms ? 0 : now})`, `scaleX(${now})`]}, ms, roll));
+    end = Math.max(end, down + 100 + ms);
+  });
+  run.stop = back => {
+    if (!LAND.runs.delete(run)) return;
+    clearTimeout(run.t); clones.forEach(e => e.remove()); keys.forEach(k => LAND.away.delete(k));
+    if (back && LAND.runs.size) { anims.forEach(a => a.cancel()); mine.forEach(l => l.more || l.el.remove()); LAND.lanes = LAND.lanes.filter(l => l.more || !mine.has(l)) }
+    stripSync();
+  };
+  run.t = setTimeout(() => run.stop(), end + LAND_HOLD);
+  return run.stop;
+}
+const askFirst = p => asking(p) || !!p.asked && !["sent", "done", "working"].includes(ui.ansd[p.name]?.state);  // a question is open on it, its agent's or Chief's
+const nWs = n => `${n} workspace${n === 1 ? "" : "s"}`;
+function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a stack's name, id: the chat's message, offer, answered}. Returns {sent, asks}
+  const free = ps.filter(p => !isFS(fsWorker(p)));
+  if (!free.length) { note("Already on the Runway", `${o.title || ps[0]?.name || "It"}: Chief drives its working copy.`); return {sent: 0, asks: []} }
+  const asks = o.answered ? [] : free.filter(p => askFirst(fsWorker(p)));
+  if (asks.length) { const ready = free.filter(p => !asks.includes(p)); askNext(asks, ready, o); return {sent: ready.length, asks} }
+  const seen = stripSeen(), from = seen ? free.map(p => landFrom(p, o.at)) : [];
+  if (seen) { free.forEach(p => LAND.away.add(hexKey(p))); LAND.at = hcPt }
+  const sent = fullSend(free.map(p => p.name), true, free), stop = seen ? land(free, from) : () => {};
+  note("Sent to the Runway", `${sent.length === 1 ? sent[0] : nWs(sent.length)}: Chief drives ${sent.length === 1 ? "it" : "them"} to merge.`, false, {label: "Undo", go: () => {
+    stop(true); fullSend(free.map(p => p.name), false, free);
+    if (o.offer) { for (const p of free) OFFER.no.delete(wsKey(p)); offerKeep() }  // Chief's card comes back with them
+    if (o.id) post({cmd: "sendBack", id: o.id});
+    if (free.length === 1) ringBack(free[0].name);
+  }});
+  return {sent: sent.length, asks: []};
+}
+function runwayFor(name){  // R: the hex, row or page the keys are on. The ring moves on to its neighbour
+  const p = puckOf(name); if (!p) return;
+  if (ui.page) return runwaySend([p]);
+  const el = document.activeElement?.closest?.("[data-dock]"), it = el && dkAt(el), ps = it?.members || [p]; hideCard();
+  if (!ps.some(q => askFirst(fsWorker(q)))) { if (navMove(1) && el && document.activeElement === el) navMove(-1) }
+  runwaySend(ps, {title: it?.members && stackTitle(it)});
+}
+
+/* one that asks you something: its question first, then it goes, so it doesn't stall on the Runway. The rest of what was sent
+   with it goes when the questions are done with; closing one unanswered leaves it on the board */
+let NEXT = {};  // {k, name, p, todo, ready, o}
+function askNext(todo, ready, o){
+  const p = todo[0]; hideCard();
+  if (trustAsking(p)) {  // only its terminal can answer that
+    note("Answer its trust prompt first", `${p.name} waits for it in its terminal. Send it again after.`);
+    openPuck(p); NEXT = {};
+    if (ready.length) runwaySend(ready, {...o, answered: true});
+    return;
+  }
+  NEXT = {k: wsKey(p), name: p.name, p, todo: todo.slice(1), ready, o};
+  ui.answerBack = ui.page ? null : ringNow(); if (ui.page) closePage();
+  openAnswer(p);
+}
+const nextOut = () => ui.ask[NEXT.k]?.sending || ui.ansd[NEXT.name]?.state === "sending";  // its answer is on the way
+function sendNextHeard(k, ok){  // an answer reached its agent (ok), or didn't
+  if (!NEXT.k || NEXT.k !== k || !ok) return;
+  const {p, todo, ready, o} = NEXT; ready.push(p); NEXT = {};
+  if (todo.length) return askNext(todo, ready, o);
+  if (ui.answering === p.name) closeAnswer();
+  runwaySend(ready, {...o, at: null, answered: true});
+}
+function sendNextDrop(){  // after each draw: its sheet was closed, or moved on, with no answer
+  if (!NEXT.k || ui.answeringKey === NEXT.k || nextOut()) return;
+  const {ready, o} = NEXT; NEXT = {};
+  if (ready.length) queueMicrotask(() => runwaySend(ready, {...o, at: null, answered: true}));
+}
+
+/* ---------- Chief's offer, and "send …" in the chat: the page knows the workspaces, the app draws the chat ---------- */
+const OFFER = {no: new Set(), on: new Set(), sent: "[]", lit: null};
+try { OFFER.no = new Set(arr(JSON.parse(localGet("offerNo") || "[]"))) } catch {}
+const offerKeep = () => { OFFER.no = new Set([...OFFER.no].slice(-400)); localSet("offerNo", JSON.stringify([...OFFER.no])) };  // what you kept back, or took back: not offered again
+const offerable = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!pageGoal(p) && !HOLD_RE.test(pageGoal(p)) && !gone(p) && !isParked(p) && !askFirst(p) && !fsNeeds(p);  // yours, with a goal, and nothing on it needs you
+function offerSync(){  // one card while something new is ready; quiet after "Not now" until there is
+  if (!ui.snap || ui.page || !shows("hex") || !onBoard()) return;
+  const seen = new Set(), ps = shown().filter(p => offerable(p) && !seen.has(fsTwin(p)) && seen.add(fsTwin(p))), up = ps.some(p => !OFFER.no.has(wsKey(p)));
+  const items = up ? ps.map(p => ({key: wsKey(p), name: p.name, word: `In ${RWY_STAGES[rwyTrack(p, 0).stage].toLowerCase()}`, on: !OFFER.no.has(wsKey(p))})) : [], sig = JSON.stringify(items);
+  if (sig === OFFER.sent) return;
+  OFFER.sent = sig; OFFER.on = new Set(items.filter(x => x.on).map(x => x.key)); post({cmd: "offer", items});
+}
+function offerMarks(){  // the board's side of the chat: what Chief offers is outlined, what "send …" names stays lit
+  const main = document.getElementById("main"), lit = OFFER.lit, on = lit ? new Set() : OFFER.on;
+  main.classList.toggle("naming", !!lit);
+  for (const el of main.querySelectorAll("[data-dock]")) {
+    const it = dkAt(el), ks = it ? (it.members || [it]).map(wsKey) : [];
+    el.classList.toggle("offered", ks.some(k => on.has(k))); el.classList.toggle("named", !!lit && ks.some(k => lit.has(k)));
+  }
+}
+const offered = keys => { const ks = new Set(arr(keys)); return arr(ui.snap?.pucks).filter(p => ks.has(wsKey(p))) };
+const SEND_FILL = new Set("the to runway and please my in on of up all everything them workspaces workspace changes ones that are is".split(" "));
+const SEND_PART = {build: 0, building: 0, review: 1, reviews: 1, check: 2, checks: 2, ci: 2, try: 3, trying: 3, testing: 3, merge: 4, merging: 4};
+function sendNamed(text){  // "send tile-cache and everything in review" → its workspaces, or null when any word is something else: that is Chief's to read
+  const m = /^\s*send\s+(.+)$/is.exec(String(text)); if (!m || !ui.snap) return null;
+  const pool = shown().filter(p => !gone(p)), hit = new Set(), parts = new Set(); let all = false;
+  for (const raw of m[1].toLowerCase().replace(/\btry(ing)? it out\b/g, "try").split(/[\s,]+/)) {
+    const w = raw.replace(/[.!?]+$/, ""); if (!w) continue;
+    const ps = pool.filter(p => p.name.toLowerCase() === w || p.mr?.iid && [`#${p.mr.iid}`, `!${p.mr.iid}`].includes(w));
+    if (ps.length) ps.forEach(p => hit.add(p));
+    else if (Object.hasOwn(SEND_PART, w)) parts.add(SEND_PART[w]);
+    else if (!SEND_FILL.has(w)) return null;
+    if (w === "everything" || w === "all") all = true;
+  }
+  if (parts.size || all) for (const p of pool) if (offerable(p) || askFirst(p)) if (!parts.size || parts.has(rwyTrack(p, 0).stage)) hit.add(p);
+  return hit.size ? [...hit] : null;
+}
+function sendReply(ps, o){  // sends, and what Chief says about it in the chat
+  const {sent, asks} = runwaySend(ps, o), one = asks.length === 1, more = asks.length > 3 ? ` and ${asks.length - 3} more` : "";
+  if (asks.length) return {reply: `${asks.slice(0, 3).map(p => p.name).join(", ")}${more} ${one ? "asks" : "ask"} you something first. ${one ? "It goes" : "They go"} once you answer${sent ? `, and the other${sent === 1 ? " one goes" : ` ${sent} go`} then too` : ""}.`};
+  return {reply: !sent ? "Already on the Runway." : sent === 1 ? "Sent. It comes back here if it needs you." : `Sent ${sent}. They come back here if they need you.`};
 }
 
 /* ---------- the toast: a card action's outcome (new tasks start from Chief, in the chat) ---------- */
 ui.toast = {done: null, t: 0};
-function note(title, detail, bad){  // a card action's outcome, in the toast: one error replaces another's slot and joins it
+let noteSeq = 0;  // act: {label, go}, the toast's one button (Undo); each such toast is its own, however alike they read
+function note(title, detail, bad, act){  // a card action's outcome, in the toast: one error replaces another's slot and joins it
   const was = ui.toast.done?.error ? ui.toast.done : null;
   if (bad) detail = detail.length > 600 ? "…" + detail.slice(-600) : detail;  // each error's end (stderr's cause), before any join
   if (!bad && was) return;  // a success doesn't cover an error showing (the hex coming back shows the success)
   if (bad && was) [title, detail] = [`${(was.n || 1) + 1} actions failed`, `${was.n ? "" : was.title + ": "}${was.error}\n${title}: ${detail}`];  // and a second joins it
-  ui.toast.done = {title, detail, error: bad ? detail : null, n: bad && was ? (was.n || 1) + 1 : 0}; toastTimer(NOTE_MS); render();
+  ui.toast.done = {title, detail, error: bad ? detail : null, n: bad && was ? (was.n || 1) + 1 : 0, ...(act && !bad ? {act, id: ++noteSeq} : {})}; toastTimer(NOTE_MS); render();
 }
 function toastEl(){
   const d = ui.toast.done; if (!d) return null;
@@ -9574,6 +9742,7 @@ function toastEl(){
     h("span", {class:"tbadge"}, icon(d.error ? "alert" : "check", 14)),
     h("span", {class:"tmsg"}, h("b", {}, d.title), d.error ? h("code", {}, d.error)  // cut per error in note(); a long join scrolls
       : d.detail ? h("span", {}, short(d.detail, 160)) : null),
+    d.act ? h("button", {type:"button", id:"toast-act", class:"btn", onclick: () => { clearTimeout(ui.toast.t); ui.toast.done = null; d.act.go(); render() }}, d.act.label) : null,
     h("button", {class:"btn x", "aria-label":"Dismiss", title:"Dismiss", onclick: () => { clearTimeout(ui.toast.t); ui.toast.done = null; render() }}, icon("close")));
 }
 function toastTimer(ms){  // read at your pace: hovered or focused when it's due, it waits (render() rebuilds the toast, so no leave/blur event can be trusted)
@@ -10207,7 +10376,7 @@ function kdialog(label, body, foot, opts = {}){
 }
 const KEYS = [
   ["J  K  ↓  ↑", "Move between workspaces"], ["↵", "Open the workspace's page"], ["B", "Open it in Basement"], ["A", "Answer its waiting agent"],
-  ["⌘-click", "Send it to Full send"], ["⌘⌥-click", "Add it to chat, or take it out"],
+  ["R  ⌘-click", "Send it to the Runway"], ["⌘⌥-click", "Add it to chat, or take it out"],
   ["G", "Edit its goal"], ["esc", "Clear the focus, close a dialog"], ["?", "These shortcuts"]];
 function keysSheet(){
   if (document.querySelector(".kdlg")) return;
@@ -10258,7 +10427,7 @@ function centerKeys(e){  // true: handled
     return false;
   }
   if (!name || e.shiftKey) return false;
-  const act = {b: () => toBasement(name), a: () => answerFor(name), g: () => goalSheet(name)}[k];
+  const act = {b: () => toBasement(name), a: () => answerFor(name), g: () => goalSheet(name), r: () => runwayFor(name)}[k];
   if (!act) return false;
   e.preventDefault(); act(); return true;
 }
@@ -10571,7 +10740,7 @@ window.mc = {
   fullsend(r){  // the app's answer to a fullsend on/off: the puck's new state and log, or an error that puts it back
     if (!r || typeof r !== "object") return;
     const bad = r.ok === false || !!r.error;
-    if (typeof r.name !== "string" || !r.name) { if (bad) note("Full send didn't change", String(r.error || "no reason given"), true); return }
+    if (typeof r.name !== "string" || !r.name) { if (bad) note("The Runway didn't change", String(r.error || "no reason given"), true); return }
     const t = ui.fsTwinOf[r.name];
     if (bad) {  // one host failed: its twin is as it was (a Return's comes back as the row); the other hosts' holds stand
       const at = t?.at, h = r.host;
@@ -10580,7 +10749,7 @@ window.mc = {
         if (at && h && Object.keys(at).some(x => x !== h)) delete at[h];
         else { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name] }  // no host named (a bad name never left the app), or the last one
       }
-      note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
+      note("The Runway didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
     }
     const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to
     if (p) {
@@ -10690,6 +10859,7 @@ window.mc = {
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
     if (r.state !== "sending") dqWent("q:" + r.id, ANS_BACK.includes(r.state), r.why, r.id, String(r.text || ""));
+    if (r.state !== "sending" && NEXT.id === r.id) sendNextHeard(NEXT.k, !ANS_BACK.includes(r.state));
     if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
@@ -10740,7 +10910,7 @@ window.mc = {
     const ap = answeringPuck(), pp = pagePuck(), fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel ? fsFind(ui.fsSel) : null;
     for (const [k, st] of targets) {
       if (!queued && !r.error) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
-      st.sending = false;
+      st.sending = false; sendNextHeard(k, !r.error && !st.pend);
       const nt = ui.answerNote && ui.answerNote.wsKey === k ? ui.answerNote : null;
       if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
       const shownInline = (ap && wsKey(ap) === k) || (pp && wsKey(pp) === k) || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
@@ -10756,6 +10926,14 @@ window.mc = {
       else { st.sent = true; st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
     }
     render();
+  },
+  sendMatch(text){ const ps = sendNamed(text); OFFER.lit = ps && new Set(ps.map(wsKey)); offerMarks(); return ps ? ps.length : 0 },  // as it's typed in the chat
+  sendSay(text, id){ const ps = sendNamed(text); OFFER.lit = null; offerMarks(); return ps ? sendReply(ps, {id}) : null },  // Return on it: null is Chief's to read
+  offerPick(keys){ OFFER.on = new Set(arr(keys)); offerMarks() },
+  offerNo(){ for (const x of JSON.parse(OFFER.sent)) OFFER.no.add(x.key); offerKeep(); render() },
+  offerSend(keys, id){  // the ones left unticked stay, and aren't offered again
+    for (const x of JSON.parse(OFFER.sent)) if (!arr(keys).includes(x.key)) OFFER.no.add(x.key);
+    offerKeep(); const ps = offered(keys); return ps.length ? sendReply(ps, {id, offer: true}) : {reply: "They are no longer on the board."};
   },
   transcript(r){ gotOut(r) },  // All output's pages
   logextras(r){ gotExtras(r) },  // All output's cost and files touched
@@ -10821,7 +10999,7 @@ function afterPress(take){
   press.owed.push(take);
   if (press.id === null || ui.drag || ui.fsDrag || document.body.classList.contains("fsrsz")) takeOwed();
 }
-for (const [k, take] of Object.entries(mc)) if (!["focus", "ringPath", "paletteAction"].includes(k)) mc[k] = (...a) => afterPress(() => take(...a));  // those three answer the app
+for (const [k, take] of Object.entries(mc)) if (!["focus", "ringPath", "paletteAction", "sendMatch", "sendSay", "offerSend"].includes(k)) mc[k] = (...a) => afterPress(() => take(...a));  // those answer the app
 addEventListener("pointerdown", e => { if (e.button === 0) { clearTimeout(press.t); press.id = e.pointerId; press.t = setTimeout(pressEnd, 1000) } }, true);
 for (const t of ["pointerup", "pointercancel"]) addEventListener(t, e => {
   if (e.pointerId !== press.id) return;

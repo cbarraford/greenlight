@@ -40,6 +40,17 @@ extension App {
         if let b = m.body as? [String: Any], let from = m.webView { dashMessage(b, from: from) }
     }
 
+    /// Runs `go` once every earlier one with this key has called its `next`.
+    func inOrder(_ key: String, _ go: @escaping (@escaping () -> Void) -> Void) {
+        let start = { [weak self] in
+            go {
+                guard let self, var rest = self.fsRuns[key] else { return }
+                if rest.isEmpty { self.fsRuns[key] = nil } else { let n = rest.removeFirst(); self.fsRuns[key] = rest; n() }
+            }
+        }
+        if fsRuns[key] == nil { fsRuns[key] = []; start() } else { fsRuns[key]?.append(start) }
+    }
+
     func dashMessage(_ b: [String: Any], from: WKWebView) {
         guard let rawCmd = b["cmd"] as? String else { return }
         Diag.enter("dash:" + rawCmd); defer { Diag.leave() }
@@ -188,6 +199,12 @@ extension App {
                 guard let k = i["key"] as? String, let label = i["label"] as? String, let t = i["text"] as? String else { return nil }
                 return Attached(id: k, label: label, color: hexColor(i["color"] as? String ?? ""), mrs: i["mrs"] as? Int ?? 1, text: String(t.prefix(20000)), sent: was[k] ?? false)
             }
+
+        case .offer(let items):
+            if from === chief.board?()?.web { chief.offered(items) }  // the window's own board: a detached view may show other workspaces
+
+        case .sendBack(let id):
+            chief.sentBack(id)
 
         case .rescan:
             rescan()
@@ -417,18 +434,21 @@ extension App {
                 // a twin's own host when the page names one (both hosts have the workspace), else where the name lives
                 let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost)
                 greenlight.log(.greenlight, name, .action, "full send \(op)")
-                defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in
-                    chief.acted(name, "full send \(op)", result.exitCode, result.stdout)
-                    var obj = result.jsonObject() ?? ["ok": false, "op": op, "name": name, "error": noAnswer(host: h, result: result)]
-                    obj["host"] = h  // which twin changed
-                    guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
-                        from.dashboardJS.fullsend(obj)
-                        return  // only the asker's toast
-                    }
-                    for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
-                        w.dashboardJS.fullsend(obj)
-                    }
-                })
+                inOrder("\(h)\n\(name)") { [weak self] next in
+                    defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in
+                        defer { next() }
+                        chief.acted(name, "full send \(op)", result.exitCode, result.stdout)
+                        var obj = result.jsonObject() ?? ["ok": false, "op": op, "name": name, "error": noAnswer(host: h, result: result)]
+                        obj["host"] = h  // which twin changed
+                        guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
+                            from.dashboardJS.fullsend(obj)
+                            return  // only the asker's toast
+                        }
+                        for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
+                            w.dashboardJS.fullsend(obj)
+                        }
+                    })
+                }
             }
 
         case .suggest(let name, let retry):

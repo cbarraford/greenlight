@@ -2578,7 +2578,7 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     try:
         rescan(ui1)
         ui1.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=30)  # one feed (#318): the stream's next frame, ~5 s apart, slower under the suite's load
-        assert ui1.native_click("dashboard", "#fsbox")["ok"]
+        ui1.eval("dashboard", "toView('fullsend')")
         ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog'))", timeout=5)
         for look in ("light", "dark"):
             ui1.action("setAppearance", mode=look)
@@ -2704,7 +2704,7 @@ def toast_shots(ui: uitest.UITestSession, shot_dir: Path, tag: str, toast: str) 
 
 def fs_cmd_click(ui: uitest.UITestSession, home: Path, name: str, sel: str, tag: str, shot_dir: Path) -> None:
     """A native ⌘-click on `sel` hands `name` to Chief: the toast, the real fullsend.json, nothing opened or docked; then back."""
-    toast = "/Sent to Full send/.test(document.querySelector('.toast')?.textContent || '')"
+    toast = "/Sent to the Runway/.test(document.querySelector('.toast')?.textContent || '')"
     assert ui.native_click("dashboard", sel, mods=("cmd",))["ok"]
     ui.wait_for("dashboard", toast, timeout=5)
     toast_shots(ui, shot_dir, tag, toast)
@@ -2745,11 +2745,11 @@ def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> No
         print("ok  native ⌘⌥-click docks a hex into chat context and takes it out again, opening nothing")
 
         fs_cmd_click(ui, home, name, hexsel, "board-fullsend-cmd-hex", shot_dir)
-        print("ok  native ⌘-click hands a hex to Full send: fullsend.json has it, the toast says so, the next snapshot keeps it off")
+        print("ok  native ⌘-click sends a hex to the Runway: fullsend.json has it, the toast says so, the next snapshot keeps it off")
         assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
         ui.wait_for("dashboard", f"Boolean(document.querySelector({rowsel!r}))", timeout=10)
         fs_cmd_click(ui, home, name, rowsel, "board-fullsend-cmd-row", shot_dir)
-        print("ok  native ⌘-click on a List row hands it to Full send the same way")
+        print("ok  native ⌘-click on a List row sends it the same way")
 
         assert ui.key("dashboard", "?")["ok"]
         ui.wait_for("dashboard", "/⌘⌥-click/.test(document.querySelector('.kdlg')?.textContent || '')", timeout=5)
@@ -2766,6 +2766,55 @@ def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> No
         ):
             with contextlib.suppress(Exception):
                 undo()
+
+
+def verify_runway_offer(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Chief's offer in the real chat, by real clicks: a card for the work that needs nothing from you; Not now takes it away;
+    an unticked one stays when the rest go; then "send <name>" typed in the composer goes the same way, with no Chief turn."""
+    home = Path(ui.ping()["greenlightHome"])
+    ask_again = "(() => { OFFER.no.clear(); offerKeep(); offerSync(); return JSON.parse(OFFER.sent).map(x => x.name) })()"
+    names: list = []
+    try:
+        rescan(ui)
+        ui.wait_for("dashboard", "!ui.page && onBoard() && !oneShots(document.getElementById('main')).length", timeout=30)
+        names = ui.eval("dashboard", ask_again)["result"]
+        assert len(names) >= 2, f"the fixture has {names} ready for the Runway"
+        time.sleep(0.4)  # the card's in the chat a frame after the page's post
+        board_shots(ui, shot_dir, "runway-offer", still="document.querySelectorAll('#main .offered').length > 0")
+        press(ui, "click:id:offer:no@dashboard")
+        ui.wait_for("dashboard", "OFFER.sent === '[]' && !document.querySelector('#main .offered')", timeout=5)
+        assert not set(names) & set(fs_members(home)), "Not now sent something"
+        print("ok  Chief's offer: a real click on Not now takes the card and its outlines away, sending nothing")
+
+        assert ui.eval("dashboard", ask_again)["result"] == names
+        time.sleep(0.4)
+        press(ui, f"click:id:offer:{names[0]}@dashboard")  # its tick
+        ui.wait_for("dashboard", f"OFFER.on.size === {len(names) - 1}", timeout=5)
+        press(ui, "click:id:offer:send@dashboard")
+        for n in names[1:]:
+            fs_wait(home, n, True, "the offer's Send")
+        assert names[0] not in fs_members(home), "the unticked one went too"
+        wait_state(ui, lambda st: st["lastChatText"].startswith("Sent"), "Chief says what went")
+        print(f"ok  Chief's offer: Send takes {len(names) - 1} to the Runway and keeps the unticked one")
+
+        press(ui, "click:AppKitTextField@dashboard")
+        assert ui.action("composerText", window="dashboard", text=f"send {names[0]}")["ok"]
+        ui.wait_for("dashboard", "document.querySelectorAll('#main .named').length === 1", timeout=5)
+        board_shots(ui, shot_dir, "runway-tell", still="document.querySelectorAll('#main .named').length === 1")
+        press(ui, "key:return@dashboard")
+        fs_wait(home, names[0], True, "“send …” in the composer")
+        assert ui.state()["coreBusy"] is False, "it took a Chief turn"
+        print("ok  “send <name>” typed in the composer lights it and sends it, with no Chief turn")
+    finally:
+        with contextlib.suppress(Exception):
+            ui.eval("dashboard", f"(() => {{ fullSend({json.dumps(names)}, false); return true }})()")
+        for n in names:
+            with contextlib.suppress(AssertionError):
+                fs_wait(home, n, False, "giving it back")
+        with contextlib.suppress(Exception):
+            ui.action("chatClear")
+            ui.action("setAppearance", mode="system")
+            rescan(ui)
 
 
 LAYOUTS = {"min": 480, "1280": 1280, "wide": 2200}  # window widths: Center's minimum (clamped up), a 1280pt
@@ -2790,7 +2839,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
     The hub goes first: the driver doesn't move the pointer between clicks, and a pointer left on a hub fans it out over
     its neighbours, as one left on a hex keeps its card up."""
     home = Path(ui.ping()["greenlightHome"])
-    toast = "/Sent to Full send/.test(document.querySelector('.toast')?.textContent || '')"
+    toast = "/Sent to the Runway/.test(document.querySelector('.toast')?.textContent || '')"
     unopened = "!ui.page && !ui.drill"  # a hub under the pointer fans out (ui.openStack): that's hover; a click drills in
     hub = "document.querySelector('#main .hub[data-dock]')?.dataset.dock"
     give = lambda names: ui.eval("dashboard", f"(() => {{ fullSend({json.dumps(names)}, false); return true }})()")  # noqa: E731  the rows' return buttons
@@ -2818,7 +2867,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         assert sorted(fs_members(home)) == sorted(members), f"the hub sent more than its stack: {fs_members(home)}"
         assert ui.eval("dashboard", f"{unopened} && !document.querySelector({hubsel!r})")["result"] is True, "the hub drilled in or stayed"
         assert stack not in ui.state()["attached"], "⌘ on a hub docked it"
-        print(f"ok  native ⌘-click on a stack hub hands all {len(members)} members to Full send, without drilling in")
+        print(f"ok  native ⌘-click on a stack hub hands all {len(members)} members to the Runway, without drilling in")
         give(members)
         for n in members:
             fs_wait(home, n, False, "giving the stack back")
@@ -4322,6 +4371,7 @@ def floors(binary: Path, shot_dir: Path) -> None:
         assert ui3.action("floor", to="center")["ok"]
         ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
         verify_board_click_modifiers(ui3, shot_dir)
+        verify_runway_offer(ui3, shot_dir)
         verify_fullsend_panel(ui3, shot_dir)
         verify_sheet_keeps_control(ui3)
         verify_settings_controls(ui3, shot_dir)
