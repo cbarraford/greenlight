@@ -202,7 +202,6 @@ This is everything the redesign touches, taken from a full read of the code. Eac
 | Popped-out chat window | `chatWindow` App.swift:1295 | 440×680 | §10.1, §10.17 |
 | Settings | `SettingsView` Views.swift:995 | 52pt header, 228pt sidebar, 12 panes, footer with Done | §10.20 |
 | Floor bar and project chip | `Floors` App.swift:55–128 | uppercase "L1 · GREENLIGHT" segments, a glow, an Auto/Light/Dark track | §10.19 |
-| Orb | `termOrb`, `LevelFace` App.swift:22, 1509 | a 64pt panel with three faces (matte, traffic light, terminal disc) | §10.19 |
 | Ride animation | `rideWin`, `RideView` App.swift:166, 1970 | a full-screen shrink, coin-flip and grow | §7 rare moments |
 | Hover hint | `HintTab` Views.swift:927 | a borderless panel | §10.14 tooltip |
 | Inbox overlay | `InboxOverlay` Views.swift:955 | a 420pt column, no scrim | §10.13 |
@@ -454,7 +453,7 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 - **Spinners** wait 200ms before appearing and stay at least 400ms. Updates are optimistic with Undo.
 - **The ride between floors** stays, as the rare moment:
   - 400ms or less by default (today it's 600ms);
-  - in it, a 300ms shrink/grow on `in_out` and a 120ms flip;
+  - in it, a 300ms shrink/grow on `in_out`;
   - Settings › Ride animation 0 turns it into a cut;
   - Reduce Motion turns it into a 150ms crossfade.
 - **Reduced motion:** every movement becomes a 150ms opacity fade, every loop stops, nothing stays hidden. This applies in all three HTML files and in Swift (`accessibilityReduceMotion`). The gate checks it.
@@ -464,7 +463,7 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 
 ### 8.1 Name, mark and wordmark
 - **Name:** Greenlight. **Tagline:** "Your agents, cleared to go." It's used in About and the README only, never in the UI.
-- **The mark** is the new icon's foreground on its own: a single geometric form, chosen in §8.3. It appears in About, the README, the menu bar (as a template) and the orb.
+- **The mark** is the new icon's foreground on its own: a single geometric form, chosen in §8.3. It appears in About, the README, the menu bar (as a template) and the floor bar's Center.
 - **Wordmark:** "Greenlight" set in SF Pro Display Semibold, −0.01em, sentence case. Its one custom detail comes from the mark (Stripe's approach), for example the dot of the "i" replaced by the mark's lit element.
 - **Clear space** is the mark's height. Use the full lockup when there's room and the mark alone when space is tight.
 
@@ -509,10 +508,6 @@ Each concept gets a greyscale sketch at 32px. Pick three, render them in Icon Co
 ### 8.4 Where the identity shows up
 - **App icon:** one icon. `MergeLight`, `ThreeFloors` and the Dock-tile chooser go away. Settings › General › Dock icon becomes Default / Debug, where Debug is the same icon with a neutral-grey light and is automatic for dev copies (Raycast's approach).
 - **Menu bar item:** a 16pt template glyph of the mark, replacing `star`. While agents work it fills to its "lit" variant. The needs count shows as a number in `label` tabular figures. It is never coloured, because the menu bar stays monochrome.
-- **The orb** becomes the mark on a 40pt `bg.raised` disc with elevation 2:
-  - The mark's light is Signal on L1 and the terminal glyph on B1/B2.
-  - Hover raises it to elevation 2+ with no animation; pressed is scale .97.
-  - The three faces (matte, traffic light, terminal disc) are retired.
 - **Floor badges:** "Runway", "Greenlight Center", "Basement" and "Pipe" in sentence case, each with a 16px glyph (runway = the bolt, center = the mark, basement = terminal, pipe = a single pane). No colour of their own: the selected floor uses `element.active` with `fg.default`.
 
 ### 8.5 Production pipeline
@@ -889,7 +884,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Iframes:** each one gets the theme variables, as today.
 - **Status line:** from a turn's start until it speaks or draws, and again while Chief works without speaking (about 20 s of quiet), a strip pinned to the stage's foot says what it's doing in one sentence of `label` in `status.working.fg` (under 12 words, ellipsis on overflow), after the working glyph spinning at the `spinner` period (still under reduced motion). It sits on `--bg` with a `border.subtle` top rule, updates in place, and clears when Chief speaks or the turn ends. It is never spoken. Phosphor drops the glyph for a `$ ` prompt and dashes the rule.
 
-### 10.19 Floor bar and orb
+### 10.19 Floor bar
 - **Floor bar:** the §10.3 segmented control, the same track as the dashboard's Overview/List. No glass behind it.
   - Segments: Runway, Center, Basement and Pipe, top floor first, each with a 16 glyph. Runway and Center are one window, so moving between them doesn't ride. Only the current floor shows its name, in sentence case and `fg.default`; the others are glyphs in `fg.muted` with a "Go to …" tooltip and their name as the accessibility label. No floor colours, no glow.
   - The highlight is always the window's floor, never the last click: a click that doesn't move the window leaves it where it was.
@@ -897,7 +892,6 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - The Auto/Light/Dark track moves to Settings and the View menu. It doesn't belong in the titlebar.
   - The dev-copy tag becomes a `tag` "Dev" with the debug icon.
   - **Project chip:** up to 4 project colour squares are replaced by the project's monogram tag, its name in `label` and a chevron, as a quiet button.
-- **Orb:** see §8.4. Draggable within its area; hover raises its elevation; pressed is .97; the ride animation is §7.
 
 ### 10.19a Runway
 The top floor, for work you've handed to Chief. A visit answers three things in order: **does anything need you, is it moving, is it good?** Then it ends. **The test for anything here:** it helps you answer the open question, or trust that you can leave. Everything else belongs in Center.
@@ -1053,7 +1047,7 @@ Each step is one PR with its own screenshots.
 3. **Dashboard:** bars, cards, the board, list view, workspace page, hover card, sheets, widgets, empty, loading and error states.
 4. **Basement and Pipe:** sidebar, tabs, panes, palette, dialogs, keyboard support for the tree.
 5. **Chat and voice stage:** the Default and Phosphor looks, plus the stage.
-6. **Native:** windows, floor bar, orb, Settings, inbox, popovers, menu bar glyph, follow-the-system appearance.
+6. **Native:** windows, floor bar, Settings, inbox, popovers, menu bar glyph, follow-the-system appearance.
 7. **App icon:** concept sketches, then three in Icon Composer, then one, then the `.icon` and `scripts/build_icons.sh`. Retire `Orb`, `MergeLight` and `ThreeFloors`.
 8. **Docs:** rewrite `brand/README.md` from this file, and point AGENTS.md's "visual design" rule at `brand/DESIGN.md`.
 

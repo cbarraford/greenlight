@@ -249,7 +249,7 @@ final class AppSettings: ObservableObject {
     @Published var termOpens: String = ud.string(forKey: "termOpens") ?? "pipe" {
         didSet { ud.set(termOpens, forKey: "termOpens") }
     }
-    /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
+    /// The ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
     @Published var rideTime: Double = storedSeconds("rideTime") ?? (ud.object(forKey: "animations") as? Bool == false ? 0 : 0.6) {
         didSet { ud.set(rideTime, forKey: "rideTime") }
     }
@@ -267,9 +267,6 @@ final class AppSettings: ObservableObject {
     }
     func showDockIcon() {
         NSApp.applicationIconImage = Bundle.main.image(forResource: dockIcon == "Debug" ? "GreenlightDebug" : "Greenlight")
-    }
-    @Published var orbsHidden: Bool = ud.bool(forKey: "orbsHidden") {
-        didSet { ud.set(orbsHidden, forKey: "orbsHidden") }
     }
     @Published var quiet: Bool = ud.bool(forKey: "quiet") {
         didSet { ud.set(quiet, forKey: "quiet") }

@@ -375,7 +375,6 @@ final class Core: ObservableObject {
         if pb.availableType(from: [.fileURL]) == nil && pb.string(forType: .string) != nil { return false }  // text pastes as text
         return dropped(pb)
     }
-    @Published var typeTick = 0  // bumped to put the keys in the composer (Runway's "New goal…")
     @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() } } }  // typing over a recalled prompt makes it the draft
     // Prompt history (forwarded to shared AppSettings)
     var sent: [Sent] { get { settings.sent } set { settings.sent = newValue } }
@@ -617,7 +616,6 @@ final class Core: ObservableObject {
     var settingsOpen: Bool { get { settings.settingsOpen } set { settings.settingsOpen = newValue } }
     var settingsTab: String { get { settings.settingsTab } set { settings.settingsTab = newValue } }
     var settingsRepo: String { get { settings.settingsRepo } set { settings.settingsRepo = newValue } }
-    var orbsHidden: Bool { get { settings.orbsHidden } set { settings.orbsHidden = newValue } }
     var quiet: Bool { get { settings.quiet } set { settings.quiet = newValue } }
     // MARK: away hours (#643, app-only)
     /// --uitest/--unittest pin midday so banner tests never land in the real away window; tests move it to the hour they need.

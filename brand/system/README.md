@@ -104,7 +104,6 @@ One set of 90 icons, in `assets/Icons/icons.json` (a map of name to SVG). Each i
 | **Center** (Greenlight Center) | The dashboard and the chat. |
 | **Basement** | The terminal window with its sidebar: Hosts, Needs you, Working, Workspaces, Waiting on others, Done. |
 | **Pipe** | The same window without its sidebar. |
-| **the orb** | The raised disc at the bottom right that rides between floors. |
 | **No Man's Land** | Repos that belong to no project. |
 | **Local Lights** | The look a repo checks in. |
 
