@@ -1952,12 +1952,14 @@ test("Runway: a board that hasn't loaded says so, never that nothing needs you",
     assert.equal(await head(), "Looking for your workspaces");
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "devbox couldn’t load its workspaces", why: "Greenlight needs Python 3.12", ts: now}});
     assert.equal(await head(), "Couldn’t load your workspaces");
-    assert.equal(await p.locator(".rwynone button").count(), 0, "error state doesn't prompt New goal inside the failure card");
+    assert.equal(await p.locator("#rwy-first").count(), 0, "error state doesn't prompt New goal inside the failure card");
+    assert.equal(await p.locator(".rwynone button").count(), 0);
     // Python first-scan failure (msg + fix, no `why`): still says couldn't check, never "Nothing needs you"
     await p.evaluate(s => mc.update(s), {ts: now, scanned: 0, pucks: [], trees: [], scan_error: {msg: "GitLab login expired", fix: "run glab auth login, then ↻", ts: now}});
     assert.equal(await head(), "Couldn’t check your workspaces");
     assert.equal(await p.textContent(".rwynone p"), "The last scan failed: GitLab login expired · run glab auth login, then ↻");
-    assert.equal(await p.locator(".rwynone button").count(), 0, "failed scan doesn't prompt New goal inside the failure card");
+    assert.equal(await p.locator("#rwy-first").count(), 0, "failed scan doesn't prompt New goal inside the failure card");
+    assert.equal(await p.locator(".rwynone button").count(), 0);
     // Error with only msg (no `why`, no `fix`) after a prior scan still avoids a false all-clear
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "Host unavailable", ts: now}});
     assert.equal(await head(), "Couldn’t check your workspaces");
@@ -2023,6 +2025,7 @@ test("a host yet to answer: the Mac's own scanned board never passes for all of 
     assert.equal(await head(), "Couldn’t load all your workspaces");
     assert.equal(await p.textContent(".rwynone h2"), "No goals to show");
     assert.equal(await p.textContent(".rwynone p"), "Connection refused");
+    assert.equal(await p.locator("#rwy-first").count(), 0);
     assert.equal(await p.locator(".rwynone button").count(), 0);
     await update(board([box, mac], {pucks: [review]}));
     assert.equal(await head(), "No goal needs you");  // the note was in the queue
