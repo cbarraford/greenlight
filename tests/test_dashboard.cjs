@@ -1600,6 +1600,12 @@ test("Runway: keys typed for a question that left the card never answer the one 
     await p.evaluate(s => mc.update(s), wait("Delete the backups?", 3));  // the same agent's next question: the same key
     await p.keyboard.type(" one"); await p.keyboard.press("Enter");
     assert.equal((await posts(p, "answer")).length, 0, "the old question's reply isn't sent to the new one");
+    assert.equal(await p.inputValue(".rwyreply input"), "", "nor left in its box");
+    const permit = (cmd, ts) => { const s = wait("", ts); s.pucks[0].agent.asking = {agent: "claude", kind: "permission", text: "Do you want to proceed?", cmd}; return s };
+    await p.waitForTimeout(1600); await p.evaluate(s => mc.update(s), permit("ls", 5)); await p.waitForTimeout(450);
+    await p.click(".rwyreply input"); await p.keyboard.type("yes");
+    await p.evaluate(s => mc.update(s), permit("rm -rf build", 6)); await p.keyboard.type(" go"); await p.keyboard.press("Enter");
+    assert.equal((await posts(p, "answer")).length, 0, "the same words about another command are another question");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1632,6 +1638,21 @@ test("Runway: an answer that didn't go isn't called sent: the question is back, 
     assert.match(await b.textContent(".rwycard [role=alert]"), /tmux is gone/, "still the same question");
     await b.evaluate(s => { const a = s.pucks[0].agent; a.since = 2e12; a.last = "Another one?"; mc.update({...s, scanned: 9}) }, runwaySnap());
     assert.equal(await b.locator(".rwycard [role=alert]").count(), 0, "its next question never had an answer to lose");
+    await b.evaluate(s => { mc.update({...s, scanned: 10, pucks: s.pucks.slice(1)}); mc.decisions({pings: [{id: "q2", text: "Pay how?", options: ["Card", "Credit"], ws: ["base"], ts: 1}]}) }, runwaySnap());
+    await b.waitForTimeout(450); await b.click(".rwycard button:has-text('Details…')"); await b.keyboard.press("2");
+    await b.evaluate(() => mc.answerState({id: "q2", state: "failed", why: "host unreachable", text: "Credit", ws: ["base"]}));
+    if (await b.locator("#dq").count()) await b.keyboard.press("Escape");
+    assert.match(await b.textContent(".rwycard [role=alert]"), /“Credit”: host unreachable/, "answered in the queue");
+    await b.evaluate(() => { mc.answerState({id: "q2", state: "sent", text: "Card", ws: ["base"]}); mc.decisions({pings: [{id: "q2", text: "Pay how?", options: ["Card", "Credit"], ws: ["base"], ts: 1}]}) });
+    assert.equal(await b.locator(".rwycard [role=alert]").count(), 0, "one that went leaves nothing to say");
+    const twin = (host, last, ago) => { const x = runwaySnap().pucks[0]; return {...x, path: `/${host}/ask`, project: `acme/${host}`, _runHost: host, agent: {...x.agent, last, since: Date.now() - ago}} };
+    const twins = [twin("srv", "Delete the backups?", 1000), twin("local", "Which store?", 9e6)];
+    for (const [n, pucks] of [twins, [...twins].reverse()].entries()) {
+      await b.evaluate(([pucks, n]) => { ui.ask = {}; ui.dq.done = {}; window.__posts = []; mc.decisions({pings: []}); mc.update({ts: 11 + n, scanned: 11 + n, pucks}) }, [pucks, n]);
+      assert.equal(await b.textContent(".rwycard h2"), "Which store?");
+      await b.waitForTimeout(450); await b.fill(".rwyreply input", "Redis"); await b.keyboard.press("Enter");
+      assert.deepEqual((await posts(b, "answer")).map(m => [m.host, m.text]), [["local", "Redis"]], `same-named on two hosts, order ${n}: the one the card is about`);
+    }
     assert.deepEqual(b._errs, []);
   } finally { await b.close() }
   const p = await boot(page.context().browser(), {view: "runway"});  // refused before it left: the agent's last answer is still sending

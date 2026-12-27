@@ -781,7 +781,6 @@ def test_a_verified_change_the_last_scan_missed_keeps_its_proof(gl_home):
     gl.STATE.mkdir(parents=True, exist_ok=True)
     (gl.STATE / "merged.json").unlink(missing_ok=True)
     (gl.STATE / "last.json").write_text(json.dumps({"rows": []}))
-    (gl.STATE / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass"}}))
     mr = {"iid": 7, "ref": "#7", "forge": "github", "sha": "a" * 40, "title": "Ship it", "web_url": "https://x/7"}
     (gl.STATE / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass", "sha": "a" * 40}}))
     known = {"name": "done", "path": "/w/done", "mr": mr}
@@ -789,8 +788,11 @@ def test_a_verified_change_the_last_scan_missed_keeps_its_proof(gl_home):
     assert gl.merged_save("octo/app", "7", 1_796_947_200_000, "app", known=known)
     assert seen() == [("done", "#7", "https://x/7", "Ship it", "pass")]
     # the forge's commit decides what the try-out covered, not the last scan's
-    (gl.STATE / "last.json").write_text(json.dumps({"rows": [{"name": "done", "path": "/w/done", "project": "octo/app", "mr": {**mr, "sha": "a" * 40}}]}))
+    scanned = {"project": "octo/app", "mr": {**mr, "pipeline": "success", "approvals": 1}}
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": [{**scanned, "name": "twin", "path": "/w/twin"}, {**scanned, "name": "done", "path": "/w/done"}]}))
+    assert gl.merged_save("octo/app", "7", None, "app", known=known) and seen()[0][-1] == "pass" and gl.merged_rows()[0]["mr"]["pipeline"] == "success"
     assert gl.merged_save("octo/app", "7", None, "app", known={**known, "mr": {**mr, "sha": "b" * 40}}) and seen()[0][-1] == "verify"
+    assert seen()[0][0] == "done" and not {"pipeline", "approvals"} & gl.merged_rows()[0]["mr"].keys()  # nor what its checks covered
     (gl.STATE / "last.json").write_text(json.dumps({"rows": []}))
     assert not gl.merged_save("octo/app", "8", None, "app", known=known)  # never verified: it may be someone else's, reviewed here
 
@@ -893,6 +895,39 @@ def _squashed_world(tmp_path, monkeypatch, conflict=False, body=False):
     monkeypatch.setattr(rp, "mrs", lambda *a: [pr], raising=False)
     monkeypatch.setattr(rp, "pushed_heads", lambda iid: [], raising=False)
     return wt, rp
+
+
+def test_cleanup_keeps_the_forges_own_facts_of_what_merged(gl_home, tmp_path, monkeypatch, capsys):
+    """From the scan to the saved row: the last scan saw an older commit, still open, and the try-out was of that one."""
+    import sys
+
+    wt, rp = _squashed_world(tmp_path, monkeypatch)
+    pr = {**rp.mrs()[0], "title": "Add b", "web_url": "https://x/7"}
+    monkeypatch.setattr(rp, "mrs", lambda *a: [pr], raising=False)
+    rp.error = None
+    tree = {"id": str(wt), "path": str(wt), "repoId": "r", "repo": "app", "branch": "refs/heads/feat", "displayName": "feat", "isMainWorktree": False}
+    main = {"id": "m", "path": str(tmp_path / "other"), "repoId": "r", "repo": "app", "isMainWorktree": True}
+    removed = []
+    monkeypatch.setattr(cleanup, "orca", lambda *a: {"worktrees": [main, tree]} if a[1] == "list" else removed.append(a))
+    monkeypatch.setattr(cleanup, "Repo", lambda path: rp)
+    monkeypatch.setattr(cleanup, "_prefetch", lambda *a: None)
+    monkeypatch.setattr(cleanup, "busy_terminals", lambda: (set(), set()))
+    monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **kw: None)
+    monkeypatch.setattr(cleanup, "ask_chief", lambda _rows: None)
+    monkeypatch.setattr(cleanup, "_reap_open_sessions", list)
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
+    state = cleanup.greenlight.STATE
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "merged.json").unlink(missing_ok=True)
+    (state / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass", "sha": "a" * 40}}))
+    (state / "last.json").write_text(json.dumps({"rows": [{"name": "feat", "path": str(wt), "project": "octo/app", "mr": {
+        "iid": 7, "sha": "a" * 40, "state": "opened", "pipeline": "success"}}]}))
+    cleanup.main()
+    assert removed, capsys.readouterr().out
+    row = cleanup.greenlight.merged_rows()[0]
+    assert (row["repo"], row["mr"]["title"], row["mr"]["web_url"], row["mr"]["ref"], row["mr"]["verify"]["phase"]) == ("app", "Add b", "https://x/7", "#7", "verify")
+    assert "pipeline" not in row["mr"]
 
 
 def test_squash_merged_workspace_is_a_candidate(gl_home, tmp_path, monkeypatch):

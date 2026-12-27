@@ -949,9 +949,12 @@ def verify_drop(key):
 
 def merged_save(project, iid, merged_ms=None, repo="", known=None):
     """`known`: the workspace's name, path and MR as the forge has it now, which wins over the last scan's row (or stands in for none)."""
-    row, mr = _mr_row(project, iid), {k: v for k, v in ((known or {}).get("mr") or {}).items() if v}
+    row, mr = _mr_row(project, iid, (known or {}).get("path")), {k: v for k, v in ((known or {}).get("mr") or {}).items() if v}
     if row:
-        row = {**row, "mr": {**row["mr"], **mr}}
+        was = row["mr"]
+        if was.get("sha") and mr.get("sha") and was["sha"] != mr["sha"]:  # its checks and approvals were the older commit's
+            was = {k: v for k, v in was.items() if k not in ("pipeline", "approvals")}
+        row = {**row, "mr": {**was, **mr}}
     elif known and f"{project}#{iid}" in verifications():  # verified: a change of yours, never a review
         row = {**known, "project": project, "mr": {"iid": int(iid), **mr}}
     return _verify_store.merged_save(row, merged_ms, repo, state=STATE, verifications_fn=verifications)
@@ -1022,8 +1025,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
     )
 
 
-def _mr_row(project, iid):
-    return _verify_store.mr_row(project, iid, state=STATE)
+def _mr_row(project, iid, path=None):
+    return _verify_store.mr_row(project, iid, path, state=STATE)
 
 
 def _workspace_path_for_mr(project, iid, workspace=""):

@@ -409,19 +409,15 @@ def build_verify_rec(
     return rec
 
 
-def mr_row(project: Any, iid: Any, *, state: Path) -> dict[str, Any]:
-    """`last.json`'s row for `project#iid` that has a worktree path (`{}` when none)."""
+def mr_row(project: Any, iid: Any, path: Any = None, *, state: Path) -> dict[str, Any]:
+    """`last.json`'s row for `project#iid` that has a worktree path, `path`'s own first (`{}` when none)."""
     try:
         data = json.loads((state / "last.json").read_text())
     except (OSError, ValueError):
         return {}
-    for row in data.get("rows") or ():
-        if not isinstance(row, dict):
-            continue
-        mr = row.get("mr") or {}
-        if row.get("project") == project and str(mr.get("iid")) == str(iid) and row.get("path"):
-            return row
-    return {}
+    found = [row for row in data.get("rows") or () if isinstance(row, dict)
+             and row.get("project") == project and str((row.get("mr") or {}).get("iid")) == str(iid) and row.get("path")]
+    return next((row for row in found if row["path"] == path), found[0] if found else {})
 
 
 def workspace_path_for_mr(project: Any, iid: Any, workspace: Any = "", *, state: Path) -> str:

@@ -2007,7 +2007,7 @@ const SEGS = ["overview", "list"], VIEWS = ["runway", "fullsend", ...SEGS];  // 
 const savedView = k => { const v = localGet(k); return v === "loft" ? "runway" : VIEWS.includes(v) ? v : "overview" };  // loft: Runway's name until 2026-12
 const ui = {view: savedView("view"),  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  goal: null, goalAway: null, runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyTold: {}, rwyOpen: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the goal opened (a workspace of it), all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), each question's last answer from here and why it didn't go, the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
+  goal: null, goalAway: null, runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the goal opened (a workspace of it), all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
@@ -5768,10 +5768,6 @@ document.addEventListener("click", e => {
 }, true);
 // The question on the card changed by itself (answered elsewhere, or a costlier one came): keys pressed for the old one never answer the new one
 function runwaySwapped(typing){ ui.rwyHold = Math.max(num(ui.rwyHold), Date.now() + (typing ? 1500 : 400)) }
-function rwyFailed(key, why){  // an answer from here didn't go: it isn't "Sent", and its question says why
-  if (ui.rwySent?.key === key) ui.rwySent = null;
-  if (ui.rwyTold[key]) ui.rwyTold[key].why = String(why || "no reason was given");
-}
 addEventListener("keydown", e => {
   const left = num(ui.rwyHold) - Date.now();
   if (left <= 0 || ui.view !== "runway" || ui.page || ui.dq.open || ui.answering || inDialog() || e.metaKey || e.ctrlKey || e.altKey || e.key.length > 1 && !["Enter", "Backspace"].includes(e.key) || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) return;
@@ -5780,16 +5776,15 @@ addEventListener("keydown", e => {
 addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
 const newGoal = () => post({cmd: "newGoal"});
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
-const askSame = it => { const p = it.tier === "agent" && puckOf(it.ws); return p ? agentAsk(p) : String(it.sig) };  // the question itself: an agent's sig moves when its screen redraws, and its key is its next question's too
 function runwayDecision(it, goal, first){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a trust prompt)
   const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.key), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
   const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
-  const sent = label => { ui.rwySent = {key: it.key, label, at: Date.now()}; ui.rwyTold[it.key] = {ask: askSame(it), label}; ui.rwyAsk = null };
+  const sent = label => { ui.rwySent = {key: it.key, label, at: Date.now()}; ui.rwyAsk = null };
   const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.key); if (!it.key.startsWith("a:")) sent(a.label); dqResolve(it) };
-  const read = () => { const a = it.tier === "agent" && puckOf(it.ws); if (a) askState(a) };  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)
-  const say = () => { const t = String(ui.dq.drafts[it.key] || "").trim(); if (!t || !dqStill(it)) return; read(); ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; delete ui.rwyTold[it.key]; ui.dq.drafts[it.key] = t; ui.rwyAsk = it.key; renderMain() } };
-  const told = ui.rwyTold[it.key], err = told?.why && told.ask === askSame(it) ? `Didn’t send “${short(told.label, 60)}”: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
+  const read = () => it.read?.();  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)
+  const say = () => { const t = dqDraft(it).trim(); if (!t || !dqStill(it)) return; read(); ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; dqDrafted(it, t); ui.rwyAsk = it.key; renderMain() } };
+  const told = ui.dq.told[it.key], err = told?.why && told.ask === askSame(it) ? `Didn’t send ${told.label ? `“${short(told.label, 60)}”` : "your answer"}: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, "");
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note, lines = q ? q.parts.flatMap(x => safeHttpUrl(x) ? [x] : x.split("\n")).filter(x => x.trim()) : [];
   const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle({...p, campaign: null}) : it.meta;
@@ -5805,7 +5800,7 @@ function runwayDecision(it, goal, first){  // one decision, answered here when a
       : [...safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
           h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null))),
         it.reply && !(it.actions.length && !can.length) ? h("form", {class: "rwyreply", onsubmit: e => { e.preventDefault(); say() }}, h("input", {type: "text", id: say0, autocomplete: "off", placeholder: safe.length ? "Or tell Chief something else" : "Write your answer", "aria-label": `Your answer: ${short(it.title, 80)}`,
-          value: ui.dq.drafts[it.key] || "", oninput: e => { ui.rwyAsk = it.key; read(); ui.dq.drafts[it.key] = e.target.value }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
+          value: dqDraft(it), oninput: e => { ui.rwyAsk = it.key; read(); dqDrafted(it, e.target.value) }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
         h("div", {class: "rwyacts"}, h("button", safe.length ? {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open} : {type: "button", id: id + "-open", class: "btn sm" + (first ? " primary" : ""), onclick: open},
             safe.length ? left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…" : land ? "Review…" : "Answer…"),
           it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
@@ -9277,7 +9272,7 @@ const DQ_AGENT_KINDS = new Set(["agent-waiting", "agent-stuck", "agent-stalled",
 const DQ_ROUND_LIMIT = 10;
 const DQ_SNOOZE = 3600e3, DQ_ARM = 5000;
 const DQ_DESTRUCTIVE = /\b(rm|rmdir|dd|mkfs|shred|truncate|kill|pkill|killall|drop|delete|destroy|reset\s+--hard|clean\s+-\w*f|push|merge|rebase|--force)\b/i;
-ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, sent: {}, t: 0, round: null};
+ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, draftOf: {}, told: {}, sent: {}, t: 0, round: null};
 ui.dqSeen = new Set();
 ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what, kind, always}]}], busy}; null: an older app (the bell's asked only)
 function dqSnoozed(){ let m; try { m = JSON.parse(localGet("dqSnooze") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
@@ -9378,7 +9373,8 @@ function dqAgentItem(p){
   return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
     text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
     loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p.name, menu ? o.key : o.label, null, null, null, menu)})),
-    now: () => askNow(p.name), reply: t => sendAnswer(p.name, t)};
+    now: () => askNow(p.name), reply: t => sendAnswer(p.name, t), read: () => askState(p),
+    same: JSON.stringify([agentAsk(p), a.asking?.kind, a.asking?.cmd, a.menu_h, p._runHost])};  // askKey without when: read, this copy's own
 }
 function dqDriftItem(p){
   const d = p.steward_drift, what = d.kind === "target_changed" ? `Target changed to ${d.target || "?"}` : `Head changed to ${String(d.sha || "").slice(0, 8)}`;
@@ -9481,7 +9477,17 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
   return items[i];
 }
 // answeredKeys holds key + "\n" + sig: a drift that changes again after its answer is a second decision
-function dqAnswered(it, said){ const r = ui.dq.round; if (!r) return; r.answeredKeys.add(it.key + "\n" + it.sig); if (it.key.startsWith("q:")) r.sent[it.key] = {...it, said: said ?? r.sent[it.key]?.said} }  // sent: a ping's row, shown as sending until it lands
+// The question itself. An agent's key is its next question's too, and its sig moves when its screen only redraws
+const askSame = it => it.same ?? String(it.sig);
+const dqDraft = it => ui.dq.draftOf[it.key] === askSame(it) ? String(ui.dq.drafts[it.key] || "") : "";  // words typed for one question are never in the next one's box
+function dqDrafted(it, text){ ui.dq.drafts[it.key] = text; ui.dq.draftOf[it.key] = askSame(it) }
+function dqWent(key, bad, why, ask, label){  // where an answer went: one that didn't isn't "Sent" on Runway, and its question says why there. ask, label: a ping's, which the app sends back
+  if (!bad) { delete ui.dq.told[key]; return }
+  if (ui.rwySent?.key === key) ui.rwySent = null;
+  const t = ask ? {ask, label: label === "-" ? "" : label} : ui.dq.told[key];
+  if (t) ui.dq.told[key] = {...t, why: String(why || "no reason was given")};
+}
+function dqAnswered(it, said){ if (said) ui.dq.told[it.key] = {ask: askSame(it), label: said}; const r = ui.dq.round; if (!r) return; r.answeredKeys.add(it.key + "\n" + it.sig); if (it.key.startsWith("q:")) r.sent[it.key] = {...it, said: said ?? r.sent[it.key]?.said} }  // sent: a ping's row, shown as sending until it lands
 const dqStill = it => !it.now || stillAsked(it.now, it.ws);  // before it's recorded as answered or its draft goes: an emptied round logs on the way. now: what an item answered by its workspace's name asks; a ping or an approval goes by its own id
 function dqUnanswer(key, r = ui.dq.round){ const last = r && [...r.answeredKeys].filter(k => k.startsWith(key + "\n")).pop(); if (last) r.answeredKeys.delete(last) }  // its latest action failed: an earlier one that went through stays
 /* a ping answered from the queue is on its way until Core.answer says where it went (mc.answerState): a round whose last answers
@@ -9607,8 +9613,9 @@ function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return;
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
 function dqFailed(key, why){  // a typed reply that didn't go: back in its box, with why
   const text = ui.dq.sent[key]?.text; if (!text) return;
-  ui.dq.sent[key] = {why: String(why || "")}; ui.dq.drafts[key] ||= text; }
-function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim()); ui.dq.sent[it.key] = {text: String(text).trim()};
+  const same = ui.dq.sent[key].same; ui.dq.sent[key] = {why: String(why || "")};
+  if (!ui.dq.drafts[key]) { ui.dq.drafts[key] = text; ui.dq.draftOf[key] = same } }
+function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim()); ui.dq.sent[it.key] = {text: String(text).trim(), same: askSame(it)};
   if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return false }  // refused (its last answer is still sending): not answered, and it stays
   dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
@@ -9646,8 +9653,8 @@ function dqRow(it, on, inRound){
       it.loading ? h("p", {class: "dqn"}, "Finding the answers…") : null,
       acts.length ? h("div", {class: "dqa", role: "group", "aria-label": "Choices"}, acts) : null,
       armedA ? h("div", {class: "dqarm", role: "status"}, icon("alert", 12, ""), h("span", {}, `Press Enter again to confirm ${armedA.label}`), h("i", {})) : null,
-      it.reply ? h("div", {class: "dqr"}, h("input", {id: "dq-reply", type: "text", autocomplete: "off", spellcheck: "true", placeholder: "Reply…", "aria-label": "Reply", value: ui.dq.drafts[it.key] || "",
-        oninput: e => { ui.dq.drafts[it.key] = e.target.value }, onfocus: () => { ui.dq.reply = true }})) : null));
+      it.reply ? h("div", {class: "dqr"}, h("input", {id: "dq-reply", type: "text", autocomplete: "off", spellcheck: "true", placeholder: "Reply…", "aria-label": "Reply", value: dqDraft(it),
+        oninput: e => dqDrafted(it, e.target.value), onfocus: () => { ui.dq.reply = true }})) : null));
 }
 function queueEl(){
   const r = ui.dq.round, inRound = !!r;
@@ -10303,7 +10310,7 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
-    if (ANS_BACK.includes(r.state)) rwyFailed("q:" + r.id, r.why);
+    if (r.state !== "sending") dqWent("q:" + r.id, ANS_BACK.includes(r.state), r.why, r.id, String(r.text || ""));
     if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
@@ -10349,7 +10356,8 @@ window.mc = {
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
     const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
       || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
-    if (r.error) { rwyFailed("w:" + r.name, r.error); delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    dqWent("w:" + r.name, r.error, r.error);
+    if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
