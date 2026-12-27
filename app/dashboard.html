@@ -8707,7 +8707,7 @@ function dropGone(){  // a refresh without a workspace (merged, cleaned up): it 
   if (live.size) {
     for (const bag of [ui.ask, ui.sug, ui.ansd]) {
       if (!bag) continue;
-      for (const k of Object.keys(bag)) if (!live.has(k)) delete bag[k];
+      for (const k of Object.keys(bag)) if (!live.has(k) && !bag[k]?.sending) delete bag[k];  // an answer on its way stays until it's heard: else a same-named agent's could go too, and which one failed isn't said
     }
     while (reviews.size > 40) reviews.delete(reviews.keys().next().value);
   }
@@ -9115,17 +9115,16 @@ ui.dqSeen = new Set();
 ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what, kind, always}]}], busy}; null: an older app (the bell's asked only)
 // which workspace, whatever its name: p.host is the scan's own, so it stays put when the app merges the Mac's board in and tags every row with _runHost
 const dqWsId = (prefix, p) => `${prefix}:${JSON.stringify([p.name, p.host || "", p.path || ""])}`;
-ui.dqOut = {};  // items sent and not heard back on, by what their reply names: "w:<name>", "d:<op>:<name>" or "m:<path>" -> {ids, left: replies still to come}
-function dqAwait(k, id){ const o = ui.dqOut[k] ||= {ids: new Set(), left: 0}; o.ids.add(id); o.left++ }
-function dqHeard(k, error){  // two same-named ones at once: which one a reply is for isn't said, so a failure brings both back, and neither is settled until both are heard
-  const o = ui.dqOut[k]; if (!o) return false;  // sent from a card or a page, not from here
-  o.left--;
-  for (const id of o.ids) {
-    if (error) { delete ui.dq.done[id]; dqUnanswer(id); dqFailed(id, error) }
-    else if (!o.left) delete ui.dq.sent[id];  // it went: if a later option pick fails, these words don't come back
+ui.dqOut = {};  // items sent and not heard back on, by what their reply names: "w:<name>", "d:<op>:<name>" or "m:<path>" -> {ids: item id -> its answers not un-counted yet, left: replies still to come}
+function dqAwait(k, id){ const o = ui.dqOut[k] ||= {ids: new Map(), left: 0}; o.ids.set(id, (o.ids.get(id) || 0) + 1); o.left++ }
+function dqHeard(k, error){  // two same-named ones at once: which one a reply is for isn't said, so a failure brings both back
+  const o = ui.dqOut[k]; if (!o) return;  // sent from a card or a page, not from here
+  for (const [id, n] of o.ids) {
+    if (!error) { delete ui.dq.sent[id]; continue }  // it went: if a later option pick fails, these words don't come back
+    delete ui.dq.done[id]; dqFailed(id, error);
+    if (n) { dqUnanswer(id); o.ids.set(id, n - 1) }  // never more than are on their way: an earlier one that went through stays counted
   }
-  if (!o.left) delete ui.dqOut[k];
-  return true;
+  if (!--o.left) delete ui.dqOut[k];
 }
 function dqSnoozed(){ let m; try { m = JSON.parse(localGet("dqSnooze") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
 function dqSnoozeSigs(){ let m; try { m = JSON.parse(localGet("dqSnoozeSig") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
@@ -10106,11 +10105,12 @@ window.mc = {
   },
   steward(r){
     if (!r || !r.name) return;
-    const heard = (r.op ? [r.op] : ["confirm", "off"]).filter(op => dqHeard(`d:${op}:${r.name}`, r.error));  // the app names no op when it refuses the name itself
+    for (const op of r.op ? [r.op] : ["confirm", "off"]) dqHeard(`d:${op}:${r.name}`, r.error);  // the app names no op when it refuses the name itself
     if (r.error) {
       const same = `d:${JSON.stringify([r.name]).slice(0, -1)},`;  // as dqWsId starts them
-      // its host is picked by name alone, so an earlier ok may have been the other same-named one's: every drift still on the board shows, and a confirmed one leaves with the next scan
-      if (heard.length) for (const id of Object.keys(ui.dq.done)) if (id.startsWith(same)) delete ui.dq.done[id];
+      // its host is picked by name alone, and a card's or another window's reply comes here too, so an earlier ok may not have been for the item it settled:
+      // every drift still on the board shows, and a confirmed one leaves with the next scan
+      if (r.op !== "on") for (const id of Object.keys(ui.dq.done)) if (id.startsWith(same)) delete ui.dq.done[id];
       note("Steward update failed", r.error, true); render(); return }
     if (ui.raw && Array.isArray(ui.raw.pucks)) {
       const p = ui.raw.pucks.find(x => x.name === r.name);
