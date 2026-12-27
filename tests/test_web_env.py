@@ -231,7 +231,9 @@ def test_env_file_generation_never_touches_user_env(gl_home, tmp_path, monkeypat
     assert f"VITE_API_URL=http://127.0.0.1:{port + 1}\n" in body and "N=3\n" in body
     assert "BAD KEY" not in body and "OBJ" not in body
     assert (d / ".env").read_text() == "SECRET=keep\n"
+    (d / ".env.greenlight").chmod(0o644)  # as earlier versions left it
     assert web_env.write_env_file(d)["written"]  # its own file regenerates
+    assert (d / ".env.greenlight").stat().st_mode & 0o777 == 0o600  # it may hold a secret from web.env
 
     user = _mk(tmp_path, "mine", {".env.greenlight": "MY=1\n"})
     r2 = web_env.write_env_file(user)
