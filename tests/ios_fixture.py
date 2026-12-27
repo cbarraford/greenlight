@@ -40,9 +40,10 @@ def pucks(now):
                 "mr": {"ref": f"#{20 + at}", "web_url": f"https://example.com/{20 + at}", "state": "opened"} if at > 2 else {},
                 "life": {"stage": "build" if at < 3 else "review", "sub_name": "Implement" if at < 3 else "First review", "do": do, "holder": by}, **more}
     chose = {"ts": now - 7200, "kind": "decided", "ok": True, "summary": "Chief kept the old address book format", "detail": "Two other apps still read it, and changing it later is easy."}
-    camp = {"campaign": {"id": "c1", "title": "Make sign-in faster", "members": 3, "merged": 1}}  # its first part merged and its workspace is gone
-    return [puck("sign-in", "Remember who signed in", state="needs", agent="waiting", action="Answer its agent", activity=[chose], **camp),
-            puck("sign-in-form", "Load the sign-in form at once", step="verified", at=4, **camp),
+    def on(at, source, target):  # its PR, on the branch it's stacked on
+        return {"mr": {"ref": f"#{20 + at}", "web_url": f"https://example.com/{20 + at}", "state": "opened", "source_branch": source, "target_branch": target}}
+    return [puck("sign-in", "Remember who signed in", state="needs", agent="waiting", action="Answer its agent", activity=[chose], **on(3, "sign-in", "main")),
+            puck("sign-in-form", "Load the sign-in form at once", step="verified", at=4, **on(4, "sign-in-form", "sign-in")),
             puck("search", "Search finds words with typos in them, in every language the shop sells in", step="ci_green", at=5),
             puck("receipts", "Print receipts on the new paper", state="crashed", at=2, do="Its agent stopped. Greenlight starts it again.", by="Greenlight"),
             puck("import", "Import last year's orders", state="raised", at=8, action="Read the result and approve it", do="It is built and checked. Read the result, then approve it on your Mac.", by="you"),

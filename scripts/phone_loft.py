@@ -34,10 +34,8 @@ def _cap(s: str) -> str:
     return s[:1].upper() + s[1:]
 
 
-def title(p: dict[str, Any], campaign: bool = True) -> str:
+def title(p: dict[str, Any]) -> str:
     """What it's for, without the forge's shorthand: "Draft: feat(x): add y (#7)" is "Add y"."""
-    if campaign and (p.get("campaign") or {}).get("title"):
-        return str(p["campaign"]["title"])[:MAX_TEXT]
     raw = str((p.get("mr") or {}).get("title") or p.get("goal") or p["name"]).split("\n", 1)[0]
     t, was = raw, None
     while t != was:
@@ -61,14 +59,14 @@ def _key(p: dict[str, Any]) -> str:
 
 
 def _groups(pucks: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Workspaces that are one goal: the same campaign, the same PR, or PRs stacked on each other's branch."""
+    """Workspaces that are one goal: the same PR, or PRs stacked on each other's branch."""
     def branches(p: dict[str, Any]) -> list[str]:
         mr = p.get("mr") or {}
         return [f"{p.get('project') or p.get('repo')}\n{mr[b]}" for b in ("source_branch", "target_branch") if mr.get(b) and not TRUNK.fullmatch(mr[b])]
     heads = {b for p in pucks for b in branches(p)[:1] if (s := (p.get("mr") or {}).get("source_branch")) and not TRUNK.fullmatch(s)}
     out: list[tuple[set[str], list[dict[str, Any]]]] = []
     for p in pucks:
-        keys = {_key(p), *(b for b in branches(p) if b in heads)} | ({"c:" + str(p["campaign"]["id"])} if (p.get("campaign") or {}).get("id") else set())
+        keys = {_key(p), *(b for b in branches(p) if b in heads)}
         met = [g for g in out if g[0] & keys]
         out = [g for g in out if not g[0] & keys]
         out.append((keys.union(*(g[0] for g in met)), [*(q for g in met for q in g[1]), p]))
@@ -116,9 +114,8 @@ def _merged(p: dict[str, Any]) -> float:
 
 def _progress(ps: list[dict[str, Any]]) -> dict[str, Any]:
     """How far along: of its parts, or for a single one of its own steps."""
-    camp: dict[str, Any] = next((p["campaign"] for p in ps if p.get("campaign")), {})
-    if (parts := max(len(ps), int(camp.get("members") or 0))) > 1:  # merged: cleanup removes a merged member's workspace, never its merge
-        return {"done": min(max(sum(map(_gone, ps)), int(camp.get("merged") or 0)), parts), "of": parts, "unit": "parts"}
+    if len(ps) > 1:
+        return {"done": sum(map(_gone, ps)), "of": len(ps), "unit": "parts"}
     steps = len(ps[0].get("steps") or [])
     return {"done": steps if ps[0]["state"] == "done" else min(int(ps[0].get("step_index") or 0), max(steps - 1, 0)), "of": steps, "unit": "steps"}
 
@@ -159,12 +156,11 @@ def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[
     ps, parts = [p for p, _, _ in stand], sorted(stand, key=lambda x: KINDS.index(x[2][0]))
     kind, say = parts[0][2]
     lead = min([p for p in ps if TRUNK.fullmatch((p.get("mr") or {}).get("target_branch") or "")] or ps, key=_key)  # not the first: the board's order follows what's urgent
-    camps = sorted(str(p["campaign"]["id"]) for p in every if (p.get("campaign") or {}).get("id"))
     live = [p for p in ps if not _gone(p)]
-    return {"id": f"campaign {camps[0]}" if camps else _key(lead), "title": title(next((p for p in ps if p.get("campaign")), lead)), "kind": kind, "say": say, "progress": _progress(ps),
+    return {"id": _key(lead), "title": title(lead), "kind": kind, "say": say, "progress": _progress(ps),
             "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, every))),
             "asks": list(dict.fromkeys(q["id"] for p in every for q in asks[id(p)])),
-            "parts": [{"id": _key(p), "title": title(p, campaign=False), "kind": k, "say": s, "workspace": ws_id(c), "driven": bool(p.get("full_send"))}
+            "parts": [{"id": _key(p), "title": title(p), "kind": k, "say": s, "workspace": ws_id(c), "driven": bool(p.get("full_send"))}
                       for p, c, (k, s) in parts]}
 
 
@@ -172,10 +168,10 @@ def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | Non
     """questions: the open decision records."""
     now = time.time() if now is None else now
     pucks = [p for p in snap["pucks"] if p.get("full_send") or not p.get("hidden")]
-    mine = [p for p in pucks if (p.get("goal") or p.get("campaign") or p.get("full_send")) and p.get("step") not in ("review", "automation")
+    mine = [p for p in pucks if (p.get("goal") or p.get("full_send")) and p.get("step") not in ("review", "automation")
             and (p.get("mr") or {}).get("role") != "review" and (p.get("mr") or {}).get("state") != "closed"]
     goals = [_goal(ps, questions) for ps in _groups(mine)]
-    shipped: dict[str, dict[str, Any]] = {_key(p): {"id": _key(p), "title": title(p, campaign=False), "at": int(at)}
+    shipped: dict[str, dict[str, Any]] = {_key(p): {"id": _key(p), "title": title(p), "at": int(at)}
                for p in mine if _gone(p) and (at := _merged(p)) >= now - 7 * 86400}
     decided = [d for p in mine for d in _decided(p, now - 86400)]
     return {"goals": sorted((g for g in goals if g["live"]), key=lambda g: (KINDS.index(g["kind"]), -g["moved"])),

@@ -10,7 +10,7 @@ import XCTest
         launch()
         try pair()
         title("One answer needed")
-        see(text("Holds up Make sign-in faster"))
+        see(text("Holds up Remember who signed in"))
         see(text("You chose this 8 of 9 times"))
         see(text("Chief is driving 4 of 5 goals"))
         XCTAssertFalse(text("Tidy the release notes").exists)
@@ -37,10 +37,10 @@ import XCTest
         launch()
         try pair()
         title("One answer needed")
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Make sign-in faster'")).firstMatch.tap()
-        title("Make sign-in faster")
-        see(text("1 of 3 parts done"))
-        see(text("Remember who signed in"))
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Remember who signed in'")).firstMatch.tap()
+        title("Remember who signed in")
+        see(text("0 of 2 parts done"))
+        see(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Remember who signed in'")).firstMatch)
         see(text("Load the sign-in form at once"))
         XCTAssertFalse(text("Print receipts on the new paper").exists)
         shot("goal")
@@ -85,7 +85,7 @@ import XCTest
         app.terminate()
         try host2("delay", ["secs": "9", "path": "/v1/loft"])
         launch()
-        see(text("Make sign-in faster"), 7)
+        see(text("Remember who signed in"), 7)
     }
 
     func testNothingToDoAndNothingYet() throws {
@@ -109,7 +109,7 @@ import XCTest
         see(text("The goals on studio didn't load"))
         shot("loft-broken")
         try host("board", ["name": "busy"])
-        see(text("Make sign-in faster"))
+        see(text("Remember who signed in"))
         XCTAssertFalse(text("didn't load").exists)
     }
 
@@ -137,7 +137,7 @@ import XCTest
         for (look, args) in Self.looks {
             relaunch(args)
             title("One answer needed")
-            see(text("Make sign-in faster"))
+            see(text("Remember who signed in"))
             shot("loft-goals-" + look)
             found += try audit("loft-goals", look, wide: true, known: readable())
             app.swipeUp()
@@ -145,10 +145,10 @@ import XCTest
             found += try audit("loft-goals-lower", look, wide: true, known: readable())
             app.swipeDown(velocity: .fast)
             app.swipeDown(velocity: .fast)
-            let goal = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Make sign-in faster'")).firstMatch
+            let goal = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Remember who signed in'")).firstMatch
             for _ in 0..<6 where !goal.isHittable { app.swipeUp(velocity: .slow) }
             goal.tap()
-            see(text("Remember who signed in"))
+            see(text("Load the sign-in form at once"))
             shot("goal-" + look)
             found += try audit("goal", look, wide: true, known: readable())
         }

@@ -46,19 +46,16 @@ def test_a_question_belongs_only_to_its_own_repo_and_every_workspace_it_names():
     assert [g["asks"] for g in goals] == [["both"], ["both"]]
 
 
-def test_stacked_requests_and_a_campaign_are_one_goal():
-    camp = {"id": "c1", "title": "Faster sign-in", "members": 4}
+def stacked(*branches):
+    """Each one's PR, on the branch before it: the first one's goes to main."""
+    return [{"mr": {"source_branch": b, "target_branch": t}} for b, t in zip(branches, ("main", *branches), strict=False)]
+
+
+def test_stacked_requests_are_one_goal():
     goals = loft(puck("a", mr={"source_branch": "one", "target_branch": "main"}), puck("bb", mr={"source_branch": "two", "target_branch": "one"}),
-                 puck("ccc", campaign=camp), puck("dddd", "done", campaign=camp), puck("eeeee", mr={"source_branch": "solo", "target_branch": "main"}))["goals"]
-    assert sorted((g["title"], g["progress"]["done"], g["progress"]["of"]) for g in goals) == [("Do a", 0, 2), ("Do eeeee", 1, 3), ("Faster sign-in", 1, 4)]
-
-
-def test_a_campaign_counts_merges_whose_workspaces_are_gone():
-    camp = {"id": "c1", "title": "Faster sign-in", "members": 4, "merged": 3}
-    [g] = loft(puck("last", campaign=camp))["goals"]
-    assert g["progress"] == {"done": 3, "of": 4, "unit": "parts"} and g["live"] == 1
-    [g] = loft(puck("last", campaign=camp | {"merged": 0}), puck("first", "done", campaign=camp | {"merged": 0}))["goals"]
-    assert g["progress"]["done"] == 1  # merged since the last scan
+                 puck("ccc", mr={"source_branch": "x", "target_branch": "main"}), puck("dddd", "done", mr={"source_branch": "y", "target_branch": "x"}),
+                 puck("eeeee", mr={"source_branch": "solo", "target_branch": "main"}))["goals"]
+    assert sorted((g["title"], g["progress"]["done"], g["progress"]["of"]) for g in goals) == [("Do a", 0, 2), ("Do ccc", 1, 2), ("Do eeeee", 1, 3)]
 
 
 def test_one_request_in_two_workspaces_is_one_part():
@@ -78,12 +75,12 @@ def test_one_request_in_two_workspaces_is_one_part():
 
 
 def test_a_goal_lists_its_parts_the_most_urgent_first():
-    camp = {"id": "c1", "title": "Faster sign-in", "members": 3, "merged": 1}
-    [g] = loft(puck("a", "done", campaign=camp), puck("bb", full_send=True, campaign=camp), puck("ccc", "crashed", campaign=camp))["goals"]
-    assert g["title"] == "Faster sign-in" and g["parts"] == [
-        {"id": "acme/shop ccc", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly", "workspace": phone_loft.ws_id({"name": "ccc"}), "driven": False},
-        {"id": "acme/shop bb", "title": "Do bb", "kind": "track", "say": "Being tested", "workspace": phone_loft.ws_id({"name": "bb"}), "driven": True},
-        {"id": "acme/shop a", "title": "Do a", "kind": "done", "say": "Done", "workspace": phone_loft.ws_id({"name": "a"}), "driven": False}]
+    one, two, three = stacked("one", "two", "three")
+    [g] = loft(puck("a", "done", **one), puck("bb", full_send=True, **two), puck("ccc", "crashed", **three))["goals"]
+    assert g["title"] == "Do a" and g["progress"] == {"done": 1, "of": 3, "unit": "parts"} and g["live"] == 2 and g["parts"] == [
+        {"id": "acme/shop #3", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly", "workspace": phone_loft.ws_id({"name": "ccc"}), "driven": False},
+        {"id": "acme/shop #2", "title": "Do bb", "kind": "track", "say": "Being tested", "workspace": phone_loft.ws_id({"name": "bb"}), "driven": True},
+        {"id": "acme/shop #1", "title": "Do a", "kind": "done", "say": "Done", "workspace": phone_loft.ws_id({"name": "a"}), "driven": False}]
 
 
 def test_a_part_opens_the_workspace_its_state_came_from():
@@ -99,8 +96,8 @@ def test_a_part_opens_the_workspace_its_state_came_from():
 
 
 def test_a_goal_opens_its_workspaces_the_most_urgent_first_and_the_finished_last():
-    camp = {"id": "c1", "title": "Faster sign-in", "members": 4}
-    ps = [puck("quiet", "quiet", campaign=camp), puck("over", "done", campaign=camp), puck("stopped", "crashed", campaign=camp), puck("asks", "needs", campaign=camp)]
+    names = (("quiet", "quiet"), ("over", "done"), ("stopped", "crashed"), ("needs you", "needs"))
+    ps = [puck(name, state, **on) for (name, state), on in zip(names, stacked("one", "two", "three", "four"), strict=True)]
     assert [p["workspace"] for p in loft(*ps)["goals"][0]["parts"]] == [phone_loft.ws_id(ps[i]) for i in (3, 2, 0, 1)]
 
 
@@ -124,9 +121,6 @@ def test_a_goal_keeps_its_id_when_another_part_becomes_the_urgent_one():
     """The board's order follows what's urgent, and an open page finds its goal by the id."""
     def ids(*ps):
         return [g["id"] for g in loft(*ps)["goals"]]
-    camp = {"id": "faster", "title": "Faster sign-in", "members": 2}
-    a, b = puck("a", mr={"target_branch": "main"}, campaign=camp), puck("bb", mr={"target_branch": "main"}, campaign=camp)
-    assert ids(a, b) == ids(b, a) == ids(a) == ["campaign faster"]  # as a host with only one of them says too
     a, b = puck("a", mr={"source_branch": "one", "target_branch": "main"}), puck("bb", mr={"source_branch": "two", "target_branch": "one"})
     c = puck("ccc", mr={"source_branch": "one", "target_branch": "main"})
     assert ids(a, b) == ids(b, a) == ids(b, c, a) == ["acme/shop #1"]
@@ -213,8 +207,8 @@ def test_titles_and_groups_match_the_macs():
     pucks = [puck("a", mr={"title": "Draft: feat(x)!: add y (#7)", "source_branch": "one", "target_branch": "main"}),
              puck("bb", mr={"title": "Merge PR #12: fix: the thing (parked: later)", "source_branch": "two", "target_branch": "one"}),
              puck("ccc", mr={"title": "WIP: draft: api, docs: tidy up", "source_branch": "main", "target_branch": "one"}), puck("dddd", goal="note: call Ada\nmore"),
-             puck("eeeee", mr={"title": "Note 4: keep this", "source_branch": "solo", "target_branch": "main"}), puck("f" * 6, campaign={"id": "z", "title": "Big one"}),
-             puck("g" * 7, campaign={"id": "z", "title": "Big one"}, mr={"source_branch": "x", "target_branch": "solo"}),
+             puck("eeeee", mr={"title": "Note 4: keep this", "source_branch": "solo", "target_branch": "main"}),
+             puck("g" * 7, mr={"source_branch": "x", "target_branch": "solo"}),
              *(puck(c * n, mr={"source_branch": s, "target_branch": "release-1"}) for c, n, s in (("h", 8, "main"), ("i", 9, "nine"), ("j", 10, "ten")))]  # main into a release is no stack
     def source(start):
         i = PAGE.index(start)

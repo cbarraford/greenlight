@@ -137,8 +137,7 @@ struct Draft {
             .sorted { ($0.kind.rank, $0.id) < ($1.kind.rank, $1.id) }
     }
 
-    /// One goal as every host has it. Copies with the same id or a part in common are one: a campaign is known only to the host that has it,
-    /// and a PR stacked on another may be open on one.
+    /// One goal as every host has it. Copies with the same id or a part in common are one: a PR stacked on another may be open on only one host.
     private struct Joined { var keys: Set<String>, copies: [(host: Host, goal: Goal)] }
     private var joined: [Joined] {
         var out: [Joined] = []
@@ -156,13 +155,16 @@ struct Draft {
     }
 
     private static func goal(_ copies: [Goal]) -> Goal? {
+        // a host with only the end of a stack names it by a PR that another host has under the one leading it
+        let leads = copies.filter { c in !copies.contains { o in o.id != c.id && o.parts?.contains { $0.id == c.id } == true } }
         guard var g = copies.min(by: { stand($0.kind, $0.driven > 0) < stand($1.kind, $1.driven > 0) }),
-              let name = copies.min(by: { ($0.id.hasPrefix("campaign ") ? 0 : 1, $0.id) < ($1.id.hasPrefix("campaign ") ? 0 : 1, $1.id) }) else { return nil }
+              let name = (leads.isEmpty ? copies : leads).min(by: { $0.id < $1.id }) else { return nil }
         (g.id, g.title) = (name.id, name.title)  // the same whichever copy is urgent
         let parts = parts(copies), told = copies.map(\.progress).filter { $0.unit == "parts" }
         if let first = parts.first, copies.allSatisfy({ $0.parts?.isEmpty == false }) { (g.kind, g.say) = (first.kind, first.say) }  // so it never disagrees with its page
         guard g.kind != .done else { return nil }  // each host knew of a part that another saw merge
-        let of = max(parts.count, told.map(\.of).max() ?? 0)  // a count can include merges that are listed nowhere, so counts can't be added up
+        let of = max(parts.count, told.map(\.of).max() ?? 0)
+        // a merged part with a question still open is `needs` here, and done in its host's own count
         if of > 1 { g.progress = .init(done: max(parts.count { $0.kind == .done }, told.map(\.done).max() ?? 0), of: of, unit: "parts") }
         (g.driven, g.moved) = (copies.map(\.driven).max() ?? 0, copies.map(\.moved).max() ?? 0)
         return g

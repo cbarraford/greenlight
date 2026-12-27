@@ -71,7 +71,7 @@ def _state(p: dict[str, Any]) -> str:
 
 def _row(p: dict[str, Any]) -> dict[str, Any]:
     mr = p.get("mr") or {}
-    return {"id": phone_loft.ws_id(p), "name": p["name"], "title": phone_loft.title(p, campaign=False), "project": p.get("project") or p.get("repo") or "",
+    return {"id": phone_loft.ws_id(p), "name": p["name"], "title": phone_loft.title(p), "project": p.get("project") or p.get("repo") or "",
             "ref": str(mr.get("ref") or ""), "url": str(mr.get("web_url") or ""), "state": _state(p), "agent": str(_agent(p).get("state") or "none"),
             "next": str(p.get("action") or p.get("why") or "")[:300]}
 
