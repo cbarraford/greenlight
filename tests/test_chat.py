@@ -6560,11 +6560,21 @@ def test_head_bound_ignores_status_prose_and_allows_agent_next_steps():
         "There are no updates yet. Should I watch #42?",
         "Your push landed — all checks passed. Should I watch #42?",
         "We're green and #41 merged. Want me to watch #42?",
+        "Your push landed, commit bbbb999 is green. Should I watch #42?",
+        "Tests passed, ready for review. Should I watch #42?",
+        "The PR is green, ready for review. Watch #42?",
+        "CI is green, shipped #41. Want me to watch #42?",
         "Should I have it find the flaky test on #42?",
+        "CI failed on #42. Should I have it fix the pipeline?",
+        "Should I have it investigate the failing pipeline on #42?",
         # Option-only commit-free asks and punctuated Options lines
         "#42?\nOptions: Watch #42 | Hold #42",
         "What next for #42?\nOptions: Watch #42 | Hold #42",
+        "What next for #42?\nOptions: Watch #42 | Not now",
+        "What next for #42?\nOptions: Watch #42 | Later",
+        "What next?\nOptions: Watch #42 | No, leave it.",
         "#42 is green. What next?\nOptions: Full send #42 | Hold #42",
+        "#42 is green. What next?\nOptions: Full send #42 | Not now",
         "Your push landed on #42. What next?\nOptions: Watch #42 | Leave it",
         "Should I watch #42?\nOptions: Yes, watch it. | No, leave it.",
     ):
@@ -6607,17 +6617,21 @@ def test_head_bound_keeps_commit_bound_asks_and_options_protected():
         "Start a space for the flaky test?\nOptions: Start space | Just finish this PR",
         "Your push landed ... should I have it take the change through review?\nOptions: Yes | Just finish this PR",
         "#42?\nOptions: Just finish this change",
-        # Elliptical merge ask with affirmative filler option must stay bound even beside a free option
+        # Elliptical merge ask with affirmative filler option must stay bound even beside a free option or alternative
         "#42 is ready to merge. Want me to?\nOptions: Yes | Hold",
+        "#42 is ready to merge. Want me to, or hold?\nOptions: Yes | Hold",
+        "#42 is ready to merge. Want me to? Or I can keep watching it.\nOptions: Yes | Hold",
         # Vague/anaphoric/lifecycle/landing agent directions stay bound
         "#42 is ready to merge. Should I have it handle that?",
         "PR #42 is ready to merge. Should I have it handle it?",
         "Should I have it handle the fast-forward of #42?",
         "Should I have it work on the fast-forward of #42?",
+        "Should I have it work on the fast forward of #42?",
         "Should I have it take #1145 through the lifecycle?",
         "Should I have it take #1145 through the pipeline?",
         "Should I have it take the change through review and the lifecycle?",
         "Should I have it run the tests and then the fast-forward?",
+        "Should I have it run the tests and then the fast forward?",
         "Should I have it make #42 live?",
         "Should I have it make it go in?",
         "Should I have it sort out #42?",
@@ -6631,20 +6645,36 @@ def test_head_bound_keeps_commit_bound_asks_and_options_protected():
         "Your push landed; merge #42 — should I watch #43?",
         "Your push landed; merge #42. Should I watch #42?",
         "Your push landed — merge #42. Should I watch #42?",
+        "Your push landed: merge #42. Should I watch #42?",
         "The PR is green; approve #42. Should I watch #42?",
         "Merged #41; merge #42. Want me to watch #43?",
         "Merged #41, merge #42 next. Want me to watch #43?",
+        "Merged #41 and merge #42 next. Want me to watch #43?",
         "#42 is green, merge it. Should I watch #43?",
+        "#42 is green, please approve it. Should I watch #43?",
+        "#42 is green, let's merge it. Should I watch #43?",
         "The PR is green, so approve #42. Should I watch #42?",
+        "The PR is green so approve #42. Should I watch #42?",
         "I will merge #42: the checks passed. Watch #42?",
         "I'll merge #42: CI is green. Watch #42?",
         "The plan is to merge #42 when green. Want me to watch it?",
         "My recommendation is to merge #42 now. Should I also watch #43?",
+        "All that's left is to merge #42. Should I watch #42?",
+        "Green light #42 for merge. Should I watch #42?",
         "I intend to merge #42. Should I watch #42?",
         "I want to merge #42. Should I watch #42?",
         "I'm merging #42. Should I watch #42?",
+        "I'm also merging #42. Should I watch #42?",
+        "I'm force pushing #42. Watch #42?",
+        "I'm rolling it back. Watch #42?",
+        "I'm rolling back #42. Should I watch #42?",
+        "I'm tearing down feature-one. Should I watch #42?",
+        "I'm cleaning up feature-one. Should I watch #42?",
+        "I'm ready to merge #42. Should I watch #42?",
         "#42 merges into main on your yes. Should I also watch #42?",
         "The PR merges into main. Should I watch #42?",
+        "PR 42 merges into main. Should I watch #42?",
+        "That all lands on main. Should I watch #42?",
         "That merges #42 into main. Turn full send on for #42?",
         "That rolls back #42 on main. Should I watch #42?",
         "That cherry-picks #42. Should I watch #42?",
@@ -6757,14 +6787,34 @@ def test_reply_reports_head_matches_only_visible_current_sha_prefix():
     assert not chat._reply_reports_head(
         "I reviewed aaaa111. bbbb999 just landed. I haven't looked at it. Approve #42?", sha_b
     )
+    assert not chat._reply_reports_head(
+        "I've reviewed aaaa111. Your push landed at bbbb999. Approve #42?", sha_b
+    )
+    assert not chat._reply_reports_head(
+        "bbbb999 just landed. Approve #42 at aaaa111, since I haven't reviewed the new push?", sha_b
+    )
+    assert not chat._reply_reports_head(
+        "Your push landed at bbbb999. I reviewed aaaa111 but haven't read the new diff. Approve #42?", sha_b
+    )
+    assert not chat._reply_reports_head(
+        "bbbb999 just landed. CI is green. I haven't looked at it. Approve #42?", sha_b
+    )
+    assert not chat._reply_reports_head(
+        "bbbb999 just landed. I haven\u2019t looked at it. Approve #42?", sha_b
+    )
+    assert not chat._reply_reports_head("I haven't seen bbbb999. Merge #42?", sha_b)
+    long_reply = "I reviewed aaaa111.\n\nOther status.\n\nYour push landed at bbbb999.\n\nApprove #42?"
+    assert not chat._reply_reports_head(long_reply, sha_b, question=chat.asked_question(long_reply))
     assert not chat._reply_reports_head('PR #42 ("bump to bbbb999") is ready. Approve #42?', sha_b)
     assert not chat._reply_reports_head('PR #42 is at BBBB999. Approve #42 at "commit aaaa111"?', sha_b)
     assert not chat._reply_reports_head("var dead_beef = 1. Approve #42?", "deadbeef11112222333344445555666677778888")
     assert not chat._reply_reports_head("Your push landed. Merge #42?", sha_b)
     assert not chat._reply_reports_head("Short sha bbbb99 doesn't count.", sha_b)
     assert not chat._reply_reports_head(f"Hidden in [link](https://example.com/{sha_b}). Merge #42?", sha_b)
+    assert not chat._reply_reports_head(f"See [link](https://example.org/(foo/{sha_b})). Merge #42?", sha_b)
+    assert not chat._reply_reports_head(f"See [login.tsx](https://github.com/org/repo/blob/{sha_b}/app/(auth)/login.tsx). Merge #42?", sha_b)
     assert not chat._reply_reports_head("Merge #42 at B?", "B")
-    # Target attribution: cross-PR and multi-target scoping + conflicting first-target SHA
+    # Target attribution: cross-PR and multi-target scoping + conflicting first-target SHA + target-scoped disclaimer
     assert not chat._reply_reports_head("Pushed bbbb999 on #99. Approve #42?", sha_b, target_ref="#42", target_label="qa")
     assert not chat._reply_reports_head(
         "Pushed bbbb999. Approve #42 and #43?", sha_b, target_ref="#42", target_label="qa", multi_target=True
@@ -6775,6 +6825,10 @@ def test_reply_reports_head_matches_only_visible_current_sha_prefix():
     assert chat._reply_reports_head(
         "Pushed bbbb999 on #43. Approve #42 and #43?", sha_b, target_ref="#43", target_label="other", multi_target=True
     )
+    assert chat._reply_reports_head(
+        "#42 at bbbb999. I haven't reviewed #43. Merge #42 and #43?",
+        sha_b, target_ref="#42", target_label="qa", multi_target=True,
+    )
     multi = "#42 is at bbbb999 and #43 is at cccc333. Approve #42 and #43?"
     assert chat._reply_reports_head(multi, sha_b, target_ref="#42", target_label="qa", multi_target=True)
     assert chat._reply_reports_head(multi, sha_c, target_ref="#43", target_label="other", multi_target=True)
@@ -6783,12 +6837,15 @@ def test_reply_reports_head_matches_only_visible_current_sha_prefix():
         "#42 at BBBB999 and #43 at CCCC333. #42 at AAAA111 and #43 at CCCC333?",
         sha_b, target_ref="#42", target_label="qa", multi_target=True,
     )
-    # Linear-time link stripping and quoted-span scanning on pathological inputs
-    t0 = time.monotonic()
-    assert chat._reply_reports_head("[" * 16000 + " Pushed bbbb999. Approve #42?", sha_b)
-    assert chat._reply_reports_head("[](" * 8000 + " Pushed bbbb999. Approve #42?", sha_b)
-    assert chat._reply_reports_head(('"foo bar" abcdef0 ' * 2000) + "Pushed bbbb999. Approve #42?", sha_b)
-    assert time.monotonic() - t0 < 2.0
+    # Linear-time link stripping and quoted-span scanning on pathological inputs (each individually < 0.5s)
+    for sample in (
+        "[" * 16000 + " Pushed bbbb999. Approve #42?",
+        "[](" * 8000 + " Pushed bbbb999. Approve #42?",
+        ('"foo bar" abcdef0 ' * 2000) + "Pushed bbbb999. Approve #42?",
+    ):
+        t0 = time.monotonic()
+        assert chat._reply_reports_head(sample, sha_b)
+        assert time.monotonic() - t0 < 0.5
 
 
 def test_head_bound_question_accepts_new_head_reported_in_reply_and_pins_it(gl_home, monkeypatch):
@@ -6898,6 +6955,35 @@ def test_head_bound_question_accepts_new_head_reported_in_reply_and_pins_it(gl_h
         {}, True, "Pushed bbbb999. Merge #42?", {"id-qa": sha_a}, question_text="Merge #42?",
     )
     assert failure is not None and failure[0] == "missing"
+
+    # _merge_question_targets: fast-path skips extra board read on unchanged single-target SHA, fetches when multi-target
+    # shares a snapshot head across PRs, and logs dash_error (failing closed to snapshot SHA) on board failure
+    import diag
+    board_calls = [0]
+    snap_single = ("- qa", dash.BoardAllow({"qa": ("github", "octo/app", "#42", sha_a, "ship it", "main", "id-qa", "feature", "merge/me")}))
+    monkeypatch.setattr(dash, "board", lambda **kw: (board_calls.__setitem__(0, board_calls[0] + 1) or snap_single))
+    res = chat._merge_question_targets("Merge #42 at aaaa111?", snap_single, reply="PR #42 is at aaaa111. Merge #42 at aaaa111?")
+    assert board_calls[0] == 0 and res["id-qa"][3] == sha_a
+
+    snap_multi = ("- qa\n- other", dash.BoardAllow({
+        "qa": ("github", "octo/app", "#42", sha_a, "ship it", "main", "id-qa", "feature", "merge/me"),
+        "other": ("github", "octo/app", "#43", sha_b, "other", "main", "id-other", "other", "merge/me"),
+    }))
+    fresh_multi = ("- qa\n- other", dash.BoardAllow({
+        "qa": ("github", "octo/app", "#42", sha_b, "ship it", "main", "id-qa", "feature", "merge/me"),
+        "other": ("github", "octo/app", "#43", sha_b, "other", "main", "id-other", "other", "merge/me"),
+    }))
+    monkeypatch.setattr(dash, "board", lambda **kw: fresh_multi)
+    res_multi = chat._merge_question_targets(
+        "Merge #42 and #43?", snap_multi, reply="#42 is at bbbb999 and #43 is at bbbb999. Merge #42 and #43?",
+    )
+    assert res_multi["id-qa"][3] == sha_b and res_multi["id-other"][3] == sha_b
+
+    diag_events: list[tuple] = []
+    monkeypatch.setattr(diag, "event", lambda kind, **kw: diag_events.append((kind, kw)))
+    monkeypatch.setattr(dash, "board", lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    res_err = chat._merge_question_targets("Merge #42?", snap_single, reply="Pushed bbbb999. Merge #42?")
+    assert res_err["id-qa"][3] == sha_a and any(k == "dash_error" for k, _ in diag_events)
 
     # 3. Fail-closed cases: no SHA cited, old SHA cited, unreviewed/conflicting SHA, third push sha_c, target branch changed, or stale last.json
     for kw in (
