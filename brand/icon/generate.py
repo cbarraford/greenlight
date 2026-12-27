@@ -4,16 +4,16 @@
     python3 brand/icon/generate.py                     # rewrite layers/, layers-light/, previews/ and the marks
     python3 brand/icon/generate.py icns default|debug  # print the macOS-grid SVG that scripts/build_icons.sh renders
 
-Six deep-green blades open on a hexagon of light. The hexagon is the board's own cell (pointy-top), so the icon,
-the menu bar mark and the orb share one form.
+Six deep-green blades open on a hexagon of light. The hexagon is the board's own cell (pointy-top), so the icon
+and the menu bar mark share one form.
 
 - layers/: the default appearance as square 1024 SVGs, unmasked and numbered back to front (background, light, blades).
   Icon Composer applies the squircle and the glass, so nothing here is glowing, shadowed or blurred.
 - layers-light/: the same groups in the light appearance (a pale ground with a Signal-green light).
 - previews/: every appearance (and Debug) composited in an approximate squircle, for review only.
 - mark.svg: the foreground alone on a 16 grid in currentColor (blades at half alpha, the light solid): the About
-  box, the orb glyph, and the menu bar's lit state while agents work. mark-idle.svg: the blades alone, the opening
-  empty: the menu bar at rest, and the orb's blades. mark-light.svg: the light alone, for the orb to colour Signal.
+  box, the floor bar's Center, and the menu bar's lit state while agents work. mark-idle.svg: the blades alone, the opening
+  empty: the menu bar at rest. mark-light.svg: the light alone, to colour it separately (not in the app).
 - `icns VARIANT` reads layers/ back from disk, so those files stay the source of truth for the .icns too.
 """
 import math

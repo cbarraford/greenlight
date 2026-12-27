@@ -685,7 +685,7 @@ test("this Mac shows by its hostname; Rename tells the app, and the app's answer
   await page.close();
 });
 
-test("the sidebar starts hidden (the Pipe); ⌘B opens it (the Basement) and tells the app (the orb up to Greenlight Center shows only while it's open)", async page => {
+test("the sidebar starts hidden (the Pipe); ⌘B opens it (the Basement) and tells the app", async page => {
   page = await boot(page.context().browser(), null, "?nosidebar");
   assert.ok(await page.evaluate(() => document.body.classList.contains("noside")) === false, "boot opened it");
   assert.deepEqual((await posts(page, "side")).pop(), {cmd: "side", open: true});

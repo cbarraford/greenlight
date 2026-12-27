@@ -76,7 +76,7 @@ extension App {
             }
             pushBuilds(); pushPicks(from)
             if from === web(showing: "hex") { greenlight.attached = [] }  // a reloaded hive starts with an empty dock
-            dashSync.resetSurface()  // tick sends the code font, the bell and the orb's room
+            dashSync.resetSurface()  // tick sends the code font and the bell
             dashStream.webPaused.removeValue(forKey: ObjectIdentifier(from))
             dashStream.syncWebPausedStates()
 
