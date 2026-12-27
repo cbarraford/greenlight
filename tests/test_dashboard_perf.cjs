@@ -307,14 +307,15 @@ test("renderFullSend keeps focus on #fs-logtog and .fsmain controls across uncha
       document.getElementById("fs-fs-1").click();
       const wsScrollAfterSwitch = document.getElementById("fslog-b").scrollTop;
 
-      // Scroll workspace log while open, fold it, then pick the same workspace row: opens from the top (scrollTop 0).
+      // Scroll workspace log while open, fold it, then pick the same workspace row: opens visible from the top (scrollTop 0).
       const pbWs = document.getElementById("fslog-b");
       pbWs.style.maxHeight = "60px"; pbWs.style.overflowY = "auto";
       pbWs.scrollTop = 40;
       const wsScrollBeforeFold = pbWs.scrollTop;
       tog0.click();  // fold
       document.getElementById("fs-fs-1").click();  // re-select same workspace
-      const wsScrollAfterReselect = document.getElementById("fslog-b").scrollTop;
+      const pbResel = document.getElementById("fslog-b");
+      const wsScrollAfterReselect = {hidden: pbResel.hidden, scrollTop: pbResel.scrollTop};
       return {
         afterUnchangedLog, afterLogRebuildOnToggle, afterFoldThenRefresh, afterLogRebuildOnDial,
         fleetScrollBefore, wsScrollAfterSwitch, wsScrollBeforeFold, wsScrollAfterReselect,
@@ -330,26 +331,35 @@ test("renderFullSend keeps focus on #fs-logtog and .fsmain controls across uncha
   assert.ok(res.fleetScrollBefore > 0, `expected fleet log to scroll before switch, got ${res.fleetScrollBefore}`);
   assert.equal(res.wsScrollAfterSwitch, 0, "switching to workspace log should reset #fslog-b scrollTop to 0");
   assert.ok(res.wsScrollBeforeFold > 0, `expected workspace log to scroll before fold, got ${res.wsScrollBeforeFold}`);
-  assert.equal(res.wsScrollAfterReselect, 0, "re-selecting a folded workspace row should open its log at scrollTop 0");
+  assert.deepEqual(res.wsScrollAfterReselect, {hidden: false, scrollTop: 0}, "re-selecting a folded workspace row should open visible at scrollTop 0");
 
-  // Load with log already folded (fsLog="0"): pick workspace, scroll, fold, close back to fleet, then unfold -> fleet starts at 0.
+  // Load with log already folded (fsLog="0"): pick workspace, scroll, fold, close back to fleet, then unfold -> fleet opens visible at 0.
   const foldedFleet = await page.evaluate(baseSnap => {
-    ui.fsSel = null; ui.fsPb = null; ui.fsFleetTop = null; ui.fsLogOpen = false; localSet("fsLog", "0");
-    mc.update({...structuredClone(baseSnap), rev: "fs-folded-start:1"});
-    document.getElementById("fs-fs-1").click();
-    const pb = document.getElementById("fslog-b");
-    pb.style.maxHeight = "60px"; pb.style.overflowY = "auto";
-    pb.scrollTop = 40;
-    const scrolledWs = pb.scrollTop;
-    document.getElementById("fs-logtog").click();  // fold (saves ws scroll in ui.fsPb)
-    document.getElementById("fs-close").click();   // back to fleet while folded
-    document.getElementById("fs-logtog").click();  // unfold fleet
-    const pbFleet = document.getElementById("fslog-b");
-    pbFleet.style.maxHeight = "60px"; pbFleet.style.overflowY = "auto";
-    return {scrolledWs, fleetScrollAfterUnfold: pbFleet.scrollTop};
+    const sty = document.createElement("style");
+    sty.textContent = "#fslog-b{max-height:60px !important;overflow-y:auto !important}";
+    document.head.append(sty);
+    try {
+      ui.fsSel = null; ui.fsPb = null; ui.fsFleetTop = null; ui.fsLogOpen = false; localSet("fsLog", "0");
+      mc.update({...structuredClone(baseSnap), rev: "fs-folded-start:1"});
+      document.getElementById("fs-fs-1").click();
+      const pb = document.getElementById("fslog-b");
+      pb.scrollTop = 40;
+      const scrolledWs = pb.scrollTop;
+      document.getElementById("fs-logtog").click();  // fold (saves ws scroll in ui.fsPb)
+      document.getElementById("fs-close").click();   // back to fleet while folded
+      document.getElementById("fs-logtog").click();  // unfold fleet
+      const pbFleet = document.getElementById("fslog-b");
+      return {scrolledWs, hidden: pbFleet.hidden, scrollable: pbFleet.scrollHeight > pbFleet.clientHeight, fleetScrollAfterUnfold: pbFleet.scrollTop};
+    } finally {
+      sty.remove();
+    }
   }, base);
   assert.ok(foldedFleet.scrolledWs > 0, `expected workspace log to scroll, got ${foldedFleet.scrolledWs}`);
-  assert.equal(foldedFleet.fleetScrollAfterUnfold, 0, "closing a scrolled folded workspace log must not carry its scrollTop onto Chief's moves");
+  assert.deepEqual(
+    {hidden: foldedFleet.hidden, scrollable: foldedFleet.scrollable, scrollTop: foldedFleet.fleetScrollAfterUnfold},
+    {hidden: false, scrollable: true, scrollTop: 0},
+    "closing a scrolled folded workspace log must open Chief's moves visible at scrollTop 0",
+  );
 });
 
 test("window.glSetPaused pauses animations & periodic timers, defers updates, and flushes cleanly on unpause", async page => {
