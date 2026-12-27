@@ -509,9 +509,19 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
   assert.equal(await page.evaluate(() => ui.page?.name), "st-1");
   await page.evaluate(() => closePage());
 
-  // Hovering an agent card lights its hex; filtering the card out without mouseleave must clear stale .hl on the reused hex
+  // Hovering an agent card lights its hex; rebuilding the hex while hovered inherits .hl, and filtering the card out clears stale .hl
   await page.hover(".acard[data-name='ag-live']");
   assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), true);
+  const rebuiltHl = await page.evaluate(s => {
+    const before = document.querySelector(".cell[data-name='ag-live']");
+    const sNext = structuredClone(s);
+    sNext.rev = "ovm:rebuilt-hl";
+    sNext.pucks[0].steward = true;  // forces ag-live's hex cell to rebuild while its .acard stays hovered
+    mc.update(sNext);
+    const after = document.querySelector(".cell[data-name='ag-live']");
+    return {rebuilt: after !== before, hasHl: after?.classList.contains("hl")};
+  }, base);
+  assert.deepEqual(rebuiltHl, {rebuilt: true, hasHl: true}, "rebuilt hex must inherit .hl while its agent card stays hovered");
   await page.evaluate(() => setSearch("solo-hex"));
   assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), false, "stale .hl must clear when hovered source card disappears");
   await page.evaluate(() => setSearch(""));
@@ -562,9 +572,34 @@ test("renderOverview keeps working-step hstep pulses in phase across rebuilds an
       diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
     };
   }, sPulse);
-  assert.equal(resumeSync.both, true);
-  assert.deepEqual(resumeSync.starts, [0, 0], "resumed working hexes must resync to startTime = 0");
-  assert.ok(resumeSync.diff < 1, `resumed working hex pulses drifted by ${resumeSync.diff}ms`);
+  // Real visibilitychange resume path (without calling glSetPaused) also resyncs hstep animations after a hidden redraw
+  const visResumeSync = await page.evaluate(async s => {
+    let hidden = true;
+    const origDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
+    Object.defineProperty(document, "hidden", {configurable: true, get: () => hidden});
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+      const s4 = structuredClone(s);
+      s4.rev = "pulse:4";
+      s4.pucks[1].step_index = 2;  // rebuilt while animations are paused under visibilitychange -> gl-hidden
+      mc.update(s4);
+      await new Promise(r => setTimeout(r, 150));
+      hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      const anims = ["w-1", "w-2"].map(n => document.querySelector(`.cell[data-name='${n}'] .step`)?.getAnimations().find(a => a.animationName === "hstep"));
+      return {
+        both: anims.every(Boolean),
+        starts: anims.map(a => a?.startTime),
+        diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
+      };
+    } finally {
+      Object.defineProperty(document, "hidden", origDesc);
+      document.body.classList.remove("gl-hidden");
+    }
+  }, sPulse);
+  assert.equal(visResumeSync.both, true);
+  assert.deepEqual(visResumeSync.starts, [0, 0], "visibilitychange resume must resync working hexes to startTime = 0");
+  assert.ok(visResumeSync.diff < 1, `visibilitychange resumed working hex pulses drifted by ${visResumeSync.diff}ms`);
 });
 
 test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws, clock skew, and in-place row updates", async page => {
