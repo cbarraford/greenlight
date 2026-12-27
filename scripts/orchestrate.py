@@ -101,7 +101,6 @@ from orch.context import (  # noqa: E402
     STARTED_RE as STARTED_RE,
     STEP_WENT,
     TICK_GATE_BUDGET,
-    TickContext,
 )
 from orch.briefs import (  # noqa: E402
     BRIEF,
@@ -116,11 +115,9 @@ from _gl import config_store as _config_store
 
 OPTS = dict(_orch_ctx.DEFAULT_OPTS) | _config_store.orchestrator_opts(greenlight.CONFIG.get("orchestrator"))
 
-_CTX = TickContext.from_opts(OPTS)
-
 
 def _log_file() -> Path:
-    return globals().get("LOG") or _CTX.log_path or _paths.state_path("log.jsonl")
+    return globals().get("LOG") or _paths.state_path("log.jsonl")
 
 
 def __getattr__(name: str):
@@ -189,8 +186,6 @@ def decide_choice(state, question, options, context="", model=None):
             return decide_mod.choice(state, question, options, context=context, **({"model": model} if model else {}))
         except Exception as e:  # noqa: BLE001 - a backend error is a non-answer, never a crash
             err = f"decide error: {str(e)[:120]}"
-        else:
-            err = None
     else:
         err = None
     p = round(1 / len(options), 3)
@@ -296,10 +291,6 @@ def _terminals_for(r):
 
 def _active_agents(live):
     return _orch_guards.active_agents(live)
-
-
-def _same_push_reply(scanned, agent, seen):
-    return _orch_guards.same_push_reply(scanned, agent, seen)
 
 
 def active_agent_blocks(live, r, rate_limit_handoff=False):
@@ -783,14 +774,6 @@ def dispatch_role(r):
     return _orch_planner.dispatch_role(r)
 
 
-def _verifier_entry(e):
-    return _orch_planner.verifier_entry(e, build_kinds=ws_state.BUILD_KINDS)
-
-
-def _build_entry(e):
-    return _orch_planner.build_entry(e, build_kinds=ws_state.BUILD_KINDS)
-
-
 def as_listed(agent, agents):
     return _orch_planner.as_listed(agent, agents, canonical_fn=harness.canonical)
 
@@ -823,13 +806,6 @@ def commit_builder(r, agents):
         _head_commit(r), agents,
         configured_agents=greenlight.CONFIG.get("agents") or [],
         canonical_fn=harness.canonical,
-    )
-
-
-def _newest_build(entries, agents, launches=False):
-    return _orch_planner.newest_build(
-        entries, agents, launches=launches,
-        canonical_fn=harness.canonical, build_kinds=ws_state.BUILD_KINDS,
     )
 
 
@@ -866,10 +842,6 @@ def _cross_model_verifier(r, card, agents):
 
 
 _UNREAD_PICK = object()
-
-
-def _rate_limit_handoff(r):
-    return _orch_planner.rate_limit_handoff(r)
 
 
 def _fullsend_route_seq(r, seq, first):
@@ -1696,10 +1668,6 @@ def exhausted_of(r):
     except Exception:  # noqa: BLE001 - an unreadable limit: trust the screen
         lapsed = False
     return set() if lapsed else {a}
-
-
-def out_of_quota(capped):
-    return _orch_guards.out_of_quota_text(capped, label_fn=_label, until_text_fn=harness.until_text)
 
 
 def quota_hold(r, card, exhausted=(), order=None):
