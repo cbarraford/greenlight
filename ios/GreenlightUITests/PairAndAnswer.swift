@@ -329,10 +329,27 @@ import XCTest
             relaunch(args)
             title("Two answers needed")
             shot("loft-" + look)
-            found += try audit("loft", look, known: underTheBar)
-            app.swipeUp()  // what the tab bar covered
+            let nav = app.navigationBars.firstMatch
+            let top = nav.exists && nav.frame.maxY > 0 ? nav.frame.maxY : app.staticTexts["title"].frame.minY
+            var covered: Set<String> = []
+            found += try audit("loft", look, known: { self.underTheBar { covered.insert($0.label) } })
+            let bar = app.tabBars.firstMatch.frame
+            let clear: (String) -> Bool = { label in
+                let matches = self.app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).allElementsBoundByIndex
+                return matches.contains { $0.isHittable && $0.frame.minY >= top && !$0.frame.intersects(bar) }
+                    && !matches.contains { $0.frame.intersects(bar) }
+            }
+            if covered.isEmpty {
+                app.swipeUp()  // what the tab bar covered
+            } else {
+                for _ in 0..<4 where !covered.allSatisfy(clear) { app.swipeUp(velocity: .slow) }
+                for label in covered.sorted() {
+                    XCTAssertTrue(clear(label), "loft-\(look): covered element [\(label)] never cleared the bars after scrolling")
+                }
+            }
             shot("loft-lower-" + look)
-            found += try audit("loft-lower", look, known: readable)
+            found += try audit("loft-lower", look, known: { self.underBars(top: top) })
+            app.swipeDown(velocity: .fast)
             app.swipeDown(velocity: .fast)
             for tab in ["Center", "Loft"] {  // it shows on both floors
                 app.tabBars.buttons[tab].tap()

@@ -184,9 +184,24 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     }
 
     /// `readable`, and only for what the tab bar lies over. The bar's own words, and everything clear of it, are Apple's to judge.
-    func underTheBar() -> (XCUIAccessibilityAuditIssue) -> Bool {
+    /// `covered` records each exempted element so the caller can scroll it clear of the bar and audit it directly.
+    func underTheBar(_ covered: @escaping (XCUIElement) -> Void = { _ in }) -> (XCUIAccessibilityAuditIssue) -> Bool {
         let fine = readable(), bar = app.tabBars.firstMatch.frame, own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
-        return { i in fine(i) && i.element.map { $0.frame.intersects(bar) && !own.contains($0.label) } ?? false }
+        return { i in
+            guard fine(i), let e = i.element, !e.label.isEmpty, e.frame.intersects(bar), !own.contains(e.label) else { return false }
+            covered(e)
+            return true
+        }
+    }
+
+    /// `readable`, and only for what the top chrome or the bottom tab bar clips after scrolling.
+    /// The tab bar's own words, and everything clear of both bars, stay under Apple's contrast check.
+    func underBars(top: CGFloat) -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let fine = readable(), bar = app.tabBars.firstMatch.frame, own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
+        return { i in
+            guard fine(i), let e = i.element, !own.contains(e.label) else { return false }
+            return e.frame.minY < top || e.frame.intersects(bar)
+        }
     }
 
     /// This part of the picture, four bytes a pixel: red, green, blue and nothing.
