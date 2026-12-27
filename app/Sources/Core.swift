@@ -1973,7 +1973,7 @@ final class Core: ObservableObject {
             if self?.run === r { self?.proc = p } else if p.isRunning { p.terminate() }
         }, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
             guard let self, self.run === r, !r.gotDone else { return }
-            self.lost(r, result.exitCode, stderrClass: Diag.classify(result.stderrTail))
+            self.lost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
         })
     }
 
@@ -2011,7 +2011,7 @@ final class Core: ObservableObject {
                 self.finish(r, ok: false, text: r.resumed ? "The reply that was running when Greenlight quit is gone." : "This reply is no longer on \(hostDisplayName(r.runHost)).")
                 return
             }
-            self.lost(r, result.exitCode, stderrClass: Diag.classify(result.stderrTail))
+            self.lost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
         })
     }
 
@@ -2040,10 +2040,30 @@ final class Core: ObservableObject {
         finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code, stderrClass: stderrClass))
     }
 
+    /// Classifies a turn process's stderr for `lostText`. For exit 255 (SSH), matches OpenSSH-specific phrases rather than
+    /// `Diag.classify`'s broader HTTP/CLI telemetry regexes so hostnames like `login.example.com` or pre-auth banners don't
+    /// disguise a network, timeout, or mux failure as an authentication error.
+    static func exitStderrClass(_ stderrTail: String, code: Int32) -> String {
+        guard code == 255 else { return Diag.classify(stderrTail) }
+        if stderrTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "none" }
+        let opts: String.CompareOptions = [.regularExpression, .caseInsensitive]
+        let sshClasses: [(String, String)] = [
+            ("ssh_mux", "mux_client_|muxclient:|muxserver_|ControlSocket\\b|Control socket connect\\(|ControlPath.*too long"),
+            ("timeout", "timed? ?out|timeout,|not responding"),
+            ("auth", "permission denied \\([^)]*\\)|permission denied, please try again|host key verification failed|remote host identification has changed|too many authentication failures|no more authentication methods to try|authentication failed"),
+            ("network", "could not resolve|name or service not known|nodename nor servname|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network is unreachable|host is unreachable|host is down|unexpected eof|broken pipe"),
+        ]
+        for (cls, pattern) in sshClasses where stderrTail.range(of: pattern, options: opts) != nil {
+            return cls
+        }
+        return "other"
+    }
+
     /// Why a turn ended without its reply: a Mac with no greenlight to run, a full disk, a script traceback, or an ssh exit
     /// (255) classified by its stderr (mux, auth, timeout, network, or unexplained ssh failure) each get their own message.
     static func lostText(_ h: String, _ code: Int32, stderrClass: String = "none", server: String = host) -> String {
-        if code == misfit { return "This app and the Greenlight on \(hostDisplayName(h)) are different versions. Help › Set Up Greenlight says which one to update." }
+        let name = hostDisplayName(h)
+        if code == misfit { return "This app and the Greenlight on \(name) are different versions. Help › Set Up Greenlight says which one to update." }
         if isLocalHost(h) && !isLocalHost(server) && (code == localBackendMissing || (code == 2 && !FileManager.default.fileExists(
             atPath: (hostPaths(for: h, defaultHost: server).code as NSString).expandingTildeInPath + "/scripts/chat.py"))) {
             return "Greenlight's scripts aren't on this Mac, and copying them from \(server) failed (exit \(code)). "
@@ -2051,31 +2071,24 @@ final class Core: ObservableObject {
         }
         if (1..<128).contains(code) {
             if stderrClass == "disk_full" {
-                let who = isLocalHost(h) ? "This Mac" : hostDisplayName(h)
+                let who = isLocalHost(h) ? "This Mac" : name
                 return "\(who)'s disk is full. Free some space and send again."
             }
             if stderrClass == "traceback" {
-                return "Greenlight's script failed on \(hostDisplayName(h)) (exit \(code))."
+                return "Greenlight's script failed on \(name) (exit \(code))."
             }
         }
         if code == 255 {
-            if isLocalHost(h) {
-                return "Greenlight's script failed on this Mac (exit 255)."
-            }
+            if isLocalHost(h) { return "Greenlight's script failed on \(name) (exit 255)." }
             switch stderrClass {
-            case "network":
-                return "Lost the connection to \(hostDisplayName(h)) (exit 255)."
-            case "timeout":
-                return "Connection to \(hostDisplayName(h)) timed out (exit 255)."
-            case "ssh_mux":
-                return "The shared SSH connection to \(hostDisplayName(h)) failed (exit 255)."
-            case "auth":
-                return "SSH authentication to \(hostDisplayName(h)) failed (exit 255)."
-            default:
-                return "SSH to \(hostDisplayName(h)) failed (exit 255)."
+            case "network": return "Lost the connection to \(name) (exit 255)."
+            case "timeout": return "Connection to \(name) timed out (exit 255)."
+            case "ssh_mux": return "The shared SSH connection to \(name) failed (exit 255)."
+            case "auth": return "SSH authentication to \(name) failed (exit 255)."
+            default: return "SSH to \(name) failed (exit 255)."
             }
         }
-        return "Lost the connection to \(hostDisplayName(h)) (exit \(code))."
+        return "Lost the connection to \(name) (exit \(code))."
     }
 
     /// Chief asks for something on the user's screen (scripts/app_ui.py) and waits for the answer. The claim is on the host, so a

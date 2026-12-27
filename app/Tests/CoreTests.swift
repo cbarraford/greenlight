@@ -2929,7 +2929,33 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ex.next = RPCResult(stdout: "", stderrTail: "", exitCode: 255)
         c.send("silent fail")
         let silentMsg = c.msgs.last?.text ?? ""
-        check("send: ENOSPC, traceback, and exit 255 stderr classes (network, mux, auth, timeout, other, empty) map to distinct messages",
+        ex.next = RPCResult(stdout: "", stderrTail: "Unauthorized access is prohibited.\nConnection closed by remote host.\n", exitCode: 255)
+        c.send("banner drop")
+        let bannerDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Permission denied (password).\n", exitCode: 255)
+        c.send("pw auth")
+        let pwAuthMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Can't open user config file ~/.ssh/config: Permission denied\n", exitCode: 255)
+        c.send("cfg perm")
+        let cfgPermMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Control socket connect(/tmp/gl-login): Permission denied\n", exitCode: 255)
+        c.send("mux perm")
+        let muxPermMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Timeout, server srv not responding.\n", exitCode: 255)
+        c.send("keepalive timeout")
+        let keepaliveMsg = c.msgs.last?.text ?? ""
+        c.syncChatHost("login.example.com")
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host login.example.com port 22: Connection refused\n", exitCode: 255)
+        c.send("login host refused")
+        let loginRefusedMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host login.example.com port 22: Operation timed out\n", exitCode: 255)
+        c.send("login host timeout")
+        let loginTimeoutMsg = c.msgs.last?.text ?? ""
+        c.syncChatHost("timeout.example.com")
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host timeout.example.com port 22: Connection refused\n", exitCode: 255)
+        c.send("timeout host refused")
+        let timeoutHostRefusedMsg = c.msgs.last?.text ?? ""
+        check("send: ENOSPC, traceback, and exit 255 stderr classes (network, mux, auth, timeout, other, empty, login/timeout hostnames, banners) map accurately",
               fullMsg == "srv's disk is full. Free some space and send again."
               && tbMsg == "Greenlight's script failed on srv (exit 1)."
               && dropMsg == "Lost the connection to srv (exit 255)."
@@ -2937,7 +2963,15 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && authMsg == "SSH authentication to srv failed (exit 255)."
               && timeoutMsg == "Connection to srv timed out (exit 255)."
               && otherMsg == "SSH to srv failed (exit 255)."
-              && silentMsg == "SSH to srv failed (exit 255).")
+              && silentMsg == "SSH to srv failed (exit 255)."
+              && bannerDropMsg == "Lost the connection to srv (exit 255)."
+              && pwAuthMsg == "SSH authentication to srv failed (exit 255)."
+              && cfgPermMsg == "SSH to srv failed (exit 255)."
+              && muxPermMsg == "The shared SSH connection to srv failed (exit 255)."
+              && keepaliveMsg == "Connection to srv timed out (exit 255)."
+              && loginRefusedMsg == "Lost the connection to login.example.com (exit 255)."
+              && loginTimeoutMsg == "Connection to login.example.com timed out (exit 255)."
+              && timeoutHostRefusedMsg == "Lost the connection to timeout.example.com (exit 255).")
     }
     check("project host: tests never prefix Mac-side commands with a backend copy", localBackendPrefix(server: "srv").isEmpty)
     do {  // the copy itself: the server's login shell reads the line first, and tcsh stops at a `!` even inside quotes
