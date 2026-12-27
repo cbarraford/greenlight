@@ -5,6 +5,8 @@ import XCTest
     private func text(_ words: String) -> XCUIElement { app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch }
     private var read: [String] { get throws { try host("state")["read"] as? [String] ?? [] } }
 
+    private var sent: [String] { get throws { try host("state")["sent"] as? [String] ?? [] } }
+
     private func call() throws {
         launch(poll: 1, "-live-silent", "1")
         try pair()
@@ -89,16 +91,17 @@ import XCTest
         try host("say", ["words": "Look at receipts, please wait"])  // still on its way when you say stop
         try state("Chief is working on it")
         try host("say", ["words": "Stop"])
-        try until("Chief got the second") { try host.heard == 2 }
+        let both = ["Look at search, please wait", "Look at receipts, please wait"]
+        try until("the host got the second") { try sent == both }
         see(text("You: “Look at receipts, please wait”"))
         see(text("Stopped"))
         try host("say", ["words": "Where are we?"])
         see(app.buttons["Leave it"])
         try until("the answer was read out") { try read.count == 1 }
-        XCTAssertEqual(try host.heard, 3, "neither stop went to Chief as a message")
+        XCTAssertEqual(try sent, both + ["Where are we?"], "neither stop went to Chief as a message")
         try host("say", ["words": "Stop"])  // nothing is running, only its answer is being read
         try state("Listening")
-        XCTAssertEqual(try host.heard, 3)
+        XCTAssertEqual(try sent.count, 3)
     }
 
     func testWhatYouTypeWhileChiefWorksWaitsToo() throws {

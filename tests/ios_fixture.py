@@ -330,10 +330,11 @@ class Control:
 
     def state(self, **_):
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
-        f, heard = self.home / "phone.json", self.claude / "heard"
+        f, heard, thread = self.home / "phone.json", self.claude / "heard", self.home / "chat-phone/thread.json"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
         return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "read": self.voice.read,
                 "heard": len(heard.read_text(encoding="utf-8").splitlines()) if heard.exists() else 0,
+                "sent": [m["text"] for m in json.loads(thread.read_text(encoding="utf-8"))["messages"]] if thread.exists() else [],  # also one stopped before Chief read it
                 "pushes": sum(1 for d in phones if d.get("push"))}
 
 
