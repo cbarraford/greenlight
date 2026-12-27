@@ -184,11 +184,6 @@ def _claude_total(msgs: dict[str, list[Any]], seen: set[str] | None = None) -> d
     return out
 
 
-def claude_usage(path: Path) -> dict[str, Any]:
-    """One Claude Code transcript: {in, out, cache_read, cache_write, cost_cents|None, models}."""
-    return _claude_total(claude_scan(path)["msgs"])
-
-
 def codex_scan(path: Path, st: dict[str, Any] | None = None) -> dict[str, Any]:
     """A Codex rollout's last token_count running total (and model), carried on from `st`."""
     st = st or {"offset": 0, "last": None, "model": ""}

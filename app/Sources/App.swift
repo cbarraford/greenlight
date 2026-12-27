@@ -291,7 +291,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         signal(SIGPIPE, SIG_IGN)  // an ssh can die between our write and its read
         if !uitest && !unittest {
-            let rMux = SshMux()
+            let rMux = SshMux(name: "rpc")
             sshRpcMux = rMux
             sshMux.onRetire = { [weak self, weak rMux] in
                 self?.termBridge.retireAll(primaryHost: host)
@@ -1708,7 +1708,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var ptyCleanup = [String: () -> Void]()  // cancels mux/bridge watchdog & releases SshMux slot when a pane stops
     var ptySize = [String: (cols: Int, rows: Int)]()  // latest grid size per pane, kept for direct fallback retries
     var ptyPendingIn = [String: [String]]()  // pre-first-byte "in" payloads replayed if bridge/mux falls back to direct Pty
-    let sshMux = SshMux()
+    let sshMux = SshMux(name: "term")
     let termBridge = TermBridgePool()
     let termFeedBatcher = TermFeedBatcher()
     let termMetadata = TermMetadataCache()

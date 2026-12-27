@@ -531,7 +531,7 @@ def test_asked_why_persisted_through_ping_and_send_composed(gl_home, tmp_path, m
         "project": "acme/repo", "branch": "feat", "next": {"step": "ci_green", "owner": "me"},
     }
     fullsend.set_member(str(wt), "ws-why", "ws-why", True, wid="ws-why", branch="feat")
-    fullsend.set_min_confidence("yolo")
+    fullsend.set_min_confidence("bold")  # YOLO never asks, so it has no reason to record (test_yolo.py)
     monkeypatch.setattr(autonomy, "resolve_row", lambda *a, **kw: row)
     monkeypatch.setattr(asks, "facts", lambda *a, **kw: {"goal": "Ship", "stage": "ci_green"})
     monkeypatch.setattr(fullsend, "relation", lambda *a: "synchronized")

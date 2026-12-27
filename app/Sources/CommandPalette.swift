@@ -216,24 +216,24 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
         title: String,
         subtitle: String,
         icon: String,
-        statusLabel: String?,
-        statusTone: PaletteStatusTone?,
-        shortcut: String,
-        sideNote: String,
+        statusLabel: String? = nil,
+        statusTone: PaletteStatusTone? = nil,
+        shortcut: String = "",
+        sideNote: String = "",
         searchFields: [PaletteField],
         facts: [PaletteFact],
         previewKind: String,
         previewTitle: String,
         previewText: String,
-        previewIsCode: Bool,
+        previewIsCode: Bool = false,
         target: PaletteActionTarget,
         resumeTarget: PaletteActionTarget? = nil,
-        wsPath: String?,
-        mrURL: String?,
-        mrRef: String?,
-        ciPrompt: String?,
-        centerName: String?,
-        recency: Double
+        wsPath: String? = nil,
+        mrURL: String? = nil,
+        mrRef: String? = nil,
+        ciPrompt: String? = nil,
+        centerName: String? = nil,
+        recency: Double = 0
     ) {
         self.id = id; self.kind = kind; self.group = group; self.title = title; self.subtitle = subtitle
         self.icon = icon; self.statusLabel = statusLabel; self.statusTone = statusTone; self.shortcut = shortcut
@@ -796,9 +796,6 @@ enum PaletteBuilder {
                 title: wsDisplay,
                 subtitle: rawSub,
                 icon: meta.icon,
-                statusLabel: nil,
-                statusTone: nil,
-                shortcut: "",
                 sideNote: sideNote,
                 searchFields: [],
                 facts: facts,
@@ -811,7 +808,6 @@ enum PaletteBuilder {
                 wsPath: hit.cwd.isEmpty ? nil : hit.cwd,
                 mrURL: mrURL,
                 mrRef: mrRef,
-                ciPrompt: nil,
                 centerName: centerName,
                 recency: hit.score > 0 ? hit.score : (hit.tsMs / 1_000_000_000.0)
             ))
@@ -1105,8 +1101,6 @@ enum PaletteBuilder {
             icon: status?.tone.iconName ?? "branch",
             statusLabel: status?.label,
             statusTone: status?.tone,
-            shortcut: "",
-            sideNote: "",
             searchFields: fields,
             facts: facts,
             previewKind: "Workspace",
@@ -1118,8 +1112,7 @@ enum PaletteBuilder {
             mrURL: mrURL,
             mrRef: mrRef,
             ciPrompt: ciPrompt,
-            centerName: name.isEmpty ? nil : name,
-            recency: 0
+            centerName: name.isEmpty ? nil : name
         )
     }
 
@@ -1188,7 +1181,6 @@ enum PaletteBuilder {
             statusLabel: statusLabel,
             statusTone: statusTone,
             shortcut: shortcut,
-            sideNote: "",
             searchFields: fields,
             facts: facts,
             previewKind: "Terminal",
@@ -1199,7 +1191,6 @@ enum PaletteBuilder {
             wsPath: ws.isEmpty ? nil : ws,
             mrURL: mr?["web_url"] as? String,
             mrRef: mr?["ref"] as? String,
-            ciPrompt: nil,
             centerName: puck?["name"] as? String,
             recency: used
         )
@@ -1215,23 +1206,12 @@ enum PaletteBuilder {
             title: "All projects",
             subtitle: "Clear project filter",
             icon: "folder",
-            statusLabel: nil,
-            statusTone: nil,
-            shortcut: "",
-            sideNote: "",
             searchFields: [PaletteField(label: "Project", value: "all projects clear filter")],
             facts: [PaletteFact("Projects", "\(savedProjects.count) configured")],
             previewKind: "Project",
             previewTitle: "Scope",
             previewText: "Shows every configured project in this window.",
-            previewIsCode: false,
-            target: .switchProject(id: nil, name: "All projects"),
-            wsPath: nil,
-            mrURL: nil,
-            mrRef: nil,
-            ciPrompt: nil,
-            centerName: nil,
-            recency: 0
+            target: .switchProject(id: nil, name: "All projects")
         ))
         for proj in savedProjects {
             guard let id = proj["id"] as? String, !id.isEmpty,
@@ -1255,23 +1235,12 @@ enum PaletteBuilder {
                 title: name,
                 subtitle: countLabel.isEmpty ? "Saved project" : countLabel,
                 icon: "folder",
-                statusLabel: nil,
-                statusTone: nil,
-                shortcut: "",
-                sideNote: "",
                 searchFields: fields,
                 facts: facts,
                 previewKind: "Project",
                 previewTitle: "Action",
                 previewText: "Filters this window to \(name).",
-                previewIsCode: false,
-                target: .switchProject(id: id, name: name),
-                wsPath: nil,
-                mrURL: nil,
-                mrRef: nil,
-                ciPrompt: nil,
-                centerName: nil,
-                recency: 0
+                target: .switchProject(id: id, name: name)
             ))
         }
         return out
@@ -1355,21 +1324,13 @@ enum PaletteBuilder {
                 icon: local ? "laptop" : "host",
                 statusLabel: statusLabel,
                 statusTone: statusTone,
-                shortcut: "",
-                sideNote: "",
                 searchFields: fields,
                 facts: facts,
                 previewKind: local ? "Host · this Mac" : "Host · ssh",
                 previewTitle: m?.reasonSummary != nil ? "Pressure" : "Here",
                 previewText: m?.reasonSummary ?? "↵ opens a shell \(local ? "here" : "on \(h)").\n⌘↵ opens it as its own set.",
-                previewIsCode: false,
                 target: .openHost(hostKey: hostKey, newSet: false, split: false),
-                wsPath: hostKey,
-                mrURL: nil,
-                mrRef: nil,
-                ciPrompt: nil,
-                centerName: nil,
-                recency: 0
+                wsPath: hostKey
             )
         }
     }
@@ -1389,8 +1350,6 @@ enum PaletteBuilder {
                 icon: "external",
                 statusLabel: "Open",
                 statusTone: .working,
-                shortcut: "",
-                sideNote: "",
                 searchFields: [
                     PaletteField(label: "Port", value: "\(port) localhost:\(port)"),
                     PaletteField(label: "Host", value: hostLabel),
@@ -1402,14 +1361,7 @@ enum PaletteBuilder {
                 previewKind: "Forwarded port",
                 previewTitle: "Tunnel",
                 previewText: "↵ opens http://localhost:\(port) in your browser.\n⌘↵ closes the SSH tunnel.",
-                previewIsCode: false,
-                target: .openPort(host: h, port: port),
-                wsPath: nil,
-                mrURL: nil,
-                mrRef: nil,
-                ciPrompt: nil,
-                centerName: nil,
-                recency: 0
+                target: .openPort(host: h, port: port)
             )
         }
     }
@@ -1420,61 +1372,25 @@ enum PaletteBuilder {
         primaryHost: String
     ) -> [PaletteItem] {
         let hostText = hostDisplayName(primaryHost)
-        let macItems = settingsMac.map { pane in
+        func item(_ pane: (String, String, String), section: String, previewScope: String, shortcut: String = "") -> PaletteItem {
             PaletteItem(
                 id: "setting:\(pane.0)",
                 kind: .setting,
                 group: "setting",
                 title: "Settings: \(pane.0)",
-                subtitle: "This Mac",
+                subtitle: section,
                 icon: pane.1,
-                statusLabel: nil,
-                statusTone: nil,
-                shortcut: pane.0 == "General" ? "⌘," : "",
-                sideNote: "",
+                shortcut: shortcut,
                 searchFields: [PaletteField(label: "Setting", value: "\(pane.0) \(pane.2)")],
-                facts: [PaletteFact("Section", "This Mac"), PaletteFact("Pane", pane.0)],
-                previewKind: "Settings · This Mac",
+                facts: [PaletteFact("Section", section), PaletteFact("Pane", pane.0)],
+                previewKind: "Settings · \(previewScope)",
                 previewTitle: "Includes",
                 previewText: pane.2,
-                previewIsCode: false,
-                target: .openSetting(tab: pane.0),
-                wsPath: nil,
-                mrURL: nil,
-                mrRef: nil,
-                ciPrompt: nil,
-                centerName: nil,
-                recency: 0
+                target: .openSetting(tab: pane.0)
             )
         }
-        let glItems = settingsGl.map { pane in
-            PaletteItem(
-                id: "setting:\(pane.0)",
-                kind: .setting,
-                group: "setting",
-                title: "Settings: \(pane.0)",
-                subtitle: "Greenlight on \(hostText)",
-                icon: pane.1,
-                statusLabel: nil,
-                statusTone: nil,
-                shortcut: "",
-                sideNote: "",
-                searchFields: [PaletteField(label: "Setting", value: "\(pane.0) \(pane.2)")],
-                facts: [PaletteFact("Section", "Greenlight on \(hostText)"), PaletteFact("Pane", pane.0)],
-                previewKind: "Settings · \(hostText)",
-                previewTitle: "Includes",
-                previewText: pane.2,
-                previewIsCode: false,
-                target: .openSetting(tab: pane.0),
-                wsPath: nil,
-                mrURL: nil,
-                mrRef: nil,
-                ciPrompt: nil,
-                centerName: nil,
-                recency: 0
-            )
-        }
-        return macItems + glItems
+        return settingsMac.map { item($0, section: "This Mac", previewScope: "This Mac", shortcut: $0.0 == "General" ? "⌘," : "") }
+            + settingsGl.map { item($0, section: "Greenlight on \(hostText)", previewScope: hostText) }
     }
 
     private static func buildActionItems(
@@ -1513,10 +1429,7 @@ enum PaletteBuilder {
                     title: title,
                     subtitle: "",
                     icon: icon,
-                    statusLabel: nil,
-                    statusTone: nil,
                     shortcut: shortcut,
-                    sideNote: "",
                     // On the Basement or Pipe an out-of-scope tab's actions stay usable, but the workspace
                     // name inside a description (Split right, Diff, New tab) must not match.
                     searchFields: [PaletteField(label: "Action", value: "\(title) \(curWsName.isEmpty ? desc : desc.replacingOccurrences(of: curWsName, with: ""))")],
@@ -1524,14 +1437,7 @@ enum PaletteBuilder {
                     previewKind: "Action · \(group.lowercased())",
                     previewTitle: desc.isEmpty ? "" : "Description",
                     previewText: desc,
-                    previewIsCode: false,
-                    target: .termAction(id: id, arg: nil),
-                    wsPath: nil,
-                    mrURL: nil,
-                    mrRef: nil,
-                    ciPrompt: nil,
-                    centerName: nil,
-                    recency: 0
+                    target: .termAction(id: id, arg: nil)
                 ))
             }
         }
@@ -1551,9 +1457,6 @@ enum PaletteBuilder {
                     title: name,
                     subtitle: run,
                     icon: isAgent ? "claude" : "terminal",
-                    statusLabel: nil,
-                    statusTone: nil,
-                    shortcut: "",
                     sideNote: side,
                     searchFields: [PaletteField(label: "Command", value: "\(name) \(run)")],
                     facts: [PaletteFact("Goes to", side), PaletteFact("From", cfg)],
@@ -1561,13 +1464,7 @@ enum PaletteBuilder {
                     previewTitle: "Command",
                     previewText: run,
                     previewIsCode: true,
-                    target: .termAction(id: "savedCmd", arg: id),
-                    wsPath: nil,
-                    mrURL: nil,
-                    mrRef: nil,
-                    ciPrompt: nil,
-                    centerName: nil,
-                    recency: 0
+                    target: .termAction(id: "savedCmd", arg: id)
                 ))
             }
         }
@@ -1581,23 +1478,13 @@ enum PaletteBuilder {
                 title: title,
                 subtitle: "",
                 icon: icon,
-                statusLabel: nil,
-                statusTone: nil,
                 shortcut: shortcut,
-                sideNote: "",
                 searchFields: [PaletteField(label: "Action", value: "\(title) \(desc)")],
                 facts: shortcut.isEmpty ? [] : [PaletteFact("Shortcut", shortcut)],
                 previewKind: "Action · \(group.lowercased())",
                 previewTitle: "Description",
                 previewText: desc,
-                previewIsCode: false,
-                target: .appAction(id: id),
-                wsPath: nil,
-                mrURL: nil,
-                mrRef: nil,
-                ciPrompt: nil,
-                centerName: nil,
-                recency: 0
+                target: .appAction(id: id)
             )
         }
 

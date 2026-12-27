@@ -665,7 +665,7 @@ def test_evaluator_checks_and_evaluate() -> None:
 # ---- gl_core.report ----------------------------------------------------------
 
 
-def test_report_html_text_and_history(tmp_path: Path) -> None:
+def test_report_html_and_history(tmp_path: Path) -> None:
     res = {
         "ts": 1700000000,
         "skipped": 2,
@@ -699,9 +699,6 @@ def test_report_html_text_and_history(tmp_path: Path) -> None:
     assert "1 workspace tracked" in html_out
     two = {**res, "rows": [res["rows"][0], {**res["rows"][0], "name": "ws-2"}]}
     assert "2 workspaces tracked" in report.render_report(two, overlap_short_fn=lambda o: "")
-
-    txt = report.format_text_summary(res)
-    assert txt == "ws-1 [me/merge]: merge it?"
 
     hf = report.append_note(tmp_path, "acme/ws-1", "deployed")
     assert hf == tmp_path / "history" / "acme__ws-1.md"
