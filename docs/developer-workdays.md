@@ -68,13 +68,13 @@ Each schedule describes what the developer wants to do. The **First change** aft
 
 ## 7. Platform or release engineer · Terraform and a multi-repo release
 
-- **08:30 — Read the release state.** Open the campaign and find which environment and upstream repo block each member. Keep staging and production context visible when cycling through workspace decisions.
+- **08:30 — Read the release state.** Open the release's workspaces and find which environment and upstream repo block each one. Keep staging and production context visible when cycling through workspace decisions.
 - **10:00 — Validate and create a plan.** Run a trusted named action on the intended runner. Show which target it is planning against, its status, and the summary when done. Greenlight’s existing local gates and sign-off stages cover pieces of this flow.
 - **12:15 — Pick up a separate infrastructure alert.** Switch to the incident workspace and leave the plan running. On return, open the saved plan and see whether the source revision or target environment changed.
 - **15:00 — Approve in dependency order.** Review the plan, then use the existing explicit sign-off for the appropriate revision and target. Keep planning and apply as separate actions with independent state.
 - **17:00 — Leave a handoff.** Record what landed, which plans are still valid, and who owns the remaining sign-offs. The next person should get directly to the blocking plan.
 
-**First change.** Show the environment and exact plan result on the existing action and sign-off surfaces. Keep ordinary plan requests responsive while the tool runs elsewhere. [Lifecycle steps and sign-offs](../lifecycles/default.md) · [campaign dependencies](../scripts/campaigns.py)
+**First change.** Show the environment and exact plan result on the existing action and sign-off surfaces. Keep ordinary plan requests responsive while the tool runs elsewhere. [Lifecycle steps and sign-offs](../lifecycles/default.md)
 
 ## 8. Open-source maintainer · GitHub forks and an existing editor
 

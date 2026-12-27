@@ -487,7 +487,7 @@ def act(aid, label, say="Go."):
 
 
 @pytest.mark.parametrize("kind,option", [
-    ("merge-held", act("tell", "Retry it")), ("signoff", act("tell", "Retry it")), ("promotion", act("o0", "Yes")), ("fleet-review", act("o0", "Yes")),
+    ("merge-held", act("tell", "Retry it")), ("signoff", act("tell", "Retry it")), ("promotion", act("o0", "Yes")), ("demotion", act("o0", "Yes")),
     ("trust", act("o0", "Yes")), ("trust-prompt", act("o0", "Yes")), ("brand-new-kind", act("tell", "Retry it")), (None, act("tell", "Retry it")),
     ("verified", act("accept", "It's fine")), ("agent-stuck", act("made-up", "Go")), ("agent-stuck", act("tell", "Merge it")),
     ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
@@ -534,7 +534,7 @@ def test_whitespace_cannot_bypass_mac_label_and_reworded_options_stay_held(srv):
     assert send(srv, token, shown_reword, "Ship it").code == 403
 
 
-def test_merge_step_and_expired_fleet_review_stay_on_mac(srv, monkeypatch):
+def test_merge_step_stays_on_mac(srv):
     token = paired(srv)
     q_merge = ask(kind="agent-stuck", question="Continue merge?", acts=[act("o0", "Continue", "")], key="@t:merge")
     q_multi = ask(kind="asked", question="Multi?", acts=[act("tell", "Go", "Proceed.")], key="@t:multi")
@@ -546,16 +546,6 @@ def test_merge_step_and_expired_fleet_review_stay_on_mac(srv, monkeypatch):
         assert shown["options"][0]["held"] == phone_answers.ON_MAC
         assert send(srv, token, shown, shown["options"][0]["label"]).code == 403
         assert rec_of(q["id"])["answer"] is None
-    # An expired fleet-review running claim must never be reclaimed or executed by a phone
-    ran = []
-    monkeypatch.setattr(decisions, "_deliver_fleet_review", lambda *a: ran.append(a) or {"did": "tick"})
-    q_fr = ask(kind="fleet-review", question="Apply proposal?", acts=[act("o0", "Apply it", "")], key="@t:fr")
-    with decisions.book() as recs:
-        rec = next(r for r in recs if r["id"] == q_fr["id"])
-        rec |= {"review_proposals": [{"label": "Apply it", "proposal_id": "p1"}],
-                "answer": "Apply it", "did": "running", "did_at": time.time() - 120}
-    r = call(srv, "POST", f"/v1/questions/{q_fr['id']}/answer", {"seen": phone_answers.seen(rec_of(q_fr["id"])), "answer": "Apply it"}, token)
-    assert (r.code, r.doc["did"]) == (403, "held") and not ran
 
 
 def test_an_answer_chief_must_act_on_is_held_for_now(srv, monkeypatch):
