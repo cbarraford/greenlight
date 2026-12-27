@@ -18,7 +18,7 @@ Proves:
   8. Center, Basement and Pipe share one window frame (issue 177); with UITEST_FULLSCREEN=1, a full-screen floor's
      Space is shared by every floor too.
   9. Every way between floors carries the workspace: by real clicks (AppKit's hit-testing, in-process) on the floor bars
-     (an L1 Center's and an extra Basement window's too), the orb and the glance; Center takes the keys natively, out of
+     (an L1 Center's and an extra Basement window's too) and the glance; Center takes the keys natively, out of
      the chat composer, and a click there keeps them through redraws (the Decision Queue open too); ⌘⇧U goes by where a ride is headed.
   10. Zero `webErrors`, zero `consoleErrors`, valid non-blank screenshots, and zero leaked tmux servers
      or Greenlight child processes on teardown.
@@ -2114,7 +2114,7 @@ def verify_floor_handoff(ui1: uitest.UITestSession) -> None:
 
 
 def press(ui1: uitest.UITestSession, *steps: str, timeout: float = 0.0) -> dict:
-    """The `press` action; with a timeout, retried while its window isn't shown yet (the orb comes back once a ride lands)."""
+    """The `press` action; with a timeout, retried while its window isn't shown yet (a level shows once its ride lands)."""
     deadline = time.time() + timeout
     while True:
         r = ui1.action("press", steps=list(steps))
@@ -2170,11 +2170,11 @@ def be_on(ui1: uitest.UITestSession, up: bool, desc: str) -> dict:
 
 
 def verify_floor_ways(ui1: uitest.UITestSession) -> None:
-    """Every way between floors a user takes (⌘⇧T, ⌘⇧G, the orb, the floor bars, the glance, the palette) carries the
+    """Every way between floors a user takes (⌘⇧T, ⌘⇧G, the floor bars, the glance, the palette) carries the
     workspace; a way asked mid-ride runs when the ride lands (headedUp)."""
     names, a, b = two_tabbed(ui1)
     be_on(ui1, True, "up to start")
-    for i, way in enumerate(["toggle", "orb", "floorBar:basement", "glance:basement", "palette:basement"]):
+    for i, way in enumerate(["toggle", "floorBar:basement", "glance:basement", "palette:basement"]):
         ws = (a, b)[i % 2]
         assert ui1.eval("dashboard", f"mc.ringPath({ws!r})")["result"] is True
         press(ui1, way)
@@ -2183,7 +2183,7 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
         print(f"ok  down by {way}: the Basement shows Center's workspace's tab")
         if way != "palette:basement":
             be_on(ui1, True, "back up")
-    for i, way in enumerate(["up", "orb", "floorBar:center", "glance:center", "palette:center"]):
+    for i, way in enumerate(["up", "floorBar:center", "glance:center", "palette:center"]):
         ws = (a, b)[i % 2]
         assert ui1.eval("terminal", f"term.follow({ws!r})")["result"] is True  # the Basement on that workspace's tab
         press(ui1, way)
@@ -2192,7 +2192,7 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
         print(f"ok  up by {way}: Center rings the tab's workspace")
         if way != "palette:center":
             be_on(ui1, False, "back down")
-    for steps in (["floorBar:basement", "toggle"], ["orb", "orb"], ["toggle", "up"], ["toggle", "glance:center"]):  # down, then back up mid-ride
+    for steps in (["floorBar:basement", "toggle"], ["toggle", "up"], ["toggle", "glance:center"]):  # down, then back up mid-ride
         assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
         assert ui1.eval("terminal", f"term.follow({b!r})")["result"] is True  # the Basement on another workspace's tab
         r = ui1.action("press", steps=steps)
@@ -2210,14 +2210,13 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
 
 
 def verify_real_clicks(ui1: uitest.UITestSession) -> None:
-    """A real mouse click on the floor bars, the orb and the glance's rows carries the workspace both ways. The click is an
+    """A real mouse click on the floor bars and the glance's rows carries the workspace both ways. The click is an
     AppKit mouse-down/up that NSWindow.sendEvent hit-tests to the control (in-process: --uitest's windows ignore the
     window server's mouse, and posting HID events needs an Accessibility grant); the glance is GlanceView in a panel."""
     names, a, b = two_tabbed(ui1)
     be_on(ui1, True, "up to start")
     assert ui1.state()["waitingCount"] == 0, "a waiting question puts its buttons before the glance's Center and Basement"
     ways = [("Center's floor bar", ["click:Floors#2@dashboard"], ["click:Floors#1@terminal"]),
-            ("the orb", ["click:@orb"], ["click:@orb"]),
             ("the glance", ["glance", "click:GlanceView#5@glance"], ["glance", "click:GlanceView#4@glance"])]
     for what, down, up in ways:
         assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
@@ -2303,12 +2302,12 @@ def verify_native_keys(ui1: uitest.UITestSession) -> None:
     # Which hands the keys over is a race: the ring's reply landing before Center's show() (keysOnShow, the usual one on a
     # ride) or after (at once). Each way once, then ⌘⇧G again until show() has handed them over; the extra Basement
     # window's way up (verify_window_floor_bars) always hands them at once.
-    shown = any([up_from_composer(way) for way in (["up"], ["click:Floors#1@terminal"], ["click:@orb"])])  # a list: every way runs
+    shown = any([up_from_composer(way) for way in (["up"], ["click:Floors#1@terminal"])])  # a list: every way runs
     for _ in range(8):
         if shown:
             break
         shown = up_from_composer(["up"])
-    assert shown, "show() never handed the keys over in 11 ways up"
+    assert shown, "show() never handed the keys over in 10 ways up"
     composer_keys(ui1)
     press(ui1, "queue")
     ui1.wait_for("dashboard", "ui.dq.open && document.getElementById('dq').contains(document.activeElement)", timeout=5)
@@ -2339,9 +2338,22 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     assert ringed(ui1) != names[a], "a refresh focused the ringed hex with the keys in the composer"
     assert ui1.eval("dashboard", "mc.focus().path")["result"] == a, "the ring waiting for the keys isn't Center's focus"
     print("ok  refresh with the keys in the composer: they stay there, no hex focused; the ring still reads as Center's")
-    press(ui1, "keys")  # natively, as show() hands them over: the page's focus event rings it again
+    press(ui1, "keys")  # natively, as show() hands them over: CenterWeb's keysBack / focus event rings it again
     wait_state(ui1, lambda st: st["keys"] == "page", "the page has the keys")
-    ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
+    try:
+        ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
+    except TimeoutError as e:
+        if not str(e).startswith("wait_for("):
+            raise
+        def _probe(fn, label):
+            try:
+                return fn()
+            except Exception as err:
+                return f"<{label} failed: {err}>"
+        diag = _probe(lambda: ui1.eval("dashboard", "({active: document.activeElement?.tagName, id: document.activeElement?.id || null, name: document.activeElement?.dataset?.name || null, hasFocus: document.hasFocus(), keysAway, ringLater, page: ui.page?.name || null})"), "eval")
+        st = _probe(ui1.state, "state")
+        keys = st.get("keys", st) if isinstance(st, dict) else st
+        raise TimeoutError(f"{e}; state.keys={keys!r} diag={diag}") from e
     print("ok  the keys back in the page (natively): the ring comes back with them")
     refreshed()
     assert ringed(ui1) == names[a] and ui1.state()["keys"] == "page", "a refresh with the page's keys lost the ring"
