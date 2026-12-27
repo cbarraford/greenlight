@@ -1817,8 +1817,18 @@ esac
             assert ui1.screenshot(p, window="bugReport")["ok"], p.name
             assert_png(p)
 
+    def dash_bug_hangs() -> list[dict]:
+        return [e for e in _jsonl(ui1.home / "diag" / "app.jsonl") if e.get("kind") == "hang" and e.get("op") == "dash:bug"]
+
     try:
-        r = ui1.action("bugReport", open=True)
+        # #1102: the first click on #bug-btn must open Report a bug promptly without blocking the main thread
+        # past the 2 s hang threshold or logging a dash:bug hang.
+        ui1.wait_for("dashboard", "Boolean(document.querySelector('#bug-btn'))", timeout=10)
+        t0 = time.monotonic()
+        assert ui1.click("dashboard", "#bug-btn")["ok"]
+        r = until("Report a bug opened from #bug-btn", lambda r: r["visible"])
+        first_open_s = time.monotonic() - t0
+        assert first_open_s < 2.0, f"first #bug-btn click blocked for {first_open_s:.2f}s (hang limit 2.0s)"
         assert r["visible"] and r["stage"] == "edit" and not r["files"], r
         shot("empty")
         click("bug:preview")
@@ -1884,13 +1894,14 @@ esac
         assert ui1.action("press", steps=["click:id:bug:discard@bugReport"])["ok"]
         r = until("discarded", lambda r: not r["visible"])
         assert not r["title"], r
+        assert not (hangs := dash_bug_hangs()), f"bug report triggered hang detector: {hangs}"
     finally:
         gh.unlink(missing_ok=True)
         if was is not None:
             gh.write_text(was)
             gh.chmod(0o755)
         ui1.action("setAppearance", to="system")
-    print("ok  Bug report: title needed, Escape asks, ticked picture sent under a neutral name and removed from the host, GitHub's form without gh")
+    print(f"ok  Bug report: first open {first_open_s:.2f}s, title needed, Escape asks, ticked picture sent under a neutral name and removed from the host, GitHub's form without gh")
 
 
 def verify_model_picker(ui1: uitest.UITestSession, shot_dir: Path) -> None:

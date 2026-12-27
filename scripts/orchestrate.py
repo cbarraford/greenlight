@@ -3430,6 +3430,31 @@ def _blocked_push(r, card, status, head, block, tried, ask):
             "hold": {"status": status, "head": head, "audit": contracts, "unavailable": block["error"], "human": True}}
 
 
+def _carried_ahead_action(r, status, head, token, spent, here, ok, ask):
+    """Honor an answered `ahead` publish question across fast-forward follow-up commits without re-asking."""
+    if status != "ahead":
+        return None
+    carried = fullsend.publish_carried_answer(r, head, status)
+    if not carried:
+        return None
+    c_act = asks.chosen(carried)
+    if not c_act or c_act.get("id") not in asks.OWN:
+        return None
+    did = carried.get("did")
+    if did is None:
+        return {"do": "skip", "why": "your answer is waiting to run"}
+    if did == "done" and time.time() - (carried.get("did_at") or 0) < asks.AGAIN_SECS:
+        return {"do": "skip", "why": "your answer covers these commits"}
+    if (did in ("done", "over") and c_act.get("pushes")
+            and carried.get("answer_via") in greenlight.decisions.REPLY):
+        parsed = fullsend.parse_publish_key(carried.get("key"), r.get("card"))
+        if parsed and parsed[0] != head and time.time() - (carried.get("answered") or 0) <= greenlight.decisions.LATE_SECS:
+            spent_after = [d for d in spent if (d.get("ts") or 0) > (carried.get("answered") or 0)]
+            if ok and not ask and not open_question(r) and not here and len(spent_after) < MAX_AUTO_ATTEMPTS:
+                return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
+    return None
+
+
 def _recover_local(r, card, ask=False):
     """What to do with local work the PR doesn't have: a push dispatch, a hold (its question), a skip, or None.
     ask: its agent waits on you or its row is parked: only your "Push it" launches; a push Full send would make by itself is
@@ -3470,6 +3495,8 @@ def _recover_local(r, card, ask=False):
     block = status in ("ahead", "diverged") and head and audit.push_objection(r, head, target)
     if block and (blocked := _blocked_push(r, card, status, head, block, tried, ask)):
         return blocked
+    if not block and (carried := _carried_ahead_action(r, status, head, token, spent, here, ok, ask)):
+        return carried
     fresh = ok and (not here or bool(block)) and tried < MAX_AUTO_ATTEMPTS
     key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
     if ok and fresh and not ask and status == "ahead":

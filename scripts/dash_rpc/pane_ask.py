@@ -61,6 +61,9 @@ def _default_ask(prompt: str, model: Any, effort: str, fallbacks: Any = None, sl
     return ask(prompt, model, effort, fallbacks=fallbacks, slot=slot)
 
 
+NOT_WAITING_ERR = "its agent isn't waiting on you any more"
+
+
 def _shared_name(name: str) -> str:
     return f"more than one workspace here is named {name}; answer it in its workspace"
 
@@ -133,7 +136,7 @@ def waiting_term(
         row = resolve("_scan_of", _default_scan_of, source=source)(w["worktreeId"])
         state = live_state(row.get("agent") if isinstance(row.get("agent"), dict) else {}, ag, w)
     if not any_state and state != "waiting" and not (done_ok and state == "done"):
-        return "its agent isn't waiting on you any more"
+        return NOT_WAITING_ERR
     pane = (ag or {}).get("paneKey")
     term_list = all_terms if all_terms is not None else greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
     terms = [
@@ -947,7 +950,7 @@ def answer_batch(name: str, answers: Any, *, source: DashDataSource | None = Non
     tail = rd.get("tail") or []
     agy = ade_common.agy_question(tail)
     if ag.get("state") == "done" and not agy:
-        return {"error": "its agent isn't waiting on you any more"}
+        return {"error": NOT_WAITING_ERR}
     if (rd.get("draft") or "").strip():
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     if (_live_ask(ag, tail) or {}).get("kind") == "trust":
