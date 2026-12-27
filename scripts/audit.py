@@ -2863,7 +2863,7 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
                      "\n".join(lines(res)) or "audit passed: push"]))
     if not res["ok"]:
         import yolo  # noqa: PLC0415
-        if not (execute and handoff and scoped and not force and yolo.passes_push(row, sha, res)):
+        if not (execute and handoff and (scoped or force) and yolo.passes_push(row, sha, res)):
             return 3
         print("YOLO: every try was used up, so these objections are assumed good: push")
     check_handoff = recorded or (execute and handoff and (scoped or force))

@@ -3931,8 +3931,6 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
     if q == "later":
         return None
-    if q and "held" in q:
-        return q
     if q:  # answered already: nothing about it is asked, whatever the caller wanted
         reuse, ask, never_auto, verbatim = None, False, False, False
     elif reuse and reuse.get("acts"):
