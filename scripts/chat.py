@@ -662,14 +662,45 @@ def done_refresh(lines):
             "conflict, other steps): when the user asks about those or the whole board, run `" + RESCAN + "`.")
 
 
+DONE_MAX_CHARS = 8000
+DONE_MORE = "- (more buttons before these, not listed)"
+
+
+def _bound_done_lines(lines):
+    items = [line for line in (lines or "").splitlines() if line.strip()]
+    text = "\n".join(items)
+    if len(text) <= DONE_MAX_CHARS:
+        return text, False
+    had_more = any(line == DONE_MORE for line in items)
+    non_more = [line for line in items if line != DONE_MORE]
+    if not non_more:
+        return DONE_MORE, True
+    budget = DONE_MAX_CHARS - len(DONE_MORE) - 1
+    kept: list[str] = []
+    used = 0
+    for line in reversed(non_more):
+        add = len(line) + (1 if kept else 0)
+        if used + add > budget:
+            break
+        kept.append(line)
+        used += add
+    if kept:
+        kept.reverse()
+        return "\n".join([DONE_MORE, *kept]), True
+    newest = non_more[-1]
+    if len(non_more) > 1 or had_more:
+        return f"{DONE_MORE}\n…{newest[-(budget - 1):]}", True
+    return f"…{newest[-(DONE_MAX_CHARS - 1):]}", True
+
+
 def done_note(lines):
     """The dashboard buttons the user pressed since Chief's last turn and how each ended (the app's Core.acted, #175).
     Kept out of the message itself, so decisions.heard / turn_kind and GREENLIGHT_REQUEST still see only what was typed."""
-    lines = "\n".join(line for line in (lines or "").splitlines() if line.strip())[:8000]
+    body, truncated = _bound_done_lines(lines)
     return ("(Greenlight, not typed by the user: since your last turn they pressed these dashboard buttons themselves; "
             "each line is how it ended. Don't ask about or redo what's done, and say so if they ask whether you saw it. "
-            + done_refresh(lines.splitlines()) + ")\n"
-            + lines + "\n\n") if lines else ""
+            + done_refresh([] if truncated else body.splitlines()) + ")\n"
+            + body + "\n\n") if body else ""
 
 
 WRAP = "USER MESSAGE (reply to this): "
