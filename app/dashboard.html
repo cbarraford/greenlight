@@ -2008,7 +2008,7 @@ const SEGS = ["overview", "list"], VIEWS = ["runway", "fullsend", ...SEGS];  // 
 const savedView = k => { const v = localGet(k); return v === "loft" ? "runway" : VIEWS.includes(v) ? v : "overview" };  // loft: Runway's name until 2026-12
 const ui = {view: savedView("view"),  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  goalPart: "", runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyLane: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the goal opened (a workspace of it), all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
+  goalPart: "", runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyLane: null, rwyTop: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the goal opened (a workspace of it), all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
@@ -8021,7 +8021,9 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const sc = syncScreen(), main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   let top = keep;
-  if (ui.view !== "runway") ui.rwySent = ui.rwyUndo = null;
+  if (ui.view !== "runway") { ui.rwySent = ui.rwyUndo = ui.rwyTop = null; if (!ui.page && main.classList.contains("rwymode")) top = 0 }  // Center opens at its own top, not at Runway's place
+  else if (!ui.page && !arr(ui.snap?.pucks).length) ui.rwyTop ??= keep;  // a board that's empty for a moment has nothing to scroll: your place waits for the next one
+  else if (!ui.page && ui.rwyTop != null) { top = ui.rwyTop; ui.rwyTop = null }
   const {same: sameScreen, screen, wasPage, curPage} = sc;
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
   // Runway's cards and Full send's fleet go by place, not by whose they are: as before, only a page that has the focus gives theirs back
@@ -8167,7 +8169,7 @@ function dashSnapState(){
   }
   const fspb = main?.querySelector(".fspb:not([hidden])");
   const scroll = {
-    main: Math.round(main?.scrollTop || 0),
+    main: Math.round(ui.rwyTop ?? (main?.scrollTop || 0)),
     acards: Math.round(main?.querySelector(".acards")?.scrollTop || 0),
     fsTree: Math.round(main?.querySelector(".fstw")?.scrollTop || 0),
     fsPane: Math.round(fspb ? fspb.scrollTop : (ui.fsPb ? ui.fsPb[1] : 0) || 0),

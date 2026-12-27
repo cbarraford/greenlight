@@ -2797,24 +2797,38 @@ test("Runway: at 480px a long answer, title or name wraps inside its card and ro
 });
 test("Runway: a relaunch opens the row you had open, whichever host's board comes first; what you do meanwhile wins", async page => {
   const browser = page.context().browser(), full = runwaySnap(), part = {...runwaySnap(), scanned: 2, pucks: full.pucks.filter(x => !["base", "top"].includes(x.name))};
+  const more = Array.from({length: 40}, (_, i) => ({...puck("s" + i, "Stacked " + i, "working"), full_send: true, path: "/w/s" + i}));  // long enough to scroll
+  full.pucks.push(...more); part.pucks.push(...more);
+  const at = w => w.evaluate(() => document.getElementById("main").scrollTop), frames = w => w.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
   const open = w => w.$$eval(".rwyname[aria-expanded=true]", es => es.map(e => e.textContent)), put = (w, s) => w.evaluate(s => mc.update(s), s);
-  const saved = async click => {  // open it, quit
+  const saved = async (click, name) => {  // open it, scroll, quit
     const p = await boot(browser, {view: "runway"});
     try {
       await put(p, full); await click(p);
-      await p.waitForFunction(() => __posts.some(m => m.cmd === "saveState" && m.state.lane));
-      await put(p, part); assert.deepEqual(await open(p), full.pucks && (await open(p)).filter(t => t !== "Part 1"), "its host dropped out");
-      await put(p, {...full, scanned: 3}); assert.equal((await open(p)).length, 1, "and came back while you read it");
+      await p.evaluate(() => { document.getElementById("main").scrollTop = 300 });
+      await p.waitForFunction(() => __posts.some(m => m.cmd === "saveState" && m.state.lane && m.state.scroll.main === 300));
+      await put(p, part); assert.deepEqual(await open(p), name === "Part 1" ? [] : [name], "its host dropped out");
+      await put(p, {...full, scanned: 3}); assert.deepEqual(await open(p), [name], "and came back while you read it");
+      assert.equal(await at(p), 300);
       assert.deepEqual(p._errs, []);
       return (await posts(p, "saveState")).at(-1).state;
     } finally { await p.close() }
   };
-  const relaunch = async (st, ...boards) => { const w = await boot(browser, {view: "runway"}); await w.evaluate(st => mc.restoreState(st), st); for (const b of boards) await put(w, b); return w };
-  const track = await saved(p => p.click("li.rwytrack .rwyname:has-text('Part 1')")), goal = await saved(async p => { await p.click("#rwy-goals"); await p.click(".rwyt .rwyname:has-text('Quiet one')") });
+  const relaunch = async (st, ...boards) => {  // a bare page: no board yet
+    const w = await browser.newPage({viewport: {width: 1300, height: 900}});
+    w._errs = []; w.on("pageerror", e => w._errs.push(e.message));
+    await w.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
+    await w.goto(PAGE);
+    await w.evaluate(st => mc.restoreState(st), st);
+    for (const b of boards) { await put(w, b); await frames(w) }
+    return w;
+  };
+  const track = await saved(p => p.click("li.rwytrack .rwyname:has-text('Part 1')"), "Part 1"), goal = await saved(async p => { await p.click("#rwy-goals"); await p.click(".rwyt .rwyname:has-text('Quiet one')") }, "Quiet one");
   for (const [st, name] of [[track, "Part 1"], [goal, "Quiet one"]]) for (const boards of [[full], [part, full], [part, {...part, scanned: 3, pucks: []}, {...part, scanned: 4}, {...full, scanned: 5}]]) {
     const w = await relaunch(st, ...boards);
     try {
       assert.deepEqual(await open(w), [name], `after ${boards.length} boards`);
+      assert.equal(await at(w), 300, `where you were, after ${boards.length} boards`);
       assert.equal(await w.evaluate(() => dashSnapState().lane), st.lane);
       assert.deepEqual(w._errs, []);
     } finally { await w.close() }
@@ -2822,10 +2836,30 @@ test("Runway: a relaunch opens the row you had open, whichever host's board come
   const w = await relaunch(track, part);
   try {
     assert.equal(await w.evaluate(() => dashSnapState().lane), track.lane, "quitting before its host answers still keeps it");
-    await w.click(".rwyt .rwyname:has-text('Pick a store')"); await put(w, {...full, scanned: 9});
+    await w.click("#rwy-goals"); await w.click(".rwyt .rwyname:has-text('Pick a store')"); await put(w, {...full, scanned: 9});
     await w.evaluate(() => { ui.rwyGoals = true; renderMain() });
     assert.deepEqual(await open(w), ["Pick a store"], "you've moved on: nothing else opens under you");
   } finally { await w.close() }
+  const q = await relaunch(track, full);
+  try {
+    await q.evaluate(() => mc.pickProjects()); await q.waitForSelector("#pp:not([hidden])");
+    await q.keyboard.press("Escape"); await q.waitForSelector("#pp", {state: "hidden"});
+    assert.deepEqual(await open(q), ["Part 1"], "a pop-up takes its own Esc");
+    await q.evaluate(() => { document.activeElement.blur() }); await q.keyboard.press("Escape");
+    assert.deepEqual([await open(q), await q.evaluate(() => dashSnapState().lane)], [[], null], "the next one closes the row, for good");
+    await put(q, {...full, scanned: 9}); assert.deepEqual(await open(q), []);
+    assert.deepEqual(q._errs, []);
+  } finally { await q.close() }
+  const f = await relaunch(track);
+  try {
+    await f.setViewportSize({width: 1300, height: 300});
+    await f.evaluate(([a, b]) => { mc.update(a); mc.floor("greenlight"); mc.paletteAction("view", "list"); mc.update(b) }, [part, {...full, scanned: 9, pucks: full.pucks.map(x => ({...x, full_send: false, mr: null}))}]);  // before the frame that puts the scroll back
+    await frames(f);
+    assert.deepEqual(await f.evaluate(() => { const m = document.getElementById("main"); return [m.scrollTop, m.scrollHeight > m.clientHeight + 300] }), [0, true], "Runway's scroll isn't put on Center");
+    await f.evaluate(() => { document.getElementById("main").scrollTop = 120 });
+    assert.equal(await f.evaluate(() => dashSnapState().scroll.main), 120, "Center saves its own scroll");
+    assert.deepEqual(f._errs, []);
+  } finally { await f.close() }
 });
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's
