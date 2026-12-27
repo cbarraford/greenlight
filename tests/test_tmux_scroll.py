@@ -395,6 +395,8 @@ def test_a_drag_shows_no_position_badge_and_the_wheel_still_does(pane):
 
 def test_a_links_url_reaches_the_page():
     """tmux forwards OSC 8 only to a client with the hyperlinks feature; without it the page gets a label and no URL."""
+    if _tmux_version() < (3, 4):
+        pytest.skip("tmux forwards links from 3.4")
     p = Pane("nano")
     try:
         p.send(b"printf '\\033]8;;https://example.org/%s\\033\\\\docs\\033]8;;\\033\\\\\\n' page\r")
@@ -413,6 +415,19 @@ def test_a_wheel_event_that_arrives_in_two_pieces_still_scrolls():
         p.send(UP[1:])
         assert p.fmt("#{pane_in_mode}") == "1"
         assert p.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1] == "$", "nothing was typed"
+    finally:
+        p.close()
+
+
+def test_an_arrow_key_that_arrives_in_two_pieces_is_an_arrow():
+    """An app that asked for application cursor keys gets ESC O A; with escape-time 0 it got Escape, then the letters [A."""
+    p = Pane("nano")
+    try:
+        p.send(b"printf '\\033[?1h'; cat -v\r")
+        os.write(p.fd, b"\x1b")
+        time.sleep(0.005)
+        p.send(b"[A\r")
+        assert "^[OA" in p.tmux("capture-pane", "-p", "-t", "s1").splitlines()
     finally:
         p.close()
 

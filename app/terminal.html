@@ -1549,7 +1549,7 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
       }
       reconnect(p, true); render();
     });
-    t.onResize(({cols, rows}) => post({cmd: "size", id, cols, rows}));
+    t.onResize(({cols, rows}) => { p.region = null; post({cmd: "size", id, cols, rows}) });  // the core drops its scroll region too
     // cmd is typed, as you would, when it fits the TTY's line: typed before the shell reads it, a line waits in a buffer that on
     // macOS holds 1024 bytes and drops the rest, Enter too. Longer (an agent's brief): the pane's session runs it (paneCmd's run),
     // sent again by a reconnect until paneCmd says it has it (RUN_MARK).
@@ -6374,7 +6374,8 @@ function trimHistory(p, count){
     fnd.t = null; fnd.hits = [];  // the next Find rescans, including new output
   }
 }
-function writeOutput(p, bytes){
+// `scrolled`: the rows these bytes push off the top, when the caller knows. Returns the rows evicted from the history.
+function writeOutput(p, bytes, scrolled){
   const t = p.t, before = t.getScrollbackLength(), view = t.viewportY;
   // No eviction counter is exported. On a rolling log, account for lines
   // appended in the same write that retired a page, including large batches.
@@ -6382,13 +6383,13 @@ function writeOutput(p, bytes){
   const watch = before && tracked && !t.wasmTerm.isAlternateScreen();
   const start = watch ? t.buffer.active.cursorY : 0;
   t.write(bytes);
-  if (!watch || t.wasmTerm.isAlternateScreen()) return;
+  if (!watch || t.wasmTerm.isAlternateScreen()) return 0;
   const after = t.getScrollbackLength();
   let lost = 0;
   if (after < before || bytes.length > 128) {
     let lines = 0;
     for (let i = bytes.indexOf(10); i >= 0; i = bytes.indexOf(10, i + 1)) lines++;
-    const added = start + lines - t.buffer.active.cursorY;
+    const added = scrolled ?? start + lines - t.buffer.active.cursorY;
     if (after < before || (added > after - before && bytes.indexOf(27) < 0)) {
       lost = Math.min(before, Math.max(0, before - after + Math.max(0, added)));
     }
@@ -6404,6 +6405,7 @@ function writeOutput(p, bytes){
       t.scrollAnimationStartY = Math.min(after, t.scrollAnimationStartY + delta);
     }
   }
+  return lost;
 }
 // The vendored core answers DSR itself. Supplement only the queries it leaves
 // unanswered. Keep control strings opaque (no replies to text inside a DCS).
@@ -6427,18 +6429,19 @@ function terminalControl(p, code){
     p.reply(`\x1b]11;rgb:${rgb}\x1b\\`);
   }
 }
-// The scroll region (CSI r) when it is only part of the screen; a resize resets it.
-function partRegion(p){ const g = p.region; return g?.rows === p.t.rows && (g.top > 0 || g.bottom < g.rows - 1) ? g : null }
+// The scroll region (CSI r) when it is only part of the screen. A resize or ESC c resets it.
+function partRegion(p){ const g = p.region; return g && (g.top > 0 || g.bottom < p.t.rows - 1) ? g : null }
 // tmux scrolls part of the screen without redrawing the text in it, so that text's links move here. `seq` is the bytes
 // that may scroll, `kind` their final letter: D line feed, M reverse index; S T L N are CSI S, T, L and M.
 function scrollLinks(p, seq, kind, n){
-  const t = p.t, y = t.wasmTerm.getCursor().y, sb = t.getScrollbackLength();
+  const t = p.t, y = t.wasmTerm.getCursor().y;
   let {top, bottom} = partRegion(p) || {top: 0, bottom: t.rows - 1}, up = "DSN".includes(kind) ? n : -n;
   if (kind === "D" && y !== bottom || kind === "M" && y !== top) up = 0;  // only moves the cursor
   if (kind === "L" || kind === "N") { if (y < top || y > bottom) up = 0; else top = y }
-  writeOutput(p, seq);
+  up = Math.min(up, bottom - top + 1);
+  const was = t.getScrollbackLength(), sb = was - writeOutput(p, seq, top ? 0 : Math.max(0, up));
   const grew = t.getScrollbackLength() - sb;  // rows that left the top may have gone to the history
-  if (grew < 0 || !up && !grew) return;
+  if (!up && !grew) return;
   const to = row => {
     const at = row - sb, now = at - up;
     if (at < 0) return row;
@@ -6475,6 +6478,7 @@ function writeStream(p, bytes){
     if (!c.type) {
       if (n === 27) continue;
       c.type = String.fromCharCode(n);
+      if (c.type === "c") p.region = null;
       if ("DEM".includes(c.type) && linked()) scroll(i - 1, i + 1, c.type === "M" ? "M" : "D", 1);
       if (!"[]P^_X".includes(c.type)) c = null;
       continue;
@@ -6500,8 +6504,10 @@ function writeStream(p, bytes){
     }
     if (c.type === "[" && "rSTLM".includes(String.fromCharCode(n))) {
       const m = /^(\d*)(?:;(\d*))?[rSTLM]$/.exec(String.fromCharCode(...c.data)), rows = p.t.rows;
-      if (m && n === 114) p.region = {top: (+m[1] || 1) - 1, bottom: Math.min(+m[2] || rows, rows) - 1, rows};
-      else if (m && m[2] === undefined && linked()) scroll(i - c.data.length - 1, i + 1, n === 77 ? "N" : String.fromCharCode(n), +m[1] || 1);
+      if (m && n === 114) {
+        const top = (+m[1] || 1) - 1, bottom = Math.min(+m[2] || rows, rows) - 1;
+        if (top < bottom) p.region = {top, bottom};  // the core ignores any other
+      } else if (m && m[2] === undefined && linked()) scroll(i - c.data.length - 1, i + 1, n === 77 ? "N" : String.fromCharCode(n), +m[1] || 1);
     }
     if ((c.type === "[" && "ctJl".includes(String.fromCharCode(n))) ||
         c.type === "]" && !c.ignore && c.data.length <= 4096) {

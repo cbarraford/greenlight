@@ -6333,9 +6333,54 @@ test("OSC 8 links stay on their text when part of the screen scrolls", async pag
   for (const [name, at] of Object.entries(got)) {
     let w = want[name.replace(/ from the top|, a byte at a time/g, "")];
     if (!name.includes("from the top")) w = w.replace("3=3@1 ", "");  // row 2 is the region's first: row 1 is outside it
-    else if (name.startsWith("reverse index")) w = "3=3@3 6=6@6 9=9@9 12=12@12";  // row 2 isn't the top there
     if (name.includes("from the top") && name.startsWith("reverse index")) w = "3=3@4 6=6@7 9=9@10 12=12@12";  // the second one is at the top
     assert.equal(at, w, name);
+  }
+});
+
+test("OSC 8 links stay on their text after a resize, a reset, an invalid scroll region and history eviction", async page => {
+  // docs 5 lands on row 3, where docs 3 was: a stale region would open 3's URL there.
+  const got = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, out = {}, feed = s => term.feed(p.id, btoa(s));
+    const link = n => `\x1b[${n};1H\x1b]8;;https://example.org/${n}\x1b\\docs\x1b]8;;\x1b\\ ${n}.`;
+    const look = () => {
+      const r = host0(p).getBoundingClientRect(), sb = t.getScrollbackLength(), rows = [];
+      for (let y = 0; y < t.rows; y++) {
+        const text = t.buffer.active.getLine(sb + y).translateToString(true);
+        const url = cellLinkAt(p, {clientX: r.left + 1.5 * r.width / t.cols, clientY: r.top + (y + .5) * t.renderer.charHeight})?.url || "";
+        if (text.startsWith("docs") || url) rows.push(`${text.slice(5, -1)}=${url.split("/").pop()}@${y + 1}`);
+      }
+      return rows.join(" ");
+    };
+    const {cols, rows} = t, links = () => feed([3, 5, 9, 12].map(link).join("")), full = () => feed(`\x1b[${rows};1H\n\n`);
+    const cases = {
+      "narrower": () => { feed("\x1b[2;10r"); t.resize(cols - 10, rows); links(); full() },
+      "height there and back": () => { feed("\x1b[2;10r"); t.resize(cols, rows - 2); t.resize(cols, rows); links(); full() },
+      "ESC c": () => { feed("\x1b[2;10r\x1bc"); links(); full() },
+      "top at bottom": () => { links(); feed("\x1b[5;5r"); full() },
+      "top below bottom": () => { links(); feed("\x1b[10;5r"); full() },
+      "top off the screen": () => { links(); feed("\x1b[99r"); full() },
+      "invalid inside a valid one": () => { links(); feed("\x1b[2;10r\x1b[5;5r\x1b[10;1H\n\n") },
+      "more lines than the region": () => { links(); feed("\x1b[1;10r\x1b[99S") }
+    };
+    for (const [name, go] of Object.entries(cases)) { t.resize(cols, rows); feed("\x1b[r\x1b[2J"); go(); out[name] = look() }
+    // One line at a time through a region at the top, until the history drops a page: the rows below stay where they are.
+    t.resize(cols, rows); feed("\x1b[r\x1b[2J" + [11, 12].map(link).join("") + "\x1b[1;10r\x1b[10;1H");
+    let evicted = 0, last = t.getScrollbackLength();
+    out.wrong = [];
+    for (let i = 0; i < 30000 && evicted < 2; i++) {
+      feed("\n");
+      const now = t.getScrollbackLength();
+      if (now < last) { evicted++; out.wrong.push(look()) }
+      last = now;
+    }
+    feed("\n"); out.wrong.push(look());
+    return out;
+  });
+  const {wrong, ...cases} = got, scrolled = "3=3@1 5=5@3 9=9@7 12=12@10";
+  assert.deepEqual(wrong, Array(3).fill("11=11@11 12=12@12"), "two evictions, then one more line");
+  for (const [name, at] of Object.entries(cases)) {
+    assert.equal(at, {"invalid inside a valid one": "5=5@3 9=9@7 12=12@12", "more lines than the region": "12=12@12"}[name] || scrolled, name);
   }
 });
 
