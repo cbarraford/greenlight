@@ -2090,7 +2090,7 @@ def test_cleanup_truncated_prefetch_seed_invalidation_and_mismatched_base_fail_c
     """Covers Review 1/2/3 cleanup & scan edge cases:
     (1) Non-fork main + conditional-fork worktree with truncated 30-PR prefetch page pages to find open PR #7;
     (2) Stale last.json seeds (both mr=None and open mr, fork<->non-fork) are rejected on origin mismatch;
-    (3) Conditional include changing base project fails closed to skip;
+    (3) Conditional include changing base project fails closed in cleanup;
     (4) Conditional include making worktree non-fork uses that worktree's projectId in greenlight.scan."""
     import ade_basement
     import cleanup
@@ -2173,7 +2173,7 @@ def test_cleanup_truncated_prefetch_seed_invalidation_and_mismatched_base_fail_c
     cleanup._LAST_DATA_CACHE = (None, {})
     assert cleanup._seeded_mrs(repo_obj, str(wt), "patch-1", "patch-1", [], wt_sha, allow_seed=True, head_repo="") is None
 
-    # (3) Conditional include changing wt's base project to another/repo fails closed in cleanup (skip).
+    # (3) Conditional include changing wt's base project to another/repo fails closed in cleanup.
     inc_other = tmp_path / "wt-other-base.gitconfig"
     inc_other.write_text('[remote "origin"]\n\turl = https://github.com/other/repo.git\n[remote "upstream"]\n\tgh-resolved =\n')
     cfg.write_text(f'[includeIf "onbranch:patch-1"]\n\tpath = {inc_other}\n' + orig_cfg)
@@ -2319,7 +2319,7 @@ def test_commented_and_inline_remote_headers_honored_in_scan_and_repo_list(tmp_p
 
 def test_local_gates_and_ws_state_select_upstream_develop_without_upstream_head(tmp_path, monkeypatch):
     """Targetless local_gates.base_ref and ws_state.base_ref select upstream/develop (not stale origin/develop)
-    when upstream has only develop and no upstream/HEAD, so a docs-only commit skips a failing *.py gate."""
+    when upstream has only develop and no upstream/HEAD, so a docs-only commit leaves a failing *.py gate out of scope."""
     import local_gates
     import ws_state
 
