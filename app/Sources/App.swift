@@ -1626,7 +1626,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     var l1Paths: [String]? { sel(l1Only, "paths") }
     var l1Repos: [String]? { sel(l1Only, "repos") }  // the dashboard matches them against its own fresh trees: l1Paths is only as new as the last trees
-    var l1Dirs: [String]? { sel(l1Only, "dirs") }
     func refreshProjects() {
         let trees = (lastTreesObj?["trees"] as? [[String: Any]]) ?? []
         if let rawHosts = lastTreesObj?["repoHosts"] {
@@ -1824,7 +1823,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         savedProjectsCache = parsed
         return parsed
     }
-    func invalidateSavedProjectsCache() { savedProjectsCacheLoaded = false; savedProjectsCacheKey = nil }
     /// The projects ([{id, name, repos, dirs, dir?}]) from Settings › Projects: checked, saved, sent to every terminal window.
     @discardableResult
     func saveProjects(_ any: Any?) -> Bool {

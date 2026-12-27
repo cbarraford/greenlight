@@ -186,7 +186,6 @@ struct SuggestTry {
         self.key = key; self.at = at; self.attempts = max(1, attempts)
     }
 }
-let suggestRetrySecs: TimeInterval = 600
 let suggestRetrySchedule: [TimeInterval] = [600, 1800, 7200]
 
 /// Exponential retry delay for repeated `dash.py suggest` attempts on the same key: 600s -> 1800s -> 7200s.

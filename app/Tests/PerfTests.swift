@@ -719,7 +719,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let pending = queue.dueSuggestions(now: t, limit: 2)
         _ = queue.suggesting.finish("ws-a")
         let next = queue.dueSuggestions(now: t, limit: 2)
-        let due = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySecs), limit: 2)
+        let due = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySchedule[0]), limit: 2)
         check("perf: manual suggestions take capacity and retry clocks still advance",
               pending == ["ws-b"] && next == ["ws-a"] && due == ["ws-a", "ws-b"])
         var changedRow = b
@@ -728,7 +728,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let page = queue.startPages(limit: 1)
         let newKey = queue.dueSuggestions(now: t)
         queue.replaceRows([])
-        let cleared = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySecs))
+        let cleared = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySchedule[0]))
         check("perf: a changed signature opens a new attempt, and an empty board clears pending work",
               page.first?.signature == "b2" && newKey == ["ws-b"] && cleared.isEmpty)
     }
@@ -764,10 +764,10 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
     // 10. suggestDue: a key not tried yet, or the same key again only after the retry wait (a failed run)
     do {
         let t0 = Date(timeIntervalSince1970: 1_000_000), tried = SuggestTry(key: "k1", at: t0)
-        check("perf: suggestDue asks for a new key at once and retries the same key only after suggestRetrySecs",
+        check("perf: suggestDue asks for a new key at once and retries the same key only after the first retry delay",
               suggestDue(nil, key: "k1", now: t0) && suggestDue(tried, key: "k2", now: t0.addingTimeInterval(1))
-                && !suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySecs - 1))
-                && suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySecs)))
+                && !suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySchedule[0] - 1))
+                && suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySchedule[0])))
     }
     // 11. LocalTmux: binary resolution, shlex tokenization, direct-tmux argv, live server options-once & deaf guard (#201)
     do {
