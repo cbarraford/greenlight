@@ -460,9 +460,9 @@ A model can only add to what the patterns find: it can add a hold or a draft but
 
 The top floor, for work you've handed over. Reach it from the floor bar, with ⌘↑ from Center, or as "Runway" in the command palette.
 If something needs you, one question sits on top with its context and its answers: pick one there, or press its number. Under it, each
-change Chief is driving is a track over Build, Review, Check, Try it out and Merge, bright where it moved since you last looked, with
+change Chief is driving is a track over Build, Review, Check, Try it out and Merge (earliest stage first), bright where it moved since you last looked, with
 its PR link and how long Chief has had it. Merged changes stay listed, newest first, with what was checked and what wasn't, until you
-clear them. Goals you haven't handed over are one line: open it and use **Hand to Chief**. Reviews stay in Center.
+clear them, or press **Hide** to keep them folded to a count until **Show** (search still finds them). Goals you haven't handed over are one line: open it and use **Hand to Chief**. Reviews stay in Center.
 
 ## Full send
 
