@@ -104,7 +104,6 @@ SCHEMA: dict[str, tuple[type[Any], ...]] = {
     "usage": (dict,),
     "verify": (dict,),
     "web": (dict,),
-    "webhooks": (dict,),
 }
 
 

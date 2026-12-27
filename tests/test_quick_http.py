@@ -5,14 +5,12 @@ import socket
 import pytest
 
 import phone_api
-import webhooks
 from _gl.quick_http import LoginRateLimiter, is_allowed_host
 
 
 @pytest.mark.parametrize("start", [
-    lambda: webhooks.server("127.0.0.1", 0),
     lambda: phone_api.Server(0),
-], ids=["webhooks", "phone"])
+], ids=["phone"])
 def test_starting_looks_no_name_up(gl_home, monkeypatch, start):
     def lookup(*_a):
         raise AssertionError("looked its own name up")
