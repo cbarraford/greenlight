@@ -162,7 +162,8 @@ def _is_app_ui_file(path_str: str) -> bool:
     return p.endswith((".html", ".swift", ".css", ".js"))
 
 
-def _gh_repo_args(repo_dir: Path) -> list[str]:
+def _gh_repo_args(repo_dir: Path = HERE.parent) -> list[str]:
+    """Resolve `owner/repo` from `origin` so `gh` works even in multi-remote checkouts."""
     try:
         p = subprocess.run(
             ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
