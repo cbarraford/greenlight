@@ -236,91 +236,91 @@ _KILL_REAP_TIMEOUT = 2.0
 _PGRP_POLL_INTERVAL = 0.02
 
 
-def _kill_pgrp(pgid: int, sig: int) -> None:
-    if pgid > 0 and pgid != os.getpgrp():
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(pgid, sig)
+def _owned_groups(root: int, tree: bool) -> set[int]:
+    """The process groups of the run led by `root`: every group in its session (`timeout` and job control make their own),
+    and with `tree` those of its live descendants too, since agent CLIs run each tool command in a session of its own."""
+    try:
+        listing = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=5).stdout
+        rows = [tuple(map(int, line.split()[:3])) for line in listing.splitlines()]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {root}
+    children: dict[int, list[int]] = {}
+    for pid, parent, _ in rows:
+        children.setdefault(parent, []).append(pid)
+    owned, pending = {root}, [root] if tree else []
+    while pending:
+        kids = children.get(pending.pop(), [])
+        owned.update(kids)
+        pending.extend(kids)
+    groups = {root}
+    for pid, _, group in rows:
+        with contextlib.suppress(OSError):  # gone since ps
+            if pid in owned or os.getsid(pid) == root:
+                groups.add(group)
+    return groups
 
 
-def _wait_pgrp_gone(pgid: int, timeout: float = _KILL_REAP_TIMEOUT) -> None:
-    if pgid <= 0 or pgid == os.getpgrp():
-        return
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        time.sleep(min(_PGRP_POLL_INTERVAL, remaining))
+def _signal_group(group: int, sig: int) -> bool:
+    """False once the group is gone (macOS answers EPERM for one that's all zombies)."""
+    try:
+        os.killpg(group, sig)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
 
 
-def _close_streams(p: subprocess.Popen[str]) -> None:
+def _kill_run(root: int, tree: bool) -> set[int]:
+    _signal_group(root, signal.SIGSTOP)  # it can't start anything while its groups are listed
+    groups = {root}
+    try:
+        groups = _owned_groups(root, tree)
+    finally:  # a second interrupt mustn't leave it stopped for ever
+        for group in groups:
+            _signal_group(group, signal.SIGKILL)
+    return groups
+
+
+def _reap(p: subprocess.Popen[str], groups: set[int]) -> None:
+    """Close the pipes and wait, at most _KILL_REAP_TIMEOUT, until every killed group is gone."""
     for stream in (p.stdin, p.stdout, p.stderr):
         if stream is not None:
             with contextlib.suppress(OSError):
                 stream.close()
-
-
-def _reap_isolated(p: subprocess.Popen[str], pgid: int) -> None:
-    _close_streams(p)
-    if p.returncode is None:
-        with contextlib.suppress(OSError):
-            p.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            p.wait(timeout=_KILL_REAP_TIMEOUT)
-    _wait_pgrp_gone(pgid, timeout=_KILL_REAP_TIMEOUT)
+    deadline = time.monotonic() + _KILL_REAP_TIMEOUT
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        p.wait(timeout=_KILL_REAP_TIMEOUT)
+    while any(_signal_group(g, 0) for g in groups) and time.monotonic() < deadline:
+        time.sleep(_PGRP_POLL_INTERVAL)
 
 
 def _decode_timeout_output(exc: subprocess.TimeoutExpired) -> tuple[str, str]:
-    out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-    err = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+    out, err = (x.decode(errors="replace") if isinstance(x, bytes) else x or "" for x in (exc.stdout, exc.stderr))
     return out, err
 
 
-def _run_isolated(cmd, *, input=None, cwd=None, env=None, shell=False, errors="strict", timeout=None):
-    """Run one synchronous command in an owned process group; on timeout, bound-kill and reap the group before returning."""
-    p = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE if input is not None else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=cwd,
-        env=env,
-        shell=shell,  # noqa: S602 - only precheck passes shell=True (owner's own command)
-        text=True,
-        errors=errors,
-        start_new_session=True,
-    )
-    pgid = p.pid
+def _run_isolated(cmd, *, timeout, input=None, cwd=None, env=None, shell=False, errors="strict", tree=False):
+    """subprocess.run in a session of its own: on a timeout or an interrupt, everything the run still owns (_owned_groups)
+    is killed and reaped, within a bound, before this returns. A service that detached itself lives on."""
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE if input is not None else None, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, cwd=cwd, env=env, shell=shell,  # noqa: S602 - only the owner's own precheck
+                         text=True, errors=errors, start_new_session=True)
     try:
-        out_s, err_s = p.communicate(input=input, timeout=timeout)
-        _close_streams(p)
-        return subprocess.CompletedProcess(cmd, p.returncode, out_s, err_s)
-    except subprocess.TimeoutExpired as exc:
-        _kill_pgrp(pgid, signal.SIGKILL)
-        if p.stdin is not None:
-            with contextlib.suppress(OSError):
-                p.stdin.close()
-        out: str | bytes | None = exc.stdout
-        err: str | bytes | None = exc.stderr
+        out, err = p.communicate(input, timeout=timeout)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    except BaseException as e:
+        if p.returncode is not None:  # it finished, but its output isn't text: what it left in the background may run on
+            raise
+        groups = _kill_run(p.pid, tree)
         try:
-            out, err = p.communicate(timeout=_KILL_DRAIN_TIMEOUT)
-        except subprocess.TimeoutExpired as drain:
-            if drain.stdout is not None:
-                out = drain.stdout
-            if drain.stderr is not None:
-                err = drain.stderr
-        except (OSError, ValueError):
-            pass
+            if isinstance(e, subprocess.TimeoutExpired):
+                try:
+                    e.stdout, e.stderr = p.communicate(timeout=_KILL_DRAIN_TIMEOUT)
+                except subprocess.TimeoutExpired as drain:  # a detached service holds the pipes
+                    e.stdout, e.stderr = drain.stdout, drain.stderr
+                except ValueError:  # not text: `e` still has the bytes
+                    pass
         finally:
-            _reap_isolated(p, pgid)
-        raise subprocess.TimeoutExpired(cmd, timeout or 0, output=out, stderr=err) from None
-    except BaseException:
-        _kill_pgrp(pgid, signal.SIGKILL)
-        _reap_isolated(p, pgid)
+            _reap(p, groups)
         raise
 
 
@@ -334,7 +334,7 @@ def agent(a, engine, log):
         import subscriptions  # noqa: PLC0415 - each automation attempt uses its own CLI credentials
 
         env = subscriptions.child_env({**os.environ, "GREENLIGHT_REQUEST": a["prompt"]}, engine, a.get("_subscription") or "default")
-        p = _run_isolated(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), env=env,
+        p = _run_isolated(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), env=env, tree=True,
                           errors="replace", timeout=int(a.get("timeout") or 120) * AGENT_TIMEOUT_UNIT)
         out, err, code = p.stdout or "", p.stderr or "", p.returncode
         if harness.cli_never_ran(code, out):

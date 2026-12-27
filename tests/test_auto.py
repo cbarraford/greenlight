@@ -1,9 +1,12 @@
 """Tests for scripts/auto.py: cron matching, precheck/fallback execution, process tree kill, and launchd plist."""
+import io
 import json
 import os
 import plistlib
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -802,14 +805,14 @@ def test_timed_out_agent_and_precheck_kill_child_writers_and_keep_partial_output
         "schedule": "* * * * *",
         "prompt": "check",
         "cwd": str(tmp_path),
-        "precheck": f'printf "checking partial\\n"; (sleep 0.5; echo late > "{precheck_sentinel}") & sleep 10',
+        "precheck": f'printf "checking %s\\n" partial; printf "err %s\\n" partial >&2; (sleep 0.5; echo late > "{precheck_sentinel}") & sleep 10',
     }})
     auto.execute("precheck-job")
     assert not auto.alive("precheck-job") and not (auto.DIR / "precheck-job.pid").exists()
     rec2 = json.loads((auto.DIR / "runs.jsonl").read_text().splitlines()[-1])
     assert rec2["status"] == "failed" and rec2["summary"] == "precheck timed out"
     precheck_log = Path(rec2["log"]).read_text()
-    assert "checking partial" in precheck_log and "[timed out]" in precheck_log
+    assert "checking partial" in precheck_log and "err partial" in precheck_log and "[timed out]" in precheck_log
 
     # Wait past both delayed writers' windows: neither sentinel may appear after failure
     time.sleep(0.8)
@@ -863,3 +866,101 @@ def test_timed_out_precheck_bounds_reaping_and_preserves_detached_service(gl_hom
         if detached_pid_file.exists():
             with contextlib.suppress(OSError, ValueError):
                 os.killpg(int(detached_pid_file.read_text()), signal.SIGKILL)
+
+
+def _late_writer(tmp_path):
+    """(script, started, late): a command that says it runs, then writes `late` 1.5 s later."""
+    started, late = tmp_path / "started", tmp_path / "late"
+    return f'echo $$ > "{started}"; sleep 1.5; echo late > "{late}"', started, late
+
+
+def _assert_stopped(started, late):
+    assert started.exists(), "the writer never started: this proves nothing"
+    pid = int(started.read_text())
+    with pytest.raises(ProcessLookupError):  # gone when the run returns, not some time later
+        os.killpg(os.getpgid(pid), 0)
+    time.sleep(1.8)
+    assert not late.exists(), "a timed-out run's child wrote after it failed"
+
+
+@pytest.mark.parametrize("own", ["group", "session"])
+def test_timed_out_agent_stops_tool_commands_in_their_own_session(signed_in_agents, tmp_path, monkeypatch, own):
+    """Claude, Codex and agy start each tool command in a new session, which a kill of the agent's group misses."""
+    script, started, late = _late_writer(tmp_path)
+    fake = tmp_path / "claude"
+    kw = "process_group=0" if own == "group" else "start_new_session=True"
+    fake.write_text(f"#!{sys.executable}\nimport subprocess\nsubprocess.run(['/bin/sh', '-c', {script!r}], {kw}, "
+                    "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+    fake.chmod(0o755)
+    monkeypatch.setitem(auto.CONFIG, "harnesses", {"claude": {"bin": str(fake), "bypass": True}})
+    monkeypatch.setattr(auto, "AGENT_TIMEOUT_UNIT", 1)
+    _, code, _ = auto.agent({"prompt": "check", "provider": "claude", "cwd": str(tmp_path), "timeout": 1}, "claude", io.StringIO())
+    assert code == 124
+    _assert_stopped(started, late)
+
+
+def test_timed_out_precheck_stops_a_child_in_its_own_group(tmp_path):
+    """`timeout` and `set -m` put a command in a new group of the same session; its closed pipes end the drain at once."""
+    script, started, late = _late_writer(tmp_path)
+    helper = tmp_path / "own_group.py"
+    helper.write_text(f"import os\nos.setpgid(0, 0)\nos.execv('/bin/sh', ['/bin/sh', '-c', {script!r}])\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        auto._run_isolated(f'"{sys.executable}" "{helper}" >/dev/null 2>&1; echo done', shell=True, timeout=0.8)
+    _assert_stopped(started, late)
+
+
+def test_timed_out_run_is_gone_before_it_returns(tmp_path, monkeypatch):
+    """The live marker clears next, so returning waits for the killed groups to go, but not for ever."""
+    real, probes = auto._signal_group, []
+
+    def slow_to_die(group, sig):
+        if sig:
+            return real(group, sig)
+        probes.append(group)
+        return stuck or len(probes) < 4
+
+    monkeypatch.setattr(auto, "_signal_group", slow_to_die)
+    monkeypatch.setattr(auto, "_KILL_REAP_TIMEOUT", 0.5)
+    for stuck in (False, True):
+        probes.clear()
+        with pytest.raises(subprocess.TimeoutExpired):
+            t0 = time.monotonic()
+            auto._run_isolated(["sleep", "30"], timeout=0.1)
+        assert len(probes) >= 4 and time.monotonic() - t0 < 10
+
+
+def test_interrupted_run_stops_its_children(tmp_path):
+    script, started, late = _late_writer(tmp_path)
+
+    def interrupt():
+        deadline = time.monotonic() + 20
+        while not (started.exists() and started.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=interrupt, daemon=True).start()
+    with pytest.raises(KeyboardInterrupt):
+        auto._run_isolated(f"({script}) & sleep 30", shell=True, timeout=60)
+    _assert_stopped(started, late)
+
+
+def test_second_interrupt_does_not_leave_the_run_stopped(monkeypatch):
+    monkeypatch.setattr(auto, "_owned_groups", mock.Mock(side_effect=KeyboardInterrupt))
+    p = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    with pytest.raises(KeyboardInterrupt):
+        auto._kill_run(p.pid, False)
+    assert p.wait(timeout=10) == -signal.SIGKILL
+
+
+def test_precheck_output_that_is_not_text(tmp_path):
+    """A timeout keeps the bytes it read; a finished command's background job isn't killed over them."""
+    with pytest.raises(subprocess.TimeoutExpired) as e:
+        auto._run_isolated(r"printf 'a\377b'; sleep 30", shell=True, timeout=0.5)
+    assert auto._decode_timeout_output(e.value) == ("a\ufffdb", "")
+    done = tmp_path / "done"
+    with pytest.raises(UnicodeDecodeError):
+        auto._run_isolated(f"(sleep 0.5; echo x > '{done}') >/dev/null 2>&1 & printf '\\377'", shell=True, timeout=30)
+    deadline = time.monotonic() + 10
+    while not done.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert done.exists()
