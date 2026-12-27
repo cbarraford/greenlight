@@ -1,4 +1,4 @@
-"""A stand-in for OpenAI's voice service, for tests/ios_fixture.py: one call at a time, whose caller says what the test tells it to."""
+"""A stand-in for the voice services, OpenAI's and (in what the tests need of it) Gemini's, for tests/ios_fixture.py: one call at a time, whose caller says what the test tells it to."""
 import base64
 import contextlib
 import hashlib
@@ -7,6 +7,10 @@ import re
 import socket
 import struct
 import threading
+
+
+SAY = re.compile(r"<say>(.*)</say>", re.DOTALL)
+LOUD = b"\x00\x20" * 24000  # a second of sound
 
 
 def frame(text):
@@ -34,9 +38,10 @@ class Voice:
     def reset(self):
         """`read`: what it was told to read aloud. `refuse`: turn the next caller away. `down`: the host can't reach it."""
         self.hang_up()
-        self.read, self.refuse, self.down, self.asked = [], False, False, 0
+        self.read, self.refuse, self.down, self.asked, self.gemini, self.calls = [], False, False, 0, False, set()
 
-    def connect(self, _provider):
+    def connect(self, provider):
+        self.gemini, self.calls = provider.name == "Gemini", set()
         if self.down:
             raise OSError("no route")
         return socket.create_connection(self.sock.getsockname(), 5)
@@ -48,9 +53,21 @@ class Voice:
 
     def say(self, words):
         """The caller said this, and the voice hands it to Chief."""
+        self.overhear(words)
         self.asked += 1
-        self._send(type="session.input_transcript.delta", delta=words)
-        self._send(type="session.delegation.created", delegation={"id": f"d{self.asked}"})
+        call = f"d{self.asked}"
+        if self.gemini:
+            self.calls.add(call)
+            self._send(toolCall={"functionCalls": [{"id": call, "name": "ask_chief", "args": {"request": words}}]})
+        else:
+            self._send(type="session.delegation.created", delegation={"id": call})
+
+    def overhear(self, words):
+        """Words it wrote down and handed to nobody."""
+        if self.gemini:
+            self._send(serverContent={"inputTranscription": {"text": words}})
+        else:
+            self._send(type="session.input_transcript.delta", delta=words)
 
     def _send(self, **event):
         self.line.sendall(frame(json.dumps(event)))
@@ -80,10 +97,25 @@ class Voice:
             if op != 1:
                 continue
             e = json.loads(data)
-            if e["type"] == "session.start":
+            if self.gemini:
+                self._gemini(e)
+            elif e["type"] == "session.start":
                 self._send(type="session.started")
             elif e["type"] == "session.instructions.append":
-                self.read.append(re.search(r"<say>(.*)</say>", e["content"], re.DOTALL)[1])
-                loud, quiet = (b"\x00\x20" * 24000), bytes(48000)  # a second of sound, then a second of silence
-                for sound in (loud, quiet):
+                self.read.append(SAY.search(e["content"])[1])
+                for sound in (LOUD, bytes(48000)):  # then a second of silence
                     self._send(type="session.output_audio.delta", delta=base64.b64encode(sound).decode())
+
+    def _gemini(self, e):
+        """It reads an answer only under a call that's still open, and closes the call at the last one."""
+        if "setup" in e:
+            self._send(setupComplete={})
+        for r in e.get("toolResponse", {}).get("functionResponses", []):
+            if r["id"] not in self.calls:
+                continue
+            if not r["willContinue"]:
+                self.calls.remove(r["id"])
+            if r["scheduling"] != "SILENT":
+                self.read.append(SAY.search(r["response"]["result"])[1])
+                self._send(serverContent={"modelTurn": {"parts": [{"inlineData": {"data": base64.b64encode(LOUD).decode()}}]}})
+                self._send(serverContent={"turnComplete": True})

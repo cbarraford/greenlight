@@ -280,14 +280,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._handle(self._delete)
 
     def _get(self, path: str) -> None:
-        if self._reject_body() or not self._device():
+        if self._reject_body() or not (device := self._device()):
             return
         if path == "/v1/host":
             return self._reply(200, {"api": API, "name": host_name(), "version": diag.version(), "live": live_voice()})
         if path == "/v1/away":
             return self._reply(200, away.load())
         if path == "/v1/live":
-            return self._live()
+            return self._live(device)
         if m := TURN_PATH.fullmatch(path):
             return self._turn(m[1])
         if (doc := self._page(path)) is not None:
@@ -354,30 +354,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         return self._reply(200, got) if got else self._refuse(404, "not_found", "That reply is no longer there.")
 
-    def _live(self) -> None:
+    def _live(self, device: str) -> None:
         """Live Chat: this connection becomes the phone's WebSocket to the voice provider (phone_live.py)."""
         token = (self.headers.get("Authorization") or "").partition(" ")[2].strip()
-        device, nonce = device_of(token), (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        nonce = (self.headers.get("Sec-WebSocket-Key") or "").strip()
         if (self.headers.get("Upgrade") or "").lower() != "websocket" or not phone_live.NONCE.fullmatch(nonce):
             return self._refuse(400, "bad_request", "Live Chat needs a WebSocket.")
         cfg = live_settings()
-        if not cfg or not device:
+        if not cfg:
             return self._refuse(404, "not_found", "Live Chat isn't set up on this host.")
+        self.close_connection = True
+        self.server.calls.begin(device, self.connection)  # before the provider is reached: a slow attempt mustn't end one made after it
         try:
             up = phone_live.dial(cfg[0], cfg[1], nonce)
-        except OSError as e:
-            diag.event("phone", op="live", **diag.failure(e))
-            return self._refuse(502, "failed", f"The host couldn't reach {phone_live.PROVIDERS[cfg[0]].name}.")
-        self.close_connection = True
-        self.server.calls.begin(device, self.connection)
-        try:
-            with diag.span("phone", op="live", name_h=diag.h(device)) as sp, contextlib.suppress(OSError, ValueError):
+            with contextlib.closing(up), diag.span("phone", op="live", name_h=diag.h(device)) as sp, contextlib.suppress(OSError, ValueError):
                 sp["outcome"] = "dropped"  # unless it ends in one of pipe's ways
                 self.connection.setblocking(False)
                 early = self.rfile.read1(phone_live.CHUNK)  # sent with the request, before the socket was ours
                 sp["outcome"] = phone_live.pipe(self.connection, up, early or b"", lambda: device_of(token) == device, self.server.stopped)
+        except OSError as e:  # only dial's
+            diag.event("phone", op="live", **diag.failure(e))
+            self._refuse(502, "failed", f"The host couldn't reach {phone_live.PROVIDERS[cfg[0]].name}.")
         finally:
-            up.close()
             self.server.calls.end(device, self.connection)
 
     def _chief(self, op: str, device: str) -> None:

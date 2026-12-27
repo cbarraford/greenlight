@@ -28,6 +28,11 @@ struct LiveChat<Choices: View>: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(DS.Space.s16)
             }
             .scrollBounceBehavior(.basedOnSize)
+            // not in the place of the last answer: these words can be anyone's nearby, and that answer may be waiting for your OK
+            if !call.heard.isEmpty {
+                you(call.heard).lineLimit(3).truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s8).accessibilityIdentifier("heard")
+            }
             if !typing && !size.isAccessibilitySize { Needles(phase: call.muted ? .connecting : call.phase).frame(minHeight: 60, maxHeight: 220).padding(.horizontal, DS.Space.s16) }
             Text(state).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted).multilineTextAlignment(.center)
                 .padding(DS.Space.s12).accessibilityIdentifier("call-state")
@@ -45,16 +50,15 @@ struct LiveChat<Choices: View>: View {
     }
 
     @ViewBuilder private var said: some View {
-        let mine = call.heard.isEmpty ? line.map { $0.kind == "allowed" ? "" : $0.text } ?? "" : call.heard
-        if !mine.isEmpty {
-            Text("You: “\(mine)”").type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted).accessibilityIdentifier("heard")
-        }
-        if call.heard.isEmpty, let line, let r = line.reply {
+        if let line, line.kind != "allowed" { you(line.text) }
+        if let line, let r = line.reply {
             if !r.text.isEmpty { answer(r.text) }
             choices(r, line)
         }
         if let next { Text("Next: “\(next)”").type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted).accessibilityIdentifier("next") }
     }
+
+    private func you(_ words: String) -> some View { Text("You: “\(words)”").type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
 
     /// A short first paragraph is the answer; the rest explains it.
     @ViewBuilder private func answer(_ text: String) -> some View {

@@ -21,7 +21,7 @@ from typing import NamedTuple
 
 from _gl import config_store
 
-CONNECT_SECS = 10
+CONNECT_SECS = 4  # for each of its addresses: the app gives up after 10
 SEND_SECS = 10
 CHECK_SECS = 5  # how soon a revoked phone's call ends
 IDLE_SECS = 300  # nothing at all from the phone: it's gone. A forgotten call still sends its silence, so the app ends that one (Call.watch)
@@ -106,6 +106,8 @@ def _send(s: socket.socket, data: bytes) -> None:
 
 def pipe(phone: socket.socket, up: socket.socket, early: bytes, allowed: Callable[[], bool], stopped: threading.Event) -> str:
     """Bytes both ways until one side ends it, the phone is revoked or quiet too long, or the server stops. Says which."""
+    if not allowed():  # revoked while the provider was being reached
+        return "revoked"
     if early:
         _send(up, early)
     heard = checked = time.monotonic()
@@ -132,7 +134,7 @@ def pipe(phone: socket.socket, up: socket.socket, early: bytes, allowed: Callabl
 
 
 class Calls:
-    """One call for each phone: a new one ends the last, which a dropped network can leave open."""
+    """One call for each phone: a new one ends the last, which a dropped network can leave open, or still reaching the provider."""
     def __init__(self) -> None:
         self._lock, self._open = threading.Lock(), dict[str, socket.socket]()
 

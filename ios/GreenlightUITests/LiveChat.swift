@@ -122,6 +122,108 @@ import XCTest
         see(text("You: “And receipts”"))
     }
 
+    /// The first message fails while the second waits: the second is still sent, and its answer read out, on the voice that closes its calls.
+    func testAnOlderMessagesFailureLeavesTheNextItsAnswer() throws {
+        try host("gemini")
+        try call()
+        try state("Listening")
+        try host("delay", ["secs": "4", "path": "/send"])
+        try host("fail")
+        try host("say", ["words": "Look at search"])
+        try state("Chief is working on it")
+        try host("say", ["words": "Where are we?"])
+        see(text("Next: “Where are we?”"))
+        try until("both were read out") { try read.count == 2 }
+        let aloud = try read
+        XCTAssertTrue(aloud[0].contains("Something went wrong") && aloud[1].contains("Sign-in waits on you"), "\(aloud)")
+        XCTAssertEqual(try sent, ["Where are we?"])
+    }
+
+    func testStopLeavesWhatYouAskAfterIt() throws {
+        try call()
+        try state("Listening")
+        try host("delay", ["secs": "4", "path": "/send"])
+        try host("fail")
+        try host("say", ["words": "Look at search"])
+        try state("Chief is working on it")
+        try host("say", ["words": "Stop"])
+        try state("Listening")
+        try host("say", ["words": "Where are we, please wait?"])
+        see(text("Next: “Where are we, please wait?”"))
+        try until("Chief started on it") { try host.heard == 1 }
+        RunLoop.current.run(until: .now + 3)  // the stop, were it still to come
+        XCTAssertFalse(text("Stopped").exists)
+        try host("go")
+        see(app.buttons["Leave it"])
+    }
+
+    func testWordsNobodyAskedLeaveTheAnswerAndItsButtons() throws {
+        try call()
+        try state("Listening")
+        try host("say", ["words": "Please add a task"])
+        see(app.buttons["Allow once"])
+        try host("overhear", ["words": "Pass me the salt"])
+        see(text("You: “Pass me the salt”"))
+        see(text("I need your OK."))
+        shot("live-overheard")
+        app.buttons["Allow once"].tap()
+        see(app.buttons["Yes"])
+        XCTAssertEqual(try host.heard, 2)
+    }
+
+    /// The host took it and its word was lost: sent again it's the same message, whose answer is already there.
+    func testAMessageSentAgainStillGetsItsAnswerReadOut() throws {
+        try call()
+        try state("Listening")
+        app.buttons["Type"].tap()
+        var field: XCUIElement { app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch }
+        see(field)
+        try host("cut")
+        try host("say", ["words": "Where are we?"])
+        see(app.buttons["Leave it"])
+        try until("what went wrong and the answer were read out") { try read.count == 2 }
+        XCTAssertEqual(field.value as? String, "Where are we?", "the words are kept")
+        app.buttons["Send"].tap()
+        try until("the answer is read out again") { try read.count == 3 }
+        try state("Listening")
+        XCTAssertEqual(try sent, ["Where are we?"], "Chief got it once")
+    }
+
+    /// Another host's question, opened from Notification Center over the call: asking Chief about it goes to that host's conversation.
+    func testAnotherHostsQuestionKeepsWhatWaited() throws {
+        let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        defer { phone.terminate() }  // leaves Notification Center
+        vault = ""
+        launch("-fresh", "1", "-live-silent", "1", "-pushes", host2.base.absoluteString)
+        try pair(host)
+        let allow = phone.alerts.buttons["Allow"]  // asked once for each install
+        if allow.waitForExistence(timeout: 5) { allow.tap() }
+        try pair(host2)
+        try until("the other host knows where to push") { try host2("state")["pushes"] as? Int == 1 }
+        app.tabBars.buttons["Chief"].tap()
+        see(app.buttons["Live Chat"])
+        app.buttons["Live Chat"].tap()
+        try state("Listening")
+        try host("say", ["words": "Look at search, please wait"])
+        try until("Chief started") { try host.heard == 1 }
+        try host("say", ["words": "And receipts"])
+        see(text("Next: “And receipts”"))
+        try host2.ask("job")
+        RunLoop.current.run(until: .now + 3)  // no banner shows over an app in use
+        phone.coordinate(withNormalizedOffset: .init(dx: 0.3, dy: 0.001)).press(forDuration: 0.1, thenDragTo: phone.coordinate(withNormalizedOffset: .init(dx: 0.3, dy: 0.9)))
+        let n = phone.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'NotificationShortLookView' AND label CONTAINS 'The nightly job failed twice'")).firstMatch
+        see(n)
+        n.tap()
+        see(app.buttons["Ask Chief about this…"])
+        app.buttons["Ask Chief about this…"].tap()
+        see(app.buttons["Host: mini"])
+        app.buttons["Host: mini"].tap()
+        app.buttons["studio"].tap()
+        see(app.buttons["Host: studio"])
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        XCTAssertEqual(field.value as? String, "And receipts", "what waited is back in that host's message field")
+    }
+
     func testWordsThatDidNotArriveAreKeptWhenTheCallIsOver() throws {
         try call()
         try state("Listening")

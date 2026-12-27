@@ -120,7 +120,7 @@ def _make_handler(phone_api):
 
         def do_POST(self):  # noqa: N802
             self._maybe_delay()
-            if Handler.fail and self.path.endswith("/tell"):
+            if Handler.fail and self.path.endswith(("/tell", "/send")):
                 fail, Handler.fail = Handler.fail, None
                 fail()
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -221,6 +221,17 @@ class Control:
         """Said in Live Chat, as the voice service hears it."""
         self.voice.say(words)
 
+    def overhear(self, words, **_):
+        """Heard in Live Chat, and not taken for something you asked."""
+        self.voice.overhear(words)
+
+    def gemini(self, **_):
+        """The host's voice service is Gemini, not OpenAI."""
+        f = self.home / "config.json"
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        doc["phone"]["live"]["provider"] = "gemini"
+        f.write_text(json.dumps(doc), encoding="utf-8")
+
     def hangup(self, **_):
         self.voice.hang_up()
 
@@ -299,7 +310,7 @@ class Control:
         self.handler_cls.cut = times
 
     def fail(self, asks="", **_):
-        """The next message gets an error, and by then its agent asks something else."""
+        """The next message, to an agent or to Chief, gets an error and isn't taken. By then the agent asks something else."""
         self.handler_cls.fail = lambda: self.agent(asks)
 
     def unreadable(self, on="yes", **_):

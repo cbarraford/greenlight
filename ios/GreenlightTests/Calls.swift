@@ -104,7 +104,7 @@ import Testing
         let c = try call("gemini")
         c.on(.heard("Don't merge search until"))
         c.resume()
-        c.on(.heard("CI passes"))
+        c.on(.heard(" CI passes"))  // Gemini's words come with their space (geminiEvents)
         c.on(.asked("a", ""))
         c.resume()
         try await Task.sleep(for: .milliseconds(100))
@@ -148,6 +148,66 @@ import Testing
         c.on(.heard("And rec"))
         try await Task.sleep(for: .milliseconds(100))
         #expect(c.asked == Call.Request(n: 1, words: "Look at search") && c.heard == "And rec")
+    }
+
+    /// What you asked before it failed, and you've asked for something else since: that still gets its answer under its own call.
+    @Test func anOlderFailureLeavesTheNewestCallOpen() async throws {
+        let c = try call("gemini"), moved = { c.resumed != .distantPast }
+        for (n, id) in ["a", "b"].enumerated() {
+            c.on(.heard(" Look at \(id)"))
+            c.on(.asked(id, ""))
+            try await settle { c.asked?.n == n + 1 }
+        }
+        c.answer("Couldn't reach studio.", last: false)
+        #expect(c.phase == .thinking, "it's still waiting for the second one's")
+        c.on(.goAway)
+        c.on(.resumable("while b is open"))
+        #expect(!moved())
+        c.answer("")
+        c.on(.resumable("after it"))
+        #expect(c.phase == .listening && moved())
+        c.hush()
+        c.answer("Too late.", last: false)
+        #expect(c.phase == .listening, "a failure after a stop leaves nothing to wait for")
+    }
+
+    /// It's quiet once the last of what it was sent has played, not an earlier part or what you cut off.
+    @Test func theSpeakerIsDoneOnceTheLastOfItPlayed() {
+        let s = Sound(), some = Data(repeating: 0x20, count: 4800)
+        var done = 0
+        s.done = { done += 1 }
+        s.play(some)
+        let first = s.turn
+        s.play(some)
+        s.played(first)
+        #expect(done == 0, "more came")
+        s.played(s.turn)
+        #expect(done == 1)
+        let cut = s.turn
+        s.hush()
+        s.played(cut)
+        #expect(done == 1, "that was cut off")
+    }
+
+    @Test func aHeadsetChangeStartsTheSoundAgainAndALostMicrophoneEndsTheCall() async throws {
+        let s = Sound(), n = NotificationCenter.default
+        var (starts, done, gone) = (0, 0, [String]())
+        (s.done, s.gone) = ({ done += 1 }, { gone.append($0) })
+        s.restart = { starts += 1 }
+        s.watch()
+        n.post(name: .AVAudioEngineConfigurationChange, object: s.engine)
+        #expect((starts, done) == (1, 1) && gone.isEmpty)
+        s.restart = { throw Sound.NoMic() }
+        n.post(name: .AVAudioEngineConfigurationChange, object: s.engine)
+        #expect(gone.count == 1 && gone.last?.contains("went away") == true)
+        n.post(name: AVAudioSession.didBecomeInactiveNotification, object: AVAudioSession.sharedInstance())
+        #expect(gone.count == 2 && gone.last?.contains("took the microphone") == true)
+        n.post(name: AVAudioSession.mediaServicesWereResetNotification, object: AVAudioSession.sharedInstance())
+        #expect(gone.count == 3 && gone.last?.contains("restarted") == true)
+        s.stop()
+        n.post(name: .AVAudioEngineConfigurationChange, object: s.engine)
+        n.post(name: AVAudioSession.didBecomeInactiveNotification, object: AVAudioSession.sharedInstance())
+        #expect((starts, done, gone.count) == (1, 2, 3), "nothing after the call")
     }
 
     @Test func aForgottenCallEnds() async throws {

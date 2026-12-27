@@ -98,7 +98,7 @@ private struct Talk: View {
             if !was, over, call == nil, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
         }
         .onChange(of: call?.asked) { if let words = call?.asked?.words { heard(words) } }
-        .onChange(of: answer?.id) { answered() }
+        .onChange(of: busy ? nil : answer?.id) { answered() }  // a message sent again keeps its id, and may have its answer already
         .onChange(of: busy || running != nil) { next() }
         .task(id: dialing) { if dialing { await dial(); dialing = false } }
         .onChange(of: call?.phase) {
@@ -110,6 +110,8 @@ private struct Talk: View {
         .onChange(of: phase) { if phase == .background { dialing = false; call?.end() } }  // no microphone behind a locked screen
         .onDisappear {
             call?.end()
+            if let queued { keep(queued) }  // another host's Talk may take this one's place, and then nothing above runs
+            queued = nil
             UIApplication.shared.isIdleTimerDisabled = false
         }
     }
@@ -309,9 +311,16 @@ private struct Talk: View {
         if ["stop", "stop it", "stop that", "cancel", "cancel that", "never mind", "nevermind"].contains(word), !choice {
             queued = nil
             call?.hush()
-            guard running != nil || busy else { return }
+            guard busy else {
+                if running != nil { act("stop", "Couldn't stop it. Try again.") }
+                return
+            }
+            let sent = mine
             Task {
                 while busy { try? await Task.sleep(for: .milliseconds(50)) }  // a message on its way has to arrive to be stopped
+                await refresh()
+                // one that never arrived needs no stop, and what came after it isn't what you meant
+                if trouble == nil, let sent, lines?.last?.id.hasSuffix(sent) != true { return }
                 act("stop", "Couldn't stop it. Try again.")
             }
         } else if running != nil || busy {
@@ -327,15 +336,14 @@ private struct Talk: View {
 
     /// Said, tapped or typed: Chief gets it the same way. In a call, what went wrong is read out too, and the words are kept.
     private func tell(_ text: String) {
-        let inCall = call != nil  // it may be over before the host has answered
+        guard let m = begin(text) else { return }
+        let inCall = call != nil, asked = call?.asked  // it may be over before the host has answered, or you may have asked for more
         call?.wait()
-        mine = nil  // what was asked before isn't read out any more
         Task {
-            if busy { return heard(text) }
-            await send(text)
+            await post(m)
             guard let note, inCall else { return }
             keep(text)
-            call?.answer(note)
+            call?.answer(note, last: queued == nil && call?.asked == asked)
         }
     }
 
@@ -352,7 +360,7 @@ private struct Talk: View {
     }
 
     private func answered() {
-        guard let call, let l = answer, queued == nil else { return }
+        guard let call, !busy, let l = answer, queued == nil else { return }
         guard let r = l.reply else { return call.answer("That may not have reached Chief. Say it again.") }
         var say = [r.text]
         if r.approvals.contains(where: { !$0.held }), l.decided == nil { say.append("I need your OK for something. It's on the screen.") }
@@ -393,16 +401,23 @@ private struct Talk: View {
         }
     }
 
-    private func send(_ text: String, lost: String? = nil) async {
+    private func send(_ text: String, lost: String? = nil) async { if let m = begin(text, lost: lost) { await post(m) } }
+
+    /// Takes the one place there is for a message on its way, at once: a second tap finds it taken.
+    private func begin(_ text: String, lost: String? = nil) -> Saying? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !busy, !text.isEmpty else { return }
+        guard !busy, !text.isEmpty else { return nil }
         let m = Saying.next(text, after: unsure, lost: lost)
         (going, note, mine) = (m, nil, m.id)
+        return m
+    }
+
+    private func post(_ m: Saying) async {
         defer { going = nil }
         do throws(Trouble) {
             note = try await API.chief(host.host, "send", m)
             unsure = nil
-            if note == nil, words.trimmingCharacters(in: .whitespacesAndNewlines) == text { words = "" }
+            if note == nil, words.trimmingCharacters(in: .whitespacesAndNewlines) == m.text { words = "" }
             await refresh()  // so what waits for this reply sees that there is one
         } catch {
             unsure = m

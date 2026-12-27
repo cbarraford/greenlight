@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import socket
 import ssl
+import subprocess
 import threading
 import time
 
@@ -141,6 +142,70 @@ def test_a_second_call_ends_the_first(srv, voice):  # noqa: F811
     hear(other, b"hello")
     b.sendall(b"yes")
     assert hear(b, b"YES") == b"YES", "another phone's call leaves this one alone"
+
+
+def test_a_slow_first_try_leaves_the_call_made_after_it(srv, voice, monkeypatch):  # noqa: F811
+    """You hang up while the provider is slow to connect and call again: the first try, once through, ends only itself."""
+    real, slow, tries, done = phone_live.connect, threading.Event(), [], threading.Event()
+
+    def connect(p):
+        tries.append(p)
+        if len(tries) == 1:
+            slow.wait(10)
+            done.set()
+        return real(p)
+    monkeypatch.setattr(phone_live, "connect", connect)
+    token = paired(srv)
+    a = ring(srv, token)
+    until = time.monotonic() + 5
+    while not tries and time.monotonic() < until:
+        time.sleep(0.01)
+    b = ring(srv, token)
+    hear(b, b"hello")
+    assert over(a), "the newer call ended it"
+    slow.set()
+    assert done.wait(5)
+    while len(voice.open) < 2 or voice.open[1].fileno() != -1:
+        assert time.monotonic() < until + 5, "the late one never ended"
+        time.sleep(0.02)
+    b.sendall(b"still here")
+    assert hear(b, b"HERE") == b"STILL HERE"
+    b.close()
+
+
+def test_a_phone_revoked_while_it_connects_gets_no_call(srv, voice, monkeypatch):  # noqa: F811
+    real, token = phone_live.connect, paired(srv)
+
+    def connect(p):
+        phone_api.revoke(phone_api.device_of(token))
+        return real(p)
+    monkeypatch.setattr(phone_live, "connect", connect)
+    assert over(ring(srv, token), 3), "not one byte of the provider's answer"
+
+
+def test_a_burst_over_tls_arrives_whole(srv, home, voice, monkeypatch, tmp_path):  # noqa: F811
+    """The provider's end is TLS, whose records come in pieces that aren't ready to read, and hold bytes select doesn't see."""
+    cert, key = tmp_path / "cert", tmp_path / "key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost"],
+                   check=True, capture_output=True)
+    theirs, ours = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER), ssl.create_default_context(cafile=str(cert))
+    theirs.load_cert_chain(cert, key)
+    ours.check_hostname = False
+    serve = voice.serve
+    monkeypatch.setattr(voice, "serve", lambda c: serve(theirs.wrap_socket(c, server_side=True)))
+    monkeypatch.setattr(phone_live, "connect", lambda _p: ours.wrap_socket(socket.create_connection(voice.sock.getsockname(), 5)))
+    n = 3 << 20
+    voice.answer += b"z" * n
+    s = ring(srv, paired(srv))
+    s.settimeout(5)
+    got = 0
+    while got < len(voice.answer):
+        d = s.recv(1 << 20)
+        assert d, f"closed after {got}"
+        got += len(d)
+    s.sendall(b"abc")
+    assert hear(s, b"ABC") == b"ABC"
+    s.close()
 
 
 def test_either_side_hanging_up_ends_both(srv, voice):  # noqa: F811

@@ -97,14 +97,15 @@ extension LiveAPI { var voice: String { defaultVoice } }
     }
 
     /// Chief's answer to the last request, read aloud. With no hand-off open (after a tapped or typed one, unless GPT-Live has one from before) it's on the screen only.
+    /// Not `last`: something you asked for since still needs its own answer under the open hand-off.
     /// ponytail: the whole reply at once, when it's done: sentence by sentence starts sooner, and needs the Mac's queue of cues
-    public func answer(_ text: String) {
-        waiting = false
+    public func answer(_ text: String, last: Bool = true) {
+        if last { waiting = false }
         guard over == nil, let id = current else { return }
-        guard !text.isEmpty else { return finish(id) }
+        guard !text.isEmpty else { return last ? finish(id) : () }
         let words = Call.speakable(text).nilIfEmpty ?? "It's on your screen."  // only code
-        live.send(live.api.read(id, words, true))
-        if live.api.holdsCalls { open.remove(id); (current, unread, fresh) = (nil, true, false) }
+        live.send(live.api.read(id, words, last))
+        if last, live.api.holdsCalls { open.remove(id); (current, unread, fresh) = (nil, true, false) }
     }
 
     /// You said stop: it goes quiet, and nothing more is read out until you ask for something else.
@@ -192,7 +193,6 @@ extension LiveAPI { var voice: String { defaultVoice } }
     /// What you've said so far stays: the rest of a sentence the connection dropped in could mean the opposite without it.
     func resume() {
         (moving, unread, fresh, resumed, open, current, speaking) = (false, false, false, Date(), [], nil, false)
-        if !heard.isEmpty { heard += " " }
         live.resume()
     }
 
@@ -216,11 +216,13 @@ extension LiveAPI { var voice: String { defaultVoice } }
 
 /// The microphone and the speaker, with the voice's own echo taken out. Used from the main thread; the mic comes on an audio thread.
 final class Sound {
-    private let engine = AVAudioEngine(), player = AVAudioPlayerNode()
+    let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
     private let fmt = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!  // both voices speak it
-    private var watching: [NSObjectProtocol] = [], restart: (() throws -> Void)?
+    private var watching: [NSObjectProtocol] = []
+    var restart: (() throws -> Void)?  // there while it runs
     var gone: ((String) -> Void)?, done: (() -> Void)?
-    private var turn = 0
+    private(set) var turn = 0
 
     struct NoMic: LocalizedError { let errorDescription: String? = "there's no microphone" }
 
@@ -244,7 +246,12 @@ final class Sound {
             try player.playAudio()
         }
         try restart?()
-        let n = NotificationCenter.default
+        watch()
+    }
+
+    /// What can happen to the phone's sound during a call.
+    func watch() {
+        let n = NotificationCenter.default, s = AVAudioSession.sharedInstance()
         // headphones came or went: the engine has stopped, and may have another format now
         watching.append(n.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             guard let self, self.restart != nil else { return }
@@ -284,14 +291,16 @@ final class Sound {
         b.frameLength = 1
         guard engine.isRunning, player.isPlaying else { done?(); return }
         player.scheduleBuffer(b, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async { if let self, self.turn == n { self.done?() } }
+            DispatchQueue.main.async { self?.played(n) }
         }
     }
+    func played(_ n: Int) { if turn == n { done?() } }
 
     /// You cut in: what's queued isn't played.
     func hush() { turn += 1; player.stop(); if engine.isRunning { try? player.playAudio() } }
 
     func stop() {
+        guard restart != nil else { return }  // it never started: the sound may be another app's
         restart = nil
         watching.forEach(NotificationCenter.default.removeObserver)
         watching = []
