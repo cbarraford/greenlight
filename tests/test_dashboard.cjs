@@ -1567,13 +1567,13 @@ test("Runway: a track is bright where the change moved since you last looked, wh
     assert.deepEqual([at.back.label, at.back.bright, at.back.say], ["In Review", false, "Sent back to Review, 10m"]);
     assert.equal(at.early.label, "In Build", "checks that come before the review are part of building");
     assert.match(at.new.label, /^In Review, moved/); assert.equal(at.fwd.had, "26h");
-    const order = async () => { const es = await p.$$eval("li.rwytrack", es => es.map(e => [e.querySelector(".rwyname").textContent.toLowerCase(), e.querySelector(".rwyline").getAttribute("aria-label").match(/^In ([A-Z][a-z]+(?: it out)?)/)[1]])); return [es[0][0], es.at(-1)[0], es.map(e => e[1])] };
-    const down = ["early", "fwd", ["Build", "Review", "Review", "Review", "Try it out"]];
+    const order = async () => p.$$eval("li.rwytrack", es => es.map(e => [e.querySelector(".rwyname").textContent.toLowerCase(), e.querySelector(".rwyline").getAttribute("aria-label").match(/^In ([A-Z][a-z]+(?: it out)?)/)[1]]));
+    const down = [["early", "Build"], ["new", "Review"], ["back", "Review"], ["still", "Review"], ["fwd", "Try it out"]];
     assert.deepEqual(await order(), down, "the earliest stage first: a change moves down as it goes");
     assert.match(await p.textContent(".rwyhead p"), /2 moved forward since you last looked/);
-    await p.evaluate(() => { const s = structuredClone(ui.snap), f = s.pucks.find(x => x.name === "fwd"); f.agent = {...f.agent, state: "waiting", since: Date.now() - 6e4, last: "Which store?"}; s.scanned++; mc.update(s) });
+    await p.evaluate(() => { const s = structuredClone(ui.snap); for (const n of ["fwd", "still"]) { const f = s.pucks.find(x => x.name === n); f.agent = {...f.agent, state: "waiting", since: Date.now() - 6e4, last: "Which store?"} } s.scanned++; mc.update(s) });
     assert.match(await p.textContent("li.rwytrack:last-child .rwysay"), /^Waiting on your answer/);
-    assert.deepEqual(await order(), down, "one that needs you keeps its place: the card above is what asks");
+    assert.deepEqual(await order(), down, "one that needs you keeps its place, even among same-stage peers: the card above is what asks");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1639,6 +1639,16 @@ test("Runway: Merged hides down to its count, stays hidden through a scan and a 
     await p.click("#rwy-undo");
     assert.deepEqual(await look(p), [0, "13", ["rwy-hide"]], "undo while hidden keeps Merged folded");
     assert.equal(await p.evaluate(() => document.activeElement.id), "rwy-hide", "undo while hidden returns focus to Show");
+    await p.click("#rwy-hide");
+    await p.click("#rwy-clear");
+    assert.equal(await p.evaluate(() => document.getElementById("q").readOnly), true, "clearing the last merged item disables search");
+    await p.evaluate(s => mc.update(s), {...s(13), scanned: now + 14});
+    assert.equal(await p.evaluate(() => document.getElementById("q").readOnly), true, "a scan while cleared keeps search disabled");
+    await p.click("#rwy-undo");
+    assert.equal(await p.evaluate(() => document.getElementById("q").readOnly), false, "undo restores search availability immediately");
+    await p.fill("#q", "Change 13");
+    assert.equal(await p.locator(".rwym").count(), 1, "search works right after undo");
+    await p.press("#q", "Escape");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
