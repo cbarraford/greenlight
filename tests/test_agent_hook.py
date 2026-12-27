@@ -393,8 +393,15 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         'if set -u; then rm -rf "${E:?}/srv"; fi',  # conditional clause
         'if false; then set -u; fi; D="$E/srv"; rm -rf "${D:?}"',  # branch body
         'f() { :; set -u; }; D="$E/srv"; rm -rf "${D:?}"',  # uncalled function body
+        'function f { :; }; cd /; rm -rf srv',
+        'for d in $X; do set -u; done; D="$E/srv"; rm -rf "${D:?}"',
+        'case x in x) :; set -u;; esac; D="$E/srv"; rm -rf "${D:?}"',
+        'if false; then echo done; set -u; fi; D="$E/srv"; rm -rf "${D:?}"',
+        'env set -u; D="$E/srv"; rm -rf "${D:?}"',
         'false && { :; set -u; }; D="$E/srv"; rm -rf "${D:?}"',  # conditional block
         'set -u; E=" "; rm -rf ${E:?}/srv',  # unquoted ${E:?} still word-splits whitespace to /srv
+        'E=" "; bash -uc "rm -rf ${E:?}/srv"',
+        'set -u; eval "rm -rf ${E:?}/srv"',
         'set -u; rm -rf "$E/srv"',  # missing ${E:?}
         'set -u; rm -rf "${E:?}/$SUB"',  # second variable unguarded
         'set -u; rm -rf "${E?}/srv"',  # ? without : allows empty string
@@ -410,9 +417,15 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "rm -rf $(cat /tmp/rigpath)/srv",
         'set -u; rm -rf "`pwd`/srv"',
         'echo "$(rm -rf $E/srv)"',
+        'echo > "$(rm -rf /srv; echo out)"',
+        'cat <<< "$(rm -rf /srv)"',
+        "echo \"$(bash <<'EOF'\nrm -rf /srv\nEOF\n)\"",
         # Literal root, top-level, shared temp roots, and relative targets after cd
         "rm -rf /",
         "rm -rf /*",
+        "rm -rf ~",
+        "rm -rf ~/*",
+        "rm -rf ~/..",
         "rm -rf /srv",
         "rm -rf /srv/",
         "rm -rf /srv/*",
@@ -424,6 +437,13 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "rm -rf /tmp/verify-abc/..",
         "rm -rf /tmp/a/../../srv",
         "cd / && rm -rf srv",
+        "true && cd / && rm -rf srv",
+        "true && true\ncd /\nrm -rf srv",
+        "if true; then cd /; rm -rf srv; fi",
+        "cd /tmp/rig && cd .. && rm -rf *",
+        "cd /; pushd -n /tmp/rig; rm -rf srv",
+        "cd /; pushd /tmp/rig; popd; rm -rf srv",
+        "cd /; env cd /tmp/rig; rm -rf srv",
         "cd /srv && rm -rf *",
         "cd /tmp && rm -rf *",
         'cd "$E/srv" && rm -rf *',
@@ -464,14 +484,30 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "echo a | xargs -J % rm -rf %",
         'echo "$E/srv" | xargs rm -rf',
         "echo a | xargs sh -c 'rm -rf $E/srv' _",
+        "echo a | xargs -l sh -c 'rm -rf /srv'",
         "rm -rf -- \"$E/srv\"",
         "/bin/rm --recursive --force $E/srv",
         # ANSI-C $'...' escapes and unterminated quotes
         r"echo $'it\'s'; rm -rf $E/srv",
-        # Heredocs (adjacent, >> append, multi-line quotes, $(cat <<'EOF'), unquoted single-quote $(), <<<, ((1<<n)))
+        r"bash -c $'echo ok\nrm -rf /srv'",
+        # Heredocs (adjacent, >> append, pipelines, tee, groups, multi-line quotes, $(cat <<'EOF'), <<<, ((1<<n)))
         "bash <<'EOF'\nrm -rf $E/srv\nEOF",
         "bash<<'EOF'\nrm -rf /srv\nEOF",
         "bash <<EOF\nrm -rf '$E/srv'\nEOF",
+        "bash -s -- arg <<'EOF'\nrm -rf /srv\nEOF",
+        "bash /dev/stdin <<'EOF'\nrm -rf /srv\nEOF",
+        "bash <<< 'rm -rf /srv'",
+        "cat <<'EOF' | bash\nrm -rf /srv\nEOF",
+        "cat <<'EOF' | tee /tmp/rig-tee.sh\nrm -rf $E/srv\nEOF\nbash /tmp/rig-tee.sh",
+        "tee /tmp/rig-tee2.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/rig-tee2.sh",
+        "(bash) <<'EOF'\nrm -rf /srv\nEOF",
+        "(bash; echo ok) <<'EOF'\nrm -rf /srv\nEOF",
+        "{ bash; } <<'EOF'\nrm -rf /srv\nEOF",
+        "{ bash; echo ok; } <<'EOF'\nrm -rf /srv\nEOF",
+        "echo \"a\nb\"\nbash <<'EOF'\nrm -rf /srv\nEOF",
+        "echo a \\\n  b\nbash <<'EOF'\nrm -rf /srv\nEOF",
+        "((x=1<<2)); bash <<'EOF'\nrm -rf /srv\nEOF",
+        "cat <<EOF\n# $(rm -rf /srv)\nEOF",
         "cat > /tmp/setup-rig.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/setup-rig.sh",
         "cat >/tmp/setup-rig2.sh <<'EOF'\nrm -rf $E/srv\nEOF\nsh /tmp/setup-rig2.sh",
         "cat >> /tmp/setup-rig3.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/setup-rig3.sh",
@@ -496,6 +532,10 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     allowed = [
         'set -u; rm -rf "${E:?}/srv"',
         'set -u && rm -rf "${E:?}/srv"',
+        'true && true\nset -u\nrm -rf "${D:?}/x"',
+        'function f { :; }; set -u; rm -rf "${D:?}/x"',
+        'pushd "$E/srv"; popd; rm -rf build',
+        'echo a | xargs echo rm -rf',
         'set -euo pipefail\nE=$(mktemp -d /tmp/verify-XXXXXX)\nrm -rf "${E:?}/srv" "${E:?}"',
         'set -euo pipefail; out="$(rm -rf "${D:?}/sub" 2>&1)"',
         'set -u; trap \'rm -rf "${E:?}/srv"\' EXIT',
@@ -522,11 +562,14 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     for cmd in allowed:
         assert agent_hook.detect_unsafe_rm(cmd) is None, f"unexpected block: {cmd!r}"
 
-    # Linear-time trailing-slash and arithmetic-shift handling (no quadratic backtracking/scanning).
+    # Linear-time trailing-slash, arithmetic-shift, and xargs-argument handling (no quadratic backtracking/scanning).
     t0 = time.monotonic()
     assert agent_hook.detect_unsafe_rm("rm -rf /tmp/" + "/" * 8000 + "x") is None
+    assert time.monotonic() - t0 < 0.2
+    t1 = time.monotonic()
     assert agent_hook.detect_unsafe_rm("((1<<X))\n" * 4000) is None
-    assert time.monotonic() - t0 < 1.0
+    assert agent_hook.detect_unsafe_rm("xargs echo" + " rm" * 4000) is None
+    assert time.monotonic() - t1 < 1.0
 
     # Pre-written temp rig scripts under a temp root are inspected; repo scripts outside temp roots are not.
     rig_dir = tmp_path / "rig"

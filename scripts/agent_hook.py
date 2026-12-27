@@ -17,9 +17,9 @@ Modes:
                      Full send it's sent back to take its own recommendation and go on.
 """
 import argparse
-import bisect
+from collections.abc import Sequence
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import fnmatch
 import json
 import os
@@ -218,7 +218,7 @@ def detect_home_delete(cmd, environ=None):
 
 SHELL_NAMES = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
 RM_WRAPPERS = frozenset({"env", "command", "nohup", "time", "nice", "sudo", "doas", "exec"})
-SHELL_PREFIX_WORDS = frozenset({"if", "then", "do", "else", "elif", "while", "until", "!", "{"})
+SHELL_PREFIX_WORDS = frozenset({"if", "then", "do", "else", "elif", "while", "until", "for", "case", "!", "{"})
 BLOCK_OPEN_WORDS = frozenset({"if", "while", "until", "for", "case", "{"})
 BLOCK_CLOSE_WORDS = frozenset({"fi", "done", "esac", "}"})
 BARE_TEMP_ROOTS = frozenset({"/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"})  # noqa: S108 - denylist of shared temp roots refused for recursive rm
@@ -235,7 +235,7 @@ class _Word(NamedTuple):
 
 class _Redir(NamedTuple):
     op: str
-    target: str
+    target: _Word
     heredoc: tuple[str, bool] | None = None  # (body, quoted_delim)
 
 
@@ -246,31 +246,20 @@ class _Cmd(NamedTuple):
 
 @dataclass(frozen=True)
 class _RmCtx:
+    """Evaluation context for `detect_unsafe_rm` (`inline_scripts` is shared mutable state across one call)."""
+
     nounset: bool = False
-    cur_dir: Path | None = None
+    possible_dirs: tuple[Path, ...] = ()
     cd_unsafe: bool = False
     outer_expands: bool = False
     inline_scripts: dict[str, str] = field(default_factory=dict)
     depth: int = 0
     seen: frozenset[str] = frozenset()
 
-
-def _index_lines(lines: list[str]) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
-    """Build $O(N)$ lookup maps from line text (exact and tab-stripped) to sorted line indices."""
-    exact: dict[str, list[int]] = {}
-    notab: dict[str, list[int]] = {}
-    for idx, line in enumerate(lines):
-        exact.setdefault(line, []).append(idx)
-        notab.setdefault(line.lstrip("\t"), []).append(idx)
-    return exact, notab
-
-
-def _find_delim_line(index: dict[str, list[int]], delim: str, start: int) -> int | None:
-    hits = index.get(delim)
-    if not hits:
-        return None
-    pos = bisect.bisect_left(hits, start)
-    return hits[pos] if pos < len(hits) else None
+    def child(self, **changes: Any) -> "_RmCtx":
+        defaults: dict[str, Any] = {"outer_expands": False, "depth": self.depth + 1}
+        defaults.update(changes)
+        return replace(self, **defaults)
 
 
 def _advance_quote(
@@ -294,108 +283,83 @@ def _advance_quote(
     return None
 
 
-def _match_heredoc_at(line: str, i: int) -> tuple[tuple[bool, bool, str] | None, int]:
-    """Match a real `<<`/`<<-` redirect at `i` (never `<<<`), returning `(spec_or_None, next_i)`."""
-    n = len(line)
-    if (i > 0 and line[i - 1] == "<") or (i + 2 < n and line[i + 2] == "<"):
-        while i < n and line[i] == "<":
-            i += 1
-        return None, i
-    if m := HEREDOC_DELIM_RE.match(line, i + 2):
-        return (bool(m[1]), bool(m[2] or m[4]), m[3] or m[4] or m[5]), m.end()
-    return None, i + 2
-
-
-def _scan_line_heredocs(line: str, state: list[Any]) -> list[tuple[bool, bool, str]]:
-    """Scan `line` for real `<<`/`<<-` heredocs while preserving quote and `$(...)` state across lines."""
-    found: list[tuple[bool, bool, str]] = []
-    in_sq, in_dq, ansi_sq, arith, sub_q = state
-    i, n = 0, len(line)
-    while i < n:
-        if adv := _advance_quote(line, i, in_sq, in_dq, ansi_sq):
+def _skip_arith(text: str, start: int) -> int:
+    """Advance past balanced `((...))` starting right after the opening `((`."""
+    i, n, depth = start, len(text), 1
+    in_sq, in_dq, ansi_sq = False, False, False
+    while i < n and depth > 0:
+        if adv := _advance_quote(text, i, in_sq, in_dq, ansi_sq):
             i, in_sq, in_dq, ansi_sq = adv
             continue
-        if not in_dq and line[i] == "#" and (i == 0 or line[i - 1] in " \t;|&("):
-            break
-        if line.startswith("$((", i) or (not in_dq and line.startswith("((", i)):
-            arith += 1
-            i += 3 if line[i] == "$" else 2
-        elif arith and line.startswith("))", i):
-            arith -= 1
+        if not in_dq and text.startswith("((", i):
+            depth += 1
             i += 2
-        elif line.startswith("$(", i):
-            sub_q.append((in_dq, arith))
-            in_dq, arith = False, 0
+        elif not in_dq and text.startswith("))", i):
+            depth -= 1
             i += 2
-        elif not in_dq and not arith and line[i] == ")" and sub_q:
-            in_dq, arith = sub_q.pop()
-            i += 1
-        elif not in_dq and not arith and line.startswith("<<", i):
-            spec, i = _match_heredoc_at(line, i)
-            if spec:
-                found.append(spec)
         else:
             i += 1
-    state[:] = [in_sq, in_dq, ansi_sq, arith, sub_q]
-    return found
+    return i
 
 
-def _extract_heredocs(script: str) -> tuple[str, dict[int, list[tuple[str, bool]]]]:
-    """Strip closed heredoc bodies in $O(N \\log N)$ time, returning `(stripped, {out_line_idx: [(body, quoted), ...]})`."""
-    lines = script.splitlines()
-    exact_idx, notab_idx = _index_lines(lines)
-    out: list[str] = []
-    docs_by_line: dict[int, list[tuple[str, bool]]] = {}
-    state: list[Any] = [False, False, False, 0, []]
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        out_idx = len(out)
-        out.append(line)
-        i += 1
-        for strip_tabs, quoted, delim in _scan_line_heredocs(line, state):
-            hit = _find_delim_line(notab_idx if strip_tabs else exact_idx, delim, i)
-            if hit is not None:
-                docs_by_line.setdefault(out_idx, []).append(("\n".join(lines[i:hit]), quoted))
-                i = hit + 1
-    return "\n".join(out), docs_by_line
+def _consume_heredoc_bodies(text: str, i: int, pending: list[tuple[bool, bool, str]]) -> tuple[list[tuple[str, bool] | None], int]:
+    """Read queued heredoc bodies starting right after a newline at `i`; leave unclosed bodies unconsumed."""
+    bodies: list[tuple[str, bool] | None] = []
+    n = len(text)
+    for strip_tabs, quoted, delim in pending:
+        body_lines: list[str] = []
+        pos = i
+        found = False
+        while pos < n:
+            nl = text.find("\n", pos)
+            line = text[pos:] if nl < 0 else text[pos:nl]
+            nxt = n if nl < 0 else nl + 1
+            cand = line.lstrip("\t") if strip_tabs else line
+            if cand == delim:
+                bodies.append((("\n".join(body_lines)), quoted))
+                i = nxt
+                found = True
+                break
+            body_lines.append(line)
+            pos = nxt
+        if not found:
+            bodies.append(None)
+    return bodies, i
 
 
 def _read_paren_sub(script: str, start: int) -> tuple[str, int]:
-    """Read balanced `$(...)` body starting right after `$(`."""
+    """Read balanced `$(...)` body starting right after `$(`, skipping over inner heredoc bodies so quotes inside don't leak."""
     i, n, depth = start, len(script), 1
     in_sq, in_dq, ansi_sq = False, False, False
+    pending: list[tuple[bool, bool, str]] = []
     while i < n and depth > 0:
+        if adv := _advance_quote(script, i, in_sq, in_dq, ansi_sq):
+            i, in_sq, in_dq, ansi_sq = adv
+            continue
         ch = script[i]
-        if in_sq:
-            if ansi_sq and ch == "\\" and i + 1 < n:
+        if not in_dq and script.startswith("((", i):
+            i = _skip_arith(script, i + 2)
+        elif not in_dq and script.startswith("<<", i) and not script.startswith("<<<", i):
+            if m := HEREDOC_DELIM_RE.match(script, i + 2):
+                pending.append((bool(m[1]), bool(m[2] or m[4]), m[3] or m[4] or m[5]))
+                i = m.end()
+            else:
                 i += 2
-                continue
-            if ch == "'":
-                in_sq, ansi_sq = False, False
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if not in_dq and script.startswith("$'", i):
-            in_sq, ansi_sq = True, True
-            i += 2
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = True
-        elif ch == '"':
-            in_dq = not in_dq
+        elif ch == "\n" and pending:
+            _, i = _consume_heredoc_bodies(script, i + 1, pending)
+            pending.clear()
         elif not in_dq and ch in "()":
             depth += 1 if ch == "(" else -1
             if depth == 0:
                 return script[start:i], i + 1
-        i += 1
+            i += 1
+        else:
+            i += 1
     return script[start:i], i
 
 
-def _extract_cmd_subs(script: str, *, ignore_single_quotes: bool = False) -> list[str]:
-    """Extract `$(...)` and backtick command substitutions (respecting `$'...'`; `ignore_single_quotes` for unquoted heredocs)."""
+def _extract_cmd_subs(script: str, *, ignore_single_quotes: bool = False, ignore_comments: bool = False) -> list[str]:
+    """Extract `$(...)` and backtick command substitutions (respecting `$'...'` and unquoted heredoc expansion rules)."""
     subs: list[str] = []
     i, n, in_sq, in_dq, ansi_sq = 0, len(script), False, False, False
     while i < n:
@@ -403,7 +367,7 @@ def _extract_cmd_subs(script: str, *, ignore_single_quotes: bool = False) -> lis
             i, in_sq, in_dq, ansi_sq = adv
             continue
         ch = script[i]
-        if not in_dq and ch == "#" and (i == 0 or script[i - 1] in " \t\n;&|("):
+        if not ignore_comments and not in_dq and ch == "#" and (i == 0 or script[i - 1] in " \t\n;&|("):
             nl = script.find("\n", i)
             i = n if nl < 0 else nl + 1
         elif script.startswith("$(", i) and not script.startswith("$((", i):
@@ -428,41 +392,24 @@ def _read_shell_word(text: str, i: int) -> tuple[str, int, bool]:
     """
     start, n, in_sq, in_dq, ansi_sq = i, len(text), False, False, False
     while i < n:
+        if adv := _advance_quote(text, i, in_sq, in_dq, ansi_sq):
+            i, in_sq, in_dq, ansi_sq = adv
+            continue
         ch = text[i]
-        if in_sq:
-            if ansi_sq and ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == "'":
-                in_sq, ansi_sq = False, False
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if not in_dq and text.startswith("$'", i):
-            in_sq, ansi_sq = True, True
-            i += 2
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = True
-        elif ch == '"':
-            in_dq = not in_dq
-        elif text.startswith("$(", i) and not text.startswith("$((", i):
+        if text.startswith("$(", i) and not text.startswith("$((", i):
             _, i = _read_paren_sub(text, i + 2)
-            continue
         elif ch == "`":
             end = text.find("`", i + 1)
             i = n if end < 0 else end + 1
-            continue
         elif not in_dq and ch in " \t\r\n;|&()<>":
             break
-        i += 1
+        else:
+            i += 1
     return text[start:i], i, (in_sq or in_dq)
 
 
 def _match_redir_op(text: str, i: int) -> tuple[str, int] | None:
-    """Match a shell redirection operator at `i` (including optional fd prefix like `2>` or `&>`)."""
+    """Match a shell redirection operator at `i` (`<<<`, `<<-`, `>>`, `<<`, `>&`, `<&`, `&>`, `<>`, `<`, `>`)."""
     if text[i : i + 3] in ("<<<", "<<-"):
         return text[i : i + 3], i + 3
     if text[i : i + 2] in (">>", "<<", ">&", "<&", "&>", "<>"):
@@ -473,14 +420,15 @@ def _match_redir_op(text: str, i: int) -> tuple[str, int] | None:
 
 
 def _unquote_word(raw: str) -> str:
-    """Remove shell quoting/escapes (including `$'...'`) from a single raw word."""
+    """Remove shell quoting/escapes (including `$'...'` basic escapes) from a single raw word."""
     out: list[str] = []
     i, n, in_sq, in_dq, ansi_sq = 0, len(raw), False, False, False
+    ansi_map = {"n": "\n", "t": "\t", "r": "\r"}
     while i < n:
         ch = raw[i]
         if in_sq:
             if ansi_sq and ch == "\\" and i + 1 < n:
-                out.append(raw[i + 1])
+                out.append(ansi_map.get(raw[i + 1], raw[i + 1]))
                 i += 2
                 continue
             if ch == "'":
@@ -488,7 +436,8 @@ def _unquote_word(raw: str) -> str:
             else:
                 out.append(ch)
         elif ch == "\\" and i + 1 < n and (not in_dq or raw[i + 1] in '"\\$`\n'):
-            out.append(raw[i + 1])
+            if raw[i + 1] != "\n":
+                out.append(raw[i + 1])
             i += 1
         elif not in_dq and raw.startswith("$'", i):
             in_sq, ansi_sq = True, True
@@ -505,40 +454,65 @@ def _unquote_word(raw: str) -> str:
 
 
 def _read_redir_token(
-    text: str, op: str, i: int, out: list[tuple[str, Any]], line_docs: list[tuple[str, bool]], hd_pos: int
-) -> tuple[int, int, bool]:
-    """Consume a redirection's target word and optional heredoc attachment; return `(next_i, next_hd_pos, bad)`."""
-    if out and out[-1][0] == "WORD" and re.fullmatch(r"[0-9]+", out[-1][1].raw):
-        out.pop()  # drop fd prefix before redirection (e.g. 2>/dev/null)
+    text: str,
+    op: str,
+    op_start: int,
+    i: int,
+    out: list[tuple[str, Any]],
+    last_word_end: int,
+    pending_hd: list[tuple[int, bool, bool, str]],
+) -> tuple[int, bool]:
+    """Consume a redirection's target word and queue any heredoc delimiter for newline consumption."""
+    if last_word_end == op_start and out and out[-1][0] == "WORD" and re.fullmatch(r"[0-9]+", out[-1][1].raw):
+        out.pop()  # drop adjacent fd prefix (e.g. 2>/dev/null, never `rm -rf 1 > log`)
     while i < len(text) and text[i] in " \t":
         i += 1
     tword, i, bad = _read_shell_word(text, i)
-    hd: tuple[str, bool] | None = None
-    if op in ("<<", "<<-") and hd_pos < len(line_docs):
-        hd = line_docs[hd_pos]
-        hd_pos += 1
-    out.append(("REDIR", _Redir(op, _unquote_word(tword), hd)))
-    return i, hd_pos, bad
+    target = _Word(tword, _unquote_word(tword))
+    if op in ("<<", "<<-") and target.text:
+        quoted = ("'" in tword) or ('"' in tword) or ("\\" in tword)
+        pending_hd.append((len(out), op == "<<-", quoted, target.text))
+    out.append(("REDIR", _Redir(op, target, None)))
+    return i, bad
 
 
-def _lex_shell(script: str, docs_by_line: dict[int, list[tuple[str, bool]]]) -> tuple[list[tuple[str, Any]], bool]:
-    """Lex shell script into `('OP', op)`, `('WORD', _Word)`, and `('REDIR', _Redir)` tokens."""
-    text = re.sub(r"\\\r?\n", "", script or "")
+def _attach_pending_heredocs(
+    text: str, i: int, out: list[tuple[str, Any]], pending_hd: list[tuple[int, bool, bool, str]]
+) -> int:
+    """Read queued heredoc bodies starting at `i` (right after a newline) and attach them to their `_Redir` tokens."""
+    specs = [(st, q, d) for _, st, q, d in pending_hd]
+    bodies, next_i = _consume_heredoc_bodies(text, i, specs)
+    for (idx, _, _, _), body in zip(pending_hd, bodies, strict=True):
+        if body is not None:
+            r = out[idx][1]
+            out[idx] = ("REDIR", _Redir(r.op, r.target, body))
+    pending_hd.clear()
+    return next_i
+
+
+def _lex_shell(script: str) -> tuple[list[tuple[str, Any]], bool]:
+    """Single-pass shell lexer emitting `('OP', op)`, `('WORD', _Word)`, and `('REDIR', _Redir)` with inline heredocs."""
+    text = script or ""
     out: list[tuple[str, Any]] = []
-    i, n, line_no, hd_pos, unterminated = 0, len(text), 0, 0, False
+    pending_hd: list[tuple[int, bool, bool, str]] = []
+    i, n, last_word_end, unterminated = 0, len(text), -1, False
     while i < n:
         ch = text[i]
         if ch in " \t\r":
             i += 1
+        elif ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            i += 2
         elif ch == "#":
             nl = text.find("\n", i)
-            if nl < 0:
-                break
-            out.append(("OP", "\n"))
-            line_no, hd_pos, i = line_no + 1, 0, nl + 1
+            i = n if nl < 0 else nl
         elif ch == "\n":
             out.append(("OP", "\n"))
-            line_no, hd_pos, i = line_no + 1, 0, i + 1
+            i = _attach_pending_heredocs(text, i + 1, out, pending_hd) if pending_hd else i + 1
+        elif text.startswith("((", i):
+            end = _skip_arith(text, i + 2)
+            raw = text[i:end]
+            out.append(("WORD", _Word(raw, raw)))
+            last_word_end, i = end, end
         elif text[i : i + 2] in ("&&", "||", ";;"):
             out.append(("OP", text[i : i + 2]))
             i += 2
@@ -546,7 +520,7 @@ def _lex_shell(script: str, docs_by_line: dict[int, list[tuple[str, bool]]]) -> 
             out.append(("OP", ch))
             i += 1
         elif (m := _match_redir_op(text, i)) is not None:
-            i, hd_pos, bad = _read_redir_token(text, m[0], m[1], out, docs_by_line.get(line_no) or [], hd_pos)
+            i, bad = _read_redir_token(text, m[0], i, m[1], out, last_word_end, pending_hd)
             unterminated = unterminated or bad
         elif ch == "&":
             out.append(("OP", "&"))
@@ -556,12 +530,13 @@ def _lex_shell(script: str, docs_by_line: dict[int, list[tuple[str, bool]]]) -> 
             unterminated = unterminated or bad
             if word:
                 out.append(("WORD", _Word(word, _unquote_word(word))))
+                last_word_end = i
     return out, unterminated
 
 
-def _tokenize_shell_units(script: str, docs_by_line: dict[int, list[tuple[str, bool]]]) -> tuple[list[tuple[str, Any]], bool]:
+def _tokenize_shell_units(script: str) -> tuple[list[tuple[str, Any]], bool]:
     """Group lexed tokens into `('OP', op)` markers and `('CMD', _Cmd)` commands."""
-    tokens, unterminated = _lex_shell(script, docs_by_line)
+    tokens, unterminated = _lex_shell(script)
     units: list[tuple[str, Any]] = []
     words: list[_Word] = []
     redirs: list[_Redir] = []
@@ -581,26 +556,20 @@ def _tokenize_shell_units(script: str, docs_by_line: dict[int, list[tuple[str, b
 
 
 def _strip_shell_prefixes(words: list[_Word]) -> tuple[list[_Word], int, int]:
-    """Strip leading control keywords and trailing block closers; return `(words, opened_blocks, closed_blocks)`."""
-    opened, closed = 0, 0
-    i = 0
-    if len(words) >= 1 and words[0].text == "function":
-        opened += 1
+    """Strip leading control keywords and standalone block closers; return `(words, opened_blocks, closed_blocks)`."""
+    opened, closed, i = 0, 0, 0
+    if words and words[0].text == "function":
         i += 1
         while i < len(words) and words[i].text != "{":
             i += 1
-    elif len(words) >= 1 and words[0].text.endswith("()") and len(words[0].text) > 2:
-        opened += 1
+    while i < len(words) and words[i].text in BLOCK_CLOSE_WORDS:
+        closed += 1
         i += 1
     while i < len(words) and words[i].text in SHELL_PREFIX_WORDS:
         if words[i].text in BLOCK_OPEN_WORDS:
             opened += 1
         i += 1
-    end = len(words)
-    while end > i and words[end - 1].text in BLOCK_CLOSE_WORDS:
-        closed += 1
-        end -= 1
-    return words[i:end], opened, closed
+    return words[i:], opened, closed
 
 
 _WRAPPER_VAL_OPTS = {
@@ -609,9 +578,9 @@ _WRAPPER_VAL_OPTS = {
     "nice": frozenset({"-n"}),
     "timeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
     "xargs": frozenset({
-        "-a", "-d", "-E", "-e", "-I", "-J", "-L", "-l", "-n", "-P", "-s",
-        "--arg-file", "--delimiter", "--eof", "--max-args", "--max-chars",
-        "--max-lines", "--max-procs", "--process-slot-var",
+        "-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-s",
+        "--arg-file", "--delimiter", "--max-args", "--max-chars",
+        "--max-procs", "--process-slot-var",
     }),
 }
 
@@ -623,6 +592,20 @@ def _skip_wrapper_opts(words: list[_Word], i: int, val_opts: frozenset[str]) -> 
             return i + 1
         i += 2 if tok in val_opts and i + 1 < len(words) else 1
     return i
+
+
+def _strip_builtin_prefixes(words: list[_Word]) -> list[_Word]:
+    """Strip leading variable assignments and `builtin`/`command` (never external `env`/`sudo`) before `set`/`cd`."""
+    i = 0
+    while i < len(words):
+        tok = words[i].text
+        if tok in ("builtin", "command"):
+            i = _skip_wrapper_opts(words, i + 1, frozenset())
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+            i += 1
+        else:
+            break
+    return words[i:]
 
 
 def _strip_rm_wrappers(words: list[_Word]) -> list[_Word]:
@@ -669,12 +652,11 @@ def _set_nounset_delta(words: list[str]) -> bool | None:
 
 def _shell_flags(args: list[str]) -> tuple[bool, int | None, str | None]:
     """Parse shell invocation args into `(has_nounset, inline_c_arg_index, script_file)`."""
-    nounset = False
-    i = 0
+    nounset, reads_stdin, i = False, False, 0
     while i < len(args):
         tok = args[i]
         if tok == "--":
-            return nounset, None, args[i + 1] if i + 1 < len(args) else None
+            return nounset, None, (None if reads_stdin else (args[i + 1] if i + 1 < len(args) else None))
         if tok in SHELL_OPT_VAL_FLAGS and i + 1 < len(args):
             if args[i + 1] == "nounset":
                 nounset = tok == "-o"
@@ -683,6 +665,7 @@ def _shell_flags(args: list[str]) -> tuple[bool, int | None, str | None]:
         if tok.startswith("-") and len(tok) > 1 and not tok.startswith("--"):
             flags = tok[1:]
             nounset = nounset or ("u" in flags)
+            reads_stdin = reads_stdin or ("s" in flags)
             if "c" in flags:
                 return nounset, (i + 1 if i + 1 < len(args) else None), None
             if flags.endswith("o") and i + 1 < len(args):
@@ -693,7 +676,7 @@ def _shell_flags(args: list[str]) -> tuple[bool, int | None, str | None]:
             if "u" in tok[1:]:
                 nounset = False
         elif not tok.startswith("--"):
-            return nounset, None, tok
+            return nounset, None, (None if reads_stdin else tok)
         i += 1
     return nounset, None, None
 
@@ -714,7 +697,7 @@ def _find_matching_brace(text: str, start: int) -> int:
     return -1
 
 
-def _classify_dollar(raw: str, i: int, in_dq: bool, outer_expands: bool) -> tuple[bool, bool, bool, int]:
+def _classify_dollar(raw: str, i: int, in_dq: bool) -> tuple[bool, bool, bool, int]:
     """Classify a `$` at `i` (not `$(`): return `(is_var, guarded, quoted, next_i)`."""
     n = len(raw)
     if i + 1 >= n:
@@ -723,7 +706,7 @@ def _classify_dollar(raw: str, i: int, in_dq: bool, outer_expands: bool) -> tupl
     if nxt == "{":
         close = _find_matching_brace(raw, i + 2)
         ok = close >= 0 and bool(re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+):\?", raw[i + 2 : close]))
-        return True, ok, (in_dq or outer_expands), (n if close < 0 else close + 1)
+        return True, ok, in_dq, (n if close < 0 else close + 1)
     if nxt.isalnum() or nxt in "_@*#?-!$":
         return True, False, False, i + 2
     return False, True, True, i + 1
@@ -740,7 +723,7 @@ def _classify_word(raw: str, *, outer_expands: bool = False) -> str:
         if raw[i] == "`" or (raw.startswith("$(", i) and not raw.startswith("$((", i)):
             return "sub"
         if raw[i] == "$":
-            is_v, ok_g, ok_q, i = _classify_dollar(raw, i, in_dq, outer_expands)
+            is_v, ok_g, ok_q, i = _classify_dollar(raw, i, in_dq)
             if is_v:
                 has_var, all_guarded, all_quoted = True, all_guarded and ok_g, all_quoted and ok_q
         else:
@@ -750,21 +733,19 @@ def _classify_word(raw: str, *, outer_expands: bool = False) -> str:
     return "guarded" if (all_guarded and all_quoted) else "unguarded"
 
 
-def _check_literal_rm_path(word: str, cur_dir: Path | None) -> str | None:
-    """Reject literal root, top-level, or shared-temp paths (joining with `cur_dir` before stripping trailing globs)."""
-    if not word.startswith("/"):
-        if cur_dir is None:
-            return None
-        full = os.path.join(str(cur_dir), word)
-    else:
-        full = word
-    norm = os.path.normpath(_strip_trailing_glob(full))
-    parts = [p for p in norm.split("/") if p]
-    if len(parts) <= 1:
-        return (f"Refusing recursive rm on root or top-level path {word!r}. "
-                "Put test rigs inside a fresh 'mktemp -d' directory and delete only that subdirectory.")
-    if norm in BARE_TEMP_ROOTS:
-        return f"Refusing recursive rm on shared temp root {word!r}. Delete only your own 'mktemp -d' subdirectory."
+def _check_literal_rm_path(word: _Word, possible_dirs: tuple[Path, ...]) -> str | None:
+    """Reject literal root, top-level, home, or shared-temp paths against every possible current directory."""
+    text = os.path.expanduser(word.text) if word.raw.startswith("~") else word.text
+    home_norm = os.path.normpath(os.path.expanduser("~"))
+    candidates = [text] if text.startswith("/") else [os.path.join(str(d), text) for d in possible_dirs]
+    for full in candidates:
+        norm = os.path.normpath(_strip_trailing_glob(full))
+        parts = [p for p in norm.split("/") if p]
+        if len(parts) <= 1 or (word.raw.startswith("~") and norm == home_norm):
+            return (f"Refusing recursive rm on root, home, or top-level path {word.text!r}. "
+                    "Put test rigs inside a fresh 'mktemp -d' directory and delete only that subdirectory.")
+        if norm in BARE_TEMP_ROOTS:
+            return f"Refusing recursive rm on shared temp root {word.text!r}. Delete only your own 'mktemp -d' subdirectory."
     return None
 
 
@@ -784,10 +765,10 @@ def _check_rm_target(word: _Word, ctx: _RmCtx, *, ignore_braces: bool = False) -
             return ("Recursive rm on a variable-built path requires an unconditional 'set -u' (or 'set -o nounset') before rm "
                     "in addition to '\"${VAR:?}\"', so earlier unset variables cannot produce a partial root path.")
         return None
-    if ctx.cd_unsafe and not word.text.startswith("/"):
+    if ctx.cd_unsafe and not word.text.startswith("/") and not word.raw.startswith("~"):
         return ("Refusing relative recursive rm after `cd` into an unguarded variable path: "
                 "guard the directory with 'set -u' and '\"${VAR:?}\"' inside a fresh 'mktemp -d' directory.")
-    return _check_literal_rm_path(word.text, ctx.cur_dir)
+    return _check_literal_rm_path(word, ctx.possible_dirs)
 
 
 def _parse_rm(words: list[_Word]) -> tuple[bool, bool, list[_Word]]:
@@ -809,7 +790,7 @@ def _parse_rm(words: list[_Word]) -> tuple[bool, bool, list[_Word]]:
 
 def _check_rm_segment(words: list[_Word], ctx: _RmCtx, *, ignore_braces: bool = False) -> str | None:
     """Return a denial reason if `words` is a recursive `rm` with an unsafe target, else None."""
-    _, recursive, targets = _parse_rm(_strip_rm_wrappers(words))
+    _, recursive, targets = _parse_rm(words)
     if not recursive:
         return None
     for target in targets:
@@ -841,7 +822,6 @@ def _find_roots(words: list[_Word]) -> list[_Word]:
 
 def _check_find_or_xargs(words: list[_Word], ctx: _RmCtx) -> str | None:
     """Check `find ... -exec/-delete` and `xargs ...` for recursive/destructive `rm` or nested shells."""
-    words = _strip_rm_wrappers(words)
     if not words:
         return None
     head = Path(words[0].text).name
@@ -851,8 +831,7 @@ def _check_find_or_xargs(words: list[_Word], ctx: _RmCtx) -> str | None:
             if w.text in ("-exec", "-execdir") and i + 1 < len(words):
                 end = next((j for j in range(i + 1, len(words)) if words[j].text in ("+", ";")), len(words))
                 sub = _strip_rm_wrappers(words[i + 1 : end])
-                is_rm, _, _ = _parse_rm(sub)
-                destructive = destructive or is_rm
+                destructive = destructive or _parse_rm(sub)[0]
                 if reason := _check_rm_segment(sub, ctx, ignore_braces=True) or _check_shell_invocation(sub, ctx):
                     return reason
         if destructive:
@@ -862,9 +841,7 @@ def _check_find_or_xargs(words: list[_Word], ctx: _RmCtx) -> str | None:
     elif head == "xargs":
         idx = _skip_wrapper_opts(words, 1, _WRAPPER_VAL_OPTS["xargs"])
         sub = _strip_rm_wrappers(words[idx:])
-        if _parse_rm(sub)[1] or any(
-            Path(words[j].text).name == "rm" and _parse_rm(words[j:])[1] for j in range(1, len(words))
-        ):
+        if _parse_rm(sub)[1]:
             return ("Never pipe paths into `xargs rm -rf`: empty or whitespace input can target unexpected paths. "
                     "Delete a specific `mktemp -d` path with `set -u` and '\"${VAR:?}\"' instead.")
         if sub:
@@ -885,24 +862,22 @@ def _temp_roots() -> tuple[Path, ...]:
     return tuple(out)
 
 
-def _read_temp_script(raw_path: str, cur_dir: Path | None) -> tuple[str, str] | None:
+def _read_temp_script(raw_path: str, possible_dirs: tuple[Path, ...]) -> tuple[str, str] | None:
     """If `raw_path` resolves to a small readable file inside a temp root, return `(real_path, text)`."""
     if not raw_path or "$" in raw_path or raw_path.startswith("-"):
         return None
     p = Path(os.path.expanduser(raw_path))
-    if not p.is_absolute():
-        if cur_dir is None:
-            return None
-        p = cur_dir / p
-    try:
-        rp = p.resolve()
-        if not rp.is_file() or rp.stat().st_size > MAX_TEMP_SCRIPT_BYTES:
-            return None
-        if not any(rp.is_relative_to(root) for root in _temp_roots()):
-            return None
-        return str(rp), rp.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return None
+    candidates = [p] if p.is_absolute() else [d / p for d in possible_dirs]
+    for cand in candidates:
+        try:
+            rp = cand.resolve()
+            if not rp.is_file() or rp.stat().st_size > MAX_TEMP_SCRIPT_BYTES:
+                continue
+            if any(rp.is_relative_to(root) for root in _temp_roots()):
+                return str(rp), rp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+    return None
 
 
 def _shebang_nounset(text: str) -> tuple[bool, bool]:
@@ -925,22 +900,18 @@ def _arg_expands_outer(raw: str) -> bool:
 
 def _check_script_ref(script_file: str, child_u: bool, ctx: _RmCtx) -> str | None:
     """Inspect a script invoked via `bash file` / `source file` (shebang flags are ignored by explicit shells)."""
+    if script_file in ("-", "/dev/stdin"):
+        return None
     keys = [script_file]
-    if ctx.cur_dir is not None and not os.path.isabs(script_file):
-        keys.append(str((ctx.cur_dir / script_file).resolve()))
+    if not os.path.isabs(script_file):
+        keys.extend(str((d / script_file).resolve()) for d in ctx.possible_dirs)
     for key in keys:
         if key in ctx.inline_scripts:
-            return _detect_unsafe_rm_ctx(ctx.inline_scripts[key], _RmCtx(
-                nounset=child_u, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe,
-                inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen,
-            ))
-    if loaded := _read_temp_script(script_file, ctx.cur_dir):
+            return _detect_unsafe_rm_ctx(ctx.inline_scripts[key], ctx.child(nounset=child_u))
+    if loaded := _read_temp_script(script_file, ctx.possible_dirs):
         rpath, text = loaded
         if rpath not in ctx.seen:
-            return _detect_unsafe_rm_ctx(text, _RmCtx(
-                nounset=child_u, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe,
-                inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen | {rpath},
-            ))
+            return _detect_unsafe_rm_ctx(text, ctx.child(nounset=child_u, seen=ctx.seen | {rpath}))
     return None
 
 
@@ -960,7 +931,29 @@ def _trap_action_word(words: list[_Word]) -> _Word | None:
     return None if action.text in ("", "-") else action
 
 
-def _check_shell_invocation(words: list[_Word], ctx: _RmCtx, redirs: list[_Redir] = ()) -> str | None:  # type: ignore[assignment]
+def _check_shell_stdin(
+    child_u: bool, ctx: _RmCtx, redirs: Sequence[_Redir], pipe_heredocs: Sequence[tuple[str, bool]]
+) -> str | None:
+    """Check heredocs, here-strings, and piped heredoc stdin delivered to a shell invocation."""
+    for r in redirs:
+        if r.op == "<<<" and r.target.text:
+            if reason := _detect_unsafe_rm_ctx(
+                r.target.text, ctx.child(nounset=child_u, outer_expands=_arg_expands_outer(r.target.raw))
+            ):
+                return reason
+        if r.heredoc is not None:
+            body, quoted = r.heredoc
+            if reason := _detect_unsafe_rm_ctx(body, ctx.child(nounset=child_u, outer_expands=not quoted)):
+                return reason
+    for body, quoted in pipe_heredocs:
+        if reason := _detect_unsafe_rm_ctx(body, ctx.child(nounset=child_u, outer_expands=not quoted)):
+            return reason
+    return None
+
+
+def _check_shell_invocation(
+    words: list[_Word], ctx: _RmCtx, redirs: Sequence[_Redir] = (), pipe_heredocs: Sequence[tuple[str, bool]] = ()
+) -> str | None:
     """Check nested shells (`bash -c`, `sh /tmp/...`, `bash <<EOF`, `source`, `eval`, `trap`, or `/tmp/...` scripts)."""
     if not words:
         return None
@@ -970,37 +963,19 @@ def _check_shell_invocation(words: list[_Word], ctx: _RmCtx, redirs: list[_Redir
         child_u, c_idx, script_file = _shell_flags(texts[1:])
         if c_idx is not None:
             w = words[1 + c_idx]
-            return _detect_unsafe_rm_ctx(w.text, _RmCtx(
-                nounset=child_u, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe,
-                outer_expands=_arg_expands_outer(w.raw),
-                inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen,
-            ))
-        if script_file:
-            return _check_script_ref(script_file, child_u, ctx)
-        for r in redirs:
-            if r.heredoc is not None:
-                body, quoted = r.heredoc
-                if reason := _detect_unsafe_rm_ctx(body, _RmCtx(
-                    nounset=child_u, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe,
-                    outer_expands=not quoted,
-                    inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen,
-                )):
-                    return reason
-        return None
+            return _detect_unsafe_rm_ctx(w.text, ctx.child(nounset=child_u, outer_expands=_arg_expands_outer(w.raw)))
+        if script_file and (reason := _check_script_ref(script_file, child_u, ctx)):
+            return reason
+        return _check_shell_stdin(child_u, ctx, redirs, pipe_heredocs)
     if head in ("source", ".") and len(texts) >= 2:
         return _check_script_ref(texts[1], ctx.nounset, ctx)
     if head == "eval" and len(words) >= 2:
         outer = any(_arg_expands_outer(w.raw) for w in words[1:])
-        return _detect_unsafe_rm_ctx(" ".join(texts[1:]), _RmCtx(
-            nounset=ctx.nounset, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe, outer_expands=outer,
-            inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen,
-        ))
+        return _detect_unsafe_rm_ctx(" ".join(texts[1:]), ctx.child(nounset=ctx.nounset, outer_expands=outer))
     if head == "trap" and (action := _trap_action_word(words[1:])):
-        return _detect_unsafe_rm_ctx(action.text, _RmCtx(
-            nounset=ctx.nounset, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe,
-            outer_expands=_arg_expands_outer(action.raw),
-            inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen,
-        ))
+        return _detect_unsafe_rm_ctx(
+            action.text, ctx.child(nounset=ctx.nounset, outer_expands=_arg_expands_outer(action.raw))
+        )
     if "/" in texts[0]:
         return _check_direct_script(texts[0], ctx)
     return None
@@ -1010,127 +985,207 @@ def _check_direct_script(script_path: str, ctx: _RmCtx) -> str | None:
     if script_path in ctx.inline_scripts:
         body = ctx.inline_scripts[script_path]
         _, sb_u = _shebang_nounset(body)
-        return _detect_unsafe_rm_ctx(body, _RmCtx(
-            nounset=sb_u, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe,
-            inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen,
-        ))
-    if loaded := _read_temp_script(script_path, ctx.cur_dir):
+        return _detect_unsafe_rm_ctx(body, ctx.child(nounset=sb_u))
+    if loaded := _read_temp_script(script_path, ctx.possible_dirs):
         rpath, text = loaded
         is_sh, sb_u = _shebang_nounset(text)
         if rpath not in ctx.seen and (is_sh or rpath.endswith(".sh")):
-            return _detect_unsafe_rm_ctx(text, _RmCtx(
-                nounset=sb_u, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe,
-                inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen | {rpath},
-            ))
+            return _detect_unsafe_rm_ctx(text, ctx.child(nounset=sb_u, seen=ctx.seen | {rpath}))
     return None
 
 
-def _resolve_cd(words: list[_Word], ctx: _RmCtx, *, unconditional: bool) -> tuple[Path | None, bool]:
-    """Update `(cur_dir, cd_unsafe)` for `cd` / `pushd`, never clearing `cd_unsafe` conditionally or on relative `cd`."""
-    i = 1
-    while i < len(words) and words[i].text in ("-L", "-P", "-e", "-n", "--"):
-        if words[i].text == "--":
-            i += 1
+_DirStackEntry = tuple[tuple[Path, ...], bool, bool]  # (possible_dirs, cd_unsafe, pushed_unconditional)
+
+
+def _merge_dirs(base: tuple[Path, ...], added: tuple[Path, ...], *, replace_dirs: bool) -> tuple[Path, ...]:
+    if replace_dirs:
+        return added
+    seen = list(base)
+    for d in added:
+        if d not in seen:
+            seen.append(d)
+    return tuple(seen)
+
+
+def _apply_popd(
+    words: list[_Word], ctx: _RmCtx, dir_stack: list[_DirStackEntry], *, unconditional: bool
+) -> tuple[tuple[Path, ...], bool]:
+    if any(w.text == "-n" for w in words[1:]):
+        if dir_stack:
+            dir_stack.pop()
+        return ctx.possible_dirs, ctx.cd_unsafe
+    if not dir_stack:
+        return ctx.possible_dirs, ctx.cd_unsafe
+    pdirs, punsafe, was_uncond = dir_stack.pop()
+    if unconditional and was_uncond:
+        return pdirs, punsafe
+    return _merge_dirs(ctx.possible_dirs, pdirs, replace_dirs=False), (ctx.cd_unsafe or punsafe)
+
+
+def _resolve_dir_change(
+    words: list[_Word], ctx: _RmCtx, dir_stack: list[_DirStackEntry], *, unconditional: bool
+) -> tuple[tuple[Path, ...], bool]:
+    """Update `(possible_dirs, cd_unsafe)` for `cd`, `pushd`, and `popd`."""
+    head = words[0].text
+    if head == "popd":
+        return _apply_popd(words, ctx, dir_stack, unconditional=unconditional)
+    opts = words[1:]
+    idx = 0
+    while idx < len(opts) and opts[idx].text in ("-L", "-P", "-e", "-n", "--"):
+        end = opts[idx].text == "--"
+        idx += 1
+        if end:
             break
-        i += 1
-    if i >= len(words):
-        return (Path(os.path.expanduser("~")), False) if unconditional else (ctx.cur_dir, ctx.cd_unsafe)
-    w = words[i]
+    if head == "pushd":
+        dir_stack.append((ctx.possible_dirs, ctx.cd_unsafe, unconditional))
+        if any(w.text == "-n" for w in opts[:idx]):
+            return ctx.possible_dirs, ctx.cd_unsafe
+    if idx >= len(opts):
+        return _merge_dirs(ctx.possible_dirs, (Path(os.path.expanduser("~")),), replace_dirs=unconditional), (
+            False if unconditional else ctx.cd_unsafe
+        )
+    w = opts[idx]
     if w.text == "-":
-        return None, ctx.cd_unsafe
+        return ctx.possible_dirs, ctx.cd_unsafe
     kind = _classify_word(w.raw, outer_expands=ctx.outer_expands)
-    if kind == "sub" or kind == "unguarded" or (kind == "guarded" and not ctx.nounset):
-        return None, True
+    if kind in ("sub", "unguarded") or (kind == "guarded" and not ctx.nounset):
+        return ctx.possible_dirs, True
     if kind == "guarded":
-        return None, (False if unconditional else ctx.cd_unsafe)
+        return (() if unconditional else ctx.possible_dirs), (False if unconditional else ctx.cd_unsafe)
     cand = Path(os.path.expanduser(w.text))
-    if cand.is_absolute():
-        norm = Path(os.path.normpath(str(cand)))
-        return (norm, False) if unconditional else (ctx.cur_dir, ctx.cd_unsafe)
-    if ctx.cd_unsafe or ctx.cur_dir is None:
-        return None, ctx.cd_unsafe
-    norm = Path(os.path.normpath(str(ctx.cur_dir / cand)))
-    return (norm, False) if unconditional else (ctx.cur_dir, ctx.cd_unsafe)
+    resolved = (
+        (Path(os.path.normpath(str(cand))),)
+        if cand.is_absolute()
+        else tuple(dict.fromkeys(Path(os.path.normpath(str(d / cand))) for d in ctx.possible_dirs))
+    )
+    new_unsafe = (False if unconditional else ctx.cd_unsafe) if cand.is_absolute() else ctx.cd_unsafe
+    return _merge_dirs(ctx.possible_dirs, resolved, replace_dirs=unconditional), new_unsafe
 
 
-def _record_heredoc_writes(cmd: _Cmd, ctx: _RmCtx) -> str | None:
-    """Check unquoted heredoc `$(...)` expansions and record `>`/`>>` heredoc script writes."""
-    bodies = [r.heredoc for r in cmd.redirs if r.heredoc is not None]
-    if not bodies:
-        return None
-    for body, quoted in bodies:
+def _record_script_write(target: str, joined: str, *, append: bool, ctx: _RmCtx) -> None:
+    keys = [target]
+    if not os.path.isabs(target):
+        keys.extend(str((d / target).resolve()) for d in ctx.possible_dirs)
+    for key in keys:
+        if append:
+            prev = ctx.inline_scripts.get(key)
+            if prev is None and (loaded := _read_temp_script(target, ctx.possible_dirs)):
+                prev = loaded[1]
+            ctx.inline_scripts[key] = f"{prev}\n{joined}" if prev else joined
+        else:
+            ctx.inline_scripts[key] = joined
+
+
+def _check_heredoc_subs_and_writes(cmd: _Cmd, ctx: _RmCtx, pipe_heredocs: Sequence[tuple[str, bool]]) -> str | None:
+    """Check unquoted heredoc `$(...)` expansions and record `>`/`>>`/`tee` heredoc script writes."""
+    own_bodies = [r.heredoc for r in cmd.redirs if r.heredoc is not None]
+    for body, quoted in own_bodies:
         if not quoted:
-            for sub in _extract_cmd_subs(body, ignore_single_quotes=True):
-                if reason := _detect_unsafe_rm_ctx(sub, _RmCtx(
-                    nounset=ctx.nounset, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe,
-                    inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen,
-                )):
+            for sub in _extract_cmd_subs(body, ignore_single_quotes=True, ignore_comments=True):
+                if reason := _detect_unsafe_rm_ctx(sub, ctx.child(nounset=ctx.nounset)):
                     return reason
-    joined = "\n".join(b for b, _ in bodies)
-    for r in cmd.redirs:
-        if r.op in (">", ">>") and r.target:
-            keys = [r.target]
-            if ctx.cur_dir is not None and not os.path.isabs(r.target):
-                keys.append(str((ctx.cur_dir / r.target).resolve()))
-            for key in keys:
-                if r.op == ">>":
-                    prev = ctx.inline_scripts.get(key)
-                    if prev is None and (loaded := _read_temp_script(r.target, ctx.cur_dir)):
-                        prev = loaded[1]
-                    ctx.inline_scripts[key] = f"{prev}\n{joined}" if prev else joined
-                else:
-                    ctx.inline_scripts[key] = joined
+    if own_bodies:
+        joined = "\n".join(b for b, _ in own_bodies)
+        for r in cmd.redirs:
+            if r.op in (">", ">>") and r.target.text:
+                _record_script_write(r.target.text, joined, append=(r.op == ">>"), ctx=ctx)
+    all_bodies = [*own_bodies, *pipe_heredocs]
+    wrapped = _strip_rm_wrappers(cmd.words)
+    if all_bodies and wrapped and Path(wrapped[0].text).name == "tee":
+        joined = "\n".join(b for b, _ in all_bodies)
+        append = any(w.text in ("-a", "--append") for w in wrapped[1:])
+        for w in wrapped[1:]:
+            if not w.text.startswith("-"):
+                _record_script_write(w.text, joined, append=append, ctx=ctx)
     return None
 
 
-def _check_cmd_subs_in_words(words: list[_Word], ctx: _RmCtx) -> str | None:
-    for w in words:
+def _check_cmd_subs_in_cmd(cmd: _Cmd, ctx: _RmCtx) -> str | None:
+    targets = [*cmd.words, *(r.target for r in cmd.redirs)]
+    for w in targets:
         for sub in _extract_cmd_subs(w.raw, ignore_single_quotes=ctx.outer_expands):
-            if reason := _detect_unsafe_rm_ctx(sub, _RmCtx(
-                nounset=ctx.nounset, cur_dir=ctx.cur_dir, cd_unsafe=ctx.cd_unsafe,
-                inline_scripts=ctx.inline_scripts, depth=ctx.depth + 1, seen=ctx.seen,
-            )):
+            if reason := _detect_unsafe_rm_ctx(sub, ctx.child(nounset=ctx.nounset)):
                 return reason
     return None
 
 
+@dataclass
+class _WalkState:
+    cur_u: bool
+    possible_dirs: tuple[Path, ...]
+    cd_unsafe: bool
+    dir_stack: list[_DirStackEntry]
+    scope: list[tuple[bool, tuple[Path, ...], bool, int, list[_DirStackEntry], bool | None]]
+    pipe_heredocs: list[tuple[str, bool]]
+    block_depth: int = 0
+    prev_op: str = ""
+    awaiting_rhs: bool = False
+    group_shell: bool | None = None
+    closed_group_shell: bool | None = None
+
+
+def _step_op(st: _WalkState, op: str) -> None:
+    st.closed_group_shell = None
+    if op == "(":
+        st.scope.append((st.cur_u, st.possible_dirs, st.cd_unsafe, st.block_depth, list(st.dir_stack), st.group_shell))
+        st.block_depth, st.group_shell = 0, None
+    elif op == ")" and st.scope:
+        st.closed_group_shell = st.group_shell
+        st.cur_u, st.possible_dirs, st.cd_unsafe, st.block_depth, st.dir_stack, st.group_shell = st.scope.pop()
+    if op != "|":
+        st.pipe_heredocs.clear()
+    if op in ("&&", "||", "|"):
+        st.prev_op, st.awaiting_rhs = op, True
+    elif not (op == "\n" and st.awaiting_rhs):
+        st.prev_op, st.awaiting_rhs = op, False
+
+
+def _step_cmd(st: _WalkState, cmd: _Cmd, ctx: _RmCtx) -> str | None:
+    st.awaiting_rhs = False
+    words, opened, closed = _strip_shell_prefixes(cmd.words)
+    st.block_depth = max(0, st.block_depth - closed)
+    live = replace(ctx, nounset=st.cur_u, possible_dirs=st.possible_dirs, cd_unsafe=st.cd_unsafe)
+    stdin_shell = st.group_shell if closed > 0 else st.closed_group_shell
+    st.closed_group_shell = None
+    if not words and cmd.redirs and stdin_shell is not None:
+        if reason := _check_shell_stdin(stdin_shell, live, cmd.redirs, st.pipe_heredocs):
+            return reason
+    if reason := _check_heredoc_subs_and_writes(cmd, live, st.pipe_heredocs) or _check_cmd_subs_in_cmd(cmd, live):
+        return reason
+    st.pipe_heredocs.extend(r.heredoc for r in cmd.redirs if r.heredoc is not None)
+    if opened > 0:
+        st.group_shell = None
+    st.block_depth += opened
+    unconditional = st.block_depth == 0 and st.prev_op in ("", ";", "\n", "(")
+    builtin_words = _strip_builtin_prefixes(words)
+    wrapped = _strip_rm_wrappers(words)
+    if wrapped and Path(wrapped[0].text).name in SHELL_NAMES:
+        sh_u = _shell_flags([w.text for w in wrapped[1:]])[0]
+        st.group_shell = sh_u if st.group_shell is None else (st.group_shell and sh_u)
+    if builtin_words and (delta := _set_nounset_delta([w.text for w in builtin_words])) is not None:
+        if delta is False or unconditional:
+            st.cur_u = delta
+        return None
+    if builtin_words and builtin_words[0].text in ("cd", "pushd", "popd"):
+        st.possible_dirs, st.cd_unsafe = _resolve_dir_change(builtin_words, live, st.dir_stack, unconditional=unconditional)
+        return None
+    if not wrapped:
+        return None
+    return (
+        _check_rm_segment(wrapped, live)
+        or _check_find_or_xargs(wrapped, live)
+        or _check_shell_invocation(wrapped, live, cmd.redirs, st.pipe_heredocs)
+    )
+
+
 def _check_shell_units(units: list[tuple[str, Any]], ctx: _RmCtx) -> str | None:
-    """Walk tokenized commands tracking subshell scope, block depth, `set -u`, `cd`, and heredocs."""
-    scope: list[tuple[bool, Path | None, bool, int]] = []
-    cur_u, cur_dir, cd_unsafe = ctx.nounset, ctx.cur_dir, ctx.cd_unsafe
-    block_depth, prev_op = 0, ""
+    """Walk tokenized commands tracking subshell scope, block depth, `set -u`, `cd`/`pushd`/`popd`, and pipelines."""
+    st = _WalkState(ctx.nounset, ctx.possible_dirs, ctx.cd_unsafe, [], [], [])
     for kind, val in units:
         if kind == "OP":
-            if val == "(":
-                scope.append((cur_u, cur_dir, cd_unsafe, block_depth))
-                block_depth = 0
-            elif val == ")" and scope:
-                cur_u, cur_dir, cd_unsafe, block_depth = scope.pop()
-            if not (val == "\n" and prev_op in ("&&", "||", "|")):
-                prev_op = val
-            continue
-        words, opened, closed = _strip_shell_prefixes(val.words)
-        block_depth = max(0, block_depth + opened)
-        live = _RmCtx(
-            nounset=cur_u, cur_dir=cur_dir, cd_unsafe=cd_unsafe, outer_expands=ctx.outer_expands,
-            inline_scripts=ctx.inline_scripts, depth=ctx.depth, seen=ctx.seen,
-        )
-        if reason := _record_heredoc_writes(val, live) or _check_cmd_subs_in_words(words, live):
+            _step_op(st, val)
+        elif reason := _step_cmd(st, val, ctx):
             return reason
-        wrapped = _strip_rm_wrappers(words)
-        unconditional = block_depth == 0 and prev_op in ("", ";", "\n", "(")
-        if wrapped and (delta := _set_nounset_delta([w.text for w in wrapped])) is not None:
-            if delta is False or unconditional:
-                cur_u = delta
-        elif wrapped and wrapped[0].text in ("cd", "pushd"):
-            cur_dir, cd_unsafe = _resolve_cd(wrapped, live, unconditional=unconditional)
-        elif wrapped and (reason := (
-            _check_rm_segment(wrapped, live)
-            or _check_find_or_xargs(wrapped, live)
-            or _check_shell_invocation(wrapped, live, val.redirs)
-        )):
-            return reason
-        block_depth = max(0, block_depth - closed)
     return None
 
 
@@ -1139,11 +1194,10 @@ def _detect_unsafe_rm_ctx(cmd: str, ctx: _RmCtx) -> str | None:
         return None
     if ctx.depth >= MAX_RM_CHECK_DEPTH:
         return "Refusing deeply nested shell command (cannot verify recursive rm safety past nesting limit)."
-    stripped, docs_by_line = _extract_heredocs(cmd)
-    units, unterminated = _tokenize_shell_units(stripped, docs_by_line)
+    units, unterminated = _tokenize_shell_units(cmd)
     if reason := _check_shell_units(units, ctx):
         return reason
-    if unterminated and RM_RE.search(stripped):
+    if unterminated and RM_RE.search(cmd):
         return "Refusing shell command with unterminated quote alongside recursive rm."
     return None
 
@@ -1159,8 +1213,8 @@ def detect_unsafe_rm(cmd: str, *, cwd: str | Path | None = None, nounset: bool =
       - recursive `rm` on root, top-level paths (`/srv`, `/main`, `/tmp`, ...), or shared temp roots (`/tmp/*`, `/var/tmp/*`);
       - the same inside `bash -c`/`sh -c`, `trap`, `eval`, `find -exec`/`-delete`, shell heredocs, `$(...)`, and `/tmp` scripts.
     """
-    cur_dir = Path(cwd).resolve() if cwd else None
-    return _detect_unsafe_rm_ctx(cmd, _RmCtx(nounset=nounset, cur_dir=cur_dir))
+    dirs = (Path(cwd).resolve(),) if cwd else ()
+    return _detect_unsafe_rm_ctx(cmd, _RmCtx(nounset=nounset, possible_dirs=dirs))
 
 
 def _read_payload():
