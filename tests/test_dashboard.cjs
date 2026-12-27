@@ -722,6 +722,8 @@ test("verify: the hover card's Verify move runs its prompt; the page's facts and
 });
 
 test("hover card: the smart button on top replaces the next step; Also runs the rest; Merge asks twice", async page => {
+  // These cards are put in the corner by hand: a refresh moves one beside its hex, away from the pointer, and the page would close it before the next click
+  await page.evaluate(() => { for (const k in HC) HC[k] = 1e7 });
   await page.evaluate(() => { const p = puckOf("plan-a"); p.agent.state = "idle";
     p.mr = {iid: 12, ref: "!12", state: "opened", title: "x", target_branch: "main", web_url: "https://gl/12"};
     p.moves = [{kind: "threads", n: 2, prompt: "fix threads", own: false, repo: "widgets"}, {kind: "review", prompt: "rv", own: true, repo: "widgets"}];
@@ -8661,9 +8663,9 @@ test("usage pop-up Reset is capability-gated, confirms with disclosures, cancels
 });
 
 // ---------- the agent log view, phases 2-3 (issue 191) ----------
-const LOGNOW = Date.now();
 function paneLog(){  // a Claude Code pane: two prompts, tool calls with output, two failing lines
-  let i = 0; const L = (min, text) => ({id: `mc-s1.g0:${i++}`, role: "line", text, ts: LOGNOW - min * 60e3, kind: "pane"});
+  const now = Date.now();  // per test: a run slower than a few minutes would age a file-wide one past what the tests expect
+  let i = 0; const L = (min, text) => ({id: `mc-s1.g0:${i++}`, role: "line", text, ts: now - min * 60e3, kind: "pane"});
   return [
     L(22, "> Fix the flaky retry test"),
     L(21, "⏺ Bash(pytest -q -k retry)"), ...Array.from({length: 34}, (_, k) => L(20.9, `  case_${k} PASSED`)),
