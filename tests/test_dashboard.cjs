@@ -2191,6 +2191,46 @@ test("a question that waits is Runway's heading even before the board has loaded
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: search finds a change by what its row says, its question, Chief's decisions and merged work, and says what else Center has", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const s = runwaySnap(), now = Math.floor(Date.now() / 1000), b = s.pucks.find(x => x.name === "base");
+    Object.assign(b, {activity: [{ts: now - 60, kind: "decided", step: "ci_green", summary: "Chief retried the walrus job", detail: "It had timed out", ok: true}]});
+    s.pucks.push({...puck("solo", "Solo goal", "working"), full_send: true, full_send_since: now - 60});
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q7", text: "Which pelican store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, s);
+    const q = async t => { await p.evaluate(t => setSearch(t), t); return {tracks: await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), merged: await p.locator("#rwy-merged li").count(), calls: await p.locator(".rwycalls li").count(), asks: await p.locator("[id^='rwy-n-']").count(), rows: await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent)), text: await p.textContent("#main")} };
+    assert.deepEqual((await q("#1")).tracks, ["Part 1"], "its PR's number");
+    const walrus = await q("walrus"); assert.deepEqual([walrus.calls, walrus.tracks], [1, ["Part 1"]], "a decision, and the change it was on");
+    assert.equal((await q("timed out")).calls, 1, "a decision's detail");
+    assert.equal((await q("pelican")).asks, 1, "a question"); assert.equal((await q("sqlite")).asks, 1, "one of its answers");
+    const part = await q("part 2"); assert.deepEqual([part.merged, part.tracks], [1, []], "a merged part, not its sibling");
+    assert.match(part.text, /1 match(?!e)/);
+    assert.equal((await q("merged")).merged, 1);
+    assert.deepEqual((await q("quiet")).rows, ["Quiet one"], "a goal Chief hasn't got, without unfolding the list");
+    const rev = await q("review"); assert.match(rev.text, /in Center/, "a review isn't on Runway: it says where it is");
+    await q("solo"); await p.focus("#q"); await p.keyboard.press("Enter");
+    assert.deepEqual([await p.textContent(".rwyhead h1"), await p.evaluate(() => ui.q)], ["Solo goal", ""], "Enter opens the first match");
+    await p.keyboard.press("Escape");
+    await q("pelican"); await p.click("#rwy-n-0");
+    assert.deepEqual([await p.evaluate(() => ui.q), await p.locator(".rwycard", {hasText: "pelican"}).count()], ["", 1], "picking a question brings it up whole");
+    assert.match((await q("zzzz")).text, /Nothing on Runway matches/);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: search reads what was checked on a merge and a title that is also a state's name; Enter never closes the match", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const s = runwaySnap(), top = s.pucks.find(x => x.name === "top"), q = async t => { await p.fill("#q", t); return [await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), await p.locator(".rwym").count()] };
+    top.mr.title = "Fix crashed login"; top.mr.verify = {phase: "pass", verdict: "pass", quality: {security: {state: "full", note: "Audited the zebra exchange"}, speed: {state: "part", note: "Timed one ostrich"}}};
+    s.pucks.push({...puck("dir", "Fix working directory", "idle"), full_send: true});
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual([await q("zebra"), await q("ostrich"), await q("partly checked")], [[[], 1], [[], 1], [[], 1]], "the proof, by its notes and its words");
+    assert.equal((await q("crashed"))[1], 1, "a merged title"); assert.ok((await q("working"))[0].includes("Fix working directory"));
+    await q("zebra"); await p.press("#q", "Enter"); await p.focus("#q"); await p.press("#q", "Enter");
+    assert.deepEqual([await p.locator(".rwyproof").count(), await p.evaluate(() => document.activeElement.textContent)], [1, "Fix crashed login"], "open already: Enter goes to it");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: the keys stay in the page when their control goes, and a goal's list comes back where it was", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
