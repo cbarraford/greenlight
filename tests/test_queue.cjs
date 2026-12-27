@@ -1522,18 +1522,50 @@ const lands = host => twin(host, {state: "raised", mr: {...MR(host === "mac" ? 3
 test("Issue #1055: a failed Steward confirm comes back whichever same-named one's reply is first; one that went through leaves with its drift", async page => {
   const board = [drifts("mac"), drifts("box")];
   for (const replies of [["error"], ["ok", "error"], ["error", "ok"]]) {
-    await page.evaluate(() => { ui.dq.done = {}; render() });
     await load(page, board);
     if (!await page.$("#dq")) await open(page);
     assert.deepEqual((await titles(page)).map(t => t.replace(" *", "")), ["Ship 31", "Ship 32"]);
     await page.keyboard.press("1"); await page.keyboard.press("1");
     assert.deepEqual(await titles(page), []);
-    for (const r of replies) await page.evaluate(r => window.mc.steward({name: "twin", ...(r === "ok" ? {ok: true, steward: true} : {error: "host unreachable"})}), r);
+    for (const r of replies) await page.evaluate(r => window.mc.steward({op: "confirm", name: "twin", ...(r === "ok" ? {ok: true, steward: true} : {error: "host unreachable"})}), r);
     await load(page, board, 5001);
     assert.deepEqual((await titles(page)).map(t => t.replace(" *", "")), ["Ship 31", "Ship 32"], replies + ": which one failed isn't said, so neither is hidden");
     await load(page, [board[0], twin("box")], 5002);  // the scan sees the one that went through
     assert.deepEqual(await titles(page), ["Ship 31 *"]);
   }
+});
+
+test("Issue #1055: in a round, a Steward confirm that went through stays counted when a same-named one's, or a card's, fails after it; a drift still on the board shows again", async page => {
+  const board = [drifts("mac"), drifts("box"), {...lands("mac"), name: "other", path: "/mac/other", mr: MR(33)}];
+  await load(page, board);
+  await page.evaluate(() => window.mc.round({settled: 0, slot: "steward-1055", limit: 3}));
+  await page.waitForSelector("#dq[data-mode='round']");
+  const reply = r => page.evaluate(r => window.mc.steward({name: "twin", ...r}), r);
+  const counted = () => page.evaluate(() => [...ui.dq.round.answeredKeys].map(k => k.match(/\/(mac|box)\/twin/)?.[1]).filter(Boolean).sort());
+  const press = async (row, label) => {
+    await page.locator("#dq .dqrow", {hasText: row}).click();
+    await page.locator("#dq .dqsel button", {hasText: label}).click();
+  };
+  await press("Ship 31", "Confirm and keep watching");
+  await reply({op: "on", error: "host unreachable"});  // a card's own button, while the confirm is on its way
+  assert.deepEqual(await counted(), ["mac"]);
+  assert.deepEqual(await page.evaluate(() => dqAll().filter(it => it.key === "d:twin").map(it => it.title)), ["Ship 32"], "that says nothing of the confirm");
+  await reply({op: "confirm", ok: true, steward: true});
+  await load(page, board, 5001);  // mac's drift is still there: the ok was the other one's, or this scan is from before it
+  await page.locator("#dq .dqrow", {hasText: "Ship 32"}).waitFor();
+  await press("Ship 32", "Confirm and keep watching");
+  assert.deepEqual(await counted(), ["box", "mac"]);
+  await reply({op: "confirm", error: "host unreachable"});
+  assert.deepEqual(await counted(), ["mac"], "only the failed one is un-counted");
+  assert.deepEqual(await page.evaluate(() => dqAll().filter(it => it.key === "d:twin").map(it => it.title)), ["Ship 31", "Ship 32"], "neither drift is hidden");
+  await load(page, [twin("mac"), ...board.slice(1)], 5002);
+  await press("Ship 32", "Stop watching");
+  await reply({op: "off", error: "host unreachable"});
+  assert.deepEqual(await counted(), ["mac"], "Stop watching failed");
+  await press("Ship 32", "Stop watching");
+  await reply({error: "Invalid workspace name"});
+  assert.deepEqual(await counted(), ["mac"], "refused by the app, which names no op");
+  assert.deepEqual((await posts(page, "steward")).map(m => m.op), ["confirm", "confirm", "off", "off"]);
 });
 
 test("Issue #1055: a drift that changes while its button is pressed isn't confirmed, and a same-named one's change doesn't stop it", async page => {
@@ -1571,6 +1603,31 @@ for (const [first, ok] of [["answer", true], ["answer", false], ["merge", false]
     assert.equal(await page.inputValue("#dq-reply"), "reply for box");
     assert.match(await page.textContent("#dq .dqsel"), /Your reply didn't send: pane closed/);
   });
+
+test("a round's decision that went through stays answered when a later merge of that workspace, from its card, fails", async page => {
+  await load(page, [{...lands("mac"), moves: [{kind: "ready"}]}, {...lands("box"), name: "other"}]);
+  await page.evaluate(() => window.mc.round({settled: 0, slot: "ready-1055", limit: 3}));
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.keyboard.press("1");
+  assert.equal((await posts(page, "undraft")).length, 1);
+  await page.evaluate(() => window.mc.merged({path: "/mac/twin", op: "ready", ref: "!31", ok: true}));
+  const answered = () => page.evaluate(() => [...ui.dq.round.answeredKeys].filter(k => k.includes("/mac/twin")).length);
+  assert.equal(await answered(), 1);
+  await page.evaluate(() => window.mc.merged({path: "/mac/twin", op: "merge", error: "pipeline still running"}));
+  assert.equal(await answered(), 1);
+});
+
+test("a reply that fails while its workspace is off the board is back, with its words, when the workspace is", async page => {
+  const other = {...lands("box"), name: "other"};
+  await load(page, [twinAsks("mac"), other]);
+  await open(page);
+  await typeReply(page, "my words");
+  await load(page, [other], 5001);
+  await page.evaluate(() => window.mc.answered({name: "twin", error: "pane closed"}));
+  await load(page, [twinAsks("mac"), other], 5002);
+  await page.locator("#dq .dqrow", {hasText: "Do it on mac"}).click();
+  assert.equal(await page.inputValue("#dq-reply"), "my words");
+});
 
 test("a merge that fails after the page stopped waiting for it still comes back", async page => {
   await load(page, [lands("mac")]);
