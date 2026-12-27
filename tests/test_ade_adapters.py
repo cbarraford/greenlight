@@ -1355,3 +1355,106 @@ def test_basement_vanished_pane_mid_scan_and_turn_real_tmux(tmp_path):
             assert ade_basement.panes() == []
     finally:
         run_tmux("kill-server")
+
+
+def test_live_processes_decide_claude_bg_shells_over_redrawn_screen(gl_home, tmp_path):
+    """Where the pane's processes can be read, they decide: a redrawn/compacted screen with stale shell chips and no
+    live background command reads as done, and the 2 h cap runs from the command's own start. The screen clock stays
+    only as the fallback when processes cannot be read."""
+    import decide
+    import greenlight
+
+    ade_basement.ade_common.set_goal("/w/widgets-fix", "Fix widgets")
+    rule = "─" * 100
+
+    def _screen(summary, done_at):
+        return "\n".join([
+            f"⏺ {summary}",
+            f"✻ Cooked for 14s · done {done_at} · 1 shell still running",
+            rule, "❯ ", rule,
+            "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 🖥 dev-host1 | 📁 widgets-fix",
+            "  -- INSERT -- ⏵⏵ bypass permissions on · PR #12 · 1 shell",
+        ]) + "\n"
+
+    screens = {"%8": _screen("First turn finished.", "2:40 PM")}
+    panes = [{"handle": "%8", "session": "mc-shells", "cwd": "/w/widgets-fix", "title": "✳ Widgets fix",
+              "at": "1700001", "cmd": "claude", "pid": "4242"}]
+
+    def git_info(path):
+        return {"path": path, "repo": "widgets", "repoId": "/w", "projectId": "github:acme/widgets",
+                "branch": "widgets-fix", "isMainWorktree": False}
+
+    finished = {"choice": "finished", "confidence": 0.92, "probs": {"finished": 0.92}, "provider": "test"}
+    kids_table: dict[int, list[tuple[int, str, str]]] = {1: [(4242, "05:00", "claude")]}
+    snap_cmd = "zsh -c source ~/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'sleep 99'"
+
+    def _launches(ok):
+        """A real launch() beside that pane, up to the spawn: it goes ahead, or is refused for the agent at work."""
+        with (mock.patch.object(ade_basement.os.path, "isdir", return_value=True), mock.patch.object(ade_basement, "outside", return_value=None),
+              mock.patch.object(ade_basement, "HOME", tmp_path), mock.patch.object(ade_basement.last_agent, "note"),
+              mock.patch.object(ade_basement, "_spawn") as spawn):
+            if ok:
+                ade_basement.launch("/w/widgets-fix", "claude", "verify it")
+            else:
+                with pytest.raises(RuntimeError, match="already working"):
+                    ade_basement.launch("/w/widgets-fix", "claude", "verify it")
+        assert spawn.called is ok
+
+    with (
+        mock.patch.object(greenlight, "orca", side_effect=lambda *a, **_kw: ade_basement.call(*a)),
+        mock.patch.object(greenlight, "gh_open_prs", return_value=[]),
+        mock.patch.object(greenlight, "gh", return_value=[]),
+        mock.patch.object(greenlight, "upstream_gone", return_value=False),
+        mock.patch.object(ade_basement, "saved", return_value=["/w"]),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets-fix\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=git_info),
+        mock.patch.object(ade_basement, "panes", return_value=panes),
+        mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else ""),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", return_value={}),
+        mock.patch.object(decide, "choice", return_value=finished),
+    ):
+        # 1. Readable process tree, no live background command: done, even when the screen compacts and redraws new rows.
+        with mock.patch.object(ade_basement, "_kids", side_effect=lambda fresh=False: kids_table):
+            for text, at in (("First turn finished.", "2:40 PM"), ("Compacted conversation summary.", "3:55 PM")):
+                screens["%8"] = _screen(text, at)
+                ags = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]
+                assert (ags[0]["state"], ags[0].get("shells"), ags[0].get("shellsChecked")) == ("done", None, True)
+                row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+                assert (row["agent"]["state"], row["agent"].get("shells"), row["next"]["owner"]) == ("done", None, "agent")
+                _launches(True)  # and the next agent starts there: the launch reads the pane as the scan does
+
+            # 2. A live background command younger than 2 h counts as working; once its own etime reaches 2 h, done even after redraw.
+            kids_table[4242] = [(4300, "01:59:50", snap_cmd)]
+            ags = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]
+            assert (ags[0]["state"], ags[0].get("shells")) == ("working", True)
+            row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+            assert (row["agent"]["state"], row["next"]["owner"]) == ("working", "working")
+
+            _launches(False)
+            title = panes[0]["title"]
+            panes[0]["title"] = "claude"  # no ✳, and a draft in its box: the screen alone says nothing of the command
+            screens["%8"] = screens["%8"].replace("❯ ", "❯ fix the flaky test")
+            ags = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]
+            assert (ags[0]["state"], ags[0].get("shells")) == ("working", True)
+            _launches(False)
+            screens["%8"] = "\n".join(["⏺ Please run /login · API Error: 401", "✻ Cooked for 14s", rule, "❯ ", rule, "  ? for shortcuts"]) + "\n"
+            assert ade_basement.screen_state(screens["%8"].splitlines())["state"] == "logged_out"
+            ags = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]
+            assert (ags[0]["state"], ags[0].get("shells")) == ("working", True)
+            panes[0]["title"] = title
+
+            kids_table[4242] = [(4300, "02:00:05", snap_cmd)]
+            screens["%8"] = _screen("Compacted again after 2h.", "4:45 PM")
+            ags = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]
+            assert (ags[0]["state"], ags[0].get("shells")) == ("done", None)
+            row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+            assert (row["agent"]["state"], row["next"]["owner"]) == ("done", "agent")
+            _launches(True)
+
+        # 3. When the pane's processes cannot be read, the screen clock remains the fallback.
+        with mock.patch.object(ade_basement, "_kids", side_effect=OSError("ps failed")):
+            assert ade_basement._live_shells("%8", "4242") is None
+            ags = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]
+            assert (ags[0]["state"], ags[0].get("shells"), ags[0].get("shellsChecked")) == ("working", True, None)
+            row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+            assert (row["agent"]["state"], row["next"]["owner"]) == ("working", "working")
