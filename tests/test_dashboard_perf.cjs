@@ -362,6 +362,112 @@ test("renderFullSend keeps focus on #fs-logtog and .fsmain controls across uncha
   );
 });
 
+test("renderFullSend preserves unfocused focus when a row, its buttons, stage header, or model chip rebuilds, never crosses workspaces or steals composer keys", async page => {
+  const now = 1700000000;
+  await page.clock.setFixedTime(new Date(now * 1000));
+  const base = {
+    ts: now, scanned: now, rev: "fs-ctrl:1",
+    full_send: {model: "claude-opus-4-6", effort: "high", label: "Opus 4.6 · high", min_confidence: 0.7, zone: "balanced", yolo: false},
+    pucks: [
+      mkPuck("fs-1", "working", {
+        repo: "acme/app", project: "acme/app", path: "/w/app/fs-1", full_send: true,
+        full_send_since: now - 300, step: "ci_green", steps: ["mr_open", "ci_green", "merge"], step_index: 1,
+        activity: [{ts: now - 120, kind: "stage", step: "ci_green", summary: "ci"}],
+      }),
+      mkPuck("other-1", "raised", {repo: "acme/app", project: "acme/app", path: "/w/app/other-1", full_send: false}),
+    ],
+  };
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
+  const res = await page.evaluate(baseSnap => {
+    const origHasFocus = document.hasFocus.bind(document);
+    document.hasFocus = () => false;
+    let rev = 1, cur = structuredClone(baseSnap);
+    const step = mut => { mut(cur); cur.rev = `fs-ctrl:${++rev}`; mc.update(structuredClone(cur)) };
+    const focusAfter = (id, mut) => {
+      const before = document.getElementById(id);
+      before.focus();
+      step(mut);
+      const after = document.getElementById(id);
+      return {rebuilt: before !== after, activeId: document.activeElement?.id || ""};
+    };
+    try {
+      // 1. Row itself rebuilt by activity, full_send_status, why, and age text ticking over.
+      const rowActivity = focusAfter("fs-fs-1", s => { s.pucks[0].activity.push({ts: baseSnap.ts - 30, kind: "dispatch", step: "ci_green", summary: "Started claude"}) });
+      const rowStatus = focusAfter("fs-fs-1", s => { s.pucks[0].full_send_status = "Waiting for test Mac · Position 1" });
+      const rowWhy = focusAfter("fs-fs-1", s => { s.pucks[0].full_send_status = ""; s.pucks[0].why = "CI rerunning" });
+      const rowAge = focusAfter("fs-fs-1", s => { s.pucks[0].full_send_since = baseSnap.ts - 7200 });
+
+      // 2. Row's Jump and Return buttons rebuilt when the row changes.
+      const jumpBtn = focusAfter("fsans-fs-1", s => { s.pucks[0].full_send_status = "Retrying CI" });
+      const retBtn = focusAfter("fsret-fs-1", s => { s.pucks[0].full_send_status = "Checking review" });
+
+      // 3. Stage header rebuilt when another workspace moves into its stage, and model chip rebuilt when driving count changes.
+      const stageHead = focusAfter("fsgt-step_3a_ci_5f_green", s => {
+        s.pucks[1].full_send = true; s.pucks[1].full_send_since = baseSnap.ts - 60;
+        s.pucks[1].state = "working"; s.pucks[1].step = "ci_green"; s.pucks[1].steps = ["mr_open", "ci_green", "merge"]; s.pucks[1].step_index = 1;
+      });
+      const modelChip = focusAfter("fs-model", s => { s.pucks[1].full_send = false });
+
+      // 4. Same-named workspace from a different repo with identical path/basename/render inputs must rebuild and NOT inherit focus.
+      const prevRow = document.getElementById("fs-fs-1");
+      document.getElementById("fsret-fs-1").focus();
+      step(s => {
+        s.pucks[0] = {...s.pucks[0], repo: "other/app", project: "other/app"};
+      });
+      const crossRepo = {rebuilt: document.getElementById("fs-fs-1") !== prevRow, activeId: document.activeElement?.id || ""};
+
+      // 5. Duplicate-name transition: a second repo adds fs-1 (id changes to twin id), focus follows the original row via fsKeysFor.
+      document.getElementById("fs-fs-1").focus();
+      step(s => {
+        s.pucks.push({...structuredClone(s.pucks[0]), repo: "second/repo", project: "second/repo", path: "/w/second/fs-1", full_send_since: baseSnap.ts - 60});
+      });
+      const dupFollowed = {
+        activeId: document.activeElement?.id || "",
+        activeFocusKey: document.activeElement?._focusKey || "",
+      };
+
+      // 6. Row moving into a folded group hands focus to that group's #fsgt-* header.
+      const mergeRowId = dupFollowed.activeId;
+      ui.fsFold.add("step:merge");
+      document.getElementById(mergeRowId).focus();
+      step(s => { s.pucks[0].step = "merge"; s.pucks[0].step_index = 2 });
+      const foldedHeaderId = document.activeElement?.id || "";
+      ui.fsFold.delete("step:merge");
+      step(s => { s.pucks.pop(); s.pucks[0].step = "ci_green"; s.pucks[0].step_index = 1 });
+
+      // 7. While chat composer holds the keys (keysLeft), a row rebuild must NOT call focus() synchronously.
+      document.getElementById("fs-fs-1").focus();
+      keysLeft();
+      let focusedWhileAway = false;
+      const origFocus = HTMLElement.prototype.focus;
+      HTMLElement.prototype.focus = function(...a){ focusedWhileAway = true; return origFocus.apply(this, a) };
+      try {
+        step(s => { s.pucks[0].full_send_status = "Composer keeps keys" });
+      } finally {
+        HTMLElement.prototype.focus = origFocus;
+      }
+      dispatchEvent(new Event("focus"));
+      const afterReturn = document.activeElement?.id || "";
+
+      return {rowActivity, rowStatus, rowWhy, rowAge, jumpBtn, retBtn, stageHead, modelChip, crossRepo, dupFollowed, foldedHeaderId, focusedWhileAway, afterReturn};
+    } finally {
+      document.hasFocus = origHasFocus;
+    }
+  }, base);
+  for (const [k, want] of [
+    ["rowActivity", "fs-fs-1"], ["rowStatus", "fs-fs-1"], ["rowWhy", "fs-fs-1"], ["rowAge", "fs-fs-1"],
+    ["jumpBtn", "fsans-fs-1"], ["retBtn", "fsret-fs-1"], ["stageHead", "fsgt-step_3a_ci_5f_green"], ["modelChip", "fs-model"],
+  ]) {
+    assert.deepEqual(res[k], {rebuilt: true, activeId: want}, `${k}: ${JSON.stringify(res[k])}`);
+  }
+  assert.deepEqual(res.crossRepo, {rebuilt: true, activeId: ""}, "identical-path cross-repo swap must rebuild row and drop focus");
+  assert.equal(res.dupFollowed.activeFocusKey, "other/app\nfs-1", "duplicate-name transition must keep focus on the original workspace");
+  assert.ok(res.dupFollowed.activeId.startsWith("fs-") && res.dupFollowed.activeId !== "fs-fs-1", res.dupFollowed);
+  assert.equal(res.foldedHeaderId, "fsgt-step_3a_merge", "row moving into a folded group should hand focus to its stage header");
+  assert.equal(res.focusedWhileAway, false, "refresh while chat composer has the keys must not call focus()");
+  assert.equal(res.afterReturn, "fs-fs-1", "focus should return to the row once the page gets the keys back");
+});
+
 test("window.glSetPaused pauses animations & periodic timers, defers updates, and flushes cleanly on unpause", async page => {
   const now = Math.floor(Date.now() / 1000);
   const snap1 = {
