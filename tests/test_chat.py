@@ -6394,3 +6394,63 @@ def test_lost_question_is_closed_in_the_scope_that_asked_it(tmp_path, monkeypatc
     monkeypatch.delenv("GREENLIGHT_ONLY")
     chat.turn("hi", "claude-haiku-5-5", None)
     assert ran == [("hi", "live-session", "")] and _open_questions() == [] and delivery.read_text() == "stale"
+
+
+def test_enospc_on_turn_active_preserves_delivery_marker_and_stale_reason(tmp_path, monkeypatch):
+    """#1129: deferring question.delivery removal until after turn.active is written keeps STALE QUESTION across ENOSPC."""
+    import pytest
+    for state, saved_reason, want in (
+        ("stale", "head moved while composing", "head moved while composing"),
+        ("pending", "", "interrupted before its question reached the user"),
+    ):
+        case_dir = tmp_path / state
+        case_dir.mkdir()
+        d, events, ran = _reset_chat(case_dir, monkeypatch)
+        delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+        reason_file = d / os.path.basename(chat._stale_reason_path())
+        delivery.write_text(state)
+        if saved_reason:
+            reason_file.write_text(saved_reason)
+        real_write = chat._write_private
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                chat,
+                "_write_private",
+                lambda path, text, _w=real_write: _disk_full() if os.path.basename(path) == chat.ACTIVE_TURN else _w(path, text),
+            )
+            with pytest.raises(OSError, match="No space left"):
+                chat.turn("yes", "claude-haiku-5-5", None)
+        assert ran == [] and delivery.read_text() == state
+        if saved_reason:
+            assert reason_file.read_text() == saved_reason
+        # Once space returns, the next turn still injects STALE QUESTION with the original reason and then clears the marker.
+        chat.turn("yes", "claude-haiku-5-5", None)
+        assert events[-1]["ok"] is True and len(ran) == 1
+        assert ran[0][0] == "yes" and "STALE QUESTION" in ran[0][2] and want in ran[0][2]
+        assert not delivery.exists() and not reason_file.exists()
+
+
+def test_delivery_removal_error_cleans_up_turn_active_and_refusal_preserves_reason(tmp_path, monkeypatch):
+    """#1129: an approval refusal leaves delivery + reason untouched; os.remove(delivery) failure rolls back turn.active."""
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+    reason_file = d / os.path.basename(chat._stale_reason_path())
+    delivery.write_text("stale")
+    reason_file.write_text("target branch changed")
+    # Approval refusal before turn.active must leave both marker and saved reason intact.
+    chat.turn("yes", "codex", None, approve_ids=("a1",), always=True)
+    assert events[-1]["ok"] is False and "Always allow requires Claude" in events[-1]["text"]
+    assert delivery.read_text() == "stale" and reason_file.read_text() == "target branch changed" and ran == []
+    # Failing os.remove(delivery) after turn.active is written must remove turn.active so future turns are not wedged.
+    real_remove = os.remove
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os,
+            "remove",
+            lambda p, _r=real_remove: (_ for _ in ()).throw(OSError("unlink denied")) if p == str(delivery) else _r(p),
+        )
+        chat.turn("yes", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is False and "interrupted question" in events[-1]["text"]
+    assert not (d / chat.ACTIVE_TURN).exists() and delivery.read_text() == "stale" and ran == []
+    chat.turn("yes", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is True and len(ran) == 1 and "target branch changed" in ran[0][2]

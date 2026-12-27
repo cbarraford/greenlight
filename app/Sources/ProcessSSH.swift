@@ -47,22 +47,30 @@ final class PipeReader {
     func cancel() { src.cancel() }
 }
 
+/// Shell-style exit status for a finished `Process`: normal exit code as-is, uncaught signal as `128 + signal`.
+func processExitStatus(_ p: Process) -> (exitCode: Int32, terminatedBySignal: Bool) {
+    let bySignal = p.terminationReason == .uncaughtSignal
+    return (bySignal ? 128 + p.terminationStatus : p.terminationStatus, bySignal)
+}
+
 /// Structured result of a remote or local RPC execution.
 struct RPCResult: Equatable, Sendable {
     let stdout: String
     let stderrTail: String
     let exitCode: Int32
     let isUsageError: Bool
+    let terminatedBySignal: Bool
 
-    init(stdout: String = "", stderrTail: String = "", exitCode: Int32, isUsageError: Bool? = nil) {
+    init(stdout: String = "", stderrTail: String = "", exitCode: Int32, isUsageError: Bool? = nil, terminatedBySignal: Bool = false) {
         self.stdout = stdout
         self.stderrTail = stderrTail
         self.exitCode = exitCode
+        self.terminatedBySignal = terminatedBySignal
         // dash.py lists its commands ("    dash.py snapshot …") only when it doesn't know the one it was given
-        self.isUsageError = isUsageError ?? (exitCode == 1 && stderrTail.contains("\n    dash.py "))
+        self.isUsageError = isUsageError ?? (!terminatedBySignal && exitCode == 1 && stderrTail.contains("\n    dash.py "))
     }
 
-    var succeeded: Bool { exitCode == 0 }
+    var succeeded: Bool { !terminatedBySignal && exitCode == 0 }
 
     /// Decodes `stdout` as a JSON dictionary, if valid.
     func jsonObject() -> [String: Any]? {
@@ -224,10 +232,12 @@ enum Subprocess {
         let drainDeadline = DispatchTime.now() + 0.3
         outReader.finish(until: drainDeadline)
         errReader.finish(until: drainDeadline)
+        let (rc, terminatedBySignal) = processExitStatus(p)
         return RPCResult(
             stdout: String(decoding: outBuf.data, as: UTF8.self),
             stderrTail: String(decoding: errBuf.data, as: UTF8.self),
-            exitCode: p.terminationStatus
+            exitCode: rc,
+            terminatedBySignal: terminatedBySignal
         )
     }
 }
@@ -349,7 +359,7 @@ final class SSHExecutor: RemoteExecutor {
             }
         }
         p.terminationHandler = { p in
-            let rc = p.terminationStatus
+            let (rc, terminatedBySignal) = processExitStatus(p)
             if rc != 0 {  // a fast failure's stderr may not have been read yet: drain both pipes, but never wait long on a pipe a daemon kept
                 let deadline = DispatchTime.now() + 0.3
                 errReader.finish(until: deadline)
@@ -367,9 +377,8 @@ final class SSHExecutor: RemoteExecutor {
             let noOutput = !buf.sawLine && leftover.isEmpty
             let stderrStr = String(decoding: tail.s, as: UTF8.self)
             let stdoutStr = captureStdout ? String(decoding: leftover, as: UTF8.self) : ""
-            let result = RPCResult(stdout: stdoutStr, stderrTail: stderrStr, exitCode: rc)
+            let result = RPCResult(stdout: stdoutStr, stderrTail: stderrStr, exitCode: rc, terminatedBySignal: terminatedBySignal)
             let elapsed = Date().timeIntervalSince(t0)
-            let terminatedBySignal = p.terminationReason == .uncaughtSignal
             DispatchQueue.main.async {
                 Diag.enter(op); defer { Diag.leave() }
                 LiveActions.shared.add(-counts)
@@ -387,7 +396,7 @@ final class SSHExecutor: RemoteExecutor {
                     for l in String(decoding: leftover, as: UTF8.self).split(separator: "\n") { onLine(String(l)) }
                 }
                 onFinish(result)
-                if rc == misfit, !protocolGate(remote, on: h).isEmpty { onMisfit(h) }
+                if rc == misfit && !terminatedBySignal, !protocolGate(remote, on: h).isEmpty { onMisfit(h) }
             }
         }
         do { try p.run() } catch {
