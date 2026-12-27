@@ -1117,7 +1117,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     follows = 0
     mainC.send("Another")
     RunLoop.main.run(until: Date() + 0.2)
-    let gaveUp = follows == 5 && mainC.msgs.last?.text.contains("Lost the connection") == true && mainC.run == nil
+    let gaveUp = follows == 5 && mainC.msgs.last?.text == Core.lostText(mainC.chatHost, 255) && mainC.run == nil
         && (ud.dictionary(forKey: mainC.lostKey)?["id"] as? String) == tid
     // the next sends take over pendingKey: one fails before its "turn" (the host still away), one is refused there
     sshOverride = { _, _, _, _, onExit in onExit(255); return Process() }
@@ -2870,16 +2870,22 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("project host: a Mac without greenlight's scripts gets the fix, not \"Lost the connection to this Mac\"",
           missing.contains("aren't on this Mac") && missing.contains("srv") && !missing.contains("Lost the connection")
           && gone == "Lost the connection to srv (exit 2)." && allLocal == "Lost the connection to this Mac (exit 2).")
-    check("lostText: full disk and script tracebacks get their own messages while 255 and signals stay lost-connection",
+    check("lostText: full disk, script tracebacks, and exit 255 causes (network/timeout/mux/auth/other/local) each get their own message",
           Core.lostText("srv", 1, stderrClass: "disk_full", server: "srv") == "srv's disk is full. Free some space and send again."
           && Core.lostText("local", 1, stderrClass: "disk_full", server: "local") == "This Mac's disk is full. Free some space and send again."
           && Core.lostText("srv", 1, stderrClass: "traceback", server: "srv") == "Greenlight's script failed on srv (exit 1)."
           && Core.lostText("local", 1, stderrClass: "traceback", server: "local") == "Greenlight's script failed on this Mac (exit 1)."
           && Core.lostText("srv", 255, stderrClass: "network", server: "srv") == "Lost the connection to srv (exit 255)."
-          && Core.lostText("srv", 255, stderrClass: "disk_full", server: "srv") == "Lost the connection to srv (exit 255)."
-          && Core.lostText("srv", 255, stderrClass: "traceback", server: "srv") == "Lost the connection to srv (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "timeout", server: "srv") == "Connection to srv timed out (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "ssh_mux", server: "srv") == "The shared SSH connection to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "auth", server: "srv") == "SSH authentication to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "other", server: "srv") == "SSH to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "none", server: "srv") == "SSH to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "disk_full", server: "srv") == "SSH to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "traceback", server: "srv") == "SSH to srv failed (exit 255)."
+          && Core.lostText("local", 255, stderrClass: "none", server: "local") == "Greenlight's script failed on this Mac (exit 255)."
           && Core.lostText("srv", 137, stderrClass: "none", server: "srv") == "Lost the connection to srv (exit 137).")
-    do {  // #952: Core.send classifies stderrTail from the executor into lostText
+    do {  // #952 / #1127: Core.send classifies stderrTail from the executor into lostText
         final class ErrExec: RemoteExecutor {
             var next = RPCResult(stdout: "", stderrTail: "", exitCode: 0)
             @discardableResult
@@ -2908,10 +2914,30 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ex.next = RPCResult(stdout: "", stderrTail: "Connection reset by peer\n", exitCode: 255)
         c.send("once more")
         let dropMsg = c.msgs.last?.text ?? ""
-        check("send: ENOSPC reports a full disk, other tracebacks report script failure, and 255 reports a lost connection",
+        ex.next = RPCResult(stdout: "", stderrTail: "mux_client_request_session: write packet: Broken pipe\n", exitCode: 255)
+        c.send("mux fail")
+        let muxMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Permission denied (publickey).\n", exitCode: 255)
+        c.send("auth fail")
+        let authMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Operation timed out\n", exitCode: 255)
+        c.send("timeout fail")
+        let timeoutMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Bad configuration option: bogus\n", exitCode: 255)
+        c.send("other fail")
+        let otherMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "", exitCode: 255)
+        c.send("silent fail")
+        let silentMsg = c.msgs.last?.text ?? ""
+        check("send: ENOSPC, traceback, and exit 255 stderr classes (network, mux, auth, timeout, other, empty) map to distinct messages",
               fullMsg == "srv's disk is full. Free some space and send again."
               && tbMsg == "Greenlight's script failed on srv (exit 1)."
-              && dropMsg == "Lost the connection to srv (exit 255).")
+              && dropMsg == "Lost the connection to srv (exit 255)."
+              && muxMsg == "The shared SSH connection to srv failed (exit 255)."
+              && authMsg == "SSH authentication to srv failed (exit 255)."
+              && timeoutMsg == "Connection to srv timed out (exit 255)."
+              && otherMsg == "SSH to srv failed (exit 255)."
+              && silentMsg == "SSH to srv failed (exit 255).")
     }
     check("project host: tests never prefix Mac-side commands with a backend copy", localBackendPrefix(server: "srv").isEmpty)
     do {  // the copy itself: the server's login shell reads the line first, and tcsh stops at a `!` even inside quotes

@@ -478,7 +478,7 @@ final class Core: ObservableObject {
     }
     /// Buttons pressed since Chief's last turn (acted), oldest first. The next turn takes them (start), and gives them back if it fails.
     var doneSince: [String] = []
-    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8000  // chat.py done_note keeps the first 8000 characters
+    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8000  // chat.py done_note keeps the newest 8000 characters
     static let doneMore = "- (more buttons before these, not listed)"
     /// Collapses newlines and caps one `--done` line to `limit` UTF-8 bytes so an approval or button payload can't bloat ssh argv.
     static func boundDoneLine(_ line: String, limit: Int = doneLineMaxBytes) -> String {
@@ -2040,8 +2040,8 @@ final class Core: ObservableObject {
         finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code, stderrClass: stderrClass))
     }
 
-    /// Why a turn ended without its reply: a Mac with no greenlight to run, a full disk, or a script traceback get their own
-    /// explanation rather than a dropped-connection notice; ssh exits (255) and signals still report a lost connection.
+    /// Why a turn ended without its reply: a Mac with no greenlight to run, a full disk, a script traceback, or an ssh exit
+    /// (255) classified by its stderr (mux, auth, timeout, network, or unexplained ssh failure) each get their own message.
     static func lostText(_ h: String, _ code: Int32, stderrClass: String = "none", server: String = host) -> String {
         if code == misfit { return "This app and the Greenlight on \(hostDisplayName(h)) are different versions. Help › Set Up Greenlight says which one to update." }
         if isLocalHost(h) && !isLocalHost(server) && (code == localBackendMissing || (code == 2 && !FileManager.default.fileExists(
@@ -2056,6 +2056,23 @@ final class Core: ObservableObject {
             }
             if stderrClass == "traceback" {
                 return "Greenlight's script failed on \(hostDisplayName(h)) (exit \(code))."
+            }
+        }
+        if code == 255 {
+            if isLocalHost(h) {
+                return "Greenlight's script failed on this Mac (exit 255)."
+            }
+            switch stderrClass {
+            case "network":
+                return "Lost the connection to \(hostDisplayName(h)) (exit 255)."
+            case "timeout":
+                return "Connection to \(hostDisplayName(h)) timed out (exit 255)."
+            case "ssh_mux":
+                return "The shared SSH connection to \(hostDisplayName(h)) failed (exit 255)."
+            case "auth":
+                return "SSH authentication to \(hostDisplayName(h)) failed (exit 255)."
+            default:
+                return "SSH to \(hostDisplayName(h)) failed (exit 255)."
             }
         }
         return "Lost the connection to \(hostDisplayName(h)) (exit \(code))."

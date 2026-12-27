@@ -336,6 +336,27 @@ func sshTest() -> Never {
           afterHuge.contains { $0.contains("Loopback reply.") } && !afterHuge.contains { $0.contains("Lost the connection") } && c.doneSince.isEmpty,
           "\(afterHuge) doneSince \(c.doneSince.count)")
 
+    // 7c. Real ssh exit 255 distinguishes auth failure from a lost connection (#1127)
+    machine("refuse")
+    pool.retireAll()
+    let beforeRefused = c.msgs.count
+    c.send("while refused")
+    spin(30, until: { c.run == nil && c.queue.isEmpty })
+    let refusedMsg = c.msgs.dropFirst(beforeRefused).last?.text ?? ""
+    machine("allow")
+    machine("stop")
+    pool.retireAll()
+    let beforeStopped = c.msgs.count
+    c.send("while stopped")
+    spin(30, until: { c.run == nil && c.queue.isEmpty })
+    let stoppedMsg = c.msgs.dropFirst(beforeStopped).last?.text ?? ""
+    machine("start")
+    pool.retireAll()
+    check("chat: real ssh exit 255 reports auth failure on refused key and lost connection when host is down (#1127)",
+          refusedMsg == "SSH authentication to \(host) failed (exit 255)."
+          && stoppedMsg == "Lost the connection to \(host) (exit 255).",
+          "refused='\(refusedMsg)' stopped='\(stoppedMsg)'")
+
     // 8. Setup: this checkout's backend, packed as a release packs it, onto the machine without one
     let link = "\(there)/.claude/skills/greenlight", fm = FileManager.default
     let checkout = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""
