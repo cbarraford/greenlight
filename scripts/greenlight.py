@@ -3123,7 +3123,7 @@ def _scan_inputs(only=None):
     seen_rids: set[str] = set()
     for w in full.values():
         rid, wpath = w.get("repoId"), w.get("path")
-        if not rid or rid in seen_rids or not (wpath and os.path.isdir(wpath)) or _repo_config.has_worktree_config(wpath):
+        if not rid or rid in seen_rids or not (wpath and os.path.isdir(wpath)) or _repo_config.has_per_worktree_config(wpath):
             continue
         seen_rids.add(rid)
         if (fo := ade_common.fork_origin(wpath)) and (fg := forge_for_host(fo[0])) == "github":
@@ -3179,13 +3179,16 @@ def _stopped_rebase(w, members):
 
 
 def _row_project_and_fork(w, projects, fork_by_repo):
-    """Resolve (forge, project, head_repo, base_remote) for one worktree, isolating per-worktree config.worktree overrides."""
+    """Resolve (forge, project, head_repo, base_remote) for one worktree, isolating per-worktree config/includes."""
     wpath = w.get("path") or ""
-    wt_cfg = _repo_config.has_worktree_config(wpath)
-    forge, project = (forge_project(w.get("projectId")) if wt_cfg else None) or projects.get(w["repoId"], ("", ""))
-    fo = ade_common.fork_origin(wpath) if wt_cfg else fork_by_repo.get(w["repoId"])
+    per_wt = _repo_config.has_per_worktree_config(wpath)
+    fp = forge_project(w.get("projectId")) if per_wt else None
+    if per_wt and not fp and wpath and os.path.isdir(wpath):
+        fp = forge_project(ade_common.project_id(ade_common._primary_remote_url(wpath)))
+    forge, project = fp or projects.get(w["repoId"], ("", ""))
+    fo = ade_common.fork_origin(wpath) if (per_wt and wpath and os.path.isdir(wpath)) else fork_by_repo.get(w["repoId"])
     if fo and (fg := forge_for_host(fo[0])) == "github":
-        if wt_cfg or (forge == fg and project.lower() == fo[1].lower()):
+        if per_wt or (forge == fg and project.lower() == fo[1].lower()):
             return fg, fo[3], fo[1], fo[2]
         if forge == fg and project.lower() == fo[3].lower():
             return forge, project, fo[1], fo[2]
@@ -3202,7 +3205,7 @@ def _scan_rows(wts, projects, backfills, save=False):
     fork_by_repo: dict[str, tuple[str, str, str, str] | None] = {}
     for w in wts:
         rid, wpath = w.get("repoId"), w.get("path")
-        if rid and rid not in fork_by_repo and wpath and os.path.isdir(wpath) and not _repo_config.has_worktree_config(wpath):
+        if rid and rid not in fork_by_repo and wpath and os.path.isdir(wpath) and not _repo_config.has_per_worktree_config(wpath):
             fork_by_repo[rid] = ade_common.fork_origin(wpath)
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")

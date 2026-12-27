@@ -312,9 +312,10 @@ def _purge_repo_overrides(arg: str, stems: set[str], forge_path: str | None, mai
     ov_stems = set(stems) - remaining_stems
     if main:
         host, rpath = repo_config.remote_of(main)
-        if _remote_matches_remove(rpath, arg, forge_path) and (hs := repo_config.host_stem(host, rpath)):
-            if hs not in remaining_stems:
+        if _remote_matches_remove(rpath, arg, forge_path):
+            if (hs := repo_config.host_stem(host, rpath)) and hs not in remaining_stems:
                 ov_stems.add(hs)
+            ov_stems.update(set(repo_config.hook_stems(main)) - remaining_stems)
     elif forge_path and (expected := repo_config.unambiguous_qualified_stem(forge_path)):
         by_host = repo_config.override_dir() / repo_config.HOST_DIR
         if by_host.is_dir():

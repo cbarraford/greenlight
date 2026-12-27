@@ -146,7 +146,7 @@ def _choose_override_stem(key: str, reset: bool, proj: str, main: str | None) ->
     a hook only the ones it's read from (another repository's hook may be in the rest)."""
     from _gl import repo_config  # noqa: PLC0415
 
-    all_stems = repo_config.hook_stems(main) if reset and key in repo_config.HOOKS else repo_config.stems(proj, main=main)
+    all_stems = repo_config.hook_stems(main) if key in repo_config.HOOKS else repo_config.stems(proj, main=main)
     if not all_stems:
         raise ValueError(f"{proj or 'repo'}: cannot resolve an unambiguous override file without a local git remote")
     if reset:

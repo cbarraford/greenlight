@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1112,13 +1113,14 @@ def test_fork_checkout_loads_saved_origin_overrides_and_allows_update_reset(tmp_
     repo_config.set_override(stem, "lifecycle.auto_merge", False, fallback_stems=fb)
     assert repo_config.override_for(main, "org/app")["lifecycle"]["auto_merge"] is False
 
+    # Executable hooks stay scoped to origin's by-host stem so forks with shared upstream never share hooks.
     hstem, hfb = dash_settings._choose_override_stem("setup", False, "org/app", str(main))
-    assert hstem == "by-host/github.com__org__app"
+    assert hstem == "by-host/github.com__you__app"
     repo_config.set_override(hstem, "setup", "echo new-setup", fallback_stems=hfb)
     assert repo_config.hook_override(main, "setup") == (True, "echo new-setup")
 
     # Resetting walks top-down across both new and legacy fork layers (both hooks and lifecycle.*).
-    for key in ("setup", "setup", "lifecycle.auto_merge", "lifecycle.auto_merge"):
+    for key in ("setup", "lifecycle.auto_merge", "lifecycle.auto_merge"):
         rstem, rfb = dash_settings._choose_override_stem(key, True, "org/app", str(main))
         repo_config.set_override(rstem, key, reset=True, fallback_stems=rfb)
     assert repo_config.hook_override(main, "setup") == (False, None)
@@ -1715,3 +1717,474 @@ def test_tryout_reuse_ci_queries_upstream_base_repo_on_fork(tmp_path, monkeypatc
     # Without gh-resolved=base, a plain clone still queries origin.
     _git(wt, "config", "--unset", "remote.upstream.gh-resolved")
     assert tryout._github_repo_slug(wt) == "you/app"
+
+
+def test_fork_hooks_isolated_across_origin_ports_with_shared_upstream(tmp_path, monkeypatch):
+    """Two fork checkouts sharing upstream whose origins differ only by SSH port (including default vs explicit port)
+    keep executable setup/teardown hooks strictly isolated on set, worktree create, and reset."""
+    import ade_basement
+    import dash_rpc.admin as admin
+    from _gl import repo_config
+
+    home = greenlight.STATE
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setattr(ade_basement, "HOME", home)
+    monkeypatch.setattr(ade_basement, "REPOS", home / "repos.json")
+
+    def make_repo(name: str, origin_url: str) -> Path:
+        repo = tmp_path / name
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "you@example.com")
+        _git(repo, "config", "user.name", "You")
+        (repo / "README.md").write_text(f"{name}\n")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-qm", "init")
+        _git(repo, "remote", "add", "origin", origin_url)
+        _git(repo, "remote", "add", "upstream", "https://forge.example/org/app.git")
+        _git(repo, "config", "remote.upstream.gh-resolved", "base")
+        return repo
+
+    def verify_pair(origin_a: str, origin_b: str, tag: str) -> None:
+        a = make_repo(f"alpha_{tag}", origin_a)
+        b = make_repo(f"beta_{tag}", origin_b)
+        (home / "repos.json").write_text(json.dumps([str(a), str(b)]))
+        for f in (home / "repos").rglob("*.json") if (home / "repos").exists() else ():
+            f.unlink()
+
+        res = admin.task(
+            "repo-config-set", f"alpha_{tag}",
+            json.dumps({"key": "setup", "value": "touch port-marker"}),
+        )
+        assert "error" not in res
+        assert repo_config.hook_override(a, "setup") == (True, "touch port-marker")
+        assert repo_config.hook_override(b, "setup") == (False, None)
+
+        alpha_files = {p: p.read_bytes() for p in (home / "repos").rglob("*.json")}
+        assert alpha_files
+
+        # Real worktree creation in beta must NOT execute alpha's setup hook.
+        wt_b = tmp_path / f"wt_beta_{tag}"
+        monkeypatch.setattr(ade_basement.worktrunk, "_git_wt_dest", lambda repo, br: str(wt_b))
+        monkeypatch.setattr(ade_basement.worktrunk, "run", mock.Mock(side_effect=ade_basement.worktrunk._WtMissing("no wt")))
+        created = ade_basement.create(str(b), f"feat-{tag}", base="HEAD")
+        wt_path = Path(created["worktree"]["path"])
+        assert wt_path.is_dir()
+        assert not (wt_path / "port-marker").exists()
+
+        # Resetting setup from beta must leave alpha's override file byte-for-byte untouched.
+        res_reset = admin.task(
+            "repo-config-set", f"beta_{tag}",
+            json.dumps({"key": "setup", "reset": True}),
+        )
+        assert "error" not in res_reset
+        assert {p: p.read_bytes() for p in (home / "repos").rglob("*.json")} == alpha_files
+        assert repo_config.hook_override(a, "setup") == (True, "touch port-marker")
+
+        # Ambiguous org/app lookup must refuse when alpha and beta have different origin ports.
+        with pytest.raises(ValueError, match="2 repositories"):
+            admin._config_checkout("org/app")
+
+    verify_pair(
+        "ssh://git" + "@forge.example:2222/you/app-fork.git",
+        "ssh://git" + "@forge.example:3333/you/app-fork.git",
+        "ports",
+    )
+    verify_pair(
+        "ssh://git" + "@forge.example/you/app-fork.git",
+        "ssh://git" + "@forge.example:2222/you/app-fork.git",
+        "default_vs_port",
+    )
+
+
+def test_conditional_include_per_worktree_origin_isolated_in_scan_and_cleanup(tmp_path, monkeypatch):
+    """A linked worktree whose conditional Git include overrides origin to another fork must NOT match
+    the common origin's fork PRs in full scan, targeted --workspace scan, or cleanup."""
+    import ade_basement
+    import ade_common
+    import cleanup
+    import greenlight
+
+    home = greenlight.STATE
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setattr(ade_basement, "HOME", home)
+    monkeypatch.setattr(ade_basement, "REPOS", home / "repos.json")
+    monkeypatch.setattr(ade_basement, "panes", list)
+    monkeypatch.setattr(ade_basement, "revive", lambda: None)
+
+    env = _make_fork_checkout(
+        tmp_path,
+        origin_url="https://github.com/k1yr5/cli.git",
+        upstream_url="https://github.com/cli/cli.git",
+        branch="fix/cache-list-pager-stderr",
+    )
+    main, wt = env["main"], env["wt"]
+    wt_sha = _git(wt, "rev-parse", "HEAD")
+
+    # Override origin ONLY for the linked worktree via conditional include placed BEFORE common [remote "origin"].
+    inc = tmp_path / "wt-origin.gitconfig"
+    inc.write_text('[remote "origin"]\n\turl = https://github.com/other/ghcli.git\n')
+    cfg = main / ".git" / "config"
+    cfg.write_text(f'[includeIf "onbranch:fix/cache-list-pager-stderr"]\n\tpath = {inc}\n' + cfg.read_text())
+
+    assert _git(main, "remote", "get-url", "origin") == "https://github.com/k1yr5/cli.git"
+    assert _git(wt, "remote", "get-url", "origin") == "https://github.com/other/ghcli.git"
+    assert ade_common.fork_origin(str(main)) == ("github.com", "k1yr5/cli", "upstream", "cli/cli")
+    assert ade_common.fork_origin(str(wt)) == ("github.com", "other/ghcli", "upstream", "cli/cli")
+
+    monkeypatch.setattr(ade_basement, "saved", lambda: [str(main)])
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+    monkeypatch.setattr(ade_basement.external, "agents", lambda **_k: [])
+    greenlight.orca("worktree", "set", "--worktree", str(wt), "--comment", "Fix pager stderr")
+
+    # Upstream cli/cli has open PR #15463 from k1yr5/cli on the exact same branch name.
+    pr_common = _gh_pr_node(
+        15463,
+        branch="fix/cache-list-pager-stderr",
+        sha=wt_sha,
+        head_repo="k1yr5/cli",
+        head_owner="k1yr5",
+        cross=True,
+    )
+    _install_gh_stub(monkeypatch, prs=[pr_common], viewer="other")
+
+    # Both full scan and targeted --workspace scan must NOT assign k1yr5/cli's PR #15463 to wt.
+    full_rows = greenlight.scan(save=False)["rows"]
+    wt_full = next(r for r in full_rows if os.path.realpath(r["path"]) == os.path.realpath(wt))
+    assert wt_full["mr"] is None
+    assert wt_full["_head_repo"] == "other/ghcli"
+
+    scoped_rows = greenlight.scan(save=False, workspace=str(wt))["rows"]
+    wt_scoped = next(r for r in scoped_rows if os.path.realpath(r["path"]) == os.path.realpath(wt))
+    assert wt_scoped["mr"] is None
+    assert wt_scoped["_head_repo"] == "other/ghcli"
+
+    # Cleanup must also resolve fork origin per worktree and NOT match k1yr5/cli's PR #15463.
+    repo_obj = cleanup.Repo.__new__(cleanup.Repo)
+    repo_obj.path = str(main)
+    repo_obj.error = None
+    repo_obj.remote = "upstream"
+    repo_obj.base = "upstream/main"
+    repo_obj.default = "main"
+    repo_obj.host = "github.com"
+    repo_obj.project = "cli/cli"
+    repo_obj._forge = "github"
+    repo_obj._gh_me = "other"
+    repo_obj.head_repo = "k1yr5/cli"
+    repo_obj._gh_found = {"fix/cache-list-pager-stderr": [pr_common]}
+
+    wt_entry = {
+        "id": str(wt),
+        "path": str(wt),
+        "branch": "fix/cache-list-pager-stderr",
+        "isMainWorktree": False,
+        "comment": "",
+        "agents": [],
+    }
+    verdict, reason = cleanup.evaluate(wt_entry, repo_obj, set(), allow_seed=False)
+    assert verdict == "keep"
+    assert "#15463" not in reason
+
+
+def test_include_path_gh_resolved_base_read_from_effective_git_config(tmp_path, monkeypatch):
+    """remote.upstream.gh-resolved = base supplied only via local include.path is honored by
+    ade repo list (canonicalKey), ade_common, repo_config, and audit."""
+    import ade_basement
+    import ade_common
+    import audit
+    from _gl import repo_config
+
+    home = greenlight.STATE
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setattr(ade_basement, "HOME", home)
+    monkeypatch.setattr(ade_basement, "REPOS", home / "repos.json")
+    monkeypatch.setattr(ade_basement, "panes", list)
+    monkeypatch.setattr(ade_basement, "revive", lambda: None)
+
+    env = _make_fork_checkout(
+        tmp_path,
+        origin_url="https://github.com/lingyicute/ghcli.git",
+        upstream_url="https://github.com/cli/cli.git",
+        branch="trunk-fix",
+    )
+    main = env["main"]
+    # Remove direct gh-resolved from .git/config and supply it ONLY through local include.path.
+    _git(main, "config", "--unset", "remote.upstream.gh-resolved")
+    inc = tmp_path / "base-only.gitconfig"
+    inc.write_text('[remote "upstream"]\n\tgh-resolved = base\n')
+    _git(main, "config", "include.path", str(inc))
+
+    assert _git(main, "config", "--includes", "--get", "remote.upstream.gh-resolved") == "base"
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.remote_of(main) == ("github.com", "cli/cli")
+    assert ade_common.base_remote(str(main)) == ("upstream", "https://github.com/cli/cli.git")
+    assert ade_common.fork_origin(str(main)) == ("github.com", "lingyicute/ghcli", "upstream", "cli/cli")
+    assert audit.target_remote(str(main)) == "upstream"
+
+    (home / "repos.json").write_text(json.dumps([str(main)]))
+    repos = greenlight.orca("repo", "list")["repos"]
+    entry = next(r for r in repos if os.path.realpath(r["path"]) == os.path.realpath(main))
+    assert entry["gitRemoteIdentity"]["canonicalKey"] == "github.com/cli/cli"
+
+
+def test_git_config_env_home_gitconfig_empty_override_large_config_and_local_origin_hooks(tmp_path, monkeypatch):
+    """Covers Review 1/2/3 findings in repo_config and admin:
+    (1) GIT_CONFIG env ignored like git remote, (2) ~/.gitconfig include with GIT_CONFIG_GLOBAL unset,
+    (3) empty gh-resolved= override clearing base, (4) >64 KiB .git/config include detection,
+    (5) local-path origin never sharing upstream hook_stems/checkout_identity,
+    (6) _purge_repo_overrides removing origin-scoped fork hook files."""
+    import ade_basement
+    import ade_common
+    import dash_rpc.admin as admin
+    from _gl import repo_config
+
+    home = greenlight.STATE
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(ade_basement, "HOME", home)
+    monkeypatch.setattr(ade_basement, "REPOS", home / "repos.json")
+    monkeypatch.setattr(ade_basement, "panes", list)
+    monkeypatch.setattr(ade_basement, "revive", lambda: None)
+
+    env = _make_fork_checkout(tmp_path)
+    main = env["main"]
+
+    # (1) GIT_CONFIG=/dev/null must NOT hide remotes or gh-resolved=base (git remote ignores GIT_CONFIG).
+    monkeypatch.setenv("GIT_CONFIG", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+    assert ade_common.fork_origin(str(main)) == ("github.com", "you/app", "upstream", "org/app")
+    assert repo_config.hook_stems(main) == ["by-host/github.com__you__app", "you__app"]
+    monkeypatch.delenv("GIT_CONFIG")
+
+    # (2) ~/.gitconfig include with GIT_CONFIG_GLOBAL unset is honored identically across all readers.
+    _git(main, "config", "--unset", "remote.upstream.gh-resolved")
+    fake_home = tmp_path / "fakehome"
+    fake_home.mkdir()
+    inc_global = fake_home / "inc.gitconfig"
+    inc_global.write_text('[remote "upstream"]\n\tgh-resolved = base\n')
+    (fake_home / ".gitconfig").write_text(f"[include]\n\tpath = {inc_global}\n")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+    (home / "repos.json").write_text(json.dumps([str(main)]))
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.base_remote_name(main) == "upstream"
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+    assert os.path.realpath(admin._config_checkout("org/app")) == os.path.realpath(main)
+
+    # (3) Empty gh-resolved = override via GIT_CONFIG_COUNT/PARAMETERS clears earlier base.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "remote.upstream.gh-resolved")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "")
+    assert repo_config.gh_resolved_bases(main) == []
+    monkeypatch.delenv("GIT_CONFIG_COUNT")
+    monkeypatch.delenv("GIT_CONFIG_KEY_0")
+    monkeypatch.delenv("GIT_CONFIG_VALUE_0")
+
+    # Also empty gh-resolved = on fast path (no includes) clears earlier base.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    cfg = main / ".git" / "config"
+    orig_cfg = cfg.read_text()
+    cfg.write_text(orig_cfg + '\n[remote "upstream"]\n\tgh-resolved = base\n\tgh-resolved =\n')
+    assert repo_config.gh_resolved_bases(main) == []
+
+    # (4) >64 KiB .git/config with [include] past 65,536 bytes still detects includes.
+    pad = "".join(f'[branch "pad-{i:04d}"]\n\tremote = origin\n\tmerge = refs/heads/pad-{i:04d}\n' for i in range(1300))
+    assert len(pad) > 65536
+    inc_big = tmp_path / "big-inc.gitconfig"
+    inc_big.write_text('[remote "upstream"]\n\tgh-resolved = base\n')
+    cfg.write_text(orig_cfg + "\n" + pad + f"\n[include]\n\tpath = {inc_big}\n")
+    assert repo_config.has_per_worktree_config(main) is True
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+
+    # (4b) UTF-8 BOM before [include] is accepted by real Git and honored by repo_config.
+    cfg.write_bytes(b"\xef\xbb\xbf" + f"[include]\n\tpath = {inc_big}\n".encode() + orig_cfg.encode())
+    assert _git(main, "config", "--includes", "--get", "remote.upstream.gh-resolved") == "base"
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+
+    # (4c) Malformed included Git config fails closed (never falls back to raw .git/config hook_stems).
+    bad_inc = tmp_path / "bad.gitconfig"
+    bad_inc.write_text("[\n")
+    cfg.write_text(f"[include]\n\tpath = {bad_inc}\n" + orig_cfg)
+    assert repo_config.hook_stems(main) == []
+    assert repo_config.remote_of(main) == ("", "")
+
+    # (4d) Inline [user] [include] syntax is accepted by real Git and honored by repo_config.
+    cfg.write_text(f"[user] [include] path = {inc_big}\n" + orig_cfg)
+    assert _git(main, "config", "--includes", "--get", "remote.upstream.gh-resolved") == "base"
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+
+    # (4e) CRLF bare extensions.worktreeConfig key activates config.worktree just like Git.
+    cfg.write_bytes((orig_cfg + "\r\n[extensions]\r\n\tworktreeConfig\r\n").encode())
+    (main / ".git" / "config.worktree").write_text('[remote "upstream"]\n\tgh-resolved = base\n')
+    assert repo_config.has_worktree_config(main) is True
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    (main / ".git" / "config.worktree").unlink()
+
+    # (4f) System Git config (GIT_CONFIG_SYSTEM, inline [remote "upstream"] gh-resolved = base, and default system path).
+    cfg.write_text(orig_cfg)
+    sys_cfg = tmp_path / "sys.gitconfig"
+    sys_cfg.write_text(f"[include]\n\tpath = {inc_big}\n")
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(sys_cfg))
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+    sys_cfg.write_text('[remote "upstream"] gh-resolved = base\n')
+    assert _git(main, "config", "--includes", "--get", "remote.upstream.gh-resolved") == "base"
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+    monkeypatch.delenv("GIT_CONFIG_SYSTEM")
+    monkeypatch.setattr(repo_config, "_DEFAULT_SYSTEM_GITCONFIG", sys_cfg)
+    assert repo_config._system_git_config_files() == [sys_cfg]
+    assert repo_config._global_has_includes() is True
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    cfg.write_text(orig_cfg)
+    _git(main, "config", "remote.upstream.gh-resolved", "base")
+
+    # (6) Removing a fork repo through real admin.task("repo-remove") purges its origin-scoped setup hook file
+    # when no other clone uses that origin, and preserves it when another registered clone shares that origin.
+    res = admin.task("repo-config-set", "org/app", json.dumps({"key": "setup", "value": "echo fork-setup"}))
+    assert "error" not in res
+    hook_file = repo_config.override_path("by-host/github.com__you__app")
+    assert hook_file.is_file()
+
+    # Sibling clone sharing the exact same origin preserves the hook file on removal of the first clone.
+    main2 = tmp_path / "main2"
+    main2.mkdir()
+    _git(main2, "init", "-q", "-b", "main")
+    _git(main2, "remote", "add", "origin", "https://github.com/you/app.git")
+    _git(main2, "remote", "add", "upstream", "https://github.com/org/app.git")
+    _git(main2, "config", "remote.upstream.gh-resolved", "base")
+    (home / "repos.json").write_text(json.dumps([str(main), str(main2)]))
+    rm_shared = admin.task("repo-remove", "org/app", json.dumps({"path": "org/app", "checkout": str(main)}))
+    assert "error" not in rm_shared
+    assert hook_file.is_file()
+
+    # Removing the last registered clone deletes the origin-scoped hook file.
+    rm_last = admin.task("repo-remove", "org/app", json.dumps({"path": "org/app", "checkout": str(main2)}))
+    assert "error" not in rm_last
+    assert not hook_file.exists()
+
+    # (5) Local-path origin with gh-resolved=base upstream never falls back to upstream in hook_stems or checkout_identity.
+    _git(main, "remote", "set-url", "origin", str(tmp_path / "local-mirror.git"))
+    assert repo_config.hook_stems(main) == []
+    assert repo_config.checkout_identity(main) == os.path.realpath(main)
+
+
+def test_cleanup_truncated_prefetch_seed_invalidation_and_mismatched_base_fail_closed(tmp_path, monkeypatch):
+    """Covers Review 1/2/3 cleanup & scan edge cases:
+    (1) Non-fork main + conditional-fork worktree with truncated 30-PR prefetch page pages to find open PR #7;
+    (2) Stale last.json seeds (both mr=None and open mr, fork<->non-fork) are rejected on origin mismatch;
+    (3) Conditional include changing base project fails closed to skip;
+    (4) Conditional include making worktree non-fork uses that worktree's projectId in greenlight.scan."""
+    import ade_basement
+    import cleanup
+    import greenlight
+
+    home = greenlight.STATE
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setattr(ade_basement, "HOME", home)
+    monkeypatch.setattr(ade_basement, "REPOS", home / "repos.json")
+    monkeypatch.setattr(ade_basement, "panes", list)
+    monkeypatch.setattr(ade_basement, "revive", lambda: None)
+
+    env = _make_fork_checkout(tmp_path, origin_url="https://github.com/org/app.git",
+                              upstream_url="https://github.com/org/app.git", branch="patch-1")
+    main, wt = env["main"], env["wt"]
+    wt_sha = _git(wt, "rev-parse", "HEAD")
+    _git(main, "config", "--unset", "remote.upstream.gh-resolved")
+
+    # Conditional include turns ONLY wt into a fork (origin=you/app, upstream=org/app gh-resolved=base).
+    inc = tmp_path / "wt-fork.gitconfig"
+    inc.write_text('[remote "origin"]\n\turl = https://github.com/you/app.git\n[remote "upstream"]\n\tgh-resolved = base\n')
+    cfg = main / ".git" / "config"
+    orig_cfg = cfg.read_text()
+    cfg.write_text(f'[includeIf "onbranch:patch-1"]\n\tpath = {inc}\n' + orig_cfg)
+
+    pr_closed = _gh_pr_node(500, branch="patch-1", sha=wt_sha, head_repo="you/app", head_owner="you",
+                            cross=True, state="CLOSED", author="you")
+    pr_open = _gh_pr_node(7, branch="patch-1", sha=wt_sha, head_repo="you/app", head_owner="you",
+                          cross=True, state="OPEN", author="you")
+    page1_nodes = [pr_closed, *[_gh_pr_node(100 + i, branch="patch-1", sha="a" * 40, head_repo=f"s{i}/app",
+                                            head_owner=f"s{i}", cross=True, state="CLOSED", author=f"s{i}") for i in range(29)]]
+
+    repo_obj = cleanup.Repo.__new__(cleanup.Repo)
+    repo_obj.path = str(main)
+    repo_obj.error = None
+    repo_obj.remote = "origin"
+    repo_obj.base = "origin/main"
+    repo_obj.default = "main"
+    repo_obj.host = "github.com"
+    repo_obj.project = "org/app"
+    repo_obj._forge = "github"
+    repo_obj._gh_me = "you"
+    repo_obj.head_repo = ""  # main is NOT a fork
+
+    # (1) Prefetch gets a truncated page 1 (hasNextPage=True); evaluate() must paginate via gh_find_fork_prs and find #7!
+    monkeypatch.setattr(repo_obj, "_gh_graphql", lambda *_a, **_k: {
+        "repository": {"b0": {"nodes": page1_nodes, "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}},
+    })
+    repo_obj.prefetch(["patch-1"])
+    assert "patch-1" in repo_obj._gh_truncated
+    _install_gh_stub(monkeypatch, prs=[*page1_nodes, pr_open], viewer="you")
+
+    wt_entry = {"id": str(wt), "path": str(wt), "branch": "patch-1", "isMainWorktree": False, "comment": "", "agents": []}
+    verdict, reason = cleanup.evaluate(wt_entry, repo_obj, set(), allow_seed=False)
+    assert verdict == "keep" and "#7" in reason
+
+    # (2) Stale last.json seeds (both mr=None from another fork AND open mr from another fork) are rejected!
+    now = int(time.time())
+    (home / "last.json").write_text(json.dumps({
+        "ts": now,
+        "rows": [{
+            "path": str(wt), "project": "org/app", "forge": "github", "branch": "patch-1",
+            "_head_repo": "other/app", "mr": None, "next": {"step": "mr_open"},
+        }],
+    }))
+    cleanup._LAST_DATA_CACHE = (None, {})
+    assert cleanup._seeded_mrs(repo_obj, str(wt), "patch-1", "patch-1", [], wt_sha, allow_seed=True, head_repo="you/app") is None
+
+    (home / "last.json").write_text(json.dumps({
+        "ts": now,
+        "rows": [{
+            "path": str(wt), "project": "org/app", "forge": "github", "branch": "patch-1",
+            "_head_repo": "you/app", "mr": {"iid": 7, "state": "opened", "role": "author", "fork": True, "head_repo": "you/app"},
+            "next": {"step": "ci_green"},
+        }],
+    }))
+    cleanup._LAST_DATA_CACHE = (None, {})
+    assert cleanup._seeded_mrs(repo_obj, str(wt), "patch-1", "patch-1", [], wt_sha, allow_seed=True, head_repo="") is None
+
+    # (3) Conditional include changing wt's base project to another/repo fails closed in cleanup (skip).
+    inc_other = tmp_path / "wt-other-base.gitconfig"
+    inc_other.write_text('[remote "origin"]\n\turl = https://github.com/other/repo.git\n[remote "upstream"]\n\tgh-resolved =\n')
+    cfg.write_text(f'[includeIf "onbranch:patch-1"]\n\tpath = {inc_other}\n' + orig_cfg)
+    verdict2, reason2 = cleanup.evaluate(wt_entry, repo_obj, set(), allow_seed=False)
+    assert verdict2 == "skip" and "identity" in reason2
+
+    # (4) In greenlight.scan, a non-fork conditional include pointing to other/repo uses other/repo (NOT shared org/app).
+    monkeypatch.setattr(ade_basement, "saved", lambda: [str(main)])
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+    monkeypatch.setattr(ade_basement.external, "agents", lambda **_k: [])
+    greenlight.orca("worktree", "set", "--worktree", str(wt), "--comment", "Patch 1 work")
+    _install_gh_stub(monkeypatch, prs=[], viewer="you")
+    scoped = greenlight.scan(save=False, workspace=str(wt))["rows"]
+    assert scoped[0]["project"] == "other/repo" and scoped[0]["_head_repo"] == ""

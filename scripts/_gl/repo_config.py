@@ -454,7 +454,7 @@ def repo_name(main: str | Path) -> str:
     return p.parent.name if p.name == ".bare" else p.name
 
 
-_GH_RESOLVED_RE = re.compile(r"^\s*gh-resolved\s*=\s*(.+?)\s*$", re.M | re.I)
+_GH_RESOLVED_RE = re.compile(r"^[ \t]*gh-resolved[ \t]*=[ \t]*(.*?)[ \t]*$", re.M | re.I)
 _EXT_SECTION_RE = re.compile(r'^[ \t]*\[extensions\]([^\n]*(?:\n(?![ \t]*\[).*)*)', re.M | re.I)
 _WT_CFG_LINE_RE = re.compile(r"^[ \t]*worktreeConfig(?:[ \t]*=[ \t]*(.*?))?[ \t]*$", re.M | re.I)
 _GIT_INT_RE = re.compile(r"^[+-]?(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)[kmg]?$")
@@ -496,15 +496,29 @@ def _worktree_config_enabled(text: str) -> bool:
     return val
 
 
+_CFG_READ_CAP = 1 << 20  # 1 MiB safety cap on reading a git config file; over-cap fails closed to git
+
+
+def _read_cfg_text(cfg: Path) -> tuple[str, bool]:
+    """Read a git config file without stat(), normalizing newlines and stripping any UTF-8 BOM."""
+    try:
+        with cfg.open("rb") as fh:
+            raw = fh.read(_CFG_READ_CAP + 1)
+    except OSError:
+        return "", False
+    trunc = len(raw) > _CFG_READ_CAP
+    if trunc:
+        raw = raw[:_CFG_READ_CAP]
+    text = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return text, trunc
+
+
 def _with_worktree_config(common_cfg: Path, wt_dir: Path) -> list[Path]:
     files = [common_cfg] if common_cfg.is_file() else []
     wt_cfg = wt_dir / "config.worktree"
     if files and wt_cfg.is_file():
-        try:
-            text = common_cfg.read_text(errors="replace")[:65536]
-        except OSError:
-            text = ""
-        if _worktree_config_enabled(text):
+        text, trunc = _read_cfg_text(common_cfg)
+        if trunc or _worktree_config_enabled(text):
             files.append(wt_cfg)
     return files
 
@@ -545,19 +559,104 @@ def _git_config_files(path: str | Path | None, *, allow_linked: bool = True) -> 
     return []
 
 
+_INCLUDE_RE = re.compile(r"\[\s*include(?:if)?\b", re.I)
+_GLOBAL_REMOTE_RE = re.compile(r"\[\s*remote\b", re.I)
+_CFG_ENV_OVERRIDES: tuple[str, ...] = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+_DEFAULT_SYSTEM_GITCONFIG = Path("/etc/gitconfig")
+
+
+def _global_git_config_files() -> list[Path]:
+    if "GIT_CONFIG_GLOBAL" in os.environ:
+        raw = os.environ["GIT_CONFIG_GLOBAL"]
+        return [] if not raw or raw == os.devnull else [Path(raw)]
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "git" / "config"
+    return [Path.home() / ".gitconfig", xdg]
+
+
+def _system_git_config_files() -> list[Path]:
+    if os.environ.get("GIT_CONFIG_NOSYSTEM", "").lower() in ("1", "true", "yes", "on"):
+        return []
+    if "GIT_CONFIG_SYSTEM" in os.environ:
+        sys_cfg = os.environ["GIT_CONFIG_SYSTEM"]
+        return [] if not sys_cfg or sys_cfg == os.devnull else [Path(sys_cfg)]
+    return [_DEFAULT_SYSTEM_GITCONFIG]
+
+
+def _global_has_includes() -> bool:
+    if any(os.environ.get(k) for k in _CFG_ENV_OVERRIDES):
+        return True
+    for cfg in (*_global_git_config_files(), *_system_git_config_files()):
+        text, trunc = _read_cfg_text(cfg)
+        if trunc or (text and (_INCLUDE_RE.search(text) or _GLOBAL_REMOTE_RE.search(text))):
+            return True
+    return False
+
+
+def _is_git_repo_dir(path: str | Path) -> bool:
+    p = Path(path)
+    return (p / ".git" / "HEAD").is_file() or (p / ".git").is_file() or (p / "HEAD").is_file()
+
+
+def _read_git_remotes_effective(path: str | Path) -> tuple[dict[str, str], list[str]] | None:
+    """Read effective remote URLs and `gh-resolved = base` via `git config --includes`.
+    Returns None only for synthetic non-repo fixtures (no HEAD); real Git errors fail closed with ({}, [])."""
+    if not _is_git_repo_dir(path):
+        return None
+    env = {k: v for k, v in os.environ.items() if k != "GIT_CONFIG"} if "GIT_CONFIG" in os.environ else None
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(path), "config", "--includes", "--null", "--get-regexp", r"^remote\..+\.(url|gh-resolved)$"],
+            capture_output=True, text=True, errors="replace", timeout=5, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}, []
+    if p.returncode not in (0, 1):
+        return {}, []
+    urls: dict[str, str] = {}
+    resolved: dict[str, str] = {}
+    for entry in p.stdout.split("\0"):
+        if not entry:
+            continue
+        key, _, val = entry.partition("\n")
+        if not key.startswith("remote."):
+            continue
+        val = val.strip()
+        if key.endswith(".url"):
+            name = key[len("remote."):-len(".url")]
+            if name and val and name not in urls:
+                urls[name] = val
+        elif key.endswith(".gh-resolved"):
+            name = key[len("remote."):-len(".gh-resolved")]
+            if name:
+                resolved[name] = val
+    bases = [name for name, val in resolved.items() if val == "base"]
+    bases.sort(key=lambda n: (n != "upstream", n != "origin"))
+    return urls, bases
+
+
 def has_worktree_config(path: str | Path | None) -> bool:
     """True when `path` has an active per-worktree config file (extensions.worktreeConfig enabled)."""
     return len(_git_config_files(path)) > 1
 
 
-def _read_git_remotes(files: list[Path]) -> tuple[dict[str, str], list[str]]:
-    """Return (remote -> first url, remote names whose final gh-resolved == 'base' in priority order)."""
+def has_per_worktree_config(path: str | Path | None) -> bool:
+    """True when `path` may have per-worktree Git config (config.worktree, [include]/[includeIf], or GIT_CONFIG* env)."""
+    files = _git_config_files(path, allow_linked=True)
+    if len(files) > 1 or any(os.environ.get(k) for k in _CFG_ENV_OVERRIDES):
+        return True
+    for cfg in files:
+        text, trunc = _read_cfg_text(cfg)
+        if trunc or (text and _INCLUDE_RE.search(text)):
+            return True
+    return _global_has_includes()
+
+
+def _parse_git_remotes_files(files: list[Path]) -> tuple[dict[str, str], list[str]]:
     urls: dict[str, str] = {}
     resolved: dict[str, str] = {}
     for cfg in files:
-        try:
-            text = cfg.read_text(errors="replace")[:65536]
-        except OSError:
+        text, _ = _read_cfg_text(cfg)
+        if not text:
             continue
         for m in _REMOTE_RE.finditer(text):
             name, body = m[1], m[2]
@@ -571,9 +670,39 @@ def _read_git_remotes(files: list[Path]) -> tuple[dict[str, str], list[str]]:
     return urls, bases
 
 
+def _read_git_remotes(files: list[Path], *, path: str | Path | None = None) -> tuple[dict[str, str], list[str]]:
+    """Return (remote -> first url, remote names whose final gh-resolved == 'base' in priority order)."""
+    urls: dict[str, str] = {}
+    resolved: dict[str, str] = {}
+    use_git = path is not None and _global_has_includes()
+    if not use_git:
+        for cfg in files:
+            text, trunc = _read_cfg_text(cfg)
+            if path is not None and (trunc or (text and _INCLUDE_RE.search(text))):
+                use_git = True
+                break
+            if not text:
+                continue
+            for m in _REMOTE_RE.finditer(text):
+                name, body = m[1], m[2]
+                if name not in urls and (u := re.search(r"^\s*url\s*=\s*(.+?)\s*$", body, re.M | re.I)):
+                    if val := _strip_git_val(u[1]):
+                        urls[name] = val
+                for r in _GH_RESOLVED_RE.finditer(body):
+                    resolved[name] = _strip_git_val(r[1])
+    if use_git and path is not None:
+        eff = _read_git_remotes_effective(path)
+        if eff is not None:
+            return eff
+        return _parse_git_remotes_files(files)
+    bases = [name for name, val in resolved.items() if val == "base"]
+    bases.sort(key=lambda n: (n != "upstream", n != "origin"))
+    return urls, bases
+
+
 def gh_resolved_bases(path: str | Path | None) -> list[str]:
-    """Remote names with `gh-resolved = base` in .git/config (upstream first, then origin, then config order)."""
-    return _read_git_remotes(_git_config_files(path))[1]
+    """Remote names with `gh-resolved = base` in effective Git config (upstream first, then origin, then config order)."""
+    return _read_git_remotes(_git_config_files(path), path=path)[1]
 
 
 def _bare_host(url: str) -> tuple[str, bool]:
@@ -643,7 +772,7 @@ def base_remote_name(path: str | Path | None) -> str:
     files = _git_config_files(path, allow_linked=True)
     if not files:
         return "origin"
-    urls, bases = _read_git_remotes(files)
+    urls, bases = _read_git_remotes(files, path=path)
     return _resolved_base(urls, bases, path=path)[0] or "origin"
 
 
@@ -652,7 +781,7 @@ def _remote_url(main: str | Path | None) -> str:
     files = _git_config_files(main, allow_linked=False)
     if not files:
         return ""
-    urls, bases = _read_git_remotes(files)
+    urls, bases = _read_git_remotes(files, path=main)
     _, base_url, origin_url = _resolved_base(urls, bases, path=main)
     return base_url or origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
 
@@ -663,21 +792,26 @@ def _remotes_of(main: str | Path | None) -> tuple[tuple[str, str], tuple[str, st
     files = _git_config_files(main, allow_linked=False)
     if not files:
         return ("", ""), ("", "")
-    urls, bases = _read_git_remotes(files)
+    urls, bases = _read_git_remotes(files, path=main)
     _, base_url, origin_url = _resolved_base(urls, bases, path=main)
     resolved = base_url or origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
     base_hp = _remote_host_path(resolved) if resolved else ("", "")
     if not origin_url or not base_url or base_url == origin_url:
         return base_hp, ("", "")
     orig_hp = _remote_host_path(origin_url)
-    if not orig_hp[1] or (orig_hp[0].lower() == base_hp[0].lower() and orig_hp[1].lower() == base_hp[1].lower()):
+    if not orig_hp[1]:
+        return base_hp, ("", origin_url)
+    if orig_hp[0].lower() == base_hp[0].lower() and orig_hp[1].lower() == base_hp[1].lower():
         return base_hp, ("", "")
     return base_hp, orig_hp
 
 
 def origin_project_of(main: str | Path | None) -> str:
     """`org/repo` of main's `origin` remote when remote_of(main) resolved to another remote, else ''."""
-    return _remotes_of(main)[1][1] if main else ""
+    if not main:
+        return ""
+    _, (ohost, opath) = _remotes_of(main)
+    return opath if (ohost and opath) else ""
 
 
 def fallback_repo_names(main: str | Path | None, project: str | None = None) -> list[str]:
@@ -701,8 +835,11 @@ def remote_of(main: str | Path | None) -> tuple[str, str]:
 
 
 def checkout_identity(main: str | Path) -> str:
-    """host[:port]/org/repo from main's remote, else main's own path: two checkouts with different ones may be two repos."""
-    host, project = remote_of(main)
+    """host[:port]/org/repo from main's remote (origin when forked, else base), else main's own path:
+    two checkouts with different ones may be two repos."""
+    (host, project), (ohost, oproj) = _remotes_of(main)
+    if oproj:
+        host, project = ohost, oproj
     if not host or not project:
         return os.path.realpath(main)
     return f"{host}/{project}"
@@ -869,7 +1006,7 @@ def override_for(main: str | Path | None, project: str | None = None) -> dict[st
 
 
 def _other_host_registered(host: str, rpath: str) -> bool:
-    """True when another registered checkout in repos.json shares rpath (case-insensitively) on a different forge host."""
+    """True when another registered checkout in repos.json shares rpath (case-insensitively) on a different forge host/port."""
     raw = state_io.stat_cached_json(paths.state_path("repos.json"), default=None)
     items = raw if isinstance(raw, list) else (raw.get("repos") if isinstance(raw, dict) else None)
     if not isinstance(items, list):
@@ -879,26 +1016,26 @@ def _other_host_registered(host: str, rpath: str) -> bool:
         p = entry if isinstance(entry, str) else (entry.get("path") if isinstance(entry, dict) else None)
         if not isinstance(p, str) or not p:
             continue
-        eh, ep = remote_of(p)
-        if ep.lower() == low and eh and eh != host:
-            return True
+        base_hp, orig_hp = _remotes_of(p)
+        for eh, ep in (base_hp, orig_hp):
+            if ep.lower() == low and eh and eh != host:
+                return True
     return False
 
 
 def hook_stems(main: str | Path | None) -> list[str]:
     """The override files a setup/teardown for main is read from, and reset in, most specific first. Leaves out
     bare-basename fallbacks, remote-less checkouts, ambiguous underscore/dot stems and an org__repo file that a checkout
-    of the same path on another forge (host or port) could mean too, so a hook saved for one repo never runs in another."""
+    of the same path on another forge (host or port) could mean too, so a hook saved for one repo never runs in another.
+    On a fork clone, scopes executable hooks to origin (including port), never sharing them via the upstream stem."""
     (host, rpath), (ohost, opath) = _remotes_of(main)
+    if opath:
+        host, rpath = ohost, opath
     if not host or not rpath:
         return []
     out = [host_stem(host, rpath)]
     if (flat := unambiguous_qualified_stem(rpath)) and not _other_host_registered(host, rpath):
         out.append(flat)
-    if ohost and opath:
-        out.append(host_stem(ohost, opath))
-        if (oflat := unambiguous_qualified_stem(opath)) and not _other_host_registered(ohost, opath):
-            out.append(oflat)
     return list(dict.fromkeys(s for s in out if s))
 
 
