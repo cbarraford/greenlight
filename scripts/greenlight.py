@@ -320,8 +320,11 @@ def _branch_name(w):
 def _repo_default_branch(path):
     if not path or not os.path.isdir(path):
         return ""
-    head = ade_common.git(path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-    return head.split("/", 1)[1] if "/" in head else ""
+    for rem in dict.fromkeys((*_repo_config.gh_resolved_bases(path), "origin")):
+        head = ade_common.git(path, "symbolic-ref", "--short", f"refs/remotes/{rem}/HEAD")
+        if "/" in head:
+            return head.split("/", 1)[1]
+    return ""
 
 
 def base_branches(wts):
@@ -1192,8 +1195,13 @@ def gh_open_prs_with(project, number):
     return _forge.gh_open_prs_with(project, number, gl=_SELF)
 
 
-def gh_branch_prs(project, branches):
-    return _forge.gh_branch_prs(project, branches, gl=_SELF)
+def gh_branch_prs(project, branches, *, head_repo=""):
+    return _forge.gh_branch_prs(project, branches, head_repo=head_repo, gl=_SELF)
+
+
+def branch_cache_key(branch, head_repo=""):
+    """Cache key for branch -> PR lookups: scoped by fork head repo when pushing from a fork."""
+    return f"{head_repo.lower()}:{branch}" if head_repo else branch
 
 
 def mr_state(forge, project, iid):
@@ -1269,7 +1277,8 @@ def stack_step(ws, mr):
     if hold := _mod("stacks").human_hold(mr, _me(), repo_bot(proj)):
         return "me", (f"{pref} merged and this now targets {target}: the cascade rebase force-pushes, which resets {hold}. "
                       "Rebase it now?"), rebase
-    onto = f"git rebase --onto origin/{target} {c['parent_sha'][:12]}" if c.get("parent_sha") else f"git rebase origin/{target}"
+    base_rem = ws.get("_base_remote") or "origin"
+    onto = f"git rebase --onto {base_rem}/{target} {c['parent_sha'][:12]}" if c.get("parent_sha") else f"git rebase {base_rem}/{target}"
     return "agent", f"Rebase Branch onto {target} (stack cascade: {pref} merged; `{onto}` drops its commits)", None
 
 
@@ -1492,7 +1501,8 @@ def _carry_verify(proj, mr, workspace):
     old, target = rec.get("sha") or "", mr.get("target_branch") or ""
     if rec.get("verdict") != "pass" or not head or not old or head.startswith(old) or old.startswith(head) or not target:
         return None
-    if not _same_change((workspace or {}).get("path"), old, head, f"origin/{target}"):
+    base_rem = (workspace or {}).get("_base_remote") or "origin"
+    if not _same_change((workspace or {}).get("path"), old, head, f"{base_rem}/{target}"):
         return None
     st = (mr.get("head_pipeline") or {}).get("status")
     if st in LIVE_PIPELINE:
@@ -1689,8 +1699,10 @@ def holds_tip(r, mr):
     would otherwise match. ponytail: no default branch: the tip only; reflogs expire
     (90 days); GitHub lists at most 250 commits."""
     path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
-    default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b and
-                    ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/origin/{b}")), None)
+    base_rem = r.get("_base_remote") or (next(iter(_repo_config.gh_resolved_bases(path)), "") if os.path.isdir(path) else "") or "origin"
+    rems = tuple(dict.fromkeys((base_rem, "origin")))
+    default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b
+                    for rem in rems if ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/{rem}/{b}")), None)
     anc = lambda a, b: subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
                                       capture_output=True, timeout=30).returncode == 0
     off_default = lambda a, b: bool(default) and anc(a, b) and not anc(a, default)
@@ -3076,6 +3088,17 @@ def _scan_inputs(only=None):
     for t in term_list:
         terminals.setdefault(t["worktreeId"], []).append(t)
     projects = {w["repoId"]: fp for w in full.values() if (fp := forge_project(w.get("projectId")))}
+    # If an ADE (e.g. legacy Orca) reported origin's projectId for a local fork with gh-resolved = base, upgrade it to the base repo.
+    seen_rids: set[str] = set()
+    for w in full.values():
+        rid, wpath = w.get("repoId"), w.get("path")
+        if not rid or rid in seen_rids or not (wpath and os.path.isdir(wpath)):
+            continue
+        seen_rids.add(rid)
+        if (fo := ade_common.fork_origin(wpath)) and (fg := forge_for_host(fo[0])) == "github":
+            cur = projects.get(rid)
+            if cur is None or (cur[0] == fg and cur[1].lower() == fo[1].lower()):
+                projects[rid] = (fg, fo[3])
     seed_mains(projects)
     return wts, projects, terminals
 
@@ -3131,6 +3154,12 @@ def _scan_rows(wts, projects, backfills, save=False):
     rows, skipped, bases = [], 0, base_branches(wts)
     import fullsend  # noqa: PLC0415
     members = fullsend.members()
+    fork_by_repo: dict[str, tuple[str, str]] = {}
+    for w in wts:
+        rid, wpath = w.get("repoId"), w.get("path")
+        if rid and rid not in fork_by_repo and wpath and os.path.isdir(wpath):
+            fo = ade_common.fork_origin(wpath)
+            fork_by_repo[rid] = (fo[1], fo[2]) if fo else ("", "")
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")
         rebase = None if branch or w.get("isMainWorktree") else _stopped_rebase(w, members)
@@ -3147,6 +3176,11 @@ def _scan_rows(wts, projects, backfills, save=False):
             skipped += 1
             continue
         row, superseded = workspace_row(w, branch, forge, project, backfills)
+        if forge == "github":
+            hrepo, brem = fork_by_repo.get(w["repoId"], ("", ""))
+            if hrepo:
+                row["_head_repo"] = hrepo
+                row["_base_remote"] = brem
         if rebase:
             working = (row.get("agent") or {}).get("state") == "working" or any(
                 a.get("state") == "working" for a in w.get("agents") or ())
@@ -3226,18 +3260,46 @@ def mr_summary(r, mr):
         "verify": verify_status(r["project"], mr["iid"], mr.get("sha"), r)}
 
 
+def _row_head_repo(r):
+    """'owner/repo' of origin when r is a GitHub fork checkout (gh-resolved = base on another remote), else ''."""
+    if r.get("forge") != "github":
+        return ""
+    if "_head_repo" in r:
+        return r["_head_repo"] or ""
+    path = r.get("path") or ""
+    if path and os.path.isdir(path) and (fo := ade_common.fork_origin(path)):
+        return fo[1]
+    return ""
+
+
 class RowScanner:
     """Finds each row's MR (listing first, then per-branch lookups) and evaluates its next step. Thread-safe per row."""
 
     def __init__(self, listing, cache, backfills, terminals, roster, save, prev_rows=None):
         self.open_by_branch, self.closes, self.milestones, self.listed = listing
+        self.open_by_fork: dict[tuple[str, str, str], int] = {}
+        self.closes_by_fork: dict[tuple[str, str, int], int] = {}
+        for (proj, _iid), pr in self.listed.items():
+            if not isinstance(pr, dict) or pr.get("isCrossRepository") is not True:
+                continue
+            hr = _forge.gh_head_repo(pr).lower()
+            if not hr or not pr.get("headRefName"):
+                continue
+            self.open_by_fork.setdefault((proj, hr, pr["headRefName"]), pr["number"])
+            for i in pr.get("closingIssuesReferences") or []:
+                self.closes_by_fork.setdefault((proj, hr, i["number"]), pr["number"])
         self.cache, self.backfills, self.terminals, self.roster, self.save = cache, backfills, terminals, roster, save
         self.prev_rows = prev_rows or {}
-        self.looked_up = {}  # {(project, branch): PR number or None}: look_up_branches()
+        self.looked_up = {}  # {(project, head_repo_lower, branch): PR number or None}: look_up_branches()
         self.prune_candidates = []
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
         self.newly_merged = []  # campaign members this scan saw merge (campaigns.rollup)
         self.campaigns = None  # (campaigns.json as loaded, this scan's rows, the previous scan's): sync_closed's inputs
+
+    def _open_for(self, r, branch, head_repo=""):
+        if head_repo:
+            return self.open_by_fork.get((r["project"], head_repo.lower(), branch))
+        return self.open_by_branch.get((r["project"], branch))
 
     def persist(self):
         """After keep() accepted this scan: only an accepted scan moves the stack graph and the campaigns on (a stale one
@@ -3253,6 +3315,8 @@ class RowScanner:
     def closing(self, r, issue):
         """The open MR/PR that closes issue N ("Merge MR for #N")."""
         if r["forge"] == "github":
+            if head_repo := _row_head_repo(r):
+                return self.closes_by_fork.get((r["project"], head_repo.lower(), issue))
             return self.closes.get((r["project"], issue))
         try:
             hits = [m for m in gl(f"projects/{pid(r['project'])}/issues/{issue}/closed_by") if m["state"] == "opened"]
@@ -3262,48 +3326,61 @@ class RowScanner:
 
     def look_up_branches(self, rows):
         """Ask GitHub once per repo, not once per branch, for the PRs of the branches by_branch() has no answer for."""
-        want: dict[str, set[str]] = {}
+        want: dict[tuple[str, str], set[str]] = {}
         for r in rows:
             if r["forge"] != "github" or r["linked_mr"]:
                 continue
+            head_repo = _row_head_repo(r)
             branch = lookup_branch(r)[0]
-            if branch and (r["project"], branch) not in self.open_by_branch and \
-                    self.cache.get_branch("github", r["project"], branch, _local_head_sha(r)) is _BRANCH_MISS:
-                want.setdefault(r["project"], set()).add(branch)
-        for project, branches in want.items():
+            if branch and self._open_for(r, branch, head_repo) is None and \
+                    self.cache.get_branch("github", r["project"], branch_cache_key(branch, head_repo), _local_head_sha(r)) is _BRANCH_MISS:
+                want.setdefault((r["project"], head_repo.lower()), set()).add(branch)
+        for (project, hr), branches in want.items():
             if len(branches) > 1:
-                self.looked_up |= {(project, b): n for b, n in gh_branch_prs(project, branches).items()}
+                found = gh_branch_prs(project, branches, head_repo=hr) if hr else gh_branch_prs(project, branches)
+                self.looked_up |= {(project, hr, b): n for b, n in found.items()}
 
-    def _by_branch_forge(self, r, branch):
+    def _by_branch_forge(self, r, branch, head_repo=""):
         """Query the forge directly for the newest MR/PR of any state whose source branch is `branch`."""
         if r["forge"] == "github":
-            if (r["project"], branch) in self.looked_up:
-                return self.looked_up[r["project"], branch]
+            key = (r["project"], head_repo.lower(), branch)
+            if key in self.looked_up:
+                return self.looked_up[key]
+            if head_repo:
+                hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all",
+                          "--limit", "30", "--json", "number,isCrossRepository,headRepository,headRepositoryOwner")
+                hit = next((h for h in hits if _forge.gh_matches_head_repo(h, head_repo)), None)
+                return hit["number"] if hit else None
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
         hits = gl(f"projects/{pid(r['project'])}/merge_requests?{q}")
         return hits[0]["iid"] if hits else None
 
-    def by_branch(self, r, branch, *, head_sha=None):
+    def by_branch(self, r, branch, *, head_sha=None, head_repo=""):
         """Newest MR/PR of any state whose source branch is this one, with TTL + HEAD-SHA caching (including None misses)."""
-        if (open_iid := self.open_by_branch.get((r["project"], branch))) is not None:
+        if (open_iid := self._open_for(r, branch, head_repo)) is not None:
             if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
-                self.cache.invalidate_branch(r["forge"], r["project"], branch)
+                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(branch, head_repo))
             return open_iid
+        ckey = branch_cache_key(branch, head_repo)
         if head_sha and self.cache is not None and hasattr(self.cache, "get_branch"):
-            cached = self.cache.get_branch(r["forge"], r["project"], branch, head_sha)
+            cached = self.cache.get_branch(r["forge"], r["project"], ckey, head_sha)
             if cached is not _BRANCH_MISS:
                 return cached
-        iid = self._by_branch_forge(r, branch)
+        iid = self._by_branch_forge(r, branch, head_repo)
         if head_sha and self.cache is not None and hasattr(self.cache, "put_branch"):
-            self.cache.put_branch(r["forge"], r["project"], branch, head_sha, iid)
+            self.cache.put_branch(r["forge"], r["project"], ckey, head_sha, iid)
         return iid
 
     def is_ours(self, r, mr, tracked):
         """An MR/PR found only by its branch's name is this workspace's work: not a stranger's from their fork, nor an older
         finished one whose name was reused."""
-        if strangers_fork(mr) and not holds_tip(r, mr):
+        head_repo = _row_head_repo(r)
+        if head_repo:
+            if not _forge.gh_matches_head_repo(mr, head_repo) and not holds_tip(r, mr):
+                return False
+        elif strangers_fork(mr) and not holds_tip(r, mr):
             return False
         if mr.get("state") == "opened":
             return True
@@ -3313,14 +3390,15 @@ class RowScanner:
     def find_mr(self, r):
         upstream, tracked = lookup_branch(r)
         gitlab = r["forge"] == "gitlab"
+        head_repo = _row_head_repo(r)
         named = re.fullmatch(r"mr-(\d+)(?:-.*)?", r["branch"])  # review checkouts: mr-5191 (adopt names PR ones mr-N too)
-        open_up = self.open_by_branch.get((r["project"], upstream))
-        open_br = self.open_by_branch.get((r["project"], r["branch"]))
+        open_up = self._open_for(r, upstream, head_repo)
+        open_br = self._open_for(r, r["branch"], head_repo)
         if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
             if open_up is not None:
-                self.cache.invalidate_branch(r["forge"], r["project"], upstream)
+                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(upstream, head_repo))
             if open_br is not None:
-                self.cache.invalidate_branch(r["forge"], r["project"], r["branch"])
+                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(r["branch"], head_repo))
         iid = r["linked_mr"] or open_up or open_br or (named and int(named[1]))
         if not iid and (m := re.search(r"!(\d+)" if gitlab else r"^(?:Review|Merge) #(\d+)", r["comment"])):  # old status line: "Thread !129 — dispatched …"
             iid = int(m[1])
@@ -3328,7 +3406,7 @@ class RowScanner:
             iid = self.closing(r, int(m[1]))
         by_name = not iid
         if by_name:
-            iid = self.by_branch(r, upstream, head_sha=_local_head_sha(r))
+            iid = self.by_branch(r, upstream, head_sha=_local_head_sha(r), head_repo=head_repo)
         if not iid:
             return None
         mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)

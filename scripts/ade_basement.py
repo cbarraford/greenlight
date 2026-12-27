@@ -713,7 +713,13 @@ def _forge_path(checkout):
     """org/repo from checkout's git remote when checkout exists on disk, else ''."""
     if not Path(checkout).is_dir():
         return ""
-    pid = (ade_common.project_id(git(checkout, "remote", "get-url", "origin")) or "").removeprefix("git:")
+    url = ""
+    for name in _repo_config.gh_resolved_bases(checkout):
+        if url := git(checkout, "remote", "get-url", name):
+            break
+    if not url:
+        url = git(checkout, "remote", "get-url", "origin")
+    pid = (ade_common.project_id(url) or "").removeprefix("git:")
     _, _, fp = pid.partition("/")
     return fp
 

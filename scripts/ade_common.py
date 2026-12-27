@@ -172,12 +172,43 @@ def project_id(remote):
     return f"git:{host}/{path}" if host and path else None
 
 
-def _primary_remote_url(path):
+def base_remote(path):
+    """(remote_name, url) for the repo's forge/base remote: a remote with `gh-resolved = base`
+    (as `gh repo fork --clone` / `gh repo set-default` set), else origin, else upstream, else the sole remote."""
+    for name in repo_config.gh_resolved_bases(path):
+        if url := git(path, "remote", "get-url", name):
+            return name, url
     for name in ("origin", "upstream"):
         if url := git(path, "remote", "get-url", name):
-            return url
+            return name, url
     remotes = [r for r in git(path, "remote").splitlines() if r.strip()]
-    return git(path, "remote", "get-url", remotes[0]) if len(remotes) == 1 else ""
+    if len(remotes) == 1 and (url := git(path, "remote", "get-url", remotes[0])):
+        return remotes[0], url
+    return "", ""
+
+
+def _primary_remote_url(path):
+    return base_remote(path)[1]
+
+
+def fork_origin(path):
+    """When `path`'s base remote is another repo than `origin` (a fork with `gh-resolved = base`),
+    return `(host, origin_proj, base_remote_name, base_proj)`; else `None`."""
+    if not any(b != "origin" for b in repo_config.gh_resolved_bases(path)):
+        return None
+    bname, burl = base_remote(path)
+    if not bname or bname == "origin":
+        return None
+    ourl = git(path, "remote", "get-url", "origin")
+    if not ourl:
+        return None
+    bhost, bproj = parse_remote_url(burl)
+    ohost, oproj = parse_remote_url(ourl)
+    if not (bhost and bproj and ohost and oproj):
+        return None
+    if ohost.lower() != bhost.lower() or oproj.lower() == bproj.lower():
+        return None
+    return ohost, oproj, bname, bproj
 
 
 def git_roots(path):

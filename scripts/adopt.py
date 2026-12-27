@@ -130,8 +130,12 @@ def repo_map():
         key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey")
         if key:
             host, proj = parse_remote(key)
-        elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve origin URL (incl. ssh aliases)
-            host, proj = greenlight.ade_common.parse_remote_url(git(r["path"], "remote", "get-url", "origin", check=False))
+        elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve gh-resolved=base or origin URL (incl. ssh aliases)
+            url = ""
+            for rem in (*greenlight._repo_config.gh_resolved_bases(r["path"]), "origin"):
+                if url := git(r["path"], "remote", "get-url", rem, check=False):
+                    break
+            host, proj = greenlight.ade_common.parse_remote_url(url)
         else:
             host, proj = None, None
         if host and proj and (forge := greenlight.forge_for_host(host)):

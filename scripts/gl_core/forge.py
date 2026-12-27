@@ -50,9 +50,11 @@ GH_LIST_SCALARS = ("number", "headRefName", "baseRefName", "updatedAt", "headRef
 GH_OPEN_PRS_FIELDS = (
     f"openPrs: pullRequests(states: OPEN, first: {GH_OPEN_PRS}, orderBy: {{field: CREATED_AT, direction: DESC}}) "
     f"{{ pageInfo {{ hasNextPage }} nodes {{ {' '.join(GH_LIST_SCALARS)} author {{ login }} "
+    "headRepository { name nameWithOwner } headRepositoryOwner { login } "
     "closingIssuesReferences(first: 100) { nodes { number } } } }"
 )
 GH_PR_FIELDS = """number title body createdAt mergedAt closedAt author { login avatarUrl } headRefName isCrossRepository
+      headRepository { name nameWithOwner } headRepositoryOwner { login }
       labels(first: 30) { nodes { name } }
       milestone { title }
       assignees(first: 20) { nodes { login avatarUrl } }
@@ -508,8 +510,37 @@ def gh_api(*args: Any, gl: Any) -> Any:
     return json.loads(gl.run(["gh", *args], timeout=45, tries=3))
 
 
+def gh_head_repo(p: dict[str, Any]) -> str:
+    """'owner/repo' of a GitHub PR's head repository, or '' when absent (e.g. deleted fork)."""
+    hr = p.get("headRepository")
+    if isinstance(hr, dict):
+        if nwo := hr.get("nameWithOwner"):
+            return str(nwo)
+        owner = (p.get("headRepositoryOwner") or {}).get("login")
+        if owner and hr.get("name"):
+            return f"{owner}/{hr['name']}"
+    head = p.get("head")
+    if isinstance(head, dict) and isinstance(repo := head.get("repo"), dict) and repo.get("full_name"):
+        return str(repo["full_name"])
+    return str(p.get("head_repo") or "")
+
+
+def gh_matches_head_repo(pr: dict[str, Any], head_repo: str) -> bool:
+    """True when a GitHub PR's head came from `head_repo` ('owner/repo', cross-repository)."""
+    if not head_repo or (pr.get("isCrossRepository") is not True and pr.get("fork") is not True):
+        return False
+    hr = gh_head_repo(pr)
+    if hr:
+        return hr.lower() == head_repo.lower()
+    deleted = ("headRepository" in pr and pr["headRepository"] is None) or ("head_repo" in pr and pr["head_repo"] == "")
+    if deleted:
+        owner = (pr.get("headRepositoryOwner") or {}).get("login") or pr.get("head_repo_owner") or ""
+        return bool(owner) and str(owner).lower() == head_repo.partition("/")[0].lower()
+    return False
+
+
 def gh_open_prs(project: str, *, gl: Any) -> Any:
-    fields = ",".join((*GH_LIST_SCALARS, "author"))
+    fields = ",".join((*GH_LIST_SCALARS, "author", "headRepository", "headRepositoryOwner"))
     args = ("pr", "list", "-R", gl.forge_repo(project), "--state", "open", "--limit", "500", "--json")
     try:
         return gl.gh(*args, f"{fields},closingIssuesReferences")
@@ -762,6 +793,7 @@ def gh_pr(project: str, number: Any, *, gl: Any, d: Any = None) -> dict[str, Any
         "blocking_discussions_resolved": all(t["isResolved"] for t in all_threads),
         "source_branch": p["headRefName"], "target_branch": p["baseRefName"], "sha": p["headRefOid"], "updated_at": p["updatedAt"],
         "created_at": p.get("createdAt"), "merged_at": p.get("mergedAt"), "closed_at": p.get("closedAt"), "fork": bool(p.get("isCrossRepository")),
+        "head_repo": gh_head_repo(p), "head_repo_owner": ((p.get("headRepositoryOwner") or {}).get("login") or ""),
         "_discussions": threads,
         "_can_approve": p["author"] is None or p["author"]["login"] != me,
         "_reviewed_sha": next(
@@ -792,16 +824,31 @@ def gh_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]
     return out
 
 
-def gh_branch_prs(project: str, branches: Any, *, gl: Any) -> dict[str, Any]:
-    """{branch: its newest PR's number of any state, or None} for many head branches, a point per GH_LIVE_BATCH. A branch it
+def _pick_branch_pr(nodes: list[Any], head_repo: str) -> int | None:
+    for node in nodes:
+        if head_repo and not gh_matches_head_repo(node, head_repo):
+            continue
+        return int(node["number"])
+    return None
+
+
+def gh_branch_prs(project: str, branches: Any, *, head_repo: str = "", gl: Any) -> dict[str, Any]:
+    """{branch: its newest PR's number of any state, or None} for many head branches, a point per batch. A branch it
     couldn't ask about is missing."""
     owner, name = project.split("/", 1)
     todo = sorted(set(branches))
     out: dict[str, Any] = {}
-    for i in range(0, len(todo), GH_LIVE_BATCH):
-        batch = todo[i:i + GH_LIVE_BATCH]
-        heads = "\n".join(f"b{k}: pullRequests(headRefName: {json.dumps(b, ensure_ascii=False)}, first: 1, "
-                          "orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number } }" for k, b in enumerate(batch))
+    batch_size = 5 if head_repo else GH_LIVE_BATCH  # 5 * 20 = 100 nodes = 1 GraphQL point
+    per_branch = 20 if head_repo else 1
+    node_fields = ("number isCrossRepository headRepository { name nameWithOwner } headRepositoryOwner { login }"
+                   if head_repo else "number")
+    for i in range(0, len(todo), batch_size):
+        batch = todo[i:i + batch_size]
+        heads = "\n".join(
+            f"b{k}: pullRequests(headRefName: {json.dumps(b, ensure_ascii=False)}, first: {per_branch}, "
+            f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {node_fields} }} }}"
+            for k, b in enumerate(batch)
+        )
         query = f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {heads} }} }}"
         with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError):  # the caller asks for those one by one
             repo = json.loads(gl.run(["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
@@ -811,12 +858,8 @@ def gh_branch_prs(project: str, branches: Any, *, gl: Any) -> dict[str, Any]:
             for k, b in enumerate(batch):
                 conn = repo.get(f"b{k}")
                 nodes = conn.get("nodes") if isinstance(conn, dict) else None
-                if nodes == []:
-                    out[b] = None
-                elif isinstance(nodes, list) and nodes and isinstance(nodes[0], dict):
-                    num = nodes[0].get("number")
-                    if type(num) is int and num > 0:
-                        out[b] = num
+                if isinstance(nodes, list) and all(isinstance(n, dict) and type(n.get("number")) is int and n["number"] > 0 for n in nodes):
+                    out[b] = _pick_branch_pr(nodes, head_repo)
     return out
 
 
