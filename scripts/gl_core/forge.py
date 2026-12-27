@@ -843,7 +843,7 @@ def gh_fork_candidates(nodes: list[Any], head_repo: str) -> list[dict[str, Any]]
 def _pick_branch_pr(nodes: list[Any], head_repo: str) -> tuple[int | None, bool]:
     """Return `(pr_number, is_exact)`. When `head_repo` is set, prefers exact repo match over deleted-fork owner match."""
     if not head_repo:
-        return (int(nodes[0]["number"]), True) if nodes else (None, True)
+        return (int(nodes[0]["number"]), True) if nodes else (None, False)
     deleted_hit: int | None = None
     for node in nodes:
         if gh_matches_head_repo(node, head_repo):
@@ -884,7 +884,7 @@ def gh_branch_prs(project: str, branches: Any, *, head_repo: str = "", gl: Any) 
                     continue
                 pick, exact = _pick_branch_pr(nodes, head_repo)
                 has_more = bool((conn.get("pageInfo") or {}).get("hasNextPage"))
-                if (pick is not None and exact) or not has_more:
+                if exact or not has_more:
                     out[b] = pick
     return out
 
@@ -924,7 +924,7 @@ def gh_find_fork_prs(project: str, branch: str, head_repo: str, *, fields: str =
             return matches, False
         cursor = pi.get("endCursor")
         if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
-            return ([] if first_only else matches), True
+            break
         seen_cursors.add(cursor)
         after = cursor
     return ([] if first_only else matches), True

@@ -454,7 +454,7 @@ def repo_name(main: str | Path) -> str:
 
 
 _GH_RESOLVED_RE = re.compile(r"^\s*gh-resolved\s*=\s*(.+?)\s*$", re.M | re.I)
-_EXT_SECTION_RE = re.compile(r'^[ \t]*\[extensions\][ \t]*(?:[#;].*)?$((?:\n(?![ \t]*\[).*)*)', re.M | re.I)
+_EXT_SECTION_RE = re.compile(r'^[ \t]*\[extensions\]([^\n]*)$((?:\n(?![ \t]*\[).*)*)', re.M | re.I)
 _WT_CFG_LINE_RE = re.compile(r"^[ \t]*worktreeConfig(?:[ \t]*=[ \t]*(.*?))?[ \t]*$", re.M | re.I)
 _HOST_NORM: dict[str, str] = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}
 
@@ -467,21 +467,32 @@ def _strip_git_val(raw: str) -> str:
     return re.split(r"[#;]", s, maxsplit=1)[0].strip()
 
 
+def _parse_git_bool(raw: str | None) -> bool | None:
+    """Parse a Git config boolean value (bare key, true/yes/on, false/no/off/'', or integer w/ optional k/m/g)."""
+    if raw is None:
+        return True
+    tok = _strip_git_val(raw).lower()
+    if tok in ("true", "yes", "on"):
+        return True
+    if tok in ("false", "no", "off", ""):
+        return False
+    num = tok[:-1] if len(tok) > 1 and tok[-1] in "kmg" else tok
+    try:
+        return int(num, 0) != 0
+    except ValueError:
+        return None
+
+
 def _worktree_config_enabled(text: str) -> bool:
-    """Git boolean evaluation of extensions.worktreeConfig (last value wins; bare key is true)."""
-    val: bool | None = None
+    """Git boolean evaluation of extensions.worktreeConfig (last value wins; supports single-line sections and ints)."""
+    val = False
     for sec in _EXT_SECTION_RE.finditer(text):
-        for m in _WT_CFG_LINE_RE.finditer(sec[1]):
-            raw = m[1]
-            if raw is None:
-                val = True
-            else:
-                tok = _strip_git_val(raw).lower()
-                if tok in ("true", "yes", "on", "1"):
-                    val = True
-                elif tok in ("false", "no", "off", "0", ""):
-                    val = False
-    return bool(val)
+        body = f"{sec[1]}\n{sec[2]}" if sec[1].strip() and not sec[1].lstrip().startswith(("#", ";")) else sec[2]
+        for m in _WT_CFG_LINE_RE.finditer(body):
+            parsed = _parse_git_bool(m[1])
+            if parsed is not None:
+                val = parsed
+    return val
 
 
 def _with_worktree_config(common_cfg: Path, wt_dir: Path) -> list[Path]:
@@ -497,7 +508,7 @@ def _with_worktree_config(common_cfg: Path, wt_dir: Path) -> list[Path]:
     return files
 
 
-def _git_config_files(path: str | Path | None, *, allow_worktree: bool = True) -> list[Path]:
+def _git_config_files(path: str | Path | None, *, allow_linked: bool = True) -> list[Path]:
     """Shared .git/config (plus config.worktree when extensions.worktreeConfig is enabled), without running git."""
     if not path:
         return []
@@ -506,7 +517,7 @@ def _git_config_files(path: str | Path | None, *, allow_worktree: bool = True) -
     if dotgit.is_dir():
         return _with_worktree_config(dotgit / "config", dotgit)
     if dotgit.is_file():
-        if not allow_worktree:
+        if not allow_linked:
             return []
         try:
             lines = dotgit.read_text(errors="replace")[:4096].splitlines()
@@ -580,12 +591,10 @@ def _bare_host(url: str) -> tuple[str, bool]:
     return "", False
 
 
-def _norm_host(host: str, *, is_ssh: bool, resolve_ssh: bool = False) -> str:
+def _norm_host(host: str, *, resolve_ssh: bool = False) -> str:
     h = host.strip()
-    if not h:
-        return ""
     low = _HOST_NORM.get(h.lower(), h.lower())
-    if resolve_ssh and is_ssh and low not in ("github.com", "gitlab.com"):
+    if resolve_ssh and low not in ("github.com", "gitlab.com"):
         from _gl.ssh_util import ssh_hostname  # noqa: PLC0415
         if resolved := ssh_hostname(h):
             low = _HOST_NORM.get(resolved.lower(), resolved.lower())
@@ -597,24 +606,24 @@ def _same_remote_host(url_a: str, url_b: str) -> bool:
     hb, ssh_b = _bare_host(url_b)
     if not (ha and hb):
         return False
-    na, nb = _norm_host(ha, is_ssh=ssh_a), _norm_host(hb, is_ssh=ssh_b)
-    if na == nb:
+    if _norm_host(ha) == _norm_host(hb):
         return True
     if ssh_a or ssh_b:
-        return _norm_host(ha, is_ssh=ssh_a, resolve_ssh=True) == _norm_host(hb, is_ssh=ssh_b, resolve_ssh=True)
+        return _norm_host(ha, resolve_ssh=ssh_a) == _norm_host(hb, resolve_ssh=ssh_b)
     return False
 
 
 def _remote_url(main: str | Path | None) -> str:
     """URL from main's same-host gh-resolved=base remote (else origin, else upstream, else its only remote), without git."""
-    files = _git_config_files(main, allow_worktree=False)
+    files = _git_config_files(main, allow_linked=False)
     if not files:
         return ""
     urls, bases = _read_git_remotes(files)
     origin_url = urls.get("origin") or ""
+    ohost = _bare_host(origin_url)[0] if origin_url else ""
     for name in bases:
         if url := urls.get(name):
-            if name == "origin" or not origin_url or _same_remote_host(url, origin_url):
+            if name == "origin" or not ohost or _same_remote_host(url, origin_url):
                 return url
     return origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
 

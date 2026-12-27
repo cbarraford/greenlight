@@ -287,6 +287,26 @@ def test_git_config_parsing_keeps_first_url_handles_mixed_case_and_worktree_conf
     cfg.write_text(base_cfg + "[extensions]\n\tworktreeConfig\n", encoding="utf-8")
     assert repo_config.gh_resolved_bases(wt) == ["upstream"]
 
+    # Numeric Git booleans and single-line [extensions] section match `git config --type=bool`.
+    cfg.write_text(base_cfg + "[extensions]\n\tworktreeConfig = 2\n", encoding="utf-8")
+    assert repo_config.gh_resolved_bases(wt) == ["upstream"]
+    cfg.write_text(base_cfg + "[extensions]\n\tworktreeConfig = true\n\tworktreeConfig = 00\n", encoding="utf-8")
+    assert repo_config.gh_resolved_bases(wt) == []
+    cfg.write_text(base_cfg + "[extensions] worktreeConfig = true\n", encoding="utf-8")
+    assert repo_config.gh_resolved_bases(wt) == ["upstream"]
+
+
+def test_hostless_origin_agrees_across_repo_config_base_remote_and_audit(tmp_path: Path):
+    env = _make_fork_checkout(tmp_path, origin_url=str(tmp_path / "local-mirror.git"),
+                              upstream_url="https://github.com/org/app.git")
+    main, wt = env["main"], env["wt"]
+
+    for local_origin in (str(tmp_path / "local-mirror.git"), f"file://{tmp_path / 'local-mirror.git'}"):
+        _git(main, "remote", "set-url", "origin", local_origin)
+        assert repo_config.remote_of(main) == ("github.com", "org/app")
+        assert ade_common.base_remote(wt) == ("upstream", "https://github.com/org/app.git")
+        assert audit.target_remote(str(wt)) == "upstream"
+
 
 def test_ssh_port_and_ssh_alias_origins_agree_across_repo_config_base_remote_and_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ssh_443 = "ssh://git" + "@ssh.github.com:443/you/app.git"
@@ -306,13 +326,16 @@ def test_ssh_port_and_ssh_alias_origins_agree_across_repo_config_base_remote_and
     assert audit.target_remote(str(wt)) == "upstream"
 
 
-def test_per_worktree_config_sets_head_repo_even_when_main_has_no_gh_resolved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_per_worktree_config_isolates_project_and_head_repo_across_worktrees(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(greenlight, "ME", "you")
     env = _make_fork_checkout(tmp_path, resolved="")
     main, wt = env["main"], env["wt"]
+    wt2 = tmp_path / "wt2"
+    _git(main, "worktree", "add", "-q", "-b", "other", str(wt2), "upstream/main")
     sha = _git(wt, "rev-parse", "HEAD")
 
-    # Enable extensions.worktreeConfig and set gh-resolved = base ONLY on the linked worktree (not main).
+    # Enable extensions.worktreeConfig and set gh-resolved = base ONLY on wt (not main, not wt2).
+    # Put wt2 LAST so repo-wide projects[rid] resolves to you/app while wt overrides to org/app!
     _git(main, "config", "extensions.worktreeConfig", "true")
     _git(wt, "config", "--worktree", "remote.upstream.gh-resolved", "base")
 
@@ -323,18 +346,21 @@ def test_per_worktree_config_sets_head_repo_even_when_main_has_no_gh_resolved(tm
     _install_gh_stub(monkeypatch, prs=prs, viewer="you")
     main_info = ade_common.git_info(str(main))
     wt_info = ade_common.git_info(str(wt))
+    wt2_info = ade_common.git_info(str(wt2))
     wts = [
         {**main_info, "id": str(main), "worktreeId": str(main), "displayName": "main", "comment": "", "agents": []},
         {**wt_info, "id": str(wt), "worktreeId": str(wt), "displayName": "feat", "comment": "Fix", "agents": []},
+        {**wt2_info, "id": str(wt2), "worktreeId": str(wt2), "displayName": "other", "comment": "Other", "agents": []},
     ]
     monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": wts})
     monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
 
     res = greenlight.scan(save=False)
-    assert len(res["rows"]) == 1
-    assert res["rows"][0]["project"] == "org/app"
-    assert res["rows"][0]["_head_repo"] == "you/app"
-    assert res["rows"][0]["mr"] is not None and res["rows"][0]["mr"]["iid"] == 12
+    by_name = {r["name"]: r for r in res["rows"]}
+    assert by_name["feat"]["project"] == "org/app" and by_name["feat"]["_head_repo"] == "you/app"
+    assert by_name["feat"]["mr"] is not None and by_name["feat"]["mr"]["iid"] == 12
+    assert by_name["other"]["project"] == "you/app" and by_name["other"]["_head_repo"] == ""
+    assert by_name["other"]["mr"] is None
 
 
 def test_cross_host_gh_resolved_keeps_origin_everywhere_and_custom_remote_name_works(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -656,16 +682,20 @@ def test_cleanup_queries_upstream_paginates_and_blocks_unrelated_deleted_fork(tm
     verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
     assert verdict == "keep" and "#42 is open" in reason
 
-    # 3. Truncated fork lookup (>500 PRs with no open fork PR) MUST fail closed and refuse deletion.
+    # 3. Truncated fork lookup (>500 PRs) MUST fail closed and refuse deletion — even if an approved-by-me OPEN PR is on page 1.
     overflow_strangers = [
         _gh_pr_node(5000 - i, branch="feat", sha=f"{i + 1:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
                     cross=True, state="CLOSED", author=f"s{i}")
         for i in range(505)
     ]
-    _install_gh_stub(monkeypatch, prs=[our_closed_newer, *overflow_strangers], viewer="you")
-    repo.prefetch(["feat"])
-    verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
-    assert verdict == "skip" and "truncated" in reason
+    approved_open = _gh_pr_node(44, branch="feat", sha=sha, head_repo="you/app", head_owner="you",
+                                cross=True, state="OPEN", author="collab")
+    approved_open["latestReviews"] = [{"state": "APPROVED", "author": {"login": "you"}}]
+    for page1_pr in (our_closed_newer, approved_open):
+        _install_gh_stub(monkeypatch, prs=[page1_pr, *overflow_strangers], viewer="you")
+        repo.prefetch(["feat"])
+        verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
+        assert verdict == "skip" and "truncated" in reason
 
     # 4. Once our fork PR (#42) merges on upstream (even while origin/main is stale), cleanup marks it as a candidate.
     our_merged = _gh_pr_node(42, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, state="MERGED", author="you", merged_at="2099-01-01T00:00:00Z")
@@ -700,10 +730,13 @@ def test_audit_origin_push_url_and_source_is_origin_on_fork(tmp_path: Path, monk
 
     # Wrong scanned project -> refused.
     assert audit.origin_push_url(str(wt), "other/app", "github") is None
-    # Tampered origin pushurl pointing to a third repo OR directly to upstream org/app -> refused!
+    # Tampered origin pushurl pointing to a third repo OR directly to upstream org/app -> refused (even if gh-resolved is later unset)!
     for bad_pushurl in ("https://github.com/evil/app.git", "https://github.com/org/app.git"):
         _git(main, "remote", "set-url", "--push", "origin", bad_pushurl)
         assert audit.origin_push_url(str(wt), "org/app", "github") is None, bad_pushurl
+    _git(main, "config", "--unset", "remote.upstream.gh-resolved")
+    assert audit.origin_push_url(str(wt), "org/app", "github") is None
+    _git(main, "config", "remote.upstream.gh-resolved", "base")
     # Legitimate SSH pushurl for the SAME fork repo -> allowed!
     ssh_url = "git" + "@github.com:you/app.git"
     _git(main, "remote", "set-url", "--push", "origin", ssh_url)

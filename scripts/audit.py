@@ -1198,23 +1198,15 @@ def origin_push_url(path, project, forge):
     url, host, repo = _validated_remote_url(path, "origin", forge, push=True)
     if not url:
         return None
-    from _gl import repo_config  # noqa: PLC0415
-    bases = repo_config.gh_resolved_bases(path)
-    has_other_base = any(b != "origin" for b in bases)
-    if repo.lower() == project.lower():
-        if has_other_base:
-            furl, fhost, frepo = _validated_remote_url(path, "origin", forge, push=False)
-            if not (furl and fhost.lower() == host.lower() and frepo.lower() == repo.lower()):
-                return None  # fork clone whose pushurl was tampered to point directly at upstream
-        return url
-    if forge != "github":
-        return None
     furl, fhost, frepo = _validated_remote_url(path, "origin", forge, push=False)
     if not (furl and fhost.lower() == host.lower() and frepo.lower() == repo.lower()):
         return None
-    for base in bases:
-        if base == "origin":
-            continue
+    if repo.lower() == project.lower():
+        return url
+    if forge != "github":
+        return None
+    from _gl import repo_config  # noqa: PLC0415
+    for base in (b for b in repo_config.gh_resolved_bases(path) if b != "origin"):
         burl, bhost, _brepo = _validated_remote_url(path, base, forge, expected_repo=project)
         if burl and bhost.lower() == host.lower():
             return url

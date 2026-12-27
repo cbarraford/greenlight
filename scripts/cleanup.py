@@ -256,8 +256,7 @@ class Repo:
             by_branch, truncated = greenlight._forge.gh_find_fork_prs(
                 self.project, branch, head_repo, fields=GH_BRANCH_PR_FIELDS, first_only=False, gl=greenlight._SELF,
             )
-            has_open = any(p.get("state") == "OPEN" and greenlight._forge.gh_matches_head_repo(p, head_repo) for p in by_branch)
-            if truncated and not has_open:
+            if truncated:
                 raise RuntimeError(f"fork PR lookup truncated for {self.project}:{branch}")
         elif branch:
             by_branch = json.loads(run(["gh", "pr", "list", "-R", self._gh_repo(), "--head", branch, "--state", "all",
