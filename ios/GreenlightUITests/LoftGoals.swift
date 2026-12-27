@@ -80,7 +80,8 @@ import XCTest
     /// Scrolls on until no line is half under the status bar, where iOS blurs it.
     private func clearOfTheClock() {
         let bar = XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch.frame.maxY
-        for _ in 0..<12 where app.staticTexts.allElementsBoundByIndex.contains(where: { $0.frame.minY < bar && $0.frame.maxY > bar - 24 }) {
+        for _ in 0..<12 {
+            guard app.staticTexts.allElementsBoundByIndex.map(\.frame).contains(where: { $0.minY < bar && $0.maxY > bar - 24 }) else { return }
             let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.6))
             from.press(forDuration: 0.05, thenDragTo: from.withOffset(.init(dx: 0, dy: -24)), withVelocity: .slow, thenHoldForDuration: 0.2)
         }

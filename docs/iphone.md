@@ -64,19 +64,26 @@ turned on.
 ### With a free Apple account
 
 A free account builds everything except pushes, so Greenlight can't tell you that a question is waiting. The build stops opening after 7 days;
-install it again then. In `ios/Config/Local.xcconfig`, use a bundle ID you won't want later, because Apple keeps it with the free account:
+install it again then.
+
+A free account has no Membership details page, so step 2 is different. In Xcode › Settings › Accounts › Manage Certificates, add an Apple
+Development certificate. Your team ID is that certificate's Organizational Unit in Keychain Access. In `ios/Config/Local.xcconfig`, use a bundle
+ID you won't want later, because Apple keeps it with the free account:
 
 ```
 DEVELOPMENT_TEAM = ABCDE12345
 GL_BUNDLE_ID = com.example.greenlight.free
 ```
 
-Then, in place of step 4, build with the entitlements that leave pushes out:
+Do step 3. Then, in place of step 4, build with the entitlements that leave pushes out:
 
 ```bash
 echo 'CODE_SIGN_ENTITLEMENTS = Notify/Notify.entitlements' > /tmp/no-push.xcconfig
 (cd ios && xcodegen generate) && XCODE_XCCONFIG_FILE=/tmp/no-push.xcconfig python3 scripts/ios.py device deploy --cwd ios
 ```
+
+The first time, the app installs but can't open, and the command reports that as a failure. On the iPhone, trust your account under
+Settings › General › VPN & Device Management, then open the app.
 
 ### TestFlight
 

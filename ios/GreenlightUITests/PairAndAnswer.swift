@@ -131,6 +131,51 @@ import XCTest
         XCTAssertEqual(try host.answers, ["Only the lint job, phone"])
     }
 
+    /// Whether your words still fit is asked only while they're what would be sent, and at the biggest text size it scrolls with the question.
+    func testAPickedAnswerDoesntWaitForYourWords() throws {
+        let id = try host.ask("job")
+        launch()
+        try pair()
+        title("One answer needed")
+        relaunch(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        title("One answer needed")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Details for'")).firstMatch.tap()
+        see(app.buttons["send"])
+        let field = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Or answer in your own words' AND elementType IN {49, 52}")).firstMatch
+        for _ in 0..<8 { if field.isHittable { break }; app.swipeUp(velocity: .slow) }
+        field.tap()
+        field.typeText("Only the lint job")
+        try host("change", ["id": id])
+        wait(note: "The question changed after you started typing")
+        XCTAssertFalse(app.buttons["send"].isEnabled)
+        let fits = app.buttons["My words still fit"], why = app.descendants(matching: .any)["note"].firstMatch, send = app.buttons["send"], bar = app.navigationBars.firstMatch
+        XCTAssertTrue(app.keyboards.firstMatch.exists, "the keyboard leaves the least room; turn off the simulator's hardware keyboard")
+        try until("all of the note in sight, since Send went off", 10) {  // Send's own background starts 16 above it
+            fits.isHittable && why.frame.minY >= bar.frame.maxY && fits.frame.maxY <= send.frame.minY - 15 && send.frame.maxY <= app.keyboards.firstMatch.frame.minY
+        }
+        shot("answer-moved-largest")
+        fits.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.95)))  // into the keyboard, which goes with it
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "the keyboard stayed, and it moves Send")
+        func places() throws -> [CGFloat] {  // once nothing moves
+            var last: [CGFloat] = [], now: [CGFloat] = []
+            try until("the page still", 10) { (last, now) = (now, [why, fits, send].map(\.frame.minY)); return last == now }
+            return now
+        }
+        let was = try places()
+        app.swipeUp(velocity: .slow)
+        let moved = zip(try places(), was).map { $0 - $1 }
+        XCTAssertTrue(moved[0] < -20 && abs(moved[0] - moved[1]) < 1 && abs(moved[2]) < 1, "the words and their button scroll while Send stays: \(moved)")
+        let pick = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Retry it'")).firstMatch
+        for _ in 0..<8 { if pick.isHittable { break }; app.swipeDown(velocity: .slow) }
+        pick.tap()
+        XCTAssertTrue(fits.waitForNonExistence(timeout: 5), "your words aren't what would be sent")
+        XCTAssertFalse(why.exists)
+        XCTAssertTrue(app.buttons["send"].isEnabled)
+        app.buttons["send"].tap()
+        title("Nothing needs you")
+        XCTAssertEqual(try host.answers, ["Retry it, phone"])
+    }
+
     func testAChangedQuestionTakesNoAnswer() throws {
         let id = try host.ask("job")
         launch(poll: 600)

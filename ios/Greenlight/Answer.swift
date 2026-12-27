@@ -55,8 +55,10 @@ struct Answer: View {
 
     private var count: String? { place.map { "\($0 + 1) of \(store.asked.count)" } }
 
+    private var typed: String { words.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     /// Your words are for what it asked before.
-    private func moved(_ a: Store.Asked) -> Bool { !words.isEmpty && typedFor != nil && typedFor != a.q.seen }
+    private func moved(_ a: Store.Asked) -> Bool { !typed.isEmpty && typedFor != nil && typedFor != a.q.seen }
 
     /// Opened from a notification before its host has answered.
     private func unknown(_ h: Store.HostState) -> some View {
@@ -83,7 +85,9 @@ struct Answer: View {
 
     private func question(_ a: Store.Asked, stale: Bool) -> some View {
         let busy = store.sending[a.id] != nil
-        return ScrollView {
+        let asks = a.q.typed_held == nil && chosen == nil && moved(a) && !busy && !stale  // a picked answer doesn't wait for your words
+        let fit = Moved(words: "The question changed after you started typing.") { typedFor = a.q.seen }
+        return ScrollViewReader { page in ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 if size.isAccessibilitySize, let count { Text(count).type(DS.TypeRole.titleSm).foregroundStyle(Color.ink) }
                 About(asked: a)
@@ -98,31 +102,33 @@ struct Answer: View {
                 if a.q.typed_held == nil {
                     own(a).disabled(busy || stale)
                 }
+                if asks, size.isAccessibilitySize { fit.id("fit") }  // big words need the room, so here it scrolls
                 Button("Ask Chief about this…") { store.askChief(a.host.id, "About “\(a.q.question)”: ") }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
             }
             .padding(DS.Space.s16)
         }
         .scrollDismissesKeyboard(.interactively)
+        .onChange(of: asks && size.isAccessibilitySize) { _, now in
+            if now { DispatchQueue.main.async { page.scrollTo("fit", anchor: .bottom) } }  // Send just went off, so show why. After layout, or it lands short
+        }
         .safeAreaInset(edge: .bottom) {
             if a.q.typed_held == nil || a.q.options.contains(where: { $0.held == nil }) {
                 VStack(spacing: DS.Space.s12) {
-                    if a.q.typed_held == nil, moved(a), !stale {  // here, so the keyboard doesn't cover it
-                        Moved(words: "The question changed after you started typing.") { typedFor = a.q.seen }
-                    }
+                    if asks, !size.isAccessibilitySize { fit }  // here, so the keyboard doesn't cover it
                     send(a, stale: stale)
                 }
                 .padding(DS.Space.s16)
                 .background(Color.canvas)
             }
-        }
+        } }
     }
 
     private func own(_ a: Store.Asked) -> some View {
         WordsField(prompt: "Or answer in your own words", words: $words)
             .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
             .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
-            .onChange(of: words) { was, now in
-                if !now.isEmpty { chosen = nil }
+            .onChange(of: words) { if !words.isEmpty { chosen = nil } }
+            .onChange(of: typed) { was, now in
                 if now.isEmpty { typedFor = nil } else if was.isEmpty || typedFor == nil { typedFor = a.q.seen }
             }
     }
@@ -157,7 +163,7 @@ struct Answer: View {
     }
 
     private func send(_ a: Store.Asked, stale: Bool) -> some View {
-        let going = store.sending[a.id]?.text, typed = words.trimmingCharacters(in: .whitespacesAndNewlines), text = chosen ?? (typed.isEmpty ? nil : typed)
+        let going = store.sending[a.id]?.text, text = chosen ?? (typed.isEmpty ? nil : typed)
         return Button {
             guard let text else { return }
             Task { if await store.answer(a, text), visible { dismiss() } }
