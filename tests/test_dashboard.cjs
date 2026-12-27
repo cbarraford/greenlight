@@ -1593,12 +1593,28 @@ test("Runway: a goal opens on its parts, Esc closes it, and handing one over tel
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a failed scan is never calm, and colour is only for what wants you", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const s = runwaySnap(), head = () => p.$$eval(".rwyhead h1, .rwyhead p", es => es.map(e => e.textContent));
+    s.pucks = s.pucks.filter(x => !["needs", "raised", "crashed"].includes(x.state));
+    await p.evaluate(s => mc.update(s), {...s, scan_error: {msg: "GitHub login expired", fix: "run gh auth login", ts: s.ts}});
+    const [h1, sub] = await head();
+    assert.equal(h1, "Couldn’t check your workspaces");
+    assert.match(sub, /^The last scan failed: GitHub login expired · run gh auth login\./);
+    const dots = await p.$$eval("li.rwytrack .d", es => es.map(e => e.className));
+    assert.ok(dots.length && dots.every(c => c === "d" || c === "d k-back"), dots.join());
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a question on one part shows on the goal, in its line and on that part", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
     await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q2", text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, runwaySnap());
     const row = p.locator("li.rwytrack", {hasText: "Part 1"}), needs = async () => [await row.locator(".d.k-needs").count(), /^Waiting on your answer/.test(await row.locator(".rwysay").textContent())];
     assert.deepEqual(await needs(), [1, true]);
+    await p.evaluate(ts => mc.decisions({pings: [{id: "q2", text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts}]}), Math.floor(Date.now() / 1000) - 605);
+    assert.equal(await row.locator(".rwysay").textContent(), "Waiting on your answer, 10m", "from when it was asked, not from the last step");
     await row.locator(".rwyname").click();
     assert.deepEqual(await p.$$eval(".rwyt.parts tbody tr", es => es.map(e => [e.querySelector(".rwysay").textContent, e.querySelector(".pill").textContent])), [["Waiting on your answer, with Chief 2h", "Needs you"], ["Done", "Done"]]);
     await p.keyboard.press("Escape");
