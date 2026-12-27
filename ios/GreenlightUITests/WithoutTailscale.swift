@@ -140,7 +140,8 @@ import XCTest
         app.tabBars.buttons["Center"].tap()
         hex.tap()
         title("Make sign-in faster")
-        try pair()
+        try pair(running: true)
+        title("Make sign-in faster")  // still open: the app wasn't started again
         RunLoop.current.run(until: .now + 3)
         app.tabBars.buttons["Chief"].tap()
         see(text("Where are we?"))

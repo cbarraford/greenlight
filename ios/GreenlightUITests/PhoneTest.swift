@@ -66,13 +66,20 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         app.launch()
     }
 
-    func pair(_ target: HostControl? = nil) throws {
+    /// `running`: iOS hands the link to the app as it stands. `app.open` would end the app and start it again.
+    func pair(_ target: HostControl? = nil, running: Bool = false) throws {
         let h = target ?? host
         let before = try h.phones
         let c = try h("code")
         var link = URLComponents(string: "greenlight://pair")!
         link.queryItems = [.init(name: "url", value: c["url"] as? String), .init(name: "code", value: c["code"] as? String)]
-        app.open(link.url!)
+        if running {
+            XCUIDevice.shared.system.open(link.url!)
+            let ask = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Open"]
+            if ask.waitForExistence(timeout: 3) { ask.tap() }
+        } else {
+            app.open(link.url!)
+        }
         see(app.staticTexts["Pair a host"])
         XCTAssertEqual(app.textFields["Address"].value as? String, c["url"] as? String)
         XCTAssertEqual(try h.phones, before, "a link alone pairs nothing")
