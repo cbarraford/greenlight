@@ -12,8 +12,8 @@ import threading
 import time
 from typing import Any
 
-import decisions
 import fullsend
+import phone_answers
 import usage
 from dash_rpc.snapshot import snapshot
 
@@ -26,6 +26,7 @@ TRUNK = re.compile(r"(main|master|develop|trunk)")
 SHORTHAND = re.compile(r"\s*(draft:|wip:|(merge|review|land)( mr| pr)?( for)? [!#]\d+:|[a-z]+(, ?[a-z]+)*(\([^)]*\))?!?:(?=\s))\s*", re.I)
 TAIL = re.compile(r"\s*\((#\d+|!\d+|parked[^)]*|stay draft[^)]*)\)\s*$", re.I)
 NOT_CHIEF = re.compile(r"You chose|Deadline default|.*\(\S+ via \S+?\)", re.S)
+CARRIED_SECS = 3600  # the longest between Chief's answer and the tick that carries it out
 FRESH_SECS = 5  # several phones and tabs share one reading of the board
 MAX_TEXT = 200
 
@@ -132,6 +133,18 @@ def _stand(copies: list[dict[str, Any]], asked: set[int]) -> tuple[dict[str, Any
     return p, opens, say
 
 
+def _decided(p: dict[str, Any], since: float) -> list[dict[str, Any]]:
+    """What Chief settled here. One it answered and then carried out is logged twice: the second says why, the first only how to undo it."""
+    out: list[dict[str, Any]] = []
+    for e in p.get("activity") or []:
+        said, why = str(e.get("summary") or ""), str(e.get("detail") or "")
+        if e.get("kind") != "decided" or e.get("ok") is False or (e.get("ts") or 0) < since or NOT_CHIEF.match(said):
+            continue
+        out.append({"what": _cap(re.sub(r"^Chief\s+", "", said))[:MAX_TEXT], "why": "" if why.startswith("undo: ") else why[:600], "goal": title(p), "workspace": p["name"], "at": int(e["ts"])})
+    carried = {(d["what"].removeprefix("Chose: "), d["at"]) for d in out if d["what"].startswith("Chose: ")}
+    return [d for d in out if not any(d["what"] == f"Answered for you: {what}"[:MAX_TEXT] and 0 <= at - d["at"] <= CARRIED_SECS for what, at in carried)]
+
+
 def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[str, Any]:
     asks = {id(p): about(p, questions) for p in every}
     copies: dict[str, list[dict[str, Any]]] = {}
@@ -140,12 +153,14 @@ def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[
     stand = [_stand(cs, {i for i, qs in asks.items() if qs}) for cs in copies.values()]
     ps, parts = [p for p, _, _ in stand], sorted(stand, key=lambda x: KINDS.index(x[2][0]))
     kind, say = parts[0][2]
-    lead = next((p for p in ps if TRUNK.fullmatch((p.get("mr") or {}).get("target_branch") or "")), ps[0])
+    lead = min([p for p in ps if TRUNK.fullmatch((p.get("mr") or {}).get("target_branch") or "")] or ps, key=_key)  # not the first: the board's order follows what's urgent
+    camps = sorted(str(p["campaign"]["id"]) for p in every if (p.get("campaign") or {}).get("id"))
     live = [p for p in ps if not _gone(p)]
-    return {"id": _key(lead), "title": title(next((p for p in ps if p.get("campaign")), lead)), "kind": kind, "say": say, "progress": _progress(ps),
+    return {"id": f"campaign {camps[0]}" if camps else _key(lead), "title": title(next((p for p in ps if p.get("campaign")), lead)), "kind": kind, "say": say, "progress": _progress(ps),
             "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, every))),
             "asks": list(dict.fromkeys(q["id"] for p in every for q in asks[id(p)])),
-            "parts": [{"id": _key(p), "name": p["name"], "title": title(p, campaign=False), "kind": k, "say": s, "workspace": ws_id(c)} for p, c, (k, s) in parts]}
+            "parts": [{"id": _key(p), "name": p["name"], "title": title(p, campaign=False), "kind": k, "say": s, "workspace": ws_id(c), "driven": bool(p.get("full_send"))}
+                      for p, c, (k, s) in parts]}
 
 
 def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | None = None) -> dict[str, Any]:
@@ -157,13 +172,9 @@ def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | Non
     goals = [_goal(ps, questions) for ps in _groups(mine)]
     shipped: dict[str, dict[str, Any]] = {_key(p): {"id": _key(p), "title": title(p, campaign=False), "at": int(at)}
                for p in mine if _gone(p) and (at := _merged(p)) >= now - 7 * 86400}
-    decided = [{"what": _cap(re.sub(r"^Chief\s+", "", str(e.get("summary") or "")))[:MAX_TEXT], "why": str(e.get("detail") or "")[:600],
-                "goal": title(p), "workspace": p["name"], "at": int(e["ts"])}
-               for p in mine for e in p.get("activity") or []
-               if e.get("kind") == "decided" and e.get("ok") is not False and (e.get("ts") or 0) >= now - 86400 and not NOT_CHIEF.match(str(e.get("summary") or ""))]
+    decided = [d for p in mine for d in _decided(p, now - 86400)]
     return {"goals": sorted((g for g in goals if g["live"]), key=lambda g: (KINDS.index(g["kind"]), -g["moved"])),
-            "shipped": sorted(shipped.values(), key=lambda s: -s["at"])[:8], "decided": sorted(decided, key=lambda d: -d["at"])[:20],
-            "confidence": fullsend.confidence_info()["zone"], "scanned": snap.get("scanned") or None}
+            "shipped": sorted(shipped.values(), key=lambda s: -s["at"])[:8], "decided": sorted(decided, key=lambda d: -d["at"]), "confidence": fullsend.confidence_info()["zone"]}
 
 
 _lock = threading.Lock()
@@ -181,7 +192,7 @@ def board() -> dict[str, Any]:
 
 
 def questions() -> list[dict[str, Any]]:
-    return [r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+    return phone_answers.open_records()
 
 
 def current() -> dict[str, Any]:

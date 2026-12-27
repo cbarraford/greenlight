@@ -95,9 +95,14 @@ def view(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def open_records() -> list[dict[str, Any]]:
+    """Every open question's record, the oldest first."""
+    return [r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+
+
 def questions() -> list[dict[str, Any]]:
     """Every open question, the oldest first."""
-    return [view(r) for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+    return [view(r) for r in open_records()]
 
 
 def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:

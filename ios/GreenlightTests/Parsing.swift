@@ -247,13 +247,17 @@ final class Counter: @unchecked Sendable {
     func next() -> Int { lock.withLock { n += 1; return n } }
 }
 
-private func goalJSON(_ id: String, _ kind: String, asks: [String] = [], parts: [String]? = nil) -> String {
+private func goalJSON(_ id: String, _ kind: String, asks: [String] = [], parts: [String]? = nil, progress: (Int, Int, String) = (0, 0, "steps"), driven: Int = 0) -> String {
     let more = parts.map { #","parts":[\#($0.joined(separator: ","))]"# } ?? ""
-    return #"{"id":"\#(id)","title":"\#(id)","kind":"\#(kind)","say":"S","progress":{"done":0,"of":0,"unit":"steps"},"driven":0,"live":1,"moved":0,"asks":[\#(asks.map { "\"\($0)\"" }.joined(separator: ","))]\#(more)}"#
+    return #"{"id":"\#(id)","title":"\#(id)","kind":"\#(kind)","say":"S","progress":{"done":\#(progress.0),"of":\#(progress.1),"unit":"\#(progress.2)"},"driven":\#(driven),"moved":0,"asks":[\#(asks.map { "\"\($0)\"" }.joined(separator: ","))]\#(more)}"#
 }
 
-private func loftJSON(_ goals: [String]) -> LocalHTTP.Resp {
-    .json(200, #"{"goals":[\#(goals.joined(separator: ","))],"shipped":[],"decided":[],"confidence":"bold","scanned":1}"#)
+private func partJSON(_ id: String, _ kind: String, workspace: String, driven: Bool = false) -> String {
+    #"{"id":"\#(id)","name":"n","title":"T","kind":"\#(kind)","say":"S","workspace":"\#(workspace)","driven":\#(driven)}"#
+}
+
+private func loftJSON(_ goals: [String], shipped: String = "", decided: String = "") -> LocalHTTP.Resp {
+    .json(200, #"{"goals":[\#(goals.joined(separator: ","))],"shipped":[\#(shipped)],"decided":[\#(decided)],"confidence":"bold"}"#)
 }
 
 func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run it?") -> String {
@@ -339,6 +343,26 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(try await heading(["track", "quiet"]) == "Nothing needs you")
     }
 
+    /// A goal can need you with no question sent, so an empty list of questions alone is no all-clear.
+    @Test @MainActor func theHeadingWaitsForTheGoalsAndSaysWhenTheyDoNotLoad() async throws {
+        let gate = AsyncGate(), loads = Counter()
+        let srv = try LocalHTTP(loft: { _ in
+            if loads.next() == 1 { gate.blockRequest(); return .json(500, "{}") }
+            return loftJSON([])
+        }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { gate.openAll(); srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])), every: .seconds(600))
+        let first = Task { await store.refresh() }
+        try await gate.waitEntered()
+        for _ in 0..<500 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!store.loading && Loft.title(store) == "Checking your hosts")
+        gate.open()
+        await first.value
+        #expect(Loft.title(store) == "No questions that it knows of")
+        await store.refresh()
+        #expect(Loft.title(store) == "Nothing needs you")
+    }
+
     @Test @MainActor func aSlowBoardNeverHoldsUpAQuestion() async throws {
         let gate = AsyncGate(), polls = Counter()
         let srv = try LocalHTTP(loft: { _ in gate.blockRequest(); return loftJSON([goalJSON("g", "track")]) }) { _ in
@@ -413,6 +437,62 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(store.parts("g").map(\.id) == ["a", "b"] && store.parts("g").map(\.kind) == [.off, .done])
         #expect(store.asked(about: "g").map(\.id) == [one.url.absoluteString + "#q-1"])
         #expect(store.parts("other").isEmpty && store.asked(about: "other").isEmpty)  // an older host sends no parts
+    }
+
+    /// The two hosts' Lofts, as one store has them.
+    @MainActor private func store(_ a: LocalHTTP.Resp, _ b: LocalHTTP.Resp) async throws -> Store {
+        let one = try LocalHTTP(loft: { _ in a }) { _ in .json(200, #"{"questions":[]}"#) }, two = try LocalHTTP(loft: { _ in b }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { one.stop(); two.stop() }
+        let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        await store.refresh()
+        return store
+    }
+
+    @Test @MainActor func theCopyThatStandsForAGoalOnTwoHosts() async throws {
+        func stands(_ a: (String, Bool), _ b: (String, Bool)) async throws -> [Goal.Kind] {
+            func page(_ x: (String, Bool)) -> LocalHTTP.Resp { loftJSON([goalJSON("g", x.0, parts: [partJSON("p", x.0, workspace: "w", driven: x.1)], driven: x.1 ? 1 : 0)]) }
+            let s = try await store(page(a), page(b))
+            #expect(s.goals.count == 1 && s.goals[0].driven == (a.1 || b.1 ? 1 : 0))
+            return s.goals.map(\.kind) + s.parts("g").map(\.kind)
+        }
+        let chiefs = ("track", true)
+        for other in ["off", "quiet"] {  // it's Chief's to go on with
+            #expect(try await stands(chiefs, (other, false)) == [.track, .track])
+            #expect(try await stands((other, false), chiefs) == [.track, .track])
+        }
+        #expect(try await stands(chiefs, ("needs", false)) == [.needs, .needs], "a copy that needs you always shows")
+        #expect(try await stands(("quiet", false), ("off", false)) == [.off, .off])
+    }
+
+    @Test @MainActor func progressCountsThePartsOfEveryHost() async throws {
+        func part(_ id: String, _ kind: String = "track") -> String { partJSON(id, kind, workspace: id) }
+        let alone = loftJSON([goalJSON("g", "track", parts: [part("a")], progress: (3, 9, "steps"))])
+        let stacked = loftJSON([goalJSON("g", "track", parts: [part("a"), part("b", "done")], progress: (1, 2, "parts"))])
+        #expect(try await store(alone, stacked).goals.map(\.detail) == ["S. 1 of 2 parts done"])
+        #expect(try await store(stacked, alone).goals.map(\.detail) == ["S. 1 of 2 parts done"])
+        #expect(try await store(alone, alone).goals.map(\.detail) == ["S. 3 of 9 steps done"])
+        #expect(try await store(stacked, loftJSON([goalJSON("g", "track", parts: [part("c")], progress: (0, 9, "steps"))])).goals.map(\.detail) == ["S. 1 of 3 parts done"])
+        let campaign = loftJSON([goalJSON("g", "track", parts: [part("a")], progress: (3, 5, "parts"))])  // three merged, their workspaces gone
+        #expect(try await store(campaign, stacked).goals.map(\.detail) == ["S. 3 of 5 parts done"])
+    }
+
+    @Test @MainActor func whatShippedShowsOnceAndDecisionsOfBothHostsByTime() async throws {
+        func shipped(_ id: String, _ at: Int) -> String { #"{"id":"\#(id)","title":"\#(id)","at":\#(at)}"# }
+        func decided(_ what: String, _ at: Int) -> String { #"{"what":"\#(what)","why":"","goal":"g","workspace":"w","at":\#(at)}"# }
+        let s = try await store(loftJSON([], shipped: [shipped("a", 30), shipped("b", 10)].joined(separator: ","), decided: [decided("x", 9), decided("z", 1)].joined(separator: ",")),
+                                loftJSON([], shipped: [shipped("c", 20), shipped("a", 5)].joined(separator: ","), decided: decided("y", 5)))
+        #expect(s.shipped.map(\.id) == ["a", "c", "b"] && s.shipped.first?.at == 30)
+        #expect(s.decided.map(\.what) == ["x", "y", "z"])
+    }
+
+    @Test @MainActor func anOpenGoalIsFoundAgainWhenItsPROpens() async throws {
+        let s = try await store(loftJSON([goalJSON("shop #12", "track", parts: [partJSON("shop #12", "track", workspace: "w")]), goalJSON("other", "track", parts: [partJSON("o", "track", workspace: "v")])]),
+                                loftJSON([goalJSON("theirs", "track", parts: [partJSON("t", "track", workspace: "w")])]))
+        let host = s.hosts[0].id, had: Set = [Place(host: host, id: "w")]
+        #expect(s.places("shop #12") == had)
+        #expect(s.goal("shop sign-in", had: had)?.id == "shop #12", "the other host's w is another workspace")
+        #expect(s.goal("other", had: had)?.id == "other", "its own id comes first")
+        #expect(s.goal("shop sign-in", had: []) == nil && s.goal("shop sign-in", had: [Place(host: host, id: "gone")]) == nil)
     }
 
     @Test @MainActor func aGoalsWorkspaceOpensOnTheHostItCameFrom() async throws {

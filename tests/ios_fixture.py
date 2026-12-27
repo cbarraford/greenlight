@@ -218,14 +218,18 @@ class Control:
         return {"allowed": [d for d in waiting(self.phone_api) if self.phone_api.allow(d)]}
 
     def board(self, name="", **_):
-        """The host's workspaces: "busy", "quiet", "asking" (an agent waits, with no question sent) or none; "broken" can't be read."""
+        """The host's workspaces: "busy", "opened" (one of those now has a PR), "quiet", "asking" (an agent waits, with no question sent) or none;
+        "broken" can't be read."""
         self.pucks, self.set_at = name, time.time()  # one time for all its answers: a decision made at another time is another decision
 
     def snapshot(self):
         if self.pucks == "broken":
             raise OSError("the board can't be read")
         shown = {"quiet": ("notes", "docs"), "asking": ("sign-in", "search")}
-        return {"pucks": [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else [], "scanned": 1}
+        ps = [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else []
+        if self.pucks == "opened":
+            next(p for p in ps if p["name"] == "receipts").update(state="working", mr={"ref": "#30", "web_url": "https://example.com/30", "state": "opened"})
+        return {"pucks": ps, "scanned": 1}
 
     def agent(self, asks="", **_):
         """What the sign-in workspace's agent is stopped on: "picker", "changed" (the same picker, now asking something else), "permission", or nothing."""

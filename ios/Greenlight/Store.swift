@@ -122,23 +122,44 @@ struct Draft {
     // ---- the Loft, across hosts
 
     /// Nothing to show yet, and a host still to answer. The goals of one that has aren't kept back for the others.
-    var loadingGoals: Bool { goals.isEmpty && hosts.contains { $0.loft == nil && !$0.loftPage.failed && $0.trouble == nil } }
+    var loadingGoals: Bool { goals.isEmpty && awaitingGoals }
+    /// A host's goals are still to come.
+    var awaitingGoals: Bool { hosts.contains { $0.loft == nil && !$0.loftPage.failed && $0.trouble == nil } }
 
-    /// One goal per id. The same PR open on two hosts is one goal: the copy Chief drives, else the more urgent.
+    /// Which of two hosts' copies stands for one PR, the lowest first: one that needs you, else Chief's, else the more urgent. As phone_loft._stand has it on one host.
+    private static func stand(_ kind: Goal.Kind, _ driven: Bool) -> (Int, Int, Int) { (kind == .needs ? 0 : 1, driven ? 0 : 1, kind.rank) }
+
+    private static func parts(_ copies: [Goal]) -> [Goal.Part] {
+        Dictionary(grouping: copies.flatMap { $0.parts ?? [] }, by: \.id).values
+            .compactMap { $0.min { stand($0.kind, $0.driven ?? false) < stand($1.kind, $1.driven ?? false) } }
+            .sorted { ($0.kind.rank, $0.id) < ($1.kind.rank, $1.id) }
+    }
+
+    /// One goal per id, with what every host knows of it: a PR stacked on it may be open on only one.
     var goals: [Goal] {
-        var best: [String: Goal] = [:]
-        for g in hosts.flatMap({ $0.loft?.goals ?? [] }) {
-            if let b = best[g.id], (b.driven > 0 ? 0 : 1, b.kind.rank) <= (g.driven > 0 ? 0 : 1, g.kind.rank) { continue }
-            best[g.id] = g
+        Dictionary(grouping: hosts.flatMap { $0.loft?.goals ?? [] }, by: \.id).values.compactMap { copies in
+            guard var g = copies.min(by: { Self.stand($0.kind, $0.driven > 0) < Self.stand($1.kind, $1.driven > 0) }) else { return nil }
+            let parts = Self.parts(copies), told = copies.map(\.progress).filter { $0.unit == "parts" }
+            let of = max(parts.count, told.map(\.of).max() ?? 0)
+            if of > 1 { g.progress = .init(done: max(parts.count { $0.kind == .done }, told.map(\.done).max() ?? 0), of: of, unit: "parts") }
+            g.driven = copies.map(\.driven).max() ?? 0
+            return g
         }
-        return best.values.sorted { ($0.kind.rank, -$0.moved, $0.id) < ($1.kind.rank, -$1.moved, $1.id) }
+        .sorted { ($0.kind.rank, -$0.moved, $0.id) < ($1.kind.rank, -$1.moved, $1.id) }
     }
 
     /// A goal's workspaces on every host that has it, the most urgent first.
-    func parts(_ goal: String) -> [Goal.Part] {
-        var best: [String: Goal.Part] = [:]
-        for p in hosts.flatMap({ $0.loft?.goals ?? [] }).filter({ $0.id == goal }).flatMap({ $0.parts ?? [] }) where p.kind.rank < best[p.id]?.kind.rank ?? .max { best[p.id] = p }
-        return best.values.sorted { ($0.kind.rank, $0.id) < ($1.kind.rank, $1.id) }
+    func parts(_ goal: String) -> [Goal.Part] { Self.parts(hosts.flatMap { $0.loft?.goals ?? [] }.filter { $0.id == goal }) }
+
+    /// Where those are, every host's copy.
+    func places(_ goal: String) -> Set<Place> {
+        Set(hosts.flatMap { h in (h.loft?.goals ?? []).filter { $0.id == goal }.flatMap { $0.parts ?? [] }.compactMap { $0.workspace.map { Place(host: h.id, id: $0) } } })
+    }
+
+    /// The goal a page was opened for. Its id changes when its PR opens, say: then it's the one with a workspace this one `had`.
+    func goal(_ id: String, had: Set<Place>) -> Goal? {
+        let all = goals
+        return all.first { $0.id == id } ?? all.first { !places($0.id).isDisjoint(with: had) }
     }
 
     /// The open questions a goal waits on, on any host.

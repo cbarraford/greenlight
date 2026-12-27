@@ -69,7 +69,8 @@ struct Loft: View {
         if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
         if off > 0 { return off == 1 ? "One goal off track" : "\(off) goals off track" }
         if needs > 0 { return needs == 1 ? "One goal needs you" : "\(needs) goals need you" }  // with no question here: its agent waits, say
-        return store.hosts.contains { $0.trouble != nil } ? "No questions that it knows of" : "Nothing needs you"
+        if store.awaitingGoals { return "Checking your hosts" }  // one could need you with no question sent
+        return store.hosts.contains { $0.trouble != nil || $0.loftPage.failed } ? "No questions that it knows of" : "Nothing needs you"
     }
 }
 

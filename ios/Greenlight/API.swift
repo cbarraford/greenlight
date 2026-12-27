@@ -62,14 +62,15 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
     struct Progress: Codable, Hashable, Sendable { let done: Int, of: Int, unit: String }
     /// One of its workspaces. A PR open in two is one part.
     struct Part: Codable, Identifiable, Hashable, Sendable {
-        let id: String, name: String, title: String, kind: Kind, say: String
+        let id: String, title: String, kind: Kind, say: String
         var workspace: String?  // Space.id; an older host sends none
+        var driven: Bool?       // by Chief; the same
     }
     let id: String, title: String
     let kind: Kind
     let say: String
-    let progress: Progress
-    let driven: Int, live: Int  // workspaces Chief drives, of those still going
+    var progress: Progress
+    var driven: Int             // workspaces Chief drives, of those still going
     let moved: Double
     let asks: [String]          // Question.id
     var parts: [Part]?          // most urgent first; an older host sends none

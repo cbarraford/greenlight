@@ -53,6 +53,22 @@ import XCTest
         title("Nothing needs you")
     }
 
+    func testAGoalStaysOpenWhenItsPROpens() throws {
+        try host("board", ["name": "busy"])
+        launch()
+        try pair()
+        let goal = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Print receipts'")).firstMatch
+        see(goal)
+        for _ in 0..<6 where !goal.isHittable { app.swipeUp(velocity: .slow) }
+        goal.tap()
+        title("Print receipts on the new paper")
+        see(text("Its agent stopped unexpectedly"))
+        try host("board", ["name": "opened"])
+        see(text("Being reviewed"))
+        title("Print receipts on the new paper")
+        XCTAssertFalse(text("isn't on your Loft").exists)
+    }
+
     func testAGoalThatNeedsYouWithNoQuestionIsInTheHeading() throws {
         try host("board", ["name": "asking"])
         launch()
@@ -95,6 +111,17 @@ import XCTest
         try host("board", ["name": "busy"])
         see(text("Make sign-in faster"))
         XCTAssertFalse(text("didn't load").exists)
+    }
+
+    func testNoAllClearWhileTheGoalsDoNotLoad() throws {
+        try host("board", ["name": "broken"])
+        launch()
+        try pair()
+        title("No questions that it knows of")
+        see(text("The goals on studio didn't load"))
+        shot("loft-unknown")
+        try host("board", ["name": "quiet"])
+        title("Nothing needs you")
     }
 
     func testTheLoftReadsWell() throws {

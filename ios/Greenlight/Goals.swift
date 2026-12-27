@@ -79,17 +79,20 @@ struct GoalPage: View {
     @Environment(\.dismiss) private var dismiss
     let id: String
     @Binding var path: [Screen]
+    @State private var had: Set<Place> = []  // its workspaces when last seen
 
     var body: some View {
+        let goal = store.goal(id, had: had)
         Group {
-            if let goal = store.goals.first(where: { $0.id == id }) { page(goal) } else { gone }
+            if let goal { page(goal) } else { gone }
         }
+        .onChange(of: goal.map { store.places($0.id) }, initial: true) { _, now in if let now { had = now } }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
     }
 
     private func page(_ goal: Goal) -> some View {
-        let parts = store.parts(id)
+        let parts = store.parts(goal.id)
         return ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
@@ -98,12 +101,12 @@ struct GoalPage: View {
                     Text(goal.detail).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
                 }
                 if let done = store.done { Done(notice: done) }
-                ForEach(store.asked(about: id)) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
+                ForEach(store.asked(about: goal.id)) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
                 if !parts.isEmpty {
                     Section("Workspaces") {
                         Rows(parts) { part in
                             let row = StatusRow(title: part.title, detail: part.say, kind: part.kind)
-                            if let place = store.place(part, of: id) {
+                            if let place = store.place(part, of: goal.id) {
                                 Button { path.append(.space(place)) } label: { row.contentShape(.rect) }.buttonStyle(.plain)
                             } else { row }
                         }

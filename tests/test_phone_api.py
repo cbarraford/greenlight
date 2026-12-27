@@ -777,12 +777,13 @@ def test_away_hours_and_push_tokens_through_the_server(srv, home):
 
 def test_the_loft_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch):
     monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
-    monkeypatch.setattr(phone_api.phone_loft, "snapshot", lambda: {"pucks": [], "scanned": 5})
+    monkeypatch.setattr(phone_api.phone_loft, "FRESH_SECS", -1)
+    monkeypatch.setattr(phone_api.phone_loft, "snapshot", lambda: {"pucks": [], "scanned": time.time()})
     assert call(srv, "GET", "/v1/loft").code == 401
     token = paired(srv)
     r = call(srv, "GET", "/v1/loft", token=token)
-    assert r.code == 200 and r.doc["goals"] == [] and r.doc["scanned"] == 5
-    assert call(srv, "GET", "/v1/loft", token=token, headers={"If-None-Match": r.etag}).code == 304
+    assert r.code == 200 and r.doc["goals"] == []
+    assert call(srv, "GET", "/v1/loft", token=token, headers={"If-None-Match": r.etag}).code == 304  # scanned again since, and the same
 
 
 def test_the_loft_of_a_host_never_scanned_is_empty_not_an_error(srv, home, monkeypatch):
@@ -790,7 +791,7 @@ def test_the_loft_of_a_host_never_scanned_is_empty_not_an_error(srv, home, monke
     monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
     assert not (home / "last.json").exists()
     r = call(srv, "GET", "/v1/loft", token=paired(srv))
-    assert r.code == 200 and r.doc["goals"] == [] and r.doc["scanned"] is None
+    assert r.code == 200 and r.doc["goals"] == []
 
 
 def test_only_a_fairly_sure_guess_of_chiefs_is_a_suggestion(home):

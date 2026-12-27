@@ -1,6 +1,7 @@
 """The phone's Loft (phone_loft.py): one host's goals, what shipped and what Chief decided."""
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import shutil
@@ -80,9 +81,9 @@ def test_a_goal_lists_its_parts_the_most_urgent_first():
     camp = {"id": "c1", "title": "Faster sign-in", "members": 3, "merged": 1}
     [g] = loft(puck("a", "done", campaign=camp), puck("bb", full_send=True, campaign=camp), puck("ccc", "crashed", campaign=camp))["goals"]
     assert g["title"] == "Faster sign-in" and g["parts"] == [
-        {"id": "acme/shop ccc", "name": "ccc", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly", "workspace": phone_loft.ws_id({"name": "ccc"})},
-        {"id": "acme/shop bb", "name": "bb", "title": "Do bb", "kind": "track", "say": "Being tested", "workspace": phone_loft.ws_id({"name": "bb"})},
-        {"id": "acme/shop a", "name": "a", "title": "Do a", "kind": "done", "say": "Done", "workspace": phone_loft.ws_id({"name": "a"})}]
+        {"id": "acme/shop ccc", "name": "ccc", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly", "workspace": phone_loft.ws_id({"name": "ccc"}), "driven": False},
+        {"id": "acme/shop bb", "name": "bb", "title": "Do bb", "kind": "track", "say": "Being tested", "workspace": phone_loft.ws_id({"name": "bb"}), "driven": True},
+        {"id": "acme/shop a", "name": "a", "title": "Do a", "kind": "done", "say": "Done", "workspace": phone_loft.ws_id({"name": "a"}), "driven": False}]
 
 
 def test_a_part_opens_the_workspace_its_state_came_from():
@@ -119,6 +120,52 @@ def test_shipped_and_decided_hold_only_whats_recent():
     assert [(d["what"], d["why"], d["goal"]) for d in out["decided"]] == [("Chose: Use the database", "Two agents need it.", "Do live")]
 
 
+def test_a_goal_keeps_its_id_when_another_part_becomes_the_urgent_one():
+    """The board's order follows what's urgent, and an open page finds its goal by the id."""
+    def ids(*ps):
+        return [g["id"] for g in loft(*ps)["goals"]]
+    camp = {"id": "faster", "title": "Faster sign-in", "members": 2}
+    a, b = puck("a", mr={"target_branch": "main"}, campaign=camp), puck("bb", mr={"target_branch": "main"}, campaign=camp)
+    assert ids(a, b) == ids(b, a) == ids(a) == ["campaign faster"]  # as a host with only one of them says too
+    a, b = puck("a", mr={"source_branch": "one", "target_branch": "main"}), puck("bb", mr={"source_branch": "two", "target_branch": "one"})
+    c = puck("ccc", mr={"source_branch": "one", "target_branch": "main"})
+    assert ids(a, b) == ids(b, a) == ids(b, c, a) == ["acme/shop #1"]
+
+
+def test_a_week_of_merges_and_none_that_failed():
+    def merged(name, **more):
+        return puck(name, "done", mr={"state": "merged", **more.pop("mr", {})}, **more)
+
+    def iso(at):
+        return datetime.datetime.fromtimestamp(at, datetime.UTC).isoformat().replace("+00:00", "Z")
+    out = loft(merged("a", mr={"merged_at": iso(NOW - 6 * 86400)}), merged("bb", activity=[{"kind": "merge", "ts": NOW - 8 * 86400}]),
+               merged("ccc", activity=[{"kind": "merge", "ts": NOW - 60, "ok": False}]), merged("dddd", activity=[{"kind": "merge", "ts": NOW - 60}]))
+    assert [(s["title"], s["at"]) for s in out["shipped"]] == [("Do dddd", NOW - 60), ("Do a", NOW - 6 * 86400)]
+
+
+def test_reviews_and_automations_are_no_goals_and_a_step_that_runs_itself_needs_nobody():
+    goals = loft(puck("a", step="review"), puck("bb", step="automation"), puck("ccc", "ci", step="ci_green"))["goals"]
+    assert [(g["title"], g["kind"], g["say"]) for g in goals] == [("Do ccc", "quiet", "Waiting on checks")]
+
+
+def test_a_decision_carried_out_is_one_decision_and_undoing_it_is_no_reason():
+    def decided(*log):
+        return [(d["what"], d["why"]) for d in loft(puck("live", activity=[{"kind": "decided", "ts": NOW - at, "summary": s, "detail": d} for at, s, d in log]))["decided"]]
+    answered = (90, "Chief answered for you: Retry it", "undo: autonomy.py undo 1a")
+    chose = (60, "Chief chose: Retry it", "Runs it again")
+    assert decided(chose, answered) == decided(answered, chose) == [("Chose: Retry it", "Runs it again")]
+    assert decided(answered) == [("Answered for you: Retry it", "")]  # an option with nothing to carry out is logged once
+    assert decided((90, "Chief answered for you: Leave it", "undo: x"), chose) == [("Chose: Retry it", "Runs it again"), ("Answered for you: Leave it", "")]
+    assert len(decided((30, "Chief answered for you: Retry it", "undo: x"), chose)) == 2  # asked again since
+    assert len(decided((7200, "Chief answered for you: Retry it", "undo: x"), chose)) == 2
+    assert decided((5, "Merged #7 (ann via chat)", "")) == []
+
+
+def test_every_decision_of_the_day_is_listed():
+    log = [{"kind": "decided", "ts": NOW - i, "summary": f"Chief chose: {i}"} for i in range(40)]
+    assert [d["what"] for d in loft(puck("live", activity=log))["decided"]] == [f"Chose: {i}" for i in range(40)]
+
+
 def test_the_board_is_read_once_for_requests_close_together(monkeypatch):
     reads = []
     monkeypatch.setattr(phone_loft, "_last", (0, {}))
@@ -137,7 +184,7 @@ def test_a_host_never_scanned_shows_its_workspaces(monkeypatch, tmp_path):
         monkeypatch.setattr(dash, "live_agents", lambda live=live, **_: live)
         monkeypatch.setattr(phone_loft, "_last", (0, {}))
         page = phone_loft.loft(phone_loft.board(), [])
-        assert [g["title"] for g in page["goals"]] == goals and page["scanned"] is None
+        assert [g["title"] for g in page["goals"]] == goals
 
     def missing():
         raise FileNotFoundError("ws-new")
@@ -165,7 +212,7 @@ def test_titles_and_groups_match_the_macs():
              puck("g" * 7, campaign={"id": "z", "title": "Big one"}, mr={"source_branch": "x", "target_branch": "solo"})]
     def source(start):
         i = PAGE.index(start)
-        return PAGE[i:i + re.search(r"^(\};?|.*;)$" if start.startswith("const goalTitle") else r"^\}", PAGE[i:], re.M).end()]
+        return PAGE[i:i + re.search(r"^\}", PAGE[i:], re.M).end()]
     js = "\n".join(["const cap = s => s.charAt(0).toUpperCase() + s.slice(1), mrRef = m => m.ref;", re.search(r"^const mrKey = .*$", PAGE, re.M)[0],
                     re.search(r"^const TRUNK = .*$", PAGE, re.M)[0], re.search(r"^const goalTitle = .*?^\};", PAGE, re.M | re.S)[0], source("function goalSets("),
                     f"const ps = {json.dumps(pucks)};",
