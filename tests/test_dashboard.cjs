@@ -2256,21 +2256,6 @@ test("Runway: the floor bar goes up to it and back down to the Center view you l
     assert.equal(await back.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true", "not the main window's List");
   } finally { await ctx.close() }
 });
-test("Runway: a campaign is one goal, its merged members counted even with no workspace left", async page => {
-  const p = await boot(page.context().browser(), {view: "runway"});
-  try {
-    const s = runwaySnap(), camp = {id: "c1", title: "Move the billing store", members: 4, merged: 1}, mr = s.pucks.find(x => x.name === "base").mr;
-    const member = (n, iid) => ({...puck(n, "Member " + n, "working"), campaign: camp, mr: {...mr, iid, title: `Member ${n}`, source_branch: "c-" + n}});
-    s.pucks = [member("m1", 21), puck("alone", "Alone", "working"), member("m2", 22)];
-    await p.evaluate(s => mc.update(s), s);
-    assert.deepEqual((await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent))).sort(), ["Alone", "Move the billing store"]);
-    assert.match(await p.locator(".rwyt tbody tr", {hasText: "billing"}).locator(".rwydone").textContent(), /1 of 4 parts/);
-    await p.click(".rwyt .rwyname:has-text('billing')");
-    assert.deepEqual(await p.$$eval(".rwyt.parts .rwyname", es => es.map(e => e.textContent)), ["Member m1", "Member m2"]);
-    assert.match(await p.textContent(".rwy"), /Done when all 4 parts are merged[\s\S]*2 more parts aren't listed/);
-    assert.deepEqual(p._errs, []);
-  } finally { await p.close() }
-});
 test("Runway: a question that names several goals' workspaces is on each of them", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {

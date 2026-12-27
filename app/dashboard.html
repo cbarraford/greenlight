@@ -2499,7 +2499,7 @@ function searchFields(p){  // [weight, fuzzy, text]: what a workspace is called,
     [1.5, true, [p.project, p.repo !== p.project && p.repo, p.host, p._runHost, mr.forge && forgeName(mr)].filter(Boolean).join(" ")],
     [1.5, true, [st && st.label, p.was && STATE[p.was] && STATE[p.was].label, step, (p.hidden || p.auto_parked) && "parked", p.full_send && "full send", mr.draft && "draft", mr.state, p.steward && "steward"].filter(Boolean).join(" ")],
     [1.5, true, [arr(mr.labels).join(" "), str(mr.milestone), str(mr.author), arr(mr.approved_by).map(str).join(" ")].join(" ")],
-    [1.5, true, [a.type, AGENT_ALSO[a.type], str(p.campaign && p.campaign.title)].filter(Boolean).join(" ")],
+    [1.5, true, [a.type, AGENT_ALSO[a.type]].filter(Boolean).join(" ")],
     [1.2, true, [p.asked && p.asked.text, a.asking && a.asking.text].filter(Boolean).join(" ")],
     [1, false, [p.why, p.action, life.do, life.why, life.holder, p.blocking, p.advice, p.suggestion && p.suggestion.label, p.suggestion && p.suggestion.advice].filter(Boolean).join(" ")],
     [.6, false, [a.last, a.task, a.tool, ...arr(p.activity).flatMap(e => e ? [e.summary, e.detail] : [])].filter(Boolean).join("\n")],  // the log as dash.py sends it
@@ -5675,9 +5675,8 @@ function pathInDirs(np, dirs){
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
 /* ---------- Runway: the work you've handed to Chief, the floor above Center ----------
    One question, then a track per change over five plain parts (RWY_STAGES), then what merged and how well it was checked. A goal is your
-   own live work, grouped by campaign, MR or stacked MR; one without Chief is a row in the folded table, and reviews stay in Center. */
+   own live work, grouped by MR or stacked MR; one without Chief is a row in the folded table, and reviews stay in Center. */
 const goalTitle = p => {  // what it's for, without the forge's shorthand: "Draft: feat(x): add y (#7)" → "Add y"
-  if (p.campaign && p.campaign.title) return String(p.campaign.title);
   const raw = String((p.mr && p.mr.title) || p.goal || p.name).split("\n")[0];
   let t = raw, was;
   do { was = t; t = t.replace(/^\s*(draft:|wip:|(merge|review|land)( mr| pr)?( for)? [!#]\d+:|[a-z]+(, ?[a-z]+)*(\([^)]*\))?!?:(?=\s))\s*/i, "").replace(/\s*\((#\d+|!\d+|parked[^)]*|stay draft[^)]*)\)\s*$/i, "") } while (t !== was);
@@ -5686,12 +5685,11 @@ const goalTitle = p => {  // what it's for, without the forge's shorthand: "Draf
 const gone = p => p.state === "done" || ["merged", "closed"].includes(p.mr?.state);
 const TRUNK = /^(main|master|develop|trunk)$/;
 const GOAL_KINDS = {needs: ["needs-fill", "Needs you"], off: ["crashed", "Off track"], move: ["your-move", "Your move"], track: ["working", "On track"], quiet: ["waiting", "Quiet"]};
-function goalSets(ps){  // rows that are one goal: the same campaign, the same MR, or MRs stacked on each other's branch
+function goalSets(ps){  // rows that are one goal: the same MR, or MRs stacked on each other's branch
   const at = p => p.project || p.repo || "", heads = new Set(ps.filter(p => p.mr?.source_branch && !TRUNK.test(p.mr.source_branch)).map(p => `${at(p)}\n${p.mr.source_branch}`));
   const by = new Map(), sets = new Set();
   for (const p of ps) {
-    const ks = [p.campaign?.id && "c:" + p.campaign.id, mrKey(p) && "m:" + mrKey(p),
-      ...[p.mr?.source_branch, p.mr?.target_branch].map(b => `${at(p)}\n${b}`).filter(b => heads.has(b))].filter(Boolean);
+    const ks = [mrKey(p) && "m:" + mrKey(p), ...[p.mr?.source_branch, p.mr?.target_branch].map(b => `${at(p)}\n${b}`).filter(b => heads.has(b))].filter(Boolean);
     const met = [...new Set(ks.map(k => by.get(k)).filter(Boolean))];  // the groups this one joins into one
     const g = {ps: [...met.flatMap(m => m.ps), p], ks: [...met.flatMap(m => m.ks), ...ks]};
     for (const m of met) sets.delete(m);
@@ -5725,7 +5723,7 @@ function goalPart(p, asks, usual, now, waits, asked){  // one workspace of a goa
 const movedAt = p => num(newest(arr(p.activity))[0]?.ts) || Date.parse(p.mr?.updated_at || "") / 1000 || 0;
 function runwayGoals(){  // {goals, reviews}: every goal of yours in this window's projects, most urgent first
   const view = wsKeys(inView), best = new Map(), now = Date.now() / 1000, fs = fsKeys(), driven = p => fs.has(fsTwin(p));  // driven: its workspace is Chief's, whichever host's copy stands for it
-  const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || p.campaign || driven(p));
+  const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || driven(p));
   for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
   const all = [...best.values()].filter(p => !isParked(p) || driven(p)), usual = fsUsual(all.filter(isFS), now), queue = dqLive(), asks = dqRanked(queue).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
   const open = dqAll().filter(it => !["land", "info"].includes(it.tier));  // every question, a snoozed one too
@@ -5742,9 +5740,8 @@ function runwayGoals(){  // {goals, reviews}: every goal of yours in this window
     });
     const live = ps.filter(p => !gone(p)), chief = live.filter(driven), items = asks.filter(it => every.some(p => askOn(it, p)));
     const lead = ps.find(p => p.mr && TRUNK.test(p.mr.target_branch || "")) || ps[0], {kind, say} = urgent([...part.values()]);
-    const camp = ps.find(p => p.campaign)?.campaign, parts = Math.max(ps.length, num(camp?.members));
-    const cur = parts > 1 ? {n: Math.max(ps.length - live.length, num(camp?.merged)), of: parts, unit: "parts"} : (c => ({n: Math.max(0, c.cur), of: c.n, unit: "steps"}))(fsCur(ps[0]));  // one workspace: its own steps are the measure
-    return {id: fsTwin(lead), title: goalTitle(ps.find(p => p.campaign) || lead), every, ps, live, chief, held: every.filter(p => driven(p) && !gone(p)), items, part, kind, say, cur, at: Math.max(...every.map(movedAt))};
+    const cur = ps.length > 1 ? {n: ps.length - live.length, of: ps.length, unit: "parts"} : (c => ({n: Math.max(0, c.cur), of: c.n, unit: "steps"}))(fsCur(ps[0]));  // one workspace: its own steps are the measure
+    return {id: fsTwin(lead), title: goalTitle(lead), every, ps, live, chief, held: every.filter(p => driven(p) && !gone(p)), items, part, kind, say, cur, at: Math.max(...every.map(movedAt))};
   });
   return {all: goals, more: queue.length, goals: goals.filter(g => g.live.length).sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind) || b.at - a.at), asks: asks.filter(it => it.tier !== "land"),  // a merge or a go-ahead is its goal's "Your move", not a question
     reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length};
@@ -5787,7 +5784,7 @@ function runwayDecision(it, goal, first){  // one decision, answered here when a
   const told = ui.dq.told[it.id], err = told?.why && isAsk(told.ask, it) ? `Didn’t send ${told.label ? `“${short(told.label, 60)}”` : "your answer"}: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, "");
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note, lines = q ? q.parts.flatMap(x => safeHttpUrl(x) ? [x] : x.split("\n")).filter(x => x.trim()) : [];
-  const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle({...p, campaign: null}) : it.meta;
+  const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle(p) : it.meta;
   return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.id}\n${askSame(it)}\n${it.menu || ""}`},
     h("div", {class: "rwyask"},
       h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
@@ -5898,7 +5895,7 @@ function rwySum(ps){
 }
 const rwyMark = s => h("i", {class: "rwymark " + s});
 function rwyMergedEl({k, p, ts}, rows){
-  const proof = rwyProof(p), on = ui.rwyOpen === k, id = "rm-" + cssId(k), title = goalTitle({...p, campaign: null}), flip = () => { ui.rwyOpen = on ? null : k; renderMain() }, when = ts ? fsDayClock(ts) : "";
+  const proof = rwyProof(p), on = ui.rwyOpen === k, id = "rm-" + cssId(k), title = goalTitle(p), flip = () => { ui.rwyOpen = on ? null : k; renderMain() }, when = ts ? fsDayClock(ts) : "";
   return h("li", {class: "rwym"}, h("div", {class: "rwymrow", onclick: e => { if (!e.target.closest("a, button")) flip() }},
       h("div", {class: "rwyt0"}, h("button", {type: "button", id, class: "rwyname", "aria-expanded": String(on), title, onclick: flip}, title), prLink(p.mr)),
       h("span", {class: "rwymarks", "aria-hidden": "true"}, proof.map(x => rwyMark(x.state))), h("span", {class: "rwysum"}, rwySum(proof)), h("time", {}, when),
@@ -5909,7 +5906,7 @@ const rwyFor = p => num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 -
 const RWY_URGENT = ["needs", "off", "move"];
 const rwyPart = (g, p) => RWY_URGENT.includes(g.kind) && !g.live.some(q => RWY_URGENT.includes(g.part.get(q)?.kind)) ? g : g.part.get(p);  // what waits can be about a part that merged, with no track: the goal's own say it
 function rwyTrackEl({p, g, t}, since){
-  const {kind, say} = rwyPart(g, p), title = goalTitle({...p, campaign: null}), now = Date.now() / 1000, own = g.items.filter(it => it.tier !== "land"), asks = (own.some(it => askOn(it, p)) ? own.filter(it => askOn(it, p)) : own).map(it => num(it.ts)).filter(Boolean), from = kind === "track" ? t.at : kind === "needs" && asks.length ? Math.min(...asks) : 0, held = from ? dur(now - from) : "", had = rwyFor(p);  // a question counts from when it was asked
+  const {kind, say} = rwyPart(g, p), title = goalTitle(p), now = Date.now() / 1000, own = g.items.filter(it => it.tier !== "land"), asks = (own.some(it => askOn(it, p)) ? own.filter(it => askOn(it, p)) : own).map(it => num(it.ts)).filter(Boolean), from = kind === "track" ? t.at : kind === "needs" && asks.length ? Math.min(...asks) : 0, held = from ? dur(now - from) : "", had = rwyFor(p);  // a question counts from when it was asked
   const back = t.back && kind === "track", dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", pc = x => `${(x * 100).toFixed(1)}%`, moved = t.now - t.was > .001;
   const text = back ? `Sent back to ${RWY_STAGES[t.stage]}` : say;
   return h("li", {class: "rwytrack"},
@@ -5953,7 +5950,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
   const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))), tracks = driven.filter(({g}) => seen.includes(g)).sort((a, b) => urgent(rwyPart(a.g, a.p).kind) - urgent(rwyPart(b.g, b.p).kind) || b.t.now - a.t.now);
   const rows = seen.filter(g => g.chief.length < g.live.length), folds = tracks.length > 0 && !find, shut = folds && !ui.rwyGoals;  // the goals Chief hasn't got (all of): a count while he has others, the list when he has none
   if (find) SEARCH.top = (tracks[0]?.g || rows[0])?.id || null;
-  const n = asks.length, T = tracks.length, calls = runwayCalls(all), merged = runwayMerged().filter(r => !find || `${goalTitle({...r.p, campaign: null})} ${mrRef(r.p.mr)}`.toLowerCase().includes(q)), drives = driven.length > 0, judged = drives ? goals.filter(g => g.chief.length) : goals;  // a search narrows the lists, never the heading
+  const n = asks.length, T = tracks.length, calls = runwayCalls(all), merged = runwayMerged().filter(r => !find || `${goalTitle(r.p)} ${mrRef(r.p.mr)}`.toLowerCase().includes(q)), drives = driven.length > 0, judged = drives ? goals.filter(g => g.chief.length) : goals;  // a search narrows the lists, never the heading
   const count = (k, one, many) => { const c = judged.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
   const look = goals.filter(g => g.chief.length < g.live.length && !judged.includes(g) && order.includes(g.kind)).length;
   const {empty, part, bad, say} = boardGap(), noGoals = empty || part && !goals.length;  // no board to judge by: say that, never "Nothing needs you"
@@ -6002,19 +5999,18 @@ function renderRunway(main, keep){  // returns where to leave the scroll
   return keep;
 }
 function renderGoal(main, g){
-  const more = g.cur.unit === "parts" ? g.cur.of - g.ps.length : 0, asks = g.items, on = g.chief.length;
+  const asks = g.items, on = g.chief.length;
   main.append(h("div", {class: "rwy"},
     h("nav", {class: "rwycrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "rwy-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Runway")),
-    h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? ["Done when ", prLink(g.ps[0].mr), " is merged"] : "Done when its change is merged")),
+    h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? ["Done when ", prLink(g.ps[0].mr), " is merged"] : "Done when its change is merged")),
       h("div", {class: "rwyacts"}, on ? h("button", {type: "button", id: "rwy-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.held.map(p => p.name), false, g.held)}, "Take back from Chief") : null,
         on < g.live.length ? goalDrive(g, "rwy-hand") : null,
         h("button", {type: "button", id: "rwy-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(fsId(g.chief[0])) }}, "Show in Center"))),
     asks.map((it, i) => runwayDecision(it, g, !i)),
     h("section", {class: "rwysec"}, h("h2", {}, g.cur.unit === "parts" ? "Parts" : "Steps", goalBar(g)),
       h("table", {class: "rwyt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
-        h("tbody", {}, g.ps.map(p => h("tr", {class: "rwyrow", onclick: e => { if (!e.target.closest("button, a")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "rwyname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null})), prLink(p.mr)),
-          h("td", {class: "rwysay"}, g.part.get(p).say, g.chief.includes(p) && rwyFor(p) ? `, with Chief ${rwyFor(p)}` : null), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
-      more > 0 ? h("p", {class: "rwyrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
+        h("tbody", {}, g.ps.map(p => h("tr", {class: "rwyrow", onclick: e => { if (!e.target.closest("button, a")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "rwyname", onclick: () => openPuck(p)}, goalTitle(p)), prLink(p.mr)),
+          h("td", {class: "rwysay"}, g.part.get(p).say, g.chief.includes(p) && rwyFor(p) ? `, with Chief ${rwyFor(p)}` : null), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))))));
 }
 function mrTitle(p){ return String((p.mr && p.mr.title) || p.goal || p.name).replace(/^Draft:\s*/i, "") }
 function hm(ts){ const d = String(ts || ""), t = new Date(d.slice(0, 16).replace(" ", "T"));  // "YYYY-MM-DD HH:MM", local
