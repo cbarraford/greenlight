@@ -119,6 +119,25 @@ import XCTest
         see(text("You: “And receipts”"))
     }
 
+    func testWordsThatDidNotArriveAreKeptWhenTheCallIsOver() throws {
+        try call()
+        try state("Listening")
+        app.buttons["Type"].tap()
+        var field: XCUIElement { app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch }
+        see(field)
+        field.typeText("Look at search")
+        try host("delay", ["secs": "8", "path": "/send"])
+        try host("cut")
+        app.buttons["Send"].tap()
+        try host("say", ["words": "And receipts"])
+        see(text("Next: “And receipts”"))
+        app.buttons["End"].tap()
+        title("Chief")
+        wait(note: "may not have arrived")
+        let kept = field.value as? String ?? ""
+        XCTAssertTrue(kept.contains("And receipts") && kept.contains("Look at search"), "what waited and what failed are both back: \(kept)")
+    }
+
     func testACallThatDropsSaysWhy() throws {
         try call()
         try state("Listening")

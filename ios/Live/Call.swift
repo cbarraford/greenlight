@@ -189,8 +189,10 @@ extension LiveAPI { var voice: String { defaultVoice } }
     /// Gemini's connections last about ten minutes, and it says when one is about to end. The next goes on from the newest handle, so it
     /// waits for one from after the last answer, while nothing is being said or answered. When that doesn't come, Gemini's own close moves it.
     private func moveIfIdle() { if moving, fresh, !unread, !speaking, heard.isEmpty, open.isEmpty { resume() } }
-    private func resume() {
-        (moving, unread, fresh, resumed, open, current, speaking, heard) = (false, false, false, Date(), [], nil, false, "")
+    /// What you've said so far stays: the rest of a sentence the connection dropped in could mean the opposite without it.
+    func resume() {
+        (moving, unread, fresh, resumed, open, current, speaking) = (false, false, false, Date(), [], nil, false)
+        if !heard.isEmpty { heard += " " }
         live.resume()
     }
 

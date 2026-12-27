@@ -103,7 +103,7 @@ private struct Talk: View {
         .task(id: dialing) { if dialing { await dial(); dialing = false } }
         .onChange(of: call?.phase) {
             guard case .ended(let why) = call?.phase else { return }
-            if let queued { words = words.isEmpty ? queued : words + "\n\n" + queued }  // it never went: it's yours to send
+            if let queued { keep(queued) }  // it never went
             (call, queued, note) = (nil, nil, why ?? note)
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -327,15 +327,21 @@ private struct Talk: View {
 
     /// Said, tapped or typed: Chief gets it the same way. In a call, what went wrong is read out too, and the words are kept.
     private func tell(_ text: String) {
+        let inCall = call != nil  // it may be over before the host has answered
         call?.wait()
         mine = nil  // what was asked before isn't read out any more
         Task {
             if busy { return heard(text) }
             await send(text)
-            guard let note, let call else { return }
-            if words.isEmpty { words = text }
-            call.answer(note)
+            guard let note, inCall else { return }
+            keep(text)
+            call?.answer(note)
         }
+    }
+
+    /// Back in the message field, after what's there: it's yours to send.
+    private func keep(_ text: String) {
+        if words != text { words = words.isEmpty ? text : words + "\n\n" + text }
     }
 
     /// What waited goes once Chief is free.

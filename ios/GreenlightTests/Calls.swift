@@ -99,6 +99,21 @@ import Testing
         #expect(c.phase == .listening)
     }
 
+    /// Gemini's connection drops in the middle of a sentence, and again before Chief got a whole one.
+    @Test func aDroppedConnectionKeepsWhatYouSaid() async throws {
+        let c = try call("gemini")
+        c.on(.heard("Don't merge search until"))
+        c.resume()
+        c.on(.heard("CI passes"))
+        c.on(.asked("a", ""))
+        c.resume()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(c.asked == nil && !c.heard.isEmpty, "that hand-off went with the connection, not the words")
+        c.on(.asked("b", ""))
+        try await settle { c.asked != nil }
+        #expect(c.asked == Call.Request(n: 1, words: "Don't merge search until CI passes"))
+    }
+
     @Test(arguments: ["openai", "gemini"]) func stopSilencesItUntilYouAskAgain(_ kind: String) async throws {
         let c = try call(kind), loud = LiveEvent.audio(Data(repeating: 0x20, count: 4800))
         let ask = { (id: String) in c.on(kind == "openai" ? .delegated(id) : .asked(id, "")) }
