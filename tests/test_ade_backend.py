@@ -796,7 +796,9 @@ def test_runs_harness_reads_the_real_process_tree(tmp_path):
 def test_removing_a_merged_workspace_by_hand_keeps_its_change_for_runway(home, monkeypatch, tmp_path):
     monkeypatch.setattr(greenlight, "STATE", tmp_path)
     row = lambda n, state: {"name": f"w{n}", "path": f"/repo.{n}", "project": "acme/repo", "mr": {"iid": n, "state": state, "title": f"Change {n}"}}
-    (tmp_path / "last.json").write_text(json.dumps({"rows": [row(1, "merged"), row(2, "opened")]}))
+    (tmp_path / "last.json").write_text(json.dumps({"rows": [
+        {**row(1, "merged"), "path": "/repo.look", "mr": {**row(1, "merged")["mr"], "role": "review"}},  # another workspace on the same MR
+        row(1, "merged"), row(2, "opened")]}))
     monkeypatch.setattr(ade_basement, "worktrees", lambda: [
         {"id": f"/repo.{n}", "path": f"/repo.{n}", "repoId": "/repo", "repo": "repo", "isMainWorktree": False} for n in (1, 2)])
     monkeypatch.setattr(ade_basement, "panes", lambda cmd=False: [])

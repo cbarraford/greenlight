@@ -139,7 +139,7 @@ def merged_save(row: dict[str, Any], merged_ms: Any, repo: str = "", *, state: P
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = {f"{r.get('project')}#{(r.get('mr') or {}).get('iid')}": r for r in merged_rows(state=state)}
         was = old.pop(key, None)
-        if was and not v and was["mr"].get("verify"):  # its second workspace: the first one's cleanup took the receipt
+        if was and not v and (was.get("mr") or {}).get("verify"):  # its second workspace: the first one's cleanup took the receipt
             rec["mr"]["verify"] = was["mr"]["verify"]
         rows = list(old.values())
         rows = sorted([rec, *rows], key=lambda r: str((r.get("mr") or {}).get("merged_at") or ""), reverse=True)

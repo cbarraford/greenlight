@@ -2007,7 +2007,7 @@ const SEGS = ["overview", "list"], VIEWS = ["runway", "fullsend", ...SEGS];  // 
 const savedView = k => { const v = localGet(k); return v === "loft" ? "runway" : VIEWS.includes(v) ? v : "overview" };  // loft: Runway's name until 2026-12
 const ui = {view: savedView("view"),  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  goal: null, goalAway: null, runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: null, rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the goal opened (a workspace of it), all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
+  goal: null, goalAway: null, runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyTold: {}, rwyOpen: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the goal opened (a workspace of it), all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), each question's last answer from here and why it didn't go, the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
@@ -4454,12 +4454,12 @@ function fsDial(){
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
-function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
+function fullSend(names, on, rows = [], exact){  // exact: to rows' own hosts, parked there or not (an Undo). Hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
   const sent = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
   for (const [i, n] of names.entries()) {
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
     // on: the twin working on the PR, on its own host (by name alone the app picks the Mac's copy, maybe a parked one)
-    const clicked = rows[i], w = on ? fsWorker(clicked) : null, row = on ? w : clicked, k = row ? fsTwin(row) : "";
+    const clicked = rows[i], w = on ? exact ? clicked : fsWorker(clicked) : null, row = on ? w : clicked, k = row ? fsTwin(row) : "";
     // skip when the copy it goes to is already Chief's: in full send before the click, or held on by an earlier pass (a stack with
     // its parked twin first sends the working one, then meets it). Holds are per host, so a second working twin still goes to its own
     if (on && w && isFS(w)) continue;
@@ -5767,7 +5767,11 @@ document.addEventListener("click", e => {
   if (same && Date.now() - (ui.runwayAt || 0) < 400 && e.target.closest?.(".rwy")) { e.preventDefault(); e.stopPropagation() } else Object.assign(RUNWAY_CLICK, {x: e.clientX, y: e.clientY});
 }, true);
 // The question on the card changed by itself (answered elsewhere, or a costlier one came): keys pressed for the old one never answer the new one
-function runwaySwapped(typing){ ui.rwyHold = Date.now() + (typing ? 1500 : 400) }
+function runwaySwapped(typing){ ui.rwyHold = Math.max(num(ui.rwyHold), Date.now() + (typing ? 1500 : 400)) }
+function rwyFailed(key, why){  // an answer from here didn't go: it isn't "Sent", and its question says why
+  if (ui.rwySent?.key === key) ui.rwySent = null;
+  if (ui.rwyTold[key]) ui.rwyTold[key].why = String(why || "no reason was given");
+}
 addEventListener("keydown", e => {
   const left = num(ui.rwyHold) - Date.now();
   if (left <= 0 || ui.view !== "runway" || ui.page || ui.dq.open || ui.answering || inDialog() || e.metaKey || e.ctrlKey || e.altKey || e.key.length > 1 && !["Enter", "Backspace"].includes(e.key) || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) return;
@@ -5776,18 +5780,20 @@ addEventListener("keydown", e => {
 addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
 const newGoal = () => post({cmd: "newGoal"});
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
+const askSame = it => { const p = it.tier === "agent" && puckOf(it.ws); return p ? agentAsk(p) : String(it.sig) };  // the question itself: an agent's sig moves when its screen redraws, and its key is its next question's too
 function runwayDecision(it, goal, first){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a trust prompt)
   const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.key), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
   const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
-  const sent = label => { ui.rwySent = {key: it.key, label, at: Date.now()}; ui.rwyAsk = null };
+  const sent = label => { ui.rwySent = {key: it.key, label, at: Date.now()}; ui.rwyTold[it.key] = {ask: askSame(it), label}; ui.rwyAsk = null };
   const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.key); if (!it.key.startsWith("a:")) sent(a.label); dqResolve(it) };
-  const say = () => { const t = String(ui.dq.drafts[it.key] || "").trim(); if (!t || !dqStill(it)) return; ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; ui.dq.drafts[it.key] = t; ui.rwyAsk = it.key; renderMain() } };
-  const hold = () => { ui.rwyAsk = it.key }, lost = Object.values(ui.ansd).find(a => a.state === "failed" && "q:" + a.id === it.key), err = lost ? ansSay(lost) : ui.dq.sent[it.key]?.why ? `Didn't send your answer: ${short(ui.dq.sent[it.key].why, 160)}` : "";  // hold: a costlier question doesn't take the card from under a reply being typed
+  const read = () => { const a = it.tier === "agent" && puckOf(it.ws); if (a) askState(a) };  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)
+  const say = () => { const t = String(ui.dq.drafts[it.key] || "").trim(); if (!t || !dqStill(it)) return; read(); ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; delete ui.rwyTold[it.key]; ui.dq.drafts[it.key] = t; ui.rwyAsk = it.key; renderMain() } };
+  const told = ui.rwyTold[it.key], err = told?.why && told.ask === askSame(it) ? `Didn’t send “${short(told.label, 60)}”: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, "");
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note, lines = q ? q.parts.flatMap(x => safeHttpUrl(x) ? [x] : x.split("\n")).filter(x => x.trim()) : [];
   const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle({...p, campaign: null}) : it.meta;
-  return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title},
+  return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.key}\n${askSame(it)}`},
     h("div", {class: "rwyask"},
       h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
       h("h2", {}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
@@ -5798,8 +5804,8 @@ function runwayDecision(it, goal, first){  // one decision, answered here when a
     h("div", {class: "rwyans"}, it.sending ? h("span", {class: "muted"}, "Sending…")
       : [...safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
           h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null))),
-        it.reply && !(it.actions.length && !can.length) ? h("form", {class: "rwyreply", onsubmit: e => { e.preventDefault(); say() }}, h("input", {type: "text", id: id + "-say", autocomplete: "off", placeholder: safe.length ? "Or tell Chief something else" : "Write your answer", "aria-label": `Your answer: ${short(it.title, 80)}`,
-          value: ui.dq.drafts[it.key] || "", onfocus: hold, oninput: e => { hold(); ui.dq.drafts[it.key] = e.target.value }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
+        it.reply && !(it.actions.length && !can.length) ? h("form", {class: "rwyreply", onsubmit: e => { e.preventDefault(); say() }}, h("input", {type: "text", id: say0, autocomplete: "off", placeholder: safe.length ? "Or tell Chief something else" : "Write your answer", "aria-label": `Your answer: ${short(it.title, 80)}`,
+          value: ui.dq.drafts[it.key] || "", oninput: e => { ui.rwyAsk = it.key; read(); ui.dq.drafts[it.key] = e.target.value }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
         h("div", {class: "rwyacts"}, h("button", safe.length ? {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open} : {type: "button", id: id + "-open", class: "btn sm" + (first ? " primary" : ""), onclick: open},
             safe.length ? left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…" : land ? "Review…" : "Answer…"),
           it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
@@ -5924,9 +5930,10 @@ function rwyReturn(p, g, title){  // off the runway, every held copy of its MR w
 }
 function rwyBackEl(){  // for five minutes, or until Chief has it again
   const b = ui.rwyBack, ps = b && Date.now() - b.at < 300e3 ? arr(ui.snap?.pucks).filter(p => b.ks.includes(fsTwin(p))) : [];
-  if (!ps.length || ps.some(isFS)) return null;
+  const back = ps.filter(p => b.had.includes(parkKey(p)));
+  if (!back.length || ps.some(isFS)) return null;
   return h("div", {class: "rwyundo", role: "status"}, h("span", {}, `${short(b.title, 80)} is back in Center. Chief has stopped driving it.`),
-    h("button", {type: "button", id: "rwy-back-undo", class: "btn quiet sm", onclick: () => { ui.rwyBack = null; const back = ps.filter(p => b.had.includes(parkKey(p))); fullSend(back.map(p => p.name), true, back); runwayKeys("tb-" + cssId(b.ks[0]))?.focus({preventScroll: true}) }}, "Undo"));
+    h("button", {type: "button", id: "rwy-back-undo", class: "btn quiet sm", onclick: () => { ui.rwyBack = null; fullSend(back.map(p => p.name), true, back, true); runwayKeys("tb-" + cssId(b.ks[0]))?.focus({preventScroll: true}) }}, "Undo"));
 }
 const COUNT = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
 function runwayCalls(goals){  // the choices Chief made without you in the last day, a goal that shipped since included
@@ -5973,7 +5980,6 @@ function renderRunway(main, keep){  // returns where to leave the scroll
       : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", newBtn()];
     return h("div", {class: "rwynone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
   };
-  ui.rwyCard = ask && !find ? ask.key : null;
   const some = ui.rwyAll || find ? merged : merged.slice(0, 10), undo = ui.rwyUndo, clearedAt = rwyMem().clearedAt;
   main.append(h("div", {class: "rwy"},
     h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, head), sub && !noGoals ? h("p", {role: "status"}, sub) : null)),
@@ -8064,7 +8070,9 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   else if (ui.view === "fullsend") renderFullSend(main, liveFs);  // its own empty state; never the list's narrow fallback
   else if (ui.view === "runway") {
     const card = ui.rwyCard; top = renderRunway(main, keep);
-    if (wasRunway && card !== ui.rwyCard && Date.now() - num(ui.runwayAt) > 400) runwaySwapped(!!fid && fid.startsWith("td-") && fid.endsWith("-say"));  // not by your own answer or pick
+    ui.rwyCard = main.querySelector(".rwycard")?.dataset.ask || "";
+    const cut = !!fid && fid.startsWith("td-") && fid.endsWith("-say") && !document.getElementById(fid);
+    if (wasRunway && (cut || card !== ui.rwyCard) && Date.now() - num(ui.runwayAt) > 400) runwaySwapped(cut);  // not by your own answer or pick
   }
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || narrowList) renderList(main, liveList, board);
@@ -10295,7 +10303,7 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
-    if (ANS_BACK.includes(r.state) && ui.rwySent?.key === "q:" + r.id) ui.rwySent = null;
+    if (ANS_BACK.includes(r.state)) rwyFailed("q:" + r.id, r.why);
     if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
@@ -10341,7 +10349,7 @@ window.mc = {
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
     const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
       || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
-    if (r.error) { if (ui.rwySent?.key === "w:" + r.name) ui.rwySent = null; delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    if (r.error) { rwyFailed("w:" + r.name, r.error); delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); dqFailed("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply

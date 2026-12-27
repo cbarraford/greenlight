@@ -782,9 +782,16 @@ def test_a_verified_change_the_last_scan_missed_keeps_its_proof(gl_home):
     (gl.STATE / "merged.json").unlink(missing_ok=True)
     (gl.STATE / "last.json").write_text(json.dumps({"rows": []}))
     (gl.STATE / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass"}}))
-    known = {"name": "done", "path": "/w/done"}
+    mr = {"iid": 7, "ref": "#7", "forge": "github", "sha": "a" * 40, "title": "Ship it", "web_url": "https://x/7"}
+    (gl.STATE / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass", "sha": "a" * 40}}))
+    known = {"name": "done", "path": "/w/done", "mr": mr}
+    seen = lambda: [(r["name"], r["mr"]["ref"], r["mr"]["web_url"], r["mr"]["title"], r["mr"]["verify"]["phase"]) for r in gl.merged_rows()]
     assert gl.merged_save("octo/app", "7", 1_796_947_200_000, "app", known=known)
-    assert [(r["name"], r["mr"]["iid"], r["mr"]["verify"]["phase"]) for r in gl.merged_rows()] == [("done", 7, "pass")]
+    assert seen() == [("done", "#7", "https://x/7", "Ship it", "pass")]
+    # the forge's commit decides what the try-out covered, not the last scan's
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": [{"name": "done", "path": "/w/done", "project": "octo/app", "mr": {**mr, "sha": "a" * 40}}]}))
+    assert gl.merged_save("octo/app", "7", None, "app", known={**known, "mr": {**mr, "sha": "b" * 40}}) and seen()[0][-1] == "verify"
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": []}))
     assert not gl.merged_save("octo/app", "8", None, "app", known=known)  # never verified: it may be someone else's, reviewed here
 
 
@@ -893,6 +900,7 @@ def test_squash_merged_workspace_is_a_candidate(gl_home, tmp_path, monkeypatch):
     w = {"id": str(wt), "path": str(wt), "branch": "refs/heads/feat"}
     assert _git(wt, "rev-list", "HEAD", "--not", "--remotes")  # the old check's "not on any remote"
     assert cleanup.evaluate(w, rp, set()) == ("candidate", "MR #7 merged")  # merge-tree: tree equals origin/main's
+    assert (w["merged_mr"]["ref"], w["merged_mr"]["iid"], w["merged_mr"]["forge"]) == ("#7", 7, rp.forge) and w["merged_mr"]["sha"]  # what Runway keeps of it
     assert w["verify_key"] == "octo/app#7"  # the receipt apply drops with it
 
     wt2, rp2 = _squashed_world(tmp_path / "c", monkeypatch, conflict=True)  # landed, but merge-tree can't show it: a human

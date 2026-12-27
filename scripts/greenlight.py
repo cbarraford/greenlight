@@ -948,10 +948,12 @@ def verify_drop(key):
 
 
 def merged_save(project, iid, merged_ms=None, repo="", known=None):
-    """`known`: the workspace's name and path, for a verified change the last scan has no row for."""
-    row = _mr_row(project, iid)
-    if not row and known and f"{project}#{iid}" in verifications():  # verified: a change of yours, never a review
-        row = {**known, "project": project, "mr": {"iid": int(iid)}}
+    """`known`: the workspace's name, path and MR as the forge has it now, which wins over the last scan's row (or stands in for none)."""
+    row, mr = _mr_row(project, iid), {k: v for k, v in ((known or {}).get("mr") or {}).items() if v}
+    if row:
+        row = {**row, "mr": {**row["mr"], **mr}}
+    elif known and f"{project}#{iid}" in verifications():  # verified: a change of yours, never a review
+        row = {**known, "project": project, "mr": {"iid": int(iid), **mr}}
     return _verify_store.merged_save(row, merged_ms, repo, state=STATE, verifications_fn=verifications)
 
 
@@ -962,7 +964,7 @@ def merged_keep(path, repo=""):
     except (OSError, ValueError, AttributeError):
         return False
     row = next((r for r in rows if isinstance(r, dict) and r.get("path") == path and (r.get("mr") or {}).get("state") == "merged"), None)
-    return merged_save(row.get("project"), row["mr"].get("iid"), repo=repo) if row else False
+    return _verify_store.merged_save(row, None, repo, state=STATE, verifications_fn=verifications) if row else False
 
 
 def merged_rows():

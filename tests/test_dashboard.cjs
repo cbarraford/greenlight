@@ -1586,6 +1586,20 @@ test("Runway: keys typed for a question that left the card never answer the one 
     assert.deepEqual(await told(), []);
     await p.waitForTimeout(450); await p.keyboard.press("1");
     assert.deepEqual(await told(), [["q1", "Card"]], "a moment later the keys are the new question's");
+    const q3 = {...q1, id: "q3", text: "Which name?"}, q4 = {...q2, id: "q4"};
+    await show([q3, q4]); await p.click("li.rwytrack .rwyname"); await p.waitForTimeout(450);  // on a goal's own page too
+    await p.click(".rwycard:first-of-type .rwyreply input"); await p.keyboard.type("Ask ");
+    await show([q4]); await p.keyboard.type("1 more day");
+    assert.equal((await told()).length, 1, "nor there");
+    await p.keyboard.press("Escape"); await show([]);
+    const wait = (last, ts) => ({...runwaySnap(), scanned: ts, pucks: runwaySnap().pucks.slice(0, 1).map(x => ({...x, agent: {...x.agent, since: 1e12 + ts, last, asking: null}}))});
+    await p.evaluate(s => mc.update(s), wait("Which store?", 2)); await p.waitForTimeout(450);
+    await p.click(".rwyreply input"); await p.keyboard.type("The ");
+    await p.evaluate(s => mc.update(s), {...wait("Which store?", 9), scanned: 4}); await p.keyboard.type("old");
+    assert.equal(await p.inputValue(".rwyreply input"), "The old", "its screen redrew: the same question keeps the caret");
+    await p.evaluate(s => mc.update(s), wait("Delete the backups?", 3));  // the same agent's next question: the same key
+    await p.keyboard.type(" one"); await p.keyboard.press("Enter");
+    assert.equal((await posts(p, "answer")).length, 0, "the old question's reply isn't sent to the new one");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1602,6 +1616,24 @@ test("Runway: an answer that didn't go isn't called sent: the question is back, 
       assert.deepEqual(p._errs, []);
     } finally { await p.close() }
   }
+  const b = await boot(page.context().browser(), {view: "runway"});
+  try {
+    await b.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q1", text: "Go on?", options: ["Yes", "No"], ws: [], ts: 1}]}) }, {...runwaySnap(), pucks: runwaySnap().pucks.slice(1)});
+    await b.click(".rwyopt:has-text('Yes')");
+    await b.evaluate(() => mc.answerState({id: "q1", state: "failed", why: "host unreachable", text: "Yes", ws: []}));
+    assert.match(await b.textContent(".rwycard [role=alert]"), /“Yes”: host unreachable/, "about no workspace");
+    await b.evaluate(s => { mc.decisions({pings: []}); mc.update(s) }, runwaySnap());
+    await b.waitForTimeout(450); await b.evaluate(() => { delete ui.ask.ask }); await b.fill(".rwyreply input", "Redis"); await b.keyboard.press("Enter");
+    assert.deepEqual((await posts(b, "answer")).map(m => [m.name, m.text]), [["ask", "Redis"]], "an agent whose question wasn't read ahead takes a reply too");
+    assert.match(await b.textContent(".rwyhead p"), /Sent: “Redis”/);
+    await b.evaluate(() => mc.answered({name: "ask", error: "tmux is gone"}));
+    assert.match(await b.textContent(".rwycard [role=alert]"), /tmux is gone/);
+    await b.evaluate(s => { s.pucks[0].agent.since = 19e11; mc.update({...s, scanned: 8}) }, runwaySnap());
+    assert.match(await b.textContent(".rwycard [role=alert]"), /tmux is gone/, "still the same question");
+    await b.evaluate(s => { const a = s.pucks[0].agent; a.since = 2e12; a.last = "Another one?"; mc.update({...s, scanned: 9}) }, runwaySnap());
+    assert.equal(await b.locator(".rwycard [role=alert]").count(), 0, "its next question never had an answer to lose");
+    assert.deepEqual(b._errs, []);
+  } finally { await b.close() }
   const p = await boot(page.context().browser(), {view: "runway"});  // refused before it left: the agent's last answer is still sending
   try {
     await p.evaluate(s => mc.update(s), runwaySnap());
@@ -1647,6 +1679,10 @@ test("Runway: Undo hands a change back only to the host that had it, and each pa
     await p.evaluate(s => mc.update(s), s);
     await p.click("li.rwytrack button[aria-label^=Return]"); await p.click("#rwy-back-undo");
     assert.deepEqual(await sent(), [["off", "srv"], ["on", "srv"]]);
+    s.pucks[0].hidden = true; s.pucks[0].full_send = true;  // parked where Chief drives it, on the floor on the other host
+    await p.evaluate(s => { window.__posts = []; ui.fsing = {}; ui.fsTwinOf = {}; mc.update({...s, scanned: 4}) }, s);
+    await p.click("li.rwytrack button[aria-label^=Return]"); await p.click("#rwy-back-undo");
+    assert.deepEqual(await sent(), [["off", "srv"], ["on", "srv"]], "never the twin's");
     const two = runwaySnap(), top = two.pucks.find(x => x.name === "top");
     Object.assign(top, {full_send: true, full_send_since: now - 7200, state: "working", activity: []}); top.mr.state = "opened";
     await p.evaluate(([s, now]) => { mc.update({...s, scanned: 5}); mc.decisions({pings: [{id: "a", text: "A?", options: ["Y", "N"], ws: ["base"], ts: now - 10800}, {id: "b", text: "B?", options: ["Y", "N"], ws: ["top"], ts: now - 300}]}) }, [two, now]);

@@ -51,7 +51,8 @@ def test_verify_cli_records_what_it_checked_of_each_quality(capsys):
         "speed": {"state": "part", "note": "timed one list"}, "bugs": {"state": "full", "note": "ran the suite"}}
     assert "no --quality for reliability, security, design, clean_code, ux" in capsys.readouterr().err
     with pytest.raises(SystemExit):
-        greenlight.verify_cli(["acme/quality", "4", "pass", "--sha", "abc1234", "--quality", "speed=part"])
+        greenlight.verify_cli(["acme/quality", "4", "uncertain", "--sha", "abc1234", "--quality", "speed=part"])
+    assert "--quality speed=part needs a note" in capsys.readouterr().err
 
 
 def test_waivers_are_opt_in_and_only_for_uncertain_with_waived_gaps_alone(monkeypatch):
