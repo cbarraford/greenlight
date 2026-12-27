@@ -157,9 +157,3 @@ class CodexAdapter(BaseAdapter):
     command_names: tuple[str, ...] = ("codex",)
     command_prefixes: tuple[str, ...] = ("codex-",)
     prompts: tuple[tuple[str, str, str], ...] = CODEX_PROMPTS
-
-    def has_question_menu(self, rows: Sequence[str], capture: Sequence[str] | None = None) -> bool:
-        return codex_question_menu(rows, capture)
-
-    def scan_transcript(self, lines: Iterable[str]) -> str:
-        return codex_scan(lines)

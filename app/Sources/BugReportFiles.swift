@@ -95,18 +95,19 @@ func sendFile(_ file: URL, to remote: String, on h: String, done: @escaping (Boo
     guard let input = try? FileHandle(forReadingFrom: file) else { done(false); return nil }
     let p = Process(), err = Pipe(), t0 = Date(), verb = Diag.verb(remote)
     let (exe, args) = remoteArgv(remote, on: h)
+    let cmdBytes = (args.last ?? remote).utf8.count
     p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
     p.standardInput = input; p.standardOutput = FileHandle.nullDevice; p.standardError = err
     p.terminationHandler = { p in
         let rc = p.terminationStatus
-        var f: [String: Any] = ["verb": verb, "rc": Int(rc), "secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000]
+        var f: [String: Any] = ["verb": verb, "rc": Int(rc), "secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000, "cmd_bytes": cmdBytes]
         if rc != 0 { f["msg_class"] = Diag.classify(String(decoding: err.fileHandleForReading.availableData, as: UTF8.self)) }
         Diag.event("ssh_exit", f)
         DispatchQueue.main.async { done(rc == 0) }
     }
     do { try p.run() } catch {
         p.terminationHandler = nil
-        Diag.event("ssh_exit", ["verb": verb, "rc": -1, "msg_class": "spawn"])
+        Diag.event("ssh_exit", ["verb": verb, "rc": -1, "cmd_bytes": cmdBytes, "msg_class": "spawn"])
         done(false); return nil
     }
     return p

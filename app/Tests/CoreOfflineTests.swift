@@ -512,9 +512,11 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("config: paneWhere validates @host and absolute paths without ..",
           paneWhere("@devbox")?.host == "devbox" && paneWhere("@bad host") == nil
           && paneWhere("/w/ok")?.cwd == "/w/ok" && paneWhere("/w/my app")?.cwd == "/w/my app" && paneWhere("/w/$(id)") == nil && paneWhere("/w/../etc") == nil && paneWhere("")?.cwd == "")
-    check("config: remoteArgv routes local vs ssh host",
+    let devArgs = remoteArgv("echo 1", on: "devbox").1
+    check("config: remoteArgv routes local vs ssh host and disables user ControlMaster on direct calls",
           remoteArgv("echo 1", on: "local").0.hasPrefix("/") && remoteArgv("echo 1", on: "devbox").0 == "/usr/bin/ssh"
-          && remoteArgv("echo 1", on: "devbox").1.contains("devbox"))
+          && devArgs.contains("devbox") && devArgs.contains("ControlMaster=no")
+          && devArgs.contains("ControlPath=none") && devArgs.contains("ControlPersist=no"))
     check("config: Theme blends, dark detection, state colors, fonts, models and effortName",
           themes[0].dark && !themes.first(where: { $0.name == "GitHub Light" })!.dark
           && named("missingKey", "Nord").name == "Nord" && harnessOf("claude-opus-5-5") == "claude"
@@ -1059,7 +1061,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("diag: classify and verb map stderr and scripts safely",
           Diag.classify("Permission denied (publickey)") == "auth"
           && Diag.classify("Connection timed out") == "timeout"
+          && Diag.classify("mux_client_request_session: write packet: Broken pipe") == "ssh_mux"
+          && Diag.classify("Control socket connect(/tmp/s): Connection refused") == "ssh_mux"
           && Diag.classify("Connection refused") == "network"
+          && Diag.classify("Write failed: Broken pipe") == "network"
           && Diag.classify("command not found") == "not_found"
           && Diag.classify("HTTP 429 rate limit") == "rate_limit"
           && Diag.classify("Traceback (most recent)") == "traceback"
@@ -1099,6 +1104,49 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("bridge: a park carries the copy's host, and none from a one-host snapshot",
           parkOf(["cmd": "park", "name": "ws", "on": true, "host": "local"]) == ["ws", "on", "local"]
           && parkOf(["cmd": "park", "name": "ws", "on": false]) == ["ws", "off", "nil"] && parkOf(["cmd": "park", "name": "ws"]) == [])
+    if case .merge(let path, let mHost, let exp)? = DashboardCommand.decode([
+        "cmd": "merge", "path": "/w/land-ws", "host": "local",
+        "expected": ["project": "acme/widgets", "forge": "gitlab", "iid": 42, "ref": "!42", "sha": "aaa111", "target": "main", "how": "Squash"],
+    ]), let exp {
+        let roundTrip = (try? JSONSerialization.jsonObject(with: Data(exp.jsonString().utf8))) as? [String: Any]
+        check("bridge: merge carries host and expected MR identity and serializes cleanly for dash.py stdin",
+              path == "/w/land-ws" && mHost == "local" && exp.project == "acme/widgets" && exp.forge == "gitlab"
+              && exp.iid == 42 && exp.ref == "!42" && exp.sha == "aaa111" && exp.target == "main" && exp.how == "Squash"
+              && roundTrip?["sha"] as? String == "aaa111" && (roundTrip?["iid"] as? Int) == 42)
+    } else { check("bridge: merge carries host and expected MR identity", false) }
+    if case .merge(let p2, let h2, let e2)? = DashboardCommand.decode(["cmd": "merge", "path": "/w/plain"]) {
+        check("bridge: merge without host or expected stays compatible, and malformed expected is dropped",
+              p2 == "/w/plain" && h2 == nil && e2 == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": "bad"]) == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["iid": true]]) == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["iid": 0]]) == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["forge": "BAD FORGE"]]) == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["sha": "abc\ndef"]]) == nil)
+    } else { check("bridge: merge without host or expected decodes", false) }
+    do {  // the confirmed merge as the pages post it, through to dash.py's stdin: without it the host checks nothing
+        let saved = defaultExecutor, savedJS = callJSObserver, app = App(), web = WKWebView()
+        let mock = MockExecutor { _, _, _ in RPCResult(stdout: #"{"op": "merge", "path": "/w/a b", "ok": true}"#, exitCode: 0) }
+        var replies = [String]()
+        defaultExecutor = mock
+        callJSObserver = { w, fn, json in if w === web, fn.contains("mc.merged") { replies.append(json) } }
+        defer { defaultExecutor = saved; callJSObserver = savedJS }
+        let expected: [String: Any] = ["ref": "!42", "sha": "aaa111", "target": String(repeating: "t", count: 255)]
+        app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "local", "expected": expected], from: web)
+        let sent = mock.calls.first.flatMap { try? JSONSerialization.jsonObject(with: Data($0.stdin.utf8)) } as? [String: Any]
+        check("bridge: a confirmed merge runs on its own host with the MR it was confirmed for on stdin, and answers the page",
+              mock.calls.count == 1 && mock.calls[0].host == "local" && mock.calls[0].remote.hasSuffix("/dash.py tree merge '/w/a b'")
+              && sent.map { NSDictionary(dictionary: $0).isEqual(to: expected) } == true && replies.count == 1 && replies[0].contains("\"ok\""))
+        mock.reset(); replies = []
+        app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "a-host-no-longer-shown", "expected": expected], from: web)
+        check("bridge: a merge confirmed on a host the app no longer shows is refused, never run on another",
+              mock.calls.isEmpty && replies.count == 1 && replies[0].contains("merge target host changed"))
+        check("bridge: a confirmation that names nothing still says so, and dash.py refuses it", MergeTarget.decode([:])?.jsonString() == "{}")
+        mock.reset()
+        let pane = NSWindow(); pane.isReleasedWhenClosed = false; pane.contentView = web; app.termWins[0] = pane  // the page of a terminal window
+        app.termMessage(["cmd": "tree", "op": "merge", "path": "/w/a b", "text": #"{"sha":"aaa111"}"#], from: web)
+        check("bridge: the sidebar's merge passes its MR on stdin too",
+              mock.calls.first { $0.remote.contains("tree merge") }?.stdin == #"{"sha":"aaa111"}"#)
+    }
     check("diag: verb names dash.py tree's op, only the ops the app sends, never a path",
           Diag.verb("python3 /x/scripts/dash.py tree info '/w/a b'") == "dash.tree.info"
           && Diag.verb("python3 /x/scripts/dash.py tree rm '/w/a' --force") == "dash.tree.rm"

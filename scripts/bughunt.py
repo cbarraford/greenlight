@@ -2410,12 +2410,6 @@ def parse_bughunt_result(text: str) -> tuple[bool, list[dict[str, Any]], dict[st
     return False, [], {}
 
 
-def parse_bughunt_json(text: str) -> list[dict]:
-    """Extract structured findings from a fenced ```bughunt-json ... ``` block in agent output."""
-    _, findings, _ = parse_bughunt_result(text)
-    return findings
-
-
 def _classify_llm_explorer_run(
     out: str, rc: int, eng: str, has_json: bool, raw_items: list[dict[str, Any]], meta: dict[str, Any],
 ) -> dict[str, Any]:
