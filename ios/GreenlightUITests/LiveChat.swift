@@ -122,6 +122,18 @@ import XCTest
         see(text("You: “And receipts”"))
     }
 
+    func testTypeOpensTheKeyboardEveryTime() throws {
+        try call()
+        try state("Listening")
+        for n in 1...8 {
+            app.buttons["Type"].tap()
+            let ready = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Ask Chief' AND hasKeyboardFocus == true")).firstMatch
+            XCTAssertTrue(ready.waitForExistence(timeout: 5), "time \(n)")
+            app.buttons["Hide keyboard"].tap()
+            see(app.buttons["Type"])
+        }
+    }
+
     /// The first message fails while the second waits: the second is still sent, and its answer read out, on the voice that closes its calls.
     func testAnOlderMessagesFailureLeavesTheNextItsAnswer() throws {
         try host("gemini")
@@ -177,6 +189,25 @@ import XCTest
         XCTAssertFalse(text("Stopped").exists)
         try host("go")
         see(app.buttons["Leave it"])
+    }
+
+    /// A slow stop comes through between the host's refusal of the next message and the look at the conversation after it.
+    func testAStopThatComesThroughLateLosesNoWords() throws {
+        try call()
+        try state("Listening")
+        try host("say", ["words": "Look at search, please wait"])
+        try until("Chief started") { try host.heard == 1 }
+        try host("delay", ["secs": "6", "path": "/stop"])
+        try host("say", ["words": "Stop"])
+        try state("Listening")
+        try host("refuse")
+        try host("go")
+        try host("say", ["words": "And receipts"])
+        try until("the refusal is read out") { try read.last?.contains("couldn't be started") == true }
+        app.buttons["End"].tap()
+        title("Chief")
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        XCTAssertEqual(field.value as? String, "And receipts")
     }
 
     func testWordsNobodyAskedLeaveTheAnswerAndItsButtons() throws {

@@ -101,6 +101,8 @@ def _make_handler(phone_api):
         delay_path = ""
         delay_secs = 0.0
         blind = False
+        refuse = False
+        slow_until = 0.0
 
         def parse_request(self):
             """A host that is down answers nothing, on a connection it already had either."""
@@ -117,6 +119,8 @@ def _make_handler(phone_api):
 
         def do_GET(self):  # noqa: N802
             self._maybe_delay()
+            if self.path == "/v1/chief":
+                time.sleep(max(0.0, Handler.slow_until - time.time()))
             super().do_GET()
 
         def do_POST(self):  # noqa: N802
@@ -126,6 +130,11 @@ def _make_handler(phone_api):
                 fail()
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 self._reply(500, {"error": "internal", "why": "Something went wrong on that host."})
+                return
+            if Handler.refuse and self.path.endswith("/send"):
+                Handler.refuse, Handler.slow_until = False, time.time() + 6
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self._reply(503, {"did": "failed", "why": "Chief couldn't be started on the host."})
                 return
             super().do_POST()
 
@@ -189,7 +198,8 @@ class Control:
         self.handler_cls.cut = self.handler_cls.cut_next = False
         self.handler_cls.fail = None
         self.handler_cls.delay_secs = 0.0
-        self.handler_cls.blind = False
+        self.handler_cls.blind = self.handler_cls.refuse = False
+        self.handler_cls.slow_until = 0.0
         self.handler_cls.delay_path = ""
         for f in self.home.iterdir():
             if f.name == OWNED_MARKER:
@@ -316,6 +326,10 @@ class Control:
     def fail(self, asks="", **_):
         """The next message, to an agent or to Chief, gets an error and isn't taken. By then the agent asks something else."""
         self.handler_cls.fail = lambda: self.agent(asks)
+
+    def refuse(self, **_):
+        """Chief can't be started for the next message, and for 6 seconds after that its conversation is slow to come."""
+        self.handler_cls.refuse = True
 
     def blind(self, on="yes", **_):
         """Looking at Chief's conversation fails, while messages still get through; or no longer does."""

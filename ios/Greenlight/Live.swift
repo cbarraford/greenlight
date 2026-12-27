@@ -38,10 +38,11 @@ struct LiveChat<Choices: View>: View {
                 .padding(DS.Space.s12).accessibilityIdentifier("call-state")
             if typing {
                 Composer(prompt: "Ask Chief", words: $words, note: note, going: going, send: send).focused($field)
+                    .onAppear { field = true }  // asked for before the field is there, the keyboard may stay away
             } else if let note { Note(words: note).padding(.horizontal, DS.Space.s16) }
             HStack(alignment: .top, spacing: DS.Space.s32) {
                 round(call.muted ? "mic-off" : "mic", call.muted ? "Unmute" : "Mute") { call.mute(!call.muted) }
-                round("keyboard", typing ? "Hide keyboard" : "Type") { typing.toggle(); field = typing }
+                round("keyboard", typing ? "Hide keyboard" : "Type") { typing.toggle(); if !typing { field = false } }
                 round("stop", "End") { call.end() }
             }
             .padding(.bottom, DS.Space.s12)

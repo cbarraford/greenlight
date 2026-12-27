@@ -59,6 +59,7 @@ private struct Talk: View {
     @State private var call: Call?
     @State private var queued: String?      // said while Chief was still on something else
     @State private var mine: String?        // what this phone asked last in the call: only its answer is read out
+    @State private var tries = 0            // goes up with each: the same one sent again may be over before the screen is drawn
 
     /// What `.task` runs for: a new one starts over.
     private struct Beat: Hashable { let phase: ScenePhase, beat: Int }
@@ -98,7 +99,7 @@ private struct Talk: View {
             if !was, over, call == nil, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
         }
         .onChange(of: call?.asked) { if let words = call?.asked?.words { heard(words) } }
-        .onChange(of: busy ? nil : answer?.id) { answered() }  // a message sent again keeps its id, and may have its answer already
+        .onChange(of: busy ? nil : answer.map { "\($0.id) \(tries)" }) { answered() }  // a message sent again keeps its id, and may have its answer already
         .onChange(of: busy || running != nil) { next() }
         .task(id: dialing) { if dialing { await dial(); dialing = false } }
         .onChange(of: call?.phase) {
@@ -340,10 +341,9 @@ private struct Talk: View {
         let inCall = call != nil, asked = call?.asked  // it may be over before the host has answered, or you may have asked for more
         call?.wait()
         Task {
-            await post(m)
-            guard let note, inCall else { return }
+            guard let why = await post(m), inCall else { return }  // not `note`: a stop that came through meanwhile clears that
             keep(text)
-            call?.answer(note, last: queued == nil && call?.asked == asked)
+            call?.answer(why, last: queued == nil && call?.asked == asked)
         }
     }
 
@@ -401,36 +401,40 @@ private struct Talk: View {
         }
     }
 
-    private func send(_ text: String, lost: String? = nil) async { if let m = begin(text, lost: lost) { await post(m) } }
+    private func send(_ text: String, lost: String? = nil) async { if let m = begin(text, lost: lost) { _ = await post(m) } }
 
     /// Takes the one place there is for a message on its way, at once: a second tap finds it taken.
     private func begin(_ text: String, lost: String? = nil) -> Saying? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !busy, !text.isEmpty else { return nil }
         let m = Saying.next(text, after: unsure, lost: lost)
-        (going, note, mine) = (m, nil, m.id)
+        (going, note, mine, tries) = (m, nil, m.id, tries + 1)
         return m
     }
 
-    private func post(_ m: Saying) async {
+    /// Why it didn't go, or may not have.
+    private func post(_ m: Saying) async -> String? {
+        let why: String?
         defer { going = nil }
         do throws(Trouble) {
-            note = try await API.chief(host.host, "send", m)
-            unsure = nil
-            if note == nil, words.trimmingCharacters(in: .whitespacesAndNewlines) == m.text { words = "" }
+            why = try await API.chief(host.host, "send", m)
+            (note, unsure) = (why, nil)
+            if why == nil, words.trimmingCharacters(in: .whitespacesAndNewlines) == m.text { words = "" }
             await refresh()  // so what waits for this reply sees that there is one
         } catch {
             unsure = m
-            note = said(error, "this may not have arrived. Send it again: Chief gets it once.")
+            why = said(error, "this may not have arrived. Send it again: Chief gets it once.")
+            note = why
         }
         beat += 1
+        return why
     }
 
     private static let unheard = "your answer may not have arrived. This shows it once it has."
 
     private func decide(_ l: ChatLine, _ open: [Turn.Approval], _ yes: Bool) {
         let d = Decision(asked: l.id, ids: open.map(\.id), allow: yes).after(undecided)
-        (deciding, mine) = (true, d.id)
+        (deciding, mine, tries) = (true, d.id, tries + 1)
         Task {
             do throws(Trouble) {
                 note = try await API.chief(host.host, "decide", d)
