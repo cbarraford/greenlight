@@ -8507,16 +8507,8 @@ function signoffEl(p, x){
 }
 // Expected merge identity: binds an armed confirmation and the backend RPC to this exact host, path, project, MR, head, target and action.
 function mergeExpected(p, y){
-  const mr = p.mr || {}, forge = p.forge || mr.forge, target = y.target || mr.target_branch, how = y.how;
-  return {
-    ...(p.project ? {project: String(p.project)} : {}),
-    ...(forge ? {forge: String(forge)} : {}),
-    ...(mr.iid != null ? {iid: mr.iid} : {}),
-    ...(mr.ref ? {ref: String(mr.ref)} : {}),
-    ...(mr.sha ? {sha: String(mr.sha)} : {}),
-    ...(target ? {target: String(target)} : {}),
-    ...(how ? {how: String(how)} : {}),
-  };
+  const mr = p.mr || {}, o = {project: p.project, forge: p.forge || mr.forge, iid: mr.iid, ref: mr.ref, sha: mr.sha, target: y.target || mr.target_branch, how: y.how};
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v));
 }
 const mergeTargetKey = (p, y) => JSON.stringify([reviewHost(p), p.path, mergeExpected(p, y)]);
 const mergeCmd = (p, y) => ({cmd: "merge", path: p.path, ...onHost(p), expected: mergeExpected(p, y)});

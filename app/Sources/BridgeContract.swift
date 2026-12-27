@@ -195,9 +195,8 @@ struct MergeTarget: Equatable {
         if let sha { obj["sha"] = sha }
         if let target { obj["target"] = target }
         if let how { obj["how"] = how }
-        guard !obj.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-              let text = String(data: data, encoding: .utf8) else { return "" }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { return "{}" }  // never empty: dash.py reads no input as a caller that doesn't say
         return text
     }
 }

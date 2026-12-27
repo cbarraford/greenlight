@@ -5454,7 +5454,7 @@ test("workspace card: an armed Merge survives an unchanged poll and expires when
   await page.locator(".ws", {hasText: "mg3"}).first().click({button: "right"});
   await page.waitForSelector("#card:not([hidden])");
   for (const [what, mr, move, ref] of [["MR", {ref: "!43", sha: "bbb222"}, {}, "!43"], ["head", {sha: "ccc333"}, {}, "!42"],
-    ["target", {target_branch: "release"}, {target: "release"}, "!42"], ["method", {}, {how: "Merge"}, "!42"]]) {
+    ["target", {target_branch: "release"}, {target: "release"}, "!42"], ["method", {}, {how: "Merge"}, "!42"], ["project", {web_url: "https://gl/b/lib/-/merge_requests/42"}, {}, "!42"]]) {
     await poll();
     await page.click("#card .mg .go");
     await poll({title: "reworded"});
@@ -5466,6 +5466,10 @@ test("workspace card: an armed Merge survives an unchanged poll and expires when
     await page.click("#card .mg .lnk");
   }
   await poll();
+  await page.click("#card .mg .go");
+  await page.evaluate(() => term.workspaces({trees: []}));
+  await poll();
+  assert.equal(await go(), "Merge !42", "a workspace gone and back doesn't come back armed");
   await page.click("#card .mg .go"); await page.click("#card .mg .go");
   assert.deepEqual(await merges(), [{cmd: "tree", op: "merge", path: "/w/mg3", text: JSON.stringify({forge: "gitlab", ref: "!42", sha: "aaa111", target: "main", how: "Squash"})}]);
 });

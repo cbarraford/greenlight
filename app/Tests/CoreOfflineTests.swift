@@ -1143,7 +1143,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "a-host-no-longer-shown", "expected": expected], from: web)
         check("bridge: a merge confirmed on a host the app no longer shows is refused, never run on another",
               mock.calls.isEmpty && replies.count == 1 && replies[0].contains("merge target host changed"))
+        check("bridge: a confirmation that names nothing still says so, and dash.py refuses it", MergeTarget.decode([:])?.jsonString() == "{}")
         mock.reset()
+        let pane = NSWindow(); pane.isReleasedWhenClosed = false; pane.contentView = web; app.termWins[0] = pane  // the page of a terminal window
         app.termMessage(["cmd": "tree", "op": "merge", "path": "/w/a b", "text": #"{"sha":"aaa111"}"#], from: web)
         check("bridge: the sidebar's merge passes its MR on stdin too",
               mock.calls.first { $0.remote.contains("tree merge") }?.stdin == #"{"sha":"aaa111"}"#)

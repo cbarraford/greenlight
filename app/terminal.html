@@ -3128,7 +3128,9 @@ function connSync(ws, force){
 // Kept: a goal you're editing, a Merge or Ready mid-click, and Connect (connSync); the actions row goes button by button
 function cardSync(ws){
   connSync(ws);
-  const c = $("card"), w = !c.hidden && c.dataset.kind === "ws" && cardWs === ws && wsInfo(ws); if (!w?.ade) return;
+  const c = $("card"), on = !c.hidden && c.dataset.kind === "ws" && cardWs === ws, w = on && wsInfo(ws);
+  if (on && !w) c.querySelector(".mg.arm .lnk")?.click();  // its workspace went: a Merge armed for it isn't still armed when it comes back
+  if (!w?.ade) return;
   const f = wsMenu({}, ws, w, el("div")), ae = document.activeElement, menu = $("menu");
   const fv = f.querySelector(".rvp"), pv = c.querySelector(".rvp"); if (fv && pv) fv.hidden = pv.hidden;  // a shown prompt stays shown
   const mv = n => { const r = n.querySelector(":scope > .rv"), v = n.querySelector(":scope > .rvp"); return JSON.stringify([r?.outerHTML, r?._sig, v?.outerHTML]) };  // a move's menu toggles its own preview, and its payload may change without HTML changing: both go together
@@ -3276,7 +3278,7 @@ function wsMenu(e, ws, w, into){
   }
   const also = mv.slice(1);
   if (also.length) { const a = el("div", "also", h("span", null, "Also")); also.forEach(x => a.append(tagK(btn("", [ico(MI[x.kind], 12), MOVE[x.kind](m, x)[2]], run(x), busy), x.kind))); a._sig = JSON.stringify(also.map(mvSig)); top.push(a) }
-  land.forEach(x => top.push(x.kind === "merge" ? mergeBtn(ws, m, x) : x.kind === "signoff" ? signoffBtn(ws, m, x) : readyBtn(ws, m)));  // under a review it still waits on: merge when you're happy
+  land.forEach(x => top.push(x.kind === "merge" ? mergeBtn(ws, w, m, x) : x.kind === "signoff" ? signoffBtn(ws, m, x) : readyBtn(ws, m)));  // under a review it still waits on: merge when you're happy
   const pk = !all.length && ["needs", "raised"].includes(w.state) && (w.puck || w.name);  // only when it waits on you: you block its MR, or the next move is yours
   if (pk && /^[\p{L}\p{M}\p{Nd}_ .@+~(),/#=%-]{1,200}$/u.test(pk)) {  // greenlight's next step toward the goal, as a prompt (dash.py suggest: the Next model, Haiku by default)
     const currentSuggestion = () => {
@@ -3434,7 +3436,8 @@ function mergeExpected(w, m, x){
   return JSON.stringify(Object.fromEntries(Object.entries(o).filter(([, v]) => v)));
 }
 // Merge: green, only when greenlight says it can merge now. The first click arms it for 5s; the second merges, pinned to the head this button was drawn for.
-function mergeBtn(ws, m, x){
+function mergeBtn(ws, w, m, x){
+  const expected = mergeExpected(w, m, x);
   const box = el("div", "mg"), b = el("button", "go"); b.type = "button"; b.dataset.once = "";
   const cancel = Object.assign(el("button", "lnk", "Cancel"), {type: "button"});
   let t = 0;
@@ -3445,9 +3448,9 @@ function mergeBtn(ws, m, x){
       box.append(cancel); t = setTimeout(idle, 5000); return;
     }
     clearTimeout(t); cancel.remove(); box.className = "mg st"; b.disabled = true; b.replaceChildren(I.spin(), h("span", null, h("b", null, `Merging ${m.ref}…`)));
-    post({cmd: "tree", op: "merge", path: ws, text: box._sig});
+    post({cmd: "tree", op: "merge", path: ws, text: expected});
   };
-  cancel.onclick = idle; idle(); box.append(b); box.dataset.ws = ws; box.dataset.mg = "merge"; box._sig = mergeExpected(wsInfo(ws) || {}, m, x);
+  cancel.onclick = idle; idle(); box.append(b); box.dataset.ws = ws; box.dataset.mg = "merge"; box._sig = JSON.stringify([wsHost(w), m.web_url, expected]);
   return box;
 }
 // Mark ready: takes the draft out of draft (greenlight's own ready cmd). One click: it's undone by marking it draft again.

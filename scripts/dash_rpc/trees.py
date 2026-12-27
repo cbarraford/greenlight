@@ -301,10 +301,10 @@ def _validate_expected_merge(r: dict[str, Any], m: dict[str, Any], expected: dic
     """Reject a confirmed merge when the workspace's eligible MR target drifted since it was armed. The head is never optional."""
     mr = r.get("mr") or {}
     checks = (
-        ("iid", mr.get("iid"), "MR"),
         ("project", r.get("project") or "", "project"),
         ("forge", r.get("forge") or mr.get("forge") or "", "forge"),
         ("ref", mr.get("ref") or "", "MR"),
+        ("iid", mr.get("iid"), "MR"),
         ("sha", mr.get("sha") or "", "head"),
         ("target", m.get("target") or mr.get("target_branch") or "", "target branch"),
         ("how", m.get("how") or "", "merge action"),

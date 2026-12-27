@@ -1109,6 +1109,7 @@ for _bad_exp in (
     {**_good_exp, "iid": True},
     {k: v for k, v in _good_exp.items() if k != "sha"},  # a confirmation that can't name its head
     {"_invalid": "invalid merge target payload"},
+    {},
 ):
     _drift = dash.tree_merge("/w/b", expected=_bad_exp)
     assert "error" in _drift and len(_ran) == _ran_before, (_bad_exp, _drift)
