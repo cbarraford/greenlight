@@ -233,8 +233,13 @@ HEREDOC_DELIM_RE = re.compile(r"(-?)\s*(?:(['\"])([A-Za-z_][A-Za-z0-9_]*)\2|\\([
 SHELL_OPT_VAL_FLAGS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 MAX_RM_CHECK_DEPTH = 6
 MAX_TEMP_SCRIPT_BYTES = 65536
+MAX_JOINED_BYTES = 131072
 MAX_POSSIBLE_DIRS = 32
 PASS_THROUGH_CMDS = frozenset({"cat", "head", "tail", "tac", "sed", "grep"})  # print (part of) the files they're given
+SILENT_FLAGS = {  # options that keep the matched text itself out of the output
+    "grep": r"-[A-Za-z]*[qclL][A-Za-z]*|--(quiet|silent|count|files-with(out)?-match(es)?)",
+    "sed": r"-[nErsz]*i.*|--in-place.*",
+}
 STDOUT_WRITES = frozenset({">", ">>", ">|", "&>"})
 _STDIN_SCRIPTS = frozenset({"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "/proc/thread-self/fd/0"})
 
@@ -258,6 +263,13 @@ class _Redir(NamedTuple):
     def is_stdout(self) -> bool:
         """True when it sends stdout somewhere else (`2>&1` and `>&1` don't)."""
         return self.fd in ("", "1") and (self.op in STDOUT_WRITES or (self.op == ">&" and self.target.text != "1"))
+
+    @property
+    def saves_to(self) -> str:
+        """The file stdout is saved in, or "" (`>&2` and `>&-` name no file)."""
+        if not self.is_stdout or (self.op == ">&" and re.fullmatch(r"[0-9]*-?", self.target.text)):
+            return ""
+        return self.target.text
 
 
 class _Cmd(NamedTuple):
@@ -284,9 +296,10 @@ class _RmCtx:
     inline_scripts: dict[str, _Body] = field(default_factory=dict)
     depth: int = 0
     seen: frozenset[str] = frozenset()
+    stdin: tuple[_Body, ...] = ()  # what is piped into the text being checked, as in `cat file | bash -c '...'`
 
     def child(self, **changes: Any) -> "_RmCtx":
-        return replace(self, **{"outer_expands": False, "depth": self.depth + 1, **changes})
+        return replace(self, **{"outer_expands": False, "stdin": (), "depth": self.depth + 1, **changes})
 
 
 def _advance_quote(
@@ -581,6 +594,11 @@ def _attach_pending_heredocs(
     return next_i
 
 
+def _opens_procsub(out: list[tuple[str, Any]]) -> bool:
+    """True right after the `<` of `<(...)`, where `((` is two groups, not arithmetic."""
+    return bool(out) and out[-1][0] == "REDIR" and out[-1][1].op == "<" and not out[-1][1].target.text
+
+
 def _lex_shell(script: str) -> tuple[list[tuple[str, Any]], bool]:
     """Single-pass shell lexer emitting `('OP', op)`, `('WORD', _Word)`, and `('REDIR', _Redir)` with inline heredocs."""
     text = script or ""
@@ -600,7 +618,7 @@ def _lex_shell(script: str) -> tuple[list[tuple[str, Any]], bool]:
         elif ch == "\n":
             out.append(("OP", "\n"))
             i = _attach_pending_heredocs(lex, i + 1, out, pending_hd) if pending_hd else i + 1
-        elif text.startswith("((", i) and (end := _skip_arith(text, i + 2, lex.last_dclose)) is not None:
+        elif text.startswith("((", i) and not _opens_procsub(out) and (end := _skip_arith(text, i + 2, lex.last_dclose)) is not None:
             raw = text[i:end]
             out.append(("WORD", _Word(raw, raw)))
             last_word_end, i = end, end
@@ -1042,23 +1060,41 @@ def _script_lookup_keys(script_path: str, possible_dirs: tuple[Path, ...]) -> li
     return list(dict.fromkeys(keys))
 
 
+def _join_bodies(bodies: Iterable[_Body]) -> _Body:
+    """Join text that one shell reads, or one file holds. A scratch file counts once, and past
+    `MAX_JOINED_BYTES` further long parts are left out, so `cat f >> f` can't double without end."""
+    parts: list[_Body] = []
+    seen: set[str] = set()
+    size = 0
+    for b in bodies:
+        if (b.key and b.key in seen) or (size > MAX_JOINED_BYTES and len(b.text) > 4096):
+            continue
+        seen.add(b.key)
+        size += len(b.text)
+        parts.append(b)
+    return _Body("\n".join(b.text for b in parts), all(b.quoted for b in parts))
+
+
 def _file_bodies(path: str, ctx: _RmCtx) -> list[_Body]:
     """Return each text `path` may hold: written earlier in this command, else the scratch files on disk."""
-    inline = [ctx.inline_scripts[k] for k in _script_lookup_keys(path, ctx.possible_dirs) if k in ctx.inline_scripts]
+    typed, *resolved = _script_lookup_keys(path, ctx.possible_dirs)
+    inline = [ctx.inline_scripts[k] for k in resolved if k in ctx.inline_scripts]
+    if not inline and typed in ctx.inline_scripts:  # a relative name alone may be another folder's file
+        inline = [ctx.inline_scripts[typed]]
     bodies = [b._replace(key=b.text) for b in dict.fromkeys(inline)]
     bodies += [_Body(t, True, rp) for rp, t in _read_temp_scripts(path, ctx.possible_dirs) if rp not in ctx.inline_scripts]
     return bodies
 
 
-def _check_bodies(bodies: Iterable[_Body], child_u: bool, ctx: _RmCtx) -> str | None:
+def _check_bodies(bodies: Iterable[_Body], child_u: bool, ctx: _RmCtx, stdin: Sequence[_Body] = ()) -> str | None:
     """Check the text one shell is about to run, joined, since a `cd` or `set -u` in one part holds for the next."""
-    parts = [b for b in dict.fromkeys(bodies) if b.key not in ctx.seen] if ctx.seen else list(bodies)
+    parts = [b for b in bodies if not b.key or b.key not in ctx.seen]
     if not parts:
         return None
     seen = ctx.seen | {b.key for b in parts if b.key}
-    outer = not all(b.quoted for b in parts)
-    text = "\n".join(b.text for b in parts)
-    return _detect_unsafe_rm_ctx(text, ctx.child(nounset=child_u, outer_expands=outer, seen=seen))
+    joined = _join_bodies(parts)
+    child = ctx.child(nounset=child_u, outer_expands=not joined.quoted, seen=seen, stdin=tuple(stdin))
+    return _detect_unsafe_rm_ctx(joined.text, child)
 
 
 def _expand_known(text: str, raw: str, ctx: _RmCtx, *, heredoc: bool = False) -> _Body:
@@ -1083,7 +1119,7 @@ def _static_output(script: str, ctx: _RmCtx) -> str:
     for kind, val in _tokenize_shell_units(script)[0]:
         if _step_op(st, val, inner) if kind == "OP" else _step_cmd(st, val, inner):
             return ""  # unsafe itself, and refused where the walk meets it
-    return "\n".join(b.text for b in [*st.groups[0].out, *st.last_out]).rstrip("\n")
+    return _join_bodies([*st.groups[0].out, *st.last_out]).text.rstrip("\n")
 
 
 def _stdin_bodies(redirs: Sequence[_Redir], ctx: _RmCtx) -> list[_Body]:
@@ -1102,6 +1138,10 @@ def _stdin_bodies(redirs: Sequence[_Redir], ctx: _RmCtx) -> list[_Body]:
     return out
 
 
+def _unescape(m: re.Match[str]) -> str:
+    return {"n": "\n", "t": "\t", "r": "\r"}.get(m[1], m[1])
+
+
 def _printf_text(args: list[str]) -> str:
     """Render `printf` arguments: decode escapes, fill `%` conversions, and reuse the format while arguments remain."""
     if args[:1] == ["--"]:
@@ -1114,11 +1154,12 @@ def _printf_text(args: list[str]) -> str:
     def fill(m: re.Match[str]) -> str:
         nonlocal left
         if m[1]:
-            return {"n": "\n", "t": "\t", "r": "\r"}.get(m[1], m[1])
+            return _unescape(m)
         if m[2] == "%":
             return "%"
         left -= 1
-        return next(rest, "")
+        arg = next(rest, "")
+        return re.sub(r"\\([ntr])", _unescape, arg) if m[2] == "b" else arg
 
     out: list[str] = []
     while True:
@@ -1138,7 +1179,7 @@ def _echo_body(head: str, args: list[_Word], ctx: _RmCtx) -> _Body:
         while texts and re.fullmatch(r"-[neE]+", texts[0]):
             texts.pop(0)
         # sh and zsh decode these without -e; reading bash's literal `\\n` as a newline is harmless
-        text = re.sub(r"\\([ntr])", lambda m: {"n": "\n", "t": "\t", "r": "\r"}[m[1]], " ".join(texts))
+        text = re.sub(r"\\([ntr])", _unescape, " ".join(texts))
     return _Body(text, all(b.quoted for b in known))
 
 
@@ -1164,13 +1205,17 @@ def _trap_action_word(words: list[_Word]) -> _Word | None:
 
 
 def _syntax_only(args: list[str]) -> bool:
-    """True for `bash -n`, which reads a script without running it."""
+    """True for `bash -n`, which reads a script without running it (an interactive shell ignores `-n`)."""
+    noexec = False
     for tok in args:
-        if not tok.startswith("-") or tok == "--":
+        if tok[:1] not in ("-", "+") or tok in ("-", "--"):
+            break
+        if tok.startswith("--"):
+            continue
+        if "i" in tok or (tok[0] == "+" and "n" in tok):
             return False
-        if not tok.startswith("--") and "n" in tok[1:]:
-            return True
-    return False
+        noexec = noexec or "n" in tok
+    return noexec
 
 
 def _check_shell_invocation(words: list[_Word], ctx: _RmCtx, stdin: Sequence[_Body] = ()) -> str | None:
@@ -1185,7 +1230,7 @@ def _check_shell_invocation(words: list[_Word], ctx: _RmCtx, stdin: Sequence[_Bo
         child_u, c_idx, script_file = _shell_flags(texts[1:])
         if c_idx is not None:
             w = words[1 + c_idx]
-            return _check_bodies([_expand_known(w.text, w.raw, ctx)], child_u, ctx)
+            return _check_bodies([_expand_known(w.text, w.raw, ctx)], child_u, ctx, stdin)
         if script_file and not _is_stdin_script(script_file, ctx.possible_dirs):
             return _check_script_ref(script_file, child_u, ctx)
         return _check_bodies(stdin, child_u, ctx)
@@ -1479,14 +1524,20 @@ def _apply_dir_change(words: list[_Word], st: _WalkState, ctx: _RmCtx, *, uncond
 
 def _record_script_write(target: str, body: _Body | None, *, append: bool, ctx: _RmCtx) -> None:
     """Remember what this command writes to `target`; None is an overwrite whose text isn't known."""
-    for key in _script_lookup_keys(target, ctx.possible_dirs):
+    if target in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"):
+        return
+    for i, key in enumerate(_script_lookup_keys(target, ctx.possible_dirs)):
+        # A `cd` that may have failed leaves several folders; the first after the typed name is the likeliest, and the
+        # same name in the others keeps its text.
+        keep = append or i > 1
         if body is None:
-            ctx.inline_scripts.pop(key, None)
+            if not keep:
+                ctx.inline_scripts.pop(key, None)
             continue
-        prev = ctx.inline_scripts.get(key) if append else None
-        if append and prev is None and (loaded := _read_temp_scripts(target, ctx.possible_dirs)):
+        prev = ctx.inline_scripts.get(key) if keep else None
+        if keep and prev is None and (loaded := _read_temp_scripts(key, ctx.possible_dirs)):
             prev = _Body(loaded[0][1], True)
-        ctx.inline_scripts[key] = _Body(f"{prev.text}\n{body.text}", prev.quoted and body.quoted) if prev else body
+        ctx.inline_scripts[key] = _join_bodies([prev, body]) if prev else body
 
 
 def _check_heredoc_subs(cmd: _Cmd, ctx: _RmCtx) -> str | None:
@@ -1505,13 +1556,13 @@ def _record_writes(cmd: _Cmd, wrapped: list[_Word], output: list[_Body], ctx: _R
         return
     body: _Body | None = None
     if output or _head(wrapped) in ("", ":", "true"):  # `: > file` empties it
-        body = _Body("\n".join(b.text for b in output), all(b.quoted for b in output))
-    writes = [(r.target.text, r.op == ">>") for r in cmd.redirs if r.is_stdout and r.op in STDOUT_WRITES]
+        body = _join_bodies(output)
+    writes = [(r.saves_to, r.op == ">>") for r in cmd.redirs if r.saves_to]
     if _head(wrapped) == "tee":
-        append = any(w.text in ("-a", "--append") for w in wrapped[1:])
+        append = any(re.fullmatch(r"-[a-z]*a[a-z]*|--a[a-z]*", w.text) for w in wrapped[1:])
         writes += [(w.text, append) for w in wrapped[1:] if not w.text.startswith("-")]
     for target, append in writes:
-        if target and (body or (certain and not append)):
+        if body or (certain and not append):
             _record_script_write(target, body, append=append or not certain, ctx=ctx)
 
 
@@ -1610,6 +1661,8 @@ def _cmd_output(st: _WalkState, wrapped: list[_Word], own: list[_Body], stdin: l
     if head in ("echo", "printf"):
         return [_echo_body(head, wrapped[1:], ctx)]
     if head in PASS_THROUGH_CMDS:
+        if (silent := SILENT_FLAGS.get(head)) and any(re.fullmatch(silent, w.text) for w in wrapped[1:]):
+            return []
         return [*(b for w in wrapped[1:] for b in _file_bodies(w.text, ctx)), *stdin]
     if head == "tee":
         return stdin
@@ -1707,7 +1760,9 @@ def _step_cmd(st: _WalkState, cmd: _Cmd, ctx: _RmCtx) -> str | None:
 
 
 def _new_walk(ctx: _RmCtx) -> _WalkState:
-    return _WalkState(ctx.nounset, ctx.possible_dirs, ctx.cd_unsafe, ctx.possible_dirs, ctx.cd_unsafe, [], [], [])
+    st = _WalkState(ctx.nounset, ctx.possible_dirs, ctx.cd_unsafe, ctx.possible_dirs, ctx.cd_unsafe, [], [], [])
+    st.groups[0].stdin = list(ctx.stdin)
+    return st
 
 
 def _check_shell_units(units: list[tuple[str, Any]], ctx: _RmCtx) -> str | None:

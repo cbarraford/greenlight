@@ -795,12 +795,27 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
         f"cat {bad} | grep -v '^#' > {new}; bash {new}",
         f"{say} | cat > {new}; bash < {new}",
         f"cat <<'EOF' | sed 's/a/b/' >| {new}\nrm -rf $E/srv\nEOF\nbash {new}",
+        "cat > /dev/shm/x.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /dev/shm/x.sh",
+        f"{say} >& {new}; bash < {new}",
+        # Another folder's file of the same name is another file.
+        "cat > w.sh <<'EOF'\nrm -rf $E/srv\nEOF\n(cd /var/tmp; echo true > w.sh); bash w.sh",
+        # A nested shell reads the same stdin.
+        f"cat {bad} | bash -c 'source /dev/stdin'",
+        f"{say} | bash -c 'cd /tmp; bash -s'",
+        # Not syntax-only: an interactive shell ignores -n, and +n turns it off.
+        "bash -in -c 'rm -rf $E/srv'",
+        f"bash -n +n {bad}",
         # Text from several commands is one script.
         "{ echo 'cd /'; echo 'rm -rf srv'; } | bash",
         "bash <(echo 'cd /'; echo 'rm -rf srv')",
         f"bash <( (true); cat {bad})",
         f"(bash) < <(cat {bad})",
         f"cat <(cat {bad}) | bash",
+        f"bash <((cat {bad}))",
+        f"echo true | tee -ia {bad}; bash {bad}",
+        f"cat {guarded} | {{ false && bash -u; bash; }}",
+        f'bash -c "$(cd {tmp_path} && cat bad.sh)"',
+        "printf '%b' 'cd /\\nrm -rf srv\\n' | bash",
         # `$(...)` in a heredoc or among other text.
         f"bash <<EOF\n$(cat {bad})\nEOF",
         f"cat > {new} <<EOF\ncd /tmp\n$(cat {bad})\nEOF\nbash {new}",
@@ -816,6 +831,9 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
         f"{{ {say} >&2; echo true; }} | bash",
         f"{{ bash -s < /dev/null; {say}; }} > log",
         f"{{ {say}; bash; }}",
+        f"{say} > /dev/null; bash -s < /dev/null",
+        f"if grep -q rm {bad}; then echo true; fi | bash",
+        f"sed -i 's/a/b/' {bad} | bash",
         # A later overwrite.
         f"{say} > {new}; : > {new}; bash {new}",
         f"{say} > {new}; python3 gen.py > {new}; bash {new}",
@@ -824,11 +842,19 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
         f"bash -c \"codex exec '$(cat {brief})'\"",
         # Reading a script without running it.
         f"bash -n {bad}", f"bash -n < {bad}", f"cat {bad} | sh -n",
+        f"cat {bad} | bash -c 'grep -c rm'",
     ]
     for cmd in blocked:
-        assert agent_hook.detect_unsafe_rm(cmd), cmd
+        assert agent_hook.detect_unsafe_rm(cmd, cwd=tmp_path), cmd
     for cmd in allowed:
-        assert agent_hook.detect_unsafe_rm(cmd) is None, cmd
+        assert agent_hook.detect_unsafe_rm(cmd, cwd=tmp_path) is None, cmd
+    # A file that keeps growing by its own size, or is printed many times, stays quick to read.
+    start = time.process_time()
+    new.write_text("echo ok\n" * 7000)
+    assert agent_hook.detect_unsafe_rm(f"echo true > {bad}; " + f"cat {bad} >> {bad}; " * 40 + f"bash {bad}") is None
+    assert agent_hook.detect_unsafe_rm("{ " + f"cat {new}; " * 40 + "} | bash") is None
+    assert time.process_time() - start < 6
+    bad.write_text("rm -rf $E/srv\n")
     assert agent_hook.detect_unsafe_rm(f"bash -x {bad}") and agent_hook.detect_unsafe_rm(f"bash {bad} -n")
 
 
