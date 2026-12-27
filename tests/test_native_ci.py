@@ -15,7 +15,7 @@ def test_native_ci(tmp_path):
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path),
            "GITHUB_OUTPUT": str(tmp_path / "outputs"), "GITHUB_EVENT_NAME": "pull_request",
            "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "PY": "success"}
-    perf = {"scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "scripts/web_terminal.py", "app/dashboard.html",
+    perf = {"scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "app/dashboard.html",
             "app/terminal.html", "tests/perf_baseline.json", "tests/bench_panes.py"}  # what runs the benchmark gate
 
     def git(*args):
@@ -30,7 +30,7 @@ def test_native_ci(tmp_path):
         ("scripts/dash.py", False), ("app/Sources/App.swift", True), ("tests/test_uitest_l1.py", True),
         ("tests/perf_baseline.json", False), ("tests/bench_panes.py", False), ("tests/test_dash.py", False),
         ("tests/answer_probe.js", True), ("tests/ssh_loopback.py", True), ("scripts/tryout.py", False), ("scripts/run_py_tests.py", True),
-        ("tests/test_queue.cjs", True), ("scripts/web_terminal.py", True), (".github/actions/setup-playwright/action.yml", True),
+        ("tests/test_queue.cjs", True), (".github/actions/setup-playwright/action.yml", True),
         ("app/dashboard.html", True), ("app/terminal.html", True), ("app/dashboard.html", True),
     ]:
         path = tmp_path / name

@@ -1564,7 +1564,6 @@ def trees_payload(
     *,
     frame: Any = None,
     board: dict[str, Any] | None = None,
-    drain_pane_events: bool = True,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
     """The Basement's sidebar: every worktree with its live agent and greenlight's state, tmux panes, usage."""
@@ -1589,7 +1588,7 @@ def trees_payload(
         if board is not None and frame is not None:
             ug, hm = board["usage"], board.get("hostMetrics")
             bp = active_frame.pane_states if active_frame.pane_states is not None else bp_fn(active_frame.tmux[0])
-            rh, pe = rh_fn(ts), (pe_fn() if drain_pane_events else [])
+            rh, pe = rh_fn(ts), pe_fn()
             sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
         else:
             ug_fn = resolve("usage_now", _default_usage_now)
@@ -1604,7 +1603,7 @@ def trees_payload(
                 f_rh = pool.submit(contextvars.copy_context().run, rh_fn, ts)
                 f_ug = pool.submit(contextvars.copy_context().run, ug_fn)
                 f_hm = pool.submit(contextvars.copy_context().run, hm_fn)
-                sf, pe = sf_fn(), (pe_fn() if drain_pane_events else [])
+                sf, pe = sf_fn(), pe_fn()
                 bp = reuse_bp if f_bp is None else f_bp.result()
                 rh, ug, hm = f_rh.result(), f_ug.result(), f_hm.result()
     return {
