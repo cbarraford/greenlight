@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -56,10 +57,11 @@ def on(row=None):
 # ---- what Greenlight already tried
 
 def _mine(row, recs, now=None):
-    """The answers Greenlight gave itself on this workspace's current step in the last day, oldest first."""
+    """The answers Greenlight gave itself on this workspace's current step in the last day, oldest first. Unparking starts over."""
     since, step = (now or time.time()) - DAY, (row.get("next") or {}).get("step")
-    return [r for r in recs if r.get("acts") and r.get("answer_via") == "auto" and r.get("worktree_id") == row.get("id")
-            and r.get("step") == step and (r.get("answered") or r.get("ts") or 0) > since and not r.get("undone")]
+    auto = [r for r in recs if r.get("acts") and r.get("answer_via") == "auto" and r.get("worktree_id") == row.get("id") and not r.get("undone")]
+    since = max([since, *(r.get("did_at") or 0 for r in auto if r.get("did") in ("done", "over") and (decisions.chosen(r) or {}).get("id") == "park")])
+    return [r for r in auto if r.get("step") == step and (r.get("answered") or r.get("ts") or 0) > since]
 
 
 def _tries(row, recs):
@@ -81,14 +83,15 @@ def _running(row, recs, key=""):
 
 
 def _tried_out(row, recs):
-    """Nothing is left to try on what holds this head: the step's tries are used up, or the agent sent for this very head
+    """Nothing is left to try on an audit's objections: the tries at them are used up, or the agent sent for this very head
     finished without changing it (the audit asks once per head, so nothing would ask again)."""
     import asks  # noqa: PLC0415
-    tries, sha = _tries(row, recs), (row.get("mr") or {}).get("sha")
+    tries = [r for r in _tries(row, recs) if AUDIT_RE.search(str(r.get("raw") or "")) or str(r.get("key") or "").startswith("@rereview:")]
+    sha = (row.get("mr") or {}).get("sha")
     if len(tries) >= TRIES:
         return True
     return any(
-        r.get("sha") == sha and AUDIT_RE.search(str(r.get("raw") or "")) and r.get("did") in ("done", "over")
+        r.get("sha") == sha and r.get("did") in ("done", "over")
         and time.time() - (r.get("did_at") or 0) > asks.AGAIN_SECS for r in tries)
 
 
@@ -103,6 +106,10 @@ def _objections(res):
     return names if names <= set(OBJECTIONS) else None
 
 
+def _keep_objections(row, res):
+    later(row, [f"{f.get('contract')}: {f.get('evidence') or f.get('question') or 'objection with no evidence'}" for f in res["failed"]])
+
+
 def assumed_good(row, res):
     """Whether a merge audit's objections are passed over: YOLO is on, none is a suspected secret, and every try is used up."""
     if res.get("ok") or not _objections(res) or not on(row):
@@ -110,7 +117,7 @@ def assumed_good(row, res):
     recs = decisions.load()
     if (row.get("agent") or {}).get("state") == "working" or _running(row, recs) or not _tried_out(row, recs):
         return False
-    later(row, [f"{f.get('contract')}: {f.get('evidence') or f.get('question') or 'objection with no evidence'}" for f in res["failed"]])
+    _keep_objections(row, res)
     diag.event("guard", guard="safety", did="assumed_good")
     return True
 
@@ -124,19 +131,20 @@ def passes_push(row, sha, res):
     prefix = fullsend.hold_key(row, sha, "")  # this commit over this PR head, whatever state the checkout was in
     rec = next((r for r in reversed(decisions.load()) if str(r.get("key") or "").startswith(prefix) and ":audit:" in r["key"]), None)
     act = decisions.chosen(rec) if rec else None
-    return bool(rec and act and rec.get("worktree_id") == row.get("id") and rec.get("answer_via") == "auto" and not rec.get("undone")
-                and names <= set(act.get("past_audit") or ()))
+    if not (rec and act and rec.get("worktree_id") == row.get("id") and rec.get("answer_via") == "auto" and not rec.get("undone")
+            and names <= set(act.get("past_audit") or ())):
+        return False
+    _keep_objections(row, res)
+    return True
 
 
 # ---- the answer
 
-def _yours(row, slug, raw, key):
+def _yours(row, slug, raw):
     """What waits on you and no agent can move: your hold, your sign-off, the words you're typing, a rebase left halfway."""
     import orchestrate  # noqa: PLC0415
     if row.get("rebase") or (row.get("agent") or {}).get("state") == "unsent_draft" or orchestrate.held(row):
         return True
-    if str(key).startswith("@drift:"):
-        return False  # parked: another target is a different PR
     return slug in YOURS or slug in ("merge-held", "merge") and not AUDIT_RE.search(raw)
 
 
@@ -226,7 +234,8 @@ def question(text, key, ws, kind, ask=False, auto_ok=False):
     raw, native = decisions.split_options(text)
     slug = decisions.slug(decisions.kind_of(kind, key, [decisions.situation(row)]))
     recs = decisions.load()
-    if _yours(row, slug, raw, key) or (row.get("agent") or {}).get("state") == "working" or _running(row, recs, key):
+    drift = str(key).startswith("@drift:")  # its asker pauses the PR and asks once, so this parks it whatever else is going on
+    if not drift and (_yours(row, slug, raw) or (row.get("agent") or {}).get("state") == "working" or _running(row, recs, key)):
         return "later"
     last = next(reversed(_mine(row, recs)), None)
     if last and last.get("did") == "failed" and (decisions.chosen(last) or {}).get("id") == "park":
@@ -285,11 +294,15 @@ def later(row, items):
     return _edit(add)
 
 
-def _settled(entry, rows):
-    """Its PR is verified, merged or gone, so what's left over is final."""
+def _settled(gh, entry, rows):
+    """Its PR is verified, merged or closed, so what's left over is final. One this scan couldn't read is looked up."""
     row = next((r for r in rows if r.get("project") == entry["project"] and (r.get("mr") or {}).get("iid") == entry["iid"]), None)
     mr = (row or {}).get("mr") or {}
-    return not row or mr.get("state") in ("merged", "closed") or (mr.get("verify") or {}).get("verdict") == "pass"
+    if row and not row.get("_stale_forge") and not row.get("_mr_inconclusive"):
+        v = mr.get("verify") or {}
+        return mr.get("state") in ("merged", "closed") or v.get("verdict") == "pass" and not v.get("stale")
+    p = diag.gh_run(gh, "pr", "view", str(entry["iid"]), "--repo", entry["project"], "--json", "state", "--jq", ".state")
+    return p.returncode == 0 and p.stdout.strip() in ("MERGED", "CLOSED")
 
 
 def _public(items):
@@ -334,10 +347,11 @@ def _publish(gh, entry, items, hit):
 
 def file_issues(rows):
     """File what settled PRs left over, on GitHub repos the signed-in account owns; the rest stays in the digest."""
-    due = {k: e for k, e in (state_io.read_json(_file(), {}).get("later") or {}).items()
-           if e.get("forge") == "github" and any(not i.get("filed") and not i.get("local") for i in e["items"]) and _settled(e, rows)}
     gh = shutil.which("gh")
-    if not due or not gh:
+    due = {k: e for k, e in (state_io.read_json(_file(), {}).get("later") or {}).items()
+           if gh and e.get("forge") == "github" and (e.get("retry") or 0) <= time.time()
+           and any(not i.get("filed") and not i.get("local") for i in e["items"]) and _settled(gh, e, rows)}
+    if not due:
         return []
     p = diag.gh_run(gh, "api", "user", "--jq", ".login")
     if p.returncode or not p.stdout.strip():
@@ -349,19 +363,38 @@ def file_issues(rows):
         try:
             safe = _public(items) if mine else []
             url = _publish(gh, e, safe, hit) if safe else None
-        except (OSError, ValueError) as err:
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
             diag.event("guard", guard="safety", did="followup_error", err=type(err).__name__)
-            continue  # the next tick tries again
+            _edit(lambda s, k=k: s["later"][k].update(retry=int(time.time()) + DAY // 4))  # each try costs a model call
+            continue
 
         def mark(s, k=k, url=url, texts=frozenset(i["text"] for i in items), ok=frozenset(i["text"] for i in safe), mine=mine):
             entry = s["later"][k]
             entry.update({"issue": url} if url else {})
             for i in entry["items"]:
                 if i["text"] in texts:
+                    i["ts"] = int(time.time())  # today's news: the digest says why it stayed
                     i.update({"local": "not yours"} if not mine else {"local": "security"} if i["text"] not in ok
                              else {"filed": int(time.time())} if url else {"local": "blocked"})
         _edit(mark)
         done += [url] if url else []
+    return done
+
+
+# ---- questions from before
+
+def answer_open(rows):
+    """Answer the questions that were already open when YOLO came on: nothing would ask them again."""
+    import greenlight  # noqa: PLC0415
+    members, done = {r.get("id"): r for r in rows if on(r)}, []
+    for rec in list(decisions.load()):
+        key, row = str(rec.get("key") or ""), members.get(rec.get("worktree_id"))
+        if (not row or not decisions.is_open(rec) or rec.get("via") != "ping" or not key or key.startswith("@undo:") or rec.get("user_reopened")
+                or (rec.get("asked_why") or {}).get("reason") == "never_auto"):
+            continue  # not one workspace's, or you opened it yourself
+        text = rec.get("raw") or rec["question"] + (f"\nOptions: {' | '.join(rec['options'])}" if rec.get("options") else "")
+        if greenlight.ping(text, key, [row["id"]], rec.get("kind"), ask=True):  # the same key: it replaces the open one
+            done.append(row["name"])
     return done
 
 
@@ -380,7 +413,7 @@ def digest(rows, since):
     parts = [
         (f"Decided for you ({len(auto)})", [f"{names(a)}: {a.get('choice')}" for a in auto]),
         ("Follow-up issues", list(dict.fromkeys(e["issue"] for e, i in kept if i.get("filed") and e.get("issue")))),
-        ("Follow-ups kept here", [f"{e['url'] or e['project']}: {i['text']} ({i['local']})" for e, i in kept if i.get("local")]),
+        ("Follow-ups kept here", [f"{e['url'] or e['project']}: {i['text']} ({i.get('local') or 'not filed yet'})" for e, i in kept if not i.get("filed")]),
         ("Parked or waiting on you", [f"{r['name']}: {(r.get('next') or {}).get('action') or (r.get('next') or {}).get('step') or 'held'}" for r in stuck]),
     ]
     if not auto and not kept and not stuck:
@@ -394,14 +427,14 @@ def tick(rows, now=None):
         return {}
     import greenlight  # noqa: PLC0415
     now = int(now or time.time())
-    filed = file_issues(rows)
+    answered, filed = answer_open(rows), file_issues(rows)
     last = state_io.read_json(_file(), {}).get("digest") or 0
     if now - last < DAY:
-        return {"filed": filed}
+        return {"answered": answered, "filed": filed}
     _edit(lambda s: s.update(digest=now))
     if last and (text := digest(rows, last)):  # the first run only starts the clock
         greenlight.outbox({"text": text, "delivery": "board", "kind": "eod-handoff", "ping_kind": "eod-handoff"})
-    return {"filed": filed, "digest": bool(last)}
+    return {"answered": answered, "filed": filed, "digest": bool(last)}
 
 
 def main():

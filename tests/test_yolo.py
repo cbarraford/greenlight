@@ -95,7 +95,7 @@ def test_trust_prompt_parks(env):
                                    "Possible secret in .env.example", "config.py line 4 includes a private key"])
 def test_a_finding_that_names_a_secret_is_never_passed_over(env, found):
     for _ in range(3):
-        tried(env)
+        tried(env, raw="held by the semantic audit")
     assert not env.yolo.assumed_good(env.row, {"ok": False, "failed": [FAILED["failed"][0] | {"evidence": found}]})
     env.row["next"]["step"] = "verified"
     env.row["mr"]["verify"] = {"phase": "escalated", "defects": [found]}
@@ -115,6 +115,66 @@ def test_a_push_waiting_for_its_yes_does_not_hold_the_publish_question_back(env)
     env.recs[-1]["acts"][0]["pushes"] = True
     assert ask(env) == "later"
     assert ask(env, key="@stuck:ws:publish@f00d:abc1234:diverged") != "later"
+
+
+def test_a_target_changed_under_a_working_agent_still_parks(env):
+    env.row["agent"]["state"] = "working"
+    assert picked(ask(env, "paused\nOptions: Confirm target dev | Keep waiting", key="@drift:x", kind="merge-held")) == "park"
+
+
+def test_unparking_starts_the_tries_over(env):
+    for act in ("tell", "tell", "tell", "fresh"):
+        tried(env, act)
+    assert picked(ask(env)) == "park"
+    tried(env, "park", did="done", did_at=time.time() - 300)
+    assert picked(ask(env)) == "tell"
+
+
+def test_tries_at_something_else_do_not_excuse_an_objection(env):
+    for _ in range(4):
+        tried(env, raw="CI failed twice")
+    assert not env.yolo.assumed_good(env.row, FAILED)
+
+
+@pytest.mark.parametrize(("did", "want"), [(None, "wait"), ("done", "release"), ("over", "release"), ("failed", None)])
+def test_a_rereview_goes_on_after_the_fresh_agent(env, did, want):
+    ans = {"id": "r1", "answered": 1, "acts": [{"id": "fresh", "label": "f"}], "picked": 0, "answer_via": "auto", "did": did}
+    assert env.orchestrate._hold_answer(ans, {}, env.row) == want
+
+
+def test_questions_open_before_yolo_are_answered(env, monkeypatch):
+    base = {"answer": None, "closed": None, "via": "ping", "worktree_id": "wt-ws", "question": "Which way?", "options": ["a", "b"], "kind": "agent-stuck"}
+    env.recs += [base | {"key": "@stuck:ws"}, base | {"key": "@undo:x"}, base | {"key": "k", "user_reopened": True}, base | {"key": "z", "answer": "a"},
+                 base | {"key": "o", "worktree_id": "other"}]
+    sent = []
+    monkeypatch.setattr(env.greenlight, "ping", lambda text, key, *a, **k: sent.append((text, key)) or {"asked": "r"})
+    assert env.yolo.answer_open([env.row]) == ["ws"] and sent == [("Which way?\nOptions: a | b", "@stuck:ws")]
+
+
+def test_an_unread_pr_files_nothing_until_the_forge_says_it_is_over(env, forge):
+    state = {"out": "OPEN"}
+    gh = _gh(forge.calls)
+    forge.monkeypatch.setattr(forge.diag, "gh_run", lambda g, *a, **k: SimpleNamespace(returncode=0, stdout=state["out"], stderr="") if a[0] == "pr" else gh(g, *a, **k))
+    env.yolo.later(env.row, ["A nit"])
+    assert env.yolo.file_issues([]) == []
+    env.row["mr"]["verify"] = {"verdict": "pass", "stale": True}
+    assert env.yolo.file_issues([env.row]) == []
+    state["out"] = "MERGED"
+    assert len(env.yolo.file_issues([])) == 1
+
+
+def test_a_failed_filing_waits_before_another_try(env, forge):
+    import subprocess
+    env.row["mr"]["verify"] = {"verdict": "pass"}
+    env.yolo.later(env.row, ["A nit"])
+    calls = []
+
+    def boom(items):
+        calls.append(1)
+        raise subprocess.TimeoutExpired("x", 1)
+    forge.monkeypatch.setattr(env.yolo, "_public", boom)
+    assert env.yolo.file_issues([env.row]) == [] and env.yolo.file_issues([env.row]) == [] and len(calls) == 1
+    assert "A nit (not filed yet)" in env.yolo.digest([], 0)
 
 
 def test_your_holds_are_left_alone(env, monkeypatch):
@@ -171,7 +231,7 @@ FAILED = {"ok": False, "failed": [{"contract": "NoScopeCreep", "check": "diff_ma
 def test_audit_is_assumed_good_only_once_tries_are_used_up(env):
     assert not env.yolo.assumed_good(env.row, FAILED)
     for _ in range(3):
-        tried(env)
+        tried(env, raw="held by the semantic audit")
     assert env.yolo.assumed_good(env.row, FAILED)
     secret = {"ok": False, "failed": [*FAILED["failed"], {"contract": "SafeToPublish", "check": "no_secrets_or_pii"}]}
     for res in (secret, FAILED | {"unverified": True}, FAILED | {"error": "x"}, FAILED | {"closed": True}, {"ok": False, "failed": []}):
@@ -192,10 +252,10 @@ def test_a_held_merge_goes_through_once_tries_are_used_up(env, monkeypatch):
     mr = env.row["mr"] | {"target_branch": "main"}
 
     def owner():
-        return evaluator.audited_merge(ws, mr, ["gh", "pr", "merge"], full_send=True, gl=env.greenlight)[0]
+        return evaluator.audited_merge(ws, mr, ["gh", "pr", "merge"], gl=env.greenlight)[0]
     assert owner() == "me"
     for _ in range(3):
-        tried(env)
+        tried(env, raw="held by the semantic audit")
     assert owner() == "greenlight"
 
 
@@ -205,6 +265,7 @@ def test_push_goes_past_only_the_objection_answered_for_this_commit(env):
     assert q["acts"][0]["past_audit"] == ["NoScopeCreep"]
     env.recs.append({"key": key, "acts": q["acts"], "picked": 0, "answer_via": "auto", "worktree_id": "wt-ws"})
     assert env.yolo.passes_push(env.row, "f00d", FAILED)
+    assert "NoScopeCreep" in (env.home / "yolo.json").read_text()  # what it passed over is a follow-up
     assert not env.yolo.passes_push(env.row, "beef", FAILED)
     env.recs[-1] |= {"sha": SHA, "step": "ci_green", "answered": time.time() - 900, "did": "over", "did_at": time.time() - 600}
     assert picked(ask(env, "The semantic audit blocked publication: NoScopeCreep: touches the footer", key=key, kind="audit-blocked")) == "fresh"

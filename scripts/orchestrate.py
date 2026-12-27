@@ -1246,7 +1246,7 @@ def _hold_answer(ans, hold, r):
         picked = (asks.chosen(ans) or {}).get("id")
         if picked == "o0" and yolo.on(r):
             return "release"
-        if picked not in asks.ACTING:
+        if picked not in asks.ACTING and not (picked == "fresh" and yolo.on(r)):  # YOLO's last turn: another agent, then on
             return None
         return "wait" if not did and fullsend.is_member(r) else "release"
     if ans.get("choice") is not None:

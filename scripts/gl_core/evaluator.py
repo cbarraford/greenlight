@@ -531,7 +531,7 @@ def audited_merge(ws: dict[str, Any], mr: dict[str, Any], merge: list[str], *, f
     )
     if v.get("pending"):
         return "ci", f"automerge waits on the semantic audit of {(mr.get('sha') or '')[:8]}", merge
-    if pin and full_send and not v.get("ok") and gl._mod("yolo").assumed_good({**ws, "mr": mr, "next": {"step": "merge"}}, v):
+    if pin and not v.get("ok") and gl._mod("yolo").assumed_good({**ws, "mr": mr, "next": {"step": "merge"}}, v):
         return "greenlight", "merge (YOLO: every try used up, assumed good) (full send)", pin
     if not v.get("ok") or not pin:
         manual_pin = merge + ["--match-head-commit" if github else "--sha", mr["sha"]] if mr.get("sha") else merge
