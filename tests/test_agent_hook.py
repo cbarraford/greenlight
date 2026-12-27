@@ -4,6 +4,7 @@ import json
 import os
 import pwd
 import subprocess
+import time
 from unittest import mock
 
 import agent_hook
@@ -388,7 +389,11 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         'set -o nounset; set +o nounset; rm -rf "${E:?}/srv"',
         '(set -u; echo ok); rm -rf "${E:?}/srv"',  # set -u scoped to subshell
         'false && set -u; rm -rf "${E:?}/srv"',  # conditional set -u never runs
+        'false &&\nset -u; rm -rf "${E:?}/srv"',  # conditional set -u across newline
         'if set -u; then rm -rf "${E:?}/srv"; fi',  # conditional clause
+        'if false; then set -u; fi; D="$E/srv"; rm -rf "${D:?}"',  # branch body
+        'f() { :; set -u; }; D="$E/srv"; rm -rf "${D:?}"',  # uncalled function body
+        'false && { :; set -u; }; D="$E/srv"; rm -rf "${D:?}"',  # conditional block
         'set -u; E=" "; rm -rf ${E:?}/srv',  # unquoted ${E:?} still word-splits whitespace to /srv
         'set -u; rm -rf "$E/srv"',  # missing ${E:?}
         'set -u; rm -rf "${E:?}/$SUB"',  # second variable unguarded
@@ -411,6 +416,7 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "rm -rf /srv",
         "rm -rf /srv/",
         "rm -rf /srv/*",
+        "rm -rf /srv/***",
         "rm -rf /srv /main /wt /gl",
         "rm -rf /tmp",
         "rm -rf /tmp/*",
@@ -418,9 +424,20 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "rm -rf /tmp/verify-abc/..",
         "rm -rf /tmp/a/../../srv",
         "cd / && rm -rf srv",
+        "cd /srv && rm -rf *",
+        "cd /tmp && rm -rf *",
         'cd "$E/srv" && rm -rf *',
-        # Wrappers (bare & path-qualified), loops, subshells, find/xargs, eval, trap, and nested shells
+        'cd "$E/srv" && cd data && rm -rf *',
+        'cd "$E/srv" && cd - && rm -rf *',
+        'cd "$E/srv"; false && cd /tmp/rig; rm -rf *',
+        'cd "$E/srv" && bash -c "rm -rf *"',
+        'cd "$E/srv" && eval "rm -rf *"',
+        'cd "$E/srv" && echo "$(rm -rf *)"',
+        'pushd "$E/srv" && rm -rf *',
+        'CDPATH= cd "$E/srv" && rm -rf *',
+        # Wrappers (bare & path-qualified), loops, subshells, find/xargs, eval, trap, outer-expanded single quotes
         "bash -c 'rm -rf $E/srv'",
+        'bash -c "rm -rf \'$E/srv\'"',
         'sh -c "rm -rf $E/srv"',
         'set -u; bash -c \'rm -rf "${E:?}/srv"\'',  # child bash does not inherit parent set -u
         "sudo rm -rf $E/srv",
@@ -429,27 +446,43 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "FOO=1 env -u BAR rm -rf $E/srv",
         "timeout 5 rm -rf $E/srv",
         "eval 'rm -rf $E/srv'",
+        'eval "rm -rf \'$E/srv\'"',
         'trap \'rm -rf "$E/srv"\' EXIT',
+        'trap "rm -rf \'$E/srv\'" EXIT',
         "(cd /tmp && rm -rf $E/srv)",
         'for d in a b; do rm -rf "$d/srv"; done',
         "find /tmp/x -exec rm -rf $E/srv +",
         'find "$E/srv" -mindepth 1 -exec rm -rf {} +',
+        'find "$E/srv" -type f -exec rm -f {} +',
+        'cd "$E/srv" && find -mindepth 1 -delete',
+        "find -O3 /srv -delete",
         "find /srv -delete",
         r"find . -exec sh -c 'rm -rf $E/srv' \;",
         "xargs rm -rf $E/srv",
+        "xargs --arg-file /tmp/l rm -rf /srv",
+        "echo a | xargs --replace rm -rf {}",
+        "echo a | xargs -J % rm -rf %",
         'echo "$E/srv" | xargs rm -rf',
         "echo a | xargs sh -c 'rm -rf $E/srv' _",
         "rm -rf -- \"$E/srv\"",
         "/bin/rm --recursive --force $E/srv",
-        # Heredocs, here-strings, bit-shifts, quoted <<EOF, unclosed heredocs, and >> append
+        # ANSI-C $'...' escapes and unterminated quotes
+        r"echo $'it\'s'; rm -rf $E/srv",
+        # Heredocs (adjacent, >> append, multi-line quotes, $(cat <<'EOF'), unquoted single-quote $(), <<<, ((1<<n)))
         "bash <<'EOF'\nrm -rf $E/srv\nEOF",
+        "bash<<'EOF'\nrm -rf /srv\nEOF",
+        "bash <<EOF\nrm -rf '$E/srv'\nEOF",
         "cat > /tmp/setup-rig.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/setup-rig.sh",
         "cat >/tmp/setup-rig2.sh <<'EOF'\nrm -rf $E/srv\nEOF\nsh /tmp/setup-rig2.sh",
         "cat >> /tmp/setup-rig3.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/setup-rig3.sh",
+        "cat > /tmp/a.sh <<'A'\nrm -rf /srv\nA\ncat >> /tmp/a.sh <<'B'\ntrue\nB\nbash /tmp/a.sh",
         "E=''; echo '<<EOF'\nrm -rf $E/srv",
+        "echo '\n<<EOF\n'; rm -rf $E/srv\necho '\nEOF\n'",
+        "git commit -m \"$(cat <<'EOF'\nDon't break\nEOF\n)\"\nrm -rf $E/srv",
         'grep -q ok <<< "ready"\nrm -rf $E/srv',
         "echo $((1<<n))\nrm -rf $E/srv",
         "cat <<EOF\n$(rm -rf $E/srv)\nEOF",
+        "cat <<EOF\n'$(rm -rf /srv)'\nEOF",
         "cat <<EOF\nrm -rf $E/srv",  # unclosed heredoc must not swallow lines
         "if rm -rf $E/srv; then echo ok; fi",
         'set -u\nrm -rf "$E/srv"',
@@ -473,6 +506,9 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "bash -u <<'EOF'\nrm -rf \"${E:?}/srv\"\nEOF",
         "rm -rf /tmp/verify-abc123",
         "rm -rf /tmp/verify-abc123/srv",
+        'cd "$REPO" && rm -rf /tmp/verify-abc/x 2>/dev/null',
+        'cd "$REPO" && find /tmp/rig/a -exec rm -rf {} +',
+        'set -u\ncat <<EOF\n$(rm -rf "${E:?}/x")\nEOF',
         "rm -rf build ./dist",
         'rm -f "$E/file"',
         "rm -- -rf",
@@ -486,11 +522,11 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     for cmd in allowed:
         assert agent_hook.detect_unsafe_rm(cmd) is None, f"unexpected block: {cmd!r}"
 
-    # Linear-time trailing-slash handling (no quadratic regex backtracking).
-    import time
+    # Linear-time trailing-slash and arithmetic-shift handling (no quadratic backtracking/scanning).
     t0 = time.monotonic()
     assert agent_hook.detect_unsafe_rm("rm -rf /tmp/" + "/" * 8000 + "x") is None
-    assert time.monotonic() - t0 < 0.2
+    assert agent_hook.detect_unsafe_rm("((1<<X))\n" * 4000) is None
+    assert time.monotonic() - t0 < 1.0
 
     # Pre-written temp rig scripts under a temp root are inspected; repo scripts outside temp roots are not.
     rig_dir = tmp_path / "rig"
