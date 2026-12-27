@@ -7992,9 +7992,13 @@ function syncScreen(){
 }
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
 function keysBack(){  // the app says so when CenterWeb takes them back (a non-key window may get no DOM focus event), and window focus does too
-  const n = ringLater, rk = ringKeyLater, f = focusLater; keysAway = false; ringLater = ""; ringKeyLater = null; focusLater = null;
-  if (f && document.activeElement === document.body) f();  // f looks its element up now: a refresh meanwhile rebuilt it
-  else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
+  keysAway = false;
+  afterPress(() => {
+    if (keysAway) return;
+    const n = ringLater, rk = ringKeyLater, f = focusLater; ringLater = ""; ringKeyLater = null; focusLater = null;
+    if (f && document.activeElement === document.body) f();  // f looks its element up now: a refresh meanwhile rebuilt it
+    else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
+  });
 }
 addEventListener("blur", keysLeft);
 addEventListener("focusin", e => {

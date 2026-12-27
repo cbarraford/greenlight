@@ -158,7 +158,52 @@ func runCenterWindowUnitTests(check: (String, Bool) -> Void) {
         let returnedToWeb = w.makeFirstResponder(web)
         let backAfterReturn = calls == ["window.keysBack", "window.keysLeft", "window.keysBack"] && web.leaving == 0
 
+        // During a mouse-down in CenterWindow, becomeFirstResponder defers keysBack to the next main-queue turn so
+        // mouseDown reaches WebKit before keysBack() can fan open a stack over the click target.
+        _ = w.makeFirstResponder(tf)
+        web.resetLeaving()
+        calls.removeAll()
+        var duringClickCalls: [String]?
+        let clickTarget = ClickProbeView(frame: NSRect(x: 0, y: 0, width: 320, height: 400)) {
+            _ = w.makeFirstResponder(web)
+            duringClickCalls = calls
+        }
+        root.addSubview(clickTarget)
+        if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 50, y: 50), modifierFlags: [],
+                                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                         context: nil, eventNumber: 1, clickCount: 1, pressure: 1) {
+            w.sendEvent(down)
+        }
+        let deferredDuringClick = duringClickCalls == [] && !w.inMouseDown
+        let deadline = Date(timeIntervalSinceNow: 1.0)
+        while calls.isEmpty && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+        let deliveredAfterClick = calls == ["window.keysBack"]
+
+        // If firstResponder leaves web again before the deferred keysBack runs, the stale keysBack is dropped.
+        _ = w.makeFirstResponder(tf)
+        web.resetLeaving()
+        calls.removeAll()
+        clickTarget.onDown = {
+            _ = w.makeFirstResponder(web)
+            _ = w.makeFirstResponder(tf)
+        }
+        if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 50, y: 50), modifierFlags: [],
+                                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                         context: nil, eventNumber: 2, clickCount: 1, pressure: 1) {
+            w.sendEvent(down)
+        }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let droppedWhenResigned = calls == ["window.keysLeft"]
+
         check("CenterWeb: becomeFirstResponder emits window.keysBack symmetrically with resignFirstResponder keysLeft",
-              initialWeb && enteredBack && movedToComposer && leftQueued && blockedWhileLeaving && returnedToWeb && backAfterReturn)
+              initialWeb && enteredBack && movedToComposer && leftQueued && blockedWhileLeaving && returnedToWeb && backAfterReturn
+              && deferredDuringClick && deliveredAfterClick && droppedWhenResigned)
     }
+}
+
+private final class ClickProbeView: NSView {
+    var onDown: () -> Void
+    init(frame: NSRect, onDown: @escaping () -> Void) { self.onDown = onDown; super.init(frame: frame) }
+    required init?(coder: NSCoder) { fatalError() }
+    override func mouseDown(with event: NSEvent) { onDown() }
 }

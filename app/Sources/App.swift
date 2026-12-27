@@ -610,7 +610,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         override func becomeFirstResponder() -> Bool {
             guard super.becomeFirstResponder() else { return false }
-            dashboardJS.keysBack()
+            let fromClick = (window as? CenterWindow)?.inMouseDown == true
+                || [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(NSApp.currentEvent?.type)
+            if fromClick {
+                // Let mouseDown IPC reach WebKit before keysBack() so a waiting stack ring cannot fan open over the click.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.window?.firstResponder === self else { return }
+                    self.dashboardJS.keysBack()
+                }
+            } else {
+                dashboardJS.keysBack()
+            }
             return true
         }
     }
@@ -618,6 +628,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// doesn't get them back. WebKit's makeFirstResponder for a focus() made before then would take them from the
     /// composer (refusing in becomeFirstResponder is too late: the composer has resigned, and the window keeps them).
     final class CenterWindow: FloorWindow {
+        private var mouseDownDepth = 0
+        var inMouseDown: Bool { mouseDownDepth > 0 }
+        override func sendEvent(_ event: NSEvent) {
+            let press = event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown
+            if press { mouseDownDepth += 1 }
+            defer { if press { mouseDownDepth -= 1 } }
+            super.sendEvent(event)
+        }
         override func makeFirstResponder(_ r: NSResponder?) -> Bool {
             if let web = r as? CenterWeb, web.leaving > 0, firstResponder !== web { return false }  // ponytail: a page that never answers keeps it refusing; reset on its reload if that bites
             return super.makeFirstResponder(r)
