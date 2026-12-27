@@ -1238,6 +1238,46 @@ def test_done_note_a_workspace_with_no_worktree_needs_no_scan(tmp_path, monkeypa
     assert gone_note in note and chat.SCAN_ONE not in note, note
 
 
+def test_done_note_truncation_keeps_newest_and_requests_full_rescan(tmp_path, monkeypatch):
+    a, = _done_rows(tmp_path, monkeypatch, ("alpha", "a", "octo/app", "main", True))
+    # Multi-line overflow: drops oldest lines, keeps whole newest lines in order, prepends DONE_MORE once, and asks for RESCAN
+    # even when every surviving line touches the one known workspace.
+    old_lines = [f"- park on old-{i} (#{i}): {'x' * 950}: done" for i in range(10)]
+    newest = "- merge on alpha (#1): done"
+    raw = "\n".join([chat.DONE_MORE, *old_lines, newest])
+    note = chat.done_note(raw)
+    body = note.split(")\n", 1)[1].rstrip("\n")
+    assert len(body) <= chat.DONE_MAX_CHARS, len(body)
+    assert body.startswith(chat.DONE_MORE + "\n") and body.count(chat.DONE_MORE) == 1, body
+    assert body.endswith(newest) and "old-0" not in body and "old-9" in body, body
+    assert _full_first(note) and chat.SCAN_ONE not in note, note
+    # Exact 8000-character boundary is kept untouched (and single-workspace refresh still applies).
+    exact_prefix = "- park on alpha (#1): "
+    exact_line = exact_prefix + "z" * (chat.DONE_MAX_CHARS - len(exact_prefix) - len(": done")) + ": done"
+    assert len(exact_line) == chat.DONE_MAX_CHARS
+    exact_note = chat.done_note(exact_line)
+    assert exact_note.split(")\n", 1)[1].rstrip("\n") == exact_line
+    assert _scans_first(exact_note, a), exact_note
+    # Single line over 8000 characters keeps the newest tail with a leading ellipsis and falls back to RESCAN
+    # even if the surviving tail contains text matching a workspace name.
+    huge_single = "OLD_START " + "y" * chat.DONE_MAX_CHARS + " on alpha (#1): done NEW_END"
+    single_note = chat.done_note(huge_single)
+    single_body = single_note.split(")\n", 1)[1].rstrip("\n")
+    assert len(single_body) == chat.DONE_MAX_CHARS and single_body.startswith("…"), len(single_body)
+    assert "NEW_END" in single_body and "OLD_START" not in single_body
+    assert _full_first(single_note) and chat.SCAN_ONE not in single_note, single_note
+    # An oversized newest line following an older line keeps DONE_MORE and the newest tail within DONE_MAX_CHARS.
+    after_old = "- park on old-one: done\n" + "OLD_NEWEST " + "q" * chat.DONE_MAX_CHARS + " TAIL_MARK"
+    after_note = chat.done_note(after_old)
+    after_body = after_note.split(")\n", 1)[1].rstrip("\n")
+    assert len(after_body) == chat.DONE_MAX_CHARS
+    assert after_body.startswith(chat.DONE_MORE + "\n…") and after_body.endswith("TAIL_MARK") and "OLD_NEWEST" not in after_body
+    assert _full_first(after_note), after_note
+    # Repeated DONE_MORE lines over the limit collapse cleanly to one marker.
+    only_more = chat.done_note("\n".join([chat.DONE_MORE] * 250))
+    assert only_more.split(")\n", 1)[1].rstrip("\n") == chat.DONE_MORE and _full_first(only_more)
+
+
 def test_board_context_uses_current_card_identity(tmp_path, monkeypatch):
     import dash, ws_state
     monkeypatch.setattr(dash.greenlight, "STATE", tmp_path)

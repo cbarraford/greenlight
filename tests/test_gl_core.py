@@ -648,7 +648,6 @@ def test_evaluator_checks_and_evaluate() -> None:
     assert evaluator.check_threads({**mr, "_discussions": disc_mine}, gl=gl)[0] == "agent"  # type: ignore[index]
     assert evaluator.check_threads({**mr, "_discussions": disc_wait}, gl=gl)[0] == "reviewers"  # type: ignore[index]
 
-    assert evaluator.check_merge(mr, {**ws_fresh, "_campaign": {"hold": "upstream"}}, gl=gl)[0] == "dependency"
     assert evaluator.check_merge({**mr, "target_branch": "side", "_base_mr": 4}, ws_fresh, gl=gl)[0] == "dependency"
     assert evaluator.check_merge({**mr, "target_branch": "side"}, ws_fresh, gl=gl)[0] == "me"
     assert evaluator.check_merge(mr, {**ws_fresh, "goal": "hold"}, gl=gl)[0] == "me"

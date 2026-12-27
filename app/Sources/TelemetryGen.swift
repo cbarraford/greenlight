@@ -55,7 +55,6 @@ enum TelemetryGen {
         "cleanup": "desk",
         "agent-waiting": "desk",
         "task-stalled": "desk",
-        "fleet-review": "desk",
         "promotion": "desk",
         "demotion": "desk",
     ]
