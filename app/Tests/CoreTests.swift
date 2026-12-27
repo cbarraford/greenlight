@@ -2959,6 +2959,21 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ex.next = RPCResult(stdout: "", stderrTail: "Connection closed by UNKNOWN port 65535\n", exitCode: 255)
         c.send("proxy silent drop")
         let proxyDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Network is down\n", exitCode: 255)
+        c.send("net down")
+        let netDownMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Software caused connection abort\n", exitCode: 255)
+        c.send("conn abort")
+        let connAbortMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Can't assign requested address\n", exitCode: 255)
+        c.send("addr not avail mac")
+        let addrMacMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Cannot assign requested address\n", exitCode: 255)
+        c.send("addr not avail linux")
+        let addrLinuxMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Network dropped connection on reset\n", exitCode: 255)
+        c.send("net reset")
+        let netResetMsg = c.msgs.last?.text ?? ""
         c.syncChatHost("login.example.com")
         ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host login.example.com port 22: Connection refused\n", exitCode: 255)
         c.send("login host refused")
@@ -2989,6 +3004,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && proxyAuthMsg == "SSH authentication to srv failed (exit 255)."
               && proxyTimeoutMsg == "Connection to srv timed out (exit 255)."
               && proxyDropMsg == "Lost the connection to srv (exit 255)."
+              && netDownMsg == "Lost the connection to srv (exit 255)."
+              && connAbortMsg == "Lost the connection to srv (exit 255)."
+              && addrMacMsg == "Lost the connection to srv (exit 255)."
+              && addrLinuxMsg == "Lost the connection to srv (exit 255)."
+              && netResetMsg == "Lost the connection to srv (exit 255)."
               && loginRefusedMsg == "Lost the connection to login.example.com (exit 255)."
               && loginTimeoutMsg == "Connection to login.example.com timed out (exit 255)."
               && timeoutHostRefusedMsg == "Lost the connection to timeout.example.com (exit 255).")

@@ -2053,7 +2053,7 @@ final class Core: ObservableObject {
             ("ssh_mux", "mux_client_|muxclient:|muxserver_|ControlSocket\\b|Control socket connect\\(|ControlPath.*too long"),
             ("timeout", "\\btimed? +out\\b|\\btimeout,|not responding"),
             ("auth", "permission denied \\([^)]*\\)|permission denied, please try again|host key verification failed|remote host identification has changed|too many authentication failures|no more authentication methods to try|authentication failed"),
-            ("network", "could not resolve|name or service not known|nodename nor servname|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network is unreachable|host is unreachable|host is down|unexpected eof|broken pipe"),
+            ("network", "could not resolve|name or service not known|nodename nor servname|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network is (?:unreachable|down)|network dropped connection|software caused connection abort|can(?:'t|not) assign requested address|host is unreachable|host is down|unexpected eof|broken pipe"),
         ]
         let proxyClose = "Connection closed by UNKNOWN port 65535"
         let kexClose = "kex_exchange_identification: Connection closed by remote host"
