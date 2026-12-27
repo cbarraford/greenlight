@@ -864,8 +864,8 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fsfleet .fsbar.pins .fspin{margin:0;box-shadow:0 0 0 1px var(--ds-bg-surface);width:var(--sp-4);height:var(--sp-4)}
 /* A workspace's own lanes say whose turn it was in colour (DESIGN.md §10); what's off is its numbered pin there, not a fill. */
 .t-agents{--turn:var(--ds-status-working-solid);--on-turn:var(--ds-status-working-on-solid)} .t-tests{--turn:var(--ds-status-ci-solid);--on-turn:var(--ds-status-ci-on-solid)} .t-you{--turn:var(--ds-status-needs-solid);--on-turn:var(--ds-status-needs-on-solid)}
-.fslanes .fsbar.off{background:var(--ds-element-active);color:var(--ds-fg-default)} .fslanes .fsbar.q.off{background:var(--ds-element-rest);color:var(--ds-fg-muted)} .fslanes .fsbar.q{border:1px dashed var(--ds-fg-muted);line-height:14px}
-.fslanes .fsordinal{display:none}  /* a number here is the try */
+.fslanes .fsbar.off{background:var(--ds-element-active);color:var(--ds-fg-default)} .fslanes .fsbar.q.off{background:var(--ds-element-rest);color:var(--ds-fg-muted)} .fsl .fsbar.q{border:1px dashed var(--ds-fg-muted);line-height:14px}
+.fsl .fsordinal{display:none}  /* a number here is the try */
 .fslanes .fsbar[class*="t-"]{background:color-mix(in srgb,var(--turn) var(--try,32%),var(--ds-bg-surface));color:var(--ds-fg-default)} .fslanes .fsbar.n2{--try:52%}
 .fslanes .fsbar.n3{--try:100%;color:var(--on-turn)}
 .fslanes .fsbar.t-wait,.fsleg i.t-wait,.fstot i.t-wait{background:var(--ds-element-rest);color:var(--ds-fg-muted);outline:1px dashed var(--ds-fg-muted);outline-offset:-1px}
