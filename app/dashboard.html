@@ -4772,7 +4772,7 @@ function modelLabel(id){  // claude-opus-5-5 → Opus 5.5, gpt-6-astra → GPT 6
 const fsSure = e => e.prob != null && isFinite(Number(e.prob)) ? Math.round(Math.min(1, Math.max(0, Number(e.prob))) * 100) : null;
 const fsMoved = (e, p) => {  // "1.0 reviewed/agent → 2.0 ci_green/ci" in words: "Reviewed → CI pending"; "" when it isn't a step change
   const m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
-  const now = m && m[2] !== m[5] && OWNER_SAY[m[5]], who = now ? `, now with ${m[5] === "working" ? "an agent" : forgeSay(p, now)}` : "";  // the same step in other hands: a rebase waiting on CI isn't one an agent is on
+  const now = m && m[2] !== m[5] && OWNER_SAY[m[5]], who = !now ? "" : m[5] === "agent" ? ", waiting for an agent" : `, now with ${m[5] === "working" ? "an agent" : forgeSay(p, now)}`;  // the same step in other hands. "working": an agent is on it; "agent": it's one's to do, and none is
   return !m ? "" : !m[1] || m[1] === "?" ? `Started at ${fsStepName(m[4], p)}` : m[1] === m[4] ? `Still at ${fsStepName(m[4], p)}${who}` : `${fsStepName(m[1], p)} → ${fsStepName(m[4], p)}`;
 };
 function fsEntry(e, pin, p){  // one line of a full-send log: what happened, who did it and how long it took, then when; pin: its card's number in the swimlanes
@@ -4780,7 +4780,7 @@ function fsEntry(e, pin, p){  // one line of a full-send log: what happened, who
   const when = num(e.ts) ? ago(Math.max(0, Date.now() / 1000 - num(e.ts)) / 3600) : "";
   const sure = fsSure(e);
   const meta = [e.agent ? (Object.hasOwn(HARNESS, e.agent) ? HARNESS[e.agent] : String(e.agent)) : null, e.model ? modelLabel(e.model) : null,
-    e.effort ? String(e.effort) : null, sure != null ? `${sure}% sure` : null, e.step ? forgeSay(p, STEP_NAMES[e.step] || STEP_GOALS[e.step] || String(e.step)) : null].filter(Boolean);
+    e.effort ? String(e.effort) : null, sure != null ? `${sure}% sure` : null, e.step ? fsStepName(e.step, p) : null].filter(Boolean);
   const d = e.secs != null && isFinite(Number(e.secs)) ? dur(e.secs) : "";
   return h("li", {class: "fse" + (bad ? " err" : ""), "data-kind": String(e.kind || "")},
     h("span", {class: "fsg", "aria-hidden": "true"}, icon(g, 16, "")),

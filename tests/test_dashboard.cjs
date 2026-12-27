@@ -3253,13 +3253,14 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   assert.deepEqual(page._errs, []);
 });
 test("the log says a step change in plain words, not codes: in full send, and on a workspace card's Log tab", async page => {
-  const now = Math.floor(Date.now() / 1000), s = fsSnap(), codes = /mr_open|ci_green|reviewed\/|no_conflicts|\/agent|\/ci|\d\.\d/;
-  const move = (ago, summary) => ({ts: now - ago, kind: "stage", ok: true, summary});
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), codes = /pre_merge|mr_open|ci_green|reviewed\/|no_conflicts|\/agent|\/ci|\d\.\d/;
+  const move = (ago, summary) => ({ts: now - ago, kind: "stage", ok: true, summary, step: /(\w+)\/\w+$/.exec(summary)?.[1]});
   s.pucks[2].activity = [
+    move(30, "2.0 ci_green/ci → 3.0 pre_merge/agent"), move(40, "2.0 ci_green/working → 2.0 ci_green/agent"), move(50, "2.0 ci_green/agent → 2.0 ci_green/working"),
     move(60, "2.0 ci_green/ci → 2.0 ci_green/dependency"), move(120, "2.0 ci_green/ci → 2.0 ci_green/ci"), move(180, "1.0 reviewed/agent → 2.0 ci_green/ci"),
     move(240, "?/? → 1.0 reviewed/agent"), move(300, "(new) → 1.0 mr_open/working"), move(360, "Opened !77"),
     {ts: now - 420, kind: "rereview", step: "ci_green", summary: "Re-reviewed diff at aaaa1111", ok: true}];
-  const say = ["Still at CI pending, now with another MR", "Still at CI pending", "Reviewed → CI pending", "Started at Reviewed", "Started at Open MR", "Opened !77", "Re-reviewed diff at aaaa1111"];
+  const say = ["CI pending → Pre merge", "Still at CI pending, waiting for an agent", "Still at CI pending, now with an agent", "Still at CI pending, now with another MR", "Still at CI pending", "Reviewed → CI pending", "Started at Reviewed", "Started at Open MR", "Opened !77", "Re-reviewed diff at aaaa1111"];
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   await page.click(".fsrow[data-fs='plan-c']");
   assert.deepEqual(await page.$$eval(".fslog .fse .fss", es => es.map(e => e.textContent)), say);
