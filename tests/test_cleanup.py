@@ -327,6 +327,171 @@ def test_post_merge_lifecycle_steps(gl_home):
     assert _evaluate(world, od, _repo("acme/gizmos")) == ("keep", "MR !31 merged, still to do: deploy")
 
 
+def test_post_merge_rejects_stale_and_ambiguous_done_rows(gl_home):
+    """Issue #1051: post-merge completion requires exact project, forge, merged MR and head; keep on ambiguity."""
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    world = World([_mr(31, "merged", "old-deploy", sha="h31")])
+    world.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    od = {"path": "/w/old-deploy", "branch": "refs/heads/old-deploy"}
+    rp = _repo("acme/gizmos")
+
+    def write_last(payload):
+        (cleanup.greenlight.STATE / "last.json").write_text(json.dumps(payload))
+        cleanup.clear_caches()
+
+    done_row = {
+        "path": "/w/old-deploy",
+        "project": "acme/gizmos",
+        "forge": "gitlab",
+        "branch": "old-deploy",
+        "mr": {"iid": 31, "state": "merged", "sha": "h31", "forge": "gitlab"},
+        "next": {"step": "done", "owner": "done"},
+    }
+
+    # Exact match allows cleanup
+    write_last({"rows": [done_row]})
+    assert _evaluate(world, od, rp) == ("candidate", "MR !31 merged")
+
+    # Stale !30 done row at reused path must NOT pass the lifecycle gate for !31
+    stale_30 = {**done_row, "mr": {"iid": 30, "state": "merged", "sha": "h30", "forge": "gitlab"}}
+    write_last({"rows": [stale_30]})
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+
+    # Mismatched or ambiguous rows must keep
+    bad_payloads = [
+        {"rows": [{"path": "/w/old-deploy", "next": {"step": "done", "owner": "done"}}]},  # path-only
+        {"rows": [{**done_row, "project": "acme/other"}]},  # wrong project
+        {"rows": [{**done_row, "forge": "github"}]},  # wrong forge
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "forge": "github"}}]},  # conflicting mr.forge
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "state": "opened"}}]},  # not merged
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "state": "closed"}}]},  # closed, not merged
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "sha": "h31-old"}}]},  # stale head sha
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "sha": ""}}]},  # missing head sha
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "iid": 30}}]},  # another MR opened from the same head
+        {"rows": [{**done_row, "mr": None}]},  # no MR
+        {"rows": [{**done_row, "_stale_forge": True}]},  # carried-forward stale forge row
+        {"rows": [{**done_row, "local": {"state": "complete"}}]},  # local workspace row
+        {"rows": [{**done_row, "rebase": {"branch": "old-deploy"}}]},  # rebase row
+        {"rows": [{**done_row, "next": {"step": "deploy", "owner": "done"}}]},  # malformed next
+        {"rows": [{**done_row, "next": None}]},  # non-dict next
+        {"rows": [done_row, {**done_row, "path": "/w/old-deploy/", "next": {"step": "deploy", "owner": "me"}}]},  # duplicate path
+        {"rows": [done_row, stale_30]},  # duplicate path with stale twin
+        {"rows": None},  # malformed rows
+        [],  # non-dict last.json
+    ]
+    for payload in bad_payloads:
+        write_last(payload)
+        assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy"), payload
+
+    # Missing forge/mr arguments also fail closed
+    assert cleanup.post_merge_left("/w/old-deploy", "acme/gizmos") == "deploy"
+
+    # Missing head sha on live MR also fails closed
+    write_last({"rows": [done_row]})
+    world_no_sha = World([{**_mr(31, "merged", "old-deploy"), "sha": None}])
+    world_no_sha.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    assert _evaluate(world_no_sha, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+    write_last({"rows": [{**done_row, "mr": {**done_row["mr"], "sha": None}}]})  # two unknown heads aren't a match
+    assert _evaluate(world_no_sha, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+
+    # A bool iid equals 1, but isn't MR !1
+    world_one = World([_mr(1, "merged", "old-deploy", sha="h31")])
+    world_one.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    write_last({"rows": [{**done_row, "mr": {**done_row["mr"], "iid": True}}]})
+    assert _evaluate(world_one, od, rp) == ("keep", "MR !1 merged, still to do: deploy")
+
+    # Multi-step post-merge: stale row keeps all steps; exact match reports the remaining step
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod. Done: `signoff`\n3. `smoke` — Smoke. Done: `label=smoke-ok`\n"
+    )
+    write_last({"rows": [{**stale_30, "next": {"step": "smoke", "owner": "agent"}}]})
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy, smoke")
+    write_last({"rows": [{**done_row, "next": {"step": "smoke", "owner": "agent"}}]})
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: smoke")
+
+    # GitLab rebase-before-merge: matches merged MR head sha, rejects pre-rebase sha
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    world_reb = World([_mr(31, "merged", "old-deploy", sha="h31-rebased")], versions={31: ["h31-rebased", "h31-local"]})
+    world_reb.tree("/w/old-deploy", tip="h31-local", merge="old-deploy", unpushed=True)
+    write_last({"rows": [{**done_row, "mr": {"iid": 31, "state": "merged", "sha": "h31-local", "forge": "gitlab"}}]})
+    assert _evaluate(world_reb, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+    write_last({"rows": [{**done_row, "mr": {"iid": 31, "state": "merged", "sha": "h31-rebased", "forge": "gitlab"}}]})
+    assert _evaluate(world_reb, od, rp) == ("candidate", "MR !31 merged")
+
+    # GitHub forge matching
+    gh_world = _gh_world([_gh_pr(31, "MERGED", "old-deploy", head_oid="h31")])
+    gh_world.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    gh_rp = _gh_repo("acme/gizmos")
+    write_last({"rows": [done_row]})  # gitlab row does not unlock github PR
+    assert _evaluate(gh_world, od, gh_rp) == ("keep", "MR #31 merged, still to do: deploy")
+    write_last({"rows": [{**done_row, "forge": "github", "mr": {"iid": 31, "state": "merged", "sha": "h31", "forge": "github"}}]})
+    assert _evaluate(gh_world, od, gh_rp) == ("candidate", "MR #31 merged")
+
+
+def test_post_merge_branch_signoff_integration(gl_home):
+    """Supported branch signoffs (`project@branch`) evaluated into last.json satisfy post_merge_left for the matching merged MR."""
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    me = cleanup.greenlight._me()
+    mr31 = {
+        "iid": 31,
+        "state": "merged",
+        "source_branch": "old-deploy",
+        "sha": "h31",
+        "author": {"username": me},
+    }
+    world = World([_mr(31, "merged", "old-deploy", sha="h31")])
+    world.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    od = {"path": "/w/old-deploy", "branch": "refs/heads/old-deploy"}
+    rp = _repo("acme/gizmos")
+
+    def save_evaluated(ws_row, mr_obj):
+        nxt = cleanup.greenlight.evaluate(ws_row, mr_obj, None)
+        row = {
+            **ws_row,
+            "mr": {"iid": mr_obj["iid"], "state": mr_obj["state"], "sha": mr_obj["sha"],
+                   "source_branch": mr_obj["source_branch"], "forge": ws_row["forge"]},
+            "next": nxt,
+        }
+        (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+        cleanup.clear_caches()
+        return nxt
+
+    ws = {"path": "/w/old-deploy", "project": "acme/gizmos", "forge": "gitlab", "branch": "old-deploy", "goal": "Merge !31"}
+
+    # Without signoff, greenlight holds at deploy and cleanup keeps it
+    assert save_evaluated(ws, mr31)["step"] == "deploy"
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+
+    # Recording a branch signoff while last.json still holds stale !30 keeps !31 until !31 is evaluated
+    (cleanup.greenlight.STATE / "signoffs.json").write_text(json.dumps({"acme/gizmos@old-deploy": ["deploy"]}))
+    (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{
+        **ws,
+        "mr": {"iid": 30, "state": "merged", "sha": "h30", "source_branch": "old-deploy", "forge": "gitlab"},
+        "next": {"step": "done", "owner": "done"},
+    }]}))
+    cleanup.clear_caches()
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+
+    # Once greenlight evaluates !31 with the branch signoff, cleanup accepts completion
+    assert save_evaluated(ws, mr31)["owner"] == "done"
+    assert _evaluate(world, od, rp) == ("candidate", "MR !31 merged")
+
+    # Local branch signoff (when local branch name differs from MR source_branch) also works
+    (cleanup.greenlight.STATE / "signoffs.json").write_text(json.dumps({"acme/gizmos@local-deploy": ["deploy"]}))
+    od_local = {"path": "/w/old-deploy", "branch": "refs/heads/local-deploy"}
+    ws_local = {**ws, "branch": "local-deploy"}
+    assert save_evaluated(ws_local, mr31)["owner"] == "done"
+    assert _evaluate(world, od_local, rp) == ("candidate", "MR !31 merged")
+
+
 def test_github_review_pr_states_and_mr_numbers(gl_home):
     # GitHub: someone else's open PR I approved counts as done for my review checkout; my own stays open
     r = object.__new__(cleanup.Repo)
