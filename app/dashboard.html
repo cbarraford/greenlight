@@ -4720,12 +4720,19 @@ function fsRow(p, primary, preSig){
   return row;
 }
 function fsTip(name, open){ return `${name} · ${open ? "Hide" : "Show"} the log` }
+function fsLogSync(tog, pb, open, title){  // keep fold state, aria, title and chevron in sync without detaching the button
+  const want = open ? "chevron-down" : "chevron-up", sp = tog.querySelector("span"), t = title ?? sp?.textContent ?? "";
+  if (pb) pb.hidden = !open;
+  tog.setAttribute("aria-expanded", String(open)); tog.title = fsTip(t, open);
+  if (sp && sp.textContent !== t) sp.textContent = t;
+  if (tog.querySelector(".ic")?.getAttribute("data-icon") !== want) tog.querySelector(".ic")?.replaceWith(icon(want, 16));
+}
 function fsLogToggle(e){  // in place, not a re-render: the button keeps the keys, and the log its scroll
   const b = e.currentTarget, pb = document.getElementById("fslog-b"), k = b.closest(".fsv").dataset.k, open = pb.hidden;
   if (!open) { ui.fsDrag?.cancel?.(); ui.fsPb = [k, pb.scrollTop] }  // a hidden log reads 0: keep where it was
-  ui.fsLogOpen = open; localSet("fsLog", open ? "" : "0"); pb.hidden = !open;
-  b.setAttribute("aria-expanded", String(open)); b.title = fsTip(b.querySelector("span").textContent, open); b.querySelector(".ic").replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
-  if (open && ui.fsPb && ui.fsPb[0] === k) pb.scrollTop = ui.fsPb[1];
+  ui.fsLogOpen = open; localSet("fsLog", open ? "" : "0");
+  fsLogSync(b, pb, open);
+  if (open) pb.scrollTop = ui.fsPb?.[0] === k ? ui.fsPb[1] : 0;
 }
 const FS_MIN = 120, FS_TOP = 182;  // px: the log's least height, and the rows' least above it: .fsmain's 88 (padding 8+8, heading 24, gap 8, dial 32, gap 8) over .fstw's 94 (.fslog's clamp says the same)
 function fsSetH(px){  // the log's height, bounded by the view now; in ui and localStorage, so a refresh mid-drag or a reload keeps it
@@ -4749,28 +4756,23 @@ function fsGripKey(e){  // ↑ taller, ↓ shorter, in place: the grip keeps the
 }
 function fsGripReset(){ ui.fsH = 0; localSet("fsLogH", ""); document.querySelector(".fslog")?.style.removeProperty("--fs-h"); fsGripAria() }  // double-click: back to the default
 function fsLog(label, title, head, body, old){  // the panel along the bottom: a header bar that folds it away, then its log
-  const open = ui.fsLogOpen;
+  const open = ui.fsLogOpen, nextBody = h("div", {id: "fslog-b", class: "fspb", hidden: !open}, ...body);
   if (old) {
     old.setAttribute("aria-label", label);
     if (ui.fsH) old.style.setProperty("--fs-h", `${ui.fsH}px`); else old.style.removeProperty("--fs-h");
-    const ph = old.querySelector(":scope > .fsph"), h3 = ph?.querySelector(":scope > h3"), tog = h3?.querySelector("#fs-logtog"), pb = old.querySelector(":scope > #fslog-b");
-    if (ph && h3 && tog && pb) {
-      const want = open ? "chevron-down" : "chevron-up", sp = tog.querySelector("span"), flat = xs => xs.flat(Infinity).filter(n => n != null && n !== false).map(n => n instanceof Node ? n : String(n));
-      tog.setAttribute("aria-expanded", String(open)); tog.title = fsTip(title, open);
-      if (sp && sp.textContent !== title) sp.textContent = title;
-      if (tog.querySelector(".ic")?.getAttribute("data-icon") !== want) tog.querySelector(".ic")?.replaceWith(icon(want, 16));
-      while (h3.nextSibling) h3.nextSibling.remove();
-      ph.append(...flat(head));
-      pb.hidden = !open; pb.replaceChildren(...flat(body));
-      return old;
-    }
+    const ph = old.querySelector(":scope > .fsph"), h3 = ph.querySelector(":scope > h3");
+    fsLogSync(h3.querySelector("#fs-logtog"), null, open, title);
+    while (h3.nextSibling) h3.nextSibling.remove();
+    for (const n of head.flat()) if (n != null && n !== false) ph.append(n instanceof Node ? n : String(n));
+    old.querySelector(":scope > #fslog-b").replaceWith(nextBody);
+    return old;
   }
   return h("aside", {class: "fslog", "aria-label": label, style: ui.fsH ? `--fs-h:${ui.fsH}px` : null},
     h("div", {id: "fs-grip", class: "fsgrip", role: "separator", tabindex: "0", "aria-orientation": "horizontal", "aria-controls": "fslog-b", "aria-label": "Resize the log",
       title: "Drag or use ↑ ↓ to resize the log; double-click for the default", onpointerdown: fsGrip, ondblclick: fsGripReset, onkeydown: fsGripKey, onfocus: fsGripAria}),
     h("div", {class: "fsph"}, h("h3", {}, h("button", {type: "button", id: "fs-logtog", class: "fstog", "aria-expanded": String(open), "aria-controls": "fslog-b",
       title: fsTip(title, open), onclick: fsLogToggle}, icon(open ? "chevron-down" : "chevron-up", 16), h("span", {}, title))), ...head),
-    h("div", {id: "fslog-b", class: "fspb", hidden: !open}, ...body));
+    nextBody);
 }
 // Swimlanes (issue 606): one clock for a workspace's log, a lane per actor, and a numbered pin on whatever is off
 const FS_WIN = [["30m", 1800, "30m"], ["2h", 9000, "2h 30m"], ["6h", 21600, "6h"], ["all", 0, "All"]];
@@ -5636,7 +5638,8 @@ function renderFullSend(main, liveFs){
   }
   const nextK = ui.fsSel ? `${ui.fsSel}\n${ui.fsFilter}` : "fleet";
   const pSig = fsPanelSig(all);
-  if (liveFs && liveFs.querySelector(".fstw")) {
+  const oldLog = liveFs?.querySelector(":scope > aside.fslog");
+  if (liveFs && liveFs.querySelector(".fstw") && oldLog) {
     const fsMain = liveFs.querySelector(":scope > .fsmain");
     const oldHead = fsMain?.querySelector(":scope > .fshead");
     if (!oldHead || oldHead._fsHeadSig !== headSig) { const nh = makeHead(); if (oldHead) oldHead.replaceWith(nh); else fsMain?.prepend(nh) }
@@ -5647,31 +5650,14 @@ function renderFullSend(main, liveFs){
     const nextChildren = gs.map(g => fsGroup(g, oldGroups.get(g.key)));
     if (!ps.length) nextChildren.push(fstw.querySelector(":scope > .fsnone") || h("p", {class: "fsnone"}, "Nothing matches the search"));
     reconcileList(fstw, nextChildren);
-    const oldLog = liveFs.querySelector(":scope > aside.fslog");
-    let logEl = oldLog;
-    if (oldLog && oldLog._fsPanelSig === pSig) {
+    if (oldLog._fsPanelSig === pSig) {
       if (ui.fsH) oldLog.style.setProperty("--fs-h", `${ui.fsH}px`); else oldLog.style.removeProperty("--fs-h");
-      const pb = oldLog.querySelector("#fslog-b");
-      if (pb && pb.hidden === !!ui.fsLogOpen) {
-        const open = !!ui.fsLogOpen;
-        pb.hidden = !open;
-        const tog = oldLog.querySelector("#fs-logtog");
-        if (tog) {
-          tog.setAttribute("aria-expanded", String(open));
-          tog.title = fsTip(tog.querySelector("span")?.textContent || "", open);
-          tog.querySelector(".ic")?.replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
-        }
-      }
+      const pb = oldLog.querySelector("#fslog-b"), tog = oldLog.querySelector("#fs-logtog");
+      if (pb && tog && pb.hidden === !!ui.fsLogOpen) { fsLogSync(tog, pb, !!ui.fsLogOpen); if (ui.fsLogOpen) pb.scrollTop = ui.fsPb?.[0] === nextK ? ui.fsPb[1] : 0 }
     } else {
-      logEl = fsPanel(all, oldLog);
-      logEl._fsPanelSig = pSig;
+      fsPanel(all, oldLog)._fsPanelSig = pSig;
     }
-    if (liveFs.dataset.k !== nextK) { const pb = logEl.querySelector("#fslog-b"); if (pb) pb.scrollTop = 0 }
     liveFs.dataset.k = nextK;
-    if (logEl !== oldLog) {
-      if (oldLog) oldLog.replaceWith(logEl);
-      else liveFs.append(logEl);
-    }
     if (ui.fsConfPop) fsConfPopRender();
     return;
   }

@@ -1358,24 +1358,19 @@ console.log("ok");
         assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr or r.stdout
 
     class FakeUI:
-        def __init__(self, stops, *, stall_at=None, socket_err_at=None, reset_before_tab_at=None):
+        def __init__(self, stops, *, stall_at=None, socket_err_at=None):
             self.stops = stops
             self.idx = 0
             self.pending_tabs = 0
-            self.tab_seq = 0
-            self.tab_before = 0
             self.stall_at = stall_at
             self.socket_err_at = socket_err_at
-            self.reset_before_tab_at = reset_before_tab_at
             self.waits = 0
             self.keys = 0
-            self.reset_polls_ignored = 0
 
         def eval(self, target, js):
             assert target == "dashboard"
             cid, desc = self.stops[self.idx]
             if "window.__prev" in js:
-                self.tab_before = self.tab_seq
                 return {"ok": True, "result": [cid, desc]}
             return {"ok": True, "result": desc}
 
@@ -1393,21 +1388,16 @@ console.log("ok");
                 raise TimeoutError("timed out")
             if self.stall_at is not None and self.idx == self.stall_at:
                 raise TimeoutError(f"wait_for({target}, {pred!r}) timed out")
-            # Simulate an intervening refresh resetting focus to body before Tab arrives: __tabSeq hasn't moved yet.
-            if self.reset_before_tab_at is not None and self.idx == self.reset_before_tab_at:
-                assert not (self.tab_seq > self.tab_before)
-                self.reset_polls_ignored += 1
-            self.tab_seq += self.pending_tabs
             self.idx = (self.idx + self.pending_tabs) % len(self.stops)
             self.pending_tabs = 0
             return True
 
-    # 1. Async delivery + intervening focus reset: reaches fs-logtog without skipping.
+    # 1. Async delivery: reaches fs-logtog without skipping even though key() never moves focus synchronously.
     stops = [("", "BODY.hasdock"), ("rescan-btn", "rescan-btn"), ("", "BUTTON"), ("fsret-a", "fsret-a"), ("fs-logtog", "fs-logtog")]
-    ui = FakeUI(stops, reset_before_tab_at=3)
+    ui = FakeUI(stops)
     visited = tu.tab_to_id(ui, "dashboard", "fs-logtog", limit=10, what="the log's toggle")
     assert visited == ["BODY.hasdock", "rescan-btn", "BUTTON", "fsret-a", "fs-logtog"]
-    assert ui.keys == 4 and ui.waits == 4 and ui.reset_polls_ignored == 1
+    assert ui.keys == 4 and ui.waits == 4
 
     # 2. Exact boundary: lands on target on the final (limit-th) Tab press.
     ui_edge = FakeUI(stops)

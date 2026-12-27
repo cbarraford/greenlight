@@ -2509,13 +2509,15 @@ def tab_to_id(ui: uitest.UITestSession, target: str, want_id: str, *, limit: int
         " const e = window.__prev;"
         " return [e?.id || '', e ? (e.id || e.tagName + (e.className ? '.' + String(e.className).split(' ')[0] : '')) : 'null']; })()"
     )
-    for _ in range(limit):
+    for i in range(limit + 1):
         cur = ui.eval(target, read_js)
         assert cur.get("ok"), cur
         cur_id, desc = cur["result"]
         seen.append(desc)
         if cur_id == want_id:
             return seen
+        if i == limit:
+            break
         assert ui.key(target, "tab")["ok"]
         try:  # native keys reach WebKit asynchronously; require Tab keydown so an intervening focus reset can't satisfy the wait
             ui.wait_for(target, TAB_WAIT_PRED, timeout=3)
@@ -2524,12 +2526,7 @@ def tab_to_id(ui: uitest.UITestSession, target: str, want_id: str, *, limit: int
                 raise
             at = ui.eval(target, "(document.activeElement?.id || document.activeElement?.className || document.activeElement?.tagName || '')")
             raise AssertionError(f"Tab stalled on {at.get('result', at)!r} before reaching {label} (visited: {seen})") from e
-    final = ui.eval(target, read_js)
-    assert final.get("ok"), final
-    final_id, final_desc = final["result"]
-    seen.append(final_desc)
-    assert final_id == want_id, f"Tab never reaches {label} after {limit} presses (visited: {seen})"
-    return seen
+    raise AssertionError(f"Tab never reaches {label} after {limit} presses (visited: {seen})")
 
 
 def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
