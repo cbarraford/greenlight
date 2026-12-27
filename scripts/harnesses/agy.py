@@ -129,12 +129,6 @@ class AgyAdapter(BaseAdapter):
     command_prefixes: tuple[str, ...] = ("agy-",)
     prompts: tuple[tuple[str, str, str], ...] = AGY_PROMPTS
 
-    def parse_pending_question(
-        self, lines: Sequence[str], *, capture: Sequence[str] | None = None
-    ) -> dict[str, Any] | None:
-        del capture
-        return agy_question(lines)
-
     def extract_prompt_cmd(
         self, rows: Sequence[str], top: int, idx: int, last: int, kind: str, text: str
     ) -> str:
@@ -146,6 +140,3 @@ class AgyAdapter(BaseAdapter):
                 k = next((k + 1 for k in range(j + 1, min(j + 4, idx)) if RULE_RE.fullmatch(rows[k])), j + 1)
                 return rows[k].strip() if k < idx else ""
         return ""
-
-    def scan_transcript(self, lines: Iterable[str]) -> str:
-        return agy_scan(lines)

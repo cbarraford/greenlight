@@ -791,7 +791,6 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let agyOpus = anthropic?.choices.first { $0.id == "agy:claude-opus-5-5" }
         let oss = openai?.choices.first { $0.id == "gpt-oss-120b" }
         let gemCli = google?.choices.first { $0.id == "gemini" }
-        let activeNeon = activeModelSelection(in: fullCat, modelId: "gemini-4-neon-high")
         let customCat = buildModelCatalog(from: sampleRaw, current: "mystery-custom")
         let neonMax = neon?.resolve(desiredEffort: "max")
         let neonLow = neon?.resolve(desiredEffort: "low")
@@ -801,13 +800,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && anthropic?.choices.map(\.name) == ["Opus 5.5", "Opus 5.5 · agy", "Haiku 5.5"]  // most expensive first
               && agyOpus?.supportedEfforts == ["low", "high"]
               && neon?.supportedEfforts == ["low", "medium", "high", "xhigh"]
-              && neon?.supportsEffortSlider == true
               && neonMax?.modelId == "gemini-4-neon-xhigh" && neonMax?.effort == "xhigh"
               && neonLow?.modelId == "gemini-4-neon-low" && neonLow?.effort == "low"
-              && oss?.supportsEffortSlider == false && oss?.fixedEffort == "medium"
+              && (oss?.supportedEfforts.count ?? 9) <= 1 && oss?.fixedEffort == "medium"
               && gemCli?.supportedEfforts.isEmpty == true && gemCli?.fixedEffort == nil
               && other?.choices.map(\.id) == ["opencode"]
-              && activeNeon?.group.manufacturer == .google && activeNeon?.choice.id == "gemini-4-neon"
+              && neon?.matches(modelId: "gemini-4-neon-high") == true
               && neon.map { currentModelEffort(for: $0, modelId: "gemini-4-neon-high", storedEffort: "low") } == "high"
               && customCat.first { $0.manufacturer == .other }?.choices.contains { $0.id == "mystery-custom" } == true)
 
@@ -834,24 +832,18 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && modelCostRank("claude-opus-6") < modelCostRank("claude-opus-5-5")
               && modelCostRank("claude-mystery-9") > modelCostRank("claude-haiku-5-5"))
 
-        // Favorites: a model and its effort, toggled by the star, saved to ud, labelled with the effort.
-        let favNeon = neon.map { modelFavorite(for: $0, desiredEffort: "max") }
-        let favCli = gemCli.map { modelFavorite(for: $0, desiredEffort: "high") }
+        // Favorites: a model and its effort, toggled by the star, saved to ud.
+        let favNeon = ModelFavorite(model: neonMax?.modelId ?? "", effort: neonMax?.effort ?? "")
         let favOpus = ModelFavorite(model: "claude-opus-5-5", effort: "high")
         let once = togglingFavorite(favOpus, in: [])
-        if let d = try? JSONEncoder().encode([favOpus, favNeon].compactMap { $0 }) { ud.set(d, forKey: "testModelFavorites") }
+        if let d = try? JSONEncoder().encode([favOpus, favNeon]) { ud.set(d, forKey: "testModelFavorites") }
         ud.set(Data("not json".utf8), forKey: "testBadFavorites")
-        check("config: favorites remember model and effort, toggle, persist, and label with the effort",
-              favNeon == ModelFavorite(model: "gemini-4-neon-xhigh", effort: "xhigh")
-              && favCli == ModelFavorite(model: "gemini", effort: "")
-              && once == [favOpus] && togglingFavorite(favOpus, in: once).isEmpty
+        check("config: favorites remember model and effort, toggle, and persist",
+              once == [favOpus] && togglingFavorite(favOpus, in: once).isEmpty
               && togglingFavorite(ModelFavorite(model: "claude-opus-5-5", effort: "low"), in: once).count == 2
-              && savedModelFavorites("testModelFavorites") == [favOpus, ModelFavorite(model: "gemini-4-neon-xhigh", effort: "xhigh")]
-              && savedModelFavorites("testBadFavorites").isEmpty && savedModelFavorites("testUnsetFavorites").isEmpty
-              && modelFavoriteLabel(favOpus, in: fullCat) == "Opus 5.5 · High"
-              && modelFavoriteLabel(ModelFavorite(model: "gemini-4-neon-xhigh", effort: "xhigh"), in: fullCat) == "Gemini 4 Neon · Extra high"
-              && modelFavoriteLabel(ModelFavorite(model: "gemini", effort: ""), in: fullCat) == "Gemini CLI"
-              && modelFavoriteLabel(ModelFavorite(model: "gemini-4-neon-xhigh", effort: "xhigh"), in: []) == "Gemini 4 Neon · Extra high")
+              && favNeon == ModelFavorite(model: "gemini-4-neon-xhigh", effort: "xhigh")
+              && savedModelFavorites("testModelFavorites") == [favOpus, favNeon]
+              && savedModelFavorites("testBadFavorites").isEmpty && savedModelFavorites("testUnsetFavorites").isEmpty)
 
         let selCore = Core()
         selCore.modelFavorites = [favOpus]

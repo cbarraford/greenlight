@@ -9019,7 +9019,6 @@ function suggestCon(name, retry){
   post({cmd: "suggest", name, retry});
 }
 const cap = t => String(t || "").replace(/^./, m => m.toUpperCase());
-function runFor(name, text, kind = "suggest"){ post({cmd: "run", name, prompt: text, kind}) }
 /* ---------- the hover card's actions, one mechanism: the hex leaves the map on the click and comes back once its state is fresh ----------
    merge, mark ready, sign off, the moves, Next step and Answer all go through act(); their replies (mc.merged, mc.ran, mc.answered) through
    acted(). A failure puts the hex back and says why. A success asks for a scan, and the hex stays away until the workspace's state moves
