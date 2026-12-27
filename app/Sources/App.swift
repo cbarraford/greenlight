@@ -330,12 +330,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.targetWorkspaces
-            if state == "failed" || state == "stale" {  // waiting again (or closed): the queue's list first, so its row is back with the word, not a tick later
-                self.pushDecisionsIfNeeded()
-            }
+            self.syncQuestionsUI()  // immediately retire from bell, Decision Queue, Runway, Glance, menubar, and all windows
             let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
                                           "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }
             self.webs.forEach { $0.dashboardJS.answerState(payload) }
+        }
+        greenlight.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
+        greenlight.onResolveRecord = { [weak self] rid, fromHost, answer, reason, dismissed, superseded, ts in
+            guard let self else { return }
+            for c in self.allCenters where !c.isPrimary {
+                _ = c.core.retireRecord(rid, on: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)
+            }
+            self.syncQuestionsUI()
         }
         greenlight.unattach = { [weak self] key in
             self?.mainWebs.forEach { $0.dashboardJS.undock(key) }
@@ -2896,6 +2902,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     private var lastThemeVarsVal = ""
     private(set) var themeVarsRebuilds = 0
 
+    func pushBellIfNeeded() {
+        let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(dashSync.repos)"
+        if dashSync.bell.isEmpty || dashSync.bellSig != bellSig {
+            dashSync.bellSig = bellSig
+            let mainCount = greenlight.scopedWaiting.count
+            let bell = "\(mainCount), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
+            if dashSync.bell != bell {
+                dashSync.bell = bell
+                webs.forEach { $0.dashboardJS.bell(count: mainCount, inboxOpen: greenlight.inboxOpen, asked: greenlight.asked) }
+                glance.update(asked: appScopedAskedWorkspaces)
+                let asked = askedWorkspaces.sorted(); termWebs.forEach { $0.terminalJS.asked(asked) }
+            }
+        }
+    }
+
+    func syncQuestionsUI() {
+        pushBellIfNeeded()
+        pushDecisionsIfNeeded()
+        menuBar.syncGlanceIfScopesChanged()
+        menuBar.updateStatusItem(chiefRunning: greenlight.run != nil, runStart: greenlight.run?.start, markState: currentMenuBarMarkState, badgeCount: menuBarBadgeCount)
+    }
+
     func pushDecisionsIfNeeded() {
         let now = Date()
         let dSig = greenlight.deskStateSig()
@@ -2980,18 +3008,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             return
         }
         syncOrbs()
-        let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(dashSync.repos)"
-        if dashSync.bell.isEmpty || dashSync.bellSig != bellSig {
-            dashSync.bellSig = bellSig
-            let mainCount = greenlight.scopedWaiting.count
-            let bell = "\(mainCount), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
-            if dashSync.bell != bell {
-                dashSync.bell = bell
-                webs.forEach { $0.dashboardJS.bell(count: mainCount, inboxOpen: greenlight.inboxOpen, asked: greenlight.asked) }
-                glance.update(asked: appScopedAskedWorkspaces)
-                let asked = askedWorkspaces.sorted(); termWebs.forEach { $0.terminalJS.asked(asked) }
-            }
-        }
+        pushBellIfNeeded()
         pushDecisionsIfNeeded()
         let orb = greenlight.orbsHidden ? "0px" : "72px"  // the shelf keeps the orb's 56pt and some air clear at its right end
         if dashSync.orb != orb { dashSync.orb = orb; fluid.dashboardJS.setOrbWidth(orb) }

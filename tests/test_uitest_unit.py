@@ -1313,4 +1313,5 @@ def test_dual_host_seed_writes_decisions_every_reader_can_open(tmp_path):
     out = subprocess.run([sys.executable, "-c", check], cwd=ROOT / "scripts", env={**os.environ, "GREENLIGHT_HOME": str(tmp_path)},
                          capture_output=True, text=True, timeout=30)
     assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
-    assert json.loads((tmp_path / "outbox.jsonl").read_text())["key"] == "@dual-host-sync"
+    outbox = [json.loads(ln) for ln in (tmp_path / "outbox.jsonl").read_text().splitlines() if ln.strip()]
+    assert len(outbox) == 2 and outbox[0]["key"] == "@dual-host-sync" and outbox[1].get("dismissed") is True and outbox[1].get("resolve_record")

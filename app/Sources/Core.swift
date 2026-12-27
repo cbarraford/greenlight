@@ -816,6 +816,8 @@ final class Core: ObservableObject {
     var reloadFluid: () -> Void = {}
     var onHostBack: () -> Void = {}  // App: the host answered a new connection, so terminals that gave up on it reconnect
     var onAnswer: (_ q: Question, _ text: String, _ state: String, _ why: String?) -> Void = { _, _, _, _ in }  // App: the dashboard's mc.answerState
+    var onQuestionsChanged: () -> Void = {}  // App: sync bell, decisions, Glance, and menubar immediately on any question retirement
+    var onResolveRecord: (_ rid: String, _ host: String, _ answer: String?, _ reason: String, _ dismissed: Bool, _ superseded: Bool, _ ts: Date) -> Void = { _, _, _, _, _, _, _ in }  // App: forward host outbox retirement to L1 windows too
     var customPage: Bool { get { settings.customPage } set { settings.customPage = newValue } }
     var fluidURL: String { get { settings.fluidURL } set { settings.fluidURL = newValue } }
     var proc: Process?
@@ -1278,19 +1280,218 @@ final class Core: ObservableObject {
         else { send("(Replying to your notification: \"\(about)\")\n\(text)", shown: text) }
     }
 
+    private static let chatStopwords: Set<String> = [
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could", "did", "do", "does",
+        "either", "for", "from", "have", "i", "if", "in", "is", "it", "its", "just", "me", "mr", "my",
+        "no", "not", "now", "of", "on", "one", "only", "or", "our", "out", "please", "pr", "should",
+        "so", "still", "that", "the", "them", "there", "these", "they", "thing", "this", "those",
+        "to", "up", "us", "want", "we", "what", "when", "where", "which", "will", "with", "would",
+        "yes", "you", "your",
+    ]
+    private static let genericChatOptions: Set<String> = [
+        "yes", "no", "ok", "okay", "sure", "cancel", "skip", "continue", "proceed", "stop", "done",
+        "later", "ignore", "dismiss", "leave", "leave it", "never mind", "nevermind", "both",
+        "neither", "all", "none", "approve", "deny", "confirm", "retry", "keep", "drop", "wait",
+    ]
+    private static let chatLinkRe = try! NSRegularExpression(pattern: #"\[([^\]\n]*)\]\([^)\s]*\)"#)
+    private static let chatNonWordRe = try! NSRegularExpression(pattern: #"[^a-z0-9#!\s.-]+"#)
+    private static let chatParaSplitRe = try! NSRegularExpression(pattern: #"\n\s*\n+"#)
+    private static let chatSentSplitRe = try! NSRegularExpression(pattern: #"(?<=[.?!])\s+"#)
+    private static let chatPromptRefRe = try! NSRegularExpression(pattern: #"(?<![\w#!])([#!]\d+)(?!\d)"#)
+    private static let chatReminderCueRe = try! NSRegularExpression(
+        pattern: #"\b(?:still\s+(?:open|waiting|pending|needs?\s+your\s+(?:call|answer|decision|input|go[- ]?ahead))|one\s+thing\s+still\s+open|open\s+question|as\s+asked|waiting\s+on\s+your\s+(?:call|answer|decision))\b"#,
+        options: .caseInsensitive
+    )
+
+    private static func stripChatMarkdown(_ text: String) -> String {
+        let ns = text as NSString
+        let unlinked = chatLinkRe.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
+        return unlinked.replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "*", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func normChatText(_ text: String) -> String {
+        let low = stripChatMarkdown(text).lowercased()
+        let ns = low as NSString
+        let cleaned = chatNonWordRe.stringByReplacingMatches(in: low, range: NSRange(location: 0, length: ns.length), withTemplate: " ")
+        return cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func chatAskingParagraph(_ text: String) -> String {
+        let plain = stripChatMarkdown(text)
+        guard !plain.isEmpty else { return "" }
+        let ns = plain as NSString
+        var paras: [String] = []
+        var last = 0
+        for m in chatParaSplitRe.matches(in: plain, range: NSRange(location: 0, length: ns.length)) {
+            let chunk = ns.substring(with: NSRange(location: last, length: m.range.location - last)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !chunk.isEmpty { paras.append(chunk) }
+            last = m.range.location + m.range.length
+        }
+        let tail = ns.substring(from: last).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { paras.append(tail) }
+        for para in paras.reversed() where para.contains("?") { return para }
+        return paras.last ?? plain
+    }
+
+    private static func chatQuestionPrompt(_ text: String) -> String {
+        let para = chatAskingParagraph(text)
+        guard !para.isEmpty else { return "" }
+        if para.contains("?") {
+            let pns = para as NSString
+            var sents: [String] = []
+            var sLast = 0
+            for m in chatSentSplitRe.matches(in: para, range: NSRange(location: 0, length: pns.length)) {
+                let s = pns.substring(with: NSRange(location: sLast, length: m.range.location - sLast)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if s.contains("?") { sents.append(s) }
+                sLast = m.range.location + m.range.length
+            }
+            let sTail = pns.substring(from: sLast).trimmingCharacters(in: .whitespacesAndNewlines)
+            if sTail.contains("?") { sents.append(sTail) }
+            if !sents.isEmpty { return sents.joined(separator: " ") }
+        }
+        return para
+    }
+
+    private static func chatContentTokens(_ text: String) -> Set<String> {
+        let trimChars = CharacterSet(charactersIn: ".-")
+        var out = Set<String>()
+        for raw in normChatText(text).split(separator: " ") {
+            let tok = String(raw).trimmingCharacters(in: trimChars)
+            if tok.count >= 2 && !chatStopwords.contains(tok) { out.insert(tok) }
+        }
+        return out
+    }
+
+    private static func explicitChatTargets(_ q: Question, prompt: String) -> Set<String> {
+        let hay = prompt + " " + q.options.joined(separator: " ")
+        let ns = hay as NSString
+        var targets = Set<String>()
+        for m in chatPromptRefRe.matches(in: hay, range: NSRange(location: 0, length: ns.length)) {
+            targets.insert(ns.substring(with: m.range(at: 1)))
+        }
+        for ws in q.targetWorkspaces where ws.count > 2 {
+            let pat = #"(?<![\w/.-])"# + NSRegularExpression.escapedPattern(for: ws) + #"(?![\w/-])"#
+            if hay.range(of: pat, options: [.regularExpression, .caseInsensitive]) != nil {
+                targets.insert("ws:\(ws.lowercased())")
+            }
+        }
+        return targets
+    }
+
+    private static func chatOptionSpecificity(_ opt: String) -> (Bool, Int) {
+        let norm = normChatText(opt)
+        guard !norm.isEmpty, !genericChatOptions.contains(norm) else { return (false, 0) }
+        let toks = chatContentTokens(norm).filter { !genericChatOptions.contains($0) }
+        return (!toks.isEmpty, toks.count)
+    }
+
+    /// Whether two chat questions on the same host ask the same pending question (mirrors `decisions.same_chat_question`).
+    static func sameChatQuestion(_ a: Question, _ b: Question) -> Bool {
+        let paraA = chatAskingParagraph(a.text), paraB = chatAskingParagraph(b.text)
+        let promptA = chatQuestionPrompt(a.text), promptB = chatQuestionPrompt(b.text)
+        let targetsA = explicitChatTargets(a, prompt: paraA), targetsB = explicitChatTargets(b, prompt: paraB)
+        if !targetsA.isEmpty && !targetsB.isEmpty && targetsA.isDisjoint(with: targetsB) { return false }
+        let fullA = normChatText(a.text), fullB = normChatText(b.text)
+        let optsA = a.options.map(normChatText).filter { !$0.isEmpty }
+        let optsB = b.options.map(normChatText).filter { !$0.isEmpty }
+        if !fullA.isEmpty && fullA == fullB { return true }
+        let normPA = normChatText(promptA), normPB = normChatText(promptB)
+        if !normPA.isEmpty && normPA == normPB && (normPA.split(separator: " ").count >= 2 || (!optsA.isEmpty && optsA == optsB)) { return true }
+        let tokA = chatContentTokens(promptA), tokB = chatContentTokens(promptB)
+        let hasCue = chatReminderCueRe.firstMatch(in: b.text, range: NSRange(location: 0, length: (b.text as NSString).length)) != nil
+        if optsA.count >= 2 && optsA == optsB {
+            let specs = optsA.map(chatOptionSpecificity).compactMap { $0.0 ? $0.1 : nil }
+            if !specs.isEmpty {
+                if specs.count >= 2 || (specs.max() ?? 0) >= 2 { return true }
+                if hasCue { return true }
+                let wsA = Set(a.targetWorkspaces.map { $0.lowercased() }), wsB = Set(b.targetWorkspaces.map { $0.lowercased() })
+                if !wsA.isEmpty && wsA == wsB { return true }
+                if !tokA.isEmpty && !tokB.isEmpty {
+                    let shared = tokA.intersection(tokB).count
+                    if shared >= 2 && Double(shared) / Double(min(tokA.count, tokB.count)) >= 0.65 { return true }
+                }
+            }
+        }
+        guard !tokA.isEmpty && !tokB.isEmpty else { return false }
+        let shared = tokA.intersection(tokB).count
+        let containment = Double(shared) / Double(min(tokA.count, tokB.count))
+        let jaccard = Double(shared) / Double(tokA.union(tokB).count)
+        if tokA.count >= 4 && tokB.count >= 4 {
+            if (containment >= 0.75 && jaccard >= 0.40) || (!targetsA.isEmpty && targetsA == targetsB && containment >= 0.65) { return true }
+        }
+        return tokA.count >= 3 && tokB.count >= 3 && hasCue && containment >= 0.66
+    }
+
+    /// Retires any open chat duplicate matching `target` (or listed in `supersededIDs`) on `h`, retracting its banners.
+    @discardableResult
+    private func supersedeChatDuplicates(matching target: Question, on h: String, supersededIDs: Set<String> = []) -> Bool {
+        var toRetract = [String]()
+        var changed = false
+        for i in questions.indices where !questions[i].ping && questions[i].id != target.id && questions[i].answer == nil && sameHost(askedOn(questions[i]), h) {
+            let byID = questions[i].decisionID.map { supersededIDs.contains($0) } == true
+            guard byID || Self.sameChatQuestion(questions[i], target) else { continue }
+            questions[i].answer = "(superseded)"
+            questions[i].awayHeldAt = nil
+            heldBanners.removeAll { $0.questionID == questions[i].id }
+            toRetract.append(contentsOf: bannerIDs(for: questions[i]))
+            if replyingTo == questions[i].id { replyingTo = nil; replyText = "" }
+            changed = true
+        }
+        if !toRetract.isEmpty { retractBanners(toRetract) }
+        return changed
+    }
+
+    /// Retires any open ping or chat question matching a backend decision record ID (from outbox `resolve_record`).
+    @discardableResult
+    func retireRecord(_ rid: String, on h: String, answer: String?, reason: String, dismissed: Bool, superseded: Bool, ts: Date = Date()) -> Bool {
+        let finalAnswer: String
+        if superseded { finalAnswer = "(superseded)" }
+        else if dismissed { finalAnswer = "(dismissed)" }
+        else if let answer, !answer.isEmpty { finalAnswer = answer }
+        else { finalAnswer = "(resolved: \(reason))" }
+        let matches: (Question) -> Bool = { q in
+            sameHost(self.askedOn(q), h) && ((q.ping && q.record == rid) || (!q.ping && q.decisionID == rid))
+        }
+        closeSending(where: matches, as: finalAnswer)
+        unmarkEarlierSends(where: matches)
+        var toRetract = [String]()
+        var changed = false
+        for i in questions.indices where questions[i].answer == nil && matches(questions[i]) {
+            questions[i].answer = finalAnswer
+            if !superseded && !dismissed && answer?.isEmpty == false { questions[i].answeredAt = ts }
+            questions[i].awayHeldAt = nil
+            heldBanners.removeAll { $0.questionID == questions[i].id }
+            toRetract.append(contentsOf: bannerIDs(for: questions[i]))
+            if replyingTo == questions[i].id { replyingTo = nil; replyText = "" }
+            if questions[i].inQueue { noteDeskSettled(at: ts) }
+            changed = true
+        }
+        if !toRetract.isEmpty { retractBanners(toRetract) }
+        if changed { onQuestionsChanged() }
+        return changed
+    }
+
     /// Answers only the selected inbox question (chip, reply field, banner reply or chat chip).
     /// `replyTo`: when an L1 window (or a banner routed to one) answers an outbox ping held by `greenlight`, its chat note/turn goes to that window's Chief.
     func answer(_ q: Question, _ text: String, send doSend: Bool = true, replyTo targetCore: Core? = nil) {
         onActive()
         let same = questions.filter { !$0.ping && $0.answer == nil && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
         let number = (same.firstIndex { $0.id == q.id } ?? 0) + 1
+        let now = Date()
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == nil {
-            if q.ping && (doSend || text != "(dismissed)") { questions[i].sending = PendingAnswer(since: Date(), heldAt: questions[i].awayHeldAt) }  // a quit mid-send reconciles
+            if q.ping && (doSend || text != "(dismissed)") { questions[i].sending = PendingAnswer(since: now, heldAt: questions[i].awayHeldAt) }  // a quit mid-send reconciles
             questions[i].answer = text
+            if text != "(dismissed)" && text != "(superseded)" { questions[i].answeredAt = now }
             questions[i].awayHeldAt = nil
         }
         let savedHeld = heldBanners.first { $0.questionID == q.id }
         retractBanners(bannerIDs(for: q))
+        if !q.ping && (doSend || text != "(dismissed)") {
+            _ = supersedeChatDuplicates(matching: q, on: askedOn(q))
+        }
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
             answerSeq += 1
@@ -1300,6 +1501,7 @@ final class Core: ObservableObject {
                 answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch reconciles it if this run never hears back
             }
         }
+        onQuestionsChanged()
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         let chatTarget = targetCore.flatMap { ($0 !== self && !$0.closed) ? $0 : nil }
         if doSend {
@@ -1380,6 +1582,7 @@ final class Core: ObservableObject {
         retractBanners(w.flatMap { bannerIDs(for: $0) })
         questions = questions.map { var q = $0; if ids.contains(q.id) { q.answer = "(dismissed)"; q.awayHeldAt = nil }; return q }  // one write, not one per question
         replyingTo = nil; replyText = ""; inboxConfirm = false; inboxPick = nil
+        if !ids.isEmpty { onQuestionsChanged() }
         if !selftest { dismissOn(w, "cleared") }
     }
     /// Tells each asking host's decisions.jsonl which of its questions were dismissed (a ping from this Mac's outbox closes here).
@@ -2181,12 +2384,14 @@ final class Core: ObservableObject {
                 if text.isEmpty { text = "Compacted. Context is now \(kfmt(context))." }
             }
             finish(r, ok: ok, text: r.stopping ? "Stopped." : text, questionStatus: j["question_status"] as? String,
-                   questionID: j["question_id"] as? String)
+                   questionID: j["question_id"] as? String,
+                   supersededQuestionIDs: j["superseded_question_ids"] as? [String] ?? [])
         default: break
         }
     }
 
-    func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
+    func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil,
+                supersededQuestionIDs: [String] = []) {
         ud.removeObject(forKey: pendingKey)
         if let a = r.answering {  // a failed turn sends the question back, unless its host already recorded the answer (it stands there)
             let owner = a.owner ?? self
@@ -2250,7 +2455,18 @@ final class Core: ObservableObject {
             if r.checkIn || r.watch { q.delivery = r.delivery }
             q.kind = turnKind
             if chatVisible || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
-            questions.append(q); chatQ = q
+            let answeredMidTurn = questions.contains {
+                !$0.ping && $0.id != r.answering?.q.id && $0.answer != nil && $0.answer != "(superseded)" && $0.answer != "(dismissed)"
+                    && ($0.answeredAt ?? .distantPast) >= r.start
+                    && sameHost(askedOn($0), r.runHost) && Self.sameChatQuestion($0, q)
+            }
+            if answeredMidTurn {
+                m.options = []
+            } else {
+                let retired = supersedeChatDuplicates(matching: q, on: r.runHost, supersededIDs: Set(supersededQuestionIDs))
+                questions.append(q); chatQ = q
+                if retired { onQuestionsChanged() }
+            }
         }
         if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
             picks += 1
@@ -2291,7 +2507,7 @@ final class Core: ObservableObject {
             if r.delivery != "board" && inOwnScope(workspaces: notifyWs, pingHost: r.runHost) { missed += 1 }
             let title = r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))"
             notify(title: title, body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration),
-                   reply: !st.questionExpired, questionID: chatQ?.id, freeform: !st.questionExpired, delivery: r.delivery,
+                   reply: !st.questionExpired, id: chatQ.map { bannerKey(for: $0) }, questionID: chatQ?.id, freeform: !st.questionExpired, delivery: r.delivery,
                    pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: (r.checkIn || r.watch) && chatQ?.inQueue == true,
                    workspaces: notifyWs, pingHost: r.runHost)  // Chief's own question waits for a round; a reply you're waiting on doesn't
         }
@@ -2373,32 +2589,30 @@ final class Core: ObservableObject {
             let why = j["why"] as? String ?? "no longer needed"
             let resolvedBid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + k
             var toRetract = [resolvedBid]
+            var changed = false
             closeSending(where: { $0.key == k && mine($0) }, as: "(resolved: \(why))")
             unmarkEarlierSends { $0.key == k && mine($0) }
             for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
                 questions[i].answer = "(resolved: \(why))"
                 questions[i].awayHeldAt = nil
-                toRetract.append(bannerKey(for: questions[i]))
-                if replyingTo == questions[i].id { replyingTo = nil }
+                heldBanners.removeAll { $0.questionID == questions[i].id }
+                toRetract.append(contentsOf: bannerIDs(for: questions[i]))
+                if replyingTo == questions[i].id { replyingTo = nil; replyText = "" }
                 if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
+                changed = true
             }
             retractBanners(toRetract)
+            if changed { onQuestionsChanged() }
             return
         }
-        if let rid = j["resolve_record"] as? String {  // keyless deadline closed as stale on the host
+        if let rid = j["resolve_record"] as? String {  // answered, dismissed, superseded, or resolved on the host
             let why = (j["reason"] as? String) ?? "stale"
-            var toRetract = [String]()
-            closeSending(where: { $0.record == rid && mine($0) }, as: "(resolved: \(why))")
-            unmarkEarlierSends { $0.record == rid && mine($0) }
-            for i in questions.indices where questions[i].answer == nil && questions[i].record == rid && mine(questions[i]) {
-                questions[i].answer = "(resolved: \(why))"
-                questions[i].awayHeldAt = nil
-                heldBanners.removeAll { $0.questionID == questions[i].id }
-                toRetract.append(bannerKey(for: questions[i]))
-                if replyingTo == questions[i].id { replyingTo = nil }
-                if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
-            }
-            retractBanners(toRetract)
+            let answered = j["answered"] as? String
+            let dismissed = j["dismissed"] as? Bool ?? false
+            let superseded = j["superseded"] as? Bool ?? false
+            let ts = (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            _ = retireRecord(rid, on: h, answer: answered, reason: why, dismissed: dismissed, superseded: superseded, ts: ts)
+            onResolveRecord(rid, h, answered, why, dismissed, superseded, ts)
             return
         }
         if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner)
@@ -2468,8 +2682,9 @@ final class Core: ObservableObject {
         for i in questions.indices where questions[i].answer == nil && sameOpen(questions[i]) {
             questions[i].answer = "(superseded)"
             questions[i].awayHeldAt = nil
-            supersededBanners.append(bannerKey(for: questions[i]))
-            if replyingTo == questions[i].id { replyingTo = nil }
+            heldBanners.removeAll { $0.questionID == questions[i].id }
+            supersededBanners.append(contentsOf: bannerIDs(for: questions[i]))
+            if replyingTo == questions[i].id { replyingTo = nil; replyText = "" }
             fresh = false
         }
         let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
@@ -2608,7 +2823,9 @@ final class Core: ObservableObject {
     }
     private func bannerKey(for q: Question) -> String {
         let h = askedOn(q)
-        return (sameHost(h, host) ? "" : hostNorm(h) + ":") + (q.key ?? "question:\(q.text)")
+        let prefix = sameHost(h, host) ? "" : hostNorm(h) + ":"
+        if !q.ping { return prefix + "chat:\(q.id.uuidString)" }
+        return prefix + (q.key ?? "question:\(q.text)")
     }
 
     func logNotify(pingKind: String, shown: Bool, why: String, reply: Bool) {

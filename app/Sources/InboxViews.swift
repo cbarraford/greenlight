@@ -88,7 +88,7 @@ struct Inbox: View {
             }
             // the last few answered, and every answer greenlight gave for you in the last day (each with its Undo)
             let isResolved: (Question) -> Bool = { $0.answer?.hasPrefix("(resolved:") == true }
-            let answered = c.questions.filter { $0.answer != nil && !isResolved($0) }, last = Set(answered.suffix(3).map(\.id))
+            let answered = c.questions.filter { $0.answer != nil && !isResolved($0) && $0.answer != "(superseded)" }, last = Set(answered.suffix(3).map(\.id))
             let done = answered.filter { last.contains($0.id) || ($0.auto != nil && $0.ts > Date().addingTimeInterval(-86400)) }.reversed()
             let autoCleared = c.questions.filter { isResolved($0) && $0.ts > Date().addingTimeInterval(-86400) }.suffix(5).reversed()
             if !autoCleared.isEmpty {

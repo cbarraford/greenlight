@@ -357,11 +357,16 @@ struct MsgView: View, Looked {
                 needsTag
                 if let q { question(q) }  // the question sits with its answers
             }
-            if !open, let a = ask?.answer {  // answered: the choice made, the others folded away
+            if !open, let a = ask?.answer {  // answered, dismissed, superseded, or resolved: the choices fold away
+                let closed = a == "(dismissed)" || a == "(superseded)" || a.hasPrefix("(resolved:")
+                let label = a == "(dismissed)" ? "Dismissed without an answer"
+                    : a == "(superseded)" ? "Asked again below"
+                    : a.hasPrefix("(resolved:") ? "No longer open"
+                    : "You answered"
                 HStack(spacing: DS.Space.s8) {
-                    Image(ds: a == "(dismissed)" ? "close" : "done", size: iconSize(DS.TypeRole.label.size)).foregroundColor(dim)
-                    Text(a == "(dismissed)" ? "Dismissed without an answer" : "You answered")
-                    if a != "(dismissed)" { Text(a).fontWeight(.semibold).foregroundColor(fg).lineLimit(2) }
+                    Image(ds: closed ? "close" : "done", size: iconSize(DS.TypeRole.label.size)).foregroundColor(dim)
+                    Text(label)
+                    if !closed { Text(a).fontWeight(.semibold).foregroundColor(fg).lineLimit(2) }
                 }.font(ui(DS.TypeRole.label)).foregroundColor(dim)
             } else {
                 ViewThatFits(in: .horizontal) {
