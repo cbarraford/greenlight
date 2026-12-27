@@ -50,8 +50,7 @@ import update
 import _gl.paths as paths
 import _gl.state_io as state_io
 from _gl.config_store import get_section
-from _gl.quick_http import QuickHTTPServer
-from web_terminal import LoginRateLimiter, is_allowed_host
+from _gl.quick_http import LoginRateLimiter, QuickHTTPServer, is_allowed_host
 
 API = 1
 PORT = 8790
@@ -282,7 +281,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             why = "funnel"
         elif h.get("Origin") is not None or h.get("Sec-Fetch-Site") is not None:
             why = "browser"
-        elif not is_allowed_host(h.get("Host") or "", bind_addr="127.0.0.1"):
+        elif not is_allowed_host(h.get("Host") or ""):
             why = "host"
         elif not self._owners():
             why = "owner"
