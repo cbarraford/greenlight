@@ -193,11 +193,6 @@ def retry_wait(i, err="", rate_limited=False):
     return _proc.retry_wait(i, err=err, rate_limited=rate_limited)
 
 
-def _spend_backoff(secs):
-    """Take secs from this process's rate-limit budget; False when it's spent (the call fails instead of sleeping)."""
-    return _proc.spend_backoff(secs)
-
-
 def scrub(err):
     """stderr without the names a forge CLI echoes (URLs, quoted repos and branches, !N / #N): a repo called
     login-service or MR !429 mustn't decide a failure's class or whether it's retried."""
@@ -533,10 +528,6 @@ def _gh_host_flags(project):
     return _forge.gh_host_flags(project, gl=_SELF)
 
 
-def _host_for_gl_path(path):
-    return _forge.host_for_gl_path(path, gl=_SELF)
-
-
 def gl(path, host=""):
     return _forge.gl_api(path, host=host, gl=_SELF)
 
@@ -608,10 +599,6 @@ def seed_row_main(row):
         seed_mains({row["path"]: (row.get("forge"), proj)})
 
 
-def _lifecycle_names(project):
-    return _lifecycle.lifecycle_names(project)
-
-
 def _repo_lifecycle(project):
     return _lifecycle.repo_lifecycle(project, gl=_SELF)
 
@@ -667,10 +654,6 @@ _JSON_FILE_CACHE: dict[str, tuple[tuple[str, int, int, int, int], str]] = {}
 _SCAN_CLOCK_ID: str | None = None
 
 
-def _clone_lifecycle_doc(doc):
-    return _lifecycle.clone_lifecycle_doc(doc)
-
-
 def clear_caches():
     """Reset in-process stat-keyed caches (for tests and explicit invalidation)."""
     global _SCAN_CLOCK_ID
@@ -686,10 +669,6 @@ def _file_stat_key(path):
 
 def _prompts_stat_key(main):
     return _lifecycle.prompts_stat_key(main, stat_key_fn=diag.stat_key)
-
-
-def _is_repo_untrusted(main):
-    return _lifecycle.is_repo_untrusted(main, UNTRUSTED)
 
 
 def _lifecycle_cache_key(project):
@@ -719,20 +698,12 @@ def _stamp(text):
     return _lifecycle.stamp(text)
 
 
-def _scp_url(remote):
-    return _lifecycle.scp_url(remote)
-
-
 def _forge_key(remote):
     return _lifecycle.forge_key(remote)
 
 
 def _base_id(project, kind, f=None):
     return _lifecycle.base_id(project, kind, f, gl=_SELF)
-
-
-def _part_hash(doc, k):
-    return _lifecycle.part_hash(doc, k)
 
 
 def _follow_base(project, doc, stamp):
@@ -743,10 +714,6 @@ def stamped_lifecycle_md(project, doc, unsent=()):
     return _lifecycle.stamped_lifecycle_md(project, doc, unsent=unsent, gl=_SELF)
 
 
-def _settled_md(project, doc):
-    return _lifecycle.settled_md(project, doc, state=STATE, root=ROOT)
-
-
 def _as_saved(project, f, text, kind):
     return _lifecycle.as_saved(project, f, text, kind, root=ROOT)
 
@@ -755,20 +722,8 @@ def _writes(project, doc):
     return _lifecycle.writes(project, doc)
 
 
-def _keeps_stamp(project, prev, kind, bid):
-    return _lifecycle.keeps_stamp(project, prev, kind, bid, gl=_SELF)
-
-
 def _parse_lifecycle(f, text, source):
     return _lifecycle.parse_lifecycle(f, text, source, root=ROOT)
-
-
-def _format_stage(i, s):
-    return _lifecycle.format_stage(i, s)
-
-
-def _format_options(opts):
-    return _lifecycle.format_options(opts)
 
 
 def lifecycle_md(repo, doc):
@@ -853,10 +808,6 @@ _MAC_BUILD_RE = _lifecycle._MAC_BUILD_RE
 _MAC_PKG_RE = _lifecycle._MAC_PKG_RE
 _MAC_REASON_CACHE: dict[str, tuple[float, str | None]] = {}
 _MAC_REASON_TTL = _lifecycle._MAC_REASON_TTL
-
-
-def _read_head(path, limit=8192):
-    return _lifecycle.read_head(path, limit)
 
 
 def _scan_mac_tree(root):
@@ -980,10 +931,6 @@ def waivable(defects, unproven):
     return _verify_store.waivable(defects, unproven, config=CONFIG, verify_grade_mod=verify_grade)
 
 
-def _note_line(x):
-    return _verify_store.note_line(x)
-
-
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                       scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
                       required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
@@ -996,14 +943,6 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
         required_gates=required_gates, docs_fasttrack=docs_fasttrack,
         required_scenarios=required_scenarios, revision_verified=revision_verified,
     )
-
-
-def _mr_row(project, iid):
-    return _verify_store.mr_row(project, iid, state=STATE)
-
-
-def _workspace_path_for_mr(project, iid, workspace=""):
-    return _verify_store.workspace_path_for_mr(project, iid, workspace, state=STATE)
 
 
 def _trigger_verify_microtick(project, iid, workspace="", spawn=True, reason="verify"):
@@ -1037,10 +976,6 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
     )
 
 
-def _load_grade_file(path_str):
-    return _verify_store.load_grade_file(path_str)
-
-
 _GRADE_LISTS = _verify_store._GRADE_LISTS
 
 
@@ -1059,20 +994,6 @@ def _diff_plan(project, iid, sha, workspace=""):
     )
 
 
-def _repo_root(path):
-    return _verify_store.repo_root(path)
-
-
-def _checkout_at(path, sha):
-    return _verify_store.checkout_at(path, sha)
-
-
-def _diff_files(path, target, sha):
-    import local_gates  # noqa: PLC0415
-
-    return _verify_store.diff_files(path, target, sha, local_gates_mod=local_gates)
-
-
 def _verify_tier_and_gates(a, gf):
     import verify_grade  # noqa: PLC0415
 
@@ -1085,10 +1006,6 @@ def verify_cli(args):
 
 def release_milestone(project, forge="gitlab"):
     return _forge.release_milestone(project, forge=forge, gl=_SELF)
-
-
-def _gl_mr_subfetches(project, base, mr):
-    return _forge.gl_mr_subfetches(project, base, mr, gl=_SELF)
 
 
 def mr_details(project, iid, forge="gitlab"):
@@ -1337,14 +1254,6 @@ APPROVAL_RULES_MISS_TTL = _forge.APPROVAL_RULES_MISS_TTL
 _APPROVAL_RULES_LOCK = _forge._APPROVAL_RULES_LOCK
 
 
-def _load_approval_rules(f):
-    return _forge.load_approval_rules(f)
-
-
-def _save_approval_rules(f, key, entry):
-    _forge.save_approval_rules(f, key, entry, state_dir_fn=_ensure_state_dir)
-
-
 def gh_branch_rules(project, branch):
     return _forge.gh_branch_rules(project, branch, gl=_SELF)
 
@@ -1581,22 +1490,6 @@ def _check_verify(proj, mr, workspace=None):
     return _evaluator.check_verify(proj, mr, workspace, gl=_SELF)
 
 
-def _check_pipeline(mr):
-    return _evaluator.check_pipeline(mr)
-
-
-def _check_threads(mr):
-    return _evaluator.check_threads(mr, gl=_SELF)
-
-
-def _check_metadata(step, mr, ws, milestone):
-    return _evaluator.check_metadata(step, mr, ws, milestone, gl=_SELF)
-
-
-def _blocked_merge(mr, opts):
-    return _evaluator.blocked_merge(mr, opts)
-
-
 def _audited_merge(ws, mr, merge, *, full_send=False):
     return _evaluator.audited_merge(ws, mr, merge, full_send=full_send, gl=_SELF)
 
@@ -1611,22 +1504,6 @@ def _check_merge(mr, ws):
 
 def check(step, mr, ws, milestone):
     return _evaluator.check(step, mr, ws, milestone, gl=_SELF)
-
-
-def _step_result(proj, step, hit, name):
-    return _evaluator.step_result(proj, step, hit, name, gl=_SELF)
-
-
-def _parked_step(ws, mr):
-    return _evaluator.parked_step(ws, mr, gl=_SELF)
-
-
-def _goal_step(ws, milestone, name, steps):
-    return _evaluator.goal_step(ws, milestone, name, steps, gl=_SELF)
-
-
-def _review_step(mr, me):
-    return _evaluator.review_step(mr, me, gl=_SELF)
 
 
 def evaluate(ws, mr, milestone):
@@ -2061,7 +1938,9 @@ def screen(ws, terminals):
     except Exception:
         return None
     lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail]
-    seen = ade_common.agent_state(lines, ws["agent"].get("type") or terms[0].get("agentIdentity") or "")
+    agent_name = ws["agent"].get("type") or terms[0].get("agentIdentity") or ""
+    live = {"live_shells": bool(ws["agent"].get("shells"))} if pane and ws["agent"].get("shells_checked") else {}  # pane: terms holds only its terminal
+    seen = ade_common.agent_state(lines, agent_name, **live)
     shown = ade_common._trim_tail(lines)  # use the same view of the composer as the state classifier
     seen["spinner"] = ade_common.spinner_above(shown)  # agy's under a wrapped tray row: only this and the model see it
     rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below
@@ -3198,6 +3077,7 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
                   **({"shells": True, "out_at": w.get("lastOutputAt")} if ag.get("shells") else {}),  # its turn ended on background
                   # shells still running; out_at: the worktree's last output as this scan saw it (dash.live_state's hold)
+                  **({"shells_checked": True} if ag.get("shellsChecked") else {}),
                   "read_at": w.get("lastOutputAt"),  # what this scan read off the screen holds until the worktree prints again
                   "idle_h": w.get("lastOutputAt") and round((NOW_MS - w["lastOutputAt"]) / 3.6e6, 1)},
     }
@@ -3552,16 +3432,25 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     return rows
 
 
+def _after_allows(r, nxt):
+    """Preparation steps that still run while an `(after #N)` dependency is open: reviews (asking the bot for one too), review fixes and verification fixes."""
+    step = nxt.get("step")
+    if step in ("review_bot", "reviewed", "threads"):
+        return True
+    return step == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix"
+
+
 def after_holds(rows, known=()):
     """A goal that says "(after #N)", "after #N merges" or "land #N first": while #N is another workspace's open MR in the same
-    repo, the row waits on it (owner dependency): nothing dispatched, and no "a dispatch didn't move it" question. Once #N
-    merges (or its workspace is gone) the row goes on as its steps say. An agent at work here is left alone. known: the last
-    scan's rows, for a scan of fewer workspaces; this scan's own rows win."""
+    repo, conflict work, a new verify, mark-ready and merge wait on it (owner dependency): nothing dispatched, and no "a
+    dispatch didn't move it" question. Reviews, review fixes (`threads`) and verification fixes still go out meanwhile. Once
+    #N merges (or its workspace is gone) the row goes on as its steps say. An agent at work here is left alone. known: the
+    last scan's rows, for a scan of fewer workspaces; this scan's own rows win."""
     seen = {(r.get("project"), (r.get("mr") or {}).get("iid")): r for r in [*known, *rows]}
     open_mrs = {k: r for k, r in seen.items() if (r.get("mr") or {}).get("state") == "opened"}
     for r in rows:
         nxt = r.get("next") or {}
-        if nxt.get("owner") in (None, "done", "parked", "working"):
+        if nxt.get("owner") in (None, "done", "parked", "working") or _after_allows(r, nxt):
             continue
         for m in AFTER_RE.finditer(r.get("goal") or ""):
             n = int(next(g for g in m.groups() if g))
@@ -3916,8 +3805,12 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     named, unname = _which_repo(key, ws)
     text = named(text)
-    q = None
-    if reuse and reuse.get("acts"):
+    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
+    if q == "later":
+        return None
+    if q:  # answered already: nothing about it is asked, whatever the caller wanted
+        reuse, ask, never_auto, verbatim = None, False, False, False
+    elif reuse and reuse.get("acts"):
         q = ({f: reuse[f] for f in ("options", "shown", "acts")}
              | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None,
                 "asked_why": {"reason": "never_auto" if never_auto else "reuse", "bar": None, "tree": ""}})
@@ -3951,6 +3844,19 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         if publication and q:
             q["binding"] = publication
         return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
+
+
+def _yolo_question(text, key, ws, kind, ask, auto_ok, yours):
+    """In YOLO mode, the answer to a question about one Full send workspace (scripts/yolo.py), or None to ask it as usual.
+    yours: you opened its answer window."""
+    if yours or (key or "").startswith("@undo:") or not _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
+        return None
+    try:
+        yolo = _mod("yolo")
+        return yolo.question(text, key, ws, kind, ask, auto_ok) if yolo.on() else None
+    except Exception as e:  # noqa: BLE001 - the question still goes out
+        diag.event("ping", ping_kind=kind, op="yolo", err=type(e).__name__)
+        return None
 
 
 def _full_send_of(keys, *, generation=False):
@@ -4045,8 +3951,8 @@ def _composed_matches(q, saved, decisions_mod):
 
 def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
-    back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind whose
-    outcome rate keeps it below tier 1 (autonomy.outcome_holds): that's asked."""
+    back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind its
+    record holds back (_outcome_held): that's asked."""
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | ({"deadline": meta["deadline"]} if isinstance(meta, dict) and meta.get("deadline") else {})
@@ -4073,7 +3979,13 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
     late = ""
     if q["auto"] is not None and not _composed_matches(q, saved, decisions_mod):
         late = "scan_moved"  # the scan moved on or two same-named workspaces split between compose and the record
-    elif q["auto"] is not None and _outcome_held(rid, decisions_mod):
+        if q.get("yolo"):  # written for where it was: the next tick answers for where it is
+            with decisions_mod.book() as recs:
+                for r in recs:
+                    if r["id"] == rid:
+                        r["closed"] = "superseded"
+            return None
+    elif q["auto"] is not None and not q.get("yolo") and _outcome_held(rid, decisions_mod):
         late = "outcome_held"
     if late:
         q = q | {"auto": None}
@@ -4098,12 +4010,16 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
 
 
 def _outcome_held(rid, decisions_mod):
-    """Whether the kind the saved record rid has (what calibrate counts it under) is held below tier 1 by its outcome rate.
+    """Whether the kind the saved record rid has (what calibrate counts it under) is held below tier 1 by its outcome rate, or for
+    autonomy.PICK_KINDS by how often you take Full send's pick (most of those answers don't move the work on, yours included).
     The journal is read strictly: one that can't be read (or a record that isn't there) can't vouch for an answer."""
     try:
         recs = decisions_mod._read_strict(decisions_mod.file())
         rec_kind = next(r.get("kind") for r in recs if r.get("id") == rid)
-        return not isinstance(rec_kind, str) or not rec_kind or _mod("autonomy").outcome_holds(rec_kind, decisions_mod.calibrate(recs))
+        autonomy = _mod("autonomy")
+        if rec_kind in autonomy.PICK_KINDS:
+            return autonomy.pick_holds(rec_kind, recs)
+        return not isinstance(rec_kind, str) or not rec_kind or autonomy.outcome_holds(rec_kind, decisions_mod.calibrate(recs))
     except Exception as e:  # noqa: BLE001 - asked instead
         print(f"autonomy: {e}", file=sys.stderr)
         return True
@@ -4244,6 +4160,8 @@ def _checked_loop(prop, q, *args):
 
 def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask):
     """Resolve loop hold, autonomy proposal, and Full send context for a ping."""
+    if q and q.get("yolo"):
+        return None, None, None, q
     if q and (q.get("loop") or ask or not slug):
         loop = q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
                                  if q.get("auto") is not None else None)
@@ -4352,7 +4270,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     tier 2: preselected in the app). proactive: only when autonomy.gate() lets it interrupt; held: returns {"held": gate}.
     ask: always ask, no proposal (an undo asking again)."""
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
-    if key and not ask:
+    if key and not ask and not (q and q.get("yolo")):  # yolo.question counts its own tries
         if back := _recover_auto(text, key, decisions_mod, autonomy_mod, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
@@ -4387,6 +4305,8 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
             return done
         prop, auto_failed = None, True
     if q and q["auto"] is not None:
+        if q.get("yolo"):
+            delivery_meta = delivery_meta | {"delivery": "board"}  # no banner: the daily digest has it
         diag.event("ping", **trail)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
     deadline = _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod)

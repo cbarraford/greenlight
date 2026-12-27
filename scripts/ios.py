@@ -81,10 +81,6 @@ def derived_dir(ws_path: str | Path) -> Path:
     return ios_root() / "derived" / workspace_slug(ws_path)
 
 
-def spm_cache_dir() -> Path:
-    return ios_root() / "spm-cache"
-
-
 def logs_dir() -> Path:
     return ios_root() / "logs"
 
@@ -345,18 +341,6 @@ def _is_macos_only_yml(root: Path) -> bool:
     has_mac = bool(re.search(r"\bplatform:\s*macOS\b|\bmacOS\s*:", text))
     has_ios = bool(re.search(r"\bplatform:\s*\[?[^\n]*iOS|\biOS\s*:", text))
     return has_mac and not has_ios
-
-
-def _repo_local_ios_cfg(root: Path) -> dict[str, Any]:
-    local = _read_greenlight_json(root)
-    if isinstance(local.get("ios"), dict):
-        return local["ios"]
-    main = _git_main_checkout(root)
-    if main and main.resolve() != root:
-        mcfg = _read_greenlight_json(main)
-        if isinstance(mcfg.get("ios"), dict):
-            return mcfg["ios"]
-    return {}
 
 
 def is_ios_project(ws_path: str | Path) -> bool:
@@ -1276,7 +1260,7 @@ def test_app(
         if test_plan:
             argv.extend(["-testPlan", test_plan])
         if only:
-            argv.extend([f"-only-testing:{only}"])
+            argv.extend(f"-only-testing:{t}" for t in only.split(","))
         argv.append("test")
         t0 = time.monotonic()
         p = _run(argv, cwd=root, timeout=3600)  # a full UI suite takes half an hour on a small Mac

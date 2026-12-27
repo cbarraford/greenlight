@@ -76,6 +76,7 @@ import safety_prompts  # noqa: E402
 import subscriptions  # noqa: E402
 import update  # noqa: E402
 import ws_state  # noqa: E402
+import yolo  # noqa: E402
 from orch import briefs as _orch_briefs  # noqa: E402
 from orch import context as _orch_ctx  # noqa: E402
 from orch import executor as _orch_exec  # noqa: E402
@@ -100,7 +101,6 @@ from orch.context import (  # noqa: E402
     STARTED_RE as STARTED_RE,
     STEP_WENT,
     TICK_GATE_BUDGET,
-    TickContext,
 )
 from orch.briefs import (  # noqa: E402
     BRIEF,
@@ -115,11 +115,9 @@ from _gl import config_store as _config_store
 
 OPTS = dict(_orch_ctx.DEFAULT_OPTS) | _config_store.orchestrator_opts(greenlight.CONFIG.get("orchestrator"))
 
-_CTX = TickContext.from_opts(OPTS)
-
 
 def _log_file() -> Path:
-    return globals().get("LOG") or _CTX.log_path or _paths.state_path("log.jsonl")
+    return globals().get("LOG") or _paths.state_path("log.jsonl")
 
 
 def __getattr__(name: str):
@@ -132,7 +130,7 @@ _gate_deadline = None  # this tick's: set by the first local_gate_failure
 
 
 def _brief_rules(doc, full_send=False):
-    return _orch_briefs.brief_rules(doc, full_send=full_send)
+    return _orch_briefs.brief_rules(doc, full_send=full_send, yolo=yolo.on())
 
 
 def _lifecycle_ref(doc):
@@ -188,8 +186,6 @@ def decide_choice(state, question, options, context="", model=None):
             return decide_mod.choice(state, question, options, context=context, **({"model": model} if model else {}))
         except Exception as e:  # noqa: BLE001 - a backend error is a non-answer, never a crash
             err = f"decide error: {str(e)[:120]}"
-        else:
-            err = None
     else:
         err = None
     p = round(1 / len(options), 3)
@@ -295,10 +291,6 @@ def _terminals_for(r):
 
 def _active_agents(live):
     return _orch_guards.active_agents(live)
-
-
-def _same_push_reply(scanned, agent, seen):
-    return _orch_guards.same_push_reply(scanned, agent, seen)
 
 
 def active_agent_blocks(live, r, rate_limit_handoff=False):
@@ -430,10 +422,13 @@ def _lost_question(r, any_state=False):
     member = fullsend.is_member(r)
     if member and not open_question(r):
         return ""  # Full send answered that one: publishing is the authorized move
+    if member and yolo.on():
+        greenlight.mark_handed(r.get("id"))
+        return f"\n\nThe last agent here ended on this question:\n> {q}\n{yolo.SAY}"
     greenlight.mark_handed(r.get("id"))  # a session started from now on that ends a turn without asking it answered it
     return ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
-            f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess."
-            + (LOST_STEP_QUESTION if member else ""))
+            f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer"
+            + (f".{LOST_STEP_QUESTION}" if member else "; don't guess."))
 
 
 def _repo_brief_note(r):
@@ -495,6 +490,8 @@ def brief(r, card, handoff=""):
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc, fullsend.is_member(r))), repo_rules=(f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else ""))
     body += _repo_brief_note(r)
+    if fresh_verifier(r) and yolo.on(r):
+        body += _orch_briefs.YOLO_VERIFIER_RULE.format(script=yolo.__file__)
     if nxt["step"] == "ci_green" and (card.get("ci_receipts") or {}):
         receipts = card["ci_receipts"]
         if any((rec := receipts.get(ci_intel.job_ref(j)[1])) and rec.get("status") in ("reserved", "unknown")
@@ -777,14 +774,6 @@ def dispatch_role(r):
     return _orch_planner.dispatch_role(r)
 
 
-def _verifier_entry(e):
-    return _orch_planner.verifier_entry(e, build_kinds=ws_state.BUILD_KINDS)
-
-
-def _build_entry(e):
-    return _orch_planner.build_entry(e, build_kinds=ws_state.BUILD_KINDS)
-
-
 def as_listed(agent, agents):
     return _orch_planner.as_listed(agent, agents, canonical_fn=harness.canonical)
 
@@ -817,13 +806,6 @@ def commit_builder(r, agents):
         _head_commit(r), agents,
         configured_agents=greenlight.CONFIG.get("agents") or [],
         canonical_fn=harness.canonical,
-    )
-
-
-def _newest_build(entries, agents, launches=False):
-    return _orch_planner.newest_build(
-        entries, agents, launches=launches,
-        canonical_fn=harness.canonical, build_kinds=ws_state.BUILD_KINDS,
     )
 
 
@@ -860,10 +842,6 @@ def _cross_model_verifier(r, card, agents):
 
 
 _UNREAD_PICK = object()
-
-
-def _rate_limit_handoff(r):
-    return _orch_planner.rate_limit_handoff(r)
 
 
 def _fullsend_route_seq(r, seq, first):
@@ -1185,7 +1163,8 @@ def _steward_drift_action(card, sha, target, drift):
 
 
 def target_unconfirmed(r):
-    """The PR's target changed and you haven't confirmed it. Chief takes a new head itself, never a new target."""
+    """The PR's target changed and you haven't confirmed it. Chief takes a new head itself, and a new target
+    only on the tick, when the parent PR merged into it (_parent_merged)."""
     mr, card = r.get("mr") or {}, ws_state.load(r["card"]) if r.get("card") else {}
     drift, target = card.get("steward_drift"), mr.get("target_branch") or ""
     if drift and _drift_confirmed_in_inbox(drift, ws_state.decision_records()):
@@ -1236,7 +1215,10 @@ def _hold_answer(ans, hold, r):
     if did and did not in ("done", "over"):
         return None
     if ans.get("answer_via") in ("auto", "deadline"):
-        if (asks.chosen(ans) or {}).get("id") not in asks.ACTING:
+        picked = (asks.chosen(ans) or {}).get("id")
+        if picked == "o0" and yolo.on(r):
+            return "release"
+        if picked not in asks.ACTING and not (picked == "fresh" and yolo.on(r)):  # YOLO's last turn: another agent, then on
             return None
         return "wait" if not did and fullsend.is_member(r) else "release"
     if ans.get("choice") is not None:
@@ -1324,16 +1306,41 @@ def _steward_plan_guard(r, card, records=None):
     return None
 
 
+def _parent_merged(r, old, new):
+    """The PR was stacked on another one (its old target is that PR's branch), that one merged into the new target and its branch is
+    gone: the forge moved this PR there, nobody chose it. A branch that's still there (a develop merged into main) moves nothing, so
+    that change was somebody's. False when it can't be told, so you're asked.
+    ponytail: looked up once, as the pause starts; a question already open isn't checked again. Re-check in the plan if those add up."""
+    try:
+        if greenlight.branch_exists(r["forge"], r["project"], old) is not False:  # None: the forge didn't say
+            return False
+        if r["forge"] == "github":
+            hits = greenlight.gh("pr", "list", "-R", greenlight.forge_repo(r["project"]), "--head", old, "--state", "all", "--limit", "1",
+                                 "--json", "state,baseRefName,isCrossRepository")
+            return bool(hits) and (hits[0]["state"], hits[0]["baseRefName"], hits[0]["isCrossRepository"]) == ("MERGED", new, False)
+        q = urllib.parse.urlencode({"source_branch": old, "state": "all", "order_by": "created_at", "per_page": 1})
+        hits = greenlight.gl(f"projects/{greenlight.pid(r['project'])}/merge_requests?{q}")
+        return (bool(hits) and (hits[0]["state"], hits[0]["target_branch"]) == ("merged", new)
+                and hits[0]["source_project_id"] == hits[0]["target_project_id"])
+    except Exception as e:  # noqa: BLE001 - asked instead
+        print(f"orchestrate: parent of {ref_of(r)}: {e}", file=sys.stderr)
+        return False
+
+
 def _act_confirm_drift(r, name):
-    """Apply a user's inbox confirmation of a pending head/target drift pause (full send: Chief's, for a head change)."""
+    """Apply a user's inbox confirmation of a pending head/target drift pause (full send: Chief's, for a head change or a merged
+    parent's target)."""
+    moved = (ws_state.load(r["card"]).get("steward_drift") or {}).get("kind") == "target_changed"
     c, pk = ws_state.confirm_drift(r["card"])
     chief = fullsend.is_member(r) and not _drift_confirmed_in_inbox({"ping_key": pk, "ts": 0}, ws_state.decision_records())
     if pk and pk in greenlight.pinged():
         with contextlib.suppress(Exception):
             greenlight.resolve(pk, "confirmed by Chief (full send)" if chief else "confirmed via inbox")
     if chief:  # the Full send log: the new head is taken, and re-reviewed before it can merge
-        ws_state.record_activity(r["card"], f"Chief confirmed new head {(c.get('steward_head') or '')[:7]}", kind="decided",
-                                 step=(r.get("next") or {}).get("step", ""), detail="re-reviewing the diff before merge",
+        ws_state.record_activity(r["card"], f"Chief confirmed new target {c.get('steward_target') or ''}" if moved
+                                 else f"Chief confirmed new head {(c.get('steward_head') or '')[:7]}", kind="decided",
+                                 step=(r.get("next") or {}).get("step", ""),
+                                 detail="its parent PR merged into it" if moved else "re-reviewing the diff before merge",
                                  ok=True, model=fullsend.model())
     log({"ws": name, "mr": ref_of(r), "did": "confirmed drift", "ok": True})
     return [f"confirmed drift on {name}" + (" (full send)" if chief else "")]
@@ -1341,14 +1348,16 @@ def _act_confirm_drift(r, name):
 
 def _act_drift(r, name, a):
     """Pause the workspace card and ask the user (merge-held, human-only) when head SHA or target branch drifts. Full send:
-    a head change is recorded and confirmed at once, with no ping; a target change still asks."""
+    a head change is recorded and confirmed at once, with no ping, and so is a target the parent PR merged into; any other target
+    change still asks."""
     key, ref = r["card"], ref_of(r)
     kind, old_val, new_val = a["kind"], a["old_value"], a["new_value"]
     sha, target = a.get("sha") or "", a.get("target") or ""
-    if kind == "head_changed" and fullsend.is_member(r):
+    if fullsend.is_member(r) and (kind == "head_changed" or _parent_merged(r, old_val, new_val)):
         with ws_state.lock():
             c = ws_state.load(key)
-            c["steward_drift"] = {"kind": kind, "sha": sha, "target": target, "old_value": old_val, "ping_key": "", "ts": int(time.time())}
+            c["steward_drift"] = {"kind": kind, "sha": sha, "target": target, "old_value": old_val, "ts": int(time.time()),
+                                  "ping_key": (c.get("steward_drift") or {}).get("ping_key") or ""}  # an open question goes with it
             ws_state.save(c)
         return _act_confirm_drift(r, name)
     summary = (f"target branch changed ({old_val} → {new_val})" if kind == "target_changed"
@@ -1611,6 +1620,8 @@ def _act_rereview(r, name, a, peers=()):
                                         **({"refresh": True} if a.get("retry_review") else {}))
         except Exception as e:  # noqa: BLE001 - fail closed on any audit error
             verdict = {"ok": False, "failed": [], "error": f"{type(e).__name__}: {e}"}
+    if yolo.assumed_good(r, verdict):
+        verdict = {**verdict, "ok": True}
     if verdict.get("closed"):
         _resolve_rereview_ping(key, "PR/MR already merged or closed")
         return [f"left {name}: already merged or closed"]
@@ -1657,10 +1668,6 @@ def exhausted_of(r):
     except Exception:  # noqa: BLE001 - an unreadable limit: trust the screen
         lapsed = False
     return set() if lapsed else {a}
-
-
-def out_of_quota(capped):
-    return _orch_guards.out_of_quota_text(capped, label_fn=_label, until_text_fn=harness.until_text)
 
 
 def quota_hold(r, card, exhausted=(), order=None):
@@ -4397,6 +4404,11 @@ def tick(workspace=None, generation=None):
         out["phases"]["me"] = {"ok": True, "pinged": phase_me([r for r in mine if not r.get("_unparked")], cards)}
     except Exception as e:
         out["phases"]["me"] = {"ok": False, "error": str(e)[:200]}
+    if whole:
+        try:
+            out["phases"]["yolo"] = {"ok": True, **yolo.tick(rows)}
+        except Exception as e:  # noqa: BLE001 - follow-ups and the digest wait for the next tick
+            out["phases"]["yolo"] = {"ok": False, "error": str(e)[:200]}
     out["phases"]["ci"] = phase_ci(mine, cards, full=whole, peers=ci_peers)
     acts = plan_tick(mine, cards, peers=peers)
     done = act(peers, cards, acts)
