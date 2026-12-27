@@ -236,11 +236,12 @@ struct QuestionCard: View {
 /// The amber line above a question: what it holds up, and where.
 struct About: View {
     @Environment(Store.self) private var store
+    @Environment(\.dynamicTypeSize) private var textSize
     let asked: Store.Asked
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
             Icon("needs-fill", 12)
-            Text(words).type(DS.TypeRole.bodyCopy, 500).lineLimit(2)
+            Text(words).type(DS.TypeRole.bodyCopy, 500).lineLimit(textSize.isAccessibilitySize ? nil : 2)  // a goal's name can be long
         }
         .foregroundStyle(Color.needs)
         .accessibilityElement(children: .combine)
