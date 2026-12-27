@@ -452,8 +452,9 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 /* the lifecycle bar: done steps muted, the current one in its state, the rest a track (DESIGN.md §10.10) */
 .segs{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:2px}
 .segs span{height:4px;border-radius:var(--r-full);background:var(--track);overflow:hidden}
-.segs i{display:block;height:100%;border-radius:var(--r-full);background:var(--text3)}
-.segs i.cur{background:var(--blue)} .acard.wait .segs i.cur{background:var(--orange)} .acard.crashed .segs i.cur{background:var(--red)}
+.segs i{display:block;height:100%;width:0;border-radius:var(--r-full);background:var(--text3)}
+.segs i.done{width:100%}
+.segs i.cur{width:50%;background:var(--blue)} .acard.wait .segs i.cur{background:var(--orange)} .acard.crashed .segs i.cur{background:var(--red)}
 .acard .askrow{display:flex;flex-direction:column;align-items:flex-start;gap:var(--ds-space-2)}
 .acard .ask{width:100%;min-width:0;font:var(--ds-type-body-copy);color:var(--text);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
 .acard .el{min-width:36px;text-align:right}
@@ -1053,6 +1054,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .list.long article.lrow:empty{display:block;block-size:calc(var(--ds-space-64) + var(--ds-space-16) + var(--ds-space-2))}
 .lrow:hover,.lrow.hl{background:var(--fill)}
 .lrow.lhead{padding-block:0 var(--ds-space-4);border-radius:0;border-bottom-color:var(--ds-border-subtle);background:none;font-size:var(--fs-1);font-weight:500;color:var(--text3)}
+.lrow.lhead span:last-child{text-align:right}
 .lhex{width:20px;height:20px}
 .lmain{min-width:0;display:flex;flex-direction:column;gap:2px}
 .lmain .t{display:flex;align-items:center;gap:var(--sp-2);min-width:0}
@@ -1060,8 +1062,9 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .ltag{flex-shrink:0;height:18px;padding:0 6px;border-radius:var(--r-0);background:var(--fill);color:var(--text2);font-size:var(--fs-1);line-height:18px;font-weight:500}
 .lmeta{display:flex;gap:6px;min-width:0;font-size:var(--fs-2);color:var(--text3);white-space:nowrap}.lmeta{flex-wrap:wrap;block-size:1lh;overflow:hidden}.lmeta>*{max-width:100%;overflow:hidden;text-overflow:ellipsis}  /* no room: whole items wrap out of sight, last first; the name stays */
 .lwhy{font-size:var(--fs-2);line-height:var(--lh-2);color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lrow.mine .lwhy{color:var(--text)}
 .lcyc{display:flex;flex-direction:column;gap:6px;min-width:0}
-.lsegs{display:flex;gap:2px}.lsegs span{flex-grow:1;height:4px;border-radius:var(--r-full);background:var(--track)}
+.lsegs{display:flex;gap:2px}.lsegs span{flex-grow:1;height:4px;border-radius:var(--r-full);background:var(--track)}.lsegs span.done{background:var(--green)}
 .lcyc>div:last-child{display:flex;justify-content:space-between;gap:6px;font-size:var(--fs-2);white-space:nowrap}
 .lsig{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-1) var(--sp-2)}
 .sig{display:flex;align-items:center;gap:var(--sp-1);min-width:0;font-size:var(--fs-2);color:var(--text3);white-space:nowrap;overflow:hidden}
@@ -1076,6 +1079,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .lsub{display:flex;align-items:center;gap:6px;min-width:0;max-width:100%;font-size:var(--fs-2);color:var(--text3);white-space:nowrap}.lsub .mono{overflow:hidden;text-overflow:ellipsis;color:var(--text2)}
 .av.xs{width:16px;height:16px;border-radius:var(--r-full)}
 .lage{text-align:right;font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums}
+.lrow.mine .lage{color:var(--orange-ink)}
 .list.narrow .lhead{display:none}
 .list.narrow .lrow{grid-template-columns:20px minmax(0,1fr) auto;grid-template-areas:"hex main ag" "hex sig ag";gap:2px var(--ds-space-8);padding:6px var(--ds-space-8)}  /* flat rows, not cards (§10.8) */
 .list.narrow .lhex{grid-area:hex;align-self:start}.list.narrow .lage,.list.narrow .lcyc,.list.narrow .lsig.nomr{display:none}
@@ -2032,7 +2036,7 @@ function h(tag, attrs, ...kids){
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
-    if (k === "style") e.style.cssText = v;
+    if (k === "style") { if (v) e.setAttribute("style", v) }
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else e.setAttribute(k, v === true ? "" : v);
   }
@@ -2653,7 +2657,7 @@ function hexEl(p, R, opts = {}){
     s("polygon", {points: hpoly(R * .92), "stroke-width": 2, pathLength: n, "stroke-dasharray": `0 ${i} 0.86 ${n}`})) : null;
   const b = Math.max(6, Math.round(R * .15)), named = !compact && R >= 50 && !lb.none && !opts.num;  // named: task, MR, step
   const ly = named ? R * 1.02 : R * 1.04;  // under the bell and agent dot's band
-  return h("div", {class:"hx st-" + bst + (nomr ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px;--hc:${col}`}, svg, step,
+  return h("div", {class:"hx st-" + bst + (nomr ? " nomr" : "") + (R < 40 ? " sm" : ""), style:`width:${2 * R}px;height:${2 * R}px`}, svg, step,
     h("div", {class:"hin", style:`width:${Math.max(nuc * 1.9, R * 1.5)}px;top:${ly}px`},
       !compact && R >= 40 && STATE[bst].glyph ? icon((bst === "needs" || bst === "crashed" ? FILLED[STATE[bst].glyph] : null) || STATE[bst].glyph, R >= 60 ? 16 : 12, "hg") : bst === "ci" ? icon(STATE.ci.glyph, 10, "hg") : null,  // the state's shape, so the hex never leans on colour alone; too small for the word CI, it still has the hourglass
       named ? h("b", {class:"hname"}, p.name.split("/").pop().replace(/-/g, " ")) : null,  // big enough: which task, then its MR
@@ -2755,49 +2759,92 @@ function ringCells(k){
   for (let d = 0; d < 6; d++) for (let j = 0; j < k; j++) { out.push([q, r]); q += DIRS[d][0]; r += DIRS[d][1] }
   return out;
 }
-function stackFan(st, hx, hy, R, WW, HH){
+function stackFan(st, hx, hy, R, WW, HH, prevFan){
   // hx,hy: the hub's centre in the field. Members open into rings 1..K around a flat-top panel.
   const cells = []; let K = 0;
   while (cells.length < st.members.length) cells.push(...ringCells(++K));
   // open, the stack grows to at least 2x its hex (as far as the field allows) and the members scale up to fill it
   const ring = K * SQ3 + 1.2, ext = Math.max(ring * 27, Math.min(2 * R, (WW - 8) / 2, (HH - 8) / SQ3)), rs = ext / ring, mr = Math.round(rs * .89);
   const cx = Math.max(ext + 4, Math.min(WW - ext - 4, hx)), cy = Math.max(ext * .9 + 4, Math.min(HH - ext * .9 - 4, hy));
-  const label = stackTitle(st), n = st.members.length, cut = sharedLead(st.members.map(m => m.name));
-  const fan = h("div", {class:"fan" + (ui.openStack === st.name ? " open" : ""), style:`left:${cx - ext}px;top:${cy - ext}px;width:${2 * ext}px;height:${2 * ext}px;transform-origin:${hx - cx + ext}px ${hy - cy + ext}px`});
-  Object.assign(fan, {_key: `stack\u0000${st.name}`, _x: hx, _y: hy, _R: R});
+  const label = stackTitle(st), n = st.members.length, cut = sharedLead(st.members.map(m => m.name)), stName = st.name;
+  const sx = hx - (cx - ext) - R, sy = hy - (cy - ext) - R;  // hub's collapsed spot, in fan coordinates
+  const geoSig = `${hx}|${hy}|${R}|${ext}|${cx}|${cy}|${mr}|${cut}|${n}|${st.dup ? 1 : 0}`;
+  const hubSub = st.dup ? hexLabel(st).sub : STATE[boardState(st)].label;
+  const hubSig = `${label}\u0000${n}\u0000${hubSub}\u0000${st.dup ? 1 : 0}\u0000${cellSig(st, R, false)}`;
+  const hubAria = `${label}, ${n} workspaces${st.dup ? forgeSay(st, " on the same MR") : ""}. Hover to fan out, click to open.`;
+  const fpAria = p => `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`;
+  const makeFp = (p, i) => {
+    const [q, r] = cells[i], x = ext + rs * SQ3 * (q + r / 2) - mr, y = ext + rs * 1.5 * r - mr;
+    const fp = h("div", {class:`fp${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, style:`--x:${x}px;--y:${y}px;--hx:${sx + R - mr}px;--hy:${sy + R - mr}px;--d:${i * 10}ms`,
+      "aria-label": fpAria(p), onclick: () => { const cp = fp._p; if (ui.picked.has(cp.name)) unpick(); openPuck(cp) }, role:"button", tabindex:"0",
+      onmouseenter: () => hl(fp._p.name, true), onmouseleave: () => hl(fp._p.name, false),
+      onkeydown: e => e.key === "Enter" && openPuck(fp._p)}, hexEl(p, mr, {compact: true, who: st.dup, cut}));  // an MR's fan: the number is the hub's, so each says which workspace
+    fp._key = hexKey(p); fp._p = p; fp._fpSig = cellSig(p, mr, st.dup);
+    return fp;
+  };
+  const makeHub = () => {
+    const hub = h("div", {id: "hub-" + cssId(stName), class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
+      role:"button", tabindex:"0", "aria-label": hubAria,
+      onclick: () => drill(stName), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); drill(stName) } }},
+      hexEl(st, R, {live: true, stacked: true, num: label, sub: hubSub}),
+      h("span", {class:"badge"}, `×${n}`));
+    hub._hubSig = hubSig;
+    return hub;
+  };
+  if (prevFan && prevFan._geoSig === geoSig) {
+    prevFan.classList.toggle("open", ui.openStack === stName);
+    const oldFps = [...prevFan.querySelectorAll(":scope > .fp")];
+    const nextFps = st.members.map((p, i) => {
+      const old = oldFps[i], sig = cellSig(p, mr, st.dup);
+      if (old && old._key === hexKey(p) && old._fpSig === sig) {
+        dockable(p); old._p = p;
+        old.classList.toggle("dim", !matches(p));
+        old.classList.toggle("picked", ui.picked.has(p.name));
+        old.classList.toggle("indock", inDock(p));
+        const aria = fpAria(p);
+        if (old.getAttribute("aria-label") !== aria) old.setAttribute("aria-label", aria);
+        return old;
+      }
+      return makeFp(p, i);
+    });
+    const oldHub = prevFan.querySelector(":scope > .hub");
+    let hub = oldHub;
+    if (oldHub && oldHub._hubSig === hubSig) {
+      dockable(st);
+      oldHub.classList.toggle("dim", !st.members.some(matches));
+      oldHub.classList.toggle("picked", st.members.some(m => ui.picked.has(m.name)));
+      oldHub.classList.toggle("indock", inDock(st));
+      if (oldHub.getAttribute("aria-label") !== hubAria) oldHub.setAttribute("aria-label", hubAria);
+    } else hub = makeHub();
+    const backdrop = prevFan.querySelector(":scope > svg.backdrop");
+    reconcileList(prevFan, [backdrop, ...nextFps, hub].filter(Boolean));
+    prevFan._x = hx; prevFan._y = hy; prevFan._R = R;
+    return prevFan;
+  }
+  const fan = h("div", {class:"fan" + (ui.openStack === stName ? " open" : ""), style:`left:${cx - ext}px;top:${cy - ext}px;width:${2 * ext}px;height:${2 * ext}px;transform-origin:${hx - cx + ext}px ${hy - cy + ext}px`});
+  Object.assign(fan, {_key: `stack\u0000${stName}`, _geoSig: geoSig, _x: hx, _y: hy, _R: R});
   const set = on => {
     clearTimeout(ui.stackT);
-    ui.openStack = on ? st.name : null;
+    ui.openStack = on ? stName : null;
     document.querySelectorAll(".fan").forEach(f => f.classList.toggle("open", on && f === fan));
     fan.parentNode && fan.parentNode.classList.toggle("stackopen", on);
   };
   const open = e => {
     clearTimeout(ui.stackT);
-    if (ui.openStack === st.name) return;
+    if (ui.openStack === stName) return;
     if (e.type === "focusin" || ui.openStack) return set(true);  // Tab, or another stack already open: no wait
     ui.stackT = setTimeout(() => set(true), 90);  // a pointer sweeping across the hive doesn't burst every stack it crosses
   };
   const close = e => {
     if (e.relatedTarget && fan.contains(e.relatedTarget)) return;
-    clearTimeout(ui.stackT); ui.stackT = setTimeout(() => ui.openStack === st.name && set(false), 250);  // grace: crossing a gap doesn't restack
+    clearTimeout(ui.stackT); ui.stackT = setTimeout(() => ui.openStack === stName && set(false), 250);  // grace: crossing a gap doesn't restack
   };
   fan.addEventListener("mouseenter", open); fan.addEventListener("mouseleave", close);
   fan.addEventListener("focusin", open); fan.addEventListener("focusout", close);
   const flat = hpts(ext).map(([x, y]) => `${(y + ext).toFixed(1)},${(x + ext).toFixed(1)}`).join(" ");  // rotate 90°: flat-top
   fan.append(s("svg", {class:"backdrop", width: 2 * ext, height: 2 * ext}, s("polygon", {points: flat, "stroke-width": 1})));
-  const sx = hx - (cx - ext) - R, sy = hy - (cy - ext) - R;  // hub's collapsed spot, in fan coordinates
-  st.members.forEach((p, i) => {
-    const [q, r] = cells[i], x = ext + rs * SQ3 * (q + r / 2) - mr, y = ext + rs * 1.5 * r - mr;
-    fan.append(Object.assign(h("div", {class:`fp${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, style:`--x:${x}px;--y:${y}px;--hx:${sx + R - mr}px;--hy:${sy + R - mr}px;--d:${i * 10}ms`,
-      "aria-label": `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
-      onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
-      onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, mr, {compact: true, who: st.dup, cut})), {_key: hexKey(p)}));  // an MR's fan: the number is the hub's, so each says which workspace
-  });
-  fan.append(h("div", {id: "hub-" + cssId(st.name), class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
-    role:"button", tabindex:"0", "aria-label":`${label}, ${n} workspaces${st.dup ? forgeSay(st, " on the same MR") : ""}. Hover to fan out, click to open.`,
-    onclick: () => drill(st.name), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); drill(st.name) } }},
-    hexEl(st, R, {live: true, stacked: true, num: label, sub: st.dup ? hexLabel(st).sub : STATE[boardState(st)].label}),
-    h("span", {class:"badge"}, `×${n}`)));
+  st.members.forEach((p, i) => fan.append(makeFp(p, i)));
+  fan.append(makeHub());
   return fan;
 }
 
@@ -2818,10 +2865,20 @@ function hostSkewMs(p){
   }
   return Math.abs(sk) >= 3 ? Math.round(sk * 1000) : 0;
 }
+const rawAgentSince = p => { const a = p && p.agent || {}; return since(a.run_since) ?? since(a.since) };
 function agentSince(p){
-  const a = p && p.agent || {};
-  const ms = since(a.run_since) ?? since(a.since);
+  const ms = rawAgentSince(p);
   return ms == null ? null : ms + hostSkewMs(p);
+}
+function syncSinceEl(root, p){
+  const el = root && root.querySelector("[data-since]");
+  if (!el) return;
+  const t0 = agentSince(p), s = t0 == null ? "" : String(t0);
+  if (el.dataset.since !== s) {
+    if (t0 == null) delete el.dataset.since; else el.dataset.since = s;
+    const v = clock(t0);
+    if (el.textContent !== v) el.textContent = v;
+  }
 }
 function waitMins(p){
   const ms = since(p && p.agent && p.agent.since);
@@ -2967,16 +3024,43 @@ function agentCardSig(p){
   const a = p.agent, mr = p.mr || {}, s = sessionInfo(p), c = s && connPlan(p);
   const sidKey = `ac:${p.name}`, copied = !!(ui.copiedSid && ui.copiedSid.key === sidKey && s && (ui.copiedSid.text === s.id || ui.copiedSid.text === s.cmd));
   const st = ui.stage && ui.stage.name === p.name ? [ui.stage.up, ui.stage.hush] : null;
-  return JSON.stringify([
+  const wait = asking(p), crash = p.state === "crashed" && !wait && a.state !== "working";
+  const base = JSON.stringify([
     p.name, p._runHost || "", p.path || "", p.project || "", onGithub(p), p.goal || "", p.branch || "",
-    p.state, p.step || "", p.step_index ?? "", arr(p.steps), p.step_meta || null, p.why || "", p.action || "",
-    asking(p), trustAsking(p), agentAsk(p), !!ui.fullAsk[p.name], askLabel(p),
-    a.type || "", a.state || "", a.task || "", a.tool || "", a.input || "", a.last || "", agentSince(p),
+    p.state, p.step || "", p.step_index ?? "", arr(p.steps), p.step_meta || null,
+    wait, trustAsking(p), wait ? agentAsk(p) : "", !!ui.fullAsk[p.name], askLabel(p),
+    a.type || "", a.state || "", a.task || "", rawAgentSince(p),
     mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "", showFixCI(p),
     !!mr.conflicts, mr.threads || 0, mr.threads_total || 0, mr.approvals || 0, mr.approvals_required || 0,
     st, s ? [s.id, s.cmd] : null, c ? [c.live || "", c.busy || "", c.s?.cmd || ""] : null,
     copied ? ui.copiedSid.kind : "",
   ]);
+  const live = !wait && !crash;
+  const line = live ? JSON.stringify([a.tool || "", a.input || "", a.last || ""]) : (crash ? String(a.last || "") : "");
+  return {base, full: `${base}\u0003${line}`, live};
+}
+function patchAgentLine(card, p){
+  const a = p.agent, said = String(a.last || "").split("\n").filter(Boolean).pop() || "";
+  const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : short(said || "Working", 160);
+  const btn = card.querySelector(":scope > button.aline"), mono = btn && btn.querySelector(":scope > span.mono");
+  if (!btn || !mono) return false;
+  const aria = `Show all output: ${short(act, 160)}`;
+  if (btn.getAttribute("aria-label") !== aria) btn.setAttribute("aria-label", aria);
+  if (mono.title !== act) mono.title = act;
+  if (a.tool) {
+    let b = mono.firstElementChild;
+    if (!b || b.className !== "atool") { b = h("b", {class:"atool"}, a.tool); mono.replaceChildren(b, a.input ? `: ${a.input}` : "") }
+    else {
+      if (b.textContent !== a.tool) b.textContent = a.tool;
+      const tail = a.input ? `: ${a.input}` : "";
+      if (b.nextSibling && b.nextSibling.nodeType === 3) {
+        if (b.nextSibling.data !== tail) b.nextSibling.data = tail;
+        while (b.nextSibling.nextSibling) b.nextSibling.nextSibling.remove();
+      } else if (tail) mono.replaceChildren(b, tail);
+      else while (b.nextSibling) b.nextSibling.remove();
+    }
+  } else if (mono.firstElementChild || mono.textContent !== act) mono.textContent = act;
+  return true;
 }
 function agentCard(p){  // one size everywhere: title + action, status + step bar, current question or tool output, then quiet MR signals and session actions
   const a = p.agent, wait = asking(p), trust = trustAsking(p), ag = agentMeta(a.type), mr = p.mr || {}, crash = p.state === "crashed" && !wait && a.state !== "working";
@@ -3010,7 +3094,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
     steps.length ? h("div", {class:"prog" + (ui.stage && ui.stage.name === p.name ? " steady" + (ui.stage.up ? " up" : "") + (ui.stage.hush ? " hush" : "") : ""), id: `pg-${cssId(p.name)}`, tabindex:"0", "aria-label": `Step ${Math.min(i + 1, n)} of ${n}: ${curName || "done"}`, "aria-describedby": `sp-${cssId(p.name)}`,
         onmouseenter: e => placeStages(e, p.name), onfocus: e => placeStages(e, p.name), onmouseleave: unStages, onblur: unStages,
         onkeydown: e => { if (e.key === "Escape" && !e.currentTarget.classList.contains("hush")) { e.stopPropagation(); e.currentTarget.classList.add("hush"); if (ui.stage) ui.stage.hush = true } }},  // Esc puts the list away; Esc again backs out as usual
-      h("div", {class:"segs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {}, h("i", {class: k === i ? "cur" : null, style:`width:${k < i ? 100 : k === i ? 50 : 0}%`})))),
+      h("div", {class:"segs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {}, h("i", {class: k < i ? "done" : k === i ? "cur" : null})))),
       h("div", {class:"lbls", "aria-hidden":"true"}, steps.map((s, k) => h("span", {class: k < i ? "done" : k === i ? "cur" : null}, HEXSUB[s] || forgeSay(p, STEP_NAMES[s] || s)))),  // the stage list names them all: no title tips over it
       stageList(p, steps, i, n)) : null,
     wait ? h("div", {class:"askrow"}, h("div", {class:"ask" + (full ? " full" : ""), role:"status", title: full ? null : q}, full ? q : short(q || "Waiting on you", 240)),  // two lines of the question, or all of it
@@ -3040,12 +3124,12 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
   const showCards = !!(live.length && !(ui.agentsFolded && !ui.only));
   const headSig = JSON.stringify([detached, working, waiting, crashed, idle, !!showCrash, crashFilter, live.length, hid, cand.length, !!ui.agentsFolded, ui.only || "", ui.away.includes("agents")]);
   const cardEntries = showCards ? live.map(p => [hexKey(p), agentCardSig(p), p]) : [];
-  const bodySig = showCards ? cardEntries.map(([k, s]) => `${k}\u0001${s}`).join("\u0002") : `empty:${detached}:${hid}:${cand.length}:${idle}`;
+  const bodySig = showCards ? cardEntries.map(([k, s]) => `${k}\u0001${s.full}`).join("\u0002") : `empty:${detached}:${hid}:${cand.length}:${idle}`;
   const stripSig = `${headSig}\u0000${bodySig}`;
   if (prevStrip && prevStrip._stripSig === stripSig) {
     if (showCards) {
       const cards = prevStrip.querySelectorAll(":scope > .acards > article.acard");
-      for (let i = 0; i < cardEntries.length && i < cards.length; i++) cards[i]._p = cardEntries[i][2];
+      for (let i = 0; i < cardEntries.length && i < cards.length; i++) { cards[i]._p = cardEntries[i][2]; syncSinceEl(cards[i], cardEntries[i][2]) }
     }
     return prevStrip;
   }
@@ -3082,9 +3166,12 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
     const prevByKey = new Map([...wrap.querySelectorAll(":scope > article.acard")].map(el => [el._cardKey, el]));
     const nextCards = cardEntries.map(([key, sig, p]) => {
       const hit = prevByKey.get(key);
-      if (hit && hit._cardSig === sig) { hit._p = p; return hit }
+      if (hit && hit._cardSig === sig.full) { hit._p = p; syncSinceEl(hit, p); return hit }
+      if (hit && sig.live && hit._cardBaseSig === sig.base && patchAgentLine(hit, p)) {
+        hit._p = p; hit._cardSig = sig.full; syncSinceEl(hit, p); return hit;
+      }
       const card = agentCard(p);
-      card._cardKey = key; card._cardSig = sig;
+      card._cardKey = key; card._cardSig = sig.full; card._cardBaseSig = sig.base;
       return card;
     });
     reconcileList(wrap, nextCards);
@@ -3784,21 +3871,21 @@ function footer(){
 function cellSig(p, R, who){
   const mr = p.mr;
   return [p.state, boardState(p), p.step || "", p.step_index ?? "", p.steps ? p.steps.length : 0, p.progress ?? "", mr ? mr.iid || "" : "", mr ? mr.ref || "" : "", mr ? mr.state || "" : "", mr ? mr.pipeline || "" : "",
-    p.asked ? `${p.asked.id}:${p.why || ""}` : "", p.steward ? 1 : 0, p.steward_drift ? 1 : 0, p.agent ? p.agent.state || "" : "",
-    asking(p) ? 1 : 0, trustAsking(p) ? 1 : 0, p.action || "", p.why || "", R, who ? 1 : 0, p._runHost || "", onGithub(p)].join("\u0000");
+    showFixCI(p) ? 1 : 0, p.asked ? 1 : 0, p.steward ? 1 : 0, p.steward_drift ? 1 : 0, p.agent ? p.agent.state || "" : "",
+    asking(p) ? 1 : 0, trustAsking(p) ? 1 : 0, R, who ? 1 : 0, p._runHost || "", onGithub(p)].join("\u0000");
 }
 /* board motion (DESIGN.md §10.9): a render places every cell at once; these play the change from where each one was.
    One-shots are el.animate(), which outlives the detach and re-insert of a refresh (a CSS animation would restart). */
 const [HEX_OUT, HEX_INOUT] = ["out", "in-out"].map(k => getComputedStyle(document.documentElement).getPropertyValue(`--ds-easing-${k}`).trim()), HEX_FEW = 3;  // more than this arriving or leaving at once: a plain fade
 const lessMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;  // asked each time: WebKit does not refresh a kept query
 const hexKey = p => `${p.name}\u0000${connKey(p)}`;  // two hosts, or two repos on one, can hold the same name
-const hexCells = main => new Map([...main.querySelectorAll(".fieldwrap > .cell[data-name]")].map(e => [e._key, e]));
+const HEX_ON = '.fieldwrap > .cell[data-name],.fieldwrap > .fan';  // what stands on the board: hexes, and stacks (which only move)
+const hexCells = main => new Map([...main.querySelectorAll(HEX_ON)].map(e => [e._key, e]));
 const hexNames = main => new Set([...main.querySelectorAll(".fieldwrap .cell[data-name],.fieldwrap .fp[data-name]")].map(e => e._key));
 const isStack = el => el.classList.contains("fan");
 const play = (el, frames, ms, opts) => el.animate(frames, {duration: ms, easing: HEX_OUT, fill: "backwards", ...opts});
 const thenDrop = (anim, el) => anim.finished.catch(() => {}).then(() => el.remove());
 const fadeIn = (el, opts) => play(el, [{opacity: 0, offset: 0}], 150, {easing: "ease", ...opts});  // to its own opacity: a dimmed cell stays dim
-const HEX_ON = '.fieldwrap > .cell[data-name],.fieldwrap > .fan';  // what stands on the board: hexes, and stacks (which only move)
 const oneShots = el => el.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition));
 function hexShot(el, run, still, at = 0){  // play a one-shot; `at`: how far along the refresh that rebuilt this cell caught it, so go on from there
   run(el);
@@ -4029,20 +4116,25 @@ function renderOverview(main, prevCells){
     const whoFlag = !!(st && st.dup && R < 50);
     const nextItems = items.map((p, k) => {
       const x = ml + pos[k].x, y = mt + pos[k].y;
-      if (p.members) return stackFan(p, x, y, R, WW, HH);
-      const cls = `cell${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`;
+      if (p.members) return stackFan(p, x, y, R, WW, HH, prevCells && prevCells.get(`stack\u0000${p.name}`));
+      const aria = p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`;
       const sig = cellSig(p, R, whoFlag), cached = prevCells && prevCells.get(hexKey(p));
       if (cached && cached._cellSig === sig) {
         dockable(p);
         cached._p = p;
-        if (cached.className !== cls) cached.className = cls;
-        cached.style.left = `${x - R}px`; cached.style.top = `${y - R}px`;
+        cached.classList.toggle("dim", !matches(p));
+        cached.classList.toggle("picked", ui.picked.has(p.name));
+        cached.classList.toggle("indock", inDock(p));
+        if (cached.getAttribute("aria-label") !== aria) cached.setAttribute("aria-label", aria);
+        if (cached._x !== x || cached._R !== R) cached.style.left = `${x - R}px`;
+        if (cached._y !== y || cached._R !== R) cached.style.top = `${y - R}px`;
         cached._x = x; cached._y = y;
         return cached;
       }
+      const cls = `cell${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`;
       const el = h("div", {class: cls, "data-name": p.name,
  "data-dock": dockable(p), "data-host": p._runHost || null, style:`left:${x - R}px;top:${y - R}px`,
-        "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[faceOf(p)].label}${boardState(p) !== faceOf(p) ? `, ${STATE[boardState(p)].label}` : ""}: ${p.action || p.why}`, onclick: () => { const cp = el._p; if (ui.picked.has(cp.name)) unpick(); openPuck(cp) }, role:"button", tabindex:"0",
+        "aria-label": aria, onclick: () => { const cp = el._p; if (ui.picked.has(cp.name)) unpick(); openPuck(cp) }, role:"button", tabindex:"0",
         onmouseenter: () => hl(el._p.name, true), onmouseleave: () => hl(el._p.name, false),
         onkeydown: e => e.key === "Enter" && openPuck(el._p)}, hexEl(p, R, whoFlag ? {live: true, who: true} : {live: true}));  // an MR's hexes too small to name themselves all read its number
       el._key = hexKey(p); el._p = p; el._cellSig = sig; el._x = x; el._y = y; el._R = R; el._st = boardState(p);
@@ -4050,8 +4142,14 @@ function renderOverview(main, prevCells){
       return el;
     });
     prevCells = null;  // the hexes' handlers close over it: kept, each redraw would hold the board before it
-    wrap = h("div", {class: wrapCls, style:`width:${WW}px;height:${HH}px;--hph:${-Math.round(performance.now() % 1400)}ms`});
-    wrap.append(...nextItems);
+    wrap = prevWrap || h("div", {class: wrapCls, style:`width:${WW}px;height:${HH}px;--hph:${-Math.round(performance.now() % 1400)}ms`});
+    if (prevWrap) {
+      if (wrap.className !== wrapCls) wrap.className = wrapCls;
+      if (wrap._w !== WW) wrap.style.width = `${WW}px`;
+      if (wrap._h !== HH) wrap.style.height = `${HH}px`;
+    }
+    wrap._w = WW; wrap._h = HH;
+    reconcileList(wrap, nextItems);
   } else if (prevWrap) prevWrap.remove();
   reconcileList(main, [strip, head, wrap, shelfEl].filter(Boolean));
   if (main.clientWidth < cw && !main.style.overflowY) {
@@ -4076,13 +4174,13 @@ function listSignals(p){
     need ? sig("pips", [pips(appr, need), `${appr}/${need} approvals`], appr >= need ? "--green" : null) : null);
 }
 const stepTag = p => p.state === "crashed" ? "Crashed" : faceOf(p) === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || forgeSay(p, STEP_NAMES[p.step] || p.step || "");
-function listAgent(p){
-  const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPuck(p) }, bid = "lb-" + cssId(hexKey(p));
+function listAgent(p, row){
+  const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPuck(row ? row._p : p) }, bid = "lb-" + cssId(hexKey(p));
   const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
   const sub = (...k) => h("span", {class:"lsub"}, ...k), el = () => h("span", {class:"el", "data-since": t0}, clock(t0));
   if (asking(p)) return h("div", {class:"lag"}, sub(av(), "waiting ", el()),
     trustAsking(p) ? h("button", {id: bid, class:"lbtn", onclick: go, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
-      : h("button", {id: bid, class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer"));
+      : h("button", {id: bid, class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer((row ? row._p : p).name) }}, "Answer"));
   if (a.state === "working") { const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : forgeSay(p, DOING[p.step]);  // nothing to add: "working" alone says it
     return h("div", {class:"lag"}, sub(av(), "working ", el()), act ? sub(h("span", {class:"mono", title: act}, act)) : null) }
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
@@ -4111,53 +4209,157 @@ function workspaceList(){
 }
 // Keep every workspace in the keyboard order. Expensive contents (signals, icons and clocks)
 // are built once, when a long list brings the row near the viewport or the user focuses it.
+const listWhyText = p => p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p);
+const listRowAria = p => [STATE[faceOf(p)].label, mrTitle(p), p.name, p.mr?.ref, p.project, stepTag(p)].filter(Boolean).join(", ");
+function listParts(p){
+  const mr = p.mr || {}, a = p.agent, {n, i} = stepsOf(p), steps = p.steps || [];
+  const stName = faceOf(p), dimHex = p.state === "quiet" || p.state === "done";
+  const title = mrTitle(p), why = listWhyText(p), age = ago(a.idle_h);
+  const stepName = forgeSay(p, showFixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || p.step || "");
+  const idleRow = !asking(p) && a.state !== "working" && ["needs", "raised", "crashed"].includes(p.state);
+  const plainLag = !asking(p) && a.state !== "working" && !["needs", "raised", "crashed"].includes(p.state);
+  const plainSay = plainLag ? (p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60)) : null;
+  return {
+    stName, dimHex, title, why, age, steps, i, n, stepName, plainLag, plainSay,
+    hexSig: `${stName}\u0000${dimHex ? 1 : 0}`,
+    mainStructSig: JSON.stringify([!!mr.draft, stepTag(p), p.name, mr.iid && mrRef(mr), p.project, mr.author, why != null]),
+    cycSig: JSON.stringify([steps.length, i, n, stName, stepName]),
+    sigSig: JSON.stringify([mr.iid || "", onGithub(p), stName === "ci", pipelineOf(p), showFixCI(p), mr.conflicts, mr.threads, mr.approvals, mr.approvals_required, p.step === "milestone"]),
+    lagSig: JSON.stringify([p.name, p._runHost || "", p.state, p.step, onGithub(p), asking(p), trustAsking(p), askLabel(p), rawAgentSince(p),
+      a.state, a.type, a.tool, a.input, idleRow ? age : "", mr.role || "", plainSay || ""]),
+  };
+}
+function listMainEl(p, pt){
+  const mr = p.mr || {};
+  return h("div", {class:"lmain"},
+    h("div", {class:"t"}, h("b", {title: pt.title}, pt.title), mr.draft ? h("span", {class:"ltag"}, "Draft") : null,
+      stepTag(p) ? h("span", {class:"ltag"}, stepTag(p)) : null),
+    h("div", {class:"lmeta"}, h("span", {class:"mono", title: p.name}, p.name), ...[mr.iid && mrRef(mr), p.project, mr.author].filter(Boolean).map(x => h("span", {}, "· ", x))),
+    pt.why ? h("div", {class:"lwhy", title: pt.why}, pt.why) : null);  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
+}
+function listCycEl(pt){
+  const col = c(STATE[pt.stName].color);
+  return h("div", {class:"lcyc"},
+    pt.steps.length ? h("div", {class:"lsegs", "aria-hidden":"true"}, pt.steps.map((_, k) => h("span", {class: k < pt.i ? "done" : null, style: k === pt.i ? `background:${col}` : null}))) : null,
+    h("div", {}, h("span", {}, pt.stepName), pt.steps.length ? h("span", {class:"muted"}, `Step ${Math.min(pt.i + 1, pt.n)} of ${pt.n}`) : null));
+}
 function listRow(p){
-  const el = h("article", {class:"lrow" + (p.state === "needs" || asking(p) ? " needs" : "") + (inDock(p) ? " indock" : ""),
+  const el = h("article", {class:"lrow" + (p.state === "needs" || asking(p) ? " needs" : "") + (MINE.includes(p.state) ? " mine" : "") + (inDock(p) ? " indock" : ""),
     "data-name": p.name, "data-path": p.path, "data-dock": dockable(p), "data-host": p._runHost || null, role:"button", tabindex:"0"});
-  el._key = hexKey(p);
+  el._key = hexKey(p); el._p = p;
   return el;
 }
 function fillListRow(row){
   const p = row._pending;
   if (!p) return;
   row._pending = null;
+  row._p = p;
   row._observer?.unobserve(row);
   row._observer = null;
   row.removeAttribute("aria-label");
-  const st = STATE[faceOf(p)], col = c(st.color), mr = p.mr || {}, {n, i} = stepsOf(p), mine = MINE.includes(p.state);
-  const steps = p.steps || [];
-  row.append(
-    s("svg", {class:"lhex", width:44, height:44, viewBox:"-22 -22 44 44", role:"img", "aria-label": st.label},
-      s("polygon", {points: hpoly(20), fill: col, "fill-opacity": p.state === "quiet" || p.state === "done" ? .06 : .14, stroke: col, "stroke-width": 2.5})),
-    h("div", {class:"lmain"},
-      h("div", {class:"t"}, h("b", {title: mrTitle(p)}, mrTitle(p)), mr.draft ? h("span", {class:"ltag"}, "Draft") : null,
-        stepTag(p) ? h("span", {class:"ltag"}, stepTag(p)) : null),
-      h("div", {class:"lmeta"}, h("span", {class:"mono", title: p.name}, p.name), ...[mr.iid && mrRef(mr), p.project, mr.author].filter(Boolean).map(x => h("span", {}, "· ", x))),
-      (w => w ? h("div", {class:"lwhy", title: w, style: mine ? `color:${c("--text")}` : null}, w) : null)(p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p))),  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
-    h("div", {class:"lcyc"},
-      steps.length ? h("div", {class:"lsegs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {style: k < i ? `background:${c("--green")}` : k === i ? `background:${col}` : null}))) : null,
-      h("div", {}, h("span", {}, forgeSay(p, showFixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || p.step || "")), steps.length ? h("span", {class:"muted"}, `Step ${Math.min(i + 1, n)} of ${n}`) : null)),
-    listSignals(p),
-    listAgent(p),
-    h("span", {class:"lage", style: mine ? `color:${ink("--orange")}` : null}, ago(p.agent.idle_h)));
+  const pt = listParts(p), st = STATE[pt.stName], col = c(st.color);
+  const hex = s("svg", {class:"lhex", width:44, height:44, viewBox:"-22 -22 44 44", role:"img", "aria-label": st.label},
+    s("polygon", {points: hpoly(20), fill: col, "fill-opacity": pt.dimHex ? .06 : .14, stroke: col, "stroke-width": 2.5}));
+  const mainEl = listMainEl(p, pt), cycEl = listCycEl(pt), sigEl = listSignals(p), lagEl = listAgent(p, row);
+  const ageEl = h("span", {class:"lage"}, pt.age);
+  row._parts = pt;
+  row._els = {hex, main: mainEl, cyc: cycEl, sig: sigEl, lag: lagEl, age: ageEl};
+  row.append(hex, mainEl, cycEl, sigEl, lagEl, ageEl);
+}
+function patchListRow(row, p){
+  row._p = p;
+  row.classList.toggle("needs", p.state === "needs" || asking(p));
+  row.classList.toggle("mine", MINE.includes(p.state));
+  row.classList.toggle("indock", inDock(p));
+  if (row.dataset.path !== (p.path || "")) row.dataset.path = p.path || "";
+  if (p._runHost) { if (row.dataset.host !== p._runHost) row.dataset.host = p._runHost }
+  else if (row.hasAttribute("data-host")) row.removeAttribute("data-host");
+  const pt = listParts(p), prev = row._parts, els = row._els;
+  if (prev.hexSig !== pt.hexSig) {
+    const st = STATE[pt.stName], col = c(st.color), poly = els.hex.firstChild;
+    els.hex.setAttribute("aria-label", st.label);
+    poly.setAttribute("fill", col); poly.setAttribute("fill-opacity", pt.dimHex ? .06 : .14); poly.setAttribute("stroke", col);
+  }
+  if (prev.mainStructSig === pt.mainStructSig) {
+    if (prev.title !== pt.title) { const b = els.main.querySelector(".t b"); if (b) { b.title = pt.title; b.textContent = pt.title } }
+    if (prev.why !== pt.why && pt.why != null) { const w = els.main.querySelector(".lwhy"); if (w) { w.title = pt.why; w.textContent = pt.why } }
+  } else {
+    const nextMain = listMainEl(p, pt);
+    els.main.replaceWith(nextMain); els.main = nextMain;
+  }
+  if (prev.cycSig !== pt.cycSig) {
+    if (pt.steps.length && pt.steps.length === prev.steps.length) {
+      const col = c(STATE[pt.stName].color), segs = els.cyc.querySelectorAll(".lsegs span");
+      for (let k = 0; k < segs.length; k++) {
+        const sp = segs[k], cls = k < pt.i ? "done" : "";
+        if (sp.className !== cls) sp.className = cls;
+        if (k === pt.i) sp.setAttribute("style", `background:${col}`);
+        else if (sp.hasAttribute("style")) sp.removeAttribute("style");
+      }
+      const txt = els.cyc.lastElementChild;
+      if (txt) {
+        if (txt.firstElementChild.textContent !== pt.stepName) txt.firstElementChild.textContent = pt.stepName;
+        const stepLbl = `Step ${Math.min(pt.i + 1, pt.n)} of ${pt.n}`;
+        if (txt.lastElementChild.textContent !== stepLbl) txt.lastElementChild.textContent = stepLbl;
+      }
+    } else {
+      const nextCyc = listCycEl(pt);
+      els.cyc.replaceWith(nextCyc); els.cyc = nextCyc;
+    }
+  }
+  if (prev.sigSig !== pt.sigSig) {
+    const nextSig = listSignals(p);
+    els.sig.replaceWith(nextSig); els.sig = nextSig;
+  }
+  if (prev.lagSig !== pt.lagSig) {
+    if (pt.plainLag && prev.plainLag) {
+      const sub = els.lag.firstElementChild;
+      if (sub && sub.textContent !== pt.plainSay) sub.textContent = pt.plainSay;
+    } else {
+      const nextLag = listAgent(p, row);
+      els.lag.replaceWith(nextLag); els.lag = nextLag;
+    }
+  } else syncSinceEl(els.lag, p);
+  if (prev.age !== pt.age) els.age.textContent = pt.age;
+  row._parts = pt;
 }
 function watchListRows(main){
   return new IntersectionObserver(entries => {
     for (const entry of entries) if (entry.isIntersecting && entry.target.isConnected) fillListRow(entry.target);
   }, {root:main, rootMargin:"720px 0px"});
 }
-function prepareListRow(list, p, oldRows, eager){
-  const sig = listRowSig(p), cached = list._filtered.get(p);
-  let row = oldRows.get(sig);
-  if (!row && cached?._rowSig === sig && !cached.isConnected) row = cached;
+function prepareListRow(list, p, oldRows, oldByKey, eager){
+  const sig = listRowSig(p), key = hexKey(p), cached = list._filtered.get(p);
+  let row = oldRows.get(sig), matchedSig = !!row;
+  if (!row && cached?._rowSig === sig && !cached.isConnected) { row = cached; matchedSig = true }
   if (row) {
     oldRows.delete(sig);
+    if (oldByKey.get(key) === row) oldByKey.delete(key);
     dockable(p);  // drag actions always use this snapshot
+    row._p = p;
     if (!row.isConnected) {
       row.classList.remove("hl");
       const elapsed = row.querySelector("[data-since]");
-      if (elapsed) elapsed.textContent = clock(Number(elapsed.dataset.since) || null);
-    }
+      if (elapsed) {
+        const t0 = agentSince(p);
+        if (t0 != null) elapsed.dataset.since = String(t0);
+        elapsed.textContent = clock(Number(elapsed.dataset.since) || null);
+      }
+    } else syncSinceEl(row, p);
+  } else if ((row = oldByKey.get(key))) {
+    oldByKey.delete(key);
+    if (oldRows.get(row._rowSig) === row) oldRows.delete(row._rowSig);
+    dockable(p);
+    row._rowSig = sig;
+    if (row._pending) {
+      row._pending = p; row._p = p;
+      row.classList.toggle("needs", p.state === "needs" || asking(p));
+      row.classList.toggle("mine", MINE.includes(p.state));
+      row.classList.toggle("indock", inDock(p));
+      if (row.dataset.path !== (p.path || "")) row.dataset.path = p.path || "";
+      const aria = listRowAria(p);
+      if (row.getAttribute("aria-label") !== aria) row.setAttribute("aria-label", aria);
+    } else patchListRow(row, p);
   } else {
     row = listRow(p);
     row._rowSig = sig;
@@ -4167,7 +4369,7 @@ function prepareListRow(list, p, oldRows, eager){
     row._pending = p;
     if (eager || MINE.includes(p.state) || asking(p)) fillListRow(row);  // every action stays in the tab order
     else if (!row._observer) {
-      row.setAttribute("aria-label", [STATE[faceOf(p)].label, mrTitle(p), p.name, p.mr?.ref, p.project, stepTag(p)].filter(Boolean).join(", "));
+      row.setAttribute("aria-label", listRowAria(p));
       row._observer = list._observer;
       row._observer.observe(row);
     }
@@ -4184,17 +4386,27 @@ const listKeeps = p => !ui.listOnly || (LIST_GLANCE[ui.listOnly] ? LIST_GLANCE[u
 // chat can start asking without a new snapshot. Live clocks tick separately by data-since.
 function listRowSig(p){
   const a = p.agent, mr = p.mr || {};
-  return JSON.stringify([p.name, p._runHost, p.project, onGithub(p), p.state, faceOf(p), p.step, p.steps?.length, stepsOf(p),
-    sayOf(p), p.why, inDock(p), asking(p), trustAsking(p), agentSince(p), ago(a.idle_h),
+  return JSON.stringify([p.name, p.path, p._runHost, p.project, onGithub(p), p.state, faceOf(p), p.step, p.steps?.length, stepsOf(p),
+    sayOf(p), p.why, inDock(p), asking(p), trustAsking(p), rawAgentSince(p), ago(a.idle_h),
     a.state, a.type, a.tool, a.input, a.state === "waiting" && agentAsk(p),
     mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, pipelineOf(p), showFixCI(p), mr.conflicts,
     mr.threads, mr.approvals, mr.approvals_required]);
 }
-function listSummary(all, by, count){
-  const n = counts(all), summary = h("div", {class:"lsum"});
+function listSummary(all, by, count, prevSum){
+  const n = counts(all), g = LIST_GLANCE[ui.listOnly], q = searching();
+  const hidden = q && ui.listOnly ? all.filter(p => matches(p) && !listKeeps(p)).length : 0;
+  const qNoteSig = q ? [
+    hidden,
+    ui.showParked ? 0 : parkedRows().filter(p => !(p.name in ui.acting) && listKeeps(p) && matches(p)).length,
+    fsPucks().filter(matches).length,
+  ] : null;
+  const sumSig = JSON.stringify([by, ui.listOnly || "", g ? all.filter(g.keep).length : 0, count, all.length, ORDER.map(k => n[k] || 0), qNoteSig]);
+  if (prevSum && prevSum._sumSig === sumSig) return prevSum;
+  const summary = h("div", {class:"lsum"});
+  summary._sumSig = sumSig;
   summary.append(
-    h("div", {class:"lchips"}, (g => g ? [h("button", {class:"lchip", id:"lc-glance", "aria-pressed":"true", title:"Show every workspace",
-        onclick: () => { ui.listOnly = null; renderMain() }}, icon(g.glyph, 12, ""), g.label, h("b", {}, all.filter(g.keep).length))] : [])(LIST_GLANCE[ui.listOnly]),
+    h("div", {class:"lchips"}, g ? [h("button", {class:"lchip", id:"lc-glance", "aria-pressed":"true", title:"Show every workspace",
+        onclick: () => { ui.listOnly = null; renderMain() }}, icon(g.glyph, 12, ""), g.label, h("b", {}, all.filter(g.keep).length))] : [],
       ORDER.filter(k => n[k] || ui.listOnly === k).map(k => h("button", {class:"lchip", id:"lc-" + k, "aria-pressed": String(ui.listOnly === k),
         onclick: () => { ui.listOnly = ui.listOnly === k ? null : k; renderMain() }}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, n[k] || 0)))),
     h("div", {class:"lgrp"}, "Group by",
@@ -4202,8 +4414,7 @@ function listSummary(all, by, count){
         h("button", {id:"lg-" + k, "aria-pressed": String(by === k), onclick: () => { ui.listBy = k; localSet("listBy", k); renderMain() }}, t))),
       h("span", {id:"lshow"})));
   const label = summary.querySelector("#lshow");
-  if (searching()) {
-    const hidden = ui.listOnly ? all.filter(p => matches(p) && !listKeeps(p)).length : 0;
+  if (q) {
     label.replaceWith(searchNote(count, listKeeps, [hidden, `${hidden} past the filter`, () => { ui.listOnly = null; renderMain() }]));
   } else if (count < all.length) label.textContent = `${count} of ${all.length}`;
   return summary;
@@ -4237,14 +4448,26 @@ function renderList(main, live, all){
   // The shortest row is about 40px. Fill at least a viewport before the first observer callback.
   const eager = defer ? Math.ceil(main.clientHeight / 40) + 2 : Infinity;
   let position = 0;
-  const oldRows = new Map([...list.querySelectorAll("article.lrow")].map(row => [row._rowSig, row]));
+  const oldRows = new Map(), oldByKey = new Map();
+  for (const row of list.querySelectorAll("article.lrow")) {
+    oldRows.set(row._rowSig, row);
+    if (row._key) oldByKey.set(row._key, row);
+  }
+  const oldSecs = new Map([...list.querySelectorAll(":scope > h2.lsec")].map(el => [el._secKey, el]));
   // A live update to a row the user has already seen must paint immediately, wherever they scrolled.
   const rendered = new Set();
   for (const row of oldRows.values()) if (!row._pending) rendered.add(row.dataset.name);
   const q = searching(), ps = all.filter(p => listKeeps(p) && (!q || matches(p)));
   if (q) ps.sort(byMatch);  // the strongest match's group comes first
-  const next = [listSummary(all, by, ps.length)];
-  next.push(h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, forgeSay(ps, "Merge request")), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {style:"text-align:right"}, "Age")));
+  const prevSum = list.querySelector(":scope > .lsum");
+  const mrHead = forgeSay(ps, "Merge request");
+  let lhead = list._lhead;
+  if (!lhead || lhead._headSig !== mrHead) {
+    lhead = h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, mrHead), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {}, "Age"));
+    lhead._headSig = mrHead;
+    list._lhead = lhead;
+  }
+  const next = [listSummary(all, by, ps.length, prevSum), lhead];
   const groups = new Map();
   if (by === "state" && !q) ORDER.forEach(k => groups.set(k, []));
   for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
@@ -4254,17 +4477,24 @@ function renderList(main, live, all){
     rows.sort((a, b) => (q && byMatch(a, b)) || ORDER.indexOf(faceOf(a)) - ORDER.indexOf(faceOf(b)) || asking(b) - asking(a) || (b.agent.idle_h || 0) - (a.agent.idle_h || 0));  // a blocked question first, as on the overview
     const liveDone = st && k === "done" ? rows.filter(agentLive) : [], hasFoldable = st && k === "done" && !ui.listOnly && !q && liveDone.length < rows.length;
     const fold = hasFoldable && !ui.showDone;  // a search shows the done ones it finds; live-agent done rows stay visible
-    next.push(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
-      st ? st.label : by === "step" ? forgeSay(rows, k) : k, h("b", {}, rows.length), h("span", {class:"rule"}),
-      hasFoldable ? h("button", {id:"lm-done", class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
+    const secKey = `${by}\u0000${k}`, secTitle = st ? st.label : by === "step" ? forgeSay(rows, k) : k;
+    const secSig = JSON.stringify([secKey, secTitle, rows.length, hasFoldable, fold]);
+    let sec = oldSecs.get(secKey);
+    if (!sec || sec._secSig !== secSig) {
+      sec = h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
+        secTitle, h("b", {}, rows.length), h("span", {class:"rule"}),
+        hasFoldable ? h("button", {id:"lm-done", class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null);
+      sec._secKey = secKey; sec._secSig = secSig;
+    }
+    next.push(sec);
     const visible = fold ? liveDone : rows;
     for (const p of visible) {
       const lead = by === "state" && p === visible[0];  // keep the first item of each status section ready
-      next.push(prepareListRow(list, p, oldRows, position++ < eager || lead || rendered.has(p.name)));
+      next.push(prepareListRow(list, p, oldRows, oldByKey, position++ < eager || lead || rendered.has(p.name)));
     }
     if (q && !SEARCH.top) SEARCH.top = rows[0].name;  // Enter's: the first row, as sorted here
   }
-  if (!ps.length) next.push(h("div", {class:"empty", style:"position:static;padding:60px"}, h("b", {}, "Nothing matches")));
+  if (!ps.length) next.push(list.querySelector(":scope > .empty") || h("div", {class:"empty", style:"position:static;padding:60px"}, h("b", {}, "Nothing matches")));
   reconcileList(list, next);
   if (!live) main.append(list);
 }
@@ -8041,7 +8271,8 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const liveFs = ui.snap && !ui.page && shows("hex") && ui.view === "fullsend"
     && wasFs && main.firstElementChild?.classList.contains("fsv") ? main.firstElementChild : null;
   ui.fsConfDrag = null;  // never leave an uncommitted range drag stuck across a refresh
-  if (liveList || liveOv || liveAgentsOnly || liveFs) main.querySelector(":scope > .fsgap")?.remove();
+  const prevGap = (liveList || liveOv || liveAgentsOnly || liveFs) ? main.querySelector(":scope > .fsgap") : null;
+  if (liveList || liveOv || liveAgentsOnly || liveFs) { if (prevGap) prevGap.remove() }
   else {
     main.firstElementChild?._observer?.disconnect();
     main.replaceChildren();
@@ -8079,7 +8310,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.fsDrag && (ui.view !== "fullsend" || ui.page || !ui.fsLogOpen || ui.fsSel !== ui.fsDrag.ws || !document.getElementById("fs-strip"))) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   fsTipSync();
-  if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
+  if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(prevGap || h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = top;
   hexAfter(main, was);
   const newAcards = main.querySelector(".acards");
@@ -8124,7 +8355,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
       : ui.view === "fullsend" ? document.getElementById("fs-close") : fi;
     if (fi && !fi.disabled && main.contains(fi) && fi !== document.activeElement) { const quiet = fi.matches?.(NAV); if (quiet) ui.cardBack = true; fi.focus({preventScroll: true}); if (quiet) ui.cardBack = false; caretBack(fi, fsel) }
   });
-  if (fname && keysAway && navEl(fname, fkey)) { ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back
+  if (fname && keysAway && navEl(fname, fkey)) { if (document.activeElement === fe) fe.blur(); ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back (a reused cell/row still held focus until blurred)
   else if (ringLater && !navEl(ringLater, ringKeyLater)) { ringLater = ""; ringKeyLater = null }  // its workspace is gone (or out of view): nothing waits
   else if (fname) ringBack(fname, false, fkey);  // the same hex (no card replayed), never scrolled
   scheduleDashSave();

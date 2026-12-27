@@ -9424,14 +9424,14 @@ test("board motion: a new hex traces in, one that leaves gets a last ring, and n
   const inn = await boardTo(page, [a, b, d]);
   assert.ok(inn.cell["m-c"].trace && !inn.cell["m-a"].trace, "only the new hex traces");
   await boardTo(page, [a, b]); await settled(page);
-  const kept = await page.evaluate(([s1, s]) => {  // a neighbour changed: the new hex is not redrawn, only put back
+  const kept = await page.evaluate(([s1, s]) => {  // a neighbour changed: the new hex is not redrawn, only kept in place
     window.mc.update(s1);
-    const cell = () => document.querySelector(".cell[data-name='m-c']"), was = cell(), wrap = was.parentElement, trace = was.querySelector(".trace polygon").getAnimations()[0];
+    const main = document.getElementById("main"), ov0 = main._ov, cell = () => document.querySelector(".cell[data-name='m-c']"), was = cell(), trace = was.querySelector(".trace polygon").getAnimations()[0];
     trace.pause(); trace.currentTime = 100;
     window.mc.update(s);
     const on = trace.playState === "paused" && trace.currentTime === 100 && trace.effect.target.isConnected;
     trace.play();
-    return {redrawn: wrap !== cell().parentElement, same: cell() === was, on};
+    return {redrawn: main._ov !== ov0, same: cell() === was, on};
   }, [{...SNAP, pucks: [a, b, d]}, {...SNAP, pucks: [{...a, why: "a reason"}, b, d]}]);
   assert.deepEqual(kept, {redrawn: true, same: true, on: true}, "a refresh mid-trace cut it short");
   assert.deepEqual(await settled(page), CLEAN);
@@ -9543,19 +9543,19 @@ test("board motion: a refresh that redraws a hex picks its trace or flip up wher
   }, [{...SNAP, pucks: first}, {...SNAP, pucks: then}]);
   const goesOn = (r, what) => { assert.ok(r.rebuilt, `${what}: the change should rebuild the hex`); assert.ok(r.extra && r.at >= 50, `${what} started over or was lost: ${JSON.stringify(r)}`) };
   await boardTo(page, [a]); await settled(page);
-  goesOn(await redraw([a, b], [a, {...b, action: "something new"}]), "trace");
+  goesOn(await redraw([a, b], [a, {...b, steward: true}]), "trace");
   assert.deepEqual(await settled(page), CLEAN);
-  goesOn(await redraw([a, work], [a, {...work, why: "another reason"}]), "flood");
+  goesOn(await redraw([a, work], [a, {...work, steward: true}]), "flood");
   assert.deepEqual(await settled(page), CLEAN);
   const ask = idleHex("m-b", "needs");
-  goesOn(await redraw([a, ask], [a, {...ask, why: "another reason"}]), "flip");
+  goesOn(await redraw([a, ask], [a, {...ask, steward: true}]), "flip");
   assert.deepEqual(await settled(page), CLEAN);
   const twice = await page.evaluate(([s1, s2, s3]) => {  // a flood near its end, then a flip, then a redraw, at once
     const cell = () => document.querySelector(".cell[data-name='m-b']");
     window.mc.update(s1); oneShots(cell()).forEach(a => { a.currentTime = 200 });
     window.mc.update(s2); window.mc.update(s3);
     return cell().querySelector(":scope > .hxold > .hx")?.getAnimations()[0]?.currentTime;
-  }, [work, ask, {...ask, why: "one more reason"}].map(p => ({...SNAP, pucks: [a, p]})));
+  }, [work, ask, {...ask, steward: true}].map(p => ({...SNAP, pucks: [a, p]})));
   assert.ok(twice < 100, `the flip skipped ahead by the flood before it: ${twice}`);
   assert.deepEqual(await settled(page), CLEAN);
   await page.waitForFunction(() => ![...document.querySelectorAll("#main .cell")].some(e => e._shot), null, {timeout: 5000});  // played: it lets go of the hex it replaced
@@ -9569,9 +9569,9 @@ test("board motion: a refresh that redraws a hex picks its trace or flip up wher
     return {left: el.getAnimations({subtree: true}).filter(a => !(a instanceof CSSAnimation || a instanceof CSSTransition) && a.playState === "running").length, extra: !!el.querySelector(".trace"), shown: +getComputedStyle(el.querySelector(":scope > .hx")).opacity};
   }, [on, {...SNAP, pucks: s1}, {...SNAP, pucks: s2}]);
   const over = {left: 0, extra: false, shown: 1};
-  assert.deepEqual(await switched(true, [a, ask], [a, {...ask, why: "another reason"}]), over, "reduced motion: the flip played on in a redrawn hex");
+  assert.deepEqual(await switched(true, [a, ask], [a, {...ask, steward: true}]), over, "reduced motion: the flip played on in a redrawn hex");
   await boardTo(page, [a, b]); await settled(page);
-  assert.deepEqual(await switched(true, [a, ask], [{...a, why: "another reason"}, ask]), over, "reduced motion: the flip played on in a hex kept as it was");
+  assert.deepEqual(await switched(true, [a, ask], [{...a, steward: true}, ask]), over, "reduced motion: the flip played on in a hex kept as it was");
   await boardTo(page, [a]); await settled(page);
   await boardTo(page, [a, b]); await settled(page);
   for (const [what, first, next] of [["flip", ask, b], ["flood", work, b]]) {  // its state changes again in the same refresh
@@ -9587,7 +9587,7 @@ test("board motion: a refresh that redraws a hex picks its trace or flip up wher
     assert.deepEqual(await settled(page), CLEAN);
   }
   await boardTo(page, [a]); await settled(page);
-  assert.deepEqual(await switched(false, [a, b], [a, {...b, why: "another reason"}]), over, "motion back on: a hex that had faded in traced in again");
+  assert.deepEqual(await switched(false, [a, b], [a, {...b, steward: true}]), over, "motion back on: a hex that had faded in traced in again");
   assert.deepEqual(await settled(page), CLEAN);
 });
 
@@ -9695,7 +9695,7 @@ test("board motion: an open card follows its hex, a flipping hex takes clicks, a
     const z = n => +getComputedStyle(el(n)).zIndex, now = {still: Math.hypot(was[0] + (from ? from.e : 0) - el("a")._x, was[1] + (from ? from.f : 0) - el("a")._y) < 1, a: z("a"), c: z("c")}, first = el("a");
     window.mc.update(s3);
     return {...now, redrawn: el("a") !== first, a2: z("a"), c2: z("c")};
-  }, [[row[0], row[1], {...row[2], state: "needs"}], [{...row[0], state: "needs"}, row[1], {...row[2], state: "needs"}], [{...row[0], state: "needs", why: "another reason"}, row[1], {...row[2], state: "needs"}]].map(pucks => ({...SNAP, pucks})));
+  }, [[row[0], row[1], {...row[2], state: "needs"}], [{...row[0], state: "needs"}, row[1], {...row[2], state: "needs"}], [{...row[0], state: "needs", steward: true}, row[1], {...row[2], state: "needs"}]].map(pucks => ({...SNAP, pucks})));
   assert.ok(stay.still && stay.a > stay.c, `promoted where it stands, it is still on top: ${JSON.stringify(stay)}`);
   assert.ok(stay.redrawn && stay.a2 > stay.c2, `and stays there when redrawn: ${JSON.stringify(stay)}`);
   assert.deepEqual(await settled(page), CLEAN);
@@ -9784,7 +9784,7 @@ test("board motion: the board goes on after any end of a press, and a long press
     window.mc.update(s);
     const el = document.querySelector(".cell[data-name='m-0']");
     return {rebuilt: el !== was, at: el.querySelector(":scope > .hxold > .hx")?.getAnimations()[0]?.currentTime};
-  }, {...SNAP, pucks: [{...asks(set[0]), why: "another reason"}]});
+  }, {...SNAP, pucks: [{...asks(set[0]), steward: true}]});
   assert.ok(flip.rebuilt && flip.at >= 40 && flip.at < 60, `redrawn after it, the hex lost the rest of its flip: ${JSON.stringify(flip)}`);
   assert.deepEqual(await settled(page), CLEAN);
 });

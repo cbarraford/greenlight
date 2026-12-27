@@ -2310,10 +2310,10 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     names, a, b = two_tabbed(ui1)
     be_on(ui1, True, "up")
 
-    def refreshed() -> None:  # #main rebuilt, not just asked to be (unchanged cells are reused, the field wrap never is)
-        ui1.eval("dashboard", "document.querySelectorAll('#main .fieldwrap').forEach(e => e.__old = 1)")
+    def refreshed() -> None:  # #main rendered, not just asked to be (unchanged cells and .fieldwrap are reused, main._ov is fresh)
+        ui1.eval("dashboard", "document.getElementById('main')._ov.__old = 1")
         rescan(ui1)
-        ui1.wait_for("dashboard", "[...document.querySelectorAll('#main .fieldwrap')].some(e => !e.__old)", timeout=10)
+        ui1.wait_for("dashboard", "Boolean(document.getElementById('main')._ov && !document.getElementById('main')._ov.__old)", timeout=10)
         time.sleep(0.5)
 
     assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
