@@ -165,6 +165,8 @@ Built in step 1: `scripts/update.py` (`version`, `status`, `install`, `swap`, `r
   anything over 200 MB. It drops `.git`, `memory`, `app` and caches, and it doesn't switch anything.
 - **Switching** (`update.py swap V`): takes the `orchestrate.py` tick lock and `ws_state.lock()` (waiting up to `--wait`
   seconds, then `busy`), and moves `current` with a single `rename(2)`.
+  - One update runs at a time: `swap`, `rollback` and `adopt` hold `code/.update.lock` from choosing the version to recording
+    it, so `busy` can also mean another update is running. Ticks don't take this lock, and run during the smoke test.
   - Processes that were already running keep their own folder, because every script resolves its own path with `realpath`.
     `chat.py`, `auto.py`'s import path and `greenlight.py`/`orchestrate.py`'s `audit.py` path used to follow the symlink instead.
   - `auto.py install` writes `current/scripts/auto.py` into the systemd/launchd unit for a versioned install (`stable_script`),

@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import ssh_util, state_io  # noqa: E402
 import diag  # noqa: E402
 import ios  # noqa: E402
+import tryout  # noqa: E402
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,128}\Z")
 REMOTE_MIRROR_BASE = "~/.greenlight-ios/mirrors"
@@ -99,36 +100,11 @@ def mirror_path_expr(ws_path: str | Path) -> str:
     return f"{REMOTE_MIRROR_BASE}/{ios.workspace_slug(ws_path)}"
 
 
+_tar_bytes = tryout._tar_bytes
+
+
 def _collect_sync_files(root: Path) -> list[Path]:
-    """List relative paths to sync: tracked + untracked non-ignored files in git, else filtered walk."""
-    p = ios._run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=30)
-    if p.returncode == 0 and p.stdout:
-        return [
-            Path(rel)
-            for rel in p.stdout.split("\0")
-            if rel and (root / rel).is_file() and not (root / rel).is_symlink()
-        ]
-    out: list[Path] = []
-    for dirpath, dirs, names in os.walk(root):
-        rel_dir = Path(dirpath).relative_to(root)
-        dirs[:] = [d for d in dirs if d not in SYNC_EXCLUDES and not d.endswith(".xcresult")]
-        for n in names:
-            if n == ".DS_Store":
-                continue
-            fp = Path(dirpath) / n
-            if fp.is_file() and not fp.is_symlink():
-                out.append(rel_dir / n if str(rel_dir) != "." else Path(n))
-    return sorted(out)
-
-
-def _tar_bytes(root: Path, files: list[Path]) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for rel in files:
-            fp = root / rel
-            if fp.is_file():
-                tf.add(fp, arcname=str(rel))
-    return buf.getvalue()
+    return tryout._collect_sync_files(root, SYNC_EXCLUDES)
 
 
 def sync_to_mac(mac_host: str, ws_path: str | Path = ".") -> dict[str, Any]:

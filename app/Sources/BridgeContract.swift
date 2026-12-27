@@ -133,11 +133,6 @@ struct PayloadDecoder {
         return value
     }
 
-    func transcriptCursor(_ key: String) -> String? {
-        guard let value = raw[key] as? String, isValidTranscriptCursor(value) else { return nil }
-        return value
-    }
-
     func moveKind(_ key: String) -> String? {
         guard let value = raw[key] as? String, isValidMoveKind(value) else { return nil }
         return value
@@ -765,25 +760,9 @@ struct TerminalJS {
     func newWindowIfFree() { web.callJS("window.newWindowIfFree") }
 }
 
-/// Strictly outbound-only facade for `stage.html` (`window.stage.*`). Never attaches any `WKScriptMessageHandler`.
-struct StageJS {
-    let web: WKWebView
-
-    init(_ web: WKWebView) { self.web = web }
-
-    func targets(_ keys: [Any]) { web.callJS("stage.targets", [keys]) }
-    func refs(_ refs: Any) { web.callJS("stage.refs", [refs]) }
-    func voice(state: String, energy: Any) { web.callJS("stage.voice", [state, energy]) }
-    func wait(title: String, sub: String = "") { web.callJS("stage.wait", [title, sub]) }
-    func hold(_ line: String = "") { web.callJS("stage.hold", [line]) }
-    func chart(_ spec: Any) { web.callJS("stage.chart", [spec]) }
-    func html(_ markup: String) { web.callJS("stage.html", [markup]) }
-}
-
 extension WKWebView {
     var dashboardJS: DashboardJS { DashboardJS(self) }
     var terminalJS: TerminalJS { TerminalJS(self) }
-    var stageJS: StageJS { StageJS(self) }
 }
 
 // MARK: - Per-WebView Sync State

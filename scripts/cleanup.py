@@ -623,8 +623,9 @@ def _last_rows_cached():
         if _LAST_ROWS_CACHE[0] == key:
             return list(_LAST_ROWS_CACHE[1])
     try:
-        rows = json.loads(path.read_text())["rows"]
-    except (OSError, ValueError, KeyError):
+        data = json.loads(path.read_text())
+        rows = data["rows"] if isinstance(data, dict) and isinstance(data.get("rows"), list) else []
+    except (OSError, ValueError, KeyError, TypeError):
         return []
     with _CACHE_LOCK:
         _LAST_ROWS_CACHE = (key, rows)
@@ -713,7 +714,36 @@ def _seeded_mrs(repo, path, branch, lookup, iids, tip, allow_seed=True):
     return _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now)
 
 
-def post_merge_left(path, project):
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _matching_post_merge_row(rows, path, project, forge, mr):
+    """Unique last.json row matching project, forge, merged MR and head, or None on mismatch/ambiguity."""
+    if not (path and project and forge and isinstance(mr, dict)):
+        return None
+    iid, sha = mr.get("iid"), mr.get("sha")
+    if not (_is_int(iid) and isinstance(sha, str) and sha):
+        return None
+    norm = os.path.normpath(path)
+    path_rows = [
+        r for r in rows
+        if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"] and os.path.normpath(r["path"]) == norm
+    ]
+    if len(path_rows) != 1:
+        return None
+    row = path_rows[0]
+    rmr = row.get("mr")
+    if (row.get("_stale_forge") or row.get("local") or row.get("rebase")
+            or row.get("project") != project or row.get("forge") != forge
+            or not isinstance(rmr, dict) or rmr.get("forge") not in (None, forge)
+            or rmr.get("state") != "merged" or not _is_int(rmr.get("iid"))
+            or rmr.get("iid") != iid or rmr.get("sha") != sha):
+        return None
+    return row
+
+
+def post_merge_left(path, project, forge=None, mr=None):
     """The lifecycle's steps after `merge` greenlight hasn't seen done for this workspace, or None. Unsure -> keep."""
     try:
         post = greenlight.post_merge(project)
@@ -721,11 +751,13 @@ def post_merge_left(path, project):
         return "post-merge steps (lifecycle unreadable)"
     if not post:
         return None
-    rows = _last_rows_cached()
-    nxt: dict = next((r["next"] for r in rows if os.path.normpath(r["path"]) == os.path.normpath(path)), {})
-    if nxt.get("owner") == "done":
+    row = _matching_post_merge_row(_last_rows_cached(), path, project, forge, mr)
+    nxt = row.get("next") if isinstance(row, dict) else None
+    if not isinstance(nxt, dict):
+        return ", ".join(post)  # not scanned since the merge, or snapshot ambiguous: all of them
+    if nxt.get("owner") == "done" and nxt.get("step") == "done":
         return None
-    return nxt["step"] if nxt.get("step") in post else ", ".join(post)  # not scanned since the merge: all of them
+    return nxt["step"] if nxt.get("step") in post else ", ".join(post)
 
 
 def mr_numbers(wt, branch, repo):
@@ -767,7 +799,7 @@ def _evaluate_with_mrs(mrs, repo, path, tip):
     if newest["state"] == "open" or (open_mrs and newest["state"] != "merged"):
         active = newest if newest["state"] == "open" else open_mrs[0]
         return ("keep", f"MR {active['label']} is open"), None
-    if newest["state"] == "merged" and (left := post_merge_left(path, repo.project)):
+    if newest["state"] == "merged" and (left := post_merge_left(path, repo.project, repo.forge, newest)):
         return ("keep", f"MR {newest['label']} merged, still to do: {left}"), None
     reason = f"MR {newest['label']} {newest['state']}"
     if open_mrs:
