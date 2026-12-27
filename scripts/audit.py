@@ -564,11 +564,22 @@ def _sfx(i):
     return f"@{i + 1}" if i else ""
 
 
-def diff_contexts(goal, diff):
-    """The goal and the diff, in the parts the diff questions ask about: one context per part, in order."""
+def _diff_parts(diff):
+    """The diff as the judges read it: its parts, and what each one that starts mid-file continues."""
     model_diff = redact_secrets(scrub_removed_private_keys(diff))
     ps = parts(model_diff)
-    contexts = part_context(model_diff, ps)
+    return ps, part_context(model_diff, ps)
+
+
+def _has_test_file(piece, continues=""):
+    """Whether any of a part's diff is a test file's, by its old or new name: the names test_signals counts."""
+    headers = re.findall(r"(?m)^diff --git ([^\n]+)", f"{continues}\n{piece}")
+    return any(TEST_FILE_RE.search(name) for h in headers for name in re.split(r" (?=b/)", h.replace('"', "")))
+
+
+def diff_contexts(goal, diff):
+    """The goal and the diff, in the parts the diff questions ask about: one context per part, in order."""
+    ps, contexts = _diff_parts(diff)
     return [f"Goal:\n{goal or '(none given)'}\n\nDiff" + (f" (part {i + 1} of {len(ps)}; judge only this part)" if len(ps) > 1 else "")
             + (f"; continuation of {redact_diff_pii(contexts[i])}" if contexts[i] else "") + f":\n{redact_diff_pii(ps[i])}"
             for i in range(len(ps))]
@@ -592,12 +603,16 @@ def _contract_questions(checks, *, goal="", diff="", safe_old_diff=None, replies
     else:
         sig = ""
     ev["tests_not_weakened"] = sig
+    # The count goes only to the parts with test files: a part without them can't show what the removed lines were, and was blocked
+    # on the number alone. It is still asked the question, and still told of any skip added.
+    counted = [_has_test_file(p, c) for p, c in zip(*_diff_parts(diff), strict=True)] if sig else []
     for i, ctx in enumerate(ctxs):
         if "diff_matches_goal" in checks:
             qs["diff_matches_goal" + _sfx(i)] = {"type": "bool", "question": CONTRACTS["diff_matches_goal"][1], "context": ctx, "evidence": True}
         if "tests_not_weakened" in checks:
+            facts = sig if not sig or counted[i] else sig.partition("\n")[2]
             qs["tests_not_weakened" + _sfx(i)] = {"type": "bool", "question": CONTRACTS["tests_not_weakened"][1],
-                                                  "context": ctx + (f"\n\nFacts about the whole diff's test files:\n{redact_diff_pii(sig)}" if sig else "")}
+                                                  "context": ctx + (f"\n\nFacts about the whole diff's test files:\n{redact_diff_pii(facts)}" if facts else "")}
     for i, rp in enumerate(replies if "thread_truly_addressed" in checks else ()):
         qs[f"thread_truly_addressed#{i}"] = {"type": "bool", "question": CONTRACTS["thread_truly_addressed"][1],
                                              "context": f"Reviewer's thread:\n{rp.get('thread') or '(not given)'}\n\nReply:\n{rp.get('body', '')}"
