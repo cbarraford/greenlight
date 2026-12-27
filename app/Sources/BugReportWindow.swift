@@ -33,6 +33,8 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     var reveal: ([URL]) -> Void = { u in if !uitest { NSWorkspace.shared.activateFileViewerSelecting(u) } }
     var tempDir: () -> URL = { FileManager.default.temporaryDirectory }
     static let cleanupQueue = DispatchQueue(label: "greenlight.bug-report-cleanup", qos: .utility)
+    static let folderPrefix = "greenlight-report-"
+    static let folderMarker = ".greenlight-report"
 
     var can: String { report["can"] as? String ?? "form" }
     var issue: URL? { (report["url"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil } }
@@ -51,21 +53,37 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     func start(on h: String) {
         turn += 1; on = h
         title = ""; words = ""; diagnostics = true; files = []; stage = .edit; tab = .words; busy = ""; error = ""; report = [:]; extras = []
-        let fm = FileManager.default, tmp = tempDir()
-        let d = tmp.appendingPathComponent("greenlight-report-\(UUID().uuidString)")
-        folder = (try? fm.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) == nil ? nil : d
+        let tmp = tempDir()
+        folder = Self.makeReportFolder(in: tmp)
         Self.sweepStaleFolders(in: tmp)
     }
 
-    /// Removes report folders left for you to drag in, over a day before this call: a sweep that runs late (the Mac slept) never takes a
-    /// newer one. Off the main thread: listing a busy temporary folder takes seconds (#1102).
+    static func makeReportFolder(in tmp: URL, mark: (URL) -> Bool = { FileManager.default.createFile(atPath: $0.path, contents: nil, attributes: [.posixPermissions: 0o600]) }) -> URL? {
+        let fm = FileManager.default
+        let d = tmp.appendingPathComponent("\(folderPrefix)\(UUID().uuidString)")
+        guard (try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)) != nil,
+              (try? fm.createDirectory(at: d, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])) != nil else { return nil }
+        if mark(d.appendingPathComponent(folderMarker)) { return d }
+        _ = rmdir(d.path)  // empty-directory rollback only: never recursively delete unexpected contents
+        return nil
+    }
+
+    /// Removes marked report folders left for you to drag in, over a day before this call: a sweep that runs late (the Mac slept) never
+    /// takes a newer one, and files, symlinks, unmarked folders or non-UUID names sharing the prefix are left alone. Off the main thread:
+    /// listing a busy temporary folder takes seconds (#1102).
     private static func sweepStaleFolders(in dir: URL) {
         let cutoff = Date(timeIntervalSinceNow: -86400)
         cleanupQueue.async {
             let fm = FileManager.default
-            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name.hasPrefix("greenlight-report-") {
-                let old = dir.appendingPathComponent(name)
-                if let at = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate, at < cutoff { try? fm.removeItem(at: old) }
+            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name.hasPrefix(folderPrefix) {
+                guard UUID(uuidString: String(name.dropFirst(folderPrefix.count))) != nil else { continue }
+                let old = (dir.path as NSString).appendingPathComponent(name)
+                guard let attrs = try? fm.attributesOfItem(atPath: old),
+                      attrs[.type] as? FileAttributeType == .typeDirectory,
+                      let at = attrs[.modificationDate] as? Date, at < cutoff else { continue }
+                let marker = (old as NSString).appendingPathComponent(folderMarker)
+                guard (try? fm.attributesOfItem(atPath: marker))?[.type] as? FileAttributeType == .typeRegular else { continue }
+                try? fm.removeItem(atPath: old)
             }
         }
     }

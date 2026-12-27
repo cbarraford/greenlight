@@ -124,7 +124,7 @@ def _load_approvals():
     return _cc_approvals.load_approvals(approvals_path())
 
 
-def take_approvals_unlocked(ids, rules_ok=True, engine="claude"):
+def take_approvals_unlocked(ids, rules_ok=True, engine="claude", commit=True):
     return _cc_approvals.take_approvals_unlocked(
         ids,
         rules_ok=rules_ok,
@@ -134,6 +134,7 @@ def take_approvals_unlocked(ids, rules_ok=True, engine="claude"):
         valid_record_fn=_valid_record,
         scope_fn=_approval_scope,
         ttl=APPROVAL_TTL,
+        commit=commit,
     )
 
 
@@ -662,14 +663,45 @@ def done_refresh(lines):
             "conflict, other steps): when the user asks about those or the whole board, run `" + RESCAN + "`.")
 
 
+DONE_MAX_CHARS = 8000
+DONE_MORE = "- (more buttons before these, not listed)"
+
+
+def _bound_done_lines(lines):
+    items = [line for line in (lines or "").splitlines() if line.strip()]
+    text = "\n".join(items)
+    if len(text) <= DONE_MAX_CHARS:
+        return text, False
+    had_more = any(line == DONE_MORE for line in items)
+    non_more = [line for line in items if line != DONE_MORE]
+    if not non_more:
+        return DONE_MORE, True
+    budget = DONE_MAX_CHARS - len(DONE_MORE) - 1
+    kept: list[str] = []
+    used = 0
+    for line in reversed(non_more):
+        add = len(line) + (1 if kept else 0)
+        if used + add > budget:
+            break
+        kept.append(line)
+        used += add
+    if kept:
+        kept.reverse()
+        return "\n".join([DONE_MORE, *kept]), True
+    newest = non_more[-1]
+    if len(non_more) > 1 or had_more:
+        return f"{DONE_MORE}\n…{newest[-(budget - 1):]}", True
+    return f"…{newest[-(DONE_MAX_CHARS - 1):]}", True
+
+
 def done_note(lines):
     """The dashboard buttons the user pressed since Chief's last turn and how each ended (the app's Core.acted, #175).
     Kept out of the message itself, so decisions.heard / turn_kind and GREENLIGHT_REQUEST still see only what was typed."""
-    lines = "\n".join(line for line in (lines or "").splitlines() if line.strip())[:8000]
+    body, truncated = _bound_done_lines(lines)
     return ("(Greenlight, not typed by the user: since your last turn they pressed these dashboard buttons themselves; "
             "each line is how it ended. Don't ask about or redo what's done, and say so if they ask whether you saw it. "
-            + done_refresh(lines.splitlines()) + ")\n"
-            + lines + "\n\n") if lines else ""
+            + done_refresh([] if truncated else body.splitlines()) + ")\n"
+            + body + "\n\n") if body else ""
 
 
 WRAP = "USER MESSAGE (reply to this): "
@@ -1894,14 +1926,14 @@ def asked_question(reply):
     return "\n\n".join(paras[-n:])[-1000:]  # the question (and its Options) and the paragraph above, for an offer
 
 
-def _reserve_approvals_unlocked(approve_ids, model, allow):
-    """Consume approve_ids inside turn()'s scope_lock when every id is valid: (allow + their rules, exec records, None),
+def _reserve_approvals_unlocked(approve_ids, model, allow, commit=True):
+    """Validate (and when commit=True, consume) approve_ids inside turn()'s scope_lock: (allow + their rules, exec records, None),
     else (None, None, err). Rule approvals need a Claude turn (claude's --allowedTools); exec ones require the issuing harness."""
     if not approve_ids:
         return tuple(allow), [], None
     engine = harness.route(model)[0]
     claude = engine == "claude"
-    recs = take_approvals_unlocked(approve_ids, rules_ok=claude, engine=engine)
+    recs = take_approvals_unlocked(approve_ids, rules_ok=claude, engine=engine, commit=commit)
     if not recs:
         if not claude and _any_rule_approval(approve_ids):
             return None, None, "Approvals only apply to Claude turns; switch back to Claude or ask again."
@@ -2075,6 +2107,38 @@ def _check_turn_ready_unlocked(path, model, approve_ids, compact=False):
     return birth, None
 
 
+def _prepare_delivery_unlocked(delivery, stale_reason_path):
+    """Read question.delivery and close any open question before reserving turn.active (caller holds scope_lock).
+    Leaves the marker files on disk until turn.active is committed so ENOSPC never loses STALE QUESTION."""
+    with open(delivery) as df:
+        delivery_state = df.read().strip()
+    saved_reason = ""
+    if delivery_state == "stale" and os.path.exists(stale_reason_path):
+        with open(stale_reason_path) as rf:
+            saved_reason = rf.read().strip()
+    clear_stale_question_unlocked()
+    return delivery_state, saved_reason
+
+
+def _consume_delivery_unlocked(delivery, stale_reason_path, delivery_state, saved_reason):
+    """Remove question.delivery after turn.active is committed and arm this turn's STALE QUESTION notice."""
+    os.remove(delivery)
+    with contextlib.suppress(OSError):
+        os.remove(stale_reason_path)
+    if delivery_state == "stale":
+        reason = saved_reason or "the previous question could not be verified or its target changed while it was composed"
+        TURN["stale_reason"] = saved_reason or None
+    else:
+        reason = "the previous reply was interrupted before its question reached the user"
+        _log_question_stale("load", "delivery", "interrupted")
+    TURN["stale_note"] = stale_question_notice(reason)
+
+
+def _interrupted_question_err(exc):
+    return emit(e="done", ok=False, text=f"The interrupted question could not be closed ({exc}); clear this chat.",
+                context=0, window=None, ms=None)
+
+
 def turn(text, model, effort, compact=False, name=None, verbose=False, files=None, done="", allow=(), approve_ids=(), fallbacks=None, always=False):
     """Reserve this chat through answer handling, harness work, and pending-question commit."""
     global SCOPE_EXPECTED, SCOPE_DIR, SCOPE_TURN_TOKEN
@@ -2092,39 +2156,38 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
         TURN["stale_note"] = ""
         TURN["stale_cleared"] = False
         TURN["stale_reason"] = None
+        pending_delivery = None
         if not compact and os.path.exists(delivery):
             try:
-                with open(delivery) as df:
-                    delivery_state = df.read().strip()
-                saved_reason = ""
-                if delivery_state == "stale" and os.path.exists(stale_reason_path):
-                    with open(stale_reason_path) as rf:
-                        saved_reason = rf.read().strip()
-                clear_stale_question_unlocked()
-                os.remove(delivery)
-                with contextlib.suppress(OSError):
-                    os.remove(stale_reason_path)
+                pending_delivery = _prepare_delivery_unlocked(delivery, stale_reason_path)
             except OSError as e:
-                return emit(e="done", ok=False, text=f"The interrupted question could not be closed ({e}); clear this chat.",
-                            context=0, window=None, ms=None)
-            if delivery_state == "stale":
-                reason = saved_reason or "the previous question could not be verified or its target changed while it was composed"
-                TURN["stale_reason"] = saved_reason or None
-            else:
-                reason = "the previous reply was interrupted before its question reached the user"
-                _log_question_stale("load", "delivery", "interrupted")
-            TURN["stale_note"] = stale_question_notice(reason)
-            TURN["stale_cleared"] = True
+                return _interrupted_question_err(e)
         if approve_ids and always and harness.route(model)[0] != "claude":
             err_msg = "Always allow requires Claude. Approve once on the original provider."
         else:
-            allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
+            _, _, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow, commit=False)
         if err_msg:
-            if TURN["stale_cleared"]:
+            if pending_delivery is not None and pending_delivery[0] != "stale":
                 _mark_question_stale_unlocked()
             return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
-        _write_private(path, json.dumps({"id": token, "pid": os.getpid(), "birth": birth, "turn": RUN_TID}))  # turn: app_ui.py's way to the app
         reserved_gen = generation_unlocked()
+        _write_private(path, json.dumps({"id": token, "pid": os.getpid(), "birth": birth, "turn": RUN_TID}))  # turn: app_ui.py's way to the app
+        prev_approvals = _load_approvals() if approve_ids else None
+        allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
+        if err_msg:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+            return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
+        if pending_delivery is not None:
+            try:
+                _consume_delivery_unlocked(delivery, stale_reason_path, *pending_delivery)
+            except OSError as e:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+                if prev_approvals is not None:
+                    with contextlib.suppress(OSError):
+                        _write_approvals(prev_approvals)
+                return _interrupted_question_err(e)
         SCOPE_EXPECTED, SCOPE_DIR = (reserved_gen, None), DIR
         SCOPE_TURN_TOKEN = token
     terminal = None
@@ -3137,6 +3200,14 @@ def turn_paths(tid):
     return base + ".jsonl", base + ".json", base + ".in"
 
 
+def turn_err_path(tid):
+    return _cc_fast._turn_err_path(DIR, tid)
+
+
+def turn_full_path(tid):
+    return _cc_fast._turn_full_path(DIR, tid)
+
+
 def runner_alive(tid):
     """True while the turn's runner (the very process, by its start time) still runs, or it has only just started."""
     log, meta, _ = turn_paths(tid)
@@ -3163,7 +3234,7 @@ def prune_turns(everything=False, now=None, keep=""):
         tid = os.path.basename(log)[:-6]
         with contextlib.suppress(OSError):
             if tid != keep and TURN_ID.fullmatch(tid) and (everything or now - os.path.getmtime(log) > TURN_KEEP) and not runner_alive(tid):
-                for f in turn_paths(tid):
+                for f in (*turn_paths(tid), turn_err_path(tid), turn_full_path(tid)):
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(f)
                 gone.append(tid)
@@ -3184,15 +3255,20 @@ def start_turn(args, data, *, markers=None):
     prune_turns()
     tid = uuid.uuid4().hex
     log, meta, inp = turn_paths(tid)
+    err_path = turn_err_path(tid)
     with os.fdopen(os.open(inp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
         fh.write(data)
     out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+    err: int | None = None
     try:
+        err = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
         p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "_run", tid, *args], stdin=subprocess.DEVNULL,
-                             stdout=out, stderr=subprocess.DEVNULL, cwd=DIR, start_new_session=True,
+                             stdout=out, stderr=err, cwd=DIR, start_new_session=True,
                              env=os.environ | {TURN_GEN: gen, _cc_fast.TURN_STOP: stop})
     finally:
         os.close(out)
+        if err is not None:
+            os.close(err)
     tmp = f"{meta}.{os.getpid()}.tmp"
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
         fh.write(json.dumps({"pid": p.pid, "birth": auto.process_start(p.pid)}))
@@ -3223,14 +3299,14 @@ def follow(tid, poll=0.1, child=None):
                     if not isinstance(j, dict):
                         continue
                     if j == END:
-                        return 0 if done else _ended()
+                        return 0 if done else _ended(tid, child=child)
                     done = done or j.get("e") == "done"
                     sys.stdout.write(raw.decode("utf-8", "replace") + "\n")
                     sys.stdout.flush()
                 if lines[:-1]:
                     continue
                 if last_look:
-                    return 0 if done else _ended()
+                    return 0 if done else _ended(tid, child=child)
                 if child is not None:
                     child.poll()
                 if not runner_alive(tid):
@@ -3241,8 +3317,8 @@ def follow(tid, poll=0.1, child=None):
             waiter.close()
 
 
-def _ended():
-    emit(e="done", ok=False, text="This reply stopped before it finished.", context=0, window=None, ms=None)
+def _ended(tid, child=None):
+    emit(e="done", ok=False, text=_cc_fast.ended_text(DIR, tid, child=child), context=0, window=None, ms=None)
     return 0
 
 
@@ -3258,8 +3334,19 @@ def run_turn(tid, args):
         os.remove(inp)
         sys.stdin = io.StringIO(data)
         dispatch(args)
+    except BaseException as exc:
+        # Flush error summary (or rename .err -> .full when 0 free blocks prevented writing .err) before finally prints END
+        # so a concurrent standalone `follow` (child=None) waking on END immediately sees disk-full evidence.
+        with contextlib.suppress(OSError):
+            sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
+            sys.stderr.flush()
+        if diag.classify(exc) == "disk_full" and not _cc_fast._has_disk_full_evidence(DIR, tid):
+            with contextlib.suppress(OSError):
+                os.replace(turn_err_path(tid), turn_full_path(tid))
+        raise
     finally:
-        print(json.dumps(END), flush=True)
+        with contextlib.suppress(OSError):
+            print(json.dumps(END), flush=True)
 
 
 def main():
@@ -3269,7 +3356,16 @@ def main():
     if cmd == "_check_merge":
         sys.exit(0 if _live_merge_matches(json.load(sys.stdin)) else 1)
     if cmd == "_run" and len(args) > 1 and TURN_ID.fullmatch(args[1]):
-        return run_turn(args[1], args[2:])
+        tid = args[1]
+        try:
+            return run_turn(tid, args[2:])
+        except BaseException as exc:
+            if diag.classify(exc) == "disk_full":
+                with contextlib.suppress(OSError):
+                    sys.excepthook(type(exc), exc, exc.__traceback__)
+                # os._exit skips CPython's shutdown stdio flush, which would fail on full stdout/stderr and override rc to 120.
+                os._exit(_cc_fast.DISK_FULL_RC)
+            raise
     if cmd == "follow":
         sys.exit(follow(args[1] if len(args) > 1 else ""))
     if cmd in QUICK:

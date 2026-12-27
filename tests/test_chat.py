@@ -1238,6 +1238,46 @@ def test_done_note_a_workspace_with_no_worktree_needs_no_scan(tmp_path, monkeypa
     assert gone_note in note and chat.SCAN_ONE not in note, note
 
 
+def test_done_note_truncation_keeps_newest_and_requests_full_rescan(tmp_path, monkeypatch):
+    a, = _done_rows(tmp_path, monkeypatch, ("alpha", "a", "octo/app", "main", True))
+    # Multi-line overflow: drops oldest lines, keeps whole newest lines in order, prepends DONE_MORE once, and asks for RESCAN
+    # even when every surviving line touches the one known workspace.
+    old_lines = [f"- park on old-{i} (#{i}): {'x' * 950}: done" for i in range(10)]
+    newest = "- merge on alpha (#1): done"
+    raw = "\n".join([chat.DONE_MORE, *old_lines, newest])
+    note = chat.done_note(raw)
+    body = note.split(")\n", 1)[1].rstrip("\n")
+    assert len(body) <= chat.DONE_MAX_CHARS, len(body)
+    assert body.startswith(chat.DONE_MORE + "\n") and body.count(chat.DONE_MORE) == 1, body
+    assert body.endswith(newest) and "old-0" not in body and "old-9" in body, body
+    assert _full_first(note) and chat.SCAN_ONE not in note, note
+    # Exact 8000-character boundary is kept untouched (and single-workspace refresh still applies).
+    exact_prefix = "- park on alpha (#1): "
+    exact_line = exact_prefix + "z" * (chat.DONE_MAX_CHARS - len(exact_prefix) - len(": done")) + ": done"
+    assert len(exact_line) == chat.DONE_MAX_CHARS
+    exact_note = chat.done_note(exact_line)
+    assert exact_note.split(")\n", 1)[1].rstrip("\n") == exact_line
+    assert _scans_first(exact_note, a), exact_note
+    # Single line over 8000 characters keeps the newest tail with a leading ellipsis and falls back to RESCAN
+    # even if the surviving tail contains text matching a workspace name.
+    huge_single = "OLD_START " + "y" * chat.DONE_MAX_CHARS + " on alpha (#1): done NEW_END"
+    single_note = chat.done_note(huge_single)
+    single_body = single_note.split(")\n", 1)[1].rstrip("\n")
+    assert len(single_body) == chat.DONE_MAX_CHARS and single_body.startswith("…"), len(single_body)
+    assert "NEW_END" in single_body and "OLD_START" not in single_body
+    assert _full_first(single_note) and chat.SCAN_ONE not in single_note, single_note
+    # An oversized newest line following an older line keeps DONE_MORE and the newest tail within DONE_MAX_CHARS.
+    after_old = "- park on old-one: done\n" + "OLD_NEWEST " + "q" * chat.DONE_MAX_CHARS + " TAIL_MARK"
+    after_note = chat.done_note(after_old)
+    after_body = after_note.split(")\n", 1)[1].rstrip("\n")
+    assert len(after_body) == chat.DONE_MAX_CHARS
+    assert after_body.startswith(chat.DONE_MORE + "\n…") and after_body.endswith("TAIL_MARK") and "OLD_NEWEST" not in after_body
+    assert _full_first(after_note), after_note
+    # Repeated DONE_MORE lines over the limit collapse cleanly to one marker.
+    only_more = chat.done_note("\n".join([chat.DONE_MORE] * 250))
+    assert only_more.split(")\n", 1)[1].rstrip("\n") == chat.DONE_MORE and _full_first(only_more)
+
+
 def test_board_context_uses_current_card_identity(tmp_path, monkeypatch):
     import dash, ws_state
     monkeypatch.setattr(dash.greenlight, "STATE", tmp_path)
@@ -6394,3 +6434,78 @@ def test_lost_question_is_closed_in_the_scope_that_asked_it(tmp_path, monkeypatc
     monkeypatch.delenv("GREENLIGHT_ONLY")
     chat.turn("hi", "claude-haiku-5-5", None)
     assert ran == [("hi", "live-session", "")] and _open_questions() == [] and delivery.read_text() == "stale"
+
+
+def test_enospc_on_turn_active_preserves_delivery_marker_and_stale_reason(tmp_path, monkeypatch):
+    """#1129: deferring question.delivery removal until after turn.active is written keeps STALE QUESTION across ENOSPC."""
+    import pytest
+    for state, saved_reason, want in (
+        ("stale", "head moved while composing", "head moved while composing"),
+        ("pending", "", "interrupted before its question reached the user"),
+    ):
+        case_dir = tmp_path / state
+        case_dir.mkdir()
+        d, events, ran = _reset_chat(case_dir, monkeypatch)
+        delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+        reason_file = d / os.path.basename(chat._stale_reason_path())
+        delivery.write_text(state)
+        if saved_reason:
+            reason_file.write_text(saved_reason)
+        real_write = chat._write_private
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                chat,
+                "_write_private",
+                lambda path, text, _w=real_write: _disk_full() if os.path.basename(path) == chat.ACTIVE_TURN else _w(path, text),
+            )
+            with pytest.raises(OSError, match="No space left"):
+                chat.turn("yes", "claude-haiku-5-5", None)
+        assert ran == [] and delivery.read_text() == state
+        if saved_reason:
+            assert reason_file.read_text() == saved_reason
+        # Once space returns, the next turn still injects STALE QUESTION with the original reason and then clears the marker.
+        chat.turn("yes", "claude-haiku-5-5", None)
+        assert events[-1]["ok"] is True and len(ran) == 1
+        assert ran[0][0] == "yes" and "STALE QUESTION" in ran[0][2] and want in ran[0][2]
+        assert not delivery.exists() and not reason_file.exists()
+
+
+def test_delivery_removal_error_cleans_up_turn_active_and_refusal_preserves_reason(tmp_path, monkeypatch):
+    """#1129: an approval refusal leaves delivery + reason untouched; os.remove(delivery) failure rolls back turn.active and keeps approvals."""
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+    reason_file = d / os.path.basename(chat._stale_reason_path())
+    delivery.write_text("stale")
+    reason_file.write_text("target branch changed")
+    # Approval refusal before turn.active must leave both marker and saved reason intact.
+    chat.turn("yes", "codex", None, approve_ids=("a1",), always=True)
+    assert events[-1]["ok"] is False and "Always allow requires Claude" in events[-1]["text"]
+    assert delivery.read_text() == "stale" and reason_file.read_text() == "target branch changed" and ran == []
+    # Failing os.remove(delivery) after turn.active is written must remove turn.active and leave valid approvals unconsumed.
+    aid = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q"}}])[0]["id"]
+    real_remove = os.remove
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os,
+            "remove",
+            lambda p, _r=real_remove: (_ for _ in ()).throw(OSError("unlink denied")) if p == str(delivery) else _r(p),
+        )
+        chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is False and "interrupted question" in events[-1]["text"]
+    assert not any(e.get("e") == "approval_accepted" for e in events)
+    assert not (d / chat.ACTIVE_TURN).exists() and delivery.read_text() == "stale" and ran == []
+    # Failing approval commit (e.g. ENOSPC on approvals.json) must roll back turn.active and leave delivery + saved reason
+    # untouched on disk without removing or rewriting them.
+    delivery_ino, reason_ino = delivery.stat().st_ino, reason_file.stat().st_ino
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_write_approvals", _disk_full)
+        mp.setattr(chat, "_mark_question_stale_unlocked", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not rewrite delivery")))
+        chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is False and not (d / chat.ACTIVE_TURN).exists() and ran == []
+    assert delivery.read_text() == "stale" and reason_file.read_text() == "target branch changed"
+    assert (delivery.stat().st_ino, reason_file.stat().st_ino) == (delivery_ino, reason_ino)
+    # Retry with the same approval ID succeeds once both writes and unlink work, preserving the stale reason.
+    chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is True and any(e.get("e") == "approval_accepted" for e in events)
+    assert len(ran) == 1 and "target branch changed" in ran[0][2]
+    assert chat.take_approvals([aid]) == []
