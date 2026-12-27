@@ -200,6 +200,10 @@ enum API {
     private static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 10
+        #if DEBUG
+        let args = CommandLine.arguments  // a UI test's launch argument, as in App.swift, which the widget doesn't have
+        if let i = args.firstIndex(of: "-timeout"), args.count > i + 1, let secs = Double(args[i + 1]) { c.timeoutIntervalForRequest = secs }
+        #endif
         c.httpCookieStorage = nil
         c.urlCache = nil
         return URLSession(configuration: c, delegate: NoRedirects(), delegateQueue: nil)

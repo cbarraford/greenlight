@@ -210,16 +210,19 @@ import XCTest
     /// The reply to a message sent before this iPhone was paired again is about nothing on screen now.
     func testALateReplyLeavesWhatWasBegunAfterPairingAgain() throws {
         try center()
+        relaunch(["-timeout", "60"])  // pairing again takes a test longer than the 10 s a reply may
+        app.tabBars.buttons["Center"].tap()
+        see(hex("sign-in"))
         hex("sign-in").tap()
         see(text("Where should sessions be kept?"))
         type("Keep it in memory")
-        try host("delay", ["secs": "9", "path": "/tell"])  // the app gives up after 10
+        try host("delay", ["secs": "35", "path": "/tell"])
         app.buttons["Send"].tap()
         let sent = Date.now
         try pair()
-        XCTAssertLessThan(Date.now.timeIntervalSince(sent), 9, "too slow to prove anything")
+        XCTAssertLessThan(Date.now.timeIntervalSince(sent), 35, "too slow to prove anything")
         see(app.buttons["Send"])
-        XCTAssertFalse(app.descendants(matching: .any)["note"].waitForExistence(timeout: max(1, 13 - Date.now.timeIntervalSince(sent))), "the old reply's words are in the new line")
+        XCTAssertFalse(app.descendants(matching: .any)["note"].waitForExistence(timeout: max(1, 39 - Date.now.timeIntervalSince(sent))), "the old reply's words are in the new line")
         write("Ask the shop first")
         see(text("Sent to its agent"))
         XCTAssertEqual(try host.typed, ["Ask the shop first"])

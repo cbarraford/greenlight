@@ -341,7 +341,11 @@ import XCTest
             relaunch(args)
             title("Two answers needed")
             shot("loft-" + look)
-            found += try audit("loft", look)
+            found += try audit("loft", look, known: readable)
+            app.swipeUp()  // what the tab bar covered
+            shot("loft-lower-" + look)
+            found += try audit("loft-lower", look, known: readable)
+            app.swipeDown(velocity: .fast)
             for tab in ["Center", "Loft"] {  // it shows on both floors
                 app.tabBars.buttons[tab].tap()
                 title(tab == "Loft" ? "Two answers needed" : tab)
