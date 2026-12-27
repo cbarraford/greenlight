@@ -156,6 +156,3 @@ class ClaudeAdapter(BaseAdapter):
                 k = next((k + 1 for k in range(j + 1, min(j + 4, idx)) if RULE_RE.fullmatch(rows[k])), j + 1)
                 return rows[k].strip() if k < idx else ""
         return ""
-
-    def scan_transcript(self, lines: Iterable[str]) -> tuple[dict[str, Any] | None, str]:
-        return claude_scan(lines)

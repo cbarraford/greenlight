@@ -42,6 +42,10 @@ def test_price_matches_the_longest_known_prefix():
     assert log_view.price("") is None
 
 
+def _claude_usage(path):
+    return log_view._claude_total(log_view.claude_scan(path)["msgs"])
+
+
 def test_claude_usage_dedupes_streamed_messages_and_prices_them(tmp_path):
     f = _write(tmp_path / "s.jsonl", [
         _claude_msg("m1", "claude-opus-5-5", 10, 5, cr=1000, cw=200),
@@ -51,7 +55,7 @@ def test_claude_usage_dedupes_streamed_messages_and_prices_them(tmp_path):
         "not json",
     ])
     f.write_text(f.read_text() + "{broken\n")
-    u = log_view.claude_usage(f)
+    u = _claude_usage(f)
     assert u["in"] == 10 + 1000 + 200 + 2 and u["out"] == 150 and u["cache_read"] == 1000 and u["cache_write"] == 200
     want = (12 * 4.0 + 200 * 4.0 * 1.25 + 1000 * 0.20 + 150 * 20.0) / 1e6 * 100
     assert u["cost_cents"] == pytest.approx(want)
@@ -62,12 +66,12 @@ def test_a_long_haiku_prompt_is_billed_at_its_higher_price(tmp_path):
     f = _write(tmp_path / "s.jsonl", [_claude_msg("a", "claude-haiku-5-5", 0, 10, cr=100_000),
                                       _claude_msg("b", "claude-haiku-5-5", 1, 10, cr=100_000)])  # one token over: all of it
     want = (100_000 * 0.01 + 10 * 0.50 + 1 * 0.50 + 100_000 * 0.05 + 10 * 2.50) / 1e6 * 100
-    assert log_view.claude_usage(f)["cost_cents"] == pytest.approx(want)
+    assert _claude_usage(f)["cost_cents"] == pytest.approx(want)
 
 
 def test_an_unpriced_model_leaves_no_partial_cost(tmp_path):
     f = _write(tmp_path / "s.jsonl", [_claude_msg("a", "claude-opus-5-5", 1, 1), _claude_msg("b", "mystery-model", 100, 100)])
-    assert log_view.claude_usage(f)["cost_cents"] is None
+    assert _claude_usage(f)["cost_cents"] is None
 
 
 def test_codex_usage_takes_the_last_running_total_and_no_cost(tmp_path):
@@ -99,7 +103,7 @@ def test_usage_sums_sessions_and_drops_cost_when_any_is_unpriced(tmp_path):
 def test_huge_transcript_reads_only_its_tail(tmp_path, monkeypatch):
     monkeypatch.setattr(log_view, "TAIL", 400)
     rows = [_claude_msg(f"m{k}", "claude-haiku-5-5", 1, 1) for k in range(40)]
-    u = log_view.claude_usage(_write(tmp_path / "big.jsonl", rows))
+    u = _claude_usage(_write(tmp_path / "big.jsonl", rows))
     assert 0 < u["out"] < 40
 
 

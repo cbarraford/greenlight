@@ -318,6 +318,9 @@ def _full_send_reason(cwd):
             return ""
     except Exception:  # noqa: BLE001 - a hook never breaks the turn: the plain reason still holds
         return ""
+    if fullsend.is_yolo():
+        import yolo  # noqa: PLC0415
+        return f"You ended your turn on a question to me. {yolo.SAY}"
     return ("You ended your turn on a question to me, and Full send is on: don't ask. Take your own recommendation, keep going, and "
             "list the choice under \"Decisions I made\" in the PR description (in your last message if you can't edit it). If it only "
             "asks whether to push or run a lifecycle step your brief leaves to Greenlight, end your turn without the question. "
