@@ -3319,9 +3319,10 @@ function topBar(fsAll){
     b.setAttribute("aria-pressed", String(ui.view === v));
     b.disabled = !live;
   }
-  B.qWrap.className = "qwrap" + (live ? "" : " wait");
-  B.qInp.readOnly = !live;
-  if (live) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
+  const canSearch = live || !!ui.snap && ui.view === "runway" && (runwayMerged().length > 0 || searching());
+  B.qWrap.className = "qwrap" + (canSearch ? "" : " wait");
+  B.qInp.readOnly = !canSearch;
+  if (canSearch) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
   if (B.qInp.value !== ui.q) B.qInp.value = ui.q;
   const tailSig = `${dqN}|${ui.dq.open}|${ui.only || ""}|${ui.chat.open}|${ui.chat.n}`;
   if (B.tailSig !== tailSig) {
@@ -6135,7 +6136,7 @@ function rwyClear(rows, all){
 function rwyUndo(){
   const m = rwyMem(), u = ui.rwyUndo; if (!u) return;
   ui.rwyUndo = null; rwyKeep({...m, cleared: m.cleared.filter(k => !u.ks.includes(k)), clearedAt: u.clearedAt});
-  renderMain(); (document.getElementById("rwy-clear") || runwayKeys(""))?.focus({preventScroll: true});
+  renderMain(); (document.getElementById("rwy-clear") || document.getElementById("rwy-hide") || runwayKeys(""))?.focus({preventScroll: true});
 }
 const RWY_PROOF = [["goal", "Does the job"], ["bugs", "Bugs"], ["reliability", "Reliability"], ["security", "Security"], ["speed", "Speed"], ["design", "Design"], ["clean_code", "Clean code"], ["ux", "Look and feel"]];
 function rwyProof(p){  // [{name, state: full|part|none, note}]: only what was recorded. A quality nobody recorded is "not checked", never assumed
@@ -6247,7 +6248,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
       h("ul", {}, tracks.map(x => rwyTrackEl(x, since)))) : null,
     find ? null : rwyBackEl(),
     merged.length || undo && !find ? h("section", {class: "rwysec", id: "rwy-merged"}, h("h2", {}, clearedAt ? `Merged since ${fsDayClock(clearedAt)}` : "Merged", merged.length ? h("span", {class: "muted"}, String(merged.length)) : null,
-        merged.length && !find ? h("button", {type: "button", id: "rwy-hide", class: "btn quiet sm", "aria-label": `${tucked ? "Show" : "Hide"} merged changes`, "aria-expanded": String(!tucked), onclick: () => { rwyKeep({...rwyMem(), hidden: !hidden}); renderMain() }}, tucked ? "Show" : "Hide") : null,
+        merged.length && !find ? h("button", {type: "button", id: "rwy-hide", class: "btn quiet sm", "aria-label": `${tucked ? "Show" : "Hide"} merged changes`, "aria-expanded": String(!tucked), onclick: () => { rwyKeep({...rwyMem(), hidden: !hidden}); renderMain(); keysHere(() => document.getElementById("rwy-hide")?.focus({preventScroll: true})) }}, tucked ? "Show" : "Hide") : null,
         merged.length && !find && !tucked ? h("button", {type: "button", id: "rwy-clear", class: "btn quiet sm", onclick: () => rwyClear(merged, true)}, "Clear all") : null),
       undo && !find ? h("div", {class: "rwyundo", role: "status"}, `Cleared ${undo.ks.length} merged change${undo.ks.length > 1 ? "s" : ""}.`, h("button", {type: "button", id: "rwy-undo", class: "btn quiet sm", onclick: rwyUndo}, "Undo")) : null,
       tucked ? null : h("ul", {}, some.map(r => rwyMergedEl(r, merged))),

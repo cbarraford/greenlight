@@ -1627,11 +1627,18 @@ test("Runway: Merged hides down to its count, stays hidden through a scan and a 
       assert.deepEqual(await look(q), [0, "13", ["rwy-hide"]], "still hidden after a restart");
       assert.deepEqual(q._errs, []);
     } finally { await q.close() }
-    await p.evaluate(() => { ui.q = "Change 13"; renderMain() });
+    await p.fill("#q", "Change 13");
     assert.equal(await p.locator(".rwym").count(), 1, "a search looks inside");
-    await p.evaluate(() => { ui.q = ""; renderMain() });
-    await p.click("#rwy-hide");
+    await p.press("#q", "Escape");
+    assert.deepEqual(await look(p), [0, "13", ["rwy-hide"]], "clearing the search folds Merged again");
+    await p.focus("#rwy-hide"); await p.keyboard.press("Enter");
     assert.deepEqual(await look(p), [10, "13", ["rwy-hide", "rwy-clear", "rwy-all"]]);
+    assert.deepEqual(await p.evaluate(() => [document.activeElement.id, document.activeElement.textContent, document.activeElement.getAttribute("aria-expanded")]), ["rwy-hide", "Hide", "true"]);
+    await p.click(".rwym:first-child [aria-label^=Clear]");
+    await p.click("#rwy-hide");
+    await p.click("#rwy-undo");
+    assert.deepEqual(await look(p), [0, "13", ["rwy-hide"]], "undo while hidden keeps Merged folded");
+    assert.equal(await p.evaluate(() => document.activeElement.id), "rwy-hide", "undo while hidden returns focus to Show");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
