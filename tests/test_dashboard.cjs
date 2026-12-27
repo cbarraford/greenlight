@@ -1567,8 +1567,20 @@ test("Runway: a track is bright where the change moved since you last looked, wh
     assert.deepEqual([at.back.label, at.back.bright, at.back.say], ["In Review", false, "Sent back to Review, 10m"]);
     assert.equal(at.early.label, "In Build", "checks that come before the review are part of building");
     assert.match(at.new.label, /^In Review, moved/); assert.equal(at.fwd.had, "26h");
-    assert.equal((await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent.toLowerCase())))[0], "fwd", "closest to merging first");
+    assert.equal((await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent.toLowerCase()))).at(-1), "fwd", "closest to merging last");
+    const order = async () => p.$$eval("li.rwytrack", es => es.map(e => [e.querySelector(".rwyname").textContent.toLowerCase(), e.querySelector(".rwyline").getAttribute("aria-label").match(/^In ([A-Z][a-z]+(?: it out)?)/)[1]]));
+    const down = [["early", "Build"], ["new", "Review"], ["back", "Review"], ["still", "Review"], ["fwd", "Try it out"]];
+    assert.deepEqual(await order(), down, "the earliest stage first: a change moves down as it goes");
     assert.match(await p.textContent(".rwyhead p"), /2 moved forward since you last looked/);
+    await p.evaluate(() => { const s = structuredClone(ui.snap); for (const n of ["fwd", "still"]) { const f = s.pucks.find(x => x.name === n); f.agent = {...f.agent, state: "waiting", since: Date.now() - 6e4, last: "Which store?"} } s.scanned++; mc.update(s) });
+    assert.match(await p.textContent("li.rwytrack:last-child .rwysay"), /^Waiting on your answer/);
+    assert.deepEqual(await order(), down, "one that needs you keeps its place, even among same-stage peers: the card above is what asks");
+    const tie = (name, since) => ({...go(name, A, "reviewed", []), full_send_since: since});
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now + 2, pucks: [tie("aaa", now - 7200), tie("beta", now - 3600), tie("alpha", now - 3600)]});
+    const tied = [["alpha", "Review"], ["beta", "Review"], ["aaa", "Review"]];
+    assert.deepEqual(await order(), tied, "equal stage and transition time break by newer handoff then workspace identity");
+    await p.evaluate(() => { const s = structuredClone(ui.snap); for (const n of ["beta", "aaa"]) { const f = s.pucks.find(x => x.name === n); f.agent = {...f.agent, state: "waiting", since: Date.now() - 6e4, last: "Which store?"} } s.scanned++; mc.update(s) });
+    assert.deepEqual(await order(), tied, "waiting peers tied on stage and transition time keep their place too");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1601,6 +1613,49 @@ test("Runway: merges stay, newest first, until you clear them; each links to its
       assert.deepEqual([await q.locator(".rwy").count(), await q.locator(".rwym").count()], [1, 0]);
       assert.deepEqual(q._errs, []);
     } finally { await q.close() }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: Merged hides down to its count, stays hidden through a scan and a restart, and a search still finds what's in it", async page => {
+  const now = Math.floor(Date.now() / 1000), ctx = page.context().browser(), p = await boot(ctx, {view: "runway"});
+  try {
+    const merged = iid => ({...puck("m" + iid, "Change " + iid, "idle"), mr: {iid, ref: "#" + iid, forge: "github", title: "Change " + iid, state: "merged", merged_at: new Date((now - iid) * 1000).toISOString()}});
+    const s = n => ({ts: now, scanned: now + n, merged: Array.from({length: n}, (_, i) => merged(i + 1)), pucks: []}), look = q => q.evaluate(() => [document.querySelectorAll(".rwym").length, document.querySelector("#rwy-merged h2 .muted").textContent, ["rwy-hide", "rwy-clear", "rwy-all"].filter(id => document.getElementById(id))]);
+    await p.evaluate(s => mc.update(s), s(12));
+    assert.deepEqual(await look(p), [10, "12", ["rwy-hide", "rwy-clear", "rwy-all"]]);
+    await p.click("#rwy-hide");
+    assert.deepEqual(await look(p), [0, "12", ["rwy-hide"]], "nothing you can't see can be cleared");
+    assert.deepEqual(await p.evaluate(() => [document.activeElement.id, document.activeElement.textContent, document.activeElement.getAttribute("aria-expanded")]), ["rwy-hide", "Show", "false"]);
+    await p.evaluate(s => mc.update(s), s(13));
+    assert.deepEqual(await look(p), [0, "13", ["rwy-hide"]], "a new merge only moves the count");
+    const kept = await p.evaluate(() => dashSnapState().runway), q = await boot(ctx, {view: "runway"});
+    try {
+      await q.evaluate(([st, s]) => { mc.restoreState({view: "runway", runway: st}); mc.update(s) }, [kept, s(13)]);
+      assert.deepEqual(await look(q), [0, "13", ["rwy-hide"]], "still hidden after a restart");
+      assert.deepEqual(q._errs, []);
+    } finally { await q.close() }
+    await p.fill("#q", "Change 13");
+    assert.equal(await p.locator(".rwym").count(), 1, "a search looks inside");
+    await p.press("#q", "Escape");
+    assert.deepEqual(await look(p), [0, "13", ["rwy-hide"]], "clearing the search folds Merged again");
+    await p.focus("#rwy-hide"); await p.keyboard.press("Enter");
+    assert.deepEqual(await look(p), [10, "13", ["rwy-hide", "rwy-clear", "rwy-all"]]);
+    assert.deepEqual(await p.evaluate(() => [document.activeElement.id, document.activeElement.textContent, document.activeElement.getAttribute("aria-expanded")]), ["rwy-hide", "Hide", "true"]);
+    await p.click(".rwym:first-child [aria-label^=Clear]");
+    await p.click("#rwy-hide");
+    await p.click("#rwy-undo");
+    assert.deepEqual(await look(p), [0, "13", ["rwy-hide"]], "undo while hidden keeps Merged folded");
+    assert.equal(await p.evaluate(() => document.activeElement.id), "rwy-hide", "undo while hidden returns focus to Show");
+    await p.click("#rwy-hide");
+    await p.click("#rwy-clear");
+    assert.equal(await p.evaluate(() => document.getElementById("q").readOnly), true, "clearing the last merged item disables search");
+    await p.evaluate(s => mc.update(s), {...s(13), scanned: now + 14});
+    assert.equal(await p.evaluate(() => document.getElementById("q").readOnly), true, "a scan while cleared keeps search disabled");
+    await p.click("#rwy-undo");
+    assert.equal(await p.evaluate(() => document.getElementById("q").readOnly), false, "undo restores search availability immediately");
+    await p.fill("#q", "Change 13");
+    assert.equal(await p.locator(".rwym").count(), 1, "search works right after undo");
+    await p.press("#q", "Escape");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -2192,6 +2247,125 @@ test("a question that waits is Runway's heading even before the board has loaded
       assert.equal(await head(), "One answer needed", gap);
       assert.equal(await p.locator(".rwycard").count(), 1);
     }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: your place holds on a board with only merged changes, and through an empty first board; Center opens at its own top", async page => {
+  const browser = page.context().browser();
+  const p = await boot(browser, {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const at = (w = p) => w.evaluate(() => Math.round(document.getElementById("main").scrollTop));
+    const end = (w = p) => w.evaluate(() => Math.max(0, document.getElementById("main").scrollHeight - document.getElementById("main").clientHeight));
+    const saved = (w = p) => w.evaluate(() => dashSnapState().scroll.main);
+    const put = (s, w = p) => w.evaluate(s => mc.update(s), s);
+    const settle = (w = p) => w.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const wheel = async (dy, w = p) => {
+      const b = await w.locator("#main").boundingBox();
+      await w.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+      await settle(w);  // WebKit scrolls off the last frame it drew: a wheel right behind a redraw can be lost
+      const to = await w.evaluate(dy => { const m = document.getElementById("main"); return Math.max(0, Math.min(m.scrollTop + dy, m.scrollHeight - m.clientHeight)) }, dy);
+      await w.mouse.wheel(0, dy);
+      await w.waitForFunction(to => Math.abs(document.getElementById("main").scrollTop - to) < .5, to);  // WebKit glides there over about 200 ms: two frames in, it's only partway
+      await settle(w);
+    };
+    const merged = Array.from({length: 10}, (_, i) => ({...puck("m" + i, "Change " + i, "idle"), mr: {iid: i + 1, ref: "#" + (i + 1), forge: "github", title: "Change " + i, state: "merged", merged_at: new Date((now - i) * 1000).toISOString()}}));
+    const live = [
+      ...Array.from({length: 30}, (_, i) => ({...puck("s" + i, "Solo " + i, "working"), full_send: true})),
+      ...Array.from({length: 25}, (_, i) => ({...puck("c" + i, "Center " + i, "working"), full_send: false})),
+    ], s = (scanned, pucks) => ({ts: now, scanned, merged, pucks});
+    await p.setViewportSize({width: 1300, height: 400});
+    await put(s(1, []));
+    const emptyEnd = await end();
+    assert.ok(emptyEnd > 100, "merged-only board overflows the viewport");
+    await wheel(120);
+    const mergedTop = await at();
+    assert.ok(mergedTop > 0 && mergedTop < emptyEnd, "wheel scrolled partway down the merged-only board");
+    assert.equal(await saved(), mergedTop, "only merged work: it scrolls, and is saved");
+    await put(s(2, [])); assert.equal(await at(), mergedTop);
+    await put(s(3, live)); assert.equal(await at(), mergedTop, "a change that arrives doesn't throw you to the top");
+    await wheel(900);
+    const deep = await at();
+    assert.ok(deep > emptyEnd + 200, "scrolled well past the empty board's bottom");
+    await put(s(4, []));
+    assert.ok(await at() < deep); assert.equal(await saved(), deep, "too short for it: the place is kept");
+    await p.setViewportSize({width: 1300, height: 260});
+    await p.waitForTimeout(120);
+    assert.equal(await saved(), deep, "shrinking the window during an empty board keeps the place");
+    await p.setViewportSize({width: 1300, height: 500});
+    await p.waitForTimeout(120);
+    assert.equal(await saved(), deep, "growing the window during an empty board keeps the place");
+    await p.setViewportSize({width: 1300, height: 400});
+    await p.waitForTimeout(120);
+    await put(s(5, live)); assert.equal(await at(), deep, "place returns once live work is back");
+    await put(s(6, []));
+    for (let i = 0; i < 20; i++) await wheel(-1);
+    const nudgedTop = await at();
+    assert.ok(nudgedTop <= emptyEnd - 15 && nudgedTop < deep, "successive 1px upward wheel steps moved off the bottom");
+    assert.equal(await saved(), nudgedTop, "slow 1px upward scroll releases the held place");
+    await wheel(-200);
+    const upTop = await at();
+    assert.ok(upTop < nudgedTop - 20, "wheeled further up on the empty board");
+    await wheel(500);
+    const backBottom = await at();
+    assert.ok(backBottom >= emptyEnd - 1 && backBottom < deep, "wheeled back to the bottom of the empty board");
+    assert.equal(await saved(), backBottom, "scrolling up and back down drops the old held place");
+    await put(s(7, live));
+    assert.equal(await at(), backBottom, "you scrolled meanwhile: that's your place now");
+    await wheel(900);
+    const beforePage = await at();
+    assert.ok(beforePage > emptyEnd + 200);
+    await put(s(8, []));
+    assert.equal(await saved(), beforePage);
+    await p.evaluate(() => mc.openPage("c0"));
+    assert.equal(await saved(), 0, "an open workspace page saves its own scroll, not Runway's held place");
+    await p.keyboard.press("Escape");
+    await put(s(9, live));
+    await wheel(900);
+    assert.ok(await at() > 400);
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.ok(await end() > 100, "Center overview actually overflows the viewport");
+    assert.equal(await at(), 0, "Center overview opens at its own top");
+    await p.click("#bar .seg button[data-view=list]");
+    assert.ok(await end() > 100, "Center list actually overflows the viewport");
+    assert.equal(await at(), 0, "Center list opens at its own top");
+    await p.evaluate(() => mc.floor("runway"));
+    await wheel(600);
+    assert.ok(await at() > 300);
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.ok(await end() > 100);
+    assert.equal(await at(), 0, "from further down Runway back to List too");
+    await p.evaluate(() => mc.floor("runway"));
+    await p.click("li.rwytrack .rwyname:has-text('Solo 0')");
+    await p.click(".rwyt.parts .rwyname");
+    await p.evaluate(puck => mc.page({req: ui.page.req, name: ui.page.name, facts: {puck, history: Array.from({length: 30}, (_, i) => ({ts: 1700000000 + i, kind: "step", summary: "Step " + i, detail: "Detail " + i}))}}), live[0]);
+    await wheel(500);
+    assert.ok(await at() > 100, "workspace page opened from Runway actually scrolled");
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.ok(await end() > 100);
+    assert.equal(await at(), 0, "leaving Runway from a scrolled workspace page also opens Center at its top");
+    await p.evaluate(() => mc.floor("runway"));
+    await p.keyboard.press("Escape");
+    await wheel(700);
+    const relaunchTop = await at();
+    assert.ok(relaunchTop > emptyEnd + 200);
+    const snapState = await p.evaluate(() => dashSnapState());
+    const fresh = await browser.newPage();
+    try {
+      fresh._errs = [];
+      fresh.on("pageerror", e => fresh._errs.push(e.message));
+      await fresh.setViewportSize({width: 1300, height: 400});
+      await fresh.addInitScript(strayNull);
+      await fresh.addInitScript(() => { window.webkit = {messageHandlers: {mc: {postMessage: () => {}}}} });
+      await fresh.goto(PAGE);
+      await fresh.evaluate(st => mc.restoreState(st), snapState);
+      await put(s(10, []), fresh);
+      await settle(fresh);
+      assert.equal(await saved(fresh), relaunchTop, "a relaunch whose first host has nothing keeps the saved place");
+      await put(s(11, live), fresh);
+      assert.equal(await at(fresh), relaunchTop, "a relaunch whose first host has nothing restores it once live work arrives");
+      assert.deepEqual(fresh._errs, []);
+    } finally { await fresh.close() }
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
