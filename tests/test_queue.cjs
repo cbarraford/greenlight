@@ -1387,6 +1387,90 @@ test("Deadline default notice: shows countdown in queue and at 480 px, and a use
   assert.deepEqual((await posts(page, "answerPing")).map(m => [m.id, m.text]), [["dl-pick", "keep draft"]]);
 });
 
+test("Issue #1055: same-named workspaces at different paths or hosts navigate cleanly by J/K and click in the normal queue, while Desk rounds still group twins", async page => {
+  const mk = (name, path, iid, ts, extra = {}) => ({
+    name, path, project: "acme/widgets", goal: "Land " + iid, state: "raised", why: "", progress: 0, steps: [], step_index: 0,
+    step: "merge", owner: "me", hidden: false, action: "", changed: null,
+    agent: {state: "idle", type: "claude", last: "", since: 1700000005000, task: "", tool: "", input: ""},
+    mr: {iid, ref: "!" + iid, state: "opened", title: "Ship " + iid, target_branch: "main", updated_ts: ts},
+    moves: [{kind: "merge", how: "Squash", target: "main"}],
+    branch: "b-" + iid, puck: null, sig: name + path + iid, built: true, ...extra,
+  });
+  await page.evaluate(pucks => {
+    localStorage.clear();
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: []});
+    window.mc.update({ts: 3100, scanned: 3100, pucks});
+  }, [
+    mk("twin", "/a/twin", 11, 1),
+    mk("twin", "/b/twin", 12, 2),
+    mk("third", "/c/third", 13, 3),
+  ]);
+  await open(page);
+  const selInfo = () => page.$$eval("#dq .dqrow", es => {
+    const i = es.findIndex(e => e.getAttribute("aria-selected") === "true");
+    return {index: i, count: es.length, title: i >= 0 ? es[i].querySelector(".dqt")?.textContent : null, tier: i >= 0 ? es[i].closest(".dqgrp").dataset.tier : null};
+  });
+
+  // Initial selection is row 0 ("Ship 11")
+  assert.deepEqual(await selInfo(), {index: 0, count: 3, title: "Ship 11", tier: "land"});
+
+  // Clicking the second same-named row directly selects row 1 ("Ship 12"), not row 0
+  await page.locator("#dq .dqrow").nth(1).click();
+  assert.deepEqual(await selInfo(), {index: 1, count: 3, title: "Ship 12", tier: "land"}, "click selects second same-named row");
+
+  // Click back to row 0, then press J twice to walk 0 -> 1 -> 2 and K twice to walk 2 -> 1 -> 0
+  await page.locator("#dq .dqrow").nth(0).click();
+  assert.deepEqual(await selInfo(), {index: 0, count: 3, title: "Ship 11", tier: "land"});
+  await page.keyboard.press("j");
+  assert.deepEqual(await selInfo(), {index: 1, count: 3, title: "Ship 12", tier: "land"}, "first J reaches second same-named row");
+  await page.keyboard.press("j");
+  assert.deepEqual(await selInfo(), {index: 2, count: 3, title: "Ship 13", tier: "land"}, "second J reaches third row");
+  await page.keyboard.press("k");
+  assert.deepEqual(await selInfo(), {index: 1, count: 3, title: "Ship 12", tier: "land"}, "first K returns to second same-named row");
+  await page.keyboard.press("k");
+  assert.deepEqual(await selInfo(), {index: 0, count: 3, title: "Ship 11", tier: "land"}, "second K returns to first same-named row");
+
+  // Skipping the first twin skips only it, leaving the second twin in land and selected
+  await page.keyboard.press("s");
+  assert.deepEqual(await selInfo(), {index: 0, count: 3, title: "Ship 12", tier: "land"}, "skip only moves the first twin");
+  assert.deepEqual(await page.$$eval("#dq .dqrow", es => es.map(e => [e.closest(".dqgrp").dataset.tier, e.querySelector(".dqt").textContent])),
+    [["land", "Ship 12"], ["land", "Ship 13"], ["skip", "Ship 11"]]);
+
+  // Snoozing the second twin hides only it, not the first twin
+  await page.keyboard.press("z");
+  assert.deepEqual(await page.$$eval("#dq .dqrow", es => es.map(e => [e.closest(".dqgrp").dataset.tier, e.querySelector(".dqt").textContent])),
+    [["land", "Ship 13"], ["skip", "Ship 11"]]);
+
+  await page.keyboard.press("Escape");
+
+  // Same name AND same path across two different hosts also navigate cleanly in normal queue,
+  // while Desk round still collapses same-named twins into one batch slot
+  await page.evaluate(pucks => {
+    localStorage.clear();
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: []});
+    window.mc.update({ts: 3200, scanned: 3200, pucks});
+  }, [
+    mk("twin", "/w/twin", 21, 1, {_runHost: "local"}),
+    mk("twin", "/w/twin", 22, 2, {_runHost: "devbox"}),
+    mk("third", "/w/third", 23, 3, {_runHost: "devbox"}),
+  ]);
+  await open(page);
+  assert.deepEqual(await selInfo(), {index: 0, count: 3, title: "Ship 21", tier: "land"});
+  await page.keyboard.press("j");
+  assert.deepEqual(await selInfo(), {index: 1, count: 3, title: "Ship 22", tier: "land"}, "J reaches second host's same-named workspace");
+  await page.keyboard.press("j");
+  assert.deepEqual(await selInfo(), {index: 2, count: 3, title: "Ship 23", tier: "land"}, "J reaches third row past cross-host twins");
+  await page.locator("#dq .dqrow").nth(1).click();
+  assert.deepEqual(await selInfo(), {index: 1, count: 3, title: "Ship 22", tier: "land"}, "click selects second host's same-named workspace");
+
+  // Desk round still groups same-named twins into a single slot with the second rolling over
+  await page.evaluate(() => window.mc.round({settled: 0, slot: "twins-1055", limit: 3}));
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [["merge", "m:twin"], ["merge", "m:third"]]);
+  assert.match(await page.textContent("#dq .dqroll"), /1 more item rolls over/);
+  await page.keyboard.press("Escape");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
