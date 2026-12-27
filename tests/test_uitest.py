@@ -1310,7 +1310,8 @@ def verify_repo_config_typing(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
     try:
         for width in (1000, SETTINGS_MIN_W, 1400):
-            assert ui.action("openSettings", tab="General")["ok"]  # leaving the pane, so each width loads the repo afresh
+            assert ui.action("closeSettings")["ok"]  # drops the page, so each width loads the repo afresh: an open one isn't fetched again (#1054)
+            assert ui.action("openSettings", tab="General")["ok"]
             assert ui.action("resize", window="settings", width=width, height=720)["width"] == width
             assert ui.action("openSettings", path="widgets/config")["ok"]
             deadline = time.time() + 25
