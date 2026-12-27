@@ -177,6 +177,7 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
   const check = await page.evaluate(baseSnap => {
     const main = document.getElementById("main");
+    const fsv0 = main.querySelector(".fsv");
     const fsMain0 = main.querySelector(".fsmain");
     const dial0 = document.getElementById("fs-dial");
     const sec0 = main.querySelector("section.fssec");
@@ -184,12 +185,13 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
     const row2_0 = document.getElementById("fs-fs-2");
     const log0 = main.querySelector("aside.fslog");
 
-    // 1. Update only an unrelated non-fullsend workspace: all Full Send inner subtrees stay identical.
+    // 1. Update only an unrelated non-fullsend workspace: all Full Send subtrees (including .fsv) stay identical.
     const s2 = structuredClone(baseSnap);
     s2.rev = "fs:2";
     s2.pucks[2].why = "unrelated change";
     mc.update(s2);
     const unrelated = {
+      sameFsv: main.querySelector(".fsv") === fsv0,
       sameFsMain: main.querySelector(".fsmain") === fsMain0,
       sameDial: document.getElementById("fs-dial") === dial0,
       sameSec: main.querySelector("section.fssec") === sec0,
@@ -198,12 +200,13 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
       sameLog: main.querySelector("aside.fslog") === log0,
     };
 
-    // 2. Update only fs-1's full_send_status: .fsmain, #fs-dial, .fssec, and fs-2 stay identical; fs-1 updates.
+    // 2. Update only fs-1's full_send_status: .fsv, .fsmain, #fs-dial, .fssec, and fs-2 stay identical; fs-1 updates.
     const s3 = structuredClone(s2);
     s3.rev = "fs:3";
     s3.pucks[0].full_send_status = "Waiting for test Mac · Position 1";
     mc.update(s3);
     const oneRow = {
+      sameFsv: main.querySelector(".fsv") === fsv0,
       sameFsMain: main.querySelector(".fsmain") === fsMain0,
       sameDial: document.getElementById("fs-dial") === dial0,
       sameSec: main.querySelector("section.fssec") === sec0,
@@ -213,11 +216,256 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
     return {unrelated, oneRow};
   }, base);
   assert.deepEqual(check.unrelated, {
-    sameFsMain: true, sameDial: true, sameSec: true, sameRow1: true, sameRow2: true, sameLog: true,
+    sameFsv: true, sameFsMain: true, sameDial: true, sameSec: true, sameRow1: true, sameRow2: true, sameLog: true,
   });
   assert.deepEqual(check.oneRow, {
-    sameFsMain: true, sameDial: true, sameSec: true, sameRow2: true, row1Updated: true,
+    sameFsv: true, sameFsMain: true, sameDial: true, sameSec: true, sameRow2: true, row1Updated: true,
   });
+});
+
+test("renderFullSend keeps focus on #fs-logtog and .fsmain controls across unchanged and log-rebuilding refreshes when unfocused", async page => {
+  await page.clock.setFixedTime(new Date());
+  const now = Math.floor(Date.now() / 1000);
+  const base = {
+    ts: now, scanned: now, rev: "fs-focus:1",
+    full_send: {model: "claude-opus-4-6", effort: "high", label: "Opus 4.6 · high", min_confidence: 0.7, zone: "balanced", yolo: false},
+    pucks: [
+      mkPuck("fs-1", "working", {full_send: true, full_send_since: now - 600, activity: [{ts: now - 300, kind: "stage", step: "ci_green", summary: "ci"}]}),
+      mkPuck("other-1", "raised", {full_send: false}),
+    ],
+  };
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
+  const res = await page.evaluate(baseSnap => {
+    const origHasFocus = document.hasFocus.bind(document);
+    document.hasFocus = () => false;  // background window (e.g. --uitest): renderMain must not drop focus by detaching .fsv or .fslog
+    try {
+      const fsv0 = document.querySelector(".fsv");
+      const log0 = document.querySelector("aside.fslog");
+      const tog0 = document.getElementById("fs-logtog");
+      const fsum0 = document.getElementById("fs-fsum");
+      tog0.focus();
+      const s2 = structuredClone(baseSnap);
+      s2.rev = "fs-focus:2";
+      s2.pucks[1].why = "background tick";
+      mc.update(s2);
+      const afterUnchangedLog = {
+        sameFsv: document.querySelector(".fsv") === fsv0,
+        sameLog: document.querySelector("aside.fslog") === log0,
+        sameFsum: document.getElementById("fs-fsum") === fsum0,
+        activeId: document.activeElement?.id || "",
+        sameTog: document.activeElement === tog0,
+      };
+
+      // Activity update changes fsPanelSig: #fslog-b's body rebuilds, while .fsv, aside.fslog and #fs-logtog stay attached and focused.
+      const s3 = structuredClone(s2);
+      s3.rev = "fs-focus:3";
+      s3.pucks[0].activity = [...s3.pucks[0].activity, {ts: baseSnap.ts - 60, kind: "dispatch", step: "ci_green", summary: "Started claude"}];
+      mc.update(s3);
+      const fsum1 = document.getElementById("fs-fsum");
+      const afterLogRebuildOnToggle = {
+        sameFsv: document.querySelector(".fsv") === fsv0,
+        sameLog: document.querySelector("aside.fslog") === log0,
+        rebuiltBody: fsum1 !== null && fsum1 !== fsum0,
+        activeId: document.activeElement?.id || "",
+        sameTog: document.activeElement === tog0,
+      };
+
+      // Folding via click mutates ui.fsLogOpen (so next refresh's fsPanelSig differs); focus stays on #fs-logtog across the refresh.
+      tog0.click();
+      tog0.focus();
+      const s4 = structuredClone(s3);
+      s4.rev = "fs-focus:4";
+      s4.pucks[1].why = "after fold";
+      mc.update(s4);
+      const afterFoldThenRefresh = {
+        sameLog: document.querySelector("aside.fslog") === log0,
+        folded: document.getElementById("fslog-b")?.hidden === true,
+        activeId: document.activeElement?.id || "",
+        sameTog: document.activeElement === tog0,
+      };
+
+      // Focus in .fsmain also stays intact across a log body rebuild.
+      const boldBtn = document.getElementById("fs-conf-z-bold");
+      boldBtn.focus();
+      const s5 = structuredClone(s4);
+      s5.rev = "fs-focus:5";
+      s5.pucks[0].activity = [...s5.pucks[0].activity, {ts: baseSnap.ts - 30, kind: "agent_done", step: "ci_green", summary: "claude finished"}];
+      mc.update(s5);
+      const afterLogRebuildOnDial = {
+        sameFsv: document.querySelector(".fsv") === fsv0,
+        sameLog: document.querySelector("aside.fslog") === log0,
+        activeId: document.activeElement?.id || "",
+        sameBtn: document.activeElement === boldBtn,
+      };
+
+      // Switching from a scrolled fleet log to a workspace log resets #fslog-b.scrollTop to 0.
+      tog0.click();  // reopen
+      const pb = document.getElementById("fslog-b");
+      pb.style.maxHeight = "60px"; pb.style.overflowY = "auto";
+      pb.scrollTop = 40;
+      const fleetScrollBefore = pb.scrollTop;
+      document.getElementById("fs-fs-1").click();
+      const wsScrollAfterSwitch = document.getElementById("fslog-b").scrollTop;
+
+      // Scroll workspace log while open, fold it, then pick the same workspace row: opens visible from the top (scrollTop 0).
+      const pbWs = document.getElementById("fslog-b");
+      pbWs.style.maxHeight = "60px"; pbWs.style.overflowY = "auto";
+      pbWs.scrollTop = 40;
+      const wsScrollBeforeFold = pbWs.scrollTop;
+      tog0.click();  // fold
+      document.getElementById("fs-fs-1").click();  // re-select same workspace
+      const pbResel = document.getElementById("fslog-b");
+      const wsScrollAfterReselect = {hidden: pbResel.hidden, scrollTop: pbResel.scrollTop};
+      return {
+        afterUnchangedLog, afterLogRebuildOnToggle, afterFoldThenRefresh, afterLogRebuildOnDial,
+        fleetScrollBefore, wsScrollAfterSwitch, wsScrollBeforeFold, wsScrollAfterReselect,
+      };
+    } finally {
+      document.hasFocus = origHasFocus;
+    }
+  }, base);
+  assert.deepEqual(res.afterUnchangedLog, {sameFsv: true, sameLog: true, sameFsum: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterLogRebuildOnToggle, {sameFsv: true, sameLog: true, rebuiltBody: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterFoldThenRefresh, {sameLog: true, folded: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterLogRebuildOnDial, {sameFsv: true, sameLog: true, activeId: "fs-conf-z-bold", sameBtn: true});
+  assert.ok(res.fleetScrollBefore > 0, `expected fleet log to scroll before switch, got ${res.fleetScrollBefore}`);
+  assert.equal(res.wsScrollAfterSwitch, 0, "switching to workspace log should reset #fslog-b scrollTop to 0");
+  assert.ok(res.wsScrollBeforeFold > 0, `expected workspace log to scroll before fold, got ${res.wsScrollBeforeFold}`);
+  assert.deepEqual(res.wsScrollAfterReselect, {hidden: false, scrollTop: 0}, "re-selecting a folded workspace row should open visible at scrollTop 0");
+
+  // Load with log already folded (fsLog="0"): pick workspace, scroll, fold, close back to fleet, then unfold -> fleet opens visible at 0.
+  const foldedFleet = await page.evaluate(baseSnap => {
+    const sty = document.createElement("style");
+    sty.textContent = "#fslog-b{max-height:60px !important;overflow-y:auto !important}";
+    document.head.append(sty);
+    try {
+      ui.fsSel = null; ui.fsPb = null; ui.fsFleetTop = null; ui.fsLogOpen = false; localSet("fsLog", "0");
+      mc.update({...structuredClone(baseSnap), rev: "fs-folded-start:1"});
+      document.getElementById("fs-fs-1").click();
+      const pb = document.getElementById("fslog-b");
+      pb.scrollTop = 40;
+      const scrolledWs = pb.scrollTop;
+      document.getElementById("fs-logtog").click();  // fold (saves ws scroll in ui.fsPb)
+      document.getElementById("fs-close").click();   // back to fleet while folded
+      document.getElementById("fs-logtog").click();  // unfold fleet
+      const pbFleet = document.getElementById("fslog-b");
+      return {scrolledWs, hidden: pbFleet.hidden, scrollable: pbFleet.scrollHeight > pbFleet.clientHeight, fleetScrollAfterUnfold: pbFleet.scrollTop};
+    } finally {
+      sty.remove();
+    }
+  }, base);
+  assert.ok(foldedFleet.scrolledWs > 0, `expected workspace log to scroll, got ${foldedFleet.scrolledWs}`);
+  assert.deepEqual(
+    {hidden: foldedFleet.hidden, scrollable: foldedFleet.scrollable, scrollTop: foldedFleet.fleetScrollAfterUnfold},
+    {hidden: false, scrollable: true, scrollTop: 0},
+    "closing a scrolled folded workspace log must open Chief's moves visible at scrollTop 0",
+  );
+});
+
+test("renderFullSend preserves unfocused focus when a row, its buttons, stage header, or model chip rebuilds, never crosses workspaces or steals composer keys", async page => {
+  const now = 1700000000;
+  await page.clock.setFixedTime(new Date(now * 1000));
+  const base = {
+    ts: now, scanned: now, rev: "fs-ctrl:1",
+    full_send: {model: "claude-opus-4-6", effort: "high", label: "Opus 4.6 · high", min_confidence: 0.7, zone: "balanced", yolo: false},
+    pucks: [
+      mkPuck("fs-1", "working", {
+        repo: "acme/app", project: "acme/app", path: "/w/app/fs-1", full_send: true,
+        full_send_since: now - 300, step: "ci_green", steps: ["mr_open", "ci_green", "merge"], step_index: 1,
+        activity: [{ts: now - 120, kind: "stage", step: "ci_green", summary: "ci"}],
+      }),
+      mkPuck("other-1", "raised", {repo: "acme/app", project: "acme/app", path: "/w/app/other-1", full_send: false}),
+    ],
+  };
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
+  const res = await page.evaluate(baseSnap => {
+    const origHasFocus = document.hasFocus.bind(document);
+    document.hasFocus = () => false;
+    let rev = 1, cur = structuredClone(baseSnap);
+    const step = mut => { mut(cur); cur.rev = `fs-ctrl:${++rev}`; mc.update(structuredClone(cur)) };
+    const focusAfter = (id, mut) => {
+      const before = document.getElementById(id);
+      before.focus();
+      step(mut);
+      const after = document.getElementById(id);
+      return {rebuilt: before !== after, activeId: document.activeElement?.id || ""};
+    };
+    try {
+      // 1. Row itself rebuilt by activity, full_send_status, why, and age text ticking over.
+      const rowActivity = focusAfter("fs-fs-1", s => { s.pucks[0].activity.push({ts: baseSnap.ts - 30, kind: "dispatch", step: "ci_green", summary: "Started claude"}) });
+      const rowStatus = focusAfter("fs-fs-1", s => { s.pucks[0].full_send_status = "Waiting for test Mac · Position 1" });
+      const rowWhy = focusAfter("fs-fs-1", s => { s.pucks[0].full_send_status = ""; s.pucks[0].why = "CI rerunning" });
+      const rowAge = focusAfter("fs-fs-1", s => { s.pucks[0].full_send_since = baseSnap.ts - 7200 });
+
+      // 2. Row's Jump and Return buttons rebuilt when the row changes.
+      const jumpBtn = focusAfter("fsans-fs-1", s => { s.pucks[0].full_send_status = "Retrying CI" });
+      const retBtn = focusAfter("fsret-fs-1", s => { s.pucks[0].full_send_status = "Checking review" });
+
+      // 3. Stage header rebuilt when another workspace moves into its stage, and model chip rebuilt when driving count changes.
+      const stageHead = focusAfter("fsgt-step_3a_ci_5f_green", s => {
+        s.pucks[1].full_send = true; s.pucks[1].full_send_since = baseSnap.ts - 60;
+        s.pucks[1].state = "working"; s.pucks[1].step = "ci_green"; s.pucks[1].steps = ["mr_open", "ci_green", "merge"]; s.pucks[1].step_index = 1;
+      });
+      const modelChip = focusAfter("fs-model", s => { s.pucks[1].full_send = false });
+
+      // 4. Same-named workspace from a different repo with identical path/basename/render inputs must rebuild and NOT inherit focus.
+      const prevRow = document.getElementById("fs-fs-1");
+      document.getElementById("fsret-fs-1").focus();
+      step(s => {
+        s.pucks[0] = {...s.pucks[0], repo: "other/app", project: "other/app"};
+      });
+      const crossRepo = {rebuilt: document.getElementById("fs-fs-1") !== prevRow, activeId: document.activeElement?.id || ""};
+
+      // 5. Duplicate-name transition: a second repo adds fs-1 (id changes to twin id), focus follows the original row via fsKeysFor.
+      document.getElementById("fs-fs-1").focus();
+      step(s => {
+        s.pucks.push({...structuredClone(s.pucks[0]), repo: "second/repo", project: "second/repo", path: "/w/second/fs-1", full_send_since: baseSnap.ts - 60});
+      });
+      const dupFollowed = {
+        activeId: document.activeElement?.id || "",
+        activeFocusKey: document.activeElement?._focusKey || "",
+      };
+
+      // 6. Row moving into a folded group hands focus to that group's #fsgt-* header.
+      const mergeRowId = dupFollowed.activeId;
+      ui.fsFold.add("step:merge");
+      document.getElementById(mergeRowId).focus();
+      step(s => { s.pucks[0].step = "merge"; s.pucks[0].step_index = 2 });
+      const foldedHeaderId = document.activeElement?.id || "";
+      ui.fsFold.delete("step:merge");
+      step(s => { s.pucks.pop(); s.pucks[0].step = "ci_green"; s.pucks[0].step_index = 1 });
+
+      // 7. While chat composer holds the keys (keysLeft), a row rebuild must NOT call focus() synchronously.
+      document.getElementById("fs-fs-1").focus();
+      keysLeft();
+      let focusedWhileAway = false;
+      const origFocus = HTMLElement.prototype.focus;
+      HTMLElement.prototype.focus = function(...a){ focusedWhileAway = true; return origFocus.apply(this, a) };
+      try {
+        step(s => { s.pucks[0].full_send_status = "Composer keeps keys" });
+      } finally {
+        HTMLElement.prototype.focus = origFocus;
+      }
+      dispatchEvent(new Event("focus"));
+      const afterReturn = document.activeElement?.id || "";
+
+      return {rowActivity, rowStatus, rowWhy, rowAge, jumpBtn, retBtn, stageHead, modelChip, crossRepo, dupFollowed, foldedHeaderId, focusedWhileAway, afterReturn};
+    } finally {
+      document.hasFocus = origHasFocus;
+    }
+  }, base);
+  for (const [k, want] of [
+    ["rowActivity", "fs-fs-1"], ["rowStatus", "fs-fs-1"], ["rowWhy", "fs-fs-1"], ["rowAge", "fs-fs-1"],
+    ["jumpBtn", "fsans-fs-1"], ["retBtn", "fsret-fs-1"], ["stageHead", "fsgt-step_3a_ci_5f_green"], ["modelChip", "fs-model"],
+  ]) {
+    assert.deepEqual(res[k], {rebuilt: true, activeId: want}, `${k}: ${JSON.stringify(res[k])}`);
+  }
+  assert.deepEqual(res.crossRepo, {rebuilt: true, activeId: ""}, "identical-path cross-repo swap must rebuild row and drop focus");
+  assert.equal(res.dupFollowed.activeFocusKey, "other/app\nfs-1", "duplicate-name transition must keep focus on the original workspace");
+  assert.ok(res.dupFollowed.activeId.startsWith("fs-") && res.dupFollowed.activeId !== "fs-fs-1", res.dupFollowed);
+  assert.equal(res.foldedHeaderId, "fsgt-step_3a_merge", "row moving into a folded group should hand focus to its stage header");
+  assert.equal(res.focusedWhileAway, false, "refresh while chat composer has the keys must not call focus()");
+  assert.equal(res.afterReturn, "fs-fs-1", "focus should return to the row once the page gets the keys back");
 });
 
 test("window.glSetPaused pauses animations & periodic timers, defers updates, and flushes cleanly on unpause", async page => {
