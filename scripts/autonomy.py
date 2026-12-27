@@ -92,6 +92,8 @@ DELIVERY_KINDS = tuple(dict.fromkeys((*DELIVERY_DEFAULTS, *KINDS, *PROACTIVE)))
 T1, T2 = decisions.T1, decisions.T2
 MODEL_WEIGHT = 4      # the model's pick counts as this many past answers
 MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
+PICK_KINDS = ("agent-waiting", "agent-stuck")  # Full send answers these by how often you take its pick (pick_holds), not by outcome
+PICK_WINDOW = 7 * 24 * 3600
 MIN_OUTCOMES = 10     # carried-out decisions with a known +24 h outcome before their outcome rate caps P
 GRADUATE = 10         # tier-1-strength proposals, right >= T1 of the time, before a kind is suggested for opt-in
 PROMOTE_COOLDOWN = 7 * 86400  # at most one promotion desk item per eligible kind x repo per week
@@ -839,6 +841,23 @@ def outcome_holds(kind, cal=None):
     return bool(kind) and outcome_cap(cal.get(kind), 1.0, []) < T1
 
 
+def pick_holds(kind, recs):
+    """Whether you take Full send's own pick too rarely (under asks.SURE) for it to answer this kind (PICK_KINDS) itself. Judged on
+    your answers of the last PICK_WINDOW, or the newest MIN_OUTCOMES when it has fewer, so the evidence doesn't lapse once Full send
+    answers most of them; an answer of its own that you undid counts against it. Fewer than MIN_OUTCOMES in all never holds."""
+    import asks  # noqa: PLC0415
+    undone = {e.get("record") for e in decisions._read_strict(_state() / "autonomy.jsonl") if e.get("undone")}  # unreadable: raises
+    took: list[tuple[float, bool]] = []
+    for r in recs:
+        if r.get("kind") == kind:
+            ts = decisions._num(r.get("answered")) or 0
+            took += [(ts, False)] if r.get("id") in undone else [(ts, x[-1]) for x in _bar_answers([r], (*asks.ACTING, "o0"))]  # o0: the caller's own
+    took.sort(key=lambda x: x[0])
+    recent = [x for x in took if x[0] >= time.time() - PICK_WINDOW]
+    judged = recent if len(recent) >= MIN_OUTCOMES else took[-MIN_OUTCOMES:]
+    return len(judged) >= MIN_OUTCOMES and sum(t for _, t in judged) / len(judged) < asks.SURE
+
+
 def _apply_caps(p, cal, out_cal, why):
     """Apply outcome (`out_cal`) and band-agreement (`cal`) caps until P settles across bands."""
     for _ in range(len(decisions.BANDS) + 1):
@@ -1195,16 +1214,16 @@ def set_written_bar(m, repo=None, kinds=None, answers=None):
     return bars
 
 
-def _bar_answers(recs=None):
+def _bar_answers(recs=None, acting=None):
     """The Full send questions you answered yourself where the writer's own pick led and sent an agent: (repo, kind, its answer id, the
     writer's confidence in it, whether you took it). `sure` on the record is that confidence; a record without it (the plain form, a pick
     the filter dropped or an override reordered, or one asked before #682) says nothing about the writer. Nor does a question no bar
-    could ever answer for you: a NEVER_AUTO kind, or a pick whose instructions asks.risky_say flags."""
+    could ever answer for you: a NEVER_AUTO kind, or a pick whose instructions asks.risky_say flags. acting: the answer ids that count."""
     import asks  # noqa: PLC0415
-    out = []
+    out, acting = [], acting or asks.ACTING
     for r in decisions.load() if recs is None else recs:
         acts, conf = r.get("acts"), r.get("sure")
-        if (not isinstance(acts, list) or not acts or not isinstance(acts[0], dict) or acts[0].get("id") not in asks.ACTING
+        if (not isinstance(acts, list) or not acts or not isinstance(acts[0], dict) or acts[0].get("id") not in acting
                 or isinstance(conf, bool) or not isinstance(conf, int | float) or not 0 <= conf <= 1
                 or r.get("answer") is None or r.get("answer_via") in ("auto", "deadline")
                 or decisions.slug(r.get("kind") or "") in asks.NEVER_AUTO or not isinstance(acts[0].get("say") or "", str)  # a hand edit
