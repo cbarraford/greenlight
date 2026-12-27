@@ -270,9 +270,17 @@ def scanned_mr_state(r):
 
 def branch_has_open_mr(r):
     """A free-form dispatch needs a fresh scan when a request opened after its scan."""
+    head_repo = greenlight._row_head_repo(r) if r["forge"] == "github" else ""
     for branch in {r["branch"], greenlight.lookup_branch(r)[0]}:  # never the default branch: a fork's open main isn't ours
         if r["forge"] == "github":
-            hits = greenlight.gh("pr", "list", "-R", r["project"], "--head", branch, "--state", "open", "--json", "number")
+            if head_repo:
+                hits, truncated = greenlight._forge.gh_find_fork_prs(
+                    r["project"], branch, head_repo, states=("OPEN",), first_only=True, gl=greenlight._SELF,
+                )
+                if truncated or any(greenlight._forge.gh_matches_head_repo(p, head_repo) for p in hits):
+                    return True
+                continue
+            hits = greenlight.gh("pr", "list", "-R", greenlight.forge_repo(r["project"]), "--head", branch, "--state", "open", "--json", "number")
         else:
             query = urllib.parse.urlencode({"source_branch": branch, "state": "opened", "per_page": 1})
             hits = greenlight.gl(f"projects/{greenlight.pid(r['project'])}/merge_requests?{query}")

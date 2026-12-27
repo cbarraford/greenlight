@@ -184,11 +184,12 @@ def _install_gh_stub(monkeypatch: pytest.MonkeyPatch, *, prs: list[dict], viewer
                                   for p in prs if p["state"] == "OPEN"]
                     repo_data["openPrs"] = {"pageInfo": {"hasNextPage": False}, "nodes": open_nodes}
                 return json.dumps({"data": {"viewer": {"login": viewer}, "repository": repo_data}})
-            # Single paginated pullRequests(headRefName: $branch, first: 100, after: $after, ...)
-            if m_single := re.search(r"pullRequests\(headRefName:\s*\$branch,\s*first:\s*(\d+)", query):
+            # Single paginated pullRequests([states: [...], ]headRefName: $branch, first: 100, after: $after, ...)
+            if m_single := re.search(r"pullRequests\((?:states:\s*\[([^\]]+)\],\s*)?headRefName:\s*\$branch,\s*first:\s*(\d+)", query):
                 branch = kv["branch"]
-                first = int(m_single.group(1))
-                matching = [p for p in prs if p["headRefName"] == branch]
+                want_states = {s.strip() for s in m_single.group(1).split(",")} if m_single.group(1) else None
+                first = int(m_single.group(2))
+                matching = [p for p in prs if p["headRefName"] == branch and (not want_states or p["state"] in want_states)]
                 return json.dumps({"data": {"repository": {"pullRequests": _page_slice(matching, first, kv.get("after"))}}})
             # Batched branch lookup (gh_branch_prs / cleanup.prefetch)
             repo_data = {}
@@ -1311,3 +1312,144 @@ def test_fork_base_remote_across_intake_dwim_trees_tryout_rewrite_fullsend_orch_
     _git(main, "remote", "add", "stranger", "https://github.com/stranger/app.git")
     _git(main, "update-ref", "refs/remotes/stranger/main", upstream_main_sha)
     assert worktree_trust._is_foreign_base(str(main), "stranger/main") is True
+
+
+def test_fullsend_integrate_on_own_fork_pr_and_refuses_stranger_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import orchestrate
+
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+    upstream_main_sha = _git(wt, "rev-parse", "upstream/main")
+    _git(wt, "update-ref", "refs/remotes/origin/feat", sha)
+
+    prs = [
+        _gh_pr_node(70, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, target_oid=upstream_main_sha),
+        _gh_pr_node(71, branch="feat", sha=sha, head_repo="stranger/app", head_owner="stranger", cross=True, target_oid=upstream_main_sha),
+    ]
+    perm = {"viewerPermission": "WRITE"}
+    branch_info = {"protected": False, "commit": {"sha": sha}}
+    base_calls = _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    base_run = greenlight.run
+
+    def fork_gh_run(cmd, **kw):
+        if cmd[:2] == ["gh", "api"] and re.fullmatch(r"repos/[^/]+/[^/]+/branches/[^/]+", cmd[-1]):
+            if cmd[-1] != "repos/you/app/branches/feat":
+                raise RuntimeError(f"branch not found on upstream: {cmd[-1]}")
+            return json.dumps(branch_info)
+        if cmd[:2] == ["gh", "api"] and "graphql" in cmd:
+            kv = dict(a.split("=", 1) for i, a in enumerate(cmd) if i > 0 and cmd[i - 1] in ("-f", "-F") and "=" in a)
+            if "viewerPermission" in kv.get("query", ""):
+                return json.dumps({"data": {"repository": {
+                    "viewerPermission": perm["viewerPermission"], "mergeCommitAllowed": True, "squashMergeAllowed": True,
+                    "defaultBranchRef": {"name": "main", "branchProtectionRule": {"requiresLinearHistory": False}},
+                }}})
+        return base_run(cmd, **kw)
+
+    monkeypatch.setattr(greenlight, "run", fork_gh_run)
+    monkeypatch.setattr(audit, "_run", lambda cmd, timeout=90: fork_gh_run(cmd))
+
+    own_mr = {"iid": 70, "ref": "#70", "sha": sha, "source_branch": "feat", "target_branch": "main",
+              "target_oid": upstream_main_sha, "role": "author", "state": "opened", "conflicts": True,
+              "fork": True, "head_repo": "you/app"}
+    row = {"id": str(wt), "card": "feat", "name": "feat", "path": str(wt), "branch": "feat",
+           "project": "org/app", "forge": "github", "mr": own_mr, "next": {"step": "no_conflicts", "owner": "agent"}}
+
+    monkeypatch.chdir(wt)
+    real_sub_run = subprocess.run
+    git_ops: list[list[str]] = []
+
+    def sub_wrapper(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:2] in (["git", "merge"], ["git", "rebase"]):
+            git_ops.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_sub_run(cmd, *a, **kw)
+
+    identity = {"generation": "g1", "remote": sha, "branch": "feat", "target": "main"}
+    # Real _integration_method, real audit.source_is_origin, real audit.forge_refs (no mocks on any of them!).
+    with (mock.patch.object(audit, "row_for", return_value=row),
+          mock.patch.object(fullsend, "generation", return_value="g1"),
+          mock.patch.object(fullsend, "rebase_identity", return_value=identity),
+          mock.patch.object(fullsend, "_save_rebase"),
+          mock.patch.object(audit, "unread_row", return_value=False),
+          mock.patch.object(orchestrate, "may_push", return_value=True),
+          mock.patch.object(orchestrate, "held", return_value=False),
+          mock.patch.object(orchestrate, "open_question", return_value=""),
+          mock.patch.object(orchestrate, "parked", return_value=False),
+          mock.patch.object(fullsend, "relation", return_value="synchronized"),
+          mock.patch.object(subprocess, "run", side_effect=sub_wrapper)):
+        # 1. Non-admin fork contributor -> managed rebase onto upstream_main_sha.
+        assert fullsend.integrate("g1", sha) == 0
+        assert git_ops[-1] == ["git", "rebase", upstream_main_sha]
+        # 2. Admin contributor with merge commits allowed -> merge commit of upstream_main_sha.
+        perm["viewerPermission"] = "ADMIN"
+        with mock.patch.object(greenlight, "repo_merge_method", return_value="merge"):
+            assert fullsend.integrate("g1", sha) == 0
+        assert git_ops[-1][:2] == ["git", "merge"] and git_ops[-1][-1] == upstream_main_sha
+        # 3. Protected fork branch is refused.
+        branch_info["protected"] = True
+        with pytest.raises(ValueError, match="Source branch protected or changed"):
+            fullsend.integrate("g1", sha)
+        branch_info["protected"] = False
+    assert any(c[:3] == ["gh", "pr", "view"] and "headRepository" in c[-1] for c in base_calls)
+
+    # 4. Stranger fork PR and missing head_repo are still refused.
+    for bad_mr in ({**own_mr, "iid": 71, "head_repo": "stranger/app"}, {**own_mr, "head_repo": ""}):
+        bad_row = {**row, "mr": bad_mr}
+        with (mock.patch.object(audit, "row_for", return_value=bad_row),
+              mock.patch.object(fullsend, "generation", return_value="g1"),
+              mock.patch.object(audit, "unread_row", return_value=False),
+              mock.patch.object(orchestrate, "may_push", return_value=True),
+              pytest.raises(ValueError, match="Cannot integrate a fork")):
+            fullsend.integrate("g1", sha)
+
+
+def test_orchestrate_branch_has_open_mr_ignores_stranger_and_same_repo_prs_on_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    import orchestrate
+
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+    row = {"id": str(wt), "name": "feat", "path": str(wt), "branch": "feat", "project": "org/app", "forge": "github"}
+
+    # Stranger fork PR, same-repo upstream PR, and closed own fork PR must NOT block dispatch.
+    prs = [
+        _gh_pr_node(81, branch="feat", sha="1" * 40, head_repo="stranger/app", head_owner="stranger", cross=True, state="OPEN"),
+        _gh_pr_node(82, branch="feat", sha="2" * 40, head_repo="org/app", head_owner="org", cross=False, state="OPEN"),
+        _gh_pr_node(83, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, state="CLOSED"),
+    ]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    assert orchestrate.branch_has_open_mr(row) is False
+
+    # Once your own fork opens a PR on that branch, branch_has_open_mr returns True.
+    prs.append(_gh_pr_node(84, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, state="OPEN"))
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    assert orchestrate.branch_has_open_mr(row) is True
+
+
+def test_worktrunk_default_base_and_create_use_upstream_on_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import worktrunk
+
+    env = _make_fork_checkout(tmp_path)
+    main = env["main"]
+    upstream_main_sha = _git(main, "rev-parse", "upstream/main")
+    origin_main_sha = _git(main, "rev-parse", "origin/main")
+    assert upstream_main_sha != origin_main_sha
+    _git(main, "symbolic-ref", "-d", "refs/remotes/upstream/HEAD")
+
+    assert worktrunk._default_base(str(main)) == "upstream/main"
+
+    # 1. With wt present: passes --base upstream/main when base is omitted on a fork clone.
+    wt_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(worktrunk, "run", lambda _r, *a, **_kw: (wt_calls.append(a), "")[1])
+    monkeypatch.setattr(worktrunk, "_switch_path", lambda _r, _b, _o: "/wt/new-up")
+    assert worktrunk.create(str(main), "new-up") == "/wt/new-up"
+    assert "--base" in wt_calls[0] and wt_calls[0][wt_calls[0].index("--base") + 1] == "upstream/main"
+
+    # 2. Git worktree fallback (no wt binary): starts from upstream/main, not stale origin/main.
+    monkeypatch.setattr(worktrunk, "run", mock.Mock(side_effect=worktrunk._WtMissing("no wt")))
+    monkeypatch.setattr(worktrunk, "_git_wt_dest", lambda _r, b: str(tmp_path / f"wt-{b}"))
+    dest = worktrunk.create(str(main), "new-up-git")
+    assert _git(Path(dest), "rev-parse", "HEAD") == upstream_main_sha

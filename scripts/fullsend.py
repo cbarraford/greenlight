@@ -840,17 +840,32 @@ def _github_integration_policy(project, target):
     return ref["name"], allowed
 
 
+def _own_fork_repo(row):
+    """'owner/repo' of this checkout's own fork (`origin`) when `row["mr"]` is a GitHub fork PR from it, else ''."""
+    import greenlight  # noqa: PLC0415
+    mr, path = row.get("mr") or {}, row.get("path") or ""
+    if row.get("forge") != "github" or not mr.get("fork") or not path or not os.path.isdir(path):
+        return ""
+    fo = greenlight.ade_common.fork_origin(path)
+    if not fo or fo[3].lower() != (row.get("project") or "").lower():
+        return ""
+    head_repo = mr.get("head_repo") or ""
+    return fo[1] if head_repo and head_repo.lower() == fo[1].lower() else ""
+
+
 def _integration_method(row):
-    """Only a same-repo, unprotected PR branch targeting the default branch may take a merge commit."""
+    """Only a same-repo (or own-fork), unprotected PR branch targeting the default branch may take a merge commit."""
     import urllib.parse  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     mr, project = row["mr"], row["project"]
     target, source = mr["target_branch"], mr["source_branch"]
-    if mr.get("fork") or source == target or (row.get("next") or {}).get("cascade"):
+    origin_repo = _own_fork_repo(row)
+    if (mr.get("fork") and not origin_repo) or source == target or (row.get("next") or {}).get("cascade"):
         raise ValueError("Cannot integrate a fork, protected target or stack cascade")
     branch = urllib.parse.quote(source, safe="")
     if row["forge"] == "github":
-        src = greenlight.gh("api", f"repos/{project}/branches/{branch}")
+        src_repo = origin_repo or project
+        src = greenlight.gh("api", *greenlight._gh_host_flags(project), f"repos/{src_repo}/branches/{branch}")
         if src.get("protected") is not False or (src.get("commit") or {}).get("sha") != mr["sha"]:
             raise ValueError("Source branch protected or changed")
         default, allowed = _github_integration_policy(project, target)
@@ -887,9 +902,12 @@ def integrate(expected, head):
         raise ValueError("Need a current, unheld Full send assignment with a conflict")
     target = mr["target_branch"]
     oid = conflict_target(row)
+    origin_repo = _own_fork_repo(row)
     method = _integration_method(row)
     refs = audit.forge_refs(row["project"], mr["iid"], row["forge"])
-    if (not oid or not audit.source_is_origin(row["project"], mr["iid"], row["forge"])
+    src_ok = (audit.source_is_origin(row["project"], mr["iid"], row["forge"], origin_repo=origin_repo)
+              if origin_repo else audit.source_is_origin(row["project"], mr["iid"], row["forge"]))
+    if (not oid or not src_ok
             or not refs or getattr(refs, "closed", False) or refs != (head, target, oid)
             or (local_gates._git(path, "rev-parse", "--verify", _target_ref(path, target)) or "").strip() != oid):
         raise ValueError("Source or target changed, fetch and rescan before integrating")

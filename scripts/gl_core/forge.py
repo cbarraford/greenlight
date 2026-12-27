@@ -890,14 +890,16 @@ def gh_branch_prs(project: str, branches: Any, *, head_repo: str = "", gl: Any) 
 
 
 def gh_find_fork_prs(project: str, branch: str, head_repo: str, *, fields: str = _FORK_PR_FIELDS,
-                     first_only: bool = False, max_pages: int = 5, gl: Any) -> tuple[list[dict[str, Any]], bool]:
+                     states: tuple[str, ...] = (), first_only: bool = False, max_pages: int = 5,
+                     gl: Any) -> tuple[list[dict[str, Any]], bool]:
     """Paginate `pullRequests(headRefName: branch)` on `project` filtering to `head_repo` (exact or deleted-fork owner
     candidate). Returns `(matches, truncated)`. When `first_only` is True, stops at the first exact match and defers any
     deleted-fork owner-only fallback until pagination completes."""
     owner, name = project.split("/", 1)
+    states_arg = f"states: [{', '.join(states)}], " if states else ""
     query = (
         f"query($owner: String!, $name: String!, $branch: String!, $after: String) {{ "
-        f"repository(owner: $owner, name: $name) {{ pullRequests(headRefName: $branch, first: 100, after: $after, "
+        f"repository(owner: $owner, name: $name) {{ pullRequests({states_arg}headRefName: $branch, first: 100, after: $after, "
         f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }} }}"
     )
     matches: list[dict[str, Any]] = []
