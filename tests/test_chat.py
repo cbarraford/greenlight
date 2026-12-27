@@ -6509,3 +6509,280 @@ def test_delivery_removal_error_cleans_up_turn_active_and_refusal_preserves_reas
     assert events[-1]["ok"] is True and any(e.get("e") == "approval_accepted" for e in events)
     assert len(ran) == 1 and "target branch changed" in ran[0][2]
     assert chat.take_approvals([aid]) == []
+
+
+# 2026-12-27 incident (#1161): status prose mentions "push" and "merges cleanly", while the ask only directs the agent.
+_INCIDENT_1161_EXACT = (
+    "Your push landed ... should I have it take the change through review and fix the audit separately? "
+    "Options: Yes, both | Just finish this change | Leave it"
+)
+_INCIDENT_1161_FULL = (
+    "Your push landed on runway-merged-fold and merges cleanly. "
+    "Should I have it take the change through review and fix the audit separately?\n"
+    "Options: Yes, both | Just finish this change | Leave it"
+)
+
+
+def test_head_bound_ignores_status_prose_and_allows_agent_next_steps():
+    import decisions
+
+    # Exact 2026-12-27 incident reply in inline, multiline, split (saved record), em-dash, and voice [screen] shapes
+    assert not chat.head_bound(_INCIDENT_1161_EXACT)
+    assert not chat.head_bound(_INCIDENT_1161_FULL)
+    q_body, q_opts = decisions.split_options(_INCIDENT_1161_FULL)
+    assert not chat.head_bound(q_body, q_opts)
+    assert not chat.head_bound(
+        "Your push landed on runway-merged-fold and it merges cleanly — "
+        "should I have it take the change through review and fix the audit separately?",
+        ["Yes, both", "Just finish this change", "Leave it"],
+    )
+    voice_reply = (
+        "Your push landed on runway-merged-fold and merges cleanly. "
+        "Should I have it take the change through review and fix the audit separately?\n"
+        "[screen]\n"
+        "runway-merged-fold (#1145): your push landed and it merges cleanly.\n"
+        "Options: Yes, both | Just finish this change | Leave it"
+    )
+    assert not chat.head_bound(chat.asked_question(voice_reply))
+
+    # Other status-prose + commit-free asks (push/merge words only in status text, not in what is being approved)
+    for free_q in (
+        "Your push landed on #42 and it merges cleanly.\n\nTurn full send on for #42?\nOptions: Yes | No",
+        "PR #1145 merges cleanly after your push. Should I tell the agent to address the review comments?",
+        "runway-merged-fold's push landed and it merges cleanly. Should I have the agent run the tests and fix the audit?",
+        "The merge on #41 landed cleanly. Start a space to fix the flaky test?",
+        "CI passed on your push and it merges cleanly. Should I have it keep working on the fix?",
+    ):
+        assert not chat.head_bound(free_q), free_q
+
+
+def test_head_bound_keeps_commit_bound_asks_and_options_protected():
+    # Status prose never weakens protection for commit-bound asks, agent directions, or options
+    for bound_q in (
+        "Your push landed on runway-merged-fold and merges cleanly. Merge #1145 into main?\nOptions: Merge now | Wait",
+        "Your push landed. Should I approve #1145?",
+        "Your push landed. Should I push to main?",
+        "Your push landed. Should I delete runway-merged-fold?",
+        "Your push landed. Should I rebase #1145 onto main?",
+        "Your push landed. Should I mark #1145 ready?",
+        "Your push landed. Should I have it merge #1145?",
+        "Your push landed. Should I have it approve #1145?",
+        "Your push landed. Should I have it push the branch?",
+        "Your push landed. Should I have it delete the workspace?",
+        "Your push landed. Should I have it fast-forward main?",
+        "Your push landed. Should I have it request changes?",
+        "Your push landed. Should I have it post the review?",
+        "Your push landed. Should I have it resolve the threads?",
+        "Your push landed. Should I have it take #1145 into main?",
+        "Your push landed. Should I have it take the change through to merge?",
+        "Your push landed. Should I have it do it?",
+        "Your push landed. Should I have it keep going in?",
+        "Your push landed. Should I have it finish #1145 when green?",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Merge it now",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Push it",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Approve #1145",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Fast-forward main",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Finish it when green",
+        "Your push landed ... should I have it take the change through review?\n"
+        "Options: Yes | Just finish this change and merge it",
+        # "Just finish this change" only narrows a commit-free work ask, never "Watch #42?"
+        "Watch #42?\nOptions: Yes | Just finish this change",
+        # Commit-bound proposals hidden beside status prose or after the ask still bind
+        "Your push landed; merge #42 — should I watch #43?",
+        "Let's merge #42. Should I watch #43?",
+        "#42: merge it.\nShould I watch #43?",
+        "Turn full send on for #42?\n\nThat merges #42 into main.",
+        "Your push landed. I'm about to merge #42. Should I also watch #43?",
+        "runway-merged-fold (#1145): merge it now.\n\nShould I watch #1146?",
+    ):
+        assert chat.head_bound(bound_q), bound_q
+
+
+def test_incident_1161_reply_survives_head_move_during_compose_and_answer(gl_home, monkeypatch):
+    import dash, decisions, greenlight
+
+    old_sha, new_sha, later_sha = "1" * 40, "2" * 40, "3" * 40
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    state = {"sha": old_sha, "step": "ci_green", "owner": "agent", "mr_state": "opened", "branch": "runway-merged-fold"}
+
+    def write_scan():
+        row = {
+            "id": "id-rmf", "name": "runway-merged-fold", "project": "cbarraford/greenlight", "forge": "github",
+            "branch": state["branch"], "goal": "fold merged",
+            "mr": {"ref": "#1145", "sha": state["sha"], "target_branch": "main"},
+            "next": {"step": state["step"], "owner": state["owner"]},
+        }
+        (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    def board(**kwargs):
+        ident = ("github", "cbarraford/greenlight", "#1145", state["sha"], "fold merged", "main",
+                 "id-rmf", state["branch"], f"{state['step']}/{state['owner']}")
+        return "- runway-merged-fold (#1145)", dash.BoardAllow({"runway-merged-fold": ident})
+
+    write_scan()
+    monkeypatch.setattr(dash, "board", board)
+    monkeypatch.setattr(greenlight, "mr_details",
+                        lambda *a: {"sha": state["sha"], "target_branch": "main", "state": state["mr_state"]})
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": [
+        {"worktreeId": "id-rmf", "branch": state["branch"], "comment": "fold merged", "linkedPR": 1145},
+    ]})
+
+    def push_while_composing(cmd, engine, text, norm, **kw):
+        state["sha"] = new_sha  # the very push being reported lands while Chief writes
+        write_scan()
+        norm.reply = _INCIDENT_1161_FULL
+        norm.pending_done = {"e": "done", "ok": True, "text": norm.reply}
+        return None, None
+
+    monkeypatch.setattr(chat, "run", push_while_composing)
+    events: list[dict] = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("did my push land?", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] and events[-1]["question_status"] == "saved", events
+    assert os.path.exists(chat.asked_path()) and len([r for r in decisions.load() if decisions.is_open(r)]) == 1
+
+    # Another push before the user answers still keeps the commit-free question valid
+    state["sha"] = later_sha
+    write_scan()
+    captured: list[dict] = []
+    _stub_run(monkeypatch, captured)
+    chat.turn("Yes, both", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] and captured and "STALE QUESTION" not in captured[0]["text"]
+    assert decisions.load()[0]["answer"] == "Yes, both"
+
+    # Re-ask, then merge the PR elsewhere -> even commit-free questions still expire when closed/merged
+    monkeypatch.setattr(chat, "run", push_while_composing)
+    chat.turn("what next?", "claude-haiku-5-5", None)
+    assert events[-1]["question_status"] == "saved"
+    state["mr_state"] = "merged"
+    captured.clear()
+    _stub_run(monkeypatch, captured)
+    chat.turn("Just finish this change", "claude-haiku-5-5", None)
+    assert captured and "STALE QUESTION" in captured[0]["text"]
+
+
+def test_reply_reports_head_matches_only_visible_current_sha_prefix():
+    sha_a = "aaaa111122223333444455556666777788889999"
+    sha_b = "bbbb999988887777666655554444333322221111"
+    assert chat._reply_reports_head("Your push landed at bbbb999. Merge #42?", sha_b)
+    assert chat._reply_reports_head(f"Now at `{sha_b}`. Approve #42?", sha_b)
+    assert chat._reply_reports_head("Moved from aaaa111 to bbbb999. Approve #42?", sha_b)
+    assert not chat._reply_reports_head("Moved from aaaa111 to bbbb999. Approve #42?", sha_a)
+    assert not chat._reply_reports_head("Pushed bbbb999 (was aaaa111). Approve #42?", sha_a)
+    assert not chat._reply_reports_head("Your push landed. Merge #42?", sha_b)
+    assert not chat._reply_reports_head("Short sha bbbb99 doesn't count.", sha_b)
+    assert not chat._reply_reports_head(f"Hidden in [link](https://example.com/{sha_b}). Merge #42?", sha_b)
+    assert not chat._reply_reports_head("Merge #42 at B?", "B")
+
+
+def test_head_bound_question_accepts_new_head_reported_in_reply_and_pins_it(gl_home, monkeypatch):
+    import dash, decisions, greenlight
+
+    sha_a = "aaaa111122223333444455556666777788889999"
+    sha_b = "bbbb999988887777666655554444333322221111"
+    sha_c = "cccc333344445555666677778888999900001111"
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+
+    def setup(reply_text, *, fresh_sha=sha_b, fresh_target="main", scan_sha=None,
+              step_before="review", step_after="review", forge_sha=None):
+        decisions.forget_chat(chat=chat.chat_identity())
+        if os.path.exists(chat.asked_path()):
+            os.remove(chat.asked_path())
+        state = {"sha": sha_a, "target": "main", "step": step_before}
+
+        def write_scan(s_sha=None):
+            row = {
+                "id": "id-qa", "name": "qa", "project": "octo/app", "forge": "github",
+                "branch": "feature", "goal": "ship it",
+                "mr": {"ref": "#42", "sha": s_sha or state["sha"], "target_branch": state["target"]},
+                "next": {"step": state["step"], "owner": "me"},
+            }
+            (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+        def board(**kwargs):
+            ident = ("github", "octo/app", "#42", state["sha"], "ship it", state["target"],
+                     "id-qa", "feature", f"{state['step']}/me")
+            return "- qa (#42)", dash.BoardAllow({"qa": ident})
+
+        write_scan()
+        monkeypatch.setattr(dash, "board", board)
+        monkeypatch.setattr(chat, "_check_live_merge", chat._live_merge_matches)
+        monkeypatch.setattr(greenlight, "mr_state",
+                            lambda *a: {"sha": forge_sha or state["sha"], "target": state["target"], "state": "opened"})
+        monkeypatch.setattr(greenlight, "mr_details",
+                            lambda *a: {"sha": forge_sha or state["sha"], "target_branch": state["target"], "state": "opened"})
+        monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": [
+            {"worktreeId": "id-qa", "branch": "feature", "comment": "ship it", "linkedPR": 42},
+        ]})
+
+        def compose(cmd, engine, text, norm, **kw):
+            state["sha"] = fresh_sha
+            state["target"] = fresh_target
+            state["step"] = step_after
+            write_scan(scan_sha)
+            norm.reply = reply_text
+            norm.pending_done = {"e": "done", "ok": True, "text": norm.reply}
+            return None, None
+
+        monkeypatch.setattr(chat, "run", compose)
+        events: list[dict] = []
+        monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+        chat.turn("check #42", "claude-haiku-5-5", None)
+        return state, events, write_scan
+
+    # 1. Head-bound approval question citing the new head sha_b survives save and is pinned to sha_b
+    state, events, write_scan = setup("Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait")
+    assert events[-1]["question_status"] == "saved"
+    rec = [r for r in decisions.load() if decisions.is_open(r)][-1]
+    assert rec["sha"] == sha_b
+
+    # Answer at sha_b succeeds; another push to sha_c expires it
+    captured: list[dict] = []
+    _stub_run(monkeypatch, captured)
+    chat.turn("Approve", "claude-haiku-5-5", None)
+    assert captured and "STALE QUESTION" not in captured[0]["text"]
+
+    state, events, write_scan = setup("Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait")
+    assert events[-1]["question_status"] == "saved"
+    state["sha"] = sha_c
+    write_scan()
+    captured.clear()
+    _stub_run(monkeypatch, captured)
+    chat.turn("Approve", "claude-haiku-5-5", None)
+    assert captured and "STALE QUESTION" in captured[0]["text"]
+
+    # 2. Merge confirmation (ready -> merge) citing sha_b verifies sha_b on the live forge
+    _, events, _ = setup("Pushed bbbb999 and marked ready. Merge #42 at bbbb999 into main?\nOptions: Merge #42 now | Wait",
+                         step_before="ready", step_after="merge", forge_sha=sha_b)
+    assert events[-1]["question_status"] == "saved"
+    assert [r for r in decisions.load() if decisions.is_open(r)][-1]["sha"] == sha_b
+
+    # Live forge drift to sha_c rejects the merge confirmation even though reply cited sha_b
+    _, events, _ = setup("Pushed bbbb999 and marked ready. Merge #42 at bbbb999 into main?\nOptions: Merge #42 now | Wait",
+                         step_before="ready", step_after="merge", forge_sha=sha_c)
+    assert events[-1]["question_status"] == "expired"
+
+    # Board drift after live forge verified sha_b still rejects even if the new sha also appears in the reply
+    decisions.forget_chat(chat=chat.chat_identity())
+    if os.path.exists(chat.asked_path()):
+        os.remove(chat.asked_path())
+    snap_a = ("- qa", dash.BoardAllow({"qa": ("github", "octo/app", "#42", sha_a, "ship it", "main", "id-qa", "feature", "merge/me")}))
+    snap_c = ("- qa", dash.BoardAllow({"qa": ("github", "octo/app", "#42", sha_c, "ship it", "main", "id-qa", "feature", "merge/me")}))
+    monkeypatch.setattr(dash, "board", lambda **kw: snap_c)
+    assert chat._save_reply_question_unlocked(
+        "Pushed bbbb999 and cccc333. Merge #42?\nOptions: Merge #42 now | Wait",
+        snap_a, None, None, True, {"id-qa"},
+        reply="Pushed bbbb999 and cccc333. Merge #42?\nOptions: Merge #42 now | Wait",
+        live_shas={"id-qa": sha_b},
+    ) is False
+
+    # 3. Fail-closed cases: no SHA cited, old SHA cited, third push sha_c, target branch changed, or stale last.json
+    for kw in (
+        dict(reply_text="Your push landed. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="Approve #42 at aaaa111?\nOptions: Approve | Wait"),
+        dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", fresh_sha=sha_c),
+        dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", fresh_target="release"),
+        dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", scan_sha=sha_a),
+    ):
+        _, events, _ = setup(**kw)
+        assert events[-1]["question_status"] == "expired", kw

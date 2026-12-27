@@ -918,10 +918,11 @@ FULL_SEND_MERGE_RE = re.compile(
 
 # Fail closed on phrasing too (verify of #492: "watch #42 and fast-forward main?", "… and request changes?" and "… and post
 # the review?" named no listed word). Every clause of the ask must be filler or a target, a recognised commit-free action
-# with only a target as its object (full send, steward, watch, hold, …), or one that takes a description (a new space,
-# investigate) whose description is a noun phrase or "to <build verb> …"; right after such a description, a short noun
-# phrase carries it on ("start a space to fix the panel and the button"). Anything else (an unlisted verb, "into main", "by
-# fast-forwarding it") binds the question, so an action nobody listed stays head-bound instead of needing a new word above.
+# with only a target as its object (full send, steward, watch, hold, …), an agent-direction task ("have it take the change
+# through review", "tell the agent to fix …"), or one that takes a description (a new space, investigate) whose description is
+# a noun phrase or "to <build verb> …"; right after such a description, a short noun phrase carries it on ("start a space to
+# fix the panel and the button"). Anything else (an unlisted verb, "into main", "by fast-forwarding it") binds the question,
+# so an action nobody listed stays head-bound instead of needing a new word above.
 _FREE_TARGET_HEAD_RE = re.compile(
     r"((turn|switch|put|set|leave|keep)( \S+)?( on| off)? |(enable|disable|start|stop|pause|resume|try|use) )?full[- ]?send|"
     r"(put|add|move|set) (#\d+|it|them|both|all|each|the \w+) (in|into|to|on) full[- ]?send|steward\w*|(keep )?watch\w*|"
@@ -930,6 +931,23 @@ _FREE_TARGET_HEAD_RE = re.compile(
 _FREE_DESCRIBED_HEAD_RE = re.compile(
     r"look (into|at)|investigat\w*|"
     r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?")
+_AGENT_REF_RE = r"(?:it|them|the agent|an agent|that agent|this agent|the worker|that worker|claude|codex|agy|opencode|gemini|pi)"
+_AGENT_WORK_RE = (
+    r"take (?:(?:the|this|that|its|their) )?(?:change|pr|mr|work|fix|branch|feature|patch|diff|it|[#!]\d+) "
+    r"through (?:review|reviews|ci|tests|testing|checks|the (?:lifecycle|pipeline|review|checks))\b|"
+    r"(?:keep|continue) working\b|work on\b|continue with\b|"
+    r"look (?:into|at)\b|investigat\w*|check on\b|"
+    r"run (?:the )?(?:tests?|checks?|ci|lint|linter|suite)\b|"
+    r"(?:address|fix|add|build|implement|write|debug|diagnose|find|figure|design|prototype|test|"
+    r"improve|refactor|rework|tidy|polish|document|explain|research|reproduce|repro|handle|cover|support|"
+    r"track|sort|make|speed|clarify|rename|split|simplify)\b"
+)
+_FREE_AGENT_HEAD_RE = re.compile(rf"(?:have|tell|ask|let|get|send) {_AGENT_REF_RE}(?: to)? (?:{_AGENT_WORK_RE})")
+# Narrowing option ("Just finish this change") only stays commit-free when the ask itself is an agent/work task, never when
+# paired with "watch #42" or "when green" (which means merge/land when green).
+_NARROW_WORK_OPT_RE = re.compile(
+    r"^(?:(?:yes|yeah|yep|ok|okay|sure),?\s+)?(?:just|only)\s+finish\s+(?:this|the)\s+"
+    r"(?:change|fix|task|work|review|branch|pr|mr|one)$")
 _LEAD_WORDS = frozenset((
     "i", "we", "you", "me", "us", "it", "they", "them", "can", "could", "would", "will", "shall", "should", "may", "might",
     "also", "just", "only", "then", "now", "please", "want", "wanna", "like", "to", "does", "ok",
@@ -955,18 +973,24 @@ _BUILD_VERBS = frozenset((
 ))
 _QUESTION_OPENER_RE = re.compile(r"^((do|would|could|can|shall|should|will) (you|i|we)( (want|like))?( me| us)?( to)?|let (me|us))\b ?")
 # a statement (prose the question stands on) still counts as an ask when it says what will happen: "It goes in when green."
-_STATEMENT_PLAN_RE = re.compile(r"\b(will|'ll|would|'d|going to|goes|gets|can(?!'t|not)|could|should|shall|then)\b")
+_STATEMENT_PLAN_RE = re.compile(
+    r"\b(will|'ll|would|'d|going to|about to|plan(?:ning)? to|goes|gets|can(?!'t|not)|could|should|shall|then)\b")
 _BINDING_PREPS = frozenset(("into", "onto", "through", "toward", "towards", "in-to"))
 _TARGET_RE = re.compile(r"[#!]?\d+('s)?")
 _CLAUSE_SPLIT_RE = re.compile(
     r"[,;:|()\[\]{}—–&]+|\s[-+]\s|→|=>|\b(?:and|then|or|plus|also|but|after|before|once|when|whenever|if|unless|otherwise|"
     r"so|until|till|while|afterwards|next|meanwhile|with|without|via|by|which|who|that|where|because|since|although|though)\b")
-# the sentences that ask or offer: any with a `?`, a first-person offer ("I can …", "want me to …"), the last paragraph, and
-# any that doesn't open like a statement (an imperative: "Fast-forward main first.")
+# the sentences that ask or offer: any with a `?`, a first-person offer ("I can …", "want me to …"), an imperative opening
+# ("Fast-forward main first."), or a plan ("It goes in when green."), plus anything after the ask starts.
 _OFFER_RE = re.compile(r"\b(i|we)( (can|could|would|will|should|might|may|recommend|suggest|propose|plan)|'d|'ll)\b(?!'t|n't| not)|"
                        r"\b(want|shall|should|can) (me|i|we)\b|\b(would|do) you (like|want) me\b|\blet me\b")
-_STATEMENT_LEAD_RE = re.compile(r"[\"'“]|(the|this|that|these|those|it|its|it's|they|they're|there|i|i'm|we|you|he|she|a|an|"
-                                r"my|your|our|their|nothing|both|neither|[#!]?\d+\S*)\b")
+_STATEMENT_LEAD_RE = re.compile(
+    r"[\"'“]|((?:pr|mr)s?\s+[#!]?\d+\S*|the|this|that|these|those|it|its|it's|they|they're|there|i|i'm|we|you|he|she|a|an|"
+    r"my|your|our|their|nothing|both|neither|ci|tests|checks|(?!let's\b)[a-z0-9][a-z0-9._/-]*'s|[#!]?\d+\S*)\b")
+_STATUS_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*\s*\([#!]\d+\)\s*:\s*(.+)$")
+_COLON_PREFIX_RE = re.compile(r"^([^:\n]{1,40}):\s+(.+)$")
+_INLINE_ASK_SPLIT_RE = re.compile(
+    r"(?:[—–;:,]|\.{3}|…)\s*(?=(?:(?:do|would|could|can|shall|should|will)\s+(?:you|i|we)\b|want\s+(?:me|us)\s+to\b))")
 
 
 def _words(clause):
@@ -993,7 +1017,7 @@ def _clause_free(clause, after_description):
     if all(w in _BENIGN_WORDS or _TARGET_RE.fullmatch(w) for w in rest):
         return "filler"
     joined = " ".join(rest)
-    for head_re, described in ((_FREE_DESCRIBED_HEAD_RE, True), (_FREE_TARGET_HEAD_RE, False)):
+    for head_re, described in ((_FREE_DESCRIBED_HEAD_RE, True), (_FREE_AGENT_HEAD_RE, True), (_FREE_TARGET_HEAD_RE, False)):
         m = head_re.match(joined)
         if m and (m.end() == len(joined) or joined[m.end()] == " "):
             ok = _object_ok(joined[m.end():].split(), described)
@@ -1014,36 +1038,82 @@ def _sentence_free(sentence):
     return True
 
 
-def _ask_sentences(text):
-    """The question's asks, lowercased: its options, and the sentences with a `?`, a first-person offer or an imperative's
-    opening or a plan ("it'll go in when green"), and every sentence of its last paragraph."""
+def _norm_ask_text(text):
     text = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", (text or "").lower().replace("\u2019", "'"))
-    text = re.sub(r"[`*_]", "", text)
-    paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    return re.sub(r"[`*_]", "", text)
+
+
+def _is_status_statement(sentence):
+    """True for declarative status prose before the ask (no question mark, offer, imperative, or stated plan)."""
+    s = (sentence or "").strip()
+    if not s or "?" in s or _OFFER_RE.search(s) or _STATEMENT_PLAN_RE.search(s):
+        return False
+    if m := _STATUS_LABEL_RE.match(s):
+        return _is_status_statement(m.group(1))
+    if not _STATEMENT_LEAD_RE.match(s):
+        return False
+    if (cm := _COLON_PREFIX_RE.match(s)) and len(cm.group(1).split()) <= 4:
+        return _is_status_statement(cm.group(2))
+    return True
+
+
+def _strip_status_prefix(sentence):
+    """Drop a declarative status lead inside one sentence before an inline question opener ("Your push landed — should I …?")."""
+    if "?" not in sentence:
+        return sentence
+    if m := _INLINE_ASK_SPLIT_RE.search(sentence):
+        prefix, tail = sentence[:m.start()].strip(), sentence[m.end():].strip()
+        parts = [p.strip() for p in re.split(r"[;—–]+", prefix) if p.strip()]
+        if parts and all(_is_status_statement(p) for p in parts):
+            return tail
+    return sentence
+
+
+def _ask_sentences(text):
+    """The question's asks and inline options, lowercased: skips declarative status prose that precedes the ask, while
+    keeping every `?`, offer, imperative, stated plan, anything following the ask, and all Options."""
     asks: list[str] = []
-    for n, para in enumerate(paras):
-        for line in para.split("\n"):
-            line = line.strip().lstrip("-•> ").strip()
-            if line.startswith("options:"):
-                asks += line[8:].split("|")
+    inline_opts: list[str] = []
+    seen_ask = False
+    for para in (p for p in re.split(r"\n\s*\n", _norm_ask_text(text)) if p.strip()):
+        for raw_line in para.split("\n"):
+            line = raw_line.strip().lstrip("-•> ").strip()
+            if not line:
                 continue
-            asks += [s for s in re.split(r"(?<=[.?!])\s+", line) if s and (
-                n == len(paras) - 1 or "?" in s or _OFFER_RE.search(s) or not _STATEMENT_LEAD_RE.match(s) or
-                _STATEMENT_PLAN_RE.search(s))]
-    return asks
+            if line.startswith("options:"):
+                inline_opts += [o.strip() for o in line[8:].split("|") if o.strip()]
+                continue
+            for s in (part.strip() for part in re.split(r"(?<=[.?!])\s+", line) if part.strip()):
+                if s.startswith("options:"):
+                    inline_opts += [o.strip() for o in s[8:].split("|") if o.strip()]
+                    continue
+                if not seen_ask:
+                    s = _strip_status_prefix(s)
+                if not _is_status_statement(s):
+                    asks.append(s)
+                    seen_ask = True
+                elif seen_ask:
+                    asks.append(s)
+    return asks, inline_opts
 
 
 def head_bound(text, options=()):
     """True when a question (or message) may act on a specific commit: anything but a recognised commit-free action, asked
-    in clauses that each read as one (or as its target), with no commit-bound word anywhere in it or its options."""
-    opts = [str(o) for o in options or ()]
-    flat = " ".join(" ".join([text or "", *opts]).lower().split())
-    if not FREE_ACTION_RE.search(flat):
+    in clauses that each read as one (or as its target), with no commit-bound word anywhere in the ask or its options."""
+    opts = [_norm_ask_text(str(o)).strip() for o in options or () if str(o).strip()]
+    ask_sents, inline_opts = _ask_sentences(text)
+    all_opts = inline_opts + opts
+    ask_flat = " ".join(ask_sents)
+    if not ask_sents or not (FREE_ACTION_RE.search(ask_flat) or _FREE_AGENT_HEAD_RE.search(ask_flat)):
         return True
-    asks = _ask_sentences(text) + [o.lower() for o in opts]
-    if re.search(r"\bfull[- ]?send\b", flat):
-        flat, asks = FULL_SEND_MERGE_RE.sub(" ", flat), [FULL_SEND_MERGE_RE.sub(" ", a) for a in asks]
-    return bool(COMMIT_ACTION_RE.search(flat)) or not all(_sentence_free(a) for a in asks)
+    has_work_ask = bool(_FREE_AGENT_HEAD_RE.search(ask_flat) or _FREE_DESCRIBED_HEAD_RE.search(ask_flat))
+    checked_opts = [o for o in all_opts if not (has_work_ask and _NARROW_WORK_OPT_RE.fullmatch(o.strip(" .!?")))]
+    asks = ask_sents + checked_opts
+    asks_flat = " ".join(asks)
+    if re.search(r"\bfull[- ]?send\b", ask_flat):
+        asks = [FULL_SEND_MERGE_RE.sub(" ", a) for a in asks]
+        asks_flat = " ".join(asks)
+    return bool(COMMIT_ACTION_RE.search(asks_flat)) or not all(_sentence_free(a) for a in asks)
 
 
 def _rec_head_bound(rec):
@@ -2289,7 +2359,30 @@ def _mark_question_stale_unlocked(reason=None):
             os.remove(reason_path)
 
 
-def _identity_change(fresh, identity, bound):
+_HEX_SHA_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{7,40}(?![0-9a-fA-F])")
+_OLD_SHA_PREFIX_RE = re.compile(
+    r"(?:\b(?:from|was|before|replaced|replaces|replacing|old|previous|previously|instead of|superseding|over)\s+[`'\"]?)$",
+    re.I,
+)
+
+
+def _reply_reports_head(text, sha):
+    """True when `text` visibly cites a 7-40 hex prefix of `sha` as the current/new head, not only as an old one."""
+    if not text or not sha:
+        return False
+    target = str(sha).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{7,40}", target):
+        return False
+    plain = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", str(text))
+    for m in _HEX_SHA_RE.finditer(plain):
+        if target.startswith(m.group(0).lower()):
+            before = plain[max(0, m.start() - 32):m.start()]
+            if not _OLD_SHA_PREFIX_RE.search(before):
+                return True
+    return False
+
+
+def _identity_change(fresh, identity, bound, *, reported_head=False):
     """Which field on a named card changed in a way that invalidates the question while composed, else None."""
     if not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
         if fresh == identity:
@@ -2297,7 +2390,9 @@ def _identity_change(fresh, identity, bound):
         return "missing" if fresh is None else "shape"
     checks: list[tuple[int, str]] = [(0, "forge"), (1, "repo"), (2, "mr"), (4, "goal")]
     if bound:
-        checks.extend(((3, "sha"), (5, "target_branch")))
+        if not reported_head:
+            checks.append((3, "sha"))
+        checks.append((5, "target_branch"))
     checks.extend((i, label) for i, label in ((6, "worktree"), (7, "branch")) if i < len(identity))
     for i, label in checks:
         if fresh[i] != identity[i]:
@@ -2318,13 +2413,29 @@ def _question_step(stage):
     return (stage or "").rsplit(" ", 1)[-1].partition("/")[0]
 
 
-def _merge_question_targets(question, snapshot):
+def _merge_question_targets(question, snapshot, reply=None):
     """The open PR identities that need a fresh forge check before offering a merge confirmation."""
     if not question or snapshot is None or not head_bound(question):
         return {}
-    return {identity[6]: identity for identity in question_targets(question, _allow_identities(snapshot[1])).values()
-            if isinstance(identity, tuple) and len(identity) > 8 and all(identity[i] for i in (2, 3, 5, 6))
-            and _question_step(identity[8]) in ("ready", "merge")}
+    raw = {name: identity for name, identity in question_targets(question, _allow_identities(snapshot[1])).items()
+           if isinstance(identity, tuple) and len(identity) > 8 and all(identity[i] for i in (2, 3, 5, 6))
+           and _question_step(identity[8]) in ("ready", "merge")}
+    if not raw:
+        return {}
+    reply_text = reply if reply is not None else question
+    plain = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", str(reply_text))
+    if _HEX_SHA_RE.search(plain) and any(not _reply_reports_head(reply_text, ident[3]) for ident in raw.values()):
+        try:
+            import dash
+            fresh_pool = _allow_identities(dash.board(with_ids=True)[1])
+        except Exception:
+            fresh_pool = {}
+        for name, identity in list(raw.items()):
+            fresh_id = fresh_pool.get(name)
+            if (isinstance(fresh_id, tuple) and len(fresh_id) > 3 and fresh_id[3]
+                    and fresh_id[3] != identity[3] and _reply_reports_head(reply_text, fresh_id[3])):
+                raw[name] = identity[:3] + (fresh_id[3],) + identity[4:]
+    return {identity[6]: identity for identity in raw.values()}
 
 
 def _live_merge_matches(targets):
@@ -2373,7 +2484,45 @@ def _recorded_worktrees(record_id):
     return {target.get("worktree_id") for target in [rec] + (rec.get("workspaces") or []) if target.get("worktree_id")}
 
 
-def _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_worktrees):
+def _snapshot_with_shas(snapshot, accepted_shas):
+    """Copy `snapshot`, updating head SHA only for targets whose new head the reply itself reported."""
+    if not accepted_shas or snapshot is None:
+        return snapshot
+    import dash
+
+    def patch(mapping):
+        return {k: (v[:3] + (accepted_shas[k],) + v[4:] if k in accepted_shas and isinstance(v, tuple) and len(v) > 3 else v)
+                for k, v in mapping.items()}
+
+    out = dash.BoardAllow(patch(snapshot[1]))
+    if isinstance(done := getattr(snapshot[1], "done", None), dict):
+        out.done = patch(done)
+    return (snapshot[0], out) + tuple(snapshot[2:])
+
+
+def _check_save_targets(targets, fresh_pool, bound, reply_text, live_shas):
+    """Validate each target at save time; accept a new head only when the reply reports it (and live forge confirmed it)."""
+    accepted_shas: dict[str, str] = {}
+    for name, identity in targets.items():
+        fresh_id = fresh_pool.get(name)
+        wid = identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
+        mr = identity[2] if isinstance(identity, tuple) and len(identity) > 2 else ""
+        label = name.split("@id-")[0]
+        if live_shas and wid in live_shas and (not isinstance(fresh_id, tuple) or len(fresh_id) <= 3 or fresh_id[3] != live_shas[wid]):
+            return accepted_shas, ("sha", wid, mr, label)
+        reported_head = bool(
+            bound and isinstance(fresh_id, tuple) and isinstance(identity, tuple) and len(fresh_id) > 3 and len(identity) > 3
+            and fresh_id[3] and fresh_id[3] != identity[3] and _reply_reports_head(reply_text, fresh_id[3])
+        )
+        if field := _identity_change(fresh_id, identity, bound, reported_head=reported_head):
+            return accepted_shas, (field, wid, mr, label)
+        if reported_head:
+            accepted_shas[name] = fresh_id[3]
+    return accepted_shas, None
+
+
+def _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_worktrees,
+                                  *, reply=None, live_shas=None):
     """Persist a fresh pending question if its named targets haven't moved; never wipe the chat session."""
     asked = asked_path()
     if request_snapshot is None:
@@ -2387,18 +2536,17 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         fresh = dash.board(with_ids=True)
         pool, fresh_pool = _allow_identities(request_snapshot[1]), _allow_identities(fresh[1])
         targets, bound = question_targets(question, pool), head_bound(question)
-        for name, identity in targets.items():
-            if field := _identity_change(fresh_pool.get(name), identity, bound):
-                with contextlib.suppress(OSError):
-                    os.remove(asked)
-                wid = identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
-                mr = identity[2] if isinstance(identity, tuple) and len(identity) > 2 else ""
-                label = name.split("@id-")[0]
-                _log_question_stale("save", "identity", field, bound=bound, target=wid, mr=mr)
-                _mark_question_stale_unlocked(
-                    f"target {label}'s {_STALE_FIELD_LABEL.get(field, field)} while the previous question was composed"
-                )
-                return False
+        reply_text = reply if reply is not None else question
+        accepted_shas, failure = _check_save_targets(targets, fresh_pool, bound, reply_text, live_shas)
+        if failure is not None:
+            field, wid, mr, label = failure
+            with contextlib.suppress(OSError):
+                os.remove(asked)
+            _log_question_stale("save", "identity", field, bound=bound, target=wid, mr=mr)
+            _mark_question_stale_unlocked(
+                f"target {label}'s {_STALE_FIELD_LABEL.get(field, field)} while the previous question was composed"
+            )
+            return False
         with contextlib.suppress(OSError):
             os.remove(_stale_reason_path())
         _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
@@ -2406,14 +2554,15 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
                       for name, identity in targets.items()]
         record_id = decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
-        pending_is_stale = stale_pending_question(request_snapshot)
+        verify_snapshot = _snapshot_with_shas(request_snapshot, accepted_shas)
+        pending_is_stale = stale_pending_question(verify_snapshot)
         unrecorded = bool(live_worktrees and not live_worktrees <= _recorded_worktrees(record_id))
         if not forge_current or pending_is_stale or unrecorded:
             if not forge_current:
                 _log_question_stale("save", "forge", "unverified", bound=bound)
                 reason = "live forge state changed or could not be verified while the previous question was composed"
             elif pending_is_stale:
-                if detail := _stale_pending_detail(request_snapshot):
+                if detail := _stale_pending_detail(verify_snapshot):
                     p_label, p_field, p_wid, p_mr, p_bound = detail
                     _log_question_stale("save", "pending", p_field, bound=p_bound, target=p_wid, mr=p_mr)
                     reason = f"target {p_label}'s {_STALE_FIELD_LABEL.get(p_field, p_field)} while the previous question was composed"
@@ -3095,7 +3244,7 @@ def turn_source(text):
     return "voice" if is_voice else "chat"
 
 
-def _record_reply_unlocked(request, result, question, forge_current, live_worktrees):
+def _record_reply_unlocked(request, result, question, forge_current, live_targets):
     answered = None
     if ((not request.kind and not request.stale_note)
             or decisions.reply_of(request.text).startswith(tuple(decisions.REPLY.values()))):
@@ -3103,8 +3252,10 @@ def _record_reply_unlocked(request, result, question, forge_current, live_worktr
     saved = None
     status = "none"
     if question:
+        live_shas = {wid: ident[3] for wid, ident in live_targets.items() if isinstance(ident, tuple) and len(ident) > 3}
         saved = _save_reply_question_unlocked(question, request.snapshot, request.reservation, request.kind,
-                                             forge_current, live_worktrees)
+                                             forge_current, live_targets.keys(),
+                                             reply=result.norm.reply, live_shas=live_shas)
         status = "saved" if saved else "expired"
     elif os.path.exists(asked_path()):
         os.remove(asked_path())
@@ -3135,7 +3286,7 @@ def _commit_turn(request, result):
             TURN["pending_denials"] = list(norm.denials)
         return norm.pending_done
     question = asked_question(norm.reply) if not request.compact and not err else None
-    live_targets = _merge_question_targets(question, request.snapshot)
+    live_targets = _merge_question_targets(question, request.snapshot, reply=norm.reply)
     forge_current = _check_live_merge(live_targets)
     with scope_lock():
         if request.reservation and not reservation_current_unlocked(*request.reservation):
@@ -3143,7 +3294,7 @@ def _commit_turn(request, result):
         _require_scope_unlocked()
         _save_turn_session_unlocked(result, request.compact)
         if not request.compact and not err:
-            _record_reply_unlocked(request, result, question, forge_current, live_targets.keys())
+            _record_reply_unlocked(request, result, question, forge_current, live_targets)
         elif request.kind != "watch" and err != "Stopped":
             TURN["pending_denials"] = list(norm.denials)
     if err:
