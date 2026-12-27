@@ -3331,9 +3331,10 @@ function topBar(fsAll){
     b.setAttribute("aria-pressed", String(ui.view === v));
     b.disabled = !live;
   }
-  B.qWrap.className = "qwrap" + (live ? "" : " wait");
-  B.qInp.readOnly = !live;
-  if (live) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
+  const canSearch = live || !!ui.snap && ui.view === "runway" && (runwayMerged().length > 0 || searching());
+  B.qWrap.className = "qwrap" + (canSearch ? "" : " wait");
+  B.qInp.readOnly = !canSearch;
+  if (canSearch) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
   if (B.qInp.value !== ui.q) B.qInp.value = ui.q;
   const tailSig = `${dqN}|${ui.dq.open}|${ui.only || ""}|${ui.chat.open}|${ui.chat.n}`;
   if (B.tailSig !== tailSig) {
@@ -6096,13 +6097,13 @@ const goalBar = g => !g.cur.of ? null : h("div", {class: "rwydone", title: `${g.
 const handLabel = g => g.chief.length ? "Hand over the rest" : "Hand to Chief";
 const goalDrive = (g, id) => g.chief.length === g.live.length ? h("span", {}, "Chief") : h("span", {class: "rwydrive"}, g.chief.length ? h("span", {}, `Chief, ${g.chief.length} of ${g.live.length}`) : null,
   h("button", {type: "button", id, class: "btn sm", "aria-label": `${handLabel(g)}: ${g.title}`, onclick: e => { e.stopPropagation(); const ps = g.live.filter(p => !g.chief.includes(p)); fullSend(ps.map(p => p.name), true, ps) }}, handLabel(g)));
-/* What Runway remembers between visits: when you last looked (since: before this visit, seen: the latest look) and the merges you cleared.
+/* What Runway remembers between visits: when you last looked (since: before this visit, seen: the latest look), the merges you cleared and whether you hid the list.
    One record for every window, in localStorage and in the app's saved state (localStorage's can be lost at a quit): the newer one wins. */
 const RWY_GAP = 900, RWY_CLEARED = 500;  // away this long is a new visit; ponytail: the newest 500 cleared merges, more than the 200 a host keeps
 function rwyMem(v){
   if (v === undefined) try { v = JSON.parse(localGet("runway")) } catch { v = null }
   const n = x => Number.isFinite(x) && x > 0 ? x : 0, o = v && typeof v === "object" ? v : {};
-  return {since: n(o.since), seen: n(o.seen), clearedAt: n(o.clearedAt), at: n(o.at), cleared: arr(o.cleared).filter(k => typeof k === "string").slice(-RWY_CLEARED)};
+  return {since: n(o.since), seen: n(o.seen), clearedAt: n(o.clearedAt), at: n(o.at), hidden: o.hidden === true, cleared: arr(o.cleared).filter(k => typeof k === "string").slice(-RWY_CLEARED)};
 }
 function rwyKeep(m, at = Date.now()){ localSet("runway", JSON.stringify(rwyMem({...m, at}))); scheduleDashSave() }
 function rwyLooked(now){  // when you last looked, and that you're looking now
@@ -6149,12 +6150,12 @@ function rwyClear(rows, all){
   const m = rwyMem(), ks = rows.map(r => r.k);
   ui.rwyUndo = {ks, clearedAt: m.clearedAt};
   rwyKeep({...m, cleared: [...m.cleared, ...ks], clearedAt: all && !ui.paths ? Math.floor(Date.now() / 1000) : m.clearedAt});
-  renderMain(); document.getElementById("rwy-undo")?.focus({preventScroll: true});
+  topBar(fsPucks()); renderMain(); document.getElementById("rwy-undo")?.focus({preventScroll: true});
 }
 function rwyUndo(){
   const m = rwyMem(), u = ui.rwyUndo; if (!u) return;
   ui.rwyUndo = null; rwyKeep({...m, cleared: m.cleared.filter(k => !u.ks.includes(k)), clearedAt: u.clearedAt});
-  renderMain(); (document.getElementById("rwy-clear") || runwayKeys(""))?.focus({preventScroll: true});
+  topBar(fsPucks()); renderMain(); (document.getElementById("rwy-clear") || document.getElementById("rwy-hide") || runwayKeys(""))?.focus({preventScroll: true});
 }
 const RWY_PROOF = [["goal", "Does the job"], ["bugs", "Bugs"], ["reliability", "Reliability"], ["security", "Security"], ["speed", "Speed"], ["design", "Design"], ["clean_code", "Clean code"], ["ux", "Look and feel"]];
 function rwyProof(p){  // [{name, state: full|part|none, note}]: only what was recorded. A quality nobody recorded is "not checked", never assumed
@@ -6256,16 +6257,15 @@ function renderRunway(main, keep){  // returns where to leave the scroll
   const away = ui.goalAway;
   ui.goalAway = !open && ui.goal ? away || {top: keep} : null;
   const find = searching(), now = Date.now() / 1000, since = rwyLooked(now), finds = (p, ...says) => searchHit(p, ...says) || searchHit(chiefCopy(p), ...says);  // an open row shows what's on the copy Chief drives
-  const order = RWY_URGENT, urgent = k => (order.indexOf(k) + 4) % 4;
-  const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))), tracks = driven.filter(({p, g, t}) => { if (!find) return true; const {kind, say} = rwyPart(g, p), back = t.back && kind === "track"; return finds(p, goalTitle(p), g.title, RWY_STAGES[t.stage], back ? `Sent back to ${RWY_STAGES[t.stage]}` : say, GOAL_KINDS[kind]?.[1]) }).sort((a, b) => urgent(rwyPart(a.g, a.p).kind) - urgent(rwyPart(b.g, b.p).kind) || b.t.now - a.t.now || num(b.p.mr?.iid) - num(a.p.mr?.iid));  // on the same step, the highest PR number first
+  const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))), tracks = driven.filter(({p, g, t}) => { if (!find) return true; const {kind, say} = rwyPart(g, p), back = t.back && kind === "track"; return finds(p, goalTitle(p), g.title, RWY_STAGES[t.stage], back ? `Sent back to ${RWY_STAGES[t.stage]}` : say, GOAL_KINDS[kind]?.[1]) }).sort((a, b) => a.t.now - b.t.now || num(b.p.mr?.iid) - num(a.p.mr?.iid) || b.t.at - a.t.at || num(b.p.full_send_since) - num(a.p.full_send_since) || (fsTwin(a.p) < fsTwin(b.p) ? -1 : fsTwin(a.p) > fsTwin(b.p) ? 1 : 0));  // earliest stage first, then the highest PR number: a change moves down the page as it goes, into Merged under it
   const rows = goals.filter(g => g.chief.length < g.live.length && (!find || g.ps.some(p => finds(p, goalTitle(p), g.title, g.say, GOAL_KINDS[g.kind]?.[1], g.part.get(p)?.say)))), folds = tracks.length > 0 && !find, shut = folds && !ui.rwyGoals;  // the goals Chief hasn't got (all of): a count while he has others, the list when he has none
   const n = asks.length, T = tracks.length, calls = runwayCalls(all).filter(({g, e}) => !find || searchHit(null, e.summary, e.detail, g.title)), merged = runwayMerged().filter(r => !find || mergedFinds(r)), drives = driven.length > 0, judged = drives ? goals.filter(g => g.chief.length) : goals;  // a search narrows the lists, never the heading
   const count = (k, one, many) => { const c = judged.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
-  const look = goals.filter(g => g.chief.length < g.live.length && !judged.includes(g) && order.includes(g.kind)).length;
+  const look = goals.filter(g => g.chief.length < g.live.length && !judged.includes(g) && RWY_URGENT.includes(g.kind)).length;
   const {empty, part, bad, say} = boardGap(), noGoals = empty || part && !goals.length;  // no board to judge by: say that, never "Nothing needs you"
   const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
     || count("needs", "goal needs you", "goals need you") || empty || part || (bad ? "Couldn’t check your workspaces" : look || more ? drives ? "Chief needs nothing from you" : "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
-  const free = tracks.filter(({p, g}) => !order.includes(rwyPart(g, p).kind)).length, landed = merged.filter(r => r.ts > since).length, went = tracks.filter(({t}) => t.now - t.was > .001).length, sent = ui.rwySent && Date.now() - ui.rwySent.at < 300e3 && !asks.some(it => it.id === ui.rwySent.id) ? ui.rwySent : null;
+  const free = tracks.filter(({p, g}) => !RWY_URGENT.includes(rwyPart(g, p).kind)).length, landed = merged.filter(r => r.ts > since).length, went = tracks.filter(({t}) => t.now - t.was > .001).length, sent = ui.rwySent && Date.now() - ui.rwySent.at < 300e3 && !asks.some(it => it.id === ui.rwySent.id) ? ui.rwySent : null;
   const has = !free ? "" : free < T ? `Chief has the other ${free === 1 ? "change" : `${free} changes`}` : `Chief has ${T === 1 ? "the one change" : T === 2 ? "both changes" : `all ${T} changes`}`;
   const sub = find ? "" : [bad && `${say.replace(/[.\s]+$/, "")}.`, sent && `Sent: “${short(sent.label, 80)}”.`, has && `${has}${sent && !n ? ", and will ask if that changes" : ""}.`, !T && goals.length && "Chief isn't driving anything yet.",
     (landed || went) && `${[landed && `${landed} merged`, went && `${went} moved forward`].filter(Boolean).join(" and ")} since you last looked.`, look && T && `${look} goal${look > 1 ? "s" : ""} without Chief could use a look.`].filter(Boolean).join(" ");
@@ -6280,7 +6280,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
       : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", null];
     return h("div", {class: "rwynone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
   };
-  const some = ui.rwyAll || find ? merged : merged.slice(0, 10), undo = ui.rwyUndo, clearedAt = rwyMem().clearedAt;
+  const {clearedAt, hidden} = rwyMem(), tucked = hidden && !find, some = tucked ? [] : ui.rwyAll || find ? merged : merged.slice(0, 10), undo = ui.rwyUndo;
   main.append(h("div", {class: "rwy"},
     h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, head), sub && !noGoals ? h("p", {role: "status"}, sub) : null)),
     ask && !find ? runwayDecision(ask, goalOf(ask), true) : null,
@@ -6291,10 +6291,11 @@ function renderRunway(main, keep){  // returns where to leave the scroll
       h("ul", {}, tracks.map(x => rwyTrackEl(x, since, find ? null : ask)))) : null,
     find ? null : rwyBackEl(),
     merged.length || undo && !find ? h("section", {class: "rwysec", id: "rwy-merged"}, h("h2", {}, clearedAt ? `Merged since ${fsDayClock(clearedAt)}` : "Merged", merged.length ? h("span", {class: "muted"}, String(merged.length)) : null,
-        merged.length && !find ? h("button", {type: "button", id: "rwy-clear", class: "btn quiet sm", onclick: () => rwyClear(merged, true)}, "Clear all") : null),
+        merged.length && !find ? h("button", {type: "button", id: "rwy-hide", class: "btn quiet sm", "aria-label": `${tucked ? "Show" : "Hide"} merged changes`, "aria-expanded": String(!tucked), onclick: () => { rwyKeep({...rwyMem(), hidden: !hidden}); renderMain(); keysHere(() => document.getElementById("rwy-hide")?.focus({preventScroll: true})) }}, tucked ? "Show" : "Hide") : null,
+        merged.length && !find && !tucked ? h("button", {type: "button", id: "rwy-clear", class: "btn quiet sm", onclick: () => rwyClear(merged, true)}, "Clear all") : null),
       undo && !find ? h("div", {class: "rwyundo", role: "status"}, `Cleared ${undo.ks.length} merged change${undo.ks.length > 1 ? "s" : ""}.`, h("button", {type: "button", id: "rwy-undo", class: "btn quiet sm", onclick: rwyUndo}, "Undo")) : null,
-      h("ul", {}, some.map(r => rwyMergedEl(r, merged))),
-      merged.length > 10 && !find ? h("button", {type: "button", id: "rwy-all", class: "btn quiet sm", "aria-expanded": String(!!ui.rwyAll), onclick: () => { ui.rwyAll = !ui.rwyAll; renderMain() }}, ui.rwyAll ? "Show fewer" : `Show ${merged.length - 10} more`) : null) : null,
+      tucked ? null : h("ul", {}, some.map(r => rwyMergedEl(r, merged))),
+      merged.length > 10 && !find && !tucked ? h("button", {type: "button", id: "rwy-all", class: "btn quiet sm", "aria-expanded": String(!!ui.rwyAll), onclick: () => { ui.rwyAll = !ui.rwyAll; renderMain() }}, ui.rwyAll ? "Show fewer" : `Show ${merged.length - 10} more`) : null) : null,
     rows.length && folds ? h("section", {class: "rwysec"}, h("h2", {}, `${rows.length} goal${rows.length > 1 ? "s aren't" : " isn't"} fully with Chief`, h("button", {type: "button", id: "rwy-goals", class: "btn quiet sm", "aria-expanded": String(!shut), onclick: () => { ui.rwyGoals = shut; renderMain() }}, shut ? "Hand some over…" : "Hide"))) : null,
     rows.length && !shut ? h("table", {class: "rwyt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "rwyc-done"}, "Done"), h("th", {scope: "col", class: "rwyc-by"}, "Driven by"), h("th", {scope: "col", class: "rwyc-at"}, "Moved"))),
       h("tbody", {}, rows.flatMap(g => rwyGoalEl(g, now, find ? null : ask)))) : T || rows.length || find && hits ? null : runwayEmpty(),
