@@ -4516,6 +4516,10 @@ function modelLabel(id){  // claude-opus-5-5 → Opus 5.5, gpt-6-astra → GPT 6
   return out.join(" ") || String(id);
 }
 const fsSure = e => e.prob != null && isFinite(Number(e.prob)) ? Math.round(Math.min(1, Math.max(0, Number(e.prob))) * 100) : null;
+const fsMoved = (e, p) => {  // "1.0 reviewed/agent → 2.0 ci_green/ci" in words: "Reviewed → CI pending"
+  const m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
+  return !m ? "" : !m[1] || m[1] === "?" ? `Started at ${fsStepName(m[4], p)}` : m[1] === m[4] ? `Still at ${fsStepName(m[4], p)}` : `${fsStepName(m[1], p)} → ${fsStepName(m[4], p)}`;
+};
 function fsEntry(e, pin, p){  // one line of a full-send log: what happened, who did it and how long it took, then when; pin: its card's number in the swimlanes
   const bad = e.ok === false, g = bad ? "crashed" : Object.hasOwn(FS_GLYPH, e.kind) ? FS_GLYPH[e.kind] : "done";
   const when = num(e.ts) ? ago(Math.max(0, Date.now() / 1000 - num(e.ts)) / 3600) : "";
@@ -4526,7 +4530,7 @@ function fsEntry(e, pin, p){  // one line of a full-send log: what happened, who
   return h("li", {class: "fse" + (bad ? " err" : ""), "data-kind": String(e.kind || "")},
     h("span", {class: "fsg", "aria-hidden": "true"}, icon(g, 16, "")),
     h("div", {class: "fsb"},
-      h("div", {class: "fss"}, pin ? h("span", {class: "fspin", "aria-label": `Off ${pin}`}, String(pin)) : null, short(e.summary || e.kind || "event", 200)),
+      h("div", {class: "fss"}, pin ? h("span", {class: "fspin", "aria-label": `Off ${pin}`}, String(pin)) : null, short(fsMoved(e, p) || e.summary || e.kind || "event", 200)),
       e.detail ? h("div", {class: "fsd"}, short(e.detail, 140)) : null,
       meta.length || d ? h("div", {class: "fsm"}, meta.join(" · "), d && meta.length ? " · " : null, d ? h("span", {class: "fsdur"}, `took ${d}`) : null) : null),
     h("span", {class: "fswhen", title: num(e.ts) ? new Date(num(e.ts) * 1000).toLocaleString() : null}, when));
@@ -5782,7 +5786,7 @@ addEventListener("keydown", e => {
 addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
 const newGoal = () => post({cmd: "newGoal"});
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
-function runwayDecision(it, goal, first){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a trust prompt)
+function runwayDecision(it, goal, first, titled = false){  // titled: the page above already names the change  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a trust prompt)
   const id = "td-" + cssId(it.id), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
   const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
@@ -5796,7 +5800,7 @@ function runwayDecision(it, goal, first){  // one decision, answered here when a
   const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle({...p, campaign: null}) : it.meta;
   return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.id}\n${askSame(it)}\n${it.menu || ""}`},
     h("div", {class: "rwyask"},
-      h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
+      titled ? null : h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
       h("h2", {}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
       q ? rest.slice(0, 4).map(l => safeHttpUrl(l) ? askPara(l) : h("p", {}, short(plain(l), 400))) : why ? h("p", {}, short(plain(why), 400)) : null,
       facts.length || best ? h("dl", {}, [...facts.map(l => [ASK_PART.exec(l)[1], l.replace(ASK_PART, "")]), ...(best ? [["Chief suggests", `${can[0].label}: ${best}`]] : [])].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, short(plain(v), 400))])) : null,
@@ -6015,16 +6019,16 @@ function renderGoal(main, g){  // what you opened from Runway: where it stands, 
   main.append(h("div", {class: "rwy"},
     h("nav", {class: "rwycrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "rwy-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Runway")),
     h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, g.title), many ? h("p", {}, `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged`)
-        : h("p", {class: "rwywhere"}, prLink(p.mr), RWY_URGENT.includes(kind) ? goalPill(kind) : null, h("span", {}, [say, withChief, g.cur.of && `${g.cur.n} of ${g.cur.of} steps done`].filter(Boolean).join(" · ")))),
+        : h("p", {class: "rwywhere"}, prLink(p.mr), RWY_URGENT.includes(kind) ? goalPill(kind) : null, h("span", {}, [say, withChief, mine && (i => `${RWY_STAGES[i]}, part ${i + 1} of ${RWY_STAGES.length}`)(rwyTrack(p, 0).stage)].filter(Boolean).join(" · ")))),
       h("div", {class: "rwyacts"}, on ? h("button", {type: "button", id: "rwy-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.held.map(p => p.name), false, g.held)}, "Take back from Chief") : null,
         on < g.live.length ? goalDrive(g, "rwy-hand") : null)),
-    g.items.map((it, i) => runwayDecision(it, g, !i)),
+    g.items.map((it, i) => runwayDecision(it, g, !i, !many)),
     many ? h("section", {class: "rwysec"}, h("h2", {}, "Parts", goalBar(g)),
       h("table", {class: "rwyt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
         h("tbody", {}, g.ps.map(q => h("tr", {class: "rwyrow" + (q === p ? " on" : ""), onclick: e => { if (!e.target.closest("button, a")) show(q) }}, h("td", {}, h("button", {type: "button", id: "tl-" + cssId(fsTwin(q)), class: "rwyname", "aria-current": q === p ? "true" : null, title: "Show how it got here", onclick: () => show(q)}, goalTitle({...q, campaign: null})), prLink(q.mr)),
           h("td", {class: "rwysay"}, g.part.get(q).say, g.chief.includes(q) && rwyFor(q) ? `, with Chief ${rwyFor(q)}` : null), h("td", {}, g.part.get(q).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(q).kind)))))),
       more > 0 ? h("p", {class: "rwyrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null) : null,
-    h("section", {class: "rwysec rwytrail"}, h("h2", {}, many ? `How “${short(goalTitle({...p, campaign: null}), 80)}” got here` : "How it got here",
+    h("section", {class: "rwysec rwytrail"}, h("h2", {}, "How it got here",
         h("button", {type: "button", id: "tp-" + cssId(p.name), class: "btn quiet sm", title: "Its changes, its agent and its PR", onclick: () => openPuck(p)}, "Open workspace")),
       status ? h("div", {class: "fsask info"}, icon("info", 16), h("span", {}, status)) : null,
       moves ? fsTrail(p, fsPucks()) : h("p", {class: "rwyrest"}, mine ? "Chief hasn't made a move on it yet. Each one shows up here as it happens." : "Nothing recorded yet. Hand it to Chief, and each move shows up here."))));
