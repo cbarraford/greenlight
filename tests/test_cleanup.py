@@ -370,7 +370,7 @@ def test_post_merge_rejects_stale_and_ambiguous_done_rows(gl_home):
         {"rows": [{**done_row, "mr": {**done_row["mr"], "state": "closed"}}]},  # closed, not merged
         {"rows": [{**done_row, "mr": {**done_row["mr"], "sha": "h31-old"}}]},  # stale head sha
         {"rows": [{**done_row, "mr": {**done_row["mr"], "sha": ""}}]},  # missing head sha
-        {"rows": [{**done_row, "mr": {**done_row["mr"], "iid": True}}]},  # bool iid
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "iid": 30}}]},  # another MR opened from the same head
         {"rows": [{**done_row, "mr": None}]},  # no MR
         {"rows": [{**done_row, "_stale_forge": True}]},  # carried-forward stale forge row
         {"rows": [{**done_row, "local": {"state": "complete"}}]},  # local workspace row
@@ -394,6 +394,14 @@ def test_post_merge_rejects_stale_and_ambiguous_done_rows(gl_home):
     world_no_sha = World([{**_mr(31, "merged", "old-deploy"), "sha": None}])
     world_no_sha.tree("/w/old-deploy", tip="h31", merge="old-deploy")
     assert _evaluate(world_no_sha, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+    write_last({"rows": [{**done_row, "mr": {**done_row["mr"], "sha": None}}]})  # two unknown heads aren't a match
+    assert _evaluate(world_no_sha, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+
+    # A bool iid equals 1, but isn't MR !1
+    world_one = World([_mr(1, "merged", "old-deploy", sha="h31")])
+    world_one.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    write_last({"rows": [{**done_row, "mr": {**done_row["mr"], "iid": True}}]})
+    assert _evaluate(world_one, od, rp) == ("keep", "MR !1 merged, still to do: deploy")
 
     # Multi-step post-merge: stale row keeps all steps; exact match reports the remaining step
     (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
