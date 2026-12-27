@@ -192,7 +192,7 @@ def base_ref(path, target=None):
     remote = _repo_config.base_remote_name(path)
     remotes = (remote, "origin") if remote != "origin" else ("origin",)
     refs = ([f"{r}/{target}" for r in remotes] + [target] if target else [])
-    refs += _repo_config.default_base_refs(path, _git)
+    refs += _repo_config.default_base_refs(path, _git, remote=remote)
     for ref in dict.fromkeys(refs):
         if ref and (_git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") or "").strip():
             return ref

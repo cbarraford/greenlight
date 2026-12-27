@@ -561,33 +561,15 @@ def _git_config_files(path: str | Path | None, *, allow_linked: bool = True) -> 
 
 _INCLUDE_RE = re.compile(r"\[\s*include(?:if)?\b", re.I)
 _GLOBAL_REMOTE_RE = re.compile(r"\[\s*remote\b", re.I)
+_MULTI_SECTION_RE = re.compile(r'^[ \t]*\[(?:[^\]"\n]|"(?:\\.|[^"\\\n])*")*\][ \t]*\[', re.M)
+_INLINE_REMOTE_RE = re.compile(r'^[ \t]*\[[ \t]*remote(?:[^\]"\n]|"(?:\\.|[^"\\\n])*")*\][ \t]*[^\n#; \t]', re.M | re.I)
+_UNCLOSED_SECTION_RE = re.compile(r'^[ \t]*\[(?:[^\]"\n]|"(?:\\.|[^"\\\n])*")*(?:"(?:\\.|[^"\\\n])*\\?)?$', re.M)
 _CFG_ENV_OVERRIDES: tuple[str, ...] = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
 
 
 def _has_inline_section(text: str) -> bool:
-    """Linear O(N) check for multi-section lines (`[a] [b]`) or inline `[remote ...]` entries."""
-    for line in text.splitlines():
-        s = line.lstrip(" \t")
-        if not s.startswith("["):
-            continue
-        in_q, esc, end = False, False, -1
-        for i, ch in enumerate(s):
-            if esc:
-                esc = False
-            elif ch == "\\" and in_q:
-                esc = True
-            elif ch == '"':
-                in_q = not in_q
-            elif ch == "]" and not in_q:
-                end = i
-                break
-        if end == -1:
-            return True
-        rest = s[end + 1:].lstrip(" \t")
-        if rest and rest[0] not in ("#", ";"):
-            if rest[0] == "[" or s[1:end].lstrip(" \t").lower().startswith("remote"):
-                return True
-    return False
+    """Linear O(N) C-regex check for multi-section lines (`[a] [b]`), inline `[remote ...]` entries, or unclosed `[`."""
+    return bool(_MULTI_SECTION_RE.search(text) or _INLINE_REMOTE_RE.search(text) or _UNCLOSED_SECTION_RE.search(text))
 _DEFAULT_SYSTEM_GITCONFIG = Path("/etc/gitconfig")
 
 
@@ -802,10 +784,10 @@ def base_remote_name(path: str | Path | None) -> str:
     return _resolved_base(urls, bases, path=path)[0] or "origin"
 
 
-def default_base_refs(path: str | Path, git_fn: Any) -> list[str]:
+def default_base_refs(path: str | Path, git_fn: Any, *, remote: str | None = None) -> list[str]:
     """Fully-qualified candidate default-branch refs, base remote first: `refs/remotes/<rem>/HEAD`, then
     (on a fork) `refs/remotes/<rem>/<origin/HEAD branch>`, `main`, `master`, `develop`, then `origin` fallbacks."""
-    remote = base_remote_name(path)
+    remote = base_remote_name(path) if remote is None else remote
     remotes = (remote, "origin") if remote != "origin" else ("origin",)
     ohead_branch = ""
     if remote != "origin":

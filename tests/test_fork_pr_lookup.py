@@ -2316,6 +2316,18 @@ def test_commented_and_inline_remote_headers_honored_in_scan_and_repo_list(tmp_p
     assert repo_config.gh_resolved_bases(main) == []
     assert repo_config.remote_of(main) == ("github.com", "lingyicute/ghcli")
 
+    # Unclosed/malformed section headers fail closed via Git.
+    for bad_hdr in (
+        '[branch "x]y"',
+        '[branch "x\\',
+        '[remote "upstream"]\u00a0gh-resolved = base',
+        "[remote_bad] key = value",
+        '[] [remote "upstream"] gh-resolved = base',
+    ):
+        cfg.write_text(text + f"\n{bad_hdr}\n")
+        assert repo_config.remote_of(main) == ("", "")
+        assert repo_config.hook_stems(main) == []
+
 
 def test_local_gates_and_ws_state_select_upstream_develop_without_upstream_head(tmp_path, monkeypatch):
     """Targetless local_gates.base_ref and ws_state.base_ref select upstream/develop (not stale origin/develop)
