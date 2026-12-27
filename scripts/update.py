@@ -333,7 +333,7 @@ def _check_swap(ver: str) -> Path:
 def _restore(prev: str | None, wait: float) -> None:
     """Take a version that failed smoke() out of use. A failed first install doesn't wait for a tick: a busy one would leave
     the broken version live, and `swap --fresh` then refuses every retry."""
-    if prev is None:
+    if not prev:  # none, or a `current` that names no version
         current_link().unlink(missing_ok=True)
         return
     with drained(wait):

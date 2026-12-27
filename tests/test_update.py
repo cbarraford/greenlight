@@ -724,7 +724,7 @@ def _run_contended_swap(monkeypatch, first_fn, second_fn, pause_ver: str, watch_
     in_smoke = threading.Event()
     release_smoke = threading.Event()
     second_pointed = threading.Event()
-    second_settled = threading.Event()  # it waits for a lock, or moved `current`
+    second_settled = threading.Event()  # it waits for a lock, moved `current`, or ended
     second_done = threading.Event()
     real_smoke, real_point, real_flock = update.smoke, update._point, update._flock_until
 
@@ -761,6 +761,7 @@ def _run_contended_swap(monkeypatch, first_fn, second_fn, pause_ver: str, watch_
         finally:
             if done is not None:
                 done.set()
+                second_settled.set()
 
     t1 = threading.Thread(target=run_one, args=("first", first_fn))
     t2 = threading.Thread(target=run_one, args=("second", second_fn, second_done))
@@ -769,11 +770,13 @@ def _run_contended_swap(monkeypatch, first_fn, second_fn, pause_ver: str, watch_
     t2.start()
     # If second_fn is not serialized behind first_fn, let it finish before releasing first_fn's smoke
     # so the bad interleaving always happens, however slow the machine is.
-    assert second_settled.wait(timeout=10), "the second update neither waited nor moved `current`"
-    interleaved = second_pointed.is_set()
-    if interleaved:
-        second_done.wait(timeout=10)
-    release_smoke.set()
+    try:
+        assert second_settled.wait(timeout=10), "the second update neither waited, moved `current` nor ended"
+        interleaved = second_pointed.is_set()
+        if interleaved:
+            second_done.wait(timeout=10)
+    finally:
+        release_smoke.set()
     t1.join(timeout=15)
     t2.join(timeout=15)
     assert not t1.is_alive() and not t2.is_alive()
@@ -975,8 +978,8 @@ def test_adopt_waits_for_a_running_update(env):
 
 def test_the_scheduler_is_reinstalled_before_another_update_can_start(env, monkeypatch):
     s = env["skill"]
-    (s / "scripts").mkdir(parents=True)
-    (s / "VERSION").write_text("0.9.0\n")
+    backend(s, "0.9.0")
+    shutil.rmtree(s / ".git")  # a copy, not a checkout
     installed(env, "1.0.0")
     held: list[bool] = []
 
@@ -991,8 +994,15 @@ def test_the_scheduler_is_reinstalled_before_another_update_can_start(env, monke
     monkeypatch.setattr(update, "reschedule", hooked)
     assert update.adopt(wait=1)["scheduler"] == "unchanged"
     assert update.swap("1.0.0", wait=1)["scheduler"] == "unchanged"
-    # the adopted copy is a stub that can't pass the smoke test: roll back to a real version instead
-    installed(env, "1.1.0")
-    assert update.swap("1.1.0", wait=1)["ok"]
     assert update.rollback(wait=1)["scheduler"] == "unchanged"
-    assert held == [True] * 4
+    assert held == [True] * 3
+
+
+def test_failed_swap_removes_a_current_link_that_named_no_version(env):
+    installed(env, "1.0.0", broken=True)
+    installed(env, "1.1.0")
+    update.current_link().symlink_to(".")
+    with pytest.raises(update.UpdateError, match="compile"):
+        update.swap("1.0.0", wait=1)
+    assert update.active() is None
+    assert update.swap("1.1.0", wait=1, fresh=True)["current"] == "1.1.0"
