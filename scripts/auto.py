@@ -229,6 +229,101 @@ def own_model(a, engine):
     return harness.route(m, engine)[1] if m and harness.harness_of(m) in (engine, None) else m
 
 
+PRECHECK_TIMEOUT: float = 300
+AGENT_TIMEOUT_UNIT: float = 60
+_KILL_DRAIN_TIMEOUT = 5.0
+_KILL_REAP_TIMEOUT = 2.0
+_PGRP_POLL_INTERVAL = 0.02
+
+
+def _kill_pgrp(pgid: int, sig: int) -> None:
+    if pgid > 0 and pgid != os.getpgrp():
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, sig)
+
+
+def _wait_pgrp_gone(pgid: int, timeout: float = _KILL_REAP_TIMEOUT) -> None:
+    if pgid <= 0 or pgid == os.getpgrp():
+        return
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(_PGRP_POLL_INTERVAL, remaining))
+
+
+def _close_streams(p: subprocess.Popen[str]) -> None:
+    for stream in (p.stdin, p.stdout, p.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+
+def _reap_isolated(p: subprocess.Popen[str], pgid: int) -> None:
+    _close_streams(p)
+    if p.returncode is None:
+        with contextlib.suppress(OSError):
+            p.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            p.wait(timeout=_KILL_REAP_TIMEOUT)
+    _wait_pgrp_gone(pgid, timeout=_KILL_REAP_TIMEOUT)
+
+
+def _decode_timeout_output(exc: subprocess.TimeoutExpired) -> tuple[str, str]:
+    out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+    err = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+    return out, err
+
+
+def _run_isolated(cmd, *, input=None, cwd=None, env=None, shell=False, errors="strict", timeout=None):
+    """Run one synchronous command in an owned process group; on timeout, bound-kill and reap the group before returning."""
+    p = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+        shell=shell,  # noqa: S602 - only precheck passes shell=True (owner's own command)
+        text=True,
+        errors=errors,
+        start_new_session=True,
+    )
+    pgid = p.pid
+    try:
+        out_s, err_s = p.communicate(input=input, timeout=timeout)
+        _close_streams(p)
+        return subprocess.CompletedProcess(cmd, p.returncode, out_s, err_s)
+    except subprocess.TimeoutExpired as exc:
+        _kill_pgrp(pgid, signal.SIGKILL)
+        if p.stdin is not None:
+            with contextlib.suppress(OSError):
+                p.stdin.close()
+        out: str | bytes | None = exc.stdout
+        err: str | bytes | None = exc.stderr
+        try:
+            out, err = p.communicate(timeout=_KILL_DRAIN_TIMEOUT)
+        except subprocess.TimeoutExpired as drain:
+            if drain.stdout is not None:
+                out = drain.stdout
+            if drain.stderr is not None:
+                err = drain.stderr
+        except (OSError, ValueError):
+            pass
+        finally:
+            _reap_isolated(p, pgid)
+        raise subprocess.TimeoutExpired(cmd, timeout or 0, output=out, stderr=err) from None
+    except BaseException:
+        _kill_pgrp(pgid, signal.SIGKILL)
+        _reap_isolated(p, pgid)
+        raise
+
+
 def agent(a, engine, log):
     """(text, exit code, tokens): the run's step titles, plain lines and reply, and its diag token fields."""
     own = engine == provider(a)  # a model name only means something to its own harness
@@ -239,13 +334,13 @@ def agent(a, engine, log):
         import subscriptions  # noqa: PLC0415 - each automation attempt uses its own CLI credentials
 
         env = subscriptions.child_env({**os.environ, "GREENLIGHT_REQUEST": a["prompt"]}, engine, a.get("_subscription") or "default")
-        p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, errors="replace", env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=int(a.get("timeout") or 120) * 60)
+        p = _run_isolated(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), env=env,
+                          errors="replace", timeout=int(a.get("timeout") or 120) * AGENT_TIMEOUT_UNIT)
         out, err, code = p.stdout or "", p.stderr or "", p.returncode
         if harness.cli_never_ran(code, out):
             a["_never_ran_rc"] = code
     except subprocess.TimeoutExpired as e:
-        out, err = (x.decode(errors="replace") if isinstance(x, bytes) else x or "" for x in (e.stdout, e.stderr))
+        out, err = _decode_timeout_output(e)
         err, code = f"{err}\n[timed out]", 124
     except (ValueError, OSError) as e:  # an unusable harness: unknown, pi without bypass, binary missing
         out, err, code = str(e), "", 127
@@ -441,14 +536,17 @@ def execute(name):
                 if a.get("precheck"):
                     # shell on purpose: prechecks are the owner's own commands (`a || b`), like Orca's
                     try:
-                        p = subprocess.run(a["precheck"], shell=True, cwd=os.path.expanduser(a.get("cwd") or "~"),  # noqa: S602
-                                           text=True, capture_output=True, timeout=300)
+                        p = _run_isolated(a["precheck"], shell=True, cwd=os.path.expanduser(a.get("cwd") or "~"),  # noqa: S602, S604
+                                          timeout=PRECHECK_TIMEOUT)
                         log.write(f"$ precheck: {a['precheck']}\n{p.stdout}{p.stderr}[exit {p.returncode}]\n")
                         if p.returncode:  # 1: nothing to do; anything else: the precheck itself broke
                             rec |= {"status": "skipped" if p.returncode == 1 else "failed",
                                     "summary": tail(p.stdout or p.stderr, 200) or f"precheck exited {p.returncode}"}
-                    except subprocess.TimeoutExpired:
-                        log.write(f"$ precheck: {a['precheck']}\n[timed out]\n")
+                    except subprocess.TimeoutExpired as e:
+                        out, err = _decode_timeout_output(e)
+                        partial = f"{out}{err}"
+                        sep = "\n" if partial and not partial.endswith("\n") else ""
+                        log.write(f"$ precheck: {a['precheck']}\n{partial}{sep}[timed out]\n")
                         rec |= {"status": "failed", "summary": "precheck timed out"}
                     except (OSError, ValueError) as e:  # its folder is gone, or its output isn't text
                         log.write(f"$ precheck: {a['precheck']}\n{e}\n")

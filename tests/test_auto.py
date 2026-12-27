@@ -133,7 +133,7 @@ def test_automation_uses_same_harness_fallback_after_model_quota(signed_in_agent
         return auto.subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
 
     monkeypatch.setattr(auto.harness, "binary", lambda h: h)
-    monkeypatch.setattr(auto.subprocess, "run", run)
+    monkeypatch.setattr(auto, "_run_isolated", run)
     auto.execute("job")
     record = json.loads((auto.DIR / "runs.jsonl").read_text())
     assert models == ["gemini-4-neon-high", "gemini-3.8-flash-medium"]
@@ -157,7 +157,7 @@ def test_automation_uses_second_codex_subscription_before_other_provider(signed_
             return auto.subprocess.CompletedProcess(cmd, 1, "You've hit your usage limit", "")
         return auto.subprocess.CompletedProcess(cmd, 0, "done", "")
 
-    monkeypatch.setattr(auto.subprocess, "run", run)
+    monkeypatch.setattr(auto, "_run_isolated", run)
     result = auto._run_candidates({"prompt": "check", "provider": "codex"}, io.StringIO())
     assert result["status"] == "ok" and result["engine"] == "codex" and result["subscription"] == "b"
     assert seen == [("codex", str(gl_home / "codex-a")), ("codex", str(gl_home / "codex-b"))]
@@ -756,7 +756,110 @@ def test_automation_falls_back_when_claude_never_ran(signed_in_agents, gl_home, 
 
     # A timeout keeps both streams, and a final JSON line without a trailing newline stays parseable
     partial_json = json.dumps({"type": "result", "is_error": False, "result": "partial reply", "usage": {"input_tokens": 7, "output_tokens": 3}})
-    monkeypatch.setattr(auto.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(
+    monkeypatch.setattr(auto, "_run_isolated", lambda *a, **kw: (_ for _ in ()).throw(
         subprocess.TimeoutExpired(a[0], 1, output=partial_json.encode(), stderr=b"stderr warning")))
     out, code, toks = auto.agent({"prompt": "check", "provider": "claude", "cwd": str(tmp_path)}, "claude", io.StringIO())
     assert code == 124 and "partial reply" in out and "stderr warning" in out and toks.get("in_tokens") == 7, (out, code, toks)
+
+
+def test_timed_out_agent_and_precheck_kill_child_writers_and_keep_partial_output(signed_in_agents, gl_home, tmp_path, monkeypatch):
+    """Issue #1052: timed-out agent and shell precheck kill their owned process group before clearing the live marker."""
+    import io
+
+    # 1. Timed-out agent: spawns a delayed child writer in its process group, prints partial JSON + stderr, then hangs
+    agent_sentinel = tmp_path / "agent-late.txt"
+    partial_json = json.dumps({"type": "result", "is_error": False, "result": "partial agent work",
+                               "usage": {"input_tokens": 11, "output_tokens": 4}})
+    fake_claude = tmp_path / "claude"
+    fake_claude.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s' '{partial_json}'\n"
+        "printf 'agent stderr note\\n' >&2\n"
+        f'(sleep 0.5; echo late > "{agent_sentinel}") &\n'
+        "sleep 10\n"
+    )
+    fake_claude.chmod(0o755)
+    monkeypatch.setitem(auto.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(auto.CONFIG, "harnesses", {"claude": {"bin": str(fake_claude), "bypass": True}})
+    monkeypatch.setattr(auto, "AGENT_TIMEOUT_UNIT", 0.25)
+
+    out, code, toks = auto.agent({"prompt": "check", "provider": "claude", "cwd": str(tmp_path), "timeout": 1}, "claude", io.StringIO())
+    assert code == 124 and "partial agent work" in out and "agent stderr note" in out and "[timed out]" in out
+    assert toks.get("in_tokens") == 11 and toks.get("out_tokens") == 4
+
+    auto.save({"agent-job": {"schedule": "* * * * *", "prompt": "check", "provider": "claude", "cwd": str(tmp_path), "timeout": 1}})
+    auto.execute("agent-job")
+    assert not auto.alive("agent-job") and not (auto.DIR / "agent-job.pid").exists()
+    rec = json.loads((auto.DIR / "runs.jsonl").read_text().splitlines()[-1])
+    assert rec["status"] == "failed" and rec["engine"] == "claude" and rec.get("in_tokens") == 11
+    assert "[timed out]" in Path(rec["log"]).read_text() and "partial agent work" in Path(rec["log"]).read_text()
+
+    # 2. Timed-out shell precheck: spawns a delayed child writer, prints partial output, then hangs
+    precheck_sentinel = tmp_path / "precheck-late.txt"
+    monkeypatch.setattr(auto, "PRECHECK_TIMEOUT", 0.25)
+    monkeypatch.setattr(auto, "agent", lambda *a: (_ for _ in ()).throw(AssertionError("agent must not run after precheck timeout")))
+    auto.save({"precheck-job": {
+        "schedule": "* * * * *",
+        "prompt": "check",
+        "cwd": str(tmp_path),
+        "precheck": f'printf "checking partial\\n"; (sleep 0.5; echo late > "{precheck_sentinel}") & sleep 10',
+    }})
+    auto.execute("precheck-job")
+    assert not auto.alive("precheck-job") and not (auto.DIR / "precheck-job.pid").exists()
+    rec2 = json.loads((auto.DIR / "runs.jsonl").read_text().splitlines()[-1])
+    assert rec2["status"] == "failed" and rec2["summary"] == "precheck timed out"
+    precheck_log = Path(rec2["log"]).read_text()
+    assert "checking partial" in precheck_log and "[timed out]" in precheck_log
+
+    # Wait past both delayed writers' windows: neither sentinel may appear after failure
+    time.sleep(0.8)
+    assert not agent_sentinel.exists(), "timed-out agent child wrote after failure"
+    assert not precheck_sentinel.exists(), "timed-out precheck child wrote after failure"
+
+
+def test_timed_out_precheck_bounds_reaping_and_preserves_detached_service(gl_home, tmp_path, monkeypatch):
+    """An intentionally detached service in its own session survives a timeout without hanging reaping."""
+    import contextlib
+    import signal
+
+    detached_pid_file = tmp_path / "detached.pid"
+    detached_ok = tmp_path / "detached.ok"
+    in_group_late = tmp_path / "in-group-late.txt"
+    helper = tmp_path / "spawn_detached.py"
+    detached_cmd = f'sleep 0.6; printf alive > "{detached_ok}"; sleep 5'
+    helper.write_text(
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"detached = subprocess.Popen(['/bin/sh', '-c', {detached_cmd!r}], start_new_session=True)\n"
+        f"Path({str(detached_pid_file)!r}).write_text(str(detached.pid))\n"
+        "sys.stdout.write('partial before timeout\\n'); sys.stdout.flush()\n"
+        "time.sleep(10)\n"
+    )
+    monkeypatch.setattr(auto, "PRECHECK_TIMEOUT", 0.45)
+    monkeypatch.setattr(auto, "_KILL_DRAIN_TIMEOUT", 0.2)
+    monkeypatch.setattr(auto, "_KILL_REAP_TIMEOUT", 0.5)
+    auto.save({"detached-job": {
+        "schedule": "* * * * *",
+        "prompt": "check",
+        "cwd": str(tmp_path),
+        "precheck": f'({sys.executable} "{helper}") & (sleep 0.85; echo late > "{in_group_late}") & sleep 10',
+    }})
+    t0 = time.monotonic()
+    try:
+        auto.execute("detached-job")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0, f"reaping hung on detached service holding pipes ({elapsed:.2f}s)"
+        assert not auto.alive("detached-job") and not (auto.DIR / "detached-job.pid").exists()
+        rec = json.loads((auto.DIR / "runs.jsonl").read_text().splitlines()[-1])
+        assert rec["status"] == "failed" and rec["summary"] == "precheck timed out"
+        assert "partial before timeout" in Path(rec["log"]).read_text()
+        deadline = time.monotonic() + 2.0
+        while not detached_ok.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert detached_ok.exists() and detached_ok.read_text() == "alive"
+        time.sleep(0.3)
+        assert not in_group_late.exists()
+    finally:
+        if detached_pid_file.exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.killpg(int(detached_pid_file.read_text()), signal.SIGKILL)
