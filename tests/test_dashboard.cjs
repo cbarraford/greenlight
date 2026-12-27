@@ -2208,7 +2208,10 @@ test("Runway: your place holds on a board with only merged changes, and through 
     const wheel = async (dy, w = p) => {
       const b = await w.locator("#main").boundingBox();
       await w.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+      await settle(w);  // WebKit scrolls off the last frame it drew: a wheel right behind a redraw can be lost
+      const to = await w.evaluate(dy => { const m = document.getElementById("main"); return Math.max(0, Math.min(m.scrollTop + dy, m.scrollHeight - m.clientHeight)) }, dy);
       await w.mouse.wheel(0, dy);
+      await w.waitForFunction(to => Math.abs(document.getElementById("main").scrollTop - to) < .5, to);  // WebKit glides there over about 200 ms: two frames in, it's only partway
       await settle(w);
     };
     const merged = Array.from({length: 10}, (_, i) => ({...puck("m" + i, "Change " + i, "idle"), mr: {iid: i + 1, ref: "#" + (i + 1), forge: "github", title: "Change " + i, state: "merged", merged_at: new Date((now - i) * 1000).toISOString()}}));
