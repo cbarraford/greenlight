@@ -329,7 +329,7 @@ import XCTest
             relaunch(args)
             title("Two answers needed")
             shot("loft-" + look)
-            found += try audit("loft", look, known: readable)
+            found += try audit("loft", look, known: underTheBar)
             app.swipeUp()  // what the tab bar covered
             shot("loft-lower-" + look)
             found += try audit("loft-lower", look, known: readable)

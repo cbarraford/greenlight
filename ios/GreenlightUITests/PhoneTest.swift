@@ -137,11 +137,12 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// What Apple's accessibility audit finds on this screen, all of it. `known`: what a new screen's own test says is right as it is, and why.
     /// `wide`: one line may grow in width alone, as in a button with a fixed height, and a navigation bar's title keeps its size.
-    func audit(_ screen: String, _ look: String, wide: Bool = false, known: () -> (XCUIAccessibilityAuditIssue) -> Bool = { { _ in false } }) throws -> [String] {
-        let before = places(try app.snapshot())
+    /// `again`: look a second time if the audit itself moved the words. Only for the system's time pickers: it makes them grow as it starts,
+    /// then finds words where they no longer are. They stay that way, so the second look is at a still screen.
+    func audit(_ screen: String, _ look: String, wide: Bool = false, again: Bool = false, known: () -> (XCUIAccessibilityAuditIssue) -> Bool = { { _ in false } }) throws -> [String] {
+        let before = again ? places(try app.snapshot()) : []
         var found = try issues(screen, look, known()), now = try app.snapshot()
-        // The audit makes the system's time pickers grow as it starts, and then finds words where they no longer are. They stay that way, so a second look is at a still screen
-        if places(now) != before { (found, now) = (try issues(screen, look, known()), try app.snapshot()) }  // `known` is asked again: it may compare with a picture
+        if again, places(now) != before { (found, now) = (try issues(screen, look, known()), try app.snapshot()) }  // `known` is asked again: it may compare with a picture
         // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
         let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(now).filter { !bars.contains($0.key) }
         if look == "large" {
@@ -180,6 +181,12 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     func readable() -> (XCUIAccessibilityAuditIssue) -> Bool {
         let shot = app.screenshot().image
         return { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(shot, $0.frame) >= 4.5 } ?? false }
+    }
+
+    /// `readable`, and only for what the tab bar lies over. The bar's own words, and everything clear of it, are Apple's to judge.
+    func underTheBar() -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let fine = readable(), bar = app.tabBars.firstMatch.frame, own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
+        return { i in fine(i) && i.element.map { $0.frame.intersects(bar) && !own.contains($0.label) } ?? false }
     }
 
     /// This part of the picture, four bytes a pixel: red, green, blue and nothing.

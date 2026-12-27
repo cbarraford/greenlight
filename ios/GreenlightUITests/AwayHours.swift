@@ -41,6 +41,6 @@ import XCTest
         on.switches.firstMatch.tap()
         see(app.staticTexts["From"])
         // the time inside Apple's own picker has no element of its own; the lines above check it's read out
-        XCTAssertEqual(try audit("away", "dark", known: { { $0.auditType == .elementDetection && $0.element == nil } }), [])  // last: Apple's audit leaves the time pickers deformed and the switch deaf
+        XCTAssertEqual(try audit("away", "dark", again: true, known: { { $0.auditType == .elementDetection && $0.element == nil } }), [])  // last: Apple's audit leaves the time pickers deformed and the switch deaf
     }
 }
