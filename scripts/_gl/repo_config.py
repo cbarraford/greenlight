@@ -454,8 +454,9 @@ def repo_name(main: str | Path) -> str:
 
 
 _GH_RESOLVED_RE = re.compile(r"^\s*gh-resolved\s*=\s*(.+?)\s*$", re.M | re.I)
-_EXT_SECTION_RE = re.compile(r'^[ \t]*\[extensions\]([^\n]*)$((?:\n(?![ \t]*\[).*)*)', re.M | re.I)
+_EXT_SECTION_RE = re.compile(r'^[ \t]*\[extensions\]([^\n]*(?:\n(?![ \t]*\[).*)*)', re.M | re.I)
 _WT_CFG_LINE_RE = re.compile(r"^[ \t]*worktreeConfig(?:[ \t]*=[ \t]*(.*?))?[ \t]*$", re.M | re.I)
+_GIT_INT_RE = re.compile(r"^[+-]?(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)[kmg]?$")
 _HOST_NORM: dict[str, str] = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}
 
 
@@ -468,7 +469,7 @@ def _strip_git_val(raw: str) -> str:
 
 
 def _parse_git_bool(raw: str | None) -> bool | None:
-    """Parse a Git config boolean value (bare key, true/yes/on, false/no/off/'', or integer w/ optional k/m/g)."""
+    """Parse a Git config boolean value (bare key, true/yes/on, false/no/off/'', or decimal/octal/hex int)."""
     if raw is None:
         return True
     tok = _strip_git_val(raw).lower()
@@ -476,19 +477,18 @@ def _parse_git_bool(raw: str | None) -> bool | None:
         return True
     if tok in ("false", "no", "off", ""):
         return False
-    num = tok[:-1] if len(tok) > 1 and tok[-1] in "kmg" else tok
-    try:
-        return int(num, 0) != 0
-    except ValueError:
+    if not _GIT_INT_RE.fullmatch(tok):
         return None
+    digits = tok.rstrip("kmg").lstrip("+-")
+    base = 16 if digits.startswith("0x") else 8 if digits.startswith("0") and len(digits) > 1 else 10
+    return int(digits, base) != 0
 
 
 def _worktree_config_enabled(text: str) -> bool:
     """Git boolean evaluation of extensions.worktreeConfig (last value wins; supports single-line sections and ints)."""
     val = False
     for sec in _EXT_SECTION_RE.finditer(text):
-        body = f"{sec[1]}\n{sec[2]}" if sec[1].strip() and not sec[1].lstrip().startswith(("#", ";")) else sec[2]
-        for m in _WT_CFG_LINE_RE.finditer(body):
+        for m in _WT_CFG_LINE_RE.finditer(sec[1]):
             parsed = _parse_git_bool(m[1])
             if parsed is not None:
                 val = parsed

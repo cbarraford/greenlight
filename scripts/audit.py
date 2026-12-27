@@ -1198,6 +1198,7 @@ def origin_push_url(path, project, forge):
     url, host, repo = _validated_remote_url(path, "origin", forge, push=True)
     if not url:
         return None
+    # Refuse a push URL pointing at a different repo than origin's fetch URL (e.g. a fork tampered to push upstream).
     furl, fhost, frepo = _validated_remote_url(path, "origin", forge, push=False)
     if not (furl and fhost.lower() == host.lower() and frepo.lower() == repo.lower()):
         return None

@@ -3095,12 +3095,24 @@ def _scan_inputs(only=None):
     terminals: dict = {}
     for t in term_list:
         terminals.setdefault(t["worktreeId"], []).append(t)
-    projects = {w["repoId"]: fp for w in full.values() if (fp := forge_project(w.get("projectId")))}
+    # Build repo-wide projects from shared-config worktrees (skipping per-worktree config.worktree overrides unless all have one).
+    projects: dict[str, tuple[str, str]] = {}
+    fallback_projects: dict[str, tuple[str, str]] = {}
+    for w in full.values():
+        rid, fp = w["repoId"], forge_project(w.get("projectId"))
+        if not fp:
+            continue
+        if _repo_config.has_worktree_config(w.get("path")):
+            fallback_projects[rid] = fp
+        else:
+            projects[rid] = fp
+    for rid, fp in fallback_projects.items():
+        projects.setdefault(rid, fp)
     # If an ADE (e.g. legacy Orca) reported origin's projectId for a local fork with gh-resolved = base, upgrade it to the base repo.
     seen_rids: set[str] = set()
     for w in full.values():
         rid, wpath = w.get("repoId"), w.get("path")
-        if not rid or rid in seen_rids or not (wpath and os.path.isdir(wpath)):
+        if not rid or rid in seen_rids or not (wpath and os.path.isdir(wpath)) or _repo_config.has_worktree_config(wpath):
             continue
         seen_rids.add(rid)
         if (fo := ade_common.fork_origin(wpath)) and (fg := forge_for_host(fo[0])) == "github":
@@ -3155,6 +3167,20 @@ def _stopped_rebase(w, members):
     return found if found or fullsend.member(path, wid=wid, snapshot=members) else fullsend.rebasing(path)
 
 
+def _row_project_and_fork(w, projects, fork_by_repo):
+    """Resolve (forge, project, head_repo, base_remote) for one worktree, isolating per-worktree config.worktree overrides."""
+    wpath = w.get("path") or ""
+    wt_cfg = _repo_config.has_worktree_config(wpath)
+    forge, project = (forge_project(w.get("projectId")) if wt_cfg else None) or projects.get(w["repoId"], ("", ""))
+    fo = ade_common.fork_origin(wpath) if wt_cfg else fork_by_repo.get(w["repoId"])
+    if fo and (fg := forge_for_host(fo[0])) == "github":
+        if wt_cfg or (forge == fg and project.lower() == fo[1].lower()):
+            return fg, fo[3], fo[1], fo[2]
+        if forge == fg and project.lower() == fo[3].lower():
+            return forge, project, fo[1], fo[2]
+    return forge, project, "", ""
+
+
 def _scan_rows(wts, projects, backfills, save=False):
     """-> (rows, skipped, superseded_backfills) for every trackable worktree."""
     import workbench
@@ -3162,12 +3188,11 @@ def _scan_rows(wts, projects, backfills, save=False):
     rows, skipped, bases = [], 0, base_branches(wts)
     import fullsend  # noqa: PLC0415
     members = fullsend.members()
-    fork_by_repo: dict[str, tuple[str, str, str]] = {}
+    fork_by_repo: dict[str, tuple[str, str, str, str] | None] = {}
     for w in wts:
         rid, wpath = w.get("repoId"), w.get("path")
         if rid and rid not in fork_by_repo and wpath and os.path.isdir(wpath) and not _repo_config.has_worktree_config(wpath):
-            fo = ade_common.fork_origin(wpath)
-            fork_by_repo[rid] = (fo[1], fo[2], fo[3]) if fo else ("", "", "")
+            fork_by_repo[rid] = ade_common.fork_origin(wpath)
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")
         rebase = None if branch or w.get("isMainWorktree") else _stopped_rebase(w, members)
@@ -3176,17 +3201,7 @@ def _scan_rows(wts, projects, backfills, save=False):
         if w.get("isMainWorktree") or not branch or on_base({**w, "branch": branch}, bases):
             skipped += 1  # main checkouts, detached HEADs (cache trees), base-branch copies
             continue
-        wpath = w.get("path") or ""
-        wt_cfg = bool(wpath and _repo_config.has_worktree_config(wpath))
-        forge, project = (forge_project(w.get("projectId")) if wt_cfg else None) or projects.get(w["repoId"], ("", ""))
-        hrepo, brem = "", ""
-        if wt_cfg:
-            if (fo := ade_common.fork_origin(wpath)) and (fg := forge_for_host(fo[0])) == "github":
-                forge, project, hrepo, brem = fg, fo[3], fo[1], fo[2]
-        elif forge == "github":
-            cand_hr, cand_br, cand_base = fork_by_repo.get(w["repoId"], ("", "", ""))
-            if cand_hr and cand_base.lower() == project.lower():
-                hrepo, brem = cand_hr, cand_br
+        forge, project, hrepo, brem = _row_project_and_fork(w, projects, fork_by_repo)
         local = workbench.local_record(w, forge, save)
         if local:
             forge, project = "", w.get("repo") or _repo_config.repo_name(w["repoId"])
@@ -3287,9 +3302,8 @@ def _row_head_repo(r):
     if "_head_repo" in r:
         return r["_head_repo"] or ""
     path = r.get("path") or ""
-    if path and os.path.isdir(path) and (fo := ade_common.fork_origin(path)):
-        if fo[3].lower() == (r.get("project") or "").lower():
-            return fo[1]
+    if path and os.path.isdir(path) and (fo := ade_common.fork_origin(path)) and fo[3].lower() == (r.get("project") or "").lower():
+        return fo[1]
     return ""
 
 

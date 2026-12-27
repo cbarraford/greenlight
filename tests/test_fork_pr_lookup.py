@@ -287,9 +287,13 @@ def test_git_config_parsing_keeps_first_url_handles_mixed_case_and_worktree_conf
     cfg.write_text(base_cfg + "[extensions]\n\tworktreeConfig\n", encoding="utf-8")
     assert repo_config.gh_resolved_bases(wt) == ["upstream"]
 
-    # Numeric Git booleans and single-line [extensions] section match `git config --type=bool`.
-    cfg.write_text(base_cfg + "[extensions]\n\tworktreeConfig = 2\n", encoding="utf-8")
-    assert repo_config.gh_resolved_bases(wt) == ["upstream"]
+    # Numeric Git booleans (incl. octal leading zero) and single-line [extensions] section match `git config --type=bool`.
+    for truthy in ("2", "01", "010"):
+        cfg.write_text(base_cfg + f"[extensions]\n\tworktreeConfig = {truthy}\n", encoding="utf-8")
+        assert repo_config.gh_resolved_bases(wt) == ["upstream"], truthy
+    for falsy in ("00", "1_0"):  # 00 is false; Python underscore literal 1_0 is rejected by Git
+        cfg.write_text(base_cfg + f"[extensions]\n\tworktreeConfig = {falsy}\n", encoding="utf-8")
+        assert repo_config.gh_resolved_bases(wt) == [], falsy
     cfg.write_text(base_cfg + "[extensions]\n\tworktreeConfig = true\n\tworktreeConfig = 00\n", encoding="utf-8")
     assert repo_config.gh_resolved_bases(wt) == []
     cfg.write_text(base_cfg + "[extensions] worktreeConfig = true\n", encoding="utf-8")
@@ -347,20 +351,30 @@ def test_per_worktree_config_isolates_project_and_head_repo_across_worktrees(tmp
     main_info = ade_common.git_info(str(main))
     wt_info = ade_common.git_info(str(wt))
     wt2_info = ade_common.git_info(str(wt2))
-    wts = [
-        {**main_info, "id": str(main), "worktreeId": str(main), "displayName": "main", "comment": "", "agents": []},
-        {**wt_info, "id": str(wt), "worktreeId": str(wt), "displayName": "feat", "comment": "Fix", "agents": []},
-        {**wt2_info, "id": str(wt2), "worktreeId": str(wt2), "displayName": "other", "comment": "Other", "agents": []},
-    ]
-    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": wts})
+    main_rec = {**main_info, "id": str(main), "worktreeId": str(main), "displayName": "main", "comment": "", "agents": []}
+    wt_rec = {**wt_info, "id": str(wt), "worktreeId": str(wt), "displayName": "feat", "comment": "Fix", "agents": []}
+    wt2_rec = {**wt2_info, "id": str(wt2), "worktreeId": str(wt2), "displayName": "other", "comment": "Other", "agents": []}
     monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
 
-    res = greenlight.scan(save=False)
-    by_name = {r["name"]: r for r in res["rows"]}
-    assert by_name["feat"]["project"] == "org/app" and by_name["feat"]["_head_repo"] == "you/app"
-    assert by_name["feat"]["mr"] is not None and by_name["feat"]["mr"]["iid"] == 12
-    assert by_name["other"]["project"] == "you/app" and by_name["other"]["_head_repo"] == ""
-    assert by_name["other"]["mr"] is None
+    # Order-independent: all three orderings keep wt on org/app (with _head_repo=you/app) and wt2 on you/app (with _head_repo="").
+    for order in ([main_rec, wt_rec, wt2_rec], [main_rec, wt2_rec, wt_rec], [wt_rec, main_rec, wt2_rec]):
+        monkeypatch.setattr(greenlight, "orca", lambda *a, wts=order, **k: {"worktrees": wts})
+        res = greenlight.scan(save=False)
+        by_name = {r["name"]: r for r in res["rows"]}
+        assert by_name["feat"]["project"] == "org/app" and by_name["feat"]["_head_repo"] == "you/app"
+        assert by_name["feat"]["mr"] is not None and by_name["feat"]["mr"]["iid"] == 12
+        assert by_name["other"]["project"] == "you/app" and by_name["other"]["_head_repo"] == ""
+        assert by_name["other"]["mr"] is None
+
+    # Direct _row_head_repo fallback matches only when the row's project matches the checkout's upstream base.
+    assert greenlight._row_head_repo({"forge": "github", "path": str(wt), "project": "org/app"}) == "you/app"
+    assert greenlight._row_head_repo({"forge": "github", "path": str(wt), "project": "you/app"}) == ""
+    assert greenlight._row_head_repo({"forge": "github", "path": str(wt), "project": "other/app"}) == ""
+    # _row_project_and_fork mismatch guard: shared fork_by_repo does not leak into a row for an unrelated project.
+    assert greenlight._row_project_and_fork(
+        {"repoId": str(main), "path": str(wt2)}, {str(main): ("github", "other/app")},
+        {str(main): ("github.com", "you/app", "upstream", "org/app")},
+    ) == ("github", "other/app", "", "")
 
 
 def test_cross_host_gh_resolved_keeps_origin_everywhere_and_custom_remote_name_works(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
