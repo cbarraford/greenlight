@@ -127,13 +127,6 @@ a{{color:var(--reviewers)}}code{{font-size:12px}}ul.changes{{margin:0;padding-le
 <div class=bar>{bar}</div><ul class=legend>{legend}</ul>{''.join(sections)}</main></body></html>"""
 
 
-def format_text_summary(res: dict[str, Any]) -> str:
-    """Compact plain-text summary of a scan result (one line per visible workspace)."""
-    rows = [r for r in res.get("rows") or () if not (r.get("next") or {}).get("hidden")]
-    lines = [f"{r['name']} [{r['next']['owner']}/{r['next']['step']}]: {r['next']['action']}" for r in rows]
-    return "\n".join(lines)
-
-
 def history_file(state: Path, name: str) -> Path:
     """Return the markdown history path for workspace `name`."""
     return state / "history" / (name.replace("/", "__") + ".md")

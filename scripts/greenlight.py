@@ -193,11 +193,6 @@ def retry_wait(i, err="", rate_limited=False):
     return _proc.retry_wait(i, err=err, rate_limited=rate_limited)
 
 
-def _spend_backoff(secs):
-    """Take secs from this process's rate-limit budget; False when it's spent (the call fails instead of sleeping)."""
-    return _proc.spend_backoff(secs)
-
-
 def scrub(err):
     """stderr without the names a forge CLI echoes (URLs, quoted repos and branches, !N / #N): a repo called
     login-service or MR !429 mustn't decide a failure's class or whether it's retried."""
@@ -533,10 +528,6 @@ def _gh_host_flags(project):
     return _forge.gh_host_flags(project, gl=_SELF)
 
 
-def _host_for_gl_path(path):
-    return _forge.host_for_gl_path(path, gl=_SELF)
-
-
 def gl(path, host=""):
     return _forge.gl_api(path, host=host, gl=_SELF)
 
@@ -608,10 +599,6 @@ def seed_row_main(row):
         seed_mains({row["path"]: (row.get("forge"), proj)})
 
 
-def _lifecycle_names(project):
-    return _lifecycle.lifecycle_names(project)
-
-
 def _repo_lifecycle(project):
     return _lifecycle.repo_lifecycle(project, gl=_SELF)
 
@@ -667,10 +654,6 @@ _JSON_FILE_CACHE: dict[str, tuple[tuple[str, int, int, int, int], str]] = {}
 _SCAN_CLOCK_ID: str | None = None
 
 
-def _clone_lifecycle_doc(doc):
-    return _lifecycle.clone_lifecycle_doc(doc)
-
-
 def clear_caches():
     """Reset in-process stat-keyed caches (for tests and explicit invalidation)."""
     global _SCAN_CLOCK_ID
@@ -686,10 +669,6 @@ def _file_stat_key(path):
 
 def _prompts_stat_key(main):
     return _lifecycle.prompts_stat_key(main, stat_key_fn=diag.stat_key)
-
-
-def _is_repo_untrusted(main):
-    return _lifecycle.is_repo_untrusted(main, UNTRUSTED)
 
 
 def _lifecycle_cache_key(project):
@@ -719,20 +698,12 @@ def _stamp(text):
     return _lifecycle.stamp(text)
 
 
-def _scp_url(remote):
-    return _lifecycle.scp_url(remote)
-
-
 def _forge_key(remote):
     return _lifecycle.forge_key(remote)
 
 
 def _base_id(project, kind, f=None):
     return _lifecycle.base_id(project, kind, f, gl=_SELF)
-
-
-def _part_hash(doc, k):
-    return _lifecycle.part_hash(doc, k)
 
 
 def _follow_base(project, doc, stamp):
@@ -743,10 +714,6 @@ def stamped_lifecycle_md(project, doc, unsent=()):
     return _lifecycle.stamped_lifecycle_md(project, doc, unsent=unsent, gl=_SELF)
 
 
-def _settled_md(project, doc):
-    return _lifecycle.settled_md(project, doc, state=STATE, root=ROOT)
-
-
 def _as_saved(project, f, text, kind):
     return _lifecycle.as_saved(project, f, text, kind, root=ROOT)
 
@@ -755,20 +722,8 @@ def _writes(project, doc):
     return _lifecycle.writes(project, doc)
 
 
-def _keeps_stamp(project, prev, kind, bid):
-    return _lifecycle.keeps_stamp(project, prev, kind, bid, gl=_SELF)
-
-
 def _parse_lifecycle(f, text, source):
     return _lifecycle.parse_lifecycle(f, text, source, root=ROOT)
-
-
-def _format_stage(i, s):
-    return _lifecycle.format_stage(i, s)
-
-
-def _format_options(opts):
-    return _lifecycle.format_options(opts)
 
 
 def lifecycle_md(repo, doc):
@@ -853,10 +808,6 @@ _MAC_BUILD_RE = _lifecycle._MAC_BUILD_RE
 _MAC_PKG_RE = _lifecycle._MAC_PKG_RE
 _MAC_REASON_CACHE: dict[str, tuple[float, str | None]] = {}
 _MAC_REASON_TTL = _lifecycle._MAC_REASON_TTL
-
-
-def _read_head(path, limit=8192):
-    return _lifecycle.read_head(path, limit)
 
 
 def _scan_mac_tree(root):
@@ -980,10 +931,6 @@ def waivable(defects, unproven):
     return _verify_store.waivable(defects, unproven, config=CONFIG, verify_grade_mod=verify_grade)
 
 
-def _note_line(x):
-    return _verify_store.note_line(x)
-
-
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                       scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
                       required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
@@ -996,14 +943,6 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
         required_gates=required_gates, docs_fasttrack=docs_fasttrack,
         required_scenarios=required_scenarios, revision_verified=revision_verified,
     )
-
-
-def _mr_row(project, iid):
-    return _verify_store.mr_row(project, iid, state=STATE)
-
-
-def _workspace_path_for_mr(project, iid, workspace=""):
-    return _verify_store.workspace_path_for_mr(project, iid, workspace, state=STATE)
 
 
 def _trigger_verify_microtick(project, iid, workspace="", spawn=True, reason="verify"):
@@ -1037,10 +976,6 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
     )
 
 
-def _load_grade_file(path_str):
-    return _verify_store.load_grade_file(path_str)
-
-
 _GRADE_LISTS = _verify_store._GRADE_LISTS
 
 
@@ -1059,20 +994,6 @@ def _diff_plan(project, iid, sha, workspace=""):
     )
 
 
-def _repo_root(path):
-    return _verify_store.repo_root(path)
-
-
-def _checkout_at(path, sha):
-    return _verify_store.checkout_at(path, sha)
-
-
-def _diff_files(path, target, sha):
-    import local_gates  # noqa: PLC0415
-
-    return _verify_store.diff_files(path, target, sha, local_gates_mod=local_gates)
-
-
 def _verify_tier_and_gates(a, gf):
     import verify_grade  # noqa: PLC0415
 
@@ -1085,10 +1006,6 @@ def verify_cli(args):
 
 def release_milestone(project, forge="gitlab"):
     return _forge.release_milestone(project, forge=forge, gl=_SELF)
-
-
-def _gl_mr_subfetches(project, base, mr):
-    return _forge.gl_mr_subfetches(project, base, mr, gl=_SELF)
 
 
 def mr_details(project, iid, forge="gitlab"):
@@ -1337,14 +1254,6 @@ APPROVAL_RULES_MISS_TTL = _forge.APPROVAL_RULES_MISS_TTL
 _APPROVAL_RULES_LOCK = _forge._APPROVAL_RULES_LOCK
 
 
-def _load_approval_rules(f):
-    return _forge.load_approval_rules(f)
-
-
-def _save_approval_rules(f, key, entry):
-    _forge.save_approval_rules(f, key, entry, state_dir_fn=_ensure_state_dir)
-
-
 def gh_branch_rules(project, branch):
     return _forge.gh_branch_rules(project, branch, gl=_SELF)
 
@@ -1581,22 +1490,6 @@ def _check_verify(proj, mr, workspace=None):
     return _evaluator.check_verify(proj, mr, workspace, gl=_SELF)
 
 
-def _check_pipeline(mr):
-    return _evaluator.check_pipeline(mr)
-
-
-def _check_threads(mr):
-    return _evaluator.check_threads(mr, gl=_SELF)
-
-
-def _check_metadata(step, mr, ws, milestone):
-    return _evaluator.check_metadata(step, mr, ws, milestone, gl=_SELF)
-
-
-def _blocked_merge(mr, opts):
-    return _evaluator.blocked_merge(mr, opts)
-
-
 def _audited_merge(ws, mr, merge, *, full_send=False):
     return _evaluator.audited_merge(ws, mr, merge, full_send=full_send, gl=_SELF)
 
@@ -1611,22 +1504,6 @@ def _check_merge(mr, ws):
 
 def check(step, mr, ws, milestone):
     return _evaluator.check(step, mr, ws, milestone, gl=_SELF)
-
-
-def _step_result(proj, step, hit, name):
-    return _evaluator.step_result(proj, step, hit, name, gl=_SELF)
-
-
-def _parked_step(ws, mr):
-    return _evaluator.parked_step(ws, mr, gl=_SELF)
-
-
-def _goal_step(ws, milestone, name, steps):
-    return _evaluator.goal_step(ws, milestone, name, steps, gl=_SELF)
-
-
-def _review_step(mr, me):
-    return _evaluator.review_step(mr, me, gl=_SELF)
 
 
 def evaluate(ws, mr, milestone):
