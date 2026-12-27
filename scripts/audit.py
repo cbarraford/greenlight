@@ -1125,20 +1125,17 @@ def fetch_mr_refs(path, row):
     """Fetch the MR's target and source branches into their remote-tracking refs (base remote for target, origin for source)."""
     mr = row.get("mr") or {}
     t_rem = target_remote(path, row.get("project"), row.get("forge"))
-    t_branch, s_branch = mr.get("target_branch"), mr.get("source_branch")
     ok_name = lambda b: bool(b and not b.startswith("-") and " " not in b)
-    if t_rem == "origin":
-        names = [b for b in (t_branch, s_branch) if ok_name(b)]
-        specs = [f"+refs/heads/{b}:refs/remotes/origin/{b}" for b in dict.fromkeys(names)]
-        return git(path, "fetch", "-q", "origin", *specs, timeout=300) is not None
-    if not ok_name(t_branch) and not ok_name(s_branch):
-        return git(path, "fetch", "-q", t_rem, timeout=300) is not None and git(path, "fetch", "-q", "origin", timeout=300) is not None
-    ok = True
-    if ok_name(t_branch):
-        ok = git(path, "fetch", "-q", t_rem, f"+refs/heads/{t_branch}:refs/remotes/{t_rem}/{t_branch}", timeout=300) is not None and ok
-    if ok_name(s_branch):
-        ok = git(path, "fetch", "-q", "origin", f"+refs/heads/{s_branch}:refs/remotes/origin/{s_branch}", timeout=300) is not None and ok
-    return ok
+    by_rem: dict[str, list[str]] = {}
+    for rem, branch in ((t_rem, mr.get("target_branch")), ("origin", mr.get("source_branch"))):
+        if ok_name(branch):
+            spec = f"+refs/heads/{branch}:refs/remotes/{rem}/{branch}"
+            specs = by_rem.setdefault(rem, [])
+            if spec not in specs:
+                specs.append(spec)
+    if not by_rem:
+        by_rem = dict.fromkeys((t_rem, "origin"), [])
+    return all(git(path, "fetch", "-q", rem, *specs, timeout=300) is not None for rem, specs in by_rem.items())
 
 
 def rescan(path=None):
@@ -1201,36 +1198,45 @@ def origin_push_url(path, project, forge):
     url, host, repo = _validated_remote_url(path, "origin", forge, push=True)
     if not url:
         return None
+    furl, fhost, frepo = _validated_remote_url(path, "origin", forge, push=False)
+    if not (furl and fhost.lower() == host.lower() and frepo.lower() == repo.lower()):
+        return None
     if repo.lower() == project.lower():
         return url
     if forge != "github":
-        return None
-    furl, fhost, frepo = _validated_remote_url(path, "origin", forge, push=False)
-    if not (furl and fhost and frepo and fhost.lower() == host.lower() and frepo.lower() == repo.lower()):
         return None
     from _gl import repo_config  # noqa: PLC0415
     for base in repo_config.gh_resolved_bases(path):
         if base == "origin":
             continue
         burl, bhost, _brepo = _validated_remote_url(path, base, forge, expected_repo=project)
-        if burl and bhost and bhost.lower() == host.lower():
+        if burl and bhost.lower() == host.lower():
             return url
     return None
 
 
 def target_remote(path, project=None, forge=None):
-    """Remote holding the PR target branch: a gh-resolved=base remote when set, else 'origin'."""
+    """Remote holding the PR target branch: a same-host gh-resolved=base remote when set, else 'origin'."""
     if not path:
         return "origin"
     from _gl import repo_config  # noqa: PLC0415
-    for base in repo_config.gh_resolved_bases(path):
+    bases = repo_config.gh_resolved_bases(path)
+    if not any(b != "origin" for b in bases):
+        return "origin"
+    import ade_common  # noqa: PLC0415
+    origin_url = git(path, "remote", "get-url", "origin")
+    ohost = ade_common.parse_remote_url(origin_url)[0] if origin_url else None
+    for base in bases:
         if base == "origin":
             return "origin"
         if project and forge:
-            if _validated_remote_url(path, base, forge, expected_repo=project)[0]:
+            burl, bhost, _ = _validated_remote_url(path, base, forge, expected_repo=project)
+            if burl and (not ohost or bhost.lower() == ohost.lower()):
                 return base
-        elif git(path, "remote", "get-url", base):
-            return base
+        elif burl := git(path, "remote", "get-url", base):
+            bhost = ade_common.parse_remote_url(burl)[0]
+            if not ohost or (bhost and bhost.lower() == ohost.lower()):
+                return base
     return "origin"
 
 
@@ -1533,7 +1539,7 @@ def source_is_origin(project, iid, forge, origin_repo=None):
             pr = _gh_rest(project, f"pulls/{iid}")
             head_r, base_r = ((pr.get(side) or {}).get("repo") or {} for side in ("head", "base"))
             if want_fork:
-                return (bool(head_r.get("id")) and head_r.get("id") != base_r.get("id")
+                return (bool(head_r.get("id")) and bool(base_r.get("id")) and head_r.get("id") != base_r.get("id")
                         and str(head_r.get("full_name") or "").lower() == origin_repo.lower())
             return bool(head_r.get("id")) and head_r.get("id") == base_r.get("id")  # a deleted fork has no repo: not ours
     if want_fork:
@@ -2128,14 +2134,16 @@ def fresh(c):
 def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
     def have():
         return git(path, "cat-file", "-e", f"{sha}^{{commit}}") is not None
+    if not os.path.isdir(path):
+        raise RuntimeError("the MR's exact source commit is unavailable locally")
     t_rem = target_remote(path, project, forge)
     # another checkout pushed it: fetched by its id alone, so no tracking ref moves under the push gate's checks
-    if not os.path.isdir(path) or not have() and (
-        git(path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", sha, timeout=180) is None
-        and (t_rem == "origin" or git(path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", t_rem, sha, timeout=180) is None)
-        or not have()
-    ):
-        raise RuntimeError("the MR's exact source commit is unavailable locally")
+    if not have():
+        for rem in dict.fromkeys(("origin", t_rem)):
+            if git(path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", rem, sha, timeout=180) is not None and have():
+                break
+        if not have():
+            raise RuntimeError("the MR's exact source commit is unavailable locally")
     if (git(path, "rev-parse", f"{t_rem}/{target}") or "").strip() != refs[2]:
         if git(path, "fetch", "--quiet", t_rem, f"+refs/heads/{target}:refs/remotes/{t_rem}/{target}", timeout=180) is None:
             raise RuntimeError("cannot refresh the local target ref for the merge audit")
@@ -3168,7 +3176,8 @@ def _review_subject(path, target):
     if (not row or unread_row(row) or mr.get("role") != "author" or not mr.get("sha")
             or mr.get("target_branch") != target or not fullsend.is_member(row)):
         return None
-    oid = (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip()
+    t_rem = target_remote(path, row.get("project"), row.get("forge"))
+    oid = (git(path, "rev-parse", "--verify", f"refs/remotes/{t_rem}/{target}") or "").strip()
     if oid and (git(path, "branch", "--show-current") or "").strip() == row.get("branch"):
         return row, (oid, fullsend.rebase_identity(row), row.get("forge"), ident(row, mr))
     return None

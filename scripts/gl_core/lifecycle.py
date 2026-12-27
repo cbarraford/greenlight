@@ -336,8 +336,7 @@ def base_id(project: Any, kind: str, f: Any = None, *, gl: Any) -> str | None:
         hit = gl.REPO_IDS.get(main)
         if not hit or time.monotonic() - hit[0] >= (gl.REPO_MAIN_TTL if hit[1] else REPO_FAIL_TTL):
             try:
-                fn = getattr(gl.ade_common, "_primary_remote_url", None)
-                url = fn(main) if callable(fn) else gl.ade_common.git(main, "remote", "get-url", "origin")
+                url = gl.ade_common._primary_remote_url(main)
                 key = forge_key(url) or (main if url or gl.ade_common.git(main, "rev-parse", "--git-dir") else "")
             except Exception:  # noqa: BLE001 - git timed out or failed: cache failure like an answer
                 key = ""

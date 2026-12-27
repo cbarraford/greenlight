@@ -103,9 +103,10 @@ GH_COMMIT_QUERY = (
     "repository(owner:$owner,name:$name){object(oid:$oid){__typename oid}}}"
 )
 
-GH_BRANCH_PRS = ("pullRequests(first:30,headRefName:$%s,orderBy:{field:CREATED_AT,direction:DESC}){nodes{"
-                 "number state headRefOid headRefName author{login} mergedAt closedAt isCrossRepository "
-                 "headRepository{name nameWithOwner} headRepositoryOwner{login} baseRefName title url}}")
+GH_BRANCH_PR_FIELDS = ("number state headRefOid headRefName author{login} mergedAt closedAt isCrossRepository "
+                       "headRepository{name nameWithOwner} headRepositoryOwner{login} baseRefName title url")
+GH_BRANCH_PRS = (f"pullRequests(first:30,headRefName:$%s,orderBy:{{field:CREATED_AT,direction:DESC}}){{"
+                 f"pageInfo{{hasNextPage}} nodes{{{GH_BRANCH_PR_FIELDS}}}}}")
 PR_HISTORY, PR_HISTORY_MAX = "pr_history.json", 500  # merged GitHub PRs' commit ids, the newest 500 PRs
 GH_BRANCHES_PER_QUERY = 50  # a query costs one point per 100 lists in it, rounded up
 
@@ -226,9 +227,17 @@ class Repo:
                      f"repository(owner:$owner,name:$name){{{' '.join(f'{k}:{GH_BRANCH_PRS % k}' for k in part)}}}}}")
             repo = (self._gh_graphql(query, raw=list(part.items())) or {}).get("repository") or {}
             for k, b in part.items():
-                nodes = (repo.get(k) or {}).get("nodes")
-                if isinstance(nodes, list) and all(isinstance(p, dict) for p in nodes):
-                    found[b] = nodes
+                conn = repo.get(k) or {}
+                nodes = conn.get("nodes")
+                if not (isinstance(nodes, list) and all(isinstance(p, dict) for p in nodes)):
+                    continue
+                head_repo = getattr(self, "head_repo", "")
+                if head_repo and (conn.get("pageInfo") or {}).get("hasNextPage"):
+                    matched = [p for p in nodes if greenlight._forge.gh_matches_head_repo(p, head_repo)
+                               or greenlight._forge.gh_deleted_fork_owner_match(p, head_repo)]
+                    if not matched:
+                        continue  # truncated page with no fork match: let _gh_prs paginate
+                found[b] = nodes
         self._gh_found = found
 
     def _gh_prs(self, branch, iids):
@@ -243,14 +252,19 @@ class Repo:
 
         ps = [by_number.get(n) or view(n) for n in iids]
         by_branch = []
+        head_repo = getattr(self, "head_repo", "")
         if branch in found:
             by_branch = found[branch]
+            if head_repo:
+                by_branch = [p for p in by_branch if greenlight._forge.gh_matches_head_repo(p, head_repo)
+                             or greenlight._forge.gh_deleted_fork_owner_match(p, head_repo)]
+        elif branch and head_repo:
+            by_branch, _ = greenlight._forge.gh_find_fork_prs(
+                self.project, branch, head_repo, fields=GH_BRANCH_PR_FIELDS, first_only=False, gl=greenlight._SELF,
+            )
         elif branch:
             by_branch = json.loads(run(["gh", "pr", "list", "-R", self._gh_repo(), "--head", branch, "--state", "all",
                                         "--json", fields]).stdout)
-        head_repo = getattr(self, "head_repo", "")
-        if head_repo:
-            by_branch = [p for p in by_branch if greenlight._forge.gh_matches_head_repo(p, head_repo)]
         ps += by_branch
         me = None
         if any(p["state"] == "OPEN" for p in ps):
@@ -307,7 +321,8 @@ class Repo:
                              "title": p.get("title"), "web_url": p.get("url"),
                              "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
                              "ended_at": _ms(p.get("mergedAt") or p.get("closedAt")),
-                             "strangers": (False if head_repo and greenlight._forge.gh_matches_head_repo(p, head_repo)
+                             "strangers": (False if greenlight._forge.gh_matches_head_repo(p, head_repo)
+                                           else True if greenlight._forge.gh_deleted_fork_owner_match(p, head_repo)
                                            else greenlight.strangers_fork(p)), "state":
                              "approved by me" if p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                              and any((r.get("author") or {}).get("login") == me and r.get("state") == "APPROVED" for r in p["latestReviews"])

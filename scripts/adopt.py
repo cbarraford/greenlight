@@ -130,11 +130,20 @@ def repo_map():
         key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey")
         if key:
             host, proj = parse_remote(key)
-        elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve gh-resolved=base or origin URL (incl. ssh aliases)
-            url = ""
-            for rem in (*greenlight._repo_config.gh_resolved_bases(r["path"]), "origin"):
-                if url := git(r["path"], "remote", "get-url", rem, check=False):
+            if host and proj and r.get("path") and (fo := greenlight.ade_common.fork_origin(r["path"])):
+                if host.lower() == fo[0].lower() and proj.lower() == fo[1].lower():
+                    host, proj = fo[0], fo[3]
+        elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve same-host gh-resolved=base or origin URL
+            url = git(r["path"], "remote", "get-url", "origin", check=False)
+            ohost = greenlight.ade_common.parse_remote_url(url)[0] if url else None
+            for rem in greenlight._repo_config.gh_resolved_bases(r["path"]):
+                if rem == "origin" and url:
                     break
+                if burl := git(r["path"], "remote", "get-url", rem, check=False):
+                    bhost = greenlight.ade_common.parse_remote_url(burl)[0]
+                    if not ohost or (bhost and bhost.lower() == ohost.lower()):
+                        url = burl
+                        break
             host, proj = greenlight.ade_common.parse_remote_url(url)
         else:
             host, proj = None, None

@@ -173,12 +173,23 @@ def project_id(remote):
 
 
 def base_remote(path):
-    """(remote_name, url) for the repo's forge/base remote: a remote with `gh-resolved = base`
+    """(remote_name, url) for the repo's forge/base remote: a same-host remote with `gh-resolved = base`
     (as `gh repo fork --clone` / `gh repo set-default` set), else origin, else upstream, else the sole remote."""
-    for name in repo_config.gh_resolved_bases(path):
-        if url := git(path, "remote", "get-url", name):
-            return name, url
+    bases = repo_config.gh_resolved_bases(path)
+    origin_url = git(path, "remote", "get-url", "origin") if any(b != "origin" for b in bases) else None
+    ohost = parse_remote_url(origin_url)[0] if origin_url else None
+    for name in bases:
+        if url := (origin_url if name == "origin" and origin_url is not None else git(path, "remote", "get-url", name)):
+            if name == "origin" or not ohost:
+                return name, url
+            bhost = parse_remote_url(url)[0]
+            if bhost and bhost.lower() == ohost.lower():
+                return name, url
+    if origin_url:
+        return "origin", origin_url
     for name in ("origin", "upstream"):
+        if name == "origin" and origin_url is not None:
+            continue
         if url := git(path, "remote", "get-url", name):
             return name, url
     remotes = [r for r in git(path, "remote").splitlines() if r.strip()]

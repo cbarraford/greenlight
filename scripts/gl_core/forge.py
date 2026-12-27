@@ -526,17 +526,25 @@ def gh_head_repo(p: dict[str, Any]) -> str:
 
 
 def gh_matches_head_repo(pr: dict[str, Any], head_repo: str) -> bool:
-    """True when a GitHub PR's head came from `head_repo` ('owner/repo', cross-repository)."""
+    """True when a GitHub PR's head came from `head_repo` ('owner/repo', cross-repository, exact repo match)."""
     if not head_repo or (pr.get("isCrossRepository") is not True and pr.get("fork") is not True):
         return False
     hr = gh_head_repo(pr)
-    if hr:
-        return hr.lower() == head_repo.lower()
+    return bool(hr) and hr.lower() == head_repo.lower()
+
+
+def gh_deleted_fork_owner_match(pr: dict[str, Any], head_repo: str) -> bool:
+    """True when a cross-repo PR's fork was deleted (headRepository is null) and its owner matches `head_repo`'s owner.
+    Never sufficient on its own: callers must still verify commit ancestry (holds_tip) before trusting the match."""
+    if not head_repo or (pr.get("isCrossRepository") is not True and pr.get("fork") is not True):
+        return False
+    if gh_head_repo(pr):
+        return False
     deleted = ("headRepository" in pr and pr["headRepository"] is None) or ("head_repo" in pr and pr["head_repo"] == "")
-    if deleted:
-        owner = (pr.get("headRepositoryOwner") or {}).get("login") or pr.get("head_repo_owner") or ""
-        return bool(owner) and str(owner).lower() == head_repo.partition("/")[0].lower()
-    return False
+    if not deleted:
+        return False
+    owner = (pr.get("headRepositoryOwner") or {}).get("login") or pr.get("head_repo_owner") or ""
+    return bool(owner) and str(owner).lower() == head_repo.partition("/")[0].lower()
 
 
 def gh_open_prs(project: str, *, gl: Any) -> Any:
@@ -825,28 +833,32 @@ def gh_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]
 
 
 def _pick_branch_pr(nodes: list[Any], head_repo: str) -> int | None:
+    if not head_repo:
+        return int(nodes[0]["number"]) if nodes else None
+    deleted_hit: int | None = None
     for node in nodes:
-        if head_repo and not gh_matches_head_repo(node, head_repo):
-            continue
-        return int(node["number"])
-    return None
+        if gh_matches_head_repo(node, head_repo):
+            return int(node["number"])
+        if deleted_hit is None and gh_deleted_fork_owner_match(node, head_repo):
+            deleted_hit = int(node["number"])
+    return deleted_hit
 
 
 def gh_branch_prs(project: str, branches: Any, *, head_repo: str = "", gl: Any) -> dict[str, Any]:
     """{branch: its newest PR's number of any state, or None} for many head branches, a point per batch. A branch it
-    couldn't ask about is missing."""
+    couldn't ask about (including a full fork page with no match) is omitted."""
     owner, name = project.split("/", 1)
     todo = sorted(set(branches))
     out: dict[str, Any] = {}
     batch_size = 5 if head_repo else GH_LIVE_BATCH  # 5 * 20 = 100 nodes = 1 GraphQL point
     per_branch = 20 if head_repo else 1
-    node_fields = ("number isCrossRepository headRepository { name nameWithOwner } headRepositoryOwner { login }"
-                   if head_repo else "number")
+    conn_body = ("pageInfo { hasNextPage } nodes { number isCrossRepository headRepository { name nameWithOwner } headRepositoryOwner { login } }"
+                 if head_repo else "nodes { number }")
     for i in range(0, len(todo), batch_size):
         batch = todo[i:i + batch_size]
         heads = "\n".join(
             f"b{k}: pullRequests(headRefName: {json.dumps(b, ensure_ascii=False)}, first: {per_branch}, "
-            f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {node_fields} }} }}"
+            f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ {conn_body} }}"
             for k, b in enumerate(batch)
         )
         query = f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {heads} }} }}"
@@ -858,9 +870,62 @@ def gh_branch_prs(project: str, branches: Any, *, head_repo: str = "", gl: Any) 
             for k, b in enumerate(batch):
                 conn = repo.get(f"b{k}")
                 nodes = conn.get("nodes") if isinstance(conn, dict) else None
-                if isinstance(nodes, list) and all(isinstance(n, dict) and type(n.get("number")) is int and n["number"] > 0 for n in nodes):
-                    out[b] = _pick_branch_pr(nodes, head_repo)
+                if not (isinstance(nodes, list) and all(isinstance(n, dict) and type(n.get("number")) is int and n["number"] > 0 for n in nodes)):
+                    continue
+                pick = _pick_branch_pr(nodes, head_repo)
+                has_more = bool((conn.get("pageInfo") or {}).get("hasNextPage")) if (head_repo and isinstance(conn, dict)) else False
+                if pick is not None or not has_more:
+                    out[b] = pick
     return out
+
+
+_FORK_PR_FIELDS = "number isCrossRepository headRepository { name nameWithOwner } headRepositoryOwner { login }"
+
+
+def gh_find_fork_prs(project: str, branch: str, head_repo: str, *, fields: str = _FORK_PR_FIELDS,
+                     first_only: bool = False, max_pages: int = 5, gl: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Paginate `pullRequests(headRefName: branch)` on `project` filtering to `head_repo` (exact or deleted-fork owner
+    candidate). Returns `(matches, truncated)`. When `first_only` is True, stops at the first exact match."""
+    owner, name = project.split("/", 1)
+    query = (
+        f"query($owner: String!, $name: String!, $branch: String!, $after: String) {{ "
+        f"repository(owner: $owner, name: $name) {{ pullRequests(headRefName: $branch, first: 100, after: $after, "
+        f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }} }}"
+    )
+    matches: list[dict[str, Any]] = []
+    deleted_fallback: dict[str, Any] | None = None
+    after: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(max_pages):
+        cmd = ["gh", "api", *gh_host_flags(project, gl=gl), "graphql",
+               "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"branch={branch}", "-f", f"query={query}"]
+        if after is not None:
+            cmd += ["-f", f"after={after}"]
+        data = json.loads(gl.run(cmd, timeout=45, tries=3))["data"]
+        conn = (data.get("repository") or {}).get("pullRequests") or {}
+        nodes = conn.get("nodes") or []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            if gh_matches_head_repo(node, head_repo):
+                if first_only:
+                    return [node], False
+                matches.append(node)
+            elif gh_deleted_fork_owner_match(node, head_repo):
+                if first_only:
+                    if deleted_fallback is None:
+                        deleted_fallback = node
+                else:
+                    matches.append(node)
+        pi = conn.get("pageInfo") or {}
+        if not pi.get("hasNextPage"):
+            return ([deleted_fallback] if first_only and deleted_fallback is not None else matches), False
+        cursor = pi.get("endCursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            return ([deleted_fallback] if first_only and deleted_fallback is not None else matches), True
+        seen_cursors.add(cursor)
+        after = cursor
+    return ([deleted_fallback] if first_only and deleted_fallback is not None else matches), True
 
 
 def _gh_renew_one(cache: MrCache, project: str, n: int, fp: Any, mr: dict[str, Any], p: dict[str, Any], *, gl: Any) -> None:

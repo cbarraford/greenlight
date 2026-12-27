@@ -317,10 +317,18 @@ def _branch_name(w):
     return (w.get("branch") or "").removeprefix("refs/heads/")
 
 
+def _same_host_base_remote(path):
+    """Base remote name when `gh-resolved = base` is set on a same-host remote, else 'origin' (zero extra git calls on normal repos)."""
+    bases = _repo_config.gh_resolved_bases(path)
+    if any(b != "origin" for b in bases):
+        return ade_common.base_remote(path)[0] or "origin"
+    return "origin"
+
+
 def _repo_default_branch(path):
     if not path or not os.path.isdir(path):
         return ""
-    for rem in dict.fromkeys((*_repo_config.gh_resolved_bases(path), "origin")):
+    for rem in dict.fromkeys((_same_host_base_remote(path), "origin")):
         head = ade_common.git(path, "symbolic-ref", "--short", f"refs/remotes/{rem}/HEAD")
         if "/" in head:
             return head.split("/", 1)[1]
@@ -1699,7 +1707,7 @@ def holds_tip(r, mr):
     would otherwise match. ponytail: no default branch: the tip only; reflogs expire
     (90 days); GitHub lists at most 250 commits."""
     path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
-    base_rem = r.get("_base_remote") or (next(iter(_repo_config.gh_resolved_bases(path)), "") if os.path.isdir(path) else "") or "origin"
+    base_rem = r.get("_base_remote") or (_same_host_base_remote(path) if os.path.isdir(path) else "origin")
     rems = tuple(dict.fromkeys((base_rem, "origin")))
     default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b
                     for rem in rems if ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/{rem}/{b}")), None)
@@ -3178,8 +3186,8 @@ def _scan_rows(wts, projects, backfills, save=False):
         row, superseded = workspace_row(w, branch, forge, project, backfills)
         if forge == "github":
             hrepo, brem = fork_by_repo.get(w["repoId"], ("", ""))
-            if hrepo:
-                row["_head_repo"] = hrepo
+            row["_head_repo"] = hrepo  # always set (including "") so _row_head_repo avoids re-reading .git/config
+            if brem:
                 row["_base_remote"] = brem
         if rebase:
             working = (row.get("agent") or {}).get("state") == "working" or any(
@@ -3260,6 +3268,9 @@ def mr_summary(r, mr):
         "verify": verify_status(r["project"], mr["iid"], mr.get("sha"), r)}
 
 
+_BRANCH_TRUNCATED = object()
+
+
 def _row_head_repo(r):
     """'owner/repo' of origin when r is a GitHub fork checkout (gh-resolved = base on another remote), else ''."""
     if r.get("forge") != "github":
@@ -3337,7 +3348,7 @@ class RowScanner:
                 want.setdefault((r["project"], head_repo.lower()), set()).add(branch)
         for (project, hr), branches in want.items():
             if len(branches) > 1:
-                found = gh_branch_prs(project, branches, head_repo=hr) if hr else gh_branch_prs(project, branches)
+                found = gh_branch_prs(project, branches, head_repo=hr)
                 self.looked_up |= {(project, hr, b): n for b, n in found.items()}
 
     def _by_branch_forge(self, r, branch, head_repo=""):
@@ -3347,10 +3358,10 @@ class RowScanner:
             if key in self.looked_up:
                 return self.looked_up[key]
             if head_repo:
-                hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all",
-                          "--limit", "30", "--json", "number,isCrossRepository,headRepository,headRepositoryOwner")
-                hit = next((h for h in hits if _forge.gh_matches_head_repo(h, head_repo)), None)
-                return hit["number"] if hit else None
+                hits, truncated = _forge.gh_find_fork_prs(r["project"], branch, head_repo, first_only=True, gl=_SELF)
+                if hits:
+                    return hits[0]["number"]
+                return _BRANCH_TRUNCATED if truncated else None
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
@@ -3359,16 +3370,18 @@ class RowScanner:
 
     def by_branch(self, r, branch, *, head_sha=None, head_repo=""):
         """Newest MR/PR of any state whose source branch is this one, with TTL + HEAD-SHA caching (including None misses)."""
+        ckey = branch_cache_key(branch, head_repo)
         if (open_iid := self._open_for(r, branch, head_repo)) is not None:
             if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
-                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(branch, head_repo))
+                self.cache.invalidate_branch(r["forge"], r["project"], ckey)
             return open_iid
-        ckey = branch_cache_key(branch, head_repo)
         if head_sha and self.cache is not None and hasattr(self.cache, "get_branch"):
             cached = self.cache.get_branch(r["forge"], r["project"], ckey, head_sha)
             if cached is not _BRANCH_MISS:
                 return cached
         iid = self._by_branch_forge(r, branch, head_repo)
+        if iid is _BRANCH_TRUNCATED:
+            return None  # truncated fork search: never poison the branch cache with a false miss
         if head_sha and self.cache is not None and hasattr(self.cache, "put_branch"):
             self.cache.put_branch(r["forge"], r["project"], ckey, head_sha, iid)
         return iid

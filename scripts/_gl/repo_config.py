@@ -454,6 +454,8 @@ def repo_name(main: str | Path) -> str:
 
 
 _GH_RESOLVED_RE = re.compile(r"^\s*gh-resolved\s*=\s*(.+?)\s*$", re.M | re.I)
+_WORKTREE_CFG_RE = re.compile(r"^\[extensions\](?:\n(?!\[).*)*?^\s*worktreeConfig\s*=\s*(true|yes|on|1)\b", re.M | re.I)
+_HOST_NORM: dict[str, str] = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}
 
 
 def _strip_git_val(raw: str) -> str:
@@ -464,15 +466,27 @@ def _strip_git_val(raw: str) -> str:
     return re.split(r"[#;]", s, maxsplit=1)[0].strip()
 
 
+def _with_worktree_config(common_cfg: Path, wt_dir: Path) -> list[Path]:
+    files = [common_cfg] if common_cfg.is_file() else []
+    wt_cfg = wt_dir / "config.worktree"
+    if files and wt_cfg.is_file():
+        try:
+            text = common_cfg.read_text(errors="replace")[:65536]
+        except OSError:
+            text = ""
+        if _WORKTREE_CFG_RE.search(text):
+            files.append(wt_cfg)
+    return files
+
+
 def _git_config_files(path: str | Path | None) -> list[Path]:
-    """Shared .git/config (plus config.worktree for a linked worktree), without running git."""
+    """Shared .git/config (plus config.worktree when extensions.worktreeConfig is enabled), without running git."""
     if not path:
         return []
     p = Path(path)
     dotgit = p / ".git"
     if dotgit.is_dir():
-        cfg = dotgit / "config"
-        return [cfg] if cfg.is_file() else []
+        return _with_worktree_config(dotgit / "config", dotgit)
     if dotgit.is_file():
         try:
             lines = dotgit.read_text(errors="replace")[:4096].splitlines()
@@ -493,15 +507,14 @@ def _git_config_files(path: str | Path | None) -> list[Path]:
                 rel = ""
             if rel:
                 common = Path(rel) if Path(rel).is_absolute() else gd / rel
-        files = [c for c in (common / "config", gd / "config.worktree") if c.is_file()]
-        return files
+        return _with_worktree_config(common / "config", gd)
     if (p / "HEAD").is_file() and (p / "config").is_file():
-        return [p / "config"]  # a bare clone
+        return _with_worktree_config(p / "config", p)  # a bare clone
     return []
 
 
 def _read_git_remotes(files: list[Path]) -> tuple[dict[str, str], list[str]]:
-    """Return (remote -> url, remote names whose final gh-resolved == 'base' in priority order)."""
+    """Return (remote -> first url, remote names whose final gh-resolved == 'base' in priority order)."""
     urls: dict[str, str] = {}
     resolved: dict[str, str] = {}
     for cfg in files:
@@ -511,8 +524,9 @@ def _read_git_remotes(files: list[Path]) -> tuple[dict[str, str], list[str]]:
             continue
         for m in _REMOTE_RE.finditer(text):
             name, body = m[1], m[2]
-            for u in re.finditer(r"^\s*url\s*=\s*(\S+)", body, re.M | re.I):
-                urls[name] = u[1]
+            if name not in urls and (u := re.search(r"^\s*url\s*=\s*(.+?)\s*$", body, re.M | re.I)):
+                if val := _strip_git_val(u[1]):
+                    urls[name] = val
             for r in _GH_RESOLVED_RE.finditer(body):
                 resolved[name] = _strip_git_val(r[1])
     bases = [name for name, val in resolved.items() if val == "base"]
@@ -526,19 +540,28 @@ def gh_resolved_bases(path: str | Path | None) -> list[str]:
 
 
 def _remote_url(main: str | Path | None) -> str:
-    """URL from main's gh-resolved=base remote (else origin, else upstream, else its only remote) in .git/config, without git."""
+    """URL from main's same-host gh-resolved=base remote (else origin, else upstream, else its only remote), without git."""
     if not main:
         return ""
-    cfg = Path(main) / ".git" / "config"
-    if not cfg.parent.exists():
-        cfg = Path(main) / "config" if (Path(main) / "HEAD").is_file() else cfg  # a bare clone
-    if not cfg.is_file():
+    p = Path(main)
+    dotgit = p / ".git"
+    if dotgit.is_dir():
+        files = _with_worktree_config(dotgit / "config", dotgit)
+    elif not dotgit.exists() and (p / "HEAD").is_file():
+        files = _with_worktree_config(p / "config", p)  # a bare clone
+    else:
         return ""
-    urls, bases = _read_git_remotes([cfg])
+    if not files:
+        return ""
+    urls, bases = _read_git_remotes(files)
+    origin_url = urls.get("origin") or ""
+    ohost = _HOST_NORM.get(_remote_host_path(origin_url)[0].lower(), _remote_host_path(origin_url)[0].lower()) if origin_url else ""
     for name in bases:
         if url := urls.get(name):
-            return url
-    return urls.get("origin") or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
+            bhost = _HOST_NORM.get(_remote_host_path(url)[0].lower(), _remote_host_path(url)[0].lower())
+            if name == "origin" or not ohost or (bhost and bhost == ohost):
+                return url
+    return origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
 
 
 def remote_of(main: str | Path | None) -> tuple[str, str]:
@@ -694,7 +717,7 @@ def read_override(project: str | None, main: str | Path | None = None) -> dict[s
     return out
 
 
-_REMOTE_RE = re.compile(r'^\[remote "([^"]+)"\]\s*$((?:\n(?!\[).*)*)', re.M)
+_REMOTE_RE = re.compile(r'^\[remote "([^"]+)"\]\s*$((?:\n(?!\[).*)*)', re.M | re.I)
 
 
 def override_for(main: str | Path | None, project: str | None = None) -> dict[str, Any]:
