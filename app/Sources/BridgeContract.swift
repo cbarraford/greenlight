@@ -743,6 +743,7 @@ struct DashboardJS {
     func ran(_ payload: [String: Any]) { web.callJS("window.mc && mc.ran", [payload]) }
     func ran(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.ran", payload) }
     func keysLeft(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysLeft", done: done) }
+    func keysBack(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysBack", done: done) }
     func editor(_ name: String) { web.callJS("window.mc && mc.editor", [name]) }
 }
 

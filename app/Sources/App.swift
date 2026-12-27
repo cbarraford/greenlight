@@ -586,9 +586,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return v
     }
 
-    /// A Center page that hears at once when the keys leave it (a click in the chat composer): WebKit's window `blur` reaches
-    /// the page only later, and a redraw in between would focus() the ringed hex, and WebKit would take the keys back for
-    /// it (dashboard.html keysAway). Until the page has run keysLeft, its CenterWindow won't hand it the keys.
+    /// A Center page that hears at once when the keys leave it (a click in the chat composer) and when they come back:
+    /// WebKit's window `blur` reaches the page only later (a redraw in between would focus() the ringed hex, and WebKit
+    /// would take the keys back for it), and in a background/non-key window WebKit may not fire DOM `focus` on
+    /// `becomeFirstResponder` at all. Until the page has run keysLeft, its CenterWindow won't hand it the keys.
     final class CenterWeb: WKWebView {
         private(set) var leaving = 0  // keysLeft calls the page hasn't run yet
         private var leavingGen: UInt64 = 0
@@ -603,11 +604,37 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }  // run, or failed (no page, a crash): done either way
             return true
         }
+        override func becomeFirstResponder() -> Bool {
+            guard super.becomeFirstResponder() else { return false }
+            // Check both CenterWindow.inMouseDown (covers direct window.sendEvent) and NSApp.currentEvent (covers webviews outside CenterWindow).
+            let fromClick = (window as? CenterWindow)?.inMouseDown == true || CenterWindow.isMouseDown(NSApp.currentEvent?.type)
+            if fromClick {
+                // Let mouseDown IPC reach WebKit before keysBack() so a waiting stack ring cannot fan open over the click.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.window?.firstResponder === self else { return }
+                    self.dashboardJS.keysBack()
+                }
+            } else {
+                dashboardJS.keysBack()
+            }
+            return true
+        }
     }
     /// The window of a Center with a chat composer (the main one, an L1): a CenterWeb that hasn't heard the keys left yet
     /// doesn't get them back. WebKit's makeFirstResponder for a focus() made before then would take them from the
     /// composer (refusing in becomeFirstResponder is too late: the composer has resigned, and the window keeps them).
     final class CenterWindow: FloorWindow {
+        static func isMouseDown(_ type: NSEvent.EventType?) -> Bool {
+            type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+        }
+        private var mouseDownDepth = 0
+        var inMouseDown: Bool { mouseDownDepth > 0 }
+        override func sendEvent(_ event: NSEvent) {
+            let press = Self.isMouseDown(event.type)
+            if press { mouseDownDepth += 1 }
+            defer { if press { mouseDownDepth -= 1 } }
+            super.sendEvent(event)
+        }
         override func makeFirstResponder(_ r: NSResponder?) -> Bool {
             if let web = r as? CenterWeb, web.leaving > 0, firstResponder !== web { return false }  // ponytail: a page that never answers keeps it refusing; reset on its reload if that bites
             return super.makeFirstResponder(r)

@@ -2338,9 +2338,22 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     assert ringed(ui1) != names[a], "a refresh focused the ringed hex with the keys in the composer"
     assert ui1.eval("dashboard", "mc.focus().path")["result"] == a, "the ring waiting for the keys isn't Center's focus"
     print("ok  refresh with the keys in the composer: they stay there, no hex focused; the ring still reads as Center's")
-    press(ui1, "keys")  # natively, as show() hands them over: the page's focus event rings it again
+    press(ui1, "keys")  # natively, as show() hands them over: CenterWeb's keysBack / focus event rings it again
     wait_state(ui1, lambda st: st["keys"] == "page", "the page has the keys")
-    ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
+    try:
+        ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
+    except TimeoutError as e:
+        if not str(e).startswith("wait_for("):
+            raise
+        def _probe(fn, label):
+            try:
+                return fn()
+            except Exception as err:
+                return f"<{label} failed: {err}>"
+        diag = _probe(lambda: ui1.eval("dashboard", "({active: document.activeElement?.tagName, id: document.activeElement?.id || null, name: document.activeElement?.dataset?.name || null, hasFocus: document.hasFocus(), keysAway, ringLater, page: ui.page?.name || null})"), "eval")
+        st = _probe(ui1.state, "state")
+        keys = st.get("keys", st) if isinstance(st, dict) else st
+        raise TimeoutError(f"{e}; state.keys={keys!r} diag={diag}") from e
     print("ok  the keys back in the page (natively): the ring comes back with them")
     refreshed()
     assert ringed(ui1) == names[a] and ui1.state()["keys"] == "page", "a refresh with the page's keys lost the ring"
