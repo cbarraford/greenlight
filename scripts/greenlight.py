@@ -952,7 +952,7 @@ def merged_save(project, iid, merged_ms=None, repo="", known=None):
     row, mr = _mr_row(project, iid, (known or {}).get("path")), {k: v for k, v in ((known or {}).get("mr") or {}).items() if v}
     if row:
         was = row["mr"]
-        if was.get("sha") and mr.get("sha") and was["sha"] != mr["sha"]:  # its checks and approvals were the older commit's
+        if mr.get("sha") and was.get("sha") != mr["sha"]:  # its checks and approvals were the older commit's
             was = {k: v for k, v in was.items() if k not in ("pipeline", "approvals")}
         row = {**row, "mr": {**was, **mr}}
     elif known and f"{project}#{iid}" in verifications():  # verified: a change of yours, never a review
