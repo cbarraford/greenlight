@@ -210,8 +210,8 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         let screen = app.frame
         let above = CGRect(x: 0, y: screen.height * 0.25, width: screen.width, height: max(20, bar.minY - screen.height * 0.25 - 4))
         let below = CGRect(x: 0, y: bar.minY + 4, width: screen.width, height: max(10, screen.maxY - bar.minY - 4))
-        let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.35 : 0.65))
-        let to = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.65 : 0.35))
+        let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.40 : 0.60))
+        let to = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.60 : 0.40))
         func drag() { from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.2); RunLoop.current.run(until: .now + 1.2) }
         if down { drag() }  // anchored at the bottom: pull earlier lines under the bar first
         let before = app.screenshot().image

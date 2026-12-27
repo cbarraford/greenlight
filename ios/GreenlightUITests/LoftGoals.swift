@@ -123,7 +123,7 @@ import XCTest
     }
 
     /// Scrolled words stop at the top edge of the floating tab bar on Loft, Center, Hosts and Terminal,
-    /// while the last row of each page still scrolls fully clear of the bar.
+    /// in dark, light and accessibility text sizes, while the last row of each page still scrolls fully clear of the bar.
     func testScrolledContentStopsAtTheTabBar() throws {
         try host("board", ["name": "two"])
         try host("ask", ["name": "job", "workspace": "sign-in"])
@@ -138,52 +138,164 @@ import XCTest
         app.buttons["Hosts"].tap()
         let away = app.switches["Away hours"]
         see(away)
-        if away.value as? String == "0" { away.switches.firstMatch.tap() }  // tall enough to overflow at default text size
+        if away.value as? String == "0" { away.switches.firstMatch.tap() }
         see(app.staticTexts["From"])
         try until("away hours saved") { try self.host("away")["enabled"] as? Bool == true }
-        for (look, args) in Self.looks.prefix(2) {
+
+        // Loft, Center (List) and Terminal overflow in all three looks; Hosts overflows at accessibility text sizes (dark and light).
+        for (look, args) in Self.looks {
             relaunch(args)
             title("Two answers needed")
             see(text("Make sign-in faster"))
             let barTop = app.tabBars.firstMatch.frame.minY
             stopsAtTabBar("loft-" + look)
-            for _ in 0..<4 { app.swipeUp() }
-            let decided = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Kept the old address book format'")).firstMatch
-            see(decided)
-            try until("loft-\(look): last row clears the tab bar") { decided.frame.maxY <= barTop + 1 }
-            for _ in 0..<4 { app.swipeDown(velocity: .fast) }
+            for _ in 0..<5 { app.swipeUp() }
+            let decidedQuery = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Kept the old address book format'"))
+            see(decidedQuery.firstMatch)
+            try until("loft-\(look): both decisions loaded and bottommost clears the tab bar") {
+                let rows = decidedQuery.allElementsBoundByIndex
+                guard rows.count == 2, let last = rows.max(by: { $0.frame.maxY < $1.frame.maxY }) else { return false }
+                return last.frame.maxY <= barTop + 1
+            }
+            for _ in 0..<5 { app.swipeDown(velocity: .fast) }
             try until("loft-\(look): back at top") { self.app.buttons["Hosts"].isHittable }
 
-            app.buttons["Hosts"].tap()
-            see(app.staticTexts["studio"])
-            stopsAtTabBar("hosts-" + look)
-            for _ in 0..<3 { app.swipeUp() }
-            let awayNote = text("Greenlight holds what can wait")
-            see(awayNote)
-            try until("hosts-\(look): last row clears the tab bar") { awayNote.frame.maxY <= barTop + 1 }
-            app.navigationBars.buttons.firstMatch.tap()
+            if look == "large" {
+                try verifyHostsStopsAtTabBar("hosts-" + look, barTop: barTop)
+            }
 
             app.tabBars.buttons["Center"].tap()
             title("Center")
-            if !text("Make sign-in faster").exists { app.buttons["List"].tap() }
-            see(text("Make sign-in faster"))
+            if app.buttons["List"].exists { app.buttons["List"].tap() }
+            see(text("Answer its agent"))  // List rows show each workspace's next action; hexes don't
             stopsAtTabBar("center-" + look)
-            for _ in 0..<4 { app.swipeUp() }
+            for _ in 0..<6 { app.swipeUp() }
             let foot = text("Connected over Tailscale")
             see(foot)
             try until("center-\(look): last row clears the tab bar") { foot.frame.maxY <= barTop + 1 }
-            for _ in 0..<4 { app.swipeDown(velocity: .fast) }
+            for _ in 0..<6 { app.swipeDown(velocity: .fast) }
             try until("center-\(look): back at top") { self.text("Make sign-in faster").isHittable }
 
             text("Make sign-in faster").tap()
             title("Make sign-in faster")
+            for _ in 0..<3 where !text("Watch the terminal").isHittable { app.swipeUp() }
             see(text("Watch the terminal"))
             text("Watch the terminal").tap()
             let term = app.staticTexts["terminal"]
             see(term)
-            XCTAssertTrue(term.label.contains("line 49"), "terminal-\(look): missing last line")
+            XCTAssertTrue(term.label.contains("line 100"), "terminal-\(look): missing last line")
             try until("terminal-\(look): last line clears the tab bar") { term.frame.maxY <= barTop + 1 }
             stopsAtTabBar("terminal-" + look, down: true)
+        }
+
+        // Also check Hosts in light appearance at accessibility text size, where it overflows past the tab bar.
+        relaunch(["-look", "light", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])
+        title("Two answers needed")
+        try verifyHostsStopsAtTabBar("hosts-light-large", barTop: app.tabBars.firstMatch.frame.minY)
+    }
+
+    private func verifyHostsStopsAtTabBar(_ name: String, barTop: CGFloat) throws {
+        app.buttons["Hosts"].tap()
+        see(app.staticTexts["studio"])
+        see(app.staticTexts["From"])  // wait for Away hours to load so the full page is laid out
+        stopsAtTabBar(name)
+        for _ in 0..<4 { app.swipeUp() }
+        let awayNote = text("Greenlight holds what can wait")
+        see(awayNote)
+        try until("\(name): last row clears the tab bar") { awayNote.frame.maxY <= barTop + 1 }
+        app.navigationBars.buttons.firstMatch.tap()
+    }
+
+    /// Answer, Workspace and Chief keep their bottom inset controls clear of the tab bar, handle keyboard
+    /// presentation/dismissal, and never let scrolled content show behind or beside the tab bar.
+    func testBottomInsetPagesStopAtTheTabBar() throws {
+        try host("board", ["name": "busy"])
+        try host("ask", ["name": "long"])
+        try host("agent", ["asks": "picker"])
+        launch()
+        try pair()
+        title("One answer needed")
+
+        // Seed three Chief turns (two long replies + one follow-up) so the conversation overflows in every look.
+        app.tabBars.buttons["Chief"].tap()
+        title("Chief")
+        func askChief(_ words: String) {
+            let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+            see(field)
+            field.tap()
+            field.typeText(words)
+            app.buttons["Send"].tap()
+        }
+        askChief("Where are we?")
+        see(app.buttons["Leave it"])
+        app.buttons["Leave it"].tap()
+        see(app.buttons["Yes"])
+        askChief("Where are we?")
+        see(app.buttons["Leave it"])
+        try until("chief finished third reply") { try self.host.heard == 3 }
+
+        for (look, args) in Self.looks {
+            relaunch(args)
+            title("One answer needed")
+            let barTop = app.tabBars.firstMatch.frame.minY
+
+            // Answer: send button stays above tab bar; at large text, scrolling keeps tab bar region unchanged and reaches the bottom button.
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Details for'")).firstMatch.tap()
+            let send = app.buttons["send"]
+            see(send)
+            XCTAssertLessThanOrEqual(send.frame.maxY, barTop + 1, "answer-\(look): Send sat behind the tab bar")
+            if look == "large" {
+                stopsAtTabBar("answer-" + look)
+                for _ in 0..<4 { app.swipeUp() }
+                let askChief = app.buttons["Ask Chief about this…"]
+                see(askChief)
+                try until("answer-\(look): last row clears Send") { askChief.isHittable && askChief.frame.maxY <= send.frame.minY + 1 }
+            }
+            app.navigationBars.buttons.firstMatch.tap()
+
+            // Workspace: composer stays above tab bar, keyboard opens and hides cleanly, and large-text scrolling stops at the bar.
+            app.tabBars.buttons["Center"].tap()
+            title("Center")
+            let signIn = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'sign-in, ' OR label BEGINSWITH 'Make sign-in faster'")).firstMatch
+            see(signIn)
+            signIn.tap()
+            title("Make sign-in faster")
+            let wsSend = app.buttons["Send"]
+            see(wsSend)
+            XCTAssertLessThanOrEqual(wsSend.frame.maxY, barTop + 1, "workspace-\(look): Composer sat behind the tab bar")
+            if look == "dark" {
+                let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+                field.tap()
+                see(app.buttons["Hide keyboard"])
+                app.buttons["Hide keyboard"].tap()
+                XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "workspace: keyboard stayed up")
+                XCTAssertLessThanOrEqual(wsSend.frame.maxY, barTop + 1, "workspace: Composer stayed clear after hiding keyboard")
+            }
+            if look == "large" {
+                stopsAtTabBar("workspace-" + look)
+                for _ in 0..<4 { app.swipeUp() }
+                let watch = text("Watch the terminal")
+                see(watch)
+                try until("workspace-\(look): last row clears Composer") { watch.isHittable && watch.frame.maxY <= wsSend.frame.minY + 1 }
+            }
+
+            // Chief: composer stays above tab bar, keyboard opens and hides cleanly, and scrolling leaves tab bar region unchanged.
+            app.tabBars.buttons["Chief"].tap()
+            title("Chief")
+            let chiefSend = app.buttons["Send"]
+            see(chiefSend)
+            see(app.buttons["Leave it"])
+            XCTAssertLessThanOrEqual(chiefSend.frame.maxY, barTop + 1, "chief-\(look): Composer sat behind the tab bar")
+            if look == "dark" {
+                let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+                field.tap()
+                see(app.buttons["Hide keyboard"])
+                app.buttons["Hide keyboard"].tap()
+                XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "chief: keyboard stayed up")
+                XCTAssertLessThanOrEqual(chiefSend.frame.maxY, barTop + 1, "chief: Composer stayed clear after hiding keyboard")
+            }
+            try until("chief-\(look): last choice clears Composer") { self.app.buttons["Leave it"].isHittable && self.app.buttons["Leave it"].frame.maxY <= chiefSend.frame.minY + 1 }
+            stopsAtTabBar("chief-" + look, down: true)
         }
     }
 

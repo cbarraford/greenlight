@@ -67,7 +67,7 @@ def picker(question):
 PERMISSION = [RULE, " Bash command", "", "   npm test", "   Runs the tests", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. Yes, and don't ask again for this command",
               "   3. No, and tell Claude what to do differently (esc)", ""]
 WORKING = ["⏺ Ran 214 tests", "  ⎿  214 passed", "", "✻ Building… (esc to interrupt)"]
-LONG_TERMINAL = [f"line {i:02d} — checking step {i}" for i in range(1, 50)]
+LONG_TERMINAL = [f"line {i:03d} — checking step {i}" for i in range(1, 101)]
 
 
 def _make_owned_home(root: Path, name: str) -> Path:
