@@ -2391,6 +2391,47 @@ test("Runway: your place holds on a board with only merged changes, and through 
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: your place in an open row waits through a shorter board without it, unless you do something", async page => {
+  const browser = page.context().browser(), pucks = Array.from({length: 40}, (_, i) => ({...puck("s" + i, "Solo " + i, "working"), full_send: true, path: "/w/s" + i}));
+  const full = {ts: 1, scanned: 1, pucks}, short = {ts: 1, scanned: 2, pucks: pucks.slice(0, 1)};  // the other host's one change
+  const at = p => p.evaluate(() => document.getElementById("main").scrollTop), saved = p => p.evaluate(() => [dashSnapState().lane, dashSnapState().scroll.main]), open = p => p.locator(".rwyname[aria-expanded=true]").count(), put = (p, s, scanned) => p.evaluate(s => mc.update(s), {...s, scanned});
+  const start = async () => {
+    const p = await boot(browser, {view: "runway"});
+    await put(p, full, 1); await p.click("li.rwytrack .rwyname:text-is('Solo 5')"); await p.evaluate(() => { document.getElementById("main").scrollTop = 300 });
+    return p;
+  };
+  let st, p = await start();
+  try {
+    assert.equal(await at(p), 300);
+    st = await p.evaluate(() => dashSnapState());
+    for (const n of [2, 3]) {
+      await put(p, short, n);
+      assert.equal(await open(p), 0); assert.ok(await at(p) < 300, "too short for where you were");
+      assert.deepEqual(await saved(p), [st.lane, 300], "quitting now keeps the row and your place");
+    }
+    await put(p, full, 4);
+    assert.deepEqual([await open(p), await at(p)], [1, 300], "its host is back");
+    await put(p, short, 5); await p.evaluate(() => mc.openPage("s0"));
+    await put(p, full, 6); await p.keyboard.press("Escape");
+    assert.deepEqual([await open(p), await at(p)], [1, 300], "back while a page was up");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+  p = await boot(browser, {view: "runway"});
+  try {
+    await p.evaluate(([st, s]) => { ui.snap = null; mc.restoreState(st); mc.update(s) }, [st, short]);
+    await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.deepEqual(await saved(p), [st.lane, 300]);
+    await put(p, full, 4);
+    assert.deepEqual([await open(p), await at(p)], [1, 300], "a relaunch whose first host has one other change");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+  p = await start();
+  try {
+    await put(p, short, 2); await p.keyboard.press("Escape"); await put(p, full, 3);
+    assert.deepEqual([await open(p), await at(p)], [0, 0], "you moved on: neither the row nor its place comes back");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: search reads what was checked on a merge and a title that is also a state's name; Enter never closes the match", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {

@@ -6219,7 +6219,7 @@ function runwayCalls(goals){  // the choices Chief made without you in the last 
 }
 // The row you had open isn't on the board: at a relaunch, or when a host drops out, a board can come without it. It opens again once
 // it's back, unless you've done something since (or left for another view: renderMain).
-const rwyMovedOn = () => { if (ui.laneAway) { ui.rwyLane = null; ui.laneAway = false } };
+const rwyMovedOn = () => { if (ui.laneAway) { ui.rwyLane = ui.rwyTop = null; ui.laneAway = false } };  // its place goes with it
 for (const type of ["pointerdown", "keydown", "wheel"]) window.addEventListener(type, e => {  // window: an overlay takes its Esc there (OverlayStack)
   if (!ui.laneAway || ui.view !== "runway" || ui.page || ["Meta", "Control", "Alt", "Shift"].includes(e.key)) return;
   rwyMovedOn(); scheduleDashSave();
@@ -8272,10 +8272,10 @@ addEventListener("focus", () => {
   else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
 });
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
-// As an open goal kept its place: Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
+// As an open goal kept its place: Runway with no live change yet (one host's empty board, or a scan that came back empty), or without the row you had open, can be too short for where you were: that place waits for the next board, unless you scroll
 const scrollEnd = m => m.scrollHeight - m.clientHeight;
-const rwyPlace = m => ui.rwyTop != null && m.scrollTop >= scrollEnd(m) - 1 ? ui.rwyTop : m.scrollTop;
-function rwyKeepPlace(m, top){ if (ui.view === "runway" && !ui.page && !arr(ui.snap?.pucks).length) ui.rwyTop = top > scrollEnd(m) + 1 ? top : null }
+const rwyPlace = m => !ui.page && ui.rwyTop != null && m.scrollTop >= scrollEnd(m) - 1 ? ui.rwyTop : m.scrollTop;
+function rwyKeepPlace(m, top){ if (ui.view === "runway" && !ui.page && (ui.laneAway || !arr(ui.snap?.pucks).length)) ui.rwyTop = top > scrollEnd(m) + 1 ? top : null }
 function renderMain(hasFullSend = fsPucks().length > 0){
   const sc = syncScreen(), main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
@@ -8690,7 +8690,7 @@ function openPage(name, target = {}){
   const p = same.find(x => x.path === target.path) || same[0];  // two repos can each have a workspace of this name
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
-  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), top: ui.page ? ui.page.top : document.getElementById("main").scrollTop};
+  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), top: ui.page ? ui.page.top : rwyPlace(document.getElementById("main"))};
   ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   if (review) review.tab = tab;
   const at = target.file ? {file: target.file, line: target.line, side: target.side} : null;
