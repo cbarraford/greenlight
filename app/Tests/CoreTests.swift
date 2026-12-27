@@ -846,7 +846,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                  text: "Reminder: should I dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No",
                  questionStatus: "saved", questionID: "ver-copy-3",
                  supersededQuestionIDs: ["ver-copy-2"])
-    let midTurnNoReply = mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
+    let midTurnNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && midTurnNoReply
     // Backend already_answered status also drops options without marking questionExpired and without reply-enabled banner
     mainC.lastBanner = nil
@@ -854,9 +854,33 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.finish(rVer4, ok: true,
                  text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
                  questionStatus: "already_answered", questionID: nil)
-    let backendNoReply = mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
+    let backendNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     ud.set(prevQuietMid, forKey: "quiet"); mainC.popoverShown = prevPopMid
     let backendAlreadyHandled = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false && backendNoReply
+    // Relabeled options on identical unambiguous question supersede locally; distinct choice prompts stay open
+    mainC.questions = []
+    mainC.finish(Run("relabel-1", on: host), ok: true, text: "Merge #10?\nOptions: Yes | No", questionStatus: "saved", questionID: "rl-1")
+    mainC.finish(Run("relabel-2", on: host), ok: true, text: "Merge #10?\nOptions: Merge | Hold", questionStatus: "saved", questionID: "rl-2")
+    let relabelledDeduped = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "rl-2"
+    // Delayed remote resolve_record arriving during a new turn does NOT set local answeredAt and must NOT suppress a fresh backend-saved question
+    mainC.questions = []
+    mainC.finish(Run("delay-1", on: host), ok: true, text: "Deploy canary?\nOptions: Yes | No", questionStatus: "saved", questionID: "dl-1")
+    let rDelay2 = Run("delay-2", on: host)
+    mainC.ping(#"{"ts": 1798406000, "resolve_record": "dl-1", "reason": "answered", "answered": "Yes"}"#)
+    mainC.finish(rDelay2, ok: true, text: "Deploy canary?\nOptions: Yes | No", questionStatus: "saved", questionID: "dl-2")
+    let delayedDidNotSuppressFresh = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "dl-2" && mainC.msgs.last?.options == ["Yes", "No"]
+    // Failed queued chat answer after resolve_record(superseded: true): answerBack must reopen Q2 so user can retry onto Q3
+    mainC.questions = []; mainC.queue = []
+    mainC.finish(Run("qfail-0", on: host), ok: true, text: "Fix verifiers?\nOptions: Yes, fix | No", questionStatus: "saved", questionID: "qf-2")
+    let qf2 = mainC.waiting.first!
+    let rInFlight = Run("qfail-1", on: host)
+    mainC.run = rInFlight
+    responder = { _, _, _ in (["{\"e\":\"done\",\"ok\":false,\"text\":\"usage limit\"}"], 0) }
+    mainC.answer(qf2, "Yes, fix", send: true)  // queued because mainC.run != nil
+    mainC.ping(#"{"ts": 1798406200, "resolve_record": "qf-2", "reason": "superseded", "superseded": true, "superseded_by": "qf-3"}"#)
+    mainC.finish(rInFlight, ok: true, text: "Still open: fix verifiers?\nOptions: Yes, fix | No",
+                 questionStatus: "saved", questionID: "qf-3", supersededQuestionIDs: ["qf-2"])
+    let queuedFailedReopened = mainC.waiting.contains { $0.id == qf2.id } && mainC.questions.first { $0.id == qf2.id }?.answer == nil
     // Distinct questions remain independently open
     mainC.questions = []
     mainC.finish(Run("q-a", on: host), ok: true, text: "Merge #10?\nOptions: Yes, merge it | No", questionStatus: "saved", questionID: "aa-1")
@@ -906,9 +930,10 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let l1ChatRetired = forwardedRIDs.contains("l1-dec-1")
         && l1C.questions.first { $0.decisionID == "l1-dec-1" }?.answer == "Yes, deploy L1" && l1C.waiting.isEmpty
     mainC.onQuestionsChanged = {}; mainC.onResolveRecord = { _, _, _, _, _, _, _ in }
-    check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
+    check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
           ver1Superseded && ver1BannerRetracted && onlyOneVerifierOpen && verifierZeroOpen
-          && midTurnSuppressed && backendAlreadyHandled && distinctKept && recoveryDeduped
+          && midTurnSuppressed && backendAlreadyHandled && relabelledDeduped && delayedDidNotSuppressFresh && queuedFailedReopened
+          && distinctKept && recoveryDeduped
           && viewsOk && inboxSectionsOk && pingRetiredWithAnswer && l1ChatRetired && changedHits > 0)
     let msgWithOpts = Msg(.greenlight, "Pick one"); msgWithOpts.options = ["a", "b"]
     mainC.msgs.append(msgWithOpts)

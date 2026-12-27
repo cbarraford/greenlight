@@ -53,6 +53,7 @@ struct Inbox: View {
         let autoCleared = Array(questions.filter { $0.ping && isResolved($0) && $0.ts > cutoff }.suffix(5).reversed())
         return (done, autoCleared)
     }
+
     var body: some View {
         let w = c.inboxWaiting, otherN = c.otherProjectWaitingCount, open = c.inboxFocus?.id
         VStack(alignment: .leading, spacing: 0) {
@@ -112,7 +113,7 @@ struct Inbox: View {
                     }
                     .buttonStyle(.plain)
                     if c.inboxShowAutoCleared {
-                        ForEach(Array(autoCleared)) { q in
+                        ForEach(autoCleared) { q in
                             let raw = q.answer ?? ""
                             let why = raw.hasPrefix("(resolved: ") && raw.hasSuffix(")")
                                 ? String(raw.dropFirst(11).dropLast())
@@ -148,7 +149,7 @@ struct Inbox: View {
                 Divider().overlay(line)
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
                     Text("ANSWERED").font(sys(size: DS.TypeRole.caption.size, weight: .semibold)).foregroundColor(dim)
-                    ForEach(Array(done)) { q in
+                    ForEach(done) { q in
                         HStack(spacing: DS.Space.s8) {
                             let dismissed = q.answer == "(dismissed)"
                             let isDeadline = q.answer?.hasPrefix("Deadline: ") == true

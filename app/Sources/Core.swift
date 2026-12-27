@@ -1282,6 +1282,12 @@ final class Core: ObservableObject {
 
     private static let chatLinkRe = try! NSRegularExpression(pattern: #"\[([^\[\]\n]*)\]\([^)\s]*\)"#)
     private static let chatNonWordRe = try! NSRegularExpression(pattern: #"[^a-z0-9#!\s.-]+"#)
+    private static let chatChoicePromptRe = try! NSRegularExpression(pattern: #"\b(?:which|pick|choose|prefer|option|either|it|that|this|them|those|both)\b"#, options: .caseInsensitive)
+    private static let chatGenericOpts: Set<String> = [
+        "yes", "no", "ok", "okay", "sure", "cancel", "skip", "continue", "proceed", "stop", "done",
+        "later", "ignore", "dismiss", "leave", "never", "mind", "nevermind", "both", "neither",
+        "all", "none", "approve", "deny", "confirm", "retry", "keep", "drop", "wait", "hold",
+    ]
 
     private static func normChatText(_ text: String) -> String {
         let ns = text as NSString
@@ -1295,13 +1301,24 @@ final class Core: ObservableObject {
         return cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    /// Exact normalized text + options match for legacy/offline chat duplicates; reworded matching uses the host's authoritative `superseded_question_ids`.
+    private static func normChatOptions(_ options: [String]) -> [String] {
+        options.map(normChatText).filter { !$0.isEmpty }
+    }
+
+    /// Exact normalized text + compatible options match for legacy/offline chat duplicates; reworded matching uses the host's authoritative `superseded_question_ids`.
     static func sameExactChatQuestion(_ a: Question, _ b: Question) -> Bool {
         let fullA = normChatText(a.text), fullB = normChatText(b.text)
         guard !fullA.isEmpty, fullA == fullB else { return false }
-        let optsA = a.options.map(normChatText).filter { !$0.isEmpty }
-        let optsB = b.options.map(normChatText).filter { !$0.isEmpty }
-        return optsA == optsB
+        let optsA = normChatOptions(a.options), optsB = normChatOptions(b.options)
+        if optsA == optsB { return true }
+        guard !optsA.isEmpty, !optsB.isEmpty else { return false }
+        let ns = fullA as NSString
+        guard chatChoicePromptRe.firstMatch(in: fullA, range: NSRange(location: 0, length: ns.length)) == nil else { return false }
+        let promptWords = Set(fullA.split(whereSeparator: \.isWhitespace).map(String.init))
+        let wordsA = Set(optsA.flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) })
+        let wordsB = Set(optsB.flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) })
+        return wordsB.isSubset(of: promptWords.union(wordsA).union(chatGenericOpts))
+            && wordsA.isSubset(of: promptWords.union(wordsB).union(chatGenericOpts))
     }
 
     /// Retires open questions matching `predicate`, clearing away holds, replying state, and retracting their banners.
@@ -1345,10 +1362,11 @@ final class Core: ObservableObject {
         let matches: (Question) -> Bool = { q in
             sameHost(self.askedOn(q), h) && ((q.ping && q.record == rid) || (!q.ping && q.decisionID == rid))
         }
-        closeSending(where: matches, as: finalAnswer)
+        // Never poison an in-flight queued chat answer when its question is superseded: if the queued turn fails, answerBack reopens it so a retry reaches the successor.
+        closeSending(where: { matches($0) && !(superseded && !$0.ping) }, as: finalAnswer)
         unmarkEarlierSends(where: matches)
-        let answeredNow: Date? = (!superseded && !dismissed && answer?.isEmpty == false) ? Date() : nil  // local clock: compared against local Run.start
-        let changed = retireOpenQuestions(where: matches, as: finalAnswer, answeredAt: answeredNow, settleDeskAt: ts)
+        // Remote outbox resolutions carry no local answeredAt (host `question_status == "already_answered"` is authoritative for remote mid-turn answers, preventing delayed events from suppressing a fresh question).
+        let changed = retireOpenQuestions(where: matches, as: finalAnswer, answeredAt: nil, settleDeskAt: ts)
         if changed { onQuestionsChanged() }
         return changed
     }
@@ -2336,10 +2354,12 @@ final class Core: ObservableObject {
             q.kind = turnKind
             if chatVisible || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
             let supersededSet = Set(supersededQuestionIDs)
+            let incomingOpts = Self.normChatOptions(options)
             let answeredMidTurn = questions.contains {
                 !$0.ping && $0.id != r.answering?.q.id && $0.answer != nil && $0.answer != "(superseded)" && $0.answer != "(dismissed)"
                     && ($0.answeredAt ?? .distantPast) >= r.start
                     && sameHost(askedOn($0), r.runHost)
+                    && Self.normChatOptions($0.options) == incomingOpts
                     && ($0.decisionID.map { supersededSet.contains($0) } == true || Self.sameExactChatQuestion($0, q))
             }
             if answeredMidTurn {

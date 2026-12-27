@@ -2914,7 +2914,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func forwardResolveRecord(_ rid: String, from fromHost: String, answer: String?, reason: String, dismissed: Bool, superseded: Bool, ts: Date = Date()) {
-        for c in allCenters where !c.isPrimary {
+        for c in secondaryCenters {
             c.core.retireRecord(rid, on: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)
         }
         syncQuestionsUI()

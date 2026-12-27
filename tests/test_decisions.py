@@ -186,33 +186,30 @@ def test_menubar_chat_questions_and_multi_window_isolation(decisions_env):
     assert decisions.heard("merge")["id"] == second
 
     # Repeating the same chat question supersedes the earlier open copy so only one stays open.
-    same_old = decisions.said("Which run?\nOptions: first | second")
-    same_new = decisions.said("Which run?\nOptions: first | second")
+    dup_old = decisions.said("Which run?\nOptions: first | second")
+    dup_new = decisions.said("Which run?\nOptions: first | second")
     by_id = {r["id"]: r for r in decisions.load()}
-    assert by_id[same_old]["closed"] == "superseded" and by_id[same_old]["superseded_by"] == same_new
-    assert decisions.is_open(by_id[same_new])
-    assert decisions.heard(f'(Replying to your chat question #1@{same_new}: "Which run?")\nsecond')["id"] == same_new
+    assert by_id[dup_old]["closed"] == "superseded" and by_id[dup_old]["superseded_by"] == dup_new
+    assert decisions.is_open(by_id[dup_new])
+    assert decisions.heard(f'(Replying to your chat question #1@{dup_new}: "Which run?")\nsecond')["id"] == dup_new
 
     # Legacy pre-existing duplicate records on disk still route by explicit id/ordinal and answering one retires the duplicate.
-    legacy_old = decisions.record("Which run?\nOptions: first | second", "chat")
-    legacy_old["id"] = "1111-1"
-    legacy_new = decisions.record("Which run?\nOptions: first | second", "chat")
-    legacy_new["id"] = "2222-1"
-    decisions._append_records([legacy_old, legacy_new])
-    assert decisions.chat_reply_target('(Replying to your chat question #2@2222-1: "Which run?")\nsecond', decisions.load())[0]["id"] == "2222-1"
-    assert decisions.dismiss("Which run?", ping=False, decision_id="1111-1")["id"] == "1111-1"
-    assert decisions.heard('(Replying to your chat question #2@2222-1: "Which run?")\nsecond')["id"] == "2222-1"
-    assert next(r for r in decisions.load() if r["id"] == "1111-1")["closed"] == "dismissed"
-    legacy_a = decisions.record("Which run?\nOptions: first | second", "chat")
-    legacy_a["id"] = "3333-1"
-    legacy_b = decisions.record("Which run?\nOptions: first | second", "chat")
-    legacy_b["id"] = "4444-1"
-    decisions._append_records([legacy_a, legacy_b])
+    def _seed_dup(text, id_a, id_b):
+        ra, rb = decisions.record(text, "chat") | {"id": id_a}, decisions.record(text, "chat") | {"id": id_b}
+        decisions._append_records([ra, rb])
+        return id_a, id_b
+
+    same_old, same_new = _seed_dup("Which run?\nOptions: first | second", "1111-1", "2222-1")
+    assert decisions.chat_reply_target(f'(Replying to your chat question #2@{same_new}: "Which run?")\nsecond', decisions.load())[0]["id"] == same_new
+    assert decisions.dismiss("Which run?", ping=False, decision_id=same_old)["id"] == same_old
+    assert decisions.heard(f'(Replying to your chat question #2@{same_new}: "Which run?")\nsecond')["id"] == same_new
+    assert next(r for r in decisions.load() if r["id"] == same_old)["closed"] == "dismissed"
+    same_old, same_new = _seed_dup("Which run?\nOptions: first | second", "3333-1", "4444-1")
     assert decisions.heard('(Replying to your chat question #1@dead-beef: "Which run?")\nwrong') is None
-    assert all(r["answer"] is None for r in decisions.load() if r["id"] in ("3333-1", "4444-1"))
-    assert decisions.heard('(Replying to your chat question #2: "Which run?")\nsecond')["id"] == "4444-1"
+    assert all(r["answer"] is None for r in decisions.load() if r["id"] in (same_old, same_new))
+    assert decisions.heard('(Replying to your chat question #2: "Which run?")\nsecond')["id"] == same_new
     by_id = {r["id"]: r for r in decisions.load()}
-    assert by_id["4444-1"]["answer"] == "second" and by_id["3333-1"]["closed"] == "superseded"
+    assert by_id[same_new]["answer"] == "second" and by_id[same_old]["closed"] == "superseded"
     note_q = decisions.said("Which branch?\nOptions: main | dev")
     assert decisions.heard('(Greenlight, not typed by the user: focus changed)\n(Replying to your chat question #1: "Which branch?")\nmain')["id"] == note_q
 
@@ -257,26 +254,20 @@ def test_menubar_chat_questions_and_multi_window_isolation(decisions_env):
 
 def test_dismiss_cli_targets_selected_identical_chat_card(decisions_env, monkeypatch):
     # Pre-existing legacy duplicates on disk can still be targeted individually via explicit decision_id or ordinal.
-    r1 = decisions.record("Which run?\nOptions: first | second", "chat")
-    r1["id"] = "a1-1"
-    r2 = decisions.record("Which run?\nOptions: first | second", "chat")
-    r2["id"] = "a2-1"
-    decisions._append_records([r1, r2])
-    payload = [{"text": "Which run?", "ping": False, "decision_id": r1["id"], "chat": ""}]
+    older, newer = "a1-1", "a2-1"
+    decisions._append_records([decisions.record("Which run?\nOptions: first | second", "chat") | {"id": i} for i in (older, newer)])
+    payload = [{"text": "Which run?", "ping": False, "decision_id": older, "chat": ""}]
     monkeypatch.setattr(sys, "argv", ["decisions.py", "dismiss"])
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     decisions.main()
     by_id = {r["id"]: r for r in decisions.load()}
-    assert by_id[r1["id"]]["closed"] == "dismissed" and decisions.is_open(by_id[r2["id"]])
-    l1 = decisions.record("Legacy run?\nOptions: first | second", "chat")
-    l1["id"] = "b1-1"
-    l2 = decisions.record("Legacy run?\nOptions: first | second", "chat")
-    l2["id"] = "b2-1"
-    decisions._append_records([l1, l2])
+    assert by_id[older]["closed"] == "dismissed" and decisions.is_open(by_id[newer])
+    legacy_old, legacy_new = "b1-1", "b2-1"
+    decisions._append_records([decisions.record("Legacy run?\nOptions: first | second", "chat") | {"id": i} for i in (legacy_old, legacy_new)])
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps([{"text": "Legacy run?", "ping": False, "ordinal": 1}])))
     decisions.main()
     by_id = {r["id"]: r for r in decisions.load()}
-    assert by_id[l1["id"]]["closed"] == "dismissed" and decisions.is_open(by_id[l2["id"]])
+    assert by_id[legacy_old]["closed"] == "dismissed" and decisions.is_open(by_id[legacy_new])
 
 
 def test_ask_user_question_hook_and_cli(decisions_env):

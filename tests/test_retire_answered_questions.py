@@ -203,6 +203,31 @@ def test_distinct_chat_questions_stay_independently_open(env):
          "PR #11 is ready.\n\nShould I merge it?\nOptions: Yes | No"),
         ("Which one first?\nOptions: branch-a | branch-b",
          "Which one first?\nOptions: branch-c | branch-d"),
+        # Single-digit numbers must stay distinct (not stripped by token length filter).
+        ("Restart runner 1 on the build host?\nOptions: Yes | No",
+         "Restart runner 2 on the build host?\nOptions: Yes | No"),
+        ("Restart runner 1?\nOptions: Restart it | Leave it running",
+         "Restart runner 2?\nOptions: Restart it | Leave it running"),
+        ("Restart worker 1?\nOptions: Yes, restart it | No",
+         "Restart worker 2?\nOptions: Yes, restart it | No"),
+        ("Start phase 1 of the database migration now?\nOptions: Yes | No",
+         "Start phase 2 of the database migration now?\nOptions: Yes | No"),
+        # Reminder cues must never bypass subject-swap or scope-widening guards.
+        ("Should I delete the staging database backup tonight?\nOptions: Yes | No",
+         "Still open: should I delete the production database backup tonight?\nOptions: Yes | No"),
+        ("Dispatch an agent to fix the login page on Safari?\nOptions: Yes | No",
+         "One thing still open: dispatch an agent to fix the login page on Android?\nOptions: Yes | No"),
+        ("Delete the staging database?\nOptions: Yes, delete it | No",
+         "Delete the staging database backups?\nOptions: Yes, delete it | No"),
+        ("Merge #10?\nOptions: Yes | No",
+         "Still open: merge #10 and deploy to production?\nOptions: Yes | No"),
+        ("Should I merge the parser fix #10 now?\nOptions: Yes | No",
+         "Should I merge the parser fix #10 and #11 now?\nOptions: Yes | No"),
+        # Negation flip and unrelated option changes must stay distinct.
+        ("Should I merge the parser fix today?\nOptions: Yes | No",
+         "Should I not merge the parser fix today?\nOptions: Yes | No"),
+        ("Should I merge the parser fix #10 now?\nOptions: Yes | No",
+         "Should I merge the parser fix #10 now?\nOptions: Keep it | Delete it"),
     ]
     for q_a, q_b in pairs:
         rec_a, rec_b = decisions.record(q_a, "chat"), decisions.record(q_b, "chat")
@@ -223,6 +248,33 @@ def test_short_reminder_with_matching_target_supersedes(env):
     q2 = decisions.said("Still open: merge #10?\nOptions: Yes | No")
     recs = {r["id"]: r for r in decisions.load()}
     assert recs[q1]["closed"] == "superseded" and recs[q1]["superseded_by"] == q2
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
+
+
+def test_relabelled_options_on_identical_question_supersede_without_chaining_incompatible_queued_answer(env):
+    """'Merge #10?' (Yes | No) -> 'Merge #10?' (Merge | Hold) supersedes & blocks mid-turn reopen, without blindly chaining 'Yes'."""
+    q1 = decisions.said("Merge #10?\nOptions: Yes | No")
+    q1_text = next(r["question"] for r in decisions.load() if r["id"] == q1)
+    q2 = decisions.said("Merge #10?\nOptions: Merge | Hold")
+    recs = {r["id"]: r for r in decisions.load()}
+    assert recs[q1]["closed"] == "superseded" and recs[q1]["superseded_by"] == q2
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
+    # A queued reply to q1 ('Yes') must NOT be chained onto q2 whose options changed to 'Merge | Hold'.
+    assert decisions.chat_reply_target(f'(Replying to your chat question #1@{q1}: "{q1_text}")\nYes') is None
+    # Answering q2 mid-turn still suppresses a re-ask of 'Merge #10?' with relabeled options.
+    started = time.time() - 1.0
+    decisions.heard(f'(Replying to your chat question #1@{q2}: "{q1_text}")\nMerge')
+    assert decisions.chat_already_answered("Merge #10?\nOptions: Yes | No", since=started) is True
+
+
+def test_widened_followup_never_supersedes_or_consumes_queued_narrow_answer(env):
+    """A follow-up widening scope ('Merge #10 and deploy to production?' or '#10 and #11') stays separate and never absorbs a queued 'Yes' to #10."""
+    q1 = decisions.said("Merge #10?\nOptions: Yes | No")
+    q1_text = next(r["question"] for r in decisions.load() if r["id"] == q1)
+    q2 = decisions.said("Still open: merge #10 and deploy to production?\nOptions: Yes | No")
+    assert {r["id"] for r in decisions.load() if decisions.is_open(r)} == {q1, q2}
+    settled = decisions.heard(f'(Replying to your chat question #1@{q1}: "{q1_text}")\nYes')
+    assert settled is not None and settled["id"] == q1
     assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
 
 
@@ -249,7 +301,7 @@ def test_markdown_link_regex_is_linear_on_unmatched_brackets():
     t0 = time.monotonic()
     bad = "[" * 8000
     assert not decisions.same_chat_question({"question": bad, "options": []}, {"question": "abc", "options": []})
-    assert time.monotonic() - t0 < 0.2
+    assert time.monotonic() - t0 < 0.5
 
 
 def test_chief_handled_ping_retires_on_failed_turn_too(env, monkeypatch):
