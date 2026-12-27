@@ -223,6 +223,7 @@ import XCTest
         app.tabBars.buttons["Loft"].tap()
         try pairByHand()
         app.tabBars.buttons["Center"].tap()
+        see(hex("sign-in"))  // the board loads by itself after pairing
         hex("sign-in").tap()
         see(app.buttons["Send"])
         XCTAssertLessThan(Date.now.timeIntervalSince(sent), 45, "too slow to prove anything")
