@@ -2950,6 +2950,15 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ex.next = RPCResult(stdout: "", stderrTail: "Timeout, server srv not responding.\n", exitCode: 255)
         c.send("keepalive timeout")
         let keepaliveMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "user@jump: Permission denied (publickey).\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy auth fail")
+        let proxyAuthMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host jump port 22: Operation timed out\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy timeout fail")
+        let proxyTimeoutMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Connection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy silent drop")
+        let proxyDropMsg = c.msgs.last?.text ?? ""
         c.syncChatHost("login.example.com")
         ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host login.example.com port 22: Connection refused\n", exitCode: 255)
         c.send("login host refused")
@@ -2961,7 +2970,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host timeout.example.com port 22: Connection refused\n", exitCode: 255)
         c.send("timeout host refused")
         let timeoutHostRefusedMsg = c.msgs.last?.text ?? ""
-        check("send: ENOSPC, traceback, and exit 255 stderr classes (network, mux, auth, timeout, other, empty, login/timeout hostnames, banners) map accurately",
+        check("send: ENOSPC, traceback, and exit 255 stderr classes (network, mux, auth, timeout, other, empty, login/timeout hostnames, banners, proxy jumps) map accurately",
               fullMsg == "srv's disk is full. Free some space and send again."
               && tbMsg == "Greenlight's script failed on srv (exit 1)."
               && dropMsg == "Lost the connection to srv (exit 255)."
@@ -2977,6 +2986,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && cfgPermMsg == "SSH to srv failed (exit 255)."
               && muxPermMsg == "The shared SSH connection to srv failed (exit 255)."
               && keepaliveMsg == "Connection to srv timed out (exit 255)."
+              && proxyAuthMsg == "SSH authentication to srv failed (exit 255)."
+              && proxyTimeoutMsg == "Connection to srv timed out (exit 255)."
+              && proxyDropMsg == "Lost the connection to srv (exit 255)."
               && loginRefusedMsg == "Lost the connection to login.example.com (exit 255)."
               && loginTimeoutMsg == "Connection to login.example.com timed out (exit 255)."
               && timeoutHostRefusedMsg == "Lost the connection to timeout.example.com (exit 255).")

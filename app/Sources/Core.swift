@@ -2040,9 +2040,11 @@ final class Core: ObservableObject {
         finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code, stderrClass: stderrClass))
     }
 
-    /// Classifies a turn process's stderr for `lostText`. For exit 255 (SSH), matches OpenSSH-specific phrases rather than
-    /// `Diag.classify`'s broader HTTP/CLI telemetry regexes so hostnames like `login.example.com` or pre-auth banners don't
-    /// disguise a network, timeout, or mux failure as an authentication error.
+    /// Classifies a turn process's stderr for `lostText`. For exit 255 (SSH), scans newest-line-first with OpenSSH-specific
+    /// phrases rather than `Diag.classify`'s broader HTTP/CLI telemetry regexes so hostnames like `login.example.com` or
+    /// pre-auth banners don't disguise a network, timeout, or mux failure as an authentication error. A trailing proxy-close
+    /// line (`Connection closed by UNKNOWN port 65535`, and any `kex_exchange_identification` close before it) acts only as a
+    /// `"network"` fallback so a jump host's auth/timeout error above it still wins.
     static func exitStderrClass(_ stderrTail: String, code: Int32) -> String {
         guard code == 255 else { return Diag.classify(stderrTail) }
         if stderrTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "none" }
@@ -2053,12 +2055,22 @@ final class Core: ObservableObject {
             ("auth", "permission denied \\([^)]*\\)|permission denied, please try again|host key verification failed|remote host identification has changed|too many authentication failures|no more authentication methods to try|authentication failed"),
             ("network", "could not resolve|name or service not known|nodename nor servname|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network is unreachable|host is unreachable|host is down|unexpected eof|broken pipe"),
         ]
+        let proxyClose = "Connection closed by UNKNOWN port 65535"
+        let kexClose = "kex_exchange_identification: Connection closed by remote host"
+        var sawProxyClose = false
         for line in stderrTail.split(whereSeparator: \.isNewline).reversed() {
+            if line.range(of: proxyClose, options: .caseInsensitive) != nil {
+                sawProxyClose = true
+                continue
+            }
+            if sawProxyClose, line.range(of: kexClose, options: .caseInsensitive) != nil {
+                continue
+            }
             for (cls, pattern) in sshClasses where line.range(of: pattern, options: opts) != nil {
                 return cls
             }
         }
-        return "other"
+        return sawProxyClose ? "network" : "other"
     }
 
     /// Why a turn ended without its reply: a Mac with no greenlight to run, a full disk, a script traceback, or an ssh exit
