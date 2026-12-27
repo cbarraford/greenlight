@@ -6,6 +6,7 @@
   phone_api.py allow <id>            let in a phone that brought the code (on a Mac a dialog asks)
   phone_api.py devices               the paired phones
   phone_api.py revoke <id>           forget a phone: its next request is refused
+  phone_api.py push                  send every phone a test push
   phone_api.py check [--json]        what's set up, and the next thing to do
   phone_api.py install | uninstall   the background service (a systemd user service, or a launch agent on a Mac)
 
@@ -40,9 +41,11 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import away
 import bins
 import diag
 import phone_answers
+import phone_push
 import update
 import _gl.paths as paths
 import _gl.state_io as state_io
@@ -62,6 +65,7 @@ OWNER_SECS = 600  # how long who owns this Tailscale node is remembered
 OWNER_RETRY = 60  # and how long until Tailscale is asked again when it didn't say
 SEEN_EVERY = 60  # how often a phone's "last seen" is written
 WATCH_SECS = 15
+PUSH_SECS = 5
 UPDATED = 75  # the service's exit code for "start me again on the new code"; 0 is "turned off"
 UNIT = "greenlight-phone"
 ANSWER_PATH = re.compile(r"/v1/questions/([0-9a-f]{1,32}-[0-9a-f]{1,16})/answer")
@@ -92,7 +96,7 @@ def _lasts(d: dict[str, Any], now: float) -> bool:
 
 @contextlib.contextmanager
 def _devices(write: bool = False) -> Iterator[dict[str, Any]]:
-    """phone.json: {"devices": [{id, name, hash, paired, seen, pending?}], "code": {hash, until}}. Written back when `write`.
+    """phone.json: {"devices": [{id, name, hash, paired, seen, pending?, push?}], "code": {hash, until}}. Written back when `write`.
     A phone whose time is up isn't in it."""
     paths.ensure_home()
     f = paths.state_path("phone.json")
@@ -239,6 +243,7 @@ class Server(QuickHTTPServer):
         self.tries = LoginRateLimiter()
         self.pair_lock = threading.Lock()
         self.updated = False
+        self.stopped = threading.Event()
         self.confirm: Callable[[str, str], None] | None = None  # how somebody here is asked about a new phone (serve)
         super().__init__(("127.0.0.1", port), Handler)
 
@@ -379,6 +384,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/v1/host":
             return self._reply(200, {"api": API, "name": host_name(), "version": diag.version()})
+        if path == "/v1/away":
+            return self._reply(200, away.load())
         if path == "/v1/questions":
             doc = {"questions": phone_answers.questions()}
             etag = f'"{hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:32]}"'
@@ -391,10 +398,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         device = self._device()
         if not device:
             return None
-        if not (m := ANSWER_PATH.fullmatch(path)):
+        m = ANSWER_PATH.fullmatch(path)
+        if not m and path not in ("/v1/away", "/v1/device/push"):
             return self._refuse(404, "not_found", "No such page.")
         if (doc := self._said()) is None:
             return None
+        if not m:
+            return self._settings(path, device, doc)
         shown, answer = doc.get("seen"), doc.get("answer")
         if not isinstance(shown, str) or not isinstance(answer, str) or not 0 < len(answer.strip()) <= phone_answers.MAX_TEXT:
             return self._refuse(400, "bad_request", "An answer needs the question it's for and up to 4,000 characters.")
@@ -402,6 +412,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             res = phone_answers.answer(m[1], shown, answer.strip(), device)
             sp["did"] = res["did"]
         return self._reply(STATUS.get(res["did"], 500), res)
+
+    def _settings(self, path: str, device: str, doc: dict[str, Any]) -> None:
+        if path == "/v1/device/push":
+            if not phone_push.register(_devices, device, doc):
+                return self._refuse(400, "bad_request", "That isn't a push token.")
+            return self._reply(200, {"did": "saved"})
+        try:
+            return self._reply(200, away.save(doc))
+        except ValueError as e:
+            return self._refuse(400, "bad_request", str(e))
 
     def _pair(self) -> None:
         # one count for everyone: behind `tailscale serve` every caller is 127.0.0.1
@@ -467,6 +487,18 @@ def _watch(srv: Server, service: bool = False) -> None:
                 last = now
 
 
+def _push(srv: Server) -> None:
+    """Send what's due for as long as the server runs. A failure is noted and tried again: it must not end the thread."""
+    said = ""
+    while not srv.stopped.wait(PUSH_SECS):
+        try:
+            phone_push.tick(_devices)
+            said = ""
+        except Exception as e:  # noqa: BLE001 - see above
+            if said != (said := type(e).__name__):  # a bad setting fails every time: once in the trail is enough
+                diag.event("phone", op="push", **diag.failure(e))
+
+
 def serve(service: bool = False) -> int:
     cfg = settings()
     if not cfg["enabled"]:
@@ -476,10 +508,12 @@ def serve(service: bool = False) -> int:
     if sys.platform == "darwin":
         srv.confirm = _ask_here
     threading.Thread(target=_watch, args=(srv, service), daemon=True).start()
+    threading.Thread(target=_push, args=(srv,), daemon=True).start()
     diag.event("phone", op="serve", outcome="listening")
     print(f"Greenlight's phone server is listening on 127.0.0.1:{srv.server_address[1]}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):
         srv.serve_forever()
+    srv.stopped.set()
     srv.server_close()
     return UPDATED if service and srv.updated else 0
 
@@ -541,6 +575,10 @@ def check() -> dict[str, Any]:
         waiting = [str(d["id"]) for d in doc["devices"] if d.get("pending")]
         n = len(doc["devices"]) - len(waiting)
     up = _listening(cfg["port"])
+    try:
+        push = "on" if phone_push.settings() else "off: no push key in config.json"
+    except ValueError as e:
+        push = f"off: {e}"
     if not cfg["enabled"]:
         todo = 'Turn it on: "phone": {"enabled": true} in config.json.'
     elif not up:
@@ -555,7 +593,7 @@ def check() -> dict[str, Any]:
         todo = f"Allow your phone: phone_api.py allow {waiting[-1]}" if waiting else "Pair your phone: phone_api.py pair"
     else:
         todo = ""
-    return {"enabled": cfg["enabled"], "listening": up, "port": cfg["port"], "url": url, "funnel": funnel, "phones": n, "next": todo}
+    return {"enabled": cfg["enabled"], "listening": up, "port": cfg["port"], "url": url, "funnel": funnel, "phones": n, "push": push, "next": todo}
 
 
 def pair(url: str | None) -> int:
@@ -662,7 +700,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check").add_argument("--json", action="store_true")
     sub.add_parser("allow").add_argument("device")
     sub.add_parser("revoke").add_argument("device")
-    for name in ("devices", "install", "uninstall"):
+    for name in ("devices", "install", "push", "uninstall"):
         sub.add_parser(name)
     a = ap.parse_args(argv)
     try:
@@ -682,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             ok = revoke(a.device)
             print("Revoked. Its next request is refused." if ok else "No paired phone has that id; see phone_api.py devices.")
             return 0 if ok else 1
-        return {"devices": _show_devices, "install": install, "uninstall": uninstall}[a.cmd]()
+        return {"devices": _show_devices, "install": install, "push": lambda: phone_push.test(_devices), "uninstall": uninstall}[a.cmd]()
     except (ValueError, OSError, subprocess.SubprocessError) as e:
         print(f"phone_api: {e}", file=sys.stderr)
         return 2

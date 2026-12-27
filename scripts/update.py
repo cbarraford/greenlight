@@ -38,7 +38,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import diag  # noqa: E402
@@ -91,6 +91,10 @@ def skill_path() -> Path:
 
 def state_file() -> Path:
     return code_dir() / "state.json"
+
+
+def update_lock_path() -> Path:
+    return code_dir() / ".update.lock"
 
 
 def read_json(p: Path, default: Any) -> Any:
@@ -233,6 +237,30 @@ def install(src: Path, version: str | None = None) -> dict[str, Any]:
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _flock_until(fh: IO[str], deadline: float) -> None:
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise UpdateError("busy") from None
+            time.sleep(min(0.05, rem))
+
+
+@contextlib.contextmanager
+def update_lock(deadline: float) -> Iterator[None]:
+    """Serialize versioned updates from version selection through smoke, rollback and metadata commit."""
+    code_dir().mkdir(parents=True, exist_ok=True)
+    with open(update_lock_path(), "a+") as fh:
+        _flock_until(fh, deadline)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 @contextlib.contextmanager
 def drained(wait: float) -> Iterator[None]:
     """Hold the orchestrator's tick lock and the workspace-state lock: no tick is mid-way while `current` moves."""
@@ -241,14 +269,7 @@ def drained(wait: float) -> Iterator[None]:
     deadline = time.monotonic() + wait
     with open(home / "orchestrate.lock", "w") as tick, open(home / "state" / ".lock", "w") as st:
         for fh in (tick, st):
-            while True:
-                try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise UpdateError("busy") from None
-                    time.sleep(0.5)
+            _flock_until(fh, deadline)
         yield
 
 
@@ -309,10 +330,20 @@ def _check_swap(ver: str) -> Path:
     return root
 
 
-def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
+def _restore(prev: str | None, wait: float) -> None:
+    """Take a version that failed smoke() out of use. A failed first install doesn't wait for a tick: a busy one would leave
+    the broken version live, and `swap --fresh` then refuses every retry."""
+    if not prev:  # none, or a `current` that names no version
+        current_link().unlink(missing_ok=True)
+        return
+    with drained(wait):
+        _point(prev)
+
+
+def _swap_locked(ver: str, wait: float, deadline: float, fresh: bool = False) -> dict[str, Any]:
     root = _check_swap(ver)
     if fresh:
-        with drained(wait):
+        with drained(max(0.0, deadline - time.monotonic())):
             if managed() not in ("none", "versions") or active() is not None:
                 raise UpdateError("already_installed", active() or managed())
             _point(ver)
@@ -321,15 +352,16 @@ def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
         prev = active()
         if prev == ver:
             return {"ok": True, "current": ver, "changed": False}
-        with drained(wait):
+        with drained(max(0.0, deadline - time.monotonic())):
             _point(ver)
-    why = smoke(root)
+    try:
+        why = smoke(root)
+    except BaseException:
+        with contextlib.suppress(UpdateError):
+            _restore(prev, wait)
+        raise
     if why:
-        if prev:
-            with drained(wait):
-                _point(prev)
-        else:
-            current_link().unlink(missing_ok=True)
+        _restore(prev, wait)
         raise UpdateError("smoke_failed", why)
     st = read_json(state_file(), {})
     retired = {**st.get("retired", {}), **({prev: int(time.time())} if prev else {})}
@@ -339,8 +371,14 @@ def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
     return {"ok": True, "current": ver, "previous": prev, "changed": True, "scheduler": reschedule()}
 
 
+def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
+    deadline = time.monotonic() + wait
+    with update_lock(deadline):
+        return _swap_locked(ver, wait, deadline, fresh=fresh)
+
+
 def prune(now: float | None = None) -> list[str]:
-    """Remove versions that are neither current nor previous and were replaced over RETIRE_SECS ago."""
+    """Remove versions that are neither current nor previous and were replaced over RETIRE_SECS ago. Call under update_lock()."""
     st = read_json(state_file(), {})
     keep = {active(), st.get("previous")}
     now = time.time() if now is None else now
@@ -362,7 +400,8 @@ def scheduler_units() -> list[Path]:
 
 
 def reschedule() -> str:
-    """Rerun `auto.py install` from `current` when a scheduler unit runs a version folder or a copy that is gone."""
+    """Rerun `auto.py install` from `current` when a scheduler unit runs a version folder or a copy that is gone.
+    Call under update_lock(): it runs `current`, which another update may point at a version still in its smoke test."""
     target = current_link() / "scripts" / "auto.py"
     for unit in scheduler_units():
         text = unit.read_text(errors="replace")
@@ -377,10 +416,12 @@ def reschedule() -> str:
 
 
 def rollback(wait: float = 120.0) -> dict[str, Any]:
-    prev = read_json(state_file(), {}).get("previous")
-    if not prev or not (versions_dir() / prev).is_dir():
-        raise UpdateError("no_previous")
-    return swap(prev, wait)
+    deadline = time.monotonic() + wait
+    with update_lock(deadline):
+        prev = read_json(state_file(), {}).get("previous")
+        if not prev or not (versions_dir() / prev).is_dir():
+            raise UpdateError("no_previous")
+        return _swap_locked(prev, wait, deadline)
 
 
 def _merge_memory(src: Path) -> None:
@@ -394,24 +435,26 @@ def _merge_memory(src: Path) -> None:
 
 def adopt(wait: float = 120.0) -> dict[str, Any]:
     """A copy (sync.sh) becomes versions/<its VERSION>: its notes move to code/memory, and the skill path links to current."""
-    if managed() != "copy":
-        raise UpdateError(f"managed_{managed()}")
-    s = skill_path()
-    with drained(wait):  # the version is read under the lock: a deploy may be changing this copy, or have died doing it
-        ver = (s / "VERSION").read_text().strip() if (s / "VERSION").exists() else "legacy"
-        if ver.startswith(PARTIAL):  # half old, half new: as a version it would go live, and self_update no longer mend it
-            raise UpdateError("partial")
-        ver = ver if VERSION_RE.fullmatch(ver) else "legacy"
-        dest = versions_dir() / ver
-        if dest.exists():
-            raise UpdateError("exists")
-        versions_dir().mkdir(parents=True, exist_ok=True)
-        if (s / "memory").is_dir() and not (s / "memory").is_symlink():
-            _merge_memory(s / "memory")
-        shutil.move(str(s), dest)
-        _link_memory(dest)
-        _point(ver)
-    return {"ok": True, "current": ver, "adopted": True, "scheduler": reschedule()}
+    deadline = time.monotonic() + wait
+    with update_lock(deadline):
+        if managed() != "copy":
+            raise UpdateError(f"managed_{managed()}")
+        s = skill_path()
+        with drained(max(0.0, deadline - time.monotonic())):  # the version is read under the lock: a deploy may be changing this copy, or have died doing it
+            ver = (s / "VERSION").read_text().strip() if (s / "VERSION").exists() else "legacy"
+            if ver.startswith(PARTIAL):  # half old, half new: as a version it would go live, and self_update no longer mend it
+                raise UpdateError("partial")
+            ver = ver if VERSION_RE.fullmatch(ver) else "legacy"
+            dest = versions_dir() / ver
+            if dest.exists():
+                raise UpdateError("exists")
+            versions_dir().mkdir(parents=True, exist_ok=True)
+            if (s / "memory").is_dir() and not (s / "memory").is_symlink():
+                _merge_memory(s / "memory")
+            shutil.move(str(s), dest)
+            _link_memory(dest)
+            _point(ver)
+        return {"ok": True, "current": ver, "adopted": True, "scheduler": reschedule()}
 
 
 def _git(src: Path, *args: str, out: bool = True) -> str:

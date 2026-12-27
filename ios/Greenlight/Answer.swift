@@ -12,7 +12,13 @@ struct Answer: View {
         let asked = store.asked.first { $0.id == id }
         let stale = asked.map(store.isStale) ?? false
         Group {
-            if let a = asked { question(a, stale: stale) } else { gone }
+            if let a = asked {
+                question(a, stale: stale)
+            } else if let h = store.hostState(forAskedID: id), h.trouble != .unpaired, h.trouble != nil || h.updated == nil {
+                unknown(h)
+            } else {
+                gone
+            }
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
@@ -24,6 +30,15 @@ struct Answer: View {
         .onChange(of: stale) { _, now in
             if now { chosen = nil }
         }
+    }
+
+    /// Opened from a notification before its host has answered.
+    private func unknown(_ h: Store.HostState) -> some View {
+        VStack {
+            if let t = h.trouble { TroubleRow(host: h, trouble: t) { dismiss() } } else { Skeleton() }
+            Spacer()
+        }
+        .padding(DS.Space.s16)
     }
 
     private var gone: some View {

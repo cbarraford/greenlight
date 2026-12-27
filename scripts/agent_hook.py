@@ -11,7 +11,8 @@ Modes:
   --claude-pre-bash  Claude Code and Codex PreToolUse (Bash): the same blocks.
   --claude-post-edit Claude Code PostToolUse (Edit|Write): fast lint/safety on the edited file.
   --claude-stop-ask  Claude Code Stop (greenlight's interactive launches, harness.interactive): a turn that ends on a
-                     plain-text question is sent back once to ask it with AskUserQuestion, which the app answers.
+                     plain-text question is sent back once to ask it with AskUserQuestion, which the app answers. In
+                     Full send it's sent back to take its own recommendation and go on.
 """
 import argparse
 import fnmatch
@@ -305,6 +306,24 @@ ASK_REASON = ("You ended your turn on a question to me in plain text, which I ca
               "first) so I can answer from the app. If you don't need an answer, end your turn without the question.")
 
 
+def _full_send_reason(cwd):
+    """What a Full send worker is told instead of ASK_REASON, or "" when the workspace isn't in Full send (or can't be read)."""
+    try:
+        import fullsend  # noqa: PLC0415 - only a turn that ended on a question pays for the import
+        from orch.briefs import FULL_SEND_STOPS  # noqa: PLC0415
+        joined = fullsend.members()
+        here = Path(cwd)
+        root = next((d for d in (here, *here.parents) if (d / ".git").exists()), here)  # the agent may have cd'd; its own checkout only
+        if not any(fullsend.member(path=p, snapshot=joined) for p in {root, root.resolve()}):
+            return ""
+    except Exception:  # noqa: BLE001 - a hook never breaks the turn: the plain reason still holds
+        return ""
+    return ("You ended your turn on a question to me, and Full send is on: don't ask. Take your own recommendation, keep going, and "
+            "list the choice under \"Decisions I made\" in the PR description (in your last message if you can't edit it). If it only "
+            "asks whether to push or run a lifecycle step your brief leaves to Greenlight, end your turn without the question. "
+            f"Stop only for {FULL_SEND_STOPS}: then ask with the AskUserQuestion tool (2-4 options, your recommendation first).")
+
+
 def handle_claude_stop_ask(payload):
     """Claude Stop: {"decision": "block", "reason"} when the turn ends on a question to me, else {}."""
     if payload.get("stop_hook_active"):
@@ -314,7 +333,9 @@ def handle_claude_stop_ask(payload):
     text = ASK_NOISE.sub("", str(payload.get("last_assistant_message") or "")).strip()
     paras = re.split(r"\n\s*\n", text)
     asks = ASK_RE.search(paras[-1]) or (len(paras) > 1 and ASK_END.search(paras[-2]))
-    return {"decision": "block", "reason": ASK_REASON} if asks else {}
+    if not asks:
+        return {}
+    return {"decision": "block", "reason": (payload.get("cwd") and _full_send_reason(payload["cwd"])) or ASK_REASON}
 
 
 def handle_claude_pre_bash(payload):
