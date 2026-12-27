@@ -10387,9 +10387,9 @@ window.mc = {
     const t = st.chat && ui.answering === r.name && document.getElementById("areply"); if (t && !t.disabled) t.focus();  // the reply came: back to the composer
   },
   answered(r){
-    dqHeard("w:" + r.name, r.error);
+    const queued = !!ui.dqOut["w:" + r.name]; dqHeard("w:" + r.name, r.error);
     const st = ui.ask[r.name]; if (!st) return;
-    if (!r.error) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
+    if (!queued && !r.error) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
     st.sending = false;
     const nt = ui.answerNote && ui.answerNote.name === r.name ? ui.answerNote : null;
     if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
