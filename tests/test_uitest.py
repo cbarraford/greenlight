@@ -1044,7 +1044,8 @@ def verify_repo_subviews(ui: uitest.UITestSession, left: float, shot_dir: Path |
         for p, text in files.items():
             p.parent.mkdir(exist_ok=True)
             p.write_text(text)
-        assert ui.action("openSettings", tab="General")["ok"]  # ensure tab change reloads projects.json into Settings
+        assert ui.action("closeSettings")["ok"]  # drops the page, so these files load: an open repo isn't fetched again (#1054)
+        assert ui.action("openSettings", tab="General")["ok"]
         assert ui.action("openSettings", path="widgets/stages")["ok"]
         deadline = time.time() + 15  # search field + each custom stage's key, requirement and done field
         while (r := ui.action("settingsFit"))["fields"] < 10 and time.time() < deadline:
@@ -1580,6 +1581,7 @@ def verify_prompt_picker(ui1: uitest.UITestSession) -> None:
         for f, m in files.items():
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(json.dumps({"review": {"model": m, "effort": "high"}}))
+        assert ui1.action("closeSettings")["ok"]  # drops the page, so these files load: an open repo isn't fetched again (#1054)
         assert ui1.action("openSettings", path="widgets/review")["ok"]
         deadline, y = time.time() + 20, 0  # the row is under the prompt, there once `prompt-get` answers
         while not (r := ui1.action("modelPicker"))["open"] and time.time() < deadline:
