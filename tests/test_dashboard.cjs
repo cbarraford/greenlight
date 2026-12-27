@@ -1604,6 +1604,11 @@ test("Runway: a failed scan is never calm, and colour is only for what wants you
     assert.match(sub, /^The last scan failed: GitHub login expired · run gh auth login\./);
     const dots = await p.$$eval("li.rwytrack .d", es => es.map(e => e.className));
     assert.ok(dots.length && dots.every(c => c === "d" || c === "d k-back"), dots.join());
+    const mine = s.pucks.find(x => x.full_send && x.state !== "done"), total = dots.length;
+    mine.state = "crashed"; await p.evaluate(s => mc.update({...s, scanned: 9}), s);
+    const [h2, off] = await head(), left = total - 1;
+    assert.match(h2, /off track$/);
+    assert.ok(left ? off.startsWith(`Chief has the other ${left === 1 ? "change" : `${left} changes`}.`) : !off.includes("Chief has"), `${left}: ${off}`);  // the one that wants you isn't counted as handled
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
