@@ -2278,7 +2278,7 @@ final class Core: ObservableObject {
         let onChat = sameHost(r.runHost, chatHost)
         let m = Msg(.greenlight, body)
         m.steps = r.steps.map { var s = $0; if s.end == nil { s.end = Date() }; return s }
-        m.duration = Date().timeIntervalSince(r.start)
+        m.duration = Date().timeIntervalSince(r.start); m.start = r.start
         m.options = options
         m.questionExpired = st.questionExpired
         if !onChat { m.host = r.runHost }

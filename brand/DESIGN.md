@@ -448,7 +448,7 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 
 - **Properties:** animate `transform` and `opacity` only, plus colour on hover and the outline an arriving hex draws (§10.9). Never `transition: all`. Every animation is interruptible.
 - **Loops:**
-  - The only infinite loops allowed are the working spinner (spins at the `spinner` period wherever a working ring is shown; static under reduced motion), the needs pulse, the step an agent is working on (§10.9), and the voice stage's thinking field (§10.18: the chosen thinking visual, and its live previews in Settings), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
+  - The only infinite loops allowed are the working spinner (spins at the `spinner` period wherever a working ring is shown; static under reduced motion), the needs pulse, the step an agent is working on (§10.9, and the time strip's playhead in §10.17 while a run goes), and the voice stage's thinking field (§10.18: the chosen thinking visual, and its live previews in Settings), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
   - The needs pulse runs 3 cycles of 2.4s when a workspace becomes needs-you, then rests on a static halo. No other breathing segments, no ambient pulses.
 - **Spinners** wait 200ms before appearing and stay at least 400ms. Updates are optimistic with Undo.
 - **The ride between floors** stays, as the rare moment:
@@ -848,6 +848,12 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - The chat pane uses the system tokens. You: right-aligned bubble in `element.rest`, radius `md`, `body-copy`. Greenlight: no bubble, full width, `body-copy`.
   - Tool and status lines are `caption` `fg.muted` with a glyph.
   - A turn holds together: 12 between your bubble, the reply and its status line, 24 before the next bubble.
+- **A run's steps** (`RunLooks.swift`): the app picks the look from the steps alone, and a run never goes back to an earlier one.
+  - **Card stack**, the usual look: the step going now is a card in front (`bg.raised`, `border.default`, radius `lg`; its command and output on `bg.sunken`), and up to three finished ones show behind it, each 8 higher and 4.5% smaller. A new card rises 40px into place at `drawer`; the stack's height never changes. The status line counts steps, since the card names them.
+  - **Time strip**, once a step passes 20s: every step is a bar as long as it took, on `bg.sunken`, `control-height.md` tall with a time scale under it. Working is `status.working.solid`, failed `status.crashed.solid`, finished `fg.faint`. Steps that run at once share the height in lanes. The run's clock grows to `display`.
+  - **Slim strip**, 10 tall in a 24 hit area: under the stack from 30s, and kept under the reply of a run that took 30s or more.
+  - A click on a bar, or ← → with the keys on the strip, shows that step's title, command, output and time under it; the same bar again puts it away.
+  - Phosphor keeps its step list in place of the stack. Under reduced motion cards change without sliding and the strip moves once a second.
 - **Header:** a bar like the top bar (§10.11): 44 on `bg.chrome` with its hairline, so the band and the line continue across the window.
   - The name is `title-sm`; where it runs follows in `caption` `fg.muted`. A state shows only while working or offline; idle says nothing.
   - Its actions are on the right: the look, voice and pop-out icon buttons.

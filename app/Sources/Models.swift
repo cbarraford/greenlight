@@ -62,20 +62,22 @@ final class Msg: ObservableObject, Identifiable {
     var host: String? = nil  // the host this reply ran on when it differed from chatHost (rerouted inbox ping)
     @Published var decided: String?  // "approved", "denied", or "expired*" once resolved
     @Published var expanded = false
+    @Published var picked: Int?  // the step shown under its time strip
+    var start: Date? = nil  // when its run began: the time strip's zero
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
-        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil  // optional: transcripts saved before them still load
+        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil  // optional: transcripts saved before them still load
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
-                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil) }
+                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
         steps = s.steps; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
         questionExpired = s.questionExpired ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
-        host = s.host
+        host = s.host; start = s.start
     }
 }
 
@@ -684,7 +686,8 @@ func expandBang(_ v: String, _ last: String) -> String {
 final class Run: ObservableObject {
     let question: String
     let runHost: String
-    let start = Date()
+    var start = Date()  // var: the UI tests' runDemo backdates it
+    @Published var picked: Int?  // the step shown under its time strip
     @Published var status: String
     @Published var steps: [Step] = []
     @Published var live = ""

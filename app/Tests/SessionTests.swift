@@ -217,6 +217,48 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
               tallDocH > finalVisH && tallClipY > 0 && finalDocH < finalVisH && finalClipY <= 1)
     }
 
+    // 8b. The time strip (RunLooks.swift): a real click on a bar picks its step, on a live run (full and slim) and on the reply it leaves
+    do {
+        let s = -9105, c = Core(session: s)
+        defer {
+            ud.removeObject(forKey: Core.draftKey(s)); ud.removeObject(forKey: Core.scrollKey(s))
+            try? FileManager.default.removeItem(at: c.transcriptFile); try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+        c.light = { _, _ in }
+        var w = NSWindow()
+        func host() {  // off screen, a scroll view's later content gets no key views: each state gets a window of its own
+            w.orderOut(nil); w.contentView = nil
+            w = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 420, height: 640), styleMask: [.borderless], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            let view = NSHostingView(rootView: ChatView(c: c))
+            w.contentView = view
+            w.orderBack(nil)  // SwiftUI makes its key views only in a window that's in
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        }
+        defer { w.orderOut(nil); w.contentView = nil }
+        func clickStrip(again: Bool = false) {  // its middle; it's the only control as wide as the conversation
+            if !again { host() }
+            func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+            guard let k = w.contentView.map(all)?.first(where: { String(describing: type(of: $0)) == "KeyViewProxy" && $0.frame.width > 300 }) else { return }
+            let f = k.convert(k.bounds, to: nil)
+            for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                NSEvent.mouseEvent(with: t, location: NSPoint(x: f.midX, y: f.midY), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: w.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1).map(w.sendEvent)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        UITestServer.runDemo(c, "record"); clickStrip()
+        let slim = c.run?.picked
+        c.run = nil; UITestServer.runDemo(c, "strip"); clickStrip()
+        let full = c.run?.picked
+        UITestServer.runDemo(c, "reply"); clickStrip()
+        let reply = c.msgs.last?.picked
+        clickStrip(again: true)
+        check("session: a click on the time strip picks the step under it, live and on the reply, and a second one lets go: \(slim ?? -1) \(full ?? -1) \(reply ?? -1)",
+              slim == 1 && full == 3 && reply == 3 && c.msgs.last?.picked == nil && c.run == nil)
+    }
+
     // 9. ChatScrollObserver: clearing chat cancels a pending savedScroll restore so later tall content stays at bottom
     do {
         func findScrollViews(_ v: NSView) -> [NSScrollView] {

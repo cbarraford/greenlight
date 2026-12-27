@@ -215,10 +215,10 @@ struct Activity: View {
     @ObservedObject var c: Core
     @ObservedObject var r: Run
     @ObservedObject var clock: Core.RunClock
-    let fg: Color, dim: Color, accent: Color, size: CGFloat
-    init(c: Core, r: Run, fg: Color, dim: Color, accent: Color, size: CGFloat) {
+    let fg: Color, dim: Color, accent: Color, size: CGFloat, call: Bool  // call: false where the step shows right above
+    init(c: Core, r: Run, fg: Color, dim: Color, accent: Color, size: CGFloat, call: Bool = true) {
         self.c = c; self.r = r; _clock = ObservedObject(wrappedValue: c.runClock)
-        self.fg = fg; self.dim = dim; self.accent = accent; self.size = size
+        self.fg = fg; self.dim = dim; self.accent = accent; self.size = size; self.call = call
     }
     var body: some View {
         let t = max(0, c.now.timeIntervalSince(r.start)), cur = r.steps.last.flatMap { $0.ok == nil ? $0 : nil }
@@ -226,7 +226,7 @@ struct Activity: View {
         let bits = [fmt(t), c.outTok > 0 ? "↓ \(kfmt(c.outTok)) tokens" : nil, c.tps > 0 ? "\(Int(c.tps)) tok/s" : nil,
                     r.thinking ? "thinking" : nil].compactMap { $0 }.joined(separator: " · ")
         VStack(alignment: .leading, spacing: 2) {
-            if let s = cur {
+            if call, let s = cur {
                 Text("\(Text("⏺ ").foregroundColor(accent))\(r.call.isEmpty ? s.title : r.call)").foregroundColor(fg).lineLimit(1).truncationMode(.middle)
                 Text("  ⎿  Running… \(fmt(c.now.timeIntervalSince(s.start)))").foregroundColor(dim)
             }

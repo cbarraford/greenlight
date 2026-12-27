@@ -134,6 +134,23 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("byline: a long finished title is cut, so the line stays one glance", byline(br, now: t0 + 10, lead: false).hasSuffix("✓ " + String(repeating: "x", count: 39) + "…"))
     check("byline: time left is never seconds", timeLeft(10) == "under a minute left" && timeLeft(70) == "about a minute left" && timeLeft(400) == "about 7 min left"
           && timeLeft(3000) == "over 20 min left" && timeLeft(0) == nil && timeLeft(-5) == nil)
+    // how a run shows its steps (RunLooks.swift)
+    func st(_ from: Double, _ to: Double?) -> Step { Step(id: "\(from)", title: "s", detail: "", ok: to.map { _ in true }, start: t0 + from, end: to.map { t0 + $0 }) }
+    check("run look: quick steps stack; one past 20 s is a strip, and stays one after it ends", RunLook.of([], now: t0) == .stack
+          && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 25) == .stack && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 26) == .strip
+          && RunLook.of([st(0, 5), st(5, 26), st(26, nil)], now: t0 + 27) == .strip)
+    let bars = stepBars([st(2, 6), st(5.5, 20), st(10, nil), st(12, 13), st(14, 15)], start: t0, now: t0 + 30)
+    check("time strip: steps at the same time get their own lane, a brief overlap doesn't, a freed lane is used again: \(bars.map(\.lane))",
+          bars.map(\.lane) == [0, 0, 1, 2, 2] && bars[2] == StepBar(step: 2, lane: 1, from: 10, to: 30))
+    check("time strip: a clock behind a step's start draws no negative bar", stepBars([st(5, nil)], start: t0, now: t0 + 4) == [StepBar(step: 0, lane: 0, from: 5, to: 5)])
+    check("time strip: room ahead while it runs, all of it once over", stripSpan(5, running: true) == 20 && stripSpan(100, running: true) > 100 && stripSpan(100, running: false) == 100 && stripSpan(0, running: false) > 0)
+    check("time strip: a click takes the nearest bar within reach, its own lane first", barHit(bars, at: 6.2, lane: 0, slop: 2) == 1 && barHit(bars, at: 1, lane: 0, slop: 2) == 0
+          && barHit(bars, at: 12.5, lane: 2, slop: 0) == 3 && barHit(bars, at: 25, lane: 0, slop: 2) == 2 && barHit(bars, at: 40, lane: 0, slop: 2) == nil && barHit([], at: 1, lane: 0, slop: 9) == nil)
+    check("card stack: at most four, the newest in front, and one still going ahead of a later one that ended",
+          CardStack.order((0..<6).map { st(Double($0), Double($0) + 1) }) == [2, 3, 4, 5] && CardStack.order([st(0, 1), st(1, nil), st(2, 3)]) == [0, 2, 1])
+    let kept = Msg(.greenlight, "done"); kept.start = t0
+    let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+    check("time strip: a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
     check("Chief's [console: mc-…] opens a tab and isn't shown", staged("Here it is.\n[console: mc-ab12]") == Staged(text: "Here it is.", stage: nil, console: "mc-ab12") && staged("Opening [console: mc-a").text == "Opening")
     check("Chief's [open: URL] opens a forge page and isn't shown", staged("Here's the PR.\n[open: https://github.com/acme/widgets/pull/7]")
           == Staged(text: "Here's the PR.", stage: nil, open: URL(string: "https://github.com/acme/widgets/pull/7"))
