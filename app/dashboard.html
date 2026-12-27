@@ -2013,7 +2013,7 @@ const SEGS = ["overview", "list"], VIEWS = ["runway", "fullsend", ...SEGS];  // 
 const savedView = k => { const v = localGet(k); return v === "loft" ? "runway" : VIEWS.includes(v) ? v : "overview" };  // loft: Runway's name until 2026-12
 const ui = {view: savedView("view"),  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  goal: null, goalAway: null, rwyPicked: "", runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the row opened (a workspace of it, "g:" before it in the goals' list), where you were in one that's away, the part picked in a goal, all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
+  goal: null, goalAway: null, rwyTop: null, rwyPicked: "", runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the row opened (a workspace of it, "g:" before it in the goals' list), where you were in one that's away, your place while the board is empty, the part picked in a goal, all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, answeringKey: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
@@ -8294,11 +8294,11 @@ function refocusBar(id, ok, fallback){  // the bar's control was drawn again: th
 const samePage = (a, b) => a === b || !!(a?.key && a.key === b?.key);  // the page on show, opened again, is a new object
 function syncScreen(){
   const main = document.getElementById("main");
-  const wasPage = main._page || null, wasView = main._view || null, curPage = ui.page || null, curView = curPage ? null : ui.view;
+  const wasPage = main._page || null, wasView = main._view || null, wasFloor = main._floor || null, curPage = ui.page || null, curView = curPage ? null : ui.view, curFloor = ui.view === "runway" ? "runway" : "greenlight";
   const same = curPage ? samePage(wasPage, curPage) : !wasPage && wasView === curView;
   if (!same) main._screen = (main._screen || 0) + 1;
-  main._page = curPage; main._view = curView;
-  return {main, screen: main._screen, same, wasPage, curPage};
+  main._page = curPage; main._view = curView; main._floor = curFloor;
+  return {main, screen: main._screen, same, wasPage, curPage, wasFloor, curFloor};
 }
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
 function keysBack(){  // the app says so when CenterWeb takes them back (a non-key window may get no DOM focus event), and window focus does too
@@ -8318,11 +8318,27 @@ addEventListener("focusin", e => {
 });  // something else took the focus: nothing waits any more
 addEventListener("focus", keysBack);
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
+// Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
+const scrollEnd = m => Math.max(0, m.scrollHeight - m.clientHeight);
+const clampScroll = (m, end) => Math.max(0, Math.min(m.scrollTop, end));
+function rwyHeld(m){
+  if (ui.view !== "runway" || ui.page || !ui.rwyTop) return false;
+  const end = scrollEnd(m), y = clampScroll(m, end);
+  return Math.abs(y - ui.rwyTop.at) <= 1 || (end < ui.rwyTop.end && y < ui.rwyTop.at && y >= end - 1);
+}
+const rwyPlace = m => rwyHeld(m) ? ui.rwyTop.top : m.scrollTop;
+function rwyKeepPlace(m, top){
+  if (ui.view !== "runway" || ui.page || ui.goalAway || arr(ui.snap?.pucks).length) return;
+  const end = scrollEnd(m);
+  ui.rwyTop = top > end + 1 ? {top, at: clampScroll(m, end), end} : null;
+}  // an open goal keeps its own (goalAway)
 function renderMain(hasFullSend = fsPucks().length > 0){
   const sc = syncScreen(), main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   let top = keep;
-  if (ui.view !== "runway") { if (ui.goalAway) ui.goal = ui.goalAway = null; ui.rwySent = ui.rwyUndo = null }
+  if (ui.view !== "runway") { if (ui.goalAway) ui.goal = ui.goalAway = null; ui.rwySent = ui.rwyUndo = ui.rwyTop = null; if (!ui.page && sc.wasFloor === "runway") top = 0 }  // Center opens at its own top, not at Runway's place
+  else if (ui.page) ui.rwyTop = null;
+  else { top = rwyPlace(main); ui.rwyTop = null }
   const {same: sameScreen, screen, wasPage, curPage} = sc;
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
   // Runway's cards and Full send's fleet panel go by place, not by whose they are: as before, only a page that has the focus gives theirs back
@@ -8384,7 +8400,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main, liveFs);  // its own empty state; never the list's narrow fallback
   else if (ui.view === "runway") {
-    const card = ui.rwyCard; top = renderRunway(main, keep);
+    const card = ui.rwyCard; top = renderRunway(main, top);
     ui.rwyCard = [...main.querySelectorAll(".rwycard")].map(e => e.dataset.ask).join("\n");
     const cut = !!fid && fid.startsWith("td-") && fid.endsWith("-say") && !document.getElementById(fid);
     if (wasRunway && (cut || card !== ui.rwyCard) && Date.now() - num(ui.runwayAt) > 400) runwaySwapped(cut);  // not by your own answer or pick
@@ -8397,7 +8413,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   fsTipSync();
   if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(prevGap || h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
-  main.scrollTop = top;
+  main.scrollTop = top; rwyKeepPlace(main, top);
   hexAfter(main, was);
   const newAcards = main.querySelector(".acards");
   if (newAcards && keepAgents) newAcards.scrollTop = keepAgents;
@@ -8470,7 +8486,7 @@ function dashSnapState(){
   }
   const fspb = main?.querySelector(".fspb:not([hidden])");
   const scroll = {
-    main: Math.round((ui.view === "runway" && !ui.page && ui.goalAway || {top: main?.scrollTop || 0}).top),  // a goal not back yet: where you were in it
+    main: Math.round(ui.view === "runway" && !ui.page && ui.goalAway ? ui.goalAway.top : main ? rwyPlace(main) : 0),  // open goal not back yet, or Runway place held across an empty board
     acards: Math.round(main?.querySelector(".acards")?.scrollTop || 0),
     fsTree: Math.round(main?.querySelector(".fstw")?.scrollTop || 0),
     fsPane: Math.round(fspb ? fspb.scrollTop : (ui.fsPb ? ui.fsPb[1] : 0) || 0),
@@ -8529,7 +8545,7 @@ function restoreDashState(st){
   ui.fsSel = typeof st.fsSel === "string" ? st.fsSel : null;
   ui.fsFilter = typeof st.fsFilter === "string" ? st.fsFilter : "all";
   ui.drill = typeof st.drill === "string" ? st.drill : null;
-  ui.goal = typeof st.goal === "string" ? st.goal : null; ui.goalAway = null; ui.rwyGoals = /^g:/.test(ui.goal || "");  // a row in the goals' list was open: so was the list
+  ui.goal = typeof st.goal === "string" ? st.goal : null; ui.goalAway = ui.rwyTop = null; ui.rwyGoals = /^g:/.test(ui.goal || "");  // a row in the goals' list was open: so was the list
   if (st.runway && rwyMem(st.runway).at >= rwyMem().at) localSet("runway", JSON.stringify(rwyMem(st.runway)));
   if (st.reviews && typeof st.reviews === "object") {
     for (const [k, r] of Object.entries(st.reviews)) {
@@ -8582,8 +8598,9 @@ function applyPendingRestore(){
   if (!ui.page) {
     const applyScrolls = () => {
       const main = document.getElementById("main");
-      if (ui.goalAway) ui.goalAway.top = num(sc.main);  // the goal's own, for when it's back; the list standing in stays at its top
-      else if (main && sc.main > 0) main.scrollTop = sc.main;
+      const top = num(sc.main);
+      if (ui.goalAway) ui.goalAway.top = top;  // the goal's own, for when it's back; the list standing in stays at its top
+      else if (main && top > 0) { main.scrollTop = top; rwyKeepPlace(main, top) }
       const ac = main?.querySelector(".acards"); if (ac && sc.acards > 0) ac.scrollTop = sc.acards;
       const tw = main?.querySelector(".fstw"); if (tw && sc.fsTree > 0) tw.scrollTop = sc.fsTree;
       const pb = main?.querySelector(".fspb:not([hidden])"); if (pb && sc.fsPane > 0) pb.scrollTop = sc.fsPane;
@@ -8605,6 +8622,11 @@ function applyPendingRestore(){
 }
 document.addEventListener("scroll", e => {
   const t = e.target;
+  if (t?.id === "main" && ui.rwyTop) {
+    const end = scrollEnd(t), y = clampScroll(t, end);
+    if (!rwyHeld(t)) ui.rwyTop = null;
+    else if (end < ui.rwyTop.end && y < ui.rwyTop.at && y >= end - 1) { ui.rwyTop.at = y; ui.rwyTop.end = end }
+  }
   if (t && (t.id === "main" || t.classList?.contains("acards") || t.classList?.contains("fstw") || t.classList?.contains("fspb") || t.classList?.contains("dqlist"))) {
     scheduleDashSave();
   }
@@ -8732,7 +8754,7 @@ function openPage(name, target = {}){
   const p = same.find(x => x.path === target.path) || same[0];  // two repos can each have a workspace of this name
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
-  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), top: (ui.page || ui.goalAway || {top: document.getElementById("main").scrollTop}).top};
+  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow(), top: (ui.page || ui.goalAway || {top: rwyPlace(document.getElementById("main"))}).top};
   ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   if (review) review.tab = tab;
   const at = target.file ? {file: target.file, line: target.line, side: target.side} : null;

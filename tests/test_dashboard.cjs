@@ -2450,6 +2450,125 @@ test("Runway: a change that waits on your go-ahead shows it in its open row", as
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: your place holds on a board with only merged changes, and through an empty first board; Center opens at its own top", async page => {
+  const browser = page.context().browser();
+  const p = await boot(browser, {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const at = (w = p) => w.evaluate(() => Math.round(document.getElementById("main").scrollTop));
+    const end = (w = p) => w.evaluate(() => Math.max(0, document.getElementById("main").scrollHeight - document.getElementById("main").clientHeight));
+    const saved = (w = p) => w.evaluate(() => dashSnapState().scroll.main);
+    const put = (s, w = p) => w.evaluate(s => mc.update(s), s);
+    const settle = (w = p) => w.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const wheel = async (dy, w = p) => {
+      const b = await w.locator("#main").boundingBox();
+      await w.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+      await settle(w);  // WebKit scrolls off the last frame it drew: a wheel right behind a redraw can be lost
+      const to = await w.evaluate(dy => { const m = document.getElementById("main"); return Math.max(0, Math.min(m.scrollTop + dy, m.scrollHeight - m.clientHeight)) }, dy);
+      await w.mouse.wheel(0, dy);
+      await w.waitForFunction(to => Math.abs(document.getElementById("main").scrollTop - to) < .5, to);  // WebKit glides there over about 200 ms: two frames in, it's only partway
+      await settle(w);
+    };
+    const merged = Array.from({length: 10}, (_, i) => ({...puck("m" + i, "Change " + i, "idle"), mr: {iid: i + 1, ref: "#" + (i + 1), forge: "github", title: "Change " + i, state: "merged", merged_at: new Date((now - i) * 1000).toISOString()}}));
+    const live = [
+      ...Array.from({length: 30}, (_, i) => ({...puck("s" + i, "Solo " + i, "working"), full_send: true})),
+      ...Array.from({length: 25}, (_, i) => ({...puck("c" + i, "Center " + i, "working"), full_send: false})),
+    ], s = (scanned, pucks) => ({ts: now, scanned, merged, pucks});
+    await p.setViewportSize({width: 1300, height: 400});
+    await put(s(1, []));
+    const emptyEnd = await end();
+    assert.ok(emptyEnd > 100, "merged-only board overflows the viewport");
+    await wheel(120);
+    const mergedTop = await at();
+    assert.ok(mergedTop > 0 && mergedTop < emptyEnd, "wheel scrolled partway down the merged-only board");
+    assert.equal(await saved(), mergedTop, "only merged work: it scrolls, and is saved");
+    await put(s(2, [])); assert.equal(await at(), mergedTop);
+    await put(s(3, live)); assert.equal(await at(), mergedTop, "a change that arrives doesn't throw you to the top");
+    await wheel(900);
+    const deep = await at();
+    assert.ok(deep > emptyEnd + 200, "scrolled well past the empty board's bottom");
+    await put(s(4, []));
+    assert.ok(await at() < deep); assert.equal(await saved(), deep, "too short for it: the place is kept");
+    await p.setViewportSize({width: 1300, height: 260});
+    await p.waitForTimeout(120);
+    assert.equal(await saved(), deep, "shrinking the window during an empty board keeps the place");
+    await p.setViewportSize({width: 1300, height: 500});
+    await p.waitForTimeout(120);
+    assert.equal(await saved(), deep, "growing the window during an empty board keeps the place");
+    await p.setViewportSize({width: 1300, height: 400});
+    await p.waitForTimeout(120);
+    await put(s(5, live)); assert.equal(await at(), deep, "place returns once live work is back");
+    await put(s(6, []));
+    for (let i = 0; i < 20; i++) await wheel(-1);
+    const nudgedTop = await at();
+    assert.ok(nudgedTop <= emptyEnd - 15 && nudgedTop < deep, "successive 1px upward wheel steps moved off the bottom");
+    assert.equal(await saved(), nudgedTop, "slow 1px upward scroll releases the held place");
+    await wheel(-200);
+    const upTop = await at();
+    assert.ok(upTop < nudgedTop - 20, "wheeled further up on the empty board");
+    await wheel(500);
+    const backBottom = await at();
+    assert.ok(backBottom >= emptyEnd - 1 && backBottom < deep, "wheeled back to the bottom of the empty board");
+    assert.equal(await saved(), backBottom, "scrolling up and back down drops the old held place");
+    await put(s(7, live));
+    assert.equal(await at(), backBottom, "you scrolled meanwhile: that's your place now");
+    await wheel(900);
+    const beforePage = await at();
+    assert.ok(beforePage > emptyEnd + 200);
+    await put(s(8, []));
+    assert.equal(await saved(), beforePage);
+    await p.evaluate(() => mc.openPage("c0"));
+    assert.equal(await saved(), 0, "an open workspace page saves its own scroll, not Runway's held place");
+    await p.keyboard.press("Escape");
+    await put(s(9, live));
+    await wheel(900);
+    assert.ok(await at() > 400);
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.ok(await end() > 100, "Center overview actually overflows the viewport");
+    assert.equal(await at(), 0, "Center overview opens at its own top");
+    await p.click("#bar .seg button[data-view=list]");
+    assert.ok(await end() > 100, "Center list actually overflows the viewport");
+    assert.equal(await at(), 0, "Center list opens at its own top");
+    await p.evaluate(() => mc.floor("runway"));
+    await wheel(600);
+    assert.ok(await at() > 300);
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.ok(await end() > 100);
+    assert.equal(await at(), 0, "from further down Runway back to List too");
+    await p.evaluate(() => mc.floor("runway"));
+    await p.click("li.rwytrack .rwyname:has-text('Solo 0')");
+    await p.click(".rwytrail [id^='tp-']");
+    await p.evaluate(puck => mc.page({req: ui.page.req, name: ui.page.name, facts: {puck, history: Array.from({length: 30}, (_, i) => ({ts: 1700000000 + i, kind: "step", summary: "Step " + i, detail: "Detail " + i}))}}), live[0]);
+    await wheel(500);
+    assert.ok(await at() > 100, "workspace page opened from Runway actually scrolled");
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.ok(await end() > 100);
+    assert.equal(await at(), 0, "leaving Runway from a scrolled workspace page also opens Center at its top");
+    await p.evaluate(() => mc.floor("runway"));
+    await p.keyboard.press("Escape");
+    await wheel(700);
+    const relaunchTop = await at();
+    assert.ok(relaunchTop > emptyEnd + 200);
+    const snapState = await p.evaluate(() => dashSnapState());
+    const fresh = await browser.newPage();
+    try {
+      fresh._errs = [];
+      fresh.on("pageerror", e => fresh._errs.push(e.message));
+      await fresh.setViewportSize({width: 1300, height: 400});
+      await fresh.addInitScript(strayNull);
+      await fresh.addInitScript(() => { window.webkit = {messageHandlers: {mc: {postMessage: () => {}}}} });
+      await fresh.goto(PAGE);
+      await fresh.evaluate(st => mc.restoreState(st), snapState);
+      await put(s(10, []), fresh);
+      await settle(fresh);
+      assert.equal(await saved(fresh), relaunchTop, "a relaunch whose first host has nothing keeps the saved place");
+      await put(s(11, live), fresh);
+      assert.equal(await at(fresh), relaunchTop, "a relaunch whose first host has nothing restores it once live work arrives");
+      assert.deepEqual(fresh._errs, []);
+    } finally { await fresh.close() }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: search finds a change by what its row says, its question, Chief's decisions and merged work, and says what else Center has", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
