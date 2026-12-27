@@ -512,9 +512,11 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("config: paneWhere validates @host and absolute paths without ..",
           paneWhere("@devbox")?.host == "devbox" && paneWhere("@bad host") == nil
           && paneWhere("/w/ok")?.cwd == "/w/ok" && paneWhere("/w/my app")?.cwd == "/w/my app" && paneWhere("/w/$(id)") == nil && paneWhere("/w/../etc") == nil && paneWhere("")?.cwd == "")
-    check("config: remoteArgv routes local vs ssh host",
+    let devArgs = remoteArgv("echo 1", on: "devbox").1
+    check("config: remoteArgv routes local vs ssh host and disables user ControlMaster on direct calls",
           remoteArgv("echo 1", on: "local").0.hasPrefix("/") && remoteArgv("echo 1", on: "devbox").0 == "/usr/bin/ssh"
-          && remoteArgv("echo 1", on: "devbox").1.contains("devbox"))
+          && devArgs.contains("devbox") && devArgs.contains("ControlMaster=no")
+          && devArgs.contains("ControlPath=none") && devArgs.contains("ControlPersist=no"))
     check("config: Theme blends, dark detection, state colors, fonts, models and effortName",
           themes[0].dark && !themes.first(where: { $0.name == "GitHub Light" })!.dark
           && named("missingKey", "Nord").name == "Nord" && harnessOf("claude-opus-5-5") == "claude"
@@ -1059,7 +1061,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("diag: classify and verb map stderr and scripts safely",
           Diag.classify("Permission denied (publickey)") == "auth"
           && Diag.classify("Connection timed out") == "timeout"
+          && Diag.classify("mux_client_request_session: write packet: Broken pipe") == "ssh_mux"
+          && Diag.classify("Control socket connect(/tmp/s): Connection refused") == "ssh_mux"
           && Diag.classify("Connection refused") == "network"
+          && Diag.classify("Write failed: Broken pipe") == "network"
           && Diag.classify("command not found") == "not_found"
           && Diag.classify("HTTP 429 rate limit") == "rate_limit"
           && Diag.classify("Traceback (most recent)") == "traceback"
