@@ -2423,22 +2423,22 @@ test("Runway: the floor bar goes up to it and back down to the Center view you l
     assert.equal(await back.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true", "not the main window's List");
   } finally { await ctx.close() }
 });
-test("Runway: a campaign is one goal, its merged members counted even with no workspace left", async page => {
+test("Runway: PRs stacked on each other are one goal, with its merged ones counted; picking a part switches the lanes to it", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
-    const s = runwaySnap(), camp = {id: "c1", title: "Move the billing store", members: 4, merged: 1}, mr = s.pucks.find(x => x.name === "base").mr;
-    const member = (n, iid) => ({...puck(n, "Member " + n, "working"), campaign: camp, activity: [{ts: Math.floor(Date.now() / 1000) - 60, kind: "dispatch", summary: "Move of " + n, ok: true}], mr: {...mr, iid, title: `Member ${n}`, source_branch: "c-" + n}});
-    s.pucks = [member("m1", 21), puck("alone", "Alone", "working"), member("m2", 22)];
+    const s = runwaySnap(), mr = s.pucks.find(x => x.name === "base").mr;
+    const part = (n, iid, on, state = "opened") => ({...puck(n, "Part " + n, state === "merged" ? "done" : "working"), activity: [{ts: Math.floor(Date.now() / 1000) - 60, kind: "dispatch", summary: "Move of " + n, ok: true}], mr: {...mr, iid, state, title: `Part ${n}`, source_branch: "c-" + n, target_branch: on}});
+    s.pucks = [part("m1", 21, "main", "merged"), puck("alone", "Alone", "working"), part("m2", 22, "c-m1"), part("m3", 23, "c-m2")];
     await p.evaluate(s => mc.update(s), s);
-    assert.deepEqual((await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent))).sort(), ["Alone", "Move the billing store"]);
-    assert.match(await p.locator(".rwyt tbody tr", {hasText: "billing"}).locator(".rwydone").textContent(), /1 of 4 parts/);
-    await p.click(".rwyt .rwyname:has-text('billing')");
-    assert.deepEqual(await p.$$eval(".rwyparts .rwyname", es => es.map(e => e.textContent)), ["Member m1", "Member m2"]);
-    assert.match(await p.textContent(".rwytrail"), /2 more parts aren't listed/);
-    assert.match(await p.textContent("#fs-actlog"), /Move of m1/);
-    await p.click(".rwyparts .rwyname:has-text('Member m2')");
-    assert.equal(await p.textContent(".rwyparts [aria-current=true]"), "Member m2");
-    assert.match(await p.textContent("#fs-actlog"), /Move of m2/); assert.doesNotMatch(await p.textContent("#fs-actlog"), /Move of m1/, "the lanes are the picked part's");
+    assert.deepEqual((await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent))).sort(), ["Alone", "Part m1"]);
+    assert.match(await p.locator(".rwyt tbody tr", {hasText: "Part m1"}).locator(".rwydone").textContent(), /1 of 3 parts/);
+    await p.click(".rwyt .rwyname:has-text('Part m1')");
+    assert.deepEqual(await p.$$eval(".rwyparts .rwyname", es => es.map(e => e.textContent)), ["Part m1", "Part m2", "Part m3"]);
+    assert.equal(await p.textContent(".rwyparts [aria-current=true]"), "Part m2", "it opens on a part still to come");
+    assert.match(await p.textContent("#fs-actlog"), /Move of m2/);
+    await p.click(".rwyparts .rwyname:has-text('Part m3')");
+    assert.equal(await p.textContent(".rwyparts [aria-current=true]"), "Part m3");
+    assert.match(await p.textContent("#fs-actlog"), /Move of m3/); assert.doesNotMatch(await p.textContent("#fs-actlog"), /Move of m2/, "the lanes are the picked part's");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
