@@ -353,13 +353,26 @@ import XCTest
             title("Remember who signed in")
             see(text("Where should sessions be kept?"))
             shot("workspace-" + look)
-            let field = app.descendants(matching: .any)["words"].frame.height
-            if look == "dark" { line = field }
-            if look == "large" { XCTAssertGreaterThan(field, line * 1.7, "one line would be 58 points and two are 94: the prompt wraps rather than being cut off") }
-            found += try audit("workspace", look, wide: true, known: readable())
+            let field = app.descendants(matching: .any)["words"].frame
+            if look == "dark" { line = field.height }
+            if look == "large" { XCTAssertGreaterThan(field.height, line * 1.7, "one line would be 58 points and two are 94: the prompt wraps rather than being cut off") }
+            var covered: Set<String> = []  // what starts under the message field: XCTest may still call it hittable, so it's judged by place, then measured in the open
+            let fine = readable()
+            found += try audit("workspace", look, wide: true) { i in
+                guard i.auditType == .contrast, let e = i.element, e.elementType == .staticText, e.frame.minY >= field.minY, !field.contains(e.frame) else { return fine(i) }
+                covered.insert(e.label)
+                return true
+            }
             app.swipeUp()
             shot("workspace-lower-" + look)
+            let open = app.screenshot().image
+            for words in covered.sorted() {
+                let place = app.staticTexts[words].frame
+                XCTAssertLessThanOrEqual(place.maxY, field.minY, "\(words) is still under the message field")
+                XCTAssertGreaterThanOrEqual(contrast(open, place), 4.5, "workspace-lower-\(look): \(words) is hard to read")
+            }
             text("Watch the terminal").tap()
+            see(app.navigationBars["Terminal, view only"])  // the question is on both pages
             see(text("Where should sessions be kept?"))
             shot("terminal-" + look)
             found += try audit("terminal", look, wide: true, known: readable())

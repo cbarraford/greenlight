@@ -212,7 +212,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     }
 
     /// The contrast between the commonest colour in this part of the picture and the one furthest from it, as WCAG counts it.
-    private func contrast(_ shot: UIImage, _ part: CGRect) -> Double {
+    func contrast(_ shot: UIImage, _ part: CGRect) -> Double {
         let px = pixels(shot, part)
         func linear(_ v: UInt8) -> Double { let s = Double(v) / 255; return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4) }
         let light = stride(from: 0, to: px.count, by: 4).map { 0.2126 * linear(px[$0]) + 0.7152 * linear(px[$0 + 1]) + 0.0722 * linear(px[$0 + 2]) }
