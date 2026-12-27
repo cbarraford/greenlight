@@ -31,7 +31,7 @@ Each phase is the same step SKILL.md describes, done the same way:
              next action, MR, the lifecycle's Rules verbatim), and always the workspace's state card. The agent is
              next.agent or config agents[0]; on a usage limit the next one takes it with the card and a handoff note.
   cleanup    `cleanup.py apply`
-`tick --workspace <path>` is a micro-tick (microtick.py queues them on an agent stopping, CI finishing, an answer, a forge webhook): the same
+`tick --workspace <path>` is a micro-tick (microtick.py queues them on an agent stopping, CI finishing, an answer): the same
 scan, then cards, me, plan and act for that one workspace only; adopt is left to the scheduled tick, and cleanup too
 unless that scan found the workspace finished (merged or closed).
 It shares orchestrate.lock with the scheduled tick and exits 75 when that lock is held, so the queue retries it.
