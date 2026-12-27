@@ -2023,6 +2023,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ], "trees": [["path": "/srv/1", "nativeHost": false]]],
         primaryHost: "devbox", secondaryHost: "local"
     )
+    let runwayMerged = mergeSnapshots(["merged": [["name": "a"]]], ["merged": [["name": "b"]]], primaryHost: "devbox", secondaryHost: "local")?["merged"] as? [[String: Any]]
+    check("Runway's merged changes come from both hosts, each tagged with its own", runwayMerged?.compactMap { $0["_runHost"] as? String } == ["devbox", "local"]
+          && mergedSnap?["merged"] == nil)
     let mergedSnapPrimaryErr = mergeSnapshots(
         ["ts": 10, "scanned": 10, "scan_started": 8, "scan_error": ["ts": 15, "msg": "GitLab login expired", "fix": "run glab auth login, then ↻"], "pucks": [], "trees": []],
         ["ts": 12, "scanned": 12, "pucks": [], "trees": []],
@@ -2867,6 +2870,49 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("project host: a Mac without greenlight's scripts gets the fix, not \"Lost the connection to this Mac\"",
           missing.contains("aren't on this Mac") && missing.contains("srv") && !missing.contains("Lost the connection")
           && gone == "Lost the connection to srv (exit 2)." && allLocal == "Lost the connection to this Mac (exit 2).")
+    check("lostText: full disk and script tracebacks get their own messages while 255 and signals stay lost-connection",
+          Core.lostText("srv", 1, stderrClass: "disk_full", server: "srv") == "srv's disk is full. Free some space and send again."
+          && Core.lostText("local", 1, stderrClass: "disk_full", server: "local") == "This Mac's disk is full. Free some space and send again."
+          && Core.lostText("srv", 1, stderrClass: "traceback", server: "srv") == "Greenlight's script failed on srv (exit 1)."
+          && Core.lostText("local", 1, stderrClass: "traceback", server: "local") == "Greenlight's script failed on this Mac (exit 1)."
+          && Core.lostText("srv", 255, stderrClass: "network", server: "srv") == "Lost the connection to srv (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "disk_full", server: "srv") == "Lost the connection to srv (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "traceback", server: "srv") == "Lost the connection to srv (exit 255)."
+          && Core.lostText("srv", 137, stderrClass: "none", server: "srv") == "Lost the connection to srv (exit 137).")
+    do {  // #952: Core.send classifies stderrTail from the executor into lostText
+        final class ErrExec: RemoteExecutor {
+            var next = RPCResult(stdout: "", stderrTail: "", exitCode: 0)
+            @discardableResult
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+                onFinish(RPCResult(stdout: "", exitCode: 0)); return Process()
+            }
+            @discardableResult
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                        onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process {
+                onFinish(next); return Process()
+            }
+        }
+        let ex = ErrExec(), c = Core(session: -9052, executor: ex)
+        defer {
+            try? FileManager.default.removeItem(at: c.transcriptFile)
+            try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+        c.syncChatHost("srv")
+        ex.next = RPCResult(stdout: "", stderrTail: "Traceback (most recent call last):\n  File \"scripts/chat_core/fast_entry.py\", line 230, in maybe_run_fast\nOSError: [Errno 28] No space left on device: '/tmp/turns/1.in'\n", exitCode: 1)
+        c.send("hi")
+        let fullMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Traceback (most recent call last):\nKeyError: 'boom'\n", exitCode: 1)
+        c.send("hi again")
+        let tbMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Connection reset by peer\n", exitCode: 255)
+        c.send("once more")
+        let dropMsg = c.msgs.last?.text ?? ""
+        check("send: ENOSPC reports a full disk, other tracebacks report script failure, and 255 reports a lost connection",
+              fullMsg == "srv's disk is full. Free some space and send again."
+              && tbMsg == "Greenlight's script failed on srv (exit 1)."
+              && dropMsg == "Lost the connection to srv (exit 255).")
+    }
     check("project host: tests never prefix Mac-side commands with a backend copy", localBackendPrefix(server: "srv").isEmpty)
     do {  // the copy itself: the server's login shell reads the line first, and tcsh stops at a `!` even inside quotes
         let code = NSTemporaryDirectory() + "gl-pack-it's!x-\(getpid())", fm = FileManager.default

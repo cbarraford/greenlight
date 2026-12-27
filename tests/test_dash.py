@@ -1756,7 +1756,7 @@ with mock.patch.object(dash, "live_agents", return_value={"w-ua": ({"displayName
     (dash.greenlight.STATE / "last.json").write_text(json.dumps(_ua_snap))
     try:
         assert dash.snapshot()["pucks"][0]["mr"]["updated_at"] == "2026-11-04T21:09:04Z"
-        assert dash.snapshot()["pucks"][0]["mr"]["merged_at"] == "2026-11-04T20:00:00Z"  # the Loft's "Shipped lately"
+        assert dash.snapshot()["pucks"][0]["mr"]["merged_at"] == "2026-11-04T20:00:00Z"  # Runway's merged list
     finally:
         (dash.greenlight.STATE / "last.json").write_text(_ua_bak)
 print("dash usage integration ok")
@@ -2254,6 +2254,13 @@ try:
          mock.patch.object(dash.placement, "machines", return_value={}):
         _cap_snap = dash.snapshot()
     assert _cap_snap.get("max_concurrent_agents") == 4, _cap_snap
+    assert "merged" not in _cap_snap
+    (dash.greenlight.STATE / "merged.json").write_text(json.dumps({"rows": [{"name": "gone", "mr": {"iid": 1, "state": "merged"}}]}))
+    with mock.patch.object(dash, "live_agents", return_value={"rs-1": ({**_rs_wt, "agents": []}, {})}), \
+         mock.patch.object(dash.blocking, "cached", return_value={}), \
+         mock.patch.object(dash.placement, "machines", return_value={}):
+        assert [r["name"] for r in dash.snapshot()["merged"]] == ["gone"]  # a cleaned-up workspace's change, for Runway
+    (dash.greenlight.STATE / "merged.json").unlink()
     _st = _ds.stream_state()
     _f1 = _ds.encode_delta_frame(_cap_snap, _st)
     assert _f1["kind"] == "full" and _f1.get("max_concurrent_agents") == 4
