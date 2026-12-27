@@ -2236,8 +2236,7 @@ test("Runway: a row opens its swimlanes under it, one row at a time, with the wa
     assert.deepEqual([await row.locator(".rwytrail .fsx").count(), await row.locator("#fs-strip").count(), await $(".rwytrail").count(), await row.locator(".rwyname").getAttribute("aria-expanded")], [1, 1, 1, "true"]);
     assert.doesNotMatch(await p.textContent(".rwytrail"), /\[object/);
     await p.click("#fsw-all");
-    assert.match(await log(), /Started at/, "a step's move in words, not its code");
-    assert.doesNotMatch(await log(), /mr_open/);
+    assert.match(await log(), /mr_open/);
     assert.match(await log(), /Chief retried the job/);
     await p.click(".rwytrail [id^='tj-']");
     assert.deepEqual((await posts(p, "basement")).map(m => m.path), [base.path], "Jump: its session in the Basement");
@@ -2271,24 +2270,17 @@ test("Runway: a row opens its swimlanes under it, one row at a time, with the wa
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
-test("Runway: an open row's lanes say whose turn it was, how much was kept and whose copy they are, and a view change ends a drag", async page => {
+test("Runway: an open row's lanes say how much was kept and whose copy they are, and a view change ends a drag", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
     const s = runwaySnap(), now = Math.floor(Date.now() / 1000), $ = sel => p.locator(sel), of = n => s.pucks.find(x => x.name === n), log = () => p.textContent("#fs-actlog"), track = t => p.click(`li.rwytrack .rwyname:has-text('${t}')`);
     const moves = n => Array.from({length: n}, (_, i) => ({ts: now - 60 * (i + 1), kind: "decided", summary: `Move ${i}`, ok: true})), put = s => p.evaluate(s => mc.update(s), s);
     of("quiet").activity = moves(25);  // the host's cut for a workspace that isn't in full send
-    of("base").activity = [{ts: now - 60, kind: "stage", summary: "2.0 no_conflicts/agent → 2.0 no_conflicts/ci", ok: true}, {ts: now - 90, kind: "stage", summary: "2.0 no_conflicts/ci → 2.0 no_conflicts/ci", ok: true}, {ts: now - 120, kind: "stage", summary: "1.0 reviewed/agent → 2.0 no_conflicts/agent", ok: true}];
     await put(s);
-    await track("Part 1");
-    assert.match(await log(), /Still at [^,]+, now with CI/, "the same step in other hands says whose");
-    assert.match(await log(), /Review[^→]* → [A-Z]/, "a move between steps names both"); assert.doesNotMatch(await log(), /no_conflicts|reviewed\/|\/agent/);
-    assert.equal((await log()).match(/now with/g).length, 1, "a new commit in the same hands names nobody");
     await p.click("#rwy-goals"); await p.click(".rwyt .rwyname:has-text('Quiet one')");
     assert.match(await p.textContent(".fswh b"), /in the last 25 moves$/, "older moves weren't sent: never called its first");
-    assert.match(await p.textContent(".fskept"), /From the last 25 moves/);
-    await put({...s, scanned: 2, pucks: s.pucks.map(x => x.name === "quiet" ? {...x, activity: moves(24)} : x)});
-    assert.match(await p.textContent(".fswh b"), /since its first move$/);
-    assert.equal(await $(".fskept").count(), 0);
+    await put({...s, scanned: 2, pucks: s.pucks.map(x => x.name === "quiet" ? {...x, activity: moves(1)} : x)});
+    assert.match(await p.textContent(".fswh b"), /in the last 1 move$/);
 
     // one workspace on two hosts: the copy that waits on you stands for it, the copy Chief drives has his moves
     const twin = {...puck("twin", "Twin goal", "working"), full_send: true, full_send_since: now - 7200, activity: moves(3), _runHost: "srv"};
@@ -2525,6 +2517,7 @@ test("Runway: PRs stacked on each other are one goal, with its merged ones count
     assert.match(await p.locator(".rwyt tbody tr", {hasText: "Part m1"}).locator(".rwydone").textContent(), /1 of 3 parts/);
     await p.click(".rwyt .rwyname:has-text('Part m1')");
     assert.deepEqual(await p.$$eval(".rwyparts .rwyname", es => es.map(e => e.textContent)), ["Part m1", "Part m2", "Part m3"]);
+    assert.deepEqual(await p.$$eval(".rwyparts .rwysay", es => es.map(e => e.textContent)), ["Done", "An agent is on it", "An agent is on it"], "where each part is");
     assert.equal(await p.textContent(".rwyparts [aria-current=true]"), "Part m2", "it opens on a part still to come");
     assert.match(await p.textContent("#fs-actlog"), /Move of m2/);
     await p.click(".rwyparts .rwyname:has-text('Part m3')");
@@ -2924,6 +2917,44 @@ test("Runway: a relaunch opens the row you had open, whichever host's board come
       assert.deepEqual(w._errs, []);
     } finally { await w.close() }
   }
+  for (const act of [w => w.click(".rwyhead h1"), w => w.keyboard.press("Escape"), w => w.mouse.wheel(0, 10), w => w.click("li.rwytrack .rwyname:has-text('Stacked 1')")]) {
+    const w = await relaunch(track, part);
+    try {
+      assert.deepEqual([await open(w), await w.evaluate(() => dashSnapState().lane)], [[], track.lane], "quitting now still keeps it");
+      await act(w); await frames(w);
+      const was = await open(w);
+      await put(w, {...full, scanned: 9});
+      assert.deepEqual(await open(w), was, "you've moved on: nothing opens under you");
+      assert.notEqual(await w.evaluate(() => dashSnapState().lane), track.lane);
+      assert.deepEqual(w._errs, []);
+    } finally { await w.close() }
+  }
+  for (const [back, during, lane] of [["Escape", part, null], ["click", part, null], ["Escape", full, track.lane]]) {  // the app opened a page over the list (a banner): going back is something you did
+    const b = await relaunch(track, part);
+    try {
+      await b.evaluate(s => { mc.openPage("ask"); mc.update(s) }, {...during, scanned: 8});
+      back === "click" ? await b.click("#bar .btn.back") : await b.keyboard.press("Escape");
+      assert.equal(await b.evaluate(() => ui.page), null);
+      assert.deepEqual(await open(b), lane ? ["Part 1"] : [], "a row back while the page was up is open");
+      await put(b, {...full, scanned: 9});
+      assert.deepEqual(await open(b), lane ? ["Part 1"] : [], "else nothing opens under you");
+      assert.equal(await b.evaluate(() => dashSnapState().lane), lane);
+      assert.deepEqual(b._errs, []);
+    } finally { await b.close() }
+  }
+  const mr = full.pucks.find(x => x.name === "base").mr, stacked = (n, iid, on, state) => ({...puck(n, "Layer " + n, state === "merged" ? "done" : "working"), mr: {...mr, iid, state, title: "Layer " + n, source_branch: "c-" + n, target_branch: on}});
+  const under = stacked("m1", 21, "main", "merged"), above = stacked("m2", 22, "c-m1", "opened"), m = await relaunch({...goal, lane: goal.lane.replace(/quiet$/, "m1")}, {...part, pucks: [...part.pucks, under]}, {...full, pucks: [...full.pucks, under, above]});
+  try {
+    assert.deepEqual(await open(m), ["Layer m1"], "a merged part came first, its live ones after: the goal wasn't over");
+  } finally { await m.close() }
+  const o = await relaunch(track, part);
+  try {
+    await o.evaluate(() => mc.pickProjects());  // the app's menu: the pop-up takes its own Esc, and that's still something you did
+    await o.waitForSelector("#pp:not([hidden])"); await o.keyboard.press("Escape"); await o.waitForSelector("#pp", {state: "hidden"});
+    await put(o, {...full, scanned: 9});
+    assert.deepEqual(await open(o), [], "nothing opens under you after a pop-up's Esc");
+    assert.deepEqual(o._errs, []);
+  } finally { await o.close() }
   const w = await relaunch(track, part);
   try {
     assert.equal(await w.evaluate(() => dashSnapState().lane), track.lane, "quitting before its host answers still keeps it");
@@ -2949,6 +2980,8 @@ test("Runway: a relaunch opens the row you had open, whichever host's board come
     assert.deepEqual(await f.evaluate(() => { const m = document.getElementById("main"); return [m.scrollTop, m.scrollHeight > m.clientHeight + 300] }), [0, true], "Runway's scroll isn't put on Center");
     await f.evaluate(() => { document.getElementById("main").scrollTop = 120 });
     assert.equal(await f.evaluate(() => dashSnapState().scroll.main), 120, "Center saves its own scroll");
+    await f.evaluate(() => mc.floor("runway"));
+    assert.deepEqual([await open(f), await f.evaluate(() => dashSnapState().lane)], [[], null], "you left it: the list");
     assert.deepEqual(f._errs, []);
   } finally { await f.close() }
 });

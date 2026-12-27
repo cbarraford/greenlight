@@ -2013,7 +2013,7 @@ const SEGS = ["overview", "list"], VIEWS = ["runway", "fullsend", ...SEGS];  // 
 const savedView = k => { const v = localGet(k); return v === "loft" ? "runway" : VIEWS.includes(v) ? v : "overview" };  // loft: Runway's name until 2026-12
 const ui = {view: savedView("view"),  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  rwyPicked: "", runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyLane: null, rwyTop: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the part picked in an open goal, all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, the change or goal ("g:…") opened, your place while the board is empty, all merges shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
+  rwyPicked: "", runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyLane: null, laneAway: false, rwyTop: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the part picked in an open goal, all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, the change or goal ("g:…") opened, whether the board came without it, your place while the board is empty, all merges shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
@@ -2507,8 +2507,8 @@ function searchFields(p){  // [weight, fuzzy, text]: what a workspace is called,
     [1.5, true, [arr(mr.labels).join(" "), str(mr.milestone), str(mr.author), arr(mr.approved_by).map(str).join(" ")].join(" ")],
     [1.5, true, [a.type, AGENT_ALSO[a.type]].filter(Boolean).join(" ")],
     [1.2, true, [p.asked && p.asked.text, a.asking && a.asking.text].filter(Boolean).join(" ")],
-    [1, false, [p.why, p.action, life.stage_name, life.sub_name, life.do, life.why, life.holder, p.full_send_status, mr.verify?.summary, p.cleanup_skip?.reason, p.blocking, p.advice, p.suggestion && p.suggestion.label, p.suggestion && p.suggestion.advice].filter(Boolean).join(" ")],
-    [.6, false, [a.last, a.said, a.task, a.tool, ...arr(mr.verify?.defects).map(str), ...arr(mr.verify?.unproven).map(str), ...arr(p.activity).flatMap(e => e ? [e.summary, e.detail] : [])].filter(Boolean).join("\n")],  // the log as dash.py sends it
+    [1, false, [p.why, p.action, life.do, life.why, life.holder, p.full_send_status, p.blocking, p.advice, p.suggestion && p.suggestion.label, p.suggestion && p.suggestion.advice].filter(Boolean).join(" ")],
+    [.6, false, [a.last, a.task, a.tool, ...arr(p.activity).flatMap(e => e ? [e.summary, e.detail] : [])].filter(Boolean).join("\n")],  // the log as dash.py sends it
   ].map(([w, fuzzy, t, ini]) => [w, fuzzy, String(t || "").toLowerCase(), ini]).filter(f => f[2]).map(searchField);
 }
 function searchField([w, fuzzy, t, ini]){
@@ -4754,8 +4754,6 @@ function renderFsBox(ps = fsPucks()){
     : h("span", {class: "fsbt"}, h("b", {}, "Full send"), h("span", {class: "fsbm"}, `${ps.length} driving` + (merged ? ` · ${merged} merged today` : "")), asks ? h("span", {class: "fsgc asks", role: "img", title: need, "aria-label": need}, String(asks)) : null));
 }
 const FS_KEPT = 500;  // ws_state.CAPS["activity"]: a full-send workspace's whole kept log
-const FS_KEPT_IDLE = 25;
-const fsKept = p => p.full_send ? FS_KEPT : FS_KEPT_IDLE;  // how many of its moves the host sends: snapshot.py's _dashboard_puck cuts a workspace that isn't in full send to 25
 const FS_FILTER = {all: ["All", () => true], chief: ["Chief's calls", e => e.kind === "decided"],
   agents: ["Agents", e => ["dispatch", "agent_done", "attempt"].includes(e.kind)],
   ci: ["CI and review", e => ["verify", "rereview", "drift", "steward", "merge", "cmd"].includes(e.kind)]};
@@ -4770,11 +4768,6 @@ function modelLabel(id){  // claude-opus-5-5 → Opus 5.5, gpt-6-astra → GPT 6
   return out.join(" ") || String(id);
 }
 const fsSure = e => e.prob != null && isFinite(Number(e.prob)) ? Math.round(Math.min(1, Math.max(0, Number(e.prob))) * 100) : null;
-const fsMoved = (e, p) => {  // "1.0 reviewed/agent → 2.0 ci_green/ci" in words: "Reviewed → CI pending"
-  const m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
-  const now = m && m[2] !== m[5] && OWNER_SAY[m[5]], who = now ? `, now with ${m[5] === "working" ? "an agent" : forgeSay(p, now)}` : "";  // the same step in other hands: a rebase waiting on CI isn't one an agent is on
-  return !m ? "" : !m[1] || m[1] === "?" ? `Started at ${fsStepName(m[4], p)}` : m[1] === m[4] ? `Still at ${fsStepName(m[4], p)}${who}` : `${fsStepName(m[1], p)} → ${fsStepName(m[4], p)}`;
-};
 function fsEntry(e, pin, p){  // one line of a full-send log: what happened, who did it and how long it took, then when; pin: its card's number in the swimlanes
   const bad = e.ok === false, g = bad ? "crashed" : Object.hasOwn(FS_GLYPH, e.kind) ? FS_GLYPH[e.kind] : "done";
   const when = num(e.ts) ? ago(Math.max(0, Date.now() / 1000 - num(e.ts)) / 3600) : "";
@@ -4785,7 +4778,7 @@ function fsEntry(e, pin, p){  // one line of a full-send log: what happened, who
   return h("li", {class: "fse" + (bad ? " err" : ""), "data-kind": String(e.kind || "")},
     h("span", {class: "fsg", "aria-hidden": "true"}, icon(g, 16, "")),
     h("div", {class: "fsb"},
-      h("div", {class: "fss"}, pin ? h("span", {class: "fspin", "aria-label": `Off ${pin}`}, String(pin)) : null, short(fsMoved(e, p) || e.summary || e.kind || "event", 200)),
+      h("div", {class: "fss"}, pin ? h("span", {class: "fspin", "aria-label": `Off ${pin}`}, String(pin)) : null, short(e.summary || e.kind || "event", 200)),
       e.detail ? h("div", {class: "fsd"}, short(e.detail, 140)) : null,
       meta.length || d ? h("div", {class: "fsm"}, meta.join(" · "), d && meta.length ? " · " : null, d ? h("span", {class: "fsdur"}, `took ${d}`) : null) : null),
     h("span", {class: "fswhen", title: num(e.ts) ? new Date(num(e.ts) * 1000).toLocaleString() : null}, when));
@@ -5260,7 +5253,7 @@ function fsMinSpan(r0, r1, stripW = 600, dur0 = Infinity){
 }
 function fsRangeBounds(p, acts, now){
   const drag = ui.fsDrag?.ws === fsId(p) ? ui.fsDrag : null, r1 = drag ? drag.r1 : now;
-  const full = arr(p.activity).length >= fsKept(p), since = num(p.full_send_since);
+  const full = !p.full_send || arr(p.activity).length >= FS_KEPT, since = num(p.full_send_since);  // a goal Chief hasn't got comes with its latest moves only: never called its first
   const r0 = drag ? drag.r0 : Math.min(r1 - 60, full || !since ? num(acts[0]?.ts) || r1 - 60 : Math.min(since, num(acts[0]?.ts) || since));
   const rng = ui.fsRanges[fsId(p)];
   if (rng && (rng.atNow || rng.w1 > r0)) {
@@ -5724,7 +5717,7 @@ function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a wor
     br, bl, bh);
   strip._p = p; fsBrushSync(b, strip, br, bl, bh);
   return [h("section", {class: "fsx", "aria-label": "Timeline"},
-    h("div", {class: "fswh"}, h("b", {}, timing ? `${dur(timing.elapsed)} observed` : full ? `${dur(now - r0)} in the last ${fsKept(p)} moves` : `${dur(now - (since || r0))} ${since ? "in full send" : "since its first move"}`),
+    h("div", {class: "fswh"}, h("b", {}, timing ? `${dur(timing.elapsed)} observed` : full ? `${dur(now - r0)} in the last ${fsN(Math.min(arr(p.activity).length, FS_KEPT), "move")}` : `${dur(now - (since || r0))} in full send`),
       h("span", {class: "r", id: "fs-sum"}, `agents working ${dur(working)} · ${fsN(runs, "run")} · ${offs.length} off`)),
     timing?.details, strip,
     h("div", {class: "fsstripc", "aria-hidden": "true"}, h("span", {}, fsDayClock(r0)), h("span", {}, "now")),
@@ -5778,8 +5771,8 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     const shown = prior.concat(spans.filter(s => s.t1 > s.t0 && Object.hasOwn(FS_PHASE, s.state))).filter(s => s.t1 >= w0), at = new Map(), loose = [];
     for (const o of r.offs) { const s = o.span && shown.includes(o.span) ? o.span : shown.find(x => o.at >= x.t0 && o.at <= x.t1); s ? at.set(s, [...(at.get(s) || []), o]) : loose.push(o) }
     const firstT0 = Math.min(num(r.acts[0]?.ts) || now, shown[0]?.t0 ?? now);
-    const cut = r.acts.length >= fsKept(r.p) && firstT0 > w0 + 60 ? tipOn(h("span", {class: "fsbar cut", style: box(w0, firstT0)}), id + "-cut", `Earlier moves aren't kept · before ${fsClock(firstT0)}`,
-      () => ({title: "Earlier moves aren't kept", when: `Before ${fsStamp(firstT0, now)}`, text: `The host keeps a workspace's last ${fsKept(r.p)} moves.`})) : null;
+    const cut = r.acts.length >= FS_KEPT && firstT0 > w0 + 60 ? tipOn(h("span", {class: "fsbar cut", style: box(w0, firstT0)}), id + "-cut", `Earlier moves aren't kept · before ${fsClock(firstT0)}`,
+      () => ({title: "Earlier moves aren't kept", when: `Before ${fsStamp(firstT0, now)}`, text: `The host keeps a workspace's last ${FS_KEPT} moves.`})) : null;
     const bars = shown.map(s => { const os = at.get(s) || [], w = pos(s.t1) - pos(s.t0);
       const label = w >= 4 + 2 * os.length, pins = os.length ? (pos(s.t0) > 50 ? " pins end" : " pins") : "";
       const idle = s.state ? !["working", "ci_running"].includes(s.state) : FS_IDLE.has(s.own) || s.step === "no_conflicts";
@@ -5826,7 +5819,7 @@ function fsTrail(p, all){  // a workspace's lanes, then its moves under one filt
     h("div", {class: "fsstat"},
       h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
         h("button", {type: "button", id: "fsf-" + k, "aria-pressed": String(f === k), "data-f": k, onclick: () => { ui.fsFilter = k; renderMain() }}, t))))),
-    arr(p.activity).length >= fsKept(p) ? h("p", {class: "fskept"}, `From the last ${fsKept(p)} moves`) : null,  // the host keeps that many: older ones aren't counted
+    arr(p.activity).length >= FS_KEPT ? h("p", {class: "fskept"}, `From the last ${FS_KEPT} moves`) : null,  // the host keeps that many: older ones aren't counted
     fsActivityEl(p, acts, f, pins, listW0, listW1)];
 }
 function fsPanel(all, old){  // the selected workspace's log, or every workspace's lanes (fsFleet)
@@ -6224,6 +6217,13 @@ function runwayCalls(goals){  // the choices Chief made without you in the last 
   const since = Date.now() / 1000 - 86400;
   return goals.flatMap(g => g.every.flatMap(p => arr(p.activity).filter(e => e?.kind === "decided" && e.ok !== false && num(e.ts) >= since && fsBy(e, p).startsWith("Chief")).map(e => ({g, p, e})))).sort((a, b) => num(b.e.ts) - num(a.e.ts));
 }
+// The row you had open isn't on the board: at a relaunch, or when a host drops out, a board can come without it. It opens again once
+// it's back, unless you've done something since (or left for another view: renderMain).
+const rwyMovedOn = () => { if (ui.laneAway) { ui.rwyLane = null; ui.laneAway = false } };
+for (const type of ["pointerdown", "keydown", "wheel"]) window.addEventListener(type, e => {  // window: an overlay takes its Esc there (OverlayStack)
+  if (!ui.laneAway || ui.view !== "runway" || ui.page || ["Meta", "Control", "Alt", "Shift"].includes(e.key)) return;
+  rwyMovedOn(); scheduleDashSave();
+}, {capture: true, passive: true});
 function rwyFinds(p, ...says){  // a change by the words its row shows, or by either host's copy: an open row draws Chief's
   const of = chiefCopy(p);
   return searchHit(p, ...says) || of !== p && searchHit(of, ...says);
@@ -6233,16 +6233,17 @@ const mergedFinds = ({p}) => { const proof = rwyProof(p); return searchHit(p, go
 function renderRunway(main){
   const {all, goals, asks, more, reviews} = runwayGoals();
   main.classList.add("rwymode");
-  const find = searching(), now = Date.now() / 1000, since = rwyLooked(now);
+  ui.laneAway = !!ui.rwyLane && !goals.some(g => g.every.some(p => ui.rwyLane.replace(/^g:/, "") === fsTwin(p)));
+  const find = searching(), now = Date.now() / 1000, since = rwyLooked(now), order = RWY_URGENT;
   const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))), tracks = driven.filter(({p, g, t}) => { if (!find) return true; const {kind, say} = rwyPart(g, p); return rwyFinds(p, goalTitle(p), RWY_STAGES[t.stage], say, GOAL_KINDS[kind]?.[1], t.back && "Sent back") }).sort((a, b) => a.t.now - b.t.now);  // earliest stage first: a change moves down the page as it goes, into Merged under it
   const rows = goals.filter(g => g.chief.length < g.live.length && (!find || g.ps.some(p => rwyFinds(p, g.title, g.say, GOAL_KINDS[g.kind]?.[1], g.part.get(p)?.say)))), folds = tracks.length > 0 && !find, shut = folds && !ui.rwyGoals;  // the goals Chief hasn't got (all of): a count while he has others, the list when he has none
   const n = asks.length, T = tracks.length, calls = runwayCalls(all).filter(({g, e}) => !find || searchHit(null, e.summary, e.detail, g.title)), merged = runwayMerged().filter(r => !find || mergedFinds(r)), drives = driven.length > 0, judged = drives ? goals.filter(g => g.chief.length) : goals;  // a search narrows the lists, never the heading
   const count = (k, one, many) => { const c = judged.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
-  const look = goals.filter(g => g.chief.length < g.live.length && !judged.includes(g) && RWY_URGENT.includes(g.kind)).length;
+  const look = goals.filter(g => g.chief.length < g.live.length && !judged.includes(g) && order.includes(g.kind)).length;
   const {empty, part, bad, say} = boardGap(), noGoals = empty || part && !goals.length;  // no board to judge by: say that, never "Nothing needs you"
   const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
     || count("needs", "goal needs you", "goals need you") || empty || part || (bad ? "Couldn’t check your workspaces" : look || more ? drives ? "Chief needs nothing from you" : "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
-  const free = tracks.filter(({p, g}) => !RWY_URGENT.includes(rwyPart(g, p).kind)).length, landed = merged.filter(r => r.ts > since).length, went = tracks.filter(({t}) => t.now - t.was > .001).length, sent = ui.rwySent && Date.now() - ui.rwySent.at < 300e3 && !asks.some(it => it.id === ui.rwySent.id) ? ui.rwySent : null;
+  const free = tracks.filter(({p, g}) => !order.includes(rwyPart(g, p).kind)).length, landed = merged.filter(r => r.ts > since).length, went = tracks.filter(({t}) => t.now - t.was > .001).length, sent = ui.rwySent && Date.now() - ui.rwySent.at < 300e3 && !asks.some(it => it.id === ui.rwySent.id) ? ui.rwySent : null;
   const has = !free ? "" : free < T ? `Chief has the other ${free === 1 ? "change" : `${free} changes`}` : `Chief has ${T === 1 ? "the one change" : T === 2 ? "both changes" : `all ${T} changes`}`;
   const sub = find ? "" : [bad && `${say.replace(/[.\s]+$/, "")}.`, sent && `Sent: “${short(sent.label, 80)}”.`, has && `${has}${sent && !n ? ", and will ask if that changes" : ""}.`, !T && goals.length && "Chief isn't driving anything yet.",
     (landed || went) && `${[landed && `${landed} merged`, went && `${went} moved forward`].filter(Boolean).join(" and ")} since you last looked.`, look && T && `${look} goal${look > 1 ? "s" : ""} without Chief could use a look.`].filter(Boolean).join(" ");
@@ -8271,7 +8272,7 @@ addEventListener("focus", () => {
   else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
 });
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
-// Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
+// As an open goal kept its place: Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
 const scrollEnd = m => m.scrollHeight - m.clientHeight;
 const rwyPlace = m => ui.rwyTop != null && m.scrollTop >= scrollEnd(m) - 1 ? ui.rwyTop : m.scrollTop;
 function rwyKeepPlace(m, top){ if (ui.view === "runway" && !ui.page && !arr(ui.snap?.pucks).length) ui.rwyTop = top > scrollEnd(m) + 1 ? top : null }
@@ -8279,7 +8280,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const sc = syncScreen(), main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   let top = keep;
-  if (ui.view !== "runway") { ui.rwySent = ui.rwyUndo = ui.rwyTop = null; if (!ui.page && main.classList.contains("rwymode")) top = 0 }  // Center opens at its own top, not at Runway's place
+  if (ui.view !== "runway") { rwyMovedOn(); ui.rwySent = ui.rwyUndo = ui.rwyTop = null; if (!ui.page && main.classList.contains("rwymode")) top = 0 }  // Center opens at its own top, not at Runway's place
   else if (!ui.page) { top = rwyPlace(main); ui.rwyTop = null }
   const {same: sameScreen, screen, wasPage, curPage} = sc;
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
@@ -8487,7 +8488,7 @@ function restoreDashState(st){
   ui.fsSel = typeof st.fsSel === "string" ? st.fsSel : null;
   ui.fsFilter = typeof st.fsFilter === "string" ? st.fsFilter : "all";
   ui.drill = typeof st.drill === "string" ? st.drill : null;
-  ui.rwyLane = typeof st.lane === "string" ? st.lane : null; ui.rwyGoals = /^g:/.test(ui.rwyLane || "");  // a goal's row was open: so was their list
+  ui.rwyLane = typeof st.lane === "string" ? st.lane : null; ui.laneAway = false; ui.rwyGoals = /^g:/.test(ui.rwyLane || "");  // a goal's row was open: so was their list
   if (st.runway && rwyMem(st.runway).at >= rwyMem().at) localSet("runway", JSON.stringify(rwyMem(st.runway)));
   if (st.reviews && typeof st.reviews === "object") {
     for (const [k, r] of Object.entries(st.reviews)) {
@@ -8710,7 +8711,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   post({cmd: "page", name: ui.page.name, ...(p?.path && {path: p.path}), fresh, quick, req, ...(host && {host})});
   render();
 }
-function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name, top = ui.page?.top; ui.page = null; render(); if (ui.view === "runway") { document.getElementById("main").scrollTop = top || 0; (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
+function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name, top = ui.page?.top; ui.page = null; render(); rwyMovedOn(); if (ui.view === "runway") { document.getElementById("main").scrollTop = top || 0; (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}) } else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */

@@ -459,9 +459,6 @@ def test_ws_state_activity_cap_used_consistently():
     html = _read("app/dashboard.html")
     m = re.search(r"const FS_KEPT\s*=\s*(\d+);", html)
     assert m and int(m.group(1)) == ws_state.CAPS["activity"], f"FS_KEPT drifted from ws_state.CAPS['activity']: {m and m.group(1)}"
-    idle = re.search(r'ws_state\.CAPS\["activity"\] if membership\["full_send"\] else (\d+)\)', dash_src)
-    m = re.search(r"const FS_KEPT_IDLE\s*=\s*(\d+);", html)
-    assert idle and m and m.group(1) == idle.group(1), "FS_KEPT_IDLE drifted from what snapshot.py sends of a workspace that isn't in full send"
 
 
 # Every place that lists *all* harnesses, so adding one to harness.H fails here with each site it still misses
