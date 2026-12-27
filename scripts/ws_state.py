@@ -62,7 +62,6 @@ import fullsend  # noqa: E402
 from update import stable_script  # noqa: E402
 
 from _gl import paths as _paths
-from _gl import repo_config as _repo_config
 from _gl import state_io
 
 
@@ -1099,13 +1098,8 @@ def git(p, *args):
 
 
 def base_ref(p, mr):
-    """The ref a branch is measured against: <base_remote>/<its MR's target>, else the remote's default branch."""
-    if mr.get("target_branch"):
-        remote = _repo_config.base_remote_name(p)
-        remotes = (remote, "origin") if remote != "origin" else ("origin",)
-        refs = [f"{r}/{mr['target_branch']}" for r in remotes]
-    else:
-        refs = _repo_config.default_base_refs(p, git)
+    """The ref a branch is measured against: origin/<its MR's target>, else the remote's default branch."""
+    refs = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else ["origin/HEAD", "origin/main", "origin/master"]
     return next((ref for ref in refs if (git(p, "rev-parse", "--verify", "-q", ref) or "").strip()), None)
 
 

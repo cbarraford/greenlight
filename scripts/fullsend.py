@@ -36,12 +36,7 @@ import decisions  # noqa: E402
 import diag  # noqa: E402
 
 from _gl import paths as _paths
-from _gl import repo_config as _repo_config
 from _gl import state_io
-
-
-def _target_ref(path, branch):
-    return f"refs/remotes/{_repo_config.base_remote_name(path)}/{branch}"
 
 
 def _state() -> Path:
@@ -509,7 +504,7 @@ def _git_rebase_matches(row, sha, target_oid):
     git = local_gates._git
     return ((git(path, "branch", "--show-current") or "").strip() == branch
             and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{branch}") or "").strip() == remote
-            and (git(path, "rev-parse", "--verify", _target_ref(path, target)) or "").strip() == target_oid
+            and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() == target_oid
             and _trace_branch(path, branch, sha, remote, target_oid, _merged_parent(row)))
 
 
@@ -754,7 +749,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     import local_gates  # noqa: PLC0415
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
     mr, name = row.get("mr") or {}, row["name"]
-    ref, sha, target = mr.get("ref") or f"#{mr.get('iid')}", mr.get("sha") or "", _target_ref(row["path"], mr.get("target_branch"))
+    ref, sha, target = mr.get("ref") or f"#{mr.get('iid')}", mr.get("sha") or "", f"refs/remotes/origin/{mr.get('target_branch')}"
     if status == "diverged":
         mine = git("log", "--format=%s", f"{target}..{head}")
         gone = git("log", "--format=%s", "--no-merges", "--cherry-pick", "--right-only", f"{head}...{sha}", f"^{target}")
@@ -818,7 +813,7 @@ def conflict_target(row):
     mr = row["mr"]
     if mr.get("target_oid"):
         return mr["target_oid"]
-    return (local_gates._git(row["path"], "rev-parse", "--verify", _target_ref(row["path"], mr["target_branch"])) or "").strip()
+    return (local_gates._git(row["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr['target_branch']}") or "").strip()
 
 
 def _github_integration_policy(project, target):
@@ -840,32 +835,17 @@ def _github_integration_policy(project, target):
     return ref["name"], allowed
 
 
-def _own_fork_repo(row):
-    """'owner/repo' of this checkout's own fork (`origin`) when `row["mr"]` is a GitHub fork PR from it, else ''."""
-    import greenlight  # noqa: PLC0415
-    mr, path = row.get("mr") or {}, row.get("path") or ""
-    if row.get("forge") != "github" or not mr.get("fork") or not path or not os.path.isdir(path):
-        return ""
-    fo = greenlight.ade_common.fork_origin(path)
-    if not fo or fo[3].lower() != (row.get("project") or "").lower():
-        return ""
-    head_repo = mr.get("head_repo") or ""
-    return fo[1] if head_repo and head_repo.lower() == fo[1].lower() else ""
-
-
 def _integration_method(row):
-    """Only a same-repo (or own-fork), unprotected PR branch targeting the default branch may take a merge commit."""
+    """Only a same-repo, unprotected PR branch targeting the default branch may take a merge commit."""
     import urllib.parse  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     mr, project = row["mr"], row["project"]
     target, source = mr["target_branch"], mr["source_branch"]
-    origin_repo = _own_fork_repo(row)
-    if (mr.get("fork") and not origin_repo) or source == target or (row.get("next") or {}).get("cascade"):
+    if mr.get("fork") or source == target or (row.get("next") or {}).get("cascade"):
         raise ValueError("Cannot integrate a fork, protected target or stack cascade")
     branch = urllib.parse.quote(source, safe="")
     if row["forge"] == "github":
-        src_repo = origin_repo or project
-        src = greenlight.gh("api", *greenlight._gh_host_flags(project), f"repos/{src_repo}/branches/{branch}")
+        src = greenlight.gh("api", f"repos/{project}/branches/{branch}")
         if src.get("protected") is not False or (src.get("commit") or {}).get("sha") != mr["sha"]:
             raise ValueError("Source branch protected or changed")
         default, allowed = _github_integration_policy(project, target)
@@ -902,14 +882,11 @@ def integrate(expected, head):
         raise ValueError("Need a current, unheld Full send assignment with a conflict")
     target = mr["target_branch"]
     oid = conflict_target(row)
-    origin_repo = _own_fork_repo(row)
     method = _integration_method(row)
     refs = audit.forge_refs(row["project"], mr["iid"], row["forge"])
-    src_ok = (audit.source_is_origin(row["project"], mr["iid"], row["forge"], origin_repo=origin_repo)
-              if origin_repo else audit.source_is_origin(row["project"], mr["iid"], row["forge"]))
-    if (not oid or not src_ok
+    if (not oid or not audit.source_is_origin(row["project"], mr["iid"], row["forge"])
             or not refs or getattr(refs, "closed", False) or refs != (head, target, oid)
-            or (local_gates._git(path, "rev-parse", "--verify", _target_ref(path, target)) or "").strip() != oid):
+            or (local_gates._git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() != oid):
         raise ValueError("Source or target changed, fetch and rescan before integrating")
     if (dash._live_goal_guard(path, row, push=True) or orchestrate.held(row) or orchestrate.open_question(row)
             or orchestrate.parked(row, {}, ws_state.decision_records()) or generation(row) != expected
@@ -940,7 +917,7 @@ def managed_rebase(resume=False, *, expected=None, head=None, onto=None):
             or mr.get("source_branch") != identity["branch"] or orchestrate.held(row)):
         raise ValueError("Need a current, unheld Full send MR assignment")
     git = local_gates._git
-    target = (git(path, "rev-parse", "--verify", f"{_target_ref(path, identity['target'])}^{{commit}}") or "").strip()
+    target = (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{identity['target']}^{{commit}}") or "").strip()
     if not target:
         raise ValueError("Fetch the target branch first")
     if expected and (identity["generation"], identity["remote"], target) != (expected, head, onto):

@@ -35,18 +35,16 @@ def _handle_prompt(op: str, arg: str, stdin: str) -> dict[str, Any]:
     elif op == "prompt-set" and stdin.strip():
         state_io.atomic_write_text(f, stdin.strip() + "\n")
     elif op == "prompt-set":
-        for key in prompt_store._repo_keys(repo):
-            prompt_store.own_prompt(key, kind).unlink(missing_ok=True)
+        f.unlink(missing_ok=True)
     elif op != "prompt-get":
         return {"error": f"no op {op}"}
-    cur = prompt_store.own_prompt_file(repo, kind)
     c = prompt_store.prompt_agents(repo).get(kind)
     c = c if isinstance(c, dict) else {}
     return {
         "kind": kind,
-        "text": cur.read_text() if cur.exists() else "",
+        "text": f.read_text() if f.exists() else "",
         "default": greenlight.repo_prompt(repo, kind) or (prompt_store.PROMPTS / f"{kind}.md").read_text().strip(),
-        "own": cur.exists(),
+        "own": f.exists(),
         "vars": prompt_store.COMMON + prompt_store.KINDS[kind],
         "model": str(c.get("model") or ""),
         "effort": str(c.get("effort") or ""),
@@ -114,19 +112,7 @@ def _handle_lifecycle(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_r
                 return {"error": f"invalid Local Checks declaration: {local_gates.sanitize(invalid[0])}"}
         state_io.atomic_write_text(f, _lifecycle_set_md(arg, data))
     elif op == "lifecycle-reset":
-        from _gl import repo_config  # noqa: PLC0415
-
         f.unlink(missing_ok=True)
-        main = find_repo_path_fn(arg) or greenlight.repo_main(arg)
-        if main and (orig := repo_config.origin_project_of(main)):
-            lc_dir = greenlight.STATE / "lifecycles"
-            fork_names = [n for n in greenlight._lifecycle.lifecycle_names(orig) if "__" in n]
-            if "/" not in arg:
-                fork_names.extend(n for n in greenlight._lifecycle.lifecycle_names(orig) if "__" not in n)
-                if folder := repo_config.repo_name(main):
-                    fork_names.append(f"{folder}.md")
-            for name in dict.fromkeys(fork_names):
-                (lc_dir / name).unlink(missing_ok=True)
     elif op != "lifecycle-get":
         return {"error": f"no op {op}"}
     doc = greenlight.lifecycle_doc(arg)
@@ -146,7 +132,7 @@ def _choose_override_stem(key: str, reset: bool, proj: str, main: str | None) ->
     a hook only the ones it's read from (another repository's hook may be in the rest)."""
     from _gl import repo_config  # noqa: PLC0415
 
-    all_stems = repo_config.hook_stems(main) if key in repo_config.HOOKS else repo_config.stems(proj, main=main)
+    all_stems = repo_config.hook_stems(main) if reset and key in repo_config.HOOKS else repo_config.stems(proj, main=main)
     if not all_stems:
         raise ValueError(f"{proj or 'repo'}: cannot resolve an unambiguous override file without a local git remote")
     if reset:
@@ -211,7 +197,7 @@ def _handle_repo_config(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find
     own_prompts = {
         k: txt
         for k in prompt_store.KINDS
-        if (pf := prompt_store.own_prompt_file(short, k, proj)).is_file() and (txt := pf.read_text().strip())
+        if (pf := prompt_store.own_prompt(short, k)).is_file() and (txt := pf.read_text().strip())
     }
     prefix = f"{trust.PROMPTS}/"
     repo_prompt_files = {

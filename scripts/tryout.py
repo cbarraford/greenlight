@@ -1631,11 +1631,8 @@ def _is_clean_worktree(cwd: Path, sha: str) -> bool:
 
 
 def _github_repo_slug(cwd: Path) -> str:
-    from _gl import repo_config  # noqa: PLC0415
-
-    remote = repo_config.base_remote_name(cwd)
     try:
-        p = subprocess.run(["git", "-C", str(cwd), "remote", "get-url", remote], capture_output=True, text=True, timeout=10)
+        p = subprocess.run(["git", "-C", str(cwd), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return ""
     if p.returncode != 0:
@@ -2120,7 +2117,7 @@ def _named_local_checks(root: Path, gates: list[str], host: str, record_target: 
     if info["invalid"]:
         raise ValueError(f"invalid trusted Local Checks declaration: {local_gates.sanitize(info['invalid'][0])}")
     if not names:
-        files = local_gates.touched(root, _target_of(root, base))
+        files = local_gates.touched(root, base.removeprefix("origin/"))
         return [g for g in info["gates"] if g["name"] not in gates and local_gates.applies(g, files, "verify")]
     by_name = {g["name"]: g for g in info["gates"]}
     unknown = [g for g in names if g not in by_name]
@@ -2131,21 +2128,10 @@ def _named_local_checks(root: Path, gates: list[str], host: str, record_target: 
     return [by_name[g] for g in names]
 
 
-def _target_of(root: Path, base: str) -> str:
-    """Strip at most one remote prefix (the base remote's, else 'origin/') from a base ref."""
-    from _gl import repo_config  # noqa: PLC0415
-
-    br = repo_config.base_remote_name(root)
-    for prefix in dict.fromkeys((f"{br}/", "origin/")):
-        if base.startswith(prefix):
-            return base[len(prefix):]
-    return base
-
-
 def _append_local_checks(bundle, root, checks, sha, base, budget):
     import local_gates  # noqa: PLC0415
 
-    result = local_gates.run(root, phase="verify", target=_target_of(root, base), sha=sha, gates=checks, budget=budget)
+    result = local_gates.run(root, phase="verify", target=base.removeprefix("origin/"), sha=sha, gates=checks, budget=budget)
     ran = [{"name": r["name"], "ok": r["result"] == "pass", "detail": r["result"],
             "rc": r["rc"], "secs": r.get("secs", 0), "cached": r["cached"]} for r in result["ran"]]
     absent = [g["name"] for g in checks if not any(r["name"] == g["name"] for r in ran)]

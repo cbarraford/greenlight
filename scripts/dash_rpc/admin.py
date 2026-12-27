@@ -115,30 +115,17 @@ def _repo_main_paths(tree_rows: list[dict[str, Any]] | None = None) -> dict[str,
                 paths.setdefault(repo.rsplit("/", 1)[-1], p)
         return paths
     try:
-        from _gl import repo_config  # noqa: PLC0415
-
-        repo_list = [r for r in greenlight.orca("repo", "list").get("repos") or [] if r.get("path")]
-        # Pass 1: primary displayName and full canonicalKey slug so fork aliases never shadow another repo's name.
-        for r in repo_list:
-            p = r["path"]
+        for r in greenlight.orca("repo", "list").get("repos") or []:
+            p = r.get("path") or ""
+            if not p:
+                continue
             if name := r.get("displayName"):
                 paths.setdefault(name, p)
             key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
             _, _, slug = key.partition("/")
             if slug:
                 paths.setdefault(slug, p)
-        # Pass 2: secondary short names and fork remote aliases only when unclaimed.
-        for r in repo_list:
-            p = r["path"]
-            key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
-            _, _, slug = key.partition("/")
-            if slug:
                 paths.setdefault(slug.rsplit("/", 1)[-1], p)
-            (_, bproj), (_, oproj) = repo_config._remotes_of(p)
-            for proj in (bproj, oproj):
-                if proj:
-                    paths.setdefault(proj, p)
-                    paths.setdefault(proj.rsplit("/", 1)[-1], p)
     except Exception:
         pass
     return paths
@@ -312,10 +299,9 @@ def _purge_repo_overrides(arg: str, stems: set[str], forge_path: str | None, mai
     ov_stems = set(stems) - remaining_stems
     if main:
         host, rpath = repo_config.remote_of(main)
-        if _remote_matches_remove(rpath, arg, forge_path):
-            if (hs := repo_config.host_stem(host, rpath)) and hs not in remaining_stems:
+        if _remote_matches_remove(rpath, arg, forge_path) and (hs := repo_config.host_stem(host, rpath)):
+            if hs not in remaining_stems:
                 ov_stems.add(hs)
-            ov_stems.update(set(repo_config.hook_stems(main)) - remaining_stems)
     elif forge_path and (expected := repo_config.unambiguous_qualified_stem(forge_path)):
         by_host = repo_config.override_dir() / repo_config.HOST_DIR
         if by_host.is_dir():

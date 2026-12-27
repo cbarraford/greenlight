@@ -130,15 +130,8 @@ def repo_map():
         key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey")
         if key:
             host, proj = parse_remote(key)
-            if host and proj and r.get("path") and (fo := greenlight.ade_common.fork_origin(r["path"])):
-                fo_host, fo_origin, _, fo_base = fo
-                if host.lower() == fo_host.lower() and proj.lower() == fo_origin.lower():
-                    host, proj = fo_host, fo_base
-        elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve same-host gh-resolved=base or origin URL
-            _, url = greenlight.ade_common.base_remote(
-                r["path"], git_fn=lambda p, *a: git(p, *a, check=False), fallback_other=False,
-            )
-            host, proj = greenlight.ade_common.parse_remote_url(url)
+        elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve origin URL (incl. ssh aliases)
+            host, proj = greenlight.ade_common.parse_remote_url(git(r["path"], "remote", "get-url", "origin", check=False))
         else:
             host, proj = None, None
         if host and proj and (forge := greenlight.forge_for_host(host)):
@@ -204,8 +197,6 @@ GH_SEARCH = """query($q: String!) {
         number title isDraft isCrossRepository headRefName headRefOid updatedAt url
         author { login }
         repository { nameWithOwner }
-        headRepository { nameWithOwner }
-        headRepositoryOwner { login }
         latestReviews(first: 50) { pageInfo { hasNextPage } nodes { author { login } state } }
         reviewRequests(first: 50) { pageInfo { hasNextPage } nodes { requestedReviewer { ... on User { login } } } }
       }
@@ -256,7 +247,7 @@ def gh_cands(role, host=""):
     return [{"key": f"{p['repository']['nameWithOwner']}!{p['number']}", "project": p["repository"]["nameWithOwner"],
              "project_id": None, "iid": p["number"], "forge": "github", "title": p["title"], "source_branch": p["headRefName"],
              "draft": p["isDraft"], "role": "author" if role == "author" else "review", "author": (p["author"] or {}).get("login"),
-             "fork": bool(p.get("isCrossRepository")), "head_repo": greenlight._forge.gh_head_repo(p),
+             "fork": bool(p.get("isCrossRepository")),
              "updated_at": p["updatedAt"], "sha": p["headRefOid"], "web_url": p["url"], **_gh_cand_extra(p, viewer_login)}
             for p in data["search"]["nodes"] if p]
 
@@ -775,67 +766,26 @@ def ensure_branch(path, want, upstream=None):
     return want
 
 
-_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
-
-
-def _verify_fetched_sha(fetched: str, expected: str | None, label: str) -> None:
-    if expected and _FULL_SHA_RE.fullmatch(expected) and fetched != expected:
-        raise RuntimeError(f"fetched {label} is {fetched[:12]}, expected {expected[:12]}")
-
-
-def _fetch_adopt_base(path, c, fo):
-    """Fetch the PR/MR commit from the right remote (base remote for upstream PRs/same-repo heads, origin for own fork).
-    Returns `(base, want, upstream, tmp_ref, own_fork)`."""
-    base_remote = fo[2] if fo else "origin"
-    own_fork = bool(fo) and c["role"] == "author" and greenlight._forge.gh_matches_head_repo(c, fo[1])
-    if c["role"] == "author" and (not fo or own_fork or not c.get("fork")):
-        sb = c.get("source_branch")
-        if not _valid_branch(sb):
-            raise ValueError(f"invalid source branch name: {sb!r}")
-        if fo and not c.get("fork"):
-            git(path, "fetch", "--", base_remote, f"+refs/heads/{sb}:refs/remotes/{base_remote}/{sb}")
-            fetched = git(path, "rev-parse", "--verify", f"refs/remotes/{base_remote}/{sb}^{{commit}}")
-            _verify_fetched_sha(fetched, c.get("sha"), f"{base_remote}/{sb}")
-            return f"{base_remote}/{sb}", sb, None, None, False
-        if own_fork:
-            git(path, "fetch", "--", "origin", f"+refs/heads/{sb}:refs/remotes/origin/{sb}")
-        else:
-            git(path, "fetch", "origin", "--", f"refs/heads/{sb}")
-        if _FULL_SHA_RE.fullmatch(c.get("sha") or "") and os.path.isdir(path):
-            fetched = git(path, "rev-parse", "--verify", f"refs/remotes/origin/{sb}^{{commit}}")
-            _verify_fetched_sha(fetched, c.get("sha"), f"origin/{sb}")
-        return f"origin/{sb}", sb, sb, None, own_fork
-    if c["role"] == "author":
-        sb = c.get("source_branch")
-        if not _valid_branch(sb):
-            raise ValueError(f"invalid source branch name: {sb!r}")
-        want = sb
-    else:
-        want = f"mr-{c['iid']}"
-    head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
-    tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
-    try:
-        git(path, "fetch", "--", base_remote, f"+{head}:{tmp_ref}")
-        base = git(path, "rev-parse", tmp_ref)
-        _verify_fetched_sha(base, c.get("sha"), f"{base_remote} {head}")
-    except Exception:
-        git(path, "update-ref", "-d", tmp_ref, check=False)
-        raise
-    return base, want, None, tmp_ref, False
-
-
 def create(c):
     import harness  # noqa: PLC0415
 
     path = c["repo"]["path"]
-    fo = greenlight.ade_common.fork_origin(path) if os.path.isdir(path) else None
-    if fo and c.get("project") and fo[3].lower() != c["project"].lower():
-        fo = None
     tmp_ref = None
     try:
-        base, want, upstream, tmp_ref, own_fork = _fetch_adopt_base(path, c, fo)
+        if c["role"] == "author":
+            sb = c.get("source_branch")
+            if not _valid_branch(sb):
+                raise ValueError(f"invalid source branch name: {sb!r}")
+            git(path, "fetch", "origin", "--", f"refs/heads/{sb}")
+            base, want, upstream = f"origin/{sb}", sb, sb
+        else:
+            want, upstream = f"mr-{c['iid']}", None
+            head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
+            tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
+            git(path, "fetch", "--", "origin", f"+{head}:{tmp_ref}")
+            base = git(path, "rev-parse", tmp_ref)
         create_name, restore_sha = _prepare_branch(path, want, base)
-        untrusted = c["role"] != "author" or (bool(c.get("fork")) and not own_fork)
+        untrusted = c["role"] != "author" or c.get("fork")
         flagged = False
         try:
             if untrusted and os.path.isdir(path) and not _ref_sha(path, create_name):  # flag first: a partial create can't leave it bare

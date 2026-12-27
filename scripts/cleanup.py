@@ -240,7 +240,7 @@ class Repo:
         self._gh_found = found
         self._gh_truncated = truncated
 
-    def _gh_prs(self, branch, iids, head_repo=None):
+    def _gh_prs(self, branch, iids):
         """The PRs numbered iids, then every PR of `branch`: from prefetch() where it has them, else asked now."""
         fields = ("number,state,headRefOid,headRefName,author,latestReviews,mergedAt,closedAt,"
                   "isCrossRepository,headRepository,headRepositoryOwner,baseRefName,title,url")
@@ -253,12 +253,12 @@ class Repo:
 
         ps = [by_number.get(n) or view(n) for n in iids]
         by_branch: list = []
-        eff_head_repo = getattr(self, "head_repo", "") if head_repo is None else head_repo
-        if branch in found and not (eff_head_repo and branch in truncated):
-            by_branch = greenlight._forge.gh_fork_candidates(found[branch], eff_head_repo) if eff_head_repo else found[branch]
-        elif branch and eff_head_repo:
+        head_repo = getattr(self, "head_repo", "")
+        if branch in found and not (head_repo and branch in truncated):
+            by_branch = greenlight._forge.gh_fork_candidates(found[branch], head_repo) if head_repo else found[branch]
+        elif branch and head_repo:
             by_branch, truncated = greenlight._forge.gh_find_fork_prs(
-                self.project, branch, eff_head_repo, fields=GH_BRANCH_PR_FIELDS, first_only=False, gl=greenlight._SELF,
+                self.project, branch, head_repo, fields=GH_BRANCH_PR_FIELDS, first_only=False, gl=greenlight._SELF,
             )
             if truncated:
                 raise RuntimeError(f"fork PR lookup truncated for {self.project}:{branch}")
@@ -276,7 +276,7 @@ class Repo:
         return [view(p["number"]) if "latestReviews" not in p and p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                 else p for p in ps], me
 
-    def mrs(self, branch, iids=(), *, head_repo=None):
+    def mrs(self, branch, iids=()):
         """[{label, iid, state, sha}] for the given MR/PR numbers plus every MR/PR whose source branch is
         `branch` (skipped when None), deduped, newest first; state normalised to open/merged/closed."""
         if self.forge == "gitlab":
@@ -313,16 +313,16 @@ class Repo:
                                  "ended_at": _ms(m.get("merged_at") or m.get("closed_at")),
                                  "strangers": greenlight.strangers_fork(m)}
             return sorted(out.values(), key=lambda m: -m["iid"])
-        ps, me = self._gh_prs(branch, iids, head_repo=head_repo)
-        eff_head_repo = getattr(self, "head_repo", "") if head_repo is None else head_repo
+        ps, me = self._gh_prs(branch, iids)
+        head_repo = getattr(self, "head_repo", "")
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
                              "title": p.get("title"), "web_url": p.get("url"),
                              "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
                              "ended_at": _ms(p.get("mergedAt") or p.get("closedAt")),
-                             "strangers": (False if greenlight._forge.gh_matches_head_repo(p, eff_head_repo)
-                                           else True if greenlight._forge.gh_deleted_fork_owner_match(p, eff_head_repo)
+                             "strangers": (False if greenlight._forge.gh_matches_head_repo(p, head_repo)
+                                           else True if greenlight._forge.gh_deleted_fork_owner_match(p, head_repo)
                                            else greenlight.strangers_fork(p)), "state":
                              "approved by me" if p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                              and any((r.get("author") or {}).get("login") == me and r.get("state") == "APPROVED" for r in p["latestReviews"])
@@ -682,44 +682,19 @@ def _fresh_paths_from_env():
     return {os.path.normpath(p) for p in items if isinstance(p, str) and p} if isinstance(items, list) else set()
 
 
-def _worktree_head_repo(repo, path):
-    """Effective fork origin 'owner/repo' for `path`, '' for confirmed non-fork on repo's project, or None if
-    per-worktree config cannot be resolved to repo's (host, project) (caller must fail closed and skip)."""
-    default = getattr(repo, "head_repo", "")
-    if repo.forge != "github" or not path or not os.path.isdir(path):
-        return default
-    if not greenlight._repo_config.has_per_worktree_config(path):
-        return default
-    try:
-        base_name, base_url = greenlight.ade_common.base_remote(path)
-        bhost, bproj = greenlight.ade_common.parse_remote_url(base_url)
-    except Exception:  # noqa: BLE001 - fail closed on transient git error
-        return None
-    repo_host = getattr(repo, "host", "") or ""
-    if not (bhost and bproj) or bproj.lower() != (repo.project or "").lower() or (repo_host and bhost.lower() != repo_host.lower()):
-        return None
-    if base_name == "origin":
-        return ""
-    origin_url = git(path, "remote", "get-url", "origin", check=False)
-    ohost, oproj = greenlight.ade_common.parse_remote_url(origin_url)
-    if not (ohost and oproj) or ohost.lower() != bhost.lower():
-        return None
-    return "" if oproj.lower() == bproj.lower() else oproj
-
-
-def _seed_head_repo_matches(repo, row, mr, eff_head_repo):
-    """True when a GitHub last.json row's fork identity agrees with `eff_head_repo`."""
-    if "_head_repo" in row and (row.get("_head_repo") or "").lower() != eff_head_repo.lower():
+def _seed_head_repo_matches(repo, row, mr, head_repo):
+    """True when a GitHub last.json row's fork identity agrees with `head_repo`."""
+    if "_head_repo" in row and (row.get("_head_repo") or "").lower() != head_repo.lower():
         return False
     if not isinstance(mr, dict):
         return True
     mr_hr = (mr.get("head_repo") or "").lower()
-    if eff_head_repo:
-        return mr_hr == eff_head_repo.lower()
+    if head_repo:
+        return mr_hr == head_repo.lower()
     return not (mr.get("fork") or (mr_hr and mr_hr != (repo.project or "").lower()))
 
 
-def _seed_from_last(repo, path, branch, iids, tip, now, head_repo=None):
+def _seed_from_last(repo, path, branch, iids, tip, now):
     last = _load_json_stat_cached(greenlight.STATE / "last.json", "_LAST_DATA_CACHE")
     ts = float(last.get("ts") or 0)
     max_age = TICK_SEED_AGE if os.environ.get("GREENLIGHT_CLEANUP_TICK") == "1" else SEED_MAX_AGE
@@ -732,8 +707,8 @@ def _seed_from_last(repo, path, branch, iids, tip, now, head_repo=None):
             or (row.get("next") or {}).get("step") == "error"):
         return None
     mr = row.get("mr")
-    eff_head_repo = getattr(repo, "head_repo", "") if head_repo is None else head_repo
-    if repo.forge == "github" and not iids and not _seed_head_repo_matches(repo, row, mr, eff_head_repo):
+    head_repo = getattr(repo, "head_repo", "")
+    if repo.forge == "github" and not iids and not _seed_head_repo_matches(repo, row, mr, head_repo):
         return None
     if mr is None:
         if not iids and branch and not is_ancestor(path, tip, repo.base):
@@ -756,7 +731,7 @@ def _seed_from_last(repo, path, branch, iids, tip, now, head_repo=None):
     return None
 
 
-def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now, head_repo=None):
+def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
     cache = _load_json_stat_cached(greenlight.STATE / greenlight.MR_CACHE, "_MR_CACHE_DATA")
     if not cache:
         return None
@@ -774,8 +749,7 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now, head_repo=No
                              "merged_at": None, "target": mr.get("target_branch")}]
         return None
     if lookup and branch:
-        eff_head_repo = getattr(repo, "head_repo", "") if head_repo is None else head_repo
-        bkey = greenlight.branch_cache_key(lookup, eff_head_repo)
+        bkey = greenlight.branch_cache_key(lookup, getattr(repo, "head_repo", ""))
         bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{bkey}")
         if (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
                 and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE
@@ -784,15 +758,15 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now, head_repo=No
     return None
 
 
-def _seeded_mrs(repo, path, branch, lookup, iids, tip, allow_seed=True, head_repo=None):
+def _seeded_mrs(repo, path, branch, lookup, iids, tip, allow_seed=True):
     """Reuse fresh last.json (up to TICK_SEED_AGE on ticks) / mr_cache.json (SEED_MAX_AGE) PR/MR state before hitting the forge."""
     if not allow_seed or os.path.normpath(path) in _fresh_paths_from_env():
         return None
     now = time.time()
-    seeded = _seed_from_last(repo, path, branch, iids, tip, now, head_repo=head_repo)
+    seeded = _seed_from_last(repo, path, branch, iids, tip, now)
     if seeded is not None:
         return seeded
-    return _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now, head_repo=head_repo)
+    return _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now)
 
 
 def _is_int(v):
@@ -975,8 +949,7 @@ def _prefetch(wts, repos):
                     continue
                 lookup = _lookup_branch(path, branch, repo)[0]
                 tip = git(path, "rev-parse", "HEAD")
-                wt_hr = _worktree_head_repo(repo, path)
-                if wt_hr is None or _seeded_mrs(repo, path, branch, lookup, mr_numbers(w, branch, repo), tip, head_repo=wt_hr) is not None:
+                if _seeded_mrs(repo, path, branch, lookup, mr_numbers(w, branch, repo), tip) is not None:
                     continue
                 names.append(lookup)
         with contextlib.suppress(Exception):  # it only saves calls: evaluate() asks for each workspace without it
@@ -992,19 +965,14 @@ def evaluate(wt, repo, busy, *, allow_seed=True):
     tip = wt.get("_tip") or git(path, "rev-parse", "HEAD")
 
     iids = mr_numbers(wt, branch, repo)
-    wt_hr = _worktree_head_repo(repo, path)
-    if wt_hr is None:
-        return "skip", "cannot resolve worktree repository identity"
-    seeded = _seeded_mrs(repo, path, branch, lookup or None, iids, tip, allow_seed=allow_seed, head_repo=wt_hr)
+    seeded = _seeded_mrs(repo, path, branch, lookup or None, iids, tip, allow_seed=allow_seed)
     if seeded is not None:
         if not seeded:
             return "keep", "no MR/PR, branch not merged"
         mrs = seeded
     else:
         try:
-            mrs = [m for m in (repo.mrs(lookup or None, iids, head_repo=wt_hr) if wt_hr != getattr(repo, "head_repo", "")
-                               else repo.mrs(lookup or None, iids))
-                   if m["iid"] in iids or _is_ours(repo, path, branch, m)]
+            mrs = [m for m in repo.mrs(lookup or None, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
         except Exception as e:
             return "skip", f"MR lookup failed: {e}"
 

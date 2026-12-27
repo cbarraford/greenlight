@@ -12,7 +12,6 @@ import greenlight
 import harness
 import lifestage
 import ws_state
-from _gl import repo_config as _repo_config
 from _gl import state_io
 
 # Kept as a public name for dashboard callers.
@@ -20,7 +19,7 @@ block_of = lifestage.block_of
 
 
 PROMPTS = greenlight.ROOT / "prompts"  # the defaults everyone starts from: <kind>.md
-COMMON = ("mr", "url", "title", "branch", "target", "base_remote", "sha", "rules", "checklist", "scripts_dir")  # rules, checklist: the lifecycle's ## Rules and ## Checklist
+COMMON = ("mr", "url", "title", "branch", "target", "sha", "rules", "checklist", "scripts_dir")  # rules, checklist: the lifecycle's ## Rules and ## Checklist
 KINDS = {"review": ("last_review_sha", "last_review_base"), "threads": ("threads",), "ci": ("failed_jobs", "pipeline_url", "ci_notes"), "conflicts": (),
          "verify": ("goal", "project", "iid")}  # card order is MOVES
 
@@ -29,42 +28,18 @@ def own_prompt(repo, kind):
     return greenlight.STATE / "prompts" / repo / f"{kind}.md"  # yours, private to this host
 
 
-def _repo_keys(repo, project=None):
-    """Short repo names in priority order: on a fork clone, Settings' folder/origin names precede the upstream short name;
-    when called from Settings with no `project`, stays scoped to keys owned by that checkout (never another repo's short name)."""
-    proj = project or repo
-    main = greenlight.repo_main(proj) if proj else None
-    if main and _repo_config.origin_project_of(main):
-        names = _repo_config.fallback_repo_names(main, project)
-        if repo:
-            names = [repo, *names] if project is None else [*names, repo]
-    else:
-        names = [repo] if repo else []
-    return list(dict.fromkeys(n for n in names if n and re.fullmatch(r"[\w.-]{1,100}", n) and not n.startswith(".")))
-
-
-def own_prompt_file(repo, kind, project=None):
-    """Existing user prompt file across `repo` and any fork fallback names, else `own_prompt(repo, kind)`."""
-    primary = own_prompt(repo, kind)
-    if not (greenlight.STATE / "prompts").is_dir():
-        return primary
-    for key in _repo_keys(repo, project):
-        f = own_prompt(key, kind)
-        if f.exists():
-            return f
-    return primary
-
-
 def prompt_of(repo, kind, project=None):
     """(template, yours): ~/.greenlight/prompts/<repo>/<kind>.md, else your per-repo override's prompts.<kind>, else the
     repo main checkout's .greenlight/prompts/<kind>.md / config prompts.<kind> (once approved), else bundled prompts/<kind>.md.
     {default} in yours pulls in the one below it."""
+    from _gl import repo_config  # noqa: PLC0415
+
     proj = project or repo
     d = greenlight.repo_prompt(proj, kind) or (PROMPTS / f"{kind}.md").read_text().strip()
-    f = own_prompt_file(repo, kind, proj)
+    f = own_prompt(repo, kind)
     if f.exists():
         return f.read_text().strip().replace("{default}", d), True
-    own_p = (_repo_config.override_for(greenlight.repo_main(proj), proj).get("prompts") or {}).get(kind)
+    own_p = (repo_config.override_for(greenlight.repo_main(proj), proj).get("prompts") or {}).get(kind)
     if isinstance(own_p, str) and own_p.strip():
         return own_p.strip().replace("{default}", d), True
     return d, False
@@ -74,22 +49,13 @@ def _agents_file(repo):
     return greenlight.STATE / "prompts" / repo / "agents.json"  # {kind: {model, effort}}: the agent each button's prompt runs on
 
 
-def _read_agents_file(repo):
+def prompt_agents(repo):
+    """Settings › Repositories › Prompts' agent picks for repo: {kind: {"model": id, "effort": level}}, {} when none."""
     try:
         d = json.loads(_agents_file(repo).read_text())
     except (OSError, ValueError):
         return {}
     return d if isinstance(d, dict) else {}
-
-
-def prompt_agents(repo, project=None):
-    """Settings › Repositories › Prompts' agent picks for repo: {kind: {"model": id, "effort": level}}, {} when none."""
-    if not (greenlight.STATE / "prompts").is_dir():
-        return {}
-    out = {}
-    for key in reversed(_repo_keys(repo, project)):
-        out.update(_read_agents_file(key))
-    return out
 
 
 MODEL_ID_RE = harness.MODEL_RE  # a model id harness.interactive() takes (it lands on a command line, argv-quoted)
@@ -106,8 +72,8 @@ def pick_of(c):
     return harness.canonical(h), m, c.get("effort") if c.get("effort") in harness.EFFORTS else None
 
 
-def prompt_agent(repo, kind, project=None):
-    return pick_of(prompt_agents(repo, project).get(kind))
+def prompt_agent(repo, kind):
+    return pick_of(prompt_agents(repo).get(kind))
 
 
 def workspace_chain(pick=None):
@@ -156,28 +122,20 @@ def _set_prompt_agent(repo, kind, raw):
         return "bad agent pick"
     if not isinstance(o, dict):
         return "bad agent pick"
-    if not o.get("model"):
-        for key in _repo_keys(repo):
-            kf = _agents_file(key)
-            if key != repo and not kf.exists():
-                continue
-            with state_io.file_lock(kf.parent.parent / f".{key}.agents.lock"):
-                d = _read_agents_file(key)
-                state_io.set_aside(kf)
-                d.pop(kind, None)
-                if d:
-                    _atomic_write(kf, json.dumps(d, indent=1))
-                else:
-                    kf.unlink(missing_ok=True)
-        return None
     f = _agents_file(repo)
     with state_io.file_lock(f.parent.parent / f".{repo}.agents.lock"):
-        d = _read_agents_file(repo)
+        d = prompt_agents(repo)
         state_io.set_aside(f)  # damaged, it read as empty
-        if not pick_of(o):
-            return "bad model id"
-        d[kind] = {"model": o["model"], **({"effort": o["effort"]} if o.get("effort") in harness.EFFORTS else {})}
-        _atomic_write(f, json.dumps(d, indent=1))
+        if o.get("model"):
+            if not pick_of(o):
+                return "bad model id"
+            d[kind] = {"model": o["model"], **({"effort": o["effort"]} if o.get("effort") in harness.EFFORTS else {})}
+        else:
+            d.pop(kind, None)
+        if d:
+            _atomic_write(f, json.dumps(d, indent=1))
+        else:
+            f.unlink(missing_ok=True)
     return None
 
 
@@ -224,10 +182,8 @@ def autorun():
 def autorun_for(config, repo, project=None):
     """repo's Auto-run gates: yours from autorun.json (Settings › Repositories › Auto-run, even all off) when you saved
     some, else the repo config's approved automation.autorun (greenlight.repo_autorun), kinds Auto-run knows only."""
-    if config:
-        for key in _repo_keys(repo, project):
-            if key in config:
-                return config[key]
+    if repo in config:
+        return config[repo]
     if not repo and not project:
         return {}
     try:
@@ -327,9 +283,7 @@ def prompt_vals(r, ci=False):
     lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
     greenlight.seed_row_main(r)
     doc = greenlight.lifecycle_doc(r["project"])
-    base_remote = _repo_config.base_remote_name(r.get("path"))
-    return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"),
-                             mr.get("target_branch"), base_remote, mr.get("sha"),
+    return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
                              doc["rules"] or None, doc["checklist"] or None, str(greenlight.HERE))),
                 last_review_sha=mr.get("reviewed_sha"), last_review_base=mr.get("reviewed_base"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
                 failed_jobs=lines(s for j in mr.get("failed_jobs") or [] if (s := _failed_job_line(j))),
@@ -340,11 +294,6 @@ def filled_prompt(r, kind, vals=None):
     """(text, yours): the row's prompt for kind (prompt_of) with its {vars} filled, the one a card move sends."""
     vals, ok = vals or prompt_vals(r, ci=kind == "ci"), set(COMMON + KINDS[kind])  # first: it seeds the main checkout repo_prompt reads
     text, own = _effective_prompt_of(r["project"].rsplit("/", 1)[-1], kind, r["project"])
-    base_remote = vals.get("base_remote") or _repo_config.base_remote_name(r.get("path"))
-    if base_remote and base_remote != "origin":
-        text = text.replace("git fetch origin {target}", f"git fetch {base_remote} {{target}}")
-        text = text.replace("origin/{target}", f"{base_remote}/{{target}}")
-        text = re.sub(r"\bgit fetch\b(?![ \t]+(?:--|[A-Za-z0-9_./]))", f"git fetch --multiple origin {base_remote}", text)
     text = re.sub(r"\{(\w+)\}", lambda m: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
     return _strip_ctrl(text), own
 
@@ -378,7 +327,7 @@ def _agent_moves(r, mr, repo, on, card, attempts):
     out = []
     vals = prompt_vals(r, ci=on["ci"])
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
-    picks = prompt_agents(repo, r.get("project"))
+    picks = prompt_agents(repo)
     for kind in ("conflicts", "ci", "threads", "verify", "review"):
         if on[kind]:
             text, own = filled_prompt(r, kind, vals)
@@ -394,9 +343,8 @@ def _agent_moves(r, mr, repo, on, card, attempts):
             agent, flags, available = move_launch(r, pick, order[0] if order else None, order, harness.canonical(builder))
             if not agent:  # An empty agent would make Basement fall back to the default model.
                 continue
-            edit_repo = (_repo_keys(repo, r.get("project")) or [repo])[0]
             out.append({"kind": kind, "prompt": text, "own": own, "agent": agent, "flags": flags,
-                        "repo": edit_repo, "n": len(mr.get("todo_threads") or []), "jobs": lifestage.failed_job_names(mr)})
+                        "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": lifestage.failed_job_names(mr)})
             if not available:
                 out[-1]["quota"] = True
     return out
@@ -438,30 +386,26 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
         on_auto = _auto_gates(r, nxt, repo, on, full_send, autorun_config)
         _attach_auto(out, r, mr, mine, on_auto, bool(attempts and attempts.get("stuck")))
     if full_send:
-        base_remote = _repo_config.base_remote_name(r.get("path"))
         for m in out:
             if m["kind"] == "ci" and isinstance(m.get("auto"), str):
-                m["auto"] = full_send_ci(m["auto"], mr.get("source_branch") or r.get("branch") or "the branch",
-                                         mr.get("target_branch") or "the target", base_remote=base_remote)
+                m["auto"] = full_send_ci(m["auto"], mr.get("source_branch") or r.get("branch") or "the branch", mr.get("target_branch") or "the target")
     return out
 
 
 FULL_SEND_CI = ("Full send, a failure that isn't this change's (step 3: flaky, infra, or already broken on {target}): don't stop for me. "
-                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, {fetch_target}merge {base_remote}/{target} in "
+                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, merge origin/{target} in "
                 "(rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack), run the "
                 "failed job's own check, and push through the gate (after a rebase, with `--force-with-lease`). Otherwise, if it's flaky or infra, retry "
                 "only the failed jobs, once (`gh run rerun <run id> --failed`; GitLab: `glab ci retry <job id>`). Once per commit: "
                 "if this commit's run was already retried, or {target} fails the same job, stop and say so.")
 
 
-def full_send_ci(text, branch, target, base_remote="origin"):
+def full_send_ci(text, branch, target):
     """A full-send CI fix's unattended brief: the prompt's own 'retry only when I say so' becomes one merge of the target or retry when the
     failure isn't the diff's (a red job nobody may retry otherwise sends every such member back to the user)."""
     for stop in ("don't retry jobs.", "Retry a flaky job only when I say so."):
         text = text.replace(stop, "")
-    br = base_remote or "origin"
-    fetch_target = f"run `git fetch {br} {target}` and " if br != "origin" else ""
-    return f"{text.rstrip()}\n\n{FULL_SEND_CI.format(branch=branch, target=target, base_remote=br, fetch_target=fetch_target)}"
+    return f"{text.rstrip()}\n\n{FULL_SEND_CI.format(branch=branch, target=target)}"
 
 
 

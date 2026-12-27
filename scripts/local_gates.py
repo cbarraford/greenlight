@@ -63,7 +63,6 @@ import diag  # noqa: E402
 import lifestage  # noqa: E402
 
 from _gl import paths as _paths
-from _gl import repo_config as _repo_config
 
 
 def _state() -> Path:
@@ -189,11 +188,7 @@ def head_sha(path):
 
 
 def base_ref(path, target=None):
-    remote = _repo_config.base_remote_name(path)
-    remotes = (remote, "origin") if remote != "origin" else ("origin",)
-    refs = ([f"{r}/{target}" for r in remotes] + [target] if target else [])
-    refs += _repo_config.default_base_refs(path, _git, remote=remote)
-    for ref in dict.fromkeys(refs):
+    for ref in ([f"origin/{target}", target] if target else []) + ["origin/HEAD", "origin/main", "origin/master"]:
         if ref and (_git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") or "").strip():
             return ref
     return None

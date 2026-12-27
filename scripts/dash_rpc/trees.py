@@ -736,14 +736,9 @@ def tree(path: str, every: bool = False) -> Any:
 def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
     """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
     remote's default branch. ("", "") when there's no such ref here."""
-    from _gl import repo_config  # noqa: PLC0415
-
     mr = _scanned_row_for(path=path).get("mr") or {}
-    remote = repo_config.base_remote_name(path)
-    remotes = (remote, "origin") if remote != "origin" else ("origin",)
-    target = [f"{r}/{mr['target_branch']}" for r in remotes] if mr.get("target_branch") else []
-    defaults = [f"{r}/{b}" for r in remotes for b in ("HEAD", "main", "master", "develop")]
-    for ref in (*target, *defaults):
+    target = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else []
+    for ref in (*target, "origin/HEAD", "origin/main", "origin/master", "origin/develop"):
         if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
             return base, ref
     return "", ""
@@ -1388,9 +1383,7 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
         base, ref = _branch_base(path, git)
         if not base:
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
-        abbrev = git("rev-parse", "--abbrev-ref", ref).stdout.strip()
-        rem_prefix = f"{ref.partition('/')[0]}/" if "/" in ref else "origin/"
-        label = (abbrev[len(rem_prefix):] if abbrev.startswith(rem_prefix) else abbrev.removeprefix("origin/")) or ref
+        label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix("origin/") or ref
     elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
         base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)
