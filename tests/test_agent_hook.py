@@ -245,6 +245,24 @@ def test_claude_stop_ask_sends_plain_text_questions_back_once():
     assert json.loads(out.getvalue())["reason"].startswith("You ended your turn on a question")
 
 
+def test_claude_stop_ask_tells_a_full_send_worker_to_decide(tmp_path, monkeypatch):
+    import fullsend
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path / "gl"))
+    monkeypatch.setattr(fullsend, "STATE", tmp_path / "gl", raising=False)
+    wt, other = tmp_path / "wt", tmp_path / "other"
+    nested = wt / "nested"  # another checkout inside the member's
+    for d in (wt / "sub", other, wt / ".git", nested / ".git"):
+        d.mkdir(parents=True)
+    fullsend.set_member(str(wt), "ws", "ws", True, wid="w1", branch="b")
+    say = lambda cwd: agent_hook.handle_claude_stop_ask({"cwd": str(cwd), "last_assistant_message": "Use A or B?"})  # noqa: E731
+    for d in (wt, wt / "sub"):  # the agent may have cd'd
+        assert say(d)["decision"] == "block" and "Take your own recommendation" in say(d)["reason"], d
+        assert "Stop only for something irreversible" in say(d)["reason"]
+    assert say(other)["reason"] == say(nested)["reason"] == agent_hook.ASK_REASON
+    monkeypatch.setattr(fullsend, "members", mock.Mock(side_effect=OSError("unreadable")))
+    assert say(wt)["reason"] == agent_hook.ASK_REASON
+
+
 def test_codex_move_checks_destination_from_tool_cwd(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()

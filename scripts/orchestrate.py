@@ -423,8 +423,8 @@ def _lost_question(r, any_state=False):
         return ""  # Full send answered that one: publishing is the authorized move
     greenlight.mark_handed(r.get("id"))  # a session started from now on that ends a turn without asking it answered it
     return ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
-            f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess."
-            + (LOST_STEP_QUESTION if member else ""))
+            f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer"
+            + (f".{LOST_STEP_QUESTION}" if member else "; don't guess."))
 
 
 def _repo_brief_note(r):
@@ -1157,7 +1157,8 @@ def _steward_drift_action(card, sha, target, drift):
 
 
 def target_unconfirmed(r):
-    """The PR's target changed and you haven't confirmed it. Chief takes a new head itself, never a new target."""
+    """The PR's target changed and you haven't confirmed it. Chief takes a new head itself, and a new target
+    only on the tick, when the parent PR merged into it (_parent_merged)."""
     mr, card = r.get("mr") or {}, ws_state.load(r["card"]) if r.get("card") else {}
     drift, target = card.get("steward_drift"), mr.get("target_branch") or ""
     if drift and _drift_confirmed_in_inbox(drift, ws_state.decision_records()):
@@ -1296,16 +1297,41 @@ def _steward_plan_guard(r, card, records=None):
     return None
 
 
+def _parent_merged(r, old, new):
+    """The PR was stacked on another one (its old target is that PR's branch), that one merged into the new target and its branch is
+    gone: the forge moved this PR there, nobody chose it. A branch that's still there (a develop merged into main) moves nothing, so
+    that change was somebody's. False when it can't be told, so you're asked.
+    ponytail: looked up once, as the pause starts; a question already open isn't checked again. Re-check in the plan if those add up."""
+    try:
+        if greenlight.branch_exists(r["forge"], r["project"], old) is not False:  # None: the forge didn't say
+            return False
+        if r["forge"] == "github":
+            hits = greenlight.gh("pr", "list", "-R", greenlight.forge_repo(r["project"]), "--head", old, "--state", "all", "--limit", "1",
+                                 "--json", "state,baseRefName,isCrossRepository")
+            return bool(hits) and (hits[0]["state"], hits[0]["baseRefName"], hits[0]["isCrossRepository"]) == ("MERGED", new, False)
+        q = urllib.parse.urlencode({"source_branch": old, "state": "all", "order_by": "created_at", "per_page": 1})
+        hits = greenlight.gl(f"projects/{greenlight.pid(r['project'])}/merge_requests?{q}")
+        return (bool(hits) and (hits[0]["state"], hits[0]["target_branch"]) == ("merged", new)
+                and hits[0]["source_project_id"] == hits[0]["target_project_id"])
+    except Exception as e:  # noqa: BLE001 - asked instead
+        print(f"orchestrate: parent of {ref_of(r)}: {e}", file=sys.stderr)
+        return False
+
+
 def _act_confirm_drift(r, name):
-    """Apply a user's inbox confirmation of a pending head/target drift pause (full send: Chief's, for a head change)."""
+    """Apply a user's inbox confirmation of a pending head/target drift pause (full send: Chief's, for a head change or a merged
+    parent's target)."""
+    moved = (ws_state.load(r["card"]).get("steward_drift") or {}).get("kind") == "target_changed"
     c, pk = ws_state.confirm_drift(r["card"])
     chief = fullsend.is_member(r) and not _drift_confirmed_in_inbox({"ping_key": pk, "ts": 0}, ws_state.decision_records())
     if pk and pk in greenlight.pinged():
         with contextlib.suppress(Exception):
             greenlight.resolve(pk, "confirmed by Chief (full send)" if chief else "confirmed via inbox")
     if chief:  # the Full send log: the new head is taken, and re-reviewed before it can merge
-        ws_state.record_activity(r["card"], f"Chief confirmed new head {(c.get('steward_head') or '')[:7]}", kind="decided",
-                                 step=(r.get("next") or {}).get("step", ""), detail="re-reviewing the diff before merge",
+        ws_state.record_activity(r["card"], f"Chief confirmed new target {c.get('steward_target') or ''}" if moved
+                                 else f"Chief confirmed new head {(c.get('steward_head') or '')[:7]}", kind="decided",
+                                 step=(r.get("next") or {}).get("step", ""),
+                                 detail="its parent PR merged into it" if moved else "re-reviewing the diff before merge",
                                  ok=True, model=fullsend.model())
     log({"ws": name, "mr": ref_of(r), "did": "confirmed drift", "ok": True})
     return [f"confirmed drift on {name}" + (" (full send)" if chief else "")]
@@ -1313,14 +1339,16 @@ def _act_confirm_drift(r, name):
 
 def _act_drift(r, name, a):
     """Pause the workspace card and ask the user (merge-held, human-only) when head SHA or target branch drifts. Full send:
-    a head change is recorded and confirmed at once, with no ping; a target change still asks."""
+    a head change is recorded and confirmed at once, with no ping, and so is a target the parent PR merged into; any other target
+    change still asks."""
     key, ref = r["card"], ref_of(r)
     kind, old_val, new_val = a["kind"], a["old_value"], a["new_value"]
     sha, target = a.get("sha") or "", a.get("target") or ""
-    if kind == "head_changed" and fullsend.is_member(r):
+    if fullsend.is_member(r) and (kind == "head_changed" or _parent_merged(r, old_val, new_val)):
         with ws_state.lock():
             c = ws_state.load(key)
-            c["steward_drift"] = {"kind": kind, "sha": sha, "target": target, "old_value": old_val, "ping_key": "", "ts": int(time.time())}
+            c["steward_drift"] = {"kind": kind, "sha": sha, "target": target, "old_value": old_val, "ts": int(time.time()),
+                                  "ping_key": (c.get("steward_drift") or {}).get("ping_key") or ""}  # an open question goes with it
             ws_state.save(c)
         return _act_confirm_drift(r, name)
     summary = (f"target branch changed ({old_val} → {new_val})" if kind == "target_changed"

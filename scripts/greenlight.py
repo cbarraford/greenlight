@@ -3934,8 +3934,8 @@ def _composed_matches(q, saved, decisions_mod):
 
 def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
-    back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind whose
-    outcome rate keeps it below tier 1 (autonomy.outcome_holds): that's asked."""
+    back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind its
+    record holds back (_outcome_held): that's asked."""
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | ({"deadline": meta["deadline"]} if isinstance(meta, dict) and meta.get("deadline") else {})
@@ -3987,12 +3987,16 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
 
 
 def _outcome_held(rid, decisions_mod):
-    """Whether the kind the saved record rid has (what calibrate counts it under) is held below tier 1 by its outcome rate.
+    """Whether the kind the saved record rid has (what calibrate counts it under) is held below tier 1 by its outcome rate, or for
+    autonomy.PICK_KINDS by how often you take Full send's pick (most of those answers don't move the work on, yours included).
     The journal is read strictly: one that can't be read (or a record that isn't there) can't vouch for an answer."""
     try:
         recs = decisions_mod._read_strict(decisions_mod.file())
         rec_kind = next(r.get("kind") for r in recs if r.get("id") == rid)
-        return not isinstance(rec_kind, str) or not rec_kind or _mod("autonomy").outcome_holds(rec_kind, decisions_mod.calibrate(recs))
+        autonomy = _mod("autonomy")
+        if rec_kind in autonomy.PICK_KINDS:
+            return autonomy.pick_holds(rec_kind, recs)
+        return not isinstance(rec_kind, str) or not rec_kind or autonomy.outcome_holds(rec_kind, decisions_mod.calibrate(recs))
     except Exception as e:  # noqa: BLE001 - asked instead
         print(f"autonomy: {e}", file=sys.stderr)
         return True
