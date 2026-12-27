@@ -2399,8 +2399,11 @@ function askedHere(q, p){
 const wsHost = p => p?.host || p?._runHost || "";  // the scan's own host when present (survives dual-host merge tagging _runHost), else _runHost
 const wsKey = p => p ? JSON.stringify([wsHost(p), p.path || "", p.name || ""]) : "";
 const askOf = p => { const x = typeof p === "string" ? puckOf(p) : p; return x ? ui.ask[wsKey(x)] : undefined };
-const askTargets = r => Object.entries(ui.ask).filter(([, st]) => st && st.name === r.name
-  && (!r.host || !st.host || st.host === r.host) && (!r.path || !st.path || st.path === r.path));
+function askTargets(r, pick){
+  const all = Object.entries(ui.ask).filter(([, st]) => st && st.name === r.name && (!r.host || !st.host || st.host === r.host));
+  const hit = all.filter(([, st]) => pick(st));
+  return hit.length ? hit : all;
+}
 const isActing = p => !!(p && wsKey(p) in ui.acting);
 function relift(){
   if (!ui.raw) return;
@@ -6581,10 +6584,9 @@ function answeringPuck(){
 function focusAnswer(next){
   ui.answering = next.name; ui.answeringKey = wsKey(next); ui.afull = false; ui.answerAt = Date.now();
 }
-function askNow(target){
-  const k = typeof target === "string" ? target : wsKey(target);
-  const st = ui.ask[k], rs = st?.resp || {}, p = ui.puckByKey?.get(k) || (typeof target === "object" ? target : null);
-  return JSON.stringify([p?.agent && askKey(p), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]);
+function askNow(p){
+  const k = wsKey(p), st = ui.ask[k], rs = st?.resp || {}, live = ui.puckByKey?.get(k);
+  return JSON.stringify([live?.agent && askKey(live), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]);
 }  // a prompt's options are only suggestions, which can come late
 function stillAsked(asks, name){  // an answer goes to whatever its agent asks now, by name, so it goes only if that's still what the click saw: what came during its press is taken first (afterPress)
   const was = asks(); takeOwed(); if (asks() === was) return true;
@@ -6595,7 +6597,7 @@ function sendAnswer(p0, text, said, batch, shown, pick){  // said: in a chat, th
   let st = ui.ask[k];
   const sameHostSending = Object.entries(ui.ask).some(([ok, ost]) => ok !== k && ost?.sending && ost.name === name && (ost.host || "") === (st?.host || ""));
   if (!st || st.sending || sameHostSending || text == null || !String(text).trim()) return false;
-  if (!stillAsked(() => askNow(k), name) || !(st = ui.ask[k]) || st.sending) return false;  // the host can't tell: the next menu has a key 1 too
+  if (!stillAsked(() => askNow(p0), name) || !(st = ui.ask[k]) || st.sending) return false;  // the host can't tell: the next menu has a key 1 too
   st.sending = true; st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const ap = !ui.page && answeringPuck(), p = ap && wsKey(ap) === k ? ap : null;  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
@@ -8881,7 +8883,7 @@ const cardTarget = p => JSON.stringify(targetFields(p));
 function nextStep(name){
   const p = actionPuck(name), target = nextTarget(p), sg = ui.sug[name];
   if (!target || isActing(p) || ui.autorun.has(name)) return;
-  if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", {cmd:"run", name, ...(p.path ? {path: p.path} : {}), ...onHost(p), kind:"suggest", prompt:sg.prompt});
+  if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: sg.prompt}));
   if (sg?.error) delete ui.sug[name];
   const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
   // Leaving this page drops its facts callbacks, so its retry must expire too.
@@ -9233,7 +9235,7 @@ const cap = t => String(t || "").replace(/^./, m => m.toUpperCase());
    merge, mark ready, sign off, the moves, Next step and Answer all go through act(); their replies (mc.merged, mc.ran, mc.answered) through
    acted(). A failure puts the hex back and says why. A success asks for a scan, and the hex stays away until the workspace's state moves
    (its sig), a scan that began after the reply lands (it still needs you: it comes back) or ACT_SETTLE passes; gone from the snapshot: it stays gone */
-// ui.acting: wsKey(p) → {name, host: _runHost, path, fail: the toast's title if it fails, sig: the puck's when clicked, at: ms clicked, done: host secs it answered (0: in flight)}
+// ui.acting: wsKey(p) → {name, host: _runHost, path, kind, fail: the toast's title if it fails, sig: the puck's when clicked, at: ms clicked, done: host secs it answered (0: in flight)}
 ui.skew = 0;  // this Mac's clock minus the host's (the snapshot's ts), so a reply's time compares with the host's scan times
 const ACT_SETTLE = 180, ACT_LOST = 30 * 60e3;  // s after the reply (the scans keep failing: show what we have); ms with no reply (a sign-off may run 10 min, plus ssh)
 const hostNow = () => Date.now() / 1000 - ui.skew;
@@ -9241,7 +9243,7 @@ function actingKeys({name, host, path, kinds}){
   return Object.keys(ui.acting).filter(k => {
     const a = ui.acting[k];
     if (!a || a.done) return false;
-    if (kinds && a.kind && !kinds.includes(a.kind)) return false;
+    if (!kinds.includes(a.kind)) return false;
     if (path != null && a.path !== path) return false;
     if (name != null && a.name !== name) return false;
     if (host && a.host && a.host !== host) return false;
@@ -9249,7 +9251,7 @@ function actingKeys({name, host, path, kinds}){
   });
 }
 function act(p, fail, msg){
-  if (msg && msg.path != null && badTreePath(msg.path))
+  if (msg && msg.cmd !== "run" && msg.path != null && badTreePath(msg.path))  // run passes any shell-quoted --path; tree ops use Swift's posixPath which drops bad paths without replying
     return note(fail, "Greenlight can't act on a workspace at this path (unusual characters).", true);
   hideCard(); ui.acting[wsKey(p)] = {name: p.name, host: p._runHost || "", path: p.path || "", kind: msg?.cmd || "answer", fail, sig: p.sig, at: Date.now(), done: 0};
   if (msg) post(msg);
@@ -10278,7 +10280,7 @@ window.mc = {
     const valid = !r.stale && !r.error && typeof r.prompt === "string" && r.prompt.trim();
     ui.sug[name] = valid ? {...r, sig:skey(p)} : {error:r.error || "No prompt received", sig:skey(p)};
     if (requested && pending.target === nextTarget(p) && valid && !isActing(p))
-      act(p, "The agent didn't start", {cmd:"run", name, ...(p.path ? {path: p.path} : {}), ...onHost(p), kind:"suggest", prompt:r.prompt});
+      act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: r.prompt}));
     relabelCard(name);
   },
   merged(o){ merged(o) },
@@ -10440,7 +10442,7 @@ window.mc = {
     render();
   },
   asked(r){
-    const all = askTargets(r), pending = all.filter(([, st]) => st.loading || st.suggesting), targets = (pending.length ? pending : all).map(([, st]) => st);
+    const targets = askTargets(r, st => st.loading || st.suggesting).map(([, st]) => st);
     if (!targets.length) return;
     let chatFocus = false;
     for (const st of targets) {
@@ -10465,7 +10467,7 @@ window.mc = {
   },
   answered(r){
     const queued = dqHeard("w:" + r.name, r.error, r.host);
-    const all = askTargets(r), sending = all.filter(([, st]) => st.sending), targets = sending.length ? sending : all;
+    const targets = askTargets(r, st => st.sending);
     if (!targets.length) return;
     const ap = answeringPuck(), pp = pagePuck(), fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel ? fsFind(ui.fsSel) : null;
     for (const [k, st] of targets) {
@@ -10475,7 +10477,7 @@ window.mc = {
       if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
       const shownInline = (ap && wsKey(ap) === k) || (pp && wsKey(pp) === k) || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
         || (!!fp && wsKey(fp) === k && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
-      const ansAct = ui.acting[k] && (!ui.acting[k].kind || ui.acting[k].kind === "answer");
+      const ansAct = ui.acting[k]?.kind === "answer";
       if (r.error && !ansAct && !shownInline) note("The answer didn't send", String(r.error), true);
       if (ansAct) acted(k, r.error, null, shownInline);  // the sheet or page shows its own error
       if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now

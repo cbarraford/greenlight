@@ -459,13 +459,7 @@ enum DashboardCommand {
             return .resetAttempts(path: path)
         case "run":
             guard let name = d.string("name"), let prompt = d.string("prompt"), !prompt.isEmpty else { return nil }
-            let path: String?
-            if let rawPath = d.raw["path"], !(rawPath is NSNull) {
-                guard let validPath = d.posixPath("path") else { return nil }
-                path = validPath
-            } else {
-                path = nil
-            }
+            let path = d.string("path").flatMap { $0.isEmpty ? nil : $0 }
             let kind = d.string("kind")
             let saved = d.bool("saved") && ["ci", "conflicts", "threads"].contains(kind ?? "")
             return .run(name: name, prompt: prompt, kind: d.moveKind("kind"), saved: saved, host: d.string("host", maxLength: 120), path: path)

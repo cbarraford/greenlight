@@ -532,17 +532,24 @@ extension App {
                 from.dashboardJS.ran(err)
                 return
             }
+            if let path, path.contains("\0") {
+                var err: [String: Any] = ["name": name, "path": path, "error": "invalid workspace path"]
+                if let rawHost, !rawHost.isEmpty { err["host"] = rawHost }
+                from.dashboardJS.ran(err)
+                return
+            }
             if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil {
                 var err: [String: Any] = ["name": name, "host": rawHost, "error": "target host changed"]
                 if let path { err["path"] = path }
                 from.dashboardJS.ran(err)
                 return
             }
+            let pathFlag = path.map { " --path \(shellQuote($0))" } ?? ""  // which one, when two workspaces on this host share the name
             let kindArg = kind.map { " --kind \($0)" } ?? ""
             let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost)
             let flags = saved ? " --saved" : ""
             greenlight.log(.greenlight, name, .action, saved ? "starting a saved fix" : "starting an agent: \(prompt)")
-            defaultExecutor.run("\(pyCmd(on: h))/dash.py run \(shellQuote(name))\(kindArg)\(flags)", on: h, stdin: saved ? "" : prompt, onFinish: { result in
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py run \(shellQuote(name))\(pathFlag)\(kindArg)\(flags)", on: h, stdin: saved ? "" : prompt, onFinish: { result in
                 chief.acted(name, "start an agent", result.exitCode, result.stdout)
                 var obj = result.jsonObject() ?? ["name": name, "error": noAnswer(host: h, result: result)]
                 obj["host"] = h

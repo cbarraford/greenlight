@@ -11423,6 +11423,62 @@ test("Issues #1126, #1128: same-named workspaces isolate board acting, workspace
   }, [[runA, runB], now + 41]);
   assert.deepEqual(await page.evaluate(() => Object.values(ui.acting).map(a => [a.path, a.done > 0])), [["/a/twin", true]]);
   assert.equal(await page.textContent(".toast.bad .tmsg code"), "second failed", "second same-host run failure must not be swallowed");
+
+  // 7. Unusual path characters (apostrophe, $) still launch cmd:"run" via moveRequest and nextStep
+  const oddRun = {...runA, name: "odd-ws", path: "/w/o'brien/my$folder", sig: "odd-1",
+    moves: [{kind: "ci", jobs: ["lint"], prompt: "fix lint", own: true, repo: "repo-a"}]};
+  const oddSug = {...oddRun, name: "odd-sug", sig: "odd-2", moves: []};
+  await page.evaluate(([pucks, ts]) => {
+    ui.acting = {}; ui.sug = {"odd-sug": {sig: "odd-2", prompt: "suggested fix"}}; ui.toast.done = null; __posts.length = 0;
+    window.mc.update({ts, scanned: ts, halves: [{host: "devbox", scan_started: ts}], pucks});
+    const p = ui.snap.pucks.find(x => x.name === "odd-ws");
+    act(p, "The agent didn't start", moveRequest(p, p.moves[0]));
+    nextStep("odd-sug");
+  }, [[oddRun, oddSug], now + 42]);
+  assert.deepEqual(await posts(page, "run"), [
+    {cmd: "run", name: "odd-ws", path: "/w/o'brien/my$folder", host: "devbox", prompt: "fix lint", kind: "ci"},
+    {cmd: "run", name: "odd-sug", path: "/w/o'brien/my$folder", host: "devbox", prompt: "suggested fix", kind: "suggest"},
+  ], "unusual path characters must not block run launches");
+
+  // 8. Retry askKey(p) !== n.key guard: new question arrives while another sheet is open (st.key stale) -> Retry must not post
+  await page.evaluate(([pucks, ts]) => {
+    closeAnswer(); ui.acting = {}; ui.ask = {}; __posts.length = 0;
+    window.mc.update({ts, scanned: ts, halves: [{host: "local", scan_started: ts}, {host: "devbox", scan_started: ts}], pucks});
+    openAnswer(ui.snap.pucks.find(p => p.path === "/mac/twin"));
+    window.mc.asked({name: "twin", host: "local", kind: "prompt", question: "Mac prompt?", options: []});
+    window.mc.asked({name: "twin", host: "devbox", kind: "prompt", question: "Box prompt?", options: []});
+  }, [[macWait, boxWait], now + 43]);
+  await page.fill(".sheet #areply", "old answer"); await page.click(".sheet #asend");
+  await page.evaluate(([pucks, ts]) => {
+    window.mc.answered({name: "twin", host: "local", error: "transient error"});
+    window.mc.update({ts, scanned: ts, halves: [{host: "local", scan_started: ts}, {host: "devbox", scan_started: ts}], pucks});
+  }, [[{...macWait, sig: "mac-w2", agent: {...macWait.agent, state_at: now + 44, last: "Brand new question?"}}, boxWait], now + 44]);
+  const sentBeforeStaleRetry = (await posts(page, "answer")).length;
+  await page.click(".sheet .anote.bad button:has-text('Retry')");
+  assert.equal((await posts(page, "answer")).length, sentBeforeStaleRetry, "Retry must refuse once askKey(p) moved to a new question");
+  assert.equal(await page.$(".sheet .anote"), null, "stale Retry banner clears after askKey changed");
+
+  // 9. actingKeys kinds filter & mc.answered ansAct guard: pathless mc.ran leaves signoff alone, and late mc.answered leaves run alone
+  await page.evaluate(([pucks, ts]) => {
+    closeAnswer(); ui.acting = {}; ui.ask = {}; ui.toast.done = null;
+    window.mc.update({ts, scanned: ts, halves: [{host: "devbox", scan_started: ts}], pucks});
+    const a = ui.snap.pucks.find(p => p.path === "/a/twin"), b = ui.snap.pucks.find(p => p.path === "/b/twin");
+    act(b, "Deploy didn't finish", {cmd: "signoff", path: b.path, ...onHost(b)});
+    act(a, "The agent didn't start", moveRequest(a, a.moves[0]));
+    window.mc.ran({name: "twin", host: "devbox", ok: true});
+  }, [[runA, signB], now + 45]);
+  assert.deepEqual(await page.evaluate(() => Object.values(ui.acting).map(a => [a.path, a.kind, a.done > 0])),
+    [["/b/twin", "signoff", false], ["/a/twin", "run", true]], "pathless mc.ran must settle run without touching same-host signoff");
+  await page.evaluate(([pucks, ts]) => {
+    ui.acting = {}; ui.ask = {};
+    window.mc.update({ts, scanned: ts, halves: [{host: "devbox", scan_started: ts}], pucks});
+    const a = ui.snap.pucks.find(p => p.path === "/a/twin");
+    ui.ask[wsKey(a)] = {name: "twin", host: "devbox", path: "/a/twin", sending: true, key: "k", id: wsKey(a)};
+    act(a, "The agent didn't start", moveRequest(a, a.moves[0]));
+    window.mc.answered({name: "twin", host: "devbox", error: "late answer err"});
+  }, [[runA], now + 46]);
+  assert.deepEqual(await page.evaluate(() => Object.values(ui.acting).map(a => [a.path, a.kind, a.done])),
+    [["/a/twin", "run", 0]], "late mc.answered must not cancel an in-flight run on the same workspace");
 });
 
 test("done/quiet working hexes render cleanly across desktop and narrow layouts in light and dark themes", async page => {
