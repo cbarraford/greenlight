@@ -15,7 +15,6 @@ sys.path.insert(0, str(SCRIPTS))
 import adopt  # noqa: E402
 import autonomy  # noqa: E402
 import blocking  # noqa: E402
-import campaigns  # noqa: E402
 import chief_perms  # noqa: E402
 import ci_intel  # noqa: E402
 import decisions  # noqa: E402
@@ -37,10 +36,10 @@ ODD = ["[1]", "{", '"x"', "5", "null"]
 @pytest.mark.parametrize("text", ODD)
 def test_every_loader_reads_a_damaged_file_as_empty(gl_home: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     monkeypatch.setattr(blocking, "REPOS", ["acme/widgets"])
-    for name in ("watchdog", "campaigns", "stacks", "blocks", "pinged", "automations", "goal_backfill", "ci_intel", "last", "x"):
+    for name in ("watchdog", "stacks", "blocks", "pinged", "automations", "goal_backfill", "ci_intel", "last", "x"):
         (gl_home / f"{name}.json").write_text(text)
     assert guardrails._load_watch() == {}
-    assert campaigns.load() == {"campaigns": []} and stacks.load() == {"edges": {}}
+    assert stacks.load() == {"edges": {}}
     assert blocking.cached() is None and lifestage.blocks() == {}
     assert greenlight.pinged() == {} and greenlight.backfills_load() == {}
     assert adopt.load(gl_home / "x.json", {}) == {} and adopt.interval_s() == 1800
@@ -50,7 +49,7 @@ def test_every_loader_reads_a_damaged_file_as_empty(gl_home: Path, monkeypatch: 
 
 
 def test_a_save_over_a_damaged_file_keeps_a_copy_of_what_it_held(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """What only the user can give again: campaigns, always-allow rules, approved playbooks, signoffs, prompts' agents."""
+    """What only the user can give again: always-allow rules, approved playbooks, signoffs, prompts' agents."""
     monkeypatch.setattr(greenlight, "STATE", gl_home)
     (gl_home / "prompts" / "widgets").mkdir(parents=True)
 
@@ -59,7 +58,6 @@ def test_a_save_over_a_damaged_file_keeps_a_copy_of_what_it_held(gl_home: Path, 
         greenlight.main()
 
     saves = {
-        "campaigns.json": lambda n: campaigns.update(lambda d: d["campaigns"].append({"id": n, "members": []})),
         "chat-allow.json": lambda n: chief_perms.add_always([f"Bash({n}:*)"]),
         "trusted_playbooks.json": lambda n: trust._save({n: {"sha": n}}),
         "signoffs.json": signoff,
@@ -85,13 +83,12 @@ def test_a_wrong_typed_entry_is_left_out_and_the_rest_kept(gl_home: Path, monkey
 
     good = {"since": 1}
     put("watchdog", {"a": good, "b": 5})
-    put("campaigns", {"campaigns": [good, 5]})
     put("stacks", {"edges": {"a": good, "b": 5}})
     put("goal_backfill", {"a": good, "b": 5})
     put("automations", {"greenlight": 5})
     put("ci_intel", {**ci_intel.blank(), "jobs": 5})
     assert guardrails._load_watch() == {"a": good}
-    assert campaigns.load()["campaigns"] == [good] and stacks.load()["edges"] == {"a": good}
+    assert stacks.load()["edges"] == {"a": good}
     assert greenlight.backfills_load() == {"a": good} and adopt.interval_s() == 1800
     assert ci_intel.load() == ci_intel.blank()
     assert adopt._dict(good) == good and adopt._dict([1]) == {}
