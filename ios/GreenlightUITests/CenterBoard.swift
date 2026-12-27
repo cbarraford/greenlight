@@ -91,7 +91,21 @@ import XCTest
         XCTAssertFalse(text("your answer probably arrived").exists)
         XCTAssertEqual(try host.typed, [])
         loftAndBack()
-        see(text("Something went wrong on that host"))  // still true, and still not sent
+        see(text("Where should carts be kept?"))
+        XCTAssertFalse(text("Something went wrong on that host").exists, "it's about a question that's gone")
+    }
+
+    func testAChoiceThatFailedStillSaysSoWhenYouComeBack() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        try host("fail_tell", ["asks": "picker"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
+        see(text("Something went wrong on that host"))
+        loftAndBack()
+        see(text("Where should sessions be kept?"))
+        see(text("Something went wrong on that host"))
+        XCTAssertEqual(try host.typed, [])
     }
 
     func testAChoiceWhoseReplyIsLostSaysItProbablyArrived() throws {

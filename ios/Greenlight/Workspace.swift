@@ -68,6 +68,7 @@ struct Workspace: View {
         do throws(Trouble) {
             let new = try await API.space(h, place.id, etag: etag)
             guard !Task.isCancelled, mine == fetch else { return }
+            if page == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note) = (nil, nil) }  // opened again, and that choice isn't offered any more
             if let new { (page, etag) = (new.0, new.etag) }
             trouble = nil
         } catch {
