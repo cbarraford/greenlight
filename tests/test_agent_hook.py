@@ -4,8 +4,11 @@ import json
 import os
 import pwd
 import subprocess
+import sys
 import time
 from unittest import mock
+
+import pytest
 
 import agent_hook
 
@@ -669,6 +672,129 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     # Outside temp roots: repo scripts like app/build.sh are not falsely blocked.
     monkeypatch.setattr(agent_hook, "_temp_roots", lambda: (tmp_path / "other-tmp",))
     assert agent_hook.detect_unsafe_rm(f"bash {bad_script}") is None
+
+
+@pytest.mark.parametrize("feed", [
+    # A saved scratch file read as the shell's stdin.
+    "bash < {f}", "bash -s < {f}", "bash -s arg < {f}", "sudo sh < {f}", "bash /dev/stdin < {f}", "bash 0< {f}",
+    "cat {f} | bash", "cat < {f} | bash", "cat {f} | tee /dev/null | bash", "cat {f} |& sudo bash -s", "head -n 9 {f} | bash",
+    "(bash) < {f}", "{{ bash; }} < {f}", "cat {f} | (bash)", "cat {f} | {{ cd /tmp; bash; }}",
+    "(echo '#'; cat {f}) | bash", "{{ cat {f}; }} | bash", "if true; then cat {f}; fi | bash",
+    # The same text through a substitution, here-string, or process substitution.
+    'bash -c "$(cat {f})"', 'bash -c "$(< {f})"', 'eval "$(cat {f})"', 'bash <<< "$(cat {f})"', 'echo "$(cat {f})" | bash',
+    "cat <<< \"$(cat {f})\" | bash", "bash <(cat {f})", "bash < <(cat {f})", "source <(cat {f})", ". /dev/stdin < {f}",
+    ". {f}", ". <(cat {f})",
+    # Copied to a second file in the same command.
+    "cat {f} > {d}/copy.sh; bash {d}/copy.sh", "cat {f} | tee {d}/copy.sh; bash < {d}/copy.sh",
+    "{{ echo '#!/bin/bash'; cat {f}; }} > {d}/copy.sh; {d}/copy.sh",
+])
+def test_scratch_script_fed_to_a_shell_is_read(tmp_path, feed):
+    """Every way to hand a shell the file is judged like `bash file`: unsafe text is refused, guarded text runs."""
+    script = tmp_path / "cleanup.sh"
+    cmd = "unset E; " + feed.format(f=script, d=tmp_path)
+    script.write_text("rm -rf $E/srv\n")
+    assert agent_hook.detect_unsafe_rm(cmd), cmd
+    script.write_text('set -euo pipefail\nrm -rf "${E:?}/srv"\n')
+    assert agent_hook.detect_unsafe_rm(cmd) is None, cmd
+    # The same file written earlier in this command, before it exists on disk.
+    script.unlink()
+    inline = "cat > {f} <<'EOF'\n{body}\nEOF\n{cmd}"
+    assert agent_hook.detect_unsafe_rm(inline.format(f=script, body="rm -rf $E/srv", cmd=cmd)), cmd
+    assert agent_hook.detect_unsafe_rm(inline.format(f=script, body='set -u\nrm -rf "${E:?}/srv"', cmd=cmd)) is None, cmd
+
+
+def test_literal_text_fed_to_a_shell_is_read(tmp_path):
+    f = tmp_path / "w.sh"
+    blocked = [
+        "unset E; echo 'rm -rf $E/srv' | bash",
+        'unset E; echo "rm -rf $E/srv" | bash',
+        "echo rm -rf /srv | bash",
+        "echo -e 'cd /tmp\\nrm -rf /srv' | bash",
+        "printf 'rm -rf $E/srv' | bash",
+        "printf '%s\\n' 'cd /tmp' 'rm -rf $E/srv' | bash",
+        "printf 'rm -rf %s/srv\\n' \"$E\" | bash",
+        "printf 'rm -rf %s/srv' | bash",  # a missing argument prints nothing: /srv
+        "printf -- 'cd /\\nrm -rf srv\\n' | sh",
+        "cat <<< 'rm -rf $E/srv' | bash",
+        "{ echo 'rm -rf $E/srv'; echo true; } | bash",
+        "(echo 'rm -rf $E/srv' && echo true) | bash",
+        "bash <(echo 'rm -rf $E/srv')",
+        "source /dev/stdin <<'EOF'\nrm -rf $E/srv\nEOF",
+        f"echo 'rm -rf $E/srv' > {f}; bash {f}",
+        f"echo '#!/bin/bash' > {f}; echo 'rm -rf $E/srv' >> {f}; bash {f}",
+        f"{{ echo '#!/bin/bash'; echo 'rm -rf $E/srv'; }} > {f}; bash {f}",
+        f"echo 'rm -rf $E/srv' | tee {f}; bash {f}",
+        # The outer shell expands `$E` before the single quotes mean anything.
+        f"echo \"rm -rf '$E/srv'\" > {f}; bash {f}",
+        f"cat > {f} <<EOF\nrm -rf '$E/srv'\nEOF\n{f}",
+        # Guards written to one file don't vouch for the next one.
+        f"{{ echo 'set -u'; {{ echo 'rm -rf \"${{E:?}}/srv\"'; }} > {f}; }}; bash {f}",
+        "(echo 'rm -rf $E/srv'; { echo true; }; (echo true)) | bash",
+        "echo 'rm -rf $E/srv' | { { cd /tmp; bash; }; }",
+        "{ echo 'rm -rf $E/srv'; bash -c true; bash /dev/null; } | bash",
+    ]
+    allowed = [
+        "echo 'set -u; rm -rf \"${E:?}/srv\"' | bash",
+        "printf '%s\\n' 'set -u' 'rm -rf \"${E:?}/srv\"' | bash",
+        "printf 'rm -rf /tmp/%s/srv\\n' rig | bash",
+        "echo 'rm -rf $E/srv' | grep rm",  # nothing runs it
+        "echo 'rm -rf $E/srv'; bash -s < /dev/null",
+        "(echo 'rm -rf $E/srv'); echo true | bash",
+        "{ echo 'rm -rf $E/srv'; }; echo true | bash",
+        "{ echo 'rm -rf $E/srv'; { echo true; } | bash; }",
+        "diff <(echo 'rm -rf $E/srv') <(echo true)",
+        "bash -c 'cat \"$1\"' _ <(echo 'rm -rf $E/srv')",
+        "printf '%d%%\\n' 5 | bash",
+        "printf | bash; echo | bash; printf -v x y | bash",
+        f"echo 'rm -rf $E/srv' > {f}; cat {f}",
+        f"echo 'rm -rf $E/srv' > {f}; echo true > {f}; bash {f}",
+    ]
+    for cmd in blocked:
+        assert agent_hook.detect_unsafe_rm(cmd), cmd
+    for cmd in allowed:
+        assert agent_hook.detect_unsafe_rm(cmd) is None, cmd
+
+    # A write that may be skipped doesn't hide what the file already holds, and a script that feeds itself ends.
+    f.write_text("rm -rf $E/srv\n")
+    assert agent_hook.detect_unsafe_rm(f"[ -f {f} ] || echo true > {f}; bash {f}")
+    f.write_text(f"bash < {f}\ncat {f} | bash\n")
+    assert agent_hook.detect_unsafe_rm(f"bash < {f}") is None
+    deep = "true"
+    for _ in range(300):
+        deep = f'echo "$({deep})"'
+    assert agent_hook.detect_unsafe_rm(f"{deep} | bash")  # too deep to read: refused, not a crash
+
+    start = time.process_time()
+    assert agent_hook.detect_unsafe_rm("(" + "echo true; " * 3000 + "echo true) | bash") is None
+    assert agent_hook.detect_unsafe_rm("{ " + "echo true; bash; { echo true; }; " * 1500 + "}") is None
+    assert time.process_time() - start < 2
+
+
+def test_shortened_recursive_flag_is_recursive(tmp_path):
+    """GNU rm accepts any unambiguous start of `--recursive`."""
+    full = "--recursive"
+    for flag in (full[:n] for n in range(3, len(full) + 1)):
+        assert agent_hook.detect_unsafe_rm(f'unset E; rm {flag} "$E/srv"'), flag
+        assert agent_hook.detect_unsafe_rm(f"rm --force {flag} /srv"), flag
+        assert agent_hook.detect_unsafe_rm(f'set -u; rm {flag} "${{E:?}}/srv"') is None, flag
+        assert agent_hook.detect_home_delete(f"rm {flag} ~/.greenlight", {"HOME": str(tmp_path)}), flag
+    for flag in ("--force", "--verbose", "--", "--recursively", "--no-preserve-root"):
+        assert agent_hook.detect_unsafe_rm(f'rm {flag} "$E/srv"') is None, flag
+
+
+def test_stdin_script_is_blocked_by_every_registered_guard(tmp_path):
+    script = tmp_path / "cleanup.sh"
+    script.write_text("rm -rf $E/srv\n")
+    for cmd in (f"unset E; bash < {script}", f"unset E; cat {script} | bash", 'unset E; rm --rec "$E/srv"'):
+        for mode in ("--claude-guard-rm", "--claude-pre-bash", "--agy-guard-rm", "--agy-pre-tool"):
+            agy = mode.startswith("--agy")
+            payload = {"toolCall": {"args": {"CommandLine": cmd}}} if agy else {"tool_input": {"command": cmd}}
+            res = subprocess.run([sys.executable, agent_hook.__file__, mode], input=json.dumps(payload),
+                                 text=True, capture_output=True, check=False)
+            if agy:
+                assert res.returncode == 0 and json.loads(res.stdout)["decision"] == "deny", (mode, cmd)
+            else:
+                assert res.returncode == 2, (mode, cmd)
 
 
 def test_guard_rm_modes_and_wired_harness_hooks(tmp_path, monkeypatch):
