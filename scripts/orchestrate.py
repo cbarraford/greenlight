@@ -76,6 +76,7 @@ import safety_prompts  # noqa: E402
 import subscriptions  # noqa: E402
 import update  # noqa: E402
 import ws_state  # noqa: E402
+import yolo  # noqa: E402
 from orch import briefs as _orch_briefs  # noqa: E402
 from orch import context as _orch_ctx  # noqa: E402
 from orch import executor as _orch_exec  # noqa: E402
@@ -132,7 +133,7 @@ _gate_deadline = None  # this tick's: set by the first local_gate_failure
 
 
 def _brief_rules(doc, full_send=False):
-    return _orch_briefs.brief_rules(doc, full_send=full_send)
+    return _orch_briefs.brief_rules(doc, full_send=full_send, yolo=yolo.on())
 
 
 def _lifecycle_ref(doc):
@@ -430,6 +431,9 @@ def _lost_question(r, any_state=False):
     member = fullsend.is_member(r)
     if member and not open_question(r):
         return ""  # Full send answered that one: publishing is the authorized move
+    if member and yolo.on():
+        greenlight.mark_handed(r.get("id"))
+        return f"\n\nThe last agent here ended on this question:\n> {q}\n{yolo.SAY}"
     greenlight.mark_handed(r.get("id"))  # a session started from now on that ends a turn without asking it answered it
     return ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
             f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer"
@@ -495,6 +499,8 @@ def brief(r, card, handoff=""):
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc, fullsend.is_member(r))), repo_rules=(f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else ""))
     body += _repo_brief_note(r)
+    if fresh_verifier(r) and yolo.on(r):
+        body += _orch_briefs.YOLO_VERIFIER_RULE.format(script=yolo.__file__)
     if nxt["step"] == "ci_green" and (card.get("ci_receipts") or {}):
         receipts = card["ci_receipts"]
         if any((rec := receipts.get(ci_intel.job_ref(j)[1])) and rec.get("status") in ("reserved", "unknown")
@@ -1237,7 +1243,10 @@ def _hold_answer(ans, hold, r):
     if did and did not in ("done", "over"):
         return None
     if ans.get("answer_via") in ("auto", "deadline"):
-        if (asks.chosen(ans) or {}).get("id") not in asks.ACTING:
+        picked = (asks.chosen(ans) or {}).get("id")
+        if picked == "o0" and yolo.on(r):
+            return "release"
+        if picked not in asks.ACTING:
             return None
         return "wait" if not did and fullsend.is_member(r) else "release"
     if ans.get("choice") is not None:
@@ -1639,6 +1648,8 @@ def _act_rereview(r, name, a, peers=()):
                                         **({"refresh": True} if a.get("retry_review") else {}))
         except Exception as e:  # noqa: BLE001 - fail closed on any audit error
             verdict = {"ok": False, "failed": [], "error": f"{type(e).__name__}: {e}"}
+    if yolo.assumed_good(r, verdict):
+        verdict = {**verdict, "ok": True}
     if verdict.get("closed"):
         _resolve_rereview_ping(key, "PR/MR already merged or closed")
         return [f"left {name}: already merged or closed"]
@@ -4425,6 +4436,11 @@ def tick(workspace=None, generation=None):
         out["phases"]["me"] = {"ok": True, "pinged": phase_me([r for r in mine if not r.get("_unparked")], cards)}
     except Exception as e:
         out["phases"]["me"] = {"ok": False, "error": str(e)[:200]}
+    if whole:
+        try:
+            out["phases"]["yolo"] = {"ok": True, **yolo.tick(rows)}
+        except Exception as e:  # noqa: BLE001 - follow-ups and the digest wait for the next tick
+            out["phases"]["yolo"] = {"ok": False, "error": str(e)[:200]}
     out["phases"]["ci"] = phase_ci(mine, cards, full=whole, peers=ci_peers)
     acts = plan_tick(mine, cards, peers=peers)
     done = act(peers, cards, acts)

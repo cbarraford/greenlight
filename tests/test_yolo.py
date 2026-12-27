@@ -1,0 +1,267 @@
+"""YOLO mode never asks: every question about a Full send PR is answered, parked or left alone (scripts/yolo.py)."""
+import importlib
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+SHA = "abc1234"
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    home = tmp_path / "gl-home"
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    import asks
+    import autonomy
+    import decisions
+    import fullsend
+    import greenlight
+    import orchestrate
+    import ws_state
+    import yolo
+    for mod in (greenlight, decisions, autonomy, fullsend, ws_state, asks, yolo, orchestrate):
+        importlib.reload(mod)
+    wt = tmp_path / "ws"
+    wt.mkdir()
+    row = {"id": "wt-ws", "name": "ws", "card": "ws", "path": str(wt), "project": "acme/repo", "forge": "github", "branch": "feat/x",
+           "goal": "Ship it", "agent": {"type": "claude", "state": "idle"}, "next": {"step": "ci_green", "owner": "agent", "action": "fix CI"},
+           "mr": {"iid": 42, "ref": "#42", "title": "A change", "state": "opened", "role": "author", "sha": SHA, "web_url": "https://github.com/acme/repo/pull/42"}}
+    fullsend.set_member(str(wt), "ws", "ws", True, wid="wt-ws", branch="feat/x")
+    fullsend.set_min_confidence("yolo")
+    monkeypatch.setattr(autonomy, "resolve_row", lambda keys: row)
+    recs = []
+    monkeypatch.setattr(decisions, "load", lambda: recs)
+    written = {"q": None, "calls": 0}
+
+    def compose(*a, **k):
+        written["calls"] += 1
+        return written["q"]
+    monkeypatch.setattr(asks, "compose", compose)
+    monkeypatch.setattr(asks, "diagnostic_ask", lambda *a, **k: {"acts": [{"id": "fresh", "label": "Try another agent", "does": "d", "say": "s"}]})
+    return SimpleNamespace(home=home, row=row, recs=recs, written=written, yolo=yolo, asks=asks, decisions=decisions,
+                           fullsend=fullsend, greenlight=greenlight, orchestrate=orchestrate)
+
+
+def ask(env, text="CI failed twice on ws. What now?\nOptions: Retry | Stop", key="@stuck:ws:ci_green@abc1234", kind="agent-stuck", asked=True):
+    return env.yolo.question(text, key, ["ws"], kind, asked, False)
+
+
+def tried(env, act="tell", **kw):
+    env.recs.append({"id": f"r{len(env.recs)}", "acts": [{"id": act, "label": act}], "picked": 0, "answer_via": "auto", "worktree_id": "wt-ws",
+                     "step": env.row["next"]["step"], "sha": SHA, "kind": "agent-stuck", "answered": time.time() - 900, "did": "over",
+                     "did_at": time.time() - 600, **kw})
+
+
+def picked(q):
+    return q["acts"][q["auto"]]["id"]
+
+
+def test_takes_the_first_written_answer_that_moves_it_on(env):
+    env.written["q"] = {"text": "Body\nOptions: a", "acts": [{"id": "leave", "label": "Leave it", "does": ""},
+                                                             {"id": "tell", "label": "Fix the test", "does": "", "say": "fix the test"}]}
+    q = ask(env)
+    assert picked(q) == "tell" and q["shown"][0] == "Fix the test" and q["yolo"]
+
+
+def test_no_model_still_answers(env):
+    q = ask(env)
+    assert picked(q) == "tell" and "Nobody will answer" in q["acts"][0]["say"] and "CI failed twice" in q["acts"][0]["say"]
+
+
+def test_an_answer_that_loses_work_is_never_given(env):
+    env.written["q"] = {"text": "Body\nOptions: a", "acts": [{"id": "tell", "label": "Reset", "does": "", "say": "run git reset --hard origin/main"}]}
+    assert ask(env)["acts"][0]["label"] == "Decide it and keep going"
+
+
+@pytest.mark.parametrize("text", ["The push audit blocked publication: SafeToPublish failed", "The diff exposes an API key",
+                                  "It committed a private key to the branch", "no_secrets_or_pii: a suspected secret"])
+def test_a_suspected_secret_always_parks(env, text):
+    assert picked(ask(env, text)) == "park"
+
+
+def test_trust_prompt_parks(env):
+    env.row["agent"] = {"state": "waiting", "asking": {"kind": "trust"}}
+    assert picked(ask(env)) == "park"
+
+
+def test_your_holds_are_left_alone(env, monkeypatch):
+    assert ask(env, "Sign off the canary?", kind="signoff") is env.yolo.SILENT
+    env.row["agent"]["state"] = "unsent_draft"
+    assert ask(env) is env.yolo.SILENT
+    env.row["agent"]["state"] = "idle"
+    monkeypatch.setattr(env.orchestrate, "held", lambda r: True)
+    assert ask(env) is env.yolo.SILENT
+
+
+def test_a_working_agent_or_running_answer_is_waited_for(env):
+    env.row["agent"]["state"] = "working"
+    assert ask(env) == "later"
+    env.row["agent"]["state"] = "idle"
+    tried(env, did=None)
+    assert ask(env) == "later"
+
+
+def test_tries_run_out_to_another_agent_and_then_park(env):
+    for _ in range(3):
+        tried(env, sha="each fix pushes a new one")
+    assert picked(ask(env)) == "fresh" and not env.written["calls"]
+    tried(env, "fresh")
+    assert picked(ask(env)) == "park"
+    tried(env, "park", did="failed")
+    assert ask(env) is env.yolo.SILENT
+
+
+def test_a_talking_agent_is_not_out_of_tries(env):
+    env.row["agent"] = {"state": "waiting"}
+    for _ in range(5):
+        tried(env, kind="agent-waiting")
+    assert picked(ask(env, kind="agent-waiting")) == "tell"
+
+
+def test_last_verdict_is_accepted_and_its_findings_kept(env):
+    env.row["next"]["step"] = "verified"
+    env.row["mr"]["verify"] = {"phase": "escalated", "defects": ["The label wraps at 320 px"], "unproven": ["XSS in the title"]}
+    assert picked(ask(env)) == "accept"
+    items = json.loads((env.home / "yolo.json").read_text())["later"]["acme/repo#42"]["items"]
+    assert [(i["text"], i.get("local")) for i in items] == [("The label wraps at 320 px", None), ("XSS in the title", "security")]
+
+
+def test_a_verdict_naming_a_secret_parks(env):
+    env.row["next"]["step"] = "verified"
+    env.row["mr"]["verify"] = {"phase": "escalated", "defects": ["The fixture has a leaked API key"]}
+    assert picked(ask(env)) == "park"
+
+
+FAILED = {"ok": False, "failed": [{"contract": "NoScopeCreep", "check": "diff_matches_goal", "p_broken": 0.9, "evidence": "touches the footer"}]}
+
+
+def test_audit_is_assumed_good_only_once_tries_are_used_up(env):
+    assert not env.yolo.assumed_good(env.row, FAILED)
+    for _ in range(3):
+        tried(env)
+    assert env.yolo.assumed_good(env.row, FAILED)
+    secret = {"ok": False, "failed": [*FAILED["failed"], {"contract": "SafeToPublish", "check": "no_secrets_or_pii"}]}
+    for res in (secret, FAILED | {"unverified": True}, FAILED | {"error": "x"}, FAILED | {"closed": True}, {"ok": False, "failed": []}):
+        assert not env.yolo.assumed_good(env.row, res)
+    env.row["agent"]["state"] = "working"
+    assert not env.yolo.assumed_good(env.row, FAILED)
+    env.row["agent"]["state"] = "idle"
+    env.fullsend.set_min_confidence("bold")
+    assert not env.yolo.assumed_good(env.row, FAILED)
+
+
+def test_a_held_merge_goes_through_once_tries_are_used_up(env, monkeypatch):
+    from gl_core import evaluator
+    env.row["next"]["step"] = "merge"
+    monkeypatch.setattr(env.fullsend, "peer_hold", lambda *a, **k: None)
+    monkeypatch.setattr(env.greenlight, "_audit_merge_verdict", lambda ws, mr: FAILED | {"target_oid": "0ld"})
+    ws = {k: v for k, v in env.row.items() if k != "next"}  # the scan hasn't worked out the step yet
+    mr = env.row["mr"] | {"target_branch": "main"}
+
+    def owner():
+        return evaluator.audited_merge(ws, mr, ["gh", "pr", "merge"], full_send=True, gl=env.greenlight)[0]
+    assert owner() == "me"
+    for _ in range(3):
+        tried(env)
+    assert owner() == "greenlight"
+
+
+def test_push_goes_past_only_the_objection_answered_for_this_commit(env):
+    key = env.fullsend.hold_key(env.row, "f00d", "ahead") + ":audit:1"
+    q = ask(env, "The semantic audit blocked publication: NoScopeCreep: touches the footer", key=key, kind="audit-blocked")
+    assert q["acts"][0]["past_audit"] == ["NoScopeCreep"]
+    env.recs.append({"key": key, "acts": q["acts"], "picked": 0, "answer_via": "auto", "worktree_id": "wt-ws"})
+    assert env.yolo.passes_push(env.row, "f00d", FAILED)
+    assert not env.yolo.passes_push(env.row, "beef", FAILED)
+    assert not env.yolo.passes_push(env.row, "f00d", {"ok": False, "failed": [{"contract": "GenuineFix"}]})
+    env.recs[-1]["answer_via"] = "user"
+    assert not env.yolo.passes_push(env.row, "f00d", FAILED)
+
+
+def _gh(calls, login="acme", found="[]"):
+    def run(gh, *args, text="", cwd=None, timeout=60):
+        calls.append((args, text))
+        out = {"api": login, "list": found, "create": "https://github.com/acme/repo/issues/7"}.get(args[0] if args[0] == "api" else args[1], "ok")
+        return SimpleNamespace(returncode=0, stdout=out, stderr="")
+    return run
+
+
+@pytest.fixture
+def forge(env, monkeypatch):
+    import audit
+    import diag
+    calls = []
+    monkeypatch.setattr(env.yolo.shutil, "which", lambda n: "/bin/gh")
+    monkeypatch.setattr(diag, "gate", lambda: lambda s: "leak" if "PRIVATE" in s else None)
+    monkeypatch.setattr(audit, "contracts", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(diag, "gh_run", _gh(calls))
+    return SimpleNamespace(calls=calls, diag=diag, monkeypatch=monkeypatch)
+
+
+def test_leftovers_become_one_issue_after_the_verdict(env, forge):
+    env.yolo.later(env.row, ["Old bug in the footer", "Token is logged", "Old bug in the footer"])
+    assert env.yolo.file_issues([env.row]) == [] and not forge.calls  # not verified yet
+    env.row["mr"]["verify"] = {"verdict": "pass"}
+    assert env.yolo.file_issues([env.row]) == ["https://github.com/acme/repo/issues/7"]
+    (args, body), = [c for c in forge.calls if "create" in c[0]]
+    assert "Old bug in the footer" in body and "Token" not in body
+    env.yolo.later(env.row, ["Another nit"])
+    env.yolo.file_issues([env.row])
+    assert [a[1] for a, _ in forge.calls if a[0] == "issue" and a[1] in ("create", "comment")] == ["create", "comment"]
+
+
+def test_nothing_is_filed_on_someone_elses_repo_or_past_the_leak_check(env, forge):
+    env.row["mr"]["verify"] = {"verdict": "pass"}
+    env.yolo.later(env.row, ["PRIVATE name in a comment"])
+    assert env.yolo.file_issues([env.row]) == []
+    forge.monkeypatch.setattr(forge.diag, "gh_run", _gh(forge.calls, login="someone"))
+    env.yolo.later(env.row, ["A nit"])
+    assert env.yolo.file_issues([env.row]) == []
+    assert not [a for a, _ in forge.calls if a[1] in ("create", "comment")]
+    kept = json.loads((env.home / "yolo.json").read_text())["later"]["acme/repo#42"]["items"]
+    assert [i["local"] for i in kept] == ["blocked", "not yours"]
+
+
+def test_ping_routes_to_yolo_and_the_dial_turns_it_off(env, monkeypatch):
+    seen = []
+    monkeypatch.setattr(env.yolo, "question", lambda *a: seen.append(a) or env.yolo.SILENT)
+    assert env.greenlight.ping("CI is stuck\nOptions: a | b", key="@stuck:ws:x", ws=["ws"], kind="agent-stuck", ask=True) == env.yolo.SILENT
+    assert len(seen) == 1
+    env.fullsend.set_min_confidence("balanced")
+    assert env.greenlight._yolo_question("t", "@stuck:ws:x", ["ws"], "agent-stuck", True, False, False) is None
+
+
+def test_ping_records_the_answer_without_asking(env, monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(env.home))
+    (env.home / "last.json").write_text(json.dumps({"rows": [env.row]}))
+    monkeypatch.setattr(env.asks, "compose", lambda *a, **k: None)
+    env.greenlight.ping("CI is stuck\nOptions: a | b", key="@stuck:ws:ci_green@abc1234", ws=["ws"], kind="agent-stuck", ask=True)
+    rec = env.decisions.load()[-1]
+    assert rec["answer_via"] == "auto" and env.decisions.chosen(rec)["id"] == "tell"
+    sent = [e for e in env.greenlight.outbox_events() if e.get("record") == rec["id"]]
+    assert len(sent) == 1 and sent[0]["auto"] and sent[0]["delivery"] == "board"
+
+
+def test_digest_lists_the_day(env, monkeypatch):
+    import autonomy
+    monkeypatch.setattr(autonomy, "audit_log", lambda: [{"act": "auto", "provider": "fullsend", "ts": time.time(), "ws": ["ws"], "choice": "Fix the test"}])
+    env.yolo.later(env.row, ["Token is logged"])
+    env.row["next"] |= {"owner": "me", "action": "unpark it"}
+    text = env.yolo.digest([env.row], time.time() - 60)
+    assert "ws: Fix the test" in text and "Token is logged (security)" in text and "ws: unpark it" in text
+    monkeypatch.setattr(autonomy, "audit_log", list)
+    assert env.yolo.digest([env.row], time.time() + 60) == ""
+
+
+def test_briefs_tell_agents_nobody_answers(env):
+    from orch import briefs
+    assert briefs.YOLO_RULE in briefs.brief_rules({"rules": ""}, full_send=True, yolo=True)
+    assert briefs.FULL_SEND_RULE in briefs.brief_rules({"rules": ""}, full_send=True)

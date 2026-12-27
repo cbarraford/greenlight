@@ -3928,8 +3928,14 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     named, unname = _which_repo(key, ws)
     text = named(text)
-    q = None
-    if reuse and reuse.get("acts"):
+    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
+    if q == "later":
+        return None
+    if q and "held" in q:
+        return q
+    if q:  # answered already: nothing about it is asked, whatever the caller wanted
+        reuse, ask, never_auto, verbatim = None, False, False, False
+    elif reuse and reuse.get("acts"):
         q = ({f: reuse[f] for f in ("options", "shown", "acts")}
              | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None,
                 "asked_why": {"reason": "never_auto" if never_auto else "reuse", "bar": None, "tree": ""}})
@@ -3963,6 +3969,19 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         if publication and q:
             q["binding"] = publication
         return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
+
+
+def _yolo_question(text, key, ws, kind, ask, auto_ok, yours):
+    """In YOLO mode, the answer to a question about one Full send workspace (scripts/yolo.py), or None to ask it as usual.
+    yours: you opened its answer window."""
+    if yours or (key or "").startswith("@undo:") or not _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
+        return None
+    try:
+        yolo = _mod("yolo")
+        return yolo.question(text, key, ws, kind, ask, auto_ok) if yolo.on() else None
+    except Exception as e:  # noqa: BLE001 - the question still goes out
+        diag.event("ping", ping_kind=kind, op="yolo", err=type(e).__name__)
+        return None
 
 
 def _full_send_of(keys, *, generation=False):
@@ -4085,7 +4104,13 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
     late = ""
     if q["auto"] is not None and not _composed_matches(q, saved, decisions_mod):
         late = "scan_moved"  # the scan moved on or two same-named workspaces split between compose and the record
-    elif q["auto"] is not None and _outcome_held(rid, decisions_mod):
+        if q.get("yolo"):  # written for where it was: the next tick answers for where it is
+            with decisions_mod.book() as recs:
+                for r in recs:
+                    if r["id"] == rid:
+                        r["closed"] = "superseded"
+            return None
+    elif q["auto"] is not None and not q.get("yolo") and _outcome_held(rid, decisions_mod):
         late = "outcome_held"
     if late:
         q = q | {"auto": None}
@@ -4260,6 +4285,8 @@ def _checked_loop(prop, q, *args):
 
 def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask):
     """Resolve loop hold, autonomy proposal, and Full send context for a ping."""
+    if q and q.get("yolo"):
+        return None, None, None, q
     if q and (q.get("loop") or ask or not slug):
         loop = q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
                                  if q.get("auto") is not None else None)
@@ -4368,7 +4395,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     tier 2: preselected in the app). proactive: only when autonomy.gate() lets it interrupt; held: returns {"held": gate}.
     ask: always ask, no proposal (an undo asking again)."""
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
-    if key and not ask:
+    if key and not ask and not (q and q.get("yolo")):  # yolo.question counts its own tries
         if back := _recover_auto(text, key, decisions_mod, autonomy_mod, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
@@ -4403,6 +4430,8 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
             return done
         prop, auto_failed = None, True
     if q and q["auto"] is not None:
+        if q.get("yolo"):
+            delivery_meta = delivery_meta | {"delivery": "board"}  # no banner: the daily digest has it
         diag.event("ping", **trail)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
     deadline = _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod)
