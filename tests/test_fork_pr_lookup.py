@@ -1428,6 +1428,10 @@ def test_orchestrate_branch_has_open_mr_ignores_stranger_and_same_repo_prs_on_fo
     _install_gh_stub(monkeypatch, prs=prs, viewer="you")
     assert orchestrate.branch_has_open_mr(row) is True
 
+    # Truncated open-PR listing fails closed rather than racing an unseen open PR.
+    with mock.patch.object(greenlight._forge, "gh_find_fork_prs", return_value=([], True)):
+        assert orchestrate.branch_has_open_mr(row) is True
+
 
 def test_worktrunk_default_base_and_create_use_upstream_on_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import worktrunk
@@ -1448,7 +1452,15 @@ def test_worktrunk_default_base_and_create_use_upstream_on_fork(tmp_path: Path, 
     assert worktrunk.create(str(main), "new-up") == "/wt/new-up"
     assert "--base" in wt_calls[0] and wt_calls[0][wt_calls[0].index("--base") + 1] == "upstream/main"
 
-    # 2. Git worktree fallback (no wt binary): starts from upstream/main, not stale origin/main.
+    # 2. When upstream has neither HEAD nor main/master (e.g. default is develop), do NOT pass stale --base origin/main to wt.
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/main")
+    _git(main, "update-ref", "refs/remotes/upstream/develop", upstream_main_sha)
+    wt_calls.clear()
+    assert worktrunk.create(str(main), "new-dev") == "/wt/new-up"
+    assert "--base" not in wt_calls[0]
+    _git(main, "update-ref", "refs/remotes/upstream/main", upstream_main_sha)
+
+    # 3. Git worktree fallback (no wt binary): starts from upstream/main, not stale origin/main.
     monkeypatch.setattr(worktrunk, "run", mock.Mock(side_effect=worktrunk._WtMissing("no wt")))
     monkeypatch.setattr(worktrunk, "_git_wt_dest", lambda _r, b: str(tmp_path / f"wt-{b}"))
     dest = worktrunk.create(str(main), "new-up-git")

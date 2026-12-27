@@ -150,7 +150,6 @@ def _switch_path(repo, branch, stdout):
 
 def _default_base(repo):
     """The default branch, as wt starts a branch with no base from; None (git's HEAD) when the repo names none."""
-    from _gl import repo_config  # noqa: PLC0415
     remote = repo_config.base_remote_name(repo)
     remotes = (remote, "origin") if remote != "origin" else ("origin",)
     refs = (*(f"{r}/{b}" for r in remotes for b in ("HEAD", "main", "master")), "main", "master")
@@ -161,10 +160,10 @@ def create(repo, branch, base=None):
     """Create a branch and worktree; return its actual path from Worktrunk (or git worktree fallback)."""
     if not _valid_ref(branch) or (base is not None and not _valid_ref(base)):
         raise RuntimeError("wt switch: invalid branch or base ref")
-    if base is None:
-        from _gl import repo_config  # noqa: PLC0415
-        if repo_config.base_remote_name(repo) != "origin":
-            base = _default_base(repo)
+    if base is None and (remote := repo_config.base_remote_name(repo)) != "origin":
+        cand = _default_base(repo)
+        if cand and cand.startswith(f"{remote}/"):
+            base = cand
     args = ["switch", "--create", "--no-cd", "--no-hooks", "--format=json", branch]
     if base is not None:
         args.extend(["--base", base])
