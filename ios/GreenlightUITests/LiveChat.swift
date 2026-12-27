@@ -198,6 +198,7 @@ import XCTest
         try pair(host)
         let allow = phone.alerts.buttons["Allow"]  // asked once for each install
         if allow.waitForExistence(timeout: 5) { allow.tap() }
+        app.launchArguments.removeAll { $0 == "-fresh" }  // the link starts the app again, which would forget the first host
         try pair(host2)
         try until("the other host knows where to push") { try host2("state")["pushes"] as? Int == 1 }
         app.tabBars.buttons["Chief"].tap()
