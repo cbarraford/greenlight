@@ -2131,7 +2131,6 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
                 pending_delivery = _prepare_delivery_unlocked(delivery, stale_reason_path)
             except OSError as e:
                 return _interrupted_question_err(e)
-        allow, execs = tuple(allow), []
         if approve_ids and always and harness.route(model)[0] != "claude":
             err_msg = "Always allow requires Claude. Approve once on the original provider."
         else:
@@ -2142,21 +2141,22 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
         reserved_gen = generation_unlocked()
         _write_private(path, json.dumps({"id": token, "pid": os.getpid(), "birth": birth, "turn": RUN_TID}))  # turn: app_ui.py's way to the app
+        prev_approvals = _load_approvals() if approve_ids else None
+        allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
+        if err_msg:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+            return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
         if pending_delivery is not None:
             try:
                 _consume_delivery_unlocked(delivery, stale_reason_path, *pending_delivery)
             except OSError as e:
                 with contextlib.suppress(OSError):
                     os.remove(path)
+                if prev_approvals is not None:
+                    with contextlib.suppress(OSError):
+                        _write_approvals(prev_approvals)
                 return _interrupted_question_err(e)
-        if approve_ids:
-            allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow, commit=True)
-            if err_msg:
-                with contextlib.suppress(OSError):
-                    os.remove(path)
-                if pending_delivery is not None:
-                    _mark_question_stale_unlocked(TURN["stale_reason"])
-                return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
         SCOPE_EXPECTED, SCOPE_DIR = (reserved_gen, None), DIR
         SCOPE_TURN_TOKEN = token
     terminal = None
@@ -3304,10 +3304,14 @@ def run_turn(tid, args):
         sys.stdin = io.StringIO(data)
         dispatch(args)
     except BaseException as exc:
-        # Flush error summary before finally prints END so a standalone `follow` (child=None) sees it immediately.
+        # Flush error summary (or rename .err -> .full when 0 free blocks prevented writing .err) before finally prints END
+        # so a concurrent standalone `follow` (child=None) waking on END immediately sees disk-full evidence.
         with contextlib.suppress(OSError):
             sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
             sys.stderr.flush()
+        if diag.classify(exc) == "disk_full" and not _cc_fast._DISK_FULL_RE.search(_cc_fast._read_turn_err(DIR, tid)):
+            with contextlib.suppress(OSError):
+                os.replace(turn_err_path(tid), turn_full_path(tid))
         raise
     finally:
         with contextlib.suppress(OSError):
@@ -3328,11 +3332,6 @@ def main():
             if diag.classify(exc) == "disk_full":
                 with contextlib.suppress(OSError):
                     sys.excepthook(type(exc), exc, exc.__traceback__)
-                # When 0 free blocks prevented writing .err, rename the already-created .err -> .full (0 blocks, 0 inodes)
-                # so a restarted `follow` (with no child handle) still reports disk full.
-                if not _cc_fast._DISK_FULL_RE.search(_cc_fast._read_turn_err(DIR, tid)):
-                    with contextlib.suppress(OSError):
-                        os.replace(turn_err_path(tid), turn_full_path(tid))
                 # os._exit skips CPython's shutdown stdio flush, which would fail on full stdout/stderr and override rc to 120.
                 os._exit(_cc_fast.DISK_FULL_RC)
             raise

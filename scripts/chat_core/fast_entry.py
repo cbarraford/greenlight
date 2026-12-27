@@ -74,15 +74,12 @@ def _has_disk_full_evidence(chat_dir: str, tid: str) -> bool:
 
 def ended_text(chat_dir: str, tid: str, child: Any = None) -> str:
     """Message when a turn ends without `done`: report disk full when runner marker, stderr, or exit code shows ENOSPC/EDQUOT."""
-    if _has_disk_full_evidence(chat_dir, tid):
-        return DISK_FULL_TEXT
+    rc = None
     if child is not None:
-        rc = child.poll()
-        if rc is None:
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                rc = child.wait(timeout=0.5)
-        if rc == DISK_FULL_RC or _has_disk_full_evidence(chat_dir, tid):
-            return DISK_FULL_TEXT
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            rc = child.wait(timeout=0.5)
+    if rc == DISK_FULL_RC or _has_disk_full_evidence(chat_dir, tid):
+        return DISK_FULL_TEXT
     return ENDED_TEXT
 
 

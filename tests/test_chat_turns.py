@@ -408,22 +408,13 @@ def test_runner_enospc_with_unwritable_stdio_exits_74_and_marks_follow(gl_home, 
         "chat.main()\n"
     )
     env = os.environ | {"GREENLIGHT_HOME": str(tmp_path), "CHAT_DIR": str(chat_dir)}
-    if os.path.exists("/dev/full"):
-        with open("/dev/full", "wb") as full_dev:
-            proc = subprocess.Popen(
-                [sys.executable, str(runner), "_run", tid, "send", "--model", "claude"],
-                stdin=subprocess.DEVNULL,
-                stdout=full_dev,
-                stderr=full_dev,
-                env=env,
-            )
-            rc = proc.wait(timeout=60)
-    else:
+    sink = "/dev/full" if os.path.exists("/dev/full") else os.devnull
+    with open(sink, "wb") as sink_fh:
         proc = subprocess.Popen(
             [sys.executable, str(runner), "_run", tid, "send", "--model", "claude"],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=sink_fh,
+            stderr=sink_fh,
             env=env,
         )
         rc = proc.wait(timeout=60)
@@ -440,9 +431,43 @@ def test_runner_enospc_with_unwritable_stdio_exits_74_and_marks_follow(gl_home, 
     assert chat._cc_fast.ended_text(str(chat_dir), tid, child=proc) == chat._cc_fast.DISK_FULL_TEXT
     # And ended_text waits briefly when child has not exited yet.
     waited = mock.Mock()
-    waited.poll.return_value = None
     waited.wait.return_value = chat._cc_fast.DISK_FULL_RC
     assert chat._cc_fast.ended_text(str(chat_dir), tid, child=waited) == chat._cc_fast.DISK_FULL_TEXT
+
+
+def test_run_turn_marks_full_before_printing_end_for_concurrent_follow(turns, monkeypatch):
+    """#1129: `.err -> .full` rename happens before `END` is flushed so a concurrent `follow` (child=None) never races."""
+    log, _, inp = chat.turn_paths(TID)
+    Path(log).write_text("")
+    Path(chat.turn_err_path(TID)).write_text("")
+    Path(inp).write_text("hello")
+    seen_when_end_printed = []
+
+    class _SpyStdout:
+        def write(self, s):
+            if '"end"' in s:
+                seen_when_end_printed.append((
+                    os.path.exists(chat.turn_full_path(TID)),
+                    chat._cc_fast.ended_text(chat.DIR, TID, child=None),
+                ))
+            return len(s)
+
+        def flush(self):
+            pass
+
+    class _FullStderr:
+        def write(self, _s):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(sys, "stdout", _SpyStdout())
+    monkeypatch.setattr(sys, "stderr", _FullStderr())
+    with mock.patch.object(chat, "dispatch", side_effect=OSError(errno.ENOSPC, "No space left on device")), \
+         mock.patch.object(chat.signal, "signal"), pytest.raises(OSError):
+        chat.run_turn(TID, ["send"])
+    assert seen_when_end_printed == [(True, chat._cc_fast.DISK_FULL_TEXT)]
 
 
 def test_runner_non_disk_crash_captures_stderr_and_still_reports_stopped(turns, capsys, tmp_path):
