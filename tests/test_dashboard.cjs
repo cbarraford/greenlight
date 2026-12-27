@@ -2191,6 +2191,54 @@ test("a question that waits is Runway's heading even before the board has loaded
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a change opens on where it stands and its swimlanes, a part's name switches them, and the range and filter hold through a refresh", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const s = runwaySnap(), now = Math.floor(Date.now() / 1000), base = s.pucks.find(x => x.name === "base"), $ = sel => p.locator(sel), log = () => p.textContent("#fs-actlog");
+    base.mr.web_url = "https://github.com/acme/widgets/pull/1";
+    base.activity = [{ts: now - 60, kind: "decided", step: "ci_green", summary: "Chief retried the job", ok: true}, {ts: now - 6000, kind: "stage", summary: "(new) → 2.0 mr_open/agent", ok: true}];
+    s.pucks.push({...puck("solo", "Solo goal", "working"), full_send: true, full_send_since: now - 10800, full_send_status: "Checks are running again", activity: [{ts: now - 9000, kind: "dispatch", summary: "Sent an agent", ok: true}, {ts: now - 9500, kind: "decided", summary: "Chief picked the plan", ok: true}]},
+      {...puck("fresh", "Fresh goal", "working"), full_send: true, full_send_since: now - 5});
+    await p.evaluate(s => mc.update(s), s);
+    await p.click("li.rwytrack .rwyname:has-text('Part 1')");
+    assert.deepEqual([await $(".rwytrail .fsx").count(), await $("#fs-strip").count(), await $(".rwyrow.on").count()], [1, 1, 1]);
+    assert.match(await p.textContent(".rwyrow.on"), /Part 1.*!1/);
+    assert.match(await log(), /Chief retried the job/);
+    await p.click(".rwyt.parts .rwyname:has-text('Part 2')");
+    assert.match(await p.textContent(".rwyrow.on"), /Part 2/);
+    assert.match(await p.textContent(".rwytrail h2"), /Part 2/);
+    assert.match(await log(), /Merged #2/);
+    assert.doesNotMatch(await log(), /Chief retried/);
+    await p.click(".rwyt.parts .rwyname:has-text('Part 1')");
+    await p.keyboard.press("Escape");
+    assert.match(await p.evaluate(() => document.activeElement.textContent), /Part 1/, "back on the track you opened");
+    await p.click("li.rwytrack .rwyname:has-text('Solo goal')");
+    assert.match(await p.textContent(".rwywhere"), /with Chief for 3h/);
+    assert.match(await p.textContent(".rwytrail"), /Checks are running again/);
+    await p.click("#fsf-chief");
+    assert.doesNotMatch(await log(), /Sent an agent/);
+    await p.click("#fsw-all");
+    const box = await $("#fs-brush-l").boundingBox(), y = box.y + box.height / 2;
+    await p.mouse.move(box.x + box.width / 2, y); await p.mouse.down(); await p.mouse.move(box.x + 150, y, {steps: 4});
+    await p.evaluate(s => mc.update(s), {...s, scanned: 2});
+    assert.equal(await p.evaluate(() => !!ui.fsDrag), true, "a refresh mid-drag keeps it");
+    await p.mouse.move(box.x + 300, y, {steps: 4}); await p.mouse.up();
+    const range = await p.evaluate(() => ({...ui.fsRanges.solo}));
+    assert.ok(range.w0 > now - 9500, "the edge moved in from the start");
+    assert.doesNotMatch(await log(), /picked the plan/, "the log follows the range");
+    await p.evaluate(s => mc.update(s), {...s, scanned: 3});
+    assert.deepEqual(await p.evaluate(() => [ui.fsRanges.solo.w0, ui.fsFilter]), [range.w0, "chief"]);
+    await p.click("#rwy-back"); await p.click("li.rwytrack .rwyname:has-text('Fresh goal')");
+    assert.equal(await $(".fsx").count(), 0, "no moves yet: words, never an empty chart");
+    assert.match(await p.textContent(".rwytrail"), /Chief hasn't made a move on it yet/);
+    await p.click("#rwy-back"); if (await $("#rwy-goals").count()) await p.click("#rwy-goals");
+    await p.click(".rwyt .rwyname:has-text('Quiet one')");
+    assert.match(await p.textContent(".rwytrail"), /Nothing recorded yet/);
+    await p.click(".rwytrail [id^='tp-']");
+    assert.equal(await p.evaluate(() => ui.page?.name), "quiet");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: the keys stay in the page when their control goes, and a goal's list comes back where it was", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
@@ -2206,7 +2254,8 @@ test("Runway: the keys stay in the page when their control goes, and a goal's li
     const top = await p.evaluate(() => document.getElementById("main").scrollTop);
     assert.ok(top > 0);
     await name.click();
-    await p.click(".rwyt.parts .rwyname");
+    assert.equal(await p.locator(".rwyt.parts").count(), 0, "one part: no table of one row");
+    await p.click(".rwytrail [id^='tp-']");
     assert.match(await p.textContent("#bar .back"), /Goal$/);
     await p.keyboard.press("Escape");
     assert.match(await focused(), /^tp-/, "back on the part it was opened from");

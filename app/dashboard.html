@@ -784,6 +784,8 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .pill.rwy-needs{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)} .pill.rwy-off{background:var(--red-tint);color:var(--red-ink)} .pill.rwy-move{background:var(--yellow-tint);color:var(--yellow-ink)}
 .rwyrest{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4);padding:var(--ds-space-8)!important;font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .rwysec{margin-top:var(--ds-space-24)} .rwysec h2{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)}
+.rwytrail{display:flex;flex-direction:column;gap:var(--ds-space-12)} .rwytrail>h2 .btn{margin-left:auto} .rwytrail>.rwyrest{padding-inline:0} .rwyrow.on{background:var(--ds-element-active)}  /* the part whose lanes show */
+.rwywhere{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4) var(--ds-space-8)}
 .rwycalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .rwycalls li:last-child{border-bottom:0} .rwycalls div{min-width:0} .rwycalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .rwycalls span{font:var(--ds-type-label);overflow-wrap:anywhere} .rwycalls .btn{flex-shrink:0}
 .rwynone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .rwynone .ic{color:var(--ds-fg-faint)} .rwynone h2{font:var(--ds-type-title-sm)} .rwynone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 @container (max-width:860px){.rwyt:not(.parts) .rwyc-done{display:none}}
@@ -817,7 +819,7 @@ body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:n
 .fsstat{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3) var(--sp-5)}  /* the list's filter, over the log it narrows */
 .fskept{margin:calc(-1 * var(--sp-2)) 0 0;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
 /* swimlanes (issue 606): the whole run as a strip, the window as lanes on one clock, then a card for each thing that's off. Off is the needs colours in one place: .fsx */
-.fslog{--off-bg:var(--ds-status-needs-bg);--off-fg:var(--ds-status-needs-fg)}
+.fslog,.rwytrail{--off-bg:var(--ds-status-needs-bg);--off-fg:var(--ds-status-needs-fg)}
 .fswh{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-2);font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums} .fswh b{font:var(--ds-type-strong);color:var(--ds-fg-default)} .fswh .r{margin-left:auto;white-space:nowrap}
 .fsstrip{position:relative;height:24px;margin-top:var(--sp-1);border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);touch-action:none;-webkit-user-select:none;user-select:none}
 .fsstrip-tr{position:absolute;inset:0;border-radius:var(--ds-radius-xs);overflow:hidden;pointer-events:none}
@@ -5335,10 +5337,11 @@ function fsBrushSync(b, strip = document.getElementById("fs-strip"), br = docume
     bh.setAttribute("aria-valuenow", String(Math.round(b.w1))); bh.setAttribute("aria-valuetext", b.atNow ? "now" : fsDayClock(b.w1));
   }
 }
+const fsLane = ws => { const p = document.getElementById("fs-strip")?._p; return p && fsId(p) === ws ? p : null };  // the workspace whose lanes are drawn: Full send's panel, or a page opened from Runway
 function fsApplyRange(ws){
-  const all = fsPucks(), p = fsFind(ws, all);
+  const all = fsPucks(), p = fsLane(ws);
   const body = document.getElementById("fs-swim-body"), actEl = document.getElementById("fs-actlog");
-  if (!p || ui.fsSel !== ws || !body || !actEl) { renderMain(); return }
+  if (!p || !body || !actEl) { renderMain(); return }
   const pb = document.getElementById("fslog-b"), keepTop = pb ? pb.scrollTop : 0;
   const acts = arr(p.activity).filter(e => e && typeof e === "object"), asc = fsAsc(acts);
   const data = fsSwimData(p, asc, all);
@@ -5362,13 +5365,14 @@ function fsCommitRange(ws, b0, mode, nextW0, nextW1, force = false){
   fsApplyRange(ws);
   return true;
 }
+const fsDragOn = ws => !ui.page && (ui.view !== "fullsend" || ui.fsLogOpen) && !!fsLane(ws);
 function fsStripDrag(e, ws, mode){  // drag the strip selection or either edge: tracked on window so a mid-drag refresh never drops it
   if (e.button !== 0) return;
   e.preventDefault(); e.stopPropagation();
   ui.fsDrag?.cancel?.();
   const strip = document.getElementById("fs-strip"), rect = strip?.getBoundingClientRect();
   if (!rect || rect.width <= 0) return;
-  const p = fsFind(ws);
+  const p = fsLane(ws);
   if (!p) return;
   const acts = fsAsc(arr(p.activity).filter(x => x && typeof x === "object"));
   const b0 = fsRangeBounds(p, acts, Date.now() / 1000);
@@ -5383,7 +5387,7 @@ function fsStripDrag(e, ws, mode){  // drag the strip selection or either edge: 
     w1 = w0 + dur0; dragMode = "move"; moved = true;
   }
   const commit = (nextW0, nextW1) => { if (fsCommitRange(ws, b0, dragMode, nextW0, nextW1, committed)) committed = true };
-  const active = () => ui.view === "fullsend" && !ui.page && ui.fsLogOpen && ui.fsSel === ws && !!document.getElementById("fs-strip");
+  const active = () => fsDragOn(ws);
   const applyAt = clientX => {
     if (!active()) { done(); return }
     const curRect = document.getElementById("fs-strip")?.getBoundingClientRect();
@@ -5413,7 +5417,7 @@ function fsStripKey(e, ws, mode){  // ← → scrub or resize the selected time 
   const dir = {ArrowLeft: -1, ArrowRight: 1}[e.key];
   if (!dir) return;
   e.preventDefault(); e.stopPropagation();
-  const p = fsFind(ws);
+  const p = fsLane(ws);
   if (!p) return;
   const acts = fsAsc(arr(p.activity).filter(x => x && typeof x === "object"));
   const b = fsRangeBounds(p, acts, Date.now() / 1000);
@@ -5442,9 +5446,9 @@ function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a wor
       ...work.map(s => h("span", {class: "on", style: fsBox(s.t0, s.t1, r0, r1)})),
       ...offs.map(o => h("span", {class: "tk", style: `left:${fsPos(o.at, r0, r1)}%`}))),
     br, bl, bh);
-  fsBrushSync(b, strip, br, bl, bh);
+  strip._p = p; fsBrushSync(b, strip, br, bl, bh);
   return [h("section", {class: "fsx", "aria-label": "Timeline"},
-    h("div", {class: "fswh"}, h("b", {}, timing ? `${dur(timing.elapsed)} observed` : full ? `${dur(now - r0)} in the last ${FS_KEPT} moves` : `${dur(now - (since || r0))} in full send`),
+    h("div", {class: "fswh"}, h("b", {}, timing ? `${dur(timing.elapsed)} observed` : full ? `${dur(now - r0)} in the last ${FS_KEPT} moves` : `${dur(now - (since || r0))} ${since ? "in full send" : "since its first move"}`),
       h("span", {class: "r", id: "fs-sum"}, `agents working ${dur(working)} · ${fsN(runs, "run")} · ${offs.length} off`)),
     timing?.details, strip,
     h("div", {class: "fsstripc", "aria-hidden": "true"}, h("span", {}, fsDayClock(r0)), h("span", {}, "now")),
@@ -5540,15 +5544,22 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
       h("span", {}, h("i", {class: "off"}), "Off from usual"), h("span", {}, "Pick a row to open its own lanes"))];
 }
+function fsTrail(p, all){  // a workspace's lanes, then its moves under one filter: Full send's panel, and the page a Runway track opens
+  const acts = arr(p.activity).filter(e => e && typeof e === "object"), f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all", [swim, {pins, listW0, listW1}] = fsSwim(p, fsAsc(acts), all);
+  return [swim,
+    h("div", {class: "fsstat"},
+      h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
+        h("button", {type: "button", id: "fsf-" + k, "aria-pressed": String(f === k), "data-f": k, onclick: () => { ui.fsFilter = k; renderMain() }}, t))))),
+    arr(p.activity).length >= FS_KEPT ? h("p", {class: "fskept"}, `From the last ${FS_KEPT} moves`) : null,  // the host keeps that many: older ones aren't counted
+    fsActivityEl(p, acts, f, pins, listW0, listW1)];
+}
 function fsPanel(all){  // the selected workspace's log, or every workspace's lanes (fsFleet)
   const p = ui.fsSel && fsFind(ui.fsSel, all);
   if (!p) return fsLog("Chief's moves", "Chief's moves", searching() ? [h("span", {class: "muted"}, "Every workspace in full send")] : [], fsFleet(all));
-  const acts = arr(p.activity).filter(e => e && typeof e === "object");
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const meta = [fsWhere(p), since === "now" ? "in full send since just now" : since ? `in full send for ${since}` : "in full send"].filter(Boolean).join(" · ");
   const ask = !asking(p) && p.asked ? p.why : "";  // Chief's own question; its agent's comes in full, with its answers, below
   const [glyph, tone] = fsNeeds(p) ? fsGlyph(p) : ["info", "info"];
-  const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all", [swim, {pins, listW0, listW1}] = fsSwim(p, fsAsc(acts), all);
   return fsLog(`${p.name} log`, p.name, [h("span", {class: "muted", title: meta}, meta),
       h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false, [p])}, icon("undo", 14), "Return to the board"),
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; ui.fsCardWin = null; renderMain() }}, icon("close", 16))], [
@@ -5556,12 +5567,7 @@ function fsPanel(all){  // the selected workspace's log, or every workspace's la
     ask && ui.answering ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,  // the box below says it in full
     (asking(p) || p.asked) && !ui.answering ? h("section", {class: "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, short(agentAsk(p) || p.why, 400)),
       h("button", {type: "button", id: "fs-term", class: "btn sm", onclick: () => toBasement(p)}, "Answer in its terminal")]) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
-      swim,
-      h("div", {class: "fsstat"},
-        h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
-          h("button", {type: "button", id: "fsf-" + k, "aria-pressed": String(f === k), "data-f": k, onclick: () => { ui.fsFilter = k; renderMain() }}, t))))),
-      arr(p.activity).length >= FS_KEPT ? h("p", {class: "fskept"}, `From the last ${FS_KEPT} moves`) : null,  // the host keeps that many: older ones aren't counted
-      fsActivityEl(p, acts, f, pins, listW0, listW1)]);
+    ...fsTrail(p, all)]);
 }
 function fsPanelSig(all){
   const min = Math.floor(Date.now() / 60000);
@@ -5750,13 +5756,13 @@ function runwayGoals(){  // {goals, reviews}: every goal of yours in this window
     reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length};
 }
 const runwayKeys = id => document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.rwycard [id$="-more"], .rwycard [id$="-open"], #rwy-back, .rwyname)');  // the control in use is gone: the nearest that can't answer or hand over anything
-function openGoal(id){
-  const main = document.getElementById("main"), was = ui.goal;
+function openGoal(id, part = ""){  // part: the change you clicked, whose lanes show first
+  const main = document.getElementById("main"), was = ui.goal, from = ui.goalPart;
   if (id && !was) ui.goalTop = searching() ? 0 : main.scrollTop;
-  ui.goal = id;
+  ui.goal = id; ui.goalPart = part;
   if (id && searching()) setSearch(""); else renderMain();
   main.scrollTop = id ? 0 : num(ui.goalTop);
-  const e = document.getElementById(id ? "rwy-back" : "tg-" + cssId(was || "")) || !id && document.querySelector(`#main [data-goal="${cssId(was || "")}"]`) || runwayKeys("");
+  const e = document.getElementById(id ? "rwy-back" : "tr-" + cssId(from || "")) || !id && document.getElementById("tg-" + cssId(was || "")) || !id && document.querySelector(`#main [data-goal="${cssId(was || "")}"]`) || runwayKeys("");
   e?.focus({preventScroll: true}); if (!id) e?.scrollIntoView({block: "nearest"});
   scheduleDashSave();
 }
@@ -5913,7 +5919,7 @@ function rwyTrackEl({p, g, t}, since){
   const back = t.back && kind === "track", dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", pc = x => `${(x * 100).toFixed(1)}%`, moved = t.now - t.was > .001;
   const text = back ? `Sent back to ${RWY_STAGES[t.stage]}` : say;
   return h("li", {class: "rwytrack"},
-    h("div", {class: "rwyt0"}, h("button", {type: "button", id: "tr-" + cssId(fsTwin(p)), "data-goal": cssId(g.id), class: "rwyname", title: g.ps.length > 1 ? `${title}\nPart of ${g.title}` : title, onclick: () => openGoal(g.id)}, title), prLink(p.mr)),
+    h("div", {class: "rwyt0"}, h("button", {type: "button", id: "tr-" + cssId(fsTwin(p)), "data-goal": cssId(g.id), class: "rwyname", title: g.ps.length > 1 ? `${title}\nPart of ${g.title}` : title, onclick: () => openGoal(g.id, fsTwin(p))}, title), prLink(p.mr)),
     h("div", {class: "rwyline", role: "img", "aria-label": `In ${RWY_STAGES[t.stage]}${moved ? `, moved since ${fsDayClock(since)}` : ""}`}, h("i", {class: "a"}), h("i", {class: "b", style: `width:${pc(t.was)}`}), moved ? h("i", {class: "c", style: `left:${pc(t.was)};width:${pc(t.now - t.was)}`}) : null, h("i", {class: "d" + (dot && " k-" + dot), style: `left:${pc(t.now)}`})),
     h("div", {class: "rwysay", title: text}, held ? `${text}, ${held}` : text), h("div", {class: "rwyfor", title: had ? `Chief has had it since ${fsDayClock(num(p.full_send_since))}` : null}, had),
     h("button", {type: "button", id: "tb-" + cssId(fsTwin(p)), class: "btn ico", "aria-label": `Return ${title} to Center`, title: "Return to Center. Chief stops driving it", onclick: e => { if (e.detail < 2) rwyReturn(p, g, title) }}, icon("hex", 16)));  // a double-click's second would send back the row that slid up
@@ -6001,20 +6007,27 @@ function renderRunway(main, keep){  // returns where to leave the scroll
           `What you decided: "${e.summary}". ${e.detail || ""}`)}, "Change…")))) : null) : null));
   return keep;
 }
-function renderGoal(main, g){
-  const more = g.cur.unit === "parts" ? g.cur.of - g.ps.length : 0, asks = g.items, on = g.chief.length;
+function renderGoal(main, g){  // what you opened from Runway: where it stands, what it asks, and how it got here
+  const many = g.cur.unit === "parts", more = many ? g.cur.of - g.ps.length : 0, on = g.chief.length;
+  const p = g.ps.find(q => fsTwin(q) === ui.goalPart) || g.chief.find(q => g.part.get(q).kind === g.kind) || g.chief[0] || g.live[0], {kind, say} = g.part.get(p), mine = g.chief.includes(p), had = mine ? rwyFor(p) : "";
+  const withChief = !had ? "" : had === "now" ? "just handed to Chief" : `with Chief for ${had}`, status = mine && !g.items.length && p.full_send_status;
+  const moves = arr(p.activity).some(e => e && typeof e === "object"), show = q => { ui.goalPart = fsTwin(q); renderMain() };
   main.append(h("div", {class: "rwy"},
     h("nav", {class: "rwycrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "rwy-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Runway")),
-    h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? ["Done when ", prLink(g.ps[0].mr), " is merged"] : "Done when its change is merged")),
+    h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, g.title), many ? h("p", {}, `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged`)
+        : h("p", {class: "rwywhere"}, prLink(p.mr), RWY_URGENT.includes(kind) ? goalPill(kind) : null, h("span", {}, [say, withChief, g.cur.of && `${g.cur.n} of ${g.cur.of} steps done`].filter(Boolean).join(" · ")))),
       h("div", {class: "rwyacts"}, on ? h("button", {type: "button", id: "rwy-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.held.map(p => p.name), false, g.held)}, "Take back from Chief") : null,
-        on < g.live.length ? goalDrive(g, "rwy-hand") : null,
-        h("button", {type: "button", id: "rwy-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(fsId(g.chief[0])) }}, "Show in Center"))),
-    asks.map((it, i) => runwayDecision(it, g, !i)),
-    h("section", {class: "rwysec"}, h("h2", {}, g.cur.unit === "parts" ? "Parts" : "Steps", goalBar(g)),
+        on < g.live.length ? goalDrive(g, "rwy-hand") : null)),
+    g.items.map((it, i) => runwayDecision(it, g, !i)),
+    many ? h("section", {class: "rwysec"}, h("h2", {}, "Parts", goalBar(g)),
       h("table", {class: "rwyt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
-        h("tbody", {}, g.ps.map(p => h("tr", {class: "rwyrow", onclick: e => { if (!e.target.closest("button, a")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "rwyname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null})), prLink(p.mr)),
-          h("td", {class: "rwysay"}, g.part.get(p).say, g.chief.includes(p) && rwyFor(p) ? `, with Chief ${rwyFor(p)}` : null), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
-      more > 0 ? h("p", {class: "rwyrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
+        h("tbody", {}, g.ps.map(q => h("tr", {class: "rwyrow" + (q === p ? " on" : ""), onclick: e => { if (!e.target.closest("button, a")) show(q) }}, h("td", {}, h("button", {type: "button", id: "tl-" + cssId(fsTwin(q)), class: "rwyname", "aria-current": q === p ? "true" : null, title: "Show how it got here", onclick: () => show(q)}, goalTitle({...q, campaign: null})), prLink(q.mr)),
+          h("td", {class: "rwysay"}, g.part.get(q).say, g.chief.includes(q) && rwyFor(q) ? `, with Chief ${rwyFor(q)}` : null), h("td", {}, g.part.get(q).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(q).kind)))))),
+      more > 0 ? h("p", {class: "rwyrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null) : null,
+    h("section", {class: "rwysec rwytrail"}, h("h2", {}, many ? `How “${short(goalTitle({...p, campaign: null}), 80)}” got here` : "How it got here",
+        h("button", {type: "button", id: "tp-" + cssId(p.name), class: "btn quiet sm", title: "Its changes, its agent and its PR", onclick: () => openPuck(p)}, "Open workspace")),
+      status ? h("div", {class: "fsask info"}, icon("info", 16), h("span", {}, status)) : null,
+      moves ? fsTrail(p, fsPucks()) : h("p", {class: "rwyrest"}, mine ? "Chief hasn't made a move on it yet. Each one shows up here as it happens." : "Nothing recorded yet. Hand it to Chief, and each move shows up here."))));
 }
 function mrTitle(p){ return String((p.mr && p.mr.title) || p.goal || p.name).replace(/^Draft:\s*/i, "") }
 function hm(ts){ const d = String(ts || ""), t = new Date(d.slice(0, 16).replace(" ", "T"));  // "YYYY-MM-DD HH:MM", local
@@ -8076,7 +8089,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   else if (liveList || narrowList) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
   if (ui.snap && !ui.page && ui.view === "overview" && main.querySelector(":scope > .whead,:scope > .empty")) main._ov = {size: mainSize(main), drill: ui.drill};
-  if (ui.fsDrag && (ui.view !== "fullsend" || ui.page || !ui.fsLogOpen || ui.fsSel !== ui.fsDrag.ws || !document.getElementById("fs-strip"))) ui.fsDrag.cancel();
+  if (ui.fsDrag && !fsDragOn(ui.fsDrag.ws)) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   fsTipSync();
   if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
