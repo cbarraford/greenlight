@@ -93,16 +93,8 @@ def _write_private(path, text):
     _cc_store.write_private(DIR, path, text)
 
 
-def _format_merged_what(prefix, details, limit=600):
-    return _cc_approvals.format_merged_what(prefix, details, limit=limit)
-
-
 def _write_approvals(store):
     _cc_store.write_json_private(DIR, approvals_path(), store)
-
-
-def _approval_entry(tool, item, now, by_key, store, items):
-    _cc_approvals.approval_entry(tool, item, now, by_key, store, items)
 
 
 def _approval_scope():
@@ -562,31 +554,6 @@ def context_note(query, board="", seen=None, allow=None, *, task_cap=None, now=N
     if own and (dirty or tasks_dirty):
         seen_save(seen)
     return ctx_block + tasks_block
-
-
-def _format_scan_time(scanned):
-    return _cc_context.format_scan_time(scanned)
-
-
-def _board_header(seen, digest, scanned, scope, is_initial, observed=None):
-    return _cc_context.board_header(seen, digest, scanned, scope, is_initial, observed=observed)
-
-
-def _head_notice(allow, seen):
-    return _cc_context.head_notice(allow, seen)
-
-
-def _board_prefix(line):
-    return _cc_context.board_prefix(line)
-
-
-def _by_workspace(lines):
-    return _cc_context.by_workspace(lines)
-
-
-def _reconcile_board_lines(previous, current, focused, shown):
-    import ws_state
-    return _cc_context.reconcile_board_lines(previous, current, focused, shown, digest_fn=ws_state.digest)
 
 
 def _board_changes(full, focused, allow, scope, seen):
@@ -2249,11 +2216,6 @@ def _identity_change(fresh, identity, bound):
     if fresh[9:] != identity[9:]:
         return "extra"
     return None
-
-
-def _identity_moved(fresh, identity, bound):
-    """A named card changed in a way that invalidates the question while the reply was composed."""
-    return _identity_change(fresh, identity, bound) is not None
 
 
 def _question_step(stage):
