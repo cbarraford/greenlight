@@ -5781,14 +5781,14 @@ function runwayDecision(it, goal, first){  // one decision, answered here when a
   const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
   const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
   const sent = label => { ui.rwySent = {key: it.key, label, at: Date.now()}; ui.rwyAsk = null };
-  const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.key); if (!it.key.startsWith("a:")) sent(a.label); dqResolve(it) };
+  const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.key); if (!it.key.startsWith("a:")) { sent(a.label); dqTold(it, a.label) } dqResolve(it) };
   const read = () => it.read?.();  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)
-  const say = () => { const t = dqDraft(it).trim(); if (!t || !dqStill(it)) return; read(); ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; dqDrafted(it, t); ui.rwyAsk = it.key; renderMain() } };
-  const told = ui.dq.told[it.key], err = told?.why && told.ask === askSame(it) ? `Didn’t send ${told.label ? `“${short(told.label, 60)}”` : "your answer"}: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
+  const say = () => { const t = dqDraft(it).trim(); if (!t) return; read(); if (!dqStill(it)) return; ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; ui.rwyAsk = it.key; renderMain() } };
+  const told = ui.dq.told[it.key], err = told?.why && isAsk(told.ask, it) ? `Didn’t send ${told.label ? `“${short(told.label, 60)}”` : "your answer"}: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, "");
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note, lines = q ? q.parts.flatMap(x => safeHttpUrl(x) ? [x] : x.split("\n")).filter(x => x.trim()) : [];
   const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle({...p, campaign: null}) : it.meta;
-  return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.key}\n${askSame(it)}`},
+  return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.key}\n${askSame(it)}\n${it.menu || ""}`},
     h("div", {class: "rwyask"},
       h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
       h("h2", {}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
@@ -6555,7 +6555,7 @@ function askState(p){
    Choosing an option, End chat, a permission prompt, the agent crashing, or a long stretch of work (CHAT_KEEP) ends the chat. */
 const ASK_RETRY = 20000;  // ms before a failed question fetch tries again
 const CHAT_KEEP = 10 * 60000, CHAT_MAX = 12;  // ms a chat lasts after your last message, keystroke or its reply (a task you answered in words that runs longer doesn't come back as a reply); entries kept
-function askNow(name){ const p = puckOf(name), rs = ui.ask[name]?.resp || {}; return JSON.stringify([p?.agent && askKey(p), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]) }  // a prompt's options are only suggestions, which can come late
+function askNow(name){ const st = ui.ask[name], rs = st?.resp || {}, p = st && arr(ui.snap?.pucks).find(p => p.name === name && (p._runHost || "") === (st.host || "")) || puckOf(name); return JSON.stringify([p?.agent && askKey(p), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]) }  // a prompt's options are only suggestions, which can come late
 function stillAsked(asks, name){  // an answer goes to whatever its agent asks now, by name, so it goes only if that's still what the click saw: what came during its press is taken first (afterPress)
   const was = asks(); takeOwed(); if (asks() === was) return true;
   note("Your answer wasn't sent", `${name} moved on while you clicked. Check what it asks now.`); return false;
@@ -9374,7 +9374,7 @@ function dqAgentItem(p){
     text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
     loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p.name, menu ? o.key : o.label, null, null, null, menu)})),
     now: () => askNow(p.name), reply: t => sendAnswer(p.name, t), read: () => askState(p),
-    same: JSON.stringify([agentAsk(p), a.asking?.kind, a.asking?.cmd, a.menu_h, p._runHost])};  // askKey without when: read, this copy's own
+    same: JSON.stringify([agentAsk(p), a.asking?.kind, a.asking?.cmd, p._runHost]), early: a.asking ? JSON.stringify([String(a.last || "").trim(), null, null, p._runHost]) : null, menu: a.menu_h};  // askKey without when, or the menu's hash (another width moves it). early: what it was before its prompt was read off the screen
 }
 function dqDriftItem(p){
   const d = p.steward_drift, what = d.kind === "target_changed" ? `Target changed to ${d.target || "?"}` : `Head changed to ${String(d.sha || "").slice(0, 8)}`;
@@ -9476,18 +9476,20 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
   ui.dq.idx = i; ui.dq.sel = items[i].key;
   return items[i];
 }
-// answeredKeys holds key + "\n" + sig: a drift that changes again after its answer is a second decision
 // The question itself. An agent's key is its next question's too, and its sig moves when its screen only redraws
 const askSame = it => it.same ?? String(it.sig);
-const dqDraft = it => ui.dq.draftOf[it.key] === askSame(it) ? String(ui.dq.drafts[it.key] || "") : "";  // words typed for one question are never in the next one's box
+const isAsk = (was, it) => was != null && (was === askSame(it) || was === it.early);
+const dqDraft = it => isAsk(ui.dq.draftOf[it.key], it) ? String(ui.dq.drafts[it.key] || "") : "";  // words typed for one question are never in the next one's box
 function dqDrafted(it, text){ ui.dq.drafts[it.key] = text; ui.dq.draftOf[it.key] = askSame(it) }
+const dqTold = (it, label) => { ui.dq.told[it.key] = {ask: askSame(it), label} };  // once it's on its way: one refused leaves the last one's record
 function dqWent(key, bad, why, ask, label){  // where an answer went: one that didn't isn't "Sent" on Runway, and its question says why there. ask, label: a ping's, which the app sends back
   if (!bad) { delete ui.dq.told[key]; return }
   if (ui.rwySent?.key === key) ui.rwySent = null;
   const t = ask ? {ask, label: label === "-" ? "" : label} : ui.dq.told[key];
   if (t) ui.dq.told[key] = {...t, why: String(why || "no reason was given")};
 }
-function dqAnswered(it, said){ if (said) ui.dq.told[it.key] = {ask: askSame(it), label: said}; const r = ui.dq.round; if (!r) return; r.answeredKeys.add(it.key + "\n" + it.sig); if (it.key.startsWith("q:")) r.sent[it.key] = {...it, said: said ?? r.sent[it.key]?.said} }  // sent: a ping's row, shown as sending until it lands
+// answeredKeys holds key + "\n" + sig: a drift that changes again after its answer is a second decision
+function dqAnswered(it, said){ const r = ui.dq.round; if (!r) return; r.answeredKeys.add(it.key + "\n" + it.sig); if (it.key.startsWith("q:")) r.sent[it.key] = {...it, said: said ?? r.sent[it.key]?.said} }  // sent: a ping's row, shown as sending until it lands
 const dqStill = it => !it.now || stillAsked(it.now, it.ws);  // before it's recorded as answered or its draft goes: an emptied round logs on the way. now: what an item answered by its workspace's name asks; a ping or an approval goes by its own id
 function dqUnanswer(key, r = ui.dq.round){ const last = r && [...r.answeredKeys].filter(k => k.startsWith(key + "\n")).pop(); if (last) r.answeredKeys.delete(last) }  // its latest action failed: an earlier one that went through stays
 /* a ping answered from the queue is on its way until Core.answer says where it went (mc.answerState): a round whose last answers
@@ -9604,6 +9606,7 @@ function dqPick(i){
   if (!a.keep && !dqStill(it)) return dqDisarm();
   if (!a.keep || it.key.startsWith("a:")) dqAnswered(it, a.label);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
   if (a.run() === false) { dqUnanswer(it.key); dqDisarm(); return }  // refused (an agent's last answer is still sending): not answered, and it stays
+  if (!a.keep) dqTold(it, a.label);
   if (!a.keep) dqResolve(it); else dqDisarm();
 }
 function dqSkip(){ const it = dqCur(dqItems()); if (!it || it.sending) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
@@ -9615,8 +9618,9 @@ function dqFailed(key, why){  // a typed reply that didn't go: back in its box, 
   const text = ui.dq.sent[key]?.text; if (!text) return;
   const same = ui.dq.sent[key].same; ui.dq.sent[key] = {why: String(why || "")};
   if (!ui.dq.drafts[key]) { ui.dq.drafts[key] = text; ui.dq.draftOf[key] = same } }
-function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim()); ui.dq.sent[it.key] = {text: String(text).trim(), same: askSame(it)};
-  if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return false }  // refused (its last answer is still sending): not answered, and it stays
+function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; const last = ui.dq.sent[it.key]; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim()); ui.dq.sent[it.key] = {text: String(text).trim(), same: askSame(it)};
+  if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); ui.dq.sent[it.key] = last; dqDrafted(it, text); return false }  // refused (its last answer is still sending): not answered, and it stays, with what was typed
+  dqTold(it, String(text).trim());
   dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
 function dqRow(it, on, inRound){
@@ -9653,7 +9657,7 @@ function dqRow(it, on, inRound){
       it.loading ? h("p", {class: "dqn"}, "Finding the answers…") : null,
       acts.length ? h("div", {class: "dqa", role: "group", "aria-label": "Choices"}, acts) : null,
       armedA ? h("div", {class: "dqarm", role: "status"}, icon("alert", 12, ""), h("span", {}, `Press Enter again to confirm ${armedA.label}`), h("i", {})) : null,
-      it.reply ? h("div", {class: "dqr"}, h("input", {id: "dq-reply", type: "text", autocomplete: "off", spellcheck: "true", placeholder: "Reply…", "aria-label": "Reply", value: dqDraft(it),
+      it.reply ? h("div", {class: "dqr"}, h("input", {id: "dq-reply", type: "text", autocomplete: "off", spellcheck: "true", placeholder: "Reply…", "aria-label": "Reply", value: ui.dq.drafts[it.key] || "",
         oninput: e => dqDrafted(it, e.target.value), onfocus: () => { ui.dq.reply = true }})) : null));
 }
 function queueEl(){

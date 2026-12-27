@@ -1604,8 +1604,15 @@ test("Runway: keys typed for a question that left the card never answer the one 
     const permit = (cmd, ts) => { const s = wait("", ts); s.pucks[0].agent.asking = {agent: "claude", kind: "permission", text: "Do you want to proceed?", cmd}; return s };
     await p.waitForTimeout(1600); await p.evaluate(s => mc.update(s), permit("ls", 5)); await p.waitForTimeout(450);
     await p.click(".rwyreply input"); await p.keyboard.type("yes");
+    const redraw = permit("ls", 5.5); redraw.pucks[0].agent.menu_h = "wrapped";
+    await p.evaluate(s => mc.update(s), redraw); await p.keyboard.type(", ok");
+    assert.equal(await p.inputValue(".rwyreply input"), "yes, ok", "a narrower pane wraps its options: the same question");
     await p.evaluate(s => mc.update(s), permit("rm -rf build", 6)); await p.keyboard.type(" go"); await p.keyboard.press("Enter");
     assert.equal((await posts(p, "answer")).length, 0, "the same words about another command are another question");
+    const early = wait("Two ways to go.", 7), read = wait("Two ways to go.", 8); read.pucks[0].agent.asking = {agent: "claude", kind: "permission", text: "Which way?"};
+    await p.waitForTimeout(1600); await p.evaluate(s => mc.update(s), early); await p.waitForTimeout(450); await p.fill(".rwyreply input", "Half a reply");
+    await p.evaluate(s => mc.update(s), read);
+    assert.equal(await p.inputValue(".rwyreply input"), "Half a reply", "its prompt was read off the screen late: what's typed stays");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1640,12 +1647,13 @@ test("Runway: an answer that didn't go isn't called sent: the question is back, 
     assert.equal(await b.locator(".rwycard [role=alert]").count(), 0, "its next question never had an answer to lose");
     await b.evaluate(s => { mc.update({...s, scanned: 10, pucks: s.pucks.slice(1)}); mc.decisions({pings: [{id: "q2", text: "Pay how?", options: ["Card", "Credit"], ws: ["base"], ts: 1}]}) }, runwaySnap());
     await b.waitForTimeout(450); await b.click(".rwycard button:has-text('Details…')"); await b.keyboard.press("2");
+    assert.deepEqual((await posts(b, "answerPing")).slice(-1).map(m => [m.id, m.text]), [["q2", "Credit"]]);
     await b.evaluate(() => mc.answerState({id: "q2", state: "failed", why: "host unreachable", text: "Credit", ws: ["base"]}));
     if (await b.locator("#dq").count()) await b.keyboard.press("Escape");
     assert.match(await b.textContent(".rwycard [role=alert]"), /“Credit”: host unreachable/, "answered in the queue");
     await b.evaluate(() => { mc.answerState({id: "q2", state: "sent", text: "Card", ws: ["base"]}); mc.decisions({pings: [{id: "q2", text: "Pay how?", options: ["Card", "Credit"], ws: ["base"], ts: 1}]}) });
     assert.equal(await b.locator(".rwycard [role=alert]").count(), 0, "one that went leaves nothing to say");
-    const twin = (host, last, ago) => { const x = runwaySnap().pucks[0]; return {...x, path: `/${host}/ask`, project: `acme/${host}`, _runHost: host, agent: {...x.agent, last, since: Date.now() - ago}} };
+    const t0 = Date.now(), twin = (host, last, ago) => { const x = runwaySnap().pucks[0]; return {...x, path: `/${host}/ask`, project: `acme/${host}`, _runHost: host, agent: {...x.agent, last, since: t0 - ago}} };
     const twins = [twin("srv", "Delete the backups?", 1000), twin("local", "Which store?", 9e6)];
     for (const [n, pucks] of [twins, [...twins].reverse()].entries()) {
       await b.evaluate(([pucks, n]) => { ui.ask = {}; ui.dq.done = {}; window.__posts = []; mc.decisions({pings: []}); mc.update({ts: 11 + n, scanned: 11 + n, pucks}) }, [pucks, n]);
@@ -1653,6 +1661,22 @@ test("Runway: an answer that didn't go isn't called sent: the question is back, 
       await b.waitForTimeout(450); await b.fill(".rwyreply input", "Redis"); await b.keyboard.press("Enter");
       assert.deepEqual((await posts(b, "answer")).map(m => [m.host, m.text]), [["local", "Redis"]], `same-named on two hosts, order ${n}: the one the card is about`);
     }
+    for (const [n, order] of [x => x, x => [...x].reverse()].entries()) {  // the one on the card changes while Send is held
+      const at = (last, ts) => b.evaluate(([pucks, ts]) => mc.update({ts, scanned: ts, pucks}), [order([twin("srv", "Keep the logs?", 1000), twin("local", last, 9e6)]), ts]);
+      await b.evaluate(() => { ui.ask = {}; ui.dq.done = {}; ui.dq.drafts = {}; window.__posts = [] }); await at("Which store?", 20 + 2 * n);
+      await b.waitForTimeout(450); await b.fill(".rwyreply input", "Redis"); await b.hover(".rwyreply button"); await b.mouse.down();
+      await at("Delete the backups?", 21 + 2 * n); await b.mouse.up(); await b.waitForTimeout(50);
+      assert.deepEqual(await posts(b, "answer"), [], `order ${n}: a reply to the old question isn't sent to the new one`);
+    }
+    const again = (last, ts) => b.evaluate(([p, ts]) => mc.update({ts, scanned: ts, pucks: [p]}), [{...twin("local", last, 9e6 - ts), _runHost: undefined}, ts]);
+    await b.evaluate(() => { ui.ask = {}; ui.dq.done = {}; ui.dq.drafts = {}; window.__posts = [] }); await again("Which database?", 30);
+    await b.waitForTimeout(450); await b.fill(".rwyreply input", "Postgres"); await b.keyboard.press("Enter");
+    await b.evaluate(() => { ui.dq.done = {} }); await again("Which database?", 31);  // back before it's delivered
+    await b.waitForTimeout(450); await b.fill(".rwyreply input", "SQLite"); await b.keyboard.press("Enter");
+    assert.deepEqual((await posts(b, "answer")).map(m => m.text), ["Postgres"], "one at a time");
+    assert.equal(await b.inputValue(".rwyreply input"), "SQLite", "the refused one stays in its box");
+    await b.evaluate(() => mc.answered({name: "ask", error: "tmux is gone"}));
+    assert.match(await b.textContent(".rwycard [role=alert]"), /“Postgres”: tmux is gone/, "the one that failed, not the one refused");
     assert.deepEqual(b._errs, []);
   } finally { await b.close() }
   const p = await boot(page.context().browser(), {view: "runway"});  // refused before it left: the agent's last answer is still sending
