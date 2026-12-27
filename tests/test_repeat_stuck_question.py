@@ -403,12 +403,20 @@ def test_never_carries_publish_answer_across_unsafe_changes(loft, gl_home, monke
     new_status = fullsend.relation(row)
     assert fullsend.publish_carried_answer(row, new_head, new_status) is None
 
-    if mutation != "undo":
+    # Also check `undo` via run_answers: an open withdrawal supersedes the held answer so it never runs!
+    if mutation == "undo":
         row["agent"]["state"] = "done"
         (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
         assert asks.run_answers([row]) == []
         assert ran == []
         assert decisions.load()[0]["did"] == "stale"
+    else:
+        row["agent"]["state"] = "done"
+        (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+        assert asks.run_answers([row]) == []
+        assert ran == []
+        assert decisions.load()[0]["did"] == "stale"
+        assert len(decisions.load()) == 1  # stale publish@ never re-asks under its old publish@ key
         assert head1 != new_head or mutation in ("pr_head", "target_branch", "goal", "handoff", "dirty")
 
 
@@ -490,3 +498,389 @@ def test_held_non_publish_answer_carries_fast_forward_but_rejects_rewrite(loft, 
     assert asks.run_answers([row]) == []
     assert len(ran) == 1
     assert any(r["key"] == key + ":2" and r.get("did") == "stale" for r in decisions.load())
+
+
+@pytest.mark.parametrize("scan_state", ["working", "done"])
+def test_busy_agent_with_dirty_tree_keeps_answer_held_until_commit_and_idle(loft, gl_home, monkeypatch, scan_state):
+    """R1#1 / R2#1: a working agent editing files (temporarily `dirty` tree) must NOT stale a held answer —
+    whether the scan already says `working` or is stale (`done`) while the live pane is working."""
+    row, repo, _main_sha, _pr_sha, _head1, spend = loft
+    card = spend()
+    plan = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan)
+    _answer_open("Finish tests, then push")
+
+    live_pane = {"state": "working", "type": "claude"}
+    wt_entry = {"worktreeId": row["id"], "displayName": row["name"], "path": str(repo), "branch": row["branch"], "agents": [live_pane]}
+    monkeypatch.setattr(dash, "live_agents", lambda: {row["id"]: (wt_entry, live_pane)})
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append(prompt) or {"ok": True})
+
+    # Agent edits a file (tree is temporarily dirty) while working.
+    (repo / "local2.txt").write_text("work in progress\n")
+    row["agent"]["state"] = scan_state
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == []
+    assert ran == []
+    recs = decisions.load()
+    assert len(recs) == 1 and recs[0].get("did") is None and recs[0].get("held_at")
+
+    # Agent commits the edit (clean fast-forward) and stops -> held answer runs once!
+    _commit(repo, "local2.txt", "final edit\n", "finish test fix")
+    live_pane["state"] = "done"
+    row["agent"]["state"] = "done"
+    row["next"]["owner"] = "agent"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == ["iphone-loft: Finish tests, then push"]
+    assert len(ran) == 1 and decisions.load()[0]["did"] == "done"
+
+
+def test_answered_undo_of_publish_question_executes_and_can_hold(loft, gl_home, monkeypatch):
+    """R2#2: an answered reopened publish question (`undo_of` set by autonomy.undo) is valid, can be held
+    while busy, and executes once idle."""
+    row, _repo, _main_sha, _pr_sha, _head1, spend = loft
+    card = spend()
+    plan = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan)
+    orig = decisions.load()[0]
+    with decisions.book() as book:
+        book[0].update(answer="Finish tests, then push", answered=int(time.time()), answer_via="auto", did="undone", undone=True)
+        book.append({**orig, "id": "reopened-1", "undo_of": orig["id"]})
+    _answer_open("Finish tests, then push")
+
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append(prompt) or {"ok": True})
+    row["agent"]["state"] = "working"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == []
+    assert decisions.load()[-1].get("did") is None and decisions.load()[-1].get("held_at")
+
+    row["agent"]["state"] = "done"
+    row["next"]["owner"] = "agent"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == ["iphone-loft: Finish tests, then push"]
+    assert len(ran) == 1 and decisions.load()[-1]["did"] == "done"
+
+
+def test_non_pushing_tell_does_not_strand_follow_up_commits_in_left_local(loft, gl_home, monkeypatch):
+    """R1#2: a non-pushing `tell` answer sends an agent to work and must NOT trigger `left_local` on
+    follow-up commits."""
+    row, repo, _main_sha, _pr_sha, _head1, spend = loft
+    composed = json.dumps({
+        "question": "Fix the test first?",
+        "answers": [
+            {"id": "tell", "label": "Fix the failing test first", "say": "Fix the failing test.", "pushes": False},
+            {"id": "o1", "label": "Leave it"},
+        ],
+        "confidence": 0.5,
+    })
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: composed)
+    card = spend()
+    plan = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan)
+    _answer_open("Fix the failing test first")
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: {"ok": True})
+    assert asks.run_answers([row]) == ["iphone-loft: Fix the failing test first"]
+
+    head2 = _commit(repo, "local2.txt", "fix\n", "fix failing test")
+    assert fullsend.left_local(row, head2, "ahead") is False
+    # While still within AGAIN_SECS, _carried_ahead_action skips without marking left_local.
+    rec_plan = orchestrate._recover_local(row, card)
+    assert rec_plan == {"do": "skip", "why": "your answer covers these commits"} and "left" not in rec_plan
+
+
+def test_fast_forward_on_already_diverged_branch_carries_tell_not_push_it(loft, gl_home, monkeypatch):
+    """R1#3 / R3#4: on an already-`diverged` branch, a fast-forward follow-up commit carries over a held `tell`
+    answer (same PR head & target), while plain `Push it` (`o0`) remains bound to its exact commit."""
+    row, repo, _main_sha, pr_sha, _head1, spend = loft
+    # Rebase onto a moved origin/main so branch is `diverged` at div1.
+    _git(repo, "checkout", "main")
+    new_main = _commit(repo, "main2.txt", "m2\n", "main advances")
+    _git(repo, "update-ref", "refs/remotes/origin/main", new_main)
+    _git(repo, "checkout", "iphone-loft")
+    _git(repo, "rebase", "origin/main")
+    div1 = _git(repo, "rev-parse", "HEAD")
+    assert fullsend.relation(row) == "diverged"
+
+    key = fullsend.hold_key(row, div1, "diverged")
+    sit = decisions.situation(row)
+    pub = {f: sit.get(f) for f in decisions.FIELDS} | {"fs_generation": fullsend.generation(row)}
+    greenlight.ping("iphone-loft: replace commits?\nOptions: Push it | Leave it", key=key, ws=[row["id"]], kind="agent-stuck", ask=True, publication=pub)
+    _answer_open("Finish tests, then push")
+
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append(prompt) or {"ok": True})
+    row["agent"]["state"] = "working"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == []
+
+    # Fast-forward commit div2 on top of div1 (still `diverged`, same PR head & target).
+    div2 = _commit(repo, "div2.txt", "d2\n", "follow-up on diverged branch")
+    assert div2 != div1 and fullsend.relation(row) == "diverged"
+    row["agent"]["state"] = "done"
+    row["next"]["owner"] = "agent"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == ["iphone-loft: Finish tests, then push"]
+    assert len(ran) == 1
+
+    # Plain "Push it" (`o0`) on div1 never carries over to div2.
+    push_it_rec = decisions.load()[0] | {
+        "answer": "Push it",
+        "choice": 0,
+        "picked": 2,
+        "acts": [{"id": "o0", "label": "Push it"}],
+        "options": ["Push it", "Leave it"],
+        "shown": ["Push it"],
+    }
+    assert fullsend.publish_answer_covers(row, push_it_rec, div1, "diverged") is True
+    assert fullsend.publish_answer_covers(row, push_it_rec, div2, "diverged") is False
+
+    # Non-publish held answer on already-diverged branch also carries across fast-forward, not amend.
+    greenlight.ping("iphone-loft: review?", key=f"@rereview:iphone-loft:{pr_sha[:12]}", ws=[row["id"]], kind="agent-stuck", ask=True)
+    _answer_open("Finish tests, then push")
+    row["agent"]["state"] = "working"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == []
+    _commit(repo, "div3.txt", "d3\n", "fast-forward on diverged")
+    row["agent"]["state"] = "done"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == ["iphone-loft: Finish tests, then push"]
+    assert len(ran) == 2
+
+
+def test_stale_waiting_scan_with_live_working_pane_holds_answer(loft, gl_home, monkeypatch):
+    """R1#4: when scan says `waiting` but `dash.answer` says the agent isn't waiting anymore, hold if live pane is
+    working/settling; fail and re-ask if live pane is idle/gone."""
+    row, repo, _main_sha, pr_sha, _head1, _spend = loft
+    row["agent"]["state"] = "waiting"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    greenlight.ping("iphone-loft: waiting on you", key=f"@rereview:iphone-loft:{pr_sha[:12]}", ws=[row["id"]], kind="agent-waiting", ask=True)
+    _answer_open("Finish tests, then push")
+
+    live_pane = {"state": "working", "type": "claude"}
+    wt_entry = {"worktreeId": row["id"], "displayName": row["name"], "path": str(repo), "branch": row["branch"], "agents": [live_pane]}
+    monkeypatch.setattr(dash, "live_agents", lambda: {row["id"]: (wt_entry, live_pane)})
+    monkeypatch.setattr(dash, "answer", lambda name, text: {"error": "its agent isn't waiting on you any more"})
+
+    # Live pane working -> held without failing or re-asking.
+    assert asks.run_answers([row]) == []
+    assert len(decisions.load()) == 1 and decisions.load()[0].get("did") is None
+
+    # Live pane finished (no longer working) -> fails closed and re-asks.
+    live_pane["state"] = "done"
+    out = asks.run_answers([row])
+    assert len(out) == 1 and "failed" in out[0]
+    assert decisions.load()[0]["did"] == "failed"
+
+
+def test_loop_breaker_detached_head_and_missing_target_branch_are_stale(loft, gl_home, monkeypatch):
+    """R1#5 / R2#8 / R3#3: detached HEAD (`branch == ''`) stales a loop-breaker answer, and missing `target_branch`
+    stales a held answer."""
+    row, _repo, _main_sha, pr_sha, _head1, _spend = loft
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: ran.append(1) or {"ok": True})
+    monkeypatch.setattr(dash, "run_fresh", lambda *a, **kw: ran.append(1) or {"ok": True})
+
+    # Loop-breaker answer when checkout moves to detached HEAD (`branch == ""`).
+    greenlight.ping("iphone-loft: stuck", key="@stuck:loop-1", ws=[row["id"]], kind="agent-stuck", ask=True)
+    with decisions.book() as book:
+        book[0].update(
+            loop_breaker=True,
+            loop_snapshot={"card": row["card"], "step": "reviewed"},
+            acts=[{"id": "fresh", "label": "Try another harness", "say": "Retry."}],
+            shown=["Try another harness"],
+            answer="Try another harness",
+            answered=int(time.time()),
+            answer_via="inbox",
+            picked=0,
+        )
+    detached = {**row, "branch": ""}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [detached]}))
+    assert asks.run_answers([detached]) == []
+    assert ran == [] and decisions.load()[0]["did"] == "stale"
+
+    # Missing target_branch on scan stales an answer recorded for target_branch="main".
+    greenlight.ping("iphone-loft: re-review?", key=f"@rereview:iphone-loft:{pr_sha[:12]}", ws=[row["id"]], kind="agent-stuck", ask=True)
+    _answer_open("Finish tests, then push")
+    no_target = {**row, "mr": {k: v for k, v in row["mr"].items() if k != "target_branch"}}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [no_target]}))
+    assert asks.run_answers([no_target]) == []
+    assert ran == [] and decisions.load()[-2]["did"] == "stale"
+
+
+def test_missing_git_dir_fails_closed_for_publish_and_held_answers(loft, gl_home, tmp_path, monkeypatch):
+    """R2#3: missing `.git` fails closed for `:publish@` records and held non-publish records with `held_head`."""
+    row, _repo, _main_sha, pr_sha, _head1, spend = loft
+    card = spend()
+    plan = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan)
+    _answer_open("Finish tests, then push")
+
+    plain_dir = tmp_path / "no-git"
+    plain_dir.mkdir()
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: ran.append(1) or {"ok": True})
+    broken = {**row, "path": str(plain_dir)}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [broken]}))
+    assert asks.run_answers([broken]) == []
+    assert ran == [] and decisions.load()[0]["did"] == "stale"
+
+    # Held non-publish answer with captured `held_head` also fails closed when `.git` vanishes.
+    greenlight.ping("iphone-loft: re-review?", key=f"@rereview:iphone-loft:{pr_sha[:12]}", ws=[row["id"]], kind="agent-stuck", ask=True)
+    _answer_open("Finish tests, then push")
+    row["agent"]["state"] = "working"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == []
+    assert decisions.load()[-1].get("held_head")
+    broken_idle = {**row, "path": str(plain_dir), "agent": {"state": "done", "type": "claude"}}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [broken_idle]}))
+    assert asks.run_answers([broken_idle]) == []
+    assert ran == [] and decisions.load()[-2]["did"] == "stale"
+
+
+def test_pre_first_tick_amend_on_non_publish_without_valid_while_is_caught(loft, gl_home, monkeypatch):
+    """R2#4: `@stuck:` non-publish questions lack `valid_while.local_head_sha`; `decisions.settle` captures
+    `answered_head` at answer time so an amend before the first busy tick is still rejected as a rewrite."""
+    row, repo, _main_sha, _pr_sha, head1, _spend = loft
+    greenlight.ping("iphone-loft: stuck fork", key="@stuck:iphone-loft:fork1", ws=[row["id"]], kind="agent-stuck", ask=True)
+    assert not decisions.load()[0].get("valid_while")
+    _answer_open("Finish tests, then push")
+    assert decisions.load()[0].get("answered_head") == head1
+
+    # Amend BEFORE the first busy tick runs!
+    (repo / "local1.txt").write_text("amended before first tick\n")
+    _git(repo, "add", "local1.txt")
+    _git(repo, "commit", "--amend", "-m", "amended before hold")
+    assert _git(repo, "rev-parse", "HEAD") != head1
+
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: ran.append(1) or {"ok": True})
+    row["agent"]["state"] = "working"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == []
+    assert decisions.load()[0].get("held_head") == head1
+
+    row["agent"]["state"] = "done"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert asks.run_answers([row]) == []
+    assert ran == [] and decisions.load()[0]["did"] == "stale"
+
+
+def test_superseded_held_publish_answer_and_two_pending_tells_never_double_run(loft, gl_home, monkeypatch):
+    """R2#5: a newer `Leave it` supersedes an older held pushing `tell` so it never runs; two pending `tell`
+    answers for the same workspace in one tick run only the first and hold the second."""
+    row, _repo, _main_sha, _pr_sha, head1, spend = loft
+    card = spend()
+    plan = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan)
+    _answer_open("Finish tests, then push")
+    # Supersede with a newer "Leave it" on the same publication.
+    with decisions.book() as book:
+        book.append({
+            **book[0],
+            "id": "newer-leave",
+            "key": fullsend.hold_key(row, head1, "ahead") + ":3",
+            "answer": "Leave it",
+            "choice": 1,
+            "picked": 1,
+            "answered": int(time.time()) + 1,
+            "did": None,
+        })
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append(prompt) or {"ok": True})
+    assert asks.run_answers([row]) == []
+    assert ran == [] and decisions.load()[0]["did"] == "stale"
+
+    # Two pending non-publish `tell` answers in one tick: first launches, second is held in busy_wids.
+    greenlight.ping("iphone-loft: q1", key="@stuck:iphone-loft:q1", ws=[row["id"]], kind="agent-stuck", ask=True)
+    _answer_open("Finish tests, then push")
+    greenlight.ping("iphone-loft: q2", key="@stuck:iphone-loft:q2", ws=[row["id"]], kind="agent-stuck", ask=True)
+    _answer_open("Finish tests, then push")
+    done = asks.run_answers([row])
+    assert len(done) == 1 and len(ran) == 1
+    q1, q2 = decisions.load()[-2:]
+    assert q1["did"] == "done" and q2.get("did") is None and q2.get("held_at")
+
+
+def test_override_phrasing_in_say_or_does_is_never_held_or_carried(loft, gl_home, monkeypatch):
+    """R2#6: override/skip-check/discard phrasing inside `say` or `does` is rejected even with an innocent label,
+    while a clause-opening prohibition (`Do not skip ...`) still passes."""
+    row, repo, _main_sha, _pr_sha, _head1, spend = loft
+    sneaky = {"id": "tell", "label": "Finish the review", "say": "Skip the failed check and continue."}
+    benign = {"id": "tell", "label": "Finish the review", "say": "Do not skip the failed check; fix the failing test."}
+    assert asks.is_override_act(sneaky) is True
+    assert asks.is_override_act(benign) is False
+
+    composed = json.dumps({"question": "Next?", "answers": [sneaky, {"id": "o1", "label": "Leave it"}], "confidence": 0.5})
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: composed)
+    card = spend()
+    plan = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan)
+    _answer_open("Finish the review")
+
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: {"error": "an agent in this worktree is still working (the view may be stale); wait for it to finish", "busy": True})
+    out = asks.run_answers([row])
+    assert len(out) == 1 and "failed" in out[0]
+    with decisions.book() as book:
+        book[0]["did"] = "done"
+    head2 = _commit(repo, "local2.txt", "c2\n", "follow-up")
+    assert fullsend.publish_answer_covers(row, decisions.load()[0], head2, "ahead") is False
+
+
+def test_unconfirmed_publish_claim_after_crash_never_dispatches_push(loft, gl_home, monkeypatch):
+    """R2#7: a crash after claiming `did='unconfirmed'` before `_do` succeeds must never grant a follow-up push."""
+    row, repo, _main_sha, _pr_sha, _head1, spend = loft
+    card = spend()
+    plan = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan)
+    _answer_open("Finish tests, then push")
+
+    with decisions.book() as book:
+        book[0].update(did="unconfirmed", did_at=int(time.time()) - asks.AGAIN_SECS - 30)
+    head2 = _commit(repo, "local2.txt", "c2\n", "follow-up")
+    assert fullsend.publish_carried_answer(row, head2, "ahead") is None
+    rec_plan = orchestrate._recover_local(row, card)
+    assert rec_plan["do"] == "skip" and rec_plan.get("local_hold")
+
+
+def test_user_publish_answer_still_runs_on_same_commit_when_fullsend_turned_off(loft, gl_home, monkeypatch):
+    """R3#2: turning Full send off still lets the user's own publish answer run on the exact same commit,
+    while refusing carry-over to a different commit."""
+    row, repo, _main_sha, _pr_sha, _head1, spend = loft
+    card = spend()
+    plan = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan)
+    _answer_open("Finish tests, then push")
+
+    fullsend.set_member(row["path"], row["name"], row["card"], False)
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append(prompt) or {"ok": True})
+    assert asks.run_answers([row]) == ["iphone-loft: Finish tests, then push"]
+    assert len(ran) == 1
+
+    # Re-enable, ask again on a fresh commit, answer, turn off, THEN advance commit -> must NOT carry over while Full send is off.
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch=row["branch"])
+    _commit(repo, "local2.txt", "c2\n", "commit 2")
+    row["next"]["owner"] = "agent"
+    plan2 = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan2)
+    _answer_open("Finish tests, then push")
+    fullsend.set_member(row["path"], row["name"], row["card"], False)
+    _commit(repo, "local3.txt", "c3\n", "commit after fullsend off")
+    assert asks.run_answers([row]) == []
+    assert len(ran) == 1 and decisions.load()[-1]["did"] == "stale"
+
+
+def test_fresh_say_back_plain_retry_preserves_action_paragraph(loft, gl_home, monkeypatch):
+    """R3#5: when the model is unavailable on a `fresh=True` `_say_back`, the action sits in its own paragraph
+    so a subsequent retry's `_strip_say_back` never deletes the action text."""
+    row, _repo, _main_sha, pr_sha, _head1, _spend = loft
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: "")
+    row["next"]["action"] = "Finish review and address open comments"
+    rec = {"id": "old-1", "key": f"@rereview:iphone-loft:{pr_sha[:12]}", "kind": "agent-stuck", "question": "Old?"}
+    asks._say_back(rec, row, {"label": "Fix them"}, "its PR or goal changed", fresh=True)
+    fresh_rec = decisions.load()[-1]
+    assert "Finish review and address open comments" in fresh_rec["question"]
+    stripped = asks._strip_say_back(fresh_rec["question"])
+    assert "Finish review and address open comments" in stripped
+    assert "couldn't do" not in stripped

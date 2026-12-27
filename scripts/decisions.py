@@ -674,6 +674,18 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
              closed=None)
     r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
     _pick(r, text)
+    if r.get("via") == "ping" and ":publish@" not in str(r.get("key") or "") and not r.get("answered_head"):
+        pred = r.get("valid_while") if isinstance(r.get("valid_while"), dict) else {}
+        if pred.get("local_head_sha"):
+            r["answered_head"] = pred["local_head_sha"]
+        elif r.get("worktree_id"):
+            row = next((x for x in rows() if x.get("id") == r["worktree_id"]), None)
+            path = (row or {}).get("path")
+            if path and (Path(path) / ".git").exists():
+                with contextlib.suppress(Exception):
+                    import ping_validity  # noqa: PLC0415
+                    if sha := ping_validity.local_head_sha(path):
+                        r["answered_head"] = sha
     if not enqueue:
         return
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick

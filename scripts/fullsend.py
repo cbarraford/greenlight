@@ -614,21 +614,22 @@ def _is_override_answer(rec, act=None):
     import asks  # noqa: PLC0415
     chosen_act = act if act is not None else asks.chosen(rec)
     if chosen_act is not None:
-        return bool(asks.overrides(chosen_act, rec.get("raw") or "") or asks.risky_say(chosen_act.get("say")))
+        return asks.is_override_act(chosen_act, rec.get("raw") or "")
     ans = str(rec.get("answer") or "")
-    return bool(asks.OVERRIDE_RE.search(ans) or asks.risky_say(ans))
+    return bool(asks.OVERRIDE_RE.search(ans) or asks.risky_say(ans) or asks.risky_say(ans, pattern=asks._OVERRIDE_SAY_RE))
 
 
 def publish_answer_covers(row, rec, head, status, *, act=None, allow_same_override=False):
     """Whether an answered `publish@` record applies to `(head, status)` for `row`: exact match on the same commit and
-    state, or a fast-forward follow-up commit on top of the answered `ahead` head with the same PR head, target, goal,
-    branch, and hand-off. Never carries across a rewrite, a changed PR head or target, an audit refusal, or an answer
-    that overrides a block, accepts a failed check, or discards work."""
+    state, or a fast-forward follow-up commit on top of the answered head (`ahead`, or `diverged` for a `tell` answer)
+    with the same PR head, target, goal, branch, and hand-off. Never carries across a rewrite, a changed PR head or
+    target, an audit refusal, or an answer that overrides a block, accepts a failed check, or discards work."""
+    import asks  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
-    m, mr = entry(row), row.get("mr") or {}
-    if not m or not head or not status or not rec:
+    if not rec or rec.get("answer") is None or rec.get("undone") or rec.get("did") == "undone":
         return False
-    if rec.get("answer") is None or rec.get("undo_of") or rec.get("undone") or rec.get("did") == "undone":
+    m, mr = entry(row), row.get("mr") or {}
+    if not m or not head or not status:
         return False
     parsed = parse_publish_key(rec.get("key"), row.get("card"))
     if not parsed or not publication_current(row, rec):
@@ -636,16 +637,19 @@ def publish_answer_covers(row, rec, head, status, *, act=None, allow_same_overri
     ans_head, ans_pr_sha, ans_status = parsed
     if ans_pr_sha != mr.get("sha") or (rec.get("answered") or 0) < (m.get("since") or 0):
         return False
+    chosen_act = act if act is not None else asks.chosen(rec)
     same = head == ans_head and status == ans_status
     if not same:
-        if ans_status != "ahead" or status != "ahead" or not row.get("path"):
+        if ans_status != status or status not in ("ahead", "diverged") or not row.get("path"):
+            return False
+        if status == "diverged" and (not chosen_act or chosen_act.get("id") != "tell"):
             return False
         if local_gates._git(row["path"], "merge-base", "--is-ancestor", ans_head, head) is None:
             return False
-    return bool((same and allow_same_override) or not _is_override_answer(rec, act=act))
+    return bool((same and allow_same_override) or not _is_override_answer(rec, act=chosen_act))
 
 
-def _newest_publish_record(row, *, recs=None):
+def newest_publish_record(row, *, recs=None):
     """The newest effective publish answer for this workspace, PR head, and hand-off, or None if none or withdrawn."""
     card = row.get("card")
     if not card:
@@ -660,7 +664,7 @@ def _newest_publish_record(row, *, recs=None):
             continue
         if d.get("undo_of") and d.get("answer") is None:
             return None
-        if d.get("answer") is None or d.get("did") in ("failed", "stale", "late"):
+        if d.get("answer") is None or d.get("did") in ("failed", "stale", "late", "unconfirmed"):
             continue
         return d
     return None
@@ -671,7 +675,7 @@ def publish_carried_answer(row, head, status, *, recs=None):
     follow-up commits on top of the answered head), or None."""
     if status != "ahead" or not head:
         return None
-    rec = _newest_publish_record(row, recs=recs)
+    rec = newest_publish_record(row, recs=recs)
     return rec if rec and publish_answer_covers(row, rec, head, status) else None
 
 
@@ -689,9 +693,10 @@ def _is_non_pushing_user_reply(row, rec, m):
 def left_local(row, sha, status):
     """Your newest answer about this commit over this PR head, in this state, during this hand-off, was anything that
     doesn't push ("Leave it", "I'll push them myself", or a non-pushing reply): no automatic retry takes it back when the
-    target moves, and on an `ahead` branch it carries over to fast-forward follow-up commits over the same PR head and
-    target (never across a rewrite, a changed PR head or target, or an override). Only your reply counts: a model
-    answering for you never stops the work for good."""
+    target moves, and on an `ahead` branch a leave-it-local choice carries over to fast-forward follow-up commits over
+    the same PR head and target (never across a rewrite, a changed PR head or target, a `tell` instruction, or an
+    override). Only your reply counts: a model answering for you never stops the work for good."""
+    import asks  # noqa: PLC0415
     m, prefix = entry(row), hold_key(row, sha, status)
     if not m or not sha:
         return False
@@ -703,7 +708,9 @@ def left_local(row, sha, status):
     if status != "ahead":
         return False
     carried = publish_carried_answer(row, sha, status, recs=recs)
-    return _is_non_pushing_user_reply(row, carried, m) if carried is not None else False
+    if carried is not None and (asks.chosen(carried) or {}).get("id") in asks.OWN:
+        return False  # a non-pushing `tell` sends an agent; never strand its follow-up commits as "left local"
+    return _is_non_pushing_user_reply(row, carried, m)
 
 
 WAITING = "Its agent is waiting on you, or its workspace waits on your answer, so Full send doesn't push it by itself."

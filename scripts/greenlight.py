@@ -4549,7 +4549,7 @@ def stuck_moot(key, rec, row, card):
         head = local_gates.head_sha(row["path"])
         if key.startswith(fullsend.hold_key(row, head, status)):
             return ""
-        if rec.get("answered") and fullsend.publish_answer_covers(row, rec, head, status):
+        if fullsend.publish_answer_covers(row, rec, head, status):
             return ""
         return "its local work changed"
     if ":rebase@" in key:

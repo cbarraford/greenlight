@@ -509,7 +509,7 @@ def run_fresh(
     if not w:
         return {"error": f"no workspace {name}"}
     if err := pane_err_fn(w, ag):
-        return {"error": err, **({"busy": True} if err in BUSY_PANE_ERRORS else {})}
+        return {"error": err}
     row = scan_row_fn(worktree_id=worktree_id)
     if expected is not None and row.get("rebase"):
         raise asks.StaleAnswer("a rebase is in progress")
