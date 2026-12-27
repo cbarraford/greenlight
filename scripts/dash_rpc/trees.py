@@ -745,9 +745,14 @@ def tree(path: str, every: bool = False) -> Any:
 def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
     """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
     remote's default branch. ("", "") when there's no such ref here."""
+    from _gl import repo_config  # noqa: PLC0415
+
     mr = _scanned_row_for(path=path).get("mr") or {}
-    target = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else []
-    for ref in (*target, "origin/HEAD", "origin/main", "origin/master", "origin/develop"):
+    remote = repo_config.base_remote_name(path)
+    remotes = (remote, "origin") if remote != "origin" else ("origin",)
+    target = [f"{r}/{mr['target_branch']}" for r in remotes] if mr.get("target_branch") else []
+    defaults = [f"{r}/{b}" for r in remotes for b in ("HEAD", "main", "master", "develop")]
+    for ref in (*target, *defaults):
         if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
             return base, ref
     return "", ""

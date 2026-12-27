@@ -11,6 +11,7 @@ import audit
 import diag
 import fullsend
 import harness
+from _gl import repo_config as _repo_config
 from _gl import state_io
 
 
@@ -24,7 +25,8 @@ def _binding(row, head, target):
             or mr.get("state") != "opened" or mr.get("source_branch") != branch or branch == base
             or not all(re.fullmatch("[0-9a-f]{40}", oid or "") for oid in (old, head, target))):
         return None
-    refs = ("HEAD", f"refs/remotes/origin/{branch}", f"refs/remotes/origin/{base}")
+    base_remote = _repo_config.base_remote_name(path)
+    refs = ("HEAD", f"refs/remotes/origin/{branch}", f"refs/remotes/{base_remote}/{base}")
     if (audit.git(path, "symbolic-ref", "-q", "HEAD") != f"refs/heads/{branch}\n"
             or audit.git(path, "rev-parse", *refs) != f"{head}\n{old}\n{target}\n"):
         return None

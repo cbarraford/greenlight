@@ -613,6 +613,21 @@ def _same_remote_host(url_a: str, url_b: str) -> bool:
     return False
 
 
+def base_remote_name(path: str | Path | None) -> str:
+    """Remote name that holds the base/target repo: same-host gh-resolved=base remote, else 'origin'."""
+    files = _git_config_files(path, allow_linked=True)
+    if not files:
+        return "origin"
+    urls, bases = _read_git_remotes(files)
+    origin_url = urls.get("origin") or ""
+    ohost = _bare_host(origin_url)[0] if origin_url else ""
+    for name in bases:
+        if url := urls.get(name):
+            if name == "origin" or not ohost or _same_remote_host(url, origin_url):
+                return name
+    return "origin"
+
+
 def _remote_url(main: str | Path | None) -> str:
     """URL from main's same-host gh-resolved=base remote (else origin, else upstream, else its only remote), without git."""
     files = _git_config_files(main, allow_linked=False)
@@ -626,6 +641,31 @@ def _remote_url(main: str | Path | None) -> str:
             if name == "origin" or not ohost or _same_remote_host(url, origin_url):
                 return url
     return origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
+
+
+def _remotes_of(main: str | Path | None) -> tuple[tuple[str, str], tuple[str, str]]:
+    """((base_host, base_path), (origin_host, origin_path)) from main's .git/config in one read.
+    The second tuple is ('', '') unless base resolved to a different remote than origin."""
+    files = _git_config_files(main, allow_linked=False)
+    if not files:
+        return ("", ""), ("", "")
+    urls, bases = _read_git_remotes(files)
+    origin_url = urls.get("origin") or ""
+    ohost_bare = _bare_host(origin_url)[0] if origin_url else ""
+    base_url = ""
+    for name in bases:
+        if url := urls.get(name):
+            if name == "origin" or not ohost_bare or _same_remote_host(url, origin_url):
+                base_url = url
+                break
+    resolved = base_url or origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
+    base_hp = _remote_host_path(resolved) if resolved else ("", "")
+    if not origin_url or not base_url or base_url == origin_url:
+        return base_hp, ("", "")
+    orig_hp = _remote_host_path(origin_url)
+    if not orig_hp[1] or (orig_hp[0].lower() == base_hp[0].lower() and orig_hp[1].lower() == base_hp[1].lower()):
+        return base_hp, ("", "")
+    return base_hp, orig_hp
 
 
 def remote_of(main: str | Path | None) -> tuple[str, str]:
@@ -739,16 +779,23 @@ def host_stem(host: str, rpath: str) -> str:
 
 
 def stems(project: str | None, main: str | Path | None = None) -> list[str]:
-    """Override stems for a repo, most specific first: [by-host/host__org__repo?, org__repo?, repo]."""
+    """Override stems for a repo, most specific first:
+    [by-host/host__org__repo?, org__repo?, by-host/ohost__fork__repo?, fork__repo?, repo]."""
     raw = str(project or "").strip()
     parts = _parts_of(raw)
     names: list[str] = []
+    ohost, opath = "", ""
     if main:
-        host, rpath = remote_of(main)
+        (host, rpath), (ohost, opath) = _remotes_of(main)
         if hs := host_stem(host, rpath):
             names.append(hs)
     if q := unambiguous_qualified_stem(raw):
         names.append(q)
+    if ohost and opath:
+        if ohs := host_stem(ohost, opath):
+            names.append(ohs)
+        if oq := unambiguous_qualified_stem(opath):
+            names.append(oq)
     if parts and (len(parts) == 1 or "__" not in parts[-1]):
         names.append(parts[-1])
     return list(dict.fromkeys(n for n in names if _valid_stem(n)))
@@ -812,13 +859,17 @@ def hook_stems(main: str | Path | None) -> list[str]:
     """The override files a setup/teardown for main is read from, and reset in, most specific first. Leaves out
     bare-basename fallbacks, remote-less checkouts, ambiguous underscore/dot stems and an org__repo file that a checkout
     of the same path on another forge (host or port) could mean too, so a hook saved for one repo never runs in another."""
-    host, rpath = remote_of(main)
+    (host, rpath), (ohost, opath) = _remotes_of(main)
     if not host or not rpath:
         return []
     out = [host_stem(host, rpath)]
     if (flat := unambiguous_qualified_stem(rpath)) and not _other_host_registered(host, rpath):
         out.append(flat)
-    return [s for s in out if s]
+    if ohost and opath:
+        out.append(host_stem(ohost, opath))
+        if (oflat := unambiguous_qualified_stem(opath)) and not _other_host_registered(ohost, opath):
+            out.append(oflat)
+    return list(dict.fromkeys(s for s in out if s))
 
 
 def hook_override(main: str | Path | None, kind: str) -> tuple[bool, str | None]:

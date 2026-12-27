@@ -542,19 +542,25 @@ def plan(rows=None, cap=None):
 
 
 def default_base(path):
-    ref = adopt.git(path, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", check=False)
-    if ref and adopt._valid_branch(ref):
-        return ref
-    for b in ("origin/main", "origin/master"):
-        if adopt.git(path, "rev-parse", "--verify", "-q", b, check=False):
-            return b
+    from _gl import repo_config  # noqa: PLC0415
+    remote = repo_config.base_remote_name(path)
+    remotes = (remote, "origin") if remote != "origin" else ("origin",)
+    for rem in remotes:
+        ref = adopt.git(path, "symbolic-ref", "--short", "-q", f"refs/remotes/{rem}/HEAD", check=False)
+        if ref and adopt._valid_branch(ref):
+            return ref
+    for rem in remotes:
+        for b in (f"{rem}/main", f"{rem}/master"):
+            if adopt.git(path, "rev-parse", "--verify", "-q", b, check=False):
+                return b
     raise IntakeError("no origin default branch")
 
 
 def create_ws(c):
-    """A worktree for the issue on a fresh `issue-<id>-<slug>` branch off origin's default branch, goal set, no agent."""
+    """A worktree for the issue on a fresh `issue-<id>-<slug>` branch off the base remote's default branch, goal set, no agent."""
+    from _gl import repo_config  # noqa: PLC0415
     path = c["ade"]["path"]
-    adopt.git(path, "fetch", "origin")
+    adopt.git(path, "fetch", repo_config.base_remote_name(path))
     base = default_base(path)
     create_name, restore_sha = adopt._prepare_branch(path, c["name"], base)
     try:

@@ -2117,7 +2117,9 @@ def _named_local_checks(root: Path, gates: list[str], host: str, record_target: 
     if info["invalid"]:
         raise ValueError(f"invalid trusted Local Checks declaration: {local_gates.sanitize(info['invalid'][0])}")
     if not names:
-        files = local_gates.touched(root, base.removeprefix("origin/"))
+        from _gl import repo_config  # noqa: PLC0415
+        br = repo_config.base_remote_name(root)
+        files = local_gates.touched(root, base.removeprefix(f"{br}/").removeprefix("origin/"))
         return [g for g in info["gates"] if g["name"] not in gates and local_gates.applies(g, files, "verify")]
     by_name = {g["name"]: g for g in info["gates"]}
     unknown = [g for g in names if g not in by_name]
@@ -2131,7 +2133,9 @@ def _named_local_checks(root: Path, gates: list[str], host: str, record_target: 
 def _append_local_checks(bundle, root, checks, sha, base, budget):
     import local_gates  # noqa: PLC0415
 
-    result = local_gates.run(root, phase="verify", target=base.removeprefix("origin/"), sha=sha, gates=checks, budget=budget)
+    from _gl import repo_config  # noqa: PLC0415
+    br = repo_config.base_remote_name(root)
+    result = local_gates.run(root, phase="verify", target=base.removeprefix(f"{br}/").removeprefix("origin/"), sha=sha, gates=checks, budget=budget)
     ran = [{"name": r["name"], "ok": r["result"] == "pass", "detail": r["result"],
             "rc": r["rc"], "secs": r.get("secs", 0), "cached": r["cached"]} for r in result["ran"]]
     absent = [g["name"] for g in checks if not any(r["name"] == g["name"] for r in ran)]

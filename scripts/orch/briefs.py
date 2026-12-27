@@ -140,6 +140,7 @@ def conflict_prompt(
     target: str,
     sha: str,
     fullsend_script: Path,
+    base_remote: str = "origin",
 ) -> str:
     """Rewrite a member's conflict-fix prompt to use `fullsend.py integrate`."""
     command = (
@@ -147,10 +148,11 @@ def conflict_prompt(
         f"--full-send-generation {shlex.quote(generation)} --head {shlex.quote(sha)}"
     )
     text = text.replace("OK to git push --force-with-lease", "Use the audited push gate")
-    text = text.replace(
-        f"Merge origin/{target}. Rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack.",
-        f"Run `{command}`.",
-    )
+    for remote in dict.fromkeys((base_remote or "origin", "origin")):
+        text = text.replace(
+            f"Merge {remote}/{target}. Rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack.",
+            f"Run `{command}`.",
+        )
     text = text.replace("gate push --execute --force-with-lease", "gate push --execute")
     return (
         text

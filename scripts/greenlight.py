@@ -3271,6 +3271,7 @@ def mr_summary(r, mr):
         "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == _me() else "review",
         "fork": bool(mr.get("fork")) or (bool(mr.get("source_project_id")) and bool(mr.get("target_project_id"))
                                          and mr["source_project_id"] != mr["target_project_id"]),
+        **({"head_repo": mr["head_repo"]} if mr.get("head_repo") else {}),
         # Basement card byline: forge avatars, username on hover
         "by": _face(mr["author"]), "assignees": [_face(a) for a in mr.get("assignees") or []],
         # hex signals (dashboard): as of this scan

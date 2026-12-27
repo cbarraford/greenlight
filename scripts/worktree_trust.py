@@ -645,11 +645,16 @@ def _untrusted_branch(
     if _marked_untrusted(repo_path, branch, cfg, common_dir, git_dir):
         return True
     bcfg = cfg.get(branch, {})
+    allowed_remotes: tuple[str, ...] = ("origin", ".")
+    if (bcfg.get("remote", "") not in ("", "origin", ".") or bcfg.get("pushremote", "") not in ("", "origin", ".")) and (
+        fo := ade_common.fork_origin(repo_path)
+    ):
+        allowed_remotes = ("origin", ".", fo[2])
     remote = bcfg.get("remote", "")
-    if remote and remote not in ("origin", "."):
+    if remote and remote not in allowed_remotes:
         return True
     push_remote = bcfg.get("pushremote", "")
-    if push_remote and push_remote not in ("origin", "."):
+    if push_remote and push_remote not in allowed_remotes:
         return True
     merge_ref = bcfg.get("merge", "")
     if not merge_ref:
@@ -657,7 +662,7 @@ def _untrusted_branch(
     if not merge_ref.startswith("refs/heads/"):
         return True
     up, seen = merge_ref.removeprefix("refs/heads/"), _seen | {branch}
-    if remote == "origin":  # origin/<up>: only its local twin's own verdict, never where that copy tracks
+    if remote and remote != ".":  # <remote>/<up>: only its local twin's own verdict, never where that copy tracks
         return up != branch and _marked_untrusted(repo_path, up, cfg, common_dir, git_dir)
     return up not in seen and _untrusted_branch(repo_path, up, seen, cfg=cfg, common_dir=common_dir, git_dir=git_dir)
 
@@ -676,6 +681,10 @@ def _is_foreign_base(main: str, base: str | None) -> bool:
                 return _untrusted_branch(main, full.removeprefix("refs/heads/"))
             if full.startswith("refs/remotes/origin/"):  # a review name, or its local twin is marked untrusted (same code)
                 return _marked_untrusted(main, full.removeprefix("refs/remotes/origin/"))
+            if full.startswith("refs/remotes/") and (fo := ade_common.fork_origin(main)):
+                prefix = f"refs/remotes/{fo[2]}/"
+                if full.startswith(prefix):
+                    return _marked_untrusted(main, full.removeprefix(prefix))
             return True
         if ade_common.git(main, "rev-parse", "--verify", "-q", f"{base}^{{commit}}"):
             return True
@@ -693,6 +702,17 @@ def _untrusted_git_worktree(path: str) -> bool:
 def _matches_any_path(candidate: str, targets: list[str]) -> bool:
     exp = os.path.abspath(os.path.expanduser(candidate))
     return any(_same_path(exp, t) for t in targets)
+
+
+def _is_own_fork_mr(path: str, mr: dict) -> bool:
+    """True when `mr` is your own authored fork PR from this checkout's `origin` fork (trusted, not someone else's fork)."""
+    if mr.get("role") != "author" or mr.get("fork") is not True:
+        return False
+    head_repo = mr.get("head_repo")
+    if not isinstance(head_repo, str) or not head_repo:
+        return False
+    fo = ade_common.fork_origin(path)
+    return bool(fo) and fo[1].lower() == head_repo.lower()
 
 
 def _untrusted_verdicts(cwd: str) -> list[dict]:
@@ -717,7 +737,10 @@ def _untrusted_verdicts(cwd: str) -> list[dict]:
         raw_mr = r.get("mr")
         mr = raw_mr if isinstance(raw_mr, dict) else {}
         review_goal = bool(_REVIEW_GOAL_RE.match(str(r.get("goal") or "")))
-        if (mr.get("role") == "review" or mr.get("fork") is True or review_goal) and _matches_any_path(r["path"], targets):
+        if not _matches_any_path(r["path"], targets):
+            continue
+        fork_untrusted = mr.get("fork") is True and not _is_own_fork_mr(r["path"], mr)
+        if mr.get("role") == "review" or fork_untrusted or review_goal:
             out.append({} if review_goal else mr)
     return out
 

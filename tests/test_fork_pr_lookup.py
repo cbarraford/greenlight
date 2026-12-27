@@ -914,3 +914,235 @@ def test_audit_ref_refresh_and_review_subject_use_upstream_on_fork(tmp_path: Pat
           mock.patch.object(fullsend, "rebase_identity", return_value=("id",))):
         subj = audit._review_subject(str(wt), "main")
     assert subj is not None and subj[1][0] == upstream_main_sha
+
+
+# ---- 6. Verification defect regressions: adopt, prompts/base_ref, saved overrides, own-fork trust ----
+
+def test_adopt_create_on_fork_fetches_upstream_and_verifies_sha(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import worktree_trust
+
+    env = _make_fork_checkout(tmp_path)
+    main, upstream_bare, fork_bare = env["main"], env["upstream_bare"], env["fork_bare"]
+    upstream_main_sha = _git(main, "rev-parse", "upstream/main")
+
+    # Make distinct commits: review #22 on upstream vs decoy #22 on fork; same-repo upstream branch; own fork branch; stranger fork #25.
+    scratch = tmp_path / "scratch-work"
+    _git(tmp_path, "clone", "-q", str(upstream_bare), str(scratch))
+    _git(scratch, "checkout", "-q", "-b", "review-pr", upstream_main_sha)
+    (scratch / "rev.txt").write_text("upstream review #22\n", encoding="utf-8")
+    _git(scratch, "add", "rev.txt")
+    _git(scratch, "commit", "-q", "-m", "upstream review 22")
+    upstream_rev_sha = _git(scratch, "rev-parse", "HEAD")
+    _git(scratch, "push", "-q", str(upstream_bare), "HEAD:refs/pull/22/head")
+
+    _git(scratch, "checkout", "-q", "-b", "fork-decoy", upstream_main_sha)
+    (scratch / "decoy.txt").write_text("fork decoy #22\n", encoding="utf-8")
+    _git(scratch, "add", "decoy.txt")
+    _git(scratch, "commit", "-q", "-m", "fork decoy 22")
+    _git(scratch, "push", "-q", str(fork_bare), "HEAD:refs/pull/22/head")
+
+    _git(scratch, "checkout", "-q", "-b", "up-own", upstream_main_sha)
+    (scratch / "up_own.txt").write_text("my branch on upstream\n", encoding="utf-8")
+    _git(scratch, "add", "up_own.txt")
+    _git(scratch, "commit", "-q", "-m", "my branch on upstream")
+    up_own_sha = _git(scratch, "rev-parse", "HEAD")
+    _git(scratch, "push", "-q", str(upstream_bare), "HEAD:refs/heads/up-own")
+
+    _git(scratch, "checkout", "-q", "-b", "my-fork-feat", upstream_main_sha)
+    (scratch / "my_fork.txt").write_text("my branch on fork\n", encoding="utf-8")
+    _git(scratch, "add", "my_fork.txt")
+    _git(scratch, "commit", "-q", "-m", "my branch on fork")
+    my_fork_sha = _git(scratch, "rev-parse", "HEAD")
+    _git(scratch, "push", "-q", str(fork_bare), "HEAD:refs/heads/my-fork-feat")
+
+    _git(scratch, "checkout", "-q", "-b", "stranger-fork", upstream_main_sha)
+    (scratch / "stranger.txt").write_text("stranger fork #25\n", encoding="utf-8")
+    _git(scratch, "add", "stranger.txt")
+    _git(scratch, "commit", "-q", "-m", "stranger fork 25")
+    stranger_sha = _git(scratch, "rev-parse", "HEAD")
+    _git(scratch, "push", "-q", str(upstream_bare), "HEAD:refs/pull/25/head")
+
+    # Route `git fetch` for origin/upstream to the real bare repos while keeping https://github.com/... remote URLs intact.
+    real_adopt_git = adopt.git
+
+    def local_adopt_git(path, *args, check=True):
+        if args and args[0] == "fetch":
+            mapped = list(args)
+            rem_name = ""
+            for idx, tok in enumerate(mapped):
+                if tok == "origin":
+                    rem_name, mapped[idx] = "origin", str(fork_bare)
+                    break
+                if tok == "upstream":
+                    rem_name, mapped[idx] = "upstream", str(upstream_bare)
+                    break
+            if rem_name:
+                for idx, tok in enumerate(mapped):
+                    if tok.startswith("refs/heads/") and ":" not in tok:
+                        mapped[idx] = f"+{tok}:refs/remotes/{rem_name}/{tok.removeprefix('refs/heads/')}"
+            return real_adopt_git(path, *mapped, check=check)
+        return real_adopt_git(path, *args, check=check)
+
+    monkeypatch.setattr(adopt, "git", local_adopt_git)
+
+    def fake_orca(*args):
+        name = args[args.index("--name") + 1]
+        base = args[args.index("--base-branch") + 1]
+        dest = tmp_path / f"wt-{name}"
+        _git(main, "worktree", "add", "-q", "-b", name, str(dest), base)
+        return {"worktree": {"path": str(dest)}}
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca)
+    repo = {"id": str(main), "path": str(main), "forge": "github"}
+
+    # 1. Review PR #22 fetches upstream's refs/pull/22/head (never fork's decoy #22) and marks untrusted.
+    rev_cand = {"project": "org/app", "role": "review", "iid": 22, "title": "Review upstream",
+                "source_branch": "colleague", "repo": repo, "sha": upstream_rev_sha, "forge": "github", "fork": True}
+    rev_out = adopt.create(rev_cand)
+    assert _git(Path(rev_out["path"]), "rev-parse", "HEAD") == upstream_rev_sha
+    assert worktree_trust.is_untrusted_checkout(rev_out["path"]) is True
+
+    # 2. Mismatched expected SHA fails closed rather than checking out the wrong commit.
+    bad_cand = {**rev_cand, "iid": 22, "sha": "f" * 40}
+    with pytest.raises(RuntimeError, match="expected ffffffffffff"):
+        adopt.create(bad_cand)
+
+    # 3. Author's same-repo PR on upstream fetches refs/heads/up-own from upstream and stays trusted.
+    up_cand = {"project": "org/app", "role": "author", "iid": 23, "title": "Upstream branch",
+               "source_branch": "up-own", "repo": repo, "sha": up_own_sha, "forge": "github", "fork": False}
+    up_out = adopt.create(up_cand)
+    assert _git(Path(up_out["path"]), "rev-parse", "HEAD") == up_own_sha
+    assert worktree_trust.is_untrusted_checkout(up_out["path"]) is False
+
+    # 4. Author's own fork PR fetches origin/my-fork-feat, tracks origin, and stays trusted.
+    fork_cand = {"project": "org/app", "role": "author", "iid": 24, "title": "My fork PR",
+                 "source_branch": "my-fork-feat", "repo": repo, "sha": my_fork_sha, "forge": "github",
+                 "fork": True, "head_repo": "you/app"}
+    fork_out = adopt.create(fork_cand)
+    assert _git(Path(fork_out["path"]), "rev-parse", "HEAD") == my_fork_sha
+    assert _git(Path(fork_out["path"]), "rev-parse", "--abbrev-ref", "HEAD@{u}") == "origin/my-fork-feat"
+    assert worktree_trust.is_untrusted_checkout(fork_out["path"]) is False
+
+    # 5. Author PR from a different fork fetches pull ref from upstream and stays untrusted.
+    other_cand = {"project": "org/app", "role": "author", "iid": 25, "title": "Other fork PR",
+                  "source_branch": "stranger-fork", "repo": repo, "sha": stranger_sha, "forge": "github",
+                  "fork": True, "head_repo": "other/app"}
+    other_out = adopt.create(other_cand)
+    assert _git(Path(other_out["path"]), "rev-parse", "HEAD") == stranger_sha
+    assert worktree_trust.is_untrusted_checkout(other_out["path"]) is True
+
+
+def test_prompts_review_scope_and_base_refs_use_upstream_on_fork(tmp_path: Path):
+    import local_gates
+    import orchestrate
+    import prompt_store
+    import ws_state
+
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+    upstream_main_sha = _git(wt, "rev-parse", "upstream/main")
+    origin_main_sha = _git(wt, "rev-parse", "origin/main")
+    assert upstream_main_sha != origin_main_sha
+
+    mr = {
+        "iid": 42, "ref": "#42", "web_url": "https://github.com/org/app/pull/42", "title": "Fix bug",
+        "source_branch": "feat", "target_branch": "main", "sha": sha, "role": "author", "conflicts": True,
+    }
+    row = {"id": str(wt), "name": "feat", "path": str(wt), "branch": "feat", "project": "org/app",
+           "forge": "github", "goal": "Fix #1", "mr": mr}
+
+    # Base refs and touched-file diffs measure against upstream/main, excluding upstream_only.txt from stale origin/main.
+    assert repo_config.base_remote_name(wt) == "upstream"
+    assert ws_state.base_ref(str(wt), mr) == "upstream/main"
+    assert ws_state.touched(row) == ["feature.txt"]
+    assert local_gates.base_ref(str(wt), "main") == "upstream/main"
+    assert local_gates.touched(str(wt), "main") == ["feature.txt"]
+    assert fullsend.conflict_target(row) == upstream_main_sha
+
+    # Conflict, review, and verify prompts all name upstream/main instead of origin/main.
+    for kind in ("conflicts", "review", "verify"):
+        text, _ = prompt_store.filled_prompt(row, kind)
+        assert "upstream/main" in text, (kind, text)
+        assert "origin/main" not in text, (kind, text)
+
+    # Full-send conflict rewrite still replaces step 2 cleanly when the prompt names upstream/main.
+    conflicts_text, _ = prompt_store.filled_prompt(row, "conflicts")
+    fs_conflicts = orchestrate._conflict_prompt({**row, "_fs_generation": "gen1"}, conflicts_text)
+    assert "fullsend.py integrate --full-send-generation gen1" in fs_conflicts
+    assert "Merge upstream/main" not in fs_conflicts
+
+    # Full-send CI text and orchestrate._review_round also target upstream/main.
+    ci_text = prompt_store.full_send_ci("Fix CI.", "feat", "main", base_remote="upstream")
+    assert "merge upstream/main in" in ci_text and "origin/main" not in ci_text
+    rev_round = orchestrate._review_round(row, mr)
+    assert f"git fetch upstream main && git merge-base upstream/main {sha}" in rev_round
+
+
+def test_fork_checkout_loads_saved_origin_overrides_and_allows_update_reset(tmp_path: Path):
+    import dash_settings
+
+    env = _make_fork_checkout(tmp_path)
+    main = env["main"]
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+
+    # Legacy pre-upgrade overrides saved under origin's project (`you/app`).
+    repo_config.set_override("you__app", "lifecycle.auto_merge", True)
+    repo_config.set_override("by-host/github.com__you__app", "setup", "echo legacy-setup")
+
+    # Both regular overrides and executable hooks still apply after resolving to `org/app`.
+    assert repo_config.override_for(main, "org/app")["lifecycle"]["auto_merge"] is True
+    assert repo_config.hook_override(main, "setup") == (True, "echo legacy-setup")
+    explained = {r["key"]: r for r in repo_config.explain(main, "org/app")["keys"]}
+    assert explained["lifecycle.auto_merge"]["value"] is True and explained["lifecycle.auto_merge"]["source"] == "you"
+    assert explained["setup"]["value"] == "echo legacy-setup" and explained["setup"]["source"] == "you"
+
+    # Updating saves under `org/app` and wins over the legacy fork override.
+    stem, fb = dash_settings._choose_override_stem("lifecycle.auto_merge", False, "org/app", str(main))
+    assert stem == "org__app"
+    repo_config.set_override(stem, "lifecycle.auto_merge", False, fallback_stems=fb)
+    assert repo_config.override_for(main, "org/app")["lifecycle"]["auto_merge"] is False
+
+    hstem, hfb = dash_settings._choose_override_stem("setup", False, "org/app", str(main))
+    assert hstem == "by-host/github.com__org__app"
+    repo_config.set_override(hstem, "setup", "echo new-setup", fallback_stems=hfb)
+    assert repo_config.hook_override(main, "setup") == (True, "echo new-setup")
+
+    # Resetting walks top-down across both new and legacy fork layers.
+    for key in ("setup", "setup"):
+        rstem, rfb = dash_settings._choose_override_stem(key, True, "org/app", str(main))
+        repo_config.set_override(rstem, key, reset=True, fallback_stems=rfb)
+    assert repo_config.hook_override(main, "setup") == (False, None)
+
+
+def test_own_fork_pr_stays_trusted_while_review_and_stranger_fork_stay_untrusted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import worktree_trust
+
+    monkeypatch.setattr(greenlight, "ME", "you")
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+
+    worktree_trust.mark_own_worktree(str(wt))
+    prs = [_gh_pr_node(42, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, author="you")]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    info = ade_common.git_info(str(wt))
+    wts = [{**info, "id": str(wt), "worktreeId": str(wt), "displayName": "feat", "comment": "Fix #1", "agents": []}]
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": wts})
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+
+    res = greenlight.scan(save=True)
+    mr = res["rows"][0]["mr"]
+    assert mr is not None and mr["fork"] is True and mr["role"] == "author" and mr["head_repo"] == "you/app"
+    assert worktree_trust.is_untrusted_checkout(str(wt)) is False
+    assert worktree_trust.trust_args("codex", str(wt)) != []
+
+    # Stranger fork PR or review PR on the same checkout must still be untrusted.
+    for bad_mr in (
+        {**mr, "role": "review"},
+        {**mr, "head_repo": "stranger/app"},
+        {**mr, "head_repo": ""},
+    ):
+        (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{**res["rows"][0], "mr": bad_mr}]}), encoding="utf-8")
+        assert worktree_trust.is_untrusted_checkout(str(wt)) is True
+        assert worktree_trust.trust_args("codex", str(wt), bypass=True) == []

@@ -12,6 +12,7 @@ import greenlight
 import harness
 import lifestage
 import ws_state
+from _gl import repo_config as _repo_config
 from _gl import state_io
 
 # Kept as a public name for dashboard callers.
@@ -19,7 +20,7 @@ block_of = lifestage.block_of
 
 
 PROMPTS = greenlight.ROOT / "prompts"  # the defaults everyone starts from: <kind>.md
-COMMON = ("mr", "url", "title", "branch", "target", "sha", "rules", "checklist", "scripts_dir")  # rules, checklist: the lifecycle's ## Rules and ## Checklist
+COMMON = ("mr", "url", "title", "branch", "target", "base_remote", "sha", "rules", "checklist", "scripts_dir")  # rules, checklist: the lifecycle's ## Rules and ## Checklist
 KINDS = {"review": ("last_review_sha", "last_review_base"), "threads": ("threads",), "ci": ("failed_jobs", "pipeline_url", "ci_notes"), "conflicts": (),
          "verify": ("goal", "project", "iid")}  # card order is MOVES
 
@@ -283,7 +284,9 @@ def prompt_vals(r, ci=False):
     lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
     greenlight.seed_row_main(r)
     doc = greenlight.lifecycle_doc(r["project"])
-    return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
+    base_remote = _repo_config.base_remote_name(r.get("path"))
+    return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"),
+                             mr.get("target_branch"), base_remote, mr.get("sha"),
                              doc["rules"] or None, doc["checklist"] or None, str(greenlight.HERE))),
                 last_review_sha=mr.get("reviewed_sha"), last_review_base=mr.get("reviewed_base"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
                 failed_jobs=lines(s for j in mr.get("failed_jobs") or [] if (s := _failed_job_line(j))),
@@ -294,6 +297,9 @@ def filled_prompt(r, kind, vals=None):
     """(text, yours): the row's prompt for kind (prompt_of) with its {vars} filled, the one a card move sends."""
     vals, ok = vals or prompt_vals(r, ci=kind == "ci"), set(COMMON + KINDS[kind])  # first: it seeds the main checkout repo_prompt reads
     text, own = _effective_prompt_of(r["project"].rsplit("/", 1)[-1], kind, r["project"])
+    base_remote = vals.get("base_remote") or _repo_config.base_remote_name(r.get("path"))
+    if base_remote and base_remote != "origin":
+        text = text.replace("origin/{target}", f"{base_remote}/{{target}}")
     text = re.sub(r"\{(\w+)\}", lambda m: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
     return _strip_ctrl(text), own
 
@@ -386,26 +392,28 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
         on_auto = _auto_gates(r, nxt, repo, on, full_send, autorun_config)
         _attach_auto(out, r, mr, mine, on_auto, bool(attempts and attempts.get("stuck")))
     if full_send:
+        base_remote = _repo_config.base_remote_name(r.get("path"))
         for m in out:
             if m["kind"] == "ci" and isinstance(m.get("auto"), str):
-                m["auto"] = full_send_ci(m["auto"], mr.get("source_branch") or r.get("branch") or "the branch", mr.get("target_branch") or "the target")
+                m["auto"] = full_send_ci(m["auto"], mr.get("source_branch") or r.get("branch") or "the branch",
+                                         mr.get("target_branch") or "the target", base_remote=base_remote)
     return out
 
 
 FULL_SEND_CI = ("Full send, a failure that isn't this change's (step 3: flaky, infra, or already broken on {target}): don't stop for me. "
-                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, merge origin/{target} in "
+                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, merge {base_remote}/{target} in "
                 "(rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack), run the "
                 "failed job's own check, and push through the gate (after a rebase, with `--force-with-lease`). Otherwise, if it's flaky or infra, retry "
                 "only the failed jobs, once (`gh run rerun <run id> --failed`; GitLab: `glab ci retry <job id>`). Once per commit: "
                 "if this commit's run was already retried, or {target} fails the same job, stop and say so.")
 
 
-def full_send_ci(text, branch, target):
+def full_send_ci(text, branch, target, base_remote="origin"):
     """A full-send CI fix's unattended brief: the prompt's own 'retry only when I say so' becomes one merge of the target or retry when the
     failure isn't the diff's (a red job nobody may retry otherwise sends every such member back to the user)."""
     for stop in ("don't retry jobs.", "Retry a flaky job only when I say so."):
         text = text.replace(stop, "")
-    return f"{text.rstrip()}\n\n{FULL_SEND_CI.format(branch=branch, target=target)}"
+    return f"{text.rstrip()}\n\n{FULL_SEND_CI.format(branch=branch, target=target, base_remote=base_remote or 'origin')}"
 
 
 
