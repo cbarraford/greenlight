@@ -2305,6 +2305,19 @@ def test_commented_and_inline_remote_headers_honored_in_scan_and_repo_list(tmp_p
     assert scoped[0]["project"] == "org/app"
     assert scoped[0]["mr"] is not None and scoped[0]["mr"]["iid"] == 15453
 
+    # Legacy dotted `[remote.upstream]` and backslash-escaped `[remote "up\stream"]` headers resolve identically.
+    for hdr in ("[remote.upstream]", '[remote "up\\stream"]'):
+        cfg.write_text(text.replace('[remote "upstream"]', hdr, 1))
+        assert _git(main, "config", "remote.upstream.gh-resolved") == "base"
+        assert repo_config.gh_resolved_bases(main) == ["upstream"]
+        assert repo_config.remote_of(main) == ("github.com", "org/app")
+        repos_alt = greenlight.orca("repo", "list")["repos"]
+        entry_alt = next(r for r in repos_alt if os.path.realpath(r["path"]) == os.path.realpath(main))
+        assert entry_alt["gitRemoteIdentity"]["canonicalKey"] == "github.com/org/app"
+        scoped_alt = greenlight.scan(save=False, workspace=str(wt))["rows"]
+        assert scoped_alt[0]["project"] == "org/app"
+        assert scoped_alt[0]["mr"] is not None and scoped_alt[0]["mr"]["iid"] == 15453
+
     # Inline multi-section `[core] [remote "upstream"] gh-resolved = base` also resolves cleanly.
     cfg.write_text(text.replace("\tgh-resolved = base\n", "") + '\n[core] [remote "upstream"] gh-resolved = base\n')
     assert _git(main, "config", "remote.upstream.gh-resolved") == "base"

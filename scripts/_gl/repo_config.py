@@ -563,13 +563,19 @@ _INCLUDE_RE = re.compile(r"\[\s*include(?:if)?\b", re.I)
 _GLOBAL_REMOTE_RE = re.compile(r"\[\s*remote\b", re.I)
 _MULTI_SECTION_RE = re.compile(r'^[ \t]*\[(?:[^\]"\n]|"(?:\\.|[^"\\\n])*")*\][ \t]*\[', re.M)
 _INLINE_REMOTE_RE = re.compile(r'^[ \t]*\[[ \t]*remote(?:[^\]"\n]|"(?:\\.|[^"\\\n])*")*\][ \t]*[^\n#; \t]', re.M | re.I)
+_EXOTIC_REMOTE_RE = re.compile(r'^[ \t]*\[[ \t]*remote(?:\.|[ \t]+"[^"\n\\]*\\)', re.M | re.I)
 _UNCLOSED_SECTION_RE = re.compile(r'^[ \t]*\[(?:[^\]"\n]|"(?:\\.|[^"\\\n])*")*(?:"(?:\\.|[^"\\\n])*\\?)?$', re.M)
 _CFG_ENV_OVERRIDES: tuple[str, ...] = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
 
 
 def _has_inline_section(text: str) -> bool:
-    """Linear O(N) C-regex check for multi-section lines (`[a] [b]`), inline `[remote ...]` entries, or unclosed `[`."""
-    return bool(_MULTI_SECTION_RE.search(text) or _INLINE_REMOTE_RE.search(text) or _UNCLOSED_SECTION_RE.search(text))
+    """Linear O(N) C-regex check for multi-section lines, inline/dotted/escaped `[remote]` headers, or unclosed `[`."""
+    return bool(
+        _MULTI_SECTION_RE.search(text)
+        or _INLINE_REMOTE_RE.search(text)
+        or _EXOTIC_REMOTE_RE.search(text)
+        or _UNCLOSED_SECTION_RE.search(text)
+    )
 _DEFAULT_SYSTEM_GITCONFIG = Path("/etc/gitconfig")
 
 
