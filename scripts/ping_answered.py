@@ -197,7 +197,9 @@ def sweep(frame: Any, live: dict[str, tuple[dict[str, Any], Any]]) -> None:
     try:
         import greenlight  # noqa: PLC0415
         pings, rows, (full, alone) = greenlight.pinged(), frame.scan.get("rows") or [], _scans(frame.scan)
-    except Exception as e:  # noqa: BLE001 - no scan yet, or an unreadable one: snapshot() says so
+    except FileNotFoundError:  # no scan yet: nothing was read to have been answered
+        return
+    except Exception as e:  # noqa: BLE001 - an unreadable scan: snapshot() says so
         diag.event("ping_answered", op="load", **diag.failure(e))
         return
     for r in rows:

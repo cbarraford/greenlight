@@ -44,6 +44,26 @@ def test_install_is_idempotent_preserves_other_hooks_and_remove_restores_them(tm
     assert json.loads(agy.read_text()) == original_agy
 
 
+def test_hooks_left_behind_by_a_deleted_checkout_never_stop_the_agent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    gone = tmp_path / "old checkout" / "agent_hook.py"
+    monkeypatch.setattr(hook_setup, "stable_script", lambda *_: gone)
+    hook_setup.main(["install"])
+    codex, agy = json.loads(hook_setup.codex_path().read_text()), json.loads(hook_setup.agy_path().read_text())
+    for handler in (codex["hooks"]["PreToolUse"][-1]["hooks"][0], agy[hook_setup.AGY_NAME]["PreToolUse"][0]["hooks"][0]):
+        assert subprocess.run(["sh", "-c", handler["command"]], capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
+    capsys.readouterr()
+    hook_setup.main(["status"])
+    out = capsys.readouterr().out
+    assert out.count(f"installed, but {gone} is gone") == 2
+
+    gone.parent.mkdir()
+    gone.touch()
+    hook_setup.main(["status"])
+    assert capsys.readouterr().out == "Codex: installed\nAntigravity: installed\n"
+
+
 def test_invalid_hook_file_is_not_overwritten(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
@@ -112,3 +132,19 @@ def test_installed_codex_hook_survives_delayed_startup(tmp_path, monkeypatch):
             assert [event["event"] for event in hook_relay.receive(sock)] == ["permission"]
         finally:
             hook_relay.close(sock)
+
+
+def test_a_broken_hook_file_is_named_without_a_traceback_and_a_linked_one_stays_a_link(tmp_path):
+    env = {**os.environ, "HOME": str(tmp_path), "CODEX_HOME": str(tmp_path / "codex"), "GREENLIGHT_HOME": str(tmp_path / "gl")}
+    run = lambda *a: subprocess.run([sys.executable, hook_setup.__file__, *a], capture_output=True, text=True, env=env)  # noqa: E731
+    dotfile, link = tmp_path / "dotfiles.json", tmp_path / "codex" / "hooks.json"
+    link.parent.mkdir()
+    link.symlink_to(dotfile)
+    dotfile.write_text('{"hooks": {},}')
+    for action in ("install", "status", "remove"):
+        r = run(action)
+        assert r.returncode == 1 and "Traceback" not in r.stderr and f"{link} isn't valid JSON" in r.stderr
+    assert dotfile.read_text() == '{"hooks": {},}'
+    dotfile.write_text("{}")
+    assert run("install").returncode == 0
+    assert link.is_symlink() and "Stop" in json.loads(dotfile.read_text())["hooks"]

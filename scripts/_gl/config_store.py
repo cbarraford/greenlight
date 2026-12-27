@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from . import paths, state_io
+from .harnesses_gen import ALIASES, HARNESS_IDS
 
 DEFAULT_AGENTS: tuple[str, ...] = ("claude", "codex", "agy")
 
@@ -76,8 +78,11 @@ SCHEMA: dict[str, tuple[type[Any], ...]] = {
     "autonomy": (dict,),
     "away": (dict,),
     "bughunt": (dict,),
+    "by_branch_cache_ttl": (int, float),
     "chat_context": (dict, int, _NONE_TYPE),
     "ci_intel": (dict,),
+    "conflict_radar": (dict,),
+    "context_k": (int,),
     "finish_first": (bool, dict),
     "full_send": (dict,),
     "host_metrics": (dict,),
@@ -85,11 +90,14 @@ SCHEMA: dict[str, tuple[type[Any], ...]] = {
     "ios": (dict,),
     "local_gates": (dict,),
     "macos": (dict,),
+    "microticks": (dict,),
     "orchestrator": (dict,),
+    "peers": (list,),
     "phone": (dict,),
     "routing": (dict,),
     "scrollback_lines": (int,),
     "self_update": (dict,),
+    "stale_forge_max_secs": (int, float),
     "subscriptions": (dict,),
     "system_one": (str, dict, _NONE_TYPE),
     "tryout": (dict,),
@@ -117,6 +125,28 @@ def _format_types(expected: tuple[type[Any], ...]) -> str:
     return " | ".join(names)
 
 
+PEER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # an ssh alias: never an option (-o…), a user@ or a path
+_CAPS = ("max_dispatch", "max_forge_actions", "max_concurrent_agents")  # orchestrator's whole numbers
+
+
+def whole(val: Any) -> int | None:
+    """`val` as a whole number of 0 or more, however a hand edit wrote it (3, 3.0, "3"); None for anything else."""
+    if isinstance(val, str) and val.strip().isdecimal():
+        return int(val)
+    if isinstance(val, bool) or not isinstance(val, int | float) or val < 0 or val != val // 1:  # nan and inf fail the last
+        return None
+    return int(val)
+
+
+def orchestrator_opts(raw: Any) -> dict[str, Any]:
+    """config.json's `orchestrator` settings for a tick: a cap that isn't a whole number is left out, for its default."""
+    opts = dict(raw) if isinstance(raw, dict) else {}
+    for k in _CAPS:
+        if k in opts and (n := whole(opts.pop(k))) is not None:
+            opts[k] = n
+    return opts
+
+
 def validate_config(cfg: Any) -> list[str]:
     """Validate a raw `config.json` object, returning warning strings for unknown or mistyped top-level keys."""
     if not isinstance(cfg, dict):
@@ -131,12 +161,28 @@ def validate_config(cfg: Any) -> list[str]:
             warnings.append(f"unknown key {key!r}")
         elif not _matches_types(val, expected):
             warnings.append(f"key {key!r}: expected {_format_types(expected)}, got {type(val).__name__}")
+        elif key == "orchestrator":
+            warnings += [f"key 'orchestrator': {k!r} must be a whole number of 0 or more, so it's ignored"
+                         for k in _CAPS if val.get(k) is not None and whole(val[k]) is None]
+        elif key == "harnesses":
+            warnings += [f"key 'harnesses': {name!r} must hold an object" for name, entry in val.items() if not isinstance(entry, dict)]
+        elif key == "agents":
+            warnings += [f"key 'agents': no agent called {a!r}" for a in val if a not in (*HARNESS_IDS, *ALIASES)]
+        elif key == "peers":
+            warnings += [f"key 'peers': {p!r} isn't an ssh host alias, so it's ignored (a user or a port goes in ~/.ssh/config)"
+                         for p in val if not (isinstance(p, str) and PEER_RE.fullmatch(p))]
     return warnings
 
 
 def usable(cfg: dict[str, Any]) -> dict[str, Any]:
     """The settings whose value has a type SCHEMA accepts, and the unknown ones: a mistyped one falls back to its default."""
     return {k: v for k, v in cfg.items() if k not in SCHEMA or _matches_types(v, SCHEMA[k])}
+
+
+def has_explicit(key: str, *, path: str | Path | None = None) -> bool:
+    """Whether `config.json` explicitly sets a schema-usable value for `key`."""
+    raw = state_io.stat_cached_json(config_path(path), default=None, copy_result=False)
+    return isinstance(raw, dict) and key in usable(raw)
 
 
 def config(

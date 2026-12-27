@@ -331,8 +331,9 @@ def gh_issues(src):
                           str(FETCH), "--json", "number,title,body,author,url"], timeout=60, tries=2)
 
     def labelers(n):
-        ev = json.loads(greenlight.run(["gh", "api", f"repos/{src['repo']}/issues/{n}/events?per_page=100"], timeout=60, tries=2))
-        adds = [(e.get("actor") or {}).get("login") for e in ev if e.get("event") == "labeled"
+        pages = json.loads(greenlight.run(["gh", "api", "--paginate", "--slurp", f"repos/{src['repo']}/issues/{n}/events?per_page=100"],
+                                          timeout=60, tries=2))  # oldest first: the last label can be on any page
+        adds = [(e.get("actor") or {}).get("login") for ev in pages for e in ev if e.get("event") == "labeled"
                 and (e.get("label") or {}).get("name") == src["label"]]
         return {adds[-1]} - {None} if adds else set()
     return [{"id": str(i["number"]), "ext_id": str(i["number"]), "title": i.get("title"), "body": i.get("body") or "",
@@ -345,7 +346,7 @@ def gl_issues(src):
     q = urllib.parse.urlencode({"state": "opened", "labels": src["label"], "per_page": FETCH})
 
     def labelers(iid):
-        ev = greenlight.gl(f"projects/{proj}/issues/{iid}/resource_label_events?per_page=100")
+        ev = greenlight.gl_all(f"projects/{proj}/issues/{iid}/resource_label_events")
         adds = [(e.get("user") or {}).get("username") for e in ev if e.get("action") == "add"
                 and (e.get("label") or {}).get("name") == src["label"]]
         return {adds[-1]} - {None} if adds else set()
@@ -363,6 +364,12 @@ def _who(u):
     return {str(u.get(k)) for k in ("email", "displayName", "name", "emailAddress", "accountId") if u.get(k)} if isinstance(u, dict) else set()
 
 
+def _last_by(changes, actor, *applied):
+    """Who made the latest change passing each `applied` test. Linear and Jira list changes newest first. Someone who
+    applied the trigger before it was taken off and put back doesn't vouch for whoever put it back."""
+    return set().union(*(_who(next((c for c in changes or [] if test(c)), {}).get(actor)) for test in applied))
+
+
 def linear_issues(src):
     flt = {"team": {"key": {"eq": src["team"]}}}
     if src.get("state"):
@@ -372,13 +379,9 @@ def linear_issues(src):
     nodes = ((linear(src, LINEAR_Q, {"filter": flt, "n": FETCH}).get("issues") or {}).get("nodes")) or []
 
     def trig(h):
-        who = set()
-        for e in (h or {}).get("nodes") or []:
-            hit = (src.get("state") and (e.get("toState") or {}).get("name") == src["state"]) or \
-                  (src.get("label") and any(lb.get("name") == src["label"] for lb in e.get("addedLabels") or []))
-            if hit:
-                who |= _who(e.get("actor"))
-        return who
+        return _last_by((h or {}).get("nodes"), "actor",
+                        lambda e: src.get("state") and (e.get("toState") or {}).get("name") == src["state"],
+                        lambda e: src.get("label") and any(lb.get("name") == src["label"] for lb in e.get("addedLabels") or []))
     return [{"id": n["identifier"], "ext_id": n["id"], "title": n.get("title"), "body": n.get("description") or "",
              "author": _who(n.get("creator")), "url": n.get("url"), "triggered_by": functools.partial(trig, n.get("history"))}
             for n in nodes if isinstance(n, dict) and n.get("identifier")]
@@ -396,14 +399,13 @@ def jira_issues(src):
     base = src["url"].rstrip("/")
 
     def trig(cl):
-        who = set()
-        for h in (cl or {}).get("histories") or []:
-            for it in h.get("items") or []:
-                to = str(it.get("toString") or "")
-                if (it.get("field") == "labels" and src.get("label") and src["label"] in to.split()) or \
-                        (it.get("field") == "status" and src.get("state") and to == src["state"]):
-                    who |= _who(h.get("author"))
-        return who
+        def labeled(it):  # both strings hold every label: one it had already wasn't applied by this change
+            before, after = (str(it.get(k) or "").split() for k in ("fromString", "toString"))
+            return it.get("field") == "labels" and src.get("label") in after and src["label"] not in before
+        return _last_by((cl or {}).get("histories"), "author",
+                        lambda h: any(labeled(it) for it in h.get("items") or []),
+                        lambda h: src.get("state") and any(it.get("field") == "status" and it.get("toString") == src["state"]
+                                                           for it in h.get("items") or []))
     return [{"id": i["key"], "ext_id": i["key"], "title": (i.get("fields") or {}).get("summary"),
              "body": adf_text((i.get("fields") or {}).get("description")), "author": _who((i.get("fields") or {}).get("reporter")),
              "url": f"{base}/browse/{i['key']}", "triggered_by": functools.partial(trig, i.get("changelog"))}
@@ -452,21 +454,23 @@ def _verdict(src, iss, ctx):
         return "skip", f"linked: {ctx['links'][k].get('status', 'active')}"
     if not valid_id(src["kind"], iss["id"]):
         return "skip", "unexpected issue id"
-    repo = ctx["repos"].get(src["repo"])
+    # GitHub and GitLab ignore case in a repo's name; the remote's spelling is the one workspaces carry
+    proj = next((p for p in ctx["repos"] if p.lower() == src["repo"].lower()), "")
+    repo = ctx["repos"].get(proj)
     if not repo:
         return "no-repo", f"no repo in the ADE for {src['repo']}"
     name = branch_name(iss["id"], iss.get("title"))
     if not adopt._valid_branch(name):
         return "skip", "no valid branch name"
     stem = f"issue-{slug(iss['id'], 24)}"  # any workspace on this issue's branch, whatever the title says now
-    if any(p == src["repo"] and isinstance(b, str) and (b == stem or b.startswith(f"{stem}-")) for p, b in ctx["covered"]):
+    if any(p == proj and isinstance(b, str) and (b == stem or b.startswith(f"{stem}-")) for p, b in ctx["covered"]):
         return "skip", "covered: a workspace already has its branch"
     ok, why = allowed(src, iss)
     if not ok:
         return "skip", why
     if len(ctx["create"]) >= ctx["room"]:
         return "deferred", ctx["room_why"]
-    iss.update(key=k, kind=src["kind"], source=sid(src), repo=src["repo"], ade=repo, name=name, goal=goal(iss["id"], iss.get("title")))
+    iss.update(key=k, kind=src["kind"], source=sid(src), repo=proj, ade=repo, name=name, goal=goal(iss["id"], iss.get("title")))
     return "create", why
 
 
@@ -531,7 +535,7 @@ def plan(rows=None, cap=None):
             iss.update(verdict=verdict, reason=reason, source=sid(src))
             if verdict == "create":
                 ctx["create"].append(iss)
-                ctx["covered"].add((src["repo"], iss["name"]))
+                ctx["covered"].add((iss["repo"], iss["name"]))
             items.append(iss)
     return {"enabled": True, "held": held, "land_queue": [str(r.get("name") or "") for r in queued],
             "items": items, "create": ctx["create"], "errors": errors}
@@ -704,13 +708,25 @@ def _resolve(link, rows, rows_ts):
     return None, "gone" if scanned else "unscanned"
 
 
+def _end_removed(link, rows, rows_ts):
+    """A link whose source left the config has no ticket to update: it ends with its workspace, or it would count
+    toward max_active for good."""
+    row = row_for(link, rows)
+    if row is None and rows_ts and rows_ts > link.get("created", 0) + 60:
+        link["status"] = "gone"
+    elif row is not None and (state := (row.get("mr") or {}).get("state")) in ("merged", "closed"):
+        link["status"] = "done" if state == "merged" else "closed"
+
+
 def sync(rows=None, rows_ts=None, dry_run=False):
     """Post each active link's new MR state to its ticket, once per (state, MR url). -> [{key, did, step}]."""
     if not enabled():
         return []
     if rows is None:
         rows, rows_ts = adopt.current_rows()
-    srcs = {sid(s): s for s in settings().get("sources") or [] if not source_problem(s)}
+    sources = settings().get("sources") or []
+    srcs = {sid(s): s for s in sources if not source_problem(s)}
+    known = {sid(s) for s in sources if isinstance(s, dict)}  # misconfigured ones too: those come back once fixed
     out = []
     with locked():
         st = load_state()
@@ -718,6 +734,9 @@ def sync(rows=None, rows_ts=None, dry_run=False):
             if link.get("status", "active") != "active":
                 continue
             if (src := srcs.get(link.get("source"))) is None:
+                if link.get("source") not in known and not dry_run:
+                    _end_removed(link, rows, rows_ts)
+                    save_state(st)
                 out.append({"key": k, "did": "no_source", "step": None})
                 continue
             try:

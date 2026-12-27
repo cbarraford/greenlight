@@ -146,16 +146,18 @@ enum Outcome: Equatable {
 
 /// Where a phone server may be: https anywhere, plain http only on this device in Debug builds (tests).
 enum HostAddress {
-    static func parse(_ text: String) -> URL? {
+    #if DEBUG
+    static let defaultAllowLoopbackHTTP = true
+    #else
+    static let defaultAllowLoopbackHTTP = false
+    #endif
+
+    static func parse(_ text: String, allowLoopbackHTTP: Bool = defaultAllowLoopbackHTTP) -> URL? {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var c = URLComponents(string: raw.contains("://") ? raw : "https://" + raw),
               let scheme = c.scheme?.lowercased(), let host = c.host?.lowercased(), !host.isEmpty,
               c.user == nil, c.password == nil else { return nil }
-        #if DEBUG
-        let allowed = scheme == "https" || (scheme == "http" && ["127.0.0.1", "localhost"].contains(host))
-        #else
-        let allowed = scheme == "https"
-        #endif
+        let allowed = scheme == "https" || (allowLoopbackHTTP && scheme == "http" && ["127.0.0.1", "localhost"].contains(host))
         guard allowed else { return nil }
         c.scheme = scheme
         c.host = host
@@ -178,7 +180,7 @@ struct PairLink: Hashable, Sendable {
     init?(_ link: URL) {
         guard link.scheme?.lowercased() == "greenlight", link.host()?.lowercased() == "pair",
               let q = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems,
-              let url = q.first(where: { $0.name == "url" })?.value.flatMap(HostAddress.parse),
+              let url = q.first(where: { $0.name == "url" })?.value.flatMap({ HostAddress.parse($0) }),
               let code = q.first(where: { $0.name == "code" })?.value else { return nil }
         self.init(url: url, code: code)
     }
@@ -233,18 +235,20 @@ enum API {
         return v
     }
 
-    static func pair(_ link: PairLink, phone: String) async throws(Trouble) -> Host {
+    /// `held`: this phone's token for that address, if it has one. A host that already allowed this phone doesn't ask about it again.
+    static func pair(_ link: PairLink, phone: String, held: String? = nil) async throws(Trouble) -> Host {
         struct Paired: Decodable { let token: String, name: String, device: String }
-        let (code, data, _) = try await call("POST", link.url.appending(path: "v1/pair"), body: ["code": link.code, "name": phone])
+        let (code, data, _) = try await call("POST", link.url.appending(path: "v1/pair"), token: held, body: ["code": link.code, "name": phone])
         guard code == 200 else { throw fault(code, data) }
         let p = try decode(Paired.self, data)
         return Host(url: link.url, name: p.name, token: p.token, device: p.device)
     }
 
-    /// The host's open questions, or nil when they're the ones `etag` came with.
+    /// The host's open questions, each id once so the app, the badge and the widget count the same, or nil when they're the ones `etag` came with.
     static func questions(_ h: Host, etag: String?) async throws(Trouble) -> (questions: [Question], etag: String?)? {
         struct Page: Decodable { let questions: [Question] }
-        return try await page(Page.self, h, "v1/questions", etag).map { ($0.0.questions, $0.1) }
+        var ids = Set<String>()
+        return try await page(Page.self, h, "v1/questions", etag).map { ($0.0.questions.filter { ids.insert($0.id).inserted }, $0.1) }
     }
 
     static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }

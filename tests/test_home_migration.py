@@ -177,7 +177,9 @@ def test_scan_reads_the_old_state(home):
     assert set(rows) == set(BRANCHES)
     assert rows["fix-auth"]["goal"] == "Merge !42" and rows["fix-auth"]["mr"]["iid"] == 42
     # the old pass still counts at its commit, whatever fields its receipt lacks: on to the next step, not verified again
-    assert (rows["fix-auth"]["next"]["step"], rows["fix-auth"]["next"]["owner"]) == ("ready", "me")
+    # and Full send, which only the later homes have, marks it ready itself
+    owner = "greenlight" if (home.path / "fullsend.json").exists() else "me"
+    assert (rows["fix-auth"]["next"]["step"], rows["fix-auth"]["next"]["owner"]) == ("ready", owner)
     assert rows["add-metrics"]["next"]["step"] == "verified"  # none, an uncertain one, or a broken one: not a pass
     saved = home.json("last.json")
     assert {r["name"] for r in saved["rows"]} == set(BRANCHES)
@@ -693,7 +695,7 @@ def test_every_reader_agrees_an_odd_value_is_off(gl_home):
     for value, on in ((True, True), (1, True), ("true", True), ("false", False), (None, False), ("x", False), ([1], False)):
         autos = {"greenlight": {"kind": "orchestrator", "schedule": "*/5 * * * *", "enabled": value}}
         (gl_home / "automations.json").write_text(json.dumps(autos))
-        assert microtick.orchestrator_enabled() is on and bool(brief._collect_enabled_automations(autos)) is on, value
+        assert microtick.orchestrator_enabled() is on and bool(brief._collect_enabled_automations(autos, int(time.time()))) is on, value
         checks = {c["check"]: c for c in diag.doctor(quick=True)["checks"]}
         assert ("auto_timer" in checks) is on and (checks.get("tick_driver", {}).get("state") == "timer") is on, value
 

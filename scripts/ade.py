@@ -120,14 +120,34 @@ def get(n=None):
 
 
 class Usage(ValueError):
-    """A call missing a flag its verb needs: the caller's mistake, not a crash."""
+    """A call missing a flag its verb needs, or naming no verb at all: the caller's mistake, not a crash."""
 
 
-NEEDS = {("terminal", "read"): ("terminal",), ("terminal", "send"): ("terminal",), ("worktree", "create"): ("repo", "name")}
+HELP = """greenlight.py ade <noun> <verb> [--flag value ...]   (prints JSON; <id> is a workspace's path)
+
+  repo list
+  worktree list | ps
+  worktree show   --worktree id:<id>
+  worktree create --repo id:<repo path> --name <branch> [--comment "<goal>"] [--agent <agent>|auto] [--prompt "<brief>"]
+                  [--base-branch <ref>] [--model <id>] [--effort <level>] [--change "<what the user asked to change>"]
+  worktree set    --worktree id:<id> --comment "<goal>"
+  worktree rm     --worktree id:<id> [--force]
+  agent launch    --worktree id:<id> [--agent <agent>|auto] [--prompt "<brief>"] [--model <id>] [--effort <level>]
+  terminal list
+  terminal read   --terminal <handle> [--limit <lines>]
+  terminal send   --terminal <handle> --text "<text>" [--enter]"""
+
+
+NEEDS = {("terminal", "read"): ("terminal",), ("terminal", "send"): ("terminal",), ("worktree", "create"): ("repo", "name"),
+         ("worktree", "set"): ("worktree",), ("worktree", "rm"): ("worktree",), ("worktree", "remove"): ("worktree",),
+         ("agent", "launch"): ("worktree",)}
+CALLS = "worktree ps|list|show|create|set|rm, terminal list|read|send, agent launch, repo list (`greenlight.py ade --help` has their flags)"
 
 
 def dispatch(b, *args):
     """An `orca <noun> <verb> --flag v …` call answered through backend b's contract, in Orca's JSON shape."""
+    if len(args) < 2:
+        raise Usage(f"say what to do: {CALLS}")
     noun, verb, f = *args[:2], ade_common.flags(args[2:])
     if missing := [k for k in NEEDS.get((noun, verb), ()) if f.get(k) in (None, True, "")]:  # True: no value after it; "": --k= or --k ''
         raise Usage(f"{noun} {verb} needs " + " and ".join(f"--{k} <value>" for k in missing))
@@ -156,7 +176,7 @@ def dispatch(b, *args):
             b.set_goal(wid, f["comment"] if isinstance(f["comment"], str) else "")
         return {}
     off = {"hooks": False} if f.get("hooks") == "off" else {}  # --hooks off: the caller ran (or skipped) the repo's hook itself
-    if noun == "worktree" and verb == "rm":
+    if noun == "worktree" and verb in ("rm", "remove"):
         b.remove(wid, force="force" in f, **off)
         return {"removed": wid}
     if noun == "worktree" and verb == "create":
@@ -166,7 +186,7 @@ def dispatch(b, *args):
                         comment if isinstance(comment, str) else "", f.get("agent") or None, f.get("prompt") or "", **off, **launch_kw)
     if noun == "repo" and verb == "list":
         return b.repos()
-    raise RuntimeError(f"orca {noun} {verb} has no {getattr(b, 'NAME', 'backend')} equivalent")
+    raise RuntimeError(f"{noun} {verb} has no {getattr(b, 'NAME', 'backend')} equivalent; there is: {CALLS}")
 
 
 def call(*args, n=None):

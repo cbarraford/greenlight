@@ -180,7 +180,7 @@ enum DashboardCommand {
     case context(items: [[String: Any]])
     case rescan
     case usageReset(raw: [String: Any])
-    case page(name: String, req: Int?, fresh: Bool, quick: Bool, host: String?)
+    case page(name: String, path: String?, req: Int?, fresh: Bool, quick: Bool, host: String?)
     case transcript(name: String, before: String)
     case logextras(name: String, text: String, req: Int)
     case logshare(name: String, text: String, req: Int)
@@ -311,7 +311,7 @@ enum DashboardCommand {
             return .usageReset(raw: body)
         case "page":
             guard let name = d.string("name") else { return nil }
-            return .page(name: name, req: d.int("req"), fresh: d.bool("fresh"), quick: d.bool("quick"), host: d.string("host"))
+            return .page(name: name, path: d.string("path"), req: d.int("req"), fresh: d.bool("fresh"), quick: d.bool("quick"), host: d.string("host"))
         case "transcript":
             guard let name = d.string("name") else { return nil }
             return .transcript(name: name, before: d.string("before") ?? "")
@@ -436,6 +436,7 @@ enum TerminalCommand {
     case band(color: String)
     case trees
     case rescan
+    case bug
     case usageReset(raw: [String: Any])
     case turn(tid: Int, session: String, ws: String)
     case history(tid: Int, session: String, ws: String)
@@ -444,7 +445,7 @@ enum TerminalCommand {
     case palette(actionsMode: Bool)
     case dwim(text: String)
     case dwimUndo(id: UUID?)
-    case url(url: String)
+    case url(url: String, ws: String?)
     case openFile(ws: String, rawPath: String, cwd: String?, line: Int?, col: Int?)
     case settings(repo: String?, kind: String, tab: String?)
     case up
@@ -531,6 +532,8 @@ enum TerminalCommand {
             return .trees
         case "rescan":
             return .rescan
+        case "bug":
+            return .bug
         case "usageReset":
             return .usageReset(raw: body)
         case "turn":
@@ -556,7 +559,7 @@ enum TerminalCommand {
         case "dwimUndo":
             return .dwimUndo(id: d.uuid("id"))
         case "url":
-            return .url(url: d.string("url") ?? "")
+            return .url(url: d.string("url") ?? "", ws: d.string("ws"))
         case "openFile":
             return .openFile(
                 ws: d.string("ws") ?? "",
@@ -687,6 +690,7 @@ struct DashboardJS {
     func ran(_ payload: [String: Any]) { web.callJS("window.mc && mc.ran", [payload]) }
     func ran(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.ran", payload) }
     func keysLeft(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysLeft", done: done) }
+    func editor(_ name: String) { web.callJS("window.mc && mc.editor", [name]) }
     func setOrbWidth(_ width: String) {
         web.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [width])
     }
@@ -712,6 +716,8 @@ struct TerminalJS {
     func runPaletteActionIfRestored(_ args: [Any], done: @escaping (Any?, Error?) -> Void) {
         web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args, done: done)
     }
+    func chiefTabs(done: @escaping (Any?, Error?) -> Void) { web.callJS("window.term && term.chiefTabs", [], done: done) }
+    func chiefAct(_ args: [String], done: @escaping (Any?, Error?) -> Void) { web.callJS("window.term && term.chiefAct", args, done: done) }
     func isRestored(done: @escaping (Any?, Error?) -> Void) {
         web.callJS("() => window.term?.isRestored?.() ? 1 : 0", done: done)
     }
@@ -754,6 +760,7 @@ struct TerminalJS {
     func mode(mode: Any, lightBg: Any, lightFg: Any) { web.callJS("window.term && term.mode", [mode, lightBg, lightFg]) }
     func asked(_ workspaces: [String]) { web.callJS("window.term && term.asked", [workspaces]) }
     func localName(_ name: String) { web.callJS("window.term && term.localName", [name]) }
+    func editor(_ name: String) { web.callJS("window.term && term.editor", [name]) }
     func slide(_ value: Double) { web.callJS("window.term && term.slide", [value]) }
     func newWindowIfFree() { web.callJS("window.newWindowIfFree") }
 }
@@ -791,6 +798,7 @@ struct DashboardSyncState: Equatable {
     var decisionsSig = ""
     var chat = ""
     var orb = ""
+    var editor = ""
 
     /// Resets all cached keys (e.g. when an L1 dashboard page reloads).
     mutating func reset() {
@@ -802,6 +810,7 @@ struct DashboardSyncState: Equatable {
         decisionsSig = ""
         chat = ""
         orb = ""
+        editor = ""
     }
 
     /// Resets per-surface keys pushed on the next tick after main dashboard `ready` (preserving `repos`).
@@ -811,6 +820,7 @@ struct DashboardSyncState: Equatable {
         decisions = ""
         chat = ""
         orb = ""
+        editor = ""
     }
 
     /// Forces bell and decisions to re-push on the next tick when scoped state changes.
@@ -832,10 +842,12 @@ struct TerminalSyncState: Equatable {
     var themeName = ""
     var localName = localDefault
     var sidebarSlide = 0.25
+    var editor = ""
 
     mutating func reset() {
         themeName = ""
         localName = localDefault
         sidebarSlide = 0.25
+        editor = ""
     }
 }

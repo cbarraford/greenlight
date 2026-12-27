@@ -945,6 +945,11 @@ def test_checked_merge_and_orchestrate_drift_guard_benefits_every_merge(
     assert len(subproc_cmds) == 1
     assert any("Merged #30" in e["summary"] for e in ws_state.activity_of(ws_state.load("ws-30")))
 
+    # A merge queue only lines the PR up: gh exits 0 and the PR is still open, so nothing says it merged
+    monkeypatch.setattr(audit, "forge_refs", lambda *a: audit._ForgeRefs("cccc8888", "release-2", "toid2"))
+    assert audit.checked_merge("github", "octo/greenlight", "30", "release-2", "cccc8888", "toid2", cmd) == 0
+    assert ws_state.activity_of(ws_state.load("ws-30"))[0]["summary"].startswith("Queued to merge: #30")
+
 
 def test_multi_worktree_same_mr_drift_guard(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     wt1, wt2 = tmp_path / "wt-a", tmp_path / "wt-b"

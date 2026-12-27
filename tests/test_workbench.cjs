@@ -63,6 +63,12 @@ test("parse and pairs: files in numstat order, hunks with old and new numbers, a
     {mode: "head"})), "Notes on the diff (uncommitted changes):\n- a:2: x\n- b:4-6: y\n- c:9 (removed): z");
 });
 
+test("parse: a removed line that starts with \"-- \" is a line, not a file header", async page => {
+  const ls = await page.evaluate(() => GLDiff.parse({files: [["a.sql", "1", "2"]], status: ["M"],
+    patch: "diff --git a/a.sql b/a.sql\nindex 1..2 100644\n--- a/a.sql\n+++ b/a.sql\n@@ -1,3 +1,2 @@\n select 1;\n--- drop old rows\n-delete from t;\n+++ x\n"})[0].hunks[0].lines.map(l => l.k + l.t));
+  assert.deepEqual(ls, [" select 1;", "--- drop old rows", "-delete from t;", "+++ x"]);
+});
+
 /* ---------- the Diff tab on Center's workspace page ---------- */
 test("Diff tab: unified by default, patch text stays text, +/− glyphs kept; Split pairs the sides and the choice is kept", async page => {
   await openDiff(page);
@@ -157,7 +163,7 @@ test("an idle agent: the hint says one starts with the notes; a waiting agent bl
   assert.match(await page.$eval("#wp-dhint", e => e.textContent), /waiting on a question/);
 });
 
-test("compare mode, errors and big diffs: Uncommitted re-asks; an error offers Retry; a cut diff offers Open in editor", async page => {
+test("compare mode, errors and big diffs: Uncommitted re-asks; an error offers Retry; a cut diff offers Open in the picked editor", async page => {
   await openDiff(page);
   await page.click("#main .wdiff .seg button:has-text('Uncommitted')");
   assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", req: (await lastPost(page, "tree")).req, host: "", path: "/w/feat-x", text: "head"});
@@ -168,9 +174,10 @@ test("compare mode, errors and big diffs: Uncommitted re-asks; an error offers R
   assert.match(await page.textContent("#main .wdload.err"), /not a git checkout/);
   await page.click("#main .wdload.err button:has-text('Retry')");
   assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", req: (await lastPost(page, "tree")).req, host: "", path: "/w/feat-x", text: "head"});
+  await page.evaluate(() => mc.editor("Zed"));  // Settings › Editor, as the app sends it
   await reply(page, {...DIFF, mode: "head", cut: true, files: [], status: [], patch: ""});
   assert.match(await page.textContent("#main .dcut.big"), /The rest is cut \(over 300 KB\)/);
-  await page.click("#main .dcut.big button:has-text('Open in editor')");
+  await page.click("#main .dcut.big button:has-text('Open in Zed')");
   assert.deepEqual(await lastPost(page, "edit"), {cmd: "edit", path: "/w/feat-x"});
   await page.evaluate(() => window.mc.tree({op: "edit", path: "/w/feat-x", error: "No Zed, Cursor or VS Code installed"}));
   assert.match(await page.textContent(".toast"), /Didn't open the editor/);
@@ -190,6 +197,12 @@ test("lifecycle bar: Merge arms then merges (Cancel and 5s disarm); Mark ready a
   assert.equal((await posts(page, "merge")).length, 0, "the first click only arms it");
   await page.click("#wp-mergeno");
   assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Merge !7");
+  await page.locator("#wp-merge").dblclick();
+  await page.click("#wp-mergeno"); await page.focus("#wp-merge");
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "a double-click or a held Enter only arms it");
+  await page.click("#wp-mergeno");
   await page.click("#wp-merge"); await page.click("#wp-merge");
   assert.deepEqual(await lastPost(page, "merge"), {cmd: "merge", path: "/w/feat-x"});
   assert.equal(await page.$eval("#wp-merge", b => b.disabled), true, "busy while it merges");
@@ -227,6 +240,14 @@ test("Edit goal: inline, Save sends tree goal, Esc cancels without leaving the p
   await page.click("#wp-goal"); await page.focus("#wp-goaltext"); await page.keyboard.press("Escape");
   assert.equal(await page.$("#wp-goaltext"), null, "Esc cancels the edit");
   assert.ok(await page.$("#wp-goal"), "and the page stays");
+  // a half-written goal is there again after a look at another workspace; one that saves meanwhile isn't
+  await page.click("#wp-goal"); await page.fill("#wp-goaltext", "Half a thought");
+  await page.evaluate(() => { openPage("deploy-z"); openPage("feat-x") });
+  assert.equal(await page.$eval("#wp-goaltext", t => t.value), "Half a thought");
+  await page.click("#wp-goalsave");
+  await page.evaluate(() => { openPage("deploy-z"); window.mc.tree({op: "goal", path: "/w/feat-x", ok: true}); openPage("feat-x") });
+  assert.equal(await page.$("#wp-goaltext"), null);
+  await page.click("#wp-goal"); assert.equal(await page.$eval("#wp-goaltext", t => t.value), "Half a thought", "saved from another page: the new goal"); await page.keyboard.press("Escape");
 });
 
 test("Steward, Park and Hold toggle with their state; Hold goes through tree hold and shows from the goal", async page => {
@@ -342,11 +363,11 @@ test("edge cases: renamed files don't duplicate, split context notes survive lay
   await page.click("#wp-hold");
   await page.evaluate(() => window.mc.tree({op: "hold", path: "/w/deploy-z", ok: true, goal: "", hold: false}));
   assert.equal(await page.$eval("#wp-hold", b => b.getAttribute("aria-pressed")), "false", "empty goal_live doesn't fall back to stale p.goal");
-  assert.match(await page.textContent("#main .facts"), /No goal in the Orca comment/);
+  assert.match(await page.textContent("#main .facts"), /No goal set/);
 
   // invalid workspace path fails cleanly with toast instead of hanging
   await page.evaluate(() => {
-    const p = puckOf("deploy-z"); p.path = "/w/has space";
+    const p = puckOf("deploy-z"); p.path = "/w/has;semicolon";
     openPage("deploy-z");
   });
   await page.click("#wp-del");
@@ -431,6 +452,25 @@ test("reopen at file and line, explicit file wins, superseded loads cannot navig
   await page.click("#wp-tab-overview");
   await reply(page, big);
   assert.equal(await page.getAttribute("#wp-tab-overview", "aria-selected"), "true");
+});
+
+test("reopen where Back left it: the last scroll, not the last one saved, and a removed line, not the new one of its number", async page => {
+  const big = {...DIFF, files: [["a.py", "60", "60"]], status: ["M"], patch: "diff --git a/a.py b/a.py\n@@ -1,60 +1,60 @@\n" + "-a\n".repeat(60) + "+b\n".repeat(60)};
+  await page.click("#bar .seg button[data-view=list]");
+  await openDiff(page, "feat-x", big);
+  const top = (n, scroll) => page.evaluate(([n, scroll]) => {
+    const view = document.querySelector(".dfv"), row = view.querySelector(`.dl[data-at="${n}"][data-s="old"]`);
+    if (scroll) view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - 60;
+    return row.getBoundingClientRect().top - view.getBoundingClientRect().top;
+  }, [n, scroll]);
+  await top(40, true);
+  await page.evaluate(() => dashSnapState());  // what a pause in the scrolling saves
+  const before = await top(20, true);
+  await page.click("#bar .back");
+  await page.click('#main [data-name="feat-x"]');
+  await reply(page, big);
+  const after = await top(20);
+  assert.ok(Math.abs(after - before) < 3, `removed line 20 was at ${before}, came back at ${after}`);
 });
 
 test("changed head, base, worktree and missing file keep drafts blocked until re-anchored", async page => {

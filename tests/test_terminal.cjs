@@ -4,7 +4,7 @@
 //
 // The browser is $CHROME, else Playwright's own. No ptys: the app's side is a stub that records what the page posts.
 const fs = require("fs"), path = require("path"), os = require("os"), assert = require("assert");
-const { launchBrowser, shard, ENGINE } = require("./js_harness.cjs");
+const { launchBrowser, shard, ENGINE, strayNull } = require("./js_harness.cjs");
 
 // the page loads ghostty-web.js beside it, as the app bundle has it
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "term-"));
@@ -22,6 +22,7 @@ const TREES = {trees: [
 
 async function boot(browser, saved = null, query = "", trees = TREES, deviceScaleFactor = 1){  // window.__T: the trees it booted with
   const page = await browser.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark", deviceScaleFactor});
+  await page.addInitScript(strayNull);
   await page.addInitScript(() => {
     window.__posts = [];
     window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
@@ -209,10 +210,17 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   const vis = () => page.$$eval("#sfoot .fst", es => es.filter(e => e.offsetParent).map(e => [e.title, e.innerText.replace(/\s+/g, " ").trim()]));
   const fitAt = async w => { await page.evaluate(w => { Object.assign($("side").style, {width: w + "px", minWidth: w < 200 ? "0" : ""}); foot() }, w); return page.$eval("#sfoot", e => [e.className, e.scrollWidth <= e.clientWidth]) };
   assert.deepEqual(await fitAt(264), ["tight", true], "the default sidebar: short words");
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1 waiting"], ["Done", "1 done"]], "every count, in its short words");
+  assert.deepEqual(await vis(), [["Needs you", "1 needs you"], ["Waiting on others", "1 waiting"], ["Done", "1 done"]], "every count, in its short words");
   assert.deepEqual(await fitAt(200), ["tight tighter", true], "the narrowest sidebar: words only where they ask for you");
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1"], ["Done", "1"]], "the rest: status and number, the label on hover");
+  assert.deepEqual(await vis(), [["Needs you", "1 needs you"], ["Waiting on others", "1"], ["Done", "1"]], "the rest: status and number, the label on hover");
   assert.deepEqual(await page.$$eval("#sfoot .fst svg", icons => icons.map(i => i.dataset.icon)), ["needs", "waiting", "done"]);
+  const bug = await page.$eval("#bfoot .bugb", b => ({say: b.innerText.trim(), aria: b.getAttribute("aria-label"), icon: b.querySelector("svg")?.dataset.icon}));
+  assert.deepEqual(bug, {say: "Report a bug", aria: "Report a bug", icon: "alert"}, "Center's button (#844)");
+  await page.focus("#bfoot .bugb"); await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "bug")).length, 1, "the app opens the report, with its preview");
+  await page.evaluate(() => { scanFoot.scanned -= 60; foot() });
+  assert.ok(await page.$eval("#bfoot .bugb", b => b === document.activeElement), "a redraw leaves the keys on it");
+  await page.evaluate(() => { scanFoot.scanned += 60; foot() });
   await page.click("#bfoot .rescan");
   assert.equal((await posts(page, "rescan")).length, 1);
   assert.match(await f(), /Refreshing…/); assert.ok(await page.$eval("#bfoot .rescan", b => b.disabled && b.classList.contains("on")), "one scan at a time");
@@ -230,7 +238,7 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   const askW = await page.$eval("#sfoot", f => { const s = getComputedStyle(f); return Math.ceil(f.querySelector(".fst.ask").getBoundingClientRect().width + parseFloat(s.paddingLeft) + parseFloat(s.paddingRight)) + 1 });
   assert.ok(askW < 200, `the needs-you count alone fits in less than the narrowest sidebar: ${askW}px`);
   assert.deepEqual(await fitAt(askW), ["tight tighter tightest", true], `narrower than any real sidebar (${askW}px)`);
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"]], "the count that needs you stays, in its short words");
+  assert.deepEqual(await vis(), [["Needs you", "1 needs you"]], "the count that needs you stays, in its short words");
   assert.deepEqual(await fitAt(askW - 12), ["tight tighter tightest bare", true], "narrower still: the last step");
   assert.deepEqual(await vis(), [["Needs you", "1"]], "its hex and number, the label on hover");
   await page.evaluate(() => toggleSide()); await page.waitForTimeout(400);
@@ -266,10 +274,10 @@ test("a sidebar count opens its workspaces as a usage meter opens its windows: r
   const rows = () => page.$$eval("#fspop .fsrow", rs => rs.map(r => [r.dataset.ws, ...[...r.querySelector(".fsgo").childNodes].map(c => c.textContent)]));
   assert.match(await page.textContent("#fspop .fshd"), /Needs you\s*4/);
   assert.deepEqual(await rows(), [["/w/greenlight", "greenlight", "on you · octo/greenlight", "agent is waiting on your answer"],
-    ["/w/sidebar", "sidebar#51", "Open MR · on you · octo/greenlight", "agent is waiting on your answer: which port?"],
+    ["/w/sidebar", "sidebar#51", "Open PR · on you · octo/greenlight", "agent is waiting on your answer: which port?"],
     ["/w/blocking", "blocking", "Reviewed · on you · octo/greenlight", "You're blocking: review requested"],
     ["/w/asked", "asked", "Reviewed · on you · octo/greenlight", "greenlight is asking about it"]], "lifted into Needs you: the row says so, not its scan's owner; nothing reads null");
-  assert.equal(await page.$eval("#fspop .fsrow[data-ws='/w/sidebar'] .fsgo", b => b.title), "Open sidebar\nOpen MR · on you · octo/greenlight\nSidebar fix\nagent is waiting on your answer: which port?",
+  assert.equal(await page.$eval("#fspop .fsrow[data-ws='/w/sidebar'] .fsgo", b => b.title), "Open sidebar\nOpen PR · on you · octo/greenlight\nSidebar fix\nagent is waiting on your answer: which port?",
     "its tooltip says the whole of it, the line a long repo ellipsizes too");
   const tone = await page.$eval("#sfoot .fst[data-k=needs]", e => [getComputedStyle(e).color, getComputedStyle(e).getPropertyValue("--tn").trim(), getComputedStyle(e.querySelector("svg")).color]);
   assert.ok(tone[1], "the count has its tone"); assert.equal(tone[0], tone[2], `the count's words keep its tone, as its hex: ${tone}`);
@@ -383,6 +391,8 @@ test("the sidebar's counts never cut one off, and a failed scan's long reason gi
     assert.ok(shown.every(([, , whole]) => whole), `${w}px: none of them cut: ${JSON.stringify(shown)}`);
     if (w === 200) assert.deepEqual([cls, shown.map(([, t]) => t)], ["tight tighter tightest bare", ["12", "10", "10"]], "the last step: their hex and number, the label in the tooltip");
   }
+  await page.evaluate(t => term.workspaces(t), {trees: asks.slice(0, 2), ts: now, scanned: now - 60});
+  assert.deepEqual((await at(264)).shown.map(([, t]) => t), ["2 need you"], "two of them need you");
   await page.evaluate(t => term.workspaces(t), {trees: asks.slice(0, 1), ts: now, scanned: now - 60});
   const one = await at(264); assert.deepEqual(one.shown.map(([, t]) => t), ["1 needs you"], `one count: its full words come back: ${JSON.stringify(one)}`);
   const usage = [{id: "claude", name: "Claude", state: "ok", at: now, windows: [{label: "5h", pct: 81, resets: now + 3600}]},
@@ -812,6 +822,7 @@ test("hosts: a window of 2+ tabs is a row with its tabs indented under it; it fo
   assert.deepEqual(await card(), ["grp win shut", "tm ns"], "a click folds the window");
   assert.equal(await page.$eval("#tree .grp.win", g => g.getAttribute("aria-expanded")), "false");
   assert.equal(await page.$eval("#tree .grp.win .ct", c => c.textContent), "3", "folded, it says how many tabs");
+  assert.ok(await page.$eval("#tree .grp.win .ct", c => { const e = document.createElement("i"); e.style.color = "var(--ds-fg-muted)"; document.body.append(e); const v = getComputedStyle(e).color; e.remove(); return getComputedStyle(c).color === v }), "in the readable muted grey");
   await page.evaluate(() => term.workspaces(window.__T));
   assert.deepEqual(await card(), ["grp win shut", "tm ns"], "a refresh keeps it folded");
   const st = await lastSave(page);
@@ -947,6 +958,28 @@ test("new workspace: an ambiguous goal pauses before anything is made; chips ans
   await page.evaluate(q => term.tree(q), Q);  // made: a stray late pause asks nothing
   assert.equal(await page.isHidden("#dlg"), true);
   assert.deepEqual(page._errs, []);
+});
+test("new workspace: two on their way at once: each one's questions, error and answers are its own", async page => {
+  const make = async goal => { await page.evaluate(() => newWsDialog()); await page.waitForSelector("#dlg:not([hidden]) textarea:focus"); await page.fill("#dlg textarea", goal); await page.click("#dlg button.pri") };
+  const last = async () => JSON.parse((await posts(page, "tree")).filter(m => m.op === "new").pop().text), dlg = () => page.textContent("#dlg");
+  const tell = o => page.evaluate(o => term.tree(o), {op: "new", path: "/w/widgets", ...o});
+  const Q = name => ({name, paused: true, questions: [{id: "done", q: "Which page?", options: ["Web", "Mobile"]}]});
+  await make("improve the login page"); await make("speed up the export");
+  await tell(Q("improve-the-login-page")); assert.match(await dlg(), /“improve the login page”/, "the first one's questions name its goal");
+  await tell(Q("speed-up-the-export")); assert.match(await dlg(), /“improve the login page”/, "the second's wait for the first's");
+  await page.click("#dlg .opts button"); await page.click("#dlg button.pri");
+  assert.deepEqual([(await last()).name, (await last()).answers], ["improve-the-login-page", {done: "Web"}], "the answers go with their own goal");
+  await page.waitForFunction(() => !$("dlg").hidden); assert.match(await dlg(), /“speed up the export”/, "then the second's");
+  await page.click("#dlg button:has-text('Start anyway')"); assert.deepEqual([(await last()).name, (await last()).force], ["speed-up-the-export", true]);
+  await tell({path: "/w/made", repo: "/w/widgets", name: "speed-up-the-export", ok: true});
+  await tell({name: "improve-the-login-page", error: "no room"});
+  assert.equal(await page.inputValue("#dlg textarea"), "improve the login page", "one was made; the other's error brings its own form back");
+  assert.deepEqual(page._errs, []);
+});
+test("⌘J's preview says nothing about an MR for a workspace without one", async page => {
+  await page.evaluate(t => term.workspaces({trees: t}), TREES.trees.map(w => ({...w, mr: {}})));
+  await page.evaluate(() => palPv({ws: "/w/widgets", w: trees.find(w => w.path === "/w/widgets"), kind: "ws"}));
+  const t = await page.textContent("#pv"); assert.ok(t); assert.doesNotMatch(t, /undefined|MR/);
 });
 test("new workspace in a project window: the repo offered first is one of the window's", async page => {
   page = await boot(page.context().browser(), null, "?only=" + encodeURIComponent('["p2"]'));
@@ -2275,6 +2308,33 @@ test("ssh couldn't connect (255): the pane and layout stay, a key reconnects to 
   assert.equal((await posts(page, "close")).pop().session, o.session);
 });
 
+test("keys stay where you were typing: a shell ending in another tab, a workspace made behind a dialog, ⌘W over a dialog or the palette", async page => {
+  const go = ws => page.click(`#tree .ws[data-k$="${ws}"]`), keys = async () => (await posts(page, "in")).filter(m => /^[a-z]$/.test(m.d)).map(m => m.id);
+  const cards = () => page.evaluate(() => tabs.length);
+  await go("/w/sidebar"); await page.evaluate(() => split(cur.focus));
+  const a = await page.evaluate(() => cur.focus.id);
+  await go("/w/review"); const here = await page.evaluate(() => cur.focus.id);
+  await page.evaluate(id => term.exited(id, 0), a); await page.keyboard.type("ab");
+  assert.deepEqual([await page.evaluate(() => cur.ws), (await keys()).slice(-2)], ["/w/review", [here, here]], "a split pane that ends in another tab leaves you where you are");
+  await go("/w/sidebar"); assert.ok(await page.evaluate(() => panes.has(cur.focus.id)), "that tab's focus moved to the pane it has left");
+  // a dialog keeps the keys when a workspace asked for earlier opens behind it
+  await page.click("#shead button[aria-label='New workspace']"); await page.waitForSelector("#dlg:not([hidden]) textarea:focus");
+  await page.keyboard.type("fix the "); const n = (await keys()).length, had = await cards();
+  await page.evaluate(() => term.tree({op: "new", path: "/w/made", repo: "/w/widgets", ok: true})); await page.waitForTimeout(100);
+  await page.keyboard.type("login");
+  assert.equal(await page.$eval("#dlg textarea", x => x.value), "fix the login"); assert.equal((await keys()).length, n, "nothing went to a shell");
+  assert.equal(await cards(), had + 1, "the new workspace did open");
+  // ⌘W
+  await page.evaluate(() => term.closeTab()); assert.equal(await cards(), had + 1, "⌘W with a dialog open closes no terminal");
+  await page.keyboard.press("Escape"); await page.waitForFunction(() => cur.focus.box.contains(document.activeElement));
+  await page.evaluate(() => { palette(true); term.closeTab() }); assert.equal(await cards(), had + 1, "nor with the palette open");
+  await page.keyboard.press("Escape"); await page.evaluate(() => term.closeTab()); assert.equal(await cards(), had, "⌘W closes the tab once they're gone");
+  // a renamed tab whose shell ends
+  await page.evaluate(() => { newTab(cur.ws); term.runPaletteAction("renameTab") }); await page.waitForFunction(() => document.activeElement?.tagName === "INPUT");
+  await page.evaluate(() => term.exited(cur.focus.id, 0)); await page.waitForTimeout(50);
+  assert.ok(await page.evaluate(() => !editing && cur.focus.box.contains(document.activeElement)), "the next tab has the keys");
+});
+
 test("a terminal's deferred refocus doesn't take focus back from what took it next (⌘J, then Find… from the palette)", async page => {
   const after = js => page.evaluate(js => { eval(js); return new Promise(r => setTimeout(() => r(document.activeElement.id), 20)) }, js);
   assert.equal(await after("cur.focus.t.focus(); palette(true)"), "pq", "⌘J right after a pane took focus keeps the palette's input");
@@ -2340,6 +2400,27 @@ test("auto names: quiet output asks once; a name you type stops it", async page 
   await page.waitForTimeout(4300);
   assert.equal((await posts(page, "name")).length, 1, "typed name: no more auto runs");
   assert.equal((await lastSave(page)).tabs[0].manual, true);
+});
+
+test("Name it with AI: no answer says so and keeps the name", async page => {
+  await page.dblclick("#tabs .tab.on .nm");
+  await page.waitForSelector("#tabs input:focus");
+  await page.keyboard.type("mine"); await page.keyboard.press("Enter");
+  await page.dblclick("#tabs .tab.on .nm");
+  await page.click('#tabs [title="Name it with AI"], #tabs [aria-label="Name it with AI"]', {delay: 120});  // held as a hand does: the press must not close the field under it
+  const n = (await posts(page, "name")).pop();
+  assert.equal(n.auto, false);
+  await page.evaluate(k => term.named(k, ""), n.tab);
+  assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "mine");
+  await page.waitForFunction(() => document.body.textContent.includes("Couldn’t name the tab with AI"));
+  // a name typed while the model thinks stays
+  await page.dblclick("#tabs .tab.on .nm");
+  await page.click('#tabs [title="Name it with AI"], #tabs [aria-label="Name it with AI"]', {delay: 120});
+  const late = (await posts(page, "name")).pop(); assert.equal(late.auto, false);
+  await page.dblclick("#tabs .tab.on .nm"); await page.waitForSelector("#tabs input:focus");
+  await page.keyboard.press("Meta+a"); await page.keyboard.type("typed since"); await page.keyboard.press("Enter");
+  await page.evaluate(k => term.named(k, "the model's idea"), late.tab);
+  assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "typed since");
 });
 
 test("tab icon: Claude's ✳ title, tmux's ⌬ for codex (not shown in the name), else the shell", async page => {
@@ -2813,6 +2894,8 @@ test("links: hovering one offers Open / Copy through the app; a click or ⌘-cli
   await page.mouse.move(r.x + 13 * cw, r.y + ch / 2); await page.waitForTimeout(80);
   await page.mouse.click(r.x + 13 * cw, r.y + ch / 2);  // a plain click, as the user expects
   assert.deepEqual((await posts(page, "url")).map(m => m.url), [url, url, url]);
+  const ws = await page.evaluate(() => cur.focus.tab.ws ?? "none");  // whose localhost a link means: the app tunnels to that host
+  assert.deepEqual((await posts(page, "url")).map(m => m.ws), [ws, ws, ws]);
   // longer than a row: it wraps, and Copy still gets all of it
   const long = "https://example.com/" + "abcdefghij".repeat(25) + "/end";
   await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, `\x1b[2J\x1b[H${long}.\r\n`]);
@@ -3175,6 +3258,8 @@ test("workspace card: facts, agent actions, inline goal, delete asks once (or ne
   // the goal edits in place: Enter saves, Escape only leaves the edit
   await page.click("#card .goal"); await page.fill("#card textarea", "Popover card");
   assert.match(await page.$eval("#card .hint", d => d.textContent), /12 \/ 500/);
+  await page.$eval("#card textarea", t => t.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", keyCode: 229, bubbles: true, cancelable: true})));
+  assert.equal(await page.$$eval("#card textarea", x => x.length), 1, "WebKit's Enter that ends an IME word doesn't save");
   await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "goal", path: "/w/sidebar", text: "Popover card"});
   await page.click("#card .goal"); await page.keyboard.press("Escape");
@@ -3313,6 +3398,50 @@ test("new workspace: the branch is the goal's slug; a taken branch opens Advance
   await page.fill("#dlg textarea", "Login keeps the page you were on!"); await page.click("#dlg button.pri");
   const p = (await posts(page, "tree")).pop(); assert.equal(p.op, "new"); assert.equal(p.path, "/w/widgets");
   assert.deepEqual(JSON.parse(p.text), {name: "login-keeps-the-page-you", base: "", goal: "Login keeps the page you were on!", agent: true, setup: ""});
+});
+test("new workspace: one that can't be made comes back with what you typed and why", async page => {
+  await page.setViewportSize({width: 480, height: 640});  // the smallest window: the form scrolls
+  await page.evaluate(() => newWsDialog()); await page.waitForSelector("#dlg:not([hidden]) textarea:focus");
+  await page.fill("#dlg textarea", "Keep the page you were on"); await page.fill('#dlg input[placeholder="the default branch"]', "develop");
+  await page.uncheck("#dlg .tile input"); await page.click("#dlg button.pri");
+  const sent = JSON.parse((await posts(page, "tree")).pop().text);
+  const error = "widgets already has a branch named keep-the-page-you-were: pick another name";
+  await page.evaluate(error => term.tree({op: "new", path: "/w/widgets", error}), error);
+  assert.equal(await page.$eval("#dlg .err", d => d.textContent), `Couldn't make it: ${error}`);
+  assert.equal(await page.evaluate(() => document.activeElement.value), sent.name, "the branch is ready to type over");
+  assert.equal(await page.$eval("#dlg .err", d => { const r = d.getBoundingClientRect(); return document.elementFromPoint(r.left + 4, r.bottom - 3) === d }), true, "the reason is in view");
+  await page.keyboard.type("keep-page"); await page.keyboard.press("Enter");
+  assert.deepEqual(JSON.parse((await posts(page, "tree")).pop().text), {...sent, name: "keep-page"}, "the goal, base and agent choice are kept");
+  await page.evaluate(() => term.tree({op: "new", path: "/w/elsewhere", error: "no"}));
+  assert.equal(await page.$eval("#dlg h3", d => d.textContent), "Couldn't make the workspace", "not the one asked for here: only the reason");
+});
+test("an answer that comes back while you're writing in a dialog waits for it to close", async page => {
+  const title = () => page.$eval("#dlg h3", d => d.textContent);
+  await page.evaluate(() => newWsDialog()); await page.waitForSelector("#dlg:not([hidden]) textarea:focus");
+  await page.keyboard.type("A long goal ");
+  await page.evaluate(() => { term.tree({op: "goal", path: "/w/widgets", error: "no answer"}); term.tree({op: "ready", path: "/w/widgets", error: "not yours"}) });
+  await page.waitForTimeout(100);
+  await page.keyboard.type("still being written");
+  assert.equal(await page.$eval("#dlg textarea", t => t.value), "A long goal still being written");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => $("dlg").textContent.includes("Couldn't save the goal"));
+  await page.click("#dlg button"); await page.waitForFunction(() => $("dlg").textContent.includes("not yours"));
+  assert.match(await title(), /^Didn't mark .* ready$/, "one after the other");
+  await page.click("#dlg button"); await page.waitForTimeout(50);
+  assert.equal(await page.$eval("#dlg", d => d.hidden), true, "then none");
+});
+test("a narrow window keeps the strip's + in view, and New workspace's footer whole", async page => {
+  await page.setViewportSize({width: 480, height: 640});
+  await page.evaluate(() => { for (let i = 0; i < 4; i++) newTab() });
+  const at = await page.evaluate(() => { const b = $("newtab").getBoundingClientRect(), s = $("tabs").getBoundingClientRect();
+    return {over: $("tabs").scrollWidth > $("tabs").clientWidth, inside: b.left >= s.left && b.right <= s.right + 1, hit: document.elementFromPoint(b.left + 14, b.top + 14)?.closest("#newtab") != null} });
+  assert.deepEqual(at, {over: true, inside: true, hit: true}, "the tabs scroll under the +");
+  await page.evaluate(() => newWsDialog()); await page.waitForSelector("#dlg:not([hidden]) textarea:focus");
+  const whole = () => page.$eval("#dlg .btns .note2", d => d.scrollWidth <= d.clientWidth && d.scrollHeight <= d.clientHeight && getComputedStyle(d).whiteSpace === "normal");
+  assert.equal(await whole(), true, "the hint");
+  await page.keyboard.type("Fix the login page so it keeps the page you were on");
+  assert.equal(await whole(), true, "the sentence with the branch in it");
+  assert.doesNotMatch(await page.$eval("#dlg", d => d.textContent), /beside the repo/, "Worktrunk's config picks the folder: the page doesn't guess it");
 });
 test("new workspace: its row shows at once, and its section and project open if they were shut", async page => {
   const row = () => page.$$eval("#tree .ws", r => r.filter(x => x.querySelector(".wn").textContent === "new-one").map(x => x.querySelector(".br")?.textContent || "bare"));
@@ -3574,6 +3703,14 @@ test("workspace card: poll edge cases — newly needed suggest, fresh move/foote
   await page.evaluate(() => term.tree({op: "goal", path: "/w/fx", error: "disk full"}));
   await page.click("#dlg button");
   assert.match(await page.$eval("#card .goal", g => g.textContent), /C/, "failed save reverts to the server goal");
+  await page.click("#card .goal"); await page.fill("#card textarea", "D <b>2</b>"); await page.keyboard.press("Enter");
+  await page.evaluate(() => { goalHold.clear(); term.tree({op: "goal", path: "/w/fx", error: "no answer"}) });  // a dead host's no, after the hold lapsed
+  assert.match(await page.$eval("#dlg", d => d.textContent), /no answerYou wrote: “D <b>2<\/b>”/, "what you typed isn't gone");
+  await page.click("#dlg button:text-is('Try again')");
+  assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "goal", path: "/w/fx", text: "D <b>2</b>"});
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /D <b>2/, "shown again while it saves");
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/fx", error: "no answer"})); await page.click("#dlg button:text-is('Discard')");
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /C/);
   // R3: focus matches buttons by identity, never shifting to an unrelated neighbour when siblings appear/disappear
   await poll({goal: "C", mr: {ref: "!60", state: "opened"}, moves: []});  // no web_url: footer has Copy, Close, Delete
   await page.focus("#card .ft button.del");
@@ -3646,6 +3783,12 @@ test("workspace card: Merge asks once more, then merges; the forge's refusal sho
   assert.equal((await posts(page, "tree")).filter(p => p.op === "merge").length, 0, "one click doesn't merge");
   await page.click("#card .mg .lnk");
   assert.match(await page.$eval("#card .mg .go", b => b.textContent), /^Merge !61/, "Cancel puts it back");
+  await page.locator("#card .mg .go").dblclick();
+  await page.click("#card .mg .lnk"); await page.focus("#card .mg .go");
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.equal((await posts(page, "tree")).filter(p => p.op === "merge").length, 0, "a double-click or a held Enter only arms it");
+  await page.click("#card .mg .lnk");
   await page.click("#card .mg .go"); await page.click("#card .mg .go");
   assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "merge", path: "/w/mg"});
   assert.match(await page.$eval("#card .mg", b => b.textContent), /Merging !61/);
@@ -3908,6 +4051,34 @@ test("agent status scans read the viewport once, then pick up writes and resizes
     return [scanned, reads, first.translateToString(true), next, resized];
   }, id);
   assert.deepEqual(result, [1, 3, "first", "second", "second"]);
+});
+
+test("an agy tab works while its spinner or background tasks show, and only then (#835)", async page => {
+  const {id} = await selPane(page);
+  const rule = "─".repeat(50), bar = "[Gemini 4 Neon ⚡high] █░░░░░░░░░ 10% | 🖥 devbox | 📁 widgets (main)", box = [rule, ">", rule];
+  const st = rows => page.evaluate(([id, rows]) => {
+    const p = panes.get(id); p.title = "◈ agy";
+    p.t.wasmTerm.write("\x1b[2J\x1b[H" + rows.join("\r\n")); working(p); return p.st;
+  }, [id, rows]);
+  for (const rows of [
+    ["● Edit(a.py)", "⣽ Running command...", ...box, bar], ["  ⠇ Thinking...", ...box, bar], ["⠙ Generating...", rule, "> next, do this", rule, bar],
+    ["Working (59s · esc to cancel)", ...box, bar], ["Working (1m 5s · esc to cancel)", ...box, bar], ["Working (1h 2m 5s)", ...box, bar],
+    ["Started.", ...box, "● [00:01:23] pytest -q  running", bar], ["Started.", ...box, "  ● Agent(Researcher)  Generating · 15m22s", rule, bar],
+    ["Two jobs.", ...box, "● [00:02:10] make lint  done", "● [00:00:45] make test-py", "  running", bar],
+    ["⣽ Working..."],  // no box on screen
+  ]) assert.equal(await st(rows), "work", rows.join("\n"));
+  for (const rows of [
+    ["All done.", ...box, bar], ["⠋ Thinking...", "● The spinner row is above, this reply came after it", ...box, bar],
+    ["● It says:", "  press (esc to cancel) to stop", ...box, bar], ["Finished.", ...box, "● [00:01:23] check running jobs  exited (0)", bar],
+    ["Observed: ● Agent(Researcher) · Generating", "● [00:02:00] make test-py  running", ...box, bar],
+    ["⣽ Running command...", "Requesting permission for:", "  make test", "> 1. Yes", "  2. No", "Enter to select · Esc to cancel"],
+  ]) assert.equal(await st(rows), "idle", rows.join("\n"));
+  const tasks = ["Started.", ...box, "● [00:01:23] serve  running", bar];
+  assert.equal(await st(tasks), "work");
+  await page.evaluate(id => { panes.get(id).tasksAt -= 2 * 3600e3 }, id);
+  assert.equal(await st(tasks), "idle", "a server left running isn't work forever");
+  // Codex and the rest: a timer past a minute is still a timer
+  assert.deepEqual(await page.evaluate(() => ["• Working (1m 05s • esc to interrupt)", "Working (2h 1m 5s", "Esc to cancel"].map(l => BUSY_OTHER.test(l))), [true, true, false]);
 });
 
 test("a full terminal repaint reads the viewport once and skips undecorated spaces", async page => {
@@ -4202,13 +4373,73 @@ test("sidebar states: a skeleton until the workspaces come, then none; no worksp
   await fresh.goto(PAGE); await fresh.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
   await fresh.evaluate(() => { term.restore(null); if (document.body.classList.contains("noside")) toggleSide() });
   assert.equal(await fresh.$$eval("#tree .skel i", x => x.length), 6, "3 rows a section, 2 sections");
+  await fresh.evaluate(() => { newWsDialog() });
+  assert.equal(await fresh.textContent("#dlg h3"), "Your repositories haven't loaded yet", "not \"none\" before the first list");
+  await fresh.keyboard.press("Escape");
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 0}));  // a new install: its first scan is still running
+  assert.match(await fresh.textContent("#tree .nows"), /Looking for your workspaces/);
+  assert.equal(await fresh.textContent("#tree .nows button"), "New workspace…");
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 100, hostsPending: true}));  // local scan finished, remote host still answering
+  assert.match(await fresh.textContent("#tree .nows"), /Looking for your workspaces/);
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 100, hostsPending: false}));
+  assert.match(await fresh.textContent("#tree .nows"), /No workspaces yet/, "every host has answered");
   await fresh.evaluate(() => term.workspaces({trees: []}));
+  await fresh.click("#tree .nows button");
+  assert.equal(await fresh.textContent("#dlg button.pri"), "Add repository…");
+  await fresh.keyboard.press("Escape");
+  assert.equal(await fresh.evaluate(() => window.__posts.filter(m => m.cmd === "settings").length), 0, "Escape opens nothing");
+  await fresh.click("#tree .nows button"); await fresh.keyboard.press("Enter");
+  assert.deepEqual(await fresh.evaluate(() => window.__posts.filter(m => m.cmd === "settings")), [{cmd: "settings", tab: "Add repository"}], "Settings opens on its form");
   assert.equal(await fresh.$("#tree .skel"), null);
   assert.match(await fresh.textContent("#tree .nows"), /No workspaces yet/);
   assert.equal(await fresh.textContent("#tree .nows button"), "New workspace…");
   await fresh.evaluate(t => term.workspaces(t), TREES);
   assert.equal(await fresh.$("#tree .nows"), null, "gone once there are some");
   await fresh.close();
+});
+
+test("palette footer and stuck workspace card follow each workspace's forge even via mr.ref", async page => {
+  // All-GitHub fleet where forge is known only via mr.ref (e.g. older remote host), plus a main worktree with no forge
+  await page.evaluate(() => term.workspaces({trees: [
+    {ade: "orca", project: "octo/greenlight", name: "main", path: "/w/main", branch: "main", main: true},
+    {ade: "orca", project: "octo/greenlight", name: "gh-stuck", path: "/w/gh-stuck", branch: "gh-stuck",
+      state: "needs", step: "mr_open", steps: ["mr_open", "merge"], step_index: 0, owner: "me",
+      attempts: {stuck: true, count: 3, reason: "3 tries"}, mr: {ref: "#51", state: "opened", title: "Fix MR copy"}},
+  ]}));
+  await page.keyboard.press("Meta+j");
+  await page.fill("#pq", "gh");
+  assert.match(await page.textContent("#pft"), /then PR, title/, "all-GitHub palette says PR even when only mr.ref carries forge");
+  await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+  // Stuck card on GitHub workspace at mr_open says "Implement & open PR"
+  await page.click("#tree .ws[data-k='w/w/gh-stuck']", {button: "right"});
+  assert.match(await page.textContent("#card .rv.stuck small"), /Implement & open PR/);
+  await page.keyboard.press("Escape");
+  // Mixed fleet (local GitHub with top-level forge + older remote GitLab with only mr.ref): palette keeps MR
+  await page.evaluate(() => term.workspaces({trees: [
+    {ade: "orca", project: "octo/greenlight", name: "gh-only", path: "/w/gh-only", branch: "gh-only", forge: "github"},
+    {ade: "orca", project: "acme/core", name: "gl-old", path: "/w/gl-old", branch: "gl-old", mr: {ref: "!7", state: "opened"}},
+  ]}));
+  await page.keyboard.press("Meta+j");
+  await page.fill("#pq", "g");
+  assert.match(await page.textContent("#pft"), /then MR, title/, "mixed list with mr.ref-only GitLab row keeps MR");
+  await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+  await page.evaluate(t => term.workspaces(t), TREES);
+});
+
+test("the footer's open list follows a change of forge alone", async page => {
+  const show = forge => page.evaluate(f => term.workspaces({trees: [{ade: "orca", project: "octo/repo", name: "a", path: "/w/a", branch: "a", puck: "a", state: "quiet",
+    step: "mr_open", steps: ["mr_open", "merge"], step_index: 0, owner: "dependency", why: "", agent: "idle", mr: {web_url: "https://forge.example/1"}, ...(f ? {forge: f} : {})}]}), forge);
+  const text = () => page.locator("#fspop .fsrow").innerText();
+  await show(null);
+  await page.evaluate(() => fsToggle("quiet"));
+  assert.match(await text(), /Open MR[\s\S]*on another MR/);
+  await show("github");
+  assert.match(await text(), /Open PR[\s\S]*on another PR/);
+  assert.equal(await page.getAttribute("#fspop .fsurl", "aria-label"), "Open PR");
+  await show("gitlab");
+  assert.match(await text(), /Open MR[\s\S]*on another MR/);
+  await page.evaluate(() => fsClose());
+  await page.evaluate(t => term.workspaces(t), TREES);
 });
 
 test("sidebar states: a failed scan can retry in the empty tree and recovers on the same revision", async page => {
@@ -4238,6 +4469,24 @@ test("sidebar states: a failed scan can retry in the empty tree and recovers on 
   assert.equal((await posts(page, "rescan")).length, 2);
 });
 
+test("sidebar states: a listing that never loaded says why, and isn't Live or empty", async page => {
+  const b = page.context().browser(), fresh = await b.newPage({viewport: {width: 1200, height: 800}});
+  await fresh.addInitScript(() => { window.webkit = {messageHandlers: {term: {postMessage: () => {}}}} });
+  await fresh.goto(PAGE); await fresh.waitForFunction(() => ready);
+  await fresh.evaluate(() => { term.restore(null); if (document.body.classList.contains("noside")) toggleSide() });
+  const why = "Greenlight needs Python 3.12 or later, and this python3 is 3.9.6";
+  await fresh.evaluate(msg => term.workspaces({trees: [], listOk: false, _stale: true, scan_error: {msg, ts: Math.floor(Date.now() / 1000)}}), why);
+  assert.equal(await fresh.textContent("#tree .nows [role=status]"), "Scan failed");
+  assert.equal(await fresh.textContent("#tree .nows .reason"), why);
+  assert.equal(await fresh.textContent("#bfoot .live"), "Not loaded");
+  await fresh.evaluate(() => term.workspaces({trees: [], scanned: 1}));
+  assert.match(await fresh.textContent("#tree .nows"), /No workspaces yet/);
+  assert.equal(await fresh.textContent("#bfoot .live"), "Live");
+  await fresh.evaluate(msg => term.workspaces({trees: [], listOk: false, _stale: true, scan_error: {msg, ts: Math.floor(Date.now() / 1000)}}), why);
+  assert.equal(await fresh.textContent("#tree .nows .reason"), why, "and once it had loaded");
+  await fresh.close();
+});
+
 test("sidebar states: the empty tree keeps its action and keyboard focus across scans", async page => {
   const panel = page.locator("#tree .nows"), button = panel.locator("button");
   const update = rev => page.evaluate(rev => term.workspaces({rev, trees: [], ts: 90, scanned: 10}), rev);
@@ -4255,7 +4504,7 @@ test("sidebar states: the empty tree keeps its action and keyboard focus across 
   await page.click("#bfoot .rescan");
   await button.focus();
   await page.keyboard.press("Enter");
-  assert.equal(await page.textContent("#dlg h3"), "No repos yet");
+  assert.equal(await page.textContent("#dlg h3"), "No repositories yet");
   await page.evaluate(() => term.rescanned(255));
   assert.ok(await page.locator("#dlg").evaluate(d => d.contains(document.activeElement)), "refresh left the dialog focused");
   await page.keyboard.press("Escape");
@@ -4434,6 +4683,24 @@ test("Basement supports Codex and agy: tab icons, configured default agent launc
   assert.equal(await page.evaluate(() => agentOf(cur.focus)), "agy", "syncPanes keeps agy identity via prefix");
 });
 
+test("diff notes for an agent whose terminal lost its host aren't pasted into the dead pane: they're sent, and kept until that lands", async page => {
+  await page.evaluate(() => { term.workspaces({trees: [{name: "far", path: "/w/far", branch: "far"}]}); newTab("/w/far", "claude") });
+  const id = await page.evaluate(() => { cur.focus.osc7501 = {app: "claude"}; return cur.focus.id });
+  const diff = () => page.evaluate(() => { diffs.add("/w/far"); diffShow({op: "diff", path: "/w/far", mode: "branch", base: "origin/main", files: [["a.py", "1", "0"]], status: ["M"],
+    patch: "diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+x = 1\n"}) });
+  await diff();
+  await page.click("#dlg .dl.ad");
+  await page.fill("#dlg .dn textarea", "check this");
+  await page.evaluate(id => { term.exited(id, 255); window.__posts.length = 0 }, id);
+  await page.click("#dlg button.pri");
+  const sent = (await posts(page, "tree")).pop();
+  assert.equal(sent?.op, "feedback", "sent through dash.py, not the dead pane");
+  assert.match(sent.text, /check this/);
+  assert.equal(await page.evaluate(() => dnotes.get("/w/far").length), 1, "kept until it lands");
+  await page.evaluate(() => term.tree({op: "feedback", path: "/w/far", error: "Can't reach the host"}));
+  assert.match(await page.textContent("#dlg"), /The notes didn't send/);
+}, "?main=1");
+
 // issue 128: ⌘V of a screenshot, a file dropped on a pane, ⌘⇧P's repo Commands and Open in editor, as the page sees them
 const unbracket = s => s.replace(/\x1b\[20[01]~/g, "");
 const ins = async (page, id) => (await posts(page, "in")).filter(m => m.id === id).map(m => unbracket(m.d));
@@ -4562,6 +4829,8 @@ test("Open in editor: the palette, the workspace card and Diff each ask the app 
   await page.click("#dlg button:has-text('Open in Zed')");
   assert.deepEqual((await posts(page, "edit")).pop(), {cmd: "edit", ws: "/w/review"});
   assert.equal((await posts(page, "edit")).length, 3);
+  await page.evaluate(() => { document.getElementById("dlg").hidden = true; term.editor("VS Code") }); await page.keyboard.press("Meta+Shift+p"); await page.fill("#pq", "open in");
+  assert.equal(await page.evaluate(() => pal.items[0]?.main), "Open in VS Code", "a new pick in Settings renames it at once");
 }, "?editor=Zed");
 
 test("issue 236: spinner titles and refreshes keep tab close button & basement workspace nodes stable so hover doesn't flicker and clicks switch workspaces", async page => {
@@ -5442,6 +5711,11 @@ test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMU
   await page.evaluate(id => term.exited(id, 255), o.id);
   await page.evaluate(() => term.networkUp());
   assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 3, "networkUp reconnects dead panes immediately");
+  await page.evaluate(id => { panes.get(id).reconnN = RECONN_MAX_TRIES; term.exited(id, 255) }, o.id);
+  await page.clock.runFor(120000);
+  assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 3, "out of tries: it waits for a key, or for the host");
+  await page.evaluate(() => term.networkUp());
+  assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 4, "the host is back (App.onHostBack): a pane out of tries reconnects too");
   await page.clock.resume();
 });
 
@@ -5685,6 +5959,71 @@ test("command palette bridge: term.paletteSnapshot() and term.runPaletteAction()
   assert.equal(await page.evaluate(() => term.runPaletteAction("savedCmd", "cmd:0")), true);
   assert.equal(await page.evaluate(() => tabs.length), beforeTabs + 1, "savedCmd runs command in a new tab");
   assert.equal(await page.evaluate(() => term.runPaletteAction("unknownAction")), false, "unknown action returns false");
+});
+
+test("Chief's app requests: chiefTabs lists what's open; chiefAct does each once and answers only when the page shows it", async page => {
+  await page.evaluate(() => { openWs("/w/sidebar"); newTab("/w/fix-login") });
+  const act = (id, op, arg, opt) => page.evaluate(a => term.chiefAct(...a), [id, op, arg, opt].filter(x => x !== undefined));
+  const list = () => page.evaluate(() => term.chiefTabs());
+  const tabs0 = await list(), side = tabs0.find(t => t.ws === "/w/sidebar");
+  assert.equal(tabs0.filter(t => t.current).length, 1);
+  assert.ok(side.tab && side.panes.length === 1 && side.panes[0].focused);
+
+  const shown = await act("a1", "show", side.tab);
+  assert.ok(shown.ok && shown.now.tab === side.tab, "show answers with the tab now in front");
+  assert.equal((await act("a2", "show", "999")).ok, false);
+
+  assert.ok((await act("b1", "split", "", "down")).ok);
+  await act("b1", "split", "", "down");
+  assert.equal(await page.evaluate(() => paneOf(cur).length), 2, "the same request asked again splits once");
+  assert.equal(await page.evaluate(() => cur.focus.box.matches(".split.col > .dv + .pane")), true, "`down` puts the new pane below");
+
+  const behind = await page.evaluate(() => { const t = tabs.find(t => t !== cur); t.focus.session ||= "mc-behind"; return t.focus.session });
+  const beside = await act("b2", "split", behind);
+  assert.ok(beside.ok && beside.now.panes.some(p => p.session === behind), "a split in a tab behind brings that tab up");
+
+  const n = (await list()).length;
+  assert.ok((await act("c1", "new", "fix-login")).ok);
+  assert.equal((await list()).length, n + 1);
+  assert.equal(await page.evaluate(() => curWs), "/w/fix-login");
+  assert.equal((await act("c2", "new", "no-such-place")).ok, false);
+  assert.equal((await list()).length, n + 1, "an unknown workspace opens nothing");
+
+  assert.ok((await act("d1", "open", "sidebar")).ok, "a workspace by its last part");
+  assert.equal(await page.evaluate(() => curWs), "/w/sidebar");
+  assert.notEqual((await act("d2", "open", "no-such-place"))?.ok, true, "opening something unknown is never confirmed");
+
+  const cur = (await list()).find(t => t.current);
+  assert.equal((await act("e1", "rename", cur.tab, "  logs ")).now.name, "logs");
+  assert.ok((await act("e2", "close", cur.tab)).ok);
+  assert.ok(!(await list()).some(t => t.tab === cur.tab));
+  assert.equal((await act("e3", "close", "")).ok, false, "close needs to be told which");
+  assert.equal((await act("f1", "quit")).ok, false);
+
+  assert.ok((await act("h0", "split", "")).ok);  // zoom and balance need two panes
+  await act("h1", "show", (await list()).find(t => !t.current).tab);  // and back needs somewhere to go
+  assert.ok((await act("h2", "back")).ok);
+  assert.ok((await act("h3", "forward")).ok);
+  assert.ok((await act("h4", "back")).ok);
+  for (const op of ["zoom", "zoom", "balance", "clear", "sidebar", "sidebar"]) assert.ok((await act("i" + Math.random(), op)).ok, op);
+  assert.ok((await act("j1", "open", "/w/fix-login")).ok);
+  assert.ok((await act("j2", "diff")).ok, "diff");
+  await page.keyboard.press("Escape");
+
+  assert.ok((await act("k1", "open", "mc-live-ag")) === null, "an agent this page can't place yet: not confirmed");
+  const m = (await list()).length;
+  assert.ok((await act("k2", "new", "sidebar")).ok);
+  await act("k1", "open", "mc-live-ag"); await act("k2", "new", "sidebar"); await act("k1", "open", "mc-live-ag");
+  assert.equal((await list()).length, m + 1, "two requests asked in turn each act once");
+  await page.evaluate(() => term.workspaces({...window.__T, trees: [...trees, {ade: "orca", project: "p", name: "live-ag", path: "/w/live-ag", branch: "ag", resume: {session: "mc-live-ag"}}]}));
+  let live = null;
+  for (let i = 0; i < 20 && !live; i++) { live = await act("k3", "open", "mc-live-ag"); if (!live) await page.waitForTimeout(100) }
+  assert.ok(live?.ok && live.now.panes.some(p => p.session === "mc-live-ag"), "an agent's session not in a pane yet opens and is confirmed");
+
+  await page.evaluate(() => { window.__fp = focusPane; focusPane = () => { window.__threw = (window.__threw || 0) + 1; throw new Error("x") } });
+  const s = (await list()).flatMap(t => t.panes).find(p => p.session)?.session;
+  if (s) { await act("g1", "open", s).catch(() => {}); assert.equal((await act("g1", "open", s)).ok, false); assert.equal(await page.evaluate(() => window.__threw), 1, "one that throws isn't tried again") }
+  await page.evaluate(() => { focusPane = window.__fp });
 });
 
 test("⌥⌘[ / ⌥⌘] (#294): Back and Forward through the terminals you've shown, across workspaces; a new visit drops Forward; a closed tab drops out", async page => {

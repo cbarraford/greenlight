@@ -25,10 +25,19 @@ import XCTest
         try until("off, the last of three quick taps") { try host("away")["enabled"] as? Bool == false }
         on.switches.firstMatch.tap()
         try until("and on") { try host("away")["enabled"] as? Bool == true }
+        on.switches.firstMatch.tap()  // and gone from the screen before the save starts
+        app.navigationBars.buttons.firstMatch.tap()
+        try until("off, though the screen was left at once") { try host("away")["enabled"] as? Bool == false }
+        app.buttons["Hosts"].tap()
+        see(on)
+        on.switches.firstMatch.tap()
+        try until("and on once more") { try host("away")["enabled"] as? Bool == true }
         try host("stop")
         on.switches.firstMatch.tap()
         wait(note: "isn't saved")
         try host("start")
+        try until("off: the edit goes out once the host is back") { try host("away")["enabled"] as? Bool == false }
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "isn't saved")).firstMatch.waitForNonExistence(timeout: 10))
         on.switches.firstMatch.tap()
         see(app.staticTexts["From"])
         // the time inside Apple's own picker has no element of its own; the lines above check it's read out

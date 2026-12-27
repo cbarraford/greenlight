@@ -781,6 +781,19 @@ def test_last_turn_reads_every_transcript_shape(gl_home, tmp_path, monkeypatch):
     assert cleanup._turn_ms(agy) == 7000 * 1000  # agy's own stamp, not the mtime
 
 
+def test_last_turn_reads_subagents_of_a_long_path(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    # the folder Claude Code 2.1.358 made for this path
+    ws = "/private/tmp/gl-folder-name/" + "fix-\U0001f680" * 18 + "/" + "b" * 90
+    proj = tmp_path / ".claude/projects" / ("-private-tmp-gl-folder-name-" + "fix---" * 18 + "-" + "b" * 63 + "-j8yoxd")
+    (proj / "s1/subagents").mkdir(parents=True)
+    (proj / "s1.jsonl").write_text(json.dumps({"type": "user", "timestamp": _iso(5000)}) + "\n")
+    assert cleanup.last_turn_ms(ws) == 5000 * 1000
+    (proj / "s1/subagents/agent-a.jsonl").write_text(json.dumps({"timestamp": _iso(6000)}) + "\n")
+    assert cleanup.last_turn_ms(ws) == 6000 * 1000
+
+
 def test_idle_since_reads_signed_head_moves(gl_home, tmp_path, monkeypatch):
     # log.showSignature prints "No signature" on stdout ahead of the reflog selector for a signed commit
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -1581,6 +1594,57 @@ def test_cleanup_seed_safety_fallbacks(gl_home, monkeypatch):
     assert _evaluate(world, {"path": "/w/just-merged", "branch": "refs/heads/just-merged", "linkedPR": 20}, _gh_repo()) == ("candidate", "MR #20 merged")
     assert any(c[0] == "gh" for c in world.calls)
 
+    # 4b. The scheduler's tick keeps on a half-hour-old scan without asking (a one-workspace tick doesn't refresh the rest);
+    #     a workspace whose PR it merged itself, a merged one (even with an older opened mr_cache entry) and an older scan are still looked up
+    monkeypatch.setenv("GREENLIGHT_CLEANUP_TICK", "1")
+    (gl_home / cleanup.greenlight.MR_CACHE).write_text(json.dumps({
+        "scans": 1,
+        "mrs": {
+            "github:octo/app#20": {
+                "at": now - 1800,
+                "mr": {"iid": 20, "state": "opened", "sha": "h20", "source_branch": "just-merged",
+                       "target_branch": "main", "author": {"username": cleanup.greenlight._me()}},
+            }
+        },
+        "branches": {},
+    }))
+    row = {"path": "/w/just-merged", "project": "octo/app", "forge": "github", "branch": "just-merged",
+           "next": {"step": "merge", "owner": "greenlight"},
+           "mr": {"iid": 20, "state": "opened", "role": "author", "sha": "h20", "target_branch": "main"}}
+    wt = {"path": "/w/just-merged", "branch": "refs/heads/just-merged", "linkedPR": 20}
+    for age, state, fresh, want in ((1800, "opened", "", "keep"), (1800, "opened", '["/w/just-merged"]', "candidate"),
+                                    (1800, "merged", "", "candidate"), (cleanup.TICK_SEED_AGE + 30, "opened", "", "candidate")):
+        (gl_home / "last.json").write_text(json.dumps({"ts": now - age, "rows": [row | {"mr": row["mr"] | {"state": state}}]}))
+        monkeypatch.setenv("GREENLIGHT_CLEANUP_FRESH_PATHS", fresh)
+        cleanup.clear_caches()
+        world.calls.clear()
+        assert _evaluate(world, wt, _gh_repo())[0] == want, (age, state, fresh)
+        assert any(c[0] == "gh" for c in world.calls) == (want == "candidate")
+
+    # 4c. A seeded no-PR fact always keeps without re-checking ancestry (a concurrent fetch advancing origin/main cannot turn it into a deletion)
+    world.tree("/w/wip-race", tip="wip-tip", merge="wip-race")
+    (gl_home / "last.json").write_text(json.dumps({
+        "ts": now - 1800,
+        "rows": [{"path": "/w/wip-race", "project": "octo/app", "forge": "github", "branch": "wip-race",
+                  "next": {"step": "freeform", "owner": "me"}, "mr": None}],
+    }))
+    cleanup.clear_caches()
+    world.calls.clear()
+    ancestry_calls = 0
+
+    def _advancing_ancestor(path, tip, base):
+        nonlocal ancestry_calls
+        ancestry_calls += 1
+        return ancestry_calls > 1  # False during seed check, True if anything re-checks after a concurrent fetch
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cleanup, "is_ancestor", _advancing_ancestor)
+        assert _evaluate(world, {"path": "/w/wip-race", "branch": "refs/heads/wip-race", "comment": "Goal met: done"}, _gh_repo()) == ("keep", "no MR/PR, branch not merged")
+    assert ancestry_calls == 1 and not any(c[0] == "gh" for c in world.calls)
+    (gl_home / cleanup.greenlight.MR_CACHE).unlink(missing_ok=True)
+    monkeypatch.delenv("GREENLIGHT_CLEANUP_TICK", raising=False)
+    monkeypatch.delenv("GREENLIGHT_CLEANUP_FRESH_PATHS", raising=False)
+
     # 5. Cached merged PR in last.json still queries live so a newly opened follow-up PR on the same branch is never deleted
     pr_followup = _gh_pr(22, "OPEN", "just-merged", head_oid="h22") | {"author": {"login": "gh-me"}}
     world2 = _gh_world([pr_followup, pr_merged])
@@ -1594,3 +1658,29 @@ def test_cleanup_seed_safety_fallbacks(gl_home, monkeypatch):
     cleanup.clear_caches()
     assert _evaluate(world2, {"path": "/w/just-merged", "branch": "refs/heads/just-merged"}, _gh_repo()) == ("keep", "MR #22 is open")
     assert any(c[0] == "gh" for c in world2.calls)
+
+
+def test_a_reused_name_or_a_strangers_fork_never_deletes_the_workspace(gl_home, tmp_path, monkeypatch):
+    """An MR/PR found only by the branch's name counts when this checkout's branch is its work: not one merged before the
+    branch was made, nor a stranger's from their fork. A number the workspace names itself is always kept."""
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "octo")
+    monkeypatch.setattr(cleanup.greenlight, "gh", lambda *_a: [[]])  # the PR's commits: none known
+    wt, who = str(tmp_path / "wt"), ["-c", "user.name=tester", "-c", "user.email=tester"]
+    for a in (["init", "-q", "-b", "main", wt], ["-C", wt, *who, "commit", "-q", "--allow-empty", "-m", "base"],
+              ["-C", wt, "update-ref", "refs/remotes/origin/develop", "HEAD"], ["-C", wt, "checkout", "-q", "-b", "docs"]):
+        subprocess.run(["git", *a], check=True, capture_output=True)
+    tip = cleanup.git(wt, "rev-parse", "HEAD")
+    pr = {"label": "#7", "iid": 7, "sha": "old", "state": "merged", "merged_at": None, "target": "develop", "ended_at": None, "strangers": False}
+    rp = _repo()
+    rp.host = "github.com"
+
+    def verdict(m, **more):
+        rp.mrs = lambda branch, iids=(): [m]
+        return cleanup.evaluate({"id": wt, "path": wt, "branch": "refs/heads/docs", **more}, rp, set())[1]
+
+    old, later = 1_000, 32_503_680_000_000
+    assert "#7" not in verdict({**pr, "ended_at": old})
+    assert "#7" in verdict({**pr, "ended_at": later})
+    assert "#7" not in verdict({**pr, "ended_at": later, "strangers": True})
+    assert "#7" in verdict({**pr, "sha": tip, "state": "open", "strangers": True})  # its head is checked out here
+    assert "#7" in verdict({**pr, "ended_at": old}, linkedPR=7)

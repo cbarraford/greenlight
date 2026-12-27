@@ -56,7 +56,7 @@ test("⌘⇧U opens one queue with all five gates, grouped by urgency; the bell'
     ["ask", "a:11111111-2222-3333-4444-555555555555"], ["ask", "q:p-q"],  // oldest first within a tier
     ["agent", "w:ask-ws"], ["drift", "d:drift-ws"], ["land", "m:land-ws"], ["info", "q:p-i"]]);
   assert.deepEqual(await page.$$eval("#dq .dqgrp h3", es => es.map(e => e.firstChild.textContent)),
-    ["Questions and approvals", "Agents waiting", "Steward paused", "Ready to merge or sign off", "For your information"]);
+    ["Questions and approvals", "Agents waiting", "Steward paused", "Your move", "For your information"]);
   assert.equal(await page.locator("#dq .dqb").count(), 1, "only the selected item is expanded");
   assert.equal((await sel(page)).key, "a:11111111-2222-3333-4444-555555555555");
   assert.equal(await page.getAttribute(".dqbtn", "aria-pressed"), "true");
@@ -161,6 +161,39 @@ test("Merge needs a second press: the first arms it, Esc disarms, Enter again co
   assert.equal((await sel(page)).key, "q:p-i", "on to the next");
 });
 
+test("one held key or a double-click acts once: it never confirms a merge or answers the question that comes next", async page => {
+  const ask = (id, ts) => ({id, text: id + "?", options: ["Yes", "No"], ts, ws: [], ping: true});
+  await page.evaluate(ps => window.mc.decisions({busy: false, pings: ps, approvals: []}), [ask("one", 1), ask("two", 2), ask("three", 3)]);
+  await open(page);
+  const answers = async () => (await posts(page, "answerPing")).map(m => m.id);
+  for (let i = 0; i < 4; i++) await page.keyboard.down("1");  // the first press, then three repeats
+  await page.keyboard.up("1");
+  assert.deepEqual(await answers(), ["one"], "a held 1 answers one question");
+  const b = await page.locator("#dq .dqsel .btn[data-i='0']").boundingBox();
+  await page.mouse.dblclick(b.x + b.width / 2, b.y + b.height / 2);
+  assert.deepEqual(await answers(), ["one", "two"], "a double-click answers one question");
+  while ((await sel(page)).key !== "m:land-ws") await page.keyboard.press("j");
+  for (let i = 0; i < 3; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  assert.deepEqual(await posts(page, "merge"), [], "a held Enter arms the merge and leaves it armed");
+  assert.match(await page.textContent("#dq .dqarm"), /again to confirm/);
+  await page.keyboard.press("Escape");
+  await page.locator("#dq .dqsel .btn[data-i='0']").dblclick();
+  assert.deepEqual(await posts(page, "merge"), [], "a double-click arms it too");
+  await page.locator("#dq .dqsel .btn[data-i='0']").click();
+  assert.equal((await posts(page, "merge")).length, 1, "a separate click confirms");
+});
+
+test("holding j still walks down the queue; / stays out of the search behind an open dialog", async page => {
+  await open(page);
+  const n = (await rows(page)).findIndex(r => r.sel);
+  await page.keyboard.down("j"); await page.keyboard.down("j"); await page.keyboard.up("j");
+  assert.equal((await rows(page)).findIndex(r => r.sel), n + 2);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("?"); await page.keyboard.press("/");
+  assert.notEqual(await page.evaluate(() => document.activeElement.id), "q");
+});
+
 test("an armed merge drains back after 5s", async page => {
   await page.clock.install();
   await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [SNAP, DEC]);
@@ -187,6 +220,63 @@ test("a Bash approval is armed before it runs; Deny goes at once", async page =>
   assert.equal((await sel(page)).key, "a:99999999-2222-3333-4444-555555555555");
   await page.keyboard.press("2");
   assert.deepEqual((await posts(page, "deny")).map(m => m.id), ["99999999-2222-3333-4444-555555555555"]);
+});
+
+test("an empty queue is no all-clear until the whole board is in, and says so once it is", async page => {
+  await page.evaluate(() => { window.mc.decisions({pings: [], approvals: [], busy: false}); window.mc.update({ts: 2, scanned: 0, pucks: []}) });
+  await open(page);
+  const zero = () => page.locator("#dq .dqzero").innerText(), meta = () => page.textContent("#dq .dqhd .dqm");
+  const face = () => page.locator("#dq .dqzero span").first().evaluate(e => [e.innerHTML === icon("waiting", 20, "").outerHTML ? "waiting" : e.innerHTML === icon("alert", 20, "").outerHTML ? "alert" : "done", e.style.color]);
+  assert.match(await zero(), /Looking for your workspaces\s+The first scan takes about a minute\./);
+  assert.deepEqual(await face(), ["waiting", "var(--text3)"]);
+  assert.equal(await meta(), "");
+  await page.evaluate(() => window.mc.update({ts: 3, scanned: 0, pucks: [], scan_error: {msg: "GitLab login expired", ts: 3}}));
+  assert.match(await zero(), /Couldn’t check your workspaces\s+The last scan failed: GitLab login expired/);
+  assert.deepEqual(await face(), ["alert", "var(--text3)"], "a failure is never drawn as a success");
+  await page.evaluate(() => window.mc.update({ts: 4, scanned: 4, pucks: [], halves: [{host: "local", label: "Mac", ts: 4, scanned: 4}]}));
+  assert.match(await zero(), /Looking for your workspaces\s+A host has yet to answer\./);
+  assert.doesNotMatch(await page.textContent("#dq"), /All clear|Inbox zero|Nothing needs you/);
+  // some workspaces are in, but not every machine's: still no all-clear
+  await page.evaluate(p => window.mc.update({ts: 4.5, scanned: 0, pucks: [p]}), SNAP.pucks.find(p => p.state === "working"));
+  assert.match(await zero(), /Looking for the rest of your workspaces/);
+  assert.equal(await meta(), "");
+  await page.evaluate(() => window.mc.update({ts: 5, scanned: 5, pucks: []}));
+  assert.match(await zero(), /Inbox zero\s+Nothing needs you\./);
+  assert.equal(await meta(), "All clear");
+  await page.keyboard.press("Escape");
+});
+
+test("a Desk round opened before the board is in never says it's complete", async page => {
+  await page.evaluate(() => { window.mc.decisions({pings: [], approvals: [], busy: false, round: {slot: "09:00", settled: 0}}); window.mc.update({ts: 2, scanned: 0, pucks: []}); window.mc.round({slot: "09:00", settled: 0}) });
+  assert.match(await page.locator("#dq .dqzero").innerText(), /Looking for your workspaces/);
+  assert.doesNotMatch(await page.textContent("#dq"), /Round complete|Nothing waiting|0 answered/);
+  await page.evaluate(() => window.mc.update({ts: 3, scanned: 3, pucks: []}));
+  assert.match(await page.locator("#dq .dqzero").innerText(), /Round complete\s+Nothing waiting\./);
+  await page.keyboard.press("Escape");
+});
+
+test("the queue opened before any board came says it's loading, then why it couldn't", async page => {
+  const p = await page.context().newPage();
+  try {
+    await p.clock.install();
+    await p.addInitScript(() => { window.webkit = {messageHandlers: {mc: {postMessage(){}}}} });
+    await p.goto(page.url());
+    await p.evaluate(() => { mc.decisions({pings: [], approvals: [], busy: false}); mc.queue(true) });
+    const zero = () => p.locator("#dq .dqzero").innerText();
+    assert.match(await zero(), /Looking for your workspaces\s+Loading your workspaces and agent activity\./);
+    // a round started now, with a question already in: nothing to press until the board says what's in it
+    await p.evaluate(() => { mc.decisions({pings: [{id: "p1", text: "Deploy?", options: ["Yes", "No"], ts: 1, ws: [], ping: true, delivery: "desk", kind: "goal"}], approvals: [], busy: false}); mc.round({slot: "", settled: 0}) });
+    assert.match(await zero(), /Looking for your workspaces/);
+    assert.equal(await p.locator("#dq .dqzero button").count(), 0, "no Start next while the round loads");
+    await p.evaluate(() => { mc.queue(false); mc.decisions({pings: [], approvals: [], busy: false}); dqExitRound(); if (!ui.dq.open) mc.queue(true) });
+    await p.evaluate(() => mc.update({error: "devbox: Connection refused"}));
+    await p.clock.fastForward(16000);
+    assert.match(await zero(), /Couldn’t load your workspaces\s+devbox: Connection refused/);
+    await p.evaluate(() => mc.update({error: "devbox: Permission denied"}));
+    assert.match(await zero(), /devbox: Permission denied/);
+    await p.evaluate(() => mc.update({ts: 1, scanned: 1, pucks: []}));
+    assert.match(await zero(), /Inbox zero/);
+  } finally { await p.close() }
 });
 
 test("Inbox zero: a calm empty state once everything is resolved", async page => {
@@ -1011,6 +1101,22 @@ test("Desk round: a failed send (first of three, on a workspace) comes back to r
   assert.deepEqual(await rounds(page), [["fail-first", 3, 0], ["next", 3, 3]]);
 });
 
+test("a typed reply that doesn't go is back in its box, with why", async page => {
+  await open(page);
+  const put = async (key, text) => { await page.evaluate(k => { ui.dq.sel = k; syncQueue() }, key); await page.click("#dq-reply"); await page.keyboard.type(text); await page.keyboard.press("Enter") };
+  await page.evaluate(() => { window.__ack = false });
+  await put("q:p-q", "Hold until the tests pass");
+  await page.evaluate(() => window.mc.answerState({id: "p-q", ws: [], q: "", text: "Hold until the tests pass", state: "failed", why: "host unreachable"}));
+  await page.evaluate(() => { ui.dq.sel = "q:p-q"; syncQueue() });
+  assert.equal(await page.inputValue("#dq-reply"), "Hold until the tests pass");
+  assert.match(await page.textContent("#dq-active"), /Your reply didn't send: host unreachable/);
+  await put("w:ask-ws", "Postgres, on the shared box");
+  await page.evaluate(() => window.mc.answered({name: "ask-ws", error: "no agent there"}));
+  await page.evaluate(() => { ui.dq.sel = "w:ask-ws"; syncQueue() });
+  assert.equal(await page.inputValue("#dq-reply"), "Postgres, on the shared box");
+  assert.match(await page.textContent("#dq-active"), /didn't send: no agent there/);
+  await page.keyboard.press("Escape");
+});
 test("Desk round: a failed final send isn't logged as complete; Escape while it's sending logs once it lands, with no answer when it failed", async page => {
   await page.evaluate(ps => {
     localStorage.clear(); window.__ack = false;

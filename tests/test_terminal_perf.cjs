@@ -135,7 +135,9 @@ test("terminal: demand-driven idle rendering, zero idle GPU getImageData, and sc
       r.sentinel.getImageData = function(...a) { sentinelReads++; return origGetImageData(...a) };
 
       await new Promise(ok => setTimeout(ok, 400));
-      const idle = { renderCalls, sentinelReads, rafScheduled: !!t.animationFrameId };
+      const idle = { renderCalls, sentinelReads };
+      // A cursor blink (every 530ms) has its one frame pending at that instant: it clears. A lingering loop never does.
+      for (let i = 0; i < 20 && (idle.rafScheduled = !!t.animationFrameId); i++) await new Promise(ok => setTimeout(ok, 20));
 
       // 2. Disable cursorBlink -> strictly 0 idle rAF renders over 300ms.
       t.options.cursorBlink = false;

@@ -2,7 +2,7 @@
 function fmtAgoHours(hours){
   if (hours == null) return "";
   const m = hours * 60;
-  return m < 1 ? "now" : m < 60 ? `${Math.round(m)}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`;
+  return m < 1 ? "now" : m < 59.5 ? `${Math.round(m)}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`;
 }
 function fmtDurSecs(secs){  // 45s, 4m, 1h 12m
   const n = Number(secs), s = Math.max(0, Math.round(isFinite(n) ? n : 0));

@@ -447,11 +447,19 @@ def _remote_host_path(url: str) -> tuple[str, str]:
     return host, re.sub(r"\.git/?$", "", u).strip("/")
 
 
+def repo_name(main: str | Path) -> str:
+    """What a repository is called: its folder, or the folder around a `.bare` clone (its worktrees sit beside it)."""
+    p = Path(main)
+    return p.parent.name if p.name == ".bare" else p.name
+
+
 def _remote_url(main: str | Path | None) -> str:
     """URL from main's origin (else upstream, else its only remote) in .git/config, without git."""
     if not main:
         return ""
     cfg = Path(main) / ".git" / "config"
+    if not cfg.parent.exists():
+        cfg = Path(main) / "config" if (Path(main) / "HEAD").is_file() else cfg  # a bare clone
     try:
         text = cfg.read_text(errors="replace")[:65536] if cfg.is_file() else ""
     except OSError:
@@ -896,18 +904,23 @@ def _kind_of(key: str) -> str:
     return "text"
 
 
+def _flag_on(opts: dict[str, str], k: str) -> bool:
+    """gl_core.lifecycle.flag_on's rule, kept here because neither package may import the other."""
+    return k in opts and (opts[k] or "").strip().lower() not in ("false", "no", "off", "0")
+
+
 def _playbook_value(k: str, opts: dict[str, str]) -> tuple[bool, Any]:
     """A lifecycle knob as the lifecycle document's Options set it: (present, typed value)."""
     v = opts.get(_OPT[k])
     if k in ("auto_ready", "auto_merge", "auto_stack"):
         if v is not None:
-            return True, v.strip().lower() not in ("false", "no", "off", "0")
-        return ("automerge" in opts, True) if k != "auto_stack" else (False, None)
+            return True, _flag_on(opts, k)
+        return ("automerge" in opts, _flag_on(opts, "automerge")) if k != "auto_stack" else (False, None)
     if k == "human_approval":
         hv = (v or "").strip().lower()
         if hv in ("true", "false"):
             return True, hv == "true"
-        return ("no_human_approval" in opts, False)
+        return (_flag_on(opts, "no_human_approval"), False)
     if k == "review_bot" and v is not None:
         return True, None if v.strip().lower() in ("", "none") else v.strip()
     return (v is not None, v)

@@ -167,6 +167,13 @@ def classify_swap(pct: float, total_gb: float, thresholds: dict[str, float]) -> 
     return "ok"
 
 
+def cap_macos_swap(level: str, pressure: str | None) -> str:
+    """`level`, but no worse than macOS's own memory pressure (kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical).
+    macOS grows its swap files as it needs them, so nearly all of the swap being used is normal there. Unknown: `level` as it is."""
+    cap = {"1": "ok", "2": "warn"}.get((pressure or "").strip(), level)
+    return cap if _worst(cap, level) == level else level
+
+
 def classify_disk(pct: float, free_gb: float, thresholds: dict[str, float]) -> str:
     if pct >= thresholds["disk_crit_pct"] or free_gb < thresholds["disk_crit_free_gb"]:
         return "critical"
@@ -358,6 +365,7 @@ def _run_cmd(argv: list[str], timeout: float = 1.0) -> str | None:
             text=True,
             timeout=timeout,
             check=False,
+            env={**os.environ, "LC_ALL": "C"},  # sysctl writes 13312,00M where the comma is the decimal point
         )
         return res.stdout if res.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
@@ -395,6 +403,7 @@ def _collect_cpu(system: str, now: float, thresholds: dict[str, float]) -> dict[
 def _collect_mem_swap(system: str, thresholds: dict[str, float]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     mem_raw: dict[str, float] | None = None
     swap_raw: dict[str, float] | None = None
+    pressure: str | None = None
     if system == "Linux":
         try:
             with open("/proc/meminfo", encoding="utf-8") as fh:
@@ -405,12 +414,14 @@ def _collect_mem_swap(system: str, thresholds: dict[str, float]) -> tuple[dict[s
         global _MEMSIZE_BYTES
         with _CACHE_LOCK:
             total_bytes = _MEMSIZE_BYTES
-        with ThreadPoolExecutor(max_workers=3 if total_bytes is None else 2) as ex:
+        with ThreadPoolExecutor(max_workers=4 if total_bytes is None else 3) as ex:
             f_size = ex.submit(_run_cmd, ["sysctl", "-n", "hw.memsize"]) if total_bytes is None else None
             f_vm = ex.submit(_run_cmd, ["vm_stat"])
             f_swap = ex.submit(_run_cmd, ["sysctl", "-n", "vm.swapusage"])
+            f_pressure = ex.submit(_run_cmd, ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
             vm_out = f_vm.result()
             swap_out = f_swap.result()
+            pressure = f_pressure.result()
             if f_size is not None:
                 size_out = f_size.result()
                 if size_out:
@@ -425,12 +436,10 @@ def _collect_mem_swap(system: str, thresholds: dict[str, float]) -> tuple[dict[s
         if swap_out:
             swap_raw = parse_macos_swap(swap_out)
     mem = {**mem_raw, "level": classify_mem(mem_raw["pct"], thresholds)} if mem_raw else None
-    swap = (
-        {**swap_raw, "level": classify_swap(swap_raw["pct"], swap_raw["total_gb"], thresholds)}
-        if swap_raw
-        else None
-    )
-    return mem, swap
+    if not swap_raw:
+        return mem, None
+    level = classify_swap(swap_raw["pct"], swap_raw["total_gb"], thresholds)
+    return mem, {**swap_raw, "level": cap_macos_swap(level, pressure) if system == "Darwin" else level}
 
 
 def _collect_disk(path: str, thresholds: dict[str, float]) -> dict[str, Any] | None:

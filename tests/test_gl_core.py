@@ -152,6 +152,8 @@ def test_lifecycle_parse_format_options_and_validation(tmp_path: Path) -> None:
 
     # Validation errors
     assert not lifecycle.writes("acme", {"stages": []})
+    with pytest.raises(ValueError, match=r"digits and _ only: qa, my stage$"):
+        lifecycle.lifecycle_md("acme", {"stages": [{"key": "qa"}, {"key": "qa"}, {"key": "my stage"}, {"key": "merge"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "ci_green"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "post", "done": "check=x"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "early", "done": "label=x"}, {"key": "mr_open"}]})
@@ -185,6 +187,9 @@ def test_lifecycle_options_helpers_and_urls() -> None:
     assert lifecycle.repo_human_approval({"human_approval": "false"}, require_human_approval=True) is False
     assert lifecycle.repo_human_approval({"no_human_approval": ""}, require_human_approval=True) is False
     assert lifecycle.repo_human_approval({}, require_human_approval=True) is True
+    for no in ("false", "no", "off", "0"):  # a flag written as off is off, not on because its name is there
+        assert lifecycle.repo_auto_opt({"automerge": no}, "auto_merge", config={"auto_merge": True}) is False
+        assert lifecycle.repo_human_approval({"no_human_approval": no}, require_human_approval=True) is True
 
     assert lifecycle.scp_url("git@github.com:Org/Repo.git") == "ssh://git@github.com/~/Org/Repo.git"
     assert lifecycle.scp_url("host:/abs/path") == "ssh://host/abs/path"
@@ -497,6 +502,32 @@ def test_evaluator_date_parsing_and_goal_clauses() -> None:
     assert evaluator.work_resumes_on("revisit 2099-01-05 for a status check") is None
 
 
+def test_a_merge_uses_a_method_the_repository_allows() -> None:
+    squash_only = {"viewerDefaultMergeMethod": "SQUASH", "mergeCommitAllowed": False, "squashMergeAllowed": True, "rebaseMergeAllowed": False}
+    every = dict.fromkeys(("mergeCommitAllowed", "squashMergeAllowed", "rebaseMergeAllowed"), True)
+    assert forge.gh_merge_methods(squash_only) == ["squash"]
+    assert forge.gh_merge_methods({**every, "viewerDefaultMergeMethod": "REBASE"}) == ["rebase", "merge", "squash"]
+    assert forge.gh_merge_methods({}) == []
+    ws = {"project": "acme/app", "forge": "github", "goal": "Ship it"}
+    base = {"iid": 1, "title": "Fix", "state": "opened", "detailed_merge_status": "mergeable", "target_branch": "main", "_default_branch": "main"}
+
+    def flag(allowed: list[str] | None, opts: dict[str, str], default: str = "merge") -> str:
+        gl = _fake_eval_gl(lifecycle_opts=lambda _p: opts, repo_merge_method=lambda _p, o=None: lifecycle.repo_merge_method(o or {}, default_method=default))
+        owner, _, cmd = evaluator.check_merge({**base, **({} if allowed is None else {"_merge_methods": allowed})}, ws, gl=gl)
+        assert owner == "me"
+        return str(cmd[-1])
+
+    assert flag(["squash"], {}) == "--squash"  # the configured "merge" would be refused
+    assert flag(["rebase", "merge"], {}) == "--merge"  # allowed: the configured method stays
+    assert flag([], {}) == flag(None, {}) == "--merge"  # GitHub didn't say, or data from before this field
+    assert flag(["squash"], {"merge_method": "rebase"}) == "--squash"  # also when it's set for this repository
+    assert flag(["squash", "rebase"], {"merge_method": "rebase"}) == "--rebase"
+    assert flag(["squash"], {"merge_method": "bogus"}) == "--squash"
+    assert flag(["merge", "squash"], {}, " SQUASH") == "--squash"  # config.json's own value isn't checked when it loads
+    assert flag(["merge", "squash"], {}, "sqaush") == "--sqaush"  # a typo fails instead of merging some other way
+    assert flag(["squash"], {}, "HELP") == "--HELP"  # refused by gh; "--help" would exit 0 without merging
+
+
 def test_evaluator_intents_and_threads() -> None:
     mr = {"title": "Fix hold bug", "state": "opened", "_discussions": [
         {"notes": [
@@ -509,6 +540,9 @@ def test_evaluator_intents_and_threads() -> None:
     assert evaluator.awaiting_me(ds[0], me="alice") is True
     assert evaluator.thread_line(ds[0]) == 'bob, a.py:10: "fix this"'
     assert evaluator.publish_stop({"goal": "Merge !1: Fix hold bug (hold)"}, mr) is True
+    for n, words in ((1, "1 thread answered"), (2, "2 threads answered")):
+        gl = SimpleNamespace(unresolved=lambda _m, n=n: ds * n, awaiting_me=lambda _d: False)
+        assert evaluator.check_threads(mr, gl=gl) == ("reviewers", f"{words}, waiting on reviewer re-review", None)
 
     # Model-assisted intents with confirmation and resolved pause/builds_on
     decide_mod = SimpleNamespace(
@@ -662,6 +696,9 @@ def test_report_html_text_and_history(tmp_path: Path) -> None:
     assert "file:///tmp/ev.html" in html_out
     assert "overlap: ws-2" in html_out
     assert "old-ws" in html_out
+    assert "1 workspace tracked" in html_out
+    two = {**res, "rows": [res["rows"][0], {**res["rows"][0], "name": "ws-2"}]}
+    assert "2 workspaces tracked" in report.render_report(two, overlap_short_fn=lambda o: "")
 
     txt = report.format_text_summary(res)
     assert txt == "ws-1 [me/merge]: merge it?"
@@ -716,7 +753,7 @@ def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
         "data": {
             "viewer": {"login": "alice"},
             "repository": {
-                "defaultBranchRef": {"name": "main"},
+                "defaultBranchRef": {"name": "main"}, "viewerDefaultMergeMethod": "SQUASH", "squashMergeAllowed": True,
                 "pullRequest": {
                     "number": 11, "url": "https://github.com/acme/app/pull/11", "title": "PR 11", "body": "desc",
                     "state": "OPEN", "isDraft": False, "createdAt": "2026-01-01", "updatedAt": "2026-01-02", "mergedAt": None,
@@ -763,6 +800,7 @@ def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
     assert forge.gh_required_approvals("acme/app", "main", gl=gl_fake) == 2  # cache hit
     pr = forge.gh_pr("acme/app", 11, gl=gl_fake)
     assert pr["detailed_merge_status"] == "mergeable" and pr["_approvals_required"] == 2
+    assert pr["_merge_methods"] == ["squash"]
 
     # GitLab mr_details + release_milestone + branch_exists
     gl_fake.gl = lambda path, host="": (
@@ -805,6 +843,7 @@ def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
         ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": "REVIEW_REQUIRED", "isDraft": False}, "not_approved"),
         ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": None, "isDraft": False}, "blocked_status"),
         ({"state": "OPEN", "mergeStateStatus": "UNKNOWN", "reviewDecision": None, "isDraft": False}, "checking"),
+        ({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False, "isInMergeQueue": True}, "in_merge_queue"),
     ]:
         assert forge._gh_detailed_status(pr_in, False, "success")[0] == expected_st
     assert forge._gh_detailed_status({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False}, None, "success")[0] == "checking"

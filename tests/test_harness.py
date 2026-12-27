@@ -1,5 +1,6 @@
 """Tests for scripts/harness.py argv builders, routing, and chat.Norm mappers across all harnesses."""
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from chat import Norm
 @pytest.fixture()
 def harness_env(gl_home, monkeypatch):
     monkeypatch.setattr(harness, "binary", lambda n: n)
-    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag: True)  # the installed CLI's --help: see test_claude_snapshot_probe
+    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag, sub="": not sub)  # the installed CLI's --help: see test_claude_snapshot_probe
     monkeypatch.setattr(harness.diag, "version", lambda: "deadbeef")
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))  # no models cache: an effort passes as asked
     return harness.CONFIG.setdefault("harnesses", {})
@@ -670,6 +671,83 @@ def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypa
     assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) == "usage_cap"
 
 
+def _run_default_agents_probe(tmp_path: Path, have: set[str], config: dict | None = None) -> dict:
+    """Run a fresh Python process with isolated HOME/GREENLIGHT_HOME/PATH and real stub executables."""
+    gl_dir = tmp_path / "gl"
+    fake_home = tmp_path / "home"
+    fake_bin = tmp_path / "bin"
+    gl_dir.mkdir(parents=True, exist_ok=True)
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    for name in have:
+        exe = fake_bin / name
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+    # Mask only binaries installed in system-wide bins.DIRS (e.g. /opt/homebrew/bin) so PATH stays real.
+    sys_dirs = tuple(d for d in harness.bins.DIRS if not d.startswith("~"))
+    masked = {
+        a: str(tmp_path / "absent" / a)
+        for a in harness.H
+        if a not in have and any(os.path.isfile(os.path.join(d, a)) for d in sys_dirs)
+    }
+    cfg_data = dict(config) if config is not None else None
+    if masked:
+        cfg_data = dict(cfg_data or {})
+        cfg_data["bins"] = {**masked, **(cfg_data.get("bins") if isinstance(cfg_data.get("bins"), dict) else {})}
+    if cfg_data is not None:
+        (gl_dir / "config.json").write_text(json.dumps(cfg_data))
+    code = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'scripts')!r})\n"
+        "import ade_common, greenlight, placement\n"
+        "placement.on_origin = lambda _p, _b: True\n"
+        "agent = ade_common.default_agent()\n"
+        "wts = [\n"
+        "    {'worktreeId': 'r::fix', 'displayName': 'fix', 'path': '/w/fix', 'repo': 'w', 'repoId': 'r1',\n"
+        "     'branch': 'refs/heads/fix', 'comment': 'Merge fix', 'hostId': 'ssh:t1', 'agents': [{'state': 'working'}]},\n"
+        "    {'worktreeId': 'r::m', 'displayName': 'w', 'path': '/src/w', 'repo': 'w', 'repoId': 'r-here',\n"
+        "     'branch': 'refs/heads/main', 'isMainWorktree': True},\n"
+        "]\n"
+        "pl = placement.plan(wts, {'local': 'devbox', 'ssh:t1': 'laptop'}, 'fix', 'devbox', sts={})\n"
+        "cmd = pl['cmd']\n"
+        "pl_agent = cmd[cmd.index('--agent') + 1]\n"
+        "print(json.dumps({'agent': agent, 'agents': greenlight.CONFIG['agents'], 'placement_agent': pl_agent}))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k not in ("GREENLIGHT_HOME", "HOME", "PATH")}
+    env.update({"GREENLIGHT_HOME": str(gl_dir), "HOME": str(fake_home), "PATH": str(fake_bin)})
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
+    return json.loads(proc.stdout)
+
+
+@pytest.mark.parametrize(("have", "config", "want_agent", "want_agents"), [
+    ({"codex"}, None, "codex", ["codex", "claude", "agy"]),
+    ({"claude", "agy"}, None, "claude", ["claude", "codex", "agy"]),
+    (set(), None, "claude", ["claude", "codex", "agy"]),
+    ({"gemini"}, None, "gemini", ["gemini", "claude", "codex", "agy"]),
+    ({"opencode", "pi"}, None, "opencode", ["opencode", "pi", "claude", "codex", "agy"]),
+    ({"codex"}, {"agents": ["claude", "codex", "agy"]}, "claude", ["claude", "codex", "agy"]),  # explicit default list stays
+    ({"codex"}, {"agents": ["claude", "codex"]}, "claude", ["claude", "codex"]),  # explicit custom list stays
+    ({"codex"}, {"agents": "codex"}, "codex", ["codex", "claude", "agy"]),  # mistyped agents counts as unset
+    ({"codex"}, {"agents": []}, "codex", ["codex", "claude", "agy"]),  # empty list counts as unset and picks installed
+    ({"codex"}, {"agents": ["", "  ", None, 42]}, "codex", ["codex", "claude", "agy"]),  # unusable list counts as unset
+    ({"codex"}, {"agents": [None, 42, "  ", " codex "]}, "codex", [None, 42, "  ", " codex "]),  # skips blank/non-string entries
+    ({"codex"}, {"harnesses": {"claude": True}}, "codex", ["codex", "claude", "agy"]),  # malformed harness entry never breaks import
+])
+def test_default_agents_start_with_an_installed_one(tmp_path, have, config, want_agent, want_agents):
+    res = _run_default_agents_probe(tmp_path, have, config)
+    assert res == {"agent": want_agent, "agents": want_agents, "placement_agent": want_agent}
+
+
+def test_example_config_starts_with_installed_agent(tmp_path):
+    from _gl import config_store
+
+    example_path = Path(__file__).resolve().parents[1] / "examples" / "config.example.json"
+    example = json.loads(example_path.read_text())
+    assert config_store.validate_config(example) == []
+    res = _run_default_agents_probe(tmp_path, {"codex"}, example)
+    assert res == {"agent": "codex", "agents": ["codex", "claude", "agy"], "placement_agent": "codex"}
+
+
 def test_ask_never_reads_model_prose_or_events_as_provider_errors(harness_env, gl_home, monkeypatch):
     """A tool-free run discarded for a tool step, and a Claude progress event, hold no provider: only output that is no
     reply at all gets the quota and sign-in handling."""
@@ -1218,7 +1296,9 @@ else:
     for directory in (answer, result):
         assert not Path(directory.strip()).exists()
     (gl_home / "claude").write_text("#!/bin/sh\necho 'unknown option --safe-mode' >&2\nexit 1\n")
-    assert harness.ask(prompt, "claude", fallbacks=["agy"]) == ""
+    assert harness.ask(prompt, "claude", fallbacks=[]) == ""
+    assert harness.ask(prompt, "claude", fallbacks=["gemini"]) == ""  # a fallback without tool-free controls: still nothing
+    assert Path(harness.ask(prompt, "claude", fallbacks=["agy"]).strip()).name.startswith("greenlight-llm-")  # moves on to tool-free agy
     assert review(["claude", "codex"])[1:] == (1, "claude")
     harness.record_limit("claude", "You've hit your weekly usage limit")
     assert harness.ask(prompt, "claude", fallbacks=["gemini"]) == ""  # a fallback without tool-free controls: still nothing
@@ -1234,10 +1314,11 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
     import shutil
     import tempfile
     import threading
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler
 
     import bughunt
     import decide
+    from _gl.quick_http import QuickHTTPServer
 
     binary = shutil.which("claude")
     # Exercise the missing binary path on every host, including those without an installed CLI.
@@ -1273,7 +1354,7 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
             self.wfile.write(b'{"type":"error","error":{"type":"invalid_request_error","message":"offline"}}')
 
     monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bin": binary, "bypass": True}})
-    with HTTPServer(("127.0.0.1", 0), Capture) as server:
+    with QuickHTTPServer(("127.0.0.1", 0), Capture) as server:
         for key in list(os.environ):
             if key.startswith(("ANTHROPIC_", "CLAUDE_")):
                 monkeypatch.delenv(key)
@@ -1401,6 +1482,17 @@ def test_eligible_records_a_fallback_when_the_first_choice_is_skipped(gl_home, m
     assert harness.eligible(chain, record=True)[0] == [] and not events  # nothing launches: nothing to fall back to
 
 
+def test_none_ready_names_who_to_sign_in(gl_home, monkeypatch):
+    """A new host's first launch: "claude (auth), codex (auth), agy (missing)" said nothing to act on."""
+    why = {"claude": "auth", "codex": "auth", "agy": "missing"}
+    monkeypatch.setattr(harness, "unavailable", lambda h: why[h])
+    ready, skips = harness.eligible([("claude", "opus", None), ("claude", "sonnet", None), ("codex", None, None), ("agy", None, None)])
+    assert not ready
+    assert harness.none_ready(skips) == "No agent can start. claude, codex: not signed in (run it once in a terminal on that machine)"
+    assert harness.none_ready(["agy (missing)", "codex (missing)"]) == "No agent can start. agy, codex: not installed"
+    assert harness.none_ready(["codex:gpt (cooldown)", "agy (missing)"]) == "No agent can start. codex: out of quota"
+
+
 def test_eligible_on_another_host_skips_local_checks_but_keeps_quota(gl_home, monkeypatch):
     monkeypatch.setattr(harness, "unavailable", lambda h: "missing")
     chain = [("claude", "opus", None), ("codex", "gpt-test", None)]
@@ -1498,3 +1590,87 @@ def test_default_agy_model_and_bughunt_slot(harness_env, gl_home, monkeypatch):
     harness_env["agy"] = {"bypass": True, "model": "gemini-4-neon-high", "effort": "high"}
     assert harness.default_agy_model() == "gemini-4-neon-high"
     assert harness.default_model_for("agy", "bughunt") == ("gemini-4-neon-high", "high")
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_codex_effort_uses_the_flag_its_cli_has(gl_home, monkeypatch, supported):
+    # Real _takes_flag subcommand probe + cli-caps.json cache: top-level `codex --help` has no --effort; `exec --help` may.
+    harness._takes_flag.cache_clear()
+    fake = gl_home / ("codex-new" if supported else "codex-old")
+    exec_help = "  --effort <EFFORT>  Reasoning effort" if supported else "  -c <key=value>"
+    fake.write_text(f"#!/bin/sh\nif [ \"$1\" = \"exec\" ]; then\n  printf '%s\\n' '{exec_help}'\nelse\n  printf '%s\\n' '  -c <key=value>'\nfi\n")
+    fake.chmod(0o700)
+    monkeypatch.setattr(harness, "binary", lambda n: str(fake))
+    monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))
+    cmd = harness.argv("codex", "x", model="m", effort="low", sid="t1")[0]
+    if supported:
+        assert cmd[cmd.index("--effort") + 1] == "low" and not any("model_reasoning_effort" in a for a in cmd)
+    else:
+        assert "--effort" not in cmd and "model_reasoning_effort=low" in cmd
+    assert "-c" in harness.model_args("codex", "m", "low")  # the interactive CLI has no --effort
+    assert harness._takes_flag(str(fake), "--effort <") is False
+    assert harness._takes_flag(str(fake), "--effort <", "exec") is supported
+    # Subcommand and top-level capabilities cache under distinct keys in cli-caps.json
+    caps = json.loads((gl_home / "cli-caps.json").read_text())
+    assert any(k.endswith(":exec --effort <") and v is supported for k, v in caps.items())
+    assert any(k.endswith(":--effort <") and v is False for k, v in caps.items())
+    harness._takes_flag.cache_clear()
+    monkeypatch.setattr(harness.subprocess, "run", lambda *a, **kw: pytest.fail("should not spawn"))
+    assert harness._takes_flag(str(fake), "--effort <", "exec") is supported
+    assert harness._takes_flag(str(gl_home / "missing-codex"), "--effort <", "exec") is False
+
+
+def test_ask_falls_back_when_older_claude_fails_before_model(gl_home, tmp_path, monkeypatch):
+    """A Claude binary in ~/.claude/local that fails without stdout moves on to Codex."""
+    assert harness.cli_never_ran(1, "") is True
+    assert harness.cli_never_ran(127, "  \n") is True
+    assert harness.cli_never_ran(0, "") is False
+    assert harness.cli_never_ran(128, "") is False
+    assert harness.cli_never_ran(-15, "") is False
+    assert harness.cli_never_ran(True, "") is False
+    assert harness.cli_never_ran(1, None) is False
+    assert harness.cli_never_ran(1, "API Error: 500\n") is False
+
+    home = tmp_path / "home"
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    claude = home / ".claude" / "local" / "claude"
+    codex = home / ".local" / "bin" / "codex"
+    claude.parent.mkdir(parents=True)
+    codex.parent.mkdir(parents=True)
+    claude.write_text("#!/bin/sh\nexit 1\n")
+    claude.chmod(0o755)
+    codex.write_text(f"#!{sys.executable}\nimport json, sys\nsys.stdin.read()\n"
+                     "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'from codex'}}))\n"
+                     "print(json.dumps({'type': 'turn.completed'}))\n")
+    codex.chmod(0o755)
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.setattr(harness.bins, "DIRS", tuple(d for d in harness.bins.DIRS if d.startswith("~")))
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {})
+    reasons = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a: reasons.append(a[-1]))
+
+    def run_case(body):
+        claude.write_text("#!/bin/sh\n" + body + "\n")
+        claude.chmod(0o755)
+        reasons.clear()
+        harness.clear_limit("claude")
+        return harness.ask("hi", model="claude-haiku-5-5")
+
+    assert harness.binary("claude") == str(claude)
+    assert harness.binary("codex") == str(codex)
+    assert run_case('echo "error: unknown option \'--safe-mode\'" >&2; exit 1') == "from codex"
+    assert reasons == ["unavailable"] and harness.is_capped("claude") is None
+    assert run_case("echo 'TypeError: undefined is not a function' >&2; exit 1") == "from codex"
+    assert reasons == ["unavailable"] and harness.is_capped("claude") is None
+    assert run_case("echo 'env: node: No such file or directory' >&2; exit 127") == "from codex"
+    assert reasons == ["missing"] and harness.is_capped("claude") is None
+    assert run_case("echo \"You've hit your 5-hour limit.\" >&2; exit 1") == "from codex"
+    assert reasons == ["rate_limit"] and harness.is_capped("claude") == "cooldown"
+
+    assert run_case("echo 'API Error: 500'; exit 1") == "" and reasons == []
+    assert run_case("kill -TERM $$") == "" and reasons == []
+    assert run_case("exit 0") == "" and reasons == []

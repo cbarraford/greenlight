@@ -398,7 +398,7 @@ extension App {
                 if waitingDash.contains(id), canShowDash(for: web) {
                     waitingDash.remove(id); readyDash.insert(id)
                     pushPaths(to: web)
-                    if let snap = dashSnapObj { web.dashboardJS.update(snap) }
+                    dashStream.replayInitialBoard(to: web)
                 } else if changed, readyDash.contains(id) {
                     pushPaths(to: web)
                 }
@@ -473,13 +473,14 @@ extension App {
             self.pushPicks(l.web)
         }
         c.openPage = { [weak l] name in
-            guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard isValidWorkspaceName(name) else { return }
             l?.web.dashboardJS.openPage(name)
         }
         let downHere: (String) -> Void = { [weak self, weak w] p in self?.toWorkspace(p, from: w) }  // up comes back to this window, as its floor bar
-        c.openBasement = downHere; c.openConsole = downHere  // its voice stage's board links (the canvas draws no board), and its Chief's [console: …]
+        c.openBasement = downHere; c.openConsole = { [weak self, weak w] p in self?.toConsole(p, from: w) }  // its voice stage's board links (the canvas draws no board), and its Chief's [console: …]
+        c.basementUI = { [weak self, weak w] q, done in self?.chiefUI(q, from: w, done: done) }
         c.dockWorkspace = { [weak l] name in
-            guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard isValidWorkspaceName(name) else { return }
             l?.web.dashboardJS.dock(name)
         }
         c.unattach = { [weak l] key in
@@ -558,7 +559,7 @@ extension App {
         l.core.abandonPendingAnswers(reason: "window closed before sending")
         l.core.queue = []; l.core.proc?.terminate(); l.core.run = nil  // its turn's late result writes nothing (onExit checks run)
         if !l.core.voice.idle { l.core.voice.stopAll() }
-        l.core.recorder?.stop(); l.core.recorder = nil; l.core.recording = nil
+        l.core.recorder?.stop(); l.core.recorder.map { try? FileManager.default.removeItem(at: $0.url) }; l.core.recorder = nil; l.core.recording = nil
         l.core.cancelPlans()
         for work in l.core.launchWorks.values { work.cancel() }
         l.core.launchWorks.removeAll(); l.core.toastListeners.removeAll()

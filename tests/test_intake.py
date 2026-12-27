@@ -139,15 +139,15 @@ def test_github_adapter(monkeypatch):
         calls.append(cmd)
         if cmd[1] == "issue":
             return json.dumps([{"number": 5, "title": "T", "body": "B", "author": {"login": "eve"}, "url": "u5"}])
-        return json.dumps([{"event": "labeled", "label": {"name": "greenlight"}, "actor": {"login": "bob"}},
-                           {"event": "labeled", "label": {"name": "other"}, "actor": {"login": "mallory"}},
-                           {"event": "unlabeled", "label": {"name": "greenlight"}, "actor": {"login": "carol"}}])
+        return json.dumps([[{"event": "labeled", "label": {"name": "greenlight"}, "actor": {"login": "bob"}},
+                            {"event": "labeled", "label": {"name": "other"}, "actor": {"login": "mallory"}},
+                            {"event": "unlabeled", "label": {"name": "greenlight"}, "actor": {"login": "carol"}}]])
     monkeypatch.setattr(greenlight, "run", run)
     [i] = intake.gh_issues(GH)
     assert (i["id"], i["author"], i["body"], i["url"]) == ("5", "eve", "B", "u5")
     assert calls[0][:4] == ["gh", "issue", "list", "-R"] and "--label" in calls[0] and "greenlight" in calls[0]
     assert i["triggered_by"]() == {"bob"}
-    assert calls[1] == ["gh", "api", f"repos/{REPO}/issues/5/events?per_page=100"]
+    assert calls[1] == ["gh", "api", "--paginate", "--slurp", f"repos/{REPO}/issues/5/events?per_page=100"]
 
 
 def test_gitlab_adapter(monkeypatch):
@@ -518,6 +518,27 @@ def test_sync_closed_gone_unscanned_and_no_source(posts, monkeypatch):
     assert not posts
 
 
+def test_a_removed_source_frees_its_places(posts, monkeypatch):
+    def status(rows, rows_ts=5000, dry_run=False):
+        intake.save_state({"links": {"k": _link(source="github:other/x")}})
+        assert intake.sync(rows=rows, rows_ts=rows_ts, dry_run=dry_run)[0]["did"] == "no_source"
+        return intake.load_state()["links"]["k"]["status"]
+
+    assert status([_row()]) == "active"  # its workspace still runs
+    assert (status([_row("merged")]), status([_row("closed")]), status([])) == ("done", "closed", "gone")
+    assert (status([], rows_ts=1010), status([], dry_run=True)) == ("active", "active")
+    _cfg(monkeypatch, sources=[GH, {"kind": "github", "repo": "other/x"}])  # still there, only half set up
+    assert status([]) == "active"
+    assert not posts
+
+
+def test_a_repo_named_in_another_case(home, monkeypatch):
+    _cfg(monkeypatch, sources=[GH | {"repo": REPO.upper()}])
+    monkeypatch.setitem(intake.FETCHERS, "github", lambda src: [_issue(1), _issue(2)])
+    p = intake.plan(rows=[{"project": REPO, "branch": "issue-2-old"}])
+    assert [(c["id"], c["repo"]) for c in p["create"]] == [("1", REPO)], p["items"]
+
+
 def test_sync_merged_after_workspace_deleted(posts, monkeypatch):
     intake.sync(rows=[_row()], rows_ts=5000)
     monkeypatch.setattr(greenlight, "gh", lambda *a: {"state": "MERGED", "url": f"https://github.com/{REPO}/pull/8"})
@@ -633,22 +654,44 @@ def test_relabel_by_untrusted_user_rejected(monkeypatch):
     def run(cmd, timeout=120, tries=1):
         if cmd[1] == "issue":
             return json.dumps([{"number": 5, "title": "T", "body": "", "author": {"login": "eve"}, "url": "https://github.com/acme/widgets/issues/5"}])
-        return json.dumps([{"event": "labeled", "label": {"name": "greenlight"}, "actor": {"login": "bob"}},
-                           {"event": "unlabeled", "label": {"name": "greenlight"}, "actor": {"login": "bob"}},
-                           {"event": "labeled", "label": {"name": "greenlight"}, "actor": {"login": "mallory"}}])
+        return json.dumps([[{"event": "labeled", "label": {"name": "greenlight"}, "actor": {"login": "bob"}},
+                            {"event": "unlabeled", "label": {"name": "greenlight"}, "actor": {"login": "bob"}}],
+                           [{"event": "labeled", "label": {"name": "greenlight"}, "actor": {"login": "mallory"}}]])  # the second page
     monkeypatch.setattr(greenlight, "run", run)
     [gh_i] = intake.gh_issues(GH)
     assert gh_i["triggered_by"]() == {"mallory"} and not intake.allowed(GH, gh_i)[0]
 
     def gl(path):
         if "resource_label_events" in path:
-            return [{"action": "add", "label": {"name": "greenlight"}, "user": {"username": "bob"}},
-                    {"action": "remove", "label": {"name": "greenlight"}, "user": {"username": "bob"}},
-                    {"action": "add", "label": {"name": "greenlight"}, "user": {"username": "mallory"}}]
+            flip = [{"action": a, "label": {"name": "greenlight"}, "user": {"username": "bob"}} for a in ("add", "remove")]
+            return flip * 50 if path.endswith("&page=1") else [{**flip[0], "user": {"username": "mallory"}}]
         return [{"iid": 9, "title": "T", "description": "", "author": {"username": "eve"}, "web_url": "https://gitlab.com/acme/widgets/-/issues/9"}]
     monkeypatch.setattr(greenlight, "gl", gl)
     [gl_i] = intake.gl_issues(GL)
     assert gl_i["triggered_by"]() == {"mallory"} and not intake.allowed(GL, gl_i)[0]
+
+
+def test_an_earlier_trigger_does_not_vouch_for_a_later_one(monkeypatch):
+    """Linear and Jira list changes newest first: Bob applied it once, Mal put it back later."""
+    monkeypatch.setenv("LINEAR_API_KEY", "k")
+    ready, label = {"toState": {"name": "Agent Ready"}}, {"addedLabels": [{"name": "greenlight"}]}
+    node = {"id": "u", "identifier": "ENG-1", "history": {"nodes": [
+        {"actor": {"name": "Mal"}, **ready}, {"actor": {"name": "Bob"}, **ready}, {"actor": {"name": "Ann"}, **label}]}}
+    monkeypatch.setattr(intake.urllib.request, "urlopen", _urlopen({"data": {"issues": {"nodes": [node]}}}, []))
+    assert intake.linear_issues(LIN)[0]["triggered_by"]() == {"Mal"}
+    assert intake.linear_issues({**LIN, "label": "greenlight"})[0]["triggered_by"]() == {"Mal", "Ann"}
+
+    monkeypatch.setenv("JIRA_API_TOKEN", "t")
+    monkeypatch.setenv("JIRA_EMAIL", "me")
+
+    def change(who, field, before, after):
+        return {"author": {"displayName": who}, "items": [{"field": field, "fromString": before, "toString": after}]}
+    issue = {"key": "ENG-3", "changelog": {"histories": [
+        change("Cat", "labels", "greenlight", "greenlight bug"), change("Mal", "labels", "", "greenlight"),
+        change("Bob", "labels", "greenlight", ""), change("Bob", "labels", "", "greenlight"), change("Ann", "status", "To Do", "Ready")]}}
+    monkeypatch.setattr(intake.urllib.request, "urlopen", _urlopen({"issues": [issue]}, []))
+    assert intake.jira_issues({**JIRA, "label": "greenlight", "state": None})[0]["triggered_by"]() == {"Mal"}
+    assert intake.jira_issues({**JIRA, "label": None, "state": "Ready"})[0]["triggered_by"]() == {"Ann"}
 
 
 def test_apply_enforces_max_active_on_concurrent_poll(home, monkeypatch, tmp_path):

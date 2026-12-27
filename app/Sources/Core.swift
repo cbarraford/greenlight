@@ -124,6 +124,8 @@ final class Core: ObservableObject {
     var light: ([String], Bool) -> Void = { delegate.pick($0, open: $1) }  // the hexes a reply is about, lit in this chat's dashboard; true: open the lone one's card
     var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }  // Chief's [open: URL]: a forge page in the default browser
     var openConsole: (String) -> Void = { delegate.toConsole($0) }  // Chief's [console: …]: that terminal tab, in front
+    /// Chief's `pane.py app …` / `on HOST …`, done now, mid-reply; the answer goes back to it.
+    var basementUI: (ChiefAsk, @escaping ([String: Any]) -> Void) -> Void = { delegate.chiefUI($0, from: delegate.window, done: $1) }
     var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
@@ -515,7 +517,8 @@ final class Core: ObservableObject {
         let body = "(Greenlight, not typed by the user: after your [console: …] they typed in \(p.name)'s terminal, and its agent is now "
             + "\(st), no longer waiting on them.) Read its screen and confirm in a line that it moved on (if it's asking again, say what"
             + (st == "done" ? "; if it was interrupted and asks what to do instead, or has an unsent draft, they're still on it: say so" : "") + "). "
-            + "Then carry on to the next workspace blocked on the user, as you were; if none is left, say so."
+            + "Then carry on to the next workspace blocked on the user, as you were, opening its terminal; if none is left, say so and "
+            + "take them back up with [console: \(centerMark)]."
         let onChat = sameHost(p.host, chatHost), r = Run("Carry on: \(p.name) resumed", on: p.host)  // the Chief that pointed: it has the walk-through
         if !onChat { r.meterStale = true }
         r.carry = p
@@ -720,6 +723,7 @@ final class Core: ObservableObject {
 
     var bugReports: String { get { settings.bugReports } set { settings.bugReports = newValue } }
     var menuClick: String { get { settings.menuClick } set { settings.menuClick = newValue } }
+    var editor: String { get { settings.editor } set { settings.editor = newValue } }
     var termOpens: String { get { settings.termOpens } set { settings.termOpens = newValue } }
     var rideTime: Double { get { settings.rideTime } set { settings.rideTime = newValue } }
     var localName: String { get { settings.localName } set { settings.localName = newValue } }
@@ -762,7 +766,7 @@ final class Core: ObservableObject {
         switch a {
         case .open: openPage(name)
         case .basement:
-            guard let path = p["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") else { return }
+            guard let path = p["path"] as? String, isValidPosixPath(path) else { return }
             openBasement(path)
         case .attach: dockWorkspace(name)
         }
@@ -773,27 +777,81 @@ final class Core: ObservableObject {
     @Published var ctxOpen = false  // the chat footer's Context popover
     @Published var hostMetricsOpen = false  // the chat header's host resource metrics popover
     var reloadFluid: () -> Void = {}
+    var onHostBack: () -> Void = {}  // App: the host answered a new connection, so terminals that gave up on it reconnect
     var onAnswer: (_ q: Question, _ text: String, _ state: String, _ why: String?) -> Void = { _, _, _, _ in }  // App: the dashboard's mc.answerState
     var customPage: Bool { get { settings.customPage } set { settings.customPage = newValue } }
     var fluidURL: String { get { settings.fluidURL } set { settings.fluidURL = newValue } }
     var proc: Process?
-    // The greenlight automation's interval in minutes (0 = off). It lives in greenlightHome/automations.json; this is the last value read.
-    @Published var greenlightEvery = ud.object(forKey: "greenlightEvery") as? Int ?? 30
-    @Published var greenlightEveryNote = ""
+    enum EveryFail: Equatable { case read, save }
+    // The greenlight automation's interval in minutes (0 = off, -1 = a schedule that isn't "every N minutes"). It lives in greenlightHome/automations.json; this is the last value read.
+    @Published var greenlightEvery = ud.object(forKey: "greenlightEvery") as? Int ?? 0
+    @Published var greenlightEveryFail: EveryFail?
+    @Published var greenlightTimerFailed = false  // schedule saved, but auto.py install failed (Retry retries install, not edit/show)
+    var greenlightEveryNote: String {
+        switch greenlightEveryFail {
+        case .read: return "Couldn't read the schedule from \(host)."
+        case .save: return "Couldn't save the schedule on \(host)."
+        case nil: return greenlightTimerFailed ? "Saved the schedule, but couldn't start the timer on \(host)." : ""
+        }
+    }
+    private var everyGen = 0
+    private var everySaving = false
+    private var everyPending: Int?
+
+    /// "* * * * *" → 1, "*/15 * * * *" → 15, "0 * * * *" → 60; any non-uniform or other schedule → nil
+    static func everyMinutes(_ cron: String) -> Int? {
+        let fields = cron.split(whereSeparator: \.isWhitespace)
+        guard fields.count == 5, fields[1...].allSatisfy({ $0 == "*" }) else { return nil }
+        let m = fields[0]
+        if m == "*" { return 1 }
+        if m == "0" { return 60 }
+        guard m.hasPrefix("*/") else { return nil }
+        let s = m.dropFirst(2)
+        guard s.allSatisfy(\.isNumber), let n = Int(s), n > 0, 60 % n == 0 else { return nil }
+        return n
+    }
+    /// auto.py on a host where the scan was never scheduled: a fresh setup, not a failure
+    private static func noAutomation(_ r: RPCResult) -> Bool { !r.succeeded && r.stderrTail.contains("no such automation") }
 
     func loadGreenlightEvery() {
+        guard !everySaving else { return }
         greenlightEveryLoading = true
+        let gen = everyGen
         executor.run("\(py)/auto.py show greenlight") { [weak self] result in
             let a = result.jsonObject()
-            let m = (a?["schedule"] as? String).flatMap { $0.hasPrefix("*/") ? Int($0.dropFirst(2).prefix { $0.isNumber }) : nil }
+            let m = (a?["schedule"] as? String).flatMap(Self.everyMinutes)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.greenlightEveryLoading = false
-                guard result.succeeded, let a else { self.greenlightEveryNote = "Couldn't read the schedule from \(host)."; return }
-                self.greenlightEvery = (a["enabled"] as? Bool ?? true) ? m ?? self.greenlightEvery : 0
-                self.greenlightEveryNote = ""
+                guard gen == self.everyGen else { return }
+                if Self.noAutomation(result) {
+                    self.greenlightEvery = 0
+                } else if result.succeeded, let a {
+                    self.greenlightEvery = (a["enabled"] as? Bool ?? true) ? m ?? -1 : 0
+                } else {
+                    self.greenlightEveryFail = .read; return
+                }
                 ud.set(self.greenlightEvery, forKey: "greenlightEvery")
+                self.greenlightEveryFail = nil
+                if self.greenlightEvery == 0 { self.greenlightTimerFailed = false }
             }
+        }
+    }
+
+    /// The user turned Greenlight's notifications off, or set them to show no banner. Not asked yet isn't off.
+    static func bannersBlocked(_ status: UNAuthorizationStatus, _ style: UNAlertStyle) -> Bool {
+        status == .denied || (status == .authorized && style == .none)
+    }
+    @Published var bannersOff = false  // macOS shows none of our banners: Settings › Autonomy says so
+    var readNotificationSettings: (@escaping @Sendable (UNAuthorizationStatus, UNAlertStyle) -> Void) -> Void = { done in
+        guard !uitest && !unittest && !selftest else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { s in done(s.authorizationStatus, s.alertStyle) }
+    }
+    func readBannersOff() {
+        nonisolated(unsafe) let show = { [weak self] (off: Bool) in self?.bannersOff = off }  // only called on the main thread
+        readNotificationSettings { status, style in
+            let off = Self.bannersBlocked(status, style)
+            DispatchQueue.main.async { show(off) }
         }
     }
 
@@ -803,9 +861,12 @@ final class Core: ObservableObject {
     @Published var barHelpOpen = false  // Settings › Autonomy › Full send answers: the (?) popover
     @Published var barDraftRepo = ""    // ...its add row's scope: "" all repos / all questions
     @Published var barDraftKind = ""
+    private var autonomyReads = 0
     func loadAutonomy() {
+        autonomyReads &+= 1
+        let read = autonomyReads
         executor.run("\(py)/autonomy.py settings --json") { [weak self] result in
-            guard let self else { return }
+            guard let self, read == self.autonomyReads else { return }  // a newer read is out: this reply may predate the last save
             if result.succeeded, let r = result.decode(AutonomyReport.self) {
                 self.autonomy = r; self.autonomyNote = ""
                 let key = self.roundTimesSyncKey()
@@ -854,10 +915,61 @@ final class Core: ObservableObject {
     }
 
     func setGreenlightEvery(_ m: Int) {
+        guard m >= 0 else { return }  // -1 is "Custom", read-only
+        everyGen &+= 1
         greenlightEvery = m
-        ud.set(m, forKey: "greenlightEvery")
+        if everySaving { everyPending = m; return }
+        everySaving = true
+        saveGreenlightEvery(m)
+    }
+
+    func retryGreenlightEvery() {
+        if greenlightEveryFail == nil && greenlightTimerFailed {
+            guard !everySaving else { return }
+            everyGen &+= 1
+            everySaving = true
+            installGreenlightTimer()
+        } else {
+            loadGreenlightEvery()
+        }
+    }
+
+    private func finishEveryOp(saved: Int? = nil, fail: EveryFail? = nil, timerFailed: Bool? = nil) {
+        DispatchQueue.main.async {
+            if let m = saved { ud.set(m, forKey: "greenlightEvery") }
+            if let tf = timerFailed { self.greenlightTimerFailed = tf }
+            if let next = self.everyPending {
+                self.everyPending = nil
+                self.saveGreenlightEvery(next)
+                return
+            }
+            self.everySaving = false
+            self.greenlightEveryFail = fail
+            if fail == .save { self.greenlightEvery = ud.object(forKey: "greenlightEvery") as? Int ?? 0 }
+        }
+    }
+
+    private func installGreenlightTimer(saved: Int? = nil) {
+        guard !uitest else { finishEveryOp(saved: saved, fail: nil, timerFailed: false); return }  // uitest runs in a sandboxed GREENLIGHT_HOME; never touch the Mac's real LaunchAgent
+        executor.run("\(py)/auto.py install --if-missing") { [weak self] installed in
+            self?.finishEveryOp(saved: saved, fail: nil, timerFailed: !installed.succeeded)
+        }
+    }
+
+    private func saveGreenlightEvery(_ m: Int) {
         executor.run("\(py)/auto.py edit greenlight " + (m == 0 ? "--disabled" : "--enabled --schedule '*/\(m) * * * *'")) { [weak self] result in
-            DispatchQueue.main.async { self?.greenlightEveryNote = result.succeeded ? "" : "Couldn't save the schedule on \(host)." }
+            guard let self else { return }
+            guard Self.noAutomation(result) else {
+                guard result.succeeded else { self.finishEveryOp(fail: .save); return }
+                if m > 0 { self.installGreenlightTimer(saved: m) } else { self.finishEveryOp(saved: m, fail: nil, timerFailed: false) }
+                return
+            }
+            if m == 0 { self.finishEveryOp(saved: 0, fail: nil, timerFailed: false); return }
+            self.executor.run("\(py)/auto.py add greenlight --orchestrator --schedule '*/\(m) * * * *'") { [weak self] added in
+                guard let self else { return }
+                guard added.succeeded else { self.finishEveryOp(fail: .save); return }
+                self.installGreenlightTimer(saved: m)
+            }
         }
     }
 
@@ -1462,12 +1574,14 @@ final class Core: ObservableObject {
 
     func stopVoice() {
         startingVoice = false
+        let url = recorder?.url
         recorder?.stop()  // the WAV is whole before transcribe reads it
         recorder = nil
         recording = nil
         levels = levels.map { _ in 0 }
+        guard let url else { return }
         transcribing = true
-        transcribe(voiceFile, engine: engine) { [weak self] text, err in DispatchQueue.main.async {
+        transcribe(url, engine: engine) { [weak self] text, err in DispatchQueue.main.async {
             guard let self else { return }
             self.transcribing = false
             if let text, !text.isEmpty {
@@ -1890,12 +2004,29 @@ final class Core: ObservableObject {
 
     /// Why a turn ended without its reply: a Mac with no greenlight to run gets the fix, not a dropped-connection notice.
     static func lostText(_ h: String, _ code: Int32, server: String = host) -> String {
+        if code == misfit { return "This app and the Greenlight on \(hostDisplayName(h)) are different versions. Help › Set Up Greenlight says which one to update." }
         if isLocalHost(h) && !isLocalHost(server) && (code == localBackendMissing || (code == 2 && !FileManager.default.fileExists(
             atPath: (hostPaths(for: h, defaultHost: server).code as NSString).expandingTildeInPath + "/scripts/chat.py"))) {
             return "Greenlight's scripts aren't on this Mac, and copying them from \(server) failed (exit \(code)). "
                 + "Check that this Mac can ssh to \(server), or set localGreenlightCode to a greenlight checkout here."
         }
         return "Lost the connection to \(hostDisplayName(h)) (exit \(code))."
+    }
+
+    /// Chief asks for something on the user's screen (scripts/app_ui.py) and waits for the answer. The claim is on the host, so a
+    /// reply followed again from its first event (a relaunch, a dropped connection) never does it twice.
+    private func answerUI(_ id: String, _ r: Run) {
+        let cmd = "\(pyCmd(on: r.runHost))/pane.py _ui", ex = executor
+        ex.run("\(cmd) claim \(id)", on: r.runHost) { [weak self] res in
+            guard res.exitCode == 0, let q = res.stdout.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) else { return }
+            let answer: ([String: Any]) -> Void = { a in
+                guard let d = try? JSONSerialization.data(withJSONObject: a) else { return }
+                ex.run("\(cmd) reply \(id)", on: r.runHost, stdin: String(decoding: d, as: UTF8.self))
+            }
+            guard let self, self.run === r, !r.stopping else { return answer(["ok": false, "error": "the user stopped this reply, so nothing was done"]) }
+            let typing = r.carry.map { self.keyAt > $0.typed ?? .distantPast } ?? false  // as the reply's own [console: …]
+            self.basementUI(ChiefAsk(q, id: id, looksOnly: r.watch || r.checkIn, stay: typing), answer)
+        }
     }
 
     private func event(_ l: String, _ r: Run) {
@@ -1910,6 +2041,8 @@ final class Core: ObservableObject {
             if r.turnMs == nil { r.turnMs = Int(((ProcessInfo.processInfo.systemUptime - r.startUptime) * 1000).rounded()) }
             r.turnId = id
             savePending(r, id)
+        case "ui":
+            if let id = j["id"] as? String, id.range(of: #"^[0-9a-f]{32}\z"#, options: .regularExpression) != nil { answerUI(id, r) }
         case "fallback":
             let fromH = j["from"] as? String ?? ""
             let engine = j["engine"] as? String ?? "claude"
@@ -2093,8 +2226,9 @@ final class Core: ObservableObject {
         tps = 0
         if ok && !r.stopping && !r.watch && !r.checkIn {
             if let w = st.console {
-                if let c = r.carry, keyAt > c.typed ?? .distantPast || c.moved == "done" {
-                    msgs.append(Msg(.note, "Next: \(w), not opened: you may still be typing in \(c.name)'s terminal."))
+                let up = w == centerMark  // up leaves a draft where it is, so only keys since hold it
+                if let c = r.carry, keyAt > c.typed ?? .distantPast || (c.moved == "done" && !up) {
+                    msgs.append(Msg(.note, "Next: \(up ? "the Center view" : w), not opened: you may still be typing in \(c.name)'s terminal."))
                 } else { openConsole(w) }
                 if !r.superseded { point(w, on: r.runHost) }
             }
@@ -2141,18 +2275,41 @@ final class Core: ObservableObject {
 
     var outboxProc: Process?, localOutboxProc: Process?
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
-    func tailOutbox(on h: String = host) {
-        let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
-        let p = executor.stream("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n $(wc -l < \"$f\" | tr -d ' ')\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
-            on: h, mux: false,
-            onLine: { [weak self] l in self?.ping(l, from: h) },
+    /// `exec`: bash would keep tail as a child, and ending the shell (a quit) left it running until the next line.
+    /// Fewer lines there than were seen: another file (the host was rebuilt), read from its start, or from after the last line
+    /// taken when that's in it (tail -F had moved on to the new file). One that's there but can't be read ends this, to try
+    /// again: tail would print all of it once it could.
+    /// awk, not wc: a last line without its newline (a killed append) counts, as it does here once the connection drops.
+    /// The backlog's end in #start is wc's: that line only comes with its newline.
+    func tailOutbox(on h: String = host, home: String? = nil) {
+        let n = seen(h), main = sameHost(h, host)
+        let dir = home ?? hostPaths(for: h).home
+        var prev: String?  // the line before, from #start on
+        let tail = [
+            "f=\(shellPath(dir))/outbox.jsonl; IFS= read -r last; touch \"$f\" 2>/dev/null; n=\(n < 0 ? "" : String(n)); t=0",
+            // a folder above it that's there but shut would pass for no file
+            #"d=$(dirname "$f"); while [ ! -d "$d" ]; do d=$(dirname "$d"); done; [ -x "$d" ] || exit 1"#,
+            #"if [ -e "$f" ]; then [ -r "$f" ] && t=$(LC_ALL=C awk 'END{print NR}' "$f" 2>/dev/null) && [ -n "$t" ] || exit 1; fi; n=${n:-$t}"#,
+            #"if [ "$n" -gt "$t" ]; then n=; [ -z "$last" ] || n=$(LC_ALL=C grep -nxF -e "$last" "$f" 2>/dev/null | tail -n 1 | cut -d: -f1 | grep -x '[0-9]*'); n=${n:-0}; fi"#,
+            ##"c=$(wc -l 2>/dev/null < "$f" | tr -d ' '); echo "#start $n ${c:-0}"; exec tail -n +$((n+1)) -F "$f" 2>/dev/null"##,
+        ].joined(separator: "; ")
+        let p = executor.stream(tail,
+            on: h, stdin: (ud.string(forKey: Self.lastLineKey(h)) ?? "") + "\n", mux: false,
+            onLine: { [weak self] l in
+                guard let self, prev != nil || l.hasPrefix("#start ") else { return }  // what a startup file printed when the command never ran
+                // counted past the last full line: the first thing in is the newline a killed append lacked
+                let owed = l.isEmpty && prev?.hasPrefix("#start ") == true && self.seen(h) > self.outboxEnd[hostNorm(h)] ?? 0
+                prev = l
+                if !owed { self.ping(l, from: h) }
+            },
             onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
                 self?.outboxExited(h)
                 if main { self?.serverConnected = false; self?.syncConnected() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h, home: home) }
             })
         if main { outboxProc = p } else { localOutboxProc = p }
     }
+    static func lastLineKey(_ h: String) -> String { "outbox-last-\(hostNorm(h))" }
 
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
@@ -2160,12 +2317,13 @@ final class Core: ObservableObject {
             setSeen(nums.first ?? 0, h)
             outboxEnd[hostNorm(h)] = nums.count > 1 ? nums[1] : nums.first ?? 0  // the backlog it replays ends there
             outboxStarted[hostNorm(h)] = Self.outboxNow()
-            if sameHost(h, host) { serverConnected = true; syncConnected() }
+            if sameHost(h, host) { serverConnected = true; syncConnected(); onHostBack() }
             reconcileSending(on: h)  // an answer the last run quit while sending
             syncAway(with: h)
             return
         }
         setSeen(seen(h) + 1, h)
+        if !l.isEmpty { ud.set(l, forKey: Self.lastLineKey(h)) }  // where a replaced outbox was read to (tailOutbox)
         guard let d = l.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
         if j["away"] != nil {  // away hours changed on your phone, or on another Mac
             struct Line: Decodable { let away: SharedAway }
@@ -2495,7 +2653,7 @@ final class Core: ObservableObject {
     @Published var alwaysInterruptDraft = ""
     func syncDeskDrafts() {
         roundTimesDraft = roundTimes.joined(separator: ", "); roundTimesError = nil  // the saved times again: nothing invalid shows
-        alwaysInterruptDraft = alwaysInterrupt.joined(separator: ", ")
+        alwaysInterruptDraft = alwaysInterrupt.joined(separator: ", "); alwaysInterruptError = nil
     }
     /// Set when the last edit had a time that isn't one (25:00, 9:72): nothing was saved, so a typo never silently turns rounds off.
     @Published var roundTimesError: String?
@@ -2517,7 +2675,16 @@ final class Core: ObservableObject {
             setAutonomy(roundTimesSyncArgs(parsed))
         }
     }
+    /// As roundTimesError: an entry that can't be a ping kind ("ci outage") is named, and nothing is saved, instead of dropping it.
+    @Published var alwaysInterruptError: String?
     func commitAlwaysInterrupt() {
+        let bad = Self.alwaysInterruptEntries(alwaysInterruptDraft).filter { Self.parseAlwaysInterruptCSV($0).isEmpty }
+        guard bad.isEmpty else {
+            let kept = alwaysInterrupt.isEmpty ? "The list stays empty." : "Kept \(alwaysInterrupt.joined(separator: ", "))."
+            alwaysInterruptError = "\(bad.joined(separator: ", ")) \(bad.count == 1 ? "isn’t a ping kind" : "aren’t ping kinds") (like ci-outage, no spaces). \(kept)"
+            return
+        }
+        alwaysInterruptError = nil
         let parsed = Self.parseAlwaysInterruptCSV(alwaysInterruptDraft)
         alwaysInterrupt = parsed
         alwaysInterruptDraft = parsed.joined(separator: ", ")
@@ -2647,12 +2814,13 @@ final class Core: ObservableObject {
     static func parseRoundTimesCSV(_ text: String) -> [String] { parseRoundTimes(roundTimeTokens(text)).map(\.label) }
     static func invalidRoundTimes(_ text: String) -> [String] { roundTimeTokens(text).filter { parseRoundTimes([$0]).isEmpty } }
 
+    static func alwaysInterruptEntries(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0 == "," || $0 == "\n" }).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
     static func parseAlwaysInterruptCSV(_ text: String) -> [String] {
         var seen = Set<String>()
         var out: [String] = []
-        for raw in text.split(whereSeparator: { $0 == "," || $0 == "\n" }) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+        for trimmed in alwaysInterruptEntries(text) {
             let tok = normalizePingKind(trimmed)
             guard tok != "other" || trimmed.lowercased() == "other" else { continue }
             if seen.insert(tok).inserted { out.append(tok) }
@@ -2928,16 +3096,33 @@ final class Core: ObservableObject {
     }
 
     private func runBriefScript(kind: String, awayUntil: String?, done: @escaping (BriefPayload?) -> Void) {
-        var cmd = "\(py)/brief.py \(kind) --json --record"
-        if uitest { cmd += " --no-model" }
-        if let u = awayUntil, !u.isEmpty { cmd += " --away-until \(shellQuote(u))" }
-        executor.run(cmd) { result in
-            guard result.succeeded, let payload = result.decode(BriefPayload.self) else {
-                done(nil)
-                return
-            }
-            done(payload)
+        var args = "/brief.py \(kind) --json --record"
+        if uitest { args += " --no-model" }
+        if let u = awayUntil, !u.isEmpty { args += " --away-until \(shellQuote(u))" }
+        var server: BriefPayload?, mac: BriefPayload?
+        var left = macSide ? 2 : 1
+        func arrived() {  // both land on the main thread
+            left -= 1
+            if left == 0 { done(Self.mergeBriefs(server: server, mac: mac)) }
         }
+        executor.run(py + args) { result in
+            server = result.succeeded ? result.decode(BriefPayload.self) : nil
+            arrived()
+        }
+        guard macSide else { return }
+        executor.run(pyCmd(on: "local") + args, on: "local") { result in
+            mac = result.succeeded ? result.decode(BriefPayload.self) : nil
+            arrived()
+        }
+    }
+
+    /// One brief from the server's and this Mac's own. Without the server's there is none yet: checkBrief asks again.
+    static func mergeBriefs(server: BriefPayload?, mac: BriefPayload?) -> BriefPayload? {
+        guard let server, let mac, !mac.empty else { return server }
+        let body = mac.markdown.replacingOccurrences(of: #"^\*\*[^*\n]+\*\*\n+"#, with: "", options: .regularExpression)  // its own title line
+        return BriefPayload(kind: server.kind, headline: server.empty ? mac.headline : "\(server.headline); on this Mac: \(mac.headline)",
+                            markdown: server.markdown + "\n\n## On this Mac\n\n" + body,
+                            spoken: server.empty ? mac.spoken : "\(server.spoken) On this Mac: \(mac.spoken)", empty: false)
     }
 
     /// Delivers a brief/handoff to Center's chat, posts one notification (opening chat on click), and optionally speaks it on the voice stage.

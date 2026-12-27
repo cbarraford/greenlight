@@ -297,7 +297,7 @@ def ios_source(icons):
             a = root | attrs
             d = "".join(seg[0] + " ".join(f"{round(n, 3) + 0.0:g}" for n in seg[1:]) for seg in flatten(_as_path(tag, a)))
             how = ("f" if a["fill"] != "none" else "") + ("e" if a.get("fill-rule") == "evenodd" else "") + ("s" if a["stroke"] != "none" else "")
-            dashes = ", ".join(re.findall(r"[\d.]+", a.get("stroke-dasharray", "")))
+            dashes = ", ".join(f"{float(n):g}" for n in re.findall(r"(?:\d*\.\d+|\d+)", a.get("stroke-dasharray", "")))
             out.append(f'("{how}", "{d}", [{dashes}])')
         return ", ".join(out)
     rows = "\n".join(f'        "{n}": ({g}, [{paths(k, els)}]),' for n, (g, k, els) in sorted(icons.items()))

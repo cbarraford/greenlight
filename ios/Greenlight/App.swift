@@ -4,7 +4,9 @@ import SwiftUI
     static let store = makeStore()  // a push can start the app with no screen to own one
     @UIApplicationDelegateAdaptor private var push: Push
 
-    init() {  // the count on Loft is of things that need you, so it isn't the system's red
+    init() {
+        Lock.shared.start()
+        // the count on Loft is of things that need you, so it isn't the system's red
         let bar = UITabBarAppearance()  // the floating bar ignores UITabBarItem's own badge colour
         for item in [bar.stackedLayoutAppearance, bar.inlineLayoutAppearance, bar.compactInlineLayoutAppearance] {
             for state in [item.normal, item.selected, item.focused] {
@@ -28,7 +30,7 @@ import SwiftUI
         return nil
     }
 
-    private static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
+    static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
 
     private static func makeStore() -> Store {
         #if DEBUG && targetEnvironment(simulator)
@@ -36,7 +38,11 @@ import SwiftUI
         #endif
         guard let vault = argument("vault") else { return Store() }
         Push.on = false
-        return Store(vault: Vault(account: "test-" + vault), every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
+        let storeVault = Vault(account: "test-" + vault)
+        #if DEBUG
+        if argument("corrupt") == "1" { _ = storeVault.write(Data("not-valid-json{".utf8)) }
+        #endif
+        return Store(vault: storeVault, every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
     }
 }
 
@@ -73,12 +79,12 @@ struct Root: View {
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .task(id: "\(phase) \(store.hosts.count)") {
-            guard phase == .active else { return }
+        .task(id: "\(phase) \(store.reached) \(Lock.shared.isShut)") {  // again for a host just paired, or back after it couldn't be told
+            guard phase == .active, !Lock.shared.isShut else { return }  // iOS's question about notifications would come up over the lock
             await push.register()
             await store.syncAway()
         }
-        .onChange(of: store.asked.map(\.id) + (store.loading ? ["loading"] : [])) { Task { await push.tidy() } }
+        .onChange(of: store.shown) { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }
             (floor, loft, store.opened) = (.loft, [.answer(id)], nil)

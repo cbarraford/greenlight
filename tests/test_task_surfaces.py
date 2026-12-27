@@ -277,6 +277,13 @@ def test_dash_snapshot_omits_tasks_payload(gl_home, monkeypatch):
     err_snap = dash.snapshot()
     assert "tasks" not in err_snap and err_snap["scan_error"]["msg"] == "scan failed"
 
+    # A new install, its first scan still running: a board that says so, not "[Errno 2] No such file or directory: ...".
+    monkeypatch.setattr(dash, "scan_error", lambda _scanned, _started=None: None)
+    first = dash.snapshot()
+    assert first["scanned"] == 0 and first["pucks"] == [] and "scan_error" not in first
+    live = {str(gl_home): ({"worktreeId": str(gl_home), "displayName": "ws-new", "path": str(gl_home), "branch": "refs/heads/b", "comment": "Fix it"}, None)}
+    assert [p["name"] for p in dash.snapshot(live=live)["pucks"]] == ["ws-new"]
+
     # Removed UI-only helpers and CLI subcommand are gone.
     assert not hasattr(dash, "tasks_now") and not hasattr(dash, "chief_task_op")
     assert not hasattr(tasks, "snapshot_items") and not hasattr(tasks, "nudge")

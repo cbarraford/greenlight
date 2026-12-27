@@ -43,6 +43,9 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         let edited = SharedAway.mine(AwayHours(enabled: true, startMinutes: 180, endMinutes: 540, interruptKinds: ["automation-failed"]), saved: never, now: 500)
         check("away sharing: hours never shared count as older than any edit; unchanged ones keep their time; an edit is stamped now",
               never.at == 1 && SharedAway.mine(def, saved: never, now: 900) == never && edited.at == 500 && edited.end == 540)
+        let ahead = SharedAway(def, at: 600)
+        check("away sharing: an edit is later than what it changes, though a host with a fast clock made that",
+              SharedAway.mine(AwayHours(enabled: false, startMinutes: 180, endMinutes: 480, interruptKinds: []), saved: ahead, now: 500).at > 600)
         let wire = #"{"enabled": false, "start": 60, "end": 120, "tz": "Europe/Berlin", "interrupt": ["agent-stuck"], "at": 700.5}"#
         ud.removeObject(forKey: SharedAway.key)
         let mac = Core(session: -9051), theirs = try? JSONDecoder().decode(SharedAway.self, from: Data(wire.utf8))
@@ -56,6 +59,24 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         mac.shareAway()
         check("away sharing: a host's newer hours are taken and not sent back as an edit; older ones change nothing; an edit here is newer",
               took && quiet && older && (SharedAway.saved()?.at ?? 0) > 700.5 && SharedAway.saved()?.end == 180 && mac.questions.isEmpty)
+        mac.settings.awayEndMinutes = 200  // not shared yet when an older edit comes in
+        let late = (SharedAway.saved()?.at ?? 0) + 0.005
+        usleep(20_000)
+        mac.meetAway(SharedAway(AwayHours(enabled: true, startMinutes: 5, endMinutes: 6, interruptKinds: []), at: late), from: "local")
+        check("away sharing: an edit made here a moment ago isn't undone by an older one coming in", mac.settings.awayHoursConfig.endMinutes == 200 && SharedAway.saved()?.end == 200)
+        if let sent = SharedAway.saved() {
+            var kept = sent
+            kept.at -= 60
+            var other = kept
+            other.end = 7
+            mac.awayKept(other, sent: sent, on: "local")
+            let same = SharedAway.saved() == sent
+            mac.awayKept(kept, sent: sent, on: "local")
+            check("away sharing: a host's earlier time for this Mac's edit is taken, other hours aren't", same && SharedAway.saved() == kept)
+            other.at = sent.at + 60
+            mac.awayKept(other, sent: sent, on: "local")
+            check("away sharing: a host that answers an edit with a later one is believed", mac.settings.awayHoursConfig.endMinutes == 7 && SharedAway.saved() == other)
+        }
         for k in keys + [SharedAway.key] { ud.removeObject(forKey: k) }
     }
     let wrap = AwayHours(enabled: true, startMinutes: 23 * 60, endMinutes: 7 * 60, interruptKinds: [])

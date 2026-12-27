@@ -14,7 +14,6 @@ from typing import Any
 
 import decisions
 import fullsend
-import greenlight
 import usage
 from dash_rpc.snapshot import snapshot
 
@@ -176,14 +175,8 @@ def board() -> dict[str, Any]:
     global _last  # noqa: PLW0603
     with _lock:
         if not _last[1] or time.monotonic() - _last[0] > FRESH_SECS:
-            try:
-                with usage.nonblocking():  # an agent's usage is fetched beside it, never waited for
-                    snap = snapshot()
-            except FileNotFoundError:
-                if (greenlight.STATE / "last.json").exists():
-                    raise
-                snap = {"pucks": [], "scanned": None}  # never scanned yet: an empty board, not a fault
-            _last = (time.monotonic(), snap)
+            with usage.nonblocking():  # an agent's usage is fetched beside it, never waited for
+                _last = (time.monotonic(), snapshot())
         return _last[1]
 
 

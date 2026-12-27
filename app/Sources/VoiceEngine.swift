@@ -83,6 +83,7 @@ final class Voice: NSObject, ObservableObject {
         set { audioTap.request = newValue }
     }
     var task: SFSpeechRecognitionTask?, endTurn: DispatchWorkItem?
+    var words = Transcript(), quickFails = 0  // Apple's recognizer: this request's utterances so far, and its failures in a row (keepsFailing)
     var vp = false  // echo cancellation took; without it Chief can't be interrupted (it would hear itself)
     var pinned = false  // this engine's devices were set from Settings: restarts re-pin them, and stopping replaces it
     var inputTapped = false, mixerTapped = false  // avoid lazily opening inputNode/mainMixerNode in stopAll/freshEngine when never tapped
@@ -537,7 +538,7 @@ final class Voice: NSObject, ObservableObject {
     var idle: Bool { !on && !starting && !ending && !vp && !engine.isRunning }
 
     func stopAll() {
-        startGen += 1; starting = false  // and any start still retrying
+        startGen += 1; starting = false; quickFails = 0  // and any start still retrying
         holding = false; pttGen += 1
         hush(); clearStatus(); endStream(); instantUp = false  // a send still on its way doesn't land on the next voice mode's stage
         voiceFxState = ""; voiceFxEnergy = -1

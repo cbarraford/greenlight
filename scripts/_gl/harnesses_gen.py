@@ -41,16 +41,21 @@ RESUME_ARGS: dict[str, tuple[str, ...]] = {
     'agy': ('--resume', '{id}'),
 }
 CLAUDE_MODELS: list[tuple[str, str]] = [
+    ('claude-opus-5-6', 'Opus 5.6'),
     ('claude-opus-5-5', 'Opus 5.5'),
+    ('claude-sonnet-5-6', 'Sonnet 5.6'),
     ('claude-sonnet-5-5', 'Sonnet 5.5'),
     ('claude-haiku-5-5', 'Haiku 5.5'),
     ('claude-fable-5-2', 'Fable 5.2'),
     ('claude-fable-5-1', 'Fable 5.1'),
 ]
 BUNDLED_MODELS: list[tuple[str, str]] = [
+    ('Opus 5.6', 'claude-opus-5-6'),
     ('Opus 5.5', 'claude-opus-5-5'),
+    ('Sonnet 5.6', 'claude-sonnet-5-6'),
     ('Sonnet 5.5', 'claude-sonnet-5-5'),
     ('Haiku 5.5', 'claude-haiku-5-5'),
+    ('Fable 5.2', 'claude-fable-5-2'),
     ('Fable 5.1', 'claude-fable-5-1'),
     ('Gemini 4 Neon · Low', 'gemini-4-neon-low'),
     ('Gemini 4 Neon · Medium', 'gemini-4-neon-medium'),

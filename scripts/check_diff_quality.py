@@ -45,7 +45,10 @@ def git_diff(root, base=None, staged=False):
            "diff", "--unified=0", "--no-color"]
     resolved_base = "HEAD"
     if staged:
-        cmd.append("--cached")
+        # Committing a merge: what the target brings in is its own, so only the branch and the resolution are judged.
+        merging = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q", "MERGE_HEAD"], capture_output=True)
+        resolved_base = "HEAD" if merging.returncode else "MERGE_HEAD"
+        cmd += ["--cached", resolved_base]
     else:
         resolved_base = _resolve_base_ref(root, base)
         mb = subprocess.run(["git", "-C", str(root), "merge-base", resolved_base, "HEAD"], capture_output=True, text=True)

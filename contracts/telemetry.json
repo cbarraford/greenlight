@@ -37,6 +37,7 @@
     "role",
     "check",
     "outcome",
+    "channel",
     "draw",
     "by",
     "card",
@@ -59,6 +60,10 @@
   "long_re": "[A-Za-z0-9]{25,}",
   "hash_re": "[0-9a-f]{10}",
   "error_classes": [
+    {
+      "class": "sso",
+      "pattern": "\\bSAML enforcement"
+    },
     {
       "class": "rate_limit",
       "pattern": "rate.?limit|\\b429\\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"

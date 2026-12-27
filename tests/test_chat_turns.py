@@ -1,4 +1,5 @@
 """Tests for chat.py's detached turns: a turn outlives the `send` (and the app or ssh) that started it, and `follow` picks it up."""
+import errno
 import io
 import json
 import os
@@ -219,9 +220,118 @@ def test_a_turn_cleared_after_send_started_it_never_runs(gl_home, turns, capsys,
     assert (out[:1] == [{"e": "done", "ok": False, "text": "Cleared before it started.", "context": 0, "window": None, "ms": None}]) is cleared
 
 
+@pytest.mark.parametrize("when", ["before", "after", "second"])
+def test_a_turn_stopped_while_it_starts_never_runs(gl_home, turns, capsys, monkeypatch, when):
+    if when in {"before", "second"}:
+        chat.stop_chat()  # an earlier Stop is not about this one
+    with mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, mock.patch.object(chat.auto, "process_start", return_value="b1"):
+        chat.start_turn(["send"], "m")
+    key = chat._cc_fast.TURN_STOP
+    monkeypatch.setenv(key, popen.call_args.kwargs["env"][key])
+    if when in {"after", "second"}:
+        chat.stop_chat()
+    with mock.patch.object(chat, "_turn_owned", return_value=None) as owned:
+        chat.turn("hello", "claude", None)
+    out = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    stopped = when in {"after", "second"}
+    assert owned.called is (not stopped) and key not in os.environ
+    assert (out[:1] == [{"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}]) is stopped
+
+
+def test_stop_during_start_turn_preparation_still_stops_it(gl_home, turns, capsys, monkeypatch):
+    """A Stop arriving while start_turn prunes still invalidates the starting turn."""
+    chat.stop_chat()
+    pre_stop = chat._cc_fast.last_stop(chat.DIR)
+    with mock.patch.object(chat, "prune_turns", side_effect=chat.stop_chat), \
+         mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, \
+         mock.patch.object(chat.auto, "process_start", return_value="b1"):
+        chat.start_turn(["send"], "m")
+    key = chat._cc_fast.TURN_STOP
+    assert popen.call_args.kwargs["env"][key] == pre_stop
+    assert chat._cc_fast.last_stop(chat.DIR) != pre_stop
+    monkeypatch.setenv(key, popen.call_args.kwargs["env"][key])
+    with mock.patch.object(chat, "_turn_owned", return_value=None) as owned:
+        chat.turn("hello", "claude", None)
+    assert not owned.called
+    assert [json.loads(x) for x in capsys.readouterr().out.splitlines()][:1] == [
+        {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
+    ]
+
+
+def test_stop_during_main_stdin_read_still_stops_it(gl_home, turns, monkeypatch):
+    """A Stop arriving while main() reads stdin still gives the runner the pre-Stop marker."""
+    chat.stop_chat()
+    pre_stop = chat._cc_fast.last_stop(chat.DIR)
+
+    class _SlowStdin:
+        def read(self):
+            chat.stop_chat()
+            return "hello"
+
+    monkeypatch.setattr(sys, "argv", ["chat.py", "send"])
+    monkeypatch.setattr(sys, "stdin", _SlowStdin())
+    with mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, \
+         mock.patch.object(chat.auto, "process_start", return_value="b1"), \
+         mock.patch.object(chat, "follow", return_value=0), \
+         pytest.raises(SystemExit):
+        chat.main()
+    key = chat._cc_fast.TURN_STOP
+    assert popen.call_args.kwargs["env"][key] == pre_stop
+    assert chat._cc_fast.last_stop(chat.DIR) != pre_stop
+
+
+@pytest.mark.parametrize("active_exists,fail_all_writes", [(True, False), (True, True), (False, False)])
+def test_stop_chat_cancels_running_turn_before_surfacing_last_stop_write_failure(gl_home, turns, active_exists, fail_all_writes):
+    """A full disk or last.stop write failure still runs live cancellation, then raises so an unregistered turn's failure is not silent."""
+    active_path = Path(chat.DIR) / chat.ACTIVE_TURN
+    if active_exists:
+        active_path.write_text(json.dumps({"pid": 4242, "birth": "b1", "cancelled": False}))
+    real_write = chat._write_private
+
+    def flaky_write(path, text):
+        if fail_all_writes or os.path.basename(path) == chat._cc_fast.LAST_STOP:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(path, text)
+
+    with mock.patch.object(chat, "_write_private", side_effect=flaky_write), \
+         mock.patch.object(chat, "cancel_running_unlocked") as cancel, \
+         mock.patch.object(chat._cc_warm, "reset") as warm_reset, \
+         pytest.raises(OSError):
+        chat.stop_chat()
+    assert cancel.called and warm_reset.call_args == mock.call(chat.DIR)
+    if active_exists:
+        assert json.loads(active_path.read_text())["cancelled"] is (not fail_all_writes)
+
+
 def test_start_turn_passes_the_conversation_generation_to_its_runner(turns):
     proc = mock.Mock(pid=4242)
     with mock.patch.object(chat.subprocess, "Popen", return_value=proc) as popen, \
          mock.patch.object(chat.auto, "process_start", return_value="b1"):
         _, child = chat.start_turn(["send"], "m")
     assert popen.call_args.kwargs["env"][chat.TURN_GEN] == chat.generation_unlocked() and child is proc
+
+
+def test_a_running_reply_can_find_its_own_log_for_app_requests(turns, monkeypatch, capsys):
+    """What Chief's `pane.py app …` runs with: the env the harness gets, and turn.active naming the turn the runner started."""
+    import app_ui
+    logs = []
+    Path(chat.turn_paths(TID)[2]).write_text("hi")
+
+    def run(cmd, engine, text, norm, **kw):
+        with mock.patch.dict(os.environ, chat.TURN["run_env"]):
+            logs.append(app_ui._turn_log())
+        norm.reply, norm.pending_done = "ok", {"e": "done", "ok": True, "text": "ok"}
+        return "s1", None
+
+    monkeypatch.setattr(chat, "run", run)
+    monkeypatch.setattr(chat, "RUN_TID", None)
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setattr(chat, "dispatch", lambda args: chat.turn("hi", "codex", None, fallbacks=[]))
+    monkeypatch.setattr(chat.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(sys, "stdin", sys.stdin)
+    chat.run_turn(TID, [])
+    capsys.readouterr()
+    assert [os.path.realpath(x) for x in logs] == [os.path.realpath(chat.turn_paths(TID)[0])]
+    monkeypatch.setenv("GREENLIGHT_CHAT_DIR", chat.DIR)
+    with pytest.raises(RuntimeError, match="only Chief"):
+        app_ui._turn_log()  # the reply is over

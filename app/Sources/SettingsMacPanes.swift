@@ -30,6 +30,16 @@ extension SettingsView {
                 HStack(spacing: DS.Space.s16) { ForEach(["Default", "Debug"], id: \.self) { dockTile($0) } }
             }
         }
+        box("Editor") {
+            let editors = actions.editors()
+            row("Open files and workspaces in", editors.isEmpty ? "Install Zed, Cursor or VS Code to open files and workspaces from Greenlight."
+                                          : "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code.") {
+                Picker("Editor", selection: Binding(get: { editors.contains { $0.bid == c.editor } ? c.editor : "" }, set: { c.editor = $0; actions.tick() })) {
+                    Text("Automatic").tag("")
+                    ForEach(editors, id: \.bid) { Text($0.name).tag($0.bid) }
+                }.labelsHidden().fixedSize().disabled(editors.isEmpty)
+            }
+        }
         box("Chat") {
             row("Assistant name", "The name shown in chat and voice mode.") {
                 TextField("Greenlight", text: $c.name).textFieldStyle(DSField()).frame(width: 208).accessibilityLabel("Assistant name")
@@ -295,7 +305,7 @@ extension SettingsView {
                 }
             } }
             if Speech.shared.kind == "eleven" { dependent(off: false) {
-                row("ElevenLabs key", "Stored in your Keychain.") { Button("Set key…") { actions.askKey("elevenlabs", "ElevenLabs API key", "voice mode's speaking voice") } }
+                row("ElevenLabs key", keychain("elevenlabs")?.isEmpty == false ? "Stored in your Keychain." : "No key: set one here.") { Button("Set key…") { actions.askKey("elevenlabs", "ElevenLabs API key", "voice mode's speaking voice") } }
                 row("ElevenLabs voice ID", "From elevenlabs.io → Voices. Empty: Sarah.") {
                     TextField("EXAVITQu4vr4xnSDxMaL", text: Binding(get: { ud.string(forKey: "elevenVoice") ?? "" }, set: { ud.set($0.trimmingCharacters(in: .whitespaces), forKey: "elevenVoice"); Speech.shared.warm() })).frame(width: 216)
                 }
@@ -396,8 +406,8 @@ extension SettingsView {
         switch c.engine {
         case "whisper":
             let m = URL(fileURLWithPath: whisperModel())
-            if !FileManager.default.isExecutableFile(atPath: whisperBin()) { return "Not ready: whisper-cli isn't at \(whisperBin())." }
-            return FileManager.default.fileExists(atPath: m.path) ? "Ready · model \(m.lastPathComponent)" : "Not ready: model \(m.lastPathComponent) is missing. Choose a model below."
+            if !FileManager.default.isExecutableFile(atPath: whisperBin()) { return "Not ready: whisper-cli isn't at \(whisperBin()). In a terminal: brew install whisper-cpp" }
+            return FileManager.default.fileExists(atPath: m.path) ? "Ready · model \(m.lastPathComponent)" : "Not ready: model \(m.lastPathComponent) is missing. Download a ggml .bin from huggingface.co/ggerganov/whisper.cpp, then choose it below."
         case "openai":
             let m = ud.string(forKey: "openaiModel") ?? "whisper-1"
             if settingsOpenAIKey() != nil { return "Ready · key set · model \(m)" }
@@ -512,7 +522,7 @@ extension SettingsView {
             ruled(HStack {
                 note("Every Host in ~/.ssh/config, minus wildcards, git hosts and -ts twins. A new one shows after a relaunch.")
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(.trailing, DS.Space.s12)
-                Button("Edit ~/.ssh/config") { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-t", NSHomeDirectory() + "/.ssh/config"]) }
+                Button("Edit ~/.ssh/config") { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-t", ensureSshConfig()]) }
             }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12))
         }
     }

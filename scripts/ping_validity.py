@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import os
 import subprocess
 import sys
@@ -63,20 +64,22 @@ def build_for_row(
         pred["ws_id"] = str(row["id"])
     if row.get("name"):
         pred["ws_name"] = str(row["name"])
-    nxt = row.get("next") or {}
+    raw_nxt = row.get("next")
+    nxt: dict[str, Any] = raw_nxt if isinstance(raw_nxt, dict) else {}
     if nxt.get("owner"):
         pred["owner"] = str(nxt["owner"])
     if nxt.get("step"):
         pred["step"] = str(nxt["step"])
-    mr = row.get("mr") or {}
+    raw_mr = row.get("mr")
+    mr: dict[str, Any] = raw_mr if isinstance(raw_mr, dict) else {}
     if mr.get("iid") is not None:
         pred["mr_iid"] = mr["iid"]
     if mr.get("state"):
         pred["mr_state"] = str(mr["state"]).lower()
-    if mr.get("sha"):
-        pred["head_sha"] = str(mr["sha"])
-    if include_local_head and row.get("path"):
-        if local_sha := local_head_sha(str(row["path"])):
+    if isinstance(mr.get("sha"), str) and mr["sha"]:
+        pred["head_sha"] = mr["sha"]
+    if include_local_head and isinstance(row.get("path"), str) and row["path"]:
+        if local_sha := local_head_sha(row["path"]):
             pred["local_head_sha"] = local_sha
     kind_s = str(kind or "").strip().lower()
     step_s = str(nxt.get("step") or "").strip().lower()
@@ -87,11 +90,15 @@ def build_for_row(
     )
     if want_threads and mr.get("threads_fingerprint"):
         pred["threads_fingerprint"] = str(mr["threads_fingerprint"])
-        pred["threads_count"] = int(mr.get("threads") or 0)
+        threads_val = mr.get("threads")
+        pred["threads_count"] = int(threads_val) if is_num(threads_val) and (isinstance(threads_val, int) or math.isfinite(threads_val)) else 0
     want_asking = include_asking if include_asking is not None else (kind_s in ASKING_KINDS)
-    asking = (row.get("agent") or {}).get("asking") or {}
-    if want_asking and isinstance(asking, dict) and asking.get("kind"):
-        pred["asking_kind"] = str(asking["kind"])
+    raw_ag = row.get("agent")
+    ag: dict[str, Any] = raw_ag if isinstance(raw_ag, dict) else {}
+    raw_asking = ag.get("asking")
+    asking: dict[str, Any] = raw_asking if isinstance(raw_asking, dict) else {}
+    if want_asking and isinstance(asking.get("kind"), str) and asking["kind"]:
+        pred["asking_kind"] = asking["kind"]
     return pred
 
 

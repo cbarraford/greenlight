@@ -92,7 +92,8 @@ func findMatch(_ el: AXUIElement, id: String, label: String, depth: Int = 0, max
     if !id.isEmpty && curId == id { return el }
     if !label.isEmpty {
         let low = label.lowercased()
-        if curTitle.lowercased() == low || curDesc.lowercased() == low { return el }
+        // a SwiftUI text field has only its placeholder
+        if [curTitle, curDesc, axStr(el, kAXPlaceholderValueAttribute)].contains(where: { $0.lowercased() == low }) { return el }
     }
     for c in axChildren(el) {
         if let hit = findMatch(c, id: id, label: label, depth: depth + 1, maxDepth: maxDepth) {
@@ -136,7 +137,7 @@ func parseFlags(_ args: [String]) -> [String: String] {
 
 let argv = Array(CommandLine.arguments.dropFirst())
 guard let cmd = argv.first else {
-    jsonOut(["ok": false, "error": "usage: gl-sim <check|tree|press|set-value> [--pid P|--sim-name N]"], exitCode: 2)
+    jsonOut(["ok": false, "error": "usage: gl-sim <check|tree|press|set-value|type|move> [--pid P|--sim-name N]"], exitCode: 2)
 }
 let flags = parseFlags(Array(argv.dropFirst()))
 
@@ -203,6 +204,26 @@ case "set-value":
         jsonOut(["ok": false, "error": "element not found (id=\(id), label=\(label))"], exitCode: 1)
     }
     let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef)
+    jsonOut(["ok": err == .success, "target": targetLabel, "code": Int(err.rawValue)], exitCode: err == .success ? 0 : 1)
+case "type":  // as typed: set-value alone shows the text, but SwiftUI's binding never hears of it. Brings the window forward.
+    guard let el = findMatch(rootEl, id: flags["id"] ?? "", label: flags["label"] ?? "") else {
+        jsonOut(["ok": false, "error": "element not found"], exitCode: 1)
+    }
+    AXUIElementSetAttributeValue(rootEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    if let w = axAttr(el, kAXWindowAttribute) { AXUIElementPerformAction(w as! AXUIElement, kAXRaiseAction as CFString) }
+    usleep(300_000)
+    AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    usleep(300_000)
+    guard let f = axAttr(rootEl, kAXFocusedUIElementAttribute) else { jsonOut(["ok": false, "error": "nothing has focus"], exitCode: 1) }
+    AXUIElementSetAttributeValue(f as! AXUIElement, kAXValueAttribute as CFString, "" as CFTypeRef)
+    let err = AXUIElementSetAttributeValue(f as! AXUIElement, kAXSelectedTextAttribute as CFString, (flags["text"] ?? "") as CFTypeRef)
+    jsonOut(["ok": err == .success, "target": targetLabel, "code": Int(err.rawValue)], exitCode: err == .success ? 0 : 1)
+case "move":  // a window (its title in --label) to --x --y
+    var at = CGPoint(x: Double(flags["x"] ?? "") ?? 0, y: Double(flags["y"] ?? "") ?? 0)
+    guard let el = findMatch(rootEl, id: "", label: flags["label"] ?? ""), let v = AXValueCreate(.cgPoint, &at) else {
+        jsonOut(["ok": false, "error": "element not found"], exitCode: 1)
+    }
+    let err = AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, v)
     jsonOut(["ok": err == .success, "target": targetLabel, "code": Int(err.rawValue)], exitCode: err == .success ? 0 : 1)
 default:
     jsonOut(["ok": false, "error": "unknown subcommand: \(cmd)"], exitCode: 2)

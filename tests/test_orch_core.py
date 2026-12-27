@@ -7,6 +7,7 @@ import re
 import stat
 from pathlib import Path
 
+import harness
 from orch import briefs, context, executor, guards, phases, planner
 from orch.context import TickContext
 
@@ -161,14 +162,16 @@ def test_briefs_rules_refs_and_prompts(tmp_path):
     assert "--full-send-generation g1" in briefs.pin_push("audit.py gate push --execute", "g1")
     assert briefs.pin_push("audit.py gate push --execute", "") == "audit.py gate push --execute"
 
-    rc = briefs.repeat_conflict_prompt(
-        "Rebase onto origin/main. Merge instead if this repo's rules say so. OK to git push --force-with-lease",
+    rc = briefs.conflict_prompt(
+        (Path(__file__).resolve().parent.parent / "prompts" / "conflicts.md").read_text().replace("{target}", "main") + " OK to git push --force-with-lease",
         generation="g1",
         target="main",
         sha="abc123",
         fullsend_script=tmp_path / "fullsend.py",
     )
-    assert "fullsend.py" in rc and "Conflicts recurred" in rc
+    assert "2. Run `python3 " in rc and "fullsend.py integrate --full-send-generation g1 --head abc123`" in rc
+    assert "For the integration step use only" in rc and "greenlight.py scan --workspace ." in rc
+    assert "Merge origin/main" not in rc and "OK to git push --force-with-lease" not in rc
 
     assert briefs.tryout_prebake_context({}) == ""
     pre = briefs.tryout_prebake_context({
@@ -212,6 +215,9 @@ def test_briefs_rules_refs_and_prompts(tmp_path):
         lost_question="\nQ",
     )
     assert "--force-with-lease --recorded-rebase" in pb and "cafebabe" in pb
+    # an approval may cover only that commit: it goes out before any fix, and the fixes need no force
+    assert pb.index("push cafebabe in this same turn, before you add any commit") < pb.index("Once it's out, fix confirmed")
+    assert "push those with only `python3 " in pb and pb.count("--force-with-lease") == 1
     fs_note = briefs.apply_fullsend_push_note(
         "audit.py gate push --execute --force-with-lease",
         fullsend_script=tmp_path / "fullsend.py",
@@ -419,6 +425,7 @@ def test_executor_helpers():
         label_fn=lambda p: p[0],
         sub_label_fn=lambda a: a,
         until_text_fn=lambda u: str(u),
+        none_ready_fn=harness.none_ready,
     )
     assert cands == [("claude", None)] and err == ""
     assert executor.dispatch_candidates(
@@ -427,7 +434,16 @@ def test_executor_helpers():
         split_capped_fn=lambda o: (o, []), emit_quota_fn=lambda *_: None,
         eligible_fn=lambda o, **_: (o, []), split_throttled_fn=lambda o, *_: (o, []),
         label_fn=lambda p: p[0], sub_label_fn=lambda a: a, until_text_fn=lambda u: str(u),
+        none_ready_fn=harness.none_ready,
     )[1].startswith("rejected:")
+    assert executor.dispatch_candidates(
+        {"next": {"step": "ci_green"}}, [("claude", None)],
+        is_local=True, quota_throttle_pct=None,
+        split_capped_fn=lambda o: (o, []), emit_quota_fn=lambda *_: None,
+        eligible_fn=lambda o, **_: ([], ["claude (auth)", "agy (missing)"]), split_throttled_fn=lambda o, *_: (o, []),
+        label_fn=lambda p: p[0], sub_label_fn=lambda a: a, until_text_fn=lambda u: str(u),
+        none_ready_fn=harness.none_ready,
+    )[1].startswith("rejected: No agent can start. claude: not signed in")
 
     order = [("claude", None), ("codex", None)]
     card, msg = executor.handoff_after_failure(

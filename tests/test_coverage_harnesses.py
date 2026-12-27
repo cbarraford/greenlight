@@ -484,3 +484,10 @@ def test_lock_trouble_while_queued_runs_unqueued(tmp_path, monkeypatch, capsys):
         ran.append(1)
     holder.close()
     assert ran and "no host test lock" in capsys.readouterr().err
+
+
+def test_a_script_suites_temp_folders_go_when_the_run_ends(tmp_path):
+    (tmp_path / "test_s.py").write_text(
+        f"import pathlib, tempfile\nd = tempfile.mkdtemp()\npathlib.Path({str(tmp_path / 'made')!r}).write_text(d)\nassert pathlib.Path(d).is_dir()\n")
+    assert run_py_tests.main(["--tests-dir", str(tmp_path), "--jobs", "1"]) == 0
+    assert not Path((tmp_path / "made").read_text()).exists()

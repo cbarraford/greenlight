@@ -8,10 +8,12 @@ Proves across real quit+relaunch AND SIGKILL crash+relaunch against the real mac
   3. Independent unsent chat composer drafts in main Center and an L1 Center (typed via real composer clicks + text input).
   4. Continuous crash-safe persistence: SIGKILL (skipping applicationWillTerminate) preserves floor (main on Basement,
      L1 down on its own Basement), split focus, and composer drafts.
+     The terminal's history comes back too: the wheel reaches a line printed 400 lines before the crash.
   5. Hidden main windows stay hidden after relaunch.
   6. Full-screen + shared-Space guest window relaunch (when macOS lets the app activate).
 """
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -63,6 +65,30 @@ def no_web_errors(ui, targets):
     for t in targets:
         r = ui.eval(t, "(window.__uitestErrors || []).concat(window.__uitestConsoleErrors || [])")
         assert r["ok"] and r["result"] == [], (t, r)
+
+
+SCREEN = "(() => { const b = cur.focus.t.buffer.active; let s = ''; for (let y = 0; y < b.length; y++) s += (b.getLine(y)?.translateToString(true) || '') + '\\n'; return s })()"
+
+
+def print_lines(ui, session):
+    """400 numbered lines in the focused pane, the first of them far above its screen."""
+    tmux = ["tmux", "-L", ui.tmux_socket]
+    wait(lambda: subprocess.run([*tmux, "has-session", "-t", f"={session}"], capture_output=True, timeout=10).returncode == 0, what="the split's session")
+    subprocess.run([*tmux, "send-keys", "-t", f"={session}:", "for i in $(seq 400); do echo history-line-$i-end; done", "Enter"], check=True, timeout=10)
+    wait(lambda: "history-line-400-end" in ui.eval("terminal", SCREEN)["result"], what="400 lines printed")
+
+
+def wheel_to_first_line(ui):
+    """After a relaunch the page holds only the screen; the wheel brings the rest back from tmux."""
+    wait(lambda: "history-line-400-end" in ui.eval("terminal", SCREEN)["result"], what="the screen after the relaunch")
+    assert "history-line-1-end" not in ui.eval("terminal", SCREEN)["result"], "the first line was already on screen: nothing to scroll for"
+    assert ui.eval("terminal", "(() => { cur.focus.t.element.id = 'scroll-probe'; return true })()")["ok"]
+
+    def up():
+        assert ui.native_wheel("terminal", "#scroll-probe", dy=-2000)["ok"]
+        time.sleep(0.2)
+        return "history-line-1-end" in ui.eval("terminal", SCREEN)["result"]
+    wait(up, what="the wheel to reach a line from before the relaunch")
 
 
 def main():
@@ -120,6 +146,8 @@ def main():
         # Settings open on Terminal pane at a custom frame
         assert ui.action("openSettings", tab="Terminal")["ok"]
         place(ui, "settings", 240, 140, 900, 580)
+        sx, _, sw, _ = l1_state(ui)["screens"][0]  # hanging off the right: macOS pulls such a window onto the screen as it first shows
+        assert ui.action("setFrame", window="settings", x=sx + sw - 600, y=140, width=900, height=580)["ok"]
 
         # Flush debounced JS saves & let continuous persistence settle
         ui.eval("dashboard", "(mc.flushState(), true)")
@@ -184,6 +212,7 @@ def main():
         wait(lambda: not ui.state()["upstairs"] and ui.state()["termSide"], what="main window on Basement with sidebar open")
         main_split = ui.eval("terminal", "(() => { split(cur.focus, true); focusPane(paneOf(cur)[1]); return cur.focus.session })()")["result"]
         assert main_split
+        print_lines(ui, main_split)
         assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
         wait(lambda: other(l1_state(ui), a)["basementVisible"] and not other(l1_state(ui), a)["visible"], what=f"l1:{a} down on its Basement")
         # Wait for debounced continuous saves (NO clean quit, NO flushSession call!)
@@ -197,11 +226,12 @@ def main():
         assert st2["windows"]["terminal"]["visible"] is True and st2["windows"]["dashboard"]["visible"] is False, st2["windows"]
         assert st2["settingsOpen"] is False, st2["settingsOpen"]
         ui.wait_for("terminal", f"window.term && term.isRestored() && cur?.focus?.session === {main_split!r}", timeout=15)
+        wheel_to_first_line(ui)
         la2 = other(ls2, a)
         assert la2["basementVisible"] is True and la2["visible"] is False, la2
         assert st2["chatDraft"] == "Main draft survives relaunch" and la2["draft"] == "L1 A draft stays independent"
         no_web_errors(ui, ("dashboard", "terminal", f"l1:{a}", f"l1:{a}:basement"))
-        print("ok  SIGKILL crash+relaunch recovered Basement floor, split focus, L1 Basement floor, and per-window drafts")
+        print("ok  SIGKILL crash+relaunch recovered Basement floor, split focus, scrollback, L1 Basement floor, and per-window drafts")
 
         # 4. Hidden main window stays hidden after relaunch
         assert ui.action("close", window="terminal")["ok"]  # hides main Basement (main Center is already hidden)

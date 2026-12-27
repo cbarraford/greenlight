@@ -157,9 +157,9 @@ def test_ios_rect_defaults_clamping_and_dashes():
     # ry fallback and radius clamping to min(w/2, h/2) avoid inverted segments
     pill = icons._as_path("rect", {"width": "10", "height": "4", "ry": "9"})
     assert "a2.0 2.0 0 0 1" in pill and "h6.0" in pill and "v0.0" in pill
-    # comma- or multi-space-separated stroke-dasharray emits valid Swift floats
-    src = icons.ios_source({"dash": [16, "s", [["path", {"d": "M0 0L8 0", "stroke-dasharray": "2,  4.5 1"}]]]})
-    assert "[2, 4.5, 1]" in src
+    # comma-, multi-space-, or leading-dot stroke-dasharray values emit valid Swift floats
+    src = icons.ios_source({"dash": [16, "s", [["path", {"d": "M0 0L8 0", "stroke-dasharray": "2,  4.5 .5"}]]]})
+    assert "[2, 4.5, 0.5]" in src
 
 
 def test_ios_file_is_written_where_the_app_is(repo):

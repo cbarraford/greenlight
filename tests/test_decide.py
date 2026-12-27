@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import types
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
 
@@ -19,17 +19,22 @@ import ade_common
 import decide
 import greenlight
 import harness
+from _gl.quick_http import QuickHTTPServer
 from conftest import SCRIPTS
 
 FAKE_CLAUDE_SCRIPT = (
     "#!/usr/bin/env python3\n"
     "import json,sys,os\n"
-    "a=sys.argv; prompt=sys.stdin.read(); s=json.JSONDecoder().raw_decode(prompt[prompt.index('{'):])[0]\n"
+    "a=sys.argv; prompt=sys.stdin.read(); s=json.loads(prompt.rsplit('JSON object: ',1)[1].replace(': N',': 0').replace(': T',': 1'))\n"
     "open(os.environ['GREENLIGHT_HOME']+'/claude-args.json','w').write(json.dumps(a))\n"
-    "out={k:({'p_yes':0.9} if 'p_yes' in v['properties'] else "
-    "{o:(0.8 if o=='o1' else 0.2/(len(v['properties'])-1)) for o in v['properties']}) for k,v in s['properties'].items()}\n"
+    "out={k:({'p_yes':0.9} if 'p_yes' in v else {o:(0.8 if o=='o1' else 0.2/(len(v)-1)) for o in v}) for k,v in s.items()}\n"
     "print(json.dumps({'is_error':False,'subtype':'success','result':json.dumps(out)}))\n"
 )
+
+
+def _shape(prompt):
+    """The reply a prompt-only judge is shown: {question key: {field: 0 for a number, 1 for a text}}."""
+    return json.loads(prompt.rsplit("JSON object: ", 1)[1].replace(": N", ": 0").replace(": T", ": 1"))
 
 
 def _ins(q):
@@ -67,7 +72,7 @@ def decide_env(gl_home, monkeypatch):
         def log_message(self, *a):
             pass
 
-    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    srv = QuickHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_port}"
 
@@ -852,8 +857,7 @@ def test_haiku_provider_on_codex_and_agy(decide_env, monkeypatch):
     asked = []
     def ask(prompt, model=None, effort=None, timeout=None, cwd=None, **kw):
         asked.append((model, cwd, timeout))
-        props = json.loads(prompt.split("JSON schema, no prose and no code fence:\n", 1)[1].split("\n\n", 1)[0])["properties"]
-        return "Sure:\n" + json.dumps({k: {"p_yes": 0.8} for k in props}) + "\n"
+        return "Sure:\n" + json.dumps({k: {"p_yes": 0.8} for k in _shape(prompt)}) + "\n"
     monkeypatch.setattr(harness, "ask", ask)
     for model, want in (("gpt-6-luna", "codex:gpt-6-luna"), ("gemini-3.8-flash-low", "agy:gemini-3.8-flash-low"),
                         ("agy:claude-sonnet-5-5-low", "agy:claude-sonnet-5-5-low")):
@@ -935,6 +939,7 @@ def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monk
     monkeypatch.setitem(harness.CONFIG, "agents", ["claude", "agy", "codex"])
     monkeypatch.setattr(harness, "installed", lambda _: True)
     monkeypatch.setattr(harness, "binary", lambda h: h)
+    monkeypatch.setattr(harness, "_takes_flag", lambda *a, **kw: False)
     calls = []
 
     def cli(cmd, *, input, **kw):  # noqa: A002 - subprocess.run's named stdin argument
@@ -945,8 +950,7 @@ def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monk
         if cmd[0] == "agy":
             result = {"status": "ERROR", "response": "You have exhausted your daily quota"}
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
-        schema = json.loads(input.split("no code fence:\n", 1)[1].split("\n\n", 1)[0])
-        out = {k: {"p_yes": 0.9} for k in schema["properties"]}
+        out = {k: {"p_yes": 0.9} for k in _shape(input)}
         assert "--json" in cmd and "shell_tool" in cmd  # codex exec's real tool-free controls and event stream
         events = [{"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(out)}}, {"type": "turn.completed"}]
         return subprocess.CompletedProcess(cmd, 0, "".join(json.dumps(e) + "\n" for e in events), "")
@@ -977,10 +981,7 @@ def outage(decide_env, monkeypatch):
             return subprocess.CompletedProcess(cmd, 1, *reply["out"])
         if reply["out"] != "ok":
             return subprocess.CompletedProcess(cmd, 1, reply["out"], "")
-        prompt = kw["input"]
-        props = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])[0]["properties"]
-        out = {k: {"p_yes": 0.9} if "p_yes" in v["properties"] else {o: 1 / len(v["properties"]) for o in v["properties"]}
-               for k, v in props.items()}
+        out = {k: {"p_yes": 0.9} if "p_yes" in v else {o: 1 / len(v) for o in v} for k, v in _shape(kw["input"]).items()}
         return subprocess.CompletedProcess(cmd, 0, json.dumps({"is_error": False, "result": json.dumps(out)}), "")
 
     monkeypatch.setattr(decide.subprocess, "run", run)
@@ -1085,6 +1086,16 @@ def test_haiku_cli_rejects_tool_or_invalid_text_answers(decide_env, monkeypatch,
     decide_env.configure(provider="haiku")
     decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nprint({json.dumps(reply)!r})\n")
     assert decide.bool("scratch", "Did the task finish?")["provider"] == "local"
+
+
+def test_the_prompt_shows_the_replys_shape_and_never_the_schema():
+    # with the schema in the prompt, Haiku sent it back instead of its answers a third of the time
+    qs = {"a": decide.norm_q({"question": "Is it?", "evidence": True}), "b": decide.norm_q({"question": "Which?", "options": ["x", "y"]})}
+    text, schema, _ = decide.haiku_prompt("state", qs)
+    prompt = decide._json_prompt(text, schema)
+    want = '{"q0": {"p_yes": N, "evidence": T}, "q1": {"o0": N, "o1": N}}'
+    assert prompt.endswith(want) and prompt.index(want) < prompt.index("STATE") and '"properties"' not in prompt
+    assert _shape(prompt) == {"q0": {"p_yes": 0, "evidence": 1}, "q1": {"o0": 0, "o1": 0}}
 
 
 def test_haiku_cli_asks_once_more_after_a_malformed_reply(decide_env, monkeypatch):
@@ -1301,10 +1312,10 @@ else:
     assert policy['allowNonWorkspaceAccess'] is False and '--disable-slash-commands' in args
 if name == 'agy':
     text = json.loads(text)['message']['content']
-schema = json.JSONDecoder().raw_decode(text[text.index('{'):])[0]
+shape = json.loads(text.rsplit('JSON object: ', 1)[1].replace(': N', ': 0'))
 with (exe.parent / 'paths').open('a') as f:
     print(Path.cwd(), file=f)
-assert schema['required'] == ['q0', 'q1', 'q2'] and not schema['additionalProperties']
+assert shape == {'q0': {'p_yes': 0}, 'q1': {'o0': 0, 'o1': 0}, 'q2': {'o0': 0, 'o1': 0}}, shape
 assert 'QUESTIONS' in text
 mode = os.environ['MODE']
 with (exe.parent / 'calls').open('a') as f:
@@ -1461,3 +1472,52 @@ def test_a_pinned_model_reads_the_full_send_spec_as_full_send_does(decide_env, m
     got = decide.batch(f"spec {spec}", {"q": {"type": "bool", "question": "In scope?"}}, model=spec, pinned=True)["q"]
     assert got["provider"] == "haiku" and asked[-1]["model"] == "codex:gpt-6.3-astra", asked
     assert decide._pin("not a model at all") is None
+
+
+def test_haiku_cli_falls_back_when_claude_never_ran(decide_env, tmp_path, monkeypatch):
+    """Older/broken claude exiting 1..127 with empty stdout falls back to codex; started/killed/pinned stay local."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    decide_env.configure(provider="haiku", haiku_model="claude-haiku-5-5")
+    codex = tmp_path / "codex"
+    codex_runs = tmp_path / "codex.runs"
+    codex.write_text(f"#!/usr/bin/env python3\nimport json, pathlib, sys\n"
+                     "if '--help' in sys.argv: sys.exit()  # the one probe for its flags isn't a run\n"
+                     "sys.stdin.read()\n"
+                     f"with pathlib.Path({str(codex_runs)!r}).open('a') as f: f.write('1')\n"
+                     "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '{\"q0\":{\"p_yes\":0.9}}'}}))\n"
+                     "print(json.dumps({'type': 'turn.completed'}))\n")
+    codex.chmod(0o755)
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {
+        "claude": {"bin": str(decide_env.fake_claude)},
+        "codex": {"bin": str(codex)},
+    })
+    q = {"q": {"type": "bool", "question": "Did it finish?"}}
+
+    def run_case(tag, body, *, pinned=False):
+        decide_env.fake_claude.write_text("#!/bin/sh\n" + body + "\n")
+        decide_env.fake_claude.chmod(0o755)
+        codex_runs.unlink(missing_ok=True)
+        return decide.batch(f"state-{tag}", q, model="claude-haiku-5-5" if pinned else None, pinned=pinned)["q"]
+
+    for tag, body in (
+        ("flag", 'echo "error: unknown option \'--safe-mode\'" >&2; exit 1'),
+        ("crash", "echo 'TypeError: undefined is not a function' >&2; exit 1"),
+        ("nonode", "echo 'env: node: No such file or directory' >&2; exit 127"),
+    ):
+        ans = run_case(tag, body)
+        assert ans["provider"] == "haiku" and ans["value"] is True and ans["prob"] == 0.9, (tag, ans)
+        assert codex_runs.read_text() == "1" and decide.auth_state() is None
+
+    pinned = run_case("pinned", 'echo "error: unknown option \'--safe-mode\'" >&2; exit 1', pinned=True)
+    assert pinned["provider"] == "local" and not codex_runs.exists()
+    started = run_case("started", "echo 'API Error: 500'; exit 1")
+    assert started["provider"] == "local" and not codex_runs.exists()
+    killed = run_case("killed", "kill -TERM $$")
+    assert killed["provider"] == "local" and not codex_runs.exists()
+
+    # With no fallback installed, the original claude -p error stays visible and does not open an auth outage
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bin": str(decide_env.fake_claude)}})
+    alone = run_case("alone", 'echo "error: unknown option \'--safe-mode\'" >&2; exit 1')
+    assert alone["provider"] == "local" and "unknown option '--safe-mode'" in alone.get("error", "") and decide.auth_state() is None

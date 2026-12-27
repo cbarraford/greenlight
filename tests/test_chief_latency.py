@@ -63,12 +63,69 @@ def test_fast_entry_constants_match_chat_and_scope(tmp_path):
     assert fast_entry.GENERATION == scope.GENERATION == "conversation.gen"
     assert fast_entry.TURN_GRACE == chat.TURN_GRACE == 10
     chat_dir = str(tmp_path / "chat")
-    gen = fast_entry._read_generation(chat_dir)
+    gen, _ = fast_entry._read_markers(chat_dir)
     assert gen
     assert (tmp_path / "chat" / "conversation.gen").read_text().strip() == gen
     assert (tmp_path / "chat" / "conversation.lock").exists()
     assert not (tmp_path / "chat" / "generation").exists()
     assert not (tmp_path / "chat" / "scope.lock").exists()
+
+
+def test_fast_entry_tells_a_turn_which_stop_came_before_it(tmp_path):
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    stub = tmp_path / "stub_chat.py"
+    stub.write_text("import json, os\nprint(json.dumps({'e': 'done', 'stop': os.environ['GREENLIGHT_TURN_STOP']}))\nprint(json.dumps({'e': 'end'}))\n")
+    code = f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); from chat_core import fast_entry; sys.exit(fast_entry.maybe_run_fast({str(stub)!r}, ['send']))"
+    for stop in ("", "s1"):
+        if stop:
+            (chat_dir / fast_entry.LAST_STOP).write_text(stop)
+        out = subprocess.check_output([sys.executable, "-c", code], input="hello", text=True, env=os.environ | {"CHAT_DIR": str(chat_dir)})
+        assert next(e for e in map(json.loads, out.splitlines()) if e["e"] == "done")["stop"] == stop
+
+
+def test_fast_entry_captures_stop_before_stdin_upload(tmp_path):
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    (chat_dir / fast_entry.LAST_STOP).write_text("s1")
+    stub = tmp_path / "stub_chat.py"
+    stub.write_text("import json, os\nprint(json.dumps({'e': 'done', 'stop': os.environ['GREENLIGHT_TURN_STOP']}))\nprint(json.dumps({'e': 'end'}))\n")
+    code = f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); from chat_core import fast_entry; sys.exit(fast_entry.maybe_run_fast({str(stub)!r}, ['send']))"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=os.environ | {"CHAT_DIR": str(chat_dir)},
+    )
+    try:
+        # _read_markers snapshots markers and releases conversation.lock before turns/ is created and sys.stdin.read() blocks.
+        deadline = time.monotonic() + 5.0
+        while not (chat_dir / fast_entry.TURNS).is_dir():
+            assert time.monotonic() < deadline, "maybe_run_fast did not snapshot markers before stdin"
+            time.sleep(0.01)
+        (chat_dir / fast_entry.LAST_STOP).write_text("s2")
+        out, err = proc.communicate("hello", timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 0, err
+    assert next(e for e in map(json.loads, out.splitlines()) if e["e"] == "done")["stop"] == "s1"
+
+
+def test_fast_entry_last_stop_ignores_corrupt_contents(tmp_path):
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    stub = tmp_path / "stub_chat.py"
+    stub.write_text("import json, os\nprint(json.dumps({'e': 'done', 'stop': os.environ['GREENLIGHT_TURN_STOP']}))\nprint(json.dumps({'e': 'end'}))\n")
+    code = f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); from chat_core import fast_entry; sys.exit(fast_entry.maybe_run_fast({str(stub)!r}, ['send']))"
+    for raw in (b"\xff\xfe", b"\x00" * 32, b"s1\x00s2", b"a" * 200):
+        (chat_dir / fast_entry.LAST_STOP).write_bytes(raw)
+        assert fast_entry.last_stop(str(chat_dir)) == ""
+        out = subprocess.check_output([sys.executable, "-c", code], input="hello", text=True, env=os.environ | {"CHAT_DIR": str(chat_dir)})
+        assert next(e for e in map(json.loads, out.splitlines()) if e["e"] == "done")["stop"] == ""
 
 
 def test_fast_entry_maybe_run_fast_send_and_follow(tmp_path, monkeypatch):
@@ -789,6 +846,34 @@ def test_warm_pool_daemon_exits_immediately_on_sigterm(tmp_path):
             proc.wait(timeout=2.0)
 
 
+def test_warm_pool_daemon_stops_when_sigterm_lands_just_before_it_waits(tmp_path):
+    """Python runs a signal's handler between bytecodes, so one that lands as select() starts hasn't run yet. A handler that
+    never runs stands in for that: the signal itself must wake the loop."""
+    code = """if 1:
+        import signal, sys
+        sys.path.insert(0, sys.argv[1])
+        from chat_core import warm_pool
+        real = signal.signal
+        signal.signal = lambda sig, h: real(sig, h if sig != signal.SIGTERM else (lambda *_: None))
+        sys.exit(warm_pool.serve_forever(sys.argv[2]))
+    """
+    chat_dir = str(tmp_path / "c")
+    os.makedirs(chat_dir)
+    proc = subprocess.Popen([sys.executable, "-c", code, str(SCRIPTS), chat_dir], stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 30
+        while (probe := warm_pool._connect(chat_dir)) is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert probe is not None, "warm daemon did not start listening"
+        probe.close()
+        proc.terminate()
+        assert proc.wait(timeout=15) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def test_harness_and_greenlight_share_config_when_harness_imported_first(tmp_path):
     """Importing `harness` before `greenlight` keeps `harness.CONFIG is greenlight.CONFIG`."""
     home = tmp_path / "cfg-home"
@@ -886,6 +971,7 @@ def _run_chat_cli(env: dict[str, str], *args: str, stdin_text: str | None = None
 def test_warm_pool_idle_unsolicited_turn_does_not_shift_replies(tmp_path):
     """Unsolicited stdout between turns (e.g. a background task finishing) must never shift later replies."""
     fake = tmp_path / "fake-claude-bg"
+    late = tmp_path / "late"
     fake.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys, threading, time\n"
@@ -907,6 +993,7 @@ def test_warm_pool_idle_unsolicited_turn_does_not_shift_replies(tmp_path):
         "                print(json.dumps({'type': 'result', 'result': 'LATE_UNSOLICITED', 'is_error': False, 'session_id': sid}), flush=True)\n"
         "            except OSError:\n"
         "                pass\n"
+        f"            open({str(late)!r}, 'w').close()\n"
         "        threading.Thread(target=late, daemon=True).start()\n"
         "    elif 'TRAILING_TRIGGER' in raw:\n"
         "        out = (\n"
@@ -930,7 +1017,11 @@ def test_warm_pool_idle_unsolicited_turn_does_not_shift_replies(tmp_path):
         assert done2["ok"] and done2["text"].startswith("BRAVO:")
 
         # Wait past the unsolicited background completion written while idle.
-        time.sleep(0.45)
+        deadline = time.monotonic() + 30
+        while not late.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert late.exists(), "the fake never wrote its late line"
+        time.sleep(0.1)
 
         ev3 = _run_chat_cli(env, "send", "--model", "haiku", "--no-fallback", stdin_text="CHARLIE")
         done3 = next(e for e in ev3 if e.get("e") == "done")

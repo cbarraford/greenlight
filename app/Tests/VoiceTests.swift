@@ -325,6 +325,35 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
         check("voice: reactive field payload maps floor state and clamps RMS energy",
               sp == ("speak", 0.64) && th == ("think", 0) && mu == ("muted", 0) && li == ("listen", 1) && nan == ("listen", 0))
     }
+    do {  // cutting a reply off silences that reply, not Greenlight's own lines
+        let v = Voice(); v.on = true
+        v.hush()
+        v.say("The rest of the reply."); let replyCut = v.lastSpoken.isEmpty
+        v.say("Parked auth.", own: true); let ownSaid = v.lastSpoken == " Parked auth."
+        v.hush(); v.muted = false; v.silence(); let goesOn = !v.muted
+        v.on = false
+        check("voice: cutting a reply off keeps the rest of it quiet, not a command's result; an audio restart doesn't cut it off", replyCut && ownSaid && goesOn)
+    }
+    do {  // Apple's recognizer: a pause ends an utterance, and what follows holds only the next one
+        let v = Voice(); v.on = true; v.words = Transcript()
+        v.recognized("Park the auth branch", ends: true); v.recognized("and", ends: false); v.recognized("and merge the docs one", ends: false)
+        let both = v.heard == "Park the auth branch and merge the docs one"
+        v.speaking = 1; v.lastSpoken = "Three are ready"; v.vp = true
+        v.recognized("three are", ends: true); v.recognized("stop", ends: false)
+        let cutIn = v.speaking == 0 && v.heard == "stop"
+        v.vp = false; v.endTurn?.cancel(); v.on = false
+        check("voice: words before a pause are kept, and cutting in is judged without Chief's echo (\(v.heard))", both && cutIn)
+    }
+    do {  // recognition that can't work: voice mode says so instead of listening forever
+        let v = Voice()
+        let nine = (1...9).contains { _ in v.keepsFailing(after: 0.1) }, slow = v.keepsFailing(after: 30)  // a long quiet spell isn't a failure
+        let again = (1...9).contains { _ in v.keepsFailing(after: 0.1) }, tenth = v.keepsFailing(after: 0.1)
+        check("voice: ten quick failures in a row are recognition not working, a quiet spell isn't", !nine && !slow && !again && tenth)
+        let was = ud.string(forKey: "speech"); ud.set("kokoro", forKey: "speech"); defer { ud.set(was, forKey: "speech") }
+        var why: String?, done = false; Speech().test("Hi.") { why = $0; done = true }  // no kokoro.py outside the app's bundle: it can't start
+        let t0 = Date(); while !done && Date() < t0 + 5 { RunLoop.main.run(until: Date() + 0.02) }
+        check("voice: Test says why Kokoro can't start, not that it's still loading (\(why ?? "-"))", why?.contains("needs uv") == true)
+    }
     do {  // muting drops the half-heard turn and the recognition request: nothing more reaches the recognizer until unmute
         let v = Voice()
         v.setMicMuted(true)

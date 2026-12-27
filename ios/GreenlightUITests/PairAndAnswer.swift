@@ -24,30 +24,51 @@ import XCTest
 
     func testPairByTypingAndAWrongCode() throws {
         launch()
+        see(app.buttons["Pair a host…"])
         app.buttons["Pair a host…"].tap()
         let c = try host("code"), code = try XCTUnwrap(c["code"] as? String)
-        app.textFields["Address"].tap()
-        app.typeText("http://studio.example.com")
-        app.textFields["Code"].tap()
-        app.typeText("AAAAA-AAAAA")
+        fill("Address", "http://studio.example.com")
+        fill("Code", "AAAAA-AAAAA")
         app.buttons["pair"].tap()
-        see(app.descendants(matching: .any)["note"])
-        XCTAssertTrue(app.descendants(matching: .any)["note"].label.contains("https://"))
-        XCTAssertLessThan(app.descendants(matching: .any)["note"].frame.maxY, app.buttons["pair"].frame.minY, "the keyboard doesn't cover the reason")
+        let note = app.descendants(matching: .any)["note"]
+        see(note)
+        XCTAssertTrue(note.label.contains("https://"))
+        XCTAssertLessThan(note.frame.maxY, app.buttons["pair"].frame.minY, "the keyboard doesn't cover the reason")
         shot("pair-problem")
-        retype("Address", c["url"] as? String ?? "")
+        fill("Address", try XCTUnwrap(c["url"] as? String))
+        XCTAssertTrue(note.waitForNonExistence(timeout: 5), "a reason goes once what it was about is edited")
         app.buttons["pair"].tap()
         wait(note: "wrong, used or older")
-        retype("Code", code.prefix(5) + "-" + code.suffix(5).lowercased())
+        fill("Code", code.prefix(5) + "-" + code.suffix(5).lowercased())
+        XCTAssertTrue(note.waitForNonExistence(timeout: 5), "editing the code clears the reason too")
         app.buttons["pair"].tap()
         title("Nothing needs you")
         XCTAssertEqual(try host.phones, 1)
     }
 
-    private func retype(_ field: String, _ text: String) {
+    func testANewPhoneWaitsUntilTheHostAllowsIt() throws {
+        try host.ask("job")
+        try host("ask_first")
+        launch()
+        try pair()
+        see(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Allow this phone on'")).firstMatch)
+        XCTAssertFalse(app.buttons["Retry it"].exists, "a phone nobody allowed shows no question")
+        shot("waiting")
+        try host("allow")
+        title("One answer needed")
+        see(app.buttons["Retry it"])
+    }
+
+    /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
+    private func fill(_ field: String, _ text: String, line: UInt = #line) {
         let f = app.textFields[field]
+        see(f, line: line)
         f.tap()
-        f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: (f.value as? String ?? "").count) + text)
+        let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
+        if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
+        f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
+        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
+        XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
     }
 
     func testUnpairHereAndRevokeThere() throws {
@@ -59,8 +80,8 @@ import XCTest
         shot("hosts")
         app.buttons["Unpair studio"].tap()
         app.buttons["Unpair"].firstMatch.tap()
-        see(app.buttons["Pair another host…"])
         XCTAssertTrue(app.staticTexts["studio"].waitForNonExistence(timeout: 10))
+        see(app.buttons["Pair a host…"])  // not "another": none is left
         XCTAssertEqual(try host.phones, 0)
         app.navigationBars.buttons.firstMatch.tap()
 
@@ -202,11 +223,13 @@ import XCTest
         see(app.staticTexts["studio"])
         see(app.staticTexts["mini"])
 
-        // Unpairing unreachable studio shows untold warning and leaves mini paired across relaunch
+        // Unpairing unreachable studio shows untold warning, Dismiss clears it, and mini stays paired across relaunch
         app.buttons["Unpair studio"].tap()
         app.buttons["Unpair"].firstMatch.tap()
         wait(note: "couldn't be told")
         XCTAssertTrue(app.staticTexts["studio"].waitForNonExistence(timeout: 10))
+        app.buttons["Dismiss notice for studio"].tap()
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'note' AND label CONTAINS 'couldn\\'t be told'")).firstMatch.waitForNonExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["mini"].exists)
         app.terminate()
         launch()
@@ -222,16 +245,13 @@ import XCTest
 
         // Re-pairing the same host revokes the prior device token (phones stays 1)
         try pair()
+        XCTAssertTrue(app.staticTexts["Pair a host"].waitForNonExistence(timeout: 15))  // it closes once the old pairing is off the host
         title("Two answers needed")
         XCTAssertEqual(try host.phones, 1)
 
         // Pair Cancel is disabled while a delayed pair request is in flight
         try host("delay", ["secs": "2.0", "path": "/v1/pair"])
-        let c = try host("code")
-        var link = URLComponents(string: "greenlight://pair")!
-        link.queryItems = [.init(name: "url", value: c["url"] as? String), .init(name: "code", value: c["code"] as? String)]
-        app.open(link.url!)
-        see(app.staticTexts["Pair a host"])
+        try openPairLink()
         app.buttons["pair"].tap()
         let cancel = app.buttons["Cancel"]
         XCTAssertTrue(cancel.exists)
@@ -263,9 +283,48 @@ import XCTest
         see(app.buttons["Hosts"])
         app.buttons["Hosts"].tap()
         see(app.staticTexts["studio"])
-        // Wait past the 2s delayed answer completion and verify we are still on Hosts
+        // Wait past the 2s delayed answer completion, verify Hosts stayed up AND the answer reached the host
         Thread.sleep(forTimeInterval: 3.0)
         XCTAssertTrue(app.staticTexts["Hosts"].exists, "completing a prior Answer must not pop an unrelated screen")
+        XCTAssertEqual(try host.answers, ["Leave it, mac", "Throw it away and start again, phone"])
+    }
+
+    func testCorruptVaultResetAndStaleAnswerRecoveryAndRevokedAnswerView() throws {
+        // Corrupt Keychain item shows recovery screen with confirmed reset, then allows pairing
+        let q1 = try host.ask("job")
+        launch(poll: 600, "-corrupt", "1")
+        see(app.staticTexts["Couldn't read saved hosts"])
+        app.buttons["Reset saved pairings…"].tap()
+        app.buttons["Reset"].firstMatch.tap()
+        see(app.staticTexts["Pair your first host"])
+        // Drop the one-shot -corrupt seed so relaunch/openURL doesn't re-corrupt the test Keychain item
+        app.terminate()
+        launch(poll: 600)
+        see(app.staticTexts["Pair your first host"])
+        try pair()
+        title("One answer needed")
+
+        // Stale .changed with failed refresh shows Try again button and disables Send until refreshed
+        app.buttons["Details for The nightly job failed twice. Run it again?"].tap()
+        see(app.buttons["send"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Retry it'")).firstMatch.tap()
+        try host("change", ["id": q1])
+        try host("fail", ["path": "/v1/questions"])
+        app.buttons["send"].tap()
+        wait(note: "Couldn't load the updated question yet")
+        XCTAssertFalse(app.buttons["send"].isEnabled, "stale question must disable Send")
+        see(app.buttons["Try again"])
+        app.buttons["Try again"].tap()
+        see(app.staticTexts["The nightly job failed three times. Run it again?"])
+        wait(note: "This is what it asks now")
+
+        // Revoking the phone while viewing Answer switches to the unpaired view cleanly
+        try host("revoke")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Retry it'")).firstMatch.tap()
+        app.buttons["send"].tap()
+        see(app.staticTexts["This host no longer knows this iPhone"])
+        app.buttons["Back to Loft"].tap()
+        see(app.staticTexts["studio no longer knows this iPhone"])
     }
 
     // ---- looks

@@ -49,9 +49,14 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         }
     }
 
+    /// The lock asks in every test, and hears yes unless the test says otherwise.
+    private func arguments(poll: Int, _ more: [String]) -> [String] {
+        (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)"] + more + (more.contains("-lock") ? [] : ["-lock", "yes"])
+    }
+
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
     func launch(poll: Int = 1, _ more: String...) {
-        app.launchArguments = (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)"] + more
+        app.launchArguments = arguments(poll: poll, more)
         app.launch()
     }
 
@@ -61,11 +66,11 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     func relaunch(_ args: [String]) {
         app.terminate()
-        app.launchArguments = ["-vault", vault, "-poll", "1"] + args
+        app.launchArguments = arguments(poll: 1, args)
         app.launch()
     }
 
-    func pair(_ target: HostControl? = nil) throws {
+    func openPairLink(_ target: HostControl? = nil) throws {
         let h = target ?? host
         let before = try h.phones
         let c = try h("code")
@@ -75,6 +80,10 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         see(app.staticTexts["Pair a host"])
         XCTAssertEqual(app.textFields["Address"].value as? String, c["url"] as? String)
         XCTAssertEqual(try h.phones, before, "a link alone pairs nothing")
+    }
+
+    func pair(_ target: HostControl? = nil) throws {
+        try openPairLink(target)
         app.buttons["pair"].tap()
         XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")  // it covers the tabs
     }

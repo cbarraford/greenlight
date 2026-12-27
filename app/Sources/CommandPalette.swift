@@ -177,6 +177,9 @@ struct PaletteTranscriptHit: Equatable, Sendable {
 }
 
 struct PaletteItem: Identifiable, Equatable, Sendable {
+    /// The row in words, for VoiceOver.
+    var spoken: String { [title, subtitle, statusLabel ?? "", sideNote].filter { !$0.isEmpty }.joined(separator: ", ") }
+
     let id: String
     let kind: PaletteKind
     let group: String
@@ -602,6 +605,12 @@ enum PaletteBuilder {
         }
     }
 
+    /// scoped: hits outside the window's projects are dropped here afterwards, so ask for the script's most (its MAX_LIMIT).
+    /// ponytail: a project whose hits all rank past 100 still shows none; pass the projects to the script if that happens.
+    static func transcriptCommand(query: String, scoped: Bool, on h: String) -> String {
+        "\(pyCmd(on: h))/transcript_search.py \(query.isEmpty ? "recent" : "search --stdin") --limit \(scoped ? 100 : 25) --budget 0.4 --sync-ttl 5"
+    }
+
     static func parseTranscriptHits(_ obj: [String: Any], host: String) -> (hits: [PaletteTranscriptHit], pending: Int) {
         let pending = (obj["pending"] as? Int) ?? 0
         guard let rawHits = obj["hits"] as? [[String: Any]] else { return ([], pending) }
@@ -774,7 +783,7 @@ enum PaletteBuilder {
             facts.append(PaletteFact("Speaker", rolePrefix))
             if !age.isEmpty { facts.append(PaletteFact("When", age)) }
             if !branch.isEmpty { facts.append(PaletteFact("Branch", branch)) }
-            if let mrRef { facts.append(PaletteFact("MR", mrRef)) }
+            if let mrRef { facts.append(PaletteFact(mrWord(mrRef), mrRef)) }
             facts.append(PaletteFact("Host", hostShown))
             if hit.matchCount > 1 {
                 facts.append(PaletteFact("Matches", "\(hit.matchCount) in session"))
@@ -886,8 +895,8 @@ enum PaletteBuilder {
             let path = p["path"] as? String ?? ""
             let name = p["name"] as? String ?? ""
             if !path.isEmpty { seenWsPaths.insert(path) }
-            if !name.isEmpty { seenWsNames.insert(name) }
-            wsRecords.append((p, (!path.isEmpty ? treeByPath[path] : nil) ?? (!name.isEmpty ? treeByName[name] : nil)))
+            if path.isEmpty && !name.isEmpty { seenWsNames.insert(name) }  // two repositories can each have a "main": the name only stands in for a missing path
+            wsRecords.append((p, !path.isEmpty ? treeByPath[path] : treeByName[name]))
         }
         for t in visibleTrees {
             let path = t["path"] as? String ?? ""
@@ -1025,8 +1034,8 @@ enum PaletteBuilder {
         func addField(_ label: String, _ value: String?) {
             if let value, !value.isEmpty { fields.append(PaletteField(label: label, value: value)) }
         }
-        addField("MR", mrRef)
-        addField("MR", mrTitle)
+        addField(mrWord(mrRef), mrRef)
+        addField(mrWord(mrRef), mrTitle)
         addField("Repo", repo)
         addField("Branch", branch)
         addField("Goal", goal)
@@ -1046,7 +1055,7 @@ enum PaletteBuilder {
         var facts: [PaletteFact] = []
         if let mrRef, !mrRef.isEmpty {
             let stText = mrDraft ? "draft" : (mrState ?? "")
-            facts.append(PaletteFact("MR", stText.isEmpty ? mrRef : "\(mrRef) · \(stText)"))
+            facts.append(PaletteFact(mrWord(mrRef), stText.isEmpty ? mrRef : "\(mrRef) · \(stText)"))
         }
         if let mrTitle, !mrTitle.isEmpty { facts.append(PaletteFact("Title", mrTitle)) }
         if let mrPipeline, !mrPipeline.isEmpty, mrState == "opened" {
@@ -1157,8 +1166,8 @@ enum PaletteBuilder {
         if !wsLabel.isEmpty { fields.append(PaletteField(label: "Workspace", value: wsLabel)) }
         if !branch.isEmpty { fields.append(PaletteField(label: "Branch", value: branch)) }
         if !repo.isEmpty { fields.append(PaletteField(label: "Repo", value: repo)) }
-        if let mrRef = mr?["ref"] as? String, !mrRef.isEmpty { fields.append(PaletteField(label: "MR", value: mrRef)) }
-        if let mrTitle = mr?["title"] as? String, !mrTitle.isEmpty { fields.append(PaletteField(label: "MR", value: mrTitle)) }
+        if let mrRef = mr?["ref"] as? String, !mrRef.isEmpty { fields.append(PaletteField(label: mrWord(mrRef), value: mrRef)) }
+        if let mrTitle = mr?["title"] as? String, !mrTitle.isEmpty { fields.append(PaletteField(label: mrWord(mr?["ref"] as? String), value: mrTitle)) }
 
         var facts: [PaletteFact] = [PaletteFact("Workspace", wsLabel)]
         if !repo.isEmpty { facts.append(PaletteFact("Project", repo)) }
@@ -1616,3 +1625,6 @@ enum PaletteBuilder {
         return out
     }
 }
+
+/// What the forge calls it: a GitHub ref is `#12`, a GitLab one `!12`.
+func mrWord(_ ref: String?) -> String { ref?.hasPrefix("#") == true ? "PR" : "MR" }

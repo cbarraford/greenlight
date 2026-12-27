@@ -87,6 +87,17 @@ def test_plan_recreates_on_this_machine(monkeypatch, pushed):
     assert "--no-parent" in cmd and "fix-1 on laptop" in pl["after"]
 
 
+def test_plan_falls_back_when_agents_list_is_empty(monkeypatch, pushed):
+    import harness
+
+    monkeypatch.setattr(harness, "installed", lambda n: n == "codex")
+    monkeypatch.setitem(greenlight.CONFIG, "agents", [])
+    ms = {"local": "devbox", "ssh:t1": "laptop"}
+    wts = [wt("fix-1", host="ssh:t1"), wt("widgets", isMainWorktree=True, repoId="r-here", path="/src/widgets")]
+    cmd = placement.plan(wts, ms, "fix-1", "devbox", sts={})["cmd"]
+    assert cmd[cmd.index("--agent") + 1] == "codex"
+
+
 def test_plan_matches_the_same_project_not_just_the_name(pushed):
     ms = {"local": "devbox", "ssh:t1": "laptop"}
     wts = [wt("fix-1", host="ssh:t1", repoId="r-there"),
@@ -189,13 +200,15 @@ def test_live_create_never_calls_orca(monkeypatch):
     assert native == [("worktree", "create", "--repo", "/r", "--name", "x")]
 
 
-def test_ade_cli_rejects_legacy_backend(monkeypatch):
+def test_ade_cli_rejects_legacy_backend(monkeypatch, capsys):
     monkeypatch.setattr(greenlight, "orca_cli", lambda *a, **k: pytest.fail("orca_cli called"))
     monkeypatch.setenv("GREENLIGHT_ADE", "orca")
     monkeypatch.setattr("sys.argv", ["greenlight.py", "ade", "worktree", "create", "--repo", "id:r1", "--name", "x", "--change", "fix"])
     monkeypatch.setenv("GREENLIGHT_REQUEST", "Fix the flaky test")
-    with pytest.raises(RuntimeError, match="live ADE backends are retired"):
+    with pytest.raises(SystemExit) as stopped:
         greenlight.main()
+    assert stopped.value.code == 1
+    assert "live ADE backends are retired" in json.loads(capsys.readouterr().out)["error"]
 
 
 def test_ade_cli_creates_natively(monkeypatch, capsys):

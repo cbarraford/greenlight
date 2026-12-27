@@ -163,6 +163,7 @@ test("renderOverview reconciles agentsStrip, .whead, and shelfEl without full DO
 });
 
 test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without full rebuilds", async page => {
+  await page.clock.setFixedTime(new Date());  // the log is drawn again each minute: none may pass between the updates
   const now = Math.floor(Date.now() / 1000);
   const base = {
     ts: now, scanned: now, rev: "fs:1",

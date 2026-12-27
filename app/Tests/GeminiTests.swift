@@ -322,7 +322,7 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, port: UInt16, check: (Strin
     // two calls for one thing said: Chief is asked once, the second call is closed
     v.onLive(.said("Review 46."))
     n = fake.seen.frames.count
-    v.handOffDelay = 0.15
+    v.handOffDelay = 0.6  // long next to the twin's 0.07 s: on a slow runner the twin came after G's look, and every check below failed with it
     v.onLive(.heard(" Is 47 merged?")); v.onLive(.asked("call_G", "Is 47 merged?"))
     spin(0.07); v.onLive(.asked("call_H", "Is 47 merged?"))  // a twin a little later: G takes the words before H's first look
     spin(3) { chief.count == 1 }

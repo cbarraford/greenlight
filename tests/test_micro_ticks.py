@@ -217,9 +217,14 @@ def test_real_runner_against_a_held_lock_exits_75(gl_home, tmp_path):
     assert rc == microtick.LOCK_BUSY == orchestrate.LOCK_BUSY
 
 
-def test_auto_tick_drains_due_micro_ticks(gl_home, tmp_path):
+def test_auto_tick_drains_due_micro_ticks(gl_home, tmp_path, monkeypatch):
     import auto
     microtick.enqueue(_ws(tmp_path), "ci", now=1.0)
+    with mock.patch.object(auto.subprocess, "Popen") as popen:
+        assert not auto.drain_microticks(now=1e9), "a test never starts a real tick"
+        popen.assert_not_called()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+    monkeypatch.delenv("GREENLIGHT_NO_MICROTICK", raising=False)
     with mock.patch.object(auto.subprocess, "Popen") as popen:
         assert auto.drain_microticks(now=1e9)
         assert popen.call_args[0][0][-1] == "drain"

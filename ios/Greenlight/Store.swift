@@ -52,18 +52,12 @@ struct Draft {
         let words: String
     }
 
-    enum UnpairOutcome: Equatable {
-        case done
-        case untold
-        case notSaved
-    }
-
-    private enum RefreshResult { case applied, superseded, failed }
-
     struct InFlight: Equatable {
         let host: Host
         let text: String
     }
+
+    private static let changedLoadedNote = "The question changed, so your answer wasn't sent. This is what it asks now."
 
     private(set) var hosts: [HostState] = []
     private(set) var vaultError: Vault.LoadError?
@@ -72,12 +66,14 @@ struct Draft {
     private(set) var staleSeen: [String: String] = [:]  // Asked.id → q.seen known to be outdated
     private(set) var unpairing: Set<Host> = []          // hosts with an unpair call in flight
     private(set) var pairing = false                    // a pair call is in flight
-    var hostNotice: String?                             // host-management warning kept across navigation
+    private(set) var hostNotices: [Host: String] = [:]  // Host (incl. token) → unresolved host-management notice
     var done: Notice?                                   // the last answer's result, shown for a few seconds
     var opened: String?                                 // the Asked.id of a notification that was tapped
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     var drafts: [Place: Draft] = [:]
-    private(set) var away: Away?                        // as the hosts keep them; nil until one has said
+    private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
+    private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
+    private var awayWork: Task<Void, Never>?            // the last save or sync of `away`: the next waits for it
     private let vault: any HostVault
     let every: Duration  // between refreshes
 
@@ -98,9 +94,28 @@ struct Draft {
         }
     }
 
+    /// Explicitly deletes the stored Keychain item (after user confirmation) to recover from a corrupt vault.
+    @discardableResult func resetVault() -> Bool {
+        guard vaultError == .corrupt, vault.clear() else { return false }
+        vaultError = nil
+        hosts = []
+        hostNotices = [:]
+        pruneQuestionState()
+        return true
+    }
+
+    func dismissHostNotice(_ host: Host) { hostNotices[host] = nil }
+
     /// Every open question, the longest-waiting first.
     var asked: [Asked] { hosts.flatMap { h in h.questions.map { Asked(host: h.host, q: $0) } }.sorted { $0.q.asked < $1.q.asked } }
     var loading: Bool { hosts.contains { $0.updated == nil && $0.trouble == nil } }
+    /// The hosts that answered last time, by this phone's id there.
+    var reached: [String] { hosts.filter { $0.updated != nil && $0.trouble == nil }.map(\.host.device) }
+    /// What the notifications, the badge and the widget go by.
+    var shown: [[String]] { [asked.map(\.id), hosts.map(\.host.device), reached, count.map { ["\($0)"] } ?? []] }
+    /// How many answers are needed, or nil while a host that was never reached could have more, or the pairings can't be read.
+    /// So `shown` changes when a corrupt vault is reset, though it has no hosts before or after.
+    var count: Int? { vaultError == nil && hosts.allSatisfy { $0.updated != nil || $0.trouble == .unpaired } ? asked.count : nil }
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
     func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix(Asked.id($0.host, "")) } }
 
@@ -171,14 +186,12 @@ struct Draft {
 
     func pair(_ link: PairLink, phone: String) async throws(Trouble) {
         guard !pairing else { throw .refused("Already pairing a host. Wait a moment and try again.") }
-        if vaultError != nil && !reloadVault() {
-            throw .refused(vaultError == .corrupt
-                ? "Your iPhone couldn't read its saved pairings, so nothing was overwritten. Restart or reinstall the app to reset."
-                : "Your iPhone couldn't read its saved pairings right now. Unlock it and try again.")
+        if let err = vaultError, !reloadVault() {
+            throw .refused((vaultError ?? err).message)
         }
         pairing = true
         defer { pairing = false }
-        let host = try await API.pair(link, phone: phone)
+        let host = try await API.pair(link, phone: phone, held: hosts.first { $0.host.url == link.url }?.host.token)
         let replaced = hosts.filter { $0.id == host.id }.map(\.host)
         let kept = hosts.filter { $0.id != host.id } + [HostState(host: host)]
         guard vault.save(kept.map(\.host)) else {
@@ -187,38 +200,38 @@ struct Draft {
         }
         hosts = kept
         dropDrafts(host.id)
-        hostNotice = nil
-        pruneQuestionState(droppingHostURL: host.id)
+        pruneQuestionState()
         for old in replaced where old.token != host.token {
             if (try? await API.unpair(old)) == nil {
-                hostNotice = "\(old.name) still lists an older pairing for this iPhone. Check it with phone_api.py devices."
+                hostNotices[old] = "\(old.name) still lists an older pairing for this iPhone. Check it with phone_api.py devices."
+            } else {
+                hostNotices[old] = nil
             }
         }
-        Task { await refreshPages(host.id) }  // the sheet closes on the questions, however long the board takes
-        await refreshHost(host.id)
+        Task { await refreshPages(host) }  // the sheet closes on the questions, however long the board takes
+        await refreshHost(host)
     }
 
-    /// Takes the host off this phone, distinguishing local save failure from remote revocation failure.
-    @discardableResult func unpair(_ host: Host) async -> UnpairOutcome {
-        guard !unpairing.contains(host) else { return .done }
+    /// Takes the host off this phone, recording a per-pairing notice if saving or remote revocation failed.
+    func unpair(_ host: Host) async {
+        guard !unpairing.contains(host) else { return }
         unpairing.insert(host)
         defer { unpairing.remove(host) }
         let told = (try? await API.unpair(host)) != nil
         let remaining = hosts.filter { $0.host != host }
-        if remaining.count == hosts.count { return told ? .done : .untold }  // already removed or replaced while waiting
+        if remaining.count == hosts.count { return }  // already removed or replaced while waiting
         guard vault.save(remaining.map(\.host)) else {
-            hostNotice = "Your iPhone couldn't remove \(host.name) from its saved pairings. Try again."
-            return .notSaved
+            hostNotices[host] = "Your iPhone couldn't remove \(host.name) from its saved pairings. Try again."
+            return
         }
         hosts = remaining
         dropDrafts(host.id)
         pruneQuestionState()
         if !told {
-            hostNotice = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
-            return .untold
+            hostNotices[host] = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
+        } else {
+            hostNotices[host] = nil
         }
-        hostNotice = nil
-        return .done
     }
 
     /// A new pairing is a new phone to the host, so it can't tell that a message was sent before.
@@ -229,7 +242,10 @@ struct Draft {
     /// Keeps the lists current while the app is open. Each at its own pace: a slow board never holds up a new question.
     func follow() async {
         async let pages: Void = poll { await self.refreshPages() }
-        await poll { await self.refreshQuestions() }
+        await poll {
+            await self.refreshQuestions()
+            if self.awayUnsaved, !self.reached.isEmpty { await self.syncAway() }
+        }
         await pages
     }
 
@@ -240,31 +256,33 @@ struct Draft {
         }
     }
 
+    /// Every host's questions, goals and workspaces.
     func refresh() async {
         async let pages: Void = refreshPages()
         await refreshQuestions()
         await pages
     }
 
-    private func refreshQuestions() async { await eachHost { await self.refreshHost($0) } }
+    /// Every host's questions, or only `one`'s. All that a notification needs: iOS gives it little time, and a board can be slow.
+    func refreshQuestions(_ one: Host? = nil) async { await eachHost(one) { await self.refreshHost($0) } }
     private func refreshPages() async { await eachHost { await self.refreshPages($0) } }
 
-    private func eachHost(_ refresh: @escaping @MainActor (URL) async -> Void) async {
+    private func eachHost(_ one: Host? = nil, _ refresh: @escaping @MainActor (Host) async -> Void) async {
         if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
         await withTaskGroup { group in
-            for id in hosts.map(\.id) { group.addTask { await refresh(id) } }
+            for host in hosts.map(\.host) where one == nil || one == host { group.addTask { await refresh(host) } }
         }
     }
 
     /// Its goals and its workspaces: the two pages read from its board.
-    private func refreshPages(_ id: URL) async {
-        async let goals: Void = refresh(id, \.loftPage) { h, etag throws(Trouble) in try await API.loft(h, etag: etag) }
-        await refresh(id, \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) }
+    private func refreshPages(_ host: Host) async {
+        async let goals: Void = refresh(host, \.loftPage) { h, etag throws(Trouble) in try await API.loft(h, etag: etag) }
+        await refresh(host, \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) }
         await goals
     }
 
-    private func refresh<T: Sendable>(_ id: URL, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
-        guard let at0 = hosts.firstIndex(where: { $0.id == id }) else { return }
+    private func refresh<T: Sendable>(_ host: Host, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
+        guard let at0 = hosts.firstIndex(where: { $0.host == host }) else { return }
         hosts[at0][keyPath: at].seq += 1
         let was = hosts[at0], seq = was[keyPath: at].seq
         let got: Result<(T, etag: String?)?, Trouble>
@@ -280,8 +298,9 @@ struct Draft {
         }
     }
 
-    @discardableResult private func refreshHost(_ id: URL) async -> RefreshResult {
-        guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return .superseded }
+    /// Returns true if this refresh was superseded by another refresh, settle, or host change.
+    @discardableResult private func refreshHost(_ host: Host) async -> Bool {
+        guard let idx = hosts.firstIndex(where: { $0.host == host }) else { return true }
         hosts[idx].fetchSeq += 1
         let was = hosts[idx]
         let got: Result<(questions: [Question], etag: String?)?, Trouble>
@@ -290,14 +309,23 @@ struct Draft {
         guard !Task.isCancelled,
               let i = hosts.firstIndex(where: { $0.host == was.host }),
               hosts[i].round == was.round,
-              hosts[i].fetchSeq == was.fetchSeq else { return .superseded }
+              hosts[i].fetchSeq == was.fetchSeq else { return true }
         switch got {
         case .success(let new):
-            if let new { (hosts[i].questions, hosts[i].etag) = (new.questions, new.etag) }
+            if let new {
+                hosts[i].questions = new.questions
+                hosts[i].etag = new.etag
+            }
             hosts[i].updated = .now
             hosts[i].trouble = nil
+            // Reconcile any stale questions on this host now that the server confirmed current state
+            for q in hosts[i].questions {
+                let aid = Asked(host: hosts[i].host, q: q).id
+                if let oldSeen = staleSeen.removeValue(forKey: aid) {
+                    notes[aid] = q.seen != oldSeen ? Self.changedLoadedNote : nil
+                }
+            }
             pruneQuestionState()
-            return .applied
         case .failure(let t):
             if t == .unpaired {
                 markUnpaired(was.host)
@@ -305,51 +333,63 @@ struct Draft {
                 hosts[i].trouble = t
                 pruneQuestionState()
             }
-            return .failed
         }
+        return false
     }
 
     /// Sends one answer. True once the question is settled, by this answer or another.
     @discardableResult func answer(_ a: Asked, _ text: String) async -> Bool {
-        guard sending[a.id] == nil, !isStale(a) else { return false }
+        guard sending[a.id] == nil, !isStale(a), hosts.contains(where: { $0.host == a.host }) else { return false }
         let flight = InFlight(host: a.host, text: text)
         sending[a.id] = flight
         notes[a.id] = nil
         defer { if sending[a.id] == flight { sending[a.id] = nil } }
         let outcome: Outcome
         do throws(Trouble) { outcome = try await API.answer(a.host, a.q, text) } catch {
-            if error == .unpaired {
+            guard hosts.contains(where: { $0.host == a.host }) else { return false }
+            switch error {
+            case .unpaired:
                 markUnpaired(a.host)
-            } else if asked.contains(where: { $0.id == a.id && $0.host == a.host }) {
-                notes[a.id] = switch error {
-                case .unreachable, .notRunning: "Couldn't reach \(a.host.name), so your answer may not have arrived. Send it again: it counts once."
-                case .unpaired: "\(a.host.name) no longer knows this iPhone. Pair it again."
-                case .refused(let why): why
+            case .unreachable, .notRunning:
+                if asked.contains(where: { $0.id == a.id && $0.host == a.host }) {
+                    notes[a.id] = "Couldn't reach \(a.host.name), so your answer may not have arrived. Send it again: it counts once."
                 }
+            case .refused(let why):
+                if asked.contains(where: { $0.id == a.id && $0.host == a.host }) { notes[a.id] = why }
             }
             return false
+        }
+        guard hosts.contains(where: { $0.host == a.host }) else {  // unpaired or paired again meanwhile: what the host did still stands
+            return switch outcome {
+            case .recorded, .closed: true
+            case .changed, .held: false
+            }
         }
         switch outcome {
         case .recorded: settle(a, "Answered: \(text)")
         case .closed: settle(a, "That was already settled.")
         case .changed:
             staleSeen[a.id] = a.q.seen
-            var res = await refreshHost(a.host.id)
-            if res == .superseded, hosts.contains(where: { $0.host == a.host }) {
-                res = await refreshHost(a.host.id)
+            let heard = hosts.first { $0.host == a.host }?.updated
+            let superseded = await refreshHost(a.host)
+            if superseded, hosts.contains(where: { $0.host == a.host }) {
+                _ = await refreshHost(a.host)
             }
             guard let hostState = hosts.first(where: { $0.host == a.host }) else { return false }
             if hostState.trouble == .unpaired { return false }
             guard let now = asked.first(where: { $0.id == a.id && $0.host == a.host }) else {
                 staleSeen[a.id] = nil
+                guard hostState.updated != heard else { return false }  // that's an old list, or none: it says nothing
                 done = Notice(words: "That was already settled.")
                 return true
             }
-            if res == .applied, now.q.seen != a.q.seen {
+            if now.q.seen != a.q.seen {
                 staleSeen[a.id] = nil
-                notes[a.id] = "The question changed, so your answer wasn't sent. This is what it asks now."
-            } else {
+                notes[a.id] = Self.changedLoadedNote
+            } else if staleSeen[a.id] != nil {
                 notes[a.id] = "The question changed, so your answer wasn't sent. Couldn't load the updated question yet."
+            } else {
+                notes[a.id] = "The question changed, so your answer wasn't sent. Try again."
             }
             return false
         case .held(let why):
@@ -379,22 +419,22 @@ struct Draft {
         done = Notice(words: words)
     }
 
-    private func pruneQuestionState(droppingHostURL: URL? = nil) {
-        let prefix = droppingHostURL.map { $0.absoluteString + "#" }
-        let open = Dictionary(uniqueKeysWithValues: asked.map { ($0.id, $0.q.seen) })
-        if let prefix {
-            sending = sending.filter { !$0.key.hasPrefix(prefix) }
-        } else {
-            let active = Set(hosts.map(\.host))
-            sending = sending.filter { active.contains($0.value.host) }
-        }
-        notes = notes.filter { key, _ in
-            if let prefix, key.hasPrefix(prefix) { return false }
-            return open[key] != nil
-        }
-        staleSeen = staleSeen.filter { key, seen in
-            if let prefix, key.hasPrefix(prefix) { return false }
-            return open[key] == seen
+    private func pruneQuestionState() {
+        let open = Dictionary(asked.map { ($0.id, $0.q.seen) }, uniquingKeysWith: { _, new in new })
+        let active = Set(hosts.map(\.host))
+        sending = sending.filter { active.contains($0.value.host) }
+        notes = notes.filter { open[$0.key] != nil }
+        staleSeen = staleSeen.filter { open[$0.key] == $0.value }
+    }
+
+    /// Why an answer given outside the app wasn't recorded.
+    func why(_ a: Asked) -> String {
+        if let note = notes[a.id] { return note }
+        return switch hosts.first(where: { $0.host == a.host })?.trouble {
+        case .unpaired: "\(a.host.name) no longer knows this iPhone. Pair it again."
+        case .unreachable, .notRunning: "\(a.host.name) couldn't be reached. Open Greenlight and answer it there."
+        case .refused(let why): why
+        case nil: "Open Greenlight and answer it there."
         }
     }
 
@@ -402,27 +442,45 @@ struct Draft {
 
     /// The newest edit on any host, passed on to a host that missed it. This phone knows best which time zone you're in.
     func syncAway() async {
-        let all = await each { h in try? await API.away(h) }
-        guard var newest = all.compactMap(\.1).max(by: { $0.at < $1.at }) else { return }
-        if let away, away.at > newest.at { newest = away }  // saved while the hosts were being asked
-        if newest.at > 0, newest.tz != TimeZone.current.identifier { (newest.tz, newest.at) = (TimeZone.current.identifier, Date.now.timeIntervalSince1970) }
-        away = newest
-        for (h, theirs) in all where newest.at > 0 && theirs != nil && theirs != newest { _ = try? await API.setAway(h, newest) }
+        await inTurn { [self] in
+            let all = await each(hosts.map(\.host)) { h in try? await API.away(h) }
+            guard var newest = all.compactMap(\.1).max(by: { $0.at < $1.at }) else { return }
+            if let away, away.at > newest.at { newest = away }  // still unsaved, or saved on a host that's away
+            if newest.at > 0, newest.tz != TimeZone.current.identifier { (newest.tz, newest.at) = (TimeZone.current.identifier, newest.at + 0.001) }  // not now: a real edit on a host that's away is later
+            away = newest
+            if all.contains(where: { $0.1 == newest }) { awayUnsaved = false }
+            guard newest.at > 0 else { return }
+            let stands = await send(newest, to: all.filter { $0.1 != nil && $0.1 != newest }.map(\.0))
+            // hours another host has kept stay, whatever this one says: with its clock put back it refuses them and answers with older ones
+            if let stands, awayUnsaved || stands.at > newest.at { (away, awayUnsaved) = (stands, false) }
+        }
     }
 
-    /// Saves an edit on every host. False when none of them took it; one that was away gets it from the next `syncAway`.
-    func setAway(_ new: Away) async -> Bool {
+    /// Saves an edit on every host. One that's away gets it from a later `syncAway`.
+    func setAway(_ new: Away) async {
         var edit = new
-        (edit.tz, edit.at) = (TimeZone.current.identifier, Date.now.timeIntervalSince1970)
-        let sent = edit
-        guard let stands = await each({ h in try? await API.setAway(h, sent) }).compactMap(\.1).max(by: { $0.at < $1.at }) else { return false }
-        if stands.at >= away?.at ?? 0 { away = stands }  // not when a later edit was saved first
-        return true
+        (edit.tz, edit.at) = (TimeZone.current.identifier, max(Date.now.timeIntervalSince1970, (away?.at ?? 0) + 0.001))  // later than what it changes, also when a host's clock is ahead
+        await inTurn { [self, edit] in
+            if let stands = await send(edit, to: hosts.map(\.host)) { (away, awayUnsaved) = (stands, false) } else if edit.at > away?.at ?? 0 { (away, awayUnsaved) = (edit, true) }
+        }
     }
 
-    private func each<T: Sendable>(_ ask: @escaping @Sendable (Host) async -> T?) async -> [(Host, T?)] {
+    /// What stands on the hosts now, the newest of it: `edit`, at the host's own time when this phone's clock is ahead, or a later one. nil: none answered.
+    private func send(_ edit: Away, to missed: [Host]) async -> Away? {
+        await each(missed) { h in try? await API.setAway(h, edit) }.compactMap(\.1).max { $0.at < $1.at }
+    }
+
+    /// One at a time, and to the end though its screen has gone: two at once could put an older edit over a newer one.
+    private func inTurn(_ work: @escaping @MainActor () async -> Void) async {
+        let last = awayWork
+        let mine = Task { await last?.value; await work() }
+        awayWork = mine
+        await mine.value
+    }
+
+    private func each<T: Sendable>(_ hosts: [Host], _ ask: @escaping @Sendable (Host) async -> T?) async -> [(Host, T?)] {
         await withTaskGroup(of: (Host, T?).self) { group in
-            for h in hosts.map(\.host) { group.addTask { (h, await ask(h)) } }
+            for h in hosts { group.addTask { (h, await ask(h)) } }
             var out: [(Host, T?)] = []
             for await one in group { out.append(one) }
             return out

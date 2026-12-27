@@ -29,11 +29,12 @@ PY
 }
 
 # gl_resources <app bundle>: the pages, the app icon and its Debug variant (scripts/build_icons.sh builds them from
-# brand/icon/layers), and the mark: the menu bar's template (lit while agents work) and the orb's glyph (blades + light)
+# brand/icon/layers), what updates it (update.sh, and the public key its feeds are signed with), and the mark: the menu bar's template (lit while agents work) and the orb's glyph (blades + light)
 gl_resources() {
   mkdir -p "$1/Contents/Resources" &&
     cp dashboard.html terminal.html stage.html kokoro.py ../brand/icons/{Greenlight,GreenlightDebug}.icns "$1/Contents/Resources/" &&
-    cp vendor/ghostty-web.js "$1/Contents/Resources/" || return
+    cp vendor/ghostty-web.js "$1/Contents/Resources/" &&
+    cp update.sh feed-key.pub "$1/Contents/Resources/" || return
   local m
   for m in mark:GreenlightMark mark-idle:GreenlightMarkIdle mark-light:GreenlightMarkLight; do
     cp "../brand/icon/${m%%:*}.svg" "$1/Contents/Resources/${m#*:}.svg" || return

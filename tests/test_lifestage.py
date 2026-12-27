@@ -187,6 +187,9 @@ def test_define_build_verify_review_land_and_done(lifestage_env, monkeypatch):
     assert _life(theirs(_discussions=[_thread("octo", "alice")])) == ("4.4", "yours", "you", "Re-review !7")
     assert _life(theirs(_discussions=[_thread("octo", "octo")])) == ("4.3", "waiting", "the author", None)
     assert _life(theirs(_can_approve=False)) == ("4.5", "waiting", "reviewers", None)
+    # GitLab says only that it won't take my approval: an account with no rights there gets that too, not just a co-author
+    said = _do(theirs(_can_approve=False))
+    assert "GitLab won't take your approval" in said and "your account can't approve there" in said
 
 
 def test_builtin_verify_step_places_in_verify_author_check(lifestage_env):
@@ -463,6 +466,22 @@ def test_tree_new_warns_on_basement_launch_failure_and_remote_missing_id(gl_home
     out = dash.tree_new("/w/repo", {"name": "login", "goal": "Fix login", "agent": True})
     assert out["ok"] and "didn't start" in out["warn"] and "session" not in out
 
+    # What the create warned of (a git hook that failed) stays beside what the launch or the setup did
+    def hooked_call(*args):
+        return {**local_call(*args), "warn": "a git hook failed: no lfs"}
+
+    monkeypatch.setattr(dash, "tree", lambda path, every=False: (hooked_call, {"repoId": "r"}))
+    out = dash.tree_new("/w/repo", {"name": "login", "goal": "Fix login", "agent": True})
+    assert out["warn"].startswith("a git hook failed: no lfs. ") and "didn't start" in out["warn"]
+    monkeypatch.setattr(ade_basement, "launch", lambda *args: {"terminal": {"session": "mc-1"}})
+    out = dash.tree_new("/w/repo", {"name": "login", "goal": "Fix login", "agent": True})
+    assert out["warn"] == "a git hook failed: no lfs" and out["session"] == "mc-1"
+    monkeypatch.setattr(dash, "repo_cfg", lambda path: {"setup": "false"})
+    monkeypatch.setattr(dash, "main_of", lambda path: "/w/repo")
+    out = dash.tree_new("/w/repo", {"name": "login", "setup": "false"})
+    assert out["warn"].startswith("a git hook failed: no lfs. Setup failed (")
+    monkeypatch.setattr(dash, "repo_cfg", lambda path: {})
+
     # Remote Orca worktree falls back to ADE launch and warns when worktree ID is missing
     monkeypatch.setattr(dash, "tree", lambda path, every=False: (local_call, {"repoId": "r", "hostId": "ssh:t1"}))
     out = dash.tree_new("/w/repo", {"name": "login", "goal": "Fix login", "agent": True})
@@ -563,3 +582,16 @@ def test_checks_use_canonical_path_and_then_name_without_leaking_self_test(gl_ho
     lifestage._file("preflight", str(link)).write_text("{")
     assert lifestage.checks(row)["done_condition"]["ok"]
     assert lifestage.checks({**row, "goal": "different"})["done_condition"] is None
+
+
+def test_an_approved_merge_that_asks_first_says_so():
+    spot = lifestage._place_merge({"ref": "#70", "target_branch": "main"}, "me", "approved and mergeable: merge it?")
+    assert (spot["by"], spot["suggestion"]["label"]) == ("you", "Merge #70?") and "is approved and ready to merge" in spot["do"]
+
+
+def test_a_pr_in_the_merge_queue_waits_on_github():
+    """It has been sent to merge already: the scan must not offer or run the merge again."""
+    owner, why, cmd = greenlight._evaluator.blocked_merge({"detailed_merge_status": "in_merge_queue"}, {})
+    assert (owner, cmd) == ("ci", None)
+    spot = lifestage._place_merge({"ref": "#70", "target_branch": "main"}, owner, why)
+    assert spot["sub"] == "queued" and "merge queue" in spot["do"]

@@ -1,10 +1,13 @@
 """The phone server (phone_api.py) and what it lets a phone answer (phone_answers.py): a real server on 127.0.0.1, a throwaway home."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import importlib.util
 import json
 import os
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -16,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import dash
 import decisions
 import diag
 import greenlight
@@ -72,6 +76,7 @@ def call(srv, method, path, body=None, token=None, headers=None, raw=None):
 def paired(srv, name="Test phone"):
     r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": name})
     assert r.code == 200
+    assert phone_api.allow(r.doc["device"])
     return r.doc["token"]
 
 
@@ -91,6 +96,7 @@ def rec_of(rid):
 
 def test_pair_draws_a_qr_code_when_qrencode_is_there(monkeypatch, home, tmp_path, capfd):
     monkeypatch.setattr(phone_api, "check", lambda: {"enabled": True, "listening": True, "funnel": False, "url": "https://h.ts.net:8443", "next": ""})
+    monkeypatch.setattr(phone_api, "owner", lambda: "me@example.com")
     tool = tmp_path / "bin" / "qrencode"
     tool.parent.mkdir()
     tool.write_text('#!/bin/sh\necho "args: $*"; echo "qr of: $(cat)"\n')
@@ -111,6 +117,9 @@ def test_a_code_pairs_one_phone_once(srv, home):
     saved = (home / "phone.json").read_text()
     assert first.doc["token"] not in saved and code not in saved
     assert (home / "phone.json").stat().st_mode & 0o777 == 0o600
+    waiting = call(srv, "GET", "/v1/host", token=first.doc["token"])
+    assert (waiting.code, waiting.doc["error"]) == (403, "unconfirmed")
+    assert phone_api.allow(first.doc["device"])
     assert call(srv, "GET", "/v1/host", token=first.doc["token"]).code == 200
 
 
@@ -155,7 +164,176 @@ def test_a_revoked_phone_is_refused_at_once(srv):
     assert call(srv, "GET", "/v1/host", token=b).code == 401
 
 
+def device(name="Test phone"):
+    with phone_api._devices() as doc:
+        return next((d for d in doc["devices"] if d["name"] == name), None)
+
+
+def aged(**secs):
+    """Every phone's times moved back."""
+    f = Path(os.environ["GREENLIGHT_HOME"]) / "phone.json"
+    doc = json.loads(f.read_text())
+    for d in doc["devices"]:
+        for k, s in secs.items():
+            d[k] = int(time.time()) - s
+    f.write_text(json.dumps(doc))
+
+
+def test_a_phone_nobody_allowed_can_do_nothing_and_goes(srv, monkeypatch):
+    q = ask()
+    asked = []
+    srv.confirm = lambda *a: asked.append(a)
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "Evil\n\u202ephone"})
+    assert sorted(r.doc) == ["api", "device", "name", "token"]
+    end = time.monotonic() + 5
+    while not asked and time.monotonic() < end:
+        time.sleep(0.01)
+    assert asked == [(r.doc["device"], "Evil phone")]
+    for method, path, body in (("GET", "/v1/questions", None), ("GET", "/v1/host", None), ("DELETE", "/v1/host", None),
+                               ("GET", "/v1/away", None), ("POST", "/v1/away", {"enabled": False}),
+                               ("POST", "/v1/device/push", {"token": "ab" * 32, "topic": "com.example.app", "sandbox": True}),
+                               ("POST", f"/v1/questions/{q['id']}/answer", {"seen": "x", "answer": "Retry it"})):
+        got = call(srv, method, path, body, r.doc["token"])
+        assert (got.code, got.doc["error"]) == (403, "unconfirmed"), path
+    aged(paired=phone_api.CODE_SECS + 5)
+    assert not phone_api.allow(r.doc["device"]) and call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 401
+
+
+@pytest.mark.parametrize("says,rc,code", [("Allow", 0, 200), ("Allow", 1, 403), ("Don\u2019t Allow", 0, 401), ("late", 0, 403), ("", 1, 403)])
+def test_the_dialog_on_the_mac_decides(srv, monkeypatch, says, rc, code):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+    seen = []
+    with monkeypatch.context() as m:
+        m.setattr(phone_api.subprocess, "run", lambda argv, **k: seen.append(argv) or SimpleNamespace(stdout=says + "\n", returncode=rc))
+        phone_api._ask_here(r.doc["device"], '" & (do shell script "id") & "')
+    assert '(do shell script "id")' in seen[0][-1] and not any("do shell" in a for a in seen[0][:-1])  # its name is an argument, never script
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == code
+
+
+@pytest.mark.parametrize("err", [subprocess.TimeoutExpired("osascript", 560), OSError()])
+def test_a_dialog_that_fails_leaves_the_phone_waiting(srv, monkeypatch, err):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+
+    def fail(*a, **k):
+        raise err
+    with monkeypatch.context() as m:
+        m.setattr(phone_api.subprocess, "run", fail)
+        phone_api._ask_here(r.doc["device"], "A")
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 403 and phone_api.allow(r.doc["device"])
+
+
+def test_a_waiting_phone_can_take_itself_off(srv):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+    assert call(srv, "DELETE", "/v1/device", token=r.doc["token"]).code == 200 and device("A") is None
+    assert not phone_api.allow(r.doc["device"]) and call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 401
+
+
+def test_a_late_no_leaves_a_phone_allowed_meanwhile(srv, monkeypatch):
+    token = paired(srv)
+    with monkeypatch.context() as m:
+        m.setattr(phone_api.subprocess, "run", lambda argv, **k: SimpleNamespace(stdout="Don\u2019t Allow\n", returncode=0))
+        phone_api._ask_here(device()["id"], "A")
+    assert call(srv, "GET", "/v1/host", token=token).code == 200
+
+
+def test_pairing_again_asks_nobody_only_for_a_phone_already_in(srv):
+    old = paired(srv)
+    asked = []
+    srv.confirm = lambda *a: asked.append(a)
+    again = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"}, old)
+    assert call(srv, "GET", "/v1/host", token=again.doc["token"]).code == 200 and call(srv, "GET", "/v1/host", token=old).code == 200
+    assert call(srv, "POST", "/v1/pair", {"code": "wrong"}, old).code == 403  # the code is still needed
+    assert call(srv, "DELETE", "/v1/device", token=old).code == 200
+    third = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"}, again.doc["token"])
+    assert call(srv, "GET", "/v1/host", token=third.doc["token"]).code == 200 and not asked
+    old = third.doc["token"]
+    waiting = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "B"}).doc["token"]
+    for held in (waiting, "made-up", ""):
+        got = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "C"}, held)
+        assert call(srv, "GET", "/v1/host", token=got.doc["token"]).code == 403, held
+    aged(paired=phone_api.PAIRED_SECS + 60)
+    got = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "D"}, old)
+    assert call(srv, "GET", "/v1/host", token=got.doc["token"]).code == 403
+
+
+def test_the_allow_command_lets_a_phone_in(srv, home, capsys):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
+    assert phone_api.main(["devices"]) == 0 and "not allowed yet" in capsys.readouterr().out
+    assert phone_api.main(["allow", "nope"]) == 1 and phone_api.main(["allow", r.doc["device"]]) == 0
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 200
+
+
+def test_a_pairing_runs_out(srv):
+    token = paired(srv)
+    aged(paired=phone_api.PAIRED_SECS - 60, seen=phone_api.UNUSED_SECS - 60)
+    assert call(srv, "GET", "/v1/host", token=token).code == 200
+    assert time.time() - device()["seen"] < 60  # being used keeps it
+    aged(paired=phone_api.PAIRED_SECS + 60)
+    assert call(srv, "GET", "/v1/host", token=token).code == 401  # but not for ever
+    token = paired(srv)
+    aged(seen=phone_api.UNUSED_SECS + 60)
+    assert call(srv, "GET", "/v1/host", token=token).code == 401 and device() is None
+
+
+def test_a_phone_revoked_while_its_answer_is_on_the_way_is_refused(srv):
+    q, token = ask(), paired(srv)
+    body = json.dumps({"seen": listed(srv, token)[0]["seen"], "answer": "Retry it"}).encode()
+    with socket.create_connection(srv.server_address, 10) as s:
+        s.sendall(f"POST /v1/questions/{q['id']}/answer HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                  f"Content-Length: {len(body)}\r\n\r\n".encode() + body[:5])
+        time.sleep(0.3)  # it is past the first check, waiting for the rest
+        assert phone_api.revoke(device()["id"])
+        s.sendall(body[5:])
+        assert s.recv(128).startswith(b"HTTP/1.1 401 ")
+    assert rec_of(q["id"])["answer"] is None
+
+
+def test_a_phone_revoked_while_its_message_is_on_the_way_is_refused(srv, monkeypatch):
+    typed, token = [], paired(srv)
+    monkeypatch.setattr(phone_api.phone_center, "tell", lambda *a: typed.append(a) or {"did": "sent"})
+    body = json.dumps({"id": "message-1", "seen": None, "text": "Add a test"}).encode()
+    with socket.create_connection(srv.server_address, 10) as s:
+        s.sendall(f"POST /v1/center/0123456789abcdef/tell HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                  f"Content-Length: {len(body)}\r\n\r\n".encode() + body[:5])
+        time.sleep(0.3)  # it is past the first check, waiting for the rest
+        assert phone_api.revoke(device()["id"])
+        s.sendall(body[5:])
+        assert s.recv(128).startswith(b"HTTP/1.1 401 ")
+    assert not typed
+
+
 # ---- what gets in
+
+@pytest.fixture
+def tailnet(monkeypatch):
+    """This node's `tailscale status`, to change; whose it is isn't remembered between tests."""
+    doc = {"Self": {"UserID": 7}, "User": {"7": {"LoginName": "Me@Example.com"}, "8": {"LoginName": "other@example.com"}}}
+    monkeypatch.setattr(phone_api, "_tailscale_doc", lambda *a: doc)
+    monkeypatch.setattr(phone_api, "_owner", (0.0, None))
+    return doc
+
+
+def test_only_the_owners_devices_get_in(srv, home, tailnet, monkeypatch):
+    token = paired(srv)
+
+    def code(login=None, **more):
+        sent = {"X-Forwarded-For": "100.64.0.2"} | ({"Tailscale-User-Login": login} if login is not None else {}) | more
+        got = call(srv, "GET", "/v1/host", token=token, headers=sent).code
+        pair = call(srv, "POST", "/v1/pair", {"code": "wrong"}, headers=sent)
+        assert (pair.code, pair.doc["error"]) == (403, "bad_code" if got == 200 else "refused")
+        srv.tries = type(srv.tries)()
+        return got
+    assert code("me@example.com") == 200 and code("other@example.com") == code("") == code() == 403
+    assert call(srv, "GET", "/v1/host", token=token, headers={"X-Forwarded-Proto": "https"}).code == 403  # forwarded, and nobody named
+    assert call(srv, "GET", "/v1/host", token=token).code == 200  # made on this host
+    monkeypatch.setattr(phone_api, "_owner", (0.0, None))
+    tailnet["Self"]["Tags"] = ["tag:box"]
+    assert phone_api.owner() is None and code("me@example.com") == code() == 403
+    for said, me, other in (("ME@example.com", 200, 403), ("  ME@example.com  ", 200, 403), ("*", 200, 200), (" * ", 200, 200),
+                            ("", 403, 403), ("   ", 403, 403), (["me@example.com"], 403, 403)):
+        (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "owner": said}}))
+        assert (code("me@example.com"), code("other@example.com")) == (me, other), said
+
 
 @pytest.mark.parametrize("headers", [{"Tailscale-Funnel-Request": "?1"}, {"Origin": "https://example.com"}, {"Sec-Fetch-Site": "none"},
                                      {"Host": "example.com"}])
@@ -435,6 +613,7 @@ def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
                    "box.tail1.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:1"}}}}}
     served = {"doc": {}}
     monkeypatch.setattr(phone_api, "_tailscale_doc", lambda *a: served["doc"])
+    monkeypatch.setattr(phone_api, "_owner", (0.0, None))
     assert phone_api.check()["next"].startswith("Give it an address")
     served["doc"] = {
         "Web": {
@@ -445,12 +624,31 @@ def test_check_names_the_next_step(home, srv, monkeypatch, capsys):
     }
     assert "Funnel" in phone_api.check()["next"] and phone_api.main(["pair"]) == 2
     served["doc"] = web
+    assert "owner" in phone_api.check()["next"] and phone_api.main(["check"]) != 0
+    capsys.readouterr()
+    tagged = {"Self": {"UserID": 7, "Tags": ["tag:box"]}, "User": {"7": {"LoginName": "me@example.com"}}}
+    for doc, args in ((web, []), (web, ["--url", "https://box.tail1.ts.net:8443"]), ({}, ["--url", "https://other.example.com"])):
+        served["doc"] = doc | tagged  # no code for a phone the server would refuse
+        monkeypatch.setattr(phone_api, "_owner", (0.0, None))
+        assert phone_api.main(["pair", *args]) == 2
+        got = capsys.readouterr()
+        assert "greenlight://" not in got.out and '"owner"' in got.err
+    with phone_api._devices() as doc:
+        assert not doc.get("code")
+    served["doc"] = web
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port, "owner": "   "}}))
+    assert "owner" in phone_api.check()["next"] and phone_api.main(["check"]) != 0
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": port, "owner": "me@example.com"}}))
     assert phone_api.check()["url"] == "https://box.tail1.ts.net:8443" and phone_api.check()["next"].startswith("Pair")
     capsys.readouterr()
     assert phone_api.main(["pair", "--url", "http://x"]) == 2 and phone_api.main(["pair", "--url", "https://"]) == 2 and phone_api.main(["pair"]) == 0
     link = next(line.strip() for line in capsys.readouterr().out.splitlines() if "greenlight://pair?" in line)
     code = link.split("code=")[1]
     assert call(srv, "POST", "/v1/pair", {"code": code, "name": "A"}).code == 200
+    with phone_api._devices() as doc:
+        new = doc["devices"][0]["id"]
+    assert phone_api.check()["next"].endswith(f"allow {new}") and phone_api.main(["check"]) != 0
+    assert phone_api.allow(new)
     assert phone_api.main(["check"]) == 0 and phone_api.main(["check", "--json"]) == 0 and phone_api.main(["devices"]) == 0
     with phone_api._devices() as doc:
         device = doc["devices"][0]["id"]
@@ -518,6 +716,7 @@ def test_the_background_service(home, monkeypatch, platform, name):
     monkeypatch.setattr(phone_api.sys, "platform", platform)
     monkeypatch.setattr(phone_api.Path, "home", lambda: home)
     monkeypatch.setattr(phone_api.subprocess, "run", lambda argv, **k: ran.append(argv))
+    monkeypatch.setattr(phone_api.paths, "own_home", lambda: True)  # this temporary home plays the account's own
     assert phone_api.main(["install"]) == 0
     f = phone_api._service_file()
     assert f.name == name and "--service" in f.read_text() and str(home) in f.read_text()
@@ -527,30 +726,37 @@ def test_the_background_service(home, monkeypatch, platform, name):
     assert 'ExecStart="a b" "100%%" "$$x"' in phone_api._unit_text(["a b", "100%", "$x"], {})
 
 
+def _load_ios_fixture(name: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "ios_fixture.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def test_ios_fixture_is_safe_to_import_and_never_wipes_unowned_home(tmp_path):
     """Importing ios_fixture or running --help never touches an existing GREENLIGHT_HOME or leaks temp dirs."""
+    repo_root = Path(__file__).resolve().parent.parent
     sentinel_home = tmp_path / "real-home"
     sentinel_home.mkdir()
     sentinel = sentinel_home / "phone.json"
     sentinel.write_text('{"devices": [{"id": "keep"}]}', encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_HOME"}
+    env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_HOME"} | {"TMPDIR": str(tmp_path)}
     # importing without GREENLIGHT_HOME succeeds and creates no temp dir
-    p = subprocess.run([sys.executable, "-c", "import importlib.util, pathlib; "
+    p = subprocess.run([sys.executable, "-c", "import importlib.util; "
                         "s = importlib.util.spec_from_file_location('ios_fixture', 'tests/ios_fixture.py'); "
                         "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-                        "assert m.OWNED_MARKER"], env=env, capture_output=True, text=True, check=False)
+                        "assert m.OWNED_MARKER"], cwd=repo_root, env=env, capture_output=True, text=True, check=False)
     assert p.returncode == 0, p.stderr
+    assert not list(tmp_path.glob("gl-phone-*"))
     # --help exits 0 and leaves an existing GREENLIGHT_HOME completely untouched
-    env_with_home = env | {"GREENLIGHT_HOME": str(sentinel_home), "TMPDIR": str(tmp_path)}
-    p_help = subprocess.run([sys.executable, "tests/ios_fixture.py", "--help"], env=env_with_home, capture_output=True, text=True, check=False)
+    env_with_home = env | {"GREENLIGHT_HOME": str(sentinel_home)}
+    p_help = subprocess.run([sys.executable, "tests/ios_fixture.py", "--help"], cwd=repo_root, env=env_with_home, capture_output=True, text=True, check=False)
     assert p_help.returncode == 0
     assert sentinel.read_text(encoding="utf-8") == '{"devices": [{"id": "keep"}]}'
     assert not list(tmp_path.glob("gl-phone-*"))
     # _assert_owned refuses any directory missing the fixture ownership marker
-    spec = importlib.util.spec_from_file_location("ios_fixture_test", Path(__file__).resolve().parent / "ios_fixture.py")
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _load_ios_fixture("ios_fixture_test")
     with pytest.raises(RuntimeError, match="unowned"):
         mod._assert_owned(sentinel_home)
 
@@ -580,6 +786,7 @@ def test_the_loft_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch):
 
 
 def test_the_loft_of_a_host_never_scanned_is_empty_not_an_error(srv, home, monkeypatch):
+    monkeypatch.setattr(dash, "live_agents", lambda **_: {})
     monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
     assert not (home / "last.json").exists()
     r = call(srv, "GET", "/v1/loft", token=paired(srv))
@@ -591,3 +798,195 @@ def test_only_a_fairly_sure_guess_of_chiefs_is_a_suggestion(home):
     for proposal, shown in (({"choice": "Retry it", "tier": 2, "agree": 8, "count": 9}, {"choice": "Retry it", "agree": 8, "count": 9}),
                             ({"choice": "Retry it", "tier": 3}, None), ({"choice": "Not an option", "tier": 2}, None), (None, None)):
         assert phone_answers.view(rec | {"proposal": proposal})["suggest"] == shown
+
+
+def test_the_push_loop_outlives_a_failure_and_notes_each_kind_once(home, monkeypatch):
+    fails, noted = [ValueError("a"), ValueError("b"), OSError(), None, OSError()], []
+    s = phone_api.Server(0)
+
+    def tick(_devices):
+        if not fails:
+            s.stopped.set()
+        elif e := fails.pop(0):
+            raise e
+    monkeypatch.setattr(phone_api, "PUSH_SECS", 0.001)
+    monkeypatch.setattr(phone_api.phone_push, "tick", tick)
+    monkeypatch.setattr(phone_api.diag, "event", lambda kind, **f: noted.append((kind, f["op"], f["err"])))
+    phone_api._push(s)
+    s.server_close()
+    assert noted == [("phone", "push", "ValueError"), ("phone", "push", "OSError"), ("phone", "push", "OSError")]
+
+
+def test_check_and_push_say_what_the_key_needs(home, capsys):
+    def key(push):
+        (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "push": push}}))
+    assert phone_api.check()["push"].startswith("off: no push key") and phone_api.main(["push"]) == 2
+    key({"key": "/nowhere", "key_id": "KEY1234567", "team_id": "TEAM123456"})
+    assert "no file at /nowhere" in phone_api.check()["push"]
+    capsys.readouterr()
+    assert phone_api.main(["push"]) == 2 and "no file at /nowhere" in capsys.readouterr().err
+    (home / "k.p8").touch(0o600)
+    key({"key": str(home / "k.p8"), "key_id": "KEY1234567", "team_id": "TEAM123456"})
+    assert phone_api.check()["push"] == "on"
+    assert phone_api.main(["push"]) == 1 and "No phones are paired" in capsys.readouterr().out
+
+
+def test_ios_fixture_kills_workers_that_ignore_eof():
+    mod = _load_ios_fixture("ios_fixture_stop_test")
+    stubborn = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    mod._stop_workers([stubborn], timeout=0.1)
+    assert stubborn.poll() is not None
+
+
+def test_ios_fixture_pairs_through_the_real_yes(tmp_path):
+    """A new phone waits in the fixture as on any host: somebody there clicks Allow at once, or, after `ask_first`, nobody does."""
+    mod = _load_ios_fixture("ios_fixture_yes_test")
+    worker, url = mod._spawn_host_worker("studio", mod._make_owned_home(tmp_path, "studio"))
+
+    def at(address):
+        return SimpleNamespace(server_address=("127.0.0.1", int(address.rsplit(":", 1)[1])))
+
+    def control(what):
+        r = call(at(url), "POST", f"/{what}", {})
+        assert r.code == 200, r.doc
+        return r.doc
+
+    def new_phone():
+        c = control("code")
+        r = call(at(c["url"]), "POST", "/v1/pair", {"code": c["code"], "name": "A"})
+        assert r.code == 200
+        return lambda: call(at(c["url"]), "GET", "/v1/host", token=r.doc["token"]).code
+    try:
+        control("reset")
+        assert new_phone()() == 200
+        control("ask_first")
+        waits = new_phone()
+        assert waits() == 403 and len(control("allow")["allowed"]) == 1 and waits() == 200
+        control("stop")
+        control("ask_first")  # still so once the host is back
+        control("start")
+        assert new_phone()() == 403
+        control("reset")
+        assert new_phone()() == 200
+    finally:
+        mod._stop_workers([worker])
+
+
+FAKE_IOS = """
+import json, os, subprocess, sys, time
+from pathlib import Path
+SIM = Path(os.environ["SIM"])
+def cleanup_workspace(project):
+    time.sleep(float(os.environ.get("CLEAN_SECS", "0")))
+    SIM.with_name("cleaned").write_text(f"{os.getcwd()} {os.environ['GREENLIGHT_HOME']}")
+    SIM.rename(SIM.with_name("deleted"))
+if __name__ == "__main__":
+    out = {"ok": bool(os.environ.get("PASSES")), "log": "the.log", "result_bundle": os.environ.get("BUNDLE", ""), **json.loads(os.environ.get("RESULT", "{}"))}
+    if not os.environ.get("RUN_ENDS"):
+        SIM.with_name("pids").write_text(f"{subprocess.Popen(['sleep', '120']).pid} {os.getpid()}")
+    SIM.write_text("booted")
+    if not os.environ.get("RUN_ENDS"):
+        time.sleep(120)
+    print(json.dumps(out))
+"""
+
+
+def _fixture_checkout(tmp_path, **env):
+    """A checkout with the real fixture and scripts, but a stand-in for ios.py and Xcode's tools (this runs off a Mac too)."""
+    repo, co = Path(__file__).resolve().parent.parent, tmp_path / "checkout"
+    for d in ("tests", "scripts", "ios", "bin", "../temp"):
+        (co / d).mkdir(parents=True)
+    shutil.copy(repo / "tests/ios_fixture.py", co / "tests")
+    for f in (repo / "scripts").iterdir():
+        if f.name not in ("ios.py", "__pycache__"):
+            (co / "scripts" / f.name).symlink_to(f)
+    (co / "scripts/ios.py").write_text(FAKE_IOS)
+    for tool, rc in (("xcodegen", 0), ("xcrun", 64)):
+        (co / "bin" / tool).write_text(f"#!/bin/sh\necho 'no manifest in the bundle' >&2\nexit {rc}\n")
+        (co / "bin" / tool).chmod(0o755)
+    return co, os.environ | {"PATH": f"{co / 'bin'}:{os.environ['PATH']}", "TMPDIR": str(tmp_path / "temp"), "GREENLIGHT_HOME": str(tmp_path / "home"), "SIM": str(tmp_path / "simulator")} | env
+
+
+def _eventually(what, secs=30):
+    end = time.monotonic() + secs
+    while not what():
+        assert time.monotonic() < end, "it never happened"
+        time.sleep(0.05)
+
+
+def _running(pid):
+    p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    return bool(p.stdout.strip()) and not p.stdout.strip().startswith("Z")
+
+
+@pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGKILL, "gate"])
+def test_ios_fixture_cleans_up_when_it_is_killed(tmp_path, how):
+    """A gate that ran out of time left its simulator booted. Its whole tree is killed 5 s after the SIGTERM, and here the cleanup takes longer."""
+    co, env = _fixture_checkout(tmp_path, CLEAN_SECS="7" if how == "gate" else "0")
+    sim, argv = tmp_path / "simulator", [sys.executable, "tests/ios_fixture.py"]
+    if how == "gate":
+        from run_py_tests import _stop_group
+        p = subprocess.Popen(["sh", "-c", '"$0" "$@"; exit $?', *argv], cwd=co, env=env, start_new_session=True)
+    else:
+        p = subprocess.Popen(argv, cwd=co, env=env, start_new_session=True)
+    try:
+        _eventually(sim.exists)
+        assert list((tmp_path / "temp").glob("gl-phone-*"))
+        if how == "gate":
+            _stop_group(p)
+            assert sim.exists(), "the cleanup was meant to outlast the kill"
+            shutil.rmtree(co)  # as tryout does next
+        else:
+            p.send_signal(how)
+            p.wait(30)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+    _eventually((tmp_path / "deleted").exists)
+    _eventually(lambda: not list((tmp_path / "temp").glob("gl-phone-*")))
+    for pid in map(int, (tmp_path / "pids").read_text().split()):
+        if how == signal.SIGKILL:  # nothing is left to stop them; on a Mac they end with their simulator
+            os.kill(pid, signal.SIGKILL)
+        _eventually(lambda pid=pid: not _running(pid))
+
+
+@pytest.mark.parametrize("passes", ["", "1"])
+def test_ios_fixture_reports_a_run_whose_shots_cant_be_read(tmp_path, passes):
+    bundle = tmp_path / "run.xcresult"
+    bundle.mkdir()
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES=passes, BUNDLE=str(bundle))
+    argv = [sys.executable, "tests/ios_fixture.py"]
+    p = subprocess.run([*argv, "--shots", str(tmp_path / "shots")], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == 1, p.stderr
+    doc = json.loads(p.stdout[:p.stdout.rindex("}") + 1])
+    assert doc["log"] == "the.log" and doc["shots_error"] == "no manifest in the bundle"
+    assert "iPhone tests failed: no manifest in the bundle" in p.stderr
+    assert bundle.exists() and doc["result_bundle"] == str(bundle), "the only copy of the screenshots"
+    assert (tmp_path / "deleted").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))  # before it returns
+    p = subprocess.run(argv, cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert (p.returncode, bundle.exists()) == ((0, False) if passes else (1, True)), "a passing run's bundle is only disk"
+
+
+@pytest.mark.parametrize("result,said", [({"build_errors": [{"message": "cannot find 'foo' in scope"}]}, "cannot find 'foo' in scope"),
+                                         ({"tests": {"failures": [{"message": ""}, {"message": "the title is gone"}]}}, "the title is gone"), ({}, "see the.log")])
+def test_ios_fixture_says_why_and_returns_once_it_has_cleaned_up(tmp_path, result, said):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", CLEAN_SECS="1", RESULT=json.dumps(result), GREENLIGHT_HOME="own-home")
+    err = tmp_path / "stderr"
+    with err.open("w") as f:  # a file: a pipe would wait for the cleanup process, which shares it
+        subprocess.run([sys.executable, str(co / "tests/ios_fixture.py")], cwd=tmp_path / "temp", env=env, stdout=subprocess.DEVNULL, stderr=f, check=False)
+    assert (tmp_path / "cleaned").read_text() == f"/ {co.resolve() / 'own-home'}"  # the home ios.py used, from a folder that can't be deleted under it
+    assert (tmp_path / "deleted").exists() and f"iPhone tests failed: {said}" in err.read_text()
+
+
+@pytest.mark.parametrize("xcrun,said", [("exit 7", "CalledProcessError"), ("""echo '[{"attachments": [{"suggestedHumanReadableName": null}]}]' > "$7/manifest.json" """, "AttributeError")])
+def test_ios_fixture_survives_any_trouble_with_the_shots(tmp_path, xcrun, said):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", BUNDLE="run.xcresult")
+    (co / "bin/xcrun").write_text(f"#!/bin/sh\n{xcrun}\n")
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--shots", str(tmp_path / "shots")], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == 1 and '"log": "the.log"' in p.stdout and f"iPhone tests failed: {said}" in p.stderr
+
+
+def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
+    subprocess.run([sys.executable, "tests/ios_fixture.py", "--keep"], cwd=co, env=env, capture_output=True, check=False)
+    assert (tmp_path / "simulator").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))

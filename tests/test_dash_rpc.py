@@ -633,6 +633,17 @@ def test_trees_payload_honors_source_and_dash_monkeypatch(monkeypatch):
     assert out4["repoHosts"] == {"legacy": "ok"} and out4["scanned"] == 42
 
 
+def test_trees_mark_worktrees_no_scan_can_track():
+    """No GitHub or GitLab remote and no goal: the board says so instead of only being empty."""
+    from dash_rpc import trees as trees_mod
+
+    w = {"repoId": "r", "branch": "refs/heads/feat", "comment": "", "projectId": None}
+    bases = {"r": "main"}
+    assert trees_mod._unscannable(w, bases)
+    for kept in ({"comment": "fix it"}, {"projectId": "github:o/r"}, {"branch": "refs/heads/main"}, {"branch": ""}, {"isMainWorktree": True}):
+        assert not trees_mod._unscannable({**w, **kept}, bases), kept
+
+
 def test_stream_and_trees_propagate_explicit_source(capsys):
     """_stream/_stream_tick/_frame and trees() propagate explicit DashDataSource without live state fallback."""
     from dash_rpc import source as src_mod, stream as stream_mod, trees as trees_mod
@@ -840,3 +851,75 @@ def test_turn_normalizes_volatile_terminal_noise_for_decide_cache(tmp_path, monk
         finally:
             if saved_dash is not None:
                 sys.modules["dash"] = saved_dash
+
+
+def test_folder_with_spaces_reaches_the_tree_commands(monkeypatch, capsys):
+    for good in ("/v/My Projects/cool app.feat-a", "/v/Dropbox (Personal)/com~apple~CloudDocs/a, b", "/w/app.fix-#123-a=b-50%"):
+        assert dash.TREE_PATH_RE.match(good) and dash.NAME_RE.match(Path(good).name)
+    for bad in ("'", '"', "$", "`", ";", "&", "|", "\\", "\t", "\n", "*", "<"):
+        assert not dash.TREE_PATH_RE.match(f"/w/a{bad}b") and not dash.NAME_RE.match(f"a{bad}b"), bad
+        assert not dash.TREE_PATH_RE.match(f"/w/a{bad}") and not dash.NAME_RE.match(f"a{bad}"), bad
+    monkeypatch.setattr(dash, "tree_info", lambda p: {"asked": p})
+    monkeypatch.setattr(dash, "tree_session", lambda p: {})
+    dash.main(["tree", "info", "/w/my folder/app"])
+    assert json.loads(capsys.readouterr().out)["asked"] == "/w/my folder/app"
+
+
+@pytest.mark.parametrize("text", ['{"ts": 1, ', "null", "[1]", '"x"', "{}", "\x00\x00"])
+def test_a_damaged_last_scan_reads_as_no_scan_yet(text, tmp_path, monkeypatch):
+    import ade_basement
+    import greenlight
+    from dash_rpc import source
+
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    (tmp_path / "last.json").write_text(text)
+    with pytest.raises(FileNotFoundError):  # snapshot's "a new install" path, not a traceback until the next scan
+        source._load_last_json()
+
+    (tmp_path / "repos.json").write_text(text)
+    monkeypatch.setattr(ade_basement, "_repos", lambda: tmp_path / "repos.json")
+    assert ade_basement.saved() == []
+
+
+def test_tree_new_replies_name_their_branch(monkeypatch, capsys):
+    """Two New workspace requests for one repo can be on their way at once: each reply, an error too, says which it is."""
+    def new(path, o):
+        if o["name"] == "bad":
+            raise ValueError("no room")
+        return {"paused": True, "questions": []}
+
+    monkeypatch.setattr(dash, "tree_new", new, raising=False)
+    for name in ("feat", "bad"):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"name": name})))
+        dash._cli_tree(["tree", "new", "/v/widgets"])
+        out = json.loads(capsys.readouterr().out)
+        assert (out["op"], out["path"], out["name"]) == ("new", "/v/widgets", name)
+    assert out["error"] == "no room"
+
+
+def test_a_failed_usage_read_keeps_the_last_meters(monkeypatch):
+    import usage
+    from dash_rpc import snapshot as snap_mod
+
+    monkeypatch.setattr(snap_mod, "_last_usage", [])
+    monkeypatch.setattr(usage, "current", lambda since=0: [{"id": "claude"}])
+    src = DashDataSource(oops=lambda *a: None)
+    assert snap_mod.usage_now(source=src) == [{"id": "claude"}]
+
+    def broken(since=0):
+        raise OSError("no")
+
+    monkeypatch.setattr(usage, "current", broken)
+    assert snap_mod.usage_now(source=src) == [{"id": "claude"}]
+
+
+def test_tree_diff_names_non_ascii_files_as_they_are(tmp_path):
+    from dash_rpc import trees as trees_mod
+
+    git = lambda *a: subprocess.run(["git", "-C", str(tmp_path), *a], capture_output=True, check=True)
+    git("init", "-q")
+    git("-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "--allow-empty", "-m", "x")
+    (tmp_path / "café.txt").write_text("hi\n")
+    git("add", ".")
+    d = trees_mod.tree_diff(str(tmp_path), "head")
+    assert d["files"] == [["café.txt", "1", "0"]] and "b/café.txt" in d["patch"]

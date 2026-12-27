@@ -34,6 +34,13 @@ import WidgetKit
         #expect(Glance.look([], was: [:]).glance.words == "Pair a host")
     }
 
+    @Test func pairingsThatCannotBeReadAreNotNone() throws {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        let was = Glance.look([(try host("a"), [try question("Export", asked: 10)])], was: [:], at: t0).known
+        #expect(Glance.unread(was: was) == Glance(count: 1, about: "Export", asOf: t0))
+        #expect(Glance.unread(was: [:]).words == "Can't reach your host")
+    }
+
     @Test func whatItKnewSurvivesInItsFile() throws {
         let known = Glance.look([(try host("a"), []), (try host("b"), [try question("Export", asked: 10)])], was: [:]).known
         #expect(try JSONDecoder().decode([String: Glance.Known].self, from: JSONEncoder().encode(known)) == known)

@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+import dash
+import greenlight
 import phone_loft
 import usage
 
@@ -127,15 +129,20 @@ def test_the_board_is_read_once_for_requests_close_together(monkeypatch):
     assert len(reads) == 2
 
 
-def test_a_host_never_scanned_has_an_empty_board(monkeypatch, tmp_path):
+def test_a_host_never_scanned_shows_its_workspaces(monkeypatch, tmp_path):
+    """The real snapshot, with no last.json: what's open is there already."""
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    ws = {"worktreeId": str(tmp_path), "displayName": "ws-new", "path": str(tmp_path), "branch": "refs/heads/b", "comment": "Fix it"}
+    for live, goals in ({}, []), ({str(tmp_path): (ws, None)}, ["Fix it"]):
+        monkeypatch.setattr(dash, "live_agents", lambda live=live, **_: live)
+        monkeypatch.setattr(phone_loft, "_last", (0, {}))
+        page = phone_loft.loft(phone_loft.board(), [])
+        assert [g["title"] for g in page["goals"]] == goals and page["scanned"] is None
+
     def missing():
-        raise FileNotFoundError("last.json")
-    monkeypatch.setattr(phone_loft.greenlight, "STATE", tmp_path)
+        raise FileNotFoundError("ws-new")
     monkeypatch.setattr(phone_loft, "_last", (0, {}))
     monkeypatch.setattr(phone_loft, "snapshot", missing)
-    assert phone_loft.board() == {"pucks": [], "scanned": None}
-    monkeypatch.setattr(phone_loft, "_last", (0, {}))
-    (tmp_path / "last.json").write_text("{}")
     with pytest.raises(FileNotFoundError):  # something else is missing: still a fault
         phone_loft.board()
 

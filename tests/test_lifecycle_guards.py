@@ -39,6 +39,49 @@ def test_all_unattended_routes_require_a_pinned_audit(monkeypatch, forge, via, v
     assert full_send.call_count == int(via == "full_send")
 
 
+def _asks_first(monkeypatch, opts, *, member=False):
+    """A repo with the default settings (nothing automatic) and a check of its own before merge."""
+    monkeypatch.setattr(gl, "lifecycle_doc", lambda _: {"options": opts, "stages": [{"key": "verified"}, {"key": "merge"}]})
+    monkeypatch.setattr(gl, "repo_bot", lambda _: "bot")
+    monkeypatch.setattr(gl, "repo_main", lambda _: None)
+    monkeypatch.setattr(gl, "_full_send_is_member", lambda _: member)
+    monkeypatch.setattr(audit, "merge_verdict", lambda *_: {"ok": True, "target_oid": "base"})
+    for k in ("auto_merge", "auto_ready"):
+        monkeypatch.setitem(gl.CONFIG, k, False)
+    return ({"project": "org/app", "forge": "github", "goal": "Add retries"},
+            {"iid": 27, "sha": "reviewed", "draft": True, "target_branch": "main", "_default_branch": "main",
+             "detailed_merge_status": "mergeable", "_approved_by": ["reviewer"]})
+
+
+def test_full_send_marks_ready_and_merges_what_a_person_approved(monkeypatch):
+    ws, mr = _asks_first(monkeypatch, {}, member=True)
+    assert gl.check("ready", mr, ws, None)[0] == "greenlight"
+    owner, action, cmd = gl.check("merge", mr, ws, None)
+    assert owner == "greenlight" and "(full send)" in action and "checked-merge" in cmd
+    # what still stops it: the goal, and another base
+    ws.pop("_intents")  # check() keeps the goal it read
+    assert gl.check("ready", mr, {**ws, "goal": "Add retries, keep draft"}, None)[0] == "me"
+    assert gl.check("merge", mr, {**ws, "goal": "Add retries, hold the merge"}, None)[0] == "me"
+    assert gl.check("merge", {**mr, "target_branch": "side"}, ws, None)[0] == "me"
+
+
+def test_outside_full_send_the_defaults_ask_first(monkeypatch):
+    ws, mr = _asks_first(monkeypatch, {})
+    assert gl.check("ready", mr, ws, None)[0] == "me"
+    assert gl.check("merge", mr, ws, None)[:2] == ("me", "approved and mergeable: merge it?")
+
+
+def test_flags_written_as_off_are_off(monkeypatch):
+    ws, mr = _asks_first(monkeypatch, {"automerge": "false", "merge_any_base": "false", "auto_rebase": "false", "solo": "false"})
+    assert gl.check("ready", mr, ws, None)[0] == "me"
+    assert gl.check("merge", mr, ws, None)[0] == "me"
+    assert "by hand" in gl.check("merge", {**mr, "target_branch": "side"}, ws, None)[1]
+    assert gl.check("merge", {**mr, "detailed_merge_status": "need_rebase"}, ws, None)[0] == "me"
+    assert "nobody else reviews" not in gl.check("merge", {**mr, "_approved_by": []}, ws, None)[1]
+    monkeypatch.setitem(gl.CONFIG, "auto_merge", True)  # the repo's own automerge=false beats your global setting
+    assert gl.check("merge", mr, ws, None)[0] == "me"
+
+
 @pytest.mark.parametrize("owner,agent,screen,expected", [
     ("greenlight", "waiting", "finished", "me"),
     ("greenlight", "working", "waiting_for_user", "me"),

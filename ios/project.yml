@@ -23,6 +23,8 @@ targets:
       - Greenlight
       - path: ../app/Sources/Tokens.swift  # the Mac app's, so there is one copy
         group: Greenlight
+      - path: Notify/Notify.swift  # the extension's; here for the unit tests, as the simulator never starts it
+        group: Notify
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID)
@@ -42,6 +44,7 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
             CFBundleURLSchemes: [greenlight]
+        NSFaceIDUsageDescription: Greenlight checks that it's you before it opens. It can answer for you on your computers.
         UIBackgroundModes: [remote-notification]
     entitlements:
       path: Greenlight/Greenlight.entitlements

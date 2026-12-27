@@ -68,8 +68,8 @@ extension App {
         switch command {
         case .ready:
             for k in Set(Array(ptys.keys) + termBridge.paneIds(prefix: "\(wid):")) where k.hasPrefix("\(wid):") { stopPty(k); ptySession[k] = nil }  // a (re)loaded page starts with no tabs: detach, restore reattaches
-            // ponytail: a reattach shows tmux's current screen only (older scrollback stays in tmux), and sessions a crash
-            // orphaned before a save stay on the socket; reap ones not in the saved layout here if they pile up
+            // A reattach draws tmux's current screen; the wheel and ⌘F reach the rest in tmux's history.
+            // ponytail: sessions a crash orphaned before a save stay on the socket; reap ones not in the saved layout here if they pile up
             if let web {
                 bootTerm(wid: wid, web: web, only: termOnly(wid))
             } else {
@@ -86,6 +86,7 @@ extension App {
 
         case .focusWs(let ws, let session):
             if !ws.isEmpty { greenlight.retractPaneBanners(ws: ws) }
+            if let w = web?.window, w.isKeyWindow { noteFocus(w) }  // another tab or pane in the window you're in: Chief hears which
             if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: session ?? "") }
 
         case .in(let tid, let text, let reply):
@@ -158,6 +159,9 @@ extension App {
         case .rescan:
             rescan()  // the Basement footer's ↻, as Greenlight Center's
 
+        case .bug:
+            appReportBug()  // the Basement footer's Report a bug, as Greenlight Center's
+
         case .usageReset(let raw):
             runUsageReset(raw, from: web, forTerminal: true, fallbackHost: greenlight.chatHost)
 
@@ -196,10 +200,10 @@ extension App {
             suggest(name)
 
         case .tree(let op, let path, let text, let force):  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff|feedback|hold <path>, answered with term.tree(json)
-            let preview = op == "preview" ? (text.data(using: .utf8)).flatMap {
+            let body = op == "preview" || op == "new" ? (text.data(using: .utf8)).flatMap {
                 try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
             } : nil
-            let isReadOnly = cancelableTreeRead(op, previewAction: preview?["action"] as? String)
+            let isReadOnly = cancelableTreeRead(op, previewAction: body?["action"] as? String)
             let rpcKey = "term-tree:\(wid):\(op):\(path)"
             let token = isReadOnly ? beginCancelableRPC(rpcKey) : 0
             let h = workspaceHost(path: path, fallback: greenlight.chatHost)
@@ -211,7 +215,8 @@ extension App {
                 }
                 let out = result.stdout
                 var fallback: [String: Any] = ["op": op, "path": path, "error": noAnswer(host: h, result: result)]
-                if let request = preview?["request"] as? Int { fallback["request"] = request }
+                if let request = body?["request"] as? Int { fallback["request"] = request }
+                if op == "new", let name = body?["name"] as? String { fallback["name"] = name }  // which New workspace this is about
                 let js = safeJSONPayload(out, fallback: fallback)
                 web?.terminalJS.tree(js)
                 if !isReadOnly && op != "preview" { self?.wantTrees(.action, only: treesSide(of: h)) }
@@ -228,8 +233,9 @@ extension App {
         case .dwimUndo(let id):
             greenlight.undoToast(id)
 
-        case .url(let urlString):  // a link in a terminal: web links only, the output isn't ours to trust
-            if let u = URL(string: urlString), ["http", "https"].contains(u.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(u) }
+        case .url(let urlString, let ws):  // a link in a terminal: web links only, the output isn't ours to trust. `ws`: the pane's ("": a shell on the main host), absent for a PR's
+            guard let u = URL(string: urlString), ["http", "https"].contains(u.scheme?.lowercased() ?? "") else { return }
+            if let ws, let own = loopbackLink(u) { openPort(own.port, ws: ws, url: own.url, link: true, from: web) } else { NSWorkspace.shared.open(u) }
 
         case .openFile(let ws, let initialPath, let cwd, let line, let col):  // OSC 8 file:// hyperlink or file:line reference: open in Zed/Cursor/VS Code on that host
             guard let at = paneTarget(ws) else { return }
@@ -257,6 +263,7 @@ extension App {
                 greenlight.settingsTab = "Repositories"; greenlight.settingsRepo = r + kind; appSettings()
             } else {
                 if tab == "Projects" { greenlight.settingsTab = "Projects" }
+                if tab == "Add repository" { greenlight.settingsTab = "Repositories"; greenlight.settingsRepo = "+" }  // New workspace… with no repository yet
                 appSettings()  // Jump › Settings; Edit projects… (Settings › Projects)
             }
 
@@ -291,10 +298,11 @@ extension App {
             let n = termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
 
         case .file(let tid, let ws, let name, let data):  // a dropped or pasted file: written where the pane's shell runs (uid-private 0700 dir, 0600 file), its path goes back to be pasted
-            guard let at = paneTarget(ws) else { return }
+            let failed: () -> Void = { [weak web] in web?.terminalJS.filed(tid: tid, path: "") }  // the page says so
+            guard let at = paneTarget(ws) else { return failed() }
             let fname = droppedFileName(name)
             DispatchQueue.global(qos: .userInitiated).async { [weak web] in
-                guard TermBridgePool.isBase64(data) else { return }
+                guard data.isEmpty || TermBridgePool.isBase64(data) else { return DispatchQueue.main.async { failed() } }  // "": an empty file
                 DispatchQueue.main.async {
                     var writtenPath = ""
                     ssh("umask 077; d=\"${XDG_RUNTIME_DIR:-/tmp}/greenlight-$(id -u)\"; [ ! -L \"$d\" ] && mkdir -p \"$d\" && chmod 700 \"$d\" && [ -O \"$d\" ] && p=\"$d/\"\(shellQuote(fname)) && base64 -d > \"$p\" && printf '%s\\n' \"$p\"",
@@ -304,23 +312,9 @@ extension App {
                 }
             }
 
-        case .port(let port, let ws):  // a dev-server port chip: localhost here, else through an ssh tunnel to the pane's host first; its state goes back to every window
-            guard let at = paneTarget(ws), let u = URL(string: "http://localhost:\(port)") else { return }
-            if at.host.isEmpty || at.host == "local" { NSWorkspace.shared.open(u); return }
-            let key = "\(at.host):\(port)"
-            if tunnels[key]?.isRunning == true { NSWorkspace.shared.open(u); return tunnelState(key, "open") }
-            let p = Process(); p.executableURL = URL(fileURLWithPath: sshBin)
-            p.arguments = ["-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-L", "\(port):localhost:\(port)"] + devSsh(at.host) + ["--", at.host]
-            p.standardError = FileHandle.nullDevice
-            // ControlPath=none: through a ControlMaster the forward lands on the shared master and this ssh exits at once, so it would outlive the app
-            p.terminationHandler = { [weak self] q in DispatchQueue.main.async { if self?.tunnels[key] === q { self?.tunnels[key] = nil; self?.tunnelState(key, q.terminationStatus == 0 ? "closed" : "failed") } } }  // ssh exiting on its own (port taken, host down, dropped): failed; Cancel removes it first
-            guard (try? p.run()) != nil else { return tunnelState(key, "failed") }
-            tunnels[key] = p; tunnelState(key, "opening")
-            // ponytail: 1.5s for ssh to bind; a local port already in use makes ssh exit (ExitOnForwardFailure), which reads as failed
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard self?.tunnels[key] === p else { return }
-                if p.isRunning { NSWorkspace.shared.open(u); self?.tunnelState(key, "open") } else { self?.tunnelState(key, "failed") }
-            }
+        case .port(let port, let ws):  // a dev-server port chip
+            guard let u = URL(string: "http://localhost:\(port)") else { return }
+            openPort(port, ws: ws, url: u, link: false, from: web)
 
         case .untunnel(let port, let ws):  // Cancel / Close on a port row: ends that tunnel
             guard let at = paneTarget(ws) else { return }
@@ -342,4 +336,74 @@ extension App {
             Diag.event("js_error", ["page": "terminal", "name": name, "line": line, "col": col])
         }
     }
+    /// Opens `url`, a page served on `port` where the pane runs: here when that's this Mac, else through an ssh tunnel to its host first.
+    /// The tunnel's state goes back to every window. `link`: clicked in a terminal, so there's no port row to show it: toasts say it.
+    func openPort(_ port: Int, ws: String, url u: URL, link: Bool, from web: WKWebView?) {
+        guard let at = paneTarget(ws) else { if link { NSWorkspace.shared.open(u) }; return }
+        if at.host.isEmpty || isLocalHost(at.host) { NSWorkspace.shared.open(u); return }
+        let key = "\(at.host):\(port)"
+        if tunnels[key]?.isRunning == true {  // still opening: it opens the page itself once it's up
+            if localPortAccepts(port) { NSWorkspace.shared.open(u); tunnelState(key, "open") }
+            return
+        }
+        if localPortAccepts(port) {  // something here has the port: ssh couldn't take it, and the wait below would take that for the tunnel
+            if link { NSWorkspace.shared.open(u) } else { tunnelState(key, "failed") }  // a link: most likely the user's own forward
+            return
+        }
+        let failed: () -> Void = { [weak self, weak web] in
+            self?.tunnelState(key, "failed")
+            if link { self?.toastTerm(web, "Couldn't open port \(port) on \(at.host)") }
+        }
+        let p = Process(); p.executableURL = URL(fileURLWithPath: sshBin)
+        p.arguments = ["-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes",
+                       "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-L", "\(port):localhost:\(port)"] + devSsh(at.host) + ["--", at.host]
+        p.standardError = FileHandle.nullDevice
+        // ControlPath=none: through a ControlMaster the forward lands on the shared master and this ssh exits at once, so it would outlive the app
+        p.terminationHandler = { [weak self] q in DispatchQueue.main.async {  // ssh exit
+            guard self?.tunnels[key] === q else { return }
+            self?.tunnels[key] = nil
+            if q.terminationStatus == 0 { self?.tunnelState(key, "closed") } else { failed() }
+        } }
+        guard (try? p.run()) != nil else { return failed() }
+        tunnels[key] = p; tunnelState(key, "opening")
+        if link { toastTerm(web, "Opening port \(port) on \(at.host)…") }
+        waitForPort(port, while: { p.isRunning }) { [weak self] up in
+            guard self?.tunnels[key] === p else { return }
+            if up { NSWorkspace.shared.open(u); self?.tunnelState(key, "open") } else { p.terminate() }  // its terminationHandler says "failed"
+        }
+    }
+}
+
+/// The port and address to open for a link to the machine it was printed on (`http://localhost:5173/x`, `0.0.0.0`, `[::1]`); nil for any other,
+/// and below 1024, which this Mac won't let ssh listen on.
+func loopbackLink(_ u: URL) -> (port: Int, url: URL)? {
+    guard let port = u.port, (1024...65535).contains(port), var c = URLComponents(url: u, resolvingAgainstBaseURL: false) else { return nil }
+    switch (u.host ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")) {
+    case "localhost", "127.0.0.1", "::1": return (port, u)
+    case "0.0.0.0", "::": c.host = "localhost"; return c.url.map { (port, $0) }  // "every address": a server's way to say it, not one to open
+    default: return nil
+    }
+}
+
+/// Something on this Mac answers on 127.0.0.1:`port`, within 50 ms.
+func localPortAccepts(_ port: Int) -> Bool {
+    guard let p = UInt16(exactly: port) else { return false }
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var a = sockaddr_in()
+    a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); a.sin_family = sa_family_t(AF_INET)
+    a.sin_port = p.bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
+    _ = fcntl(fd, F_SETFL, O_NONBLOCK)  // a port bound but not listening (or with a full queue) drops the call without a word: a plain connect would hold the app for over a minute
+    if withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 { return true }
+    guard errno == EINPROGRESS else { return false }
+    var w = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0), err: Int32 = 0, len = socklen_t(MemoryLayout<Int32>.size)
+    return poll(&w, 1, 50) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0
+}
+
+/// Calls `done(true)` once `port` answers here, `done(false)` when `alive` stops or the tries run out (15 s). On the main queue.
+func waitForPort(_ port: Int, tries: Int = 75, every: TimeInterval = 0.2, while alive: @escaping () -> Bool, done: @escaping (Bool) -> Void) {
+    guard alive(), tries > 0 else { return done(false) }
+    if localPortAccepts(port) { return done(true) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + every) { waitForPort(port, tries: tries - 1, every: every, while: alive, done: done) }
 }

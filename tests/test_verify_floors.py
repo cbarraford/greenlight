@@ -6,10 +6,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 import greenlight
+import tryout
 import verify_grade as vg
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,6 +93,111 @@ def test_the_docs_fasttrack_is_for_code_callers_only(gl_home):
     assert greenlight.verifications()["acme/docs#2"]["verdict"] == "uncertain"
 
 
+def test_a_tests_only_diff_with_a_gate_the_repo_lacks_gets_a_verifier(gl_home, tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("repo")
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-qb", "main")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "Makefile").write_text("lint test-js test-webkit:\n\t@true\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    git("checkout", "-qb", "feat")
+    for name in ("test_a.py", "test_b.cjs"):
+        (tmp_path / "tests" / name).write_text("")
+    assert tryout.make_plan(tmp_path, "main")["tests_only"] is True
+    plan = tryout.make_plan(tmp_path, "main", runnable=True)
+    assert "test-py" not in plan["required_gates"] and plan["tests_only"] is False
+    (tmp_path / "Makefile").write_text("lint test-py:\n\t@true\n")
+    (tmp_path / "tests/test_b.cjs").unlink()  # its test-webkit gate only counts on a Mac
+    git("commit", "-qam", "gates")
+    git("branch", "-qf", "main")
+    for i in range(61):  # more than the bundle lists
+        (tmp_path / "tests" / f"test_n{i}.py").write_text("")
+    git("add", ".")
+    git("commit", "-qm", "tests")
+    out = tryout.run_tryout(cwd=tmp_path, host="local", base="main", use_cache=False, record_target="acme/w#9",
+                            gates_override=["lint", "test-py"], out_dir=str(gl_home / "out"))
+    assert (out["recorded"]["verdict"], out["grade_report"]["docs_fasttrack"]) == ("pass", "tests"), out["recorded"]
+
+
+def test_a_diff_that_deletes_or_moves_a_test_gets_a_verifier(tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    commit("tests/test_a.py", "a suite")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def tests_only():
+        return tryout.make_plan(wt, "origin/main")["tests_only"]
+
+    commit("tests/test_b.py", "another suite")
+    commit("tests/test_c.py", "and a third")
+    git("rm", "-q", "tests/test_c.py")
+    git("commit", "-qm", "changed our mind")  # added and removed on the branch: nothing is lost
+    assert tests_only() is True
+    git("rm", "-q", "tests/test_a.py")
+    assert tests_only() is False  # not committed yet
+    git("commit", "-qm", "one suite gone")
+    assert tests_only() is False
+    git("reset", "-q", "--hard", "HEAD~1")
+    assert tests_only() is True
+    for new in ("tests/test_moved.py", "tests/test_A.py"):  # a Mac's disk still finds test_a.py after the second
+        git("mv", "tests/test_a.py", new)
+        git("commit", "-qm", "moved")
+        assert tests_only() is False, new
+        git("reset", "-q", "--hard", "HEAD~1")
+    (wt / "tests/test_a.py").unlink()
+    (wt / "tests/test_a.py").symlink_to("test_b.py")
+    assert tests_only() is False
+    git("reset", "-q", "--hard")
+    git("rm", "-q", "--cached", "tests/test_a.py")
+    git("commit", "-qm", "gone, but still on disk")
+    assert (wt / "tests/test_a.py").is_file() and tests_only() is False
+    git("add", "tests/test_a.py")  # put back, but not committed
+    assert tests_only() is False
+    git("reset", "-q", "--hard", "HEAD~1")
+    assert tests_only() is True
+    assert vg.deletes_files(wt, "refs/remotes/origin/no-such-branch") is True  # unavailable ref fails closed
+    assert vg.deletes_files(tmp_path / "missing-dir", "origin/main") is True  # unreadable checkout fails closed
+    real_run = vg.subprocess.run
+
+    def timeout_on_delete_check(argv, *a, **kw):
+        if "--diff-filter=DT" in argv:
+            raise subprocess.TimeoutExpired(argv, 30)
+        return real_run(argv, *a, **kw)
+
+    with mock.patch.object(vg.subprocess, "run", side_effect=timeout_on_delete_check):
+        assert tests_only() is False  # git timeout fails closed instead of crashing make_plan
+    with mock.patch.object(vg.subprocess, "run", side_effect=OSError("no git")):
+        assert vg.deletes_files(wt, "origin/main") is True
+
+
+def test_a_tests_only_diff_needs_its_own_tiers_gates_and_no_scores(gl_home):
+    for files, want in ((["tests/test_a.py"], True), (["tests/conftest.py", "tests/test_a.cjs", "app/Tests/A.swift", "README.md"], True),
+                        (["README.md"], False), ([], False), (["tests/test_a.py", "scripts/a.py"], False),
+                        (["tests/test_uitest_l1.py"], False), (["tests/test_uitest.py"], False), (["tests/test_uitest_unit.py"], True),
+                        (["app/Tests/Fixtures/A.swift"], False), (["tests/js_harness.cjs"], False), (["tests/perf_baseline.json"], False),
+                        (["tests/test_a.py", ".github/workflows/tests.yml"], False), (["tests/../scripts/test_a.py"], False)):
+        assert vg.is_tests_only_diff(files) is vg.classify_diff(files)["tests_only"] is want, files
+
+    def bundle(**kw):
+        info = vg.classify_diff(["tests/test_a.py"])
+        gates = [{"name": g, "ok": True} for g in info["required_gates"]]
+        return {**info, "diff_files": ["tests/test_a.py"], "gates": gates, **kw}
+
+    got = vg.grade_bundle(bundle())
+    assert (got["verdict"], got["provider"], got["docs_fasttrack"]) == ("pass", "tests-fasttrack", "tests")
+    many = [f"tests/test_{i}.py" for i in range(60)]
+    for worse in ({"gates": bundle()["gates"][:-1]}, {"unproven": ["x"]}, {"defects": ["major: x"]}, {"scenarios": [{"name": "s", "ok": True}]},
+                  {"tests_only": False}, {"tests_only": None}, {"tests_only": None, "diff_files": many, "file_count": 61}):
+        assert vg.grade_bundle(bundle(**worse), decide_mod=mock.Mock(batch=lambda *a, **k: []))["verdict"] != "pass", worse
+    gf = gl_home / "grade.json"  # nor can a grade file claim it
+    gf.write_text(json.dumps({"tier": "python", "gates": bundle()["gates"], "docs_fasttrack": "tests", "tests_only": True}))
+    greenlight.verify_cli(["acme/docs", "3", "auto", "--sha", "abcdef1", "--grade-file", str(gf)])
+    assert greenlight.verifications()["acme/docs#3"]["verdict"] == "uncertain"
+
+
 def test_verify_record_grades_a_pass(gl_home):
     assert greenlight.verify_record("acme/r", 1, "pass", sha="abcdef1", trigger_microtick=False)["verdict"] == "uncertain"
     rec = greenlight.verify_record("acme/r", 2, "pass", sha="abcdef1", scores=SCORES, tier="python", trigger_microtick=False)
@@ -154,11 +261,13 @@ def test_web_env_and_tryout_bundles_declare_their_required_gates():
 
 @pytest.mark.parametrize("tier,gates", [("docs", ["lint"]), ("python", ["lint", "test-py"]),
                                         ("swift", ["lint", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"]),
+                                        ("ios", ["lint", "test-ios"]),
                                         ("macos", ["lint", "macos-test", "macos-snap"]), ("", [])])
 def test_tier_gates_match_the_diff_classifier(tier, gates):
     assert vg.tier_gates(tier) == gates
     if tier:  # a one-file diff at that tier asks for at least these
-        f = {"docs": "README.md", "python": "scripts/x.py", "swift": "app/Sources/X.swift", "macos": "Pkg/X.swift"}[tier]
+        f = {"docs": "README.md", "python": "scripts/x.py", "swift": "app/Sources/X.swift", "ios": "ios/Greenlight/X.swift",
+             "macos": "Pkg/X.swift"}[tier]
         assert set(gates) <= set(vg.classify_diff([f])["required_gates"])
 
 
@@ -286,6 +395,7 @@ def test_the_commits_own_diff_sets_the_tier_and_its_gates(gl_home, tmp_path):
 def test_stricter_tier_and_a_verifier_in_its_own_checkout(gl_home, tmp_path, monkeypatch):
     assert vg.stricter_tier("python", "docs") == "python" and vg.stricter_tier("web", "python") == "web"
     assert vg.stricter_tier("full", "swift", "web") == "full" and vg.stricter_tier("", None) == ""
+    assert vg.stricter_tier("web", "ios") == vg.stricter_tier("ios", "web") == "ios"
     assert vg.stricter_tier("web", "macos") == vg.stricter_tier("macos", "web") == "macos"  # never argument order
     wt, _git, commit = _repo(tmp_path)
     sha = commit("scripts/x.py", "python change")
@@ -359,6 +469,42 @@ def test_web_env_evidence_never_passes_a_native_change_and_a_tier_tie_keeps_both
     assert r["verdict"] == "uncertain" and {"macos-test", "macos-snap"} <= set(r["grade"]["missing_gates"])
 
 
+def test_the_iphone_app_needs_test_ios_and_never_the_mac_apps_gates(gl_home, tmp_path):
+    for f in ("ios/Greenlight/API.swift", "ios/GreenlightTests/Parsing.swift", "ios/Widget/Widget.swift", "ios/App.entitlements",
+              "ios/Greenlight/Assets.xcassets/AppIcon.appiconset/AppIcon.png", "ios/Greenlight/Help.html"):
+        info = vg.classify_diff([f])
+        assert (info["tier"], info["required_gates"]) == ("ios", ["lint", "test-ios"]), f
+        assert info["needs_mac"] and info["ux_required"] and "ux_craft" in info["required_dimensions"], f
+    for f in ("ios/Podfile.lock", "ios/project.yml", "ios/Config/App.xcconfig"):  # may be another repo's: no make target asked of it
+        assert "test-ios" not in vg.classify_diff([f])["required_gates"], f
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".greenlight-tryout.json").write_text("{}")  # opted in, with no test-ios of its own
+    assert vg.repo_runs_gates(other, ["lint", "test-py"]) and not vg.repo_runs_gates(other, ["lint", "test-ios"])
+    (other / "Makefile").write_text("test-ios:\n\ttrue\n")
+    assert vg.repo_runs_gates(other, ["lint", "test-ios"])
+    (other / ".greenlight-tryout.json").unlink()
+    assert vg.repo_make_targets(other) == {"test-ios"} and not vg.repo_runs_gates(other, ["lint", "test-ios"])
+    (other / "Makefile").write_text("lint:\n\ttrue\ntest-ios:\n\ttrue\n")
+    assert vg.repo_runs_gates(other, ["lint", "test-ios"])
+    for files, tier in ((["ios/A.swift", "app/x.html"], "ios"), (["ios/A.swift", "Pkg/A.swift"], "macos"),
+                        (["ios/A.swift", "app/Sources/A.swift"], "swift")):
+        assert vg.classify_diff(files)["tier"] == tier and "test-ios" in vg.classify_diff(files)["required_gates"], files
+    wt, _git, commit = _repo(tmp_path)
+    commit("ios/Greenlight/API.swift", "the phone app")
+    sha = commit("scripts/x.py", "and the backend")
+    gates = [{"name": n, "ok": True} for n in ("lint", "test-py")]
+    r = _record(wt, sha, {"tier": "ios", "gates": gates}, gl_home)
+    assert r["tier"] == "ios" and r["verdict"] == "uncertain" and r["grade"]["missing_gates"] == ["test-ios"]
+    r = _record(wt, sha, {"tier": "ios", "gates": [*gates, {"name": "test-ios", "ok": True}]}, gl_home, iid="2")
+    assert r["verdict"] == "pass" and r["grade"]["missing_gates"] == []
+
+
+def test_this_repo_has_the_iphone_suites_make_target():
+    root = Path(vg.__file__).resolve().parent.parent
+    assert vg.repo_runs_gates(root, ["lint", "test-ios"]) and "test-ios" in vg.repo_make_targets(root)
+
+
 def test_a_rename_counts_both_sides(gl_home, tmp_path):
     wt, git, commit = _repo(tmp_path)
     commit("scripts/x.py", "code")
@@ -391,6 +537,27 @@ def test_tryouts_own_diff_counts_both_sides_of_a_rename(tmp_path):
     files = vg.diff_files_git(wt, "origin/main")
     assert "scripts/x.py" in files and vg.classify_diff(files)["tier"] == "python"
     assert not vg.is_pure_docs_diff(files)  # no docs fast-track for a deleted script
+
+
+def test_a_file_name_with_an_accent_is_read_as_it_is_written(tmp_path):
+    """git quotes one as "src/\\303\\234ber.tsx" by default: no rule on endings or folders matches that, and no one can read it."""
+    import audit  # noqa: PLC0415
+    import dash  # noqa: PLC0415
+    import local_gates  # noqa: PLC0415
+    from gl_core import verify_store  # noqa: PLC0415
+    wt, git, commit = _repo(tmp_path)
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    sha = commit("src/Über.tsx", "code")
+    assert vg.diff_files_git(wt, "origin/main") == ["src/Über.tsx"]
+    assert verify_store.diff_files(str(wt), "main", sha, local_gates_mod=local_gates) == ["src/Über.tsx"]
+    assert vg.classify_diff(["src/Über.tsx"])["tier"] == "web"
+    assert "src/Über.tsx" in [f["path"] for f in dash.git_facts(str(wt))["files"]]
+    (wt / "tests").mkdir(exist_ok=True)
+    (wt / "tests/test_é b.py").write_text("x")
+    git("add", "-A")
+    assert dash.tree_info(str(wt))["files"] == [["A", '"tests/test_é b.py"']]  # quoted for its space only
+    git("commit", "-qm", "fix a test\n\nBaseline-fix: main fails")
+    assert audit.baseline_fixes(str(wt), "main", "HEAD") == ["tests/test_é b.py"]
 
 
 def test_a_web_repo_with_only_a_lint_target_needs_lint_and_its_web_checks(gl_home, tmp_path):

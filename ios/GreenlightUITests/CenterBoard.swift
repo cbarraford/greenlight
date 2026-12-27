@@ -84,7 +84,7 @@ import XCTest
         try center()
         hex("sign-in").tap()
         see(text("Where should sessions be kept?"))
-        try host("fail", ["asks": "changed"])
+        try host("fail_tell", ["asks": "changed"])
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
         see(text("Something went wrong on that host"))
         see(text("Where should carts be kept?"))

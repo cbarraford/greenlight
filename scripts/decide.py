@@ -50,6 +50,7 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag
 
 from _gl import paths as _paths
@@ -447,8 +448,14 @@ def _cli_timeout(c, default):
 
 
 def _json_prompt(text, schema):
-    return ("Reply with only your answers, never the schema itself: a JSON object matching this JSON schema, no prose and no code fence:\n"
-            + json.dumps(schema) + "\n\n" + text)
+    """The questions for a prompt-only reply. It shows the reply's shape, never the schema: given the schema, Haiku sent it
+    back instead of its answers in 16 of 48 replies to real audit questions, and in none of 48 given the shape. The shape
+    comes again at the end, after a diff that can run to many pages; a bare N, since "<number>" got numbers in quotes."""
+    shape = "{" + ", ".join(
+        f"{json.dumps(k)}: {{" + ", ".join(f"{json.dumps(f)}: {'T' if v['type'] == 'string' else 'N'}" for f, v in q["properties"].items()) + "}"
+        for k, q in schema["properties"].items()) + "}"
+    return ("Reply with only your answers: a JSON object in this shape, no prose and no code fence. "
+            f"N stands for your number from 0 to 1, T for your text in quotes:\n{shape}\n\n{text}\n\nReply now with only that JSON object: {shape}")
 
 
 def _unique_fields(pairs):
@@ -512,14 +519,16 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
     detail = (d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else "\n".join(harness.diagnostic_lines(p.stdout))
     err_text = f"{p.stderr}\n{detail}".strip()
     limited, logged_out = harness.is_limit_error(err_text), _login_failed(err_text)
-    if not (limited or logged_out):
+    never_ran = harness.cli_never_ran(p.returncode, p.stdout)
+    if not (limited or logged_out or (never_ran and not c.get("_pinned"))):
         raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {_login_line(err_text)}")
     if limited:
         harness.record_limit("claude", err_text, model=api_model)
+    skip_claude = logged_out or not limited  # signed out, or it never ran: asking it again gives the same
     try:
-        return agent_answer(h, api_model, text, schema, qs, keys, c, exclude=("claude",) if logged_out else ())
+        return agent_answer(h, api_model, text, schema, qs, keys, c, exclude=("claude",) if skip_claude else ())
     except Exception as e:
-        if logged_out:
+        if skip_claude:
             raise RuntimeError(f"{e}; claude -p: {_login_line(err_text)}") from None
         raise
 

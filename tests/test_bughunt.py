@@ -2881,3 +2881,48 @@ def test_run_backend_fuzz_uses_fresh_subprocess_when_not_in_sys_modules(tmp_path
     finally:
         if saved_fb is not None:
             sys.modules["fuzz_backend"] = saved_fb
+
+
+def test_baseline_check_runs_again_before_it_calls_main_broken(tmp_path):
+    no_net = "error: Request failed after 3 retries in 9.2s\n  Caused by: Failed to fetch: `https://pypi.org/simple/mypy/`"
+    timeout = subprocess.TimeoutExpired(["make"], 1200, output=b"partial")
+
+    def check(*results):
+        runs = [r if isinstance(r, Exception) else subprocess.CompletedProcess([], r[0], stdout=r[1], stderr="") for r in results]
+        with mock.patch.object(bughunt.subprocess, "run", side_effect=runs) as m:
+            rc, outcome, broken, _out = bughunt._check_twice(["make", "x"], tmp_path, {"A": "1"}, 1200)
+        return rc, outcome, broken, [c.kwargs["env"].get("UV_OFFLINE") for c in m.call_args_list]
+
+    assert check((0, "ok"))[0] == 0
+    assert check((2, "boom"), (2, "boom")) == (2, "failed on main (exit 2)", True, [None, None])
+    assert check((2, "boom"), (0, "ok")) == (2, "failed once, then passed", False, [None, None])
+    assert check(timeout) == (124, "didn't finish in 20 min", False, [None])
+    # No network at night: the second run uses uv's cache, and only its result counts.
+    assert check((2, no_net), (0, "ok"))[0] == 0
+    assert check((2, no_net), (1, "FAIL tests/test_x.py")) == (1, "failed on main (exit 1)", True, [None, "1"])
+    assert check((2, no_net), (2, "hint: Packages were unavailable because the network was disabled."))[1:3] == ("couldn't run without a network", False)
+
+
+def test_nightly_pings_only_about_what_no_earlier_night_found(tmp_path):
+    def finding(title, oracle="baseline_regression"):
+        return bughunt.make_finding(oracle=oracle, track="t", title=title, summary=title, reproducible=True)
+
+    for run, found in (("night1", [finding("179 hangs of 3s or more, p95 51.7s", "hang")]), ("night2", [finding("Mine")])):
+        (tmp_path / run).mkdir()
+        (tmp_path / run / "findings.json").write_text(json.dumps({"findings": found}))
+    (tmp_path / "night0").mkdir()
+    (tmp_path / "night0" / "findings.json").write_text("{cut off")
+    ranked = [finding("181 hangs of 3s or more, p95 48s", "hang"), finding("Mine"), finding("Row 3 clipped", "layout_issue")]
+    new = bughunt._new_findings(tmp_path / "night2", ranked)
+    assert [f["title"] for f in new] == ["Mine"], new  # the hangs are old news, the layout one isn't worth a ping
+
+    import greenlight as _gl
+    with mock.patch.object(_gl, "ping") as m_ping:
+        assert bughunt._notify_run_summary([], {}, ranked, []) is False and not m_ping.called
+        assert bughunt._notify_run_summary([], {}, ranked, new) is True
+        assert "1 new: Mine" in m_ping.call_args[0][0]
+
+
+def test_nightly_opens_no_prs_unless_asked():
+    args = plistlib.loads(bughunt.build_launchd_plist(ROOT, hour=2, minute=30).encode())["ProgramArguments"]
+    assert args[args.index("--max-prs") + 1] == "0"
