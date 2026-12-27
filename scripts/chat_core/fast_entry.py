@@ -52,6 +52,10 @@ def _turn_err_path(chat_dir: str, tid: str) -> str:
     return os.path.join(chat_dir, TURNS, tid + ".err")
 
 
+def _turn_full_path(chat_dir: str, tid: str) -> str:
+    return os.path.join(chat_dir, TURNS, tid + ".full")
+
+
 def _read_turn_err(chat_dir: str, tid: str) -> str:
     path = _turn_err_path(chat_dir, tid)
     try:
@@ -64,20 +68,20 @@ def _read_turn_err(chat_dir: str, tid: str) -> str:
         return ""
 
 
+def _has_disk_full_evidence(chat_dir: str, tid: str) -> bool:
+    return os.path.exists(_turn_full_path(chat_dir, tid)) or bool(_DISK_FULL_RE.search(_read_turn_err(chat_dir, tid)))
+
+
 def ended_text(chat_dir: str, tid: str, child: Any = None) -> str:
-    """Message when a turn ends without `done`: report disk full when runner stderr or exit code shows ENOSPC/EDQUOT."""
-    if _DISK_FULL_RE.search(_read_turn_err(chat_dir, tid)):
+    """Message when a turn ends without `done`: report disk full when runner marker, stderr, or exit code shows ENOSPC/EDQUOT."""
+    if _has_disk_full_evidence(chat_dir, tid):
         return DISK_FULL_TEXT
     if child is not None:
         rc = child.poll()
         if rc is None:
-            wait = getattr(child, "wait", None)
-            if callable(wait):
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    rc = wait(timeout=0.5)
-            if _DISK_FULL_RE.search(_read_turn_err(chat_dir, tid)):
-                return DISK_FULL_TEXT
-        if rc == DISK_FULL_RC:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                rc = child.wait(timeout=0.5)
+        if rc == DISK_FULL_RC or _has_disk_full_evidence(chat_dir, tid):
             return DISK_FULL_TEXT
     return ENDED_TEXT
 
@@ -113,7 +117,7 @@ def _prune_old_turns(chat_dir: str) -> None:
         tid = os.path.basename(log)[:-6]
         with contextlib.suppress(OSError):
             if TURN_ID.fullmatch(tid) and now - os.path.getmtime(log) > TURN_KEEP and not _runner_alive(chat_dir, tid):
-                for f in (*_turn_paths(chat_dir, tid), _turn_err_path(chat_dir, tid)):
+                for f in (*_turn_paths(chat_dir, tid), _turn_err_path(chat_dir, tid), _turn_full_path(chat_dir, tid)):
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(f)
 
@@ -239,10 +243,9 @@ def follow_stream(chat_dir: str, tid: str, poll: float = 0.1, child: Any = None,
             waiter.close()
 
 
-def _emit_ended(chat_dir: str = "", tid: str = "", child: Any = None) -> int:
-    text = ended_text(chat_dir, tid, child=child) if (chat_dir and tid) else ENDED_TEXT
+def _emit_ended(chat_dir: str, tid: str, child: Any = None) -> int:
     print(
-        json.dumps({"e": "done", "ok": False, "text": text, "context": 0, "window": None, "ms": None}),
+        json.dumps({"e": "done", "ok": False, "text": ended_text(chat_dir, tid, child=child), "context": 0, "window": None, "ms": None}),
         flush=True,
     )
     return 0

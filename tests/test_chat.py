@@ -6431,7 +6431,7 @@ def test_enospc_on_turn_active_preserves_delivery_marker_and_stale_reason(tmp_pa
 
 
 def test_delivery_removal_error_cleans_up_turn_active_and_refusal_preserves_reason(tmp_path, monkeypatch):
-    """#1129: an approval refusal leaves delivery + reason untouched; os.remove(delivery) failure rolls back turn.active."""
+    """#1129: an approval refusal leaves delivery + reason untouched; os.remove(delivery) failure rolls back turn.active and keeps approvals."""
     d, events, ran = _reset_chat(tmp_path, monkeypatch)
     delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
     reason_file = d / os.path.basename(chat._stale_reason_path())
@@ -6441,7 +6441,8 @@ def test_delivery_removal_error_cleans_up_turn_active_and_refusal_preserves_reas
     chat.turn("yes", "codex", None, approve_ids=("a1",), always=True)
     assert events[-1]["ok"] is False and "Always allow requires Claude" in events[-1]["text"]
     assert delivery.read_text() == "stale" and reason_file.read_text() == "target branch changed" and ran == []
-    # Failing os.remove(delivery) after turn.active is written must remove turn.active so future turns are not wedged.
+    # Failing os.remove(delivery) after turn.active is written must remove turn.active and leave valid approvals unconsumed.
+    aid = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q"}}])[0]["id"]
     real_remove = os.remove
     with monkeypatch.context() as mp:
         mp.setattr(
@@ -6449,8 +6450,12 @@ def test_delivery_removal_error_cleans_up_turn_active_and_refusal_preserves_reas
             "remove",
             lambda p, _r=real_remove: (_ for _ in ()).throw(OSError("unlink denied")) if p == str(delivery) else _r(p),
         )
-        chat.turn("yes", "claude-haiku-5-5", None)
+        chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and "interrupted question" in events[-1]["text"]
+    assert not any(e.get("e") == "approval_accepted" for e in events)
     assert not (d / chat.ACTIVE_TURN).exists() and delivery.read_text() == "stale" and ran == []
-    chat.turn("yes", "claude-haiku-5-5", None)
-    assert events[-1]["ok"] is True and len(ran) == 1 and "target branch changed" in ran[0][2]
+    # Retry with the same approval ID succeeds once unlink works, and receives the preserved stale reason and single rule.
+    chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is True and any(e.get("e") == "approval_accepted" for e in events)
+    assert len(ran) == 1 and "target branch changed" in ran[0][2]
+    assert chat.take_approvals([aid]) == []

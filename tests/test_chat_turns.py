@@ -123,6 +123,8 @@ def test_prune_keeps_live_and_recent_turns(turns):
     for tid, meta in (("a" * 32, {"pid": 1, "birth": "dead"}), ("b" * 32, {"pid": 1, "birth": "live"}), ("c" * 32, {"pid": 1, "birth": "dead"})):
         for f in (*chat.turn_paths(tid)[:2], chat.turn_err_path(tid)):
             Path(f).write_text(json.dumps(meta))
+        if tid == "a" * 32:
+            Path(chat.turn_full_path(tid)).write_text("")
         if tid != "c" * 32:
             os.utime(chat.turn_paths(tid)[0], (old, old))
     with mock.patch.object(chat.auto, "process_start", return_value="live"):
@@ -380,25 +382,67 @@ def test_runner_enospc_after_turn_start_reports_disk_full_not_stopped(gl_home, t
     assert followed_run.returncode == 0 and flines[-1]["text"] == chat._cc_fast.DISK_FULL_TEXT
 
 
-def test_runner_enospc_with_empty_err_falls_back_to_disk_full_exit_code(turns, capsys, tmp_path, monkeypatch):
-    """#1129: even when 0 bytes are free so .err cannot be written, DISK_FULL_RC still reports disk full."""
-    stub = tmp_path / "zero_free_runner.py"
-    stub.write_text(f"import sys\nsys.exit({chat._cc_fast.DISK_FULL_RC})\n")
-    with mock.patch.object(chat, "__file__", str(stub)):
-        tid, child = chat.start_turn([], "hi")
-    rc, out = followed(tid, capsys, child=child)
-    assert rc == 0 and out[-1]["ok"] is False and out[-1]["text"] == chat._cc_fast.DISK_FULL_TEXT
-    # Also verify ended_text waits briefly when child has not exited yet (e.g. END arrived before sys.exit(DISK_FULL_RC)).
+def test_runner_enospc_with_unwritable_stdio_exits_74_and_marks_follow(gl_home, tmp_path):
+    """#1129: on a 0-free-byte disk where stdout/stderr both hit ENOSPC, real `_run` exits 74 (not CPython 120) and marks `.full` for follow."""
+    chat_dir = tmp_path / "chat"
+    turns_dir = chat_dir / chat.TURNS
+    turns_dir.mkdir(parents=True)
+    tid = "f" * 32
+    (turns_dir / f"{tid}.jsonl").write_text("")
+    (turns_dir / f"{tid}.err").write_text("")
+    (turns_dir / f"{tid}.in").write_text("hello")
+    (turns_dir / f"{tid}.json").write_text(json.dumps({"pid": 1, "birth": "dead"}))
+    runner = tmp_path / "zero_free_run.py"
+    runner.write_text(
+        f"#!{sys.executable}\n"
+        "import errno, os, sys\n"
+        f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+        "import chat, diag\n"
+        "diag.install('chat')\n"
+        "real_write = chat._write_private\n"
+        "def full(path, text):\n"
+        "    if os.path.basename(path) == chat.ACTIVE_TURN:\n"
+        "        raise OSError(errno.ENOSPC, 'No space left on device', path)\n"
+        "    return real_write(path, text)\n"
+        "chat._write_private = full\n"
+        "chat.main()\n"
+    )
+    env = os.environ | {"GREENLIGHT_HOME": str(tmp_path), "CHAT_DIR": str(chat_dir)}
+    if os.path.exists("/dev/full"):
+        with open("/dev/full", "wb") as full_dev:
+            proc = subprocess.Popen(
+                [sys.executable, str(runner), "_run", tid, "send", "--model", "claude"],
+                stdin=subprocess.DEVNULL,
+                stdout=full_dev,
+                stderr=full_dev,
+                env=env,
+            )
+            rc = proc.wait(timeout=60)
+    else:
+        proc = subprocess.Popen(
+            [sys.executable, str(runner), "_run", tid, "send", "--model", "claude"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        rc = proc.wait(timeout=60)
+    # Must be 74 (not CPython's 120 shutdown-flush error) and have renamed empty .err -> .full for subsequent `follow`.
+    assert rc == chat._cc_fast.DISK_FULL_RC
+    assert (turns_dir / f"{tid}.full").exists() and not (turns_dir / f"{tid}.err").exists()
+    # A separate `follow` (with child=None, e.g. after app restart) reports disk full from the 0-byte `.full` marker.
+    followed_run = subprocess.run([sys.executable, str(SCRIPTS / "chat.py"), "follow", tid],
+                                  capture_output=True, text=True, env=env, timeout=60)
+    flines = [json.loads(x) for x in followed_run.stdout.splitlines()]
+    assert followed_run.returncode == 0 and flines[-1]["text"] == chat._cc_fast.DISK_FULL_TEXT
+    # Even without `.full` (e.g. CoW FS where rename also failed), live `send` still reports disk full via `child` rc == 74.
+    (turns_dir / f"{tid}.full").unlink()
+    assert chat._cc_fast.ended_text(str(chat_dir), tid, child=proc) == chat._cc_fast.DISK_FULL_TEXT
+    # And ended_text waits briefly when child has not exited yet.
     waited = mock.Mock()
     waited.poll.return_value = None
     waited.wait.return_value = chat._cc_fast.DISK_FULL_RC
-    assert chat._cc_fast.ended_text(chat.DIR, tid, child=waited) == chat._cc_fast.DISK_FULL_TEXT
-    # And verify chat.main() converts an uncaught ENOSPC in `_run` into DISK_FULL_RC.
-    monkeypatch.setattr(sys, "argv", ["chat.py", "_run", TID, "send"])
-    with mock.patch.object(chat, "run_turn", side_effect=OSError(errno.ENOSPC, "No space left on device")), \
-         mock.patch.object(sys, "excepthook"), pytest.raises(SystemExit) as exc_info:
-        chat.main()
-    assert exc_info.value.code == chat._cc_fast.DISK_FULL_RC
+    assert chat._cc_fast.ended_text(str(chat_dir), tid, child=waited) == chat._cc_fast.DISK_FULL_TEXT
 
 
 def test_runner_non_disk_crash_captures_stderr_and_still_reports_stopped(turns, capsys, tmp_path):
