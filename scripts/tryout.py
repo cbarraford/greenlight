@@ -1631,8 +1631,11 @@ def _is_clean_worktree(cwd: Path, sha: str) -> bool:
 
 
 def _github_repo_slug(cwd: Path) -> str:
+    from _gl import repo_config  # noqa: PLC0415
+
+    remote = repo_config.base_remote_name(cwd)
     try:
-        p = subprocess.run(["git", "-C", str(cwd), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
+        p = subprocess.run(["git", "-C", str(cwd), "remote", "get-url", remote], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return ""
     if p.returncode != 0:

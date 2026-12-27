@@ -1678,3 +1678,40 @@ def test_insteadof_shorthand_and_develop_default_upstream(tmp_path: Path):
     _git(main, "update-ref", "refs/remotes/upstream/someones-pr", upstream_main_sha)
     assert intake.default_base(str(main)) == "origin/main"
     assert worktrunk._default_base(str(main)) == "origin/HEAD"
+
+
+def test_tryout_reuse_ci_queries_upstream_base_repo_on_fork(tmp_path, monkeypatch):
+    """tryout.py --reuse-ci resolves GitHub check-runs against the upstream base repo on a fork clone."""
+    import shutil
+    import tryout
+
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    head_sha = _git(wt, "rev-parse", "HEAD")
+
+    assert tryout._github_repo_slug(wt) == "org/app"
+
+    seen_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "gh":
+            seen_cmds.append(cmd)
+            payload = json.dumps({
+                "check_runs": [
+                    {"id": 1, "name": "python-and-lint", "status": "completed", "conclusion": "success"},
+                ],
+            })
+            return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+    monkeypatch.setattr(tryout.subprocess, "run", fake_run)
+
+    checks = tryout.fetch_green_ci_checks(wt, head_sha)
+    assert checks == {"python-and-lint"}
+    assert seen_cmds == [["gh", "api", f"repos/org/app/commits/{head_sha}/check-runs?filter=latest&per_page=100"]]
+
+    # Without gh-resolved=base, a plain clone still queries origin.
+    _git(wt, "config", "--unset", "remote.upstream.gh-resolved")
+    assert tryout._github_repo_slug(wt) == "you/app"

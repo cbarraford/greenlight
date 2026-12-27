@@ -1223,19 +1223,16 @@ def target_remote(path, project=None, forge=None):
     if not any(b != "origin" for b in bases):
         return "origin"
     import ade_common  # noqa: PLC0415
+    if not (project and forge):
+        return ade_common.base_remote(path, git_fn=git, fallback_other=False)[0] or "origin"
     origin_url = git(path, "remote", "get-url", "origin")
     ohost = ade_common.parse_remote_url(origin_url)[0] if origin_url else None
     for base in bases:
         if base == "origin":
             return "origin"
-        if project and forge:
-            burl, bhost, _ = _validated_remote_url(path, base, forge, expected_repo=project)
-            if burl and (not ohost or bhost.lower() == ohost.lower()):
-                return base
-        elif burl := git(path, "remote", "get-url", base):
-            bhost = ade_common.parse_remote_url(burl)[0]
-            if not ohost or (bhost and bhost.lower() == ohost.lower()):
-                return base
+        burl, bhost, _ = _validated_remote_url(path, base, forge, expected_repo=project)
+        if burl and (not ohost or bhost.lower() == ohost.lower()):
+            return base
     return "origin"
 
 

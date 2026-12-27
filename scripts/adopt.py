@@ -135,16 +135,9 @@ def repo_map():
                 if host.lower() == fo_host.lower() and proj.lower() == fo_origin.lower():
                     host, proj = fo_host, fo_base
         elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve same-host gh-resolved=base or origin URL
-            url = git(r["path"], "remote", "get-url", "origin", check=False)
-            ohost = greenlight.ade_common.parse_remote_url(url)[0] if url else None
-            for rem in greenlight._repo_config.gh_resolved_bases(r["path"]):
-                if rem == "origin" and url:
-                    break
-                if burl := git(r["path"], "remote", "get-url", rem, check=False):
-                    bhost = greenlight.ade_common.parse_remote_url(burl)[0]
-                    if not ohost or (bhost and bhost.lower() == ohost.lower()):
-                        url = burl
-                        break
+            _, url = greenlight.ade_common.base_remote(
+                r["path"], git_fn=lambda p, *a: git(p, *a, check=False), fallback_other=False,
+            )
             host, proj = greenlight.ade_common.parse_remote_url(url)
         else:
             host, proj = None, None

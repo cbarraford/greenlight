@@ -172,13 +172,14 @@ def project_id(remote):
     return f"git:{host}/{path}" if host and path else None
 
 
-def base_remote(path):
+def base_remote(path, *, git_fn=None, fallback_other=True):
     """(remote_name, url) for the repo's forge/base remote: a same-host remote with `gh-resolved = base`
     (as `gh repo fork --clone` / `gh repo set-default` set), else origin, else upstream, else the sole remote."""
-    origin_url = git(path, "remote", "get-url", "origin")
+    run_git = git_fn or git
+    origin_url = run_git(path, "remote", "get-url", "origin")
     ohost = parse_remote_url(origin_url)[0] if origin_url else None
     for name in repo_config.gh_resolved_bases(path):
-        url = origin_url if name == "origin" else git(path, "remote", "get-url", name)
+        url = origin_url if name == "origin" else run_git(path, "remote", "get-url", name)
         if not url:
             continue
         if name == "origin" or not ohost:
@@ -188,10 +189,12 @@ def base_remote(path):
             return name, url
     if origin_url:
         return "origin", origin_url
-    if url := git(path, "remote", "get-url", "upstream"):
+    if not fallback_other:
+        return "", ""
+    if url := run_git(path, "remote", "get-url", "upstream"):
         return "upstream", url
-    remotes = [r for r in git(path, "remote").splitlines() if r.strip()]
-    if len(remotes) == 1 and (url := git(path, "remote", "get-url", remotes[0])):
+    remotes = [r for r in run_git(path, "remote").splitlines() if r.strip()]
+    if len(remotes) == 1 and (url := run_git(path, "remote", "get-url", remotes[0])):
         return remotes[0], url
     return "", ""
 
