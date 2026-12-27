@@ -19,8 +19,8 @@ asks you what only you can answer.
 - **A macOS menubar app** with four floors:
   - **the Pipe**: just the terminal, dark;
   - **the Basement** (⌘B): the terminal with a sidebar of hosts and workspaces;
-  - **Loft**: your goals rather than your workspaces: which need an answer, which are on track, what shipped, and what Chief
-    decided for you;
+  - **Runway**: work you've handed to Chief: the one question that needs you, how far each change has come, and what merged
+    with what proof;
   - **Greenlight Center** (⌘⇧G): the dashboard of every workspace and its lifecycle stage, plus a chat (text or voice)
     with **Chief**, Greenlight's own agent, which can answer questions about the board and act on it.
 - **The Decision Queue** (⌘⇧U, or the bell): every gate waiting on you in one keyboard list: Chief's denied calls and
@@ -457,13 +457,13 @@ When the model's login fails across 15 minutes with no answer in between (an exp
 
 A model can only add to what the patterns find: it can add a hold or a draft but never remove one, and it parks a workspace only at P ≥ 0.85. `decide.py test` asks each configured model a question with a known answer.
 
-## Loft
+## Runway
 
-The top floor, for work you've handed over. Reach it from the floor bar, with ⌘↑ from Center, or as "Loft" in the command palette.
-Each row is a goal: your own work, with a campaign's workspaces or a stack of PRs joined into one. A row says whether the goal needs
-you, is off track, is your move or is on track, how much is done, and who drives it; **Hand to Chief** puts the rest of it in Full send.
-Up to two questions sit on top, with their safe answers as buttons. Open a goal for its parts. Quiet goals and reviews are counted in
-one line and stay in Center, along with every step, check and agent.
+The top floor, for work you've handed over. Reach it from the floor bar, with ⌘↑ from Center, or as "Runway" in the command palette.
+If something needs you, one question sits on top with its context and its answers: pick one there, or press its number. Under it, each
+change Chief is driving is a track over Build, Review, Check, Try it out and Merge, bright where it moved since you last looked, with
+its PR link and how long Chief has had it. Merged changes stay listed, newest first, with what was checked and what wasn't, until you
+clear them. Goals you haven't handed over are one line: open it and use **Hand to Chief**. Reviews stay in Center.
 
 ## Full send
 

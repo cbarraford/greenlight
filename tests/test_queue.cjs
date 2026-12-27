@@ -161,6 +161,124 @@ test("Merge needs a second press: the first arms it, Esc disarms, Enter again co
   assert.equal((await sel(page)).key, "q:p-i", "on to the next");
 });
 
+test("armed merge expires on replacement MR, same-named twin, or target drift, while surviving unchanged refreshes (#1050)", async page => {
+  const mkMergePuck = (o = {}) => ({
+    ...puck("land-ws", "Land it", "raised"),
+    forge: "gitlab",
+    _runHost: "local",
+    mr: {...MR(42), forge: "gitlab", sha: "aaa111222333", ...(o.mr || {})},
+    moves: [{kind: "merge", how: "Squash", target: "main", ...(o.move || {})}],
+    ...(o.puck || {}),
+  });
+  const load = async (p, ts = 10) => {
+    await page.evaluate(([s]) => {
+      window.mc.decisions({busy: false, pings: [], approvals: []});
+      window.mc.update(s);
+    }, [{ts, scanned: ts, host: "local", pucks: [p]}]);
+  };
+  await load(mkMergePuck(), 10);
+  await open(page);
+  assert.equal((await sel(page)).key, "m:land-ws");
+
+  // 1. Replacement eligible MR at the same path expires confirmation; Enter within 5s does NOT merge !43
+  await page.keyboard.press("Enter");
+  assert.match(await page.textContent("#dq .dqarm"), /Press Enter again to confirm Merge !42/);
+  await load(mkMergePuck({mr: {...MR(43), forge: "gitlab", sha: "bbb444555666"}, puck: {sig: "land-ws-43"}}), 11);
+  assert.equal(await page.$("#dq .dqarm"), null, "replacement MR at same path must expire armed confirmation");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "Enter within 5s must not confirm replacement MR !43");
+  assert.match(await page.textContent("#dq .dqarm"), /Press Enter again to confirm Merge !43/, "Enter only arms !43 freshly");
+
+  // Flipping back to !42 must NOT revive an expired confirmation
+  await load(mkMergePuck(), 12);
+  assert.equal(await page.$("#dq .dqarm"), null, "switching back after drift stays disarmed");
+
+  // 2. Same-named twin replacement (different path or different host, even with same MR !42) expires confirmation
+  await page.keyboard.press("Enter");
+  assert.ok(await page.$("#dq .dqarm"));
+  await load(mkMergePuck({puck: {path: "/w2/land-ws", sig: "land-ws-twin-path"}}), 13);
+  assert.equal(await page.$("#dq .dqarm"), null, "same-named twin at different path must disarm");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "Enter within 5s must not merge different-path twin");
+
+  // Different host twin
+  await load(mkMergePuck({puck: {path: "/w2/land-ws", _runHost: "remote", sig: "land-ws-twin-host"}}), 14);
+  assert.equal(await page.$("#dq .dqarm"), null, "same-named twin on different host must disarm");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "Enter within 5s must not merge different-host twin");
+
+  // 3. Head SHA drift, target branch drift, project drift, and merge action drift all expire confirmation
+  for (const [label, patch] of [
+    ["head SHA", {mr: {sha: "ccc777888999"}}],
+    ["target branch", {mr: {sha: "ccc777888999", target_branch: "release"}, move: {target: "release"}}],
+    ["project", {mr: {sha: "ccc777888999", target_branch: "release"}, move: {target: "release"}, puck: {project: "acme/other"}}],
+    ["merge action", {mr: {sha: "ccc777888999", target_branch: "release"}, move: {target: "release", how: "Merge"}, puck: {project: "acme/other"}}],
+  ]) {
+    const base = {puck: {path: "/w2/land-ws", _runHost: "remote", ...(patch.puck || {})}, mr: patch.mr, move: patch.move};
+    await load(mkMergePuck(base), 20);
+    assert.equal(await page.$("#dq .dqarm"), null, `drifted ${label} must disarm`);
+    await page.keyboard.press("Enter");
+    assert.equal((await posts(page, "merge")).length, 0, `Enter within 5s after ${label} drift must only re-arm`);
+  }
+
+  // 4. Unchanged snapshot refresh keeps confirmation armed and dispatches full expected identity + host
+  const stable = mkMergePuck({puck: {path: "/w/land-ws", _runHost: "local"}});
+  await load(stable, 30);
+  await page.keyboard.press("Enter");
+  assert.match(await page.textContent("#dq .dqarm"), /Press Enter again to confirm Merge !42/);
+  // Unchanged target with bumped timestamp & updated non-merge text/sig
+  await load({...stable, why: "ready now", sig: "land-ws-refreshed"}, 31);
+  assert.match(await page.textContent("#dq .dqarm"), /Press Enter again to confirm Merge !42/, "unchanged refresh keeps confirmation armed");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await posts(page, "merge"), [{
+    cmd: "merge",
+    path: "/w/land-ws",
+    host: "local",
+    expected: {project: "acme/widgets", forge: "gitlab", iid: 42, ref: "!42", sha: "aaa111222333", target: "main", how: "Squash"},
+  }]);
+});
+
+test("two same-named workspaces with merges: arming one never arms or merges the other (#1050, #1055)", async page => {
+  const twin = (dir, iid) => ({...puck("twin", "Land " + iid, "raised"), path: `/${dir}/twin`, sig: "twin-" + iid, mr: {...MR(iid), sha: "head" + iid}, moves: [{kind: "merge", how: "Squash", target: "main"}]});
+  const load = ts => page.evaluate(s => window.mc.update(s), {ts, scanned: ts, host: "local", pucks: [twin("a", 42), twin("b", 43)]});
+  await page.evaluate(() => window.mc.decisions({busy: false, pings: [], approvals: []}));
+  await load(10);
+  await open(page);
+  await page.keyboard.press("Enter");
+  const first = Number((await page.textContent("#dq .dqarm")).match(/confirm Merge !(\d+)/)[1]), other = first === 42 ? 43 : 42;
+  await load(11);
+  assert.match(await page.textContent("#dq .dqarm"), new RegExp(`confirm Merge !${first}`), "a refresh keeps the armed one armed");
+  assert.equal(await page.locator("#dq .dqarm").count(), 1, "only one is armed");
+  await page.keyboard.press("j");
+  assert.equal(await page.$("#dq .dqarm"), null, "moving to its twin disarms");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await posts(page, "merge"), [], "the twin's first Enter only arms it");
+  assert.match(await page.textContent("#dq .dqarm"), new RegExp(`confirm Merge !${other}`));
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "merge")).map(m => [m.path, m.expected.iid]), [[other === 42 ? "/a/twin" : "/b/twin", other]], "the second merges that twin alone");
+});
+
+test("an armed merge over an open workspace page expires with its target: the queue's and the hover card's (#1050)", async page => {
+  const other = puck("page-ws", "The open page", "working"), land = iid => ({...puck("land-ws", "Land it", "raised"), sig: "land-" + iid, mr: {...MR(iid), sha: "head" + iid}, moves: [{kind: "merge", how: "Squash", target: "main"}]});
+  let ts = 10;
+  const load = iid => page.evaluate(s => window.mc.update(s), {ts: ++ts, scanned: ts, host: "local", pucks: [other, land(iid)]});
+  await load(42);
+  await page.evaluate(() => { window.mc.decisions({busy: false, pings: [], approvals: []}); openPuck(ui.snap.pucks.find(p => p.name === "page-ws")) });
+  await open(page);
+  await page.keyboard.press("Enter");
+  assert.match(await page.textContent("#dq .dqarm"), /confirm Merge !42/);
+  await load(43);
+  assert.equal(await page.$("#dq .dqarm"), null, "the queue drops the armed merge");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#dq"), null);
+  await page.evaluate(() => document.body.append(hoverCard(puckOf("land-ws"))));
+  await page.click("#hcard .mg .go");
+  assert.match(await page.textContent("#hcard .mg .go b"), /^Confirm merge !43$/);
+  await load(44);
+  assert.match(await page.textContent("#hcard .mg .go b"), /^Merge !44$/, "and so does the card");
+  assert.deepEqual(await posts(page, "merge"), []);
+});
+
 test("one held key or a double-click acts once: it never confirms a merge or answers the question that comes next", async page => {
   const ask = (id, ts) => ({id, text: id + "?", options: ["Yes", "No"], ts, ws: [], ping: true});
   await page.evaluate(ps => window.mc.decisions({busy: false, pings: ps, approvals: []}), [ask("one", 1), ask("two", 2), ask("three", 3)]);
@@ -1782,10 +1900,101 @@ test("opening the queue on an item by its key or its id selects that one, whatev
   await page.evaluate(() => window.mc.queue(true, "w:twin"));
   assert.deepEqual(await titles(page), ["Do it on mac *", "Do it on box"], "a name alone: the first of them");
   await page.keyboard.press("Escape");
-  await page.evaluate(() => window.mc.floor("loft"));
-  await page.waitForSelector(".lftcard");
-  await page.locator(".lftcard", {hasText: "Which one on box?"}).locator("button", {hasText: /^(Answer|Details|\d+ more)/}).first().click();
-  assert.deepEqual(await titles(page), ["Do it on mac", "Do it on box *"], "the Loft's card opens its own");
+  await page.evaluate(() => window.mc.floor("runway"));
+  await page.locator(".rwynext button", {hasText: "Do it on box"}).click();
+  await page.waitForTimeout(450);  // a click right after the card changed is ignored
+  await page.locator(".rwycard", {hasText: "Which one on box?"}).locator("button", {hasText: /^(Answer|Details|\d+ more)/}).first().click();
+  assert.deepEqual(await titles(page), ["Do it on mac", "Do it on box *"], "Runway's card opens its own");
+});
+
+test("Runway: same-named agents each keep their own draft, answer and failure", async page => {
+  const board = [twinAsks("mac"), twinAsks("box")], card = t => page.locator(".rwycard h2", {hasText: t}).waitFor(), next = async t => {
+    await page.waitForTimeout(450); await page.locator(".rwynext button", {hasText: t}).click(); await page.waitForTimeout(450) };
+  await load(page, board);
+  await page.evaluate(() => window.mc.floor("runway"));
+  await card("Which one on mac?");
+  await page.fill(".rwyreply input", "for mac");
+  await next("Do it on box");
+  await card("Which one on box?");
+  assert.equal(await page.inputValue(".rwyreply input"), "", "mac's draft isn't box's");
+  await page.fill(".rwyreply input", "for box");
+  await next("Do it on mac");
+  assert.equal(await page.inputValue(".rwyreply input"), "for mac");
+  await next("Do it on box");
+  assert.equal(await page.inputValue(".rwyreply input"), "for box");
+  await page.locator(".rwyreply input").press("Enter");
+  assert.deepEqual((await posts(page, "answer")).map(m => [m.text, m.host]), [["for box", "devbox"]]);
+  await card("Which one on mac?");
+  assert.match(await page.textContent(".rwyhead p"), /Sent: “for box”/, "the other one still asking doesn't hide it");
+  assert.equal(await page.inputValue(".rwyreply input"), "for mac");
+  await page.evaluate(() => window.mc.answered({name: "twin", error: "pane closed"}));
+  assert.doesNotMatch(await page.textContent(".rwyhead"), /Sent:/);
+  assert.equal(await page.locator(".rwycard [role=alert]").count(), 0, "mac's never failed");
+  await next("Do it on box");
+  assert.match(await page.textContent(".rwycard [role=alert]"), /“for box”: pane closed/);
+  assert.equal(await page.inputValue(".rwyreply input"), "for box");
+  await page.evaluate(() => { window.mc.answered({name: "twin", ok: true}); render() });  // answered on its sheet instead
+  assert.equal(await page.locator(".rwycard [role=alert]").count(), 0);
+});
+
+test("Runway: same-named agents on one host: an answer from one's sheet leaves the other's failure", async page => {
+  const at = (path, last, since) => ({...twinAsks("box"), path, agent: {...twinAsks("box").agent, last, since}});
+  const b = at("/b/twin", "Which one on b?", 1700000001000), a = at("/a/twin", "Which one on a?", 1700000002000), alert = page.locator(".rwycard [role=alert]");
+  const heard = r => page.evaluate(r => window.mc.answered({name: "twin", ...r}), r);
+  await load(page, [b, a]);
+  await page.evaluate(() => window.mc.floor("runway"));
+  await page.fill(".rwyreply input", "for b"); await page.locator(".rwyreply input").press("Enter");
+  await heard({error: "pane closed"});
+  assert.match(await alert.textContent(), /“for b”: pane closed/);
+  let ts = 5001;
+  const sheet = async p => {  // the sheet goes by name: the other one is off the board meanwhile
+    await load(page, [p], ts++);
+    await page.evaluate(() => openAnswer("twin"));
+    await page.evaluate(() => window.mc.asked({name: "twin", host: "devbox", kind: "prompt", question: "Which one?", options: []}));
+    const n = (await posts(page, "answer")).length;
+    await page.fill("#areply", "from the sheet"); await page.focus("#asend"); await page.keyboard.press("Enter");
+    assert.equal((await posts(page, "answer")).length, n + 1);
+    await heard({ok: true}); await page.evaluate(() => { closeAnswer(); ui.acting = {}; });
+    await load(page, [b, a], ts++);
+  };
+  await sheet(a);
+  assert.match(await page.textContent(".rwycard h2"), /Which one on b/);
+  assert.equal(await alert.count(), 1, "a's answer says nothing of b's");
+  await sheet(b);
+  assert.match(await page.textContent(".rwycard h2"), /Which one on b/);
+  assert.equal(await alert.count(), 0);
+});
+
+test("Runway: same-named agents on one host asking the very same thing at once: one's answer leaves the other's failure", async page => {
+  const alert = page.locator(".rwycard [role=alert]"), card = () => page.evaluate(() => ui.rwyCard.match(/\/[ab]\/twin/)[0]);
+  const send = async (text, r) => {
+    await page.waitForTimeout(450); await page.fill(".rwyreply input", text); await page.locator(".rwyreply input").press("Enter");
+    await page.evaluate(r => window.mc.answered({name: "twin", ...r}), r);
+  };
+  await load(page, [{...twinAsks("box"), path: "/b/twin"}, {...twinAsks("box"), path: "/a/twin"}]);
+  await page.evaluate(() => window.mc.floor("runway"));
+  assert.equal(await card(), "/b/twin");
+  await send("for b", {error: "pane closed"});
+  assert.equal(await alert.count(), 1);
+  await page.waitForTimeout(450); await page.locator(".rwynext button").first().click();
+  assert.equal(await card(), "/a/twin");
+  await send("for a", {ok: true});
+  assert.equal(await card(), "/b/twin");
+  assert.match(await alert.textContent(), /“for b”: pane closed/);
+});
+
+test("Runway: with same-named cards, an answer never moves the focus onto the other one's button", async page => {
+  await load(page, [drifts("mac"), drifts("box")]);
+  await page.evaluate(() => window.mc.floor("runway"));
+  await page.waitForTimeout(450);
+  const card = () => page.evaluate(() => ui.rwyCard.match(/\/(mac|box)\/twin/)[1]);
+  assert.equal(await card(), "mac");
+  const stop = page.locator(".rwycard button", {hasText: "Stop watching"}), focused = () => page.evaluate(() => document.activeElement.textContent);
+  await stop.focus(); await page.keyboard.press("Enter");
+  assert.equal(await card(), "box", "the other one's card took its place");
+  assert.doesNotMatch(await focused(), /Stop watching/);
+  await page.waitForTimeout(450); await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "steward")).length, 1, "a second Enter doesn't answer the other one");
 });
 
 (async () => {
