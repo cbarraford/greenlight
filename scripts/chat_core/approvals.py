@@ -171,8 +171,9 @@ def take_approvals_unlocked(
     scope_fn: Any,
     ttl: int = APPROVAL_TTL,
     now: float | None = None,
+    commit: bool = True,
 ) -> list[dict[str, Any]]:
-    """Validate and atomically consume all requested approval ids."""
+    """Validate and (when commit=True) atomically consume all requested approval ids."""
     req = list(dict.fromkeys(aid.strip() for aid in ids if isinstance(aid, str) and aid.strip()))
     store = load_fn() if req else None
     if store is None:
@@ -193,6 +194,8 @@ def take_approvals_unlocked(
         if rec is None:
             return []
         recs.append(rec)
+    if not commit:
+        return recs
     for aid in req:
         store.pop(aid, None)
     try:
