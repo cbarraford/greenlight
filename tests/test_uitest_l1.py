@@ -308,7 +308,7 @@ def queue_to_basement(ui, a):
         return s["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"] and not s["windows"]["terminal"]["visible"]
     down_and_up("dashboard", on_main)
     both_centers_up(ui, a, down_and_up, on_main)
-    new_goal(ui, a)
+    runway_chat(ui, a)
     l1_ways_down(ui, a, ws, on_a)
     subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-dq"], capture_output=True)
     for t in ("dashboard", f"l1:{a}"):  # the board settles before the next step reads it
@@ -316,8 +316,8 @@ def queue_to_basement(ui, a):
     print("ok  the Decision Queue's b attaches the agent's own session, and up returns to the Center it came from (second, then main)")
 
 
-def chief_console(ui, target, keys):
-    """Typed in `target`'s own composer (a real click, keys, Return); the stub Chief answers [console: mc-uitest-dq]. `keys`: who has its keys."""
+def composer_keys(ui, target, keys):
+    """The keys to `target`'s own composer, by a real click. `keys`: who has its keys."""
     for left in (2, 1, 0):  # a click as the page redraws can lose the keys to it (keysAway's async blur: #382)
         assert ui.action("press", steps=[f"click:AppKitTextField@{target}"])["ok"]
         try:
@@ -326,6 +326,11 @@ def chief_console(ui, target, keys):
         except AssertionError:
             if not left:
                 raise
+
+
+def chief_console(ui, target, keys):
+    """Typed in `target`'s own composer (a real click, keys, Return); the stub Chief answers [console: mc-uitest-dq]. `keys`: who has its keys."""
+    composer_keys(ui, target, keys)
     r = ui.action("press", steps=[f"key:{c}@{target}" for c in "uitest-l1-console where now"] + [f"key:return@{target}"])
     assert r["ok"], r
 
@@ -459,9 +464,9 @@ def both_centers_up(ui, a, down_and_up, on_main):
           " Basement and up to the main Center, leaving L1 a's Basement be; another window's palette goes up to it, and palette Go to Basement opens the sidebar")
 
 
-def new_goal(ui, a):
-    """Runway's "New goal…", by a real click in each Center with its chat hidden: that window's chat opens with the goal started
-    and its composer has the keys, so what's typed next goes on from there; with something written already, a click leaves it be."""
+def runway_chat(ui, a):
+    """On Runway, in each Center: a real click hides that window's chat and another brings it back, and its composer takes what's typed
+    and sends it to its own Chief; the other window's chat and draft are left alone. Its floor bar goes to Runway and back."""
     seen = lambda who: l1(ui)["main"] if who == "main" else other(l1(ui), a)
     keys = lambda who: ui.state()["keys"] if who == "main" else seen(who)["keys"]
     for who, target in (("main", "dashboard"), ("a", f"l1:{a}")):
@@ -469,22 +474,24 @@ def new_goal(ui, a):
         assert seen(who)["draft"] == "", seen(who)["draft"]
         was = (seen(twin)["draft"], seen(twin)["chat"]["hidden"])
         assert ui.action("floorBar", window=target, to="runway")["ok"]
-        ui.wait_for(target, "Boolean(document.getElementById('rwy-new')?.offsetWidth)", timeout=10)
+        ui.wait_for(target, "Boolean(document.querySelector('.rwy h1')?.offsetWidth)", timeout=10)
         if not seen(who)["chat"]["hidden"]:
             assert ui.native_click(target, "#bar [aria-label='Hide the chat']")["ok"]
         wait(lambda: seen(who)["chat"]["hidden"], what=f"{target}'s chat hidden")
-        for text, want in (("Tidy", "New goal: Tidy"), (" up", "New goal: Tidy up")):  # the second: a draft is there
-            assert ui.action("press", steps=[f"keys@{target}"])["ok"]  # the page has the keys: the click has to move them
-            assert ui.native_click(target, "#rwy-new")["ok"]
-            wait(lambda: not seen(who)["chat"]["hidden"] and keys(who) == "text", what=f"New goal… opens {target}'s chat with the keys")
+        time.sleep(0.35)  # past the app's 0.3 s ⌘⇧C dedupe
+        assert ui.native_click(target, "#bar [aria-label^='Show the chat']")["ok"]
+        wait(lambda: not seen(who)["chat"]["hidden"], what=f"{target}'s chat back")
+        assert ui.action("press", steps=[f"keys@{target}"])["ok"]  # the page has the keys: the click has to move them
+        composer_keys(ui, target, lambda: keys(who))
+        for text, want in (("Tidy", "Tidy"), (" up", "Tidy up")):  # the second: a draft is there
             assert ui.action("press", steps=[f"key:{c}@{target}" for c in text])["ok"]
             wait(lambda: seen(who)["draft"] == want, what=f"{target}'s composer holds {want!r}, not {seen(who)['draft']!r}")
         assert (seen(twin)["draft"], seen(twin)["chat"]["hidden"]) == was, "the other window's chat is left alone"
         assert ui.action("press", steps=[f"key:return@{target}"])["ok"]  # sent: the composer is empty again for the steps after this one
-        wait(lambda: seen(who)["draft"] == "" and seen(who)["chat"]["lastMsg"].startswith("Stub Chief reply"), what=f"{target}'s Chief answers the new goal")
+        wait(lambda: seen(who)["draft"] == "" and seen(who)["chat"]["lastMsg"].startswith("Stub Chief reply"), what=f"{target}'s Chief answers")
         assert ui.action("floorBar", window=target, to="greenlight")["ok"]
         ui.wait_for(target, "!document.querySelector('.rwy')", timeout=10)
-    print("ok  Runway's New goal… opens its own window's hidden chat on \"New goal: \" with the keys, and keeps a draft")
+    print("ok  on Runway each Center's chat hides, comes back and sends to its own Chief, and the other window's is left alone")
 
 
 def l1_ways_down(ui, a, ws, on_a):

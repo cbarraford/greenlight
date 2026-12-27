@@ -1797,8 +1797,7 @@ test("Runway: a goal opens on its parts, Esc closes it, and handing one over tel
     await p.click("#rwy-goals");
     await p.click(".rwyt tbody tr:first-child .rwyc-by button");
     assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["ask", "on"]]);
-    await p.click("#rwy-new");
-    assert.equal((await posts(p, "newGoal")).length, 1);
+    assert.doesNotMatch(await p.evaluate(() => document.body.innerText), /New goal/, "goals start in Chief's chat");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1919,11 +1918,13 @@ test("Runway: a board that hasn't loaded says so, never that nothing needs you",
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "devbox couldn’t load its workspaces", why: "Greenlight needs Python 3.12", ts: now}});
     assert.equal(await head(), "Couldn’t load your workspaces");
     assert.equal(await p.locator("#rwy-first").count(), 0, "error state doesn't prompt New goal inside the failure card");
+    assert.equal(await p.locator(".rwynone button").count(), 0);
     // Python first-scan failure (msg + fix, no `why`): still says couldn't check, never "Nothing needs you"
     await p.evaluate(s => mc.update(s), {ts: now, scanned: 0, pucks: [], trees: [], scan_error: {msg: "GitLab login expired", fix: "run glab auth login, then ↻", ts: now}});
     assert.equal(await head(), "Couldn’t check your workspaces");
     assert.equal(await p.textContent(".rwynone p"), "The last scan failed: GitLab login expired · run glab auth login, then ↻");
     assert.equal(await p.locator("#rwy-first").count(), 0, "failed scan doesn't prompt New goal inside the failure card");
+    assert.equal(await p.locator(".rwynone button").count(), 0);
     // Error with only msg (no `why`, no `fix`) after a prior scan still avoids a false all-clear
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now, pucks: [], trees: [], scan_error: {msg: "Host unavailable", ts: now}});
     assert.equal(await head(), "Couldn’t check your workspaces");
@@ -1990,6 +1991,7 @@ test("a host yet to answer: the Mac's own scanned board never passes for all of 
     assert.equal(await p.textContent(".rwynone h2"), "No goals to show");
     assert.equal(await p.textContent(".rwynone p"), "Connection refused");
     assert.equal(await p.locator("#rwy-first").count(), 0);
+    assert.equal(await p.locator(".rwynone button").count(), 0);
     await update(board([box, mac], {pucks: [review]}));
     assert.equal(await head(), "No goal needs you");  // the note was in the queue
     assert.deepEqual(p._errs, []);
