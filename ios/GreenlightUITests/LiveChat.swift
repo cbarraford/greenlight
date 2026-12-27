@@ -157,6 +157,28 @@ import XCTest
         see(app.buttons["Leave it"])
     }
 
+    /// The same while the phone can't see which message is the last: the host knows.
+    func testStopLeavesWhatYouAskAfterItWhenTheConversationCantBeRead() throws {
+        try call()
+        try state("Listening")
+        try host("delay", ["secs": "6", "path": "/send"])
+        try host("fail")
+        try host("say", ["words": "Look at search"])
+        try state("Chief is working on it")
+        try host("say", ["words": "Stop"])
+        try state("Listening")
+        try host("say", ["words": "Where are we, please wait?"])
+        see(text("Next: “Where are we, please wait?”"))
+        try host("blind")
+        try until("Chief started on it") { try host.heard == 1 }
+        RunLoop.current.run(until: .now + 4)  // the stop comes
+        try host("blind", ["on": "no"])
+        try state("Chief is working on it")
+        XCTAssertFalse(text("Stopped").exists)
+        try host("go")
+        see(app.buttons["Leave it"])
+    }
+
     func testWordsNobodyAskedLeaveTheAnswerAndItsButtons() throws {
         try call()
         try state("Listening")

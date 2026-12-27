@@ -134,7 +134,7 @@ private struct Talk: View {
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
-                Composer(prompt: "Ask Chief", words: $words, note: notes, going: going != nil, busy: deciding, stop: running == nil ? nil : { act("stop", "Couldn't stop it. Try again.") }) {
+                Composer(prompt: "Ask Chief", words: $words, note: notes, going: going != nil, busy: deciding, stop: running == nil ? nil : { stop(lines?.last?.id) }) {
                     Task { await send(words) }
                 }
             }
@@ -312,7 +312,7 @@ private struct Talk: View {
             queued = nil
             call?.hush()
             guard busy else {
-                if running != nil { act("stop", "Couldn't stop it. Try again.") }
+                if running != nil { stop(lines?.last?.id) }
                 return
             }
             let sent = mine
@@ -321,7 +321,7 @@ private struct Talk: View {
                 await refresh()
                 // one that never arrived needs no stop, and what came after it isn't what you meant
                 if trouble == nil, let sent, lines?.last?.id.hasSuffix(sent) != true { return }
-                act("stop", "Couldn't stop it. Try again.")
+                stop(sent)
             }
         } else if running != nil || busy {
             queued = [queued, words].compactMap(\.self).joined(separator: " ")
@@ -445,10 +445,13 @@ private struct Talk: View {
         }
     }
 
+    /// Only that message: what was asked since goes on.
+    private func stop(_ id: String?) { act("stop", "Couldn't stop it. Try again.", id.map { ["of": $0] } ?? [:]) }
+
     /// "stop" or "clear".
-    private func act(_ op: String, _ otherwise: String) {
+    private func act(_ op: String, _ otherwise: String, _ body: [String: String] = [:]) {
         Task {
-            do throws(Trouble) { note = try await API.chief(host.host, op) } catch { note = otherwise }
+            do throws(Trouble) { note = try await API.chief(host.host, op, body) } catch { note = otherwise }
             etag = nil
             beat += 1
         }

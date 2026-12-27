@@ -210,6 +210,18 @@ import Testing
         #expect((starts, done, gone.count) == (1, 2, 3), "nothing after the call")
     }
 
+    @Test func aSoundThatNeverStartedLeavesOtherAppsTheirs() {
+        let s = Sound()
+        var left = 0
+        s.letGo = { left += 1 }
+        s.stop()
+        #expect(left == 0, "the call ended while iOS asked for the microphone")
+        s.restart = {}
+        s.stop()
+        s.stop()
+        #expect(left == 1)
+    }
+
     @Test func aForgottenCallEnds() async throws {
         let c = try call("openai")
         c.idle = 0.3

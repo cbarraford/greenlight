@@ -260,6 +260,25 @@ def test_stop_ends_the_reply(srv, chief):  # noqa: F811
     assert settled(srv, token, "failed")["reply"]["text"] == "Stopped"
 
 
+def test_a_stop_for_one_message_leaves_the_next_alone(srv, chief):  # noqa: F811
+    token = paired(srv)
+    say(srv, token, "Hi", "message-1")
+    first = settled(srv, token)["id"]
+    say(srv, token, "please wait", "message-2")
+    settled(srv, token, "running")
+    stop = lambda of: call(srv, "POST", "/v1/chief/stop", {"of": of}, token)
+    for of in ("message-1", first, "never-arrived"):
+        assert stop(of).doc == {"did": "stopped"}
+        assert "stopped" not in phone_chief._load(phone_chief.folder() / "thread.json")["messages"][-1]
+        assert settled(srv, token, "running")["reply"]
+    assert [stop(of).code for of in ("", 1, ["message-2"])] == [400] * 3
+    assert stop("message-2").doc == {"did": "stopped"}  # by the id it was sent with
+    assert settled(srv, token, "failed")["reply"]["text"] == "Stopped"
+    say(srv, token, "please wait", "message-3")
+    assert stop(settled(srv, token, "running")["id"]).doc == {"did": "stopped"}  # or as the phone lists it
+    assert settled(srv, token, "failed")["reply"]["text"] == "Stopped"
+
+
 def test_stop_and_clear_say_when_they_failed(srv, chief, monkeypatch):  # noqa: F811
     token = paired(srv)
     say(srv, token, "Hi", "message-1")

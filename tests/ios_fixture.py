@@ -100,6 +100,7 @@ def _make_handler(phone_api):
         fail = None
         delay_path = ""
         delay_secs = 0.0
+        blind = False
 
         def parse_request(self):
             """A host that is down answers nothing, on a connection it already had either."""
@@ -133,6 +134,8 @@ def _make_handler(phone_api):
             super().do_DELETE()
 
         def _reply(self, code, obj, etag=""):
+            if Handler.blind and self.command == "GET" and self.path == "/v1/chief":
+                raise ConnectionResetError
             if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
                 Handler.cut_next = False
                 raise ConnectionResetError
@@ -186,6 +189,7 @@ class Control:
         self.handler_cls.cut = self.handler_cls.cut_next = False
         self.handler_cls.fail = None
         self.handler_cls.delay_secs = 0.0
+        self.handler_cls.blind = False
         self.handler_cls.delay_path = ""
         for f in self.home.iterdir():
             if f.name == OWNED_MARKER:
@@ -312,6 +316,10 @@ class Control:
     def fail(self, asks="", **_):
         """The next message, to an agent or to Chief, gets an error and isn't taken. By then the agent asks something else."""
         self.handler_cls.fail = lambda: self.agent(asks)
+
+    def blind(self, on="yes", **_):
+        """Looking at Chief's conversation fails, while messages still get through; or no longer does."""
+        self.handler_cls.blind = on == "yes"
 
     def unreadable(self, on="yes", **_):
         """Chief's conversation can't be read on the host, or can again."""

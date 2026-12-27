@@ -223,6 +223,7 @@ final class Sound {
     var restart: (() throws -> Void)?  // there while it runs
     var gone: ((String) -> Void)?, done: (() -> Void)?
     private(set) var turn = 0
+    var letGo = { _ = try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
 
     struct NoMic: LocalizedError { let errorDescription: String? = "there's no microphone" }
 
@@ -306,6 +307,6 @@ final class Sound {
         watching = []
         engine.inputNode.removeTap(onBus: 0)
         player.stop(); engine.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        letGo()
     }
 }

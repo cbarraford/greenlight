@@ -192,9 +192,15 @@ def test_a_burst_over_tls_arrives_whole(srv, home, voice, monkeypatch, tmp_path)
     theirs.load_cert_chain(cert, key)
     ours.check_hostname = False
     serve = voice.serve
-    monkeypatch.setattr(voice, "serve", lambda c: serve(theirs.wrap_socket(c, server_side=True)))
+
+    def later(c):
+        c = theirs.wrap_socket(c, server_side=True)
+        time.sleep(0.3)  # its session tickets come alone: something to read, and none of it the provider's words
+        serve(c)
+    monkeypatch.setattr(voice, "serve", later)
+    monkeypatch.setattr(phone_live, "CHUNK", 1000)  # less than a record, so the rest of one is held
     monkeypatch.setattr(phone_live, "connect", lambda _p: ours.wrap_socket(socket.create_connection(voice.sock.getsockname(), 5)))
-    n = 3 << 20
+    n = (3 << 20) + 10_000  # the last record is longer than a chunk too
     voice.answer += b"z" * n
     s = ring(srv, paired(srv))
     s.settimeout(5)

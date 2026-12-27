@@ -388,6 +388,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._refuse(400, "bad_request", "A message can be up to 4,000 characters.")
         if op == "decide" and not (isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids) and isinstance(yes, bool)):
             return self._refuse(400, "bad_request", "Say which requests, and whether to allow them.")
+        of = doc.get("of")  # what to stop, by the id it was sent or is listed with; older apps don't say
+        if op == "stop" and not (of is None or (isinstance(of, str) and of)):
+            return self._refuse(400, "bad_request", "Say which message to stop.")
         with diag.span("phone", op=f"chief_{op}", name_h=diag.h(device)) as sp:
             mid = f"{device}:{doc.get('id')}"
             if op == "send":
@@ -395,7 +398,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif op == "decide":
                 res = phone_chief.decide(mid, str(doc.get("asked") or ""), ids or [], yes is True)
             else:
-                res = phone_chief.stop() if op == "stop" else phone_chief.clear()
+                res = phone_chief.stop((of, f"{device}:{of}") if of else ()) if op == "stop" else phone_chief.clear()
             sp["did"] = res["did"]
         return self._reply(STATUS.get(res["did"], 500), res)
 
