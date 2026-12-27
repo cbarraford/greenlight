@@ -462,6 +462,8 @@ def test_run_turn_marks_full_before_printing_end_for_concurrent_follow(turns, mo
         def flush(self):
             raise OSError(errno.ENOSPC, "No space left on device")
 
+    monkeypatch.setattr(chat, "RUN_TID", None)
+    monkeypatch.setattr(sys, "stdin", sys.stdin)
     monkeypatch.setattr(sys, "stdout", _SpyStdout())
     monkeypatch.setattr(sys, "stderr", _FullStderr())
     with mock.patch.object(chat, "dispatch", side_effect=OSError(errno.ENOSPC, "No space left on device")), \

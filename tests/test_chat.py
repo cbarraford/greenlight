@@ -6455,12 +6455,15 @@ def test_delivery_removal_error_cleans_up_turn_active_and_refusal_preserves_reas
     assert not any(e.get("e") == "approval_accepted" for e in events)
     assert not (d / chat.ACTIVE_TURN).exists() and delivery.read_text() == "stale" and ran == []
     # Failing approval commit (e.g. ENOSPC on approvals.json) must roll back turn.active and leave delivery + saved reason
-    # untouched on disk without needing any write to restore them.
+    # untouched on disk without removing or rewriting them.
+    delivery_ino, reason_ino = delivery.stat().st_ino, reason_file.stat().st_ino
     with monkeypatch.context() as mp:
         mp.setattr(chat, "_write_approvals", _disk_full)
+        mp.setattr(chat, "_mark_question_stale_unlocked", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not rewrite delivery")))
         chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and not (d / chat.ACTIVE_TURN).exists() and ran == []
     assert delivery.read_text() == "stale" and reason_file.read_text() == "target branch changed"
+    assert (delivery.stat().st_ino, reason_file.stat().st_ino) == (delivery_ino, reason_ino)
     # Retry with the same approval ID succeeds once both writes and unlink work, preserving the stale reason.
     chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is True and any(e.get("e") == "approval_accepted" for e in events)

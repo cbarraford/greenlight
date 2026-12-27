@@ -3309,7 +3309,7 @@ def run_turn(tid, args):
         with contextlib.suppress(OSError):
             sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
             sys.stderr.flush()
-        if diag.classify(exc) == "disk_full" and not _cc_fast._DISK_FULL_RE.search(_cc_fast._read_turn_err(DIR, tid)):
+        if diag.classify(exc) == "disk_full" and not _cc_fast._has_disk_full_evidence(DIR, tid):
             with contextlib.suppress(OSError):
                 os.replace(turn_err_path(tid), turn_full_path(tid))
         raise
