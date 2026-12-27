@@ -155,7 +155,10 @@ def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[
     stand = [_stand(cs, {i for i, qs in asks.items() if qs}) for cs in copies.values()]
     ps, parts = [p for p, _, _ in stand], sorted(stand, key=lambda x: KINDS.index(x[2][0]))
     kind, say = parts[0][2]
-    lead = min([p for p in ps if TRUNK.fullmatch((p.get("mr") or {}).get("target_branch") or "")] or ps, key=_key)  # not the first: the board's order follows what's urgent
+    onto = {id(p): (p.get("mr") or {}).get("target_branch") or "" for p in ps}
+    heads = {(p.get("mr") or {}).get("source_branch") for p in ps}
+    roots = [p for p in ps if TRUNK.fullmatch(onto[id(p)])] or [p for p in ps if onto[id(p)] not in heads]  # with the lower end of the stack on another host
+    lead = min(roots or ps, key=_key)  # not the first: the board's order follows what's urgent
     live = [p for p in ps if not _gone(p)]
     return {"id": _key(lead), "title": title(lead), "kind": kind, "say": say, "progress": _progress(ps),
             "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, every))),

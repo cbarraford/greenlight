@@ -124,6 +124,8 @@ def test_a_goal_keeps_its_id_when_another_part_becomes_the_urgent_one():
     a, b = puck("a", mr={"source_branch": "one", "target_branch": "main"}), puck("bb", mr={"source_branch": "two", "target_branch": "one"})
     c = puck("ccc", mr={"source_branch": "one", "target_branch": "main"})
     assert ids(a, b) == ids(b, a) == ids(b, c, a) == ["acme/shop #1"]
+    a, b = puck("a", mr={"source_branch": "three", "target_branch": "two"}), puck("bb", mr={"source_branch": "two", "target_branch": "one"})
+    assert ids(a, b) == ids(b, a) == ["acme/shop #2"]  # the one on main is on another host: the lowest here leads, not the lowest number
 
 
 def test_a_week_of_merges_and_none_that_failed():
