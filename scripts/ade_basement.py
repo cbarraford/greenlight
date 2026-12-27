@@ -2291,6 +2291,10 @@ def remove(worktree_id, force=False, hooks=True):
         all_panes = []
     targets = _worktree_pane_targets(ws["path"], all_panes, tree_paths, {a.get("handle"): a.get("agentType") for a in ws.get("agents") or []})
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
+    with contextlib.suppress(Exception):
+        import greenlight  # noqa: PLC0415
+
+        greenlight.merged_keep(ws["path"], ws.get("repo") or "")
     ade_common.set_goal(ws["path"], "")
     harness.unmark_own_worktree(ws["path"], snapshot=rm_snap)
     with contextlib.suppress(Exception):

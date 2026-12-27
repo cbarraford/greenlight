@@ -1768,6 +1768,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ], "trees": [["path": "/srv/1", "nativeHost": false]]],
         primaryHost: "devbox", secondaryHost: "local"
     )
+    let runwayMerged = mergeSnapshots(["merged": [["name": "a"]]], ["merged": [["name": "b"]]], primaryHost: "devbox", secondaryHost: "local")?["merged"] as? [[String: Any]]
+    check("Runway's merged changes come from both hosts, each tagged with its own", runwayMerged?.compactMap { $0["_runHost"] as? String } == ["devbox", "local"]
+          && mergedSnap?["merged"] == nil)
     let mergedSnapPrimaryErr = mergeSnapshots(
         ["ts": 10, "scanned": 10, "scan_started": 8, "scan_error": ["ts": 15, "msg": "GitLab login expired", "fix": "run glab auth login, then ↻"], "pucks": [], "trees": []],
         ["ts": 12, "scanned": 12, "pucks": [], "trees": []],
