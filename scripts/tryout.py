@@ -939,13 +939,9 @@ def _run_parallel_gates(
     cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], bool]:
     """Run independent read-only local gates concurrently, cancelling siblings on fail-fast failure."""
-    cancel: threading.Event | None = None
-    if fail_fast:
-        cancel = threading.Event()
-    elif cancel_event is not None:
-        cancel = cancel_event
+    cancel = cancel_event if cancel_event is not None and not fail_fast else threading.Event()
     stop_bridge = threading.Event()
-    if cancel is not None and cancel_event is not None and cancel is not cancel_event:
+    if cancel_event is not None and cancel is not cancel_event:
         def _bridge() -> None:
             while not stop_bridge.is_set():
                 if cancel_event.wait(0.05):
@@ -957,13 +953,17 @@ def _run_parallel_gates(
     try:
         with ThreadPoolExecutor(max_workers=len(gates)) as ex:
             futs = {ex.submit(_invoke_gate, cwd, g, GATE_CMDS[g], cancel, extra_env, gate_timeout, deadline): g for g in gates}
-            for fut in as_completed(futs):
-                res = fut.result()
-                by_name[futs[fut]] = res
-                if not res.get("ok") and not res.get("aborted"):
-                    failed = True
-                    if fail_fast and cancel is not None:
-                        cancel.set()
+            try:
+                for fut in as_completed(futs):
+                    res = fut.result()
+                    by_name[futs[fut]] = res
+                    if not res.get("ok") and not res.get("aborted"):
+                        failed = True
+                        if fail_fast:
+                            cancel.set()
+            except BaseException:  # a kill (_unwind_on_kill): the executor's exit waits for every gate, so stop them first
+                cancel.set()
+                raise
     finally:
         stop_bridge.set()
     results, defects, aborted = [], [], []

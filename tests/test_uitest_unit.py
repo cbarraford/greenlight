@@ -1113,6 +1113,21 @@ def test_on_kill_cuts_every_live_session_once(monkeypatch):
     assert uitest._on_kill(uitest.signal.SIGTERM, None) is None and cut == [1]  # a second signal doesn't cut the unwinding
 
 
+def test_kill_while_the_main_thread_holds_the_live_lock_still_unwinds():
+    """The handler runs on the main thread, so it may interrupt start() or stop() inside `_LIVE_LOCK`: a lock that isn't
+    reentrant hung the driver there until its SIGKILL, with every session still up."""
+    code = (f"import os, signal, sys; from unittest import mock; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import uitest\n"
+            "uitest._kill_servers = lambda names: None\n"
+            "uitest._LIVE.add(mock.MagicMock(_cut=lambda: print('cut', flush=True)))\n"
+            "uitest._catch_kills()\n"
+            "with uitest._LIVE_LOCK:\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    for _ in range(1000): pass\n"
+            "sys.exit(3)\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    assert (r.returncode, r.stdout) == (128 + uitest.signal.SIGTERM, "cut\n"), r.stderr
+
+
 def test_first_kill_at_the_end_of_stop_still_cuts_the_session(monkeypatch):
     """A first signal as stop() removes the tempdir finds the session still live: it's cut and unwinds (SystemExit),
     never the default death `_on_kill` gives a process with no live session."""
@@ -1167,7 +1182,11 @@ def test_kill_during_popen_cuts_the_app_it_returns(tmp_path, monkeypatch):
     proc.poll.return_value = None
     killed = []
 
-    def popen(*_a, **_k):
+    real_popen = subprocess.Popen
+
+    def popen(*a, **k):
+        if a[0][0] == "ps":  # the cut's own look at what's left
+            return real_popen(*a, **k)
         uitest._KILLED = True  # the main thread's handler ran meanwhile
         return proc
 
@@ -1269,7 +1288,7 @@ def test_find_session_pids_sees_a_root_past_an_inherited_terminal_width(tmp_path
 def test_reap_spares_a_kept_tmux_server_and_its_shells(tmp_path):
     """relaunch(keep_tmux=True), as a real quit: the reap after the app quits ends what names the session's root, but not
     the tmux server (its first session's argv names the root) nor a pane's process under it that names the root too."""
-    root = tmp_path / "gl-uitest-keep-0000"
+    root = tmp_path / f"gl-uitest-keep-{os.getpid()}"  # the reap goes by this name: another run on this host has its own
     (root / "ws").mkdir(parents=True)
     sock, sock_file = f"gl-uitest-unit-keep-{os.getpid()}", ""
     app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(root)], start_new_session=True)
@@ -1470,6 +1489,141 @@ def test_stop_cli_cleans_up_hung_app_with_and_without_meta_json(tmp_path, drop_m
             tail_proc.wait()
         subprocess.run(["tmux", "-L", info["tmux_socket"], "kill-server"], capture_output=True)
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_stop_cli_leaves_a_reused_pid_and_a_foreign_suite_or_symlinked_root_alone(tmp_path, monkeypatch):
+    """A watchdog-ended app leaves meta.json behind, and its pid may be another process's by the time someone runs `stop`:
+    that one isn't touched. Nor is a suite that isn't a session's, nor what a `gl-uitest-*` symlink points to."""
+    root = tmp_path / f"gl-uitest-{os.urandom(4).hex()}-stale"
+    root.mkdir()
+    dropped = []
+    monkeypatch.setattr(uitest, "_drop_suite", dropped.append)
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        meta = {"pid": other.pid, "pgid": other.pid, "root": str(root), "tmux_socket": "gl-uitest-none", "suite": "com.apple.finder"}
+        (root / "meta.json").write_text(json.dumps(meta))
+        uitest._stop_cli(root / "ui.sock")
+        with pytest.raises(subprocess.TimeoutExpired):
+            other.wait(0.3)
+        assert not root.exists() and dropped == []
+    finally:
+        other.kill()
+        other.wait()
+    root.mkdir()
+    (root / "meta.json").write_text(json.dumps({"root": str(root), "suite": "dev.greenlight.uitest.s0123abcd"}))
+    uitest._stop_cli(root / "ui.sock")
+    assert dropped == ["dev.greenlight.uitest.s0123abcd"]
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    link = tmp_path / f"gl-uitest-{os.urandom(4).hex()}-link"
+    link.symlink_to(keep)
+    uitest._stop_cli(link / "ui.sock")
+    assert keep.is_dir()
+
+
+def test_reap_still_kills_when_ps_stops_answering(tmp_path, monkeypatch):
+    """On a loaded Mac `ps` can run past its timeout: that isn't "nothing left", so a child that ignores SIGTERM still goes."""
+    root = tmp_path / f"gl-uitest-{os.urandom(4).hex()}-slowps"
+    code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); time.sleep(60)"
+    p = subprocess.Popen([sys.executable, "-c", code, str(root)], stdout=subprocess.PIPE, start_new_session=True)
+    real, calls = uitest._find_session_pids, []
+
+    def find(*a, **k):
+        calls.append(1)
+        if len(calls) > 1:
+            raise subprocess.TimeoutExpired("ps", 5)
+        return real(*a, **k)
+
+    monkeypatch.setattr(uitest, "_find_session_pids", find)
+    try:
+        with p.stdout:
+            p.stdout.readline()
+        uitest._reap_session_processes(root)
+        assert p.wait(3) == -uitest.signal.SIGKILL and len(calls) > 2
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_reap_kills_what_a_dying_process_started_last(tmp_path, monkeypatch):
+    """A helper started between the last look and the SIGKILL is caught by one more look."""
+    late, looks = 4243, iter([{4242}, {4242}, {4242}, {4243}])
+    sent = []
+    clock = iter([0.0, 0.0, 1.0])
+    monkeypatch.setattr(uitest, "_find_session_pids", lambda *a, **k: next(looks))
+    monkeypatch.setattr(uitest, "_signal_pids", lambda pids, sig, *_a, **_k: sent.append((set(pids), sig)))
+    monkeypatch.setattr(uitest.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(uitest.time, "sleep", lambda s: None)
+    uitest._reap_session_processes(tmp_path / "gl-uitest-late-0000")
+    assert sent[-1] == ({late}, uitest.signal.SIGKILL)
+
+
+def test_kill_before_popen_launches_nothing_and_drops_the_suite(tmp_path, monkeypatch):
+    """Killed while the fixture was being seeded: no app starts, and the kept defaults go with the session."""
+    sess = uitest.UITestSession(fixture="default", binary=tmp_path / "fake", keep_defaults=True)
+    dropped = []
+    monkeypatch.setattr(uitest, "_KILLED", True)
+    monkeypatch.setattr(uitest, "_kill_servers", lambda names: None)
+    monkeypatch.setattr(uitest, "_drop_suite", dropped.append)
+    monkeypatch.setattr(uitest.subprocess, "Popen", mock.Mock(side_effect=AssertionError("launched")))
+    monkeypatch.setattr(uitest, "_kill_session_pids_now", lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match="killed"):
+        sess._launch(tmp_path / "fake", tmp_path, tmp_path)
+    assert dropped == [sess.suite] and not sess.root.exists()
+
+
+def test_detached_launch_names_its_session_before_the_app_answers(tmp_path, monkeypatch):
+    """A `start` killed while the app comes up: the start file and meta.json already say what to stop."""
+    out = tmp_path / "start.json"
+    monkeypatch.setenv("GREENLIGHT_UITEST_START_OUT", str(out))
+    sess = uitest.UITestSession(fixture="default", binary=tmp_path / "fake", detached=True, timeout=5)
+    seen = {}
+
+    def ping():
+        seen.update(start=json.loads(out.read_text()), meta=json.loads((sess.root / "meta.json").read_text()))
+        return {"ok": True}
+
+    monkeypatch.setattr(uitest.subprocess, "Popen", lambda *a, **k: mock.MagicMock(pid=4242, poll=lambda: None))
+    monkeypatch.setattr(sess, "ping", ping)
+    sess.socket_path.touch()
+    try:
+        sess._launch(tmp_path / "fake", tmp_path, tmp_path)
+        assert seen["start"]["socket"] == seen["meta"]["socket"] == str(sess.socket_path)
+        assert seen["start"]["pid"] == seen["meta"]["pid"] == 4242
+    finally:
+        sess._log.close()
+        shutil.rmtree(sess.root, ignore_errors=True)
+
+
+def test_exec_local_sigterm_stops_parallel_gates(tmp_path):
+    """Two gates run in worker threads, which the main thread's unwind can't reach by itself: it waited out each gate's own
+    timeout, and the SIGKILL that came first orphaned both trees."""
+    code = (
+        "import pathlib, sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+        "import tryout\n"
+        "gate = lambda f: [sys.executable, '-c', 'import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)', f]\n"
+        f"d = pathlib.Path({str(tmp_path)!r})\n"
+        "tryout.GATE_CMDS.update({'lint': gate(str(d / 'a')), 'test-py': gate(str(d / 'b'))})\n"
+        "with tryout._unwind_on_kill():\n"
+        "    tryout._run_gate_batch(d, ['lint', 'test-py'], fail_fast=False)\n"
+    )
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    pids: list[int] = []
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and len(pids) < 2:
+            pids = [int(t) for f in ("a", "b") if (tmp_path / f).exists() and (t := (tmp_path / f).read_text())]
+            time.sleep(0.05)
+        assert len(pids) == 2, "the gates never started"
+        os.kill(p.pid, uitest.signal.SIGTERM)
+        assert p.wait(timeout=15) == 128 + uitest.signal.SIGTERM
+        assert not any(map(_proc_alive, pids)), "a gate outlived SIGTERM to its runner"
+    finally:
+        p.kill()
+        p.communicate()
+        for pid in filter(_proc_alive, pids):
+            os.kill(pid, uitest.signal.SIGKILL)
 
 
 def test_exec_local_sigterm_stops_running_gate_tree(tmp_path):

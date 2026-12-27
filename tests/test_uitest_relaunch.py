@@ -272,14 +272,20 @@ def _pid_alive(pid: int) -> bool:
 
 
 def verify_watchdog_cleanup(binary: Path) -> None:
-    """Real macOS --uitest watchdog: SIGKILLing the driver or leaving a detached `uitest.py start` app idle
-    must end the app, its `outbox.jsonl` tail helper, and its `gl-uitest-*` tmux server with no leftovers."""
+    """Real macOS --uitest watchdog: SIGKILLing the driver (its app fine, or stuck on its main thread) or leaving a detached
+    `uitest.py start` app idle must end the app, its `outbox.jsonl` tail helper, and its `gl-uitest-*` tmux server."""
     env = {**os.environ, "GREENLIGHT_UITEST_WATCHDOG_POLL_SECS": "0.2"}
-    # 1. SIGKILLed driver: UITestSession passes GREENLIGHT_UITEST_OWNER_PID; app must exit on its own.
+    for hung in (False, True):
+        _verify_killed_driver(binary, env, hung)
+    _verify_idle_start(binary, env)
+
+
+def _verify_killed_driver(binary: Path, env: dict, hung: bool) -> None:
+    # SIGKILLed driver: UITestSession passes GREENLIGHT_UITEST_OWNER_PID; app must exit on its own.
     driver_code = (
         f"import json, sys, time; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import uitest\n"
         f"with uitest.UITestSession(fixture='adversarial', binary={str(binary)!r}) as s:\n"
-        "    print(json.dumps({'pid': s.proc.pid, 'sock': s.tmux_socket, 'root': str(s.root)}), flush=True)\n"
+        "    print(json.dumps({'pid': s.proc.pid, 'sock': s.tmux_socket, 'ui': str(s.socket_path), 'root': str(s.root)}), flush=True)\n"
         "    time.sleep(600)\n"
     )
     drv = subprocess.Popen([sys.executable, "-c", driver_code], stdout=subprocess.PIPE, text=True, env=env)
@@ -290,6 +296,9 @@ def verify_watchdog_cleanup(binary: Path) -> None:
         assert info and _pid_alive(info["pid"]) and uitest._tmux_server_pid(info["sock"]), info
         wait(lambda: any(p != info["pid"] for p in uitest._find_session_pids(Path(info["root"]))),
              timeout=10.0, what="outbox tail helper started")
+        if hung:
+            assert uitest.rpc(info["ui"], {"cmd": "action", "name": "hang"}).get("ok")
+            time.sleep(0.5)
         os.kill(drv.pid, signal.SIGKILL)
         drv.wait(timeout=5)
         try:
@@ -310,9 +319,11 @@ def verify_watchdog_cleanup(binary: Path) -> None:
             uitest._kill_servers((info["sock"],))
             uitest._reap_session_processes(Path(info["root"]), info["pid"], sockets=(info["sock"],))
             shutil.rmtree(info["root"], ignore_errors=True)
-    print("ok  SIGKILLed driver triggers --uitest watchdog cleanup (app, outbox tail, tmux server)")
+    print(f"ok  SIGKILLed driver triggers --uitest watchdog cleanup (app{', hung' if hung else ''}, outbox tail, tmux server)")
 
-    # 2. Detached `uitest.py start` left idle: app exits after GREENLIGHT_UITEST_IDLE_SECS without `uitest.py stop`.
+
+def _verify_idle_start(binary: Path, env: dict) -> None:
+    # Detached `uitest.py start` left idle: app exits after GREENLIGHT_UITEST_IDLE_SECS without `uitest.py stop`.
     idle_env = {**env, "GREENLIGHT_UITEST_IDLE_SECS": "2"}
     started = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "uitest.py"), "start", "--fixture", "adversarial", "--binary", str(binary)],

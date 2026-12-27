@@ -64,6 +64,20 @@ final class UITestServer {
         }
     }
 
+    /// SIGKILLs every process under `root` (not `root` itself), with the group each one leads. Asks the kernel, not our Process
+    /// objects: those belong to the main thread, and this runs when it's stuck. Grandchildren are taken before their parent
+    /// dies: after that nothing links them to us.
+    static func killDescendants(of root: pid_t = getpid()) {
+        var kids = [pid_t](repeating: 0, count: 1024)
+        let size = Int32(kids.count * MemoryLayout<pid_t>.stride)
+        guard proc_listchildpids(root, &kids, size) > 0 else { return }
+        for kid in kids where kid > 1 {
+            killDescendants(of: kid)
+            if getpgid(kid) == kid { kill(-kid, SIGKILL) }
+            kill(kid, SIGKILL)
+        }
+    }
+
     private func startWatchdog() {
         let env = ProcessInfo.processInfo.environment
         let ownerPid: Int32? = env["GREENLIGHT_UITEST_OWNER_PID"].flatMap { Int32($0) }.flatMap { $0 > 1 ? $0 : nil }
@@ -115,6 +129,7 @@ final class UITestServer {
         // Fallback in case the main runloop is wedged so a hung --uitest app never lingers past its driver.
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
             Self.killUITestTmuxServers()
+            Self.killDescendants()  // stopOutbox and stopAll never ran: the outbox tail would outlive us
             Darwin._exit(0)
         }
     }
@@ -1204,6 +1219,9 @@ final class UITestServer {
             case "l1State":
                 app.tick()  // titles follow the chips on the tick
                 done(["ok": true, "l1": UITestServer.l1State(app)])
+            case "hang":  // the main thread stuck for good, as a wedged app's is: only the watchdog's fallback can end it now
+                done(["ok": true])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { while true { sleep(60) } }
             case "quit":
                 done(["ok": true])
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { NSApp.terminate(nil) }

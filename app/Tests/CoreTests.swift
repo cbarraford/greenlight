@@ -2178,6 +2178,31 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             check("ProcessSSH: terminateProcessGroup setup (\(error))", false)
         }
 
+        // killDescendants (the wedged-app fallback) reaches a job in a group of its own under a shell, not only direct children
+        do {
+            let pidPath = FileManager.default.temporaryDirectory.appendingPathComponent("gl-kd-\(UUID().uuidString).pid")
+            defer { try? FileManager.default.removeItem(at: pidPath) }
+            let sh = Process()
+            sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+            sh.arguments = ["-c", "/bin/sh -c 'set -m; sleep 60 & echo $! > \(pidPath.path); wait'; sleep 60"]
+            sh.standardOutput = FileHandle.nullDevice; sh.standardError = FileHandle.nullDevice
+            try sh.run()
+            var kidPid: Int32 = 0
+            _ = spin(until: {
+                kidPid = (try? String(contentsOf: pidPath, encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+                return kidPid > 1
+            })
+            let ownGroup = kidPid > 1 && getpgid(kidPid) == kidPid
+            UITestServer.killDescendants(of: sh.processIdentifier)
+            let kidDied = kidPid > 1 && spin(until: { kill(kidPid, 0) != 0 && errno == ESRCH })
+            if kidPid > 1 && kill(kidPid, 0) == 0 { kill(kidPid, SIGKILL) }
+            UITestServer.killDescendants(of: sh.processIdentifier)  // the shell's second sleep
+            sh.terminate()
+            check("UITestServer: killDescendants ends a grandchild that leads its own process group", ownGroup && kidDied)
+        } catch {
+            check("UITestServer: killDescendants setup (\(error))", false)
+        }
+
         // UITestServer watchdog logic and gl-uitest-* tmux socket filtering
         let wdHealthy = UITestServer.watchdogReason(ownerPid: 100, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 10, idleLimit: 60) == nil
         let wdOwnerDead = UITestServer.watchdogReason(ownerPid: 100, ownerAlive: { _ in false }, socketExists: { true }, idleSeconds: 0, idleLimit: 60) == .ownerExited
