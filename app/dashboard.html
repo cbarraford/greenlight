@@ -577,10 +577,10 @@ body.dockhot #dock .dhint{color:var(--accent-fg)} body.parkhot #park .dhint{colo
 body.dragging .dedge,body.dragging .pedge{opacity:.5} body.dockhot .dedge,body.parkhot .pedge{opacity:1}
 body.haspark main{margin-left:var(--park-w)}
 body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
-/* Full send: the box left of the orb (its way in, and the drop target), the view's rows and its log panel */
+/* Full send: the box at the bottom right (its way in, and the drop target), the view's rows and its log panel */
 .fsgc{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5) */
 .fsgc.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
-#fsbox{position:fixed;right:calc(var(--dock-w) + var(--orb-w, 0px) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
+#fsbox{position:fixed;right:calc(var(--dock-w) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
   max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
 #fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
 #fsbox:hover{border-color:var(--ds-border-hover)}
@@ -1028,7 +1028,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .rescan:hover{background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
 
 /* shelf: waiting on others and done, neutral chips under the board */
-.shelf{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px var(--sp-3);padding:var(--sp-1) calc(16px + var(--orb-w, 0px)) var(--sp-3) var(--sp-4)}
+.shelf{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px var(--sp-3);padding:var(--sp-1) 16px var(--sp-3) var(--sp-4)}
 .shrow{display:contents}
 .slab{display:flex;align-items:center;gap:6px;font-size:var(--fs-2);color:var(--text2);white-space:nowrap}.slab i{width:6px;height:6px;border-radius:var(--r-full)}.slab b{font-weight:500;color:var(--text3)}
 .shrow .chips{display:flex;flex-wrap:wrap;gap:6px;max-height:24px;overflow:hidden} .shelf.all .chips{max-height:none}
@@ -3425,7 +3425,7 @@ function barTail(){  // bell and chat toggle; new tasks start from Chief in the 
 // usage-meters:start
 // usage meters (issue 193): each configured agent's plan usage (usage.py, through the snapshot or dash.py trees). The footer shows one
 // meter per agent, in config `agents` order: its mark, a bar, % used and the tightest window's reset; clicking a meter opens that provider's windows.
-const UM = {list: [], pop: null, at: "", hint: "", clear: () => 0, reset: null, confirm: null, busy: new Set(), feedback: new Map()};  // clear: what the page keeps free at its right
+const UM = {list: [], pop: null, at: "", hint: "", reset: null, confirm: null, busy: new Set(), feedback: new Map()};
 const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
 const umRowKey = (provider, sub) => `${provider}#${sub || "default"}`;
@@ -3670,7 +3670,7 @@ function umPlace(){
   if (!anchor) return umClose();
   const r = anchor.getBoundingClientRect();
   if (!r.width && !r.height) return umClose();
-  const left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8 - UM.clear()));
+  const left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8));
   UM.pop.style.left = left + "px"; UM.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;  // grows from its meter
   UM.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
 }
@@ -3710,9 +3710,6 @@ function umToggle(anchor){
 // usage-meters:end
 UM.hint = "↻ in the footer refreshes it with the scan.";
 UM.reset = req => post({cmd: "usageReset", ...req});
-UM.clear = () => {  // the meters end the footer (issue 393): while the orb shows, a popover keeps clear of its default spot and the dock gutter, the sum #fsbox uses (a dragged orb can still cover it; with orbs hidden it may overlay the dock until closed)
-  const s = getComputedStyle(document.documentElement), orb = parseFloat(s.getPropertyValue("--orb-w")) || 0;
-  return orb ? (parseFloat(s.getPropertyValue("--dock-w")) || 0) + orb + 8 : 0 };
 /* bug-report (issue 777): the footer's Report a bug. A crash the trail hasn't seen before turns it into Report a new error until it is
    filed or skipped; the popover shows the whole report first. diag.py bug builds, checks and files it; Settings › General sets the mode. */
 const BUG = {st: null, at: 0, pop: null, r: null, res: null, busy: "", auto: false, never: false, open: false, tried: new Set(), seen: localGet("bugSeen")};
@@ -3752,7 +3749,7 @@ function bugClose(refocus){
 function bugPlace(){
   const r = BUG.pop && bugBtn()?.getBoundingClientRect();
   if (!r) return;
-  const left = Math.max(8, Math.min(r.left, innerWidth - BUG.pop.offsetWidth - 8 - UM.clear()));
+  const left = Math.max(8, Math.min(r.left, innerWidth - BUG.pop.offsetWidth - 8));
   BUG.pop.style.left = left + "px"; BUG.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;
   BUG.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
 }
@@ -8270,17 +8267,22 @@ function syncScreen(){
   return {main, screen: main._screen, same, wasPage, curPage};
 }
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
+function keysBack(){  // the app says so when CenterWeb takes them back (a non-key window may get no DOM focus event), and window focus does too
+  keysAway = false;
+  afterPress(() => {
+    if (keysAway) return;
+    const n = ringLater, rk = ringKeyLater, f = focusLater; ringLater = ""; ringKeyLater = null; focusLater = null;
+    if (f && document.activeElement === document.body) f();  // f looks its element up now: a refresh meanwhile rebuilt it
+    else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
+  });
+}
 addEventListener("blur", keysLeft);
 addEventListener("focusin", e => {
   ringLater = ""; ringKeyLater = null; focusLater = null;
   const rn = navName(e.target);
   if (rn && rn !== lastRinged) { lastRinged = rn; scheduleDashSave() }
 });  // something else took the focus: nothing waits any more
-addEventListener("focus", () => {
-  const n = ringLater, rk = ringKeyLater, f = focusLater; keysAway = false; ringLater = ""; ringKeyLater = null; focusLater = null;
-  if (f && document.activeElement === document.body) f();  // f looks its element up now: a refresh meanwhile rebuilt it
-  else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
-});
+addEventListener("focus", keysBack);
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
 function renderMain(hasFullSend = fsPucks().length > 0){
   const sc = syncScreen(), main = sc.main;

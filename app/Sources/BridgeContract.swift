@@ -743,10 +743,8 @@ struct DashboardJS {
     func ran(_ payload: [String: Any]) { web.callJS("window.mc && mc.ran", [payload]) }
     func ran(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.ran", payload) }
     func keysLeft(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysLeft", done: done) }
+    func keysBack(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysBack", done: done) }
     func editor(_ name: String) { web.callJS("window.mc && mc.editor", [name]) }
-    func setOrbWidth(_ width: String) {
-        web.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [width])
-    }
 }
 
 /// Compile-time checked outbound facade for `terminal.html` (`window.term.*`).
@@ -834,7 +832,6 @@ struct DashboardSyncState: Equatable {
     var decisions = ""
     var decisionsSig = ""
     var chat = ""
-    var orb = ""
     var editor = ""
 
     /// Resets all cached keys (e.g. when an L1 dashboard page reloads).
@@ -846,7 +843,6 @@ struct DashboardSyncState: Equatable {
         decisions = ""
         decisionsSig = ""
         chat = ""
-        orb = ""
         editor = ""
     }
 
@@ -856,7 +852,6 @@ struct DashboardSyncState: Equatable {
         bell = ""
         decisions = ""
         chat = ""
-        orb = ""
         editor = ""
     }
 

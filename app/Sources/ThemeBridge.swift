@@ -343,10 +343,10 @@ final class ChromeLook: ObservableObject {
     @Published var name: String = ud.string(forKey: "name") ?? "Greenlight"
 }
 
-/// Greenlight's mark (brand/icon/mark*.svg, bundled by build.sh) as template images: lit (blades and light), the blades
-/// alone (idle), or the light alone (to colour it separately, as the orb does). Never coloured in the menu bar.
+/// Greenlight's mark (brand/icon/mark*.svg, bundled by build.sh) as template images: lit (blades and light), or the blades
+/// alone (idle). Never coloured in the menu bar.
 enum GreenlightMark {
-    enum Part: String { case lit = "GreenlightMark", idle = "GreenlightMarkIdle", light = "GreenlightMarkLight" }
+    enum Part: String { case lit = "GreenlightMark", idle = "GreenlightMarkIdle" }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var cache = [String: NSImage]()
     static func image(_ part: Part, size: CGFloat = 16) -> NSImage {

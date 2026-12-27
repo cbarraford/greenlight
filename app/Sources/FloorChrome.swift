@@ -3,31 +3,6 @@ import SwiftUI
 
 // MARK: app
 
-/// The orb's look: hovered, pressed (FloatHost reports it), and which way it goes from here.
-final class OrbState: ObservableObject { @Published var hover = false; @Published var pressed = false; @Published var up = true; var tap: () -> Void = {} }
-
-/// The orb's face (brand/DESIGN.md §8.4): the mark on a 40pt bg.raised disc with elevation 2; hovered, a step higher (no
-/// animation). Up (to Center) the mark is lit in the accent; down (to the Basement) it's the terminal glyph.
-/// The matte, traffic-light and terminal-disc faces are retired.
-struct LevelFace: View {
-    let up: Bool
-    var hover = false
-    @Environment(\.colorScheme) private var scheme
-    var body: some View {
-        let d = scheme == .dark
-        Circle().fill(Color(DS.Palette.bgRaised, dark: d))
-            .overlay(Circle().strokeBorder(Color(DS.Palette.borderSubtle, dark: d), lineWidth: 1))  // elevation's 1px ring
-            .shadow(color: .black.opacity(d ? 0.35 : 0.06), radius: 2, y: 2)
-            .shadow(color: .black.opacity(d ? 0.45 : 0.10), radius: hover ? 14 : 10, y: hover ? 6 : 4)  // elevation 2; 2+ hovered
-            .overlay(up ? AnyView(ZStack {  // the mark: blades muted, its light in the accent
-                    Image(nsImage: GreenlightMark.image(.idle, size: 22)).foregroundColor(Color(DS.Palette.fgMuted, dark: d))
-                    Image(nsImage: GreenlightMark.image(.light, size: 22)).foregroundColor(Color(accentSet.fg, dark: d))
-                }) : AnyView(Image(ds: "terminal", size: iconSize(DS.TypeRole.titleSm.size, scaled: false), medium: true)
-                    .foregroundColor(Color(DS.Palette.fgDefault, dark: d))))
-            .frame(width: 40, height: 40)
-    }
-}
-
 /// The window bar's floor control (§10.19): the §10.3 segmented recipe, Runway, Center, Basement and Pipe, each with its glyph. Only the
 /// current floor shows its name; the others are glyphs with a tooltip. No floor colours, no glow.
 final class FloorState: ObservableObject { @Published var at = "pipe"; @Published var project = ""; @Published var colors = [String]() }  // project: the window's, centered in the title bar; colors: its projects' (none: All projects)
@@ -131,18 +106,6 @@ func floorBar(_ w: NSWindow, _ f: Floors) {
                                  p.trailingAnchor.constraint(lessThanOrEqualTo: tb.trailingAnchor, constant: -(h.frame.width + 8))])  // clear of the floors (same superview: safe at creation)
 }
 
-/// The orb: in the Basement it goes up to Greenlight Center, there it comes back down; drag puts it anywhere.
-struct OrbFace: View {
-    @ObservedObject var s: OrbState
-    var body: some View {
-        LevelFace(up: s.up, hover: s.hover).scaleEffect(s.pressed ? 0.97 : 1).frame(width: 64, height: 64)  // the panel leaves room for the shadow
-            .contentShape(Circle()).onHover { s.hover = $0 }
-            .help(s.up ? "Up to Greenlight Center · ⌘⇧G\nDrag to reposition" : "Down to the Basement (terminal) · ⌘⇧T\nDrag to reposition")
-            .accessibilityElement().accessibilityLabel(s.up ? "Go up to Greenlight Center" : "Go down to the Basement").accessibilityAddTraits(.isButton)
-            .accessibilityAction { s.tap() }  // VoiceOver's press: the same ride as a click
-    }
-}
-
 /// A window as a picture in the ride's overlay (top-left coordinates): its title band, then its content.
 struct Shot { var img: NSImage?; var band: NSColor, rect: CGRect, top: CGFloat }
 struct Squash { var sx = 1.0, sy = 1.0, r = 12.0, a = 1.0 }
@@ -151,13 +114,11 @@ final class RideState: ObservableObject {
     @Published var to = Squash(sx: 0.02, sy: 0.02, r: 300, a: 0)
     @Published var veil = 0.0
     @Published var tone = 0.0
-    @Published var flip = 0.0
-    @Published var faceUp = true
     @Published var toShot: Shot?
 }
-/// The ride: the window you leave shrinks into the orb, the orb flips, the other grows out of the same spot.
+/// The ride: the window you leave shrinks to a spot, the other grows out of the same spot.
 struct RideView: View {
-    let up: Bool, from: Shot, orb: CGPoint; var face = true
+    let from: Shot, spot: CGPoint
     @ObservedObject var s: RideState
     func win(_ w: Shot, _ q: Squash) -> some View {
         VStack(spacing: 0) {
@@ -165,7 +126,7 @@ struct RideView: View {
             if let i = w.img { Image(nsImage: i).resizable() } else { Color(nsColor: w.band) }
         }
         .background(Color(nsColor: w.band)).frame(width: w.rect.width, height: w.rect.height).clipShape(RoundedRectangle(cornerRadius: q.r))
-        .scaleEffect(x: q.sx, y: q.sy, anchor: UnitPoint(x: (orb.x - w.rect.minX) / w.rect.width, y: (orb.y - w.rect.minY) / w.rect.height))
+        .scaleEffect(x: q.sx, y: q.sy, anchor: UnitPoint(x: (spot.x - w.rect.minX) / w.rect.width, y: (spot.y - w.rect.minY) / w.rect.height))
         .opacity(q.a).offset(x: w.rect.minX, y: w.rect.minY)
     }
     var body: some View {
@@ -173,31 +134,7 @@ struct RideView: View {
             ZStack { Color(DS.Palette.bgCanvas, dark: true); Color(DS.Palette.bgCanvas, dark: false).opacity(s.tone) }.opacity(s.veil)
             win(from, s.from)
             if let t = s.toShot { win(t, s.to) }
-            if face { LevelFace(up: s.faceUp).rotation3DEffect(.degrees(s.flip), axis: (x: 0, y: 1, z: 0)).position(orb) }  // Floating orbs off: the windows still squash and grow, with no orb between them
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
-
-/// Borderless floating bits (the orb): click runs `onClick`; `draggable` ones move with the mouse and report `onMoved`.
-final class FloatHost<V: View>: NSHostingView<V> {
-    var onClick: () -> Void = {}, onMoved: () -> Void = {}, onPress: (Bool) -> Void = { _ in }
-    var draggable = false
-    var inside: () -> NSRect? = { nil }  // drags stay within this frame (the dashboard window)
-    private var down = NSPoint.zero, origin = NSPoint.zero, moved = false
-    override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
-    override func mouseDown(with e: NSEvent) { down = NSEvent.mouseLocation; origin = window?.frame.origin ?? .zero; moved = false; onPress(true) }
-    override func mouseDragged(with e: NSEvent) {
-        guard draggable else { return }
-        let p = NSEvent.mouseLocation
-        if !moved && hypot(p.x - down.x, p.y - down.y) < 3 { return }  // a click that wobbled
-        moved = true
-        var o = NSPoint(x: origin.x + p.x - down.x, y: origin.y + p.y - down.y)
-        if let r = inside(), let s = window?.frame.size {
-            o.x = min(max(o.x, r.minX), r.maxX - s.width); o.y = min(max(o.y, r.minY), r.maxY - s.height)
-        }
-        window?.setFrameOrigin(o)
-    }
-    override func mouseUp(with e: NSEvent) { onPress(false); moved ? onMoved() : onClick() }
-}
-
