@@ -1683,6 +1683,99 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let whyShown = safe.repoError == "host is down" && safe.repoUnloaded && wrote.isEmpty
     down = false; safe.retryRepo()
     check("settings: a repo that didn't load says why, and Retry loads it", whyShown && !safe.repoUnloaded && safe.repoError == "" && safe.rules == "Widgets only")
+    // Reopening the already-selected repo skips redundant GETs so edits typed right after aren't overwritten,
+    // while prompt-kind switches and failed-load retries still run.
+    do {
+        var failOps = Set<String>(), gets = [String](), delayed = [() -> Void](), reopenAsked = [String](), allowDrop = false
+        let flush: () -> Void = { let q = delayed; delayed = []; q.forEach { $0() } }
+        let reopenExec = CfgExec { cmd, _, _, done in
+            let op = cmd.components(separatedBy: "task '").last?.components(separatedBy: "'").first ?? ""
+            if op.hasSuffix("-get") { gets.append(op) }
+            let isCiPrompt = cmd.contains("/ci'")
+            let answers = [
+                "lifecycle-get": #"{"stages":[{"key":"ci","req":"ci"}],"options":{"solo":""},"rules":"Old","source":"yours","builtins":{"ci":"CI"}}"#,
+                "prompt-get": isCiPrompt
+                    ? #"{"kind":"ci","text":"CI prompt","default":"Def","own":true,"vars":["mr"]}"#
+                    : #"{"kind":"review","text":"Old","default":"Def","own":true,"vars":["mr"]}"#,
+                "autorun-get": #"{"on":{"ci":0},"kinds":[{"kind":"ci","when":"fail","gates":["a"]}]}"#,
+                "repo-config-get": #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text"}],"warnings":[],"files":[".greenlight/config.json"]}"#,
+            ]
+            let answer = RPCResult(stdout: failOps.contains(op) ? #"{"error":"host is down"}"# : answers[op] ?? "{}", exitCode: 0)
+            if op.hasSuffix("-get") { delayed.append { done(answer) } } else { done(answer) }
+        }
+        let reopen = RulesStore(executor: reopenExec)
+        reopen.targetHost = "devbox.example"
+        reopen.askDrop = { reopenAsked.append($0); return allowDrop }
+        reopen.open("widgets"); flush()
+        gets = []
+        reopen.open("widgets")  // already selected & clean: must not re-fetch
+        reopen.rules = "Draft rules"; reopen.review = "Draft prompt"; reopen.cfgDraft["name"] = "Draft cfg"
+        flush()
+        let keptAfterReopen = gets.isEmpty && reopen.rules == "Draft rules" && reopen.review == "Draft prompt"
+            && reopen.cfgDraft["name"] == "Draft cfg"
+            && reopen.lifecycleEdited && reopen.promptEdited && reopen.repoEdits == ["lifecycle and rules", "prompt", "config"]
+        check("settings: reopening the selected clean repo skips redundant reloads and keeps edits typed after the click", keptAfterReopen)
+
+        // Same-repo prompt-kind switch still loads only the new prompt and preserves Rules edits
+        reopen.review = "Old"; reopen.cfgDraft = [:]  // leave only Rules edited
+        gets = []; reopenAsked = []
+        reopen.open("widgets", kind: "ci")
+        let onlyPromptFetched = gets == ["prompt-get"] && reopen.kind == "ci" && !reopen.promptLoaded && reopenAsked.isEmpty
+        flush()
+        let switchedKindKeptRules = onlyPromptFetched && reopen.promptLoaded && reopen.review == "CI prompt"
+            && reopen.rules == "Draft rules" && reopen.lifecycleEdited
+        // Prompt edits still guard a prompt-kind switch on the same repo
+        reopen.review = "Dirty CI"; gets = []; reopenAsked = []; allowDrop = false
+        reopen.open("widgets", kind: "review")
+        let guardedKindSwitch = gets.isEmpty && reopen.kind == "ci" && reopen.review == "Dirty CI" && reopenAsked == ["prompt of widgets"]
+        check("settings: same-repo prompt-kind change loads only the prompt while keeping Rules edits and prompt dirty checks",
+              switchedKindKeptRules && guardedKindSwitch)
+
+        // Clicking the same repo while its initial load is still in flight does not fire duplicate GETs
+        allowDrop = true; gets = []
+        reopen.open("gadgets")
+        let initialCount = gets.count
+        reopen.open("gadgets")
+        let noDupInFlight = initialCount == 4 && gets.count == 4
+        flush()
+        check("settings: reopening a repo while its load is in flight does not fire duplicate GETs",
+              noDupInFlight && reopen.repo == "gadgets" && !reopen.repoUnloaded && reopen.rules == "Old")
+
+        // Full failed-load retry via reopening the same repo
+        failOps = ["lifecycle-get", "prompt-get", "autorun-get", "repo-config-get"]
+        reopen.open("gizmos", kind: "review"); flush()
+        let fullFailed = reopen.repoUnloaded && reopen.repoError == "host is down" && reopen.cfgError == "host is down"
+        failOps = []; gets = []
+        reopen.open("gizmos"); flush()
+        let fullRetried = fullFailed && Set(gets) == Set(["lifecycle-get", "prompt-get", "autorun-get", "repo-config-get"])
+            && !reopen.repoUnloaded && reopen.repoError == "" && reopen.cfgError == ""
+            && reopen.rules == "Old" && reopen.review == "Old" && reopen.cfgKeys.first?.value == "Widgets"
+
+        // Partial failed-load retry via reopening the same repo retries only what failed and keeps edits in loaded parts
+        failOps = ["prompt-get"]
+        reopen.open("sprockets"); flush()
+        let partialFailed = reopen.lifecycleLoaded && !reopen.promptLoaded && reopen.repoUnloaded && reopen.repoError == "host is down"
+        reopen.rules = "Edited before retry"
+        failOps = []; gets = []
+        reopen.open("sprockets")
+        let onlyPromptRetried = gets == ["prompt-get"]
+        reopen.rules = "Edited during retry"
+        flush()
+        let partialRetried = partialFailed && onlyPromptRetried && !reopen.repoUnloaded && reopen.repoError == ""
+            && reopen.promptLoaded && reopen.rules == "Edited during retry" && reopen.lifecycleEdited
+
+        // Config-only failed-load retry via reopening the same repo retries only repo-config-get
+        failOps = ["repo-config-get"]
+        reopen.open("cogs"); flush()
+        let cfgFailed = !reopen.repoUnloaded && reopen.cfgError == "host is down" && reopen.cfgKeys.isEmpty
+        failOps = []; gets = []
+        reopen.open("cogs")
+        let onlyCfgRetried = gets == ["repo-config-get"]
+        flush()
+        let cfgRetried = cfgFailed && onlyCfgRetried && reopen.cfgError == "" && reopen.cfgKeys.first?.value == "Widgets"
+        check("settings: reopening a repo after a failed or partial load retries only what failed without clobbering edits",
+              fullRetried && partialRetried && cfgRetried)
+    }
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
     mainC.dockIcon = "Default"
     // Legacy gemini-4-neon migration on session 0 (uses isolated unittest UserDefaults)

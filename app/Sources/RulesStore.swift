@@ -71,10 +71,14 @@ final class RulesStore: ObservableObject {
     /// loading or whose load failed. Else an empty page, or the last repo's, replaces what's on the host.
     @Published var lifecycleRepo = ""
     @Published var promptFor = ""  // "repo/kind"
+    @Published var autoRepo = ""
+    @Published var cfgRepo = ""
     var lifecycleLoaded: Bool { lifecycleRepo == repo }
     var promptLoaded: Bool { promptFor == "\(repo)/\(kind)" }
+    var autoLoaded: Bool { autoRepo == repo }
+    var cfgLoaded: Bool { cfgRepo == repo }
     @Published var repoError = ""  // why the host didn't send this repo's lifecycle, prompt or Auto-run
-    var repoUnloaded: Bool { !lifecycleLoaded || !promptLoaded || autoKinds.isEmpty }
+    var repoUnloaded: Bool { !lifecycleLoaded || !promptLoaded || !autoLoaded }
     @Published var instructions = ""
     @Published var instructionsLoaded = false
     @Published var instructionsError = ""
@@ -94,7 +98,7 @@ final class RulesStore: ObservableObject {
         return d as NSDictionary
     }
     private var promptNow: [String] { [reviewOwn ? "own" : "", reviewOwn ? review : "", promptModel, promptEffort] }
-    var lifecycleEdited: Bool { lifecycleLoaded && lifecycleNow != savedLifecycle }
+    var lifecycleEdited: Bool { !repo.isEmpty && lifecycleLoaded && lifecycleNow != savedLifecycle }
     var promptEdited: Bool { promptLoaded && promptNow != savedPrompt }
     var noteEdited: Bool { noteText != savedNote || (noteNew && !note.isEmpty) }
     var repoEdits: [String] {
@@ -175,6 +179,10 @@ final class RulesStore: ObservableObject {
     private var pending = 0
     private var hostSeqByRepo = [String: Int]()
     private var cfgSeqByRepo = [String: Int]()
+    private var lifecycleLoadSeq = 0, lifecycleLoading = ""
+    private var promptLoadSeq = 0, promptLoading = ""
+    private var autoLoadSeq = 0, autoLoading = ""
+    private var cfgLoading = ""
 
     private func nextHostSeq(for r: String) -> Int {
         let s = (hostSeqByRepo[r] ?? 0) + 1
@@ -416,37 +424,81 @@ final class RulesStore: ObservableObject {
     /// Nothing of the last repo's stays on the page, where a save or a switch would write it to the next one.
     private func clearRepo() {
         stages = []; options = [:]; rules = ""; checklist = ""; intro = ""; source = ""; loadedDoc = [:]; lifecycleRepo = ""
-        autoKinds = []; autoOn = [:]
+        autoKinds = []; autoOn = [:]; autoRepo = ""
+        cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]; cfgError = ""; cfgRepo = ""
+        lifecycleLoading = ""; autoLoading = ""; cfgLoading = ""
         clearPrompt()
     }
     private func clearPrompt() {
         review = ""; reviewDefault = ""; reviewOwn = false; promptModel = ""; promptEffort = ""; promptFor = ""
+        promptLoading = ""
     }
     private func getLifecycle(_ r: String, _ seq: Int) {
-        call("lifecycle-get", r, report: { [weak self] e in if self?.repo == r { self?.repoError = e } }) { [weak self] j in
-            guard let self, self.repo == r else { return }
+        lifecycleLoadSeq += 1
+        let loadSeq = lifecycleLoadSeq
+        lifecycleLoading = r
+        call("lifecycle-get", r, report: { [weak self] e in
+            guard let self, self.lifecycleLoadSeq == loadSeq else { return }
+            self.lifecycleLoading = ""
+            if self.repo == r { self.repoError = e }
+        }) { [weak self] j in
+            guard let self, self.lifecycleLoadSeq == loadSeq else { return }
+            self.lifecycleLoading = ""
+            guard self.repo == r, !self.lifecycleEdited else { return }
             self.got(j, for: r, clearOnChange: false, applyHost: self.hostSeqByRepo[r] == seq)
         }
     }
     private func getAuto(_ r: String) {
-        call("autorun-get", r, report: { [weak self] e in if self?.repo == r { self?.repoError = e } }) { [weak self] j in
-            if self?.repo == r { self?.gotAuto(j) }
+        autoLoadSeq += 1
+        let loadSeq = autoLoadSeq
+        autoLoading = r
+        call("autorun-get", r, report: { [weak self] e in
+            guard let self, self.autoLoadSeq == loadSeq else { return }
+            self.autoLoading = ""
+            if self.repo == r { self.repoError = e }
+        }) { [weak self] j in
+            guard let self, self.autoLoadSeq == loadSeq else { return }
+            self.autoLoading = ""
+            if self.repo == r { self.gotAuto(j) }
+        }
+    }
+    private func getConfig(_ r: String) {
+        cfgError = ""
+        let cfgSeq = nextCfgSeq(for: r)
+        cfgLoading = r
+        call("repo-config-get", r, report: { [weak self] e in
+            guard let self, self.repo == r, self.cfgSeqByRepo[r] == cfgSeq else { return }
+            self.cfgLoading = ""
+            self.cfgError = e
+        }) { [weak self] j in
+            guard let self, self.repo == r, self.cfgSeqByRepo[r] == cfgSeq else { return }
+            self.cfgLoading = ""
+            self.gotConfig(j)
         }
     }
     /// Ask again for only what didn't come: the parts that did may hold edits.
     func retryRepo() {
-        repoError = ""
-        if !lifecycleLoaded { getLifecycle(repo, nextHostSeq(for: repo)) }
-        if !promptLoaded { getPrompt() }
-        if autoKinds.isEmpty { getAuto(repo) }
+        guard !repo.isEmpty else { return }
+        let needLifecycle = !lifecycleLoaded && lifecycleLoading != repo
+        let needPrompt = !promptLoaded && promptLoading != "\(repo)/\(kind)"
+        let needAuto = !autoLoaded && autoLoading != repo
+        if needLifecycle || needPrompt || needAuto { repoError = "" }
+        if needLifecycle { getLifecycle(repo, nextHostSeq(for: repo)) }
+        if needPrompt { getPrompt() }
+        if needAuto { getAuto(repo) }
+        if !cfgLoaded && cfgLoading != repo { getConfig(repo) }
     }
     func pickKind(_ k: String) {
         guard k != kind, mayDrop(promptEdited ? ["prompt"] : [], of: repo) else { return }
         kind = k; getPrompt()
     }
-    /// pick, for a click: never over edits without asking.
+    /// pick, for a click: never over edits without asking, and never reload a repo that's already open.
     func open(_ r: String, kind k: String? = nil) {
-        if repo == r && !repoEdits.isEmpty { if let k { pickKind(k) }; return }  // already open: a reload would drop the edits
+        if repo == r {
+            if let k { pickKind(k) }
+            if repoUnloaded || !cfgLoaded { retryRepo() }
+            return
+        }
         guard mayDrop(repoEdits, of: repo) else { return }
         if let k { kind = k }
         pick(r)
@@ -464,18 +516,11 @@ final class RulesStore: ObservableObject {
         getLifecycle(r, seq)
         getPrompt()
         getAuto(r)
-        cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]; cfgError = ""
-        let cfgSeq = nextCfgSeq(for: r)
-        call("repo-config-get", r, report: { [weak self] e in
-            guard let self, self.repo == r, self.cfgSeqByRepo[r] == cfgSeq else { return }
-            self.cfgError = e
-        }) { [weak self] j in
-            guard let self, self.repo == r, self.cfgSeqByRepo[r] == cfgSeq else { return }
-            self.gotConfig(j)
-        }
+        cfgKeys = []; cfgWarnings = []; cfgFiles = []; cfgDraft = [:]; cfgRepo = ""
+        getConfig(r)
     }
     func gotConfig(_ j: [String: Any]) {
-        cfgError = ""
+        cfgError = ""; cfgRepo = repo; cfgLoading = ""
         cfgKeys = ((j["keys"] as? [[String: Any]]) ?? []).map(RepoConfigKey.init).filter { !$0.key.isEmpty }
         cfgWarnings = (j["warnings"] as? [String] ?? []) + (j["set_warnings"] as? [String] ?? [])
         cfgFiles = j["files"] as? [String] ?? []
@@ -570,21 +615,32 @@ final class RulesStore: ObservableObject {
     func gotAuto(_ j: [String: Any]) {
         autoKinds = (j["kinds"] as? [[String: Any]] ?? []).map { (kind: $0["kind"] as? String ?? "", when: $0["when"] as? String ?? "", gates: $0["gates"] as? [String] ?? []) }
         autoOn = j["on"] as? [String: Int] ?? [:]
+        autoRepo = repo
     }
     func setAuto(_ k: String, _ gate: Int?) {  // saved at once; nil = off
         let r = repo, before = autoOn
         autoOn[k] = gate; status = ""
         if gate != nil { ud.set(true, forKey: "autorun") }  // the app keeps the Basement's page loaded and its workspaces fresh from now on
+        autoLoadSeq += 1; autoLoading = ""
         let s = String(decoding: (try? JSONSerialization.data(withJSONObject: autoOn)) ?? Data(), as: UTF8.self)
         call("autorun-set", r, s, onError: { [weak self] in if self?.repo == r { self?.autoOn = before } }) { [weak self] j in  // not saved: not on
             if self?.repo == r { self?.gotAuto(j) }
         }
     }
     func getPrompt() {
-        let r = repo, k = kind
+        let r = repo, k = kind, key = "\(r)/\(k)"
         if !promptLoaded { clearPrompt() }
-        call("prompt-get", "\(r)/\(k)", report: { [weak self] e in if self?.repo == r && self?.kind == k { self?.repoError = e } }) { [weak self] j in
-            if self?.repo == r { self?.gotReview(j) }
+        promptLoadSeq += 1
+        let loadSeq = promptLoadSeq
+        promptLoading = key
+        call("prompt-get", key, report: { [weak self] e in
+            guard let self, self.promptLoadSeq == loadSeq else { return }
+            self.promptLoading = ""
+            if self.repo == r && self.kind == k { self.repoError = e }
+        }) { [weak self] j in
+            guard let self, self.promptLoadSeq == loadSeq else { return }
+            self.promptLoading = ""
+            if self.repo == r && !self.promptEdited { self.gotReview(j) }
         }
     }
     func gotReview(_ j: [String: Any]) {
@@ -596,6 +652,7 @@ final class RulesStore: ObservableObject {
     }
     func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
         guard promptLoaded else { status = "This prompt hasn't loaded yet."; return }
+        promptLoadSeq += 1; promptLoading = ""
         let r = repo, k = kind, text = review, model = promptModel, sent = promptNow
         let own = reviewOwn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: model.isEmpty ? [:] : ["model": model, "effort": promptEffort])) ?? Data(), as: UTF8.self)
@@ -658,6 +715,7 @@ final class RulesStore: ObservableObject {
         doc["loaded"] = loadedDoc
         let s = String(decoding: (try? JSONSerialization.data(withJSONObject: doc)) ?? Data(), as: UTF8.self)
         let seq = nextHostSeq(for: r), sent = lifecycleNow
+        lifecycleLoadSeq += 1; lifecycleLoading = ""
         call("lifecycle-set", r, s) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
@@ -685,6 +743,7 @@ final class RulesStore: ObservableObject {
     func reset() {
         let r = repo
         let seq = nextHostSeq(for: r)
+        lifecycleLoadSeq += 1; lifecycleLoading = ""
         call("lifecycle-reset", r) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
