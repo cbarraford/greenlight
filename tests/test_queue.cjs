@@ -1900,10 +1900,101 @@ test("opening the queue on an item by its key or its id selects that one, whatev
   await page.evaluate(() => window.mc.queue(true, "w:twin"));
   assert.deepEqual(await titles(page), ["Do it on mac *", "Do it on box"], "a name alone: the first of them");
   await page.keyboard.press("Escape");
-  await page.evaluate(() => window.mc.floor("loft"));
-  await page.waitForSelector(".lftcard");
-  await page.locator(".lftcard", {hasText: "Which one on box?"}).locator("button", {hasText: /^(Answer|Details|\d+ more)/}).first().click();
-  assert.deepEqual(await titles(page), ["Do it on mac", "Do it on box *"], "the Loft's card opens its own");
+  await page.evaluate(() => window.mc.floor("runway"));
+  await page.locator(".rwynext button", {hasText: "Do it on box"}).click();
+  await page.waitForTimeout(450);  // a click right after the card changed is ignored
+  await page.locator(".rwycard", {hasText: "Which one on box?"}).locator("button", {hasText: /^(Answer|Details|\d+ more)/}).first().click();
+  assert.deepEqual(await titles(page), ["Do it on mac", "Do it on box *"], "Runway's card opens its own");
+});
+
+test("Runway: same-named agents each keep their own draft, answer and failure", async page => {
+  const board = [twinAsks("mac"), twinAsks("box")], card = t => page.locator(".rwycard h2", {hasText: t}).waitFor(), next = async t => {
+    await page.waitForTimeout(450); await page.locator(".rwynext button", {hasText: t}).click(); await page.waitForTimeout(450) };
+  await load(page, board);
+  await page.evaluate(() => window.mc.floor("runway"));
+  await card("Which one on mac?");
+  await page.fill(".rwyreply input", "for mac");
+  await next("Do it on box");
+  await card("Which one on box?");
+  assert.equal(await page.inputValue(".rwyreply input"), "", "mac's draft isn't box's");
+  await page.fill(".rwyreply input", "for box");
+  await next("Do it on mac");
+  assert.equal(await page.inputValue(".rwyreply input"), "for mac");
+  await next("Do it on box");
+  assert.equal(await page.inputValue(".rwyreply input"), "for box");
+  await page.locator(".rwyreply input").press("Enter");
+  assert.deepEqual((await posts(page, "answer")).map(m => [m.text, m.host]), [["for box", "devbox"]]);
+  await card("Which one on mac?");
+  assert.match(await page.textContent(".rwyhead p"), /Sent: “for box”/, "the other one still asking doesn't hide it");
+  assert.equal(await page.inputValue(".rwyreply input"), "for mac");
+  await page.evaluate(() => window.mc.answered({name: "twin", error: "pane closed"}));
+  assert.doesNotMatch(await page.textContent(".rwyhead"), /Sent:/);
+  assert.equal(await page.locator(".rwycard [role=alert]").count(), 0, "mac's never failed");
+  await next("Do it on box");
+  assert.match(await page.textContent(".rwycard [role=alert]"), /“for box”: pane closed/);
+  assert.equal(await page.inputValue(".rwyreply input"), "for box");
+  await page.evaluate(() => { window.mc.answered({name: "twin", ok: true}); render() });  // answered on its sheet instead
+  assert.equal(await page.locator(".rwycard [role=alert]").count(), 0);
+});
+
+test("Runway: same-named agents on one host: an answer from one's sheet leaves the other's failure", async page => {
+  const at = (path, last, since) => ({...twinAsks("box"), path, agent: {...twinAsks("box").agent, last, since}});
+  const b = at("/b/twin", "Which one on b?", 1700000001000), a = at("/a/twin", "Which one on a?", 1700000002000), alert = page.locator(".rwycard [role=alert]");
+  const heard = r => page.evaluate(r => window.mc.answered({name: "twin", ...r}), r);
+  await load(page, [b, a]);
+  await page.evaluate(() => window.mc.floor("runway"));
+  await page.fill(".rwyreply input", "for b"); await page.locator(".rwyreply input").press("Enter");
+  await heard({error: "pane closed"});
+  assert.match(await alert.textContent(), /“for b”: pane closed/);
+  let ts = 5001;
+  const sheet = async p => {  // the sheet goes by name: the other one is off the board meanwhile
+    await load(page, [p], ts++);
+    await page.evaluate(() => openAnswer("twin"));
+    await page.evaluate(() => window.mc.asked({name: "twin", host: "devbox", kind: "prompt", question: "Which one?", options: []}));
+    const n = (await posts(page, "answer")).length;
+    await page.fill("#areply", "from the sheet"); await page.focus("#asend"); await page.keyboard.press("Enter");
+    assert.equal((await posts(page, "answer")).length, n + 1);
+    await heard({ok: true}); await page.evaluate(() => { closeAnswer(); ui.acting = {}; });
+    await load(page, [b, a], ts++);
+  };
+  await sheet(a);
+  assert.match(await page.textContent(".rwycard h2"), /Which one on b/);
+  assert.equal(await alert.count(), 1, "a's answer says nothing of b's");
+  await sheet(b);
+  assert.match(await page.textContent(".rwycard h2"), /Which one on b/);
+  assert.equal(await alert.count(), 0);
+});
+
+test("Runway: same-named agents on one host asking the very same thing at once: one's answer leaves the other's failure", async page => {
+  const alert = page.locator(".rwycard [role=alert]"), card = () => page.evaluate(() => ui.rwyCard.match(/\/[ab]\/twin/)[0]);
+  const send = async (text, r) => {
+    await page.waitForTimeout(450); await page.fill(".rwyreply input", text); await page.locator(".rwyreply input").press("Enter");
+    await page.evaluate(r => window.mc.answered({name: "twin", ...r}), r);
+  };
+  await load(page, [{...twinAsks("box"), path: "/b/twin"}, {...twinAsks("box"), path: "/a/twin"}]);
+  await page.evaluate(() => window.mc.floor("runway"));
+  assert.equal(await card(), "/b/twin");
+  await send("for b", {error: "pane closed"});
+  assert.equal(await alert.count(), 1);
+  await page.waitForTimeout(450); await page.locator(".rwynext button").first().click();
+  assert.equal(await card(), "/a/twin");
+  await send("for a", {ok: true});
+  assert.equal(await card(), "/b/twin");
+  assert.match(await alert.textContent(), /“for b”: pane closed/);
+});
+
+test("Runway: with same-named cards, an answer never moves the focus onto the other one's button", async page => {
+  await load(page, [drifts("mac"), drifts("box")]);
+  await page.evaluate(() => window.mc.floor("runway"));
+  await page.waitForTimeout(450);
+  const card = () => page.evaluate(() => ui.rwyCard.match(/\/(mac|box)\/twin/)[1]);
+  assert.equal(await card(), "mac");
+  const stop = page.locator(".rwycard button", {hasText: "Stop watching"}), focused = () => page.evaluate(() => document.activeElement.textContent);
+  await stop.focus(); await page.keyboard.press("Enter");
+  assert.equal(await card(), "box", "the other one's card took its place");
+  assert.doesNotMatch(await focused(), /Stop watching/);
+  await page.waitForTimeout(450); await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "steward")).length, 1, "a second Enter doesn't answer the other one");
 });
 
 (async () => {

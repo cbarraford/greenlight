@@ -160,7 +160,10 @@ enum Diag {
     /// stderr's class (diag.py's names via contracts/telemetry.json), never its text.
     static func classify(_ s: String) -> String {
         if s.isEmpty { return "none" }
-        // First: a script's own crash (PermissionError: …Permission denied) isn't ssh's auth
+        // First: a full disk causes a script traceback (OSError: [Errno 28] No space left on device), so classify it before traceback.
+        if let re = TelemetryGen.errorClasses.first(where: { $0.0 == "disk_full" })?.1,
+           s.range(of: re, options: [.regularExpression, .caseInsensitive]) != nil { return "disk_full" }
+        // Next: a script's own crash (PermissionError: …Permission denied) isn't ssh's auth
         if s.range(of: "Traceback", options: [.regularExpression, .caseInsensitive]) != nil { return "traceback" }
         for (c, re) in TelemetryGen.errorClasses
         where s.range(of: re, options: [.regularExpression, .caseInsensitive]) != nil { return c }

@@ -736,42 +736,62 @@ main.fsmode{overflow:hidden}
   .fsv .fsrow .fsseg span.c.s-needs::after{background:var(--ds-status-needs-solid)} .fsv .fsrow .fsseg span.c.s-crashed::after{background:var(--ds-status-crashed-solid)}
   .fsv .fsrow .fsseg span.c.s-working::after{background:var(--ds-status-working-solid)} .fsv .fsrow .fsseg span.c.s-your-move::after{background:var(--ds-status-your-move-solid)}
 }
-/* Loft (DESIGN.md §10.19a): your goals, the floor above Center */
-.lftnew{flex-shrink:0} .bar:not(.loft) .lftnew,.bar.loft :is(.title,.seg){display:none}
-main.lftmode{background:var(--ds-bg-canvas)}
-.lft{container-type:inline-size;box-sizing:border-box;width:100%;max-width:1200px;margin:0 auto;padding:var(--ds-space-24) var(--ds-space-24) var(--ds-space-48);color:var(--ds-fg-default)}
-.lft h1,.lft h2,.lft h3,.lft p,.lft ul{margin:0;padding:0} .lft ul{list-style:none}
-.lftcrumb{margin:0 0 var(--ds-space-8) calc(-1 * var(--ds-space-8))}
-.lfthead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--ds-space-12) var(--ds-space-24)} .lfthead>div:first-child{min-width:0}
-.lfthead h1{font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track);overflow-wrap:anywhere} .lfthead p{font:var(--ds-type-body);color:var(--ds-fg-muted)}
-.lftconf{display:flex;flex-direction:column;align-items:flex-end;gap:var(--ds-space-4);font:var(--ds-type-label);color:var(--ds-fg-muted)} .lftconf>div{display:flex;align-items:center;gap:var(--ds-space-8)} .lfthead .lftconf p{max-width:320px;font:var(--ds-type-caption);text-align:right}
-.lftacts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
-.lftcard .lftacts .btn{height:auto;min-height:24px;max-width:100%;padding-block:var(--ds-space-4);white-space:normal;overflow-wrap:anywhere;text-align:left}  /* an answer can be a sentence: it's read whole before it's picked */
-.lftcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:var(--ds-space-12);margin-top:var(--ds-space-24)}
-.lftcard{display:flex;flex-direction:column;gap:var(--ds-space-4);min-width:0;padding:var(--ds-space-16);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
-.lftcard h3{font:var(--ds-type-title-sm);overflow-wrap:anywhere} .lftcard p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted);overflow-wrap:anywhere} .lftcard .lftdue{color:var(--ds-fg-default)} .lftcard .lftacts{margin-top:auto;padding-top:var(--ds-space-8)}
-.lfthold{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-label);color:var(--ds-status-needs-fg)} .lfthold.land{color:var(--ds-status-your-move-fg)} .lfthold .ic{flex-shrink:0} .lfthold span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lftall{margin-top:var(--ds-space-8)}
-.lftt{width:100%;margin-top:var(--ds-space-16);border-collapse:collapse;table-layout:fixed;font:var(--ds-type-body)}
-.lftt th{height:32px;padding:0 var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);text-align:left;border-bottom:1px solid var(--ds-border-subtle)}
-.lftt td{padding:var(--ds-space-8);vertical-align:middle;border-bottom:1px solid var(--ds-border-subtle);color:var(--ds-fg-muted)} .lftt tbody tr:last-child td{border-bottom:0}
-.lftt th:nth-child(2){width:120px} .lftt th.lftc-done{width:172px} .lftt th.lftc-by{width:136px} .lftt .lftc-at{width:64px;text-align:right;font-variant-numeric:tabular-nums}
-.lftt.parts th:nth-child(2){width:38%} .lftt.parts th:nth-child(3){width:120px}
-.lftrow:hover td{background:var(--ds-element-rest)}
-.lftname{display:block;max-width:100%;padding:0;border:0;background:none;font:var(--ds-type-strong);color:var(--ds-fg-default);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:var(--ds-radius-xs)} .lftname:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.lftsay{color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lftdone{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
-.lftbar{display:flex;flex:0 0 64px;gap:2px} .lftbar i{flex:1;height:3px;border-radius:var(--ds-radius-full);background:var(--ds-border-default)} .lftbar i.d{background:var(--ds-fg-muted)} .lftbar i.c{background:var(--ds-status-needs-solid)}
-.lftdrive{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
-.pill.lft-needs{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)} .pill.lft-off{background:var(--red-tint);color:var(--red-ink)} .pill.lft-move{background:var(--yellow-tint);color:var(--yellow-ink)}
-.lftrest{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4);padding:var(--ds-space-8)!important;font:var(--ds-type-body);color:var(--ds-fg-muted)}
-.lftsec{margin-top:var(--ds-space-24)} .lftsec h2{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)}
-.lftship{display:flex;flex-wrap:wrap;gap:var(--ds-space-8) var(--ds-space-24);margin-top:var(--ds-space-8)!important} .lftship li{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-body)} .lftship .ic{flex-shrink:0;color:var(--ds-fg-muted)} .lftship li span:nth-of-type(1){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lftcalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .lftcalls li:last-child{border-bottom:0} .lftcalls div{min-width:0} .lftcalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .lftcalls span{font:var(--ds-type-label);overflow-wrap:anywhere} .lftcalls .btn{flex-shrink:0}
-.lftnone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .lftnone .ic{color:var(--ds-fg-faint)} .lftnone h2{font:var(--ds-type-title-sm)} .lftnone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
-@container (max-width:860px){.lftt:not(.parts) .lftc-done{display:none}}
-@container (max-width:640px){.lftt .lftc-at{display:none} .lftconf{align-items:flex-start} .lfthead .lftconf p{text-align:left}}
-@container (max-width:520px){.lftt:not(.parts) .lftc-by{display:none}}
+/* Runway (DESIGN.md §10.19a): your goals, the floor above Center */
+.rwynew{flex-shrink:0} .bar:not(.runway) .rwynew,.bar.runway :is(.title,.seg){display:none}
+main.rwymode{background:var(--ds-bg-canvas)}
+.rwy{container-type:inline-size;box-sizing:border-box;width:100%;max-width:1200px;margin:0 auto;padding:var(--ds-space-24) var(--ds-space-24) var(--ds-space-48);color:var(--ds-fg-default)}
+.rwy h1,.rwy h2,.rwy h3,.rwy p,.rwy ul{margin:0;padding:0} .rwy ul{list-style:none}
+.rwycrumb{margin:0 0 var(--ds-space-8) calc(-1 * var(--ds-space-8))}
+.rwyhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--ds-space-12) var(--ds-space-24)} .rwyhead>div:first-child{min-width:0}
+.rwyhead h1{font:var(--ds-type-title);letter-spacing:var(--ds-type-title-track);overflow-wrap:anywhere} .rwyhead p{font:var(--ds-type-body);color:var(--ds-fg-muted)}
+.rwyacts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8)}
+.rwycard{display:flex;flex-wrap:wrap;gap:var(--ds-space-16) var(--ds-space-32);margin-top:var(--ds-space-24);padding:var(--ds-space-24);border:1px solid var(--ds-status-needs-border);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)} .rwycard.land{border-color:var(--ds-border-default)}
+.rwyask{flex:1.2 1 400px;display:flex;flex-direction:column;gap:var(--ds-space-8);min-width:0} .rwyans{flex:1 1 320px;display:flex;flex-direction:column;gap:var(--ds-space-8);min-width:0}
+.rwycard h2{font:var(--ds-type-title-sm);overflow-wrap:anywhere} .rwycard p,.rwycard dd{font:var(--ds-type-body-copy);color:var(--ds-fg-muted);overflow-wrap:anywhere} .rwycard .rwydue{color:var(--ds-fg-default)}
+.rwycard dl{display:grid;grid-template-columns:minmax(72px,max-content) minmax(0,1fr);gap:var(--ds-space-8) var(--ds-space-16);margin:var(--ds-space-4) 0 0} .rwycard dt{max-width:120px;font:var(--ds-type-label);color:var(--ds-fg-muted)} .rwycard dd{margin:0;color:var(--ds-fg-default)}
+.rwyopt{display:grid;grid-template-columns:20px minmax(0,1fr);gap:var(--ds-space-8);width:100%;padding:var(--ds-space-8) var(--ds-space-12);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-md);background:var(--ds-element-rest);color:var(--ds-fg-default);font:var(--ds-type-body-copy);text-align:left;overflow-wrap:anywhere}  /* an answer can be a sentence, with what it does under it: read whole before it's picked */
+.rwyopt:hover{background:var(--ds-element-hover)} .rwyopt:focus-visible{outline:none;box-shadow:var(--ds-ring)} .rwyopt b{display:block;font:var(--ds-type-strong)} .rwyopt span span{display:block;color:var(--ds-fg-muted)} .rwyopt kbd{align-self:start;justify-self:start}
+.rwyopt.pri{border-color:transparent;background:var(--ds-accent-solid);color:var(--ds-accent-on-solid)} .rwyopt.pri:hover{background:var(--ds-accent-hover)} .rwyopt.pri span span{color:inherit} .rwyopt.pri kbd{border-color:currentColor;color:inherit}
+.rwyreply{display:flex;gap:var(--ds-space-8)} .rwyreply input{flex:1;min-width:0;height:28px;padding:0 var(--ds-space-8);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-sm);background:var(--ds-bg-canvas);color:var(--ds-fg-default);font:var(--ds-type-body)} .rwyreply input::placeholder{color:var(--ds-fg-muted)} .rwyreply input:focus{outline:none;box-shadow:var(--ds-ring)}
+.rwyhold{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-label);color:var(--ds-status-needs-fg)} .rwycard.land .rwyhold{color:var(--ds-status-your-move-fg)} .rwyhold .ic{flex-shrink:0} .rwyhold span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rwynext{display:flex;flex-direction:column;align-items:flex-start;margin-top:var(--ds-space-8)!important} .rwynext .btn{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.rwypr{flex-shrink:0;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap} a.rwypr{color:var(--ds-accent-fg);text-decoration:none;border-radius:var(--ds-radius-xs)} a.rwypr:hover{text-decoration:underline} a.rwypr:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+/* a change on its way: a line from Build to Merge, bright where it moved since you last looked */
+.rwytrack{display:grid;grid-template-columns:minmax(120px,1.1fr) minmax(180px,1.6fr) minmax(130px,1fr) 64px 28px;align-items:center;column-gap:var(--ds-space-24);min-height:36px;margin:0 calc(-1 * var(--ds-space-8));padding:0 var(--ds-space-8);border-radius:var(--ds-radius-sm)} li.rwytrack:hover{background:var(--ds-element-rest)}
+.rwytrack.hd{min-height:28px} .rwytrack.hd,.rwytrack.hd .rwyfor{font:var(--ds-type-caption);color:var(--ds-fg-muted)} .rwytrack .rwyt0{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0} .rwytrack .rwyfor{text-align:right;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.rwysince{display:flex;flex-wrap:wrap;gap:0 var(--ds-space-12)} .rwysince span{white-space:nowrap}
+.rwystages{display:grid;grid-template-columns:repeat(5,1fr)} .rwystages span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rwykey{display:inline-block;width:16px;height:4px;border-radius:var(--ds-radius-full);background:var(--ds-neutral-11);vertical-align:middle;margin-right:var(--ds-space-4)}
+.rwyline{position:relative;height:36px} .rwyline i{position:absolute;top:16px;left:0;height:4px;border-radius:var(--ds-radius-full)} .rwyline .a{right:0;background:var(--ds-neutral-4)} .rwyline .b{background:var(--ds-neutral-7)} .rwyline .c{background:var(--ds-neutral-11);transition:width var(--ds-duration-slow) var(--ds-easing-out)}
+.rwyline::after{content:"";position:absolute;top:16px;left:0;right:0;height:4px;background:repeating-linear-gradient(to right,transparent 0 calc(20% - 2px),var(--ds-bg-canvas) calc(20% - 2px) 20%)} .rwyline .d{z-index:1;top:12px;width:12px;height:12px;margin-left:-6px;background:var(--ds-neutral-11);box-shadow:0 0 0 3px var(--ds-bg-canvas)} .rwyline .d.k-back{box-sizing:border-box;border:3px solid var(--ds-neutral-11);background:var(--ds-bg-canvas)} .rwyline .d.k-needs,.rwyline .d.k-move{border-radius:calc(var(--ds-radius-xs) / 2);transform:rotate(45deg);background:var(--ds-status-needs-solid)} .rwyline .d.k-move{background:var(--ds-status-your-move-solid)} .rwyline .d.k-off{background:var(--ds-status-crashed-solid)}
+/* what merged, and why Chief was sure */
+.rwym{border-bottom:1px solid var(--ds-border-subtle)} .rwym:last-child{border-bottom:0} .rwymrow{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,180px) 96px 28px;align-items:center;column-gap:var(--ds-space-12);min-height:40px;cursor:default}
+.rwymrow .rwyt0{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0} .rwymrow .rwysum,.rwymrow time{font:var(--ds-type-label);color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .rwymrow time{text-align:right;font-variant-numeric:tabular-nums}
+.rwymarks{display:flex;gap:3px;min-width:85px} .rwymark{flex:none;box-sizing:border-box;width:8px;height:14px;border:1px solid var(--ds-neutral-9);border-radius:calc(var(--ds-radius-xs) / 2)} .rwymark.full{background:var(--ds-neutral-11);border-color:var(--ds-neutral-11)} .rwymark.part{background:linear-gradient(to top,var(--ds-neutral-11) 50%,transparent 50%)}
+.rwyproof{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:var(--ds-space-8) var(--ds-space-24);padding:var(--ds-space-4) 0 var(--ds-space-16)!important} .rwyproof li{display:flex;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-body-copy)} .rwyproof .rwymark{margin-top:3px} .rwyproof b{display:block;font:var(--ds-type-strong)} .rwyproof div{min-width:0;color:var(--ds-fg-muted);overflow-wrap:anywhere} .rwyproof b{color:var(--ds-fg-default)}
+.rwyundo{display:flex;align-items:center;gap:var(--ds-space-8);min-height:32px;font:var(--ds-type-body);color:var(--ds-fg-muted)}
+.rwyt{width:100%;margin-top:var(--ds-space-16);border-collapse:collapse;table-layout:fixed;font:var(--ds-type-body)}
+.rwyt th{height:32px;padding:0 var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);text-align:left;border-bottom:1px solid var(--ds-border-subtle)}
+.rwyt td{padding:var(--ds-space-8);vertical-align:middle;border-bottom:1px solid var(--ds-border-subtle);color:var(--ds-fg-muted)} .rwyt tbody tr:last-child td{border-bottom:0}
+.rwyt th:nth-child(2){width:120px} .rwyt th.rwyc-done{width:172px} .rwyt th.rwyc-by{width:136px} .rwyt .rwyc-at{width:64px;text-align:right;font-variant-numeric:tabular-nums}
+.rwyt.parts th:nth-child(2){width:38%} .rwyt.parts th:nth-child(3){width:120px}
+.rwyrow:hover td{background:var(--ds-element-rest)}
+.rwyname{display:block;max-width:100%;padding:0;border:0;background:none;font:var(--ds-type-strong);color:var(--ds-fg-default);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:var(--ds-radius-xs)} .rwyname:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.rwysay{color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rwydone{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.rwybar{display:flex;flex:0 0 64px;gap:2px} .rwybar i{flex:1;height:3px;border-radius:var(--ds-radius-full);background:var(--ds-border-default)} .rwybar i.d{background:var(--ds-fg-muted)} .rwybar i.c{background:var(--ds-status-needs-solid)}
+.rwydrive{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
+.pill.rwy-needs{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)} .pill.rwy-off{background:var(--red-tint);color:var(--red-ink)} .pill.rwy-move{background:var(--yellow-tint);color:var(--yellow-ink)}
+.rwyrest{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4);padding:var(--ds-space-8)!important;font:var(--ds-type-body);color:var(--ds-fg-muted)}
+.rwysec{margin-top:var(--ds-space-24)} .rwysec h2{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)}
+.rwycalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .rwycalls li:last-child{border-bottom:0} .rwycalls div{min-width:0} .rwycalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .rwycalls span{font:var(--ds-type-label);overflow-wrap:anywhere} .rwycalls .btn{flex-shrink:0}
+.rwynone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .rwynone .ic{color:var(--ds-fg-faint)} .rwynone h2{font:var(--ds-type-title-sm)} .rwynone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
+@container (max-width:860px){.rwyt:not(.parts) .rwyc-done{display:none}}
+@container (max-width:760px){.rwytrack{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px 28px;padding-block:var(--ds-space-4)} .rwytrack .rwyline{grid-column:1/-1;grid-row:2;height:20px;margin:0 var(--ds-space-8)} .rwytrack .rwyline i,.rwytrack .rwyline::after{top:8px} .rwytrack .rwyline .d{top:4px} .rwystages{display:none}
+  .rwymrow{grid-template-columns:minmax(0,1fr) auto 28px} .rwymrow{padding-block:var(--ds-space-4)} .rwymrow .rwysum{grid-column:1/-1;grid-row:2} .rwymrow time{display:none}}
+@container (max-width:640px){.rwyt .rwyc-at{display:none}}
+@media (prefers-reduced-motion:reduce){.rwyline .c{transition:none}}
+@container (max-width:520px){.rwyt:not(.parts) .rwyc-by{display:none}}
 .fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .fsempty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);text-align:center;padding:var(--sp-5)}
 .fsempty .ehx{color:var(--ds-fg-faint)}
@@ -1983,10 +2003,11 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 const WIN_ID = new URLSearchParams(location.search).get("win") || "main";
 const WIN_SCOPED_KEYS = new Set(["view", "seg", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
 function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
-const SEGS = ["overview", "list"], VIEWS = ["loft", "fullsend", ...SEGS];  // SEGS: the bar's segments. Full send has none: its box opens it, or a goal's Show in Center. Loft is the floor above, picked in the floor bar
-const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI or tasks view) opens on Overview
+const SEGS = ["overview", "list"], VIEWS = ["runway", "fullsend", ...SEGS];  // SEGS: the bar's segments. Full send has none: its box opens it, or a goal's Show in Center. Runway is the floor above, picked in the floor bar
+const savedView = k => { const v = localGet(k); return v === "loft" ? "runway" : VIEWS.includes(v) ? v : "overview" };  // loft: Runway's name until 2026-12
+const ui = {view: savedView("view"),  // a view no longer offered (the old CI or tasks view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
-  goal: null, goalAway: null, loftAll: false, seg: VIEWS.includes(localGet("seg")) ? localGet("seg") : "overview", floorSaid: null,  // Loft: the goal opened (a workspace of it), all of Chief's calls shown; the Center view to come back down to; the floor last told to the app
+  goal: null, goalAway: null, runwayAll: false, rwyAsk: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, seg: savedView("seg"), floorSaid: null,  // Runway: the goal opened (a workspace of it), all of Chief's calls shown, the question picked, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, why: "", t: 0};  // no snapshot yet: after 15s say so (why: the reason the host gave), and offer Retry
@@ -2580,7 +2601,7 @@ function searchKey(e){  // Esc clears the search, then leaves the field; Enter o
     e.preventDefault(); e.stopPropagation();  // the field's own: never also backs out of a stack or a page
     if (e.target.value) setSearch(""); else e.target.blur();
   } else if (e.key === "Enter" && !imeKey(e) && searching() && SEARCH.top) {
-    e.preventDefault(); ui.view === "fullsend" ? fsSelect(SEARCH.top) : ui.view === "loft" ? openGoal(SEARCH.top) : openPage(SEARCH.top);
+    e.preventDefault(); ui.view === "fullsend" ? fsSelect(SEARCH.top) : ui.view === "runway" ? openGoal(SEARCH.top) : openPage(SEARCH.top);
   }
 }
 const SQ3 = Math.sqrt(3);
@@ -3115,7 +3136,7 @@ function topBar(fsAll){
     bar._mode = "page"; bar._page = page; bar._board = null;
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
-    bar.append(h("button", {class:"btn back", id:"pb-back", onclick: closePage}, icon("chevron-left"), ui.view !== "loft" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
+    bar.append(h("button", {class:"btn back", id:"pb-back", onclick: closePage}, icon("chevron-left"), ui.view !== "runway" ? "Workspaces" : ui.goal ? "Goal" : "Runway"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
     const busy = agentBusy(p) || (p && ui.acting[p.name] ? "Greenlight is on it" : null);
@@ -3152,7 +3173,7 @@ function topBar(fsAll){
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, deskEl, segEl, h("button", {type:"button", class:"btn lftnew", id:"lft-new", onclick: newGoal}, icon("plus", 14), "New goal…"), qWrap, tailEl);
+    bar.append(titleEl, deskEl, segEl, h("button", {type:"button", class:"btn rwynew", id:"rwy-new", onclick: newGoal}, icon("plus", 14), "New goal…"), qWrap, tailEl);
     bar._mode = "board"; bar._page = null;
     bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", deskSig: ""};
   }
@@ -3175,7 +3196,7 @@ function topBar(fsAll){
       if (oldI) oldI.replaceWith(ni); else B.titleEl.append(ni);
     }
   }
-  bar.classList.toggle("loft", ui.view === "loft");
+  bar.classList.toggle("runway", ui.view === "runway");
   B.segEl.className = "seg" + (live ? "" : " wait");
   for (const v of SEGS) {
     const b = B.segBtns.get(v);
@@ -3705,7 +3726,7 @@ function footer(){
     } else se = null;
   }
   const np = parkedRows().length;  // the rail's count
-  const showParked = !!(np || ui.showParked && ui.snap?.pucks.some(p => isParked(p) && inView(p) && !fsOn(p))) && !ui.page && ui.view !== "loft";
+  const showParked = !!(np || ui.showParked && ui.snap?.pucks.some(p => isParked(p) && inView(p) && !fsOn(p))) && !ui.page && ui.view !== "runway";
   const fn = ui.snap && !shows("hex") ? counts() : null;
   const fnSig = fn ? ORDER.map(k => fn[k] || 0) : null;
   const bugSt = bugState();
@@ -4284,7 +4305,6 @@ function fsConfState(val = fsMinConf()){
   return {val, idx, zone, pct, yolo, custom, fillPct: (idx / (FS_ZONES.length - 1)) * 100, summary: zone.summary(pct)};
 }
 function fsConfSync(val){  // live drag preview and save settlement in place without rebuilding the range input
-  if (ui.view === "loft") return void (ui.page || renderMain());  // its own control: redrawn whole
   const el = document.getElementById("fs-dial");
   if (!el) return;
   const st = fsConfState(val);
@@ -4434,12 +4454,12 @@ function fsDial(){
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
-function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
+function fullSend(names, on, rows = [], exact){  // exact: to rows' own hosts, parked there or not (an Undo). Hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
   const sent = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
   for (const [i, n] of names.entries()) {
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
     // on: the twin working on the PR, on its own host (by name alone the app picks the Mac's copy, maybe a parked one)
-    const clicked = rows[i], w = on ? fsWorker(clicked) : null, row = on ? w : clicked, k = row ? fsTwin(row) : "";
+    const clicked = rows[i], w = on ? exact ? clicked : fsWorker(clicked) : null, row = on ? w : clicked, k = row ? fsTwin(row) : "";
     // skip when the copy it goes to is already Chief's: in full send before the click, or held on by an earlier pass (a stack with
     // its parked twin first sends the working one, then meets it). Holds are per host, so a second working twin still goes to its own
     if (on && w && isFS(w)) continue;
@@ -5653,9 +5673,9 @@ function pathInDirs(np, dirs){
 }
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
-/* ---------- Loft: your goals, the floor above Center ----------
-   A row is a goal, not a workspace: your own live work, grouped by campaign, MR or stacked MR. Reviews, parked work and goals of yours
-   that nobody is on stay in Center, as one count line. Anything that needs a lifecycle step's name to be understood belongs in Center. */
+/* ---------- Runway: the work you've handed to Chief, the floor above Center ----------
+   One question, then a track per change over five plain parts (RWY_STAGES), then what merged and how well it was checked. A goal is your
+   own live work, grouped by campaign, MR or stacked MR; one without Chief is a row in the folded table, and reviews stay in Center. */
 const goalTitle = p => {  // what it's for, without the forge's shorthand: "Draft: feat(x): add y (#7)" → "Add y"
   if (p.campaign && p.campaign.title) return String(p.campaign.title);
   const raw = String((p.mr && p.mr.title) || p.goal || p.name).split("\n")[0];
@@ -5692,7 +5712,7 @@ const GOAL_SAY = {mr_open: "Being built", ci_green: "Waiting on checks", no_conf
   milestone: "Almost ready for review", ready: "Almost ready for review", threads: "Working through review comments", approved: "Waiting for a reviewer", merge: "About to merge"};
 const WAITS = new Set(["ci_green", "review_bot", "approved"]);  // what goes on with nobody on it: anything else is just waiting for someone
 const askHits = (it, p) => it.wsAll ? it.wsAll.includes(p.name) && askedHere(it.asker, p) : it.path ? it.path === p.path : it.ws === p.name;  // a ping can name several: each of them has it
-const askOn = (it, p) => it.on.has(fsTwin(p));  // on: loftGoals' own, the workspaces it's about, whichever host's copy asks
+const askOn = (it, p) => it.on.has(fsTwin(p));  // on: runwayGoals' own, the workspaces it's about, whichever host's copy asks
 function goalPart(p, asks, usual, now, waits, asked){  // one workspace of a goal: {kind, say}. The goal takes its most urgent part's, so the two never disagree
   const own = asks.filter(it => askOn(it, p)), off = !gone(p) && goalOff([p], usual, now), busy = p.agent?.state === "working";
   if (own.some(it => it.tier !== "land") || asked.has(fsTwin(p)) || !gone(p) && waits.has(fsTwin(p))) return {kind: "needs", say: "Waiting on your answer"};
@@ -5703,7 +5723,7 @@ function goalPart(p, asks, usual, now, waits, asked){  // one workspace of a goa
   return {kind: isFS(p) || busy ? "track" : "quiet", say: isFS(p) || busy || WAITS.has(p.step) ? GOAL_SAY[p.step] || (busy ? "An agent is on it" : "Chief has the next step") : "Nobody is on it"};
 }
 const movedAt = p => num(newest(arr(p.activity))[0]?.ts) || Date.parse(p.mr?.updated_at || "") / 1000 || 0;
-function loftGoals(){  // {goals, reviews}: every goal of yours in this window's projects, most urgent first
+function runwayGoals(){  // {goals, reviews}: every goal of yours in this window's projects, most urgent first
   const view = wsKeys(inView), best = new Map(), now = Date.now() / 1000, fs = fsKeys(), driven = p => fs.has(fsTwin(p));  // driven: its workspace is Chief's, whichever host's copy stands for it
   const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || p.campaign || driven(p));
   for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
@@ -5727,69 +5747,191 @@ function loftGoals(){  // {goals, reviews}: every goal of yours in this window's
     return {id: fsTwin(lead), title: goalTitle(ps.find(p => p.campaign) || lead), every, ps, live, chief, held: every.filter(p => driven(p) && !gone(p)), items, part, kind, say, cur, at: Math.max(...every.map(movedAt))};
   });
   return {all: goals, more: queue.length, goals: goals.filter(g => g.live.length).sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind) || b.at - a.at), asks: asks.filter(it => it.tier !== "land"),  // a merge or a go-ahead is its goal's "Your move", not a question
-    reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length,
-    ps: all.filter(mine)};
+    reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length};
 }
-const loftKeys = id => document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.lftcard [id$="-more"], .lftcard [id$="-open"], #lft-back, .lftname)');  // the control in use is gone: the nearest that can't answer or hand over anything
+const runwayKeys = id => document.getElementById(id.replace(/^th-/, "tg-")) || document.querySelector('#main :is(.rwycard [id$="-more"], .rwycard [id$="-open"], #rwy-back, .rwyname)');  // the control in use is gone: the nearest that can't answer or hand over anything
 function openGoal(id){
   const main = document.getElementById("main"), was = ui.goal;
   if (id && !was) ui.goalTop = searching() ? 0 : main.scrollTop;
   ui.goal = id;
   if (id && searching()) setSearch(""); else renderMain();
   main.scrollTop = id ? 0 : num(ui.goalTop);
-  const e = document.getElementById(id ? "lft-back" : "tg-" + cssId(was || "")) || loftKeys("");
+  const e = document.getElementById(id ? "rwy-back" : "tg-" + cssId(was || "")) || !id && document.querySelector(`#main [data-goal="${cssId(was || "")}"]`) || runwayKeys("");
   e?.focus({preventScroll: true}); if (!id) e?.scrollIntoView({block: "nearest"});
   scheduleDashSave();
 }
 // An answered card leaves and something else takes its place: a second click on that spot was meant for the answer, as on the answer sheet (justSwapped)
-const LOFT_CLICK = {x: 0, y: 0};
+const RUNWAY_CLICK = {x: 0, y: 0};
 document.addEventListener("click", e => {
-  const same = !e.detail || Math.hypot(e.clientX - LOFT_CLICK.x, e.clientY - LOFT_CLICK.y) < 8;  // no detail: a key
-  if (same && Date.now() - (ui.loftAt || 0) < 400 && e.target.closest?.(".lft")) { e.preventDefault(); e.stopPropagation() } else Object.assign(LOFT_CLICK, {x: e.clientX, y: e.clientY});
+  const same = !e.detail || Math.hypot(e.clientX - RUNWAY_CLICK.x, e.clientY - RUNWAY_CLICK.y) < 8;  // no detail: a key
+  if (same && Date.now() - (ui.runwayAt || 0) < 400 && e.target.closest?.(".rwy")) { e.preventDefault(); e.stopPropagation() } else Object.assign(RUNWAY_CLICK, {x: e.clientX, y: e.clientY});
 }, true);
+// The question on the card changed by itself (answered elsewhere, or a costlier one came): keys pressed for the old one never answer the new one
+function runwaySwapped(typing){ ui.rwyHold = Math.max(num(ui.rwyHold), Date.now() + (typing ? 1500 : 400)) }
+addEventListener("keydown", e => {
+  const left = num(ui.rwyHold) - Date.now();
+  if (left <= 0 || ui.view !== "runway" || ui.page || ui.dq.open || ui.answering || inDialog() || e.metaKey || e.ctrlKey || e.altKey || e.key.length > 1 && !["Enter", "Backspace"].includes(e.key) || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) return;
+  e.preventDefault(); e.stopImmediatePropagation(); if (left > 400) ui.rwyHold = Date.now() + 1500;  // still typing the reply that lost its box
+}, true);
+addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
 const newGoal = () => post({cmd: "newGoal"});
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
-function loftDecision(it, goal, primary, alone){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a reply, its detail)
-  const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
-  const s = can.findIndex(a => a.suggested), safe = s > 2 ? [...can.slice(0, 2), can[s]] : can.slice(0, 3), sug = Math.min(s, 2), left = can.length - safe.length;
-  const run = a => { ui.loftAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.id); else dqResolve(it) };
-  const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, ""), land = it.tier === "land";
-  const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
-  return h("section", {class: "lftcard", "aria-label": it.title},
-    h("div", {class: "lfthold" + (land ? " land" : "")}, icon(land ? "your-move" : "needs", 14), h("span", {}, alone ? land ? "Ready for you" : p ? goalTitle({...p, campaign: null}) : it.meta : goal ? `Holds up ${goal.title}` : it.meta)),
-    h("h3", {}, (land || it.tier === "drift") && p ? goalTitle({...p, campaign: null}) : short(plain(it.tier === "agent" ? it.text : it.title), 160)), why ? h("p", {}, short(plain(why), 220)) : null,
-    it.deadline ? h("p", {class: "lftdue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
-    h("div", {class: "lftacts"}, it.sending ? h("span", {class: "muted"}, "Sending…")
-      : [...(safe.length ? safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "btn sm" + (primary && i === sug ? " primary" : ""), title: a.detail || null, onclick: () => run(a)}, a.label))
-        : [h("button", {type: "button", id: id + "-open", class: "btn sm" + (primary ? " primary" : ""), onclick: open}, land ? "Review…" : "Answer…")]),
-      safe.length ? h("button", {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open}, left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…") : null,
-      it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
-        : h("button", {type: "button", id: id + "-ask", class: "btn quiet sm", onclick: () => goalAsk(p, `Help me decide: ${it.title}`,
-          `I have to decide something${it.ws ? ` for workspace ${it.ws}` : ""}. Explain what each choice means and what you recommend. Don't act on it.`,
-          `Options: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nThe decision: "${it.title}". ${it.text || ""}`)}, "Ask Chief…")]));
+function runwayDecision(it, goal, first){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a trust prompt)
+  const id = "td-" + cssId(it.id), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
+  const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
+  const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
+  const sent = label => { ui.rwySent = {id: it.id, label, at: Date.now()}; ui.rwyAsk = null };
+  const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.id); if (!it.key.startsWith("a:")) { sent(a.label); dqTold(it, a.label) } dqResolve(it) };
+  const read = () => it.read?.();  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)
+  const say = () => { const t = dqDraft(it).trim(); if (!t) return; read(); if (!dqStill(it)) return; ui.runwayAt = Date.now(); sent(t); if (dqSend(it, t) === false) { ui.rwySent = null; ui.rwyAsk = it.id; renderMain() } };
+  const told = ui.dq.told[it.id], err = told?.why && isAsk(told.ask, it) ? `Didn’t send ${told.label ? `“${short(told.label, 60)}”` : "your answer"}: ${short(told.why, 160)}` : "", say0 = `${id}-${h32(askSame(it))}-say`;  // say0: an agent's next question has the same key, and its own box: the caret never moves on to it
+  const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, "");
+  const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note, lines = q ? q.parts.flatMap(x => safeHttpUrl(x) ? [x] : x.split("\n")).filter(x => x.trim()) : [];
+  const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle({...p, campaign: null}) : it.meta;
+  return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.id}\n${askSame(it)}\n${it.menu || ""}`},
+    h("div", {class: "rwyask"},
+      h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
+      h("h2", {}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
+      q ? rest.slice(0, 4).map(l => safeHttpUrl(l) ? askPara(l) : h("p", {}, short(plain(l), 400))) : why ? h("p", {}, short(plain(why), 400)) : null,
+      facts.length || best ? h("dl", {}, [...facts.map(l => [ASK_PART.exec(l)[1], l.replace(ASK_PART, "")]), ...(best ? [["Chief suggests", `${can[0].label}: ${best}`]] : [])].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, short(plain(v), 400))])) : null,
+      it.deadline ? h("p", {class: "rwydue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
+      err ? h("p", {class: "rwydue", role: "alert"}, err) : null),
+    h("div", {class: "rwyans"}, it.sending ? h("span", {class: "muted"}, "Sending…")
+      : [...safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
+          h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null))),
+        it.reply && !(it.actions.length && !can.length) ? h("form", {class: "rwyreply", onsubmit: e => { e.preventDefault(); say() }}, h("input", {type: "text", id: say0, autocomplete: "off", placeholder: safe.length ? "Or tell Chief something else" : "Write your answer", "aria-label": `Your answer: ${short(it.title, 80)}`,
+          value: dqDraft(it), oninput: e => { ui.rwyAsk = it.id; read(); dqDrafted(it, e.target.value) }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
+        h("div", {class: "rwyacts"}, h("button", safe.length ? {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open} : {type: "button", id: id + "-open", class: "btn sm" + (first ? " primary" : ""), onclick: open},
+            safe.length ? left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…" : land ? "Review…" : "Answer…"),
+          it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
+            : h("button", {type: "button", id: id + "-ask", class: "btn quiet sm", onclick: () => goalAsk(p, `Help me decide: ${it.title}`,
+              `I have to decide something${it.ws ? ` for workspace ${it.ws}` : ""}. Explain what each choice means and what you recommend. Don't act on it.`,
+              `Options: ${it.actions.map(a => a.label).join("; ") || "a reply in words"}.\nThe decision: "${it.title}". ${it.text || ""}`)}, "Ask Chief…"))]));
 }
-const goalPill = k => h("span", {class: "pill lft-" + k}, icon(GOAL_KINDS[k][0], 12, "pg"), GOAL_KINDS[k][1]);
-const goalBar = g => !g.cur.of ? null : h("div", {class: "lftdone", title: `${g.cur.n} of ${g.cur.of} ${g.cur.unit} done`}, h("span", {class: "lftbar", "aria-hidden": "true"}, Array.from({length: g.cur.of}, (_, i) => h("i", {class: i < g.cur.n ? "d" : i === g.cur.n && g.kind === "needs" ? "c" : null}))),
+const prLink = mr => !mr?.iid ? null : safeHttpUrl(mr.web_url) ? h("a", {class: "rwypr", href: mr.web_url, title: `Open ${mrRef(mr)} on ${forgeName(mr)}`}, mrRef(mr)) : h("span", {class: "rwypr"}, mrRef(mr));
+const goalPill = k => h("span", {class: "pill rwy-" + k}, icon(GOAL_KINDS[k][0], 12, "pg"), GOAL_KINDS[k][1]);
+const goalBar = g => !g.cur.of ? null : h("div", {class: "rwydone", title: `${g.cur.n} of ${g.cur.of} ${g.cur.unit} done`}, h("span", {class: "rwybar", "aria-hidden": "true"}, Array.from({length: g.cur.of}, (_, i) => h("i", {class: i < g.cur.n ? "d" : i === g.cur.n && g.kind === "needs" ? "c" : null}))),
   h("span", {}, `${g.cur.n} of ${g.cur.of} ${g.cur.unit}`));
 const handLabel = g => g.chief.length ? "Hand over the rest" : "Hand to Chief";
-const goalDrive = (g, id) => g.chief.length === g.live.length ? h("span", {}, "Chief") : h("span", {class: "lftdrive"}, g.chief.length ? h("span", {}, `Chief, ${g.chief.length} of ${g.live.length}`) : null,
+const goalDrive = (g, id) => g.chief.length === g.live.length ? h("span", {}, "Chief") : h("span", {class: "rwydrive"}, g.chief.length ? h("span", {}, `Chief, ${g.chief.length} of ${g.live.length}`) : null,
   h("button", {type: "button", id, class: "btn sm", "aria-label": `${handLabel(g)}: ${g.title}`, onclick: e => { e.stopPropagation(); const ps = g.live.filter(p => !g.chief.includes(p)); fullSend(ps.map(p => p.name), true, ps) }}, handLabel(g)));
-function loftConf(){
-  const st = fsConfState();
-  return h("div", {class: "lftconf"}, h("div", {}, h("span", {id: "lft-confl"}, "Confidence"), h("div", {class: "seg", role: "group", "aria-labelledby": "lft-confl"}, FS_ZONES.map((z, i) =>
-    h("button", {type: "button", id: "lft-z-" + z.key, "aria-pressed": String(i === st.idx), title: z.detail, onclick: () => setFsConf(z.threshold)}, z.name)))), h("p", {}, st.summary));
+/* What Runway remembers between visits: when you last looked (since: before this visit, seen: the latest look) and the merges you cleared.
+   One record for every window, in localStorage and in the app's saved state (localStorage's can be lost at a quit): the newer one wins. */
+const RWY_GAP = 900, RWY_CLEARED = 500;  // away this long is a new visit; ponytail: the newest 500 cleared merges, more than the 200 a host keeps
+function rwyMem(v){
+  if (v === undefined) try { v = JSON.parse(localGet("runway")) } catch { v = null }
+  const n = x => Number.isFinite(x) && x > 0 ? x : 0, o = v && typeof v === "object" ? v : {};
+  return {since: n(o.since), seen: n(o.seen), clearedAt: n(o.clearedAt), at: n(o.at), cleared: arr(o.cleared).filter(k => typeof k === "string").slice(-RWY_CLEARED)};
+}
+function rwyKeep(m, at = Date.now()){ localSet("runway", JSON.stringify(rwyMem({...m, at}))); scheduleDashSave() }
+function rwyLooked(now){  // when you last looked, and that you're looking now
+  const m = rwyMem(), since = !m.seen ? now - 86400 : now - m.seen > RWY_GAP ? m.seen : m.since || now - 86400;
+  if (document.hasFocus() && document.visibilityState === "visible" && (now - m.seen > 60 || !m.since)) rwyKeep({...m, since, seen: Math.floor(now)}, m.at);  // a look isn't a change: a launch's first one must not beat the clears the app saved
+  return since;
+}
+/* Where a change is between Build and Merge. The five stages are Runway's own words for whatever steps its repo has: a repo's order is kept, so
+   a step never sits behind the one before it, and one Runway doesn't know stays in its neighbour's stage. */
+const RWY_STAGES = ["Build", "Review", "Check", "Try it out", "Merge"];
+const RWY_AT = {freeform: 0, mr_open: 0, reviewed: 1, review_bot: 1, review: 1, approved: 1, threads: 1, ci_green: 2, no_conflicts: 2, verified: 3, tried: 3, merge: 4, deploy: 4};
+function rwyPos(p, step){  // {stage, at}: at is 0 to 1 along the track, null for a step this repo's order hasn't got
+  const steps = arr(p.steps), rev = steps.findIndex(k => RWY_AT[k] === 1), i = steps.indexOf(step);
+  if (i < 0) return step === "freeform" ? {stage: 0, at: .05} : null;
+  let last = 0;
+  const st = steps.map((k, j) => last = Math.max(last, Object.hasOwn(RWY_AT, k) ? RWY_AT[k] === 2 && j < rev ? 0 : RWY_AT[k] : last));  // checks before the review are part of building
+  const same = st.filter(x => x === st[i]).length, k = i - st.indexOf(st[i]);
+  return {stage: st[i], at: (st[i] + (k + 1) / (same + 1)) / 5};
+}
+function rwyTrack(p, since){  // {stage, now, was, at, back}: was is where it stood at `since`, at is when it last changed step
+  const c = fsCur(p), here = rwyPos(p, p.step) || rwyPos(p, c.steps[c.cur]) || {stage: 0, at: .05};
+  let was = null, at = 0;
+  for (const e of fsAsc(arr(p.activity))) {
+    const m = e?.kind === "stage" && FS_ST.exec(String(e.summary || ""));
+    if (!m || m[1] === m[4]) continue;
+    const from = m[1] ? rwyPos(p, m[1])?.at : 0;
+    if (num(e.ts) <= since) was = rwyPos(p, m[4])?.at ?? null; else if (was === null) was = from ?? null;
+    at = num(e.ts);
+  }
+  return {stage: here.stage, now: here.at, was: Math.min(was ?? here.at, here.at), back: was !== null && was > here.at + .001, at};
+}
+const mergedTs = p => Date.parse(p.mr?.merged_at || "") / 1000 || arr(p.activity).reduce((m, e) => e?.kind === "merge" && e.ok !== false ? Math.max(m, num(e.ts)) : m, 0);
+function runwayMerged(){  // every merge of yours still here, newest first: a cleaned-up workspace's comes from its host's record (merged.json)
+  const by = new Map(), gone = new Set(rwyMem().cleared);
+  for (const p of [...arr(ui.snap?.merged), ...arr(ui.snap?.pucks)]) {
+    const k = mrKey(p);
+    if (!k || p.mr.state !== "merged" || p.mr.role === "review" || p.step === "review" || gone.has(k) || !inView(p)) continue;
+    const q = by.get(k);
+    by.set(k, {k, p: q && !p.mr.verify && q.p.mr.verify ? {...p, mr: {...p.mr, verify: q.p.mr.verify}} : p, ts: mergedTs(p) || q?.ts || 0});
+  }
+  return [...by.values()].sort((a, b) => b.ts - a.ts);
+}
+function rwyClear(rows, all){
+  const m = rwyMem(), ks = rows.map(r => r.k);
+  ui.rwyUndo = {ks, clearedAt: m.clearedAt};
+  rwyKeep({...m, cleared: [...m.cleared, ...ks], clearedAt: all && !ui.paths ? Math.floor(Date.now() / 1000) : m.clearedAt});
+  renderMain(); document.getElementById("rwy-undo")?.focus({preventScroll: true});
+}
+function rwyUndo(){
+  const m = rwyMem(), u = ui.rwyUndo; if (!u) return;
+  ui.rwyUndo = null; rwyKeep({...m, cleared: m.cleared.filter(k => !u.ks.includes(k)), clearedAt: u.clearedAt});
+  renderMain(); (document.getElementById("rwy-clear") || runwayKeys(""))?.focus({preventScroll: true});
+}
+const RWY_PROOF = [["goal", "Does the job"], ["bugs", "Bugs"], ["reliability", "Reliability"], ["security", "Security"], ["speed", "Speed"], ["design", "Design"], ["clean_code", "Clean code"], ["ux", "Look and feel"]];
+function rwyProof(p){  // [{name, state: full|part|none, note}]: only what was recorded. A quality nobody recorded is "not checked", never assumed
+  const mr = p.mr || {}, v = mr.verify, rec = v?.quality || {}, sure = v?.phase === "pass", sc = k => v?.scores?.[k];
+  const gap = arr(v?.unproven).length, gates = arr(v?.gates).filter(g => g?.ok).map(g => String(g.name)), by = n => n >= 4 ? "full" : n >= 3 ? "part" : "none", ci = mr.pipeline === "success", ok = num(mr.approvals);
+  const from = {
+    goal: sc("goal_fit") && [by(num(sc("goal_fit").score)), sc("goal_fit").note],
+    bugs: (ci || ok > 0) && [ci && ok > 0 ? "full" : "part", [ci && "Its checks passed", ok > 0 && `${ok} approval${ok > 1 ? "s" : ""}`].filter(Boolean).join(", ")],
+    reliability: sc("surface_realism") && [gap ? "part" : by(num(sc("surface_realism").score)), gap ? `Not proven: ${v.unproven[0]}` : sc("surface_realism").note],
+    speed: gates.some(g => /perf/.test(g)) && ["part", "The speed check passed"],
+    ux: sc("ux_craft") && [by(num(sc("ux_craft").score)), sc("ux_craft").note],
+  };
+  return RWY_PROOF.filter(([k]) => k !== "ux" || rec.ux || from.ux).map(([k, name]) => {
+    const r = rec[k], [st, note] = r && ["full", "part", "none"].includes(r.state) ? [r.state, r.note] : from[k] || ["none", ""];
+    const cap1 = st === "full" && v && !sure && (k !== "bugs" || !!r);  // bugs from CI and approvals stand without a try-out
+    return {name, state: cap1 ? "part" : st, note: cap1 ? `${v.phase === "verify" ? "Changed after its try-out" : "Merged before its try-out passed"}. ${note || ""}`.trim() : note || (st === "none" ? "Not checked" : "")};
+  });
+}
+function rwySum(ps){
+  const none = ps.filter(x => x.state === "none"), part = ps.filter(x => x.state === "part");
+  return none.length === ps.length ? "No proof recorded" : none.length ? `${none.length === 1 ? none[0].name : none.length} not checked${part.length ? `, ${part.length} partly` : ""}` : part.length ? `${part.length} partly checked` : "All checked";
+}
+const rwyMark = s => h("i", {class: "rwymark " + s});
+function rwyMergedEl({k, p, ts}, rows){
+  const proof = rwyProof(p), on = ui.rwyOpen === k, id = "rm-" + cssId(k), title = goalTitle({...p, campaign: null}), flip = () => { ui.rwyOpen = on ? null : k; renderMain() }, when = ts ? fsDayClock(ts) : "";
+  return h("li", {class: "rwym"}, h("div", {class: "rwymrow", onclick: e => { if (!e.target.closest("a, button")) flip() }},
+      h("div", {class: "rwyt0"}, h("button", {type: "button", id, class: "rwyname", "aria-expanded": String(on), title, onclick: flip}, title), prLink(p.mr)),
+      h("span", {class: "rwymarks", "aria-hidden": "true"}, proof.map(x => rwyMark(x.state))), h("span", {class: "rwysum"}, rwySum(proof)), h("time", {}, when),
+      h("button", {type: "button", id: id + "-x", class: "btn ico", "aria-label": `Clear ${title}`, title: "Clear from this list", onclick: e => { if (e.detail < 2) rwyClear(rows.filter(r => r.k === k)) }}, icon("close", 12))),
+    on ? h("ul", {class: "rwyproof"}, proof.map(x => h("li", {}, rwyMark(x.state), h("div", {}, h("b", {}, x.name + {full: "", part: ": partly checked", none: ": not checked"}[x.state]), x.note && x.note !== "Not checked" ? short(x.note, 240) : null)))) : null);
+}
+const rwyFor = p => num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";  // how long Chief has had it
+const RWY_URGENT = ["needs", "off", "move"];
+const rwyPart = (g, p) => RWY_URGENT.includes(g.kind) && !g.live.some(q => RWY_URGENT.includes(g.part.get(q)?.kind)) ? g : g.part.get(p);  // what waits can be about a part that merged, with no track: the goal's own say it
+function rwyTrackEl({p, g, t}, since){
+  const {kind, say} = rwyPart(g, p), title = goalTitle({...p, campaign: null}), now = Date.now() / 1000, own = g.items.filter(it => it.tier !== "land"), asks = (own.some(it => askOn(it, p)) ? own.filter(it => askOn(it, p)) : own).map(it => num(it.ts)).filter(Boolean), from = kind === "track" ? t.at : kind === "needs" && asks.length ? Math.min(...asks) : 0, held = from ? dur(now - from) : "", had = rwyFor(p);  // a question counts from when it was asked
+  const back = t.back && kind === "track", dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", pc = x => `${(x * 100).toFixed(1)}%`, moved = t.now - t.was > .001;
+  const text = back ? `Sent back to ${RWY_STAGES[t.stage]}` : say;
+  return h("li", {class: "rwytrack"},
+    h("div", {class: "rwyt0"}, h("button", {type: "button", id: "tr-" + cssId(fsTwin(p)), "data-goal": cssId(g.id), class: "rwyname", title: g.ps.length > 1 ? `${title}\nPart of ${g.title}` : title, onclick: () => openGoal(g.id)}, title), prLink(p.mr)),
+    h("div", {class: "rwyline", role: "img", "aria-label": `In ${RWY_STAGES[t.stage]}${moved ? `, moved since ${fsDayClock(since)}` : ""}`}, h("i", {class: "a"}), h("i", {class: "b", style: `width:${pc(t.was)}`}), moved ? h("i", {class: "c", style: `left:${pc(t.was)};width:${pc(t.now - t.was)}`}) : null, h("i", {class: "d" + (dot && " k-" + dot), style: `left:${pc(t.now)}`})),
+    h("div", {class: "rwysay", title: text}, held ? `${text}, ${held}` : text), h("div", {class: "rwyfor", title: had ? `Chief has had it since ${fsDayClock(num(p.full_send_since))}` : null}, had),
+    h("button", {type: "button", id: "tb-" + cssId(fsTwin(p)), class: "btn ico", "aria-label": `Return ${title} to Center`, title: "Return to Center. Chief stops driving it", onclick: e => { if (e.detail < 2) rwyReturn(p, g, title) }}, icon("hex", 16)));  // a double-click's second would send back the row that slid up
+}
+function rwyReturn(p, g, title){  // off the runway, every held copy of its MR with it; the work itself isn't touched
+  const k = mrKey(p), ps = g.held.filter(q => fsTwin(q) === fsTwin(p) || k && mrKey(q) === k);
+  ui.rwyBack = {title, ks: ps.map(fsTwin), at: Date.now(), had: arr(ui.snap?.pucks).filter(q => isFS(q) && ps.some(x => fsTwin(x) === fsTwin(q))).map(parkKey)};  // had: the hosts' copies Chief drove, and Undo hands back only those
+  fullSend(ps.map(q => q.name), false, ps); document.getElementById("rwy-back-undo")?.focus({preventScroll: true});
+}
+function rwyBackEl(){  // for five minutes, or until Chief has it again
+  const b = ui.rwyBack, ps = b && Date.now() - b.at < 300e3 ? arr(ui.snap?.pucks).filter(p => b.ks.includes(fsTwin(p))) : [];
+  const back = ps.filter(p => b.had.includes(parkKey(p)));
+  if (!back.length || ps.some(isFS)) return null;
+  return h("div", {class: "rwyundo", role: "status"}, h("span", {}, `${short(b.title, 80)} is back in Center. Chief has stopped driving it.`),
+    h("button", {type: "button", id: "rwy-back-undo", class: "btn quiet sm", onclick: () => { ui.rwyBack = null; fullSend(back.map(p => p.name), true, back, true); runwayKeys("tb-" + cssId(b.ks[0]))?.focus({preventScroll: true}) }}, "Undo"));
 }
 const COUNT = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
-const dayOf = ts => { const d = new Date(ts * 1000); return d.toDateString() === new Date().toDateString() ? "Today" : d.toLocaleDateString([], {weekday: "short"}) };
-function loftShipped(ps){  // this week's merges among the workspaces still here. ponytail: a cleaned-up workspace takes its merge along, so no total is claimed; the journal has them all
-  const since = Date.now() / 1000 - 7 * 86400, seen = new Map();
-  for (const p of ps) {
-    const ts = arr(p.activity).reduce((m, e) => e?.kind === "merge" && e.ok !== false ? Math.max(m, num(e.ts)) : m, 0) || Date.parse(p.mr?.merged_at || "") / 1000 || 0, k = mrKey(p) || fsTwin(p);
-    if (gone(p) && ts >= since && !seen.has(k)) seen.set(k, {p, ts});
-  }
-  return [...seen.values()].sort((a, b) => b.ts - a.ts).slice(0, 8);
-}
-function loftCalls(goals){  // the choices Chief made without you in the last day, a goal that shipped since included
+function runwayCalls(goals){  // the choices Chief made without you in the last day, a goal that shipped since included
   const since = Date.now() / 1000 - 86400;
   return goals.flatMap(g => g.every.flatMap(p => arr(p.activity).filter(e => e?.kind === "decided" && e.ok !== false && num(e.ts) >= since && fsBy(e, p).startsWith("Chief")).map(e => ({g, p, e})))).sort((a, b) => num(b.e.ts) - num(a.e.ts));
 }
@@ -5797,67 +5939,82 @@ function loftCalls(goals){  // the choices Chief made without you in the last da
 // on it says they're still to come. The list stands in, and the goal opens again where you were once it's back, unless you've done something
 // since (or left for another view: renderMain).
 for (const type of ["pointerdown", "keydown", "wheel"]) window.addEventListener(type, e => {  // window: an overlay takes its Esc there (OverlayStack)
-  if (!ui.goalAway || ui.view !== "loft" || ui.page || ["Meta", "Control", "Alt", "Shift"].includes(e.key)) return;
+  if (!ui.goalAway || ui.view !== "runway" || ui.page || ["Meta", "Control", "Alt", "Shift"].includes(e.key)) return;
   ui.goal = ui.goalAway = null; scheduleDashSave();
 }, {capture: true, passive: true});
-function renderLoft(main, keep){  // returns where to leave the scroll
-  const {all, goals, asks, more, reviews, ps} = loftGoals(), open = ui.goal && goals.find(g => g.every.some(p => fsTwin(p) === ui.goal));
-  main.classList.add("lftmode");
+function renderRunway(main, keep){  // returns where to leave the scroll
+  const {all, goals, asks, more, reviews} = runwayGoals(), open = ui.goal && goals.find(g => g.every.some(p => fsTwin(p) === ui.goal));
+  main.classList.add("rwymode");
   const away = ui.goalAway;
   ui.goalAway = !open && ui.goal ? away || {top: keep} : null;
   if (open && !searching()) { renderGoal(main, open); return away ? away.top : keep }  // a search looks through the goals: clearing it goes back to this one
-  const hit = g => g.title.toLowerCase().includes(ui.q.trim().toLowerCase()) || g.ps.some(matches), rows = searching() ? goals.filter(hit) : goals.filter(g => g.kind !== "quiet"), quiet = searching() ? 0 : goals.length - rows.length;
-  if (searching()) SEARCH.top = rows[0]?.id || null;
-  const n = asks.length, driven = goals.filter(g => g.chief.length).length, calls = loftCalls(all), shipped = loftShipped(ps), rest = [quiet && `${quiet} quiet goal${quiet > 1 ? "s" : ""} of yours`, reviews && !searching() && `${reviews} review${reviews > 1 ? "s" : ""}`].filter(Boolean);
-  const count = (k, one, many) => { const c = goals.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
+  const find = searching(), q = ui.q.trim().toLowerCase(), hit = g => g.title.toLowerCase().includes(q) || g.ps.some(matches), now = Date.now() / 1000, since = rwyLooked(now);
+  const order = RWY_URGENT, urgent = k => (order.indexOf(k) + 4) % 4, seen = find ? goals.filter(hit) : goals;
+  const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))), tracks = driven.filter(({g}) => seen.includes(g)).sort((a, b) => urgent(rwyPart(a.g, a.p).kind) - urgent(rwyPart(b.g, b.p).kind) || b.t.now - a.t.now);
+  const rows = seen.filter(g => g.chief.length < g.live.length), folds = tracks.length > 0 && !find, shut = folds && !ui.rwyGoals;  // the goals Chief hasn't got (all of): a count while he has others, the list when he has none
+  if (find) SEARCH.top = (tracks[0]?.g || rows[0])?.id || null;
+  const n = asks.length, T = tracks.length, calls = runwayCalls(all), merged = runwayMerged().filter(r => !find || `${goalTitle({...r.p, campaign: null})} ${mrRef(r.p.mr)}`.toLowerCase().includes(q)), drives = driven.length > 0, judged = drives ? goals.filter(g => g.chief.length) : goals;  // a search narrows the lists, never the heading
+  const count = (k, one, many) => { const c = judged.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
+  const look = goals.filter(g => g.chief.length < g.live.length && !judged.includes(g) && order.includes(g.kind)).length;
   const {empty, part, bad, say} = boardGap(), noGoals = empty || part && !goals.length;  // no board to judge by: say that, never "Nothing needs you"
   const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
-    || count("needs", "goal needs you", "goals need you") || empty || part || (more ? "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
-  const goalOf = it => goals.find(g => g.items.includes(it));
-  const row = g => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openGoal(g.id) }},
-    h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "lftname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "lftsay"}, g.say)),
-    h("td", {}, goalPill(g.kind)), h("td", {class: "lftc-done"}, goalBar(g)), h("td", {class: "lftc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "lftc-at"}, g.at ? ago(Math.max(0, Date.now() / 1000 - g.at) / 3600) : ""));
-  const loftEmpty = () => {
-    const newBtn = () => h("button", {type: "button", id: "lft-first", class: "btn", onclick: newGoal}, "New goal…");
-    const [ic, h2, body, btn] = searching()
-      ? ["search", "No goals match", "Center's search looks through every workspace.", h("button", {type: "button", id: "lft-center", class: "btn", onclick: () => toView("overview")}, "Search in Center")]
+    || count("needs", "goal needs you", "goals need you") || empty || part || (bad ? "Couldn’t check your workspaces" : look || more ? drives ? "Chief needs nothing from you" : "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
+  const free = tracks.filter(({p, g}) => !order.includes(rwyPart(g, p).kind)).length, landed = merged.filter(r => r.ts > since).length, went = tracks.filter(({t}) => t.now - t.was > .001).length, sent = ui.rwySent && Date.now() - ui.rwySent.at < 300e3 && !asks.some(it => it.id === ui.rwySent.id) ? ui.rwySent : null;
+  const has = !free ? "" : free < T ? `Chief has the other ${free === 1 ? "change" : `${free} changes`}` : `Chief has ${T === 1 ? "the one change" : T === 2 ? "both changes" : `all ${T} changes`}`;
+  const sub = find ? "" : [bad && `${say.replace(/[.\s]+$/, "")}.`, sent && `Sent: “${short(sent.label, 80)}”.`, has && `${has}${sent && !n ? ", and will ask if that changes" : ""}.`, !T && goals.length && "Chief isn't driving anything yet.",
+    (landed || went) && `${[landed && `${landed} merged`, went && `${went} moved forward`].filter(Boolean).join(" and ")} since you last looked.`, look && T && `${look} goal${look > 1 ? "s" : ""} without Chief could use a look.`].filter(Boolean).join(" ");
+  const goalOf = it => goals.find(g => g.items.includes(it)), ask = asks.find(it => it.id === ui.rwyAsk) || asks[0], next = asks.filter(it => it !== ask);
+  const row = g => h("tr", {class: "rwyrow", onclick: e => { if (!e.target.closest("button, a")) openGoal(g.id) }},
+    h("td", {}, h("button", {type: "button", id: "tg-" + cssId(g.id), class: "rwyname", onclick: () => openGoal(g.id)}, g.title), h("div", {class: "rwysay"}, g.ps.length === 1 && g.ps[0].mr?.iid ? [prLink(g.ps[0].mr), " "] : null, g.say)),
+    h("td", {}, goalPill(g.kind)), h("td", {class: "rwyc-done"}, goalBar(g)), h("td", {class: "rwyc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "rwyc-at"}, g.at ? ago(Math.max(0, now - g.at) / 3600) : ""));
+  const runwayEmpty = () => {
+    const newBtn = () => h("button", {type: "button", id: "rwy-first", class: "btn", onclick: newGoal}, "New goal…");
+    const [ic, h2, body, btn] = find
+      ? ["search", "No goals match", "Center's search looks through every workspace.", h("button", {type: "button", id: "rwy-center", class: "btn", onclick: () => toView("overview")}, "Search in Center")]
       : noGoals ? (bad ? ["bolt", "No goals to show", say, null] : ["bolt", "Your goals appear here", say, newBtn()])
-      : goals.length ? ["bolt", "Nothing is moving", "Hand one of your quiet goals to Chief from Center.", null]
       : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", newBtn()];
-    return h("div", {class: "lftnone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
+    return h("div", {class: "rwynone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
   };
-  main.append(h("div", {class: "lft"},
-    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, head),
-      noGoals ? null : h("p", {}, goals.length ? `Chief is driving ${driven} of ${goals.length} goal${goals.length === 1 ? "" : "s"}` : "No goals under way")), loftConf()),
-    n && !searching() ? h("div", {class: "lftcards"}, asks.slice(0, 2).map((it, i) => loftDecision(it, goalOf(it), !i))) : null,
-    n > 2 && !searching() ? h("button", {type: "button", id: "lft-queue", class: "btn quiet sm lftall", onclick: () => window.mc.queue(true)}, `${n - 2} more waiting…`) : null,
-    rows.length ? h("table", {class: "lftt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "lftc-done"}, "Done"), h("th", {scope: "col", class: "lftc-by"}, "Driven by"), h("th", {scope: "col", class: "lftc-at"}, "Moved"))),
-      h("tbody", {}, rows.map(row)))
-      : loftEmpty(),
-    rest.length ? h("p", {class: "lftrest"}, `Also in Center: ${rest.join(" and ")}`, h("button", {type: "button", id: "lft-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,
-    shipped.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Shipped lately"), h("ul", {class: "lftship"}, shipped.map(({p, ts}) => h("li", {}, icon("done", 14), h("span", {}, goalTitle({...p, campaign: null})), h("span", {class: "muted"}, dayOf(ts)))))) : null,
-    calls.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Decided for you in the last day", h("span", {class: "muted"}, String(calls.length)),
-        calls.length > 3 ? h("button", {type: "button", id: "lft-calls", class: "btn quiet sm", "aria-expanded": String(ui.loftAll), onclick: () => { ui.loftAll = !ui.loftAll; renderMain() }}, ui.loftAll ? "Show fewer" : "Show all") : null),
-      h("ul", {class: "lftcalls"}, (ui.loftAll ? calls : calls.slice(0, 3)).map(({g, p, e}, i) => h("li", {title: e.detail || null}, h("div", {}, h("b", {}, cap(short(String(e.summary || "").replace(/^Chief\s+/, ""), 160))), h("span", {class: "muted"}, g.title)),
-        h("button", {type: "button", id: "lft-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
+  const some = ui.rwyAll || find ? merged : merged.slice(0, 10), undo = ui.rwyUndo, clearedAt = rwyMem().clearedAt;
+  main.append(h("div", {class: "rwy"},
+    h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, head), sub && !noGoals ? h("p", {role: "status"}, sub) : null)),
+    ask && !find ? runwayDecision(ask, goalOf(ask), true) : null,
+    next.length && !find ? h("div", {class: "rwynext"}, next.slice(0, 3).map((it, i) => h("button", {type: "button", id: "rwy-n-" + i, class: "btn quiet sm", onclick: () => { ui.runwayAt = Date.now(); ui.rwyAsk = it.id; renderMain() }}, `Next: ${short(dqLine(it.title), 120)}`)),
+      next.length > 3 ? h("button", {type: "button", id: "rwy-queue", class: "btn quiet sm", onclick: () => window.mc.queue(true)}, `${next.length - 3} more waiting…`) : null) : null,
+    T ? h("section", {class: "rwysec", "aria-label": "On the way"}, h("div", {class: "rwytrack hd", "aria-hidden": "true"}, h("span", {class: "rwysince"}, "On the way", h("span", {}, h("i", {class: "rwykey"}), `moved since ${fsDayClock(since)}`)), h("div", {class: "rwystages"}, RWY_STAGES.map(s => h("span", {}, s))), h("span", {}, "Now"), h("span", {class: "rwyfor"}, "With Chief")),
+      h("ul", {}, tracks.map(x => rwyTrackEl(x, since)))) : null,
+    find ? null : rwyBackEl(),
+    merged.length || undo && !find ? h("section", {class: "rwysec", id: "rwy-merged"}, h("h2", {}, clearedAt ? `Merged since ${fsDayClock(clearedAt)}` : "Merged", merged.length ? h("span", {class: "muted"}, String(merged.length)) : null,
+        merged.length && !find ? h("button", {type: "button", id: "rwy-clear", class: "btn quiet sm", onclick: () => rwyClear(merged, true)}, "Clear all") : null),
+      undo && !find ? h("div", {class: "rwyundo", role: "status"}, `Cleared ${undo.ks.length} merged change${undo.ks.length > 1 ? "s" : ""}.`, h("button", {type: "button", id: "rwy-undo", class: "btn quiet sm", onclick: rwyUndo}, "Undo")) : null,
+      h("ul", {}, some.map(r => rwyMergedEl(r, merged))),
+      merged.length > 10 && !find ? h("button", {type: "button", id: "rwy-all", class: "btn quiet sm", "aria-expanded": String(!!ui.rwyAll), onclick: () => { ui.rwyAll = !ui.rwyAll; renderMain() }}, ui.rwyAll ? "Show fewer" : `Show ${merged.length - 10} more`) : null) : null,
+    rows.length && folds ? h("section", {class: "rwysec"}, h("h2", {}, `${rows.length} goal${rows.length > 1 ? "s aren't" : " isn't"} fully with Chief`, h("button", {type: "button", id: "rwy-goals", class: "btn quiet sm", "aria-expanded": String(!shut), onclick: () => { ui.rwyGoals = shut; renderMain() }}, shut ? "Hand some over…" : "Hide"))) : null,
+    rows.length && !shut ? h("table", {class: "rwyt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "rwyc-done"}, "Done"), h("th", {scope: "col", class: "rwyc-by"}, "Driven by"), h("th", {scope: "col", class: "rwyc-at"}, "Moved"))),
+      h("tbody", {}, rows.map(row))) : T || rows.length || find && merged.length ? null : runwayEmpty(),
+    reviews && !find ? h("p", {class: "rwyrest"}, `Also in Center: ${reviews} review${reviews > 1 ? "s" : ""}`, h("button", {type: "button", id: "rwy-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,
+    calls.length && !find ? h("section", {class: "rwysec"}, h("h2", {}, `Chief decided ${calls.length} thing${calls.length > 1 ? "s" : ""} for you in the last day`,
+        h("button", {type: "button", id: "rwy-calls", class: "btn quiet sm", "aria-expanded": String(ui.runwayAll), onclick: () => { ui.runwayAll = !ui.runwayAll; renderMain() }}, ui.runwayAll ? "Hide" : "Show")),
+      ui.runwayAll ? h("ul", {class: "rwycalls"}, calls.map(({g, p, e}, i) => h("li", {title: e.detail || null}, h("div", {}, h("b", {}, cap(short(String(e.summary || "").replace(/^Chief\s+/, ""), 160))), h("span", {class: "muted"}, g.title)),
+        h("button", {type: "button", id: "rwy-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
           `I may want to change something you decided on your own for workspace ${p.name}. Tell me what the other choices were and what changing it would undo, then ask me which one I want. Don't change anything yet.`,
-          `What you decided: "${e.summary}". ${e.detail || ""}`)}, "Change…"))))) : null));
+          `What you decided: "${e.summary}". ${e.detail || ""}`)}, "Change…")))) : null) : null));
   return keep;
 }
 function renderGoal(main, g){
   const more = g.cur.unit === "parts" ? g.cur.of - g.ps.length : 0, asks = g.items, on = g.chief.length;
-  main.append(h("div", {class: "lft"},
-    h("nav", {class: "lftcrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "lft-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Goals")),
-    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? `Done when ${mrRef(g.ps[0].mr)} is merged` : "Done when its change is merged")),
-      h("div", {class: "lftacts"}, on ? h("button", {type: "button", id: "lft-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.held.map(p => p.name), false, g.held)}, "Take back from Chief") : null,
-        on < g.live.length ? goalDrive(g, "lft-hand") : null,
-        h("button", {type: "button", id: "lft-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(fsId(g.chief[0])) }}, "Show in Center"))),
-    asks.length ? h("div", {class: "lftcards"}, asks.map((it, i) => loftDecision(it, g, !i, true))) : null,
-    h("section", {class: "lftsec"}, h("h2", {}, "Parts", goalBar(g)),
-      h("table", {class: "lftt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
-        h("tbody", {}, g.ps.map(p => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "lftname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null}))),
-          h("td", {class: "lftsay"}, g.part.get(p).say), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
-      more > 0 ? h("p", {class: "lftrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
+  main.append(h("div", {class: "rwy"},
+    h("nav", {class: "rwycrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "rwy-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Runway")),
+    h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? ["Done when ", prLink(g.ps[0].mr), " is merged"] : "Done when its change is merged")),
+      h("div", {class: "rwyacts"}, on ? h("button", {type: "button", id: "rwy-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.held.map(p => p.name), false, g.held)}, "Take back from Chief") : null,
+        on < g.live.length ? goalDrive(g, "rwy-hand") : null,
+        h("button", {type: "button", id: "rwy-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(fsId(g.chief[0])) }}, "Show in Center"))),
+    asks.map((it, i) => runwayDecision(it, g, !i)),
+    h("section", {class: "rwysec"}, h("h2", {}, g.cur.unit === "parts" ? "Parts" : "Steps", goalBar(g)),
+      h("table", {class: "rwyt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
+        h("tbody", {}, g.ps.map(p => h("tr", {class: "rwyrow", onclick: e => { if (!e.target.closest("button, a")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "rwyname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null})), prLink(p.mr)),
+          h("td", {class: "rwysay"}, g.part.get(p).say, g.chief.includes(p) && rwyFor(p) ? `, with Chief ${rwyFor(p)}` : null), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
+      more > 0 ? h("p", {class: "rwyrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
 }
 function mrTitle(p){ return String((p.mr && p.mr.title) || p.goal || p.name).replace(/^Draft:\s*/i, "") }
 function hm(ts){ const d = String(ts || ""), t = new Date(d.slice(0, 16).replace(" ", "T"));  // "YYYY-MM-DD HH:MM", local
@@ -6388,7 +6545,7 @@ function askState(p){
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
   if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
-    ui.ask[p.name] = {key, host: p._runHost, loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};  // another copy asks: what you typed was for the first
+    ui.ask[p.name] = {key, id: dqWsId("w", p), host: p._runHost, loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};  // another copy asks: what you typed was for the first
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
   }
   return ui.ask[p.name] || {};
@@ -6401,7 +6558,7 @@ function askState(p){
    Choosing an option, End chat, a permission prompt, the agent crashing, or a long stretch of work (CHAT_KEEP) ends the chat. */
 const ASK_RETRY = 20000;  // ms before a failed question fetch tries again
 const CHAT_KEEP = 10 * 60000, CHAT_MAX = 12;  // ms a chat lasts after your last message, keystroke or its reply (a task you answered in words that runs longer doesn't come back as a reply); entries kept
-function askNow(name){ const p = puckOf(name), rs = ui.ask[name]?.resp || {}; return JSON.stringify([p?.agent && askKey(p), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]) }  // a prompt's options are only suggestions, which can come late
+function askNow(name){ const st = ui.ask[name], rs = st?.resp || {}, p = st && arr(ui.snap?.pucks).find(p => p.name === name && (p._runHost || "") === (st.host || "")) || puckOf(name); return JSON.stringify([p?.agent && askKey(p), rs.kind, rs.question, rs.said, rs.kind === "menu" && [arr(rs.options).map(o => [o.key, o.label, o.detail]), askSigs(rs)]]) }  // a prompt's options are only suggestions, which can come late
 function stillAsked(asks, name){  // an answer goes to whatever its agent asks now, by name, so it goes only if that's still what the click saw: what came during its press is taken first (afterPress)
   const was = asks(); takeOwed(); if (asks() === was) return true;
   note("Your answer wasn't sent", `${name} moved on while you clicked. Check what it asks now.`); return false;
@@ -7850,11 +8007,11 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const sc = syncScreen(), main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   let top = keep;
-  if (ui.view !== "loft" && ui.goalAway) ui.goal = ui.goalAway = null;
+  if (ui.view !== "runway") { if (ui.goalAway) ui.goal = ui.goalAway = null; ui.rwySent = ui.rwyUndo = null }
   const {same: sameScreen, screen, wasPage, curPage} = sc;
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
-  // Loft's cards and Full send's fleet go by place, not by whose they are: as before, only a page that has the focus gives theirs back
-  const wasLoft = main.classList.contains("lftmode"), byPlace = wasLoft || !!document.getElementById("fs-fsum"), fe = document.activeElement, fid = sameScreen && (!byPlace || document.hasFocus()) && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && caretOf(fe);
+  // Runway's cards and Full send's fleet go by place, not by whose they are: as before, only a page that has the focus gives theirs back
+  const wasRunway = main.classList.contains("rwymode"), byPlace = wasRunway || !!document.getElementById("fs-fsum"), fe = document.activeElement, fid = sameScreen && (!byPlace || document.hasFocus()) && fe && main.contains(fe) && fe.id, fFocusKey = fid ? fe._focusKey : undefined, fAsker = fid ? askerAt(fe) : undefined, fsel = fid && caretOf(fe);
   const leftStack = !ui.drill && main._ov?.drill;  // the stack you just went out of (one that dissolved is still ui.drill here)
   const fsName = fid && fe.closest(".fsrow")?._fsKey;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const rowKey = fid && fe.closest("article.lrow")?._key, cardKey = fid && fe.closest("article.acard")?._cardKey;
@@ -7889,7 +8046,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     main.firstElementChild?._observer?.disconnect();
     main.replaceChildren();
   }
-  main.classList.remove("ov", "fsmode", "lftmode"); ui.dk = {}; SEARCH.top = null;  // each view names its first match
+  main.classList.remove("ov", "fsmode", "rwymode"); ui.dk = {}; SEARCH.top = null;  // each view names its first match
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
     const retry = () => { CONN.tries++; CONN.refocus = true; post({cmd: "ready"}); armConn(); renderMain(); footer(); document.querySelector("#main .empty").focus() };  // the page's own hello again: the app answers with the latest update
@@ -7909,7 +8066,12 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     }
   }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main, liveFs);  // its own empty state; never the list's narrow fallback
-  else if (ui.view === "loft") top = renderLoft(main, keep);
+  else if (ui.view === "runway") {
+    const card = ui.rwyCard; top = renderRunway(main, keep);
+    ui.rwyCard = main.querySelector(".rwycard")?.dataset.ask || "";
+    const cut = !!fid && fid.startsWith("td-") && fid.endsWith("-say") && !document.getElementById(fid);
+    if (wasRunway && (cut || card !== ui.rwyCard) && Date.now() - num(ui.runwayAt) > 400) runwaySwapped(cut);  // not by your own answer or pick
+  }
   else if (!board.length) renderNone(main);  // one empty state for every view
   else if (liveList || narrowList) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
@@ -7950,7 +8112,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     if (!fi && rowKey) fi = [...main.querySelectorAll("article.lrow")].find(el => el._key === rowKey);
     if (!fi && cardKey) fi = [...main.querySelectorAll("article.acard")].find(el => el._cardKey === cardKey)?.querySelector(".open") || [...main.querySelectorAll(".cell")].find(el => el._key === cardKey) || document.getElementById("sh-" + cssId(cardKey));
     if (!fi && fsName) fi = fsKeysFor(fsName);
-    if (!fi && wasLoft && ui.view === "loft" && !ui.page) fi = loftKeys(fid);
+    if (!fi && wasRunway && ui.view === "runway" && !ui.page) fi = runwayKeys(fid);
     if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
     // an answer that went or was just sent: its question's text, never an option Enter would send
     if ((!fi || fi.disabled) && /^(aopt-|arev-|(aendchat|afull|areply|asend|aother)$)/.test(fid)) fi = document.getElementById("aq");
@@ -7991,7 +8153,7 @@ function dashSnapState(){
   }
   const fspb = main?.querySelector(".fspb:not([hidden])");
   const scroll = {
-    main: Math.round((ui.view === "loft" && !ui.page && ui.goalAway || {top: main?.scrollTop || 0}).top),  // a goal not back yet: where you were in it
+    main: Math.round((ui.view === "runway" && !ui.page && ui.goalAway || {top: main?.scrollTop || 0}).top),  // a goal not back yet: where you were in it
     acards: Math.round(main?.querySelector(".acards")?.scrollTop || 0),
     fsTree: Math.round(main?.querySelector(".fstw")?.scrollTop || 0),
     fsPane: Math.round(fspb ? fspb.scrollTop : (ui.fsPb ? ui.fsPb[1] : 0) || 0),
@@ -8013,6 +8175,7 @@ function dashSnapState(){
     fsFilter: ui.fsFilter || "all",
     drill: ui.drill || null,
     goal: ui.goal || null,
+    runway: rwyMem(),
     sel: ringNow() || lastRinged || null,
     page: ui.page ? {name: ui.page.name, key: ui.page.key || null, host: ui.page.host || "", tab: ui.page.tab || "overview", mode: ui.page.diff?.mode || null} : null,
     dq: ui.dq.open ? {open: true, sel: ui.dq.sel || null, selId: ui.dq.selId || null} : {open: false, sel: null, selId: null},
@@ -8035,8 +8198,9 @@ function scheduleDashSave(){
 }
 function restoreDashState(st){
   if (!st || typeof st !== "object") return;
+  if (st.view === "loft") st.view = "runway";
   if (VIEWS.includes(st.view)) { ui.view = st.view; localSet("view", st.view) }
-  if (st.seg !== "loft" && VIEWS.includes(st.seg)) { ui.seg = st.seg; localSet("seg", st.seg) }  // the way down from the Loft: localStorage's can be lost at the quit, and falls back to the main window's
+  if (st.seg !== "runway" && VIEWS.includes(st.seg)) { ui.seg = st.seg; localSet("seg", st.seg) }  // the way down from Runway: localStorage's can be lost at the quit, and falls back to the main window's
   if (["state", "project", "step"].includes(st.listBy)) { ui.listBy = st.listBy; localSet("listBy", st.listBy) }
   ui.listOnly = typeof st.listOnly === "string" && (LIST_GLANCE[st.listOnly] || STATE[st.listOnly]) ? st.listOnly : null;
   if (typeof st.showDone === "boolean") ui.showDone = st.showDone;
@@ -8049,6 +8213,7 @@ function restoreDashState(st){
   ui.fsFilter = typeof st.fsFilter === "string" ? st.fsFilter : "all";
   ui.drill = typeof st.drill === "string" ? st.drill : null;
   ui.goal = typeof st.goal === "string" ? st.goal : null; ui.goalAway = null;
+  if (st.runway && rwyMem(st.runway).at >= rwyMem().at) localSet("runway", JSON.stringify(rwyMem(st.runway)));
   if (st.reviews && typeof st.reviews === "object") {
     for (const [k, r] of Object.entries(st.reviews)) {
       if (!r || typeof r !== "object") continue;
@@ -8197,9 +8362,9 @@ function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
   const ae = document.activeElement, q = keysAway && document.hasFocus() && ae?.id === "q" && caretOf(ae), bar = document.getElementById("bar"), board = bar._board;
-  const main = document.getElementById("main"), leftView = main._shown !== ui.view && ui.view !== "loft" && !!ae && (main.contains(ae) || ae.id === "fsbox");
+  const main = document.getElementById("main"), leftView = main._shown !== ui.view && ui.view !== "runway" && !!ae && (main.contains(ae) || ae.id === "fsbox");
   if (!ui.page) main._shown = ui.view;  // a page open over it hasn't drawn the view
-  const driving = ui.page ? [] : fsPucks(), at = ui.view === "loft" ? "loft" : "greenlight";
+  const driving = ui.page ? [] : fsPucks(), at = ui.view === "runway" ? "runway" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
   topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
@@ -8271,7 +8436,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   post({cmd: "page", name: ui.page.name, ...(p?.path && {path: p.path}), fresh, quick, req, ...(host && {host})});
   render();
 }
-function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; if (ui.view === "loft") (document.getElementById("tp-" + cssId(name || "")) || loftKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
+function closePage(){ const back = ui.page && ui.page.back, name = ui.page?.name; ui.page = null; render(); if (ui.goalAway) ui.goal = ui.goalAway = null; if (ui.view === "runway") (document.getElementById("tp-" + cssId(name || "")) || runwayKeys(""))?.focus({preventScroll: true}); else ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */
@@ -8880,7 +9045,7 @@ function dockSync(){
 function renderDock(fromRender){
   let d = document.getElementById("dock");
   if (!d) { d = h("aside", {id: "dock", "aria-label": "Context dock"}); document.body.append(h("div", {class: "dedge"}), d) }
-  const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "loft" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
+  const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "runway" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
   const gut = dr ? document.body.classList.contains("hasdock") : on, flip = gut !== document.body.classList.contains("hasdock");  // mid-drag the map holds still: the rail floats over it
   document.body.classList.toggle("hasdock", gut);
   d.hidden = !on;
@@ -8918,7 +9083,7 @@ function park(ps, on){  // a park takes every host's copy off the floor; an unpa
 function renderPark(fromRender){
   let d = document.getElementById("park");
   if (!d) { d = h("aside", {id: "park", "aria-label": "Parked workspaces"}); document.body.append(h("div", {class: "pedge"}), d) }
-  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.showParked || ui.view === "loft" ? [] : parkedRows();  // shown parked, they're on the floor
+  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.showParked || ui.view === "runway" ? [] : parkedRows();  // shown parked, they're on the floor
   const fit = Math.max(2, Math.floor((innerHeight - 180) / step)), more = all.length >= fit ? all.length - (fit - 2) : 0;  // the last two slots: "+N" and the drop socket
   const ps = more ? all.slice(0, fit - 2) : all, socks = dr ? 1 : 0;  // one socket mid-drag: where it lands
   const gut = dr ? document.body.classList.contains("haspark") : !!ps.length, flip = gut !== document.body.classList.contains("haspark");
@@ -9119,7 +9284,7 @@ const DQ_AGENT_KINDS = new Set(["agent-waiting", "agent-stuck", "agent-stalled",
 const DQ_ROUND_LIMIT = 10;
 const DQ_SNOOZE = 3600e3, DQ_ARM = 5000;
 const DQ_DESTRUCTIVE = /\b(rm|rmdir|dd|mkfs|shred|truncate|kill|pkill|killall|drop|delete|destroy|reset\s+--hard|clean\s+-\w*f|push|merge|rebase|--force)\b/i;
-ui.dq = {open: false, sel: null, selKey: null, selId: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, sent: {}, t: 0, round: null};
+ui.dq = {open: false, sel: null, selKey: null, selId: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, draftOf: {}, told: {}, sent: {}, t: 0, round: null};
 ui.dqSeen = new Set();
 ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what, kind, always}]}], busy}; null: an older app (the bell's asked only)
 // which workspace, whatever its name: p.host is the scan's own, so it stays put when the app merges the Mac's board in and tags every row with _runHost
@@ -9129,6 +9294,7 @@ function dqAwait(k, id){ const o = ui.dqOut[k] ||= {ids: new Map(), left: 0}; o.
 function dqHeard(k, error){  // two same-named ones at once: which one a reply is for isn't said, so a failure brings both back
   const o = ui.dqOut[k]; if (!o) return;  // sent from a card or a page, not from here
   for (const [id, n] of o.ids) {
+    if (k.startsWith("w:")) dqWent(id, error, error);  // Runway's card says so too
     if (!error) { delete ui.dq.sent[id]; continue }  // it went: if a later option pick fails, these words don't come back
     delete ui.dq.done[id]; dqFailed(id, error);
     if (n) { dqUnanswer(id); o.ids.set(id, n - 1) }  // never more than are on their way: an earlier one that went through stays counted
@@ -9237,7 +9403,8 @@ function dqAgentItem(p){
   return {key, id, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
     text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
     loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p.name, menu ? o.key : o.label, null, null, null, menu)})),
-    now: () => askNow(p.name), reply: t => sendAnswer(p.name, t)};
+    now: () => askNow(p.name), reply: t => sendAnswer(p.name, t), read: () => askState(p),
+    same: JSON.stringify([agentAsk(p), a.asking?.kind, a.asking?.cmd, p._runHost]), early: a.asking ? JSON.stringify([String(a.last || "").trim(), null, null, p._runHost]) : null, menu: a.menu_h};  // askKey without when, or the menu's hash (another width moves it). early: what it was before its prompt was read off the screen
 }
 function dqDriftItem(p){
   const key = "d:" + p.name, id = dqWsId("d", p);
@@ -9345,6 +9512,18 @@ function dqCur(items){  // the selected item: its stable id, else its key, else 
   ui.dq.idx = i; ui.dq.sel = ui.dq.selKey = items[i].key; ui.dq.selId = items[i].id;
   return items[i];
 }
+// The question itself. An agent's key is its next question's too, and its sig moves when its screen only redraws
+const askSame = it => it.same ?? String(it.sig);
+const isAsk = (was, it) => was != null && (was === askSame(it) || was === it.early);
+const dqDraft = it => isAsk(ui.dq.draftOf[it.id], it) ? String(ui.dq.drafts[it.id] || "") : "";  // words typed for one question are never in the next one's box
+function dqDrafted(it, text){ ui.dq.drafts[it.id] = text; ui.dq.draftOf[it.id] = askSame(it) }
+const dqTold = (it, label) => { ui.dq.told[it.id] = {ask: askSame(it), label} };  // once it's on its way: one refused leaves the last one's record
+function dqWent(id, bad, why, ask, label){  // where an answer went: one that didn't isn't "Sent" on Runway, and its question says why there. ask, label: a ping's, which the app sends back
+  if (!bad) { delete ui.dq.told[id]; return }
+  if (ui.rwySent?.id === id) ui.rwySent = null;
+  const t = ask ? {ask, label: label === "-" ? "" : label} : ui.dq.told[id];
+  if (t) ui.dq.told[id] = {...t, why: String(why || "no reason was given")};
+}
 // answeredKeys holds id + "\n" + sig: a drift that changes again after its answer is a second decision
 function dqAnswered(it, said){ const r = ui.dq.round; if (!r) return; r.answeredKeys.add(it.id + "\n" + it.sig); if (it.key.startsWith("q:")) r.sent[it.key] = {...it, said: said ?? r.sent[it.key]?.said} }  // sent: a ping's row, shown as sending until it lands
 const dqStill = it => !it.now || stillAsked(it.now, it.ws);  // before it's recorded as answered or its draft goes: an emptied round logs on the way. now: what an item answered by its workspace's name asks; a ping or an approval goes by its own id
@@ -9433,7 +9612,7 @@ function dqClose(fromToggle){
   ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
   if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
   else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
-  else if (back && !back.isConnected && ui.view === "loft" && !ui.page) loftKeys(back.id)?.focus({preventScroll: true});  // a Loft card's button, drawn again under the queue
+  else if (back && !back.isConnected && ui.view === "runway" && !ui.page) runwayKeys(back.id)?.focus({preventScroll: true});  // a Runway card's button, drawn again under the queue
 }
 function dqToggle(force){
   const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press
@@ -9470,6 +9649,7 @@ function dqPick(i){
   if (!a.keep && !dqStill(it)) return dqDisarm();
   if (!a.keep || it.key.startsWith("a:")) dqAnswered(it, a.label);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
   if (a.run() === false) { dqUnanswer(it.id); dqDisarm(); return }  // refused (an agent's last answer is still sending): not answered, and it stays
+  if (!a.keep) dqTold(it, a.label);
   if (!a.keep) dqResolve(it); else dqDisarm();
 }
 function dqSkip(){ const it = dqCur(dqItems()); if (!it || it.sending) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.id), it.id]; ui.dq.sel = ui.dq.selKey = ui.dq.selId = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
@@ -9479,10 +9659,11 @@ function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return;
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
 function dqFailed(key, why){  // a typed reply that didn't go: back in its box, with why
   const text = ui.dq.sent[key]?.text; if (!text) return;
-  ui.dq.sent[key] = {why: String(why || "")}; ui.dq.drafts[key] ||= text; }
-function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; dqAnswered(it, String(text).trim());
-  if (it.reply(String(text).trim()) === false) { dqUnanswer(it.id); return }  // refused (its last answer is still sending): not answered, and it stays, with what was typed
-  delete ui.dq.drafts[it.id]; ui.dq.sent[it.id] = {text: String(text).trim()}; dqResolve(it) }
+  const same = ui.dq.sent[key].same; ui.dq.sent[key] = {why: String(why || "")};
+  if (!ui.dq.drafts[key]) { ui.dq.drafts[key] = text; ui.dq.draftOf[key] = same } }
+function dqSend(it, text){ const said = String(text).trim(); if (!said || !dqStill(it)) return; dqAnswered(it, said);
+  if (it.reply(said) === false) { dqUnanswer(it.id); dqDrafted(it, text); return false }  // refused (its last answer is still sending): not answered, and it stays, with what was typed
+  delete ui.dq.drafts[it.id]; ui.dq.sent[it.id] = {text: said, same: askSame(it)}; dqTold(it, said); dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
 function dqRow(it, on, inRound){
   const armed = on ? dqArmedIndex(it) : -1;
@@ -9519,7 +9700,7 @@ function dqRow(it, on, inRound){
       acts.length ? h("div", {class: "dqa", role: "group", "aria-label": "Choices"}, acts) : null,
       armedA ? h("div", {class: "dqarm", role: "status"}, icon("alert", 12, ""), h("span", {}, `Press Enter again to confirm ${armedA.label}`), h("i", {})) : null,
       it.reply ? h("div", {class: "dqr"}, h("input", {id: "dq-reply", type: "text", autocomplete: "off", spellcheck: "true", placeholder: "Reply…", "aria-label": "Reply", value: ui.dq.drafts[it.id] || "",
-        oninput: e => { ui.dq.drafts[it.id] = e.target.value }, onfocus: () => { ui.dq.reply = true }})) : null));
+        oninput: e => dqDrafted(it, e.target.value), onfocus: () => { ui.dq.reply = true }})) : null));
 }
 function queueEl(){
   const r = ui.dq.round, inRound = !!r;
@@ -9990,8 +10171,8 @@ window.mc = {
     dqToggle(!!force);
   },
   round(opts){ dqOpenRound(opts) },  // Desk round: ranked by cost of waiting, drafted answers, capped at 10
-  floor(f){  // the floor bar: up to Loft, or down to the Center view you left
-    if ((f === "loft") !== (ui.view === "loft")) toView(f === "loft" ? "loft" : ui.seg);  // already there: a page open on it stays
+  floor(f){  // the floor bar: up to Runway, or down to the Center view you left
+    if ((f === "runway") !== (ui.view === "runway")) toView(f === "runway" ? "runway" : ui.seg);  // already there: a page open on it stays
   },
   mode(m){
     ui.only = m.only || null; ui.away = m.away || [];
@@ -10183,6 +10364,7 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
+    if (r.state !== "sending") dqWent("q:" + r.id, ANS_BACK.includes(r.state), r.why, r.id, String(r.text || ""));
     if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
@@ -10221,8 +10403,9 @@ window.mc = {
     const t = st.chat && ui.answering === r.name && document.getElementById("areply"); if (t && !t.disabled) t.focus();  // the reply came: back to the composer
   },
   answered(r){
-    dqHeard("w:" + r.name, r.error);
+    const queued = !!ui.dqOut["w:" + r.name]; dqHeard("w:" + r.name, r.error);
     const st = ui.ask[r.name]; if (!st) return;
+    if (!queued && !r.error) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
     st.sending = false;
     const nt = ui.answerNote && ui.answerNote.name === r.name ? ui.answerNote : null;
     if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
@@ -10322,7 +10505,8 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.fsConfPop) fsConfPopClose(true);
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
-  else if (e.key === "Escape" && ui.view === "loft" && ui.goal && !ui.page) openGoal(null);
+  else if (e.key === "Escape" && ui.view === "runway" && ui.goal && !ui.page) openGoal(null);
+  else if (/^[1-9]$/.test(e.key) && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey && ui.view === "runway" && !ui.page && !ui.dq.open && !ui.answering && !inDialog() && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.getElementById("main").querySelector(".rwycard")?.querySelectorAll(".rwyopt")[e.key - 1]?.click();
   else if (e.key === "Escape" && ui.drill && onBoard()) drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !inDialog() && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }

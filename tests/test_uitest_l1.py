@@ -427,29 +427,29 @@ def both_centers_up(ui, a, down_and_up, on_main):
     ui.wait_for("terminal", "!document.body.classList.contains('noside')", timeout=15)
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: on_main(ui.state()), what="up after palette goBasement over main Center")
-    # Loft is the main Center's window on your goals: the floor bar follows its page both ways, and a floor below goes up to either
+    # Runway is the main Center's window on your goals: the floor bar follows its page both ways, and a floor below goes up to either
     at = lambda f: wait(lambda: l1(ui)["main"]["floor"] == f and on_main(ui.state()), what=f"the main window's floor bar on {f}")
-    assert ui.action("floorBar", window="dashboard", to="loft")["ok"]
-    at("loft"); assert ui.eval("dashboard", "Boolean(document.querySelector('.lft h1'))")["result"] is True
+    assert ui.action("floorBar", window="dashboard", to="runway")["ok"]
+    at("runway"); assert ui.eval("dashboard", "Boolean(document.querySelector('.rwy h1'))")["result"] is True
     assert ui.action("floorBar", window="dashboard", to="basement")["ok"]
-    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="down from Loft")
-    assert ui.action("floorBar", window="terminal", to="loft")["ok"]
-    at("loft")
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="down from Runway")
+    assert ui.action("floorBar", window="terminal", to="runway")["ok"]
+    at("runway")
     assert ui.action("floorBar", window="dashboard", to="basement")["ok"]
-    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="down from Loft again")
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="down from Runway again")
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     at("greenlight")
-    for back in ("palette", "up"):  # "Go to Greenlight Center" and ⌘⇧G name Center: they leave Loft, never just raise its window
-        palette_jump(ui, "dashboard", None, "action", "Loft", "appAct:goLoft")
-        at("loft")
+    for back in ("palette", "up"):  # "Go to Greenlight Center" and ⌘⇧G name Center: they leave Runway, never just raise its window
+        palette_jump(ui, "dashboard", None, "action", "Runway", "appAct:goRunway")
+        at("runway")
         if back == "palette":
             palette_jump(ui, "dashboard", None, "action", "Greenlight Center", "appAct:goCenter")
         else:
             assert ui.action("press", steps=["up"])["ok"]
         at("greenlight")
-    palette_jump(ui, "dashboard", None, "action", "Loft", "appAct:goLoft")
-    at("loft")
-    assert ui.eval("dashboard", "(toView('list'), 1)")["result"] == 1  # the page moves off Loft on its own (Show in Center): the bar follows
+    palette_jump(ui, "dashboard", None, "action", "Runway", "appAct:goRunway")
+    at("runway")
+    assert ui.eval("dashboard", "(toView('list'), 1)")["result"] == 1  # the page moves off Runway on its own (Show in Center): the bar follows
     at("greenlight")
     assert ui.eval("dashboard", "(toView('overview'), 1)")["result"] == 1
     a_down()
@@ -460,7 +460,7 @@ def both_centers_up(ui, a, down_and_up, on_main):
 
 
 def new_goal(ui, a):
-    """The Loft's "New goal…", by a real click in each Center with its chat hidden: that window's chat opens with the goal started
+    """Runway's "New goal…", by a real click in each Center with its chat hidden: that window's chat opens with the goal started
     and its composer has the keys, so what's typed next goes on from there; with something written already, a click leaves it be."""
     seen = lambda who: l1(ui)["main"] if who == "main" else other(l1(ui), a)
     keys = lambda who: ui.state()["keys"] if who == "main" else seen(who)["keys"]
@@ -468,14 +468,14 @@ def new_goal(ui, a):
         twin = "a" if who == "main" else "main"
         assert seen(who)["draft"] == "", seen(who)["draft"]
         was = (seen(twin)["draft"], seen(twin)["chat"]["hidden"])
-        assert ui.action("floorBar", window=target, to="loft")["ok"]
-        ui.wait_for(target, "Boolean(document.getElementById('lft-new')?.offsetWidth)", timeout=10)
+        assert ui.action("floorBar", window=target, to="runway")["ok"]
+        ui.wait_for(target, "Boolean(document.getElementById('rwy-new')?.offsetWidth)", timeout=10)
         if not seen(who)["chat"]["hidden"]:
             assert ui.native_click(target, "#bar [aria-label='Hide the chat']")["ok"]
         wait(lambda: seen(who)["chat"]["hidden"], what=f"{target}'s chat hidden")
         for text, want in (("Tidy", "New goal: Tidy"), (" up", "New goal: Tidy up")):  # the second: a draft is there
             assert ui.action("press", steps=[f"keys@{target}"])["ok"]  # the page has the keys: the click has to move them
-            assert ui.native_click(target, "#lft-new")["ok"]
+            assert ui.native_click(target, "#rwy-new")["ok"]
             wait(lambda: not seen(who)["chat"]["hidden"] and keys(who) == "text", what=f"New goal… opens {target}'s chat with the keys")
             assert ui.action("press", steps=[f"key:{c}@{target}" for c in text])["ok"]
             wait(lambda: seen(who)["draft"] == want, what=f"{target}'s composer holds {want!r}, not {seen(who)['draft']!r}")
@@ -483,8 +483,8 @@ def new_goal(ui, a):
         assert ui.action("press", steps=[f"key:return@{target}"])["ok"]  # sent: the composer is empty again for the steps after this one
         wait(lambda: seen(who)["draft"] == "" and seen(who)["chat"]["lastMsg"].startswith("Stub Chief reply"), what=f"{target}'s Chief answers the new goal")
         assert ui.action("floorBar", window=target, to="greenlight")["ok"]
-        ui.wait_for(target, "!document.querySelector('.lft')", timeout=10)
-    print("ok  the Loft's New goal… opens its own window's hidden chat on \"New goal: \" with the keys, and keeps a draft")
+        ui.wait_for(target, "!document.querySelector('.rwy')", timeout=10)
+    print("ok  Runway's New goal… opens its own window's hidden chat on \"New goal: \" with the keys, and keeps a draft")
 
 
 def l1_ways_down(ui, a, ws, on_a):
@@ -1057,10 +1057,10 @@ def main():
         wait(lambda: all(born(s) for s in a_sessions + b_sessions), what="both L1 Basements' shells up before the relaunch")
         was_born = {s: born(s) for s in a_sessions + b_sessions}
         print(f"    before relaunch: a's frame {other(l1(ui), a)['frame']}, screens {st['screens']}")
-        # L1 c goes to the Loft from the Overview it opened on; the main Center moves to List. Each has its own way back down (one store)
+        # L1 c goes to Runway from the Overview it opened on; the main Center moves to List. Each has its own way back down (one store)
         assert ui.eval(f"l1:{c}", "ui.view")["result"] == "overview"
         assert ui.action("press", steps=[f"click:Floors#0@l1:{c}"])["ok"]
-        ui.wait_for(f"l1:{c}", "Boolean(document.querySelector('.lft h1'))", timeout=10)
+        ui.wait_for(f"l1:{c}", "Boolean(document.querySelector('.rwy h1'))", timeout=10)
         assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
         ui.wait_for("dashboard", "ui.view === 'list'", timeout=10)
         for page in (f"l1:{c}", "dashboard"):  # each page saves its view a moment later (longer in a covered window)
@@ -1069,19 +1069,19 @@ def main():
             f = ui.home / "app-support" / "dash-state.json"
             d = json.loads(f.read_text()) if f.exists() else {}
             return [d.get(k, {}).get("view") for k in (f"l1:{c}", "main")]
-        wait(lambda: saved_views() == ["loft", "list"], what="both windows' views on disk before the quit")
+        wait(lambda: saved_views() == ["runway", "list"], what="both windows' views on disk before the quit")
         ui.relaunch(keep_tmux=True)  # as a real quit, the Basements' shells live on in tmux
         assert {s: born(s) for s in a_sessions + b_sessions} == was_born, "the relaunch's quit ended the L1 Basements' shells"
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list after relaunch")
-        ui.wait_for(f"l1:{c}", "window.mc && Boolean(document.querySelector('.lft h1'))", timeout=20)
-        wait(lambda: other(l1(ui), c)["floor"] == "loft", what=f"L1 {c}'s floor bar on the Loft: a click on the floor it shows does nothing")
+        ui.wait_for(f"l1:{c}", "window.mc && Boolean(document.querySelector('.rwy h1'))", timeout=20)
+        wait(lambda: other(l1(ui), c)["floor"] == "runway", what=f"L1 {c}'s floor bar on Runway: a click on the floor it shows does nothing")
         assert ui.action("press", steps=[f"click:Floors#1@l1:{c}"])["ok"]
-        ui.wait_for(f"l1:{c}", "ui.view !== 'loft'", timeout=10)
-        assert ui.eval(f"l1:{c}", "ui.view")["result"] == "overview", "down from the Loft on the main window's List, not its own Overview"
+        ui.wait_for(f"l1:{c}", "ui.view !== 'runway'", timeout=10)
+        assert ui.eval(f"l1:{c}", "ui.view")["result"] == "overview", "down from Runway on the main window's List, not its own Overview"
         ui.wait_for("dashboard", "window.mc && ui.view === 'list' && Boolean(document.querySelector('#bar .seg button[data-view=overview]:not(:disabled)'))", timeout=20)
         assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]
         ui.wait_for("dashboard", "ui.view === 'overview'", timeout=10)
-        print(f"ok  after relaunch L1 {c} is still on the Loft, and its floor bar goes down to its own Overview while the main Center was on List")
+        print(f"ok  after relaunch L1 {c} is still on Runway, and its floor bar goes down to its own Overview while the main Center was on List")
         st = l1(ui)
         # Issue #611: relaunching the same session restores dashboard's own saved frame from isolated support/session.json
         # (fresh sessions still ignore LEAKED_MAIN and keep paneWidth >= 400, verified at line 642).

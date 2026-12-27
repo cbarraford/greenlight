@@ -898,6 +898,33 @@ def verify_drop(key):
     _verify_store.verify_drop(key, state=STATE, verifications_fn=verifications)
 
 
+def merged_save(project, iid, merged_ms=None, repo="", known=None):
+    """`known`: the workspace's name, path and MR as the forge has it now, which wins over the last scan's row (or stands in for none)."""
+    row, mr = _mr_row(project, iid, (known or {}).get("path")), {k: v for k, v in ((known or {}).get("mr") or {}).items() if v}
+    if row:
+        was = row["mr"]
+        if mr.get("sha") and was.get("sha") != mr["sha"]:  # its checks and approvals were the older commit's
+            was = {k: v for k, v in was.items() if k not in ("pipeline", "approvals")}
+        row = {**row, "mr": {**was, **mr}}
+    elif known and f"{project}#{iid}" in verifications():  # verified: a change of yours, never a review
+        row = {**known, "project": project, "mr": {"iid": int(iid), **mr}}
+    return _verify_store.merged_save(row, merged_ms, repo, state=STATE, verifications_fn=verifications)
+
+
+def merged_keep(path, repo=""):
+    """A workspace deleted by hand, as cleanup does: Runway still lists its change if the last scan saw it merged."""
+    try:
+        rows = json.loads((STATE / "last.json").read_text()).get("rows") or ()
+    except (OSError, ValueError, AttributeError):
+        return False
+    row = next((r for r in rows if isinstance(r, dict) and r.get("path") == path and (r.get("mr") or {}).get("state") == "merged"), None)
+    return _verify_store.merged_save(row, None, repo, state=STATE, verifications_fn=verifications) if row else False
+
+
+def merged_rows():
+    return _verify_store.merged_rows(state=STATE)
+
+
 def verify_triage(project, iid, sha, provable, rig_only=None):
     return _verify_store.verify_triage(project, iid, sha, provable, rig_only, state=STATE, verifications_fn=verifications)
 
@@ -945,6 +972,10 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
     )
 
 
+def _mr_row(project, iid, path=None):
+    return _verify_store.mr_row(project, iid, path, state=STATE)
+
+
 def _trigger_verify_microtick(project, iid, workspace="", spawn=True, reason="verify"):
     try:
         import microtick  # noqa: PLC0415
@@ -965,14 +996,15 @@ def _verification_pins(project, iid, workspace):
 
 def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
                   scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider="",
-                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
+                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True,
+                  quality=()):
     return _verify_store.verify_record(
         project, iid, verdict, gl=_SELF, sha=sha, summary=summary, evidence=evidence,
         defects=defects, unproven=unproven, screenshots=screenshots, scores=scores, gates=gates,
         tier=tier, runner=runner, scenarios=scenarios, telemetry=telemetry, comparisons=comparisons,
         provider=provider, workspace=workspace, trigger_microtick=trigger_microtick,
         required_gates=required_gates, docs_fasttrack=docs_fasttrack,
-        required_scenarios=required_scenarios, revision_verified=revision_verified,
+        required_scenarios=required_scenarios, revision_verified=revision_verified, quality=quality,
     )
 
 
