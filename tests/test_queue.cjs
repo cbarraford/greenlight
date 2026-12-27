@@ -1450,8 +1450,8 @@ test("Issue #1055: same-named workspaces at different paths or hosts navigate cl
     window.mc.decisions({busy: false, claude: true, approvals: [], pings: []});
     window.mc.update({ts: 3200, scanned: 3200, pucks});
   }, [
-    mk("twin", "/w/twin", 21, 1, {_runHost: "local"}),
-    mk("twin", "/w/twin", 22, 2, {_runHost: "devbox"}),
+    mk("twin", "/w/twin", 21, 1, {_runHost: "local", host: "mac"}),
+    mk("twin", "/w/twin", 22, 2, {_runHost: "devbox", host: "box"}),
     mk("third", "/w/third", 23, 3, {_runHost: "devbox"}),
   ]);
   await open(page);
@@ -1469,6 +1469,129 @@ test("Issue #1055: same-named workspaces at different paths or hosts navigate cl
   assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [["merge", "m:twin"], ["merge", "m:third"]]);
   assert.match(await page.textContent("#dq .dqroll"), /1 more item rolls over/);
   await page.keyboard.press("Escape");
+});
+
+// Two workspaces named "twin", one per host, as the app's merged board sends them: host is the scan's own, _runHost the app's tag.
+const twin = (host, extra = {}) => ({...puck("twin", "Do it on " + host, "quiet"), path: `/${host}/twin`, host, _runHost: host === "mac" ? "local" : "devbox", sig: "twin-" + host, ...extra});
+const twinAsks = host => twin(host, {state: "needs", agent: {...puck("x", "", "needs", "waiting").agent, last: `Which one on ${host}?`, since: host === "mac" ? 1700000001000 : 1700000002000}});
+const load = (page, pucks, ts = 5000) => page.evaluate(([pucks, ts]) => {
+  window.mc.decisions({busy: false, claude: true, approvals: [], pings: []});
+  window.mc.update({ts, scanned: ts, pucks});
+}, [pucks, ts]);
+const titles = page => page.$$eval("#dq .dqrow", es => es.map(e => e.querySelector(".dqt").textContent + (e.getAttribute("aria-selected") === "true" ? " *" : "")));
+const typeReply = async (page, text) => { await page.keyboard.press("r"); await page.keyboard.type(text); await page.keyboard.press("Enter") };
+
+test("Issue #1055: a failed reply to one same-named agent brings back only that one, with its own words; the one that went stays answered", async page => {
+  const board = [twinAsks("mac"), twinAsks("box")];
+  await load(page, board);
+  await open(page);
+  assert.deepEqual(await titles(page), ["Do it on mac *", "Do it on box"]);
+  await typeReply(page, "reply for mac");
+  await page.evaluate(() => window.mc.answered({name: "twin", ok: true}));
+  assert.deepEqual(await titles(page), ["Do it on box *"]);
+  await typeReply(page, "reply for box");
+  assert.deepEqual((await posts(page, "answer")).map(m => [m.text, m.host]), [["reply for mac", "local"], ["reply for box", "devbox"]]);
+  await page.evaluate(() => window.mc.answered({name: "twin", error: "pane closed"}));
+  assert.deepEqual(await titles(page), ["Do it on box *"], "the delivered one stays out of the queue");
+  assert.equal(await page.inputValue("#dq-reply"), "reply for box");
+  assert.match(await page.textContent("#dq .dqsel"), /Your reply didn't send: pane closed/);
+  // the first asks again: an empty box, and no word of a failure
+  const again = twinAsks("mac"); again.agent.since += 5000; again.agent.last = "And the port?";
+  await load(page, [again, board[1]], 5001);
+  await page.locator("#dq .dqrow", {hasText: "Do it on mac"}).click();
+  assert.equal(await page.inputValue("#dq-reply"), "");
+  assert.doesNotMatch(await page.textContent("#dq .dqsel"), /didn't send/);
+});
+
+test("Issue #1055: a reply refused while a same-named agent's is still sending keeps its words", async page => {
+  await load(page, [twinAsks("mac"), twinAsks("box")]);
+  await open(page);
+  await typeReply(page, "for mac");  // no answer yet
+  await typeReply(page, "for box");
+  assert.deepEqual((await posts(page, "answer")).map(m => m.text), ["for mac"]);
+  await page.locator("#dq-reply").blur();
+  await page.keyboard.press("Escape");
+  await open(page);
+  assert.deepEqual(await titles(page), ["Do it on box *"]);
+  assert.equal(await page.inputValue("#dq-reply"), "for box");
+});
+
+test("Issue #1055: a failed Steward confirm brings back only its own same-named workspace, and both when both are on their way", async page => {
+  const drifts = host => twin(host, {mr: MR(host === "mac" ? 31 : 32), steward: true, steward_drift: {kind: "target_changed", sha: "", target: "main", ts: host === "mac" ? 1 : 2}});
+  const board = [drifts("mac"), drifts("box")];
+  await load(page, board);
+  await open(page);
+  assert.deepEqual(await titles(page), ["Ship 31 *", "Ship 32"]);
+  await page.keyboard.press("1");
+  await page.evaluate(() => window.mc.steward({name: "twin", ok: true, steward: true}));
+  await page.keyboard.press("1");
+  await page.evaluate(() => window.mc.steward({name: "twin", error: "host unreachable"}));
+  await load(page, board, 5001);
+  assert.deepEqual(await titles(page), ["Ship 32 *"], "the confirmed one stays out");
+  await page.evaluate(() => { ui.dq.done = {}; render() });
+  await page.keyboard.press("1"); await page.keyboard.press("1");
+  assert.deepEqual(await titles(page), []);
+  await page.evaluate(() => window.mc.steward({name: "twin", error: "host unreachable"}));
+  assert.deepEqual(await titles(page).then(t => t.map(x => x.replace(" *", ""))), ["Ship 31", "Ship 32"], "which one failed isn't said: neither is lost");
+});
+
+test("Issue #1055: a failed merge brings back only its own same-named workspace", async page => {
+  const lands = host => twin(host, {state: "raised", mr: {...MR(host === "mac" ? 31 : 32), updated_ts: host === "mac" ? 1 : 2}, moves: [{kind: "merge", how: "Squash", target: "main"}]});
+  const board = [lands("mac"), lands("box")];
+  await load(page, board);
+  await open(page);
+  await page.keyboard.press("1"); await page.keyboard.press("Enter");
+  await page.evaluate(() => window.mc.merged({path: "/mac/twin", op: "merge", ok: true}));
+  await page.evaluate(() => { ui.acting = {}; render() });  // the scan that settles it
+  assert.deepEqual(await titles(page), ["Ship 32 *"]);
+  await page.keyboard.press("1"); await page.keyboard.press("Enter");
+  await page.evaluate(() => window.mc.merged({path: "/box/twin", op: "merge", error: "pipeline still running"}));
+  assert.deepEqual((await posts(page, "merge")).map(m => m.path), ["/mac/twin", "/box/twin"]);
+  assert.deepEqual(await titles(page), ["Ship 32 *"]);
+});
+
+test("the Mac's board merging in (every row gets _runHost) keeps what was snoozed, skipped and selected, and a relaunch reopens on the same same-named row", async page => {
+  const lands = (name, host, iid) => ({...twin(host), name, path: `/${host}/${name}`, state: "raised", sig: name + host, mr: {...MR(iid), updated_ts: iid}, moves: [{kind: "merge", how: "Squash", target: "main"}]});
+  const tagged = [lands("one", "box", 11), lands("two", "box", 12), lands("twin", "box", 13), lands("twin", "box2", 14), lands("five", "box", 15)];
+  const untagged = tagged.map(({_runHost, ...p}) => p), merged = [lands("mac-ws", "mac", 1), ...tagged];
+  await load(page, untagged);
+  await open(page);
+  await page.keyboard.press("z");  // Ship 11: snoozed
+  await page.keyboard.press("s");  // Ship 12: skipped
+  await page.locator("#dq .dqrow", {hasText: "Ship 14"}).click();
+  assert.deepEqual(await titles(page), ["Ship 13", "Ship 14 *", "Ship 15", "Ship 12"]);
+  await load(page, merged, 5001);
+  assert.deepEqual(await titles(page), ["Ship 1", "Ship 13", "Ship 14 *", "Ship 15", "Ship 12"]);
+  await page.waitForFunction(() => __posts.some(m => m.cmd === "saveState" && m.state.dq?.selId?.includes("box2")));
+  const st = (await posts(page, "saveState")).at(-1).state;
+  await page.reload();
+  await page.evaluate(([st, s]) => { window.mc.restoreState(st); window.mc.decisions({busy: false, claude: true, approvals: [], pings: []}); window.mc.update(s) }, [st, {ts: 5002, scanned: 5002, pucks: untagged}]);
+  await page.waitForSelector("#dq");
+  assert.deepEqual(await titles(page), ["Ship 12", "Ship 13", "Ship 14 *", "Ship 15"], "Ship 11 is still snoozed");
+  await load(page, merged, 5003);
+  assert.deepEqual(await titles(page), ["Ship 1", "Ship 12", "Ship 13", "Ship 14 *", "Ship 15"]);
+});
+
+test("a snooze saved by name, before same-named workspaces were told apart, still holds", async page => {
+  const p = twinAsks("mac"), sig = [p.agent.since, p.agent.last].join("|");
+  await page.evaluate(sig => { localStorage.setItem("dqSnooze", JSON.stringify({"w:twin": Date.now() + 1e6})); localStorage.setItem("dqSnoozeSig", JSON.stringify({"w:twin": sig})) }, sig);
+  await load(page, [p, twinAsks("box")]);
+  await open(page);
+  assert.deepEqual(await titles(page), ["Do it on box *"]);
+});
+
+test("opening the queue on an item by its key or its id selects that one, whatever was selected", async page => {
+  await load(page, [twinAsks("mac"), twinAsks("box")]);
+  await open(page);
+  await page.keyboard.press("j");
+  assert.deepEqual(await titles(page), ["Do it on mac", "Do it on box *"]);
+  await page.evaluate(() => window.mc.queue(true, "w:twin"));
+  assert.deepEqual(await titles(page), ["Do it on mac *", "Do it on box"], "a name alone: the first of them");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => window.mc.floor("loft"));
+  await page.waitForSelector(".lftcard");
+  await page.locator(".lftcard", {hasText: "Which one on box?"}).locator("button", {hasText: /^(Answer|Details|\d+ more)/}).first().click();
+  assert.deepEqual(await titles(page), ["Do it on mac", "Do it on box *"], "the Loft's card opens its own");
 });
 
 (async () => {

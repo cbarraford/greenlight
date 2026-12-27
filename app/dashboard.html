@@ -5750,9 +5750,9 @@ document.addEventListener("click", e => {
 const newGoal = () => post({cmd: "newGoal"});
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
 function loftDecision(it, goal, primary, alone){  // one decision, answered here when a click is enough; the queue has the rest (a confirm, a reply, its detail)
-  const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.key), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
+  const id = "td-" + cssId(it.key), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const s = can.findIndex(a => a.suggested), safe = s > 2 ? [...can.slice(0, 2), can[s]] : can.slice(0, 3), sug = Math.min(s, 2), left = can.length - safe.length;
-  const run = a => { ui.loftAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.key); else dqResolve(it) };
+  const run = a => { ui.loftAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) dqUnanswer(it.id); else dqResolve(it) };
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, ""), land = it.tier === "land";
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
   return h("section", {class: "lftcard", "aria-label": it.title},
@@ -9032,14 +9032,14 @@ const hostNow = () => Date.now() / 1000 - ui.skew;
 function act(p, fail, msg){
   if (msg && msg.path != null && badTreePath(msg.path))
     return note(fail, "Greenlight can't act on a workspace at this path (unusual characters).", true);
-  hideCard(); ui.acting[p.name] = {fail, path: p.path, host: reviewHost(p), sig: p.sig, at: Date.now(), done: 0};
+  hideCard(); ui.acting[p.name] = {fail, path: p.path, sig: p.sig, at: Date.now(), done: 0};
   if (msg) post(msg);
   render();
 }
 function acted(name, error, ok, quiet){  // ok: [title, detail] for the toast; quiet: the error already shows where they are
   const a = ui.acting[name]; if (!a) return;
-  if (error) { delete ui.acting[name]; dqRestoreItem("m", name, a.host, a.path); dqRestoreItem("w", name, a.host, a.path); if (!quiet) note(a.fail, String(error), true) }
-  else { a.done = hostNow(); a.sig = puckOf(name, true)?.sig ?? a.sig; if (ok) note(ok[0], ok[1] || ""); rescanFor() }  // a move while it ran isn't its result
+  if (error) { delete ui.acting[name]; dqLost("m:" + name); dqLost("w:" + name); if (!quiet) note(a.fail, String(error), true) }
+  else { dqLanded("m:" + name); a.done = hostNow(); a.sig = puckOf(name, true)?.sig ?? a.sig; if (ok) note(ok[0], ok[1] || ""); rescanFor() }  // a move while it ran isn't its result
   render();
 }
 function rescanFor(){  // one at a time (the app drops a second); none for a minute after one failed, or a failing host gets one every 5s
@@ -9112,24 +9112,14 @@ const DQ_DESTRUCTIVE = /\b(rm|rmdir|dd|mkfs|shred|truncate|kill|pkill|killall|dr
 ui.dq = {open: false, sel: null, selKey: null, selId: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, sent: {}, t: 0, round: null};
 ui.dqSeen = new Set();
 ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what, kind, always}]}], busy}; null: an older app (the bell's asked only)
-const dqWsId = (prefix, p) => `${prefix}:${JSON.stringify([p.name, reviewHost(p), p.path || "", ...(p.worktreeId ? [p.worktreeId] : [])])}`;
-function dqKeyMatches(id, prefix, name, host, path){
-  if (id === prefix + ":" + name) return true;
-  if (!id.startsWith(prefix + ":[")) return false;
-  try {
-    const [n, h, p] = JSON.parse(id.slice(prefix.length + 1));
-    return n === name && (!host || !h || h === host) && (!path || !p || p === path);
-  } catch { return false }
-}
-function dqRestoreItem(prefix, name, host, path){
-  for (const k of Object.keys(ui.dq.done)) if (dqKeyMatches(k, prefix, name, host, path)) delete ui.dq.done[k];
-  const r = ui.dq.round;
-  if (!r) return;
-  const last = [...r.answeredKeys].filter(k => dqKeyMatches(k.split("\n")[0], prefix, name, host, path)).pop();
-  if (last) r.answeredKeys.delete(last);
-}
-function dqFailedFor(prefix, name, why, host, path){
-  for (const k of Object.keys(ui.dq.sent)) if (dqKeyMatches(k, prefix, name, host, path)) dqFailed(k, why);
+// which workspace, whatever its name: p.host is the scan's own, so it stays put when the app merges the Mac's board in and tags every row with _runHost
+const dqWsId = (prefix, p) => `${prefix}:${JSON.stringify([p.name, p.host || "", p.path || ""])}`;
+/* a workspace's reply (mc.answered, mc.steward, mc.merged) says only its name, so ui.dqPending holds the items sent and not heard back on: name key -> ids, oldest first */
+ui.dqPending = {};
+function dqLanded(key){ const ids = ui.dqPending[key], id = ids && ids.shift(); if (id) delete ui.dq.sent[id] }  // it went: a same-named one that fails later doesn't bring its text back
+function dqLost(key, why){  // it didn't: back in the queue, a typed reply back in its box. Two Steward ones at once: both, as which one failed isn't said
+  for (const id of new Set(ui.dqPending[key])) { delete ui.dq.done[id]; dqUnanswer(id); if (why != null) dqFailed(id, why) }
+  delete ui.dqPending[key];
 }
 function dqSnoozed(){ let m; try { m = JSON.parse(localGet("dqSnooze") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
 function dqSnoozeSigs(){ let m; try { m = JSON.parse(localGet("dqSnoozeSig") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
@@ -9140,7 +9130,7 @@ function dqSnooze(key, sig){
   localSet("dqSnooze", JSON.stringify(m)); localSet("dqSnoozeSig", JSON.stringify(s));
 }
 function dqIsSnoozed(it, snz, sigs, now){
-  const k = snz[it.id] > now ? it.id : snz[it.key] > now ? it.key : null;
+  const k = snz[it.id] > now ? it.id : snz[it.key] > now ? it.key : null;  // by key: snoozed before ids
   return !!k && (!sigs[k] || sigs[k] === it.sig);
 }
 function dqUnsnooze(){
@@ -9222,30 +9212,30 @@ function dqApprovalItem(a){
       {label: live.length ? "Deny" : "Dismiss", disabled: busy, run: () => post({cmd: "deny", id: a.id})}]};
 }
 function dqAgentItem(p){
-  const key = "w:" + p.name, id = dqWsId("w", p), host = reviewHost(p);
+  const key = "w:" + p.name, id = dqWsId("w", p);
   if (trustSheet(p)) { const a = p.agent;  // answered in the workspace, never from here: no reply, and the item stays until it's done
-    return {key, id, host, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
+    return {key, id, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
       text: String((trustAsking(p) ? a.asking.text : ui.ask[p.name].resp.question) || a.last || "Trust prompt"),  // the trust prompt's own text, as its sheet shows
       meta: `${agentMeta(a.type).name} is waiting on a trust prompt · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
       actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }}]} }
   const a = p.agent, on = ui.dq.open && dqSelId() === id, kept = ui.ask[p.name], st = on ? askState(p) : kept && kept.key === askKey(p) ? kept : {}, rs = st.resp || {}, menu = rs.kind === "menu";
   if (on) kickSuggest(p.name);  // its suggested replies, now that it's the one shown
-  return {key, id, host, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
+  return {key, id, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
     text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
     loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p.name, menu ? o.key : o.label, null, null, null, menu)})),
     now: () => askNow(p.name), reply: t => sendAnswer(p.name, t)};
 }
 function dqDriftItem(p){
-  const key = "d:" + p.name, id = dqWsId("d", p), host = reviewHost(p);
+  const key = "d:" + p.name, id = dqWsId("d", p);
   const d = p.steward_drift, what = d.kind === "target_changed" ? `Target changed to ${d.target || "?"}` : `Head changed to ${String(d.sha || "").slice(0, 8)}`;
-  return {key, id, host, sig: [d.kind, d.sha, d.target].join("|"), tier: "drift", glyph: "alert", tone: "--orange", title: mrTitle(p),
+  return {key, id, sig: [d.kind, d.sha, d.target].join("|"), tier: "drift", glyph: "alert", tone: "--orange", title: mrTitle(p),
     text: `${what}. Steward paused until you confirm it should keep watching this ${forgeSay(p, "MR")} to merge.`, meta: `Steward paused · ${p.name}`, ts: num(d.ts), ws: p.name, path: p.path,
-    now: () => { const x = arr(ui.snap?.pucks).find(q => reviewKey(q) === reviewKey(p)) || puckOf(p.name); const d = x?.steward_drift; return d ? [d.kind, d.sha, d.target].join("|") : "" },
+    now: () => { const d = arr(ui.snap?.pucks).find(q => dqWsId("d", q) === id)?.steward_drift; return d ? [d.kind, d.sha, d.target].join("|") : "" },
     actions: [{label: "Confirm and keep watching", run: () => post({cmd: "steward", op: "confirm", name: p.name})},
       {label: "Stop watching", run: () => post({cmd: "steward", op: "off", name: p.name})}]};
 }
 function dqLandItem(p){
-  const key = "m:" + p.name, id = dqWsId("m", p), host = reviewHost(p);
+  const key = "m:" + p.name, id = dqWsId("m", p);
   const mv = arr(p.moves), ref = p.mr && p.mr.iid ? mrRef(p.mr) : p.name, acts = [];
   for (const y of mv) {
     if (y.kind === "merge") acts.push({label: `Merge ${ref}`, danger: true, detail: `${y.how || "merge"} into ${y.target || "its target"}`, run: () => act(p, `Didn't merge ${ref}`, {cmd: "merge", path: p.path})});
@@ -9253,7 +9243,7 @@ function dqLandItem(p){
     else if (y.kind === "signoff") acts.push({label: y.run ? `${stepTitle(y.step || "step")} ${ref}` : `Sign off ${String(y.step || "step").replace(/_/g, " ")}`, run: () => act(p, `${stepTitle(y.step || "step")} didn't finish`, {cmd: "signoff", path: p.path})});
   }
   acts.push({label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }});
-  return {key, id, host, sig: p.sig, tier: "land", mr: !!(p.mr && p.mr.iid), glyph: "your-move", tone: "--yellow", title: mrTitle(p), text: p.why || p.action || sayOf(p) || "",
+  return {key, id, sig: p.sig, tier: "land", mr: !!(p.mr && p.mr.iid), glyph: "your-move", tone: "--yellow", title: mrTitle(p), text: p.why || p.action || sayOf(p) || "",
     meta: [p.mr && p.mr.iid ? ref : null, p.name].filter(Boolean).join(" · "), ts: num(p.mr && p.mr.updated_ts), ws: p.name, path: p.path, actions: acts};
 }
 function dqAll(){  // every item, in queue order, before skips and snoozes
@@ -9441,6 +9431,7 @@ function dqMove(d){
   ui.dq.idx = i; ui.dq.sel = ui.dq.selKey = items[i].key; ui.dq.selId = items[i].id; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus();
 }
 function dqResolve(it){  // gone from the queue until its source moves on (a new question, a new head, a new state); the next takes its place
+  if (it.id !== it.key) (ui.dqPending[it.key] ||= []).push(it.id);  // a ping or an approval is heard back on by its own id
   ui.dq.done[it.id] = it.sig; ui.dq.skip = ui.dq.skip.filter(k => k !== it.id);
   dqAnswered(it);
   ui.dq.sel = ui.dq.selKey = ui.dq.selId = null; ui.dq.armed = null; ui.dq.reply = false; clearTimeout(ui.dq.armT);
@@ -9463,14 +9454,14 @@ function dqPick(i){
 function dqSkip(){ const it = dqCur(dqItems()); if (!it || it.sending) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.id), it.id]; ui.dq.sel = ui.dq.selKey = ui.dq.selId = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
 function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it || it.sending) return; dqSnooze(it.id, it.sig); ui.dq.sel = ui.dq.selKey = ui.dq.selId = null; ui.dq.armed = null; ui.dq.reply = false; dqRoundSettle(); render(); dqFocus() }
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
-  const r = ui.snap?.pucks.find(p => p.path === it.path && (!it.host || reviewHost(p) === it.host))?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
+  const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
 function dqFailed(key, why){  // a typed reply that didn't go: back in its box, with why
   const text = ui.dq.sent[key]?.text; if (!text) return;
   ui.dq.sent[key] = {why: String(why || "")}; ui.dq.drafts[key] ||= text; }
-function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; delete ui.dq.drafts[it.id]; dqAnswered(it, String(text).trim()); ui.dq.sent[it.id] = {text: String(text).trim()};
-  if (it.reply(String(text).trim()) === false) { dqUnanswer(it.id); return }  // refused (its last answer is still sending): not answered, and it stays
-  dqResolve(it) }
+function dqSend(it, text){ if (!String(text).trim() || !dqStill(it)) return; dqAnswered(it, String(text).trim());
+  if (it.reply(String(text).trim()) === false) { dqUnanswer(it.id); return }  // refused (its last answer is still sending): not answered, and it stays, with what was typed
+  delete ui.dq.drafts[it.id]; ui.dq.sent[it.id] = {text: String(text).trim()}; dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
 function dqRow(it, on, inRound){
   const armed = on && ui.dq.armed && ui.dq.armed.key === it.id ? ui.dq.armed.i : -1;
@@ -10107,7 +10098,8 @@ window.mc = {
   },
   steward(r){
     if (!r || !r.name) return;
-    if (r.error) { dqRestoreItem("d", r.name, r.host, r.path); note("Steward update failed", r.error, true); render(); return }
+    if (r.error) { dqLost("d:" + r.name); note("Steward update failed", r.error, true); render(); return }
+    dqLanded("d:" + r.name);
     if (ui.raw && Array.isArray(ui.raw.pucks)) {
       const p = ui.raw.pucks.find(x => x.name === r.name);
       if (p) {
@@ -10209,7 +10201,8 @@ window.mc = {
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
     const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
       || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
-    if (r.error) { dqRestoreItem("w", r.name, r.host, r.path); dqFailedFor("w", r.name, r.error, r.host, r.path); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    if (r.error) { dqLost("w:" + r.name, r.error); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    else dqLanded("w:" + r.name);
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
