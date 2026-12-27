@@ -630,6 +630,6 @@ def test_tasks_list_and_cli_respect_greenlight_only(gl_home, monkeypatch):
         norm = _FakeNorm()
 
     monkeypatch.setattr(chat, "remember_exchange", lambda *a, **kw: None)
-    chat._record_reply_unlocked(_FakeReq(), _FakeRes(), None, True, {})
+    chat._record_reply_unlocked(_FakeReq(), _FakeRes(), None, {}, [])
     captured_rows = [r for r in tasks.load() if r["text"] == "Follow up from alpha chat"]
     assert len(captured_rows) == 1 and captured_rows[0]["projects"] == ["acme/alpha"]

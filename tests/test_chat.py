@@ -6745,7 +6745,7 @@ def test_incident_1161_reply_survives_head_move_during_compose_and_answer(gl_hom
 
     def write_scan():
         row = {
-            "id": "id-rmf", "name": "runway-merged-fold", "project": "cbarraford/greenlight", "forge": "github",
+            "id": "id-rmf", "name": "runway-merged-fold", "project": "octo/app", "forge": "github",
             "branch": state["branch"], "goal": "fold merged",
             "mr": {"ref": "#1145", "sha": state["sha"], "target_branch": "main"},
             "next": {"step": state["step"], "owner": state["owner"]},
@@ -6753,7 +6753,7 @@ def test_incident_1161_reply_survives_head_move_during_compose_and_answer(gl_hom
         (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
 
     def board(**kwargs):
-        ident = ("github", "cbarraford/greenlight", "#1145", state["sha"], "fold merged", "main",
+        ident = ("github", "octo/app", "#1145", state["sha"], "fold merged", "main",
                  "id-rmf", state["branch"], f"{state['step']}/{state['owner']}")
         return "- runway-merged-fold (#1145)", dash.BoardAllow({"runway-merged-fold": ident})
 
@@ -6800,9 +6800,9 @@ def test_incident_1161_reply_survives_head_move_during_compose_and_answer(gl_hom
 
 
 def test_reply_reports_head_matches_only_visible_current_sha_prefix():
-    sha_a = "aaaa111122223333444455556666777788889999"
-    sha_b = "bbbb999988887777666655554444333322221111"
-    sha_c = "cccc333344445555666677778888999900001111"
+    sha_a = "aaaa111" + "a" * 33
+    sha_b = "bbbb999" + "b" * 33
+    sha_c = "cccc333" + "c" * 33
     assert chat._reply_reports_head("Your push landed at bbbb999. Merge #42?", sha_b)
     assert chat._reply_reports_head(f"Now at `{sha_b}`. Approve #42?", sha_b)
     assert chat._reply_reports_head("Moved from aaaa111 to bbbb999. Approve #42?", sha_b)
@@ -6846,7 +6846,7 @@ def test_reply_reports_head_matches_only_visible_current_sha_prefix():
     assert not chat._reply_reports_head(long_reply, sha_b, question=chat.asked_question(long_reply))
     assert not chat._reply_reports_head('PR #42 ("bump to bbbb999") is ready. Approve #42?', sha_b)
     assert not chat._reply_reports_head('PR #42 is at BBBB999. Approve #42 at "commit aaaa111"?', sha_b)
-    assert not chat._reply_reports_head("var dead_beef = 1. Approve #42?", "deadbeef11112222333344445555666677778888")
+    assert not chat._reply_reports_head("var dead_beef = 1. Approve #42?", "deadbeef" + "1" * 32)
     assert not chat._reply_reports_head("Your push landed. Merge #42?", sha_b)
     assert not chat._reply_reports_head("Short sha bbbb99 doesn't count.", sha_b)
     assert not chat._reply_reports_head(f"Hidden in [link](https://example.com/{sha_b}). Merge #42?", sha_b)
@@ -6892,9 +6892,9 @@ def test_reply_reports_head_matches_only_visible_current_sha_prefix():
 def test_head_bound_question_accepts_new_head_reported_in_reply_and_pins_it(gl_home, monkeypatch):
     import dash, decisions, greenlight
 
-    sha_a = "aaaa111122223333444455556666777788889999"
-    sha_b = "bbbb999988887777666655554444333322221111"
-    sha_c = "cccc333344445555666677778888999900001111"
+    sha_a = "aaaa111" + "a" * 33
+    sha_b = "bbbb999" + "b" * 33
+    sha_c = "cccc333" + "c" * 33
     monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
 
     def setup(reply_text, *, fresh_sha=sha_b, fresh_target="main", scan_sha=None,
