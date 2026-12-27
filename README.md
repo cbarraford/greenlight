@@ -460,7 +460,7 @@ A model can only add to what the patterns find: it can add a hold or a draft but
 ## Loft
 
 The top floor, for work you've handed over. Reach it from the floor bar, with ⌘↑ from Center, or as "Loft" in the command palette.
-Each row is a goal: your own work, with a campaign's workspaces or a stack of PRs joined into one. A row says whether the goal needs
+Each row is a goal: your own work, with a stack of PRs joined into one. A row says whether the goal needs
 you, is off track, is your move or is on track, how much is done, and who drives it; **Hand to Chief** puts the rest of it in Full send.
 Up to two questions sit on top, with their safe answers as buttons. Open a goal for its parts. Quiet goals and reviews are counted in
 one line and stay in Center, along with every step, check and agent.

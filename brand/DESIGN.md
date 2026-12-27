@@ -901,7 +901,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 
 ### 10.19a Loft
 The top floor: your goals, and the answers they need. **The test for anything here:** if you need to know a lifecycle step, a check or an agent's name to act on it, it belongs in Center.
-- **Row = a goal**, not a workspace: your own live work, joined by campaign, by MR and by stacked branches. Quiet goals and reviews are one count line with a way to Center; parked work and automations aren't here.
+- **Row = a goal**, not a workspace: your own live work, joined by MR and by stacked branches. Quiet goals and reviews are one count line with a way to Center; parked work and automations aren't here.
 - **Column:** centred on `bg.canvas`, in this order: heading, up to two decision cards, the goal table, the count line, "Shipped lately", "Decided for you in the last day". An empty section isn't drawn.
 - **Heading:** a `title` sentence that counts questions ("Two answers needed"), else goals ready for you, else goals off track, else goals that need you (a snoozed question). "Nothing needs you" only when the Decision Queue is empty too; else "No goal needs you". A merge or a sign-off is its goal's "Your move", not a question. The Confidence control sits at its right, with what the picked level does in `caption` under it.
 - **Status:** a §10.5 pill with its §9.4 glyph and a word. Only "Needs you" is solid; "Off track" and "Your move" are tinted; "On track" and "Quiet" are neutral, so only what wants you has colour.

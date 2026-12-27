@@ -2478,7 +2478,7 @@ function searchFields(p){  // [weight, fuzzy, text]: what a workspace is called,
     [1.5, true, [p.project, p.repo !== p.project && p.repo, p.host, p._runHost, mr.forge && forgeName(mr)].filter(Boolean).join(" ")],
     [1.5, true, [st && st.label, p.was && STATE[p.was] && STATE[p.was].label, step, (p.hidden || p.auto_parked) && "parked", p.full_send && "full send", mr.draft && "draft", mr.state, p.steward && "steward"].filter(Boolean).join(" ")],
     [1.5, true, [arr(mr.labels).join(" "), str(mr.milestone), str(mr.author), arr(mr.approved_by).map(str).join(" ")].join(" ")],
-    [1.5, true, [a.type, AGENT_ALSO[a.type], str(p.campaign && p.campaign.title)].filter(Boolean).join(" ")],
+    [1.5, true, [a.type, AGENT_ALSO[a.type]].filter(Boolean).join(" ")],
     [1.2, true, [p.asked && p.asked.text, a.asking && a.asking.text].filter(Boolean).join(" ")],
     [1, false, [p.why, p.action, life.do, life.why, life.holder, p.blocking, p.advice, p.suggestion && p.suggestion.label, p.suggestion && p.suggestion.advice].filter(Boolean).join(" ")],
     [.6, false, [a.last, a.task, a.tool, ...arr(p.activity).flatMap(e => e ? [e.summary, e.detail] : [])].filter(Boolean).join("\n")],  // the log as dash.py sends it
@@ -5654,10 +5654,9 @@ function pathInDirs(np, dirs){
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
 /* ---------- Loft: your goals, the floor above Center ----------
-   A row is a goal, not a workspace: your own live work, grouped by campaign, MR or stacked MR. Reviews, parked work and goals of yours
+   A row is a goal, not a workspace: your own live work, grouped by MR or stacked MR. Reviews, parked work and goals of yours
    that nobody is on stay in Center, as one count line. Anything that needs a lifecycle step's name to be understood belongs in Center. */
 const goalTitle = p => {  // what it's for, without the forge's shorthand: "Draft: feat(x): add y (#7)" → "Add y"
-  if (p.campaign && p.campaign.title) return String(p.campaign.title);
   const raw = String((p.mr && p.mr.title) || p.goal || p.name).split("\n")[0];
   let t = raw, was;
   do { was = t; t = t.replace(/^\s*(draft:|wip:|(merge|review|land)( mr| pr)?( for)? [!#]\d+:|[a-z]+(, ?[a-z]+)*(\([^)]*\))?!?:(?=\s))\s*/i, "").replace(/\s*\((#\d+|!\d+|parked[^)]*|stay draft[^)]*)\)\s*$/i, "") } while (t !== was);
@@ -5666,12 +5665,11 @@ const goalTitle = p => {  // what it's for, without the forge's shorthand: "Draf
 const gone = p => p.state === "done" || ["merged", "closed"].includes(p.mr?.state);
 const TRUNK = /^(main|master|develop|trunk)$/;
 const GOAL_KINDS = {needs: ["needs-fill", "Needs you"], off: ["crashed", "Off track"], move: ["your-move", "Your move"], track: ["working", "On track"], quiet: ["waiting", "Quiet"]};
-function goalSets(ps){  // rows that are one goal: the same campaign, the same MR, or MRs stacked on each other's branch
+function goalSets(ps){  // rows that are one goal: the same MR, or MRs stacked on each other's branch
   const at = p => p.project || p.repo || "", heads = new Set(ps.filter(p => p.mr?.source_branch && !TRUNK.test(p.mr.source_branch)).map(p => `${at(p)}\n${p.mr.source_branch}`));
   const by = new Map(), sets = new Set();
   for (const p of ps) {
-    const ks = [p.campaign?.id && "c:" + p.campaign.id, mrKey(p) && "m:" + mrKey(p),
-      ...[p.mr?.source_branch, p.mr?.target_branch].map(b => `${at(p)}\n${b}`).filter(b => heads.has(b))].filter(Boolean);
+    const ks = [mrKey(p) && "m:" + mrKey(p), ...[p.mr?.source_branch, p.mr?.target_branch].map(b => `${at(p)}\n${b}`).filter(b => heads.has(b))].filter(Boolean);
     const met = [...new Set(ks.map(k => by.get(k)).filter(Boolean))];  // the groups this one joins into one
     const g = {ps: [...met.flatMap(m => m.ps), p], ks: [...met.flatMap(m => m.ks), ...ks]};
     for (const m of met) sets.delete(m);
@@ -5705,7 +5703,7 @@ function goalPart(p, asks, usual, now, waits, asked){  // one workspace of a goa
 const movedAt = p => num(newest(arr(p.activity))[0]?.ts) || Date.parse(p.mr?.updated_at || "") / 1000 || 0;
 function loftGoals(){  // {goals, reviews}: every goal of yours in this window's projects, most urgent first
   const view = wsKeys(inView), best = new Map(), now = Date.now() / 1000, fs = fsKeys(), driven = p => fs.has(fsTwin(p));  // driven: its workspace is Chief's, whichever host's copy stands for it
-  const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || p.campaign || driven(p));
+  const mine = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!(p.goal || driven(p));
   for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
   const all = [...best.values()].filter(p => !isParked(p) || driven(p)), usual = fsUsual(all.filter(isFS), now), queue = dqLive(), asks = dqRanked(queue).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
   const open = dqAll().filter(it => !["land", "info"].includes(it.tier));  // every question, a snoozed one too
@@ -5722,9 +5720,8 @@ function loftGoals(){  // {goals, reviews}: every goal of yours in this window's
     });
     const live = ps.filter(p => !gone(p)), chief = live.filter(driven), items = asks.filter(it => every.some(p => askOn(it, p)));
     const lead = ps.find(p => p.mr && TRUNK.test(p.mr.target_branch || "")) || ps[0], {kind, say} = urgent([...part.values()]);
-    const camp = ps.find(p => p.campaign)?.campaign, parts = Math.max(ps.length, num(camp?.members));
-    const cur = parts > 1 ? {n: Math.max(ps.length - live.length, num(camp?.merged)), of: parts, unit: "parts"} : (c => ({n: Math.max(0, c.cur), of: c.n, unit: "steps"}))(fsCur(ps[0]));  // one workspace: its own steps are the measure
-    return {id: fsTwin(lead), title: goalTitle(ps.find(p => p.campaign) || lead), every, ps, live, chief, held: every.filter(p => driven(p) && !gone(p)), items, part, kind, say, cur, at: Math.max(...every.map(movedAt))};
+    const cur = ps.length > 1 ? {n: ps.length - live.length, of: ps.length, unit: "parts"} : (c => ({n: Math.max(0, c.cur), of: c.n, unit: "steps"}))(fsCur(ps[0]));  // one workspace: its own steps are the measure
+    return {id: fsTwin(lead), title: goalTitle(lead), every, ps, live, chief, held: every.filter(p => driven(p) && !gone(p)), items, part, kind, say, cur, at: Math.max(...every.map(movedAt))};
   });
   return {all: goals, more: queue.length, goals: goals.filter(g => g.live.length).sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind) || b.at - a.at), asks: asks.filter(it => it.tier !== "land"),  // a merge or a go-ahead is its goal's "Your move", not a question
     reviews: all.filter(p => p.mr?.role === "review" && !gone(p)).length,
@@ -5756,8 +5753,8 @@ function loftDecision(it, goal, primary, alone){  // one decision, answered here
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0], plain = t => String(t || "").replace(/\*\*|`/g, "").replace(/^[.…\s]+|\s*Next: none\.?\s*$/g, ""), land = it.tier === "land";
   const why = it.tier === "agent" || /^your move$/i.test(it.text || "") ? it.note : it.text || it.note;
   return h("section", {class: "lftcard", "aria-label": it.title},
-    h("div", {class: "lfthold" + (land ? " land" : "")}, icon(land ? "your-move" : "needs", 14), h("span", {}, alone ? land ? "Ready for you" : p ? goalTitle({...p, campaign: null}) : it.meta : goal ? `Holds up ${goal.title}` : it.meta)),
-    h("h3", {}, (land || it.tier === "drift") && p ? goalTitle({...p, campaign: null}) : short(plain(it.tier === "agent" ? it.text : it.title), 160)), why ? h("p", {}, short(plain(why), 220)) : null,
+    h("div", {class: "lfthold" + (land ? " land" : "")}, icon(land ? "your-move" : "needs", 14), h("span", {}, alone ? land ? "Ready for you" : p ? goalTitle(p) : it.meta : goal ? `Holds up ${goal.title}` : it.meta)),
+    h("h3", {}, (land || it.tier === "drift") && p ? goalTitle(p) : short(plain(it.tier === "agent" ? it.text : it.title), 160)), why ? h("p", {}, short(plain(why), 220)) : null,
     it.deadline ? h("p", {class: "lftdue"}, dqDeadlineNote(it.deadline, Date.now() / 1000)) : null,
     h("div", {class: "lftacts"}, it.sending ? h("span", {class: "muted"}, "Sending…")
       : [...(safe.length ? safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "btn sm" + (primary && i === sug ? " primary" : ""), title: a.detail || null, onclick: () => run(a)}, a.label))
@@ -5835,7 +5832,7 @@ function renderLoft(main, keep){  // returns where to leave the scroll
       h("tbody", {}, rows.map(row)))
       : loftEmpty(),
     rest.length ? h("p", {class: "lftrest"}, `Also in Center: ${rest.join(" and ")}`, h("button", {type: "button", id: "lft-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,
-    shipped.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Shipped lately"), h("ul", {class: "lftship"}, shipped.map(({p, ts}) => h("li", {}, icon("done", 14), h("span", {}, goalTitle({...p, campaign: null})), h("span", {class: "muted"}, dayOf(ts)))))) : null,
+    shipped.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Shipped lately"), h("ul", {class: "lftship"}, shipped.map(({p, ts}) => h("li", {}, icon("done", 14), h("span", {}, goalTitle(p)), h("span", {class: "muted"}, dayOf(ts)))))) : null,
     calls.length && !searching() ? h("section", {class: "lftsec"}, h("h2", {}, "Decided for you in the last day", h("span", {class: "muted"}, String(calls.length)),
         calls.length > 3 ? h("button", {type: "button", id: "lft-calls", class: "btn quiet sm", "aria-expanded": String(ui.loftAll), onclick: () => { ui.loftAll = !ui.loftAll; renderMain() }}, ui.loftAll ? "Show fewer" : "Show all") : null),
       h("ul", {class: "lftcalls"}, (ui.loftAll ? calls : calls.slice(0, 3)).map(({g, p, e}, i) => h("li", {title: e.detail || null}, h("div", {}, h("b", {}, cap(short(String(e.summary || "").replace(/^Chief\s+/, ""), 160))), h("span", {class: "muted"}, g.title)),
@@ -5845,19 +5842,18 @@ function renderLoft(main, keep){  // returns where to leave the scroll
   return keep;
 }
 function renderGoal(main, g){
-  const more = g.cur.unit === "parts" ? g.cur.of - g.ps.length : 0, asks = g.items, on = g.chief.length;
+  const asks = g.items, on = g.chief.length;
   main.append(h("div", {class: "lft"},
     h("nav", {class: "lftcrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "lft-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Goals")),
-    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? `Done when ${mrRef(g.ps[0].mr)} is merged` : "Done when its change is merged")),
+    h("header", {class: "lfthead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? `Done when ${mrRef(g.ps[0].mr)} is merged` : "Done when its change is merged")),
       h("div", {class: "lftacts"}, on ? h("button", {type: "button", id: "lft-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.held.map(p => p.name), false, g.held)}, "Take back from Chief") : null,
         on < g.live.length ? goalDrive(g, "lft-hand") : null,
         h("button", {type: "button", id: "lft-show", class: "btn sm", onclick: () => { toView(on ? "fullsend" : "overview"); if (on) fsSelect(fsId(g.chief[0])) }}, "Show in Center"))),
     asks.length ? h("div", {class: "lftcards"}, asks.map((it, i) => loftDecision(it, g, !i, true))) : null,
     h("section", {class: "lftsec"}, h("h2", {}, "Parts", goalBar(g)),
       h("table", {class: "lftt parts"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Part"), h("th", {scope: "col"}, "Where it is"), h("th", {scope: "col"}, "Status"))),
-        h("tbody", {}, g.ps.map(p => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "lftname", onclick: () => openPuck(p)}, goalTitle({...p, campaign: null}))),
-          h("td", {class: "lftsay"}, g.part.get(p).say), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))),
-      more > 0 ? h("p", {class: "lftrest"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null)));
+        h("tbody", {}, g.ps.map(p => h("tr", {class: "lftrow", onclick: e => { if (!e.target.closest("button")) openPuck(p) }}, h("td", {}, h("button", {type: "button", id: "tp-" + cssId(p.name), class: "lftname", onclick: () => openPuck(p)}, goalTitle(p))),
+          h("td", {class: "lftsay"}, g.part.get(p).say), h("td", {}, g.part.get(p).kind === "done" ? h("span", {class: "pill green"}, icon("done", 12, "pg"), "Done") : goalPill(g.part.get(p).kind)))))))));
 }
 function mrTitle(p){ return String((p.mr && p.mr.title) || p.goal || p.name).replace(/^Draft:\s*/i, "") }
 function hm(ts){ const d = String(ts || ""), t = new Date(d.slice(0, 16).replace(" ", "T"));  // "YYYY-MM-DD HH:MM", local

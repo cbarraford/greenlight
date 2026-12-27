@@ -19,8 +19,8 @@ Each phase is the same step SKILL.md describes, done the same way:
   ci         ci_intel.phase(): classify red ci_green rows' failed jobs (bounded log fetches), record verified flakes;
              in the plan, ci_intel.gate() holds rows behind one grouped `@ci-outage:` ping or retries an infra failure /
              verified flake once per (sha, job) instead of dispatching an agent (never on a verified or audit stage)
-  next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says hold, or
-             while a campaign member it depends on hasn't merged). A stacked MR whose parent merged is retargeted here
+  next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says
+             hold). A stacked MR whose parent merged is retargeted here
              (auto_stack), and its cascade rebase is the next scan's `no_conflicts` agent step (stacks.py)
   backfill   an MR row with no goal gets "Merge !N: <title>" / "Review !N: <title>" (+ --gitlab-mr when Orca has no link),
              carrying "keep draft" / "hold" from the old comment
@@ -1921,7 +1921,7 @@ def _priority_blocked(r, card, generation, records, at_capacity):
         return True
     if (r.get("_fs_generation", generation) != generation
             or r.get("_stale_forge") or r.get("_mr_inconclusive") or r.get("_card_error") or r.get("_watchdog")
-            or card.get("steward_drift") or (r.get("campaign") or {}).get("hold") or mr.get("state") in ("merged", "closed")):
+            or card.get("steward_drift") or mr.get("state") in ("merged", "closed")):
         return True
     intents = r.get("_intents") or {}
     if (_agent_waits(r) or intents.get("is_held") or intents.get("is_parked") or greenlight.publish_stop(r)
@@ -2007,8 +2007,6 @@ def _plan_nonagent(r, card, nxt, records):
         return {"do": "skip", "why": f"next.cmd isn't a glab/gh call: {cmd!r:.80}"}, records
     if "merge" in cmd and held(r):
         return {"do": "skip", "why": "the goal says hold: not merging"}, records
-    if "merge" in cmd and (r.get("campaign") or {}).get("hold"):
-        return {"do": "skip", "why": f"campaign {r['campaign'].get('id')}: an upstream member hasn't merged"}, records
     if r.get("_deferred") and r.get("_defer_merge") and conflict_radar.merging_cmd(cmd):
         return {"do": "skip", "why": r["_deferred"]}, records
     return {"do": "cmd", "cmd": cmd, "action": nxt["action"]}, records
@@ -2419,15 +2417,6 @@ def link_changed(r, live):
     return _orch_guards.link_changed(r, live, linked_number_fn=greenlight.linked_number)
 
 
-def _campaign_hold_reason(r, peers):
-    """Live check against campaigns.json before running a merge command."""
-    if not r.get("path"):
-        return None
-    import campaigns  # noqa: PLC0415
-    h = campaigns.active_hold(r["path"], peers or [r])
-    return f"campaign hold: {h['hold']}" if h else None
-
-
 def _guard_steward_merge(r, sha):
     if not r.get("card"):
         return None
@@ -2546,8 +2535,6 @@ def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
 def _guard_merge_prechecks(r, sha, peers, *, merging, readying):
     if merging and not sha:
         return "no scanned head commit to pin the merge to"
-    if merging and (camp_why := _campaign_hold_reason(r, peers)):
-        return camp_why
     if merging and "(full send)" in (r.get("next") or {}).get("action", "") and not fullsend.is_member(r):
         return "left full send since the scan: the merge is the user's again"
     if merging and peers and fullsend.is_member(r) and (why := _deferrals(peers, {})[0].get(r.get("id"))):
@@ -3277,9 +3264,6 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
         with contextlib.suppress(Exception):
             _stop_merged_agents([r], force_attached=True)
         if r.get("path"):
-            import campaigns  # noqa: PLC0415
-            with contextlib.suppress(Exception):
-                campaigns.record_merged_path(r["path"])
             with contextlib.suppress(Exception):
                 if cur := fullsend.member(r["path"], wid=r.get("id")):
                     fullsend.remove_if_same(r["path"], cur)

@@ -566,8 +566,6 @@ def merge_approval(ws: dict[str, Any], mr: dict[str, Any], opts: Any, merge: lis
 
 
 def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: Any) -> tuple[str, str, Any]:
-    if hold := (ws.get("_campaign") or {}).get("hold"):
-        return ("me" if ws["_campaign"].get("ask") else "dependency"), hold, None
     proj, iid = ws["project"], mr["iid"]
     opts = gl.lifecycle_opts(proj)
     if mr.get("detailed_merge_status") != "mergeable":

@@ -1020,18 +1020,6 @@ def log(entry):
                msg_class=diag.classify(str(entry["error"])) if entry.get("error") else None)
 
 
-def _record_campaign_cleanup(r):
-    """Remember merged/closed state in campaigns.json before a workspace disappears from future scans."""
-    reason = r.get("reason") or ""
-    if not r.get("path"):
-        return
-    import campaigns  # noqa: PLC0415
-    if (reason.startswith("MR ") and " merged" in reason) or reason.startswith("no MR/PR, branch merged"):
-        campaigns.record_merged_path(r["path"])
-    elif reason.startswith("MR ") and " closed" in reason:
-        campaigns.record_closed_path(r["path"])
-
-
 def still_busy(r):
     """apply's re-check of a row's terminals, by in_use()'s rule: an idle redrawing agent doesn't count."""
     busy, shells = busy_terminals()
@@ -1286,8 +1274,6 @@ def main():
                     fullsend.remove_if_same(r["path"], member_before)
                 except Exception as e:  # workspace is already gone: report membership failure separately and finish teardown
                     r["member_error"] = str(e)[-300:]
-                with contextlib.suppress(Exception):
-                    _record_campaign_cleanup(r)
                 with contextlib.suppress(Exception):
                     greenlight.verify_drop(r.get("verify_key"))  # a merged MR's verify receipt: nothing reads it again
                 for mod_name in ("ios", "macos_app", "web_env"):

@@ -1,14 +1,11 @@
-"""Stacked MR/PR cascade (stacks.py + greenlight.cascade_of / stack_step) and cross-repo campaigns (campaigns.py):
-parent-merge detection, retarget commands, cycle safety, the approval/thread guardrail, and campaign merge gating."""
+"""Stacked MR/PR cascade (stacks.py + greenlight.cascade_of / stack_step): parent-merge detection, retarget commands,
+cycle safety, and the approval/thread guardrail."""
 import json
-import os
 from unittest import mock
 
 import pytest
 
 import audit
-import campaigns
-import cleanup
 import dash
 import greenlight
 import lifestage
@@ -391,140 +388,6 @@ def test_forge_lookups_route_through_run(home):
         assert greenlight.branch_exists("gitlab", "octo/app", "feat/x") is None  # unknown is not deleted
 
 
-# --- campaigns -------------------------------------------------------------------------------------------------------
-
-
-def test_campaign_crud_refuses_unknown_deps_self_deps_and_cycles(home):
-    d = campaigns.create({"campaigns": []}, "proto-v2", "Protocol v2")
-    with pytest.raises(ValueError):
-        campaigns.create(d, "proto-v2", "again")
-    with pytest.raises(ValueError):
-        campaigns.create(d, "bad id!", "x")
-    campaigns.add(d, "proto-v2", "/w/api")
-    with pytest.raises(ValueError, match="add it first"):
-        campaigns.add(d, "proto-v2", "/w/sdk", ["/w/nope"])
-    with pytest.raises(ValueError, match="itself"):
-        campaigns.add(d, "proto-v2", "/w/api", ["/w/api"])
-    campaigns.add(d, "proto-v2", "/w/sdk", ["/w/api"])
-    campaigns.add(d, "proto-v2", "/w/app/", ["/w/sdk"])  # normalized
-    with pytest.raises(ValueError, match="cycle"):
-        campaigns.add(d, "proto-v2", "/w/api", ["/w/app"])
-    c = campaigns.find(d, "proto-v2")
-    assert campaigns.order(c) == (["/w/api", "/w/sdk", "/w/app"], set())
-    campaigns.remove(d, "proto-v2", "/w/sdk")
-    assert [m["path"] for m in c["members"]] == ["/w/api", "/w/app"] and c["members"][1]["depends_on"] == []
-    with pytest.raises(ValueError):
-        campaigns.remove(d, "proto-v2", "/w/sdk")
-    campaigns.remove(d, "proto-v2")
-    assert d["campaigns"] == []
-    with pytest.raises(ValueError):
-        campaigns.add(d, "proto-v2", "/w/api")
-
-
-def test_order_survives_a_hand_edited_cycle():
-    c = {"id": "x", "members": [{"path": "/a", "depends_on": ["/b"]}, {"path": "/b", "depends_on": ["/a"]}, {"path": "/c"}]}
-    assert campaigns.order(c) == (["/c"], {"/a", "/b"})
-    assert campaigns.hold_of(c, "/a", {})["ask"] is True
-
-
-def gate_data():
-    d = campaigns.create({"campaigns": []}, "proto-v2", "Protocol v2")
-    campaigns.add(d, "proto-v2", "/w/api")
-    campaigns.add(d, "proto-v2", "/w/sdk", ["/w/api"])
-    return d
-
-
-def srow(path, name, state="opened"):
-    return {"path": path, "name": name, "mr": {"state": state, "ref": "!1"}, "next": {"step": "merge", "owner": "greenlight"}}
-
-
-def test_campaign_member_merge_waits_on_its_upstream(home):
-    d = gate_data()
-    rows = [{"path": "/w/sdk", "name": "sdk"}, {"path": "/w/api", "name": "api"}]
-    campaigns.annotate(rows, d, [srow("/w/api", "api")])
-    assert rows[0]["_campaign"] == {"hold": "waiting on api to merge first (campaign Protocol v2)", "ask": False, "waiting_on": ["api"]}
-    assert "_campaign" not in rows[1]
-    w = ws("gitlab", path="/w/sdk", _campaign=rows[0]["_campaign"])
-    with mock.patch.object(audit, "merge_verdict", side_effect=AssertionError("a held merge is never audited")):
-        e = greenlight.evaluate(w, mr(), None)
-    assert (e["step"], e["owner"], e.get("cmd")) == ("merge", "dependency", None) and "waiting on api" in e["action"]
-    assert lifestage.place({"next": e, "mr": {"ref": "!5"}})["blocker"] == "dependency"
-    # an earlier step still runs: the hold is only on the merge
-    assert greenlight.evaluate(w, mr(has_conflicts=True), None)["step"] == "no_conflicts"
-
-
-def test_upstream_merge_releases_the_gate_and_is_remembered(home):
-    d = gate_data()
-    rows = [{"path": "/w/sdk", "name": "sdk"}]
-    campaigns.annotate(rows, d, [srow("/w/api", "api", "merged")])
-    assert "_campaign" not in rows[0]
-    now = [srow("/w/api", "api", "merged"), srow("/w/sdk", "sdk")]
-    newly = campaigns.rollup(now, d)
-    assert newly == {"proto-v2": ["/w/api"]}
-    assert now[1]["campaign"] == {"id": "proto-v2", "title": "Protocol v2", "members": 2, "merged": 1, "position": 2,
-                                  "hold": None, "ask": False}
-    campaigns.update(lambda x: x["campaigns"].extend(d["campaigns"]))
-    campaigns.update(lambda x: campaigns.mark_merged(x, newly, now=7))
-    assert campaigns.load()["campaigns"][0]["merged"] == {"/w/api": 7}
-    # cleanup removed api's workspace: the remembered merge still releases sdk
-    rows = [{"path": "/w/sdk", "name": "sdk"}]
-    campaigns.annotate(rows, campaigns.load(), [])
-    assert "_campaign" not in rows[0]
-    assert campaigns.rollup([srow("/w/sdk", "sdk")], campaigns.load()) == {}
-
-
-def test_a_closed_upstream_asks_the_user(home):
-    d = gate_data()
-    rows = [{"path": "/w/sdk", "name": "sdk"}]
-    campaigns.annotate(rows, d, [srow("/w/api", "api", "closed")])
-    assert rows[0]["_campaign"]["ask"] and "closed without merging" in rows[0]["_campaign"]["hold"]
-    e = greenlight.evaluate(ws("gitlab", path="/w/sdk", _campaign=rows[0]["_campaign"]), mr(), None)
-    assert (e["step"], e["owner"]) == ("merge", "me")
-
-
-def test_orchestrate_never_runs_a_merge_a_campaign_holds(home):
-    merge = ["glab", "mr", "merge", "5", "-R", "octo/app", "--yes"]
-    r = {"id": "id-s", "name": "sdk", "path": "/nonexistent", "branch": "sdk", "project": "octo/app", "forge": "gitlab",
-         "goal": "Merge !5: sdk", "comment": "", "agent": {"state": "none"},
-         "next": {"step": "merge", "owner": "greenlight", "action": "merge", "cmd": merge},
-         "mr": {"iid": 5, "ref": "!5", "sha": "c0ffee", "state": "opened", "target_branch": "main"},
-         "campaign": {"id": "proto-v2", "hold": "waiting on api to merge first"}}
-    acts = orchestrate.plan([r], {}, judge=False)
-    assert not [a for a in acts if a["do"] == "cmd"] and any("campaign proto-v2" in a.get("why", "") for a in acts)
-
-
-def test_a_campaign_command_takes_a_path_relative_to_the_shell(home, tmp_path, monkeypatch, capsys):
-    for d in ("api", "web"):
-        (tmp_path / d).mkdir()
-    monkeypatch.chdir(tmp_path / "api")
-    api, web = os.path.abspath("."), os.path.abspath("../web")
-    assert campaigns.main(["create", "rel"]) == campaigns.main(["add", "rel", "."]) == 0
-    assert campaigns.main(["add", "rel", "../web", "--depends-on", "."]) == 0
-    assert "there is no folder" not in capsys.readouterr().err
-    assert [(m["path"], m["depends_on"]) for m in campaigns.load()["campaigns"][0]["members"]] == [(api, []), (web, [api])]
-    assert campaigns.main(["add", "rel", "../wbe"]) == 0 and "there is no folder" in capsys.readouterr().err
-    assert campaigns.main(["remove", "rel", "../web"]) == 0 and web not in str(campaigns.load())
-
-
-def test_campaign_cli_round_trip(home, capsys):
-    assert campaigns.main(["create", "proto-v2", "--title", "Protocol v2"]) == 0
-    assert campaigns.main(["add", "proto-v2", "/w/api"]) == 0
-    assert campaigns.main(["add", "proto-v2", "/w/sdk", "--depends-on", "/w/api"]) == 0
-    assert campaigns.main(["add", "proto-v2", "/w/x", "--depends-on", "/w/nope"]) == 2
-    (home / "last.json").write_text(json.dumps({"rows": [srow("/w/api", "api"), srow("/w/sdk", "sdk")]}))
-    capsys.readouterr()
-    assert campaigns.main(["status", "proto-v2", "--json"]) == 0
-    st = json.loads(capsys.readouterr().out)
-    assert st[0]["merged"] == 0 and st[0]["total"] == 2
-    assert [(m["name"], m["depends_on"], bool(m["hold"])) for m in st[0]["members"]] == [("api", [], False), ("sdk", ["api"], True)]
-    assert campaigns.main(["status"]) == 0 and "holding: waiting on api" in capsys.readouterr().out
-    assert campaigns.main(["list", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == [{"id": "proto-v2", "title": "Protocol v2", "merged": 0, "total": 2}]
-    assert campaigns.main(["status", "nope"]) == 2
-    assert campaigns.main(["remove", "proto-v2", "/w/sdk"]) == 0 and campaigns.main(["remove", "proto-v2"]) == 0
-    assert campaigns.load() == {"campaigns": []}
-
-
 # --- one scan end to end: the edge is remembered while the parent is open, the merge is caught after it left ---------
 
 
@@ -554,7 +417,7 @@ def test_scan_remembers_the_stack_then_retargets_after_the_parent_merges(home, m
     assert stacks.load()["edges"]["github:octo/app#5"]["cascade"]["target"] == "main"
 
 
-# --- edge cases: un-stacking, cross-forge isolation, cascade briefs, campaign persistence & live merge guards --------
+# --- edge cases: un-stacking, cross-forge isolation, cascade briefs --------------------------------------
 
 
 def test_manual_retarget_away_from_unmerged_parent_drops_stale_edge(home):
@@ -617,73 +480,20 @@ def test_orchestrate_brief_preserves_cascade_onto_with_and_without_conflicts(hom
     assert "git rebase --onto origin/main deadbeefcafe" in without_conflicts and "--force-with-lease" in without_conflicts
 
 
-def test_campaigns_duplicate_dangling_and_unnormalized_edge_cases(home):
-    dup = {"id": "c1", "title": "C1", "members": [{"path": "/w/a"}, {"path": "/w/b", "depends_on": ["/w/a", "/w/a"]}],
-           "merged": {"/w/a/": 1}}
-    assert campaigns.order(dup) == (["/w/a", "/w/b"], set())
-    assert campaigns.merged_of(dup, {}) == {"/w/a"}
-    assert campaigns.hold_of(dup, "/w/b", {}) is None
-    dangling = {"id": "c2", "title": "C2", "members": [{"path": "/w/b", "depends_on": ["/w/ghost"]}], "merged": {}}
-    h = campaigns.hold_of(dangling, "/w/b", {})
-    assert h and h["ask"] is True and "isn't in campaign" in h["hold"]
-
-
-def test_campaigns_multi_campaign_rollup_prefers_holding_campaign(home):
-    d = campaigns.create({"campaigns": []}, "camp-hold", "Holding")
-    campaigns.add(d, "camp-hold", "/w/api")
-    campaigns.add(d, "camp-hold", "/w/sdk", ["/w/api"])
-    campaigns.create(d, "camp-free", "Free")
-    campaigns.add(d, "camp-free", "/w/sdk")
-    rows = [{"path": "/w/sdk", "name": "sdk", "mr": {"state": "opened"}}, {"path": "", "name": "empty"}]
-    prev = [srow("/w/api", "api", "opened"), srow("/w/sdk", "sdk", "opened")]
-    campaigns.annotate(rows, d, prev)
-    campaigns.rollup(rows, d, prev)
-    assert rows[0]["campaign"]["id"] == "camp-hold" and rows[0]["campaign"]["hold"]
-    assert "campaign" not in rows[1]
-
-
-def test_campaigns_remember_merged_and_closed_across_cleanup(home):
-    d = gate_data()
-    campaigns.update(lambda x: x["campaigns"].extend(d["campaigns"]))
-    # If api was merged in prev_rows and cleanup removed it before the next scan, rollup still records it
-    newly = campaigns.rollup([srow("/w/sdk", "sdk")], campaigns.load(), [srow("/w/api", "api", "merged"), srow("/w/sdk", "sdk")])
-    assert newly == {"proto-v2": ["/w/api"]}
-    # Closed upstream remembered across cleanup, and cleared if reopened
-    d2 = gate_data()
-    campaigns.sync_closed(d2, [srow("/w/api", "api", "closed"), srow("/w/sdk", "sdk")], now=10)
-    assert d2["campaigns"][0]["closed"] == {"/w/api": 10}
-    h = campaigns.hold_of(d2["campaigns"][0], "/w/sdk", {})  # api workspace gone after cleanup
-    assert h and h["ask"] is True and "closed without merging" in h["hold"]
-    st = campaigns.status(d2, [srow("/w/sdk", "sdk")], "proto-v2")[0]
-    assert st["members"][0]["state"] == "closed"
-    campaigns.sync_closed(d2, [srow("/w/api", "api", "opened"), srow("/w/sdk", "sdk")], now=20)
-    assert d2["campaigns"][0]["closed"] == {}
-    # cleanup helper persists merged / closed state directly
-    cleanup._record_campaign_cleanup({"path": "/w/api", "reason": "MR !1 closed"})
-    assert "/w/api" in campaigns.load()["campaigns"][0]["closed"]
-    cleanup._record_campaign_cleanup({"path": "/w/api", "reason": "MR !1 merged"})
-    loaded = campaigns.load()["campaigns"][0]
-    assert "/w/api" in loaded["merged"] and "/w/api" not in loaded.get("closed", {})
-
-
-def test_live_campaign_hold_blocks_guard_merge_and_dash_auto_merge(home):
-    d = gate_data()
-    campaigns.update(lambda x: x["campaigns"].extend(d["campaigns"]))
-    merge = ["glab", "mr", "merge", "5", "-R", "octo/app", "--yes"]
-    r = {"id": "id-s", "name": "sdk", "path": "/w/sdk", "branch": "sdk", "project": "octo/app", "forge": "gitlab",
-         "goal": "Merge !5: sdk", "comment": "", "mr": {"iid": 5, "sha": "c0ffee", "state": "opened", "target_branch": "main"},
-         "next": {"step": "merge", "owner": "greenlight", "action": "merge", "cmd": merge}}
-    cmd, why = orchestrate.guard_merge(r, merge, peers=[srow("/w/api", "api", "opened"), r])
-    assert cmd is None and "campaign hold" in why
-    (home / "last.json").write_text(json.dumps({"rows": [srow("/w/api", "api", "opened"), r]}))
-    with mock.patch.object(dash, "moves", return_value=[{"kind": "merge", "auto": True}]), \
-            mock.patch.object(dash, "_live_goal_guard", return_value=None):
-        res = dash.tree_merge("/w/sdk", automatic=True)
-    assert "campaign hold" in res.get("error", "")
-    # dash._advice_me handles cascade phases deterministically
+def test_dash_advice_covers_each_cascade_phase():
     assert "cycle" in dash._advice_me({"next": {"step": "no_conflicts", "cascade": "cycle", "action": ""}})
     assert "approvals" in dash._advice_me({"next": {"step": "no_conflicts", "cascade": "rebase", "action": ""}})
     assert "retarget" in dash._advice_me({"next": {"step": "no_conflicts", "cascade": "retarget", "action": ""}})
+
+
+def test_a_child_waits_on_its_open_parent_only_at_the_merge(home):
+    child = mr(target_branch="parent", _base_mr=4)
+    with mock.patch.object(audit, "merge_verdict", side_effect=AssertionError("a held merge is never audited")):
+        e = greenlight.evaluate(ws(), child, None)
+    assert (e["step"], e["owner"], e.get("cmd")) == ("merge", "dependency", None) and "waiting on #4" in e["action"]
+    assert lifestage.place({"next": e, "mr": {"ref": "#5"}})["blocker"] == "dependency"
+    # an earlier step still runs: the hold is only on the merge
+    assert greenlight.evaluate(ws(), child | {"has_conflicts": True}, None)["step"] == "no_conflicts"
 
 
 def test_stack_context_from_listings_and_failed_projects_keep_edges(home):

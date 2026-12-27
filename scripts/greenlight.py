@@ -75,7 +75,7 @@ from gl_core import (  # noqa: E402
 
 _SELF = sys.modules[__name__]
 
-_LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks", "campaigns"})
+_LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks"})
 
 
 def _mod(name):
@@ -2869,7 +2869,7 @@ def _write_last(result):
 # The types last.json's readers count on, by row section ("" is the row itself); an absent or null field is fine.
 _ROW_TYPES: dict[str, dict[str, Any]] = {
     "": dict.fromkeys(("name", "path", "branch", "project", "forge", "goal", "comment", "card", "_stale_class"), str)
-        | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit", "campaign"), dict)
+        | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit"), dict)
         | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
     "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
     "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str)},
@@ -3327,19 +3327,12 @@ class RowScanner:
         self.looked_up = {}  # {(project, branch): PR number or None}: look_up_branches()
         self.prune_candidates = []
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
-        self.newly_merged = []  # campaign members this scan saw merge (campaigns.rollup)
-        self.campaigns = None  # (campaigns.json as loaded, this scan's rows, the previous scan's): sync_closed's inputs
 
     def persist(self):
-        """After keep() accepted this scan: only an accepted scan moves the stack graph and the campaigns on (a stale one
-        never re-pins a cascade)."""
+        """After keep() accepted this scan: only an accepted scan moves the stack graph on (a stale one never re-pins a cascade)."""
         if ctx := self.stack_ctx:
             stacks_mod = _mod("stacks")
             stacks_mod.update(lambda d: stacks_mod.observe(stacks_mod.apply(d, ctx["changes"]), ctx["listing"], ctx["scanned"]))
-        if self.campaigns and self.campaigns[0]["campaigns"]:
-            _, rows, prev_list = self.campaigns
-            camps_mod = _mod("campaigns")
-            camps_mod.update(lambda d: camps_mod.sync_closed(camps_mod.mark_merged(d, self.newly_merged), rows, prev_list))
 
     def closing(self, r, issue):
         """The open MR/PR that closes issue N ("Merge MR for #N")."""
@@ -3512,10 +3505,6 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
         p = prev_rows.get(r["id"])
         if p and p.get("goal") == r["goal"] and p.get("comment") == r["comment"] and p.get("_revisit"):
             r["_revisit"] = p["_revisit"]
-    prev_list = list(prev_rows.values())
-    camps_mod = _mod("campaigns")
-    camps = camps_mod.load()
-    camps_mod.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
     down = down_forges({(r["forge"], r["project"]) for r in rows}, failed)
     stale = [stale_forge_row(r, _carry_forward(p, cls, d), cls, scanner.roster, since=_alone_since(p, d), down=d)
              for r in rows if (cls := failed.get((r["forge"], r["project"])))
@@ -3548,10 +3537,8 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
             rows = list(ex.map(_eval_one, live_rows)) + stale
     else:
         rows = [_eval_one(r) for r in live_rows] + stale
-    after_holds(rows, prev_list)  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
+    after_holds(rows, list(prev_rows.values()))  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
     asking_holds(rows)
-    scanner.newly_merged = camps_mod.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
-    scanner.campaigns = (camps, rows, prev_list)
     return rows
 
 

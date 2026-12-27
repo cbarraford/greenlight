@@ -1939,21 +1939,6 @@ test("Loft: the floor bar goes up to it and back down to the Center view you lef
     assert.equal(await back.getAttribute("#bar .seg button[data-view=overview]", "aria-pressed"), "true", "not the main window's List");
   } finally { await ctx.close() }
 });
-test("Loft: a campaign is one goal, its merged members counted even with no workspace left", async page => {
-  const p = await boot(page.context().browser(), {view: "loft"});
-  try {
-    const s = loftSnap(), camp = {id: "c1", title: "Move the billing store", members: 4, merged: 1}, mr = s.pucks.find(x => x.name === "base").mr;
-    const member = (n, iid) => ({...puck(n, "Member " + n, "working"), campaign: camp, mr: {...mr, iid, title: `Member ${n}`, source_branch: "c-" + n}});
-    s.pucks = [member("m1", 21), puck("alone", "Alone", "working"), member("m2", 22)];
-    await p.evaluate(s => mc.update(s), s);
-    assert.deepEqual((await p.$$eval(".lftt .lftname", es => es.map(e => e.textContent))).sort(), ["Alone", "Move the billing store"]);
-    assert.match(await p.locator(".lftt tbody tr", {hasText: "billing"}).locator(".lftdone").textContent(), /1 of 4 parts/);
-    await p.click(".lftt .lftname:has-text('billing')");
-    assert.deepEqual(await p.$$eval(".lftt.parts .lftname", es => es.map(e => e.textContent)), ["Member m1", "Member m2"]);
-    assert.match(await p.textContent(".lft"), /Done when all 4 parts are merged[\s\S]*2 more parts aren't listed/);
-    assert.deepEqual(p._errs, []);
-  } finally { await p.close() }
-});
 test("Loft: a question that names several goals' workspaces is on each of them", async page => {
   const p = await boot(page.context().browser(), {view: "loft"});
   try {

@@ -189,17 +189,12 @@ def _cleanup_skip_for(path: str | None, skipped: dict[str, Any] | None) -> dict[
 def _validate_auto_merge(
     path: str,
     r: dict[str, Any],
-    original_rows: list[dict[str, Any]],
     *,
     source: DashDataSource | None = None,
 ) -> str | None:
-    import campaigns  # noqa: PLC0415
-
     goal_guard = resolve("_live_goal_guard", _live_goal_guard, source=source)
     if goal_err := goal_guard(path, r):
         return goal_err
-    if camp_hold := campaigns.active_hold(path, original_rows):
-        return f"campaign hold: {camp_hold['hold']}"
     if (r.get("agent") or {}).get("state") == "working":
         return "an agent is actively working in this workspace; wait for it to finish before merging"
     unpushed_fn = resolve("_unpushed_ahead_of_mr", _unpushed_ahead_of_mr, source=source)
@@ -300,17 +295,15 @@ def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> 
 def tree_merge(path: str, automatic: bool = False, *, source: DashDataSource | None = None) -> dict[str, Any]:
     """The card's Merge: greenlight's own merge cmd for this workspace's MR, pinned to the head greenlight saw."""
     import audit  # noqa: PLC0415
-    import campaigns  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
 
-    original = json.loads((greenlight.STATE / "last.json").read_text())
-    rows = {r["path"]: r for r in original["rows"]}
+    rows = {r["path"]: r for r in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}
     r = rows.get(path) or {}
     moves_fn = resolve("moves", _default_moves, source=source)
     m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
     if not m or not r["mr"].get("sha") or automatic and not m.get("auto"):
         return {"error": "greenlight doesn't say this can merge now"}
-    if automatic and (err := _validate_auto_merge(path, r, original["rows"], source=source)):
+    if automatic and (err := _validate_auto_merge(path, r, source=source)):
         return {"error": err}
     mr_identity = (r.get("id"), r.get("forge"), r.get("project"), r["mr"].get("iid"), r["mr"].get("sha"))
     if drift_err := audit.check_merge_drift(
@@ -325,8 +318,6 @@ def tree_merge(path: str, automatic: bool = False, *, source: DashDataSource | N
         import orchestrate  # noqa: PLC0415
 
         orchestrate._stop_merged_agents([r | {"_merged_now": True}], force_attached=True)
-    with contextlib.suppress(Exception):
-        campaigns.record_merged_path(path)
     _record_merged_snapshot(r, mr_identity)
     return {"ok": True, "ref": r["mr"].get("ref"), "sha": mr_identity[4], "target": r["mr"].get("target_branch"), "how": m["how"]}
 
