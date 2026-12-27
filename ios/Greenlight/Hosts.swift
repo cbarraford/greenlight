@@ -25,6 +25,7 @@ struct Hosts: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, DS.Space.s16)
+            .padding(.bottom, DS.Space.s32)
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)

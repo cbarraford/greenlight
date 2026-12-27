@@ -122,6 +122,71 @@ import XCTest
         XCTAssertEqual(found, [])
     }
 
+    /// Scrolled words stop at the top edge of the floating tab bar on Loft, Center, Hosts and Terminal,
+    /// while the last row of each page still scrolls fully clear of the bar.
+    func testScrolledContentStopsAtTheTabBar() throws {
+        try host("board", ["name": "two"])
+        try host("ask", ["name": "job", "workspace": "sign-in"])
+        try host("agent", ["asks": "long"])
+        try host2("board", ["name": "busy"])
+        try host2("ask", ["name": "long"])
+        try host2("agent", ["asks": "long"])
+        launch()
+        try pair(host)
+        try pair(host2)
+        title("Two answers needed")
+        app.buttons["Hosts"].tap()
+        let away = app.switches["Away hours"]
+        see(away)
+        if away.value as? String == "0" { away.switches.firstMatch.tap() }  // tall enough to overflow at default text size
+        see(app.staticTexts["From"])
+        try until("away hours saved") { try self.host("away")["enabled"] as? Bool == true }
+        for (look, args) in Self.looks.prefix(2) {
+            relaunch(args)
+            title("Two answers needed")
+            see(text("Make sign-in faster"))
+            let barTop = app.tabBars.firstMatch.frame.minY
+            stopsAtTabBar("loft-" + look)
+            for _ in 0..<4 { app.swipeUp() }
+            let decided = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Kept the old address book format'")).firstMatch
+            see(decided)
+            try until("loft-\(look): last row clears the tab bar") { decided.frame.maxY <= barTop + 1 }
+            for _ in 0..<4 { app.swipeDown(velocity: .fast) }
+            try until("loft-\(look): back at top") { self.app.buttons["Hosts"].isHittable }
+
+            app.buttons["Hosts"].tap()
+            see(app.staticTexts["studio"])
+            stopsAtTabBar("hosts-" + look)
+            for _ in 0..<3 { app.swipeUp() }
+            let awayNote = text("Greenlight holds what can wait")
+            see(awayNote)
+            try until("hosts-\(look): last row clears the tab bar") { awayNote.frame.maxY <= barTop + 1 }
+            app.navigationBars.buttons.firstMatch.tap()
+
+            app.tabBars.buttons["Center"].tap()
+            title("Center")
+            if !text("Make sign-in faster").exists { app.buttons["List"].tap() }
+            see(text("Make sign-in faster"))
+            stopsAtTabBar("center-" + look)
+            for _ in 0..<4 { app.swipeUp() }
+            let foot = text("Connected over Tailscale")
+            see(foot)
+            try until("center-\(look): last row clears the tab bar") { foot.frame.maxY <= barTop + 1 }
+            for _ in 0..<4 { app.swipeDown(velocity: .fast) }
+            try until("center-\(look): back at top") { self.text("Make sign-in faster").isHittable }
+
+            text("Make sign-in faster").tap()
+            title("Make sign-in faster")
+            see(text("Watch the terminal"))
+            text("Watch the terminal").tap()
+            let term = app.staticTexts["terminal"]
+            see(term)
+            XCTAssertTrue(term.label.contains("line 49"), "terminal-\(look): missing last line")
+            try until("terminal-\(look): last line clears the tab bar") { term.frame.maxY <= barTop + 1 }
+            stopsAtTabBar("terminal-" + look, down: true)
+        }
+    }
+
     /// Scrolls until no line is half under the status bar, where iOS blurs it: on, or back at the page's end. Never by less than 40 pt:
     /// a busy machine loses a short drag.
     private func clearOfTheClock() {

@@ -67,6 +67,7 @@ def picker(question):
 PERMISSION = [RULE, " Bash command", "", "   npm test", "   Runs the tests", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. Yes, and don't ask again for this command",
               "   3. No, and tell Claude what to do differently (esc)", ""]
 WORKING = ["⏺ Ran 214 tests", "  ⎿  214 passed", "", "✻ Building… (esc to interrupt)"]
+LONG_TERMINAL = [f"line {i:02d} — checking step {i}" for i in range(1, 50)]
 
 
 def _make_owned_home(root: Path, name: str) -> Path:
@@ -287,8 +288,8 @@ class Control:
         return {"pucks": pucks(self.set_at) if self.pucks == "busy" else [p for p in pucks(self.set_at) if p["name"] in ("notes", "docs")] if self.pucks else [], "scanned": 1}
 
     def agent(self, asks="", **_):
-        """What the sign-in workspace's agent is stopped on: "picker", "changed" (the same picker, now asking something else), "permission", or nothing."""
-        self.tail = {"picker": picker("Where should sessions be kept?"), "changed": picker("Where should carts be kept?"), "permission": PERMISSION}.get(asks, WORKING)
+        """What the sign-in workspace's agent is stopped on: "picker", "changed" (the same picker, now asking something else), "permission", "long", or nothing."""
+        self.tail = {"picker": picker("Where should sessions be kept?"), "changed": picker("Where should carts be kept?"), "permission": PERMISSION, "long": LONG_TERMINAL}.get(asks, WORKING)
 
     def orca(self, *args):
         """greenlight.orca, for the one terminal every workspace here has."""

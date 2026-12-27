@@ -384,7 +384,7 @@ import XCTest
             app.buttons["Hosts"].tap()
             see(app.staticTexts["studio"])
             shot("hosts-" + look)
-            found += try audit("hosts", look)
+            found += try auditScrolled("hosts", look)
             app.buttons["Pair another host…"].tap()
             see(app.staticTexts["Pair a host"])
             shot("pair-" + look)

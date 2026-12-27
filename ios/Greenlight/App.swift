@@ -80,7 +80,7 @@ struct Root: View {
             Tab(value: Floor.loft) { stack($loft) { Loft(path: $loft) { pairing = PairRequest() } } } label: { name("Loft", "bolt") }
                 .badge(store.asked.count)
             Tab(value: Floor.center) { stack($center) { Center(path: $center) { pairing = PairRequest() } } } label: { name("Center", "hex") }
-            Tab(value: Floor.chief) { NavigationStack { Chief { pairing = PairRequest() } } } label: { name("Chief", "chat") }
+            Tab(value: Floor.chief) { NavigationStack { Chief { pairing = PairRequest() }.endAtTabBar() } } label: { name("Chief", "chat") }
         }
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
@@ -103,14 +103,23 @@ struct Root: View {
 
     private func stack(_ path: Binding<[Screen]>, @ViewBuilder _ home: () -> some View) -> some View {
         NavigationStack(path: path) {
-            home().navigationDestination(for: Screen.self) { screen in
+            home().endAtTabBar().navigationDestination(for: Screen.self) { screen in
                 switch screen {
-                case .answer(let id): Answer(id: id, path: path).id(id)  // each question starts with no words of its own
-                case .hosts: Hosts { pairing = PairRequest() }
-                case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }
-                case .terminal(let place): Terminal(place: place)
+                case .answer(let id): Answer(id: id, path: path).id(id).endAtTabBar()  // each question starts with no words of its own
+                case .hosts: Hosts { pairing = PairRequest() }.endAtTabBar()
+                case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }.endAtTabBar()
+                case .terminal(let place): Terminal(place: place).endAtTabBar(.sunken)
                 }
             }
+        }
+    }
+}
+
+private extension View {
+    /// The page ends at the tab bar: its glass would show the words under it, blurred and unreadable.
+    func endAtTabBar(_ fill: Color = .canvas) -> some View {
+        overlay(alignment: .bottom) {
+            fill.frame(height: 0).background(fill, ignoresSafeAreaEdges: .bottom).accessibilityHidden(true)
         }
     }
 }

@@ -182,18 +182,53 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(self.app.screenshot().image, $0.frame) >= 4.5 } ?? false }
     }
 
+    /// Four bytes a pixel (red, green, blue, unused) for this part of the picture.
+    private func pixels(_ shot: UIImage, _ part: CGRect) -> [UInt8] {
+        let r = part.applying(.init(scaleX: shot.scale, y: shot.scale)).integral
+        guard let cut = shot.cgImage?.cropping(to: r) else { return [] }
+        var px = [UInt8](repeating: 0, count: cut.width * cut.height * 4)
+        guard let c = CGContext(data: &px, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
+        c.draw(cut, in: CGRect(x: 0, y: 0, width: cut.width, height: cut.height))
+        return px
+    }
+
     /// The contrast between the commonest colour in this part of the picture and the one furthest from it, as WCAG counts it.
     private func contrast(_ shot: UIImage, _ part: CGRect) -> Double {
-        let r = part.applying(.init(scaleX: shot.scale, y: shot.scale)).integral
-        guard let cut = shot.cgImage?.cropping(to: r) else { return 0 }
-        var px = [UInt8](repeating: 0, count: cut.width * cut.height * 4)
-        guard let c = CGContext(data: &px, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return 0 }
-        c.draw(cut, in: CGRect(x: 0, y: 0, width: cut.width, height: cut.height))
+        let px = pixels(shot, part)
+        guard !px.isEmpty else { return 0 }
         func linear(_ v: UInt8) -> Double { let s = Double(v) / 255; return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4) }
         let light = stride(from: 0, to: px.count, by: 4).map { 0.2126 * linear(px[$0]) + 0.7152 * linear(px[$0 + 1]) + 0.0722 * linear(px[$0 + 2]) }
         guard let back = Dictionary(grouping: light, by: { ($0 * 500).rounded() }).max(by: { $0.value.count < $1.value.count })?.value.first else { return 0 }
         let ratios = light.map { (max($0, back) + 0.05) / (min($0, back) + 0.05) }.sorted()
         return ratios[ratios.count * 99 / 100]  // not the last few: one stray pixel isn't a letter
+    }
+
+    /// Drags a scrolling page and checks that content above the tab bar moved while every pixel behind and beside the tab bar stayed put.
+    func stopsAtTabBar(_ name: String, down: Bool = false, line: UInt = #line) {
+        let bar = app.tabBars.firstMatch.frame
+        XCTAssertGreaterThan(bar.height, 20, "\(name): no tab bar", line: line)
+        let screen = app.frame
+        let above = CGRect(x: 0, y: screen.height * 0.25, width: screen.width, height: max(20, bar.minY - screen.height * 0.25 - 4))
+        let below = CGRect(x: 0, y: bar.minY + 4, width: screen.width, height: max(10, screen.maxY - bar.minY - 4))
+        let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.35 : 0.65))
+        let to = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.65 : 0.35))
+        func drag() { from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.2); RunLoop.current.run(until: .now + 1.2) }
+        if down { drag() }  // anchored at the bottom: pull earlier lines under the bar first
+        let before = app.screenshot().image
+        drag()
+        let after = app.screenshot().image
+        shot("tabbar-" + name)
+        func changed(_ rect: CGRect) -> Double {
+            let a = pixels(before, rect), b = pixels(after, rect)
+            XCTAssertTrue(!a.isEmpty && a.count == b.count, "\(name): couldn't crop screenshot \(rect)", line: line)
+            guard !a.isEmpty, a.count == b.count else { return 1 }
+            let diff = stride(from: 0, to: a.count, by: 4).count { i in
+                max(abs(Int(a[i]) - Int(b[i])), abs(Int(a[i + 1]) - Int(b[i + 1])), abs(Int(a[i + 2]) - Int(b[i + 2]))) > 6
+            }
+            return Double(diff) / Double(a.count / 4)
+        }
+        XCTAssertGreaterThan(changed(above), 0.01, "\(name): page didn't scroll, so nothing was proved", line: line)
+        XCTAssertLessThan(changed(below), 0.002, "\(name): scrolled content showed through or beside the tab bar", line: line)
     }
 
     /// Asks the host, or anything else that takes a moment, until it's so.
