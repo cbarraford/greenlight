@@ -237,7 +237,7 @@ def install(src: Path, version: str | None = None) -> dict[str, Any]:
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def _flock_until(fh: IO[str], deadline: float, poll: float = 0.05) -> None:
+def _flock_until(fh: IO[str], deadline: float) -> None:
     while True:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -246,16 +246,15 @@ def _flock_until(fh: IO[str], deadline: float, poll: float = 0.05) -> None:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise UpdateError("busy") from None
-            time.sleep(min(poll, rem))
+            time.sleep(min(0.05, rem))
 
 
 @contextlib.contextmanager
-def update_lock(wait: float = 120.0, *, deadline: float | None = None) -> Iterator[None]:
+def update_lock(deadline: float) -> Iterator[None]:
     """Serialize versioned updates from version selection through smoke, rollback and metadata commit."""
     code_dir().mkdir(parents=True, exist_ok=True)
-    dl = time.monotonic() + wait if deadline is None else deadline
     with open(update_lock_path(), "a+") as fh:
-        _flock_until(fh, dl)
+        _flock_until(fh, deadline)
         try:
             yield
         finally:
@@ -331,11 +330,14 @@ def _check_swap(ver: str) -> Path:
     return root
 
 
-def _restore(prev: str | None) -> None:
-    if prev:
-        _point(prev)
-    else:
+def _restore(prev: str | None, wait: float) -> None:
+    """Take a version that failed smoke() out of use. A failed first install doesn't wait for a tick: a busy one would leave
+    the broken version live, and `swap --fresh` then refuses every retry."""
+    if prev is None:
         current_link().unlink(missing_ok=True)
+        return
+    with drained(wait):
+        _point(prev)
 
 
 def _swap_locked(ver: str, wait: float, deadline: float, fresh: bool = False) -> dict[str, Any]:
@@ -355,32 +357,28 @@ def _swap_locked(ver: str, wait: float, deadline: float, fresh: bool = False) ->
     try:
         why = smoke(root)
     except BaseException:
-        with contextlib.suppress(UpdateError), drained(wait):
-            _restore(prev)
+        with contextlib.suppress(UpdateError):
+            _restore(prev, wait)
         raise
     if why:
-        with drained(wait):
-            _restore(prev)
+        _restore(prev, wait)
         raise UpdateError("smoke_failed", why)
     st = read_json(state_file(), {})
     retired = {**st.get("retired", {}), **({prev: int(time.time())} if prev else {})}
     retired.pop(ver, None)
     write_json(state_file(), {"previous": prev, "retired": retired})
-    _prune_locked()
-    return {"ok": True, "current": ver, "previous": prev, "changed": True}
+    prune()
+    return {"ok": True, "current": ver, "previous": prev, "changed": True, "scheduler": reschedule()}
 
 
 def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
     deadline = time.monotonic() + wait
-    with update_lock(deadline=deadline):
-        out = _swap_locked(ver, wait, deadline, fresh=fresh)
-    if out.get("changed"):
-        out["scheduler"] = reschedule()
-    return out
+    with update_lock(deadline):
+        return _swap_locked(ver, wait, deadline, fresh=fresh)
 
 
-def _prune_locked(now: float | None = None) -> list[str]:
-    """Remove versions that are neither current nor previous and were replaced over RETIRE_SECS ago."""
+def prune(now: float | None = None) -> list[str]:
+    """Remove versions that are neither current nor previous and were replaced over RETIRE_SECS ago. Call under update_lock()."""
     st = read_json(state_file(), {})
     keep = {active(), st.get("previous")}
     now = time.time() if now is None else now
@@ -395,12 +393,6 @@ def _prune_locked(now: float | None = None) -> list[str]:
     return gone
 
 
-def prune(now: float | None = None, wait: float = 120.0) -> list[str]:
-    """Remove versions that are neither current nor previous and were replaced over RETIRE_SECS ago."""
-    with update_lock(wait):
-        return _prune_locked(now)
-
-
 def scheduler_units() -> list[Path]:
     home = Path.home()
     return [p for p in (home / ".config/systemd/user/greenlight-auto.service", home / "Library/LaunchAgents/greenlight-auto.plist")
@@ -408,7 +400,8 @@ def scheduler_units() -> list[Path]:
 
 
 def reschedule() -> str:
-    """Rerun `auto.py install` from `current` when a scheduler unit runs a version folder or a copy that is gone."""
+    """Rerun `auto.py install` from `current` when a scheduler unit runs a version folder or a copy that is gone.
+    Call under update_lock(): it runs `current`, which another update may point at a version still in its smoke test."""
     target = current_link() / "scripts" / "auto.py"
     for unit in scheduler_units():
         text = unit.read_text(errors="replace")
@@ -424,14 +417,11 @@ def reschedule() -> str:
 
 def rollback(wait: float = 120.0) -> dict[str, Any]:
     deadline = time.monotonic() + wait
-    with update_lock(deadline=deadline):
+    with update_lock(deadline):
         prev = read_json(state_file(), {}).get("previous")
         if not prev or not (versions_dir() / prev).is_dir():
             raise UpdateError("no_previous")
-        out = _swap_locked(prev, wait, deadline)
-    if out.get("changed"):
-        out["scheduler"] = reschedule()
-    return out
+        return _swap_locked(prev, wait, deadline)
 
 
 def _merge_memory(src: Path) -> None:
@@ -446,7 +436,7 @@ def _merge_memory(src: Path) -> None:
 def adopt(wait: float = 120.0) -> dict[str, Any]:
     """A copy (sync.sh) becomes versions/<its VERSION>: its notes move to code/memory, and the skill path links to current."""
     deadline = time.monotonic() + wait
-    with update_lock(deadline=deadline):
+    with update_lock(deadline):
         if managed() != "copy":
             raise UpdateError(f"managed_{managed()}")
         s = skill_path()
@@ -464,7 +454,7 @@ def adopt(wait: float = 120.0) -> dict[str, Any]:
             shutil.move(str(s), dest)
             _link_memory(dest)
             _point(ver)
-    return {"ok": True, "current": ver, "adopted": True, "scheduler": reschedule()}
+        return {"ok": True, "current": ver, "adopted": True, "scheduler": reschedule()}
 
 
 def _git(src: Path, *args: str, out: bool = True) -> str:

@@ -724,8 +724,9 @@ def _run_contended_swap(monkeypatch, first_fn, second_fn, pause_ver: str, watch_
     in_smoke = threading.Event()
     release_smoke = threading.Event()
     second_pointed = threading.Event()
+    second_settled = threading.Event()  # it waits for a lock, or moved `current`
     second_done = threading.Event()
-    real_smoke, real_point = update.smoke, update._point
+    real_smoke, real_point, real_flock = update.smoke, update._point, update._flock_until
 
     def hooked_smoke(root: Path) -> str | None:
         if root.name == pause_ver:
@@ -737,7 +738,16 @@ def _run_contended_swap(monkeypatch, first_fn, second_fn, pause_ver: str, watch_
         real_point(ver)
         if ver == watch_ver:
             second_pointed.set()
+            second_settled.set()
 
+    def hooked_flock(fh, deadline: float) -> None:
+        try:
+            real_flock(fh, 0)
+        except update.UpdateError:
+            second_settled.set()
+            real_flock(fh, deadline)
+
+    monkeypatch.setattr(update, "_flock_until", hooked_flock)
     monkeypatch.setattr(update, "smoke", hooked_smoke)
     monkeypatch.setattr(update, "_point", hooked_point)
 
@@ -758,8 +768,9 @@ def _run_contended_swap(monkeypatch, first_fn, second_fn, pause_ver: str, watch_
     assert in_smoke.wait(timeout=5), f"{pause_ver} never reached smoke()"
     t2.start()
     # If second_fn is not serialized behind first_fn, let it finish before releasing first_fn's smoke
-    # so the race interleaving is 100% deterministic.
-    interleaved = second_pointed.wait(timeout=0.3)
+    # so the bad interleaving always happens, however slow the machine is.
+    assert second_settled.wait(timeout=10), "the second update neither waited nor moved `current`"
+    interleaved = second_pointed.is_set()
     if interleaved:
         second_done.wait(timeout=10)
     release_smoke.set()
@@ -925,3 +936,63 @@ def test_update_lock_is_bounded_and_does_not_block_smoke_or_ticks(env, monkeypat
     assert tick_lock_free_during_smoke == [True]
     assert first_res and first_res[0]["current"] == "1.1.0"
     assert update.active() == "1.1.0"
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_failed_first_install_is_undone_while_a_tick_runs(env, monkeypatch, crash):
+    installed(env, "1.0.0", broken=True)
+    installed(env, "1.1.0")
+    real_smoke = update.smoke
+    with open(env["gl"] / "orchestrate.lock", "w") as tick:
+
+        def smoke_then_tick(root: Path) -> str | None:
+            why = real_smoke(root)
+            fcntl.flock(tick, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a tick starts during the smoke test and outlasts the wait
+            if crash:
+                raise RuntimeError("boom")
+            return why
+
+        monkeypatch.setattr(update, "smoke", smoke_then_tick)
+        with pytest.raises(RuntimeError if crash else update.UpdateError) as e:
+            update.swap("1.0.0", wait=0.2, fresh=True)
+        assert str(e.value) == ("boom" if crash else "compile")
+        assert update.active() is None
+    monkeypatch.setattr(update, "smoke", real_smoke)
+    assert update.swap("1.1.0", wait=1, fresh=True)["current"] == "1.1.0"  # the retry isn't refused as already_installed
+
+
+def test_adopt_waits_for_a_running_update(env):
+    s = env["skill"]
+    (s / "scripts").mkdir(parents=True)
+    (s / "VERSION").write_text("0.9.0\n")
+    with update.update_lock(time.monotonic() + 1):
+        with pytest.raises(update.UpdateError) as e:
+            update.adopt(wait=0.1)
+        assert e.value.reason == "busy"
+        assert update.managed() == "copy" and not (update.versions_dir() / "0.9.0").exists()
+    assert update.adopt(wait=1)["current"] == "0.9.0"
+
+
+def test_the_scheduler_is_reinstalled_before_another_update_can_start(env, monkeypatch):
+    s = env["skill"]
+    (s / "scripts").mkdir(parents=True)
+    (s / "VERSION").write_text("0.9.0\n")
+    installed(env, "1.0.0")
+    held: list[bool] = []
+
+    def hooked() -> str:
+        try:
+            with update.update_lock(time.monotonic()):
+                held.append(False)
+        except update.UpdateError:
+            held.append(True)
+        return "unchanged"
+
+    monkeypatch.setattr(update, "reschedule", hooked)
+    assert update.adopt(wait=1)["scheduler"] == "unchanged"
+    assert update.swap("1.0.0", wait=1)["scheduler"] == "unchanged"
+    # the adopted copy is a stub that can't pass the smoke test: roll back to a real version instead
+    installed(env, "1.1.0")
+    assert update.swap("1.1.0", wait=1)["ok"]
+    assert update.rollback(wait=1)["scheduler"] == "unchanged"
+    assert held == [True] * 4
