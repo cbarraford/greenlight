@@ -1567,6 +1567,7 @@ test("Runway: a track is bright where the change moved since you last looked, wh
     assert.deepEqual([at.back.label, at.back.bright, at.back.say], ["In Review", false, "Sent back to Review, 10m"]);
     assert.equal(at.early.label, "In Build", "checks that come before the review are part of building");
     assert.match(at.new.label, /^In Review, moved/); assert.equal(at.fwd.had, "26h");
+    assert.equal((await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent.toLowerCase()))).at(-1), "fwd", "closest to merging last");
     const order = async () => p.$$eval("li.rwytrack", es => es.map(e => [e.querySelector(".rwyname").textContent.toLowerCase(), e.querySelector(".rwyline").getAttribute("aria-label").match(/^In ([A-Z][a-z]+(?: it out)?)/)[1]]));
     const down = [["early", "Build"], ["new", "Review"], ["back", "Review"], ["still", "Review"], ["fwd", "Try it out"]];
     assert.deepEqual(await order(), down, "the earliest stage first: a change moves down as it goes");
