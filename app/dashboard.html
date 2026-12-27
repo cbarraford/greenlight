@@ -4748,8 +4748,23 @@ function fsGripKey(e){  // ↑ taller, ↓ shorter, in place: the grip keeps the
   e.preventDefault(); e.stopPropagation(); fsSetH(e.currentTarget.parentElement.offsetHeight + d * (e.shiftKey ? 4 : 1));
 }
 function fsGripReset(){ ui.fsH = 0; localSet("fsLogH", ""); document.querySelector(".fslog")?.style.removeProperty("--fs-h"); fsGripAria() }  // double-click: back to the default
-function fsLog(label, title, head, body){  // the panel along the bottom: a header bar that folds it away, then its log
+function fsLog(label, title, head, body, old){  // the panel along the bottom: a header bar that folds it away, then its log
   const open = ui.fsLogOpen;
+  if (old) {
+    old.setAttribute("aria-label", label);
+    if (ui.fsH) old.style.setProperty("--fs-h", `${ui.fsH}px`); else old.style.removeProperty("--fs-h");
+    const ph = old.querySelector(":scope > .fsph"), h3 = ph?.querySelector(":scope > h3"), tog = h3?.querySelector("#fs-logtog"), pb = old.querySelector(":scope > #fslog-b");
+    if (ph && h3 && tog && pb) {
+      const want = open ? "chevron-down" : "chevron-up", sp = tog.querySelector("span"), flat = xs => xs.flat(Infinity).filter(n => n != null && n !== false).map(n => n instanceof Node ? n : String(n));
+      tog.setAttribute("aria-expanded", String(open)); tog.title = fsTip(title, open);
+      if (sp && sp.textContent !== title) sp.textContent = title;
+      if (tog.querySelector(".ic")?.getAttribute("data-icon") !== want) tog.querySelector(".ic")?.replaceWith(icon(want, 16));
+      while (h3.nextSibling) h3.nextSibling.remove();
+      ph.append(...flat(head));
+      pb.hidden = !open; pb.replaceChildren(...flat(body));
+      return old;
+    }
+  }
   return h("aside", {class: "fslog", "aria-label": label, style: ui.fsH ? `--fs-h:${ui.fsH}px` : null},
     h("div", {id: "fs-grip", class: "fsgrip", role: "separator", tabindex: "0", "aria-orientation": "horizontal", "aria-controls": "fslog-b", "aria-label": "Resize the log",
       title: "Drag or use ↑ ↓ to resize the log; double-click for the default", onpointerdown: fsGrip, ondblclick: fsGripReset, onkeydown: fsGripKey, onfocus: fsGripAria}),
@@ -5540,9 +5555,9 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
       h("span", {}, h("i", {class: "off"}), "Off from usual"), h("span", {}, "Pick a row to open its own lanes"))];
 }
-function fsPanel(all){  // the selected workspace's log, or every workspace's lanes (fsFleet)
+function fsPanel(all, old){  // the selected workspace's log, or every workspace's lanes (fsFleet)
   const p = ui.fsSel && fsFind(ui.fsSel, all);
-  if (!p) return fsLog("Chief's moves", "Chief's moves", searching() ? [h("span", {class: "muted"}, "Every workspace in full send")] : [], fsFleet(all));
+  if (!p) return fsLog("Chief's moves", "Chief's moves", searching() ? [h("span", {class: "muted"}, "Every workspace in full send")] : [], fsFleet(all), old);
   const acts = arr(p.activity).filter(e => e && typeof e === "object");
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const meta = [fsWhere(p), since === "now" ? "in full send since just now" : since ? `in full send for ${since}` : "in full send"].filter(Boolean).join(" · ");
@@ -5561,7 +5576,7 @@ function fsPanel(all){  // the selected workspace's log, or every workspace's la
         h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
           h("button", {type: "button", id: "fsf-" + k, "aria-pressed": String(f === k), "data-f": k, onclick: () => { ui.fsFilter = k; renderMain() }}, t))))),
       arr(p.activity).length >= FS_KEPT ? h("p", {class: "fskept"}, `From the last ${FS_KEPT} moves`) : null,  // the host keeps that many: older ones aren't counted
-      fsActivityEl(p, acts, f, pins, listW0, listW1)]);
+      fsActivityEl(p, acts, f, pins, listW0, listW1)], old);
 }
 function fsPanelSig(all){
   const min = Math.floor(Date.now() / 60000);
@@ -5648,9 +5663,10 @@ function renderFullSend(main, liveFs){
         }
       }
     } else {
-      logEl = fsPanel(all);
+      logEl = fsPanel(all, oldLog);
       logEl._fsPanelSig = pSig;
     }
+    if (liveFs.dataset.k !== nextK) { const pb = logEl.querySelector("#fslog-b"); if (pb) pb.scrollTop = 0 }
     liveFs.dataset.k = nextK;
     if (logEl !== oldLog) {
       if (oldLog) oldLog.replaceWith(logEl);

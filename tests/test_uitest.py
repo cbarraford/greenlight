@@ -2489,13 +2489,24 @@ def verify_fullsend_timeline_drag(
             fs_path.write_text(prev_fs)
 
 
+TAB_WAIT_PRED = (
+    "(window.__tabSeq || 0) > window.__tabBefore"
+    " && document.activeElement !== window.__prev"
+    " && (!window.__prev?.id || document.activeElement?.id !== window.__prev.id)"
+)
+
+
 def tab_to_id(ui: uitest.UITestSession, target: str, want_id: str, *, limit: int = 40, what: str = "") -> list[str]:
-    """Press native Tab until `document.activeElement.id == want_id`, waiting for each async WebKit focus move
-    before reading again (issue 846). Returns the visited activeElement trail and includes it in any failure."""
+    """Press native Tab until `document.activeElement.id == want_id`, waiting for each async WebKit Tab keydown
+    and focus move before reading again (issue 846). Returns the visited activeElement trail and includes it in any failure."""
     label = what or f"#{want_id}"
     seen: list[str] = []
     read_js = (
-        "(() => { window.__prev = document.activeElement; const e = window.__prev;"
+        "(() => {"
+        " if (!window.__tabTrack) { window.__tabSeq = 0; window.__tabTrack = true;"
+        "   window.addEventListener('keydown', e => { if (e.key === 'Tab') window.__tabSeq++ }, true); }"
+        " window.__prev = document.activeElement; window.__tabBefore = window.__tabSeq;"
+        " const e = window.__prev;"
         " return [e?.id || '', e ? (e.id || e.tagName + (e.className ? '.' + String(e.className).split(' ')[0] : '')) : 'null']; })()"
     )
     for _ in range(limit):
@@ -2506,12 +2517,8 @@ def tab_to_id(ui: uitest.UITestSession, target: str, want_id: str, *, limit: int
         if cur_id == want_id:
             return seen
         assert ui.key(target, "tab")["ok"]
-        try:  # native keys reach WebKit asynchronously; a rebuild refocuses a new node with the same id, not a Tab
-            ui.wait_for(
-                target,
-                "document.activeElement !== window.__prev && (!window.__prev?.id || document.activeElement?.id !== window.__prev.id)",
-                timeout=3,
-            )
+        try:  # native keys reach WebKit asynchronously; require Tab keydown so an intervening focus reset can't satisfy the wait
+            ui.wait_for(target, TAB_WAIT_PRED, timeout=3)
         except TimeoutError as e:
             if not str(e).startswith("wait_for("):
                 raise
@@ -2571,7 +2578,7 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         h1 = fs_h(ui1)
         assert ui1.native_drag("dashboard", "#fs-grip", -40, hold=True)["ok"]
         ui1.wait_for("dashboard", f"Math.abs({FS_H} - {h1 + 40}) <= 1 && document.body.classList.contains('fsrsz')", timeout=5)
-        refreshed()  # a snapshot lands with the button still down: the panel is rebuilt under the pointer
+        refreshed()  # a snapshot lands with the button still down: renderMain reconciles Full send under the pointer
         assert abs(fs_h(ui1) - (h1 + 40)) <= 1, "a refresh mid-drag lost the dragged height"
         assert ui1.native_drag("dashboard", None, 30)["ok"]  # carry on down, then let go
         ui1.wait_for("dashboard", f"Math.abs({FS_H} - {h1 + 10}) <= 1 && !document.body.classList.contains('fsrsz')", timeout=5)

@@ -223,7 +223,7 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
   });
 });
 
-test("renderFullSend keeps focus on controls across snapshot refreshes even when document.hasFocus() is false", async page => {
+test("renderFullSend keeps focus on #fs-logtog and .fsmain controls across unchanged and log-rebuilding refreshes when unfocused", async page => {
   await page.clock.setFixedTime(new Date());
   const now = Math.floor(Date.now() / 1000);
   const base = {
@@ -237,10 +237,12 @@ test("renderFullSend keeps focus on controls across snapshot refreshes even when
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
   const res = await page.evaluate(baseSnap => {
     const origHasFocus = document.hasFocus.bind(document);
-    document.hasFocus = () => false;  // background window (e.g. --uitest): renderMain must not drop focus by detaching .fsv
+    document.hasFocus = () => false;  // background window (e.g. --uitest): renderMain must not drop focus by detaching .fsv or .fslog
     try {
       const fsv0 = document.querySelector(".fsv");
+      const log0 = document.querySelector("aside.fslog");
       const tog0 = document.getElementById("fs-logtog");
+      const fsum0 = document.getElementById("fs-fsum");
       tog0.focus();
       const s2 = structuredClone(baseSnap);
       s2.rev = "fs-focus:2";
@@ -248,28 +250,73 @@ test("renderFullSend keeps focus on controls across snapshot refreshes even when
       mc.update(s2);
       const afterUnchangedLog = {
         sameFsv: document.querySelector(".fsv") === fsv0,
+        sameLog: document.querySelector("aside.fslog") === log0,
+        sameFsum: document.getElementById("fs-fsum") === fsum0,
         activeId: document.activeElement?.id || "",
         sameTog: document.activeElement === tog0,
       };
 
-      const boldBtn = document.getElementById("fs-conf-z-bold");
-      boldBtn.focus();
+      // Activity update changes fsPanelSig: #fslog-b's body rebuilds, while .fsv, aside.fslog and #fs-logtog stay attached and focused.
       const s3 = structuredClone(s2);
       s3.rev = "fs-focus:3";
       s3.pucks[0].activity = [...s3.pucks[0].activity, {ts: baseSnap.ts - 60, kind: "dispatch", step: "ci_green", summary: "Started claude"}];
       mc.update(s3);
-      const afterLogRebuild = {
+      const fsum1 = document.getElementById("fs-fsum");
+      const afterLogRebuildOnToggle = {
         sameFsv: document.querySelector(".fsv") === fsv0,
+        sameLog: document.querySelector("aside.fslog") === log0,
+        rebuiltBody: fsum1 !== null && fsum1 !== fsum0,
+        activeId: document.activeElement?.id || "",
+        sameTog: document.activeElement === tog0,
+      };
+
+      // Folding via click mutates ui.fsLogOpen (so next refresh's fsPanelSig differs); focus stays on #fs-logtog across the refresh.
+      tog0.click();
+      tog0.focus();
+      const s4 = structuredClone(s3);
+      s4.rev = "fs-focus:4";
+      s4.pucks[1].why = "after fold";
+      mc.update(s4);
+      const afterFoldThenRefresh = {
+        sameLog: document.querySelector("aside.fslog") === log0,
+        folded: document.getElementById("fslog-b")?.hidden === true,
+        activeId: document.activeElement?.id || "",
+        sameTog: document.activeElement === tog0,
+      };
+
+      // Focus in .fsmain also stays intact across a log body rebuild.
+      const boldBtn = document.getElementById("fs-conf-z-bold");
+      boldBtn.focus();
+      const s5 = structuredClone(s4);
+      s5.rev = "fs-focus:5";
+      s5.pucks[0].activity = [...s5.pucks[0].activity, {ts: baseSnap.ts - 30, kind: "agent_done", step: "ci_green", summary: "claude finished"}];
+      mc.update(s5);
+      const afterLogRebuildOnDial = {
+        sameFsv: document.querySelector(".fsv") === fsv0,
+        sameLog: document.querySelector("aside.fslog") === log0,
         activeId: document.activeElement?.id || "",
         sameBtn: document.activeElement === boldBtn,
       };
-      return {afterUnchangedLog, afterLogRebuild};
+
+      // Switching from a scrolled fleet log to a workspace log resets #fslog-b.scrollTop to 0.
+      tog0.click();  // reopen
+      const pb = document.getElementById("fslog-b");
+      pb.style.maxHeight = "60px"; pb.style.overflowY = "auto";
+      pb.scrollTop = 40;
+      const fleetScrollBefore = pb.scrollTop;
+      document.getElementById("fs-fs-1").click();
+      const wsScrollAfterSwitch = document.getElementById("fslog-b").scrollTop;
+      return {afterUnchangedLog, afterLogRebuildOnToggle, afterFoldThenRefresh, afterLogRebuildOnDial, fleetScrollBefore, wsScrollAfterSwitch};
     } finally {
       document.hasFocus = origHasFocus;
     }
   }, base);
-  assert.deepEqual(res.afterUnchangedLog, {sameFsv: true, activeId: "fs-logtog", sameTog: true});
-  assert.deepEqual(res.afterLogRebuild, {sameFsv: true, activeId: "fs-conf-z-bold", sameBtn: true});
+  assert.deepEqual(res.afterUnchangedLog, {sameFsv: true, sameLog: true, sameFsum: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterLogRebuildOnToggle, {sameFsv: true, sameLog: true, rebuiltBody: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterFoldThenRefresh, {sameLog: true, folded: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterLogRebuildOnDial, {sameFsv: true, sameLog: true, activeId: "fs-conf-z-bold", sameBtn: true});
+  assert.ok(res.fleetScrollBefore > 0, `expected fleet log to scroll before switch, got ${res.fleetScrollBefore}`);
+  assert.equal(res.wsScrollAfterSwitch, 0, "switching to workspace log should reset reused #fslog-b scrollTop to 0");
 });
 
 test("window.glSetPaused pauses animations & periodic timers, defers updates, and flushes cleanly on unpause", async page => {
