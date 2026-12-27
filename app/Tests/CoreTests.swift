@@ -1819,17 +1819,18 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         store.open("widgets")
         check("settings: a repo with no auto-run jobs counts as loaded, and isn't asked for again", store.autoKinds.isEmpty && asks.isEmpty)
 
-        /// Whether op's newest request for arg is still out, once every older one got a stale reply.
-        func newest(_ op: String, _ arg: String) -> Bool {
-            while asks.filter({ $0.op == op && $0.arg == arg }).count > 1 { _ = reply(op, arg, "stale") }
-            return asks.contains { $0.op == op && $0.arg == arg }
+        /// Answers every request for op and arg but the newest with older text; false: there was no newer one.
+        func dropOlder(_ op: String, _ arg: String) -> Bool {
+            let n = asks.filter { $0.op == op && $0.arg == arg }.count
+            for _ in 1 ..< max(n, 1) { _ = reply(op, arg, "stale") }
+            return n > 1
         }
         // Saved, left and come back to: the save's reply lands on a blank page, which nobody typed. It's loaded again, now that it's saved
         store.rules = "Mine"; store.save()
         store.open("gadgets"); store.open("widgets")
         sent = reply("lifecycle-set", "widgets", "Mine")
         let blank = sent && !store.lifecycleLoaded && !store.lifecycleEdited
-        sent = newest("lifecycle-get", "widgets") && !store.lifecycleLoaded && reply("lifecycle-get", "widgets", "Mine")
+        sent = dropOlder("lifecycle-get", "widgets") && !store.lifecycleLoaded && reply("lifecycle-get", "widgets", "Mine")
         check("settings: a save answered after you left the repo and came back shows what was saved, never a blank page as your edit",
               blank && sent && store.rules == "Mine" && store.stages.count == 1 && !store.lifecycleEdited)
         replyAll("Mine"); store.rules = "Mine"
@@ -1839,7 +1840,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         store.pickKind("ci"); store.pickKind("review")
         sent = reply("prompt-set", "widgets/review", "My prompt") && sent
         let promptBlank = sent && !store.promptLoaded && !store.promptEdited
-        sent = newest("prompt-get", "widgets/review") && !store.promptLoaded && reply("prompt-get", "widgets/review", "My prompt")
+        sent = dropOlder("prompt-get", "widgets/review") && !store.promptLoaded && reply("prompt-get", "widgets/review", "My prompt")
         check("settings: so does a prompt's save after you switched prompts and back",
               promptBlank && sent && store.review == "My prompt" && store.reviewOwn && !store.promptEdited)
         replyAll("My prompt"); store.review = "My prompt"
@@ -1873,26 +1874,40 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         check("settings: and so does a prompt typed on its reloaded page", sent && store.review == "New, typed after" && store.promptEdited)
         replyAll("Sent"); store.review = "Sent"
 
-        // Use default and a save, with the host picked before you left or after you came back: the older answer never brings back the last one
-        for (op, late) in [("lifecycle-set", false), ("lifecycle-set", true), ("lifecycle-reset", false), ("lifecycle-reset", true)] {
-            func hosted(_ mode: String) -> String {
-                #"{"stages":[{"key":"ci","req":"ci"}],"options":{"host":"\#(mode)"},"host_info":{"mode":"\#(mode)"},"mode":"\#(mode)","rules":"Sent","source":"yours","builtins":{"ci":"CI"}}"#
-            }
-            func answer(_ op: String, _ mode: String) -> Bool {
-                guard let i = asks.firstIndex(where: { $0.op == op && $0.arg == "widgets" }) else { return false }
-                asks.remove(at: i).done(hosted(mode)); return true
-            }
+        // A save or Use default answered after you came back, and the host picked before you left, or since: neither brings back the last one
+        func answer(_ op: String, host mode: String) -> Bool {
+            guard let i = asks.firstIndex(where: { $0.op == op && $0.arg == "widgets" }) else { return false }
+            asks.remove(at: i).done(#"{"stages":[{"key":"ci","req":"ci"}],"options":{"host":"\#(mode)"},"host_info":{"mode":"\#(mode)"},"mode":"\#(mode)","rules":"Sent","source":"yours","builtins":{"ci":"CI"}}"#)
+            return true
+        }
+        func shows(_ mode: String) -> Bool { store.options["host"] == mode && store.repoHostMode == mode }
+        for op in ["lifecycle-set", "lifecycle-reset"] {
             if op == "lifecycle-set" { store.save() } else { store.reset() }
-            if !late { store.setHost("auto"); sent = answer("host-set", "auto") } else { sent = true }
+            store.setHost("auto"); sent = answer("host-set", host: "auto")
             store.open("gadgets"); store.open("widgets")
-            if late { store.setHost("auto") }
-            sent = answer(op, "mac") && sent
-            sent = newest("lifecycle-get", "widgets") && answer("lifecycle-get", late ? "mac" : "auto") && sent
-            if late { sent = answer("host-set", "auto") && sent }
-            check("settings: \(op) answered after you came back keeps the host picked \(late ? "since" : "before you left")",
-                  sent && store.lifecycleLoaded && store.options["host"] == "auto" && store.repoHostMode == "auto" && !store.lifecycleEdited)
+            sent = answer(op, host: "mac") && dropOlder("lifecycle-get", "widgets") && answer("lifecycle-get", host: "auto") && sent
+            check("settings: \(op) answered after you came back keeps the host picked before you left",
+                  sent && store.lifecycleLoaded && shows("auto") && !store.lifecycleEdited && !store.status.isEmpty)
+            replyAll("Sent")
+
+            if op == "lifecycle-set" { store.save() } else { store.reset() }
+            store.open("gadgets"); store.open("widgets")
+            store.setHost("auto")
+            sent = answer(op, host: "mac") && dropOlder("lifecycle-get", "widgets") && answer("lifecycle-get", host: "mac")
+            check("settings: \(op) answered after you came back keeps the host picked since", sent && store.lifecycleLoaded && shows("auto") && !store.lifecycleEdited)
             replyAll("Sent")
         }
+
+        // Use default on a page whose load failed, after a host pick: the default's host shows, and counts as your change
+        var cleared = [Bool]()
+        store.hostSync.update = { _, _, clear in cleared.append(clear) }
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-get", "widgets", "host is down", fails: true)
+        store.setHost("mac"); sent = answer("host-set", host: "mac") && sent
+        store.reset(); cleared = []
+        sent = answer("lifecycle-reset", host: "server") && answer("lifecycle-get", host: "server") && sent
+        check("settings: Use default on a page that didn't load drops the host you picked", sent && store.lifecycleLoaded && shows("server") && cleared == [true])
+        replyAll("Sent")
 
         // Two auto-run switches saved, the second answered first, then away and back: the first's answer is no longer the latest
         store.setAuto("ci", 0); store.setAuto("threads", 0)
@@ -1900,8 +1915,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         sent = reply("autorun-set", "widgets", "both")
         store.open("gadgets"); store.open("widgets")
         firstAuto?.done(body("autorun-set", "widgets", "first"))
-        sent = newest("autorun-get", "widgets") && !store.autoLoaded && reply("autorun-get", "widgets", "both") && sent
-        check("settings: an older auto-run save answered after you came back never hides a newer one", firstAuto != nil && sent && Set(store.autoOn.keys) == ["both"])
+        sent = dropOlder("autorun-get", "widgets") && !store.autoLoaded && reply("autorun-get", "widgets", "both") && sent
+        check("settings: an older auto-run save answered before the page you came back to loads never hides a newer one", firstAuto != nil && sent && Set(store.autoOn.keys) == ["both"])
         replyAll("x")
 
         // An auto-run switch flipped while an older load is out: the load's reply doesn't flip it back

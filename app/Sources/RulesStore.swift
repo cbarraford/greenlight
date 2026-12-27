@@ -433,7 +433,7 @@ final class RulesStore: ObservableObject {
         review = ""; reviewDefault = ""; reviewOwn = false; promptModel = ""; promptEffort = ""; promptFor = ""
         promptLoading = ""
     }
-    private func getLifecycle(_ r: String, _ seq: Int) {
+    private func getLifecycle(_ r: String, _ seq: Int, clearOnChange: Bool = false) {
         lifecycleLoadSeq += 1
         let loadSeq = lifecycleLoadSeq
         lifecycleLoading = r; lifecycleHostSeq = seq
@@ -445,14 +445,14 @@ final class RulesStore: ObservableObject {
             guard let self, self.lifecycleLoadSeq == loadSeq else { return }
             self.lifecycleLoading = ""
             guard self.repo == r, !self.lifecycleEdited else { return }
-            self.got(j, for: r, clearOnChange: false, applyHost: self.hostSeqByRepo[r] == seq)
+            self.got(j, for: r, clearOnChange: clearOnChange, applyHost: self.hostSeqByRepo[r] == seq)
         }
     }
-    /// A change answered after you left r and came back, before its page loaded: that load may have read the host before the change,
-    /// and the answer may be older than another change since. Load again instead; what's read now has them all.
-    private func reloadLifecycle(_ r: String) -> Bool {
+    /// A change (asked for at seq) answered while r's page isn't loaded, as after you left and came back: that load may have read the host
+    /// before the change, and the answer may be older than another change since. Load again instead; what's read now has them all.
+    private func reloadLifecycle(_ r: String, _ seq: Int) -> Bool {
         guard repo == r, !lifecycleLoaded else { return false }
-        getLifecycle(r, lifecycleHostSeq); return true
+        getLifecycle(r, max(seq, lifecycleHostSeq), clearOnChange: true); return true  // the later of the two, so a host picked since stays
     }
     private func getAuto(_ r: String) {
         autoLoadSeq += 1
@@ -669,11 +669,11 @@ final class RulesStore: ObservableObject {
             guard let self else { return }
             self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
                 guard let self, self.repo == r else { return }
+                if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
                 if self.kind == k && !self.promptLoaded { self.getPrompt(); return }  // see reloadLifecycle
                 let edited = self.kind == k && self.promptNow != sent && (self.promptLoadSeq == asked || self.promptEdited), typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
                 self.gotReview(j)
                 if edited { (self.review, self.reviewOwn, self.promptModel, self.promptEffort) = typed }  // typed while the save ran
-                if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
             }
         }
         call("prompt-agent-set", "\(r)/\(k)", pick, onError: { [weak self] in
@@ -732,7 +732,7 @@ final class RulesStore: ObservableObject {
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-set", r), on: "local", stdin: s)
             }
-            if self.reloadLifecycle(r) { return }
+            if self.reloadLifecycle(r, seq) { self.status = "Saved."; return }
             // reloaded since (you left and came back): what differs from sent may be the host's older text, not yours
             let edited = self.repo == r && self.lifecycleNow != sent && (self.lifecycleLoadSeq == asked || self.lifecycleEdited), typed = (self.stages, self.options, self.rules, self.checklist, self.intro)
             self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
@@ -762,7 +762,7 @@ final class RulesStore: ObservableObject {
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-reset", r), on: "local")
             }
-            if self.reloadLifecycle(r) { return }
+            if self.reloadLifecycle(r, seq) { self.status = "Back to the \(j["source"] as? String ?? "default") lifecycle."; return }
             self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
             if self.repo == r { self.status = "Back to the \(self.source) lifecycle." }
         }
