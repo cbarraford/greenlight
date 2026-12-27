@@ -970,6 +970,14 @@ with mock.patch.object(greenlight, "post_merge", return_value=["deploy"]):
     (greenlight.STATE / "last.json").write_text(json.dumps({"rows": []}))  # not scanned since the merge: keep
     assert gh_cleanup("MERGED") == ("keep", "MR #23 merged, still to do: deploy")
     (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{"path": "/w", "next": {"step": "done", "owner": "done"}}]}))
+    cleanup.clear_caches()
+    assert gh_cleanup("MERGED") == ("keep", "MR #23 merged, still to do: deploy")  # path-only done row is ambiguous
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{
+        "path": "/w", "project": "octo/greenlight", "forge": "github",
+        "mr": {"iid": 23, "state": "merged", "sha": "tip"},
+        "next": {"step": "done", "owner": "done"},
+    }]}))
+    cleanup.clear_caches()
     assert gh_cleanup("MERGED") == ("candidate", "MR #23 merged")
 print("github ok")
 
