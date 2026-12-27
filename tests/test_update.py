@@ -342,6 +342,35 @@ def test_deploy_brings_a_copy_up_to_its_source_and_keeps_its_own_files(env):
     assert (env["skill"] / "GEMINI.md").is_symlink()
 
 
+def test_deploy_removes_files_the_repo_deleted_but_never_someones_own(env):
+    src = _source_repo(env["tmp"] / "src")
+    git = ["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=tester"]
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    names = ["scripts/gone é.py", "scripts/edited.py", "scripts/back.py", "memory/note.md"]
+    (src / "memory").mkdir(exist_ok=True)
+    for n in names:
+        (src / n).write_text(f"# {n}\n")
+    subprocess.run([*git, "add", "-Af"], check=True)
+    subprocess.run([*git, "commit", "-qm", "four files"], check=True)
+    env["skill"].mkdir(parents=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    skill = env["skill"]
+    (skill / "memory").mkdir(exist_ok=True)
+    (skill / "memory" / "note.md").write_text("# memory/note.md\n")  # the user's notes are never the deploy's to touch
+    (skill / "scripts" / "edited.py").write_text("# mine now\n")
+    (skill / "scripts" / "own.py").write_text("# never in the repo\n")
+    subprocess.run([*git, "rm", "-q", *names], check=True)
+    subprocess.run([*git, "commit", "-qm", "drop them"], check=True)
+    (src / "scripts" / "back.py").write_text("# scripts/back.py\n")  # deleted once, then put back unchanged
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "one returns"], check=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    assert not (skill / "scripts" / "gone é.py").exists(), "a file the repo deleted is still in the copy"
+    assert (skill / "scripts" / "edited.py").read_text() == "# mine now\n"
+    assert (skill / "scripts" / "own.py").exists() and (skill / "scripts" / "back.py").exists()
+    assert (skill / "memory" / "note.md").exists()
+
+
 def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):
     src = _source_repo(env["tmp"] / "src", broken=True)
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))

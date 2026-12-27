@@ -25,6 +25,7 @@ import argparse
 import contextlib
 import fcntl
 import gzip
+import hashlib
 import json
 import lzma
 import os
@@ -526,12 +527,31 @@ def _left_partial() -> bool:
     return time.time() - (skill_path() / "VERSION").stat().st_mtime > 60
 
 
+def _dropped(src: Path, sha: str, root: Path) -> list[Path]:
+    """The copy's files that sha's history deleted (relative paths). Only ones still byte for byte as they were when deleted,
+    so a file someone edited, or their own under the same name, stays."""
+    out = []
+    # ponytail: a file changed and deleted between two deploys doesn't match and stays; compare every past version if that matters
+    for row in _git(src, "log", "-z", "--no-renames", "--diff-filter=D", "--raw", "--no-abbrev", "--format=", sha).split("\0:"):
+        meta, _, name = row.strip("\0\n").partition("\0")
+        rel = Path(name)
+        if not name or rel.is_absolute() or ".." in rel.parts or SKIP & set(rel.parts) or os.path.lexists(root / rel):
+            continue
+        at = skill_path() / rel
+        if at.is_symlink() or not at.is_file() or not at.resolve().is_relative_to(skill_path().resolve()):
+            continue
+        data = at.read_bytes()
+        if hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest() == meta.split()[2]:  # git's own id for a file
+            out.append(rel)
+    return out
+
+
 def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
     """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
     "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
-    tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them. Never for
-    a versioned install (it updates itself). A git checkout whose "source" is the checkout itself fast-forwards instead
-    (_deploy_git)."""
+    tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them; ones the repo
+    deleted go (_dropped). Never for a versioned install (it updates itself). A git checkout whose "source" is the checkout
+    itself fast-forwards instead (_deploy_git)."""
     src, ref = cfg[0].expanduser(), cfg[1]
     if managed() == "git" and src.resolve() == skill_path().resolve():
         return _deploy_git(src, ref, wait)
@@ -552,6 +572,7 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
         if why := smoke(root):
             raise UpdateError("smoke", why)
         with drained(wait):
+            dropped = _dropped(src, sha, root)  # before the copy is marked partial: a git failure here changes nothing
             # no version until every file is in: a copy that fails partway is then never "current", and a tick that waited
             # for the lock (orch/phases.py take_tick_lock) sees the code changed under it
             _mark_copy(PARTIAL + sha)
@@ -562,6 +583,8 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
             shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
                             ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"
                                                      or n == "VERSION" and Path(d) == root])
+            for rel in dropped:
+                (skill_path() / rel).unlink(missing_ok=True)
             _mark_copy(sha)
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
 
