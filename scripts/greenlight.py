@@ -3824,6 +3824,13 @@ def _which_repo(key, ws):
     return (lambda text: with_repo(text, name, project, others)), (lambda text: without_repo(text, name, project))
 
 
+def _never_given(q):
+    """The question with no answer Greenlight may give for you, and a reason why it was asked."""
+    raw_why = q.get("asked_why")
+    why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
+    return q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
+
+
 def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
@@ -3863,10 +3870,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             meta = {**(meta or {}), "asked_why": {"reason": "compose_error", "bar": None, "tree": ""}}
     if q:
         q["text"] = named(q["text"])
-    if q and never_auto:
-        raw_why = q.get("asked_why")
-        why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
-        q = q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
+        q = _never_given(q) if never_auto else q
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):
