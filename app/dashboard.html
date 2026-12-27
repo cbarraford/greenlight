@@ -864,14 +864,15 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fsfleet .fsbar.pins .fspin{margin:0;box-shadow:0 0 0 1px var(--ds-bg-surface);width:var(--sp-4);height:var(--sp-4)}
 /* A workspace's own lanes say whose turn it was in colour (DESIGN.md §10); what's off is its numbered pin there, not a fill. */
 .t-agents{--turn:var(--ds-status-working-solid);--on-turn:var(--ds-status-working-on-solid)} .t-tests{--turn:var(--ds-status-ci-solid);--on-turn:var(--ds-status-ci-on-solid)} .t-you{--turn:var(--ds-status-needs-solid);--on-turn:var(--ds-status-needs-on-solid)}
-.fslanes .fsbar.off{background:var(--ds-element-active);color:var(--ds-fg-default)} .fslanes .fsbar.q.off{background:var(--ds-element-rest);color:var(--ds-fg-muted);border-bottom:1px dashed var(--ds-fg-muted)}
+.fslanes .fsbar.off{background:var(--ds-element-active);color:var(--ds-fg-default)} .fslanes .fsbar.q.off{background:var(--ds-element-rest);color:var(--ds-fg-muted)} .fslanes .fsbar.q{border:1px dashed var(--ds-fg-muted);line-height:14px}
+.fslanes .fsordinal{display:none}  /* a number here is the try */
 .fslanes .fsbar[class*="t-"]{background:color-mix(in srgb,var(--turn) var(--try,32%),var(--ds-bg-surface));color:var(--ds-fg-default)} .fslanes .fsbar.n2{--try:52%}
 .fslanes .fsbar.n3{--try:100%;color:var(--on-turn)}
 .fslanes .fsbar.t-wait,.fsleg i.t-wait,.fstot i.t-wait{background:var(--ds-element-rest);color:var(--ds-fg-muted);outline:1px dashed var(--ds-fg-muted);outline-offset:-1px}
 .fsl[data-lane=you] .fsbar{background:color-mix(in srgb,var(--ds-status-needs-solid) 32%,var(--ds-bg-surface));color:var(--ds-fg-default);border:0}
 .fsl[data-lane=stage] .fslt{height:44px} .fsl[data-lane=stage] .fsbar{top:16px;height:20px;line-height:20px} .fsl[data-lane=stage] .fslt>.fspin{top:18px}
 .fscks{position:absolute;top:6px;height:8px;min-width:32px;display:grid;grid-template-columns:repeat(8,1fr);gap:1px;align-items:end} .fscks i{height:3px;background:var(--ds-neutral-7)}
-.fscks i.f,.fscks i.p{background:var(--ds-accent-solid)} .fscks i.p{opacity:.5} .fscks i.x{height:5px;background:var(--ds-status-crashed-solid)}
+.fscks,.fsleg,.fstd{--half:linear-gradient(90deg,var(--ds-accent-solid) 50%,var(--ds-neutral-7) 50%)} .fscks i.f{background:var(--ds-accent-solid)} .fscks i.p{background:var(--half)} .fscks i.x{height:5px;background:var(--ds-status-crashed-solid)}
 .fsbar.run,.fslanes .fsbar.run.off,.fsbar.run.open{top:2px;height:28px;padding:0;border:0;background:none;color:var(--ds-fg-default)}
 .fsfill{position:absolute;left:0;right:0;bottom:0;height:10px;border-radius:var(--ds-radius-xs);background:color-mix(in srgb,var(--ds-status-working-solid) 55%,var(--ds-bg-surface))}
 .fsbar.open>.fsfill{outline:1px dashed var(--ds-status-working-solid);outline-offset:-1px;background:color-mix(in srgb,var(--ds-status-working-solid) 25%,var(--ds-bg-surface))}
@@ -880,11 +881,13 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fsbar.ok>.fsgo{color:var(--ds-accent-on-solid)} .fsbar.bad>.fsgo{color:var(--ds-status-crashed-on-solid)}
 .fssure{position:absolute;top:2px;width:28px;text-align:center;font:var(--ds-type-caption);font-variant-numeric:tabular-nums;color:var(--ds-fg-default)} .fssure i{display:block;height:8px;border-radius:var(--ds-radius-xs);background:color-mix(in srgb,var(--ds-neutral-9) var(--sure),var(--ds-bg-surface))}
 .fssure.low i{background:none;outline:1px dashed var(--ds-neutral-9);outline-offset:-1px}
-.fstot{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums} .fstotb{display:flex;gap:1px;flex:1 1 160px;height:8px} .fstotb i{min-width:2px}
+.fstot{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums} .fstotb{display:flex;gap:1px;flex:0 1 160px;height:8px}  /* a sum, not on the clock: short, and after its words */
+ .fstotb i{min-width:2px}
 .fstot i,.fsleg i[class*="t-"]{background:var(--turn)} .fstotk{white-space:nowrap} .fstotk i{display:inline-block;width:8px;height:8px;margin-right:var(--sp-1);border-radius:var(--ds-radius-xs)}
 .fsleg i.tries{width:24px;background:linear-gradient(90deg,color-mix(in srgb,var(--ds-status-working-solid) 32%,var(--ds-bg-surface)) 33%,color-mix(in srgb,var(--ds-status-working-solid) 52%,var(--ds-bg-surface)) 33% 66%,var(--ds-status-working-solid) 66%)}
-.fsleg i.busy{width:24px;background:linear-gradient(90deg,color-mix(in srgb,var(--ds-status-working-solid) 15%,var(--ds-bg-surface)),var(--ds-status-working-solid))} .fsleg i.sure{width:24px;background:linear-gradient(90deg,color-mix(in srgb,var(--ds-neutral-9) 15%,var(--ds-bg-surface)),var(--ds-neutral-9))}
-.fsleg i.ck{height:3px;vertical-align:middle;background:var(--ds-neutral-7)} .fsleg i.ck.f{background:var(--ds-accent-solid)} .fsleg i.ck.x{height:5px;background:var(--ds-status-crashed-solid)}
+.fsleg i.busy{width:24px;background:linear-gradient(90deg,color-mix(in srgb,var(--ds-status-working-solid) 15%,var(--ds-bg-surface)),var(--ds-status-working-solid))} .fsleg i.run{outline:1px dashed var(--ds-status-working-solid);outline-offset:-1px;background:color-mix(in srgb,var(--ds-status-working-solid) 25%,var(--ds-bg-surface))} .fsleg i.low{background:none;outline:1px dashed var(--ds-neutral-9);outline-offset:-1px}
+.fsleg i.pin{width:16px;height:16px;border-radius:var(--ds-radius-full);background:var(--off-bg);color:var(--off-fg);font:var(--ds-type-label-sm);line-height:16px;text-align:center} .fsleg i.sure{width:24px;background:linear-gradient(90deg,color-mix(in srgb,var(--ds-neutral-9) 15%,var(--ds-bg-surface)),var(--ds-neutral-9))}
+:is(.fsleg,.fstd) i.ck{height:3px;vertical-align:middle;background:var(--ds-neutral-7)} :is(.fsleg,.fstd) i.ck.f{background:var(--ds-accent-solid)} :is(.fsleg,.fstd) i.ck.p{background:var(--half)} :is(.fsleg,.fstd) i.ck.x{height:5px;background:var(--ds-status-crashed-solid)}
 @container (max-width:24px){.fsgo{display:none}}
 .fsmk{position:absolute;top:8px;transform:translateX(-8px);display:flex;color:var(--ds-fg-muted)} .fsmk.needs{color:var(--ds-status-needs-solid)}
 .fsnowl{position:absolute;top:0;bottom:0;width:1px;background:var(--ds-fg-default)}
@@ -909,7 +912,7 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fstst .ic{animation:none}
 .fstwh{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 var(--ds-space-8);color:var(--ds-fg-muted)} .fstwh b{font-weight:600;color:var(--ds-fg-default)}
 .fstx{font:var(--ds-type-body-copy);display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
-.fstd{display:grid;grid-template-columns:72px minmax(0,1fr);gap:var(--ds-space-4) var(--ds-space-8)} .fstd dt{color:var(--ds-fg-muted)} .fstd dd{margin:0}
+.fstd{display:grid;grid-template-columns:72px minmax(0,1fr);gap:var(--ds-space-4) var(--ds-space-8)} .fstd dt{color:var(--ds-fg-muted)} .fstd dd{margin:0} .fstd i.ck{display:inline-block;width:12px;margin-right:var(--sp-1);border-radius:var(--ds-radius-xs)}
 .fstev{display:flex;flex-direction:column;gap:var(--ds-space-4);border-top:1px solid var(--ds-border-subtle)} #fstip .fstev{padding-top:var(--ds-space-8)}
 .fstev li{display:grid;grid-template-columns:72px minmax(0,1fr);gap:0 var(--ds-space-8)} .fstev time{color:var(--ds-fg-muted)}
 .fstev .bad{color:var(--ds-status-crashed-fg)} .fstev small{grid-column:2;font:inherit;color:var(--ds-fg-muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
@@ -930,7 +933,7 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fsfn>span{display:flex;flex-direction:column;min-width:0} .fsfn>.fsgl{flex-shrink:0} .fsfn b{font:var(--ds-type-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .fsfn small{font:var(--ds-type-caption);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsfnow{padding-left:var(--sp-3);font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums} .fsfnow.ask{color:var(--ds-status-needs-fg)}
 .fsfl.ax .fsfnow{font:var(--ds-type-caption);color:var(--ds-fg-muted)}
-@media (max-width:760px){ .fslin{min-width:0} .fsl.ax .fsax:nth-child(even),.fsordinal{display:none} .fsfl{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"n w" "t t";padding-bottom:var(--sp-1)} .fsfl>.fsfn{grid-area:n} .fsfl>.fslt{grid-area:t} .fsfl>.fsfnow{grid-area:w} .fsfl.ax .fsfnow{display:none} }  /* narrow: each lane under its name, full width */
+@media (max-width:760px){ .fslin{min-width:0} .fslanes .fsl{grid-template-columns:72px minmax(0,1fr)} .fsl.ax .fsax:nth-child(even),.fsordinal{display:none} .fsfl{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"n w" "t t";padding-bottom:var(--sp-1)} .fsfl>.fsfn{grid-area:n} .fsfl>.fslt{grid-area:t} .fsfl>.fsfnow{grid-area:w} .fsfl.ax .fsfnow{display:none} }  /* narrow: each lane under its name, full width */
 .fse .fss .fspin{margin-right:var(--sp-1);vertical-align:-3px} .fsbar .fspin{width:14px;height:14px;margin:1px var(--sp-1) 0 -2px;vertical-align:top;cursor:default}
 .fspb[hidden]{display:none} .fspb{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-3);padding:0 var(--sp-4) var(--sp-4)}  /* a picked workspace's question, stats and filter scroll with its log: the panel is short */
 .fsfeed{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-3)}
@@ -5463,7 +5466,7 @@ function fsTipEl(d){
     h("div", {class: "fsth"}, h("b", {}, d.title), word ? h("span", {class: "fstst" + (tone ? " s-" + tone : "")}, icon(ic, 14), word) : null),
     h("p", {class: "fstwh"}, h("span", {}, d.when), d.took ? h("b", {}, d.took) : null),
     d.text ? h("p", {class: "fstx"}, short(d.text, 300)) : null,
-    rows.length ? h("dl", {class: "fstd"}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, String(v))])) : null,
+    rows.length ? h("dl", {class: "fstd"}, rows.flatMap(([k, v, sw]) => [h("dt", {}, k), h("dd", {}, sw ? h("i", {class: sw, "aria-hidden": "true"}) : null, String(v))])) : null,
     events.length ? h("ul", {class: "fstev"}, events.map(e => h("li", {class: e.ok === false ? "bad" : null}, h("time", {}, fsClock(num(e.ts))), h("span", {}, short(e.summary || e.kind, 120)), e.detail ? h("small", {}, short(e.detail, 140)) : null)),
       more ? h("li", {}, h("time", {}, ""), h("small", {}, `${more} more in the log`)) : null) : null,
     ...arr(d.offs).map(([n, o]) => h("div", {class: "fsto"}, h("span", {class: "fspin", "aria-hidden": "true"}, String(n)), h("div", {}, h("b", {}, o.title), h("span", {}, o.ev)))));
@@ -5573,6 +5576,11 @@ function fsTurns(s, spans){  // a step cut where its turn changed; the observed 
   }
   return out;
 }
+function fsYours(sp, spans){  // your turns the log knows but the observed clock didn't cover, so the lane agrees with Stage and the totals
+  const seen = spans.filter(x => x.state === "human" || x.state === "approval");
+  return sp.stages.filter(s => s.step !== "done").flatMap(s => fsTurns(s, spans)).filter(x => x.turn === "you").flatMap(x => seen.reduce((out, y) =>
+    out.flatMap(o => y.t1 <= o.t0 || y.t0 >= o.t1 ? [o] : [{...o, t1: y.t0}, {...o, t0: y.t1}]), [x])).filter(x => x.t1 - x.t0 >= 1);
+}
 function fsTries(stages){  // step → which time round it is: a new commit in the same step is not another try
   const n = {}, out = new Map();
   stages.forEach((s, i) => { if (s.step !== stages[i - 1]?.step) n[s.step] = (n[s.step] || 0) + 1; out.set(s, n[s.step]) });
@@ -5600,11 +5608,11 @@ function fsTotalEl(sp, spans){  // whose time it has been since the log began, w
   sp.stages.filter(s => s.step !== "done").forEach(s => fsTurns(s, spans).forEach(x => { sum[x.turn] += x.t1 - x.t0 }));
   const on = Object.entries(sum).filter(([, n]) => n >= 1);
   return on.length ? h("div", {class: "fsl", "data-lane": "total"}, h("span", {}, "Time so far"), h("div", {class: "fstot"},
-    h("span", {class: "fstotb", "aria-hidden": "true"}, on.map(([k, n]) => h("i", {class: "t-" + k, style: `flex-grow:${Math.round(n)}`}))),
-    on.map(([k, n]) => h("span", {class: "fstotk"}, h("i", {class: "t-" + k, "aria-hidden": "true"}), `${FS_TURN_SAY[k]} ${dur(n)}`)))) : null;
+    on.map(([k, n]) => h("span", {class: "fstotk"}, h("i", {class: "t-" + k, "aria-hidden": "true"}), `${FS_TURN_SAY[k]} ${dur(n)}`)),
+    h("span", {class: "fstotb", "aria-hidden": "true"}, on.map(([k, n]) => h("i", {class: "t-" + k, style: `flex-grow:${Math.round(n)}`}))))) : null;
 }
-const FS_LEGEND = [["t-agents", "Agents' turn"], ["t-tests", "Tests"], ["t-you", "Your turn"], ["t-wait", "Waiting"], ["tries", "Stronger: another try"], ["ck f", "Check passed"], ["ck x", "Check found a problem"], ["ck n", "Not looked at"],
-  ["busy", "Agent quiet to busy"], ["sure", "Chief surer"], ["off", "Off from usual"], ["nw", "Now"]];
+const FS_LEGEND = [["t-agents", "Agents' turn"], ["t-tests", "Tests"], ["t-you", "Your turn"], ["t-wait", "Waiting"], ["tries", "Stronger: another try"], ["ck f", "Check passed"], ["ck p", "Partly checked"], ["ck x", "Check found a problem"], ["ck n", "Not looked at"],
+  ["busy", "Agent quiet to busy"], ["run", "No finish logged"], ["sure", "Chief surer"], ["low", "Chief under 50% sure"], ["pin", "Off from usual", "1"], ["nw", "Now"]];
 function fsSwimData(p, acts, all){
   const b = fsRangeBounds(p, acts, Date.now() / 1000), now = b.r1;
   const sp = fsSpans(acts, now), usual = fsUsual(all, now), offs = fsOff(acts, sp, usual, arr(p.steps), p.state === "done" || fsAsks(p), p);
@@ -5645,8 +5653,8 @@ function fsSwimBody(p, acts, data){
   };
   const reported = acts.filter(e => fsChecks(e).size), checked = new Set(reported.flatMap(e => [...fsChecks(e)].filter(([, v]) => v !== "n").map(([k]) => k)));
   const checkBars = new Map(reported.map(e => [sp.stages.findLast(s => s.t0 <= num(e.ts) && s.t1 >= num(e.ts)), e]).filter(([s]) => s && seen(s)));  // a step's latest report
-  const checks = [...checkBars].map(([s, e]) => { const got = fsChecks(e), say = RWY_PROOF.map(([k, name]) => [name, FS_CHECK_SAY[got.get(k)] || (checked.has(k) ? "Not looked at here" : "Not checked by any step yet")]);
-    return tipOn(h("span", {class: "fscks", style: box(s.t0, s.t1)}, RWY_PROOF.map(([k]) => h("i", {class: got.get(k) || "n"}))), `checks-${Math.round(s.t0)}`, `What ${fsStepName(s.step, p)} checked: ${say.map(x => x.join(", ").toLowerCase()).join("; ")}`,
+  const checks = [...checkBars].map(([s, e]) => { const got = fsChecks(e), say = RWY_PROOF.map(([k, name]) => [name, FS_CHECK_SAY[got.get(k)] || (checked.has(k) ? "Not looked at here" : "Not checked by any step yet"), "ck " + (got.get(k) || "n")]);
+    return tipOn(h("span", {class: "fscks", style: box(s.t0, s.t1)}, RWY_PROOF.map(([k]) => h("i", {class: got.get(k) || "n"}))), `checks-${Math.round(s.t0)}`, `What ${fsStepName(s.step, p)} checked: ${say.map(x => x.slice(0, 2).join(", ").toLowerCase()).join("; ")}`,
       () => ({title: `What ${fsStepName(s.step, p)} checked`, status: e.verdict === "pass" ? ["done", "done", "Passed"] : e.verdict === "fail" ? ["crashed", "crashed", "Failed"] : ["question", "", "Uncertain"], when: fsStamp(num(e.ts), now), took: `${dur(now - num(e.ts))} ago`, rows: say})) });
   const measured = (...states) => spans.filter(s => seen(s) && s.t1 > s.t0 && states.includes(s.state)).map(s =>
     {
@@ -5664,6 +5672,7 @@ function fsSwimBody(p, acts, data){
       ...measured("ci", "ci_queued", "ci_running"),
       ...sp.waits.filter(s => seen(s)).map(s => bar("wait", s, "Busy", "q", `Busy: ${short(s.e.summary, 200)}`, () => fsTipHold(s, c)))],
     you: [...measured("human", "approval"),
+      ...fsYours(sp, spans).filter(s => seen(s)).map(s => bar("yours", s, `Your turn · ${dur(s.t1 - s.t0)}`, "q", "Your turn", () => fsTipStage(s, c))),
       ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark("you", e, "needs-fill", "needs")),
       (asking(p) || p.asked) && atNow ? tipOn(h("span", {class: "fsmk needs", style: "left:100%"}, icon("needs-fill", 16, "")), "you-now", short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you", () => fsTipAsk(c)) : null]};
   const span = Math.max(1, w1 - w0), step = [60, 120, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= (now - w0 > 514800 ? 5 : 6)) || Math.ceil(span / 216000) * 43200, ticks = [];  // six days back (less an hour, for clocks going forward) the labels can be dates, wider than a time in some languages: five at most
@@ -5679,7 +5688,7 @@ function fsSwimBody(p, acts, data){
         h("div", {class: "seg", role: "group", "aria-label": "Window"}, FS_WIN.map(([k, , t]) =>
           h("button", {type: "button", id: "fsw-" + k, "aria-pressed": String(!custom && win[0] === k), onclick: () => { ui.fsCardWin = null; delete ui.fsRanges[fsId(p)]; ui.fsWin = k; renderMain() }}, t))),
         h("button", {type: "button", id: "fs-legend", class: "btn sm", "aria-expanded": String(legend), "aria-controls": "fs-legend-k", onclick: () => { ui.fsLegend = !legend; localSet("fsLegend", legend ? "" : "1"); renderMain() }}, legend ? "Hide legend" : "Legend")),
-      legend ? h("div", {class: "fsleg", id: "fs-legend-k"}, FS_LEGEND.map(([k, t]) => h("span", {}, h("i", {class: k, "aria-hidden": "true"}), t))) : null,
+      legend ? h("div", {class: "fsleg", id: "fs-legend-k"}, FS_LEGEND.map(([k, t, n]) => h("span", {}, h("i", {class: k, "aria-hidden": "true"}, n), t))) : null,
       h("div", {class: "fslsc"}, h("div", {class: "fslin", role: "group", "aria-label": `Timeline from ${rangeText}`},
         h("div", {class: "fsl ax" + (ticks.some(([, day]) => day) ? " days" : ""), "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(([t, day]) =>
           h("span", {class: "fsax", style: `left:${fsPos(t, w0, w1)}%`}, day ? h("span", {class: "fsaxd"}, day + " ") : null, fsClock(t))))),  // the day above its time takes no more width

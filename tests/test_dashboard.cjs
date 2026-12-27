@@ -4734,6 +4734,7 @@ test("full send lanes: colour says whose turn, which try, what was checked, how 
   assert.match(await page.$eval(".fsl[data-lane=agents] .fsfill", e => e.style.background), /linear-gradient/);
   assert.equal(await page.textContent(".fsl[data-lane=ci] > span"), "Tests");
   assert.deepEqual(await page.$$eval(".fstotk", es => es.map(e => e.textContent)), ["Agents 1h 10m", "Tests 30m", "You 1h", "Waiting 40m"]);
+  assert.deepEqual(await page.locator(".fsl[data-lane=you] .fsbar").allTextContents(), ["Your turn · 1h"], "Stage and the totals say it was your turn, so the You lane does too");
   assert.equal(await page.locator(".fsleg").count(), 0, "the legend is hidden until asked for");
   await page.click("#fs-legend");
   assert.deepEqual([await page.locator(".fsleg").count(), await page.getAttribute("#fs-legend", "aria-expanded"), await page.evaluate(() => document.activeElement.id)], [1, "true", "fs-legend"]);
