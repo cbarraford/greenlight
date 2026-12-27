@@ -23,11 +23,16 @@ import XCTest
     /// iOS 27.3 never gives a token to an app that ran before its notification service was up, 40 seconds after a boot, as the unit
     /// tests do. Restarting SpringBoard clears that.
     override class func setUp() {
+        super.setUp()
         MainActor.assumeIsolated { restartSpringBoard() }
     }
 
-    override func tearDown() async throws {
-        Self.restartSpringBoard()  // leaves Notification Center and the Lock Screen
+    override func tearDown() {
+        MainActor.assumeIsolated {
+            continueAfterFailure = true
+            Self.restartSpringBoard()  // leaves Notification Center and the Lock Screen
+        }
+        super.tearDown()
     }
 
     /// `activate` waits until it's back: an app launched before that can freeze XCTest for good.
