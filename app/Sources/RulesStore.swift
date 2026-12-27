@@ -179,7 +179,7 @@ final class RulesStore: ObservableObject {
     private var pending = 0
     private var hostSeqByRepo = [String: Int]()
     private var cfgSeqByRepo = [String: Int]()
-    private var lifecycleLoadSeq = 0, lifecycleLoading = ""
+    private var lifecycleLoadSeq = 0, lifecycleLoading = "", lifecycleHostSeq = 0
     private var promptLoadSeq = 0, promptLoading = ""
     private var autoLoadSeq = 0, autoLoading = ""
     private var cfgLoading = ""
@@ -436,7 +436,7 @@ final class RulesStore: ObservableObject {
     private func getLifecycle(_ r: String, _ seq: Int) {
         lifecycleLoadSeq += 1
         let loadSeq = lifecycleLoadSeq
-        lifecycleLoading = r
+        lifecycleLoading = r; lifecycleHostSeq = seq
         call("lifecycle-get", r, report: { [weak self] e in
             guard let self, self.lifecycleLoadSeq == loadSeq else { return }
             self.lifecycleLoading = ""
@@ -447,6 +447,11 @@ final class RulesStore: ObservableObject {
             guard self.repo == r, !self.lifecycleEdited else { return }
             self.got(j, for: r, clearOnChange: false, applyHost: self.hostSeqByRepo[r] == seq)
         }
+    }
+    /// Whether an answer asked for at seq shows r's host: not over a later pick. One that takes a load's place (got) shows it for that load.
+    private func showsHost(_ r: String, _ seq: Int) -> Bool {
+        let now = hostSeqByRepo[r]
+        return now == seq || (repo == r && lifecycleLoading == r && now == lifecycleHostSeq)
     }
     private func getAuto(_ r: String) {
         autoLoadSeq += 1
@@ -617,7 +622,7 @@ final class RulesStore: ObservableObject {
     func gotAuto(_ j: [String: Any]) {
         autoKinds = (j["kinds"] as? [[String: Any]] ?? []).map { (kind: $0["kind"] as? String ?? "", when: $0["when"] as? String ?? "", gates: $0["gates"] as? [String] ?? []) }
         autoOn = j["on"] as? [String: Int] ?? [:]
-        autoRepo = repo
+        autoRepo = repo; autoLoadSeq += 1; autoLoading = ""  // as in got
     }
     func setAuto(_ k: String, _ gate: Int?) {  // saved at once; nil = off
         let r = repo, before = autoOn
@@ -647,6 +652,7 @@ final class RulesStore: ObservableObject {
     }
     func gotReview(_ j: [String: Any]) {
         guard j["kind"] as? String == kind else { return }  // an answer for the tab you just left
+        promptLoadSeq += 1; promptLoading = ""  // as in got
         review = j["text"] as? String ?? ""; reviewDefault = j["default"] as? String ?? ""; reviewOwn = j["own"] as? Bool ?? false
         reviewVars = (j["vars"] as? [String] ?? []).map { "{\($0)}" } + ["{default}"]
         promptModel = j["model"] as? String ?? ""; promptEffort = j["effort"] as? String ?? ""
@@ -655,14 +661,14 @@ final class RulesStore: ObservableObject {
     func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
         guard promptLoaded else { status = "This prompt hasn't loaded yet."; return }
         promptLoadSeq += 1; promptLoading = ""
-        let r = repo, k = kind, text = review, model = promptModel, sent = promptNow
+        let r = repo, k = kind, text = review, model = promptModel, sent = promptNow, asked = promptLoadSeq
         let own = reviewOwn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: model.isEmpty ? [:] : ["model": model, "effort": promptEffort])) ?? Data(), as: UTF8.self)
         let savePrompt: () -> Void = { [weak self] in
             guard let self else { return }
             self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
                 guard let self, self.repo == r else { return }
-                let edited = self.kind == k && self.promptLoaded && self.promptNow != sent, typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
+                let edited = self.kind == k && self.promptLoaded && self.promptNow != sent && (self.promptLoadSeq == asked || self.promptEdited), typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
                 self.gotReview(j)
                 if edited { (self.review, self.reviewOwn, self.promptModel, self.promptEffort) = typed }  // typed while the save ran
                 if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
@@ -678,6 +684,7 @@ final class RulesStore: ObservableObject {
         let r = targetRepo ?? repo
         let keptHostOpt = options["host"]
         if repo == r {
+            lifecycleLoadSeq += 1; lifecycleLoading = ""  // a load still out was asked before this answer, and may hold older text
             builtins = j["builtins"] as? [String: String] ?? [:]
             stages = ((j["stages"] as? [[String: String]]) ?? []).map {
                 Stage(key: $0["key"] ?? "", req: $0["req"] ?? "", done: $0["done"] ?? "", run: $0["run"] ?? "", owner: $0["owner"] ?? "", phase: $0["phase"] ?? "",
@@ -718,13 +725,15 @@ final class RulesStore: ObservableObject {
         let s = String(decoding: (try? JSONSerialization.data(withJSONObject: doc)) ?? Data(), as: UTF8.self)
         let seq = nextHostSeq(for: r), sent = lifecycleNow
         lifecycleLoadSeq += 1; lifecycleLoading = ""
+        let asked = lifecycleLoadSeq
         call("lifecycle-set", r, s) { [weak self] j in
             guard let self else { return }
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-set", r), on: "local", stdin: s)
             }
-            let edited = self.repo == r && self.lifecycleLoaded && self.lifecycleNow != sent, typed = (self.stages, self.options, self.rules, self.checklist, self.intro)
-            self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
+            // reloaded since (you left and came back): what differs from sent may be the host's older text, not yours
+            let edited = self.repo == r && self.lifecycleLoaded && self.lifecycleNow != sent && (self.lifecycleLoadSeq == asked || self.lifecycleEdited), typed = (self.stages, self.options, self.rules, self.checklist, self.intro)
+            self.got(j, for: r, clearOnChange: true, applyHost: self.showsHost(r, seq))
             if edited {  // typed while the save ran (not a page blanked by leaving and coming back); the host saves by itself
                 let host = self.options["host"]
                 (self.stages, self.options, self.rules, self.checklist, self.intro) = typed; self.options["host"] = host
@@ -751,7 +760,7 @@ final class RulesStore: ObservableObject {
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-reset", r), on: "local")
             }
-            self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
+            self.got(j, for: r, clearOnChange: true, applyHost: self.showsHost(r, seq))
             if self.repo == r { self.status = "Back to the \(self.source) lifecycle." }
         }
     }
