@@ -2253,6 +2253,38 @@ test("Runway: search reads what was checked on a merge and a title that is also 
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: search covers sent-back tracks only when shown, question notes, and Center twin/acting eligibility", async page => {
+  const now = Math.floor(Date.now() / 1000), p = await boot(page.context().browser(), {view: "runway", runway: JSON.stringify({seen: now - 7200, at: 1})});
+  try {
+    const A = ["mr_open", "reviewed", "no_conflicts", "ci_green", "threads", "verified", "ready", "merge"];
+    const back = (name, state) => ({...puck(name, name, state), state: state === "crashed" ? "crashed" : "working", full_send: true, full_send_since: now - 3600, steps: A, step: "reviewed", step_index: 1,
+      activity: [{ts: now - 600, kind: "stage", ok: true, summary: "2.0 verified/agent → 1.0 reviewed/agent"}, {ts: now - 9000, kind: "stage", ok: true, summary: "1.0 mr_open/agent → 2.0 verified/agent"}]});
+    const s = {ts: now, scanned: now, pucks: [
+      back("sent-ok", "working"), back("sent-off", "crashed"),
+      {...puck("twin", "Plain review", "idle"), path: "/w/twin", step: "review"},
+      {...puck("twin", "Remote quokka review", "idle"), path: "/far/twin", _runHost: "far", step: "review"},
+      {...puck("busy-q", "Busy quokka review", "idle"), path: "/w/busy-q", step: "review"},
+    ]};
+    await p.evaluate(s => {
+      mc.update(s);
+      mc.paths(["/w/sent-ok", "/w/sent-off", "/w/twin", "/w/busy-q"], []);
+      mc.decisions({approvals: [{id: "ap1", ts: 1, switchTo: "ibex-model", calls: [{kind: "exec", tool: "Bash", what: "npm test"}]}]});
+      const busy = ui.snap.pucks.find(x => x.name === "busy-q");
+      ui.acting[wsKey(busy)] = {name: busy.name, host: "", path: busy.path, at: Date.now(), done: 0};
+      render();
+    }, s);
+    await p.fill("#q", "sent back to review");
+    assert.deepEqual(await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), ["Sent-ok"], "sent-back wording matches track rows, not urgent rows that hide it");
+    await p.fill("#q", "ibex-model");
+    assert.equal(await p.locator("[id^='rwy-n-']").count(), 1, "question note text is searchable");
+    await p.fill("#q", "quokka");
+    assert.match(await p.textContent("#main"), /1 workspace in Center matches\./, "counts remote twin of an in-view workspace and excludes acting workspaces");
+    await p.evaluate(() => { ui.acting = {}; render() });
+    await p.fill("#q", "quokka");
+    assert.match(await p.textContent("#main"), /2 workspaces in Center match\./, "once acting clears, both Center matches count");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: the keys stay in the page when their control goes, and a goal's list comes back where it was", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
