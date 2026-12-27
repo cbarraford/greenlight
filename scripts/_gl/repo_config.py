@@ -453,6 +453,71 @@ def repo_name(main: str | Path) -> str:
     return p.parent.name if p.name == ".bare" else p.name
 
 
+_GH_RESOLVED_RE = re.compile(r"^[ \t]*gh-resolved[ \t]*=[ \t]*(.*?)[ \t]*$", re.M | re.I)
+
+
+def _strip_git_val(raw: str) -> str:
+    s = raw.strip()
+    if s.startswith('"') and len(s) >= 2:
+        end = s.find('"', 1)
+        return s[1:end].strip() if end != -1 else s.strip('"').strip()
+    return re.split(r"[#;]", s, maxsplit=1)[0].strip()
+
+
+def _git_config_file(path: str | Path | None) -> Path | None:
+    """Shared `.git/config` for a main checkout, linked worktree, or bare clone, without running git."""
+    if not path:
+        return None
+    p = Path(path)
+    dotgit = p / ".git"
+    if dotgit.is_dir():
+        cfg = dotgit / "config"
+        return cfg if cfg.is_file() else None
+    if dotgit.is_file():
+        try:
+            lines = dotgit.read_text(errors="replace")[:4096].splitlines()
+        except OSError:
+            return None
+        first = lines[0].strip() if lines else ""
+        if not first.startswith("gitdir:"):
+            return None
+        gd = Path(first[7:].strip())
+        if not gd.is_absolute():
+            gd = p / gd
+        cm = gd / "commondir"
+        common = gd
+        if cm.is_file():
+            try:
+                rel = cm.read_text(errors="replace")[:4096].strip()
+            except OSError:
+                rel = ""
+            if rel:
+                common = Path(rel) if Path(rel).is_absolute() else gd / rel
+        cfg = common / "config"
+        return cfg if cfg.is_file() else None
+    if (p / "HEAD").is_file() and (p / "config").is_file():
+        return p / "config"  # a bare clone
+    return None
+
+
+def gh_resolved_bases(path: str | Path | None) -> list[str]:
+    """Remote names with `gh-resolved = base` in `.git/config` (upstream first, then origin, then config order)."""
+    cfg = _git_config_file(path)
+    if not cfg:
+        return []
+    try:
+        text = cfg.read_text(errors="replace")[:65536]
+    except OSError:
+        return []
+    resolved: dict[str, str] = {}
+    for m in _REMOTE_RE.finditer(text):
+        for r in _GH_RESOLVED_RE.finditer(m[2]):
+            resolved[m[1]] = _strip_git_val(r[1])
+    bases = [name for name, val in resolved.items() if val == "base"]
+    bases.sort(key=lambda n: (n != "upstream", n != "origin"))
+    return bases
+
+
 def _remote_url(main: str | Path | None) -> str:
     """URL from main's origin (else upstream, else its only remote) in .git/config, without git."""
     if not main:
@@ -621,7 +686,7 @@ def read_override(project: str | None, main: str | Path | None = None) -> dict[s
     return out
 
 
-_REMOTE_RE = re.compile(r'^\[remote "([^"]+)"\]\s*$((?:\n(?!\[).*)*)', re.M)
+_REMOTE_RE = re.compile(r'^[ \t]*\[remote[ \t]+"([^"]+)"\][ \t]*(?:[#;][^\n]*)?$((?:\n(?![ \t]*\[).*)*)', re.M | re.I)
 
 
 def override_for(main: str | Path | None, project: str | None = None) -> dict[str, Any]:
