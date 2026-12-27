@@ -375,7 +375,7 @@ final class Core: ObservableObject {
         if pb.availableType(from: [.fileURL]) == nil && pb.string(forType: .string) != nil { return false }  // text pastes as text
         return dropped(pb)
     }
-    @Published var typeTick = 0  // bumped to put the keys in the composer (Loft's "New goal…")
+    @Published var typeTick = 0  // bumped to put the keys in the composer (Runway's "New goal…")
     @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() } } }  // typing over a recalled prompt makes it the draft
     // Prompt history (forwarded to shared AppSettings)
     var sent: [Sent] { get { settings.sent } set { settings.sent = newValue } }
@@ -478,9 +478,45 @@ final class Core: ObservableObject {
     }
     /// Buttons pressed since Chief's last turn (acted), oldest first. The next turn takes them (start), and gives them back if it fails.
     var doneSince: [String] = []
-    static let doneCap = 12, doneMore = "- (more buttons before these, not listed)"
+    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8000  // chat.py done_note keeps the first 8000 characters
+    static let doneMore = "- (more buttons before these, not listed)"
+    /// Collapses newlines and caps one `--done` line to `limit` UTF-8 bytes so an approval or button payload can't bloat ssh argv.
+    static func boundDoneLine(_ line: String, limit: Int = doneLineMaxBytes) -> String {
+        let flat = line.split(whereSeparator: \.isNewline).joined(separator: " ")
+        guard flat.utf8.count > limit else { return flat }
+        let ellipsis = "…"
+        let budget = max(0, limit - ellipsis.utf8.count)
+        var out = "", bytes = 0
+        for ch in flat {
+            let n = String(ch).utf8.count
+            if bytes + n > budget { break }
+            out.append(ch); bytes += n
+        }
+        return out + ellipsis
+    }
+    /// The line for a denied card. Its calls share the line's bytes evenly, so one long command never hides that another was denied too;
+    /// past about 55 calls, where a share would be too short to read, it names the first ones and counts the rest.
+    static func deniedLine(_ whats: [String]) -> String {
+        let head = "Denied: ", sep = ", ", whole = head + whats.joined(separator: sep)
+        guard whole.utf8.count > doneLineMaxBytes, !whats.isEmpty else { return boundDoneLine(whole) }
+        let room = doneLineMaxBytes - head.utf8.count - 24, named = min(whats.count, room / 18)  // 24: ", and N more"
+        let share = room / named - sep.utf8.count, rest = whats.count - named
+        return boundDoneLine(head + whats.prefix(named).map { boundDoneLine($0, limit: share) }.joined(separator: sep)
+                             + (rest > 0 ? ", and \(rest) more" : ""))
+    }
+    /// Caps `--done` by line count (`doneCap`) and total UTF-8 byte length (`doneMaxBytes`), keeping the newest lines.
+    static func boundDone(_ all: [String]) -> [String] {
+        let raw = all.map { $0 == doneMore ? doneMore : boundDoneLine($0) }
+        let totalBytes = { (xs: [String]) in xs.reduce(0) { $0 + $1.utf8.count } + max(0, xs.count - 1) }
+        if raw.count <= doneCap && totalBytes(raw) <= doneMaxBytes { return raw }
+        var kept = raw.filter { $0 != doneMore }
+        if kept.count > doneCap - 1 { kept = Array(kept.suffix(doneCap - 1)) }
+        let maxKeptBytes = doneMaxBytes - doneMore.utf8.count - 1
+        while kept.count > 1 && totalBytes(kept) > maxKeptBytes { kept.removeFirst() }
+        return [doneMore] + kept
+    }
     private func keepDone(_ all: [String]) {
-        doneSince = all.count <= Core.doneCap ? all : [Core.doneMore] + all.filter { $0 != Core.doneMore }.suffix(Core.doneCap - 1)
+        doneSince = Core.boundDone(all)
     }
     /// A snapshot's agent and lifecycle changes, into the feed.
     func fed(_ pucks: [[String: Any]]) {
@@ -1511,7 +1547,7 @@ final class Core: ObservableObject {
         approvalsRev &+= 1
         saveTranscript()
         if sameHost(h, chatHost) {
-            keepDone(doneSince + ["Denied: " + m.approvals.map(\.what).joined(separator: ", ")])
+            keepDone(doneSince + [Core.deniedLine(m.approvals.map(\.what))])
         }
         next()
     }
@@ -1924,8 +1960,9 @@ final class Core: ObservableObject {
         run = r
         var remote = remote
         if tellDone && !doneSince.isEmpty {
-            r.told = doneSince; doneSince = []
-            remote += " --done " + shellQuote(r.told.joined(separator: "\n"))
+            let bounded = Core.boundDone(doneSince)
+            r.told = bounded; doneSince = []
+            remote += " --done " + shellQuote(bounded.joined(separator: "\n"))
         }
         r.model = model
         r.voiceVia = !r.spoken ? "typed" : (voice.isLive ? (voice.live.api.holdsCalls ? "live_gemini" : "live_openai") : "local_voice")
@@ -1936,7 +1973,7 @@ final class Core: ObservableObject {
             if self?.run === r { self?.proc = p } else if p.isRunning { p.terminate() }
         }, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
             guard let self, self.run === r, !r.gotDone else { return }
-            self.lost(r, result.exitCode)
+            self.lost(r, result.exitCode, stderrClass: Diag.classify(result.stderrTail))
         })
     }
 
@@ -1974,7 +2011,7 @@ final class Core: ObservableObject {
                 self.finish(r, ok: false, text: r.resumed ? "The reply that was running when Greenlight quit is gone." : "This reply is no longer on \(hostDisplayName(r.runHost)).")
                 return
             }
-            self.lost(r, result.exitCode)
+            self.lost(r, result.exitCode, stderrClass: Diag.classify(result.stderrTail))
         })
     }
 
@@ -1987,7 +2024,7 @@ final class Core: ObservableObject {
     /// The connection ended before the reply. Quitting: the turn goes on, and the next launch follows it. A dropped connection:
     /// the turn still runs on the host, so follow it again (five tries, backing off from refollowDelay: about a minute) before
     /// calling it lost; even then its id stays, so the next launch picks the reply up.
-    private func lost(_ r: Run, _ code: Int32) {
+    private func lost(_ r: Run, _ code: Int32, stderrClass: String) {
         if Core.quitting { return }
         if let id = r.turnId, !r.stopping, r.refollows < 5 {
             let wait = Core.refollowDelay * Double(1 << r.refollows)
@@ -2000,16 +2037,26 @@ final class Core: ObservableObject {
             return
         }
         if !r.stopping, let id = r.turnId { savePending(r, id, as: lostKey) }  // still running there: the next launch follows it
-        finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code))
+        finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code, stderrClass: stderrClass))
     }
 
-    /// Why a turn ended without its reply: a Mac with no greenlight to run gets the fix, not a dropped-connection notice.
-    static func lostText(_ h: String, _ code: Int32, server: String = host) -> String {
+    /// Why a turn ended without its reply: a Mac with no greenlight to run, a full disk, or a script traceback get their own
+    /// explanation rather than a dropped-connection notice; ssh exits (255) and signals still report a lost connection.
+    static func lostText(_ h: String, _ code: Int32, stderrClass: String = "none", server: String = host) -> String {
         if code == misfit { return "This app and the Greenlight on \(hostDisplayName(h)) are different versions. Help › Set Up Greenlight says which one to update." }
         if isLocalHost(h) && !isLocalHost(server) && (code == localBackendMissing || (code == 2 && !FileManager.default.fileExists(
             atPath: (hostPaths(for: h, defaultHost: server).code as NSString).expandingTildeInPath + "/scripts/chat.py"))) {
             return "Greenlight's scripts aren't on this Mac, and copying them from \(server) failed (exit \(code)). "
                 + "Check that this Mac can ssh to \(server), or set localGreenlightCode to a greenlight checkout here."
+        }
+        if (1..<128).contains(code) {
+            if stderrClass == "disk_full" {
+                let who = isLocalHost(h) ? "This Mac" : hostDisplayName(h)
+                return "\(who)'s disk is full. Free some space and send again."
+            }
+            if stderrClass == "traceback" {
+                return "Greenlight's script failed on \(hostDisplayName(h)) (exit \(code))."
+            }
         }
         return "Lost the connection to \(hostDisplayName(h)) (exit \(code))."
     }

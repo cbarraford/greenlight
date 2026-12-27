@@ -194,6 +194,8 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     var out = mergedDashboardMetadata(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
     out["pucks"] = pucks
     out["trees"] = trees
+    let merged = tag(primary?["merged"] as? [[String: Any]] ?? [], primaryHost) + tag(secondary?["merged"] as? [[String: Any]] ?? [], secondaryHost)
+    if !merged.isEmpty { out["merged"] = merged }  // Runway's merged changes whose workspaces are gone: the page drops doubles by MR
     if primary == nil, let primaryError { out["scan_error"] = primaryError }
     return out
 }
@@ -444,10 +446,6 @@ struct StreamRestartBackoff {
     static let schedule: [TimeInterval] = [30, 60, 120, 300]
     private(set) var attempts = 0
     private(set) var lastRestartAt = Date.distantPast
-
-    var nextCooldown: TimeInterval {
-        Self.schedule[min(attempts, Self.schedule.count - 1)]
-    }
 
     mutating func shouldRestart(frameAt: Date, running: Bool, now: Date) -> Bool {
         guard running, now.timeIntervalSince(frameAt) > Self.silentThreshold else { return false }
@@ -887,7 +885,7 @@ struct DashStreamState {
             snap["pucks"] = pucks
             boardChanged = true
         }
-        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents"] {
+        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents", "merged"] {
             guard let value = frame[key] else { continue }
             if !(value is NSNull) || snap[key] != nil { boardChanged = true }
             snap[key] = value is NSNull ? nil : value

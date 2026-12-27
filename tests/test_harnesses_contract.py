@@ -117,10 +117,7 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
     assert harnesses.get_adapter("gemini-cli").name == "gemini"
     fallback = harnesses.get_adapter("unknown-cli")
     assert fallback.name == "generic"
-    assert fallback.parse_pending_question(["hello"]) is None
-    assert fallback.has_question_menu(["hello"]) is False
     assert fallback.extract_prompt_cmd(["hello"], 0, 0, 0, "command", "hello") == ""
-    assert fallback.scan_transcript(["{}"]) == ""
 
     # Title glyph and command identification
     assert harnesses.identify_agent("✳ Working") == "claude"
@@ -193,12 +190,12 @@ def test_claude_adapter() -> None:
             }
         ),
     ]
-    pend, said = adapter.scan_transcript(lines)
+    pend, said = claude.claude_scan(lines)
     assert pend is not None and pend["id"] == "q1"
     assert said == "Waiting on you"
 
     answered = [*lines, json.dumps({"type": "user", "isMeta": True, "message": {"content": [{"type": "tool_result", "tool_use_id": "q1"}]}})]
-    pend2, _ = adapter.scan_transcript(answered)
+    pend2, _ = claude.claude_scan(answered)
     assert pend2 is None
 
     assert claude.on_screen([], ["anything"]) is False
@@ -211,8 +208,7 @@ def test_claude_adapter() -> None:
     assert adapter.extract_prompt_cmd(["1. Old", "Do you want to proceed?"], 0, 1, 1, "permission", "Do you want to proceed?") == ""
 
 
-def test_codex_adapter() -> None:
-    adapter = codex.CodexAdapter()
+def test_codex_screen_and_transcript() -> None:
     rows = ["hello", "", "? for shortcuts"]
     assert codex.codex_footer(rows, False) == 1
     assert codex.codex_footer(["draft line", "", "gpt-5 · Context 80% left"], True) == 1
@@ -224,16 +220,16 @@ def test_codex_adapter() -> None:
         "  2. Option B",
         "tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt",
     ]
-    assert adapter.has_question_menu(menu_rows) is True
-    assert adapter.has_question_menu(["plain line"]) is False
+    assert codex.codex_question_menu(menu_rows, None) is True
+    assert codex.codex_question_menu(["plain line"], None) is False
     cap = [
         "Question 1/2 (2 unanswered)",
         "\x1b[7m› 1. Option A\x1b[0m",
         "  2. Option B",
         "tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt",
     ]
-    assert adapter.has_question_menu(menu_rows, capture=cap) is True
-    assert adapter.has_question_menu(menu_rows, capture=menu_rows) is False
+    assert codex.codex_question_menu(menu_rows, capture=cap) is True
+    assert codex.codex_question_menu(menu_rows, capture=menu_rows) is False
 
     hook_rows = ["1. Review", "hooks", "2. Trust all and", "continue", "3. Continue without trusting (hooks won't run)"]
     assert codex.hook_menu(hook_rows, 0) == list(enumerate(codex.HOOK_OPTIONS, 1))
@@ -248,7 +244,7 @@ def test_codex_adapter() -> None:
         json.dumps({"payload": {"type": "user_message", "message": "next"}}),
         json.dumps({"payload": {"type": "message", "role": "assistant", "content": [{"text": "second"}]}}),
     ]
-    assert adapter.scan_transcript(rollout) == "second"
+    assert codex.codex_scan(rollout) == "second"
 
 
 def test_agy_and_generic_adapters() -> None:
@@ -260,7 +256,7 @@ def test_agy_and_generic_adapters() -> None:
         "  3. Write-in...",
         "  ↑/↓ Nav  enter Submit",
     ]
-    q = adapter.parse_pending_question(picker)
+    q = agy.agy_question(picker)
     assert q is not None
     assert q["index"] == 1 and q["total"] == 2
     assert q["question"] == "Which color?"
@@ -268,7 +264,7 @@ def test_agy_and_generic_adapters() -> None:
     assert q["write"] == "3"
     assert q["cursor"] == "1"
 
-    assert adapter.parse_pending_question([*picker, "> composer"]) is None
+    assert agy.agy_question([*picker, "> composer"]) is None
     assert agy.agy_task_entries(["● [12:00:00] running", "continued", "────"]) == ["● [12:00:00] running continued"]
 
     agy_rows = ["Command", "git status", "Run this command?", "1. Allow"]
@@ -281,7 +277,7 @@ def test_agy_and_generic_adapters() -> None:
         json.dumps({"type": "USER_INPUT", "content": "hi"}),
         json.dumps({"type": "PLANNER_RESPONSE", "content": "fresh"}),
     ]
-    assert adapter.scan_transcript(transcript) == "fresh"
+    assert agy.agy_scan(transcript) == "fresh"
 
     gem = generic.GeminiAdapter()
     assert gem.extract_prompt_cmd([], 0, 0, 0, "command", "Allow execution of: ls -la?") == "ls -la"

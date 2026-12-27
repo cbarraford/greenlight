@@ -85,6 +85,10 @@
       "pattern": "timed? ?out|timeout|deadline"
     },
     {
+      "class": "ssh_mux",
+      "pattern": "mux_client_|muxclient:|muxserver_|ControlSocket\\b|Control socket connect\\(|ControlPath.*too long"
+    },
+    {
       "class": "network",
       "pattern": "could not resolve|name or service not known|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network|unreachable|TLS|SSL|unexpected EOF|broken pipe"
     },

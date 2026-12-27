@@ -1092,6 +1092,53 @@ assert json.loads(_lj.read_text())["rows"][0]["mr"]["state"] == "merged"
 assert json.loads(_lj.read_text())["rows"][1]["mr"]["state"] == "merged"
 assert json.loads(_lj.read_text())["scan_id"] not in ("before", "other-merge")
 dash.greenlight.run = _stub_run
+# Expected merge identity drift guard (#1050): reject changed head/MR/project/forge/target/how before running merge
+_exp_row = {**mine, "forge": "gitlab", "mr": {**mine["mr"], "iid": 58, "ref": "!58", "sha": "abc123", "target_branch": "main",
+            "conflicts": False, "pipeline": "success", "todo_threads": []}}
+_lj.write_text(json.dumps({"ts": 1, "rows": [_exp_row]}))
+_good_exp = {"project": _exp_row["project"], "forge": "gitlab", "iid": 58, "ref": "!58", "sha": "abc123", "target": "main", "how": "Squash"}
+_ran_before = len(_ran)
+for _bad_exp in (
+    {**_good_exp, "sha": "oldhead999"},
+    {**_good_exp, "iid": 42, "ref": "!42"},
+    {**_good_exp, "ref": "!99"},
+    {**_good_exp, "project": "acme/other"},
+    {**_good_exp, "forge": "github"},
+    {**_good_exp, "target": "release"},
+    {**_good_exp, "how": "Merge"},
+    {**_good_exp, "iid": True},
+    {k: v for k, v in _good_exp.items() if k != "sha"},  # a confirmation that can't name its head
+    {"_invalid": "invalid merge target payload"},
+    {},
+):
+    _drift = dash.tree_merge("/w/b", expected=_bad_exp)
+    assert "error" in _drift and len(_ran) == _ran_before, (_bad_exp, _drift)
+assert dash.tree_merge("/w/b", expected=_good_exp)["ok"] and len(_ran) == _ran_before + 1
+_ran.pop()
+# CLI `dash.py tree merge` reads expected JSON from stdin and rejects drift or malformed JSON
+import io as _io
+_lj.write_text(json.dumps({"ts": 1, "rows": [_exp_row]}))
+with mock.patch.object(sys, "stdin", _io.StringIO(json.dumps({**_good_exp, "sha": "stalehead"}))), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+    _cli_drift = json.loads(_out.getvalue())
+assert "error" in _cli_drift and "head" in _cli_drift["error"] and len(_ran) == _ran_before
+with mock.patch.object(sys, "stdin", _io.StringIO("{not-json")), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+    _cli_bad = json.loads(_out.getvalue())
+assert "error" in _cli_bad and len(_ran) == _ran_before
+# Too long is refused, never read as "didn't say" (blank padding hid the rest)
+with mock.patch.object(sys, "stdin", _io.StringIO(" " * 5000 + json.dumps({**_good_exp, "sha": "stalehead"}))), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+assert "too large" in json.loads(_out.getvalue())["error"] and len(_ran) == _ran_before
+with mock.patch.object(sys, "stdin", _io.StringIO(json.dumps(_good_exp))), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+    _cli_ok = json.loads(_out.getvalue())
+assert _cli_ok.get("ok") is True and len(_ran) == _ran_before + 1
+_ran.pop()
 # Deploy: a merged MR's step after the merge runs its lifecycle Run command in the worktree, then signs off; a failure signs nothing off
 import tempfile
 _wt = tempfile.mkdtemp()
@@ -1709,7 +1756,7 @@ with mock.patch.object(dash, "live_agents", return_value={"w-ua": ({"displayName
     (dash.greenlight.STATE / "last.json").write_text(json.dumps(_ua_snap))
     try:
         assert dash.snapshot()["pucks"][0]["mr"]["updated_at"] == "2026-11-04T21:09:04Z"
-        assert dash.snapshot()["pucks"][0]["mr"]["merged_at"] == "2026-11-04T20:00:00Z"  # the Loft's "Shipped lately"
+        assert dash.snapshot()["pucks"][0]["mr"]["merged_at"] == "2026-11-04T20:00:00Z"  # Runway's merged list
     finally:
         (dash.greenlight.STATE / "last.json").write_text(_ua_bak)
 print("dash usage integration ok")
@@ -1762,10 +1809,12 @@ with tempfile.TemporaryDirectory() as _sd:
     _agy_home.mkdir()
     _adb = sqlite3.connect(_agy_home / "conversation_summaries.db")
     _adb.execute("create table conversation_summaries (conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT)")
+    def _agy_ts(dt):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_now - dt))
     _adb.execute("insert into conversation_summaries values (?, ?, ?, ?)",
-                 ("55555555-5555-5555-5555-555555555555", json.dumps([Path(_w_agy).as_uri()]), "2026-11-27T12:00:00Z", ""))
+                 ("55555555-5555-5555-5555-555555555555", json.dumps([Path(_w_agy).as_uri()]), _agy_ts(3600), ""))
     _adb.execute("insert into conversation_summaries values (?, ?, ?, ?)",
-                 ("66666666-6666-6666-6666-666666666666", json.dumps([Path(_w_agy).as_uri()]), "2026-11-27T13:00:00Z", "55555555-5555-5555-5555-555555555555"))
+                 ("66666666-6666-6666-6666-666666666666", json.dumps([Path(_w_agy).as_uri()]), _agy_ts(1800), "55555555-5555-5555-5555-555555555555"))
     _adb.commit()
     _adb.close()
 
@@ -1865,7 +1914,7 @@ with tempfile.TemporaryDirectory() as _sd:
     # Regression 4: active gemini/codex agent must never cross-match a stale Claude session; remote nativeHost=False skips local disk/bin;
     # non-array JSON in agy workspace_uris must not crash
     _adb2 = sqlite3.connect(_agy_home / "conversation_summaries.db")
-    _adb2.execute("insert into conversation_summaries values (?, ?, ?, ?)", ("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "null", "2026-11-27T14:00:00Z", ""))
+    _adb2.execute("insert into conversation_summaries values (?, ?, ?, ?)", ("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "null", _agy_ts(900), ""))
     _adb2.commit()
     _adb2.close()
     _up = [
@@ -2207,6 +2256,13 @@ try:
          mock.patch.object(dash.placement, "machines", return_value={}):
         _cap_snap = dash.snapshot()
     assert _cap_snap.get("max_concurrent_agents") == 4, _cap_snap
+    assert "merged" not in _cap_snap
+    (dash.greenlight.STATE / "merged.json").write_text(json.dumps({"rows": [{"name": "gone", "mr": {"iid": 1, "state": "merged"}}]}))
+    with mock.patch.object(dash, "live_agents", return_value={"rs-1": ({**_rs_wt, "agents": []}, {})}), \
+         mock.patch.object(dash.blocking, "cached", return_value={}), \
+         mock.patch.object(dash.placement, "machines", return_value={}):
+        assert [r["name"] for r in dash.snapshot()["merged"]] == ["gone"]  # a cleaned-up workspace's change, for Runway
+    (dash.greenlight.STATE / "merged.json").unlink()
     _st = _ds.stream_state()
     _f1 = _ds.encode_delta_frame(_cap_snap, _st)
     assert _f1["kind"] == "full" and _f1.get("max_concurrent_agents") == 4

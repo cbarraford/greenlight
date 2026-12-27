@@ -133,11 +133,6 @@ struct PayloadDecoder {
         return value
     }
 
-    func transcriptCursor(_ key: String) -> String? {
-        guard let value = raw[key] as? String, isValidTranscriptCursor(value) else { return nil }
-        return value
-    }
-
     func moveKind(_ key: String) -> String? {
         guard let value = raw[key] as? String, isValidMoveKind(value) else { return nil }
         return value
@@ -150,6 +145,55 @@ enum DashboardFullSendOp {
     case settings
     case confidence(rawValue: Any?, seq: Int?)
     case toggle(op: String, name: String, host: String?)
+}
+
+struct MergeTarget: Equatable {
+    let project: String?
+    let forge: String?
+    let iid: Int?
+    let ref: String?
+    let sha: String?
+    let target: String?
+    let how: String?
+
+    static func decode(_ raw: [String: Any]) -> MergeTarget? {
+        func optString(_ key: String, maxLength: Int) -> (ok: Bool, value: String?) {
+            guard let v = raw[key], !(v is NSNull) else { return (true, nil) }
+            guard let s = v as? String, !s.isEmpty, s.count <= maxLength,
+                  !s.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return (false, nil) }
+            return (true, s)
+        }
+        let project = optString("project", maxLength: 1024)  // longer than any forge or git allows: a refused payload answers nothing
+        let forge = optString("forge", maxLength: 32)
+        let ref = optString("ref", maxLength: 64)
+        let sha = optString("sha", maxLength: 128)
+        let target = optString("target", maxLength: 1024)
+        let how = optString("how", maxLength: 64)
+        guard project.ok, forge.ok, ref.ok, sha.ok, target.ok, how.ok else { return nil }
+        if let f = forge.value, f.range(of: #"\A[a-z0-9_-]{1,32}\z"#, options: .regularExpression) == nil { return nil }
+        let iid: Int?
+        if let rawIid = raw["iid"], !(rawIid is NSNull) {
+            guard let n = PayloadDecoder(raw).exactInt("iid"), n > 0 else { return nil }
+            iid = n
+        } else {
+            iid = nil
+        }
+        return MergeTarget(project: project.value, forge: forge.value, iid: iid, ref: ref.value, sha: sha.value, target: target.value, how: how.value)
+    }
+
+    func jsonString() -> String {
+        var obj: [String: Any] = [:]
+        if let project { obj["project"] = project }
+        if let forge { obj["forge"] = forge }
+        if let iid { obj["iid"] = iid }
+        if let ref { obj["ref"] = ref }
+        if let sha { obj["sha"] = sha }
+        if let target { obj["target"] = target }
+        if let how { obj["how"] = how }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { return "{}" }  // never empty: dash.py reads no input as a caller that doesn't say
+        return text
+    }
 }
 
 enum DashboardCommand {
@@ -195,7 +239,7 @@ enum DashboardCommand {
     case steward(op: String, name: String)
     case fullsend(DashboardFullSendOp)
     case suggest(name: String, retry: String)
-    case merge(path: String)
+    case merge(path: String, host: String?, expected: MergeTarget?)
     case undraft(path: String)
     case signoff(path: String)
     case tree(op: String, path: String, text: String, force: Bool, req: Int?, host: String?, comparison: String)
@@ -290,7 +334,7 @@ enum DashboardCommand {
         case "toggleChat":
             return .toggleChat
         case "floor":
-            guard let at = d.string("at"), ["loft", "greenlight"].contains(at) else { return nil }
+            guard let at = d.string("at"), ["runway", "greenlight"].contains(at) else { return nil }
             return .floor(at: at)
         case "newGoal":
             return .newGoal
@@ -372,7 +416,14 @@ enum DashboardCommand {
             return .suggest(name: name, retry: d.string("retry") ?? "")
         case "merge":
             guard let path = d.posixPath("path") else { return nil }
-            return .merge(path: path)
+            let expected: MergeTarget?
+            if let rawExp = d.raw["expected"], !(rawExp is NSNull) {
+                guard let expDict = rawExp as? [String: Any], let parsed = MergeTarget.decode(expDict) else { return nil }
+                expected = parsed
+            } else {
+                expected = nil
+            }
+            return .merge(path: path, host: d.string("host", maxLength: 120), expected: expected)
         case "undraft":
             guard let path = d.posixPath("path") else { return nil }
             return .undraft(path: path)
@@ -655,7 +706,7 @@ struct DashboardJS {
     func glance(_ kind: String) { web.callJS("window.mc && mc.glance", [kind]) }
     func rescanned(_ code: Int32) { web.callJS("window.mc && mc.rescanned", [code]) }
     func usageResetResult(_ payload: [String: Any]) { web.callJS("window.mc && mc.usageResetResult", [payload]) }
-    func floor(_ f: String) { web.callJS("window.mc && mc.floor", [f]) }  // Loft, or back to the Center view it was on
+    func floor(_ f: String) { web.callJS("window.mc && mc.floor", [f]) }  // Runway, or back to the Center view it was on
     func paletteAction(_ kind: String, _ value: String) { web.callJS("window.mc && mc.paletteAction", [kind, value]) }
     func focus(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.mc && mc.focus", done: done) }
     func ringPath(_ path: String, done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.mc && mc.ringPath", [path], done: done) }
@@ -685,6 +736,7 @@ struct DashboardJS {
     func round(_ payload: [String: Any]) { web.callJS("window.mc && mc.round", [payload]) }
     func queue(_ open: Bool) { web.callJS("window.mc && mc.queue", [open]) }
     func suggest(_ payload: [String: Any]) { web.callJS("window.mc && mc.suggest", [payload]) }
+    func merged(_ payload: [String: Any]) { web.callJS("window.mc && mc.merged", [payload]) }
     func merged(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.merged", payload) }
     func tree(_ payload: [String: Any]) { web.callJS("window.mc && mc.tree", [payload]) }
     func ran(_ payload: [String: Any]) { web.callJS("window.mc && mc.ran", [payload]) }
@@ -765,25 +817,9 @@ struct TerminalJS {
     func newWindowIfFree() { web.callJS("window.newWindowIfFree") }
 }
 
-/// Strictly outbound-only facade for `stage.html` (`window.stage.*`). Never attaches any `WKScriptMessageHandler`.
-struct StageJS {
-    let web: WKWebView
-
-    init(_ web: WKWebView) { self.web = web }
-
-    func targets(_ keys: [Any]) { web.callJS("stage.targets", [keys]) }
-    func refs(_ refs: Any) { web.callJS("stage.refs", [refs]) }
-    func voice(state: String, energy: Any) { web.callJS("stage.voice", [state, energy]) }
-    func wait(title: String, sub: String = "") { web.callJS("stage.wait", [title, sub]) }
-    func hold(_ line: String = "") { web.callJS("stage.hold", [line]) }
-    func chart(_ spec: Any) { web.callJS("stage.chart", [spec]) }
-    func html(_ markup: String) { web.callJS("stage.html", [markup]) }
-}
-
 extension WKWebView {
     var dashboardJS: DashboardJS { DashboardJS(self) }
     var terminalJS: TerminalJS { TerminalJS(self) }
-    var stageJS: StageJS { StageJS(self) }
 }
 
 // MARK: - Per-WebView Sync State

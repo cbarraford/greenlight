@@ -76,6 +76,7 @@ import safety_prompts  # noqa: E402
 import subscriptions  # noqa: E402
 import update  # noqa: E402
 import ws_state  # noqa: E402
+import yolo  # noqa: E402
 from orch import briefs as _orch_briefs  # noqa: E402
 from orch import context as _orch_ctx  # noqa: E402
 from orch import executor as _orch_exec  # noqa: E402
@@ -100,7 +101,6 @@ from orch.context import (  # noqa: E402
     STARTED_RE as STARTED_RE,
     STEP_WENT,
     TICK_GATE_BUDGET,
-    TickContext,
 )
 from orch.briefs import (  # noqa: E402
     BRIEF,
@@ -115,11 +115,9 @@ from _gl import config_store as _config_store
 
 OPTS = dict(_orch_ctx.DEFAULT_OPTS) | _config_store.orchestrator_opts(greenlight.CONFIG.get("orchestrator"))
 
-_CTX = TickContext.from_opts(OPTS)
-
 
 def _log_file() -> Path:
-    return globals().get("LOG") or _CTX.log_path or _paths.state_path("log.jsonl")
+    return globals().get("LOG") or _paths.state_path("log.jsonl")
 
 
 def __getattr__(name: str):
@@ -132,7 +130,7 @@ _gate_deadline = None  # this tick's: set by the first local_gate_failure
 
 
 def _brief_rules(doc, full_send=False):
-    return _orch_briefs.brief_rules(doc, full_send=full_send)
+    return _orch_briefs.brief_rules(doc, full_send=full_send, yolo=yolo.on())
 
 
 def _lifecycle_ref(doc):
@@ -188,8 +186,6 @@ def decide_choice(state, question, options, context="", model=None):
             return decide_mod.choice(state, question, options, context=context, **({"model": model} if model else {}))
         except Exception as e:  # noqa: BLE001 - a backend error is a non-answer, never a crash
             err = f"decide error: {str(e)[:120]}"
-        else:
-            err = None
     else:
         err = None
     p = round(1 / len(options), 3)
@@ -295,10 +291,6 @@ def _terminals_for(r):
 
 def _active_agents(live):
     return _orch_guards.active_agents(live)
-
-
-def _same_push_reply(scanned, agent, seen):
-    return _orch_guards.same_push_reply(scanned, agent, seen)
 
 
 def active_agent_blocks(live, r, rate_limit_handoff=False):
@@ -430,6 +422,9 @@ def _lost_question(r, any_state=False):
     member = fullsend.is_member(r)
     if member and not open_question(r):
         return ""  # Full send answered that one: publishing is the authorized move
+    if member and yolo.on():
+        greenlight.mark_handed(r.get("id"))
+        return f"\n\nThe last agent here ended on this question:\n> {q}\n{yolo.SAY}"
     greenlight.mark_handed(r.get("id"))  # a session started from now on that ends a turn without asking it answered it
     return ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
             f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer"
@@ -495,6 +490,8 @@ def brief(r, card, handoff=""):
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc, fullsend.is_member(r))), repo_rules=(f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else ""))
     body += _repo_brief_note(r)
+    if fresh_verifier(r) and yolo.on(r):
+        body += _orch_briefs.YOLO_VERIFIER_RULE.format(script=yolo.__file__)
     if nxt["step"] == "ci_green" and (card.get("ci_receipts") or {}):
         receipts = card["ci_receipts"]
         if any((rec := receipts.get(ci_intel.job_ref(j)[1])) and rec.get("status") in ("reserved", "unknown")
@@ -777,14 +774,6 @@ def dispatch_role(r):
     return _orch_planner.dispatch_role(r)
 
 
-def _verifier_entry(e):
-    return _orch_planner.verifier_entry(e, build_kinds=ws_state.BUILD_KINDS)
-
-
-def _build_entry(e):
-    return _orch_planner.build_entry(e, build_kinds=ws_state.BUILD_KINDS)
-
-
 def as_listed(agent, agents):
     return _orch_planner.as_listed(agent, agents, canonical_fn=harness.canonical)
 
@@ -817,13 +806,6 @@ def commit_builder(r, agents):
         _head_commit(r), agents,
         configured_agents=greenlight.CONFIG.get("agents") or [],
         canonical_fn=harness.canonical,
-    )
-
-
-def _newest_build(entries, agents, launches=False):
-    return _orch_planner.newest_build(
-        entries, agents, launches=launches,
-        canonical_fn=harness.canonical, build_kinds=ws_state.BUILD_KINDS,
     )
 
 
@@ -860,10 +842,6 @@ def _cross_model_verifier(r, card, agents):
 
 
 _UNREAD_PICK = object()
-
-
-def _rate_limit_handoff(r):
-    return _orch_planner.rate_limit_handoff(r)
 
 
 def _fullsend_route_seq(r, seq, first):
@@ -1237,7 +1215,10 @@ def _hold_answer(ans, hold, r):
     if did and did not in ("done", "over"):
         return None
     if ans.get("answer_via") in ("auto", "deadline"):
-        if (asks.chosen(ans) or {}).get("id") not in asks.ACTING:
+        picked = (asks.chosen(ans) or {}).get("id")
+        if picked == "o0" and yolo.on(r):
+            return "release"
+        if picked not in asks.ACTING and not (picked == "fresh" and yolo.on(r)):  # YOLO's last turn: another agent, then on
             return None
         return "wait" if not did and fullsend.is_member(r) else "release"
     if ans.get("choice") is not None:
@@ -1639,6 +1620,8 @@ def _act_rereview(r, name, a, peers=()):
                                         **({"refresh": True} if a.get("retry_review") else {}))
         except Exception as e:  # noqa: BLE001 - fail closed on any audit error
             verdict = {"ok": False, "failed": [], "error": f"{type(e).__name__}: {e}"}
+    if yolo.assumed_good(r, verdict):
+        verdict = {**verdict, "ok": True}
     if verdict.get("closed"):
         _resolve_rereview_ping(key, "PR/MR already merged or closed")
         return [f"left {name}: already merged or closed"]
@@ -1685,10 +1668,6 @@ def exhausted_of(r):
     except Exception:  # noqa: BLE001 - an unreadable limit: trust the screen
         lapsed = False
     return set() if lapsed else {a}
-
-
-def out_of_quota(capped):
-    return _orch_guards.out_of_quota_text(capped, label_fn=_label, until_text_fn=harness.until_text)
 
 
 def quota_hold(r, card, exhausted=(), order=None):
@@ -3451,6 +3430,31 @@ def _blocked_push(r, card, status, head, block, tried, ask):
             "hold": {"status": status, "head": head, "audit": contracts, "unavailable": block["error"], "human": True}}
 
 
+def _carried_ahead_action(r, status, head, token, spent, here, ok, ask):
+    """Honor an answered `ahead` publish question across fast-forward follow-up commits without re-asking."""
+    if status != "ahead":
+        return None
+    carried = fullsend.publish_carried_answer(r, head, status)
+    if not carried:
+        return None
+    c_act = asks.chosen(carried)
+    if not c_act or c_act.get("id") not in asks.OWN:
+        return None
+    did = carried.get("did")
+    if did is None:
+        return {"do": "skip", "why": "your answer is waiting to run"}
+    if did == "done" and time.time() - (carried.get("did_at") or 0) < asks.AGAIN_SECS:
+        return {"do": "skip", "why": "your answer covers these commits"}
+    if (did in ("done", "over") and c_act.get("pushes")
+            and carried.get("answer_via") in greenlight.decisions.REPLY):
+        parsed = fullsend.parse_publish_key(carried.get("key"), r.get("card"))
+        if parsed and parsed[0] != head and time.time() - (carried.get("answered") or 0) <= greenlight.decisions.LATE_SECS:
+            spent_after = [d for d in spent if (d.get("ts") or 0) > (carried.get("answered") or 0)]
+            if ok and not ask and not open_question(r) and not here and len(spent_after) < MAX_AUTO_ATTEMPTS:
+                return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
+    return None
+
+
 def _recover_local(r, card, ask=False):
     """What to do with local work the PR doesn't have: a push dispatch, a hold (its question), a skip, or None.
     ask: its agent waits on you or its row is parked: only your "Push it" launches; a push Full send would make by itself is
@@ -3491,6 +3495,8 @@ def _recover_local(r, card, ask=False):
     block = status in ("ahead", "diverged") and head and audit.push_objection(r, head, target)
     if block and (blocked := _blocked_push(r, card, status, head, block, tried, ask)):
         return blocked
+    if not block and (carried := _carried_ahead_action(r, status, head, token, spent, here, ok, ask)):
+        return carried
     fresh = ok and (not here or bool(block)) and tried < MAX_AUTO_ATTEMPTS
     key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
     if ok and fresh and not ask and status == "ahead":
@@ -4425,6 +4431,11 @@ def tick(workspace=None, generation=None):
         out["phases"]["me"] = {"ok": True, "pinged": phase_me([r for r in mine if not r.get("_unparked")], cards)}
     except Exception as e:
         out["phases"]["me"] = {"ok": False, "error": str(e)[:200]}
+    if whole:
+        try:
+            out["phases"]["yolo"] = {"ok": True, **yolo.tick(rows)}
+        except Exception as e:  # noqa: BLE001 - follow-ups and the digest wait for the next tick
+            out["phases"]["yolo"] = {"ok": False, "error": str(e)[:200]}
     out["phases"]["ci"] = phase_ci(mine, cards, full=whole, peers=ci_peers)
     acts = plan_tick(mine, cards, peers=peers)
     done = act(peers, cards, acts)

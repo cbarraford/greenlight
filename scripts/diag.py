@@ -89,6 +89,7 @@ CLASSES = (  # first match wins: classify()
     ("permission", "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"),
     ("disk_full", "no space left on device|\\bENOSPC\\b|dis[ck] quota exceeded|\\bEDQUOT\\b|database or disk is full"),
     ("timeout", "timed? ?out|timeout|deadline"),
+    ("ssh_mux", "mux_client_|muxclient:|muxserver_|ControlSocket\\b|Control socket connect\\(|ControlPath.*too long"),
     ("network", "could not resolve|name or service not known|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network|unreachable|TLS|SSL|unexpected EOF|broken pipe"),
     ("transient", "\\b50[0234]\\b|bad gateway|service unavailable"),
     ("not_found", "\\b404\\b|not found|no such file|does not exist|unknown command"),

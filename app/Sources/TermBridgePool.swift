@@ -352,11 +352,6 @@ final class TermBridgePool {
         return true
     }
 
-    func requestMetrics(on targetHost: String) {
-        guard !stopping, !uitest, !unittest else { return }
-        if let b = bridges[Self.hostKey(targetHost)], b.ready { b.send(["op": "metrics"]) }
-    }
-
     func requestMetricsForReady(excluding skip: Set<String> = []) {
         guard !stopping, !uitest, !unittest else { return }
         for (key, b) in bridges where b.ready && !skip.contains(key) {

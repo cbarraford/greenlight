@@ -665,7 +665,7 @@ def test_evaluator_checks_and_evaluate() -> None:
 # ---- gl_core.report ----------------------------------------------------------
 
 
-def test_report_html_text_and_history(tmp_path: Path) -> None:
+def test_report_html_and_history(tmp_path: Path) -> None:
     res = {
         "ts": 1700000000,
         "skipped": 2,
@@ -699,9 +699,6 @@ def test_report_html_text_and_history(tmp_path: Path) -> None:
     assert "1 workspace tracked" in html_out
     two = {**res, "rows": [res["rows"][0], {**res["rows"][0], "name": "ws-2"}]}
     assert "2 workspaces tracked" in report.render_report(two, overlap_short_fn=lambda o: "")
-
-    txt = report.format_text_summary(res)
-    assert txt == "ws-1 [me/merge]: merge it?"
 
     hf = report.append_note(tmp_path, "acme/ws-1", "deployed")
     assert hf == tmp_path / "history" / "acme__ws-1.md"
@@ -862,3 +859,35 @@ def test_audited_merge_honors_fresh_peer_hold_from_verdict():
     mr = {"iid": 7, "sha": "a" * 40, "target_branch": "main"}
     owner, action, cmd = evaluator.audited_merge(ws, mr, ["gh", "pr", "merge", "7"], full_send=True, gl=gl)
     assert (owner, action, cmd) == ("dependency", "waiting on another host: buildbox already drives this PR", None)
+
+
+def test_merged_rows_outlive_their_workspace(tmp_path):
+    vs = {"acme/app#1": {"verdict": "pass", "quality": {"speed": {"state": "part", "note": "one list"}}, "unproven": ["no rig"]}}
+    row = lambda iid, day, **mr: {"name": f"w{iid}", "path": f"/w/{iid}", "project": "acme/app", "goal": "Ship it", "secret": "x",
+                                  "mr": {"iid": iid, "state": "opened", "merged_at": f"2026-12-{day}T00:00:00Z", "web_url": f"https://x/{iid}", **mr}}
+    save = lambda r, ms=None: verify_store.merged_save(r, ms, state=tmp_path, verifications_fn=lambda: vs)
+    assert verify_store.merged_rows(state=tmp_path) == []
+    assert save(row(1, 10)) and save(row(2, 12)) and save(row(1, 10), 1_796_947_200_000)  # saved twice: one row, dated by cleanup's look at the forge
+    assert not save(row(4, 13, role="review")) and not save({})
+    rows = verify_store.merged_rows(state=tmp_path)
+    assert [r["mr"]["iid"] for r in rows] == [2, 1], "newest first"
+    assert rows[1]["mr"]["merged_at"] == "2026-12-11T00:00:00Z" and rows[1]["mr"]["state"] == "merged" and "secret" not in rows[1]
+    assert rows[1]["mr"]["verify"]["quality"]["speed"]["state"] == "part" and rows[1]["mr"]["verify"]["unproven"] == ["no rig"]
+    assert "verify" not in rows[0]["mr"], "nothing recorded is not a pass"
+    vs.clear()  # cleaned up with it: the same MR's second workspace has no receipt to bring
+    assert save(row(1, 10), 1_796_947_200_000)
+    kept = {r["mr"]["iid"]: r["mr"] for r in verify_store.merged_rows(state=tmp_path)}
+    assert kept[1]["verify"]["phase"] == "pass" and kept[1]["verify"]["unproven"] == ["no rig"]
+    vs["acme/app#5"] = {"verdict": "pass", "sha": "a" * 40}
+    assert save(row(5, 14, sha="b" * 40)) and save(row(1, 10, sha="a" * 40))
+    assert verify_store.merged_rows(state=tmp_path)[0]["mr"]["verify"]["phase"] == "verify", "a pass on an earlier commit isn't one on what merged"
+    (tmp_path / "merged.json").write_text("{broken")
+    assert verify_store.merged_rows(state=tmp_path) == []
+
+
+def test_parse_quality():
+    assert verify_store.parse_quality(["speed=part: timed  one list", "security=none:no rig"]) == {
+        "speed": {"state": "part", "note": "timed one list"}, "security": {"state": "none", "note": "no rig"}}
+    for bad in ("speed=part", "speed=good:x", "taste=full:x", "speed"):
+        with pytest.raises(ValueError):
+            verify_store.parse_quality([bad])

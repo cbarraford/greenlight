@@ -291,7 +291,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         signal(SIGPIPE, SIG_IGN)  // an ssh can die between our write and its read
         if !uitest && !unittest {
-            let rMux = SshMux()
+            let rMux = SshMux(name: "rpc")
             sshRpcMux = rMux
             sshMux.onRetire = { [weak self, weak rMux] in
                 self?.termBridge.retireAll(primaryHost: host)
@@ -379,7 +379,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if e.type == .keyDown { if !e.isARepeat { c.voice.pttDown() } } else { c.voice.pttUp() }
             return nil
         }
-        floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (Pipe → Basement → Center → Loft → Pipe), ⌘↓ down, round the loop
+        floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (Pipe → Basement → Center → Runway → Pipe), ⌘↓ down, round the loop
             if let self, let panel = self.palettePanel, panel.isVisible, e.window === panel {
                 return self.paletteModel.handleKey(e) ? nil : e
             }
@@ -1380,9 +1380,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             paletteRun(paletteTargetTermWeb(), arg.map { [id, $0] } ?? [id])
         case let .appAction(id):
             switch id {
-            case "goCenter", "goLoft":  // up to the second Center it opened over (one that's up stays), its page on the floor named; else up from that Basement
+            case "goCenter", "goRunway":  // up to the second Center it opened over (one that's up stays), its page on the floor named; else up from that Basement
                 let l = l1Owning(paletteReturnWindow)
-                pageFloor(id == "goLoft" ? "loft" : "greenlight", of: l ?? primaryCenter)
+                pageFloor(id == "goRunway" ? "runway" : "greenlight", of: l ?? primaryCenter)
                 if let l { l1Up(l) } else { goUp(from: paletteTermWeb) }
             case "goBasement":  // over a visible Center: its own floor bar's way down (opens the sidebar if on the Pipe, rides on main, a second's to its own)
                 if let c = paletteCenter, c.isVisible, let go = floorGo[ObjectIdentifier(c)]?.1 { go("basement") }
@@ -1626,7 +1626,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     var l1Paths: [String]? { sel(l1Only, "paths") }
     var l1Repos: [String]? { sel(l1Only, "repos") }  // the dashboard matches them against its own fresh trees: l1Paths is only as new as the last trees
-    var l1Dirs: [String]? { sel(l1Only, "dirs") }
     func refreshProjects() {
         let trees = (lastTreesObj?["trees"] as? [[String: Any]]) ?? []
         if let rawHosts = lastTreesObj?["repoHosts"] {
@@ -1709,7 +1708,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var ptyCleanup = [String: () -> Void]()  // cancels mux/bridge watchdog & releases SshMux slot when a pane stops
     var ptySize = [String: (cols: Int, rows: Int)]()  // latest grid size per pane, kept for direct fallback retries
     var ptyPendingIn = [String: [String]]()  // pre-first-byte "in" payloads replayed if bridge/mux falls back to direct Pty
-    let sshMux = SshMux()
+    let sshMux = SshMux(name: "term")
     let termBridge = TermBridgePool()
     let termFeedBatcher = TermFeedBatcher()
     let termMetadata = TermMetadataCache()
@@ -1824,7 +1823,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         savedProjectsCache = parsed
         return parsed
     }
-    func invalidateSavedProjectsCache() { savedProjectsCacheLoaded = false; savedProjectsCacheKey = nil }
     /// The projects ([{id, name, repos, dirs, dir?}]) from Settings › Projects: checked, saved, sent to every terminal window.
     @discardableResult
     func saveProjects(_ any: Any?) -> Bool {

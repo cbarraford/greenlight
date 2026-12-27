@@ -297,7 +297,35 @@ def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> 
             marker.unlink(missing_ok=True)
 
 
-def tree_merge(path: str, automatic: bool = False, *, source: DashDataSource | None = None) -> dict[str, Any]:
+def _validate_expected_merge(r: dict[str, Any], m: dict[str, Any], expected: dict[str, Any]) -> str | None:
+    """Reject a confirmed merge when the workspace's eligible MR target drifted since it was armed. The head is never optional."""
+    mr = r.get("mr") or {}
+    checks = (
+        ("project", r.get("project") or "", "project"),
+        ("forge", r.get("forge") or mr.get("forge") or "", "forge"),
+        ("ref", mr.get("ref") or "", "MR"),
+        ("iid", mr.get("iid"), "MR"),
+        ("sha", mr.get("sha") or "", "head"),
+        ("target", m.get("target") or mr.get("target_branch") or "", "target branch"),
+        ("how", m.get("how") or "", "merge action"),
+    )
+    for key, current, label in checks:
+        want = expected.get(key)
+        if want is None and key != "sha":
+            continue
+        if type(want) is not type(current) or want != current:
+            now, was = (str(v)[:12] if v and key == "sha" else v or "unknown" for v in (current, want))
+            return f"merge target changed: {label} is now {now}, not {was}"
+    return None
+
+
+def tree_merge(
+    path: str,
+    automatic: bool = False,
+    *,
+    expected: dict[str, Any] | None = None,
+    source: DashDataSource | None = None,
+) -> dict[str, Any]:
     """The card's Merge: greenlight's own merge cmd for this workspace's MR, pinned to the head greenlight saw."""
     import audit  # noqa: PLC0415
     import campaigns  # noqa: PLC0415
@@ -310,6 +338,8 @@ def tree_merge(path: str, automatic: bool = False, *, source: DashDataSource | N
     m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
     if not m or not r["mr"].get("sha") or automatic and not m.get("auto"):
         return {"error": "greenlight doesn't say this can merge now"}
+    if expected is not None and (drift := _validate_expected_merge(r, m, expected)):
+        return {"error": drift}
     if automatic and (err := _validate_auto_merge(path, r, original["rows"], source=source)):
         return {"error": err}
     mr_identity = (r.get("id"), r.get("forge"), r.get("project"), r["mr"].get("iid"), r["mr"].get("sha"))

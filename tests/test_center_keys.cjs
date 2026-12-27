@@ -683,11 +683,11 @@ test("a switch of the Desk's view, or the page on show opened again, keeps the k
   assert.equal((await active(page)).name, "billing", "a view switch with the keys away lost the waiting ring");
 
   // ... and one that waited for the keys is dropped once another screen came between
-  await page.evaluate(() => toView("loft")); await page.evaluate(() => { const b = document.querySelector("#main button"); b.focus(); keysLeft(); toView("overview"); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) });
+  await page.evaluate(() => toView("runway")); await page.evaluate(() => { const b = document.querySelector("#main button"); b.focus(); keysLeft(); toView("overview"); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) });
   assert.equal(await page.evaluate(() => !!document.activeElement.closest("#bar .seg")), false, "a view switch's deferred focus outlived the screen");
 
   // ... and a view changed under an open page still hands the focus on as the page gives way to it
-  await page.evaluate(() => { toView("loft"); mc.openPage("billing"); ui.view = "overview"; render() }); await page.focus("#wp-goal"); await page.evaluate(() => toView("overview"));
+  await page.evaluate(() => { toView("runway"); mc.openPage("billing"); ui.view = "overview"; render() }); await page.focus("#wp-goal"); await page.evaluate(() => toView("overview"));
   assert.equal(await seg("overview"), true, "a view changed under a page dropped the focus as the page closed");
 
   // The page on show, opened again (the inbox's Open): the same place, now and once the keys are back; another workspace's page never inherits it
@@ -913,21 +913,21 @@ test("another agent or session asking the same thing never inherits the focus fr
     await upd([says(s2)]); assert.equal(await at(), safe, `on the ${where}, ${chat ? "in a chat" : "still loading"}, ${sel} kept the focus for another session`);
     await page.keyboard.press("Enter"); assert.equal(await count("answer"), n, `on the ${where}, ${chat ? "in a chat" : "still loading"}, Enter answered another session`);
   }
-  // The options' new ids don't change the views that share this code: Loft's choice, and a sheet over it drawn again under the queue, still never take it
+  // The options' new ids don't change the views that share this code: Runway's choice, and a sheet over it drawn again under the queue, still never take it
   await page.evaluate(() => { document.hasFocus = () => false });  // behind a ride, or the keys in the composer
-  const loft = "#main [id^='td-'][id$='-0']";
+  const runway = "#main [id^='td-'][id$='-0']";
   for (const away of [false, true]) {
-    await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; ui.acting = {}; toView("loft") }); await upd([who(s1)]); await page.evaluate(() => { askState(puckOf("billing")) }); await menu();
-    await page.focus(loft); if (away) await page.evaluate(() => keysLeft()); n = await count("answer");
+    await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; ui.acting = {}; toView("runway") }); await upd([who(s1)]); await page.evaluate(() => { askState(puckOf("billing")) }); await menu();
+    await page.focus(runway); if (away) await page.evaluate(() => keysLeft()); n = await count("answer");
     await upd([who(s2)]); await page.evaluate(() => dispatchEvent(new Event("focus")));
-    assert.ok(await page.$(loft), "no choice on the new card"); assert.equal(await at(), "body", "a refreshed Loft choice took the focus"); await page.keyboard.press("Enter"); assert.equal(await count("answer"), n);
+    assert.ok(await page.$(runway), "no choice on the new card"); assert.equal(await at(), "body", "a refreshed Runway choice took the focus"); await page.keyboard.press("Enter"); assert.equal(await count("answer"), n);
   }
   // ... and Answer… over Full send's workspaces, which names whoever waits first, is as before: a window without the focus doesn't put it back, so it can't pass to the next one
   await page.evaluate(() => { ui.ask = {}; ui.fsSel = null; toView("fullsend") }); await upd([who(s1), who(s2, {name: "next", path: "/w/next"})]);
   await page.focus("#fsf-answer"); await upd([who(s2, {name: "next", path: "/w/next"})]);
   assert.ok(await page.$("#fsf-answer"), "no Answer… for the next one"); assert.equal(await at(), "body", "an unfocused window put the focus back on Answer…, which is the next workspace's now");
   await page.evaluate(() => toView("overview"));
-  for (const view of ["overview", "loft"]) {
+  for (const view of ["overview", "runway"]) {
     await page.evaluate(v => { closeAnswer(); ui.ask = {}; toView(v) }, view); await upd([who(s1)]); await page.evaluate(() => openAnswer("billing")); await menu(); await page.focus(".sheet .aopts button");
     await page.evaluate(() => dqOpen()); await upd([who(s2)]); assert.ok(await page.$(".sheet .aopts button"), "the new session's options aren't drawn"); await page.evaluate(() => dqClose()); n = await count("answer");
     assert.equal(await page.evaluate(() => !!document.activeElement.closest(".aopts")), false, `over ${view}, a sheet's option handed its focus to a new session's`);

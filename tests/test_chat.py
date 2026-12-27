@@ -2824,7 +2824,9 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     monkeypatch.setattr(chat, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("run should not be called")))
     (tmp_path / chat.RESETTING).write_text("resetting")
-    chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "rotate_generation_unlocked", lambda: (_ for _ in ()).throw(OSError("disk full")))
+        chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and "Clear" in events[-1]["text"]
     (tmp_path / chat.RESETTING).unlink()
     my_birth = chat.auto.process_start(os.getpid())
@@ -2847,6 +2849,11 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
     assert events[-1]["ok"] is False and "Claude" in events[-1]["text"]
     assert [r["rule"] for r in chat.take_approvals([aid])] == ["WebSearch"]
     assert chat.take_approvals([aid]) == []
+    # When finishing an interrupted Clear succeeds, stale approvals are cleared and never run.
+    aid2 = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q2"}}])[0]["id"]
+    (tmp_path / chat.RESETTING).write_text("")
+    chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid2,))
+    assert events[-1]["ok"] is False and not (tmp_path / chat.RESETTING).exists() and chat.take_approvals([aid2]) == []
 
 
 # A fake `claude -p`: denied a compound command, and fine once Greenlight hands it the approved run's output.
@@ -3171,8 +3178,9 @@ def test_board_note_stamps_last_full_scan_time_not_current_time(monkeypatch):
     assert note_old.startswith("BOARD (greenlight's latest scan, 2026-12-01 14:30):\n"), note_old
 
     # 3) Missing or invalid timestamp omits the time instead of stamping current time.
+    from chat_core import context as chat_context
     for bad in (None, 0, -1, True, float("inf")):
-        assert chat._format_scan_time(bad) == ""
+        assert chat_context.format_scan_time(bad) == ""
     seen_plain = {"key": "claude:s3", "board": None, "lines": {}, "context": {}}
     note_plain = chat.board_note("status", "claude:s3", seen_plain, (line, {}))
     assert note_plain.startswith("BOARD (greenlight's latest scan):\n"), note_plain
@@ -3550,23 +3558,23 @@ def test_stop_interrupts_live_merge_check(gl_home, monkeypatch):
 def test_identity_moved_ignores_head_only_for_commit_free_questions():
     old = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "review/me")
     pushed = ("github", "octo/app", "#42", "B", "", "main", "id-qa", "feature", "ci/agent")
-    assert chat._identity_moved(pushed, old, True) and not chat._identity_moved(pushed, old, False)
+    assert chat._identity_change(pushed, old, True) == "sha" and chat._identity_change(pushed, old, False) is None
     retargeted = old[:5] + ("release",) + old[6:]
-    assert chat._identity_moved(retargeted, old, True) and not chat._identity_moved(retargeted, old, False)
-    assert chat._identity_moved(pushed[:7] + ("other",) + pushed[8:], old, False)  # branch changed
-    assert chat._identity_moved(pushed[:8] + ("done/done",), old, False)  # finished meanwhile
-    assert chat._identity_moved(old[:8] + ("done/done",), old, True)
-    assert chat._identity_moved(None, old, False)
+    assert chat._identity_change(retargeted, old, True) == "target_branch" and chat._identity_change(retargeted, old, False) is None
+    assert chat._identity_change(pushed[:7] + ("other",) + pushed[8:], old, False) == "branch"  # branch changed
+    assert chat._identity_change(pushed[:8] + ("done/done",), old, False) == "done"  # finished meanwhile
+    assert chat._identity_change(old[:8] + ("done/done",), old, True) == "done"
+    assert chat._identity_change(None, old, False) == "missing"
 
 
 def test_only_ready_to_merge_can_change_stage_for_commit_confirmation():
     ready = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "draft ready/me")
     merge = ready[:8] + ("reviewed merge/me",)
     deploy = ready[:8] + ("merged deploy/me",)
-    assert not chat._identity_moved(merge, ready, True)
-    assert chat._identity_moved(ready, merge, True)
-    assert chat._identity_moved(deploy, merge, True)
-    assert chat._identity_moved(merge[:5] + ("release",) + merge[6:], ready, True)
+    assert chat._identity_change(merge, ready, True) is None
+    assert chat._identity_change(ready, merge, True) == "stage"
+    assert chat._identity_change(deploy, merge, True) == "stage"
+    assert chat._identity_change(merge[:5] + ("release",) + merge[6:], ready, True) == "target_branch"
 
 
 def test_answer_to_commit_free_question_after_push_is_heard(tmp_path, monkeypatch):
@@ -5640,16 +5648,13 @@ def test_issue_632_status_mentions_and_substep_or_owner_changes_keep_question():
 
     # Sub-step and owner changes on the same step do not invalidate the question
     for after in ("4.4 review/me", "4.2 review/working", "4.4 review/working"):
-        assert not chat._identity_moved(ident(2, after), pool["mr-2"], bound)
-        assert not chat._identity_moved(ident(1, after), pool["mr-1"], bound)
+        assert chat._identity_change(ident(2, after), pool["mr-2"], bound) is None
+        assert chat._identity_change(ident(1, after), pool["mr-1"], bound) is None
 
     # Head, target branch, goal, done, and lifecycle step changes still invalidate it
     assert chat._identity_change(ident(1, "4.2 review/me", sha="b" * 40), pool["mr-1"], bound) == "sha"
-    assert chat._identity_moved(ident(1, "4.2 review/me", sha="b" * 40), pool["mr-1"], bound)
     assert chat._identity_change(ident(1, "4.2 review/me", target="release"), pool["mr-1"], bound) == "target_branch"
-    assert chat._identity_moved(ident(1, "4.2 review/me", target="release"), pool["mr-1"], bound)
     assert chat._identity_change(ident(1, "4.2 review/me", goal="other goal"), pool["mr-1"], bound) == "goal"
-    assert chat._identity_moved(ident(1, "4.2 review/me", goal="other goal"), pool["mr-1"], bound)
     assert chat._identity_change(ident(1, "4.2 review/done"), pool["mr-1"], bound) == "done"
     assert chat._identity_change(ident(1, "3.1 ci/agent"), pool["mr-1"], bound) == "stage"
 
@@ -6222,3 +6227,170 @@ def test_standing_instructions_in_another_encoding_still_reach_the_chat(tmp_path
     (tmp_path / "instructions.md").write_bytes("Always say hi.".encode("utf-16-le"))
     prompt = chat._turn_prompt(None)
     assert "Always say hi." in prompt and "\x00" not in prompt
+
+
+def _reset_chat(tmp_path, monkeypatch):
+    """A chat dir with a live session and the real decision journal; returns (dir, events, what each turn that ran saw)."""
+    d = tmp_path / "chat"
+    (d / chat.TURNS).mkdir(parents=True)
+    monkeypatch.setattr(chat, "DIR", str(d))
+    monkeypatch.setattr(chat, "CHAT", None)
+    monkeypatch.setattr(chat, "PIDFILE", str(d / "pid"))
+    monkeypatch.setattr(chat, "BGFILE", str(d / "bg.json"))
+    monkeypatch.setattr(chat, "SCOPE_EXPECTED", None)
+    monkeypatch.setattr(chat, "RUN_TID", None)
+    monkeypatch.setattr(chat.decisions, "file", lambda: tmp_path / "decisions.jsonl")
+    chat.decisions.clear_cache()
+    for k in ("GREENLIGHT_ONLY", chat.TURN_GEN, chat._cc_fast.TURN_STOP):
+        monkeypatch.delenv(k, raising=False)
+    (d / "session").write_text("live-session")
+    events, ran = [], []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+
+    def owned(text, *a, **kw):
+        ran.append((text, chat.session("claude"), chat.TURN.get("stale_note", "")))
+        return {"e": "done", "ok": True, "text": "reply", "context": 0, "window": None, "ms": None}
+
+    monkeypatch.setattr(chat, "_turn_owned", owned)
+    return d, events, ran
+
+
+def _disk_full(*a, **kw):
+    import errno
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def _open_questions():
+    return [r["question"] for r in chat.decisions.load() if chat.decisions.is_open(r)]
+
+
+def _fail_clear(monkeypatch):
+    import pytest
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_write_private", _disk_full)
+        with pytest.raises(OSError, match="No space left"):
+            chat.clear_chat()
+
+
+def test_send_on_a_full_disk_fails_with_a_disk_full_traceback(tmp_path):
+    """What the app reads: nothing on stdout, exit 1, and stderr that classifies as a full disk."""
+    import diag
+    d = tmp_path / "chat"
+    d.mkdir()
+    code = ("import errno, os, sys\n"
+            f"sys.path.insert(0, {os.path.dirname(chat.__file__)!r})\n"
+            "from chat_core import fast_entry\n"
+            "real = os.open\n"
+            "def full(path, *a, **k):\n"
+            "    if str(path).endswith('.in'): raise OSError(errno.ENOSPC, 'No space left on device', path)\n"
+            "    return real(path, *a, **k)\n"
+            "os.open = full\n"
+            f"sys.exit(fast_entry.maybe_run_fast({chat.__file__!r}, ['send']))\n")
+    p = subprocess.run([sys.executable, "-c", code], input="hello", capture_output=True, text=True, timeout=60,
+                       env=os.environ | {"GREENLIGHT_HOME": str(tmp_path), "CHAT_DIR": str(d)})
+    assert p.returncode == 1 and p.stdout == "" and "Traceback" in p.stderr and diag.classify(p.stderr) == "disk_full", p
+
+
+def test_next_send_finishes_a_clear_a_full_disk_interrupted(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    chat.decisions.asked("Merge #1?", via="chat", chat=chat.chat_identity(), infer_ws=False)
+    (d / "asked").write_text("Merge #1?")
+    _fail_clear(monkeypatch)
+    assert (d / chat.RESETTING).read_text() == "" and (d / "session").exists()
+    mine, other = "a" * 32, "b" * 32
+    for tid in (mine, other):  # both past TURN_GRACE with no runner on file: only `keep` saves the one that is running
+        (d / chat.TURNS / f"{tid}.jsonl").write_text("")
+        os.utime(d / chat.TURNS / f"{tid}.jsonl", (1, 1))
+    monkeypatch.setattr(chat, "RUN_TID", mine)
+    monkeypatch.setenv(chat.TURN_GEN, chat._turn_markers()[0])
+    chat.turn("hello", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is True and ran == [("hello", None, "")], events
+    assert not (d / chat.RESETTING).exists() and not (d / "asked").exists() and _open_questions() == []
+    assert (d / chat.TURNS / f"{mine}.jsonl").exists() and not (d / chat.TURNS / f"{other}.jsonl").exists()
+
+
+def test_message_sent_before_an_interrupted_clear_never_runs(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    before = chat._turn_markers()[0]
+    _fail_clear(monkeypatch)
+    monkeypatch.setenv(chat.TURN_GEN, before)
+    chat.turn("old message", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is False and events[-1]["text"] == "Cleared before it started." and ran == []
+    monkeypatch.setenv(chat.TURN_GEN, chat._turn_markers()[0])
+    chat.turn("new message", "claude-haiku-5-5", None)
+    assert ran == [("new message", None, "")]
+
+
+def test_interrupted_clear_still_failing_says_why(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    (d / chat.RESETTING).write_text("")
+    for err, said in ((_disk_full, "The disk is full where Greenlight runs, so this chat's Clear couldn't be finished. Free some space and send again."),
+                      (lambda **kw: (_ for _ in ()).throw(OSError("busy")), "This chat's Clear was interrupted; clear it again before sending.")):
+        with monkeypatch.context() as mp:
+            mp.setattr(chat.decisions, "forget_chat", err)
+            chat.turn("hi", "claude-haiku-5-5", None)
+        assert events[-1]["ok"] is False and events[-1]["text"] == said
+        assert ran == [] and (d / chat.RESETTING).exists() and (d / "session").exists()
+
+
+def test_compact_after_an_interrupted_clear_has_nothing_to_compact(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    (d / chat.RESETTING).write_text("")
+    chat.turn("/compact", "claude-haiku-5-5", None, compact=True)
+    assert events[-1]["ok"] is True and events[-1]["text"] == "Nothing to compact yet." and ran == []
+    assert not (d / chat.RESETTING).exists() and not (d / "session").exists()
+
+
+def _fail_question_save(monkeypatch, marker_fails=False):
+    """The real save, with the journal's writes (and, on a really full disk, the marker's) failing."""
+    import dash
+    write = chat._write_private
+    with monkeypatch.context() as mp:
+        mp.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow()))
+        mp.setattr(chat.decisions, "asked", _disk_full)
+        mp.setattr(chat.decisions, "forget_chat", _disk_full)
+        if marker_fails:
+            mp.setattr(chat, "_write_private", lambda path, text: _disk_full() if path.endswith(chat.RESETTING) else write(path, text))
+        with chat.scope_lock():
+            assert chat._save_reply_question_unlocked("Approve?", ("", dash.BoardAllow()), ("tok", "gen"), None, True, set()) is False
+
+
+def test_question_a_full_disk_lost_never_clears_the_chat(tmp_path, monkeypatch):
+    """Nobody pressed Clear: the next send closes the old question, says so, and keeps the conversation."""
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    for marker_fails in (False, True):
+        chat.decisions.asked("Old?", via="chat", chat=chat.chat_identity(), infer_ws=False)
+        _fail_question_save(monkeypatch, marker_fails)
+        assert (d / chat.RESETTING).exists() is not marker_fails and _open_questions() == ["Old?"]
+        if not marker_fails:
+            with monkeypatch.context() as mp:
+                mp.setattr(chat.decisions, "forget_chat", _disk_full)
+                chat.turn("yes", "claude-haiku-5-5", None)
+            assert events[-1]["text"].startswith("The disk is full") and "last question couldn't be closed" in events[-1]["text"]
+            assert ran == [] and (d / chat.RESETTING).exists()
+        chat.turn("yes", "claude-haiku-5-5", None)
+        text, session, note = ran.pop()
+        assert (text, session) == ("yes", "live-session") and note.startswith("STALE QUESTION")
+        assert not (d / chat.RESETTING).exists() and _open_questions() == [] and (d / "session").read_text() == "live-session"
+
+
+def test_lost_question_recovery_waits_for_the_running_turn(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    _fail_question_save(monkeypatch)
+    active = json.dumps({"id": "other", "pid": os.getpid(), "birth": chat.auto.process_start(os.getpid())})
+    (d / chat.ACTIVE_TURN).write_text(active)
+    chat.turn("yes", "claude-haiku-5-5", None)
+    assert events[-1]["text"] == "Another message is still running in this chat." and ran == []
+    assert (d / chat.ACTIVE_TURN).read_text() == active and (d / chat.RESETTING).exists()
+
+
+def test_lost_question_is_closed_in_the_scope_that_asked_it(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"paths": ["/w/a"], "repos": ["octo/app"]}))
+    chat.decisions.asked("Old?", via="chat", chat=chat.chat_identity(), infer_ws=False)
+    _fail_question_save(monkeypatch)
+    delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+    delivery.unlink()  # its own write failed too
+    monkeypatch.delenv("GREENLIGHT_ONLY")
+    chat.turn("hi", "claude-haiku-5-5", None)
+    assert ran == [("hi", "live-session", "")] and _open_questions() == [] and delivery.read_text() == "stale"
