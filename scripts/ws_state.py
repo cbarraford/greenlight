@@ -1100,10 +1100,12 @@ def git(p, *args):
 
 def base_ref(p, mr):
     """The ref a branch is measured against: <base_remote>/<its MR's target>, else the remote's default branch."""
-    remote = _repo_config.base_remote_name(p)
-    remotes = (remote, "origin") if remote != "origin" else ("origin",)
-    refs = ([f"{r}/{mr['target_branch']}" for r in remotes] if mr.get("target_branch")
-            else [f"{r}/{b}" for r in remotes for b in ("HEAD", "main", "master")])
+    if mr.get("target_branch"):
+        remote = _repo_config.base_remote_name(p)
+        remotes = (remote, "origin") if remote != "origin" else ("origin",)
+        refs = [f"{r}/{mr['target_branch']}" for r in remotes]
+    else:
+        refs = _repo_config.default_base_refs(p, git)
     return next((ref for ref in refs if (git(p, "rev-parse", "--verify", "-q", ref) or "").strip()), None)
 
 

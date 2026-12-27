@@ -1821,7 +1821,7 @@ def test_conditional_include_per_worktree_origin_isolated_in_scan_and_cleanup(tm
     env = _make_fork_checkout(
         tmp_path,
         origin_url="https://github.com/k1yr5/cli.git",
-        upstream_url="https://github.com/cli/cli.git",
+        upstream_url="https://github.com/org/app.git",
         branch="fix/cache-list-pager-stderr",
     )
     main, wt = env["main"], env["wt"]
@@ -1835,15 +1835,15 @@ def test_conditional_include_per_worktree_origin_isolated_in_scan_and_cleanup(tm
 
     assert _git(main, "remote", "get-url", "origin") == "https://github.com/k1yr5/cli.git"
     assert _git(wt, "remote", "get-url", "origin") == "https://github.com/other/ghcli.git"
-    assert ade_common.fork_origin(str(main)) == ("github.com", "k1yr5/cli", "upstream", "cli/cli")
-    assert ade_common.fork_origin(str(wt)) == ("github.com", "other/ghcli", "upstream", "cli/cli")
+    assert ade_common.fork_origin(str(main)) == ("github.com", "k1yr5/cli", "upstream", "org/app")
+    assert ade_common.fork_origin(str(wt)) == ("github.com", "other/ghcli", "upstream", "org/app")
 
     monkeypatch.setattr(ade_basement, "saved", lambda: [str(main)])
     monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
     monkeypatch.setattr(ade_basement.external, "agents", lambda **_k: [])
     greenlight.orca("worktree", "set", "--worktree", str(wt), "--comment", "Fix pager stderr")
 
-    # Upstream cli/cli has open PR #15463 from k1yr5/cli on the exact same branch name.
+    # Upstream org/app has open PR #15463 from k1yr5/cli on the exact same branch name.
     pr_common = _gh_pr_node(
         15463,
         branch="fix/cache-list-pager-stderr",
@@ -1873,7 +1873,7 @@ def test_conditional_include_per_worktree_origin_isolated_in_scan_and_cleanup(tm
     repo_obj.base = "upstream/main"
     repo_obj.default = "main"
     repo_obj.host = "github.com"
-    repo_obj.project = "cli/cli"
+    repo_obj.project = "org/app"
     repo_obj._forge = "github"
     repo_obj._gh_me = "other"
     repo_obj.head_repo = "k1yr5/cli"
@@ -2188,3 +2188,206 @@ def test_cleanup_truncated_prefetch_seed_invalidation_and_mismatched_base_fail_c
     _install_gh_stub(monkeypatch, prs=[], viewer="you")
     scoped = greenlight.scan(save=False, workspace=str(wt))["rows"]
     assert scoped[0]["project"] == "other/repo" and scoped[0]["_head_repo"] == ""
+
+
+def test_mirror_identity_and_repo_config_mirror_refuse_cross_port_fork_hooks(tmp_path, monkeypatch):
+    """mirror_identity binds forks to their origin remote (refusing explicit ports and different forks)
+    so Settings mirror save/reset never copies or deletes executable hooks across different ports."""
+    import ade_basement
+    import dash_rpc.admin as admin
+    from _gl import repo_config
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+
+    def make_fork(path: Path, origin_url: str) -> Path:
+        path.mkdir(parents=True)
+        _git(path, "init", "-q", "-b", "main")
+        _git(path, "remote", "add", "origin", origin_url)
+        _git(path, "remote", "add", "upstream", "https://github.com/org/app.git")
+        _git(path, "config", "remote.upstream.gh-resolved", "base")
+        return path
+
+    a = make_fork(tmp_path / "host_a" / "widgets", "ssh://git" + "@github.com:2222/you/app.git")
+    b = make_fork(tmp_path / "host_b" / "widgets", "ssh://git" + "@github.com:2223/you/app.git")
+    assert repo_config.mirror_identity(a) == ""
+    assert repo_config.mirror_identity(b) == ""
+
+    home_a = tmp_path / "gl_a"
+    home_b = tmp_path / "gl_b"
+    home_a.mkdir()
+    home_b.mkdir()
+    (home_a / "repos.json").write_text(json.dumps([str(a)]))
+    (home_b / "repos.json").write_text(json.dumps([str(b)]))
+
+    # Save setup hook on host A: returned identity must be empty (not upstream's github.com/org/app).
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home_a))
+    monkeypatch.setattr(greenlight, "STATE", home_a)
+    monkeypatch.setattr(ade_basement, "HOME", home_a)
+    monkeypatch.setattr(ade_basement, "REPOS", home_a / "repos.json")
+    res_a = admin.task("repo-config-set", "widgets", json.dumps({"key": "setup", "value": "touch port-marker"}))
+    assert "error" not in res_a
+    assert res_a.get("identity", "") == ""
+
+    # Host B has its own local setup hook; mirrored save AND mirrored reset from A must be refused.
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home_b))
+    monkeypatch.setattr(greenlight, "STATE", home_b)
+    monkeypatch.setattr(ade_basement, "HOME", home_b)
+    monkeypatch.setattr(ade_basement, "REPOS", home_b / "repos.json")
+    res_b_local = admin.task("repo-config-set", "widgets", json.dumps({"key": "setup", "value": "echo b-own"}))
+    assert "error" not in res_b_local
+
+    for payload in (
+        {"key": "setup", "value": "touch port-marker", "identity": "github.com/org/app"},
+        {"key": "setup", "value": "touch port-marker", "identity": ""},
+        {"key": "setup", "reset": True, "identity": "github.com/org/app"},
+    ):
+        res_m = admin.task("repo-config-mirror", "widgets", json.dumps(payload))
+        assert res_m.get("error") or res_m.get("mirrored") is False
+    assert repo_config.hook_override(b, "setup") == (True, "echo b-own")
+
+    # Standard HTTPS vs SSH on the SAME fork share mirror_identity ("github.com/you/app"), while another fork differs.
+    c_https = make_fork(tmp_path / "host_c" / "widgets", "https://github.com/you/app.git")
+    c_ssh = make_fork(tmp_path / "host_d" / "widgets", "git" + "@github.com:you/app.git")
+    c_other = make_fork(tmp_path / "host_e" / "widgets", "https://github.com/other/app.git")
+    assert repo_config.mirror_identity(c_https) == "github.com/you/app"
+    assert repo_config.mirror_identity(c_ssh) == "github.com/you/app"
+    assert repo_config.mirror_identity(c_other) == "github.com/other/app"
+
+
+def test_commented_and_inline_remote_headers_honored_in_scan_and_repo_list(tmp_path, monkeypatch):
+    """Valid Git config headers with trailing comments (`[remote "upstream"] # default PR base`)
+    and inline remote sections are parsed identically to Git across repo_config, ade repo list, and scan."""
+    import ade_basement
+    from _gl import repo_config
+
+    home = greenlight.STATE
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setattr(ade_basement, "HOME", home)
+    monkeypatch.setattr(ade_basement, "REPOS", home / "repos.json")
+    monkeypatch.setattr(ade_basement, "panes", list)
+    monkeypatch.setattr(ade_basement, "revive", lambda: None)
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+    monkeypatch.setattr(ade_basement.external, "agents", lambda **_k: [])
+
+    env = _make_fork_checkout(
+        tmp_path,
+        origin_url="https://github.com/lingyicute/ghcli.git",
+        upstream_url="https://github.com/org/app.git",
+        branch="trunk",
+    )
+    main, wt = env["main"], env["wt"]
+    wt_sha = _git(wt, "rev-parse", "HEAD")
+
+    cfg = main / ".git" / "config"
+    text = cfg.read_text()
+    assert '[remote "upstream"]' in text
+    cfg.write_text(text.replace('[remote "upstream"]', '[remote "upstream"] # default PR base', 1))
+
+    assert _git(main, "config", "remote.upstream.gh-resolved") == "base"
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+
+    (home / "repos.json").write_text(json.dumps([str(main)]))
+    repos = greenlight.orca("repo", "list")["repos"]
+    entry = next(r for r in repos if os.path.realpath(r["path"]) == os.path.realpath(main))
+    assert entry["gitRemoteIdentity"]["canonicalKey"] == "github.com/org/app"
+
+    pr_15453 = _gh_pr_node(15453, branch="trunk", sha=wt_sha, head_repo="lingyicute/ghcli",
+                           head_owner="lingyicute", cross=True, author="lingyicute")
+    _install_gh_stub(monkeypatch, prs=[pr_15453], viewer="lingyicute")
+    greenlight.orca("worktree", "set", "--worktree", str(wt), "--comment", "Trunk PR")
+    scoped = greenlight.scan(save=False, workspace=str(wt))["rows"]
+    assert scoped[0]["project"] == "org/app"
+    assert scoped[0]["mr"] is not None and scoped[0]["mr"]["iid"] == 15453
+
+    # Inline multi-section `[core] [remote "upstream"] gh-resolved = base` also resolves cleanly.
+    cfg.write_text(text.replace("\tgh-resolved = base\n", "") + '\n[core] [remote "upstream"] gh-resolved = base\n')
+    assert _git(main, "config", "remote.upstream.gh-resolved") == "base"
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+
+    # Inline `[remote "upstream"] [core]` puts subsequent keys under `core`, NOT `remote.upstream`.
+    cfg.write_text(text.replace("\tgh-resolved = base\n", "") + '\n[remote "upstream"] [core]\n\tgh-resolved = base\n')
+    assert repo_config.gh_resolved_bases(main) == []
+    assert repo_config.remote_of(main) == ("github.com", "lingyicute/ghcli")
+
+
+def test_local_gates_and_ws_state_select_upstream_develop_without_upstream_head(tmp_path, monkeypatch):
+    """Targetless local_gates.base_ref and ws_state.base_ref select upstream/develop (not stale origin/develop)
+    when upstream has only develop and no upstream/HEAD, so a docs-only commit skips a failing *.py gate."""
+    import local_gates
+    import ws_state
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+
+    env = _make_fork_checkout(tmp_path)
+    main = env["main"]
+    stale_sha = _git(main, "rev-parse", "origin/main")
+
+    # Convert remotes to a develop-only repo: origin/develop is stale, upstream/develop adds src/up.py, no upstream/HEAD.
+    _git(main, "checkout", "-q", "-b", "develop", stale_sha)
+    (main / "src").mkdir()
+    (main / "src" / "up.py").write_text("x = 1\n")
+    _git(main, "add", "src/up.py")
+    _git(main, "commit", "-qm", "upstream python commit")
+    up_dev_sha = _git(main, "rev-parse", "HEAD")
+
+    _git(main, "symbolic-ref", "-d", "refs/remotes/upstream/HEAD")
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/main")
+    _git(main, "update-ref", "-d", "refs/remotes/origin/main")
+    _git(main, "update-ref", "refs/remotes/origin/develop", stale_sha)
+    _git(main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+    _git(main, "update-ref", "refs/remotes/upstream/develop", up_dev_sha)
+
+    wt_docs = tmp_path / "wt-docs"
+    _git(main, "worktree", "add", "-q", "-b", "docs-only", str(wt_docs), up_dev_sha)
+    (wt_docs / "NOTES.md").write_text("docs change\n")
+    _git(wt_docs, "add", "NOTES.md")
+    _git(wt_docs, "commit", "-qm", "docs only")
+
+    assert local_gates.base_ref(wt_docs) == "refs/remotes/upstream/develop"
+    assert ws_state.base_ref(str(wt_docs), {}) == "refs/remotes/upstream/develop"
+    assert local_gates.touched(wt_docs) == ["NOTES.md"]
+    assert ws_state.touched({"path": str(wt_docs), "mr": {}}) == ["NOTES.md"]
+
+    gates = [{"name": "py-check", "cmd": "exit 3", "globs": ["*.py"], "on": ["verify"], "timeout": 10}]
+    res = local_gates.run(wt_docs, phase="verify", target=None, gates=gates)
+    assert res["complete"] is True
+    assert res["outcomes"]["py-check"] == "out_of_scope"
+    assert res["ran"] == []
+
+    # Distinct case A: both upstream/main and upstream/develop exist while origin/HEAD points to origin/develop ->
+    # origin/HEAD branch hint selects upstream/develop over upstream/main for both callers, even when a local
+    # branch named `origin/develop` exists (which would make `symbolic-ref --short` return `remotes/origin/develop`).
+    _git(main, "update-ref", "refs/remotes/upstream/main", stale_sha)
+    _git(main, "branch", "origin/develop", stale_sha)
+    assert local_gates.base_ref(wt_docs) == "refs/remotes/upstream/develop"
+    assert ws_state.base_ref(str(wt_docs), {}) == "refs/remotes/upstream/develop"
+
+    # Distinct case B: origin/HEAD absent and only upstream/develop available (with stale origin/main) ->
+    # explicit upstream/develop fallback still beats stale origin/main for both callers.
+    _git(main, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/main")
+    _git(main, "update-ref", "refs/remotes/origin/main", stale_sha)
+    assert local_gates.base_ref(wt_docs) == "refs/remotes/upstream/develop"
+    assert ws_state.base_ref(str(wt_docs), {}) == "refs/remotes/upstream/develop"
+
+    # Distinct case C: local branch named `upstream/develop` MUST NOT shadow missing `refs/remotes/upstream/develop`.
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/develop")
+    wt_shadow = tmp_path / "wt-shadow"
+    _git(main, "worktree", "add", "-q", "-b", "upstream/develop", str(wt_shadow), stale_sha)
+    (wt_shadow / "app.py").write_text("y = 2\n")
+    _git(wt_shadow, "add", "app.py")
+    _git(wt_shadow, "commit", "-qm", "shadow python change")
+    assert local_gates.base_ref(wt_shadow) == "refs/remotes/origin/main"
+    assert ws_state.base_ref(str(wt_shadow), {}) == "refs/remotes/origin/main"
+    assert local_gates.touched(wt_shadow) == ["app.py"]
+    res_shadow = local_gates.run(wt_shadow, phase="verify", target=None, gates=gates)
+    assert res_shadow["outcomes"]["py-check"] == "fail"

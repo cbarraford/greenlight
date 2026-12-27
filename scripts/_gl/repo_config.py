@@ -562,6 +562,32 @@ def _git_config_files(path: str | Path | None, *, allow_linked: bool = True) -> 
 _INCLUDE_RE = re.compile(r"\[\s*include(?:if)?\b", re.I)
 _GLOBAL_REMOTE_RE = re.compile(r"\[\s*remote\b", re.I)
 _CFG_ENV_OVERRIDES: tuple[str, ...] = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+
+
+def _has_inline_section(text: str) -> bool:
+    """Linear O(N) check for multi-section lines (`[a] [b]`) or inline `[remote ...]` entries."""
+    for line in text.splitlines():
+        s = line.lstrip(" \t")
+        if not s.startswith("["):
+            continue
+        in_q, esc, end = False, False, -1
+        for i, ch in enumerate(s):
+            if esc:
+                esc = False
+            elif ch == "\\" and in_q:
+                esc = True
+            elif ch == '"':
+                in_q = not in_q
+            elif ch == "]" and not in_q:
+                end = i
+                break
+        if end == -1:
+            return True
+        rest = s[end + 1:].lstrip(" \t")
+        if rest and rest[0] not in ("#", ";"):
+            if rest[0] == "[" or s[1:end].lstrip(" \t").lower().startswith("remote"):
+                return True
+    return False
 _DEFAULT_SYSTEM_GITCONFIG = Path("/etc/gitconfig")
 
 
@@ -678,7 +704,7 @@ def _read_git_remotes(files: list[Path], *, path: str | Path | None = None) -> t
     if not use_git:
         for cfg in files:
             text, trunc = _read_cfg_text(cfg)
-            if path is not None and (trunc or (text and _INCLUDE_RE.search(text))):
+            if path is not None and (trunc or (text and (_INCLUDE_RE.search(text) or _has_inline_section(text)))):
                 use_git = True
                 break
             if not text:
@@ -776,6 +802,27 @@ def base_remote_name(path: str | Path | None) -> str:
     return _resolved_base(urls, bases, path=path)[0] or "origin"
 
 
+def default_base_refs(path: str | Path, git_fn: Any) -> list[str]:
+    """Fully-qualified candidate default-branch refs, base remote first: `refs/remotes/<rem>/HEAD`, then
+    (on a fork) `refs/remotes/<rem>/<origin/HEAD branch>`, `main`, `master`, `develop`, then `origin` fallbacks."""
+    remote = base_remote_name(path)
+    remotes = (remote, "origin") if remote != "origin" else ("origin",)
+    ohead_branch = ""
+    if remote != "origin":
+        raw = (git_fn(path, "symbolic-ref", "-q", "refs/remotes/origin/HEAD") or "").strip()
+        if raw.startswith("refs/remotes/origin/"):
+            ohead_branch = raw.removeprefix("refs/remotes/origin/")
+    refs: list[str] = []
+    for rem in remotes:
+        refs.append(f"refs/remotes/{rem}/HEAD")
+        if rem != "origin" and ohead_branch:
+            refs.append(f"refs/remotes/{rem}/{ohead_branch}")
+        refs.extend((f"refs/remotes/{rem}/main", f"refs/remotes/{rem}/master"))
+        if rem != "origin":
+            refs.append(f"refs/remotes/{rem}/develop")
+    return list(dict.fromkeys(refs))
+
+
 def _remote_url(main: str | Path | None) -> str:
     """URL from main's same-host gh-resolved=base remote (else origin, else upstream, else its only remote), without git."""
     files = _git_config_files(main, allow_linked=False)
@@ -846,8 +893,14 @@ def checkout_identity(main: str | Path) -> str:
 
 
 def mirror_identity(main: str | Path | None) -> str:
-    """host/full/project from main's remote, or "" when it can't be told for sure. Never falls back to a folder name."""
-    url = _remote_url(main)
+    """host/full/project from main's remote (origin on a fork so explicit ports/different forks never mirror),
+    or "" when it can't be told for sure. Never falls back to a folder name."""
+    files = _git_config_files(main, allow_linked=False)
+    if not files:
+        return ""
+    urls, bases = _read_git_remotes(files, path=main)
+    _, base_url, origin_url = _resolved_base(urls, bases, path=main)
+    url = origin_url or base_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
     if "://" in url:
         scheme, rest = url.split("://", 1)
         if scheme not in ("https", "http", "ssh", "git") or ":" in rest.partition("/")[0].rsplit("@", 1)[-1]:
@@ -995,7 +1048,7 @@ def read_override(project: str | None, main: str | Path | None = None) -> dict[s
     return out
 
 
-_REMOTE_RE = re.compile(r'^\[remote "([^"]+)"\]\s*$((?:\n(?!\[).*)*)', re.M | re.I)
+_REMOTE_RE = re.compile(r'^[ \t]*\[remote[ \t]+"([^"]+)"\]([^\n]*(?:\n(?![ \t]*\[).*)*)', re.M | re.I)
 
 
 def override_for(main: str | Path | None, project: str | None = None) -> dict[str, Any]:
