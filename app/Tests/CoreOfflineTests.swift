@@ -1126,6 +1126,28 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["forge": "BAD FORGE"]]) == nil
               && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["sha": "abc\ndef"]]) == nil)
     } else { check("bridge: merge without host or expected decodes", false) }
+    do {  // the confirmed merge as the pages post it, through to dash.py's stdin: without it the host checks nothing
+        let saved = defaultExecutor, savedJS = callJSObserver, app = App(), web = WKWebView()
+        let mock = MockExecutor { _, _, _ in RPCResult(stdout: #"{"op": "merge", "path": "/w/a b", "ok": true}"#, exitCode: 0) }
+        var replies = [String]()
+        defaultExecutor = mock
+        callJSObserver = { w, fn, json in if w === web, fn.contains("mc.merged") { replies.append(json) } }
+        defer { defaultExecutor = saved; callJSObserver = savedJS }
+        let expected: [String: Any] = ["ref": "!42", "sha": "aaa111", "target": String(repeating: "t", count: 255)]
+        app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "local", "expected": expected], from: web)
+        let sent = mock.calls.first.flatMap { try? JSONSerialization.jsonObject(with: Data($0.stdin.utf8)) } as? [String: Any]
+        check("bridge: a confirmed merge runs on its own host with the MR it was confirmed for on stdin, and answers the page",
+              mock.calls.count == 1 && mock.calls[0].host == "local" && mock.calls[0].remote.hasSuffix("/dash.py tree merge '/w/a b'")
+              && sent.map { NSDictionary(dictionary: $0).isEqual(to: expected) } == true && replies.count == 1 && replies[0].contains("\"ok\""))
+        mock.reset(); replies = []
+        app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "a-host-no-longer-shown", "expected": expected], from: web)
+        check("bridge: a merge confirmed on a host the app no longer shows is refused, never run on another",
+              mock.calls.isEmpty && replies.count == 1 && replies[0].contains("merge target host changed"))
+        mock.reset()
+        app.termMessage(["cmd": "tree", "op": "merge", "path": "/w/a b", "text": #"{"sha":"aaa111"}"#], from: web)
+        check("bridge: the sidebar's merge passes its MR on stdin too",
+              mock.calls.first { $0.remote.contains("tree merge") }?.stdin == #"{"sha":"aaa111"}"#)
+    }
     check("diag: verb names dash.py tree's op, only the ops the app sends, never a path",
           Diag.verb("python3 /x/scripts/dash.py tree info '/w/a b'") == "dash.tree.info"
           && Diag.verb("python3 /x/scripts/dash.py tree rm '/w/a' --force") == "dash.tree.rm"

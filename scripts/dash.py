@@ -26,13 +26,14 @@
                                                     (and `usage`, the footer's plan meters: usage.py)
     dash.py stats [--since 7d|30d]                  one JSON line: the Stats sheet (diag.py bench, with this machine's repo names)
     dash.py turn <mc-session>                       one JSON line: how a Basement pane's agent ended its turn (ade_common.agent_state)
-    dash.py tree info|rm|goal|cfg|new|diff|feedback|hold <path> [--force]  the sidebar's workspace menu: git facts and listening ports; remove
+    dash.py tree info|rm|goal|cfg|merge|new|diff|feedback|hold <path> [--force]  the sidebar's workspace menu: git facts and listening ports; remove
                                                     the worktree (refuses a dirty, unpushed or pinned one without --force; stdin: the
                                                     teardown to run); set the goal (stdin); write the main checkout's .greenlight.json
                                                     (stdin); a new worktree of path's repo (stdin {name, base, goal, agent, setup, answers, force}: a goal preflight finds ambiguous
                                                     answers {paused, questions}; send answers {id: text}, or force: true to start anyway);
                                                     the diff (stdin: head | branch); feedback: the Diff's review notes (stdin) to the
-                                                    agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off)
+                                                    agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off);
+                                                    merge: greenlight's own merge (stdin: the MR it was confirmed for, as JSON; refused if that moved)
     dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
                                                     (a "done" agent: its last message in full, for a chat's reply); --write: a Full
                                                     send workspace that needs you gets Greenlight's question written
@@ -625,19 +626,25 @@ def _cli_log_op(a: list[str]) -> None:
     _cli_json(a, fn, base)
 
 
+MERGE_EXPECTED_MAX = 4096
+
+
 def _read_merge_expected() -> dict[str, Any] | None:
+    """The MR a merge was confirmed for (stdin JSON from the app); no input: a caller that doesn't say."""
     if sys.stdin.isatty():
         return None
-    raw = sys.stdin.read(4097).strip()
-    if not raw:
+    raw = sys.stdin.read(MERGE_EXPECTED_MAX + 1)
+    if len(raw) > MERGE_EXPECTED_MAX:
+        raise ValueError("merge target payload too large")
+    if not raw.strip():
         return None
-    if len(raw) > 4096:
-        return {"_invalid": "merge target payload too large"}
     try:
         obj = json.loads(raw)
     except json.JSONDecodeError:
-        return {"_invalid": "invalid merge target payload"}
-    return obj if isinstance(obj, dict) else {"_invalid": "invalid merge target payload"}
+        obj = None
+    if not isinstance(obj, dict):
+        raise ValueError("invalid merge target payload")
+    return obj
 
 
 def _cli_tree(a: list[str]) -> None:

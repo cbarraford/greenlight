@@ -215,6 +215,12 @@ test("lifecycle bar: Merge arms then merges (Cancel and 5s disarm); Mark ready a
   assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Merge !7", "changed head disarms workspace page merge");
   await page.click("#wp-merge");
   assert.equal((await posts(page, "merge")).length, 0, "first click after head drift only arms");
+  // gone for a moment (deleted, or a same-named twin in its place), then back: the old confirmation stays spent
+  await page.evaluate(s => window.mc.update({...s, pucks: s.pucks.map((p, i) => i ? p : {...p, path: "/w2/feat-x"})}), drifted);
+  assert.equal(await page.$("#wp-merge"), null, "the page's own workspace is gone");
+  await page.evaluate(s => window.mc.update(s), drifted);
+  assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Merge !7", "coming back doesn't revive the armed merge");
+  await page.click("#wp-merge");
   await page.click("#wp-merge");
   assert.deepEqual(await lastPost(page, "merge"), {
     cmd: "merge", path: "/w/feat-x",

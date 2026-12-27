@@ -37,7 +37,11 @@ extension App {
             if let b = m.body as? [String: Any] { termMessage(b, from: m.webView) }
             return
         }
-        guard let b = m.body as? [String: Any], let rawCmd = b["cmd"] as? String, let from = m.webView else { return }
+        if let b = m.body as? [String: Any], let from = m.webView { dashMessage(b, from: from) }
+    }
+
+    func dashMessage(_ b: [String: Any], from: WKWebView) {
+        guard let rawCmd = b["cmd"] as? String else { return }
         Diag.enter("dash:" + rawCmd); defer { Diag.leave() }
         if !DashboardCommand.silentCommands.contains(rawCmd) {
             Diag.event("action", ["cmd": rawCmd])  // the command, never its payload
@@ -435,16 +439,14 @@ extension App {
             // The hex card's, workspace page's or Decision Queue's Merge (confirmed): dash.py tree merge, answered with mc.merged
             let who = greenlight.wsName(path: path)
             if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil {
-                from.dashboardJS.merged(["op": "merge", "path": path, "host": rawHost, "error": "merge target host changed"])
+                from.dashboardJS.merged(["op": "merge", "path": path, "error": "merge target host changed"])
                 return
             }
             let h = resolvePageHost(rawHost) ?? workspaceHost(path: path, fallback: winHost)
             greenlight.log(.greenlight, who, .action, "merging")
             defaultExecutor.run("\(pyCmd(on: h))/dash.py tree merge \(shellQuote(path))", on: h, stdin: expected?.jsonString() ?? "", onFinish: { result in
                 chief.acted(who, actedVerb["merge"] ?? "merge", result.exitCode, result.stdout)
-                var obj = result.jsonObject() ?? ["op": "merge", "path": path, "error": noAnswer(host: h, result: result)]
-                if let rawHost, !rawHost.isEmpty { obj["host"] = rawHost }
-                from.dashboardJS.merged(obj)
+                from.dashboardJS.merged(safeJSONPayload(result.stdout, fallback: ["op": "merge", "path": path, "error": noAnswer(host: h, result: result)]))
             })
 
         case .undraft(let path), .signoff(let path):

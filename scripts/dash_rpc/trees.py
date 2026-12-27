@@ -297,18 +297,11 @@ def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> 
             marker.unlink(missing_ok=True)
 
 
-def _validate_expected_merge(r: dict[str, Any], m: dict[str, Any], expected: dict[str, Any] | None) -> str | None:
-    """Reject a confirmed merge when the workspace's eligible MR target drifted since it was armed."""
-    if expected is None:
-        return None
-    if not isinstance(expected, dict) or "_invalid" in expected:
-        msg = expected.get("_invalid") if isinstance(expected, dict) else None
-        return str(msg) if msg else "invalid merge target"
+def _validate_expected_merge(r: dict[str, Any], m: dict[str, Any], expected: dict[str, Any]) -> str | None:
+    """Reject a confirmed merge when the workspace's eligible MR target drifted since it was armed. The head is never optional."""
     mr = r.get("mr") or {}
-    if "iid" in expected and expected["iid"] is not None:
-        if isinstance(expected["iid"], bool) or not isinstance(expected["iid"], int) or mr.get("iid") != expected["iid"]:
-            return f"merge target changed: MR is now {mr.get('ref') or mr.get('iid') or 'none'}, not {expected.get('ref') or expected['iid']}"
     checks = (
+        ("iid", mr.get("iid"), "MR"),
         ("project", r.get("project") or "", "project"),
         ("forge", r.get("forge") or mr.get("forge") or "", "forge"),
         ("ref", mr.get("ref") or "", "MR"),
@@ -317,13 +310,12 @@ def _validate_expected_merge(r: dict[str, Any], m: dict[str, Any], expected: dic
         ("how", m.get("how") or "", "merge action"),
     )
     for key, current, label in checks:
-        if key not in expected or expected[key] is None:
+        want = expected.get(key)
+        if want is None and key != "sha":
             continue
-        want = expected[key]
-        if not isinstance(want, str) or want != current:
-            shown_cur = current[:12] if key == "sha" else current
-            shown_want = want[:12] if key == "sha" and isinstance(want, str) else want
-            return f"merge target changed: {label} is now {shown_cur or 'unknown'}, not {shown_want}"
+        if type(want) is not type(current) or want != current:
+            now, was = (str(v)[:12] if v and key == "sha" else v or "unknown" for v in (current, want))
+            return f"merge target changed: {label} is now {now}, not {was}"
     return None
 
 
@@ -339,8 +331,6 @@ def tree_merge(
     import campaigns  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
 
-    if isinstance(expected, dict) and "_invalid" in expected:
-        return {"error": str(expected.get("_invalid") or "invalid merge target")}
     original = json.loads((greenlight.STATE / "last.json").read_text())
     rows = {r["path"]: r for r in original["rows"]}
     r = rows.get(path) or {}
@@ -348,7 +338,7 @@ def tree_merge(
     m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
     if not m or not r["mr"].get("sha") or automatic and not m.get("auto"):
         return {"error": "greenlight doesn't say this can merge now"}
-    if drift := _validate_expected_merge(r, m, expected):
+    if expected is not None and (drift := _validate_expected_merge(r, m, expected)):
         return {"error": drift}
     if automatic and (err := _validate_auto_merge(path, r, original["rows"], source=source)):
         return {"error": err}

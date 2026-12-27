@@ -161,10 +161,6 @@ struct MergeTarget: Equatable {
     let target: String?
     let how: String?
 
-    var isEmpty: Bool {
-        project == nil && forge == nil && iid == nil && ref == nil && sha == nil && target == nil && how == nil
-    }
-
     static func decode(_ raw: [String: Any]) -> MergeTarget? {
         func optString(_ key: String, maxLength: Int) -> (ok: Bool, value: String?) {
             guard let v = raw[key], !(v is NSNull) else { return (true, nil) }
@@ -172,11 +168,11 @@ struct MergeTarget: Equatable {
                   !s.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return (false, nil) }
             return (true, s)
         }
-        let project = optString("project", maxLength: 200)
+        let project = optString("project", maxLength: 1024)  // longer than any forge or git allows: a refused payload answers nothing
         let forge = optString("forge", maxLength: 32)
         let ref = optString("ref", maxLength: 64)
         let sha = optString("sha", maxLength: 128)
-        let target = optString("target", maxLength: 200)
+        let target = optString("target", maxLength: 1024)
         let how = optString("how", maxLength: 64)
         guard project.ok, forge.ok, ref.ok, sha.ok, target.ok, how.ok else { return nil }
         if let f = forge.value, f.range(of: #"\A[a-z0-9_-]{1,32}\z"#, options: .regularExpression) == nil { return nil }

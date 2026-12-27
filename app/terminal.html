@@ -3157,7 +3157,7 @@ function cardSync(ws){
   for (const b of [...f.children]) {
     const k = key(b, sb), a = live.get(k); live.delete(k);
     if (k === "goal1" && !a) prev = c.querySelector(":scope > .hint") || prev;  // mid-edit: your words stay
-    else if (a && (k === "acts1" || a.outerHTML === b.outerHTML && a._sig === b._sig && !(pair && a.matches(".rv, .rvp")) || a.matches(".mg") && a.className !== "mg")) prev = a;
+    else if (a && (k === "acts1" || a.outerHTML === b.outerHTML && a._sig === b._sig && !(pair && a.matches(".rv, .rvp")) || a.matches(".mg") && a.className !== "mg" && !(a.matches(".arm") && a._sig !== b._sig))) prev = a;
     else { if (a) swap(a, b); else prev ? prev.after(b) : c.prepend(b); prev = b }
   }
   live.forEach(a => { if (a.matches(".mg.st, .mg.no") || a.matches(".mg.ok") && !hasMg) return; gone(a); a.remove() });  // keep an in-flight spinner, refusal error, or unreplaced confirmation even if a poll drops the move
@@ -3428,7 +3428,12 @@ const MOVE = {
   conflicts: m => [`Fix conflicts with ${m.target_branch || "the target"}`, `${agentLabel(defAgent)} rebases, keeps both sides; you OK the push`, "Fix conflicts"],
 };
 const TONE = {review: "or", verify: "bl", threads: "pu", ci: "rd", conflicts: "rd"};  // a class per kind: the move's glyph (MI) says which, and it's the one primary
-// Merge: green, only when greenlight says it can merge now. The first click arms it for 5s; the second merges, pinned to the head greenlight saw.
+// What a Merge button is for, as dash.py tree merge checks it: a card redrawn for another MR, head, target or method drops the armed click
+function mergeExpected(w, m, x){
+  const o = {forge: w.forge, ref: m.ref, sha: m.sha, target: x.target || m.target_branch, how: x.how};
+  return JSON.stringify(Object.fromEntries(Object.entries(o).filter(([, v]) => v)));
+}
+// Merge: green, only when greenlight says it can merge now. The first click arms it for 5s; the second merges, pinned to the head this button was drawn for.
 function mergeBtn(ws, m, x){
   const box = el("div", "mg"), b = el("button", "go"); b.type = "button"; b.dataset.once = "";
   const cancel = Object.assign(el("button", "lnk", "Cancel"), {type: "button"});
@@ -3440,9 +3445,9 @@ function mergeBtn(ws, m, x){
       box.append(cancel); t = setTimeout(idle, 5000); return;
     }
     clearTimeout(t); cancel.remove(); box.className = "mg st"; b.disabled = true; b.replaceChildren(I.spin(), h("span", null, h("b", null, `Merging ${m.ref}…`)));
-    post({cmd: "tree", op: "merge", path: ws});
+    post({cmd: "tree", op: "merge", path: ws, text: box._sig});
   };
-  cancel.onclick = idle; idle(); box.append(b); box.dataset.ws = ws; box.dataset.mg = "merge";
+  cancel.onclick = idle; idle(); box.append(b); box.dataset.ws = ws; box.dataset.mg = "merge"; box._sig = mergeExpected(wsInfo(ws) || {}, m, x);
   return box;
 }
 // Mark ready: takes the draft out of draft (greenlight's own ready cmd). One click: it's undone by marking it draft again.

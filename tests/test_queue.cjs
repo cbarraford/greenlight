@@ -238,6 +238,27 @@ test("armed merge expires on replacement MR, same-named twin, or target drift, w
   }]);
 });
 
+test("an armed merge over an open workspace page expires with its target: the queue's and the hover card's (#1050)", async page => {
+  const other = puck("page-ws", "The open page", "working"), land = iid => ({...puck("land-ws", "Land it", "raised"), sig: "land-" + iid, mr: {...MR(iid), sha: "head" + iid}, moves: [{kind: "merge", how: "Squash", target: "main"}]});
+  let ts = 10;
+  const load = iid => page.evaluate(s => window.mc.update(s), {ts: ++ts, scanned: ts, host: "local", pucks: [other, land(iid)]});
+  await load(42);
+  await page.evaluate(() => { window.mc.decisions({busy: false, pings: [], approvals: []}); openPuck(ui.snap.pucks.find(p => p.name === "page-ws")) });
+  await open(page);
+  await page.keyboard.press("Enter");
+  assert.match(await page.textContent("#dq .dqarm"), /confirm Merge !42/);
+  await load(43);
+  assert.equal(await page.$("#dq .dqarm"), null, "the queue drops the armed merge");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#dq"), null);
+  await page.evaluate(() => document.body.append(hoverCard(puckOf("land-ws"))));
+  await page.click("#hcard .mg .go");
+  assert.match(await page.textContent("#hcard .mg .go b"), /^Confirm merge !43$/);
+  await load(44);
+  assert.match(await page.textContent("#hcard .mg .go b"), /^Merge !44$/, "and so does the card");
+  assert.deepEqual(await posts(page, "merge"), []);
+});
+
 test("one held key or a double-click acts once: it never confirms a merge or answers the question that comes next", async page => {
   const ask = (id, ts) => ({id, text: id + "?", options: ["Yes", "No"], ts, ws: [], ping: true});
   await page.evaluate(ps => window.mc.decisions({busy: false, pings: ps, approvals: []}), [ask("one", 1), ask("two", 2), ask("three", 3)]);

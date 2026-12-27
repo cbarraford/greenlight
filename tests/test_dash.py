@@ -1107,6 +1107,7 @@ for _bad_exp in (
     {**_good_exp, "target": "release"},
     {**_good_exp, "how": "Merge"},
     {**_good_exp, "iid": True},
+    {k: v for k, v in _good_exp.items() if k != "sha"},  # a confirmation that can't name its head
     {"_invalid": "invalid merge target payload"},
 ):
     _drift = dash.tree_merge("/w/b", expected=_bad_exp)
@@ -1126,6 +1127,11 @@ with mock.patch.object(sys, "stdin", _io.StringIO("{not-json")), \
     dash._cli_tree(["tree", "merge", "/w/b"])
     _cli_bad = json.loads(_out.getvalue())
 assert "error" in _cli_bad and len(_ran) == _ran_before
+# Too long is refused, never read as "didn't say" (blank padding hid the rest)
+with mock.patch.object(sys, "stdin", _io.StringIO(" " * 5000 + json.dumps({**_good_exp, "sha": "stalehead"}))), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+assert "too large" in json.loads(_out.getvalue())["error"] and len(_ran) == _ran_before
 with mock.patch.object(sys, "stdin", _io.StringIO(json.dumps(_good_exp))), \
      mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
     dash._cli_tree(["tree", "merge", "/w/b"])
