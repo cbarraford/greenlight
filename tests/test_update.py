@@ -766,19 +766,20 @@ def _run_contended_swap(monkeypatch, first_fn, second_fn, pause_ver: str, watch_
     t1 = threading.Thread(target=run_one, args=("first", first_fn))
     t2 = threading.Thread(target=run_one, args=("second", second_fn, second_done))
     t1.start()
-    assert in_smoke.wait(timeout=5), f"{pause_ver} never reached smoke()"
-    t2.start()
-    # If second_fn is not serialized behind first_fn, let it finish before releasing first_fn's smoke
-    # so the bad interleaving always happens, however slow the machine is.
     try:
+        assert in_smoke.wait(timeout=5), f"{pause_ver} never reached smoke()"
+        t2.start()
+        # If second_fn is not serialized behind first_fn, let it finish before releasing first_fn's smoke
+        # so the bad interleaving always happens, however slow the machine is.
         assert second_settled.wait(timeout=10), "the second update neither waited, moved `current` nor ended"
         interleaved = second_pointed.is_set()
         if interleaved:
             second_done.wait(timeout=10)
-    finally:
+    finally:  # neither may outlive the test: they would go on in the real home
         release_smoke.set()
-    t1.join(timeout=15)
-    t2.join(timeout=15)
+        for t in (t1, t2):
+            if t.ident is not None:
+                t.join(timeout=15)
     assert not t1.is_alive() and not t2.is_alive()
     return res["first"], res["second"], interleaved
 
