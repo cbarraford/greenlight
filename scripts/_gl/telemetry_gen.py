@@ -57,7 +57,6 @@ DELIVERY_DEFAULTS: dict[str, str] = {
     "cleanup": "desk",
     "agent-waiting": "desk",
     "task-stalled": "desk",
-    "fleet-review": "desk",
     "promotion": "desk",
     "demotion": "desk",
 }
@@ -72,8 +71,8 @@ KNOWN_PING_KINDS: frozenset[str] = frozenset({
     "agent-stalled", "agent-stuck", "agent-waiting", "approved", "asked", "audit-blocked",
     "auth-outage", "automation", "automation-failed", "bughunt-summary", "check-in", "ci",
     "ci-green", "ci-outage", "ci_green", "cleanup", "conflicts", "custom", "delete-workspace",
-    "demotion", "done", "draft", "eod-handoff", "error", "fleet-review", "forge-outage", "freeform",
-    "goal", "keep-draft", "merge", "merge-held", "milestone", "morning-brief", "mr-open", "mr_open",
+    "demotion", "done", "draft", "eod-handoff", "error", "forge-outage", "freeform", "goal",
+    "keep-draft", "merge", "merge-held", "milestone", "morning-brief", "mr-open", "mr_open",
     "no-conflicts", "no_conflicts", "other", "parked", "plan", "proactive", "promotion", "ready",
     "rereview", "review", "review-bot", "review-request", "review-verdict", "review_bot", "signoff",
     "task-due", "task-stalled", "threads", "trust", "trust-prompt", "verified", "watch",

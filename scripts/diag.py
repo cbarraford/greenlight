@@ -11,7 +11,6 @@
     diag.py doctor --quick                                  the same without network checks (update.py's smoke test)
     diag.py version                                         {version, protocol, serves, schema, compat, state}: what the app checks it against
     diag.py bench [--since 30d] [--json]                    the outcome scorecard per harness, model, step and repo, decision outcome rates (bench.py)
-    diag.py review [--since 7d] [--no-desk] [--json]        weekly fleet review page + one Desk item with up to 3 proposals (fleet_review.py)
 
 Events go to $GREENLIGHT_HOME/diag/events.jsonl, and the app's own events go to ~/Library/Logs/Greenlight/app.jsonl.
 Both files rotate at 5 MB and keep three old copies. Nothing is uploaded.
@@ -102,10 +101,9 @@ KNOWN_KINDS = frozenset(  # question kinds safe to name in the trail and bench; 
     | {
         "agent-stalled", "agent-stuck", "agent-waiting", "asked", "audit-blocked", "auth-outage",
         "automation-failed", "bughunt-summary", "check-in", "ci-outage", "cleanup",
-        "delete-workspace", "demotion", "eod-handoff", "fleet-review", "forge-outage", "keep-draft",
-        "merge-held", "morning-brief", "other", "proactive", "promotion", "rereview",
-        "review-request", "review-verdict", "signoff", "task-due", "task-stalled", "trust",
-        "trust-prompt", "watch",
+        "delete-workspace", "demotion", "eod-handoff", "forge-outage", "keep-draft", "merge-held",
+        "morning-brief", "other", "proactive", "promotion", "rereview", "review-request",
+        "review-verdict", "signoff", "task-due", "task-stalled", "trust", "trust-prompt", "watch",
     }
 )
 # </generated:telemetry>
@@ -1600,12 +1598,7 @@ def _maybe_run_other(raw_args):
         import error_reports  # noqa: PLC0415
         error_reports.main()
         return True
-    if raw_args[:1] != ["review"]:
-        return False
-    import fleet_review  # noqa: PLC0415 - lazy so diag.py runs standalone (update.py smoke test)
-    if rc := fleet_review.main(raw_args[1:], prog="diag.py review"):
-        sys.exit(rc)
-    return True
+    return False
 
 
 BAD_LEAK_RE = "a line in ~/.greenlight/leak.re isn't a valid pattern, so nothing was exported: fix that line and try again"

@@ -17,7 +17,7 @@ import asks
 import decisions
 import microtick
 
-# Not here, so held: merge-held and any merge step, signoff, promotion, demotion, fleet-review, trust, trust-prompt, and a kind nobody listed.
+# Not here, so held: merge-held and any merge step, signoff, promotion, demotion, trust, trust-prompt, and a kind nobody listed.
 PHONE_KINDS = frozenset({
     "agent-stalled", "agent-stuck", "agent-waiting", "asked", "auth-outage", "automation-failed", "bughunt-summary", "check-in", "ci-outage",
     "cleanup", "delete-workspace", "forge-outage", "keep-draft", "milestone", "review-request", "review-verdict", "rereview",

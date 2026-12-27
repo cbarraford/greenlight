@@ -4,7 +4,6 @@ from __future__ import annotations
 import subprocess
 
 import audit
-import fleet_review
 import fullsend
 import greenlight
 import pytest
@@ -50,9 +49,8 @@ def test_a_new_file_is_uncommitted_work_even_when_git_status_hides_it(branch):
     head, path = _git(branch, "rev-parse", "HEAD"), str(branch)
 
     def dirty():
-        return (fullsend.relation({"path": path, "mr": {"sha": head}}) == "dirty", fleet_review._is_dirty_worktree(path),
-                bool(ws_state.local_work(path, head).get("dirty")))
+        return (fullsend.relation({"path": path, "mr": {"sha": head}}) == "dirty", bool(ws_state.local_work(path, head).get("dirty")))
 
-    assert dirty() == (False, False, False)
+    assert dirty() == (False, False)
     (branch / "new.py").write_text("y = 1\n")
-    assert dirty() == (True, True, True)
+    assert dirty() == (True, True)

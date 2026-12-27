@@ -474,30 +474,6 @@ def _verdict(src, iss, ctx):
     return "create", why
 
 
-LAND_STEPS = frozenset({"merge"})
-
-
-def land_queue(rows):
-    """Active, unparked workspaces sitting in the land phase / waiting to merge."""
-    out = []
-    for r in rows or ():
-        if not isinstance(r, dict):
-            continue
-        raw_nxt, raw_mr, raw_life = r.get("next"), r.get("mr"), r.get("life")
-        nxt = raw_nxt if isinstance(raw_nxt, dict) else {}
-        mr = raw_mr if isinstance(raw_mr, dict) else {}
-        if nxt.get("hidden") or nxt.get("step") in ("done", "parked", "plan") or nxt.get("owner") in ("done", "parked"):
-            continue
-        if mr.get("state") in ("merged", "closed"):
-            continue
-        if any(isinstance(r.get(f), str) and greenlight.PARKED_RE.search(r[f]) for f in ("goal", "comment")):
-            continue
-        life = raw_life if isinstance(raw_life, dict) else {}
-        if (life.get("stage") == "land" and life.get("sub") != "merged") or nxt.get("step") in LAND_STEPS:
-            out.append(r)
-    return out
-
-
 def plan(rows=None, cap=None):
     """Decide everything, change nothing. -> {"enabled", "items", "create", "errors"}."""
     if not enabled():
@@ -509,14 +485,10 @@ def plan(rows=None, cap=None):
     active = sum(1 for lk in links.values() if lk.get("status", "active") == "active")
     cap = _int(cap, _int(cfg.get("cap"), CAP))
     max_active = _int(cfg.get("max_active"), MAX_ACTIVE)
-    queued = land_queue(rows) if cfg.get("finish_first") is True else []
-    held = bool(queued)
-    room = 0 if held else max(0, min(cap, max_active - active))
-    names = ", ".join(str(r.get("name") or "?") for r in queued[:3]) + (f" +{len(queued) - 3} more" if len(queued) > 3 else "")
-    room_why = (f"finish-first hold: {len(queued)} in land queue ({names})" if held
-                else f"over the cap ({cap} per poll, {max_active} active; {active} active now): next poll")
+    room = max(0, min(cap, max_active - active))
     ctx = {"links": links, "repos": adopt.repo_map(), "covered": {(r.get("project"), r.get("branch")) for r in rows},
-           "create": [], "room": room, "room_why": room_why}
+           "create": [], "room": room,
+           "room_why": f"over the cap ({cap} per poll, {max_active} active; {active} active now): next poll"}
     items, errors = [], []
     for src in cfg.get("sources") or []:
         if bad := source_problem(src):
@@ -537,8 +509,7 @@ def plan(rows=None, cap=None):
                 ctx["create"].append(iss)
                 ctx["covered"].add((iss["repo"], iss["name"]))
             items.append(iss)
-    return {"enabled": True, "held": held, "land_queue": [str(r.get("name") or "") for r in queued],
-            "items": items, "create": ctx["create"], "errors": errors}
+    return {"enabled": True, "items": items, "create": ctx["create"], "errors": errors}
 
 
 def default_base(path):

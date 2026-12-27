@@ -212,9 +212,6 @@
     "task-stalled": {
       "default_delivery": "desk"
     },
-    "fleet-review": {
-      "default_delivery": "desk"
-    },
     "promotion": {
       "default_delivery": "desk"
     },
