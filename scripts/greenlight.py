@@ -947,6 +947,14 @@ def verify_drop(key):
     _verify_store.verify_drop(key, state=STATE, verifications_fn=verifications)
 
 
+def merged_save(project, iid, merged_ms=None):
+    return _verify_store.merged_save(_mr_row(project, iid), merged_ms, state=STATE, verifications_fn=verifications)
+
+
+def merged_rows():
+    return _verify_store.merged_rows(state=STATE)
+
+
 def verify_triage(project, iid, sha, provable, rig_only=None):
     return _verify_store.verify_triage(project, iid, sha, provable, rig_only, state=STATE, verifications_fn=verifications)
 
@@ -1026,14 +1034,15 @@ def _verification_pins(project, iid, workspace):
 
 def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
                   scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider="",
-                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
+                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True,
+                  quality=()):
     return _verify_store.verify_record(
         project, iid, verdict, gl=_SELF, sha=sha, summary=summary, evidence=evidence,
         defects=defects, unproven=unproven, screenshots=screenshots, scores=scores, gates=gates,
         tier=tier, runner=runner, scenarios=scenarios, telemetry=telemetry, comparisons=comparisons,
         provider=provider, workspace=workspace, trigger_microtick=trigger_microtick,
         required_gates=required_gates, docs_fasttrack=docs_fasttrack,
-        required_scenarios=required_scenarios, revision_verified=revision_verified,
+        required_scenarios=required_scenarios, revision_verified=revision_verified, quality=quality,
     )
 
 

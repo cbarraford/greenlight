@@ -1257,6 +1257,10 @@ def main():
                 with contextlib.suppress(Exception):
                     _record_campaign_cleanup(r)
                 with contextlib.suppress(Exception):
+                    if r.get("verify_key"):
+                        project, iid = r["verify_key"].rsplit("#", 1)
+                        greenlight.merged_save(project, iid, r.get("merged_at"))  # Runway's merged list outlives the workspace
+                with contextlib.suppress(Exception):
                     greenlight.verify_drop(r.get("verify_key"))  # a merged MR's verify receipt: nothing reads it again
                 for mod_name in ("ios", "macos_app", "web_env"):
                     with contextlib.suppress(Exception):

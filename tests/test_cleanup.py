@@ -577,11 +577,13 @@ def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path,
     state = cleanup.greenlight.STATE
     state.mkdir(parents=True, exist_ok=True)
     (state / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass"}, "octo/app#8": {"verdict": "fail"}}))
+    (state / "last.json").write_text(json.dumps({"rows": [{"name": "done", "path": "/w/done", "project": "octo/app", "goal": "Ship it", "mr": {
+        "iid": 7, "state": "opened", "title": "Ship it", "web_url": "https://x/7"}}]}))  # scanned before it merged
     rows = []
     for name, key in (("done", "octo/app#7"), ("closed", None)):
         (tmp_path / name).mkdir()
         rows.append({"id": name, "ids": [name], "name": name, "path": str(tmp_path / name), "tip": "tip", "branch": "b",
-                     "verdict": "candidate", "reason": "MR #7 merged" if key else "MR #8 closed", "verify_key": key})
+                     "verdict": "candidate", "reason": "MR #7 merged" if key else "MR #8 closed", "verify_key": key, "merged_at": 1_796_947_200_000 if key else None})
     monkeypatch.setattr(cleanup, "scan", lambda: rows)
     monkeypatch.setattr(cleanup, "git", lambda _path, *args, **kw: "tip" if args[0] == "rev-parse" else "")
     monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
@@ -595,6 +597,9 @@ def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path,
     cleanup.main()
     assert all(r["removed"] for r in json.loads(capsys.readouterr().out))
     assert json.loads((state / "verify.json").read_text()) == {"octo/app#8": {"verdict": "fail"}}  # a closed MR's stays
+    kept = cleanup.greenlight.merged_rows()  # Runway still lists the merge, with its link and what was proved
+    assert [(r["name"], r["mr"]["web_url"], r["mr"]["state"], r["mr"]["merged_at"], r["mr"]["verify"]["verdict"]) for r in kept] == [
+        ("done", "https://x/7", "merged", "2026-12-11T00:00:00Z", "pass")]
 
 
 def test_rescan_apply_backs_off_from_a_tick_and_holds_its_lock(gl_home, tmp_path, monkeypatch, capsys):

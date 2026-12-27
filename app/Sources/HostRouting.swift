@@ -194,6 +194,8 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     var out = mergedDashboardMetadata(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
     out["pucks"] = pucks
     out["trees"] = trees
+    let merged = tag(primary?["merged"] as? [[String: Any]] ?? [], primaryHost) + tag(secondary?["merged"] as? [[String: Any]] ?? [], secondaryHost)
+    if !merged.isEmpty { out["merged"] = merged }  // Runway's merged changes whose workspaces are gone: the page drops doubles by MR
     if primary == nil, let primaryError { out["scan_error"] = primaryError }
     return out
 }

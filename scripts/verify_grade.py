@@ -370,6 +370,26 @@ def normalize_scores(raw: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+# What a change is held to beyond its goal: the review and the try-out each check these, and the verifier records how far (`--quality`).
+# Coverage, not a grade: a problem found is a defect and blocks, a part or none is a gap Runway shows on the merged change.
+QUALITY = ("bugs", "reliability", "security", "speed", "design", "clean_code", "ux")
+
+
+def parse_quality(raw: Any) -> dict[str, dict[str, str]]:
+    """`["speed=part:timed one list", ...]` as `{"speed": {"state": "part", "note": "timed one list"}}`."""
+    out: dict[str, dict[str, str]] = {}
+    for item in raw or ():
+        area, _, rest = str(item).partition("=")
+        state, _, note = rest.partition(":")
+        area, state, note = area.strip(), state.strip(), " ".join(note.split())[:240]
+        if area not in QUALITY or state not in ("full", "part", "none"):
+            raise ValueError(f"bad --quality {item!r}: expected <area>=full|part|none[:<note>], an area being one of {', '.join(QUALITY)}")
+        if not note:
+            raise ValueError(f"--quality {area}={state} needs a note: {'why it was not checked' if state == 'none' else 'what was run or read'}")
+        out[area] = {"state": state, "note": note}
+    return out
+
+
 def normalize_gates(raw: Any) -> list[dict[str, Any]]:
     """Normalize hard-gate results into `[{name, ok, secs?, detail?}]`."""
     if not raw:
