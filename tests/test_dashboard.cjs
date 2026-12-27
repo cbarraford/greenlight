@@ -1574,6 +1574,12 @@ test("Runway: a track is bright where the change moved since you last looked, wh
     await p.evaluate(() => { const s = structuredClone(ui.snap); for (const n of ["fwd", "still"]) { const f = s.pucks.find(x => x.name === n); f.agent = {...f.agent, state: "waiting", since: Date.now() - 6e4, last: "Which store?"} } s.scanned++; mc.update(s) });
     assert.match(await p.textContent("li.rwytrack:last-child .rwysay"), /^Waiting on your answer/);
     assert.deepEqual(await order(), down, "one that needs you keeps its place, even among same-stage peers: the card above is what asks");
+    const tie = (name, since) => ({...go(name, A, "reviewed", []), full_send_since: since});
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now + 2, pucks: [tie("aaa", now - 7200), tie("beta", now - 3600), tie("alpha", now - 3600)]});
+    const tied = [["alpha", "Review"], ["beta", "Review"], ["aaa", "Review"]];
+    assert.deepEqual(await order(), tied, "equal stage and transition time break by newer handoff then workspace identity");
+    await p.evaluate(() => { const s = structuredClone(ui.snap); for (const n of ["beta", "aaa"]) { const f = s.pucks.find(x => x.name === n); f.agent = {...f.agent, state: "waiting", since: Date.now() - 6e4, last: "Which store?"} } s.scanned++; mc.update(s) });
+    assert.deepEqual(await order(), tied, "waiting peers tied on stage and transition time keep their place too");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
