@@ -753,10 +753,10 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwyopt.pri{border-color:transparent;background:var(--ds-accent-solid);color:var(--ds-accent-on-solid)} .rwyopt.pri:hover{background:var(--ds-accent-hover)} .rwyopt.pri span span{color:inherit} .rwyopt.pri kbd{border-color:currentColor;color:inherit}
 .rwyreply{display:flex;gap:var(--ds-space-8)} .rwyreply input{flex:1;min-width:0;height:28px;padding:0 var(--ds-space-8);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-sm);background:var(--ds-bg-canvas);color:var(--ds-fg-default);font:var(--ds-type-body)} .rwyreply input::placeholder{color:var(--ds-fg-muted)} .rwyreply input:focus{outline:none;box-shadow:var(--ds-ring)}
 .rwyhold{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0;font:var(--ds-type-label);color:var(--ds-status-needs-fg)} .rwycard.land .rwyhold{color:var(--ds-status-your-move-fg)} .rwyhold .ic{flex-shrink:0} .rwyhold span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rwynext{display:flex;flex-direction:column;align-items:flex-start;margin-top:var(--ds-space-8)!important} .rwynext .btn{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.rwynext{display:flex;flex-direction:column;align-items:flex-start;margin-top:var(--ds-space-8)!important} .rwynext .btn{max-width:100%;overflow:hidden;text-overflow:ellipsis} .rwynext .ic{flex-shrink:0;color:var(--ds-status-needs-fg)}
 .rwypr{flex-shrink:0;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap} a.rwypr{color:var(--ds-accent-fg);text-decoration:none;border-radius:var(--ds-radius-xs)} a.rwypr:hover{text-decoration:underline} a.rwypr:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 /* a change on its way: a line from Build to Merge, bright where it moved since you last looked */
-.rwytrack{display:grid;grid-template-columns:minmax(120px,1.1fr) minmax(180px,1.6fr) minmax(130px,1fr) 64px 28px;align-items:center;column-gap:var(--ds-space-24);min-height:36px;margin:0 calc(-1 * var(--ds-space-8));padding:0 var(--ds-space-8);border-radius:var(--ds-radius-sm)} li.rwytrack:hover{background:var(--ds-element-rest)}
+.rwytrack{display:grid;grid-template-columns:minmax(120px,1.1fr) minmax(180px,1.6fr) minmax(130px,1fr) 64px 28px;align-items:center;column-gap:var(--ds-space-24);min-height:36px;margin:0 calc(-1 * var(--ds-space-8));padding:0 var(--ds-space-8);border-radius:var(--ds-radius-sm)} li.rwytrack:hover,li.rwytrack.open{background:var(--ds-bg-surface)} li.rwytrack.open{margin-block:var(--ds-space-8);box-shadow:inset 0 0 0 1px var(--ds-border-subtle)}
 .rwytrack.hd{min-height:28px} .rwytrack.hd,.rwytrack.hd .rwyfor{font:var(--ds-type-caption);color:var(--ds-fg-muted)} .rwyt0{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0} .rwyt0 .ic{flex-shrink:0;color:var(--ds-fg-faint)} :is(.rwytrack,.rwymrow) .rwyt0 .rwypr,.rwyparts .rwypr{min-width:44px} .rwytrack .rwyfor{text-align:right;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .rwysince{display:flex;flex-wrap:wrap;gap:0 var(--ds-space-12)} .rwysince span{white-space:nowrap}
 .rwystages{display:grid;grid-template-columns:repeat(5,1fr)} .rwystages span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -773,9 +773,9 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwyt th{height:32px;padding:0 var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);text-align:left;border-bottom:1px solid var(--ds-border-subtle)}
 .rwyt td{padding:var(--ds-space-8);vertical-align:middle;border-bottom:1px solid var(--ds-border-subtle);color:var(--ds-fg-muted)} .rwyt tbody tr:last-child td{border-bottom:0}
 .rwyt th:nth-child(2){width:120px} .rwyt th.rwyc-done{width:172px} .rwyt th.rwyc-by{width:136px} .rwyt .rwyc-at{width:64px;text-align:right;font-variant-numeric:tabular-nums}
-.rwyparts li{display:flex;align-items:center;gap:var(--ds-space-8);min-height:28px} .rwyparts .rwyname{flex:0 1 auto} .rwyparts .rwyname:not([aria-current]){font:var(--ds-type-body)} .rwyparts .rwysay{flex:1;min-width:0} .rwypart{font:var(--ds-type-body);color:var(--ds-fg-muted)}
-.rwyrow.open td{border-bottom:0} .rwyunder>td{padding-bottom:var(--ds-space-16)}
-.rwyrow:hover td{background:var(--ds-element-rest)}
+.rwyparts li{display:flex;align-items:center;gap:var(--ds-space-8);min-height:28px;padding:0 var(--ds-space-8);border-radius:var(--ds-radius-sm)} .rwyparts li:has([aria-current]){background:var(--ds-element-active)} .rwyparts .rwyname{flex:0 1 auto} .rwyparts .rwyname:not([aria-current]){font:var(--ds-type-body)} .rwyparts .rwysay{flex:1;min-width:0} .rwypart{font:var(--ds-type-body);color:var(--ds-fg-muted)}
+.rwyrow.open td{border-bottom:0} .rwyrow.open td,.rwyunder>td{background:var(--ds-bg-surface)} .rwyunder>td{padding-bottom:var(--ds-space-16)}
+.rwyrow:hover td{background:var(--ds-bg-surface)}
 .rwyname{display:block;max-width:100%;padding:0;border:0;background:none;font:var(--ds-type-strong);color:var(--ds-fg-default);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:var(--ds-radius-xs)} .rwyname:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .rwysay{color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rwydone{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -784,11 +784,11 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .pill.rwy-needs{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)} .pill.rwy-off{background:var(--red-tint);color:var(--red-ink)} .pill.rwy-move{background:var(--yellow-tint);color:var(--yellow-ink)}
 .rwyrest{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4);padding:var(--ds-space-8)!important;font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .rwysec{margin-top:var(--ds-space-24)} .rwysec h2{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)}
-.rwytrail{display:flex;flex-direction:column;gap:var(--ds-space-12)} .rwytrail>h2 .btn:first-of-type{margin-left:auto} .rwytrack>.rwytrail{grid-column:1/-1;min-width:0;padding:var(--ds-space-8) 0 var(--ds-space-16)} .rwytrail>h2{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)} li.rwytrack.open:hover{background:none} .open .rwyname{white-space:normal;overflow-wrap:anywhere} .rwytrail .fsstripc{margin-bottom:var(--ds-space-8)} .rwytrail .fsnoff{margin-top:var(--ds-space-8)} .rwytrail>.rwyrest{padding-inline:0!important} .rwyrow.on{background:var(--ds-element-active)}  /* the part whose lanes show */
+.rwytrail{display:flex;flex-direction:column;gap:var(--ds-space-12)} .rwytrail>h2 .btn:first-of-type{margin-left:auto} .rwytrack>.rwytrail{grid-column:1/-1;min-width:0;padding:var(--ds-space-8) 0 var(--ds-space-16)} .rwytrail>h2{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)} .open .rwyname{white-space:normal;overflow-wrap:anywhere} .rwytrail .fsstripc{margin-bottom:var(--ds-space-8)} .rwytrail .fsnoff{margin-top:var(--ds-space-8)} .rwytrail>.rwyrest{padding-inline:0!important} .rwyrow.on{background:var(--ds-element-active)}  /* the part whose lanes show */
 .rwycalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .rwycalls li:last-child{border-bottom:0} .rwycalls div{min-width:0} .rwycalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .rwycalls span{font:var(--ds-type-label);overflow-wrap:anywhere} .rwycalls .btn{flex-shrink:0}
 .rwynone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .rwynone .ic{color:var(--ds-fg-faint)} .rwynone h2{font:var(--ds-type-title-sm)} .rwynone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 @container (max-width:860px){.rwyt .rwyc-done{display:none}}
-@container (max-width:760px){.rwytrack{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px 28px;padding-block:var(--ds-space-4)} .rwytrack .rwyline{grid-column:1/-1;grid-row:2;height:20px;margin:0 var(--ds-space-8)} .rwytrack .rwyline i,.rwytrack .rwyline::after{top:8px} .rwytrack .rwyline .d{top:4px} .rwystages{display:none}
+@container (max-width:760px){.rwytrack{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px 28px;padding-block:var(--ds-space-4)} .rwytrack .rwyline{grid-column:1/-1;grid-row:2;height:20px;margin:0 var(--ds-space-8)} .rwytrack .rwyline i,.rwytrack .rwyline::after{top:8px} .rwytrack .rwyline .d{top:4px} .rwystages{grid-column:1/-1;grid-row:2;margin:0 var(--ds-space-8)}
   .rwymrow{grid-template-columns:minmax(0,1fr) auto 28px} .rwymrow{padding-block:var(--ds-space-4)} .rwymrow .rwysum{grid-column:1/-1;grid-row:2} .rwymrow time{display:none}}
 @container (max-width:640px){.rwyt .rwyc-at{display:none} .rwytrack .rwyt0{grid-column:1/3} .rwytrack .rwysay{grid-column:1/-1;grid-row:3} .rwytrack.hd>:nth-child(3){visibility:hidden}}  /* names keep their room: the status goes under the line */
 @media (prefers-reduced-motion:reduce){.rwyline .c{transition:none}}
@@ -5797,7 +5797,7 @@ function runwayDecision(it, goal, first, titled = false){  // titled: the page a
   const facts = lines.filter(l => ASK_PART.test(l) && !(p && /^\W*goal\b/i.test(l))), rest = lines.filter(l => !ASK_PART.test(l)), name = p ? goalTitle({...p, campaign: null}) : it.meta;
   return h("section", {class: "rwycard" + (land ? " land" : ""), "aria-label": it.title, "data-ask": `${goal?.id || ""}\n${it.id}\n${askSame(it)}\n${it.menu || ""}`},
     h("div", {class: "rwyask"},
-      titled ? null : h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, name), prLink(p?.mr)),
+      titled ? null : h("div", {class: "rwyhold"}, icon(land ? "your-move" : "needs", 14), h("span", {title: name}, land && p ? "Ready for you" : name), prLink(p?.mr)),
       h("h2", {}, (land || it.tier === "drift") && p ? name : short(plain(q ? q.head : it.tier === "agent" ? it.text : it.title), 400)),
       q ? rest.slice(0, 4).map(l => safeHttpUrl(l) ? askPara(l) : h("p", {}, short(plain(l), 400))) : why ? h("p", {}, short(plain(why), 400)) : null,
       facts.length || best ? h("dl", {}, [...facts.map(l => [ASK_PART.exec(l)[1], l.replace(ASK_PART, "")]), ...(best ? [["Chief suggests", `${can[0].label}: ${best}`]] : [])].flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, short(plain(v), 400))])) : null,
@@ -5935,10 +5935,10 @@ function rwyLane(id, at){  // a row opens in place, one at a time (the lanes' id
   if (name()) { main.scrollTop += name().getBoundingClientRect().top - y; name().focus({preventScroll: true}) }
   scheduleDashSave();
 }
-function rwyTrail(p, g, top){  // an open row: what the change needs from you, then how it got here (Full send's lanes and log), and the ways on to its agent and its workspace
+function rwyTrail(p, g, top, listed = false){  // an open row: what the change needs from you, then how it got here (Full send's lanes and log), and the ways on to its agent and its workspace
   const of = chiefCopy(p), mine = g.chief.includes(p), title = goalTitle({...p, campaign: null}), own = g.items.filter(it => askOn(it, p)), asks = own.length ? own : g.items;
-  return [mine && g.cur.unit === "parts" ? h("p", {class: "rwypart"}, `Part of ${g.title}: ${g.cur.n} of ${g.cur.of} parts merged`) : null,
-    asks.includes(top) ? h("div", {}, h("button", {type: "button", id: "rwy-up", class: "btn sm", onclick: () => { const c = document.querySelector("#main .rwycard"); c?.scrollIntoView({block: "nearest"}); c?.querySelector("button, input")?.focus({preventScroll: true}) }}, "Show its question")) : null,
+  return [mine && !listed && g.cur.unit === "parts" ? h("p", {class: "rwypart"}, `Part of ${g.title}: ${g.cur.n} of ${g.cur.of} parts merged`) : null,
+    asks.includes(top) ? h("div", {}, h("button", {type: "button", id: "rwy-up", class: "btn sm", onclick: () => { const c = document.querySelector("#main .rwycard"); c?.scrollIntoView({block: "nearest"}); c?.querySelector("button, input")?.focus({preventScroll: true}) }}, top.tier === "land" ? "Show what’s ready" : "Show its question")) : null,
     ...asks.filter(it => it !== top).map(it => runwayDecision(it, g, false, true)),
     h("h2", {}, "How it got here",
       p.path ? h("button", {type: "button", id: "tj-" + cssId(p.name), class: "btn sm", "aria-label": `Jump to ${title}`, title: basementTip(p), onclick: () => toBasement(p)}, icon("terminal", 12), "Jump") : null,
@@ -5956,7 +5956,7 @@ function rwyGoalEl(g, now, top){  // a goal Chief hasn't got all of: its row, an
       many ? h("ul", {class: "rwyparts", "aria-label": "Parts"}, g.ps.map(q => h("li", {}, prSlot(q.mr), h("button", {type: "button", id: "tl-" + cssId(fsTwin(q)), class: "rwyname", "aria-current": q === p ? "true" : null, title: "Show how it got here", onclick: () => { ui.goalPart = fsTwin(q); renderMain() }}, goalTitle({...q, campaign: null})),
         h("span", {class: "rwysay"}, g.part.get(q).say, g.chief.includes(q) ? ", with Chief" : null)))) : null,
       more > 0 ? h("p", {class: "rwypart"}, `${more} more part${more > 1 ? "s aren't" : " isn't"} listed: no workspace is open for ${more > 1 ? "them" : "it"}`) : null,
-      rwyTrail(p, g, top)))) : null];
+      rwyTrail(p, g, top, true)))) : null];
 }
 function rwyReturn(p, g, title){  // off the runway, every held copy of its MR with it; the work itself isn't touched
   const k = mrKey(p), ps = g.held.filter(q => fsTwin(q) === fsTwin(p) || k && mrKey(q) === k);
@@ -5992,7 +5992,7 @@ function renderRunway(main){
   const has = !free ? "" : free < T ? `Chief has the other ${free === 1 ? "change" : `${free} changes`}` : `Chief has ${T === 1 ? "the one change" : T === 2 ? "both changes" : `all ${T} changes`}`;
   const sub = find ? "" : [bad && `${say.replace(/[.\s]+$/, "")}.`, sent && `Sent: “${short(sent.label, 80)}”.`, has && `${has}${sent && !n ? ", and will ask if that changes" : ""}.`, !T && goals.length && "Chief isn't driving anything yet.",
     (landed || went) && `${[landed && `${landed} merged`, went && `${went} moved forward`].filter(Boolean).join(" and ")} since you last looked.`, look && T && `${look} goal${look > 1 ? "s" : ""} without Chief could use a look.`].filter(Boolean).join(" ");
-  const goalOf = it => goals.find(g => g.items.includes(it)), ask = asks.find(it => it.id === ui.rwyAsk) || asks[0], next = find ? asks.filter(it => searchHit(null, it.title, it.text, it.meta, goalOf(it)?.title, it.actions.map(a => a.label).join(" "))) : asks.filter(it => it !== ask);
+  const goalOf = it => goals.find(g => g.items.includes(it)), ask = asks.find(it => it.id === ui.rwyAsk) || asks[0] || judged.flatMap(g => g.items).find(it => it.tier === "land"), next = find ? asks.filter(it => searchHit(null, it.title, it.text, it.meta, goalOf(it)?.title, it.actions.map(a => a.label).join(" "))) : asks.filter(it => it !== ask);
   const hits = next.length + T + merged.length + rows.length + calls.length, here = new Set(find ? [...tracks.map(x => x.g), ...rows].flatMap(g => g.every.map(fsTwin)) : []), mrs = new Set(merged.map(r => r.k));
   const more1 = !find ? 0 : new Set(arr(ui.snap?.pucks).filter(p => inView(p) && !here.has(fsTwin(p)) && !mrs.has(mrKey(p)) && matches(p)).map(fsTwin)).size;  // Center's: reviews, parked work, what has no goal
   if (find) SEARCH.top = next.length ? "rwy-n-0" : T ? "tr-" + cssId(fsTwin(tracks[0].p)) : merged.length ? "rm-" + cssId(merged[0].k) : rows.length ? "tg-" + cssId(rows[0].id) : null;
@@ -6008,7 +6008,7 @@ function renderRunway(main){
     h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, head), sub && !noGoals ? h("p", {role: "status"}, sub) : null)),
     ask && !find ? runwayDecision(ask, goalOf(ask), true) : null,
     find && hits ? h("div", {class: "rwyundo", role: "status"}, h("span", {}, hits === 1 ? "1 match" : `${hits} matches`), more1 ? h("button", {type: "button", id: "rwy-more", class: "btn quiet sm", onclick: () => toView("overview")}, `${more1} more in Center`) : null) : null,
-    next.length ? h("div", {class: "rwynext"}, next.slice(0, 3).map((it, i) => h("button", {type: "button", id: "rwy-n-" + i, class: "btn quiet sm", onclick: () => { ui.runwayAt = Date.now(); ui.rwyAsk = it.id; find ? setSearch("") : renderMain() }}, `${find ? "Question" : "Next"}: ${short(dqLine(it.title), 120)}`)),
+    next.length ? h("div", {class: "rwynext"}, next.slice(0, 3).map((it, i) => h("button", {type: "button", id: "rwy-n-" + i, class: "btn quiet sm", onclick: () => { ui.runwayAt = Date.now(); ui.rwyAsk = it.id; find ? setSearch("") : renderMain() }}, find ? icon("needs", 14) : null, `${find ? "Question" : "Next"}: ${short(dqLine(it.title), 120)}`)),
       next.length > 3 ? h("button", {type: "button", id: "rwy-queue", class: "btn quiet sm", onclick: () => window.mc.queue(true)}, `${next.length - 3} more waiting…`) : null) : null,
     T ? h("section", {class: "rwysec", "aria-label": "On the way"}, h("div", {class: "rwytrack hd", "aria-hidden": "true"}, h("span", {class: "rwysince"}, "On the way", h("span", {}, h("i", {class: "rwykey"}), `moved since ${fsDayClock(since)}`)), h("div", {class: "rwystages"}, RWY_STAGES.map(s => h("span", {}, s))), h("span", {}, "Now"), h("span", {class: "rwyfor"}, "With Chief")),
       h("ul", {}, tracks.map(x => rwyTrackEl(x, since, find ? null : ask)))) : null,

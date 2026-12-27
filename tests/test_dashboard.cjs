@@ -2325,6 +2325,9 @@ test("Runway: a change that waits on your go-ahead shows it in its open row", as
     await p.click("li.rwytrack .rwyname:has-text('Part 1')");
     assert.deepEqual([n, await p.locator(".rwytrail .rwycard.land").count()], [1, 1]);
     assert.ok(await p.locator(".rwytrail .rwycard.land button").count());
+    // with no question open, it takes the card under the heading, and its row points there
+    await p.evaluate(s => mc.update(s), {...s, scanned: 9, pucks: [b]});
+    assert.deepEqual([await p.locator(".rwy > .rwycard.land").count(), await p.locator(".rwytrail .rwycard").count(), await p.textContent("#rwy-up")], [1, 0, "Show what’s ready"]);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
