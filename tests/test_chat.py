@@ -2824,7 +2824,9 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     monkeypatch.setattr(chat, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("run should not be called")))
     (tmp_path / chat.RESETTING).write_text("resetting")
-    chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "rotate_generation_unlocked", lambda: (_ for _ in ()).throw(OSError("disk full")))
+        chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and "Clear" in events[-1]["text"]
     (tmp_path / chat.RESETTING).unlink()
     my_birth = chat.auto.process_start(os.getpid())
@@ -2847,6 +2849,11 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
     assert events[-1]["ok"] is False and "Claude" in events[-1]["text"]
     assert [r["rule"] for r in chat.take_approvals([aid])] == ["WebSearch"]
     assert chat.take_approvals([aid]) == []
+    # When finishing an interrupted Clear succeeds, stale approvals are cleared and never run.
+    aid2 = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q2"}}])[0]["id"]
+    (tmp_path / chat.RESETTING).write_text("")
+    chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid2,))
+    assert events[-1]["ok"] is False and not (tmp_path / chat.RESETTING).exists() and chat.take_approvals([aid2]) == []
 
 
 # A fake `claude -p`: denied a compound command, and fine once Greenlight hands it the approved run's output.
@@ -6222,3 +6229,98 @@ def test_standing_instructions_in_another_encoding_still_reach_the_chat(tmp_path
     (tmp_path / "instructions.md").write_bytes("Always say hi.".encode("utf-16-le"))
     prompt = chat._turn_prompt(None)
     assert "Always say hi." in prompt and "\x00" not in prompt
+
+
+def test_full_disk_send_enospc_and_interrupted_clear_recovery(tmp_path, monkeypatch, capsys):
+    import diag, errno, pytest, traceback
+    from chat_core import fast_entry
+
+    # 1. `chat.py send` hitting ENOSPC in fast_entry exits with No space left on device (classified as disk_full) and no stdout.
+    full_dir = tmp_path / "full"
+    full_dir.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.setenv("CHAT_DIR", str(full_dir))
+    real_open = os.open
+
+    def fail_enospc(path, flags, mode=0o777):
+        if str(path).endswith(".in"):
+            raise OSError(errno.ENOSPC, "No space left on device", path)
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(fast_entry.os, "open", fail_enospc)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("hello"))
+    with pytest.raises(OSError) as exc_info:
+        fast_entry.maybe_run_fast(chat.__file__, ["send"])
+    tb_text = "".join(traceback.format_exception(exc_info.value))
+    assert exc_info.value.errno == errno.ENOSPC and diag.classify(exc_info.value) == "disk_full"
+    assert diag.classify(tb_text) == "disk_full" and capsys.readouterr().out == ""
+    monkeypatch.setattr(fast_entry.os, "open", real_open)
+
+    # 2. A half-written (0-byte) conversation.reset marker is finished on the next send without resuming old session or pruning RUN_TID.
+    chat_dir = tmp_path / "recover"
+    chat_dir.mkdir()
+    monkeypatch.setattr(chat, "DIR", str(chat_dir))
+    monkeypatch.setattr(chat, "CHAT", None)
+    monkeypatch.setattr(chat, "PIDFILE", str(chat_dir / "pid"))
+    monkeypatch.setattr(chat, "BGFILE", str(chat_dir / "bg.json"))
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    forgotten = []
+    monkeypatch.setattr(chat.decisions, "forget_chat", lambda **kw: forgotten.append(kw))
+    (chat_dir / "session").write_text("old-session")
+    (chat_dir / "asked").write_text("Merge #1?")
+    (chat_dir / chat.GENERATION).write_text("gen-before")
+    (chat_dir / chat.RESETTING).write_text("")  # 0-byte marker left when Clear failed to write
+    tid = "a" * 32
+    turns_dir = chat_dir / chat.TURNS
+    turns_dir.mkdir()
+    (turns_dir / f"{tid}.jsonl").write_text("")
+    monkeypatch.setattr(chat, "RUN_TID", tid)
+    monkeypatch.setenv(chat.TURN_GEN, "gen-before")
+    seen_session = []
+
+    def fake_turn_owned(text, *a, **kw):
+        seen_session.append((chat.session("claude"), (chat_dir / chat.RESETTING).exists(), (chat_dir / "asked").exists()))
+        return {"e": "done", "ok": True, "text": f"fresh: {text}", "context": 0, "window": None, "ms": None}
+
+    monkeypatch.setattr(chat, "_turn_owned", fake_turn_owned)
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("hello after disk space returns", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is True and events[-1]["text"] == "fresh: hello after disk space returns", events
+    assert seen_session == [(None, False, False)]
+    assert forgotten and (chat_dir / chat.GENERATION).read_text() != "gen-before"
+    assert (turns_dir / f"{tid}.jsonl").exists()  # active runner's turn log survives Clear recovery
+
+    # 3. A turn queued before a Clear that already rotated generation still gets "Cleared before it started."
+    (chat_dir / chat.RESETTING).write_text("")
+    monkeypatch.setenv(chat.TURN_GEN, "stale-gen")
+    events.clear()
+    chat.turn("stale send", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is False and "Cleared before it started" in events[-1]["text"]
+
+    # 4. A "question recovery needed" marker stays blocked while forget_chat fails, then finishes Clear once writes recover.
+    (chat_dir / chat.RESETTING).write_text("question recovery needed")
+    (chat_dir / "session").write_text("old-q-session")
+    (chat_dir / "asked").write_text("Approve?")
+    monkeypatch.delenv(chat.TURN_GEN, raising=False)
+    with monkeypatch.context() as mp:
+        mp.setattr(chat.decisions, "forget_chat", lambda **kw: (_ for _ in ()).throw(OSError("still full")))
+        events.clear()
+        chat.turn("yes", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is False and "Clear was interrupted" in events[-1]["text"]
+    assert (chat_dir / chat.RESETTING).exists() and (chat_dir / "session").read_text() == "old-q-session"
+    forgotten.clear()
+    seen_session.clear()
+    events.clear()
+    chat.turn("try again", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is True and events[-1]["text"] == "fresh: try again"
+    assert forgotten and seen_session == [(None, False, False)]
+
+    # 5. Compact after an interrupted Clear finishes Clear and does not run /compact on a cleared session.
+    (chat_dir / chat.RESETTING).write_text("")
+    (chat_dir / "session").write_text("old-compact-session")
+    seen_session.clear()
+    events.clear()
+    chat.turn("/compact", "claude-haiku-5-5", None, compact=True)
+    assert events[-1]["ok"] is False and "Nothing to compact" in events[-1]["text"]
+    assert not (chat_dir / chat.RESETTING).exists() and not (chat_dir / "session").exists() and seen_session == []

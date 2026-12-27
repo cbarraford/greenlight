@@ -1072,6 +1072,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && Diag.classify("HTTP 429 rate limit") == "rate_limit"
           && Diag.classify("Traceback (most recent)") == "traceback"
           && Diag.classify("Traceback (most recent call last):\nPermissionError: [Errno 13] Permission denied: '/Users'") == "traceback"
+          && Diag.classify("Traceback (most recent call last):\n  File \"scripts/chat_core/fast_entry.py\", line 230\nOSError: [Errno 28] No space left on device: '/tmp/turns/1.in'") == "disk_full"
+          && Diag.classify("Traceback (most recent call last):\nOSError: [Errno 122] Disk quota exceeded") == "disk_full"
+          && Diag.classify("Traceback (most recent call last):\nOSError: [Errno 69] Disc quota exceeded") == "disk_full"
+          && Diag.classify("ENOSPC") == "disk_full"
           && Diag.classify("") == "none" && Diag.classify("weird") == "other"
           && Diag.verb("python3 /x/scripts/dash.py task repos") == "dash.task"
           && Diag.verb("echo hi") == "shell" && Diag.cpu() >= 0 && Diag.rss() > 0)

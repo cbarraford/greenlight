@@ -2046,14 +2046,19 @@ def _turn_running_unlocked(path=None):
     return bool(pid_matches(pid_record()))
 
 
-def _check_turn_ready_unlocked(path, model, approve_ids):
+def _check_turn_ready_unlocked(path, model, approve_ids, compact=False):
     """Verify the chat is free to start a turn (caller holds scope_lock); returns (birth, None) or (None, err_text)."""
-    if os.path.exists(os.path.join(DIR, RESETTING)):
-        return None, "This chat's Clear was interrupted; clear it again before sending."
     if (sent_in := os.environ.pop(TURN_GEN, "")) and sent_in != generation_unlocked():  # a Clear came after send started it
         return None, "Cleared before it started."
     if (stopped := os.environ.pop(_cc_fast.TURN_STOP, None)) is not None and stopped != _cc_fast.last_stop(DIR):
         return None, "Stopped"
+    if os.path.exists(os.path.join(DIR, RESETTING)):
+        try:
+            _clear_chat_unlocked(keep_tid=RUN_TID)
+        except OSError:
+            return None, "This chat's Clear was interrupted; clear it again before sending."
+        if compact:
+            return None, "Nothing to compact yet."
     adopt_legacy_scope_unlocked()
     if _turn_running_unlocked(path):
         return None, "Another message is still running in this chat."
@@ -2084,7 +2089,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
         TURN.pop(k, None)
     TURN.update(t0=time.monotonic(), turn_kind=turn_diag_kind(text, compact, approve_ids))
     with scope_lock():
-        birth, ready_err = _check_turn_ready_unlocked(path, model, approve_ids)
+        birth, ready_err = _check_turn_ready_unlocked(path, model, approve_ids, compact=compact)
         if ready_err:
             return emit(e="done", ok=False, text=ready_err, context=0, window=None, ms=None)
         delivery = os.path.join(DIR, QUESTION_DELIVERY + scope_suffix())
@@ -3160,14 +3165,14 @@ def runner_alive(tid):
         return False
 
 
-def prune_turns(everything=False, now=None):
+def prune_turns(everything=False, now=None, keep=""):
     """Delete the files of turns whose runner is gone: all of them (Clear), or those older than TURN_KEEP."""
     now = time.time() if now is None else now
     gone = []
     for log in glob.glob(os.path.join(DIR, TURNS, "*.jsonl")):
         tid = os.path.basename(log)[:-6]
         with contextlib.suppress(OSError):
-            if TURN_ID.fullmatch(tid) and (everything or now - os.path.getmtime(log) > TURN_KEEP) and not runner_alive(tid):
+            if tid != keep and TURN_ID.fullmatch(tid) and (everything or now - os.path.getmtime(log) > TURN_KEEP) and not runner_alive(tid):
                 for f in turn_paths(tid):
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(f)
@@ -3264,6 +3269,7 @@ def run_turn(tid, args):
         sys.stdin = io.StringIO(data)
         dispatch(args)
     finally:
+        RUN_TID = ""
         print(json.dumps(END), flush=True)
 
 
@@ -3285,31 +3291,36 @@ def main():
     sys.exit(follow(tid, child=child))
 
 
+def _clear_chat_unlocked(keep_tid=""):
+    """Finish clearing this chat window's conversation state (caller holds scope_lock)."""
+    with open(os.path.join(DIR, RESETTING), "w") as fh:
+        fh.write("resetting")
+    scoped = glob.glob(os.path.join(DIR, "members_scope-*")) + glob.glob(os.path.join(DIR, "asked_scope-*")) + \
+        glob.glob(os.path.join(DIR, "session*_scope-*"))
+    for suffix in {m.group() for p in scoped if (m := LEGACY_SCOPE.search(os.path.basename(p)))} | {WINDOW_SCOPE}:
+        decisions.forget_chat(chat=(CHAT or "main") + suffix)
+    decisions.forget_chat(chat=CHAT)
+    cancel_running_unlocked()
+    _cc_warm.reset(DIR)
+    rotate_generation_unlocked()
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(DIR, ACTIVE_TURN))
+    for f in [SEEN, "board", "continuation.json", "continuation_window.json"] + [os.path.basename(p) for p in glob.glob(os.path.join(DIR, "session*")) +
+                                                    glob.glob(os.path.join(DIR, "asked*")) + glob.glob(os.path.join(DIR, "members_scope-*")) +
+                                                    glob.glob(os.path.join(DIR, QUESTION_DELIVERY + "*")) +
+                                                    glob.glob(os.path.join(DIR, QUESTION_STALE_REASON + "*")) +
+                                                    glob.glob(os.path.join(DIR, APPROVALS + "*"))]:
+        if os.path.exists(os.path.join(DIR, f)):
+            os.remove(os.path.join(DIR, f))
+    attach.clear(DIR)
+    prune_turns(everything=True, keep=keep_tid)  # the old conversation's replies; a turn still stopping keeps its file until it's done
+    os.remove(os.path.join(DIR, RESETTING))
+
+
 def clear_chat():
     """Clear starts a new conversation for this entire Center window; each Center has its own CHAT_DIR."""
     with scope_lock():
-        with open(os.path.join(DIR, RESETTING), "w") as fh:
-            fh.write("resetting")
-        scoped = glob.glob(os.path.join(DIR, "members_scope-*")) + glob.glob(os.path.join(DIR, "asked_scope-*")) + \
-            glob.glob(os.path.join(DIR, "session*_scope-*"))
-        for suffix in {m.group() for p in scoped if (m := LEGACY_SCOPE.search(os.path.basename(p)))} | {WINDOW_SCOPE}:
-            decisions.forget_chat(chat=(CHAT or "main") + suffix)
-        decisions.forget_chat(chat=CHAT)
-        cancel_running_unlocked()
-        _cc_warm.reset(DIR)
-        rotate_generation_unlocked()
-        with contextlib.suppress(OSError):
-            os.remove(os.path.join(DIR, ACTIVE_TURN))
-        for f in [SEEN, "board", "continuation.json", "continuation_window.json"] + [os.path.basename(p) for p in glob.glob(os.path.join(DIR, "session*")) +
-                                                        glob.glob(os.path.join(DIR, "asked*")) + glob.glob(os.path.join(DIR, "members_scope-*")) +
-                                                        glob.glob(os.path.join(DIR, QUESTION_DELIVERY + "*")) +
-                                                        glob.glob(os.path.join(DIR, QUESTION_STALE_REASON + "*")) +
-                                                        glob.glob(os.path.join(DIR, APPROVALS + "*"))]:
-            if os.path.exists(os.path.join(DIR, f)):
-                os.remove(os.path.join(DIR, f))
-        attach.clear(DIR)
-        prune_turns(everything=True)  # the old conversation's replies; a turn still stopping keeps its file until it's done
-        os.remove(os.path.join(DIR, RESETTING))
+        _clear_chat_unlocked()
 
 
 def stop_chat():

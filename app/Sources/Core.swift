@@ -1935,7 +1935,7 @@ final class Core: ObservableObject {
             if self?.run === r { self?.proc = p } else if p.isRunning { p.terminate() }
         }, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
             guard let self, self.run === r, !r.gotDone else { return }
-            self.lost(r, result.exitCode)
+            self.lost(r, result.exitCode, stderrClass: Diag.classify(result.stderrTail))
         })
     }
 
@@ -1973,7 +1973,7 @@ final class Core: ObservableObject {
                 self.finish(r, ok: false, text: r.resumed ? "The reply that was running when Greenlight quit is gone." : "This reply is no longer on \(hostDisplayName(r.runHost)).")
                 return
             }
-            self.lost(r, result.exitCode)
+            self.lost(r, result.exitCode, stderrClass: Diag.classify(result.stderrTail))
         })
     }
 
@@ -1986,7 +1986,7 @@ final class Core: ObservableObject {
     /// The connection ended before the reply. Quitting: the turn goes on, and the next launch follows it. A dropped connection:
     /// the turn still runs on the host, so follow it again (five tries, backing off from refollowDelay: about a minute) before
     /// calling it lost; even then its id stays, so the next launch picks the reply up.
-    private func lost(_ r: Run, _ code: Int32) {
+    private func lost(_ r: Run, _ code: Int32, stderrClass: String = "none") {
         if Core.quitting { return }
         if let id = r.turnId, !r.stopping, r.refollows < 5 {
             let wait = Core.refollowDelay * Double(1 << r.refollows)
@@ -1999,16 +1999,26 @@ final class Core: ObservableObject {
             return
         }
         if !r.stopping, let id = r.turnId { savePending(r, id, as: lostKey) }  // still running there: the next launch follows it
-        finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code))
+        finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code, stderrClass: stderrClass))
     }
 
-    /// Why a turn ended without its reply: a Mac with no greenlight to run gets the fix, not a dropped-connection notice.
-    static func lostText(_ h: String, _ code: Int32, server: String = host) -> String {
+    /// Why a turn ended without its reply: a Mac with no greenlight to run, a full disk, or a script traceback get their own
+    /// explanation rather than a dropped-connection notice; ssh exits (255) and signals still report a lost connection.
+    static func lostText(_ h: String, _ code: Int32, stderrClass: String = "none", server: String = host) -> String {
         if code == misfit { return "This app and the Greenlight on \(hostDisplayName(h)) are different versions. Help › Set Up Greenlight says which one to update." }
         if isLocalHost(h) && !isLocalHost(server) && (code == localBackendMissing || (code == 2 && !FileManager.default.fileExists(
             atPath: (hostPaths(for: h, defaultHost: server).code as NSString).expandingTildeInPath + "/scripts/chat.py"))) {
             return "Greenlight's scripts aren't on this Mac, and copying them from \(server) failed (exit \(code)). "
                 + "Check that this Mac can ssh to \(server), or set localGreenlightCode to a greenlight checkout here."
+        }
+        if (1..<128).contains(code) {
+            if stderrClass == "disk_full" {
+                let who = isLocalHost(h) ? "This Mac" : hostDisplayName(h)
+                return "\(who)'s disk is full. Free some space and send again."
+            }
+            if stderrClass == "traceback" {
+                return "Greenlight's script failed on \(hostDisplayName(h)) (exit \(code))."
+            }
         }
         return "Lost the connection to \(hostDisplayName(h)) (exit \(code))."
     }
