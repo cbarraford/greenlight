@@ -490,6 +490,7 @@ final class RulesStore: ObservableObject {
     }
     func pickKind(_ k: String) {
         guard k != kind, mayDrop(promptEdited ? ["prompt"] : [], of: repo) else { return }
+        if lifecycleLoaded && autoLoaded { repoError = "" }  // it was the last prompt's
         kind = k; getPrompt()
     }
     /// pick, for a click: never over edits without asking, and never reload a repo that's already open.
@@ -530,6 +531,7 @@ final class RulesStore: ObservableObject {
     func setConfig(_ key: String, _ text: String?, raw: Bool = false) {
         guard !repo.isEmpty else { return }
         let r = repo, seq = nextCfgSeq(for: r)
+        cfgLoading = ""  // a load still on its way is dropped now: if this fails, reopening asks again
         let draftAtSubmit = cfgDraft[key]
         var body: [String: Any] = ["key": key]
         if let text {
@@ -660,7 +662,7 @@ final class RulesStore: ObservableObject {
             guard let self else { return }
             self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
                 guard let self, self.repo == r else { return }
-                let edited = self.kind == k && self.promptNow != sent, typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
+                let edited = self.kind == k && self.promptLoaded && self.promptNow != sent, typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
                 self.gotReview(j)
                 if edited { (self.review, self.reviewOwn, self.promptModel, self.promptEffort) = typed }  // typed while the save ran
                 if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
@@ -721,9 +723,9 @@ final class RulesStore: ObservableObject {
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-set", r), on: "local", stdin: s)
             }
-            let edited = self.repo == r && self.lifecycleNow != sent, typed = (self.stages, self.options, self.rules, self.checklist, self.intro)
+            let edited = self.repo == r && self.lifecycleLoaded && self.lifecycleNow != sent, typed = (self.stages, self.options, self.rules, self.checklist, self.intro)
             self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
-            if edited {  // typed while the save ran; the host saves by itself
+            if edited {  // typed while the save ran (not a page blanked by leaving and coming back); the host saves by itself
                 let host = self.options["host"]
                 (self.stages, self.options, self.rules, self.checklist, self.intro) = typed; self.options["host"] = host
             }
