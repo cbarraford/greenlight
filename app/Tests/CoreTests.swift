@@ -881,6 +881,20 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.finish(rInFlight, ok: true, text: "Still open: fix verifiers?\nOptions: Yes, fix | No",
                  questionStatus: "saved", questionID: "qf-3", supersededQuestionIDs: ["qf-2"])
     let queuedFailedReopened = mainC.waiting.contains { $0.id == qf2.id } && mainC.questions.first { $0.id == qf2.id }?.answer == nil
+    // Failed queued chat answer when successor has RELABELLED options (Q3 stays open): Q2 must stay closed "(superseded)" instead of reopening beside Q3
+    mainC.questions = []; mainC.queue = []
+    mainC.finish(Run("qrel-0", on: host), ok: true, text: "Merge #10?\nOptions: Yes | No", questionStatus: "saved", questionID: "qr-2")
+    let qr2 = mainC.waiting.first!
+    let rInFlightRel = Run("qrel-1", on: host)
+    mainC.run = rInFlightRel
+    responder = { _, _, _ in (["{\"e\":\"done\",\"ok\":false,\"text\":\"usage limit\"}"], 0) }
+    mainC.answer(qr2, "Yes", send: true)  // queued because mainC.run != nil
+    mainC.ping(#"{"ts": 1798406250, "resolve_record": "qr-2", "reason": "superseded", "superseded": true, "superseded_by": "qr-3"}"#)
+    mainC.finish(rInFlightRel, ok: true, text: "Merge #10?\nOptions: Merge | Hold",
+                 questionStatus: "saved", questionID: "qr-3", supersededQuestionIDs: ["qr-2"])
+    let relabelledFailedKeptSingleOpen = mainC.waiting.count == 1
+        && mainC.waiting.first?.decisionID == "qr-3"
+        && mainC.questions.first { $0.id == qr2.id }?.answer == "(superseded)"
     // Distinct questions remain independently open
     mainC.questions = []
     mainC.finish(Run("q-a", on: host), ok: true, text: "Merge #10?\nOptions: Yes, merge it | No", questionStatus: "saved", questionID: "aa-1")
@@ -932,7 +946,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.onQuestionsChanged = {}; mainC.onResolveRecord = { _, _, _, _, _, _, _ in }
     check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
           ver1Superseded && ver1BannerRetracted && onlyOneVerifierOpen && verifierZeroOpen
-          && midTurnSuppressed && backendAlreadyHandled && relabelledDeduped && delayedDidNotSuppressFresh && queuedFailedReopened
+          && midTurnSuppressed && backendAlreadyHandled && relabelledDeduped && delayedDidNotSuppressFresh && queuedFailedReopened && relabelledFailedKeptSingleOpen
           && distinctKept && recoveryDeduped
           && viewsOk && inboxSectionsOk && pingRetiredWithAnswer && l1ChatRetired && changedHits > 0)
     let msgWithOpts = Msg(.greenlight, "Pick one"); msgWithOpts.options = ["a", "b"]

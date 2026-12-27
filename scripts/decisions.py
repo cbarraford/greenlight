@@ -599,6 +599,10 @@ _CHAT_STOPWORDS = frozenset({
     "they", "thing", "this", "those", "to", "up", "us", "want", "we", "what", "when", "where",
     "which", "will", "with", "would", "yes", "you", "your",
 })
+# Keep direction, scope, quantifier, and possessive words in ordered prompt comparison so opposite/wider questions never collide.
+_CHAT_ORDERED_FILLER = _CHAT_STOPWORDS - frozenset({
+    "all", "and", "both", "from", "in", "my", "on", "one", "only", "or", "our", "out", "to", "up", "your",
+})
 _GENERIC_CHAT_OPTIONS = frozenset({
     "yes", "no", "ok", "okay", "sure", "cancel", "skip", "continue", "proceed", "stop", "done",
     "later", "ignore", "dismiss", "leave", "leave it", "never mind", "nevermind", "both",
@@ -610,7 +614,9 @@ _REMINDER_CUE_RE = re.compile(
     r"reminder)\b",
     re.I,
 )
-_ANAPHORA_RE = re.compile(r"\b(?:it|them|either|both|which\s+one)\b|\b(?:this|that|those)\b(?!\s+[a-z]{3,})", re.I)
+_LEADING_READY_RE = re.compile(r"^\s*(?:are\s+you\s+)?ready\s+to\b", re.I)
+_TRAILING_NOT_ONLY_RE = re.compile(r",?\s*\bnot\s+only\b[^.?!]*$", re.I)
+_ANAPHORA_RE = re.compile(r"\b(?:it|them|this|that|those|either|both|which\s+one)\b", re.I)
 _CHOICE_PROMPT_RE = re.compile(r"\b(?:which|pick|choose|prefer|option|either)\b", re.I)
 _NUMBER_RE = re.compile(r"(?<![\w#!])(\d+(?:\.\d+)*)(?!\w)")
 _NEGATION_RE = re.compile(r"\b(?:not|don't|dont|never|without)\b(?!\s+only\b)", re.I)
@@ -618,8 +624,8 @@ _PROMPT_REF_RE = re.compile(r"(?<![\w#!])([#!]\d+)(?!\d)")
 _MD_LINK_RE = re.compile(r"\[([^\[\]\n]*)\]\([^)\s]*\)")
 
 
-def _emit_outbox(ev: dict[str, Any]) -> None:
-    """Append an event to outbox.jsonl without importing greenlight.py."""
+def _emit_outbox(ev: dict[str, Any]) -> bool:
+    """Append an event to outbox.jsonl without importing greenlight.py. Returns True on success."""
     state = _state()
     try:
         state.mkdir(parents=True, exist_ok=True)
@@ -634,8 +640,10 @@ def _emit_outbox(ev: dict[str, Any]) -> None:
                 if fh.read(1) != b"\n":
                     fh.write(b"\n")
             fh.write((json.dumps({"ts": int(time.time())} | ev) + "\n").encode())
+        return True
     except OSError as exc:
         diag.event("decisions", op="outbox", **diag.failure(exc))
+        return False
 
 
 def _retire_outbox(
@@ -647,10 +655,10 @@ def _retire_outbox(
     superseded: bool = False,
     superseded_by: str | None = None,
     chat: str | None = None,
-) -> None:
+) -> bool:
     """Broadcast a record's closure/answer on outbox.jsonl so every surface and client retires it."""
     if not rec_id:
-        return
+        return False
     ev: dict[str, Any] = {"resolve_record": rec_id, "reason": reason}
     if answered is not None:
         ev["answered"] = answered
@@ -662,7 +670,7 @@ def _retire_outbox(
         ev["superseded_by"] = superseded_by
     if chat:
         ev["chat"] = chat
-    _emit_outbox(ev)
+    return _emit_outbox(ev)
 
 
 def _strip_md(text: str) -> str:
@@ -718,6 +726,20 @@ def _chat_content_tokens(text: str) -> set[str]:
     return tokens
 
 
+def _chat_ordered_tokens(text: str) -> tuple[str, ...]:
+    """Ordered stemmed tokens keeping direction, quantifier, and scope words."""
+    norm = _norm_chat_text(text)
+    out: list[str] = []
+    for raw in norm.split():
+        tok = raw.strip(".-")
+        if tok and tok not in _CHAT_ORDERED_FILLER:
+            out.append(_stem_token(tok))
+    return tuple(out)
+
+
+_GENERIC_CHAT_OPTION_TOKENS: frozenset[str] = frozenset().union(*(_chat_content_tokens(w) for w in _GENERIC_CHAT_OPTIONS))
+
+
 def _explicit_targets_in(rec: dict[str, Any], haystack: str) -> set[str]:
     targets = {m.group(1) for m in _PROMPT_REF_RE.finditer(haystack)}
     ws_names: set[str] = set()
@@ -731,18 +753,20 @@ def _explicit_targets_in(rec: dict[str, Any], haystack: str) -> set[str]:
 
 
 class _ChatQuestion(NamedTuple):
-    text: str
     norm_full: str
-    para: str
     norm_prompt: str
     options: tuple[str, ...]
-    targets: frozenset[str]
+    prompt_targets: frozenset[str]
+    context_targets: frozenset[str]
     numbers: frozenset[str]
     negated: bool
     anaphoric: bool
     choice_prompt: bool
     has_cue: bool
+    prompt_seq: tuple[str, ...]
+    core_prompt_seq: tuple[str, ...]
     prompt_tokens: frozenset[str]
+    core_prompt_tokens: frozenset[str]
     para_tokens: frozenset[str]
     full_tokens: frozenset[str]
     option_tokens: frozenset[str]
@@ -753,39 +777,41 @@ def _parse_chat_question(rec: dict[str, Any]) -> _ChatQuestion:
     para = _chat_asking_paragraph(text)
     prompt = _chat_question_prompt(text)
     has_cue = bool(_REMINDER_CUE_RE.search(text))
-    cue_free_prompt = _REMINDER_CUE_RE.sub(" ", prompt)
-    opts = tuple(_norm_chat_text(str(o)) for o in (rec.get("options") or ()) if _norm_chat_text(str(o)))
+    cue_free = _REMINDER_CUE_RE.sub(" ", prompt)
+    if has_cue:
+        cue_free = _LEADING_READY_RE.sub("", cue_free.lstrip(" :-"))
+    core_prompt = _TRAILING_NOT_ONLY_RE.sub("", cue_free.rstrip(" ?.!"))
+    opts = tuple(filter(None, (_norm_chat_text(str(o)) for o in (rec.get("options") or ()))))
     opts_s = " ".join(opts)
-    anaphoric = bool(_ANAPHORA_RE.search(cue_free_prompt))
-    prompt_toks = frozenset(_chat_content_tokens(cue_free_prompt))
-    para_toks = frozenset(_chat_content_tokens(_REMINDER_CUE_RE.sub(" ", para)))
-    targets = _explicit_targets_in(rec, para + " " + opts_s)
-    if not targets and anaphoric and len(para_toks) <= len(prompt_toks):
-        targets = _explicit_targets_in(rec, text + " " + opts_s)
+    prompt_targets = _explicit_targets_in(rec, prompt + " " + opts_s)
+    para_targets = _explicit_targets_in(rec, para + " " + opts_s)
+    context_targets = para_targets or _explicit_targets_in(rec, text + " " + opts_s)
     return _ChatQuestion(
-        text=text,
         norm_full=_norm_chat_text(text),
-        para=para,
-        norm_prompt=_norm_chat_text(cue_free_prompt),
+        norm_prompt=_norm_chat_text(cue_free),
         options=opts,
-        targets=frozenset(targets),
-        numbers=frozenset(_NUMBER_RE.findall(cue_free_prompt)),
-        negated=bool(_NEGATION_RE.search(cue_free_prompt)),
-        anaphoric=anaphoric,
-        choice_prompt=bool(_CHOICE_PROMPT_RE.search(cue_free_prompt)),
+        prompt_targets=frozenset(prompt_targets),
+        context_targets=frozenset(context_targets),
+        numbers=frozenset(_NUMBER_RE.findall(cue_free)),
+        negated=bool(_NEGATION_RE.search(cue_free)),
+        anaphoric=bool(_ANAPHORA_RE.search(core_prompt)),
+        choice_prompt=bool(_CHOICE_PROMPT_RE.search(core_prompt)),
         has_cue=has_cue,
-        prompt_tokens=prompt_toks,
-        para_tokens=para_toks,
+        prompt_seq=_chat_ordered_tokens(cue_free),
+        core_prompt_seq=_chat_ordered_tokens(core_prompt),
+        prompt_tokens=frozenset(_chat_content_tokens(cue_free)),
+        core_prompt_tokens=frozenset(_chat_content_tokens(core_prompt)),
+        para_tokens=frozenset(_chat_content_tokens(_REMINDER_CUE_RE.sub(" ", para))),
         full_tokens=frozenset(_chat_content_tokens(text)),
         option_tokens=frozenset(_chat_content_tokens(opts_s)),
     )
 
 
 def _has_specific_option(opts: tuple[str, ...]) -> bool:
-    for opt in opts:
-        if opt and opt not in _GENERIC_CHAT_OPTIONS and any(t not in _GENERIC_CHAT_OPTIONS for t in _chat_content_tokens(opt)):
-            return True
-    return False
+    return any(
+        opt not in _GENERIC_CHAT_OPTIONS and any(t not in _GENERIC_CHAT_OPTION_TOKENS for t in _chat_content_tokens(opt))
+        for opt in opts
+    )
 
 
 def _symmetric_subject_swap(tok_a: set[str] | frozenset[str], tok_b: set[str] | frozenset[str]) -> bool:
@@ -799,52 +825,61 @@ def _compatible_options(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
         return True
     if not qa.options or not qb.options or qa.anaphoric or qb.anaphoric or qa.choice_prompt or qb.choice_prompt:
         return False
-    allowed_a = qa.prompt_tokens | qa.option_tokens | _GENERIC_CHAT_OPTIONS
-    allowed_b = qb.prompt_tokens | qb.option_tokens | _GENERIC_CHAT_OPTIONS
+    allowed_a = qa.prompt_tokens | qa.option_tokens | _GENERIC_CHAT_OPTION_TOKENS
+    allowed_b = qb.prompt_tokens | qb.option_tokens | _GENERIC_CHAT_OPTION_TOKENS
     return qb.option_tokens <= allowed_a and qa.option_tokens <= allowed_b
 
 
-def _anaphoric_reminder_match(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
-    """Match an anaphoric question against a reminder that expands its pronoun without changing scope."""
-    if not qa.anaphoric:
+def _context_agrees(qa: _ChatQuestion, qb: _ChatQuestion, *, require_overlap: bool) -> bool:
+    """Verify surrounding context targets/tokens do not conflict across different subjects."""
+    if qa.context_targets and qb.context_targets and qa.context_targets != qb.context_targets:
         return False
-    if qa.prompt_tokens and qa.prompt_tokens <= qb.prompt_tokens and (qb.prompt_tokens - {"not"}) <= qa.para_tokens:
+    if not require_overlap:
+        return True
+    ctx_a = qa.para_tokens if len(qa.para_tokens) > len(qa.prompt_tokens) else qa.full_tokens
+    ctx_b = qb.para_tokens if len(qb.para_tokens) > len(qb.prompt_tokens) else qb.full_tokens
+    return bool(ctx_a & ctx_b) and not _symmetric_subject_swap(ctx_a, ctx_b)
+
+
+def _anaphoric_reminder_match(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
+    """Match an anaphoric question against a concrete reminder that expands its pronoun without changing scope."""
+    if not qa.anaphoric or qb.anaphoric:
+        return False
+    if qa.context_targets and qb.context_targets and qa.context_targets != qb.context_targets:
+        return False
+    if qa.prompt_tokens and qa.prompt_tokens <= qb.core_prompt_tokens and qb.core_prompt_tokens <= qa.para_tokens:
         return _compatible_options(qa, qb)
     if qb.has_cue and len(qa.options) >= 2 and qa.options == qb.options and _has_specific_option(qa.options):
-        body_shared = ((qa.full_tokens | qa.option_tokens) & qb.para_tokens) - _GENERIC_CHAT_OPTIONS
+        body_shared = ((qa.full_tokens | qa.option_tokens) & qb.para_tokens) - _GENERIC_CHAT_OPTION_TOKENS
         return len(body_shared) >= 2 and (len(body_shared - qa.option_tokens) >= 1 or len(body_shared) >= 3)
     return False
 
 
 def same_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
-    """Whether two chat questions in the same chat ask the same pending question (precision-first)."""
+    """Whether two chat questions in the same chat ask the same pending question (precision-first).
+
+    Requires matching explicit prompt targets, numbers, negation, and ordered prompt tokens (so reversed
+    operations, scope changes, and unrelated rewordings stay distinct), plus anaphoric pronoun expansion
+    and trailing ', not only ...' reminder qualifiers.
+    """
     qa, qb = _parse_chat_question(old), _parse_chat_question(new)
-    if (qa.targets or qb.targets) and qa.targets != qb.targets:
+    if (qa.prompt_targets or qb.prompt_targets) and qa.prompt_targets != qb.prompt_targets:
         return False
     if qa.numbers != qb.numbers or qa.negated != qb.negated:
         return False
     if qa.norm_full and qa.norm_full == qb.norm_full and qa.options == qb.options:
         return True
     exact_prompt = bool(qa.norm_prompt and qa.norm_prompt == qb.norm_prompt and len(qa.norm_prompt.split()) >= 2)
-    same_tokens = bool(len(qa.prompt_tokens) >= 2 and qa.prompt_tokens == qb.prompt_tokens)
-    if exact_prompt or same_tokens:
+    same_seq = bool(len(qa.prompt_seq) >= 2 and qa.prompt_seq == qb.prompt_seq)
+    same_core_reminder = bool(qb.has_cue and len(qa.core_prompt_seq) >= 2 and qa.core_prompt_seq == qb.core_prompt_seq)
+    if exact_prompt or same_seq or same_core_reminder:
         if not _compatible_options(qa, qb):
             return False
-        if not (qa.anaphoric or qb.anaphoric):
-            return True
-        if qa.options != qb.options:
+        needs_ctx = qa.anaphoric or qb.anaphoric or (not qa.prompt_targets and len(qa.core_prompt_tokens) <= 2)
+        if (qa.anaphoric or qb.anaphoric) and qa.options != qb.options:
             return False
-        ctx_a = qa.para_tokens if len(qa.para_tokens) > len(qa.prompt_tokens) else qa.full_tokens
-        ctx_b = qb.para_tokens if len(qb.para_tokens) > len(qb.prompt_tokens) else qb.full_tokens
-        return bool(ctx_a & ctx_b) and not _symmetric_subject_swap(ctx_a, ctx_b)
-    if _anaphoric_reminder_match(qa, qb):
-        return True
-    adds_and = " and " in qb.norm_prompt and " and " not in qa.norm_prompt
-    if (qb.has_cue and not adds_and and len(qa.prompt_tokens) >= 5 and qa.prompt_tokens <= qb.prompt_tokens
-            and len(qb.prompt_tokens - qa.prompt_tokens) <= 2
-            and len(qa.prompt_tokens) / len(qb.prompt_tokens) >= 0.80):
-        return _compatible_options(qa, qb)
-    return False
+        return _context_agrees(qa, qb, require_overlap=needs_ctx)
+    return _anaphoric_reminder_match(qa, qb)
 
 
 def _supersede_chat_duplicates(recs: list[dict[str, Any]], target: dict[str, Any], *, reason: str = "superseded") -> list[str]:
@@ -887,21 +922,29 @@ def _find_recorded_ping_answer(recs: list[dict[str, Any]], question: str, ans_te
     return next((r for r in reversed(recs) if r.get("via") == "ping" and r.get("question") == question and r.get("answer") == ans_text), None)
 
 
+def _publish_recorded_ping_retirement(rec_id: str, ans_text: str) -> bool:
+    """Emit resolve_record for a deliver()-recorded ping, marking `retired` only after outbox append succeeds."""
+    if not _retire_outbox(rec_id, "answered", answered=ans_text):
+        return False
+    with book() as recs:
+        for r in reversed(recs):
+            if r.get("id") == rec_id:
+                r["retired"] = True
+                break
+    return True
+
+
 def retire_delivered_ping(message: str) -> str | None:
     """Emit resolve_record once when Chief starts acting on a ping answer that deliver() already recorded."""
     m = REPLY_RE.fullmatch(reply_of(message))
     if not m or not m[2].strip():
         return None
     ans_text = m[2].strip()
-    retired_id: str | None = None
-    with book() as recs:
-        prior = _find_recorded_ping_answer(recs, m[1], ans_text)
-        if prior is not None and not prior.get("retired"):
-            prior["retired"] = True
-            retired_id = str(prior["id"])
-    if retired_id is not None:
-        _retire_outbox(retired_id, "answered", answered=ans_text)
-    return retired_id
+    prior = _find_recorded_ping_answer(load(), m[1], ans_text)
+    if prior is None or prior.get("retired"):
+        return None
+    rec_id = str(prior["id"])
+    return rec_id if _publish_recorded_ping_retirement(rec_id, ans_text) else None
 
 
 def _ask_chat_record(rec, chat):
@@ -1027,8 +1070,9 @@ def _follow_superseded_chat(recs, rec, chat):
     if cur is None or not is_open(cur):
         return None
     cur_q = _parse_chat_question(cur)
-    if (orig_q.options != cur_q.options or orig_q.targets != cur_q.targets
-            or orig_q.numbers != cur_q.numbers or orig_q.negated != cur_q.negated):
+    if (orig_q.options != cur_q.options or orig_q.prompt_targets != cur_q.prompt_targets
+            or orig_q.numbers != cur_q.numbers or orig_q.negated != cur_q.negated
+            or not same_chat_question(rec, cur)):
         return None
     return cur
 
@@ -1367,15 +1411,14 @@ def heard(message, chat=None):
                 prior = _find_recorded_ping_answer(recs, m[1], ans_text)
                 if prior is not None:
                     if not prior.get("retired"):
-                        prior["retired"] = True
-                        delivered_hit = (prior["id"], ans_text)
+                        delivered_hit = (str(prior["id"]), ans_text)
                 else:
                     r = record(m[1], "ping")
                     settle(r, ans_text, via)
                     recs.append(r)
                     settled_ping = r
         if delivered_hit is not None:
-            _retire_outbox(delivered_hit[0], "answered", answered=delivered_hit[1])
+            _publish_recorded_ping_retirement(delivered_hit[0], delivered_hit[1])
             return None  # the app's deliver() recorded it before this turn
         if settled_ping is None:
             return None  # already retired by retire_delivered_ping at turn start

@@ -399,7 +399,7 @@ def test_anti_slop_gate_and_proactive_pings(autonomy_env, monkeypatch):
     assert first and decisions.load()[-1]["kind"] == "proactive"
     decisions.dismiss("An optional idea?", "@generic-1")
     assert greenlight.ping("Another optional idea?\nOptions: yes | no", "@generic-2", proactive=True)["held"]
-    events = _outbox(home)
+    events = _outbox(home)  # 1 original ping + 1 dismissed resolve_record (second proactive ping stays held)
     assert len(events) == 2 and len([e for e in events if "text" in e]) == 1 and events[1].get("dismissed") is True and events[1].get("resolve_record")
 
     _reset(home)

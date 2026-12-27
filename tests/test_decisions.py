@@ -208,10 +208,12 @@ def test_menubar_chat_questions_and_multi_window_isolation(decisions_env):
     assert decisions.heard('(Replying to your chat question #1@dead-beef: "Which run?")\nwrong') is None
     assert all(r["answer"] is None for r in decisions.load() if r["id"] in (same_old, same_new))
     assert decisions.heard('(Replying to your chat question #2: "Which run?")\nsecond')["id"] == same_new
+    assert next(r for r in decisions.load() if r["id"] == same_old)["answer"] is None
     by_id = {r["id"]: r for r in decisions.load()}
     assert by_id[same_new]["answer"] == "second" and by_id[same_old]["closed"] == "superseded"
-    note_q = decisions.said("Which branch?\nOptions: main | dev")
-    assert decisions.heard('(Greenlight, not typed by the user: focus changed)\n(Replying to your chat question #1: "Which branch?")\nmain')["id"] == note_q
+    # Answering same_new supersedes same_old; still verify leading focus-changed note stripping on an open chat question.
+    same_old = decisions.said("Which run?\nOptions: first | second")
+    assert decisions.heard('(Greenlight, not typed by the user: focus changed)\n(Replying to your chat question #1: "Which run?")\nfirst')["id"] == same_old
 
     spoken = decisions.said("Speak or type?\nOptions: speak | type")
     assert decisions.heard('(Voice mode: answer aloud.)\n(Replying to your chat question #1: "Speak or type?")\nspeak')["id"] == spoken

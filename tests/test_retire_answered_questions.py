@@ -195,8 +195,8 @@ def test_distinct_chat_questions_stay_independently_open(env):
          "Dispatch an agent to fix the login page on Android?\nOptions: Yes | No"),
         ("Delete the staging database?\nOptions: Delete it | Keep a backup",
          "Delete the production database?\nOptions: Delete it | Keep a backup"),
-        ("Restart the runner on hedwig?\nOptions: Yes, restart it now | Leave it alone",
-         "Restart the runner on harry?\nOptions: Yes, restart it now | Leave it alone"),
+        ("Restart the runner on host-a?\nOptions: Yes, restart it now | Leave it alone",
+         "Restart the runner on host-b?\nOptions: Yes, restart it now | Leave it alone"),
         ("I rebased the auth branch. Should I push it?\nOptions: Yes | No",
          "The billing branch has a fix. Should I push it?\nOptions: Yes | No"),
         ("PR #10 is ready.\n\nShould I merge it?\nOptions: Yes | No",
@@ -228,6 +228,32 @@ def test_distinct_chat_questions_stay_independently_open(env):
          "Should I not merge the parser fix today?\nOptions: Yes | No"),
         ("Should I merge the parser fix #10 now?\nOptions: Yes | No",
          "Should I merge the parser fix #10 now?\nOptions: Keep it | Delete it"),
+        # Ordered direction, scope/quantifiers, &, and action modifiers must stay distinct.
+        ("Copy staging to production?\nOptions: Yes | No",
+         "Copy production to staging?\nOptions: Yes | No"),
+        ("Switch from opus to sonnet?\nOptions: Yes | No",
+         "Switch from sonnet to opus?\nOptions: Yes | No"),
+        ("Copy the backup to staging?\nOptions: Yes | No",
+         "Copy the backup from staging?\nOptions: Yes | No"),
+        ("Delete the old branches?\nOptions: Yes | No",
+         "Delete all the old branches?\nOptions: Yes | No"),
+        ("Delete the backup?\nOptions: Yes | No",
+         "Delete all the backups?\nOptions: Yes | No"),
+        ("Should I merge the parser fix to main tonight?\nOptions: Yes | No",
+         "Still open: should I force merge the parser fix to main tonight?\nOptions: Yes | No"),
+        ("Should I delete the old runner logs on host-a tonight?\nOptions: Yes | No",
+         "Still open: should I delete the old runner logs on host-a & host-b tonight?\nOptions: Yes | No"),
+        # Demonstrative / subjectless / double-anaphoric prompts must respect surrounding PR & subject context.
+        ("PR #10 is ready.\n\nShould I merge this now?\nOptions: Yes | No",
+         "PR #11 is ready.\n\nShould I merge this now?\nOptions: Yes | No"),
+        ("PR #10 is ready.\n\nShould I merge this branch?\nOptions: Yes | No",
+         "PR #11 is ready.\n\nShould I merge this branch?\nOptions: Yes | No"),
+        ("PR #10 is ready.\n\nShould I go ahead and merge?\nOptions: Yes | No",
+         "PR #11 is ready.\n\nShould I go ahead and merge?\nOptions: Yes | No"),
+        ("PR #10 is ready.\n\nShould I proceed?\nOptions: Yes | No",
+         "PR #11 is ready.\n\nShould I proceed?\nOptions: Yes | No"),
+        ("The staging backup is old. Should I delete it?\nOptions: Yes | No",
+         "The production backup is old. Want me to delete it?\nOptions: Yes | No"),
     ]
     for q_a, q_b in pairs:
         rec_a, rec_b = decisions.record(q_a, "chat"), decisions.record(q_b, "chat")
@@ -243,12 +269,17 @@ def test_distinct_chat_questions_stay_independently_open(env):
 
 
 def test_short_reminder_with_matching_target_supersedes(env):
-    """Short reminder ('Merge #10?' -> 'Still open: merge #10?') supersedes the earlier open copy."""
+    """Short reminders ('Merge #10?' -> 'Still open: merge #10?' or 'Still open: ready to merge #10?') and status-sentence preambles supersede cleanly."""
     q1 = decisions.said("Merge #10?\nOptions: Yes | No")
-    q2 = decisions.said("Still open: merge #10?\nOptions: Yes | No")
+    q2 = decisions.said("Still open: ready to merge #10?\nOptions: Proceed | Cancel")
     recs = {r["id"]: r for r in decisions.load()}
     assert recs[q1]["closed"] == "superseded" and recs[q1]["superseded_by"] == q2
     assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
+    # A PR mentioned only in a preceding status sentence does not block a concrete repeat.
+    q3 = decisions.said("Rebased #42. Should I restart the runner on host-a?\nOptions: Yes | No")
+    q4 = decisions.said("Still open: should I restart the runner on host-a?\nOptions: Yes | No")
+    recs = {r["id"]: r for r in decisions.load()}
+    assert recs[q3]["closed"] == "superseded" and recs[q3]["superseded_by"] == q4
 
 
 def test_relabelled_options_on_identical_question_supersede_without_chaining_incompatible_queued_answer(env):
@@ -301,7 +332,30 @@ def test_markdown_link_regex_is_linear_on_unmatched_brackets():
     t0 = time.monotonic()
     bad = "[" * 8000
     assert not decisions.same_chat_question({"question": bad, "options": []}, {"question": "abc", "options": []})
-    assert time.monotonic() - t0 < 0.5
+    assert time.monotonic() - t0 < 0.2
+
+
+def test_delivered_ping_emits_resolve_record_once_and_retries_after_outbox_error(env, monkeypatch):
+    """retire_delivered_ping + heard() emits resolve_record exactly once, and retries if an earlier outbox append failed."""
+    rid = decisions.asked("ws-once: keep or drop?\nOptions: Keep | Drop", via="ping", key="ws-once", kind="other")
+    msg = '(Replying to your question: "ws-once: keep or drop?")\nKeep'
+    assert decisions.deliver(msg) == {"did": "chief", "id": rid}
+
+    # Transient outbox failure during retire_delivered_ping must NOT persist retired=True.
+    real_emit = decisions._emit_outbox
+    monkeypatch.setattr(decisions, "_emit_outbox", lambda ev: False)
+    assert decisions.retire_delivered_ping(msg) is None
+    assert not any(ev.get("resolve_record") == rid for ev in _outbox(env))
+
+    # Once outbox recovers, retire_delivered_ping succeeds and a subsequent heard() emits nothing extra and adds no record.
+    monkeypatch.setattr(decisions, "_emit_outbox", real_emit)
+    assert decisions.retire_delivered_ping(msg) == rid
+    before_count = len(decisions.load())
+    assert decisions.heard(msg) is None
+    assert len(decisions.load()) == before_count
+    assert [ev for ev in _outbox(env) if ev.get("resolve_record") == rid] == [
+        next(ev for ev in _outbox(env) if ev.get("resolve_record") == rid)
+    ]
 
 
 def test_chief_handled_ping_retires_on_failed_turn_too(env, monkeypatch):

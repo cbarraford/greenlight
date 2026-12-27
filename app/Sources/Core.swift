@@ -1285,7 +1285,7 @@ final class Core: ObservableObject {
     private static let chatChoicePromptRe = try! NSRegularExpression(pattern: #"\b(?:which|pick|choose|prefer|option|either|it|that|this|them|those|both)\b"#, options: .caseInsensitive)
     private static let chatGenericOpts: Set<String> = [
         "yes", "no", "ok", "okay", "sure", "cancel", "skip", "continue", "proceed", "stop", "done",
-        "later", "ignore", "dismiss", "leave", "never", "mind", "nevermind", "both", "neither",
+        "later", "ignore", "dismiss", "leave", "it", "never", "mind", "nevermind", "both", "neither",
         "all", "none", "approve", "deny", "confirm", "retry", "keep", "drop", "wait", "hold",
     ]
 
@@ -2366,6 +2366,10 @@ final class Core: ObservableObject {
                 m.options = []
                 suppressedRepeat = true
             } else {
+                // Replacement question is open (e.g. relabelled options): close any in-flight queued answers to its superseded copies so answerBack never reopens an obsolete card beside it.
+                if !supersededSet.isEmpty {
+                    closeSending(where: { !$0.ping && sameHost(askedOn($0), r.runHost) && $0.decisionID.map { supersededSet.contains($0) } == true }, as: "(superseded)")
+                }
                 let retired = supersedeChatDuplicates(matching: q, on: r.runHost, supersededIDs: supersededSet)
                 questions.append(q); chatQ = q
                 if retired { onQuestionsChanged() }
