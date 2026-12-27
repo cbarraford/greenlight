@@ -1968,6 +1968,8 @@ def main():
     p = argparse.ArgumentParser(description="Background Greenlight --uitest driver")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("build")
+
     st = sub.add_parser("start")
     st.add_argument("--fixture", default="default", choices=FIXTURES)
     st.add_argument("--binary", default=None)
@@ -2017,6 +2019,13 @@ def main():
     wt.add_argument("--timeout", type=float, default=10.0)
 
     a = p.parse_args()
+    if a.cmd == "build":
+        try:
+            print(json.dumps({"ok": True, "binary": str(build_test_binary())}))
+        except RuntimeError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        return 0
     if a.cmd == "start":
         sess = UITestSession(fixture=a.fixture, binary=a.binary, server=a.server).start()
         out: dict[str, Any] = {

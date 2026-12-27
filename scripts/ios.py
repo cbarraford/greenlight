@@ -1276,7 +1276,7 @@ def test_app(
         if test_plan:
             argv.extend(["-testPlan", test_plan])
         if only:
-            argv.extend([f"-only-testing:{only}"])
+            argv.extend(f"-only-testing:{t}" for t in only.split(","))
         argv.append("test")
         t0 = time.monotonic()
         p = _run(argv, cwd=root, timeout=3600)  # a full UI suite takes half an hour on a small Mac

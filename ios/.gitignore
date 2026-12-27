@@ -1,3 +1,4 @@
 *.xcodeproj/
-Greenlight/Info.plist
+Info.plist
+*.entitlements
 Config/Local.xcconfig

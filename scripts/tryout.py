@@ -81,8 +81,13 @@ GATE_CMDS: dict[str, list[str]] = {
     "bughunt-fuzz": ["make", "bughunt"],
 }
 DEFAULT_GATE_SECS = 600
-GATE_SECS = {"test-ios": 3900}  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
-IOS_WAIT_SECS = GATE_SECS["test-ios"] + 300  # one whole suite ahead in its single slot, and its cleanup
+GATE_SECS = {
+    "test-ios": 3900,  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
+    "bughunt-fuzz": 1500,  # full UI fuzz runs take ~500-900 s; 600 s cut off passing runs
+}
+IOS_WAIT_SECS = (GATE_SECS["test-ios"] + 300) * 3  # up to three whole suites (and their cleanup) ahead in its queue
+UITEST_BUILD_SECS = 600
+UITEST_START_SECS = 180
 MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
 CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift"})
@@ -258,7 +263,7 @@ def gui_waiters(folder: Path) -> list[dict[str, Any]]:
 def _gui_slot(folder: Path, label: str, wait: float, first: bool = False, cancel_event: threading.Event | None = None):
     folder.mkdir(parents=True, exist_ok=True)
     if cancel_event is not None and cancel_event.is_set():
-        raise TimeoutError("GUI slot wait cancelled")
+        raise TimeoutError(f"{folder.name} slot wait cancelled")
     deadline = time.monotonic() + wait
     slot = folder / "slot-1.lock"
     with state_io.file_lock(folder / "queue.lock"):
@@ -266,14 +271,14 @@ def _gui_slot(folder: Path, label: str, wait: float, first: bool = False, cancel
         active = state_io.read_json(slot / "meta.json", {})
         if label and (any(w["label"] == label for w in waiting)
                       or (active.get("label") == label and state_io.pid_alive(active.get("pid", 0)))):
-            raise TimeoutError("duplicate GUI reservation")
+            raise TimeoutError(f"duplicate {folder.name} reservation")
         number = max([time.time_ns()] + [w["number"] + 1 for w in waiting if isinstance(w.get("number"), int)])
         ticket = folder / f"wait-{number:020}.json"
         state_io.write_json_atomic(ticket, {"number": number, "pid": os.getpid(), "label": label, **({"first": True} if first else {})})
     try:
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                raise TimeoutError("GUI slot wait cancelled")
+                raise TimeoutError(f"{folder.name} slot wait cancelled")
             queue = gui_waiters(folder)
             if queue and queue[0]["number"] == number:
                 with state_io.try_acquire_slot_dir(slot, label=label) as held:
@@ -283,10 +288,10 @@ def _gui_slot(folder: Path, label: str, wait: float, first: bool = False, cancel
                         return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("GUI slot busy")
+                raise TimeoutError(f"{folder.name} slot busy")
             if cancel_event is not None:
                 if cancel_event.wait(min(remaining, 0.25)):
-                    raise TimeoutError("GUI slot wait cancelled")
+                    raise TimeoutError(f"{folder.name} slot wait cancelled")
             else:
                 time.sleep(min(remaining, 1))
     finally:
@@ -295,16 +300,17 @@ def _gui_slot(folder: Path, label: str, wait: float, first: bool = False, cancel
 
 @contextlib.contextmanager
 def acquire_slot(
-    lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: int = DEFAULT_SLOT_WAIT_SECS,
+    lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: float = DEFAULT_SLOT_WAIT_SECS,
     label: str = "", first: bool = False, cancel_event: threading.Event | None = None,
 ):
     """Acquire one of `max_slots` atomic lock directories, reclaiming dead PIDs automatically.
 
-    `first` (the desktop only) queues ahead of every waiter without it; the slot's holder still finishes."""
+    The desktop and the iPhone slot are first come, first served; `first` (the desktop only) queues ahead of every
+    waiter without it, and the slot's holder still finishes."""
     stack = contextlib.ExitStack()
     try:  # only the wait is "busy": a TimeoutError from the caller's body passes through as itself
-        if lock_dir.name == "gui":
-            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs, first, cancel_event=cancel_event))
+        if lock_dir.name in ("gui", "ios"):
+            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs, first and lock_dir.name == "gui", cancel_event=cancel_event))
         else:
             held = stack.enter_context(state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label, cancel_event=cancel_event))
     except TimeoutError as e:
@@ -766,6 +772,38 @@ def _unwind_on_kill():
             signal.signal(num, h)
 
 
+def _build_uitest_binary(
+    prefix: list[str], cwd: Path, run_env: dict[str, str], deadline: float | None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, dict[str, Any], str | None]:
+    """Ensure the --uitest test binary is built under its own timeout before launching the app."""
+    bin_path = run_env.get("UITEST_BINARY", "")
+    if bin_path and Path(bin_path).is_file() and os.access(bin_path, os.X_OK):
+        return bin_path, {}, None
+    build_to = _remaining_timeout(deadline, UITEST_BUILD_SECS)
+    if build_to is not None and build_to <= 0:
+        return "", {"budget_exceeded": True}, "screenshots skipped (tryout budget exhausted)"
+    rc, out, err, timed_out, aborted = _run_group_with_cancel(
+        [*prefix, "build"], cwd=cwd, env=run_env, timeout=build_to, cancel_event=cancel_event,
+    )
+    if aborted:
+        return "", {"screenshots_complete": False}, "screenshots cancelled"
+    if timed_out:
+        tel = {"budget_exceeded": True} if deadline is not None else {}
+        return "", tel, f"uitest build timeout: timed out after {build_to or 0}s"
+    if rc == 2 and "invalid choice: 'build'" in (err or ""):
+        return "", {}, None  # older branch without `uitest.py build`: let `start` build as before
+    if rc != 0:
+        return "", {}, f"uitest build failed: {(err or out).strip()[:160]}"
+    try:
+        built = str(json.loads(out).get("binary") or "")
+    except (ValueError, AttributeError):
+        return "", {}, "uitest build returned invalid JSON"
+    if not built:
+        return "", {}, "uitest build returned no binary"
+    return built, {}, None
+
+
 @_unwind_on_kill()  # once `start` returns, the app and its tmux server outlive it: only the `stop` below ends them
 def _capture_uitest_shots(
     cwd: Path, out_dir: Path, extra_env: dict[str, str] | None = None, deadline: float | None = None,
@@ -789,28 +827,40 @@ def _capture_uitest_shots(
     started = shot_dir / ".uitest-start.json"  # `start` writes its session here before it exits: see _stop_shot_app
     started.unlink(missing_ok=True)
     run_env = {**os.environ, **(extra_env or {}), "GREENLIGHT_UITEST_START_OUT": str(started)}
-    start_cmd = [*prefix, "start", "--fixture", "default"]
-    bin_path = (extra_env or {}).get("UITEST_BINARY", "")
-    if bin_path and Path(bin_path).is_file() and os.access(bin_path, os.X_OK):
-        start_cmd.extend(["--binary", bin_path])
     sock = ""
     try:
-        start_to = _remaining_timeout(deadline, 180)
+        bin_path, build_tel, build_err = _build_uitest_binary(prefix, cwd, run_env, deadline, cancel_event)
+        telemetry.update(build_tel)
+        if build_err:
+            unproven.append(build_err)
+            return shots, telemetry, unproven
+        start_cmd = [*prefix, "start", "--fixture", "default"]
+        if bin_path:
+            start_cmd.extend(["--binary", bin_path])
+        start_to = _remaining_timeout(deadline, UITEST_START_SECS if bin_path else UITEST_BUILD_SECS + UITEST_START_SECS)  # no path: it builds too
         if start_to is not None and start_to <= 0:
             telemetry["budget_exceeded"] = True
-            return shots, telemetry, ["screenshots skipped (tryout budget exhausted)"]
-        rc, out, err, timed_out, aborted = _run_group_with_cancel(
+            unproven.append("screenshots skipped (tryout budget exhausted)")
+            return shots, telemetry, unproven
+        rc, out, err, timed_out, aborted = _run_group_with_cancel(  # its timeout SIGTERMs `start`, which then stops the app and tmux server it began
             start_cmd, cwd=cwd, env=run_env, timeout=start_to, cancel_event=cancel_event,
         )
         if aborted:
-            return shots, {**telemetry, "screenshots_complete": False}, ["screenshots cancelled"]
+            telemetry["screenshots_complete"] = False
+            unproven.append("screenshots cancelled")
+            return shots, telemetry, unproven
         if timed_out:
-            raise subprocess.TimeoutExpired(start_cmd, start_to or 0)
+            if deadline is not None:
+                telemetry["budget_exceeded"] = True
+            unproven.append(f"uitest start timeout: timed out after {start_to or 0}s")
+            return shots, telemetry, unproven
         if rc != 0:
-            return shots, telemetry, [f"uitest start failed: {(err or out).strip()[:160]}"]
+            unproven.append(f"uitest start failed: {(err or out).strip()[:160]}")
+            return shots, telemetry, unproven
         sock = str(json.loads(out).get("socket") or "")
         if not sock:
-            return shots, telemetry, ["uitest start returned no socket"]
+            unproven.append("uitest start returned no socket")
+            return shots, telemetry, unproven
         t_shots, t_tel, t_unp = _capture_theme_shots(prefix, sock, cwd, shot_dir, deadline, cancel_event=cancel_event)
         shots.extend(t_shots)
         telemetry.update(t_tel)
