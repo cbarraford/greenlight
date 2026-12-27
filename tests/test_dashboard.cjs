@@ -1574,6 +1574,9 @@ test("Runway: a track is bright where the change moved since you last looked, wh
     await p.evaluate(() => { const s = structuredClone(ui.snap), f = s.pucks.find(x => x.name === "fwd"); f.agent = {...f.agent, state: "waiting", since: Date.now() - 6e4, last: "Which store?"}; s.scanned++; mc.update(s) });
     assert.match(await p.textContent("li.rwytrack:last-child .rwysay"), /^Waiting on your answer/);
     assert.deepEqual(await order(), down, "one that needs you keeps its place: the card above is what asks");
+    // the same step: the highest PR number first, as a number, and one with no PR last
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now + 9, pucks: [["nopr", 0], ["pr9", 9], ["pr100", 100], ["pr20", 20]].map(([name, iid]) => { const x = go(name, A, "reviewed", []); return {...x, mr: iid ? {...x.mr, iid, ref: "#" + iid, title: name} : null} })});
+    assert.deepEqual(await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent.toLowerCase())), ["pr100", "pr20", "pr9", "nopr"]);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
