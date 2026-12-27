@@ -1212,7 +1212,7 @@ def test_argv_claude_settings_before_allowed_tools(harness_env):
     cmd, _ = harness.argv("claude", "hi", allow=("WebSearch",), settings=prof)
     i = cmd.index("--settings")
     merged = json.loads(cmd[i + 1])
-    assert set(merged.keys()) == {"permissions", "hooks"} and merged["permissions"] == prof["permissions"] and "hooks" not in prof  # caller dict not mutated
+    assert merged == harness._with_claude_rm_guard(prof) and "hooks" not in prof  # caller dict not mutated
     assert merged["hooks"]["PreToolUse"][0]["matcher"] == "^Bash$"
     assert "--claude-guard-rm" in merged["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     assert i < cmd.index("--allowedTools") and cmd[-2:] == ["--allowedTools", "WebSearch"]
@@ -1222,8 +1222,7 @@ def test_argv_claude_settings_before_allowed_tools(harness_env):
     assert "--settings" not in harness.argv("codex", "hi", settings=prof)[0]
     plain = harness.argv("claude", "hi")[0]
     assert plain.count("--settings") == 1
-    plain_settings = json.loads(plain[plain.index("--settings") + 1])
-    assert list(plain_settings.keys()) == ["hooks"] and plain_settings["hooks"]["PreToolUse"][0]["matcher"] == "^Bash$"
+    assert json.loads(plain[plain.index("--settings") + 1]) == harness._with_claude_rm_guard(None)
 
 
 def test_claude_rm_guard_fails_open_when_script_deleted(harness_env, tmp_path, monkeypatch):
