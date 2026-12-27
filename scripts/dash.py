@@ -9,8 +9,8 @@
                               cached with stale: true (ask again without --quick for the new one)
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
-    dash.py run <ws> < prompt                       launch an agent in that workspace with the prompt on stdin
-    dash.py run <ws> --kind K --saved [--unattended] [< extra]  the same with K's saved prompt (review|threads|ci|conflicts|verify:
+    dash.py run <ws> [--path P] < prompt            launch an agent in that workspace with the prompt on stdin
+    dash.py run <ws> [--path P] --kind K --saved [--unattended] [< extra]  the same with K's saved prompt (review|threads|ci|conflicts|verify:
                                                     yours, the repo's, else the bundled one, filled for its open MR, on its saved agent pick),
                                                     extra text appended; --unattended: under your Auto-run gate, as orchestrate.py sends it
     dash.py transcript <ws> [--before CURSOR]       one JSON line: the agents' conversation there, newest page first (the agent card's All output)
@@ -549,15 +549,22 @@ def _cli_json(a: list[str], fn: Any, base: dict[str, Any] | None = None, cap: in
 def _cli_run(a: list[str]) -> None:
     from dash_rpc.run_ops import run as _run  # noqa: PLC0415
 
-    kind = a[a.index("--kind") + 1] if "--kind" in a[:-1] else ""
+    rest = a[2:]
+    kind = rest[rest.index("--kind") + 1] if "--kind" in rest[:-1] else ""
     if kind and not re.fullmatch(r"[a-z_]{1,32}", kind):
         sys.exit("bad --kind")
-    saved, unattended = "--saved" in a[2:], "--unattended" in a[2:]
+    path: str | None = None
+    if "--path" in rest:
+        i = rest.index("--path")
+        if i + 1 >= len(rest) or not rest[i + 1]:
+            sys.exit("bad --path")
+        path = rest[i + 1]
+    saved, unattended = "--saved" in rest, "--unattended" in rest
     prompt = "" if saved and sys.stdin.isatty() else sys.stdin.read().strip()[:8000]
     run_fn = _resolve("run", _run)
     _cli_json(
         a,
-        lambda: run_fn(a[1], prompt, kind=kind, saved=saved, unattended=unattended) if prompt or saved else {"error": "empty prompt"},
+        lambda: run_fn(a[1], prompt, kind=kind, saved=saved, unattended=unattended, path=path) if prompt or saved else {"error": "empty prompt"},
         {"name": a[1]},
     )
 

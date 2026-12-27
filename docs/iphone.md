@@ -3,8 +3,6 @@
 The Greenlight app for iPhone (`ios/`) shows the questions your hosts have for you and sends your answers back. It talks to
 `scripts/phone_api.py` on each host over Tailscale. There is no account and nothing in between.
 
-It is separate from the [web terminal](web-terminal.md), which stays read-only.
-
 Set up a host first, then put the app on your phone, then pair the two.
 
 ## Set up a host

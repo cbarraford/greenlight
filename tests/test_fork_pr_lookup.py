@@ -1,0 +1,834 @@
+"""Regression tests for #893: fork clones where origin is your fork and upstream has gh-resolved = base."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import ade_basement
+import ade_common
+import audit
+import cleanup
+import fullsend
+import greenlight
+from _gl import repo_config, ssh_util
+from gl_core import forge as gl_forge
+from gl_core import lifecycle as gl_lifecycle
+
+GIT_WHO = ("-c", "user.name=tester", "-c", "user.email=tester@example.com")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gl_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    gl_home = tmp_path / "gl"
+    monkeypatch.setenv("GREENLIGHT_HOME", str(gl_home))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+
+
+def _git(path: str | Path, *args: str) -> str:
+    p = subprocess.run(["git", "-C", str(path), *GIT_WHO, *args], check=True, capture_output=True, text=True)
+    return p.stdout.strip()
+
+
+def _make_fork_checkout(tmp_path: Path, *, origin_url: str = "https://github.com/you/app.git",
+                        upstream_url: str = "https://github.com/org/app.git",
+                        resolved: str = "base", branch: str = "feat") -> dict[str, Path]:
+    """Create a real git clone whose origin is a fork and upstream has gh-resolved = base, plus a linked worktree."""
+    upstream_bare = tmp_path / "upstream.git"
+    fork_bare = tmp_path / "fork.git"
+    main = tmp_path / "main"
+    wt = tmp_path / "wt"
+
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(upstream_bare)], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(fork_bare)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(main)], check=True)
+    (main / "README.md").write_text("hello\n", encoding="utf-8")
+    _git(main, "add", "README.md")
+    _git(main, "commit", "-q", "-m", "initial")
+
+    # Push initial commit to both bare repos, then advance upstream/main so origin/main is stale.
+    _git(main, "remote", "add", "origin", str(fork_bare))
+    _git(main, "remote", "add", "upstream", str(upstream_bare))
+    _git(main, "push", "-q", "origin", "main")
+    _git(main, "push", "-q", "upstream", "main")
+
+    (main / "README.md").write_text("hello upstream\n", encoding="utf-8")
+    _git(main, "commit", "-q", "-am", "upstream advance")
+    _git(main, "push", "-q", "upstream", "main")
+    _git(main, "fetch", "-q", "origin")
+    _git(main, "fetch", "-q", "upstream")
+    _git(main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    _git(main, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main")
+
+    # Cut worktree from upstream/main and push branch to fork.
+    _git(main, "worktree", "add", "-q", "-b", branch, str(wt), "upstream/main")
+    (wt / "feature.txt").write_text("my change\n", encoding="utf-8")
+    _git(wt, "add", "feature.txt")
+    _git(wt, "commit", "-q", "-m", "add feature")
+    _git(wt, "push", "-q", "-u", "origin", branch)
+
+    _git(main, "remote", "set-url", "origin", origin_url)
+    _git(main, "remote", "set-url", "upstream", upstream_url)
+    if resolved:
+        _git(main, "config", "remote.upstream.gh-resolved", resolved)
+
+    return {"main": main, "wt": wt, "fork_bare": fork_bare, "upstream_bare": upstream_bare}
+
+
+def _gh_pr_node(number: int, *, branch: str, sha: str, head_repo: str | None, head_owner: str | None,
+                cross: bool = True, state: str = "OPEN", author: str = "you", target: str = "main",
+                target_oid: str = "base0", draft: bool = False, mergeable: str = "MERGEABLE",
+                mss: str = "CLEAN", review_decision: str = "APPROVED",
+                closing_issues: list[int] | None = None, merged_at: str | None = None) -> dict:
+    hr = None if head_repo is None else {"name": head_repo.split("/", 1)[1], "nameWithOwner": head_repo}
+    ho = None if head_owner is None else {"login": head_owner}
+    return {
+        "number": number,
+        "url": f"https://github.com/org/app/pull/{number}",
+        "title": f"PR #{number}",
+        "body": f"Closes #{closing_issues[0]}" if closing_issues else "",
+        "state": state,
+        "isDraft": draft,
+        "isCrossRepository": cross,
+        "headRefName": branch,
+        "headRefOid": sha,
+        "headRepository": hr,
+        "headRepositoryOwner": ho,
+        "baseRefName": target,
+        "baseRef": {"target": {"oid": target_oid}, "branchProtectionRule": {"requiredApprovingReviewCount": 0}},
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-02T00:00:00Z",
+        "mergedAt": merged_at,
+        "closedAt": merged_at,
+        "author": {"login": author, "avatarUrl": ""},
+        "assignees": {"nodes": []},
+        "labels": {"nodes": []},
+        "milestone": None,
+        "mergeable": mergeable,
+        "mergeStateStatus": mss,
+        "isInMergeQueue": False,
+        "reviewDecision": review_decision,
+        "reviewRequests": {"nodes": []},
+        "latestOpinionatedReviews": {"nodes": [{"state": "APPROVED", "author": {"login": "reviewer"}}]},
+        "latestReviews": [{"state": "APPROVED", "author": {"login": "reviewer"}}],
+        "myReviews": {"totalCount": 0, "nodes": []},
+        "reviews": {"totalCount": 0},
+        "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+            "state": "SUCCESS",
+            "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS",
+                 "detailsUrl": "https://github.com/org/app/runs/1", "checkSuite": None},
+            ]},
+        }}}]},
+        "closingIssuesReferences": [{"number": n} for n in (closing_issues or [])],
+    }
+
+
+def _page_slice(items: list[dict], first: int, after: str | None = None) -> dict:
+    start = int(after.removeprefix("c:")) if after and after.startswith("c:") else 0
+    chunk = items[start:start + first]
+    end = start + len(chunk)
+    has_next = end < len(items)
+    return {"pageInfo": {"hasNextPage": has_next, "endCursor": f"c:{end}" if has_next else None}, "nodes": chunk}
+
+
+def _install_gh_stub(monkeypatch: pytest.MonkeyPatch, *, prs: list[dict], viewer: str = "you") -> list[list[str]]:
+    """Stand-in `gh` behind greenlight.run(): enforces limits, cursors, and repo matching for org/app only."""
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kw):
+        calls.append(list(cmd))
+        if cmd[:3] == ["gh", "pr", "list"]:
+            repo = cmd[cmd.index("-R") + 1]
+            if repo != "org/app":
+                return "[]"
+            state = cmd[cmd.index("--state") + 1] if "--state" in cmd else "open"
+            head = cmd[cmd.index("--head") + 1] if "--head" in cmd else None
+            limit = int(cmd[cmd.index("--limit") + 1]) if "--limit" in cmd else 30
+            out = [p for p in prs
+                   if (state == "all" or p["state"].lower() == state.lower())
+                   and (head is None or p["headRefName"] == head)]
+            return json.dumps(out[:limit])
+        if cmd[:3] == ["gh", "pr", "view"]:
+            num = int(cmd[3])
+            repo = cmd[cmd.index("-R") + 1]
+            if repo != "org/app":
+                raise RuntimeError("not found")
+            hit = next(p for p in prs if p["number"] == num)
+            return json.dumps(hit)
+        if cmd[:2] == ["gh", "api"] and "graphql" in cmd:
+            kv = dict(a.split("=", 1) for i, a in enumerate(cmd) if i > 0 and cmd[i - 1] in ("-f", "-F") and "=" in a)
+            owner, name = kv.get("owner"), kv.get("name") or kv.get("repo")
+            if f"{owner}/{name}" != "org/app":
+                return json.dumps({"data": {"viewer": {"login": viewer}, "repository": {"pullRequest": None}}})
+            query = kv.get("query", "")
+            repo_meta = {"defaultBranchRef": {"name": "main"}, "viewerDefaultMergeMethod": "MERGE",
+                         "mergeCommitAllowed": True, "squashMergeAllowed": True, "rebaseMergeAllowed": True}
+            if "pullRequest(number:" in query:
+                n = int(kv.get("n") or kv.get("number"))
+                pr = next((p for p in prs if p["number"] == n), None)
+                repo_data = {**repo_meta, "pullRequest": pr}
+                if "openPrs:" in query:
+                    open_nodes = [p | {"closingIssuesReferences": {"nodes": p.get("closingIssuesReferences") or []}}
+                                  for p in prs if p["state"] == "OPEN"]
+                    repo_data["openPrs"] = {"pageInfo": {"hasNextPage": False}, "nodes": open_nodes}
+                return json.dumps({"data": {"viewer": {"login": viewer}, "repository": repo_data}})
+            if m_single := re.search(r"pullRequests\((?:states:\s*\[([^\]]+)\],\s*)?headRefName:\s*\$branch,\s*first:\s*(\d+)", query):
+                branch = kv["branch"]
+                want_states = {s.strip() for s in m_single.group(1).split(",")} if m_single.group(1) else None
+                first = int(m_single.group(2))
+                matching = [p for p in prs if p["headRefName"] == branch and (not want_states or p["state"] in want_states)]
+                return json.dumps({"data": {"repository": {"pullRequests": _page_slice(matching, first, kv.get("after"))}}})
+            repo_data = {}
+            for m in re.finditer(r'(b\d+):\s*pullRequests\(([^)]+)\)', query):
+                alias, args_s = m.group(1), m.group(2)
+                bm = re.search(r'headRefName:\s*(?:"([^"]+)"|\$(b\d+))', args_s)
+                fm = re.search(r"first:\s*(\d+)", args_s)
+                if not bm or not fm:
+                    continue
+                branch = bm.group(1) if bm.group(1) is not None else kv[bm.group(2)]
+                matching = [p for p in prs if p["headRefName"] == branch]
+                repo_data[alias] = _page_slice(matching, int(fm.group(1)))
+            return json.dumps({"data": {"repository": repo_data}})
+        if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
+            return json.dumps({"login": viewer})
+        if cmd[:2] == ["gh", "api"] and "/rules/branches/" in cmd[-1]:
+            return "[]"
+        if cmd[:2] == ["gh", "api"] and "/commits?" in cmd[-1]:
+            m_num = re.search(r"/pulls/(\d+)/commits", cmd[-1])
+            pr = next((p for p in prs if p["number"] == int(m_num.group(1))), None) if m_num else None
+            return json.dumps([[{"sha": pr["headRefOid"]}] if pr else []])
+        raise AssertionError(f"unexpected gh command: {cmd}")
+
+    monkeypatch.setattr(greenlight, "run", fake_run)
+    monkeypatch.setattr(audit, "_run", lambda cmd, timeout=90: fake_run(cmd))
+    return calls
+
+
+# ---- 1. Shared remote resolution: repo_config, ade_common, ade_basement, lifecycle ----
+
+def test_remote_resolution_prefers_gh_resolved_base(tmp_path: Path):
+    env = _make_fork_checkout(tmp_path)
+    main, wt = env["main"], env["wt"]
+
+    assert repo_config.gh_resolved_bases(main) == ["upstream"]
+    assert repo_config.gh_resolved_bases(wt) == ["upstream"]
+    # Hook/override identity stays scoped to origin so forks never share executable hooks with upstream.
+    assert repo_config.remote_of(main) == ("github.com", "you/app")
+
+    assert ade_common.base_remote(wt) == ("upstream", "https://github.com/org/app.git")
+    assert ade_common._primary_remote_url(wt) == "https://github.com/org/app.git"
+    assert ade_common.fork_origin(wt) == ("github.com", "you/app", "upstream", "org/app")
+    assert ade_common.git_info(str(wt))["projectId"] == "git:github.com/org/app"
+    assert ade_basement._forge_path(str(main)) == "org/app"
+
+    # Non-base gh-resolved value ("other") overrides earlier base -> falls back to origin.
+    _git(main, "config", "remote.upstream.gh-resolved", "other")
+    assert repo_config.gh_resolved_bases(wt) == []
+    assert ade_common.base_remote(wt) == ("origin", "https://github.com/you/app.git")
+    assert ade_common.fork_origin(wt) is None
+
+
+def test_git_config_headers_quotes_and_comments(tmp_path: Path):
+    env = _make_fork_checkout(tmp_path, resolved="")
+    main, wt = env["main"], env["wt"]
+    cfg = main / ".git" / "config"
+
+    # Mixed-case [Remote "upstream"] with trailing comment and quoted gh-resolved = "base".
+    cfg.write_text(
+        '[remote "origin"]\n\turl = https://github.com/you/app.git\n'
+        '[Remote "upstream"] # default PR base\n\turl = https://github.com/org/app.git\n\tgh-resolved = "base"\n',
+        encoding="utf-8",
+    )
+    assert repo_config.gh_resolved_bases(wt) == ["upstream"]
+    assert ade_common.base_remote(wt) == ("upstream", "https://github.com/org/app.git")
+
+    # Later gh-resolved = other (or empty) overrides earlier base.
+    cfg.write_text(
+        '[remote "origin"]\n\turl = https://github.com/you/app.git\n'
+        '[remote "upstream"]\n\turl = https://github.com/org/app.git\n\tgh-resolved = base\n\tgh-resolved = \n',
+        encoding="utf-8",
+    )
+    assert repo_config.gh_resolved_bases(wt) == []
+    assert ade_common.base_remote(wt) == ("origin", "https://github.com/you/app.git")
+
+
+def test_hostless_ssh_port_and_ssh_alias_origins_agree_across_base_remote_and_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    env = _make_fork_checkout(tmp_path, origin_url=str(tmp_path / "local-mirror.git"),
+                              upstream_url="https://github.com/org/app.git")
+    main, wt = env["main"], env["wt"]
+
+    for local_origin in (str(tmp_path / "local-mirror.git"), f"file://{tmp_path / 'local-mirror.git'}"):
+        _git(main, "remote", "set-url", "origin", local_origin)
+        assert ade_common.base_remote(wt) == ("upstream", "https://github.com/org/app.git")
+        assert audit.target_remote(str(wt)) == "upstream"
+
+    ssh_443 = "ssh://git" + "@ssh.github.com:443/you/app.git"
+    _git(main, "remote", "set-url", "origin", ssh_443)
+    assert ade_common.base_remote(wt) == ("upstream", "https://github.com/org/app.git")
+    assert audit.target_remote(str(wt)) == "upstream"
+
+    alias_url = "git" + "@github-work:you/app.git"
+    _git(main, "remote", "set-url", "origin", alias_url)
+    monkeypatch.setattr(ssh_util, "ssh_hostname", lambda a: "github.com" if a == "github-work" else "")
+    assert ade_common.base_remote(wt) == ("upstream", "https://github.com/org/app.git")
+    assert audit.target_remote(str(wt)) == "upstream"
+
+
+def test_cross_host_gh_resolved_keeps_origin_everywhere_and_custom_remote_name_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    env = _make_fork_checkout(tmp_path, origin_url="https://gitlab.com/you/app.git",
+                              upstream_url="https://github.com/org/app.git")
+    main, wt = env["main"], env["wt"]
+
+    # Cross-host remote with gh-resolved = base must NOT hijack a GitLab origin anywhere.
+    assert ade_common.fork_origin(wt) is None
+    assert ade_common.base_remote(wt) == ("origin", "https://gitlab.com/you/app.git")
+    assert ade_common.git_info(str(wt))["projectId"] == "git:gitlab.com/you/app"
+    assert ade_basement._forge_path(str(main)) == "you/app"
+    assert audit.target_remote(str(wt)) == "origin"
+    assert greenlight._repo_default_branch(str(wt)) == "main"
+
+    # Cleanup also stays on the GitLab origin instead of flipping to GitHub without head_repo filtering.
+    real_run = cleanup.run
+    monkeypatch.setattr(cleanup, "run", lambda cmd, **kw: (
+        real_run(["git", "-C", str(wt), "fetch", "--quiet", str(env["fork_bare"]), "+refs/heads/*:refs/remotes/origin/*"], **kw)
+        if len(cmd) >= 4 and cmd[0] == "git" and "fetch" in cmd else real_run(cmd, **kw)
+    ))
+    crepo = cleanup.Repo(str(wt))
+    assert crepo.error is None and crepo.forge == "gitlab" and crepo.project == "you/app" and crepo.head_repo == ""
+
+    # Same-repo upstream is not a cross-repo fork.
+    _git(main, "remote", "set-url", "origin", "https://github.com/org/app.git")
+    assert ade_common.fork_origin(wt) is None
+
+    # Non-"upstream" remote name ("parent") with gh-resolved = base on same host works.
+    _git(main, "remote", "set-url", "origin", "https://github.com/you/app.git")
+    _git(main, "remote", "rename", "upstream", "parent")
+    assert repo_config.gh_resolved_bases(wt) == ["parent"]
+    assert ade_common.fork_origin(wt) == ("github.com", "you/app", "parent", "org/app")
+
+
+def test_repo_main_and_lifecycle_base_id_resolve_fork_to_upstream(tmp_path: Path):
+    env = _make_fork_checkout(tmp_path)
+    main = env["main"]
+    ade_basement.register(str(main))
+    greenlight.REPO_MAIN.clear()
+    greenlight.REPO_IDS.clear()
+    assert greenlight.repo_main("org/app") == str(main.resolve())
+
+    # lifecycle.base_id hashes the upstream repo (org/app), not the fork (you/app).
+    expected_id = gl_lifecycle.base_id("org/app", "repo", gl=greenlight._SELF)
+    assert expected_id is not None
+    assert expected_id == hashlib.sha256(b"github.com/org/app").hexdigest()[:8]
+
+
+# ---- 2. End-to-end scan: fork PR lookup, closing issues, pagination, deleted forks, stack/verify ----
+
+def test_scan_finds_fork_pr_on_upstream_and_merges_there(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(greenlight, "ME", "you-gitlab")  # intentionally different from GitHub login "you"
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+    target_oid = _git(wt, "rev-parse", "upstream/main")
+
+    prs = [
+        _gh_pr_node(10, branch="feat", sha="1" * 40, head_repo="org/app", head_owner="org", cross=False, author="maintainer", target_oid=target_oid),
+        _gh_pr_node(11, branch="feat", sha="2" * 40, head_repo="stranger/app", head_owner="stranger", cross=True, author="stranger", target_oid=target_oid),
+        _gh_pr_node(12, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, author="you", target_oid=target_oid),
+    ]
+    calls = _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+
+    info = ade_common.git_info(str(wt))
+    main_info = ade_common.git_info(str(env["main"]))
+    wts = [
+        {**main_info, "id": str(env["main"]), "worktreeId": str(env["main"]), "displayName": "main", "comment": "", "agents": []},
+        {**info, "id": str(wt), "worktreeId": str(wt), "displayName": "feat", "comment": "Ship feature", "agents": []},
+    ]
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": wts})
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+
+    res = greenlight.scan(save=False)
+    assert len(res["rows"]) == 1
+    row = res["rows"][0]
+    assert row["project"] == "org/app"
+    assert row["_head_repo"] == "you/app" and row["_base_remote"] == "upstream"
+    assert row["mr"] is not None and row["mr"]["iid"] == 12
+    assert row["mr"]["pipeline"] == "success" and row["mr"]["mergeable"] is True
+    assert row["next"]["step"] == "merge"
+    assert row["next"]["cmd"][:6] == ["gh", "pr", "merge", "12", "-R", "org/app"]
+    assert not any("you/app" in " ".join(c) for c in calls)
+
+
+def test_scan_closing_issue_matches_only_own_fork_pr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(greenlight, "ME", "you")
+    env = _make_fork_checkout(tmp_path, branch="local-name")
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+
+    # Both a stranger PR (#70) and our fork PR (#71) close issue #42; neither matches branch name "local-name".
+    prs = [
+        _gh_pr_node(70, branch="stranger-fix", sha="1" * 40, head_repo="stranger/app", head_owner="stranger",
+                    cross=True, author="stranger", closing_issues=[42]),
+        _gh_pr_node(71, branch="fork-fix", sha=sha, head_repo="you/app", head_owner="you",
+                    cross=True, author="you", closing_issues=[42]),
+    ]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    info = ade_common.git_info(str(wt))
+    wts = [{**info, "id": str(wt), "worktreeId": str(wt), "displayName": "local-name",
+            "comment": "Merge MR for #42: fix issue", "agents": []}]
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": wts})
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+
+    res = greenlight.scan(save=False)
+    assert res["rows"][0]["mr"] is not None and res["rows"][0]["mr"]["iid"] == 71
+
+
+def test_scan_upgrades_legacy_origin_project_id_and_requires_commit_proof_for_deleted_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(greenlight, "ME", "you")
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+
+    # 1. Deleted fork PR (#19) whose commit matches our tip -> found even behind a newer stranger PR (#20).
+    prs = [
+        _gh_pr_node(20, branch="feat", sha="9" * 40, head_repo="stranger/app", head_owner="stranger", cross=True, state="CLOSED", author="stranger"),
+        _gh_pr_node(19, branch="feat", sha=sha, head_repo=None, head_owner="you", cross=True, state="MERGED", author="you",
+                    merged_at="2099-01-01T00:00:00Z"),
+    ]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    wts = [
+        {"id": str(env["main"]), "worktreeId": str(env["main"]), "repoId": str(env["main"]), "path": str(env["main"]),
+         "branch": "refs/heads/main", "isMainWorktree": True, "displayName": "main", "projectId": "git:github.com/you/app", "comment": "", "agents": []},
+        {"id": str(wt), "worktreeId": str(wt), "repoId": str(env["main"]), "path": str(wt),
+         "branch": "refs/heads/feat", "isMainWorktree": False, "displayName": "feat", "projectId": "git:github.com/you/app", "comment": "Fix", "agents": []},
+    ]
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": wts})
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+
+    res = greenlight.scan(save=False)
+    assert res["rows"][0]["project"] == "org/app"
+    assert res["rows"][0]["mr"] is not None and res["rows"][0]["mr"]["iid"] == 19
+
+    # 2. Deleted fork PR (#21) from an unrelated old fork (different SHA, not in our history) must NOT match!
+    (greenlight.STATE / greenlight.MR_CACHE).unlink(missing_ok=True)
+    prs[1] = _gh_pr_node(21, branch="feat", sha="8" * 40, head_repo=None, head_owner="you", cross=True, state="MERGED", author="you",
+                         merged_at="2099-01-01T00:00:00Z")
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    assert gl_forge.gh_matches_head_repo(prs[1], "you/app") is False
+    assert gl_forge.gh_deleted_fork_owner_match(prs[1], "you/app") is True
+    res2 = greenlight.scan(save=False)
+    assert res2["rows"][0]["mr"] is None
+
+
+def test_fork_branch_lookup_paginates_past_100_strangers_and_never_caches_truncated_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(greenlight, "ME", "you")
+    env = _make_fork_checkout(tmp_path, branch="patch-1")
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+
+    # 1. Deleted-fork candidate on truncated page 1 must NOT hide exact match #111 on page 2.
+    deleted_p1 = _gh_pr_node(9999, branch="patch-1", sha="d" * 40, head_repo=None, head_owner="you",
+                             cross=True, state="CLOSED", author="you")
+    strangers = [
+        _gh_pr_node(2000 - i, branch="patch-1", sha=f"{i + 1:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
+                    cross=True, state="CLOSED", author=f"s{i}")
+        for i in range(110)
+    ]
+    ours = _gh_pr_node(111, branch="patch-1", sha=sha, head_repo="you/app", head_owner="you",
+                       cross=True, state="MERGED", author="you", merged_at="2099-01-01T00:00:00Z")
+    _install_gh_stub(monkeypatch, prs=[deleted_p1, *strangers, ours], viewer="you")
+
+    assert greenlight.gh_branch_prs("org/app", ["patch-1"], head_repo="you/app") == {}
+
+    cache = greenlight.MrCache(force_refresh=False)
+    scanner = greenlight.RowScanner(({}, {}, {}, {}), cache, {}, {}, {}, False)
+    row = {"id": str(wt), "name": "patch-1", "path": str(wt), "branch": "patch-1", "project": "org/app",
+           "forge": "github", "repo_id": str(env["main"]), "goal": "", "comment": "", "linked_mr": None,
+           "_head_repo": "you/app", "_base_remote": "upstream"}
+    mr = scanner.find_mr(row)
+    assert mr is not None and mr["iid"] == 111
+
+    # 2. Real max_pages exhaustion (>500 stranger PRs): returns None WITHOUT caching a false miss!
+    overflow = [
+        deleted_p1,
+        *(
+            _gh_pr_node(5000 - i, branch="patch-1", sha=f"{i + 1:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
+                        cross=True, state="CLOSED", author=f"s{i}")
+            for i in range(505)
+        ),
+    ]
+    _install_gh_stub(monkeypatch, prs=overflow, viewer="you")
+    cache2 = greenlight.MrCache(force_refresh=False)
+    scanner2 = greenlight.RowScanner(({}, {}, {}, {}), cache2, {}, {}, {}, False)
+    assert scanner2.by_branch(row, "patch-1", head_sha=sha, head_repo="you/app") is None
+    assert cache2.get_branch("github", "org/app", greenlight.branch_cache_key("patch-1", "you/app"), sha) is greenlight._BRANCH_MISS
+
+    # 3. Missing or repeated endCursor stops safely with truncated=True.
+    monkeypatch.setattr(greenlight, "run", lambda _cmd, **_kw: json.dumps({
+        "data": {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": [deleted_p1]}}},
+    }))
+    hits_null, trunc_null = gl_forge.gh_find_fork_prs("org/app", "patch-1", "you/app", first_only=True, gl=greenlight._SELF)
+    assert hits_null == [] and trunc_null is True
+
+    monkeypatch.setattr(greenlight, "run", lambda _cmd, **_kw: json.dumps({
+        "data": {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": True, "endCursor": "stuck"}, "nodes": []}}},
+    }))
+    hits_rep, trunc_rep = gl_forge.gh_find_fork_prs("org/app", "patch-1", "you/app", first_only=True, gl=greenlight._SELF)
+    assert hits_rep == [] and trunc_rep is True
+
+
+def test_scan_does_not_match_same_repo_pr_for_fork_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(greenlight, "ME", "you")
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    prs = [
+        _gh_pr_node(30, branch="feat", sha="3" * 40, head_repo="org/app", head_owner="org", cross=False, author="you"),
+    ]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    info = ade_common.git_info(str(wt))
+    wts = [{**info, "id": str(wt), "worktreeId": str(wt), "displayName": "feat", "comment": "My fork work", "agents": []}]
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": wts})
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+
+    res = greenlight.scan(save=False)
+    assert res["rows"][0]["project"] == "org/app"
+    assert res["rows"][0]["mr"] is None
+
+    # Direct _row_head_repo fallback matches only when the row's project matches the checkout's upstream base.
+    assert greenlight._row_head_repo({"forge": "github", "path": str(wt), "project": "org/app"}) == "you/app"
+    assert greenlight._row_head_repo({"forge": "github", "path": str(wt), "project": "you/app"}) == ""
+    assert greenlight._row_head_repo({"forge": "github", "path": str(wt), "project": "other/app"}) == ""
+
+
+def test_stack_step_and_carry_verify_use_upstream_base_remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    old_sha = _git(wt, "rev-parse", "HEAD")
+
+    monkeypatch.setattr(greenlight, "repo_auto_stack", lambda _p: True)
+    mr = {"iid": 80, "target_branch": "main", "_default_branch": "main",
+          "_cascade": {"phase": "rebase", "parent": 79, "target": "main", "parent_sha": "abcdef1234567890"}}
+    ws = {"project": "org/app", "forge": "github", "_base_remote": "upstream"}
+    owner, action, _cmd = greenlight.stack_step(ws, mr)
+    assert owner == "agent" and "git rebase --onto upstream/main abcdef123456" in action
+
+    _git(wt, "commit", "--amend", "-q", "-m", "add feature (reworded)")
+    new_sha = _git(wt, "rev-parse", "HEAD")
+    assert new_sha != old_sha
+    greenlight._ensure_state_dir()
+    (greenlight.STATE / "verify.json").write_text(json.dumps({
+        "org/app#80": {"sha": old_sha, "verdict": "pass", "round": 1, "ts": int(time.time()), "summary": "ok"},
+    }), encoding="utf-8")
+    moved = greenlight._carry_verify(
+        "org/app",
+        {"iid": 80, "sha": new_sha, "target_branch": "main", "head_pipeline": {"status": "success"}},
+        {"path": str(wt), "_base_remote": "upstream"},
+    )
+    assert moved == "moved"
+
+
+# ---- 3. Cleanup on fork checkout (including deleted-fork safety, pagination, and seeding) ----
+
+def test_cleanup_queries_upstream_paginates_and_blocks_unrelated_deleted_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(greenlight, "ME", "you-gitlab")
+    env = _make_fork_checkout(tmp_path)
+    main, wt = env["main"], env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+
+    real_run = cleanup.run
+    fetched_remotes: list[str] = []
+
+    def local_fetch_run(cmd, cwd=None, timeout=60, check=True):
+        if len(cmd) >= 4 and cmd[0] == "git" and "fetch" in cmd:
+            rem = cmd[-1]
+            fetched_remotes.append(rem)
+            bare = env["fork_bare"] if rem == "origin" else env["upstream_bare"]
+            return real_run(["git", "-C", str(wt), "fetch", "--quiet", str(bare), f"+refs/heads/*:refs/remotes/{rem}/*"],
+                            cwd=cwd, timeout=timeout, check=check)
+        return real_run(cmd, cwd=cwd, timeout=timeout, check=check)
+
+    monkeypatch.setattr(cleanup, "run", local_fetch_run)
+    repo = cleanup.Repo(str(wt))
+    assert repo.error is None
+    assert set(fetched_remotes) == {"origin", "upstream"}
+    assert repo.project == "org/app" and repo.remote == "upstream" and repo.base == "upstream/main" and repo.head_repo == "you/app"
+
+    wt_rec = {"id": str(wt), "worktreeId": str(wt), "path": str(wt), "branch": "refs/heads/feat",
+              "repoId": str(main), "isMainWorktree": False, "comment": "", "agents": []}
+
+    # 1. Merged same-repo PR (#40), stranger fork PR (#41), AND an unrelated deleted-fork PR (#410)
+    #    must NOT remove our fork worktree.
+    prs = [
+        _gh_pr_node(40, branch="feat", sha="4" * 40, head_repo="org/app", head_owner="org", cross=False, state="MERGED", author="maintainer", merged_at="2099-01-01T00:00:00Z"),
+        _gh_pr_node(41, branch="feat", sha="5" * 40, head_repo="stranger/app", head_owner="stranger", cross=True, state="MERGED", author="stranger", merged_at="2099-01-01T00:00:00Z"),
+        _gh_pr_node(410, branch="feat", sha="6" * 40, head_repo=None, head_owner="you", cross=True, state="MERGED", author="you", merged_at="2099-01-01T00:00:00Z"),
+    ]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    repo.prefetch(["feat"])
+    verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
+    assert verdict == "keep" and "#40" not in reason and "#41" not in reason and "#410" not in reason
+
+    # 2. Newer closed fork PR (#43) on page 1 + older OPEN fork PR (#42) past 35 strangers on page 2:
+    #    prefetch MUST omit the truncated page so _gh_prs paginates and keeps the workspace.
+    many_strangers = [
+        _gh_pr_node(900 - i, branch="feat", sha=f"{i + 1:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
+                    cross=True, state="CLOSED", author=f"s{i}")
+        for i in range(35)
+    ]
+    our_closed_newer = _gh_pr_node(43, branch="feat", sha=sha, head_repo="you/app", head_owner="you",
+                                   cross=True, state="CLOSED", author="you", merged_at="2099-01-01T00:00:00Z")
+    our_open = _gh_pr_node(42, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, state="OPEN", author="you")
+    _install_gh_stub(monkeypatch, prs=[our_closed_newer, *many_strangers, our_open], viewer="you")
+    repo.prefetch(["feat"])
+    assert "feat" not in repo._gh_found
+    verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
+    assert verdict == "keep" and "#42 is open" in reason
+
+    # 3. Truncated fork lookup (>500 PRs) MUST fail closed and refuse deletion.
+    overflow_strangers = [
+        _gh_pr_node(5000 - i, branch="feat", sha=f"{i + 1:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
+                    cross=True, state="CLOSED", author=f"s{i}")
+        for i in range(505)
+    ]
+    approved_open = _gh_pr_node(44, branch="feat", sha=sha, head_repo="you/app", head_owner="you",
+                                cross=True, state="OPEN", author="collab")
+    approved_open["latestReviews"] = [{"state": "APPROVED", "author": {"login": "you"}}]
+    for page1_pr in (our_closed_newer, approved_open):
+        _install_gh_stub(monkeypatch, prs=[page1_pr, *overflow_strangers], viewer="you")
+        repo.prefetch(["feat"])
+        verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
+        assert verdict == "skip" and "truncated" in reason
+
+    # 4. Once our fork PR (#42) merges on upstream (even while origin/main is stale), cleanup marks it as a candidate.
+    our_merged = _gh_pr_node(42, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, state="MERGED", author="you", merged_at="2099-01-01T00:00:00Z")
+    _install_gh_stub(monkeypatch, prs=[*many_strangers, our_merged], viewer="you")
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *_a, **_k: None)
+    repo.prefetch(["feat"])
+    verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
+    assert verdict == "candidate" and "#42 merged" in reason
+
+    # 5. _seed_from_mr_cache reads the fork-scoped branch cache key, and _seed_from_last rejects mismatched _head_repo.
+    cleanup.clear_caches()
+    greenlight._ensure_state_dir()
+    now = time.time()
+    bkey = greenlight.branch_cache_key("feat", "you/app")
+    (greenlight.STATE / greenlight.MR_CACHE).write_text(json.dumps({
+        "branches": {f"github:org/app:{bkey}": {"iid": None, "sha": sha, "at": now}},
+    }), encoding="utf-8")
+    assert cleanup._seed_from_mr_cache(repo, str(wt), "feat", "feat", [], sha, now) == []
+
+    (greenlight.STATE / "last.json").write_text(json.dumps({
+        "ts": now,
+        "rows": [{
+            "path": str(wt), "project": "org/app", "forge": "github", "branch": "feat",
+            "_head_repo": "other/app", "mr": None, "next": {"step": "goal"},
+        }],
+    }), encoding="utf-8")
+    cleanup.clear_caches()
+    assert cleanup._seed_from_last(repo, str(wt), "feat", [], sha, now) is None
+
+
+# ---- 4. Audit push gate, PR gate, merge target refresh, and _review_subject on fork checkout ----
+
+def test_audit_origin_push_url_and_source_is_origin_on_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env = _make_fork_checkout(tmp_path)
+    main, wt = env["main"], env["wt"]
+
+    assert audit.origin_push_url(str(wt), "org/app", "github") == "https://github.com/you/app.git"
+    assert audit.target_remote(str(wt), "org/app", "github") == "upstream"
+    assert audit.target_remote_url(str(wt), "org/app", "github") == "https://github.com/org/app.git"
+    assert audit.base_ref(str(wt), "main") == "upstream/main"
+    diff = audit.branch_diff(str(wt), "main")
+    assert diff is not None and "feature.txt" in diff and "hello upstream" not in diff
+
+    # Wrong scanned project -> refused.
+    assert audit.origin_push_url(str(wt), "other/app", "github") is None
+    # Tampered origin pushurl pointing to a third repo OR directly to upstream org/app -> refused.
+    for bad_pushurl in ("https://github.com/evil/app.git", "https://github.com/org/app.git"):
+        _git(main, "remote", "set-url", "--push", "origin", bad_pushurl)
+        assert audit.origin_push_url(str(wt), "org/app", "github") is None, bad_pushurl
+    _git(main, "config", "--unset", "remote.upstream.gh-resolved")
+    assert audit.origin_push_url(str(wt), "org/app", "github") is None
+    _git(main, "config", "remote.upstream.gh-resolved", "base")
+    # Legitimate SSH pushurl for the SAME fork repo -> allowed.
+    ssh_url = "git" + "@github.com:you/app.git"
+    _git(main, "remote", "set-url", "--push", "origin", ssh_url)
+    assert audit.origin_push_url(str(wt), "org/app", "github") == ssh_url
+    _git(main, "config", "--unset", "remote.origin.pushurl")
+
+    # source_is_origin for fork checkout: only PRs from you/app with isCrossRepository=True pass.
+    sha = _git(wt, "rev-parse", "HEAD")
+    prs = [
+        _gh_pr_node(50, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True),
+        _gh_pr_node(51, branch="feat", sha=sha, head_repo="stranger/app", head_owner="stranger", cross=True),
+        _gh_pr_node(52, branch="feat", sha=sha, head_repo="org/app", head_owner="org", cross=False),
+        _gh_pr_node(53, branch="feat", sha=sha, head_repo=None, head_owner="you", cross=True),
+    ]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    assert audit.source_is_origin("org/app", 50, "github", origin_repo="you/app") is True
+    assert audit.source_is_origin("org/app", 51, "github", origin_repo="you/app") is False
+    assert audit.source_is_origin("org/app", 52, "github", origin_repo="you/app") is False
+    assert audit.source_is_origin("org/app", 53, "github", origin_repo="you/app") is False
+
+    refs50 = audit.forge_refs("org/app", 50, "github")
+    assert refs50 is not None and refs50.ours is False and refs50.head_repo == "you/app"
+
+    # REST fallback (incl. missing base.repo.id failing closed).
+    def rest_only(cmd, timeout=90):
+        if cmd[:2] != ["gh", "api"] or "graphql" in cmd:
+            return None
+        if cmd[-1].endswith("/pulls/50"):
+            return json.dumps({"state": "open", "head": {"sha": sha, "repo": {"id": 2, "full_name": "you/app"}},
+                               "base": {"ref": "main", "repo": {"id": 1, "full_name": "org/app"}}})
+        if cmd[-1].endswith("/pulls/51"):
+            return json.dumps({"state": "open", "head": {"sha": sha, "repo": {"id": 3, "full_name": "stranger/app"}},
+                               "base": {"ref": "main", "repo": {"id": 1, "full_name": "org/app"}}})
+        if cmd[-1].endswith("/pulls/54"):
+            return json.dumps({"state": "open", "head": {"sha": sha, "repo": {"id": 2, "full_name": "you/app"}},
+                               "base": {"ref": "main", "repo": {}}})
+        if "/git/ref/heads/" in cmd[-1]:
+            return json.dumps({"object": {"sha": "base1"}})
+        return None
+
+    with mock.patch.object(audit, "_run", side_effect=rest_only):
+        assert audit.source_is_origin("org/app", 50, "github", origin_repo="you/app") is True
+        assert audit.source_is_origin("org/app", 51, "github", origin_repo="you/app") is False
+        assert audit.source_is_origin("org/app", 54, "github", origin_repo="you/app") is False
+        rest_refs = audit.forge_refs("org/app", 50, "github")
+        assert rest_refs == (sha, "main", "base1") and rest_refs.ours is False and rest_refs.head_repo == "you/app"
+
+
+def test_audit_pre_pr_push_and_gate_pr_on_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+    upstream_main_sha = _git(wt, "rev-parse", "upstream/main")
+    assert upstream_main_sha != _git(wt, "rev-parse", "origin/main")
+
+    pre_pr_row = {"path": str(wt), "goal": "Add feature", "branch": "feat", "project": "org/app", "forge": "github"}
+    seen_ls_remote: list[tuple[str, str]] = []
+
+    def fake_remote_sha(_path, dest, branch):
+        seen_ls_remote.append((dest, branch))
+        if dest == "https://github.com/org/app.git" and branch == "main":
+            return upstream_main_sha
+        if dest == "https://github.com/you/app.git" and branch == "feat":
+            return sha
+        return None
+
+    with (mock.patch.object(audit, "row_for", return_value=pre_pr_row),
+          mock.patch.object(audit, "default_target", return_value="main"),
+          mock.patch.object(audit, "remote_branch_sha", side_effect=fake_remote_sha),
+          mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": [], "checks": {}}),
+          mock.patch.object(audit, "push_audited", return_value=0) as pushed):
+        assert audit.main(["gate", "push", "--path", str(wt), "--execute"]) == 0
+    assert pushed.call_args.kwargs["destination"] == "https://github.com/you/app.git"
+    assert ("https://github.com/org/app.git", "main") in seen_ls_remote
+
+    pr_cmds: list[list[str]] = []
+    meta = tmp_path / "pr_meta.json"
+    meta.write_text(json.dumps({"title": "Add feature", "body": "Closes #1", "target": "main"}), encoding="utf-8")
+    monkeypatch.setattr(greenlight, "run", lambda cmd, **_kw: (pr_cmds.append(list(cmd)), "https://github.com/org/app/pull/99")[1])
+    with (mock.patch.object(audit, "row_for", return_value=pre_pr_row),
+          mock.patch.object(audit, "remote_branch_sha", side_effect=fake_remote_sha),
+          mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": [], "checks": {}}),
+          mock.patch.object(audit, "rescan")):
+        assert audit.main(["gate", "pr", str(meta), "--path", str(wt), "--execute"]) == 0
+    assert pr_cmds and pr_cmds[0][:8] == ["gh", "pr", "create", "--repo", "org/app", "--head", "you:feat", "--base"]
+
+
+def test_audit_post_pr_push_gate_on_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+    upstream_main_sha = _git(wt, "rev-parse", "upstream/main")
+
+    (wt / "feature.txt").write_text("my change v2\n", encoding="utf-8")
+    _git(wt, "commit", "-q", "-am", "v2")
+    new_sha = _git(wt, "rev-parse", "HEAD")
+    prs = [
+        _gh_pr_node(60, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, target_oid=upstream_main_sha),
+        _gh_pr_node(61, branch="feat", sha=sha, head_repo="stranger/app", head_owner="stranger", cross=True, target_oid=upstream_main_sha),
+        _gh_pr_node(62, branch="feat", sha=sha, head_repo="org/app", head_owner="org", cross=False, target_oid=upstream_main_sha),
+    ]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    for iid, expect_rc in ((60, 0), (61, 4), (62, 4)):
+        scoped_row = {
+            "path": str(wt), "goal": "Add feature", "branch": "feat", "project": "org/app", "forge": "github",
+            "mr": {"iid": iid, "sha": sha, "source_branch": "feat", "target_branch": "main"},
+        }
+        with (mock.patch.object(audit, "row_for", return_value=scoped_row),
+              mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": [], "checks": {}}),
+              mock.patch.object(audit, "push_audited", return_value=0) as pushed):
+            rc = audit.main(["gate", "push", "--path", str(wt), "--execute"])
+        assert rc == expect_rc, (iid, rc)
+        assert pushed.called == (expect_rc == 0)
+        if expect_rc == 0:
+            assert pushed.call_args.kwargs["destination"] == "https://github.com/you/app.git"
+            assert pushed.call_args.args[1] == new_sha
+            _git(wt, "update-ref", "refs/remotes/origin/feat", sha)
+
+
+def test_audit_ref_refresh_and_review_subject_use_upstream_on_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env = _make_fork_checkout(tmp_path)
+    wt = env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+    upstream_main_sha = _git(wt, "rev-parse", "upstream/main")
+    origin_main_sha = _git(wt, "rev-parse", "origin/main")
+
+    prs = [_gh_pr_node(60, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, target_oid=upstream_main_sha)]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+
+    real_audit_git = audit.git
+
+    def local_audit_git(path, *args, timeout=60):
+        if args and args[0] == "fetch":
+            mapped = list(args)
+            for idx, tok in enumerate(mapped):
+                if tok == "origin":
+                    mapped[idx] = str(env["fork_bare"])
+                    break
+                if tok == "upstream":
+                    mapped[idx] = str(env["upstream_bare"])
+                    break
+            return real_audit_git(path, *mapped, timeout=timeout)
+        return real_audit_git(path, *args, timeout=timeout)
+
+    monkeypatch.setattr(audit, "git", local_audit_git)
+    _git(wt, "update-ref", "refs/remotes/upstream/main", origin_main_sha)
+    assert audit.fetch_mr_refs(str(wt), {"project": "org/app", "forge": "github",
+                                         "mr": {"target_branch": "main", "source_branch": "feat"}}) is True
+    assert _git(wt, "rev-parse", "upstream/main") == upstream_main_sha
+
+    _git(wt, "update-ref", "refs/remotes/upstream/main", origin_main_sha)
+    refs60 = audit.forge_refs("org/app", 60, "github")
+    audit._refresh_audit_target(str(wt), sha, "main", refs60, "org/app", 60, "github")
+    assert _git(wt, "rev-parse", "upstream/main") == upstream_main_sha
+
+    row = {"path": str(wt), "branch": "feat", "project": "org/app", "forge": "github",
+           "mr": {"iid": 60, "role": "author", "sha": sha, "target_branch": "main"}}
+    with (mock.patch.object(audit, "row_for", return_value=row),
+          mock.patch.object(fullsend, "is_member", return_value=True),
+          mock.patch.object(fullsend, "rebase_identity", return_value=("id",))):
+        subj = audit._review_subject(str(wt), "main")
+    assert subj is not None and subj[1][0] == upstream_main_sha

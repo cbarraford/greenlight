@@ -16,8 +16,12 @@ func runRPCUnitTests(check: (String, Bool) -> Void) {
     let usageRes = RPCResult(stdout: "", stderrTail: usageStderr, exitCode: 1)
     let nonUsageRes = RPCResult(stdout: "", stderrTail: "boom", exitCode: 1)
     let rc2UsageRes = RPCResult(stdout: "", stderrTail: usageStderr, exitCode: 2)
-    check("rpc: RPCResult detects dash.py usage error only on exit 1 with usage listing",
-          usageRes.isUsageError && !nonUsageRes.isUsageError && !rc2UsageRes.isUsageError)
+    let sigUsageRes = RPCResult(stdout: "", stderrTail: usageStderr, exitCode: 1, terminatedBySignal: true)
+    let sigZeroRes = RPCResult(stdout: "", stderrTail: "", exitCode: 0, terminatedBySignal: true)
+    check("rpc: RPCResult detects dash.py usage error only on normal exit 1 and never marks signal exits succeeded",
+          usageRes.isUsageError && !nonUsageRes.isUsageError && !rc2UsageRes.isUsageError
+          && !sigUsageRes.isUsageError && !sigUsageRes.succeeded && sigUsageRes.terminatedBySignal
+          && !sigZeroRes.succeeded && sigZeroRes.terminatedBySignal)
 
     // 2. Pure noAnswer(host:result:) (every caller uses RPCResult directly; no lossy exit-code wrapper)
     let oldHostMsg = noAnswer(host: "devbox", result: usageRes)
@@ -62,6 +66,39 @@ func runRPCUnitTests(check: (String, Bool) -> Void) {
     let missingRes = Subprocess.runBounded(exe: "/nonexistent/greenlight-binary-xyz", args: [], timeout: 2)
     check("rpc: Subprocess.runBounded returns -1 on spawn failure",
           missingRes.exitCode == -1 && !missingRes.stderrTail.isEmpty)
+
+    // 4b. ProcessSSH distinguishes uncaught signal termination (128 + signal, terminatedBySignal = true) from normal exits (#1129)
+    let killRes = Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "echo 'No space left on device' >&2; kill -KILL $$"], timeout: 5)
+    let termRes = Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "kill -TERM $$"], timeout: 5)
+    let exit137Res = Subprocess.runBounded(exe: "/bin/sh", args: ["-c", "exit 137"], timeout: 5)
+    check("rpc: Subprocess.runBounded reports 128+signal and terminatedBySignal for uncaught signals, distinct from normal exit 137",
+          killRes.exitCode == 128 + SIGKILL && killRes.terminatedBySignal && !killRes.succeeded
+          && killRes.stderrTail.contains("No space left on device")
+          && termRes.exitCode == 128 + SIGTERM && termRes.terminatedBySignal
+          && exit137Res.exitCode == 137 && !exit137Res.terminatedBySignal)
+
+    do {
+        let prevOverride = sshOverride
+        sshOverride = nil
+        defer { sshOverride = prevOverride }
+        let sshEx = SSHExecutor()
+        var sigKillOut: RPCResult?, sigHupOut: RPCResult?, normalErrOut: RPCResult?
+        sshEx.stream("echo 'No space left on device' >&2; kill -KILL $$", on: "local", mux: false, onFinish: { sigKillOut = $0 })
+        sshEx.run("printf 'usage:\\n    dash.py snapshot\\n' >&2; kill -HUP $$", on: "local", mux: false, onFinish: { sigHupOut = $0 })
+        sshEx.stream("echo 'No space left on device' >&2; exit 1", on: "local", mux: false, onFinish: { normalErrOut = $0 })
+        let deadline = Date().addingTimeInterval(5)
+        while (sigKillOut == nil || sigHupOut == nil || normalErrOut == nil) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let killLost = sigKillOut.map { Core.lostText("local", $0.exitCode, stderrClass: Diag.classify($0.stderrTail), server: "local") } ?? ""
+        let normalLost = normalErrOut.map { Core.lostText("local", $0.exitCode, stderrClass: Diag.classify($0.stderrTail), server: "local") } ?? ""
+        check("rpc: SSHExecutor distinguishes uncaught signals from normal exits so signals stay lost-connection and never usage/disk errors",
+              sigKillOut?.exitCode == 128 + SIGKILL && sigKillOut?.terminatedBySignal == true
+              && killLost == "Lost the connection to this Mac (exit \(128 + SIGKILL))."
+              && sigHupOut?.exitCode == 128 + SIGHUP && sigHupOut?.terminatedBySignal == true && sigHupOut?.isUsageError == false
+              && normalErrOut?.exitCode == 1 && normalErrOut?.terminatedBySignal == false
+              && normalLost == "This Mac's disk is full. Free some space and send again.")
+    }
 
     // 5. RemoteExecutor / MockExecutor injection in RulesStore and Core (without touching sshOverride)
     let mock = MockExecutor { remote, _, _ in
