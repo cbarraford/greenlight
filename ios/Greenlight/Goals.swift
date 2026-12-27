@@ -12,7 +12,7 @@ struct Goals: View {
         let shipped = store.shipped, decided = store.decided
         if store.loadingGoals {
             Section("Your goals") { Skeleton() }
-        } else if goals.isEmpty && shipped.isEmpty && decided.isEmpty && store.hosts.allSatisfy({ $0.loft != nil && !$0.loftPage.failed && $0.trouble == nil }) {
+        } else if goals.isEmpty && shipped.isEmpty && decided.isEmpty && store.knowsGoals {
             Empty()
         } else if !goals.isEmpty {
             Section("Your goals") {

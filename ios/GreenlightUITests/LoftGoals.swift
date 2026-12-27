@@ -119,6 +119,9 @@ import XCTest
         try pair()
         title("No questions that it knows of")
         see(text("The goals on studio didn't load"))
+        try pair(host2)  // it has none, which says nothing about studio's
+        title("No questions that it knows of")
+        XCTAssertFalse(text("No goals yet").exists)
         shot("loft-unknown")
         try host("board", ["name": "quiet"])
         title("Nothing needs you")

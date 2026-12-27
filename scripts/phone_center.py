@@ -238,7 +238,7 @@ def workspace(ws: str) -> dict[str, Any] | None:
     said = "" if ask and not ask["options"] else last_said(p["path"])  # an open question is its last message
     return {**_row(p), "goal_text": str(p.get("goal") or "")[:MAX_TEXT], "stages": list(STAGES), "stage": life.get("stage"), "at": str(life.get("sub_name") or ""),
             "do": str(life.get("do") or p.get("action") or "")[:600], "by": str(life.get("holder") or ""), "said": said, "ask": ask,
-            "asks": [q["id"] for q in phone_loft.about(p, phone_loft.questions())],
+            "asks": [q["id"] for q in phone_loft.about(p, phone_answers.open_records())],
             "agent": {"state": (t[1].get("state") if t else None) or ag.get("state") or "none", "type": str((t[1].get("agentType") if t else None) or ag.get("type") or ""),
                       "since": _secs(t[1].get("stateStartedAt")) if t else None}, "terminal": t is not None}
 

@@ -90,6 +90,8 @@ import XCTest
         see(text("Where should carts be kept?"))
         XCTAssertFalse(text("your answer probably arrived").exists)
         XCTAssertEqual(try host.typed, [])
+        loftAndBack()
+        see(text("Something went wrong on that host"))  // still true, and still not sent
     }
 
     func testAChoiceWhoseReplyIsLostSaysItProbablyArrived() throws {
@@ -172,6 +174,41 @@ import XCTest
         loftAndBack()
         wait(note: "Its question changed since you saw it")
         XCTAssertEqual(try host.typed, [])
+    }
+
+    /// The page that sent it is gone, and the one now on screen still shows the old question.
+    func testARefusalThatLandsOnAReopenedPageDoesntAnswerTheNextQuestion() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("delay", ["secs": "9", "path": "/tell"])
+        app.buttons["Send"].tap()
+        loftAndBack()
+        see(text("Where should sessions be kept?"))
+        try host("agent", ["asks": "changed"])
+        wait(note: "Its question changed since you saw it")
+        app.buttons["Send"].tap()
+        Thread.sleep(forTimeInterval: 3)  // the same words again: only waiting shows that nothing was typed
+        XCTAssertEqual(try host.typed, [])
+    }
+
+    /// The reply to a message sent before this iPhone was paired again is about nothing on screen now.
+    func testALateReplyLeavesWhatWasBegunAfterPairingAgain() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("delay", ["secs": "9", "path": "/tell"])  // the app gives up after 10
+        app.buttons["Send"].tap()
+        let sent = Date.now
+        try pair()
+        XCTAssertLessThan(Date.now.timeIntervalSince(sent), 9, "too slow to prove anything")
+        see(app.buttons["Send"])
+        XCTAssertFalse(app.descendants(matching: .any)["note"].waitForExistence(timeout: max(1, 13 - Date.now.timeIntervalSince(sent))), "the old reply's words are in the new line")
+        write("Ask the shop first")
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed, ["Ask the shop first"])
     }
 
     func testWordsBegunBeforeLeavingDontAnswerTheNextQuestion() throws {

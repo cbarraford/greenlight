@@ -71,7 +71,7 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
     var kind: Kind
     var say: String
     var progress: Progress
-    var driven: Int             // workspaces Chief drives, of those still going
+    var driven: Int             // workspaces Chief drives, of those still going: the most on any one host
     var moved: Double
     let asks: [String]          // Question.id
     var parts: [Part]?          // most urgent first; an older host sends none

@@ -26,7 +26,6 @@ TRUNK = re.compile(r"(main|master|develop|trunk)")
 SHORTHAND = re.compile(r"\s*(draft:|wip:|(merge|review|land)( mr| pr)?( for)? [!#]\d+:|[a-z]+(, ?[a-z]+)*(\([^)]*\))?!?:(?=\s))\s*", re.I)
 TAIL = re.compile(r"\s*\((#\d+|!\d+|parked[^)]*|stay draft[^)]*)\)\s*$", re.I)
 NOT_CHIEF = re.compile(r"You chose|Deadline default|.*\(\S+ via \S+?\)", re.S)
-CARRIED_SECS = 3600  # the longest between Chief's answer and the tick that carries it out
 FRESH_SECS = 5  # several phones and tabs share one reading of the board
 MAX_TEXT = 200
 
@@ -141,8 +140,11 @@ def _decided(p: dict[str, Any], since: float) -> list[dict[str, Any]]:
         if e.get("kind") != "decided" or e.get("ok") is False or (e.get("ts") or 0) < since or NOT_CHIEF.match(said):
             continue
         out.append({"what": _cap(re.sub(r"^Chief\s+", "", said))[:MAX_TEXT], "why": "" if why.startswith("undo: ") else why[:600], "goal": title(p), "workspace": p["name"], "at": int(e["ts"])})
-    carried = {(d["what"].removeprefix("Chose: "), d["at"]) for d in out if d["what"].startswith("Chose: ")}
-    return [d for d in out if not any(d["what"] == f"Answered for you: {what}"[:MAX_TEXT] and 0 <= at - d["at"] <= CARRIED_SECS for what, at in carried)]
+    for chose in sorted((d for d in out if d["what"].startswith("Chose: ")), key=lambda d: d["at"]):
+        said = ("Answered for you: " + chose["what"].removeprefix("Chose: "))[:MAX_TEXT]
+        if before := [d for d in out if d["what"] == said and d["at"] <= chose["at"]]:
+            out.remove(max(before, key=lambda d: d["at"]))  # its own answer, and no earlier one that was never carried out
+    return out
 
 
 def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[str, Any]:
@@ -159,7 +161,7 @@ def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[
     return {"id": f"campaign {camps[0]}" if camps else _key(lead), "title": title(next((p for p in ps if p.get("campaign")), lead)), "kind": kind, "say": say, "progress": _progress(ps),
             "driven": sum(bool(p.get("full_send")) for p in live), "live": len(live), "moved": int(max(map(_moved, every))),
             "asks": list(dict.fromkeys(q["id"] for p in every for q in asks[id(p)])),
-            "parts": [{"id": _key(p), "name": p["name"], "title": title(p, campaign=False), "kind": k, "say": s, "workspace": ws_id(c), "driven": bool(p.get("full_send"))}
+            "parts": [{"id": _key(p), "title": title(p, campaign=False), "kind": k, "say": s, "workspace": ws_id(c), "driven": bool(p.get("full_send"))}
                       for p, c, (k, s) in parts]}
 
 
@@ -191,9 +193,5 @@ def board() -> dict[str, Any]:
         return _last[1]
 
 
-def questions() -> list[dict[str, Any]]:
-    return phone_answers.open_records()
-
-
 def current() -> dict[str, Any]:
-    return loft(board(), questions())
+    return loft(board(), phone_answers.open_records())

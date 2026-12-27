@@ -66,7 +66,7 @@ def test_one_request_in_two_workspaces_is_one_part():
     [g] = loft(puck("copy", "crashed", mr=same), puck("chiefs", mr=same, full_send=True))["goals"]
     assert (g["progress"], g["live"], g["driven"]) == ({"done": 1, "of": 3, "unit": "steps"}, 1, 1)
     assert (g["kind"], g["say"]) == ("track", "Being tested")  # the copy Chief drives stands for it
-    assert [(p["name"], p["kind"]) for p in g["parts"]] == [("chiefs", "track")]
+    assert [(p["title"], p["kind"]) for p in g["parts"]] == [("Do chiefs", "track")]
 
     asked = [{"id": "q1", "workspace": "copy", "repo": "acme/shop"}]
     [g] = loft(puck("copy", mr=same), puck("chiefs", mr=same, full_send=True), questions=asked)["goals"]
@@ -81,9 +81,9 @@ def test_a_goal_lists_its_parts_the_most_urgent_first():
     camp = {"id": "c1", "title": "Faster sign-in", "members": 3, "merged": 1}
     [g] = loft(puck("a", "done", campaign=camp), puck("bb", full_send=True, campaign=camp), puck("ccc", "crashed", campaign=camp))["goals"]
     assert g["title"] == "Faster sign-in" and g["parts"] == [
-        {"id": "acme/shop ccc", "name": "ccc", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly", "workspace": phone_loft.ws_id({"name": "ccc"}), "driven": False},
-        {"id": "acme/shop bb", "name": "bb", "title": "Do bb", "kind": "track", "say": "Being tested", "workspace": phone_loft.ws_id({"name": "bb"}), "driven": True},
-        {"id": "acme/shop a", "name": "a", "title": "Do a", "kind": "done", "say": "Done", "workspace": phone_loft.ws_id({"name": "a"}), "driven": False}]
+        {"id": "acme/shop ccc", "title": "Do ccc", "kind": "off", "say": "Its agent stopped unexpectedly", "workspace": phone_loft.ws_id({"name": "ccc"}), "driven": False},
+        {"id": "acme/shop bb", "title": "Do bb", "kind": "track", "say": "Being tested", "workspace": phone_loft.ws_id({"name": "bb"}), "driven": True},
+        {"id": "acme/shop a", "title": "Do a", "kind": "done", "say": "Done", "workspace": phone_loft.ws_id({"name": "a"}), "driven": False}]
 
 
 def test_a_part_opens_the_workspace_its_state_came_from():
@@ -157,7 +157,9 @@ def test_a_decision_carried_out_is_one_decision_and_undoing_it_is_no_reason():
     assert decided(answered) == [("Answered for you: Retry it", "")]  # an option with nothing to carry out is logged once
     assert decided((90, "Chief answered for you: Leave it", "undo: x"), chose) == [("Chose: Retry it", "Runs it again"), ("Answered for you: Leave it", "")]
     assert len(decided((30, "Chief answered for you: Retry it", "undo: x"), chose)) == 2  # asked again since
-    assert len(decided((7200, "Chief answered for you: Retry it", "undo: x"), chose)) == 2
+    assert decided((80000, "Chief answered for you: Retry it", "undo: x"), chose) == [("Chose: Retry it", "Runs it again")]  # a host that slept
+    assert decided((900, "Chief answered for you: Retry it", "undo: x"), answered, chose) == [
+        ("Chose: Retry it", "Runs it again"), ("Answered for you: Retry it", "")]  # the first went stale: a decision of its own
     assert decided((5, "Merged #7 (ann via chat)", "")) == []
 
 

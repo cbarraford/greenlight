@@ -9,6 +9,7 @@ struct Workspace: View {
     @State private var page: SpacePage?
     @State private var etag: String?
     @State private var trouble: Trouble?
+    @State private var screen = Screened()
     @State private var fetch = 0               // goes up on each refresh, so an older one ending last is dropped
 
     private var words: String { get { store.drafts[place]?.words ?? "" } nonmutating set { store.drafts[place, default: Draft()].words = newValue } }
@@ -38,7 +39,11 @@ struct Workspace: View {
             if old.isEmpty { about = page?.ask?.seen }
             if new.isEmpty, unsure?.text != nil { unsure = nil }  // typed afresh, it's another message
         }
-        .onDisappear { if words.isEmpty { note = nil } }  // nothing left here that it explains
+        .onAppear { screen.on = true }
+        .onDisappear {
+            screen.on = false
+            if words.isEmpty, unsure == nil, note != nil { note = nil }  // nothing left here that it explains
+        }
         .navigationTitle(page?.name ?? "")
         .toolbarTitleDisplayMode(.inline)
         .toolbar {
@@ -207,7 +212,7 @@ struct Workspace: View {
             if no == nil, m.text != nil, words == m.text { words = "" }
             await refresh()
             guard going?.id == m.id else { return }
-            if m.text != nil, no?.changed == true { about = page?.ask?.seen }  // you've been told, and this is what's asked now: sending the words again answers that
+            if m.text != nil, no?.changed == true, screen.on { about = page?.ask?.seen }  // you've been told, and this is what's asked now: sending the words again answers that
         } catch {
             guard going?.id == m.id else { return }
             unsure = m
@@ -223,6 +228,9 @@ struct Workspace: View {
         }
     }
 }
+
+/// Whether a workspace's page is on screen. A message still on its way outlives the page, so it holds on to this.
+@MainActor private final class Screened { var on = true }
 
 private extension SpacePage.Agent {
     var mark: (icon: String, name: String) {

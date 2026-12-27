@@ -1361,7 +1361,7 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
 
 
 def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
-    """Its 13 UI tests take about eight minutes on an idle Mac, before the build."""
+    """Its UI tests take far longer than the 600 s of the other gates."""
     _, _, tryout, *_ = isolated_env
     given = {}
     with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):

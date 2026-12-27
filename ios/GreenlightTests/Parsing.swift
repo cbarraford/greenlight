@@ -473,7 +473,9 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(try await store(alone, alone).goals.map(\.detail) == ["S. 3 of 9 steps done"])
         #expect(try await store(stacked, loftJSON([goalJSON("g", "track", parts: [part("c")], progress: (0, 9, "steps"))])).goals.map(\.detail) == ["S. 1 of 3 parts done"])
         let campaign = loftJSON([goalJSON("g", "track", parts: [part("a")], progress: (3, 5, "parts"))])  // three merged, their workspaces gone
-        #expect(try await store(campaign, stacked).goals.map(\.detail) == ["S. 3 of 5 parts done"])
+        #expect(try await store(campaign, stacked).goals.map(\.detail) == ["S. 4 of 6 parts done"])  // and b, which the campaign's host doesn't have
+        let one = loftJSON([goalJSON("campaign c", "track", parts: [part("a")], progress: (1, 2, "parts"))]), other = loftJSON([goalJSON("a", "track", parts: [part("a"), part("c")], progress: (0, 2, "parts"))])
+        for s in [try await store(one, other), try await store(other, one)] { #expect(s.goals.map(\.detail) == ["S. 1 of 3 parts done"]) }
     }
 
     @Test @MainActor func aGoalWithPartsOnTwoHostsIsOneAndAsUrgentAsItsPage() async throws {
@@ -484,11 +486,14 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
             let s = try await swap ? store(b, a) : store(a, b)
             #expect(s.goals.map(\.kind) == [.off] && s.parts("campaign c").map(\.kind) == [.off, .track] && Loft.title(s) == "One goal off track")
         }
+        // each host saw the part it drove merge, and still has the other's as open
+        func half(_ mine: String, _ other: String) -> LocalHTTP.Resp { loftJSON([goalJSON("campaign c", "quiet", parts: [part(other, "quiet"), part(mine, "done", true)])]) }
+        #expect(try await store(half("#1", "#2"), half("#2", "#1")).goals.isEmpty, "all of it is done")
         // only one host knows the campaign, and the other has two of its PRs
         let s = try await store(loftJSON([goalJSON("campaign c", "track", asks: ["q-1"], parts: [part("#1", "track"), part("#2", "done")], progress: (1, 4, "parts"))]),
                                 loftJSON([goalJSON("#1", "off", parts: [part("#1", "off")]), goalJSON("#3", "quiet", parts: [part("#3", "quiet")]), goalJSON("#2", "quiet", parts: [part("#2", "quiet")])]))
         #expect(s.goals.map(\.id) == ["campaign c", "#3"] && s.goals.map(\.title) == ["campaign c", "#3"])
-        #expect(s.goals[0].kind == .off && s.goals[0].progress == .init(done: 1, of: 4, unit: "parts"))
+        #expect(s.goals[0].kind == .off && s.goals[0].progress == .init(done: 0, of: 4, unit: "parts"))
         #expect(s.goal("#1", had: [])?.id == "campaign c" && s.parts("#1") == s.parts("campaign c"), "a page opened before the first host answered")
         #expect(s.places("campaign c").count == 4)
     }
@@ -510,6 +515,23 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(s.goal("shop sign-in", had: had)?.id == "shop #12", "the other host's w is another workspace")
         #expect(s.goal("other", had: had)?.id == "other", "its own id comes first")
         #expect(s.goal("shop sign-in", had: []) == nil && s.goal("shop sign-in", had: [Place(host: host, id: "gone")]) == nil)
+    }
+
+    @Test @MainActor func aQuestionNamesTheGoalItIsShownUnder() async throws {
+        let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("campaign c", "quiet", parts: [partJSON("#1", "quiet", workspace: "w"), partJSON("#2", "quiet", workspace: "v")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        let two = try LocalHTTP(loft: { _ in loftJSON([goalJSON("#2", "needs", asks: ["q-1"], parts: [partJSON("#2", "needs", workspace: "w")])]) }) { _ in
+            .json(200, #"{"questions":[\#(questionJSON(id: "q-1")),\#(questionJSON(id: "q-2"))]}"#)
+        }
+        defer { one.stop(); two.stop() }
+        let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        await store.refresh()
+        #expect(store.asked.map(store.headline).sorted() == ["Holds up campaign c", "Holds up fix"], "q-2 is about no goal, so it says its workspace")
+    }
+
+    @Test @MainActor func noGoalsIsSaidOnlyWhenEveryHostSaidSo() async throws {
+        #expect(try await store(loftJSON([]), loftJSON([])).knowsGoals)
+        #expect(try await !store(loftJSON([]), .json(500, "{}")).knowsGoals)
+        #expect(try await !store(loftJSON([]), .json(401, "{}")).knowsGoals)
     }
 
     @Test @MainActor func aGoalsWorkspaceOpensOnTheHostItCameFrom() async throws {
