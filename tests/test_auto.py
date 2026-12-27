@@ -868,10 +868,10 @@ def test_timed_out_precheck_bounds_reaping_and_preserves_detached_service(gl_hom
                 os.killpg(int(detached_pid_file.read_text()), signal.SIGKILL)
 
 
-def _late_writer(tmp_path):
-    """(script, started, late): a command that says it runs, then writes `late` 1.5 s later."""
+def _late_writer(tmp_path, delay=1.5):
+    """(script, started, late): a command that says it runs, then writes `late` `delay` s later."""
     started, late = tmp_path / "started", tmp_path / "late"
-    return f'echo $$ > "{started}"; sleep 1.5; echo late > "{late}"', started, late
+    return f'echo $$ > "{started}"; sleep {delay}; echo late > "{late}"', started, late
 
 
 def _assert_stopped(started, late):
@@ -954,14 +954,20 @@ def test_interrupted_run_stops_its_children(interruptible, tmp_path):
 
 def test_interrupt_after_the_shell_exited_stops_what_it_left_running(interruptible, tmp_path):
     """communicate() reaps an exited shell while it handles the interrupt; its child still holds the pipes."""
-    started, late = tmp_path / "started", tmp_path / "late"
-    waiter = threading.Timer(0.8, os.kill, (os.getpid(), signal.SIGINT))
-    waiter.start()
-    with pytest.raises(KeyboardInterrupt):
-        auto._run_isolated(f"(echo x > '{started}'; sleep 2; echo late > '{late}') & exit 0", shell=True, timeout=60)
-    assert started.exists()
-    time.sleep(2)
-    assert not late.exists()
+    script, started, late = _late_writer(tmp_path)
+    real = subprocess.Popen._communicate
+
+    def interrupted(p, *args):
+        deadline = time.monotonic() + 20
+        while not (started.exists() and started.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.3)  # the shell has nothing left to do but exit; nobody has reaped it yet
+        signal.raise_signal(signal.SIGINT)
+        return real(p, *args)
+
+    with mock.patch.object(subprocess.Popen, "_communicate", interrupted), pytest.raises(KeyboardInterrupt):
+        auto._run_isolated(f"({script}) & exit 0", shell=True, timeout=60)
+    _assert_stopped(started, late)
 
 
 def test_second_interrupt_kills_and_reaps_the_run(monkeypatch):
@@ -973,36 +979,65 @@ def test_second_interrupt_kills_and_reaps_the_run(monkeypatch):
         os.kill(seen.call_args.args[0], 0)
 
 
-def test_group_started_while_the_run_is_listed_is_stopped_too(tmp_path, monkeypatch):
-    """A tool command in its own session runs on while `ps` reads, so one listing can miss the group it starts next."""
-    go, started, late = tmp_path / "go", tmp_path / "started", tmp_path / "late"
-    writer = f'echo $$ > "{started}"; sleep 1.5; echo late > "{late}"'
+def test_interrupt_during_the_kill_waits_until_all_are_killed(interruptible, monkeypatch):
+    """Interrupted between two kills, the other groups would stay stopped for ever."""
+    real, killed = auto._signal_group, []
+
+    def interrupted(group, sig):
+        if sig == signal.SIGKILL:
+            if not killed:
+                signal.raise_signal(signal.SIGINT)
+            killed.append(group)
+        return real(group, sig)
+
+    monkeypatch.setattr(auto, "_signal_group", interrupted)
+    tool = "import subprocess\nsubprocess.run(['sleep', '30'], start_new_session=True)\n"
+    with pytest.raises(KeyboardInterrupt):
+        auto._run_isolated([sys.executable, "-c", tool], timeout=1.2, tree=True)
+    assert len(killed) == 2
+    for group in killed:
+        with pytest.raises((ProcessLookupError, PermissionError)):
+            os.killpg(group, 0)
+    assert signal.SIGINT not in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+
+
+@pytest.mark.parametrize("tool_exits", [False, True])
+def test_group_started_while_the_run_is_listed_is_stopped_too(tmp_path, monkeypatch, tool_exits):
+    """A tool command in its own session runs on while `ps` reads, so one listing can miss the group it starts next. When it
+    then exits and a nested agent reaps it, only the first listing knew its session."""
+    writer, started, late = _late_writer(tmp_path)
+    go, reaped = tmp_path / "go", tmp_path / "reaped"
+    start = "Popen" if tool_exits else "run"
     tool = (f"import os, subprocess, time\nwhile not os.path.exists({str(go)!r}): time.sleep(0.01)\n"
-            f"subprocess.run(['/bin/sh', '-c', {writer!r}], process_group=0)\n")
+            f"subprocess.{start}(['/bin/sh', '-c', {writer!r}], process_group=0, stdin=subprocess.DEVNULL, "
+            f"stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
     root = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {tool!r}], start_new_session=True)\n"
+    if tool_exits:
+        nested = f"{root}open({str(reaped)!r}, 'w').close()\nimport time\ntime.sleep(30)\n"
+        root = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {nested!r}], start_new_session=True)\n"
     real = auto._owned_groups
 
-    def slow_listing(run, tree):
-        groups = real(run, tree)
+    def slow_listing(run, tree, known):
+        groups = real(run, tree, known)
         if not go.exists():
-            assert len(groups) == 2, "the tool command wasn't running yet: this proves nothing"
+            assert len(groups) == 2 + tool_exits, "the tool command wasn't running yet: this proves nothing"
             go.touch()
             deadline = time.monotonic() + 20
-            while not (started.exists() and started.read_text().strip()) and time.monotonic() < deadline:
+            while not (started.exists() and started.read_text().strip() and reaped.exists() == tool_exits) and time.monotonic() < deadline:
                 time.sleep(0.01)
         return groups
 
     monkeypatch.setattr(auto, "_owned_groups", slow_listing)
     with pytest.raises(subprocess.TimeoutExpired):
         auto._run_isolated([sys.executable, "-c", root], timeout=1.5, tree=True)
+    assert reaped.exists() == tool_exits
     _assert_stopped(started, late)
 
 
 @pytest.mark.parametrize("same_session", [True, False])
 def test_timed_out_agent_and_an_orphan_of_its_tool_command(tmp_path, same_session):
     """An orphan in a live tool command's session is still the run's; one that got a session of its own is a service, and lives on."""
-    started, late = tmp_path / "started", tmp_path / "late"
-    writer = f'echo $$ > "{started}"; sleep 2; echo late > "{late}"'
+    writer, started, late = _late_writer(tmp_path, delay=2)
     # the launcher exits at once, so the writer's parent is init; it sits in its own group, or its own session
     own = "process_group=0" if same_session else "start_new_session=True"
     launcher = (f"import subprocess\nsubprocess.Popen(['/bin/sh', '-c', {writer!r}], {own}, stdin=subprocess.DEVNULL, "
@@ -1021,7 +1056,7 @@ def test_timed_out_agent_and_an_orphan_of_its_tool_command(tmp_path, same_sessio
     assert late.exists(), "a service the agent detached was killed"
 
 
-@pytest.mark.parametrize("broken", [FileNotFoundError("ps"), subprocess.TimeoutExpired("ps", 5), "short row\n"])
+@pytest.mark.parametrize("broken", [FileNotFoundError("ps"), subprocess.TimeoutExpired("ps", 5), "1 2\n"])
 def test_run_is_killed_when_ps_cannot_list_it(monkeypatch, broken):
     ps = mock.Mock(side_effect=broken) if isinstance(broken, Exception) else mock.Mock(return_value=mock.Mock(stdout=broken))
     monkeypatch.setattr(auto.subprocess, "run", ps)

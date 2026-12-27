@@ -236,10 +236,11 @@ _KILL_REAP_TIMEOUT = 2.0
 _PGRP_POLL_INTERVAL = 0.02
 
 
-def _owned_groups(root: int, tree: bool) -> set[int]:
+def _owned_groups(root: int, tree: bool, known: set[int]) -> set[int]:
     """The process groups of the run led by `root`: every group in its session (`timeout` and job control make their own),
     and with `tree` those of its live descendants and their sessions too, since agent CLIs run each tool command in a
-    session of its own."""
+    session of its own. `known`: the groups found so far; a session's id is its first group's, so what a tool command
+    started just before it exited still counts."""
     try:
         listing = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=5).stdout
         rows = [(int(pid), int(parent), int(group)) for pid, parent, group in map(str.split, listing.splitlines())]
@@ -249,7 +250,7 @@ def _owned_groups(root: int, tree: bool) -> set[int]:
     for pid, _, _ in rows:
         with contextlib.suppress(OSError):  # gone since ps
             session[pid] = os.getsid(pid)
-    owned, new = set(), {root}
+    owned, new = set(), {root} | known
     while new:
         owned |= new
         new = {pid for pid, parent, _ in rows if pid not in owned and (session.get(pid) in owned or tree and parent in owned)}
@@ -267,20 +268,22 @@ def _signal_group(group: int, sig: int) -> bool:
 
 def _kill_run(root: int, tree: bool, groups: set[int]) -> None:
     """Kill the run, adding each group it finds to `groups`. A group is stopped, then the list is read again until it shows
-    nothing new: a command still running could start another group while `ps` reads."""
+    nothing new: a command still running could start another group while `ps` reads. An interrupt waits until all are killed."""
     found = {root}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
     try:
         for _ in range(10):
             for group in found - groups:
                 _signal_group(group, signal.SIGSTOP)
             groups |= found
-            found = _owned_groups(root, tree)
+            found = _owned_groups(root, tree, groups)
             if found <= groups:
                 break
-    finally:  # a second interrupt mustn't leave it stopped for ever
+    finally:  # whatever happens, nothing stays stopped for ever
         groups |= found
         for group in groups:
             _signal_group(group, signal.SIGKILL)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def _reap(p: subprocess.Popen[str], groups: set[int]) -> None:
