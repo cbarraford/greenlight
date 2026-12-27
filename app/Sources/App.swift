@@ -2304,10 +2304,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Each pane is a tmux session on its own socket, so quitting the app only detaches: relaunch reattaches, and
     /// after a reboot `new-session -A` starts it fresh in the workspace. Options go inline: no config on either host.
-    static let tmuxOpts = ["set -g status off", "set -g prefix None", "set -s escape-time 0", "set -g set-titles on",
+    static let tmuxOpts = ["set -g status off", "set -g prefix None", "set -g set-titles on",
+        "set -s escape-time 25",  // not 0: a wheel event that ssh delivers in two pieces would be typed into the shell, and an arrow read as Escape
+        "set-environment -g COLORTERM truecolor",  // ssh doesn't carry it, and apps ask it before they use full colour
         // the inner app's own title (Claude Code's "✳ name"); else the folder, not tmux's default (the hostname); "⌬ " for codex, "◈ " for agy
         "set -g set-titles-string '#{?#{m:*codex*,#{pane_current_command}},⌬ ,#{?#{m:*agy*,#{pane_current_command}},◈ ,}}#{?#{==:#{pane_title},#{host}},#{pane_current_path},#{pane_title}}'",
-        "set -g default-terminal tmux-256color", "set -s 'terminal-features[90]' 'xterm-256color:RGB'",
+        "set -g default-terminal tmux-256color", "set -s 'terminal-features[90]' 'xterm-256color:RGB:hyperlinks'",  // without hyperlinks, tmux drops an OSC 8 link's URL
         "set -gq allow-passthrough on",  // -q: tmux < 3.3 (e.g. Ubuntu 22.04's 3.2a) rejects unknown options and aborts start-server/new-session
         "set -g history-limit 50000", "set -s 'terminal-overrides[90]' '*:smcup@:rmcup@'",  // no alternate screen: slow output also lands in the page's own scrollback
         // tmux draws screens, not lines: a fast burst reaches the page as its last screenful, so the history is tmux's. The page's

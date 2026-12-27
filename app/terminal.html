@@ -1599,7 +1599,7 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
     }
     t.onData(d => {
       if (WEB_RO) return;
-      p.restoredResume = null; p.promptAt = null;
+      p.restoredResume = null;
       if (t.getViewportY()) t.scrollToBottom();  // follow input again, even with local echo disabled
       if (p.kept && !p.dead && d === "\x1b") return dropKept(p);  // Esc clears a kept selection; it doesn't interrupt the app too
       if (!p.dead) {
@@ -1952,7 +1952,7 @@ function reconnect(p, manual){
   clearTimeout(p.noCursorT); p.noCursorT = 0;
   if (manual) p.reconnN = 0;
   p.dead = p.tmux = p.hist = false; p.kept = p.noCursor = p.c52 = null;
-  p.control = p.linkStart = null; p.clips = p.wheel = 0; p.oscBuf = p.c52t = ""; p.dec = new TextDecoder();
+  p.control = p.linkStart = p.region = null; p.clips = p.wheel = 0; p.oscBuf = p.c52t = ""; p.dec = new TextDecoder();
   // A new PTY negotiates its modes again, including a live tmux reattach.
   // Cancel partial escapes and leave alternate screen without destroying history.
   p.t.write("\x18\x1b[?1049l\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n");
@@ -2385,13 +2385,7 @@ function sniff(p, s, deferRender = false){
     for (const [, v] of s.matchAll(/\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { const st = parseOsc7501(v); if (st) applyOsc7501(p, st) }
     for (const [, v] of s.matchAll(/\x1b\]7577;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { const r = parseOsc7577(v); if (r) { p.resume = r; save() } }
     for (const m of s.matchAll(/\x1b\](?:133|633);([ABCD])(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)/g)) {
-      if (m[1] === "A") {
-        p.prompts ||= [];
-        const afterLines = (s.slice(m.index).match(/\n/g) || []).length;
-        const baseRow = p.t.getScrollbackLength() + (p.t.buffer.active.cursorY || 0);
-        const row = Math.max(0, baseRow - afterLines);
-        if (p.prompts[p.prompts.length - 1] !== row) { p.prompts.push(row); if (p.prompts.length > 500) p.prompts.shift() }
-        p.promptAt = null;
+      if (m[1] === "A") {  // back at the shell's prompt
         if (p.osc7501) { p.osc7501 = null; p.osc7501Key = "" }
         if (p.resume) p.resume = null;
       }
@@ -5396,9 +5390,7 @@ function paletteSnapshot(){
     termActions.push(
       {id: "closeTab", group: "This tab", title: "Close tab", icon: "close", shortcut: "⌥⌘W", desc: "Closes its panes and ends their sessions."},
       {id: "find", group: "This tab", title: "Find…", icon: "search", shortcut: "⌘F", desc: "Searches the focused pane's screen, wrapped lines and tmux history."},
-      {id: "copyMode", group: "This tab", title: "Copy mode", icon: "copy", shortcut: "⌃⇧Space", desc: "Vim-style keyboard navigation and selection over the pane's scrollback."},
-      {id: "prevPrompt", group: "This tab", title: "Previous prompt", icon: "chevron-up", shortcut: "⌘⇧↑", desc: "Jumps to the previous OSC 133 shell prompt mark."},
-      {id: "nextPrompt", group: "This tab", title: "Next prompt", icon: "chevron-down", shortcut: "⌘⇧↓", desc: "Jumps to the next OSC 133 shell prompt mark."}
+      {id: "copyMode", group: "This tab", title: "Copy mode", icon: "copy", shortcut: "⌃⇧Space", desc: "Vim-style keyboard navigation and selection over the pane's scrollback."}
     );
     if (resumeObj?.exe) termActions.push(
       {id: "resumePane", group: "This tab", title: `Resume ${resumeObj.exe}`, icon: "play", shortcut: "", desc: "Runs the saved OSC 7577 resume command in this pane."}
@@ -5452,8 +5444,6 @@ function runPaletteAction(id, arg){
     case "balancePanes": if (cur && paneOf(cur).length > 1) { equalize(cur); return true } return false;
     case "find": if (cur) { find(true); return true } return false;
     case "copyMode": if (cur) { enterCopyMode(cur.focus); return true } return false;
-    case "prevPrompt": if (cur) { jumpPrompt(cur.focus, -1); return true } return false;
-    case "nextPrompt": if (cur) { jumpPrompt(cur.focus, 1); return true } return false;
     case "resumePane": if (cur && (cur.focus.restoredResume || cur.focus.resume)) { runPaneResume(cur.focus); return true } return false;
     case "clear": if (cur) { clearPane(cur.focus); return true } return false;
     case "diff": if (curWs && wsInfo(curWs)?.ade) { diffOpen(curWs); return true } return false;
@@ -5571,8 +5561,6 @@ function palActs(){
     cur && paneOf(cur).length > 1 && ["This tab", "Balance panes", I.splitR(16), "⌘⌃=", "Distributes space evenly across every split pane.", () => equalize(cur)],
     cur && ["This tab", "Find…", ico("search", 16), "⌘F", "Searches the focused pane's screen, wrapped lines and tmux history.", () => find(true)],
     cur && ["This tab", "Copy mode", ico("copy", 16), "⌃⇧Space", "Vim-style keyboard navigation and selection over the pane's scrollback.", () => enterCopyMode(cur.focus)],
-    cur && ["This tab", "Previous prompt", ico("chevron-up", 16), "⌘⇧↑", "Jumps to the previous OSC 133 shell prompt mark.", () => jumpPrompt(cur.focus, -1)],
-    cur && ["This tab", "Next prompt", ico("chevron-down", 16), "⌘⇧↓", "Jumps to the next OSC 133 shell prompt mark.", () => jumpPrompt(cur.focus, 1)],
     cur && (cur.focus.restoredResume || cur.focus.resume) && ["This tab", `Resume ${(cur.focus.restoredResume || cur.focus.resume).exe}`, ico("play", 16), "", "Runs the saved OSC 7577 resume command in this pane.", () => runPaneResume(cur.focus)],
     cur && ["This tab", "Clear", ico("clear", 16), "⌘K", "Clears the screen and scrollback; the shell draws its prompt again.", () => clearPane(cur.focus)],
     wsInfo(curWs)?.ade && ["This tab", "Diff…", ico("diff", 16), "", `What ${wsName(curWs)} changes; click a line to leave Claude a note.`, () => diffOpen(curWs)],
@@ -5739,7 +5727,6 @@ addEventListener("keydown", e => {
   if (k === "j" && !e.shiftKey && !WEB_RO) openPalette("jump");
   else if (k === "b" && !e.shiftKey) toggleSide();
   else if (k === "i" && e.shiftKey && !WEB_RO) togglePreview();
-  else if (e.shiftKey && !e.altKey && !e.ctrlKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) jumpPrompt(cur.focus, e.key === "ArrowUp" ? -1 : 1);
   else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) { if (wss.length) openWs(wss[(wss.indexOf(curWs) + (e.key === "ArrowDown" ? 1 : -1) + wss.length) % wss.length]) }
   else if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) paneToward(e.key === "ArrowLeft" ? -1 : 1);
   else if (e.ctrlKey && e.key.startsWith("Arrow") && !WEB_RO) nudge(cur.focus, e.key);
@@ -5818,24 +5805,9 @@ function evenRow(s){
 function equalize(tab){ tab.r.querySelectorAll(".split").forEach(evenSplit); refit(tab); save() }
 function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); inSight(tab); refit(tab); save() }
 // ⌘K: the screen and scrollback go, tmux's history too (App.tmuxOpts' ⌃⌥⇧-wheel up), and ^L has the shell (or the app in it) draw itself again
-function clearPane(p){ p.prompts = []; p.promptAt = null; p.osc8Rows?.clear(); p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { leaveHist(p); post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }
+function clearPane(p){ p.osc8Rows?.clear(); p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { leaveHist(p); post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }
 // ghostty-web's own selectAll takes just a screenful from the top of the history; Ghostty's takes it all
 function selectAll(t){ const sm = t.selectionManager; sm.markCurrentSelectionDirty?.(); sm.selectionStart = {col: 0, absoluteRow: 0}; sm.selectionEnd = {col: t.cols - 1, absoluteRow: t.buffer.active.length - 1}; sm.requestRender() }
-
-// OSC 133 semantic prompt navigation (⌘⇧↑ / ⌘⇧↓)
-function jumpPrompt(p, dir){
-  if (!p) return;
-  const t = p.t, b = t.buffer.active, sb = t.getScrollbackLength();
-  const marks = (p.prompts || []).filter(r => r >= 0 && r < b.length);
-  if (!marks.length) return toast("No OSC 133 prompt marks in this pane yet");
-  const curRow = p.promptAt != null ? p.promptAt : b.length - 1;
-  const target = dir < 0 ? [...marks].reverse().find(r => r < curRow) ?? marks[0] : marks.find(r => r > curRow) ?? marks[marks.length - 1];
-  p.promptAt = target;
-  t.scrollToLine(Math.max(0, Math.min(sb, sb - target + (t.rows >> 2))));
-  const sm = t.selectionManager;
-  sm.markCurrentSelectionDirty?.();
-  sm.selectionStart = {col: 0, absoluteRow: target}; sm.selectionEnd = {col: t.cols - 1, absoluteRow: target}; sm.requestRender();
-}
 
 // Keyboard Copy Mode (⌃⇧Space): vim-style navigation and visual selection over the focused pane's scrollback
 const cm = {on: false, p: null, row: 0, col: 0, visual: null, anchor: null, curEl: null};
@@ -6477,8 +6449,6 @@ function b64Bytes(b64){
 function trimHistory(p, count){
   const t = p.t, sm = t.selectionManager;
   const shift = y => Math.max(0, y - count);
-  if (p.prompts) p.prompts = p.prompts.filter(y => y >= count).map(shift);
-  if (p.promptAt != null) p.promptAt = shift(p.promptAt);
   if (p.osc8Rows?.size) {
     const rows = new Map();
     for (const [y, links] of p.osc8Rows) if (y >= count) rows.set(y - count, links);
@@ -6506,7 +6476,7 @@ function writeOutput(p, bytes){
   const t = p.t, before = t.getScrollbackLength(), view = t.viewportY;
   // No eviction counter is exported. On a rolling log, account for lines
   // appended in the same write that retired a page, including large batches.
-  const tracked = view || p.prompts?.length || p.osc8Rows?.size || p.linkStart || t.selectionManager.selectionStart || cm.p === p;
+  const tracked = view || p.osc8Rows?.size || p.linkStart || t.selectionManager.selectionStart || cm.p === p;
   const watch = before && tracked && !t.wasmTerm.isAlternateScreen();
   const start = watch ? t.buffer.active.cursorY : 0;
   t.write(bytes);
@@ -6555,15 +6525,46 @@ function terminalControl(p, code){
     p.reply(`\x1b]11;rgb:${rgb}\x1b\\`);
   }
 }
+// The scroll region (CSI r) when it is only part of the screen; a resize resets it.
+function partRegion(p){ const g = p.region; return g?.rows === p.t.rows && (g.top > 0 || g.bottom < g.rows - 1) ? g : null }
+// tmux scrolls part of the screen without redrawing the text in it, so that text's links move here. `seq` is the bytes
+// that may scroll, `kind` their final letter: D line feed, M reverse index; S T L N are CSI S, T, L and M.
+function scrollLinks(p, seq, kind, n){
+  const t = p.t, y = t.wasmTerm.getCursor().y, sb = t.getScrollbackLength();
+  let {top, bottom} = partRegion(p) || {top: 0, bottom: t.rows - 1}, up = "DSN".includes(kind) ? n : -n;
+  if (kind === "D" && y !== bottom || kind === "M" && y !== top) up = 0;  // only moves the cursor
+  if (kind === "L" || kind === "N") { if (y < top || y > bottom) up = 0; else top = y }
+  writeOutput(p, seq);
+  const grew = t.getScrollbackLength() - sb;  // rows that left the top may have gone to the history
+  if (grew < 0 || !up && !grew) return;
+  const to = row => {
+    const at = row - sb, now = at - up;
+    if (at < 0) return row;
+    if (at < top || at > bottom) return row + grew;
+    return now >= top && now <= bottom || now < 0 && grew ? now + sb + grew : -1;
+  };
+  const rows = new Map();
+  for (const [row, links] of p.osc8Rows || []) if (to(row) >= 0) rows.set(to(row), links);
+  p.osc8Rows = rows;
+  if (p.linkStart) p.linkStart.row = to(p.linkStart.row);
+}
 const STREAM_DEC = new TextDecoder();
 function writeStream(p, bytes){
-  // Write the raw bytes untouched. Split only at link boundaries and queries,
-  // where we need the exact cursor or a reply in order with the core's DSR.
+  // Write the raw bytes untouched. Split only at link boundaries, queries and
+  // the scrolls that move a link, where we need the exact cursor or a reply in
+  // order with the core's DSR.
   let start = 0, c = p.control;
+  const linked = () => p.osc8Rows?.size || p.linkStart;
+  const scroll = (from, end, kind, n) => {
+    if (from > start) writeOutput(p, bytes.subarray(start, from));
+    scrollLinks(p, bytes.subarray(Math.max(start, from), end), kind, n); start = end;
+  };
   for (let i = 0; i < bytes.length; i++) {
     if (!c) {
-      i = bytes.indexOf(27, i);
-      if (i < 0) break;
+      if (linked() && partRegion(p)) while (i < bytes.length && bytes[i] !== 27 && bytes[i] !== 10) i++;
+      else i = bytes.indexOf(27, i);
+      if (i < 0 || i >= bytes.length) break;
+      if (bytes[i] === 10) { scroll(i, i + 1, "D", 1); continue }
       c = {type: "", data: []};
       continue;
     }
@@ -6572,6 +6573,7 @@ function writeStream(p, bytes){
     if (!c.type) {
       if (n === 27) continue;
       c.type = String.fromCharCode(n);
+      if ("DEM".includes(c.type) && linked()) scroll(i - 1, i + 1, c.type === "M" ? "M" : "D", 1);
       if (!"[]P^_X".includes(c.type)) c = null;
       continue;
     }
@@ -6593,6 +6595,11 @@ function writeStream(p, bytes){
         }
         continue;
       }
+    }
+    if (c.type === "[" && "rSTLM".includes(String.fromCharCode(n))) {
+      const m = /^(\d*)(?:;(\d*))?[rSTLM]$/.exec(String.fromCharCode(...c.data)), rows = p.t.rows;
+      if (m && n === 114) p.region = {top: (+m[1] || 1) - 1, bottom: Math.min(+m[2] || rows, rows) - 1, rows};
+      else if (m && m[2] === undefined && linked()) scroll(i - c.data.length - 1, i + 1, n === 77 ? "N" : String.fromCharCode(n), +m[1] || 1);
     }
     if ((c.type === "[" && "ctJl".includes(String.fromCharCode(n))) ||
         c.type === "]" && !c.ignore && c.data.length <= 4096) {

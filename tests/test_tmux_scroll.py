@@ -393,6 +393,40 @@ def test_a_drag_shows_no_position_badge_and_the_wheel_still_does(pane):
     assert BADGE.search(pane.out), "the wheel scrolled into the history still shows where it is"
 
 
+def test_a_links_url_reaches_the_page():
+    """tmux forwards OSC 8 only to a client with the hyperlinks feature; without it the page gets a label and no URL."""
+    p = Pane("nano")
+    try:
+        p.send(b"printf '\\033]8;;https://example.org/%s\\033\\\\docs\\033]8;;\\033\\\\\\n' page\r")
+        assert re.search(rb"\x1b\]8;[^;]*;https://example\.org/page(\x07|\x1b\\)docs", p.out)
+    finally:
+        p.close()
+
+
+def test_a_wheel_event_that_arrives_in_two_pieces_still_scrolls():
+    """With escape-time 0, tmux read the first piece as Escape and typed the rest into the shell."""
+    p = Pane("nano")
+    try:
+        p.fill_history(100, clear=False)
+        os.write(p.fd, UP[:1])
+        time.sleep(0.005)
+        p.send(UP[1:])
+        assert p.fmt("#{pane_in_mode}") == "1"
+        assert p.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1] == "$", "nothing was typed"
+    finally:
+        p.close()
+
+
+def test_a_new_pane_says_it_has_full_colour(monkeypatch):
+    monkeypatch.delenv("COLORTERM", raising=False)  # ssh doesn't carry it
+    p = Pane("nano")
+    try:
+        p.send(b"echo colour=$COLORTERM\r")
+        assert "colour=truecolor" in p.tmux("capture-pane", "-p", "-t", "s1").splitlines()
+    finally:
+        p.close()
+
+
 def test_server_opts_configured_once_apply_to_direct_new_session():
     """#201 local direct-tmux fast path: configure App.tmuxOpts once on start-server, then attach a
     second session via direct `tmux -L <sock> -f /dev/null new-session -A` without repeating tmuxOpts."""
