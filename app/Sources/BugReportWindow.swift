@@ -31,6 +31,15 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     var send = sendFile
     var open: (URL) -> Void = { u in if !uitest { NSWorkspace.shared.open(u) } }
     var reveal: ([URL]) -> Void = { u in if !uitest { NSWorkspace.shared.activateFileViewerSelecting(u) } }
+    var tempDir: () -> URL = { FileManager.default.temporaryDirectory }
+    static let cleanupQueue = DispatchQueue(label: "greenlight.bug-report-cleanup", qos: .utility)
+    private final class CleanupGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending = Set<String>()
+        func claim(_ path: String) -> Bool { lock.withLock { pending.insert(path).inserted } }
+        func release(_ path: String) { lock.withLock { _ = pending.remove(path) } }
+    }
+    private static let cleanupGate = CleanupGate()
 
     var can: String { report["can"] as? String ?? "form" }
     var issue: URL? { (report["url"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil } }
@@ -49,13 +58,26 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     func start(on h: String) {
         turn += 1; on = h
         title = ""; words = ""; diagnostics = true; files = []; stage = .edit; tab = .words; busy = ""; error = ""; report = [:]; extras = []
-        let fm = FileManager.default, tmp = fm.temporaryDirectory
-        for old in (try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] where old.lastPathComponent.hasPrefix("greenlight-report-") {
-            let at = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
-            if at.timeIntervalSinceNow < -86400 { try? fm.removeItem(at: old) }  // left for you to drag in, a day ago
-        }
+        let fm = FileManager.default, tmp = tempDir()
         let d = tmp.appendingPathComponent("greenlight-report-\(UUID().uuidString)")
         folder = (try? fm.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) == nil ? nil : d
+        Self.sweepStaleFolders(in: tmp, keeping: d.lastPathComponent)
+    }
+
+    /// Removes stale report folders (over a day old) off the main thread; scanning a busy temporary folder blocks the UI (#1102).
+    static func sweepStaleFolders(in dir: URL, keeping keep: String, maxAge: TimeInterval = 86400) {
+        let key = dir.path
+        guard cleanupGate.claim(key) else { return }
+        cleanupQueue.async {
+            defer { cleanupGate.release(key) }
+            let fm = FileManager.default
+            guard let names = try? fm.contentsOfDirectory(atPath: key) else { return }
+            for name in names where name.hasPrefix("greenlight-report-") && name != keep {
+                let old = dir.appendingPathComponent(name)
+                let at = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
+                if at.timeIntervalSinceNow < -maxAge { try? fm.removeItem(at: old) }  // left for you to drag in, a day ago
+            }
+        }
     }
 
     func add(_ urls: [URL]) {

@@ -81,8 +81,12 @@ MDIAAAAeqXh5egASVcQrMTIuNTAwMCswMzQuNTAwMC8=
 """]
 
 private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (String, Bool) -> Void) {
-    let ui = BugReportState.shared, was = (defaultExecutor, ui.send, ui.open, ui.reveal)
-    defer { ui.closed(); (defaultExecutor, ui.send, ui.open, ui.reveal) = was }
+    let ui = BugReportState.shared, was = (defaultExecutor, ui.send, ui.open, ui.reveal, ui.tempDir)
+    defer {
+        ui.closed()
+        (defaultExecutor, ui.send, ui.open, ui.reveal, ui.tempDir) = was
+        BugReportState.cleanupQueue.sync {}
+    }
     let shot = dir.appendingPathComponent("s.gif")
     try? Data(contentsOf: dir.appendingPathComponent("moves.gif")).write(to: shot)
     var can = "attach", filing = RPCResult(exitCode: 0), sends = [String](), sendOK = true, opened = [URL](), shown = [String]()
@@ -167,4 +171,29 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
     check("bug report: the title that was previewed is the one filed", held2 && !ui.frozen && asked(1)["title"] as? String == "T")
     run("form", files: 0, RPCResult(exitCode: 0)); ui.start(on: "local")
     check("bug report: a new one starts empty", ui.stage == .edit && ui.title.isEmpty && ui.words.isEmpty && !ui.unsaved && ui.diagnostics)
+
+    // #1102: stale report-folder cleanup runs off the main thread so opening Report a bug never blocks on a busy temp dir.
+    let fm = FileManager.default, sweepDir = dir.appendingPathComponent("sweep-\(UUID().uuidString)")
+    let stale = sweepDir.appendingPathComponent("greenlight-report-stale")
+    let fresh = sweepDir.appendingPathComponent("greenlight-report-fresh")
+    let other = sweepDir.appendingPathComponent("unrelated-old")
+    try? fm.createDirectory(at: stale, withIntermediateDirectories: true)
+    try? fm.createDirectory(at: fresh, withIntermediateDirectories: true)
+    try? Data("keep".utf8).write(to: other)
+    let twoDaysAgo = Date(timeIntervalSinceNow: -2 * 86400)
+    try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: stale.path)
+    try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: other.path)
+    ui.tempDir = { sweepDir }
+    let entered = DispatchSemaphore(value: 0), hold = DispatchSemaphore(value: 0)
+    BugReportState.cleanupQueue.async { entered.signal(); hold.wait() }
+    entered.wait()
+    ui.start(on: "local")
+    let created = ui.folder.map { fm.fileExists(atPath: $0.path) } ?? false
+    let deferred = fm.fileExists(atPath: stale.path)
+    hold.signal()
+    spin { !fm.fileExists(atPath: stale.path) }
+    BugReportState.cleanupQueue.sync {}
+    check("bug report: stale cleanup runs off the main thread, removes only old report folders, and keeps the new folder",
+          created && deferred && !fm.fileExists(atPath: stale.path) && fm.fileExists(atPath: fresh.path)
+          && fm.fileExists(atPath: other.path) && (ui.folder.map { fm.fileExists(atPath: $0.path) } ?? false))
 }
