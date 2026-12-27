@@ -2214,7 +2214,7 @@ test("Runway: a row opens its swimlanes under it, one row at a time, with the wa
     assert.deepEqual([await row.locator(".rwytrail .fsx").count(), await row.locator("#fs-strip").count(), await $(".rwytrail").count(), await row.locator(".rwyname").getAttribute("aria-expanded")], [1, 1, 1, "true"]);
     assert.doesNotMatch(await p.textContent(".rwytrail"), /\[object/);
     await p.click("#fsw-all");
-    assert.match(await log(), /mr_open/);
+    assert.match(await log(), /Started at Open MR/);
     assert.match(await log(), /Chief retried the job/);
     await p.click(".rwytrail [id^='tj-']");
     assert.deepEqual((await posts(p, "basement")).map(m => m.path), [base.path], "Jump: its session in the Basement");
@@ -2392,6 +2392,100 @@ test("Runway: a change that waits on your go-ahead shows it in its open row", as
     await p.click("li.rwytrack .rwyname:has-text('Part 1')");
     assert.deepEqual([n, await p.locator(".rwytrail .rwycard.land").count()], [1, 1]);
     assert.ok(await p.locator(".rwytrail .rwycard.land button").count());
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: search finds a change by what its row says, its question, Chief's decisions and merged work, and says what else Center has", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const s = runwaySnap(), now = Math.floor(Date.now() / 1000), b = s.pucks.find(x => x.name === "base");
+    Object.assign(b, {activity: [{ts: now - 60, kind: "decided", step: "ci_green", summary: "Chief retried the walrus job", detail: "It had timed out", ok: true}]});
+    s.pucks.push({...puck("solo", "Solo goal", "working"), full_send: true, full_send_since: now - 60});
+    s.pucks.push({...puck("park-solo", "Solo parked note", "idle"), hidden: true});
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q7", text: "Which pelican store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, s);
+    const q = async t => { await p.fill("#q", t); return {tracks: await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), merged: await p.locator("#rwy-merged li").count(), calls: await p.locator(".rwycalls li").count(), asks: await p.locator("[id^='rwy-n-']").count(), rows: await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent)), text: await p.textContent("#main")} };
+    assert.deepEqual((await q("#1")).tracks, ["Part 1"], "its PR's number");
+    const walrus = await q("walrus"); assert.deepEqual([walrus.calls, walrus.tracks], [1, ["Part 1"]], "a decision, and the change it was on");
+    assert.equal((await q("timed out")).calls, 1, "a decision's detail");
+    assert.equal((await q("pelican")).asks, 1, "a question"); assert.equal((await q("sqlite")).asks, 1, "one of its answers");
+    const part = await q("part 2"); assert.deepEqual([part.merged, part.tracks], [1, []], "a merged part, not its sibling");
+    assert.match(part.text, /1 match(?!e)/);
+    assert.equal((await q("merged")).merged, 1);
+    assert.deepEqual((await q("quiet")).rows, ["Quiet one"], "a goal Chief hasn't got, without unfolding the list");
+    const rev = await q("review"); assert.match(rev.text, /1 workspace in Center matches\./, "a review isn't on Runway: it counts what Center has");
+    const solo = await q("solo"); assert.equal(await p.locator("#rwy-more").textContent(), "1 more in Center", "positive hits also count extra Center matches");
+    assert.deepEqual(solo.tracks, ["Solo goal"]);
+    await p.click("#rwy-more");
+    assert.deepEqual([await p.evaluate(() => [ui.view, ui.q]), await p.locator("#qn-parked").count()], [["overview", "solo"], 1], "clicking N more in Center switches to Center with the query");
+    await p.evaluate(() => mc.floor("runway"));
+    await q("solo"); await p.press("#q", "Enter");
+    assert.deepEqual([await p.textContent(".rwytrack.open .rwyname"), await p.evaluate(() => ui.q)], ["Solo goal", ""], "Enter opens the first match");
+    // Searching a question while inside an open goal clears the goal, shows the question, and leaves #q focused no more
+    await q("pelican"); await p.press("#q", "Enter");
+    assert.deepEqual([await p.evaluate(() => [ui.q, ui.goal, document.activeElement.id !== "q"]), await p.locator(".rwycard", {hasText: "pelican"}).count()], [["", null, true], 1], "Enter on a question from inside a goal brings it up and moves focus out of #q");
+    await p.waitForTimeout(450); await p.keyboard.press("1");
+    assert.equal((await posts(p, "answerPing")).at(-1)?.text, "Redis", "1-9 shortcut works right after Enter opens a question");
+    assert.match((await q("zzzz")).text, /Nothing on Runway matches/);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: search reads what was checked on a merge and a title that is also a state's name; Enter never closes the match", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const s = runwaySnap(), now = Math.floor(Date.now() / 1000), top = s.pucks.find(x => x.name === "top"), q = async t => { await p.fill("#q", t); return [await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), await p.locator(".rwym").count()] };
+    top.mr.title = "Fix crashed login"; top.mr.verify = {phase: "pass", verdict: "pass", quality: {security: {state: "full", note: "Audited the zebra exchange"}, speed: {state: "part", note: "Timed one ostrich"}, clean_code: {state: "full", note: "Tidied helpers"}}};
+    s.pucks.push({...puck("plain-m", "Update README", "idle"), state: "done", mr: {iid: 4, state: "merged", title: "Update README", source_branch: "readme", target_branch: "main", role: "author"}, activity: [{ts: now - 30, kind: "merge", summary: "Merged #4", ok: true}]});
+    s.pucks.push({...puck("dir", "Fix working directory", "idle"), full_send: true, branch: "fix-crashed-branch"});
+    s.pucks.push({...puck("done-c", "Shipped fix", "idle"), state: "done", activity: [{ts: now - 50, kind: "decided", step: "ci_green", summary: "Chief skipped narwhal cache", detail: "Already fresh", ok: true}]});
+    await p.evaluate(s => mc.update(s), s);
+    assert.deepEqual([await q("zebra"), await q("ostrich"), await q("partly checked")], [[[], 1], [[], 1], [[], 1]], "the proof, by its notes and its words");
+    assert.deepEqual([await q("security"), await q("bugs"), await q("codex"), await q("checked")], [[[], 1], [[], 0], [[], 0], [[], 1]], "unrecorded proof labels never flood unrelated merges or fuzzy-match codex");
+    assert.equal((await q("crashed"))[1], 1, "a merged title"); assert.ok((await q("crashed"))[0].includes("Fix working directory"), "a state word still searches a change's branch");
+    assert.ok((await q("working"))[0].includes("Fix working directory"));
+    await q("zebra"); await p.press("#q", "Enter"); await p.focus("#q"); await p.press("#q", "Enter");
+    assert.deepEqual([await p.locator(".rwyproof").count(), await p.evaluate(() => document.activeElement.textContent)], [1, "Fix crashed login"], "open already: Enter goes to it");
+    // Decision-only match (shipped goal): Enter focuses Change… without firing askChief
+    const askBefore = (await posts(p, "askChief")).length;
+    await q("narwhal"); await p.press("#q", "Enter");
+    assert.deepEqual([await p.evaluate(() => document.activeElement.id), (await posts(p, "askChief")).length], ["rwy-ch-0", askBefore], "Enter on a decision-only match focuses it without asking Chief");
+    // >3 matching questions all render in search, and answer details are searchable
+    await p.evaluate(() => mc.decisions({pings: [1, 2, 3, 4].map(i => ({id: "m" + i, text: `Choose alpaca ${i}?`, options: ["Yes", "No"], ws: ["base"], ts: i, deadline: i === 4 ? {at: Math.floor(Date.now() / 1000) + 3600, label: "5pm flamingo", choice: "Yes"} : null}))}));
+    await q("alpaca");
+    assert.deepEqual([await p.locator("[id^='rwy-n-']").count(), await p.locator("#rwy-queue").count()], [4, 0], "search shows all matching questions without slicing to 3");
+    await q("flamingo");
+    assert.equal(await p.locator("[id^='rwy-n-']").count(), 1, "answer detail text is searchable");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: search covers sent-back tracks only when shown, question notes, and Center twin/acting eligibility", async page => {
+  const now = Math.floor(Date.now() / 1000), p = await boot(page.context().browser(), {view: "runway", runway: JSON.stringify({seen: now - 7200, at: 1})});
+  try {
+    const A = ["mr_open", "reviewed", "no_conflicts", "ci_green", "threads", "verified", "ready", "merge"];
+    const back = (name, state) => ({...puck(name, name, state), state: state === "crashed" ? "crashed" : "working", full_send: true, full_send_since: now - 3600, steps: A, step: "reviewed", step_index: 1,
+      activity: [{ts: now - 600, kind: "stage", ok: true, summary: "2.0 verified/agent → 1.0 reviewed/agent"}, {ts: now - 9000, kind: "stage", ok: true, summary: "1.0 mr_open/agent → 2.0 verified/agent"}]});
+    const s = {ts: now, scanned: now, pucks: [
+      back("sent-ok", "working"), back("sent-off", "crashed"),
+      {...puck("twin", "Plain review", "idle"), path: "/w/twin", step: "review"},
+      {...puck("twin", "Remote quokka review", "idle"), path: "/far/twin", _runHost: "far", step: "review"},
+      {...puck("busy-q", "Busy quokka review", "idle"), path: "/w/busy-q", step: "review"},
+    ]};
+    await p.evaluate(s => {
+      mc.update(s);
+      mc.paths(["/w/sent-ok", "/w/sent-off", "/w/twin", "/w/busy-q"], []);
+      mc.decisions({approvals: [{id: "ap1", ts: 1, switchTo: "ibex-model", calls: [{kind: "exec", tool: "Bash", what: "npm test"}]}]});
+      const busy = ui.snap.pucks.find(x => x.name === "busy-q");
+      ui.acting[wsKey(busy)] = {name: busy.name, host: "", path: busy.path, at: Date.now(), done: 0};
+      render();
+    }, s);
+    await p.fill("#q", "sent back to review");
+    assert.deepEqual(await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), ["Sent-ok"], "sent-back wording matches track rows, not urgent rows that hide it");
+    await p.fill("#q", "ibex-model");
+    assert.equal(await p.locator("[id^='rwy-n-']").count(), 1, "question note text is searchable");
+    await p.fill("#q", "quokka");
+    assert.match(await p.textContent("#main"), /1 workspace in Center matches\./, "counts remote twin of an in-view workspace and excludes acting workspaces");
+    await p.evaluate(() => { ui.acting = {}; render() });
+    await p.fill("#q", "quokka");
+    assert.match(await p.textContent("#main"), /2 workspaces in Center match\./, "once acting clears, both Center matches count");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -3503,6 +3597,28 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   assert.equal(await rows(), 1, "Return hid another repo's same-named workspace on the same host");
   assert.deepEqual(page._errs, []);
 });
+test("the log says a step change in plain words, not codes: in full send, and on a workspace card's Log tab", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), codes = /pre_merge|mr_open|ci_green|reviewed\/|no_conflicts|\/agent|\/ci|\d\.\d/;
+  const move = (ago, summary) => ({ts: now - ago, kind: "stage", ok: true, summary, step: /(\w+)\/\w+$/.exec(summary)?.[1]});
+  s.pucks[2].activity = [
+    move(30, "2.0 ci_green/ci → 3.0 pre_merge/agent"), move(40, "2.0 ci_green/working → 2.0 ci_green/agent"), move(50, "2.0 ci_green/agent → 2.0 ci_green/working"),
+    move(60, "2.0 ci_green/ci → 2.0 ci_green/dependency"), move(120, "2.0 ci_green/ci → 2.0 ci_green/ci"), move(180, "1.0 reviewed/agent → 2.0 ci_green/ci"),
+    move(240, "?/? → 1.0 reviewed/agent"), move(300, "(new) → 1.0 mr_open/working"), move(360, "Opened !77"),
+    {ts: now - 420, kind: "rereview", step: "ci_green", summary: "Re-reviewed diff at aaaa1111", ok: true}];
+  const say = ["CI pending → Pre merge", "Still at CI pending, waiting for an agent", "Still at CI pending, now with an agent", "Still at CI pending, now with another MR", "Still at CI pending", "Reviewed → CI pending", "Started at Reviewed", "Started at Open MR", "Opened !77", "Re-reviewed diff at aaaa1111"];
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.deepEqual(await page.$$eval(".fslog .fse .fss", es => es.map(e => e.textContent)), say);
+  assert.doesNotMatch(await page.textContent(".fslog .fsfeed"), codes);
+
+  s.pucks[2].full_send = false;  // back in Center, where its hexagon has the card
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "overview") }, s);
+  await page.hover(".cell[data-name='plan-c']");
+  await page.click("#hcard [role='tab']:has-text('Log')");
+  assert.deepEqual(await page.$$eval("#hcard .hclog li > div > div:first-child", es => es.map(e => e.textContent)), say, "the card's log says the same");
+  assert.doesNotMatch(await page.textContent("#hcard .hclog"), codes);
+});
+
 test("full send: a selected row shows its log, with times, models and how sure Chief was; the filters narrow it", async page => {
   const now = Math.floor(Date.now() / 1000);
   const s = fsSnap();
