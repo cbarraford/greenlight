@@ -138,8 +138,8 @@ extension App {
 
         case .side(let open):
             floors[wid]?.at = open ? "basement" : "pipe"
-            if wid == 0 { termSide = open; syncOrbs() }
-            scheduleSessionSave()  // the green light shows only while the Basement's sidebar is open
+            if wid == 0 { termSide = open }
+            scheduleSessionSave()
 
         case .only(let only):  // the title's Show projects: this window's set, changed in place (its shells stay)
             setTermOnly(wid, only)  // this window's own (window 0's too: the main Center's pick is apart)

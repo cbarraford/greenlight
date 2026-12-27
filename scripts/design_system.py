@@ -38,7 +38,7 @@ SEM = {
     "bg.canvas": "The window and page ground. Text on it: ds-fg-default, ds-fg-muted.",
     "bg.chrome": "Bars and sidebars. Never lighter than ds-bg-canvas in dark.",
     "bg.surface": "Cards and panels on the canvas. In light it lifts by being paler, not by a shadow.",
-    "bg.raised": "Menus, popovers, sheets and the orb's disc, with ds-elevation-2 or -3.",
+    "bg.raised": "Menus, popovers and sheets, with ds-elevation-2 or -3.",
     "bg.sunken": "Wells: inputs, code blocks, log panes.",
     "element.rest": "A control's or row's background at rest (secondary button, chip, segmented track).",
     "element.hover": "The same control or row on hover.",

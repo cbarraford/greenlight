@@ -7493,11 +7493,9 @@ test("usage meters sit at the footer's right edge, on the board and on a workspa
     await page.click("#foot .um[data-id=pi]");
     const b = await page.$eval("#umpop", p => ({l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, b: p.offsetTop + p.offsetHeight, f: document.getElementById("foot").getBoundingClientRect().top}));  // its box, not mid-way through the grow-in
     assert.ok(b.l >= 8 && b.r <= width - 8 && b.b <= b.f, `${width}px: the popover stays inside the window, above the footer: ${JSON.stringify(b)}`);
-    if (width === 1280) assert.ok(Math.abs(b.r - (width - 8)) < 1, `no orb: the last meter's popover hugs the right edge: ${JSON.stringify(b)}`);
+    if (width === 1280) assert.ok(Math.abs(b.r - (width - 8)) < 1, `the last meter's popover hugs the right edge: ${JSON.stringify(b)}`);
     await page.keyboard.press("Escape");
   }
-  // the orb (Swift sets --orb-w to 72px while it shows) sits at the window's bottom right, above the footer: a popover keeps clear of it
-  await page.evaluate(() => document.documentElement.style.setProperty("--orb-w", "72px"));
   for (const width of [1280, 480]) {
     await resize(width);
     for (const id of ["claude", "codex", "opencode", "pi"]) {  // all four fit once the footer settles, at 480 too
@@ -7505,7 +7503,7 @@ test("usage meters sit at the footer's right edge, on the board and on a workspa
       const b = await page.$eval("#umpop", (p, id) => { const r = document.querySelector(`#foot .um[data-id=${id}]`).getBoundingClientRect();  // the meter as it is now, beside the popover
         return {l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, o: getComputedStyle(p).transformOrigin, mid: (r.left + r.right) / 2} }, id);
       assert.ok(b.l >= 8, `${width}px ${id}: inside the window`);
-      if (width === 1280) assert.ok(b.r <= width - (76 + 72 + 8), `${width}px ${id}: clear of the orb's spot: ${JSON.stringify(b)}`);
+      assert.ok(b.r <= width - 8, `${width}px ${id}: inside the window's right edge`);
       assert.ok(Math.abs(parseFloat(b.o) - (b.mid - b.l)) < 1, `${width}px ${id}: grows from its meter: ${JSON.stringify(b)}`);
       await page.keyboard.press("Escape");
     }
