@@ -770,6 +770,68 @@ def test_literal_text_fed_to_a_shell_is_read(tmp_path):
     assert time.process_time() - start < 2
 
 
+def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
+    """What a shell reads is followed through groups, filters, and saved files, and only when it really gets there."""
+    bad, new, guarded, brief = (tmp_path / n for n in ("bad.sh", "new.sh", "guarded.sh", "brief.md"))
+    bad.write_text("rm -rf $E/srv\n")
+    guarded.write_text('rm -rf "${E:?}/srv"\n')
+    brief.write_text("Bad example:\nrm -rf $E/srv\nor `rm -rf $E/srv`\n")
+    say = "echo 'rm -rf $E/srv'"
+    blocked = [
+        # A write that may be skipped doesn't hide what the file holds.
+        f"[ -f {bad} ] || (echo true > {bad}); bash {bad}",
+        f"[ -f {bad} ] || {{ echo true; }} > {bad}; bash {bad}",
+        f"[ -f {bad} ] || echo true | tee {bad}; bash {bad}",
+        f"[ -f {bad} ] || cat > {bad} <<'EOF'\ntrue\nEOF\nbash {bad}",
+        f"if false; then (echo true > {bad}); fi; bash {bad}",
+        f"f() {{ echo true > {bad}; }}; bash {bad}",
+        # Redirecting a shell's output leaves its stdin alone.
+        f"cat {bad} | {{ cd /tmp; bash 2>&1; }}",
+        f"cat {bad} | {{ cd /tmp; bash -s 2>&1 | tee log; }}",
+        f"cat {bad} | (cd /tmp && bash > log)",
+        f"cat {bad} 2>/dev/null | bash 2>/dev/null",
+        # Filters pass text on into a file.
+        f"cat {bad} | sed 's/a/b/' > {new}; bash {new}",
+        f"cat {bad} | grep -v '^#' > {new}; bash {new}",
+        f"{say} | cat > {new}; bash < {new}",
+        f"cat <<'EOF' | sed 's/a/b/' >| {new}\nrm -rf $E/srv\nEOF\nbash {new}",
+        # Text from several commands is one script.
+        "{ echo 'cd /'; echo 'rm -rf srv'; } | bash",
+        "bash <(echo 'cd /'; echo 'rm -rf srv')",
+        f"bash <( (true); cat {bad})",
+        f"(bash) < <(cat {bad})",
+        f"cat <(cat {bad}) | bash",
+        # `$(...)` in a heredoc or among other text.
+        f"bash <<EOF\n$(cat {bad})\nEOF",
+        f"cat > {new} <<EOF\ncd /tmp\n$(cat {bad})\nEOF\nbash {new}",
+        f'bash -c "cd /tmp; $(cat {bad})"',
+        f"bash -c \"cd /tmp; `cat '{bad}'`\"",
+    ]
+    allowed = [
+        "{ echo 'set -euo pipefail'; echo 'rm -rf \"${E:?}/srv\"'; } | bash",
+        f"bash <(echo 'set -u'; cat {guarded})",
+        f'bash -c "set -u; $(cat {guarded})"',
+        # Text that went elsewhere.
+        f"{{ {say} > notes; echo true; }} | bash",
+        f"{{ {say} >&2; echo true; }} | bash",
+        f"{{ bash -s < /dev/null; {say}; }} > log",
+        f"{{ {say}; bash; }}",
+        # A later overwrite.
+        f"{say} > {new}; : > {new}; bash {new}",
+        f"{say} > {new}; python3 gen.py > {new}; bash {new}",
+        f"mkdir -p d && cat > {bad} <<'EOF'\ntrue\nEOF\nbash {bad}",
+        # A brief that quotes a bad example, passed as an argument.
+        f"bash -c \"codex exec '$(cat {brief})'\"",
+        # Reading a script without running it.
+        f"bash -n {bad}", f"bash -n < {bad}", f"cat {bad} | sh -n",
+    ]
+    for cmd in blocked:
+        assert agent_hook.detect_unsafe_rm(cmd), cmd
+    for cmd in allowed:
+        assert agent_hook.detect_unsafe_rm(cmd) is None, cmd
+    assert agent_hook.detect_unsafe_rm(f"bash -x {bad}") and agent_hook.detect_unsafe_rm(f"bash {bad} -n")
+
+
 def test_shortened_recursive_flag_is_recursive(tmp_path):
     """GNU rm accepts any unambiguous start of `--recursive`."""
     full = "--recursive"

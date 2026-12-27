@@ -235,6 +235,7 @@ MAX_RM_CHECK_DEPTH = 6
 MAX_TEMP_SCRIPT_BYTES = 65536
 MAX_POSSIBLE_DIRS = 32
 PASS_THROUGH_CMDS = frozenset({"cat", "head", "tail", "tac", "sed", "grep"})  # print (part of) the files they're given
+STDOUT_WRITES = frozenset({">", ">>", ">|", "&>"})
 _STDIN_SCRIPTS = frozenset({"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "/proc/thread-self/fd/0"})
 
 
@@ -247,6 +248,16 @@ class _Redir(NamedTuple):
     op: str
     target: _Word
     heredoc: tuple[str, bool] | None = None  # (body, quoted_delim)
+    fd: str = ""  # the number before the operator, as in `2>`
+
+    @property
+    def is_stdin(self) -> bool:
+        return self.op in ("<", "<>", "<<", "<<-", "<<<") and self.fd in ("", "0")
+
+    @property
+    def is_stdout(self) -> bool:
+        """True when it sends stdout somewhere else (`2>&1` and `>&1` don't)."""
+        return self.fd in ("", "1") and (self.op in STDOUT_WRITES or (self.op == ">&" and self.target.text != "1"))
 
 
 class _Cmd(NamedTuple):
@@ -484,10 +495,10 @@ def _read_shell_word(lex: _LexText, i: int) -> tuple[str, int, bool]:
 
 
 def _match_redir_op(text: str, i: int) -> tuple[str, int] | None:
-    """Match a shell redirection operator at `i` (`<<<`, `<<-`, `>>`, `<<`, `>&`, `<&`, `&>`, `<>`, `<`, `>`)."""
+    """Match a shell redirection operator at `i` (`<<<`, `<<-`, `>>`, `>|`, `<<`, `>&`, `<&`, `&>`, `<>`, `<`, `>`)."""
     if text[i : i + 3] in ("<<<", "<<-"):
         return text[i : i + 3], i + 3
-    if text[i : i + 2] in (">>", "<<", ">&", "<&", "&>", "<>"):
+    if text[i : i + 2] in (">>", ">|", "<<", ">&", "<&", "&>", "<>"):
         return text[i : i + 2], i + 2
     if text[i] in "<>":
         return text[i], i + 1
@@ -539,8 +550,9 @@ def _read_redir_token(
 ) -> tuple[int, bool]:
     """Consume a redirection's target word and queue any heredoc delimiter for newline consumption."""
     text = lex.text
+    fd = ""
     if last_word_end == op_start and out and out[-1][0] == "WORD" and re.fullmatch(r"[0-9]+", out[-1][1].raw):
-        out.pop()  # drop adjacent fd prefix (e.g. 2>/dev/null, never `rm -rf 1 > log`)
+        fd = out.pop()[1].raw  # take adjacent fd prefix (e.g. 2>/dev/null, never `rm -rf 1 > log`)
     while i < len(text) and text[i] in " \t":
         i += 1
     tword, i, bad = _read_shell_word(lex, i)
@@ -548,7 +560,7 @@ def _read_redir_token(
     if op in ("<<", "<<-") and target.text:
         quoted = ("'" in tword) or ('"' in tword) or ("\\" in tword)
         pending_hd.append((len(out), op == "<<-", quoted, target.text))
-    out.append(("REDIR", _Redir(op, target, None)))
+    out.append(("REDIR", _Redir(op, target, None, fd)))
     return i, bad
 
 
@@ -564,7 +576,7 @@ def _attach_pending_heredocs(
     for (idx, _, _, _), body in zip(pending_hd, bodies, strict=True):
         if body is not None:
             r = out[idx][1]
-            out[idx] = ("REDIR", _Redir(r.op, r.target, body))
+            out[idx] = ("REDIR", r._replace(heredoc=body))
     pending_hd.clear()
     return next_i
 
@@ -695,12 +707,21 @@ def _strip_builtin_prefixes(words: list[_Word]) -> list[_Word]:
     return words[i:]
 
 
+def _base(cmd: str) -> str:
+    """Return a command's name without its folder; `.` stays itself."""
+    return cmd.rstrip("/").rpartition("/")[2]
+
+
+def _head(words: list[_Word]) -> str:
+    return _base(words[0].text) if words else ""
+
+
 def _strip_rm_wrappers(words: list[_Word]) -> list[_Word]:
     """Strip env assignments and wrapper commands (including path-qualified wrappers) before `rm` or a shell."""
     i = 0
     while i < len(words):
         tok = words[i].text
-        base = Path(tok).name
+        base = _base(tok)
         if base in RM_WRAPPERS:
             i = _skip_wrapper_opts(words, i + 1, _WRAPPER_VAL_OPTS.get(base, frozenset()))
             continue
@@ -869,7 +890,7 @@ def _check_rm_target(word: _Word, ctx: _RmCtx, *, ignore_braces: bool = False) -
 
 def _parse_rm(words: list[_Word]) -> tuple[bool, bool, list[_Word]]:
     """Return `(is_rm, is_recursive, targets)` for a wrapper-stripped command."""
-    if not words or Path(words[0].text).name != "rm":
+    if not words or _base(words[0].text) != "rm":
         return False, False, []
     recursive, after_dd = False, False
     targets: list[_Word] = []
@@ -919,7 +940,7 @@ def _check_find_or_xargs(words: list[_Word], ctx: _RmCtx) -> str | None:
     """Check `find ... -exec/-delete` and `xargs ...` for recursive/destructive `rm` or nested shells."""
     if not words:
         return None
-    head = Path(words[0].text).name
+    head = _base(words[0].text)
     if head == "find":
         destructive = any(w.text == "-delete" for w in words[1:])
         for i, w in enumerate(words[1:], 1):
@@ -1022,7 +1043,7 @@ def _script_lookup_keys(script_path: str, possible_dirs: tuple[Path, ...]) -> li
 
 
 def _file_bodies(path: str, ctx: _RmCtx) -> list[_Body]:
-    """Return what `path` may hold: text written earlier in this command, else the scratch files on disk."""
+    """Return each text `path` may hold: written earlier in this command, else the scratch files on disk."""
     inline = [ctx.inline_scripts[k] for k in _script_lookup_keys(path, ctx.possible_dirs) if k in ctx.inline_scripts]
     bodies = [b._replace(key=b.text) for b in dict.fromkeys(inline)]
     bodies += [_Body(t, True, rp) for rp, t in _read_temp_scripts(path, ctx.possible_dirs) if rp not in ctx.inline_scripts]
@@ -1030,42 +1051,55 @@ def _file_bodies(path: str, ctx: _RmCtx) -> list[_Body]:
 
 
 def _check_bodies(bodies: Iterable[_Body], child_u: bool, ctx: _RmCtx) -> str | None:
-    """Check text a shell is about to run."""
-    for b in bodies:
-        if b.key and b.key in ctx.seen:
+    """Check the text one shell is about to run, joined, since a `cd` or `set -u` in one part holds for the next."""
+    parts = [b for b in dict.fromkeys(bodies) if b.key not in ctx.seen] if ctx.seen else list(bodies)
+    if not parts:
+        return None
+    seen = ctx.seen | {b.key for b in parts if b.key}
+    outer = not all(b.quoted for b in parts)
+    text = "\n".join(b.text for b in parts)
+    return _detect_unsafe_rm_ctx(text, ctx.child(nounset=child_u, outer_expands=outer, seen=seen))
+
+
+def _expand_known(text: str, raw: str, ctx: _RmCtx, *, heredoc: bool = False) -> _Body:
+    """Fill the `$(...)` of a word (or unquoted heredoc) whose output is known, as in `bash -c "$(cat file)"`."""
+    if not re.search(r"[$`]", raw) or not (heredoc or _arg_expands_outer(raw)):
+        return _Body(text, True)
+    if ctx.depth >= MAX_RM_CHECK_DEPTH:  # the walk refuses nesting this deep
+        return _Body(text, False)
+    for sub in _extract_cmd_subs(raw, ignore_single_quotes=heredoc, hash_is_literal=heredoc):
+        if not (known := _static_output(sub, ctx)):
             continue
-        seen = ctx.seen | {b.key} if b.key else ctx.seen
-        if reason := _detect_unsafe_rm_ctx(b.text, ctx.child(nounset=child_u, outer_expands=not b.quoted, seen=seen)):
-            return reason
-    return None
+        raw = raw.replace(f"$({sub})", "", 1).replace(f"`{sub}`", "", 1)
+        forms = [f for w in (sub, _unquote_word(sub)) for f in (f"$({w})", f"`{w}`") if f in text]
+        text = text.replace(forms[0], known, 1) if forms else f"{text}\n{known}"
+    return _Body(text, not re.search(r"[$`]", raw))
+
+
+def _static_output(script: str, ctx: _RmCtx) -> str:
+    """Return what `script` prints, as far as it's known before running ("" when it isn't)."""
+    inner = ctx.child(inline_scripts=dict(ctx.inline_scripts))
+    st = _new_walk(inner)
+    for kind, val in _tokenize_shell_units(script)[0]:
+        if _step_op(st, val, inner) if kind == "OP" else _step_cmd(st, val, inner):
+            return ""  # unsafe itself, and refused where the walk meets it
+    return "\n".join(b.text for b in [*st.groups[0].out, *st.last_out]).rstrip("\n")
 
 
 def _stdin_bodies(redirs: Sequence[_Redir], ctx: _RmCtx) -> list[_Body]:
     """Return the text a command's own redirections feed it: `<<EOF`, `<<< text`, and `< file`."""
     out: list[_Body] = []
     for r in redirs:
+        if not r.is_stdin:
+            continue
         if r.heredoc is not None:
-            out.append(_Body(*r.heredoc))
-        elif r.op == "<<<" and r.target.text:
-            out.append(_Body(r.target.text, not _arg_expands_outer(r.target.raw)))
-            out += _sub_bodies(r.target.raw, ctx)
+            body, quoted = r.heredoc
+            out.append(_Body(body, True) if quoted else _expand_known(body, body, ctx, heredoc=True))
+        elif r.op == "<<<":
+            out.append(_expand_known(r.target.text, r.target.raw, ctx))
         elif r.op in ("<", "<>") and r.target.text:
             out += _file_bodies(r.target.text, ctx)
     return out
-
-
-def _sub_bodies(raw: str, ctx: _RmCtx) -> list[_Body]:
-    """Return the text the `$(...)` parts of a word print, as in `bash -c "$(cat file)"`."""
-    if ctx.depth >= MAX_RM_CHECK_DEPTH:  # the walk refuses nesting this deep
-        return []
-    inner = ctx.child()
-    return [
-        body
-        for sub in _extract_cmd_subs(raw)
-        for kind, cmd in _tokenize_shell_units(sub)[0]
-        if kind == "CMD"
-        for body in _cmd_output(cmd, _strip_rm_wrappers(_strip_shell_prefixes(cmd.words)[0]), inner)
-    ]
 
 
 def _printf_text(args: list[str]) -> str:
@@ -1094,31 +1128,23 @@ def _printf_text(args: list[str]) -> str:
             return "".join(out)
 
 
-def _cmd_output(cmd: _Cmd, wrapped: list[_Word], ctx: _RmCtx) -> list[_Body]:
-    """Return the text a command may print, as far as it's known before running: its stdin, `echo`/`printf`, `cat file`."""
-    out = _stdin_bodies(cmd.redirs, ctx)
-    head, args = (Path(wrapped[0].text).name, wrapped[1:]) if wrapped else ("", [])
-    if head in ("echo", "printf"):
-        texts = [w.text for w in args]
-        if head == "echo":
-            while texts and re.fullmatch(r"-[neE]+", texts[0]):
-                texts.pop(0)
-            text = re.sub(r"\\([ntr])", lambda m: {"n": "\n", "t": "\t", "r": "\r"}[m[1]], " ".join(texts))
-        else:
-            text = _printf_text(texts)
-        expands = any(("$" in w.raw or "`" in w.raw) and _arg_expands_outer(w.raw) for w in args)
-        out.append(_Body(text, not expands))
-        for w in args:
-            out += _sub_bodies(w.raw, ctx)
-    elif head in PASS_THROUGH_CMDS:
-        for w in args:
-            out += _file_bodies(w.text, ctx)
-    return out
+def _echo_body(head: str, args: list[_Word], ctx: _RmCtx) -> _Body:
+    """Return what `echo` or `printf` prints."""
+    known = [_expand_known(w.text, w.raw, ctx) for w in args]
+    texts = [b.text for b in known]
+    if head == "printf":
+        text = _printf_text(texts)
+    else:
+        while texts and re.fullmatch(r"-[neE]+", texts[0]):
+            texts.pop(0)
+        # sh and zsh decode these without -e; reading bash's literal `\\n` as a newline is harmless
+        text = re.sub(r"\\([ntr])", lambda m: {"n": "\n", "t": "\t", "r": "\r"}[m[1]], " ".join(texts))
+    return _Body(text, all(b.quoted for b in known))
 
 
 def _check_script_ref(script_file: str, child_u: bool, ctx: _RmCtx) -> str | None:
     """Inspect every matching inline or temp script invoked via `bash file` / `source file`."""
-    return _check_bodies(_file_bodies(script_file, ctx), child_u, ctx)
+    return next(filter(None, (_check_bodies([b], child_u, ctx) for b in _file_bodies(script_file, ctx))), None)
 
 
 def _trap_action_word(words: list[_Word]) -> _Word | None:
@@ -1137,19 +1163,29 @@ def _trap_action_word(words: list[_Word]) -> _Word | None:
     return None if action.text in ("", "-") else action
 
 
-def _check_shell_invocation(
-    words: list[_Word], ctx: _RmCtx, stdin: Sequence[_Body] = ()
-) -> str | None:
+def _syntax_only(args: list[str]) -> bool:
+    """True for `bash -n`, which reads a script without running it."""
+    for tok in args:
+        if not tok.startswith("-") or tok == "--":
+            return False
+        if not tok.startswith("--") and "n" in tok[1:]:
+            return True
+    return False
+
+
+def _check_shell_invocation(words: list[_Word], ctx: _RmCtx, stdin: Sequence[_Body] = ()) -> str | None:
     """Check nested shells (`bash -c`, `sh /tmp/...`, `bash <<EOF`, `source`, `eval`, `trap`, or `/tmp/...` scripts)."""
     if not words:
         return None
     texts = [w.text for w in words]
-    head = Path(texts[0]).name or texts[0]  # Path(".").name is empty
+    head = _head(words)
     if head in SHELL_NAMES:
+        if _syntax_only(texts[1:]):
+            return None
         child_u, c_idx, script_file = _shell_flags(texts[1:])
         if c_idx is not None:
             w = words[1 + c_idx]
-            return _check_bodies([_Body(w.text, not _arg_expands_outer(w.raw)), *_sub_bodies(w.raw, ctx)], child_u, ctx)
+            return _check_bodies([_expand_known(w.text, w.raw, ctx)], child_u, ctx)
         if script_file and not _is_stdin_script(script_file, ctx.possible_dirs):
             return _check_script_ref(script_file, child_u, ctx)
         return _check_bodies(stdin, child_u, ctx)
@@ -1158,9 +1194,8 @@ def _check_shell_invocation(
             return _check_bodies(stdin, ctx.nounset, ctx)
         return _check_script_ref(texts[1], ctx.nounset, ctx)
     if head == "eval" and len(words) >= 2:
-        outer = any(_arg_expands_outer(w.raw) for w in words[1:])
-        subs = [b for w in words[1:] for b in _sub_bodies(w.raw, ctx)]
-        return _check_bodies([_Body(" ".join(texts[1:]), not outer), *subs], ctx.nounset, ctx)
+        known = [_expand_known(w.text, w.raw, ctx) for w in words[1:]]
+        return _check_bodies([_Body(" ".join(b.text for b in known), all(b.quoted for b in known))], ctx.nounset, ctx)
     if head == "trap" and (action := _trap_action_word(words[1:])):
         return _detect_unsafe_rm_ctx(action.text, ctx.child(outer_expands=_arg_expands_outer(action.raw)))
     if "/" in texts[0]:
@@ -1169,15 +1204,10 @@ def _check_shell_invocation(
 
 
 def _check_direct_script(script_path: str, ctx: _RmCtx) -> str | None:
-    for key in _script_lookup_keys(script_path, ctx.possible_dirs):
-        if key in ctx.inline_scripts:
-            body = ctx.inline_scripts[key]
-            if reason := _check_bodies([body], _shebang_nounset(body.text)[1], ctx):
-                return reason
-    for rpath, text in _read_temp_scripts(script_path, ctx.possible_dirs):
-        is_sh, sb_u = _shebang_nounset(text)
-        if rpath not in ctx.seen and rpath not in ctx.inline_scripts and (is_sh or rpath.endswith(".sh")):
-            if reason := _detect_unsafe_rm_ctx(text, ctx.child(nounset=sb_u, seen=ctx.seen | {rpath})):
+    for b in _file_bodies(script_path, ctx):
+        is_sh, sb_u = _shebang_nounset(b.text)
+        if is_sh or b.key == b.text or b.key.endswith(".sh"):  # its key is its text when this command wrote it
+            if reason := _check_bodies([b], sb_u, ctx):
                 return reason
     return None
 
@@ -1206,6 +1236,17 @@ def _combine_shell_flag(current: bool | None, sh_u: bool | None) -> bool | None:
     return sh_u if current is None else (current and sh_u)
 
 
+@dataclass
+class _Group:
+    """The data flow of one open `(...)`, `{...}`, `if`, or loop (or the whole command)."""
+
+    stdin: list[_Body] = field(default_factory=list)  # what is piped into it
+    out: list[_Body] = field(default_factory=list)  # what its finished commands print
+    may_skip: bool = False  # it may not run at all
+    chain: str = ""  # the `&&` or `||` it follows
+    procsub_shell: bool | None = None  # for `bash <(...)`: that shell's nounset
+
+
 @dataclass(frozen=True)
 class _ScopeSnap:
     cur_u: bool
@@ -1220,6 +1261,7 @@ class _ScopeSnap:
     dir_stack: tuple[_DirStackEntry, ...]
     group_shell: bool | None
     block_shells: tuple[bool | None, ...]
+    group_depth: int
 
 
 @dataclass
@@ -1231,11 +1273,13 @@ class _WalkState:
     old_unsafe: bool
     dir_stack: list[_DirStackEntry]
     scope: list[_ScopeSnap]
-    pipe_bodies: list[_Body]  # what the pipeline so far may print
     block_shells: list[bool | None]
-    group_bodies: list[_Body] = field(default_factory=list)  # what finished commands of an open `(...)`/`{...}` may print
-    group_marks: list[int] = field(default_factory=list)  # where each open group's own output starts in `group_bodies`
-    procsub_shell: bool | None = None  # nounset of the shell reading an open `<(...)`
+    groups: list[_Group] = field(default_factory=lambda: [_Group()])  # the innermost open group is last
+    pipe: list[_Body] | None = None  # what the previous command of this pipeline prints; None when there is none
+    last_out: list[_Body] = field(default_factory=list)  # what the command just walked prints
+    chain: str = ""  # the `&&` or `||` before this pipeline
+    heredoc_piped: bool = False  # a heredoc feeds this pipeline
+    procsub_shell: bool | None = None  # nounset of a shell whose `<(` comes next
     old_valid: bool = False
     pwd_tainted: bool = False
     pending_cd_fail: tuple[tuple[Path, ...], bool] | None = None
@@ -1433,8 +1477,12 @@ def _apply_dir_change(words: list[_Word], st: _WalkState, ctx: _RmCtx, *, uncond
         _apply_cd(opts, idx, st, ctx, unconditional=unconditional)
 
 
-def _record_script_write(target: str, body: _Body, *, append: bool, ctx: _RmCtx) -> None:
+def _record_script_write(target: str, body: _Body | None, *, append: bool, ctx: _RmCtx) -> None:
+    """Remember what this command writes to `target`; None is an overwrite whose text isn't known."""
     for key in _script_lookup_keys(target, ctx.possible_dirs):
+        if body is None:
+            ctx.inline_scripts.pop(key, None)
+            continue
         prev = ctx.inline_scripts.get(key) if append else None
         if append and prev is None and (loaded := _read_temp_scripts(target, ctx.possible_dirs)):
             prev = _Body(loaded[0][1], True)
@@ -1453,17 +1501,18 @@ def _check_heredoc_subs(cmd: _Cmd, ctx: _RmCtx) -> str | None:
 
 def _record_writes(cmd: _Cmd, wrapped: list[_Word], output: list[_Body], ctx: _RmCtx, *, certain: bool) -> None:
     """Record text saved with `>`/`>>`/`tee`; a write that may not happen (`certain` is False) keeps the old text too."""
-    if not output:
+    if not cmd.redirs and _head(wrapped) != "tee":
         return
-    joined = _Body("\n".join(b.text for b in output), all(b.quoted for b in output))
-    for r in cmd.redirs:
-        if r.op in (">", ">>") and r.target.text:
-            _record_script_write(r.target.text, joined, append=(r.op == ">>" or not certain), ctx=ctx)
-    if wrapped and Path(wrapped[0].text).name == "tee":
-        append = not certain or any(w.text in ("-a", "--append") for w in wrapped[1:])
-        for w in wrapped[1:]:
-            if not w.text.startswith("-"):
-                _record_script_write(w.text, joined, append=append, ctx=ctx)
+    body: _Body | None = None
+    if output or _head(wrapped) in ("", ":", "true"):  # `: > file` empties it
+        body = _Body("\n".join(b.text for b in output), all(b.quoted for b in output))
+    writes = [(r.target.text, r.op == ">>") for r in cmd.redirs if r.is_stdout and r.op in STDOUT_WRITES]
+    if _head(wrapped) == "tee":
+        append = any(w.text in ("-a", "--append") for w in wrapped[1:])
+        writes += [(w.text, append) for w in wrapped[1:] if not w.text.startswith("-")]
+    for target, append in writes:
+        if target and (body or (certain and not append)):
+            _record_script_write(target, body, append=append or not certain, ctx=ctx)
 
 
 def _check_cmd_subs_in_cmd(cmd: _Cmd, ctx: _RmCtx) -> str | None:
@@ -1475,84 +1524,110 @@ def _check_cmd_subs_in_cmd(cmd: _Cmd, ctx: _RmCtx) -> str | None:
     return None
 
 
-def _close_group_output(st: _WalkState) -> None:
-    """Hand what a closing group printed to the pipe or redirect after it."""
-    mark = st.group_marks.pop() if st.group_marks else 0
-    st.pipe_bodies[:0] = st.group_bodies[mark:]
-    del st.group_bodies[mark:]
+def _open_group(st: _WalkState, *, may_skip: bool) -> None:
+    outer = st.groups[-1]
+    stdin = outer.stdin if st.pipe is None else st.pipe
+    st.groups.append(_Group(stdin, [], outer.may_skip or may_skip, st.chain, st.procsub_shell))
+    st.pipe, st.last_out, st.chain, st.procsub_shell = None, [], "", None
 
 
-def _step_op(st: _WalkState, op: str) -> None:
+def _close_group(st: _WalkState) -> _Group:
+    """Close the innermost group: what it printed becomes the output of the command it stands for."""
+    group = st.groups.pop()
+    st.last_out = [*group.out, *st.last_out]
+    st.pipe, st.chain = None, group.chain
+    return group
+
+
+def _step_pipeline_op(st: _WalkState, op: str) -> None:
+    """Hand the last command's output to the next pipeline stage, or to the open group when the pipeline ends."""
+    if op == "\n" and st.awaiting_rhs:
+        return
+    if op in ("|", "|&"):
+        st.pipe = st.last_out
+    else:
+        st.groups[-1].out += st.last_out
+        st.pipe, st.heredoc_piped = None, False
+        st.chain = op if op in ("&&", "||") else ""
+    st.last_out, st.procsub_shell = [], None
+
+
+def _step_op(st: _WalkState, op: str, ctx: _RmCtx) -> str | None:
     st.closed_group_shell = None
+    reason: str | None = None
     if op == "(":
         st.scope.append(_ScopeSnap(
             st.cur_u, st.possible_dirs, st.cd_unsafe, st.old_dirs, st.old_unsafe, st.old_valid, st.pwd_tainted,
             st.pending_cd_fail, st.block_depth, tuple(st.dir_stack), st.group_shell, tuple(st.block_shells),
+            len(st.groups),
         ))
         st.block_depth, st.group_shell, st.block_shells = 0, None, []
-        st.group_marks.append(len(st.group_bodies))
+        _open_group(st, may_skip=bool(st.chain))
     elif op == ")" and st.scope:
-        st.procsub_shell = None
-        _close_group_output(st)
         st.closed_group_shell = st.group_shell
         snap = st.scope.pop()
+        while len(st.groups) > snap.group_depth:
+            group = _close_group(st)
         st.cur_u, st.possible_dirs, st.cd_unsafe = snap.cur_u, snap.possible_dirs, snap.cd_unsafe
         st.old_dirs, st.old_unsafe, st.old_valid, st.pwd_tainted = snap.old_dirs, snap.old_unsafe, snap.old_valid, snap.pwd_tainted
         st.pending_cd_fail, st.block_depth, st.dir_stack = snap.pending_cd_fail, snap.block_depth, list(snap.dir_stack)
         st.group_shell, st.block_shells = snap.group_shell, list(snap.block_shells)
+        if group.procsub_shell is not None:  # `bash <(...)` runs what the group printed
+            live = replace(ctx, nounset=st.cur_u, possible_dirs=st.possible_dirs, cd_unsafe=st.cd_unsafe)
+            reason = _check_bodies(st.last_out, group.procsub_shell, live)
+            st.last_out = []
     if st.pending_cd_fail is not None and op not in ("&&", "(") and not (op == "\n" and st.awaiting_rhs):
         st.possible_dirs, st.cd_unsafe = _merge_state_dirs(
             st.possible_dirs, st.cd_unsafe, st.pending_cd_fail[0], st.pending_cd_fail[1], replace_dirs=False
         )
         st.pending_cd_fail = None
-    if op not in ("|", "|&", "(", ")") and not (op == "\n" and st.awaiting_rhs):
-        if st.scope or st.block_depth:
-            st.group_bodies.extend(st.pipe_bodies)
-        else:
-            st.group_bodies.clear()
-            st.group_marks.clear()
-        st.pipe_bodies.clear()
+    if op not in ("(", ")"):
+        _step_pipeline_op(st, op)
     if op in ("&&", "||", "|", "|&"):
         st.prev_op, st.awaiting_rhs = op, True
     elif not (op == "\n" and st.awaiting_rhs):
         st.prev_op, st.awaiting_rhs = op, False
+    return reason
 
 
 def _stdin_shell(wrapped: list[_Word], st: _WalkState) -> tuple[bool, bool]:
     """Return `(runs its stdin, has nounset)` for `bash`, `bash -s`, `source /dev/stdin`, and `source <(...)`."""
-    head = (Path(wrapped[0].text).name or wrapped[0].text) if wrapped else ""  # Path(".").name is empty
-    if head in SHELL_NAMES:
-        sh_u, c_idx, script_file = _shell_flags([w.text for w in wrapped[1:]])
+    head, args = _head(wrapped), [w.text for w in wrapped[1:]]
+    if head in SHELL_NAMES and not _syntax_only(args):
+        sh_u, c_idx, script_file = _shell_flags(args)
     elif head in ("source", "."):
-        sh_u, c_idx, script_file = st.cur_u, None, wrapped[1].text if len(wrapped) > 1 else None
+        sh_u, c_idx, script_file = st.cur_u, None, args[0] if args else None
     else:
         return False, False
     return c_idx is None and (script_file is None or _is_stdin_script(script_file, st.possible_dirs)), sh_u
 
 
-def _shell_input(st: _WalkState, cmd: _Cmd, wrapped: list[_Word], ctx: _RmCtx) -> list[_Body]:
-    """Return the text a shell (or a closed group's redirect) would read from stdin; empty for any other command."""
-    if wrapped and not _stdin_shell(wrapped, st)[0]:
-        return []
-    out = [*_stdin_bodies(cmd.redirs, ctx), *st.pipe_bodies]
-    if wrapped and not cmd.redirs and not st.pipe_bodies:  # `cat file | { cd /tmp; bash; }`
-        out += st.group_bodies
-        st.group_bodies.clear()  # read once
-        st.group_marks = [0] * len(st.group_marks)
-    return out
+def _cmd_output(st: _WalkState, wrapped: list[_Word], own: list[_Body], stdin: list[_Body], ctx: _RmCtx) -> list[_Body]:
+    """Return what a command may print, as far as it's known before running."""
+    head = _head(wrapped)
+    if not wrapped:  # a closed group's redirections: `(...) > file`
+        return [*st.last_out, *own]
+    if head in ("echo", "printf"):
+        return [_echo_body(head, wrapped[1:], ctx)]
+    if head in PASS_THROUGH_CMDS:
+        return [*(b for w in wrapped[1:] for b in _file_bodies(w.text, ctx)), *stdin]
+    if head == "tee":
+        return stdin
+    # Any other filter may pass on what it's fed directly; a shell runs it instead.
+    return [] if _stdin_shell(wrapped, st)[0] else own or st.pipe or []
 
 
-def _track_output(st: _WalkState, cmd: _Cmd, wrapped: list[_Word], ctx: _RmCtx, *, unconditional: bool) -> str | None:
-    """Follow what `cmd` prints into the next pipe, a saved file, or a shell reading `<(...)`."""
-    output = _cmd_output(cmd, wrapped, ctx)
-    written = output
-    if not wrapped or Path(wrapped[0].text).name == "tee":  # a closed group's redirect, or `| tee file`
-        written = [*st.pipe_bodies, *output]
-    piped = st.block_depth == 0 and st.prev_op in ("|", "|&")
-    certain = unconditional or piped or any(r.heredoc is not None for r in cmd.redirs)
-    _record_writes(cmd, wrapped, written, ctx, certain=certain)
-    st.pipe_bodies.extend(output)
-    return None if st.procsub_shell is None else _check_bodies(output, st.procsub_shell, ctx)
+def _track_output(st: _WalkState, cmd: _Cmd, wrapped: list[_Word], ctx: _RmCtx) -> list[_Body]:
+    """Follow what `cmd` prints into the next pipe, group, or saved file. Return the text it reads from stdin."""
+    redirected = any(r.is_stdin for r in cmd.redirs)
+    own = _stdin_bodies(cmd.redirs, ctx)
+    stdin = own if redirected else st.groups[-1].stdin if st.pipe is None else st.pipe
+    st.heredoc_piped = st.heredoc_piped or any(r.heredoc is not None for r in cmd.redirs)
+    output = _cmd_output(st, wrapped, own, stdin, ctx)
+    certain = not st.groups[-1].may_skip and (not st.chain or (st.chain == "&&" and st.heredoc_piped))
+    _record_writes(cmd, wrapped, output, ctx, certain=certain)
+    st.last_out = [] if any(r.is_stdout for r in cmd.redirs) else output
+    return stdin
 
 
 def _record_group_shell(st: _WalkState, cmd: _Cmd, wrapped: list[_Word]) -> None:
@@ -1562,41 +1637,56 @@ def _record_group_shell(st: _WalkState, cmd: _Cmd, wrapped: list[_Word]) -> None
         return
     if any(r.op == "<" and not r.target.text for r in cmd.redirs):  # `bash <(...)` and `bash < <(...)`
         st.procsub_shell = sh_u
-    if len(wrapped) == 1 and Path(wrapped[0].text).name not in SHELL_NAMES:  # `source <(...)` never reads stdin
+    if st.pipe is not None or any(r.is_stdin for r in cmd.redirs):
         return
     st.group_shell = _combine_shell_flag(st.group_shell, sh_u)
     if st.block_shells:
         st.block_shells[-1] = _combine_shell_flag(st.block_shells[-1], sh_u)
 
 
+def _close_blocks(st: _WalkState, closed: int) -> bool | None:
+    """Close `closed` blocks (`}`, `fi`, `done`); return the nounset of a shell in them that runs the block's stdin."""
+    shell: bool | None = None
+    base = st.scope[-1].group_depth + 1 if st.scope else 1
+    for _ in range(closed):
+        if st.block_shells:
+            shell = _combine_shell_flag(shell, st.block_shells.pop())
+        if len(st.groups) > base:
+            _close_group(st)
+    if shell is not None and st.block_shells:
+        st.block_shells[-1] = _combine_shell_flag(st.block_shells[-1], shell)
+    st.block_depth = max(0, st.block_depth - closed)
+    return shell
+
+
+def _open_blocks(st: _WalkState, cmd: _Cmd, opened: int) -> None:
+    prefix = [w.text for w in cmd.words]
+    # A branch, a loop body, or a function (`f() {`) may never run.
+    may_skip = bool(st.chain) or st.prev_op == ")" or prefix[:1] == ["function"] or prefix[:1] != ["{"]
+    st.block_shells.extend([None] * opened)
+    st.block_depth += opened
+    for _ in range(opened):
+        _open_group(st, may_skip=may_skip)
+
+
 def _step_cmd(st: _WalkState, cmd: _Cmd, ctx: _RmCtx) -> str | None:
     st.awaiting_rhs = False
     words, opened, closed = _strip_shell_prefixes(cmd.words)
-    closed_block_shell: bool | None = None
-    for _ in range(closed):
-        if st.block_shells:
-            closed_block_shell = _combine_shell_flag(closed_block_shell, st.block_shells.pop())
-    if closed_block_shell is not None and st.block_shells:
-        st.block_shells[-1] = _combine_shell_flag(st.block_shells[-1], closed_block_shell)
-    st.block_depth = max(0, st.block_depth - closed)
+    closed_block_shell = _close_blocks(st, closed)
     live = replace(ctx, nounset=st.cur_u, possible_dirs=st.possible_dirs, cd_unsafe=st.cd_unsafe)
-    for _ in range(closed):
-        _close_group_output(st)
-    wrapped = _strip_rm_wrappers(words)
-    stdin = _shell_input(st, cmd, wrapped, live)
     stdin_shell = closed_block_shell if closed > 0 else st.closed_group_shell
     st.closed_group_shell = None
-    if not words and cmd.redirs and stdin_shell is not None:
-        if reason := _check_bodies(stdin, stdin_shell, live):
+    if not words and stdin_shell is not None:  # `(bash) < file`
+        if reason := _check_bodies(_stdin_bodies(cmd.redirs, live), stdin_shell, live):
             return reason
+        if any(r.op == "<" and not r.target.text for r in cmd.redirs):  # `(bash) < <(...)`
+            st.procsub_shell = stdin_shell
     if reason := _check_heredoc_subs(cmd, live) or _check_cmd_subs_in_cmd(cmd, live):
         return reason
-    st.block_shells.extend([None] * opened)
-    st.block_depth += opened
-    st.group_marks.extend([len(st.group_bodies)] * opened)
+    _open_blocks(st, cmd, opened)
     unconditional = st.block_depth == 0 and st.prev_op in ("", ";", "\n", "(")
-    if reason := _track_output(st, cmd, wrapped, live, unconditional=unconditional):
-        return reason
+    wrapped = _strip_rm_wrappers(words)
+    stdin = _track_output(st, cmd, wrapped, live)
     builtin_words = _strip_builtin_prefixes(words)
     _track_dir_var_mutations(words, builtin_words, st)
     _record_group_shell(st, cmd, wrapped)
@@ -1616,13 +1706,15 @@ def _step_cmd(st: _WalkState, cmd: _Cmd, ctx: _RmCtx) -> str | None:
     )
 
 
+def _new_walk(ctx: _RmCtx) -> _WalkState:
+    return _WalkState(ctx.nounset, ctx.possible_dirs, ctx.cd_unsafe, ctx.possible_dirs, ctx.cd_unsafe, [], [], [])
+
+
 def _check_shell_units(units: list[tuple[str, Any]], ctx: _RmCtx) -> str | None:
     """Walk tokenized commands tracking subshell scope, block depth, `set -u`, `cd`/`pushd`/`popd`, and pipelines."""
-    st = _WalkState(ctx.nounset, ctx.possible_dirs, ctx.cd_unsafe, ctx.possible_dirs, ctx.cd_unsafe, [], [], [], [])
+    st = _new_walk(ctx)
     for kind, val in units:
-        if kind == "OP":
-            _step_op(st, val)
-        elif reason := _step_cmd(st, val, ctx):
+        if reason := _step_op(st, val, ctx) if kind == "OP" else _step_cmd(st, val, ctx):
             return reason
     return None
 
