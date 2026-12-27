@@ -12,7 +12,10 @@ Proves across real quit+relaunch AND SIGKILL crash+relaunch against the real mac
   5. Hidden main windows stay hidden after relaunch.
   6. Full-screen + shared-Space guest window relaunch (when macOS lets the app activate).
 """
+import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -260,7 +263,80 @@ def main():
             wait(lambda: not ui.state()["windows"]["dashboard"]["fullScreen"], timeout=15, what="exited full screen")
             print("ok  full-screen window and guest sharing its Space survived relaunch")
 
+    verify_watchdog_cleanup(binary)
     print("all relaunch state uitest checks passed")
+
+
+def _pid_alive(pid: int) -> bool:
+    return subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode == 0
+
+
+def verify_watchdog_cleanup(binary: Path) -> None:
+    """Real macOS --uitest watchdog: SIGKILLing the driver or leaving a detached `uitest.py start` app idle
+    must end the app, its `outbox.jsonl` tail helper, and its `gl-uitest-*` tmux server with no leftovers."""
+    env = {**os.environ, "GREENLIGHT_UITEST_WATCHDOG_POLL_SECS": "0.2"}
+    # 1. SIGKILLed driver: UITestSession passes GREENLIGHT_UITEST_OWNER_PID; app must exit on its own.
+    driver_code = (
+        f"import json, sys, time; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import uitest\n"
+        f"with uitest.UITestSession(fixture='adversarial', binary={str(binary)!r}) as s:\n"
+        "    print(json.dumps({'pid': s.proc.pid, 'sock': s.tmux_socket, 'root': str(s.root)}), flush=True)\n"
+        "    time.sleep(600)\n"
+    )
+    drv = subprocess.Popen([sys.executable, "-c", driver_code], stdout=subprocess.PIPE, text=True, env=env)
+    info: dict = {}
+    try:
+        assert drv.stdout is not None
+        info = json.loads(drv.stdout.readline() or "{}")
+        assert info and _pid_alive(info["pid"]) and uitest._tmux_server_pid(info["sock"]), info
+        wait(lambda: any(p != info["pid"] for p in uitest._find_session_pids(Path(info["root"]))),
+             timeout=10.0, what="outbox tail helper started")
+        os.kill(drv.pid, signal.SIGKILL)
+        drv.wait(timeout=5)
+        try:
+            wait(lambda: not _pid_alive(info["pid"]) and uitest._tmux_server_pid(info["sock"]) is None
+                 and not uitest._find_session_pids(Path(info["root"]), sockets=(info["sock"],)),
+                 timeout=15.0, what="app, outbox tail, and tmux server exit after SIGKILLed driver")
+        except AssertionError as exc:
+            raise AssertionError(
+                f"{exc}: app_alive={_pid_alive(info['pid'])} "
+                f"tmux={uitest._tmux_server_pid(info['sock'])} "
+                f"session_pids={uitest._find_session_pids(Path(info['root']), sockets=(info['sock'],))}"
+            ) from exc
+    finally:
+        if drv.poll() is None:
+            drv.kill()
+            drv.wait()
+        if info:
+            uitest._kill_servers((info["sock"],))
+            uitest._reap_session_processes(Path(info["root"]), info["pid"], sockets=(info["sock"],))
+            shutil.rmtree(info["root"], ignore_errors=True)
+    print("ok  SIGKILLed driver triggers --uitest watchdog cleanup (app, outbox tail, tmux server)")
+
+    # 2. Detached `uitest.py start` left idle: app exits after GREENLIGHT_UITEST_IDLE_SECS without `uitest.py stop`.
+    idle_env = {**env, "GREENLIGHT_UITEST_IDLE_SECS": "2"}
+    started = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "uitest.py"), "start", "--fixture", "adversarial", "--binary", str(binary)],
+        capture_output=True, text=True, timeout=45, env=idle_env,
+    )
+    assert started.returncode == 0, started.stderr
+    det = json.loads(started.stdout)
+    try:
+        assert _pid_alive(det["pid"]) and uitest._tmux_server_pid(det["tmux_socket"]), det
+        try:
+            wait(lambda: not _pid_alive(det["pid"]) and uitest._tmux_server_pid(det["tmux_socket"]) is None
+                 and not uitest._find_session_pids(Path(det["root"]), sockets=(det["tmux_socket"],)),
+                 timeout=15.0, what="detached --uitest app, outbox tail, and tmux server exit on idle timeout")
+        except AssertionError as exc:
+            raise AssertionError(
+                f"{exc}: app_alive={_pid_alive(det['pid'])} "
+                f"tmux={uitest._tmux_server_pid(det['tmux_socket'])} "
+                f"session_pids={uitest._find_session_pids(Path(det['root']), sockets=(det['tmux_socket'],))}"
+            ) from exc
+    finally:
+        uitest._kill_servers((det["tmux_socket"],))
+        uitest._reap_session_processes(Path(det["root"]), det["pid"], sockets=(det["tmux_socket"],))
+        shutil.rmtree(det["root"], ignore_errors=True)
+    print("ok  idle detached --uitest app exits on its own (app, outbox tail, tmux server)")
 
 
 if __name__ == "__main__":

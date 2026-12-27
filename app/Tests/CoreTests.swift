@@ -2131,9 +2131,67 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             check("core: tailOutbox ignores startup output before #start on premature disconnect", preDropKeptSeen)
             check("core: tailOutbox with a missing home directory and unset seen emits #start 0 0 and delivers pings once created",
                   missingStartOk && missingGotPing)
+
+            // 8. tailOutbox terminates any previous outboxProc on replace and refuses to start while Core.quitting
+            let prevQuitting = Core.quitting
+            defer { Core.quitting = prevQuitting }
+            let (p9, pipe9) = startRealTail(home: outboxDir.path)
+            _ = spin(until: { startLine.v.hasPrefix("#start ") })
+            let (p10, pipe10) = startRealTail(home: outboxDir.path)
+            let prevEndedOnReplace = spin(until: { !p9.isRunning })
+            pipe9.fileHandleForReading.readabilityHandler = nil
+            outboxC.stopOutbox()
+            let stoppedByStopOutbox = spin(until: { !p10.isRunning })
+            pipe10.fileHandleForReading.readabilityHandler = nil
+            Core.quitting = true
+            var spawnedWhileQuitting = false
+            sshOverride = { _, _, _, _, _ in spawnedWhileQuitting = true; return Process() }
+            outboxC.tailOutbox(on: testH, home: outboxDir.path)
+            check("core: tailOutbox replaces old tail without leaking and refuses to spawn while quitting",
+                  prevEndedOnReplace && stoppedByStopOutbox && !spawnedWhileQuitting)
         } catch {
             check("core: tailOutbox real-shell setup (\(error))", false)
         }
+
+        // terminateProcessGroup ends both a shell leader and its background child in the same process group
+        do {
+            let pidPath = FileManager.default.temporaryDirectory.appendingPathComponent("gl-tpg-\(UUID().uuidString).pid")
+            defer { try? FileManager.default.removeItem(at: pidPath) }
+            let sh = Process()
+            sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+            sh.arguments = ["-c", "sleep 60 & echo $! > \(shellQuote(pidPath.path)); wait"]
+            sh.standardOutput = FileHandle.nullDevice; sh.standardError = FileHandle.nullDevice
+            try sh.run()
+            var kidPid: Int32 = 0
+            _ = spin(until: {
+                if let txt = try? String(contentsOf: pidPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                   let v = Int32(txt), v > 1 { kidPid = v; return true }
+                return false
+            })
+            terminateProcessGroup(sh)
+            let shDied = spin(until: { !sh.isRunning })
+            let kidDied = kidPid > 1 && spin(until: { kill(kidPid, 0) != 0 && errno == ESRCH })
+            if kidPid > 1 && kill(kidPid, 0) == 0 { kill(kidPid, SIGKILL) }
+            check("ProcessSSH: terminateProcessGroup terminates both shell leader and child in its process group",
+                  shDied && kidDied)
+        } catch {
+            check("ProcessSSH: terminateProcessGroup setup (\(error))", false)
+        }
+
+        // UITestServer watchdog logic and gl-uitest-* tmux socket filtering
+        let wdHealthy = UITestServer.watchdogReason(ownerPid: 100, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 10, idleLimit: 60) == nil
+        let wdOwnerDead = UITestServer.watchdogReason(ownerPid: 100, ownerAlive: { _ in false }, socketExists: { true }, idleSeconds: 0, idleLimit: 60) == .ownerExited
+        let wdSocketGone = UITestServer.watchdogReason(ownerPid: nil, ownerAlive: { _ in true }, socketExists: { false }, idleSeconds: 0, idleLimit: 60) == .socketGone
+        let wdIdle = UITestServer.watchdogReason(ownerPid: nil, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 61, idleLimit: 60) == .idleTimeout
+        let wdIdleOff = UITestServer.watchdogReason(ownerPid: nil, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 99999, idleLimit: nil) == nil
+        let wdSocks = UITestServer.uitestTmuxSockets(
+            env: ["GREENLIGHT_REMOTE_TMUX_SOCKET": "gl-uitest-abcd1234-remote"],
+            defaultSocket: "gl-uitest-abcd1234"
+        )
+        let wdRealSocks = UITestServer.uitestTmuxSockets(env: ["GREENLIGHT_REMOTE_TMUX_SOCKET": "greenlight"], defaultSocket: "greenlight")
+        check("UITestServer: watchdog classifies owner exit, missing socket, and idle timeout and filters only gl-uitest-* tmux sockets",
+              wdHealthy && wdOwnerDead && wdSocketGone && wdIdle && wdIdleOff
+              && wdSocks == ["gl-uitest-abcd1234", "gl-uitest-abcd1234-remote"] && wdRealSocks.isEmpty)
 
         // primaryHost didSet syncs initialLocalTreesDone only when the host changes
         let hostApp = App()

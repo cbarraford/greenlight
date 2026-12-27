@@ -2812,14 +2812,15 @@ def main(argv: list[str] | None = None) -> int:
                     val = float(os.environ["GREENLIGHT_TRYOUT_BUDGET_SECS"])
                     if math.isfinite(val):
                         env_budget = max(1.0, val)
-            res = exec_local(
-                Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
-                max_slots=a.max_slots, min_free_gb=a.min_free_gb,
-                want_fuzz=a.fuzz, want_screenshots=a.screenshots,
-                gc_hours=a.gc_hours, runner_label=a.runner_label,
-                fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
-                slot_wait_secs=env_wait, budget_secs=env_budget,
-            )
+            with _unwind_on_kill():  # SIGTERM/SIGHUP unwinds through run_in_group/_stop_group and _stop_shot_app
+                res = exec_local(
+                    Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
+                    max_slots=a.max_slots, min_free_gb=a.min_free_gb,
+                    want_fuzz=a.fuzz, want_screenshots=a.screenshots,
+                    gc_hours=a.gc_hours, runner_label=a.runner_label,
+                    fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
+                    slot_wait_secs=env_wait, budget_secs=env_budget,
+                )
         else:
             gates_ov = _parse_gates_override(a.gates)
             res = run_tryout(

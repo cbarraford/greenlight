@@ -26,6 +26,98 @@ final class UITestServer {
     private let stateLock = NSLock()
     private var listenFD: Int32 = -1
     private var stopped = false
+    private var lastActivity = Date()
+    private var watchdogTimer: DispatchSourceTimer?
+    private let watchdogQ = DispatchQueue(label: "dev.greenlight.uitest.watchdog", qos: .utility)
+
+    enum WatchdogReason: String, Equatable {
+        case ownerExited = "owner_exited"
+        case socketGone = "socket_gone"
+        case idleTimeout = "idle_timeout"
+    }
+
+    static func watchdogReason(
+        ownerPid: Int32?,
+        ownerAlive: (Int32) -> Bool,
+        socketExists: () -> Bool,
+        idleSeconds: TimeInterval,
+        idleLimit: TimeInterval?
+    ) -> WatchdogReason? {
+        if let pid = ownerPid, pid > 1, !ownerAlive(pid) { return .ownerExited }
+        if !socketExists() { return .socketGone }
+        if let limit = idleLimit, limit > 0, idleSeconds >= limit { return .idleTimeout }
+        return nil
+    }
+
+    static func uitestTmuxSockets(env: [String: String] = ProcessInfo.processInfo.environment, defaultSocket: String = tmuxSocketName) -> [String] {
+        var out = [String]()
+        for cand in [defaultSocket, env["GREENLIGHT_REMOTE_TMUX_SOCKET"] ?? ""] {
+            if cand.hasPrefix("gl-uitest-"), !out.contains(cand) { out.append(cand) }
+        }
+        return out
+    }
+
+    static func killUITestTmuxServers(_ sockets: [String] = uitestTmuxSockets()) {
+        guard !sockets.isEmpty, let tmuxBin = LocalTmux.findBinary() else { return }
+        for sock in sockets where sock.hasPrefix("gl-uitest-") {
+            _ = Subprocess.runBounded(exe: tmuxBin, args: ["-L", sock, "kill-server"], timeout: 3.0)
+        }
+    }
+
+    private func startWatchdog() {
+        let env = ProcessInfo.processInfo.environment
+        let ownerPid: Int32? = env["GREENLIGHT_UITEST_OWNER_PID"].flatMap { Int32($0) }.flatMap { $0 > 1 ? $0 : nil }
+        let idleLimit: TimeInterval? = {
+            if let raw = env["GREENLIGHT_UITEST_IDLE_SECS"], let v = Double(raw) {
+                return v > 0 ? v : nil
+            }
+            return 1800  // 30 min default: well under runner-health's 2 h threshold
+        }()
+        let pollSecs: TimeInterval = {
+            if let raw = env["GREENLIGHT_UITEST_WATCHDOG_POLL_SECS"], let v = Double(raw), v.isFinite {
+                return min(max(v, 0.1), 30.0)
+            }
+            return 2.0
+        }()
+        let t = DispatchSource.makeTimerSource(queue: watchdogQ)
+        let ms = max(100, Int((pollSecs * 1000).rounded()))
+        t.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms))
+        t.setEventHandler { [weak self] in
+            self?.checkWatchdog(ownerPid: ownerPid, idleLimit: idleLimit)
+        }
+        stateLock.withLock {
+            watchdogTimer?.cancel()
+            watchdogTimer = t
+            lastActivity = Date()
+        }
+        t.resume()
+    }
+
+    private func checkWatchdog(ownerPid: Int32?, idleLimit: TimeInterval?) {
+        let (isStopped, idle) = stateLock.withLock { (stopped, Date().timeIntervalSince(lastActivity)) }
+        guard !isStopped else { return }
+        let reason = Self.watchdogReason(
+            ownerPid: ownerPid,
+            ownerAlive: { pid in kill(pid, 0) == 0 || errno == EPERM },
+            socketExists: { access(self.socketPath, F_OK) == 0 },
+            idleSeconds: idle,
+            idleLimit: idleLimit
+        )
+        guard let reason else { return }
+        NSLog("uitest: watchdog triggering shutdown (%@)", reason.rawValue)
+        stop()
+        Self.killUITestTmuxServers()
+        DispatchQueue.main.async { [weak self] in
+            self?.app?.greenlight.stopOutbox()
+            self?.app?.dashStream.stopAll()
+            NSApp.terminate(nil)
+        }
+        // Fallback in case the main runloop is wedged so a hung --uitest app never lingers past its driver.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
+            Self.killUITestTmuxServers()
+            Darwin._exit(0)
+        }
+    }
     /// nativeDrag's held press (hold: true): the page, where the pointer is in its window, and the modifiers held with it.
     private var held: (web: WKWebView, at: NSPoint, flags: NSEvent.ModifierFlags)?
     /// treesHold's fetches: how many were asked for, how many held ones ended, the one held now.
@@ -143,17 +235,21 @@ final class UITestServer {
             close(fd)
             return
         }
-        stateLock.withLock { listenFD = fd }
+        stateLock.withLock { listenFD = fd; lastActivity = Date() }
+        startWatchdog()
         q.async { [weak self] in self?.acceptLoop() }
     }
 
     func stop() {
-        let fdToClose: Int32 = stateLock.withLock {
+        let (fdToClose, timer): (Int32, DispatchSourceTimer?) = stateLock.withLock {
             stopped = true
             let fd = listenFD
             listenFD = -1
-            return fd
+            let t = watchdogTimer
+            watchdogTimer = nil
+            return (fd, t)
         }
+        timer?.cancel()
         if fdToClose >= 0 {
             close(fdToClose)
         }
@@ -184,6 +280,7 @@ final class UITestServer {
 
     private func handleClient(_ fd: Int32) {
         defer { close(fd) }
+        stateLock.withLock { lastActivity = Date() }
         var tv = timeval(tv_sec: 10, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))

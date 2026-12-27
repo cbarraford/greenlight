@@ -3241,8 +3241,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         flushSessionState()  // capture full-screen share & window state before dropShare tears it down
         dropShare()  // a guest's autosaved frame: the floors' own, not the screen's
         Core.quitting = true  // the chats' ssh processes end below; their turns go on and are followed at the next launch
-        tunnels.values.forEach { $0.terminate() }
-        rpcProcs.values.forEach { if $0.proc.isRunning { $0.proc.terminate() } }; rpcProcs.removeAll()
+        tunnels.values.forEach { terminateProcessGroup($0) }
+        rpcProcs.values.forEach { terminateProcessGroup($0.proc) }; rpcProcs.removeAll()
         discardStandbyTermWeb()
         discardAllPreopens()
         termBridge.stopAll()
@@ -3251,7 +3251,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         sshRpcMux?.stopAll(); sshRpcMux = nil
         flushTermStates()
         allCenters.forEach { $0.core.flushPersistence() }
-        historyProcs.values.forEach { $0.terminate() }; historyProcs.removeAll()
+        historyProcs.values.forEach { terminateProcessGroup($0) }; historyProcs.removeAll()
         wakeWork?.cancel(); wakeWork = nil
         netMonitor?.cancel(); netMonitor = nil
         if let o = wakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); wakeObs = nil }
@@ -3259,14 +3259,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let o = screenWakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); screenWakeObs = nil }
         memoryPressureSource?.cancel(); memoryPressureSource = nil
         dashStream.stopAll()
-        greenlight.outboxProc?.terminate(); greenlight.outboxProc = nil
-        greenlight.localOutboxProc?.terminate(); greenlight.localOutboxProc = nil
+        greenlight.stopOutbox()
         allCenters.forEach { c in
-            c.core.proc?.terminate(); c.core.proc = nil
+            terminateProcessGroup(c.core.proc); c.core.proc = nil
             if !c.core.voice.idle { c.core.voice.stopAll() }
         }
         Speech.shared.stop()
         uitestServer?.stop()
+        if uitest, ProcessInfo.processInfo.environment["GREENLIGHT_TMUX_SOCKET"] == nil, tmuxSocketName.hasPrefix("gl-uitest-") {
+            UITestServer.killUITestTmuxServers([tmuxSocketName])
+        }
         if let suite = uitestSuiteName, uitestSuiteKept == nil { dropDomain(suite) }  // a kept one is the test's to remove
         try? FileManager.default.removeItem(atPath: Diag.marker)  // a clean quit: no prev_crash next launch
         greenlight.settings.reopenIfAsked()

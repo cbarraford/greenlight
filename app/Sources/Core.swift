@@ -2312,6 +2312,14 @@ final class Core: ObservableObject {
     }
 
     var outboxProc: Process?, localOutboxProc: Process?
+    private var outboxGen = 0, localOutboxGen = 0
+    /// Terminates active outbox tail processes (and their process groups) and invalidates pending reconnect timers.
+    func stopOutbox() {
+        outboxGen &+= 1
+        localOutboxGen &+= 1
+        terminateProcessGroup(outboxProc); outboxProc = nil
+        terminateProcessGroup(localOutboxProc); localOutboxProc = nil
+    }
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     /// `exec`: bash would keep tail as a child, and ending the shell (a quit) left it running until the next line.
     /// Fewer lines there than were seen: another file (the host was rebuilt), read from its start, or from after the last line
@@ -2320,7 +2328,16 @@ final class Core: ObservableObject {
     /// awk, not wc: a last line without its newline (a killed append) counts, as it does here once the connection drops.
     /// The backlog's end in #start is wc's: that line only comes with its newline.
     func tailOutbox(on h: String = host, home: String? = nil) {
+        guard !Core.quitting else { return }
         let n = seen(h), main = sameHost(h, host)
+        if main {
+            outboxGen &+= 1
+            terminateProcessGroup(outboxProc); outboxProc = nil
+        } else {
+            localOutboxGen &+= 1
+            terminateProcessGroup(localOutboxProc); localOutboxProc = nil
+        }
+        let gen = main ? outboxGen : localOutboxGen
         let dir = home ?? hostPaths(for: h).home
         var prev: String?  // the line before, from #start on
         let tail = [
@@ -2334,16 +2351,21 @@ final class Core: ObservableObject {
         let p = executor.stream(tail,
             on: h, stdin: (ud.string(forKey: Self.lastLineKey(h)) ?? "") + "\n", mux: false,
             onLine: { [weak self] l in
-                guard let self, prev != nil || l.hasPrefix("#start ") else { return }  // what a startup file printed when the command never ran
+                guard let self, (main ? self.outboxGen : self.localOutboxGen) == gen else { return }
+                guard prev != nil || l.hasPrefix("#start ") else { return }  // what a startup file printed when the command never ran
                 // counted past the last full line: the first thing in is the newline a killed append lacked
                 let owed = l.isEmpty && prev?.hasPrefix("#start ") == true && self.seen(h) > self.outboxEnd[hostNorm(h)] ?? 0
                 prev = l
                 if !owed { self.ping(l, from: h) }
             },
             onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
-                self?.outboxExited(h)
-                if main { self?.serverConnected = false; self?.syncConnected() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h, home: home) }
+                guard let self, !Core.quitting, (main ? self.outboxGen : self.localOutboxGen) == gen else { return }
+                self.outboxExited(h)
+                if main { self.serverConnected = false; self.syncConnected() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                    guard let self, !Core.quitting, (main ? self.outboxGen : self.localOutboxGen) == gen else { return }
+                    self.tailOutbox(on: h, home: home)
+                }
             })
         if main { outboxProc = p } else { localOutboxProc = p }
     }

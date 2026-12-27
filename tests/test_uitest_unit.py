@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -1314,3 +1315,235 @@ def test_dual_host_seed_writes_decisions_every_reader_can_open(tmp_path):
                          capture_output=True, text=True, timeout=30)
     assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
     assert json.loads((tmp_path / "outbox.jsonl").read_text())["key"] == "@dual-host-sync"
+
+
+def _proc_alive(pid: int) -> bool:
+    return subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode == 0
+
+
+def test_find_session_pids_matches_symlinked_root_and_tmux_socket(tmp_path):
+    """_find_session_pids matches symlinked paths (e.g. /var vs /private/var) and socket helpers (pane_log.py)
+    without matching sibling sessions."""
+    real_base = tmp_path / "private" / "gl-uitest-a1b2c3d4-xyz12345"
+    real_base.mkdir(parents=True)
+    sym_dir = tmp_path / "alias"
+    sym_dir.symlink_to(tmp_path / "private")
+    sym_root = sym_dir / real_base.name
+    sibling = tmp_path / "private" / "gl-uitest-a1b2c3d4-xyz123456"
+    sock = "gl-uitest-a1b2c3d4"
+    p_sym = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(sym_root / "home" / "outbox.jsonl")])
+    p_sock = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "--socket", sock])
+    p_sib = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(sibling / "home" / "outbox.jsonl")])
+    try:
+        found = uitest._find_session_pids(real_base, sockets=(sock,))
+        assert p_sym.pid in found, "missed process referencing symlinked root"
+        assert p_sock.pid in found, "missed helper referencing tmux socket"
+        assert p_sib.pid not in found, "matched unrelated sibling root prefix"
+    finally:
+        for p in (p_sym, p_sock, p_sib):
+            p.kill()
+            p.wait()
+
+
+def test_cut_and_reap_kill_orphaned_outbox_sh_and_tail_in_own_pgid(tmp_path):
+    """An orphaned `/bin/sh` + `tail -F` watching an isolated `gl-uitest-*` outbox in its own process group (as macOS
+    Foundation.Process spawns) must be killed by both `_cut()` (even after the app exited) and `_reap_session_processes`."""
+    for mode in ("cut", "reap"):
+        sess = uitest.UITestSession(fixture="default", binary=tmp_path / "fake")
+        home = sess.root / "home"
+        home.mkdir(parents=True, exist_ok=True)
+        outbox = home / "outbox.jsonl"
+        outbox.touch()
+        pid_file = sess.root / "tail.pid"
+        # Spawn `/bin/sh -c` in its own session (PGID == sh.pid), running `tail -F` as a child (pre-exec shape too).
+        sh_cmd = f"tail -n +1 -F {uitest.shlex.quote(str(outbox))} 2>/dev/null & echo $! > {uitest.shlex.quote(str(pid_file))}; wait"
+        sh_proc = subprocess.Popen(["/bin/sh", "-c", sh_cmd], start_new_session=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tail_pid = 0
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                txt = pid_file.read_text().strip() if pid_file.exists() else ""
+                if txt.isdigit():
+                    tail_pid = int(txt)
+                    break
+                time.sleep(0.02)
+            assert tail_pid > 1 and _proc_alive(sh_proc.pid) and _proc_alive(tail_pid)
+            if mode == "cut":
+                sess.proc = None  # app already died/exited before _cut ran
+                sess._cut()
+                assert not sess.root.exists()
+            else:
+                uitest._reap_session_processes(sess.root, None, sockets=sess._sockets())
+                shutil.rmtree(sess.root, ignore_errors=True)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and (sh_proc.poll() is None or _proc_alive(tail_pid)):
+                time.sleep(0.05)
+            assert sh_proc.poll() is not None, f"{mode} left orphaned /bin/sh alive"
+            assert not _proc_alive(tail_pid), f"{mode} left orphaned tail -F alive"
+        finally:
+            if sh_proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(sh_proc.pid, uitest.signal.SIGKILL)
+                sh_proc.wait()
+            if tail_pid > 1 and _proc_alive(tail_pid):
+                with contextlib.suppress(OSError):
+                    os.kill(tail_pid, uitest.signal.SIGKILL)
+            shutil.rmtree(sess.root, ignore_errors=True)
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_relaunch_crash_kills_detached_child_while_sparing_tmux(tmp_path):
+    """`relaunch(keep_tmux=True, crash=True)` must kill the app AND its detached children (whose argv omits root),
+    while leaving the kept tmux server and its pane running."""
+    app = tmp_path / "Greenlight-fake"
+    app.write_text(f"#!{sys.executable}\n{FAKE_APP}")
+    app.chmod(0o755)
+    kids_file = tmp_path / "kids"
+    kids_file.touch()
+    sess = uitest.UITestSession(fixture="adversarial", binary=app, keep_defaults=True)
+    kids: list[int] = []
+    try:
+        with mock.patch.dict(os.environ, {"FAKE_KIDS": str(kids_file)}):
+            sess.start()
+            server = uitest._tmux_server_pid(sess.tmux_socket)
+            assert server, "adversarial fixture should start tmux server"
+            kids = [int(x) for x in kids_file.read_text().split()]
+            assert kids and all(_proc_alive(k) for k in kids)
+            sess._quit(spare=frozenset({server}), crash=True)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and any(_proc_alive(k) for k in kids):
+                time.sleep(0.05)
+            assert not any(_proc_alive(k) for k in kids), f"crash quit leaked detached child: {kids}"
+            assert uitest._tmux_server_pid(sess.tmux_socket) == server, "crash quit killed spared tmux server"
+    finally:
+        for k in kids:
+            with contextlib.suppress(OSError):
+                os.kill(k, uitest.signal.SIGKILL)
+        sess.stop()
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+@pytest.mark.parametrize("drop_meta", [False, True])
+def test_stop_cli_cleans_up_hung_app_with_and_without_meta_json(tmp_path, drop_meta):
+    """`uitest.py stop` must stop a hung app, its detached child, an orphaned outbox tail, and its tmux server,
+    even when `meta.json` was missing."""
+    app = tmp_path / "Greenlight-fake"
+    app.write_text(f"#!{sys.executable}\n{FAKE_APP}")
+    app.chmod(0o755)
+    kids_file = tmp_path / "kids"
+    kids_file.touch()
+    env = {**os.environ, "FAKE_KIDS": str(kids_file)}
+    started = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "uitest.py"), "start", "--fixture", "adversarial", "--binary", str(app)],
+        capture_output=True, text=True, timeout=30, env=env,
+    )
+    assert started.returncode == 0, started.stderr
+    info = json.loads(started.stdout)
+    root = Path(info["root"])
+    sock = Path(info["socket"])
+    outbox = root / "home" / "outbox.jsonl"
+    outbox.touch()
+    tail_proc = subprocess.Popen(["tail", "-n", "+1", "-F", str(outbox)], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    kids = [int(x) for x in kids_file.read_text().split()]
+    try:
+        if drop_meta:
+            (root / "meta.json").unlink(missing_ok=True)
+        stopped = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "uitest.py"), "stop", "--socket", str(sock)],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert stopped.returncode == 0, stopped.stderr
+        uitest.time.sleep(0.3)
+        assert not _proc_alive(info["pid"]), "hung app survived uitest.py stop"
+        assert not any(_proc_alive(k) for k in kids), f"detached child survived uitest.py stop: {kids}"
+        assert tail_proc.poll() is not None, "outbox tail survived uitest.py stop"
+        assert uitest._tmux_server_pid(info["tmux_socket"]) is None, "tmux server survived uitest.py stop"
+        assert not root.exists(), "tempdir survived uitest.py stop"
+    finally:
+        for pid in [info["pid"], *kids]:
+            with contextlib.suppress(OSError):
+                os.kill(pid, uitest.signal.SIGKILL)
+        if tail_proc.poll() is None:
+            tail_proc.kill()
+            tail_proc.wait()
+        subprocess.run(["tmux", "-L", info["tmux_socket"], "kill-server"], capture_output=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_exec_local_sigterm_stops_running_gate_tree(tmp_path):
+    """`tryout.py _exec-local` must unwind on SIGTERM so `run_in_group` stops its active gate process tree."""
+    pid_file = tmp_path / "child.pid"
+    ready_file = tmp_path / "ready"
+    code = (
+        "import os, pathlib, subprocess, sys, time\n"
+        f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+        "import run_py_tests, tryout\n"
+        "def fake_exec(*_a, **_k):\n"
+        "    cmd = [sys.executable, '-c', "
+        "           'import os, pathlib, time; pathlib.Path(os.environ[\"PIDF\"]).write_text(str(os.getpid())); "
+        "            pathlib.Path(os.environ[\"READYF\"]).write_text(\"1\"); time.sleep(60)']\n"
+        "    run_py_tests.run_in_group(cmd, timeout=60)\n"
+        "    return {'ok': True}\n"
+        "tryout.exec_local = fake_exec\n"
+        f"sys.exit(tryout.main(['_exec-local', '--cwd', {str(tmp_path)!r}, '--out', {str(tmp_path / 'out')!r}, "
+        f"'--slot-dir', {str(tmp_path / 'slots')!r}, '--tier', 'code', '--gates', 'lint']))\n"
+    )
+    p = subprocess.Popen(
+        [sys.executable, "-c", code],
+        env={**os.environ, "PIDF": str(pid_file), "READYF": str(ready_file)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    child_pid = 0
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready_file.exists():
+            time.sleep(0.05)
+        assert ready_file.exists(), "gate child never started"
+        child_pid = int(pid_file.read_text().strip())
+        assert _proc_alive(child_pid)
+        os.kill(p.pid, uitest.signal.SIGTERM)
+        p.wait(timeout=10)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and _proc_alive(child_pid):
+            time.sleep(0.05)
+        assert not _proc_alive(child_pid), f"gate child {child_pid} outlived SIGTERM to _exec-local"
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        if child_pid > 1 and _proc_alive(child_pid):
+            with contextlib.suppress(OSError):
+                os.kill(child_pid, uitest.signal.SIGKILL)
+
+
+def test_runner_health_awk_flags_orphaned_helpers_without_leaking_paths():
+    """The real awk script in `.github/workflows/runner-health.yml` flags old gl-uitest tmux servers, apps,
+    mirrors, and orphaned `/bin/sh` + `tail -F` / `pane_log.py` helpers, while ignoring fresh runs and the real app,
+    and emitting only socket names and counts (never paths)."""
+    wf = (ROOT / ".github" / "workflows" / "runner-health.yml").read_text()
+    m = uitest.re.search(r"strays=\$\(ps -axwwo etime=,command= \| awk '([^']+)'\)", wf)
+    assert m, "runner-health.yml stray awk block not found"
+    awk_src = m.group(1)
+    box_tail = "/".join(("home", "outbox.jsonl"))
+    sample_ps = "\n".join([
+        # Should be flagged:
+        "08-02:30:06 tmux -L gl-uitest-38817 -f /dev/null start-server",
+        "   05:00:52 /var/folders/mz/x/T/greenlight-uitest-bin-502/Greenlight-4fdc68d3 --uitest --uitest-socket /private/var/folders/mz/x/T/gl-uitest-6db8af1c-jgoakl0n/ui.sock",
+        "20-01:00:15 /bin/sh -c f='/private/var/folders/mz/x/T/gl-uitest-34073f1f-x9usjp8k/home'/outbox.jsonl; tail -n +1 -F \"$f\"",
+        f"20-01:00:15 tail -n +1 -F /private/var/folders/mz/x/T/gl-uitest-34073f1f-x9usjp8k/{box_tail}",
+        f"02-16:51:26 tail -n +1 -F /private/var/folders/mz/x/T/gl-uitest-aa16c395-xiuevd8a/{box_tail}",
+        "08-02:30:06 /opt/homebrew/bin/python3 /opt/runner/.claude/skills/greenlight/scripts/pane_log.py record --pane %0 --socket gl-uitest-38817",
+        "   03:00:00 python3 /opt/runner/.greenlight-tryout/mirrors/slot1/scripts/tryout.py",
+        # Should be ignored (<= 2h, real Greenlight, or Greenlight-ci handled by pgrep):
+        "   01:59:59 tmux -L gl-uitest-fresh -f /dev/null start-server",
+        f"   00:15:00 tail -n +1 -F /private/var/folders/mz/x/T/gl-uitest-fresh-abcd/{box_tail}",
+        "   05:00:00 /tmp/Greenlight-ci --uitest --uitest-socket /tmp/gl-uitest-ci-1234/ui.sock",
+        "25-16:29:21 tmux -L greenlight -f /dev/null start-server",
+        "   04:35:54 tail -n +7 -F /opt/runner/.greenlight/outbox.jsonl",
+    ]) + "\n"
+    res = subprocess.run(["awk", awk_src], input=sample_ps, capture_output=True, text=True, check=True)
+    lines = dict(line.split(None, 1) for line in res.stdout.strip().splitlines())
+    assert lines == {"tmux": "gl-uitest-38817", "app": "1", "mirror": "1", "helper": "4"}, res.stdout
+    assert "runner" not in res.stdout and "/var/" not in res.stdout and "outbox" not in res.stdout
