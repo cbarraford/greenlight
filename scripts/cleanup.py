@@ -103,8 +103,10 @@ GH_COMMIT_QUERY = (
     "repository(owner:$owner,name:$name){object(oid:$oid){__typename oid}}}"
 )
 
-GH_BRANCH_PRS = ("pullRequests(first:30,headRefName:$%s,orderBy:{field:CREATED_AT,direction:DESC}){nodes{"
-                 "number state headRefOid headRefName author{login} mergedAt closedAt isCrossRepository baseRefName title url}}")
+GH_BRANCH_PR_FIELDS = ("number state headRefOid headRefName author{login} mergedAt closedAt isCrossRepository "
+                       "headRepository{name nameWithOwner} headRepositoryOwner{login} baseRefName title url")
+GH_BRANCH_PRS = (f"pullRequests(first:30,headRefName:$%s,orderBy:{{field:CREATED_AT,direction:DESC}}){{"
+                 f"pageInfo{{hasNextPage}} nodes{{{GH_BRANCH_PR_FIELDS}}}}}")
 PR_HISTORY, PR_HISTORY_MAX = "pr_history.json", 500  # merged GitHub PRs' commit ids, the newest 500 PRs
 GH_BRANCHES_PER_QUERY = 50  # a query costs one point per 100 lists in it, rounded up
 
@@ -160,14 +162,22 @@ class Repo:
     def __init__(self, path):
         self.path = path
         self.error = None
+        self.remote = "origin"
+        self.head_repo = ""
         try:
-            url = git(path, "remote", "get-url", "origin")
+            origin_url = git(path, "remote", "get-url", "origin")
+            base_name, url = greenlight.ade_common.base_remote(path)
+            if not base_name or base_name == "origin":
+                base_name, url = "origin", origin_url
+            self.remote = base_name
             run(["git", "-C", path, "fetch", "--quiet", "--prune", "origin"], timeout=180)
-            head = git(path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+            if base_name != "origin":
+                run(["git", "-C", path, "fetch", "--quiet", "--prune", base_name], timeout=180)
+            head = git(path, "symbolic-ref", "--short", f"refs/remotes/{base_name}/HEAD", check=False)
             if not head:
-                run(["git", "-C", path, "remote", "set-head", "origin", "--auto"], check=False)
-                head = git(path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-            self.base = head  # e.g. origin/develop
+                run(["git", "-C", path, "remote", "set-head", base_name, "--auto"], check=False)
+                head = git(path, "symbolic-ref", "--short", f"refs/remotes/{base_name}/HEAD")
+            self.base = head  # e.g. origin/develop or upstream/main
             self.default = head.split("/", 1)[1]
         except Exception as e:  # no origin, offline, ...
             self.error = greenlight.no_origin(path) or str(e)
@@ -177,6 +187,11 @@ class Repo:
         self._forge = greenlight.forge_for_host(self.host)
         if not self._forge:
             self.error = f"unsupported forge {self.host}"
+            return
+        if self._forge == "github" and base_name != "origin":
+            ohost, oproj = greenlight.ade_common.parse_remote_url(origin_url)
+            if ohost and oproj and ohost.lower() == self.host.lower() and oproj.lower() != self.project.lower():
+                self.head_repo = oproj
 
     @property
     def forge(self):
@@ -205,6 +220,7 @@ class Repo:
         if self.error or self.forge != "github":
             return
         found: dict[str, list] = {}
+        truncated: set[str] = set()
         names = sorted(set(filter(None, branches)))
         for i in range(0, len(names), GH_BRANCHES_PER_QUERY):
             part = {f"b{n}": b for n, b in enumerate(names[i:i + GH_BRANCHES_PER_QUERY])}
@@ -212,26 +228,44 @@ class Repo:
                      f"repository(owner:$owner,name:$name){{{' '.join(f'{k}:{GH_BRANCH_PRS % k}' for k in part)}}}}}")
             repo = (self._gh_graphql(query, raw=list(part.items())) or {}).get("repository") or {}
             for k, b in part.items():
-                nodes = (repo.get(k) or {}).get("nodes")
-                if isinstance(nodes, list) and all(isinstance(p, dict) for p in nodes):
-                    found[b] = nodes
+                conn = repo.get(k) or {}
+                nodes = conn.get("nodes")
+                if not (isinstance(nodes, list) and all(isinstance(p, dict) for p in nodes)):
+                    continue
+                if (conn.get("pageInfo") or {}).get("hasNextPage"):
+                    truncated.add(b)
+                    if getattr(self, "head_repo", ""):
+                        continue  # truncated fork page: let _gh_prs paginate so an older open PR isn't hidden by a newer closed one
+                found[b] = nodes
         self._gh_found = found
+        self._gh_truncated = truncated
 
     def _gh_prs(self, branch, iids):
         """The PRs numbered iids, then every PR of `branch`: from prefetch() where it has them, else asked now."""
-        fields = "number,state,headRefOid,headRefName,author,latestReviews,mergedAt,closedAt,isCrossRepository,baseRefName,title,url"
+        fields = ("number,state,headRefOid,headRefName,author,latestReviews,mergedAt,closedAt,"
+                  "isCrossRepository,headRepository,headRepositoryOwner,baseRefName,title,url")
         found = getattr(self, "_gh_found", None) or {}
+        truncated = getattr(self, "_gh_truncated", None) or ()
         by_number = {p["number"]: p for ps in found.values() for p in ps}
 
         def view(n):
             return json.loads(run(["gh", "pr", "view", str(n), "-R", self._gh_repo(), "--json", fields]).stdout)
 
         ps = [by_number.get(n) or view(n) for n in iids]
-        if branch in found:
-            ps += found[branch]
+        by_branch: list = []
+        head_repo = getattr(self, "head_repo", "")
+        if branch in found and not (head_repo and branch in truncated):
+            by_branch = greenlight._forge.gh_fork_candidates(found[branch], head_repo) if head_repo else found[branch]
+        elif branch and head_repo:
+            by_branch, truncated = greenlight._forge.gh_find_fork_prs(
+                self.project, branch, head_repo, fields=GH_BRANCH_PR_FIELDS, first_only=False, gl=greenlight._SELF,
+            )
+            if truncated:
+                raise RuntimeError(f"fork PR lookup truncated for {self.project}:{branch}")
         elif branch:
-            ps += json.loads(run(["gh", "pr", "list", "-R", self._gh_repo(), "--head", branch, "--state", "all",
-                                  "--json", fields]).stdout)
+            by_branch = json.loads(run(["gh", "pr", "list", "-R", self._gh_repo(), "--head", branch, "--state", "all",
+                                        "--json", fields]).stdout)
+        ps += by_branch
         me = None
         if any(p["state"] == "OPEN" for p in ps):
             with _GH_ME_LOCK:
@@ -280,13 +314,16 @@ class Repo:
                                  "strangers": greenlight.strangers_fork(m)}
             return sorted(out.values(), key=lambda m: -m["iid"])
         ps, me = self._gh_prs(branch, iids)
+        head_repo = getattr(self, "head_repo", "")
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
                              "title": p.get("title"), "web_url": p.get("url"),
                              "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
                              "ended_at": _ms(p.get("mergedAt") or p.get("closedAt")),
-                             "strangers": greenlight.strangers_fork(p), "state":
+                             "strangers": (False if greenlight._forge.gh_matches_head_repo(p, head_repo)
+                                           else True if greenlight._forge.gh_deleted_fork_owner_match(p, head_repo)
+                                           else greenlight.strangers_fork(p)), "state":
                              "approved by me" if p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                              and any((r.get("author") or {}).get("login") == me and r.get("state") == "APPROVED" for r in p["latestReviews"])
                              else p["state"].lower()} for p in reversed(ps)}
@@ -645,6 +682,18 @@ def _fresh_paths_from_env():
     return {os.path.normpath(p) for p in items if isinstance(p, str) and p} if isinstance(items, list) else set()
 
 
+def _seed_head_repo_matches(repo, row, mr, head_repo):
+    """True when a GitHub last.json row's fork identity agrees with `head_repo`."""
+    if "_head_repo" in row and (row.get("_head_repo") or "").lower() != head_repo.lower():
+        return False
+    if not isinstance(mr, dict):
+        return True
+    mr_hr = (mr.get("head_repo") or "").lower()
+    if head_repo:
+        return mr_hr == head_repo.lower()
+    return not (mr.get("fork") or (mr_hr and mr_hr != (repo.project or "").lower()))
+
+
 def _seed_from_last(repo, path, branch, iids, tip, now):
     last = _load_json_stat_cached(greenlight.STATE / "last.json", "_LAST_DATA_CACHE")
     ts = float(last.get("ts") or 0)
@@ -658,6 +707,9 @@ def _seed_from_last(repo, path, branch, iids, tip, now):
             or (row.get("next") or {}).get("step") == "error"):
         return None
     mr = row.get("mr")
+    head_repo = getattr(repo, "head_repo", "")
+    if repo.forge == "github" and not iids and not _seed_head_repo_matches(repo, row, mr, head_repo):
+        return None
     if mr is None:
         if not iids and branch and not is_ancestor(path, tip, repo.base):
             return []
@@ -697,7 +749,8 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
                              "merged_at": None, "target": mr.get("target_branch")}]
         return None
     if lookup and branch:
-        bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{lookup}")
+        bkey = greenlight.branch_cache_key(lookup, getattr(repo, "head_repo", ""))
+        bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{bkey}")
         if (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
                 and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE
                 and not is_ancestor(path, tip, repo.base)):
@@ -811,8 +864,9 @@ def _evaluate_with_mrs(mrs, repo, path, tip):
     finished = [m for m in mrs if m["state"] != "open"]
     contains = lambda sha: sha and (tip == sha or is_ancestor(path, tip, sha))
     target = newest.get("target")
-    base = (f"origin/{target}" if target and git(path, "rev-parse", "--verify", "--quiet",
-                                                 f"refs/remotes/origin/{target}", check=False) else repo.base)
+    t_remote = getattr(repo, "remote", "origin")
+    base = (f"{t_remote}/{target}" if target and git(path, "rev-parse", "--verify", "--quiet",
+                                                     f"refs/remotes/{t_remote}/{target}", check=False) else repo.base)
     safe = (any(contains(m["sha"]) for m in finished)
             or not git(path, "rev-list", "-1", tip, "--not", "--remotes")
             or (newest["state"] == "merged" and squash_landed(path, tip, base))
