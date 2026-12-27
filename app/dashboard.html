@@ -8283,15 +8283,20 @@ addEventListener("focus", () => {
 });
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
 // Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
-const scrollEnd = m => m.scrollHeight - m.clientHeight;
-const rwyPlace = m => ui.rwyTop != null && m.scrollTop >= scrollEnd(m) - 1 ? ui.rwyTop : m.scrollTop;
-function rwyKeepPlace(m, top){ if (ui.view === "runway" && !ui.page && !ui.goalAway && !arr(ui.snap?.pucks).length) ui.rwyTop = top > scrollEnd(m) + 1 ? top : null }  // an open goal keeps its own (goalAway)
+const scrollEnd = m => Math.max(0, m.scrollHeight - m.clientHeight);
+const rwyHeld = m => ui.view === "runway" && !ui.page && ui.rwyTop != null &&
+  (Math.abs(m.scrollTop - ui.rwyTop.at) <= 1 || (m.scrollTop < ui.rwyTop.at && m.scrollTop >= scrollEnd(m) - 1));
+const rwyPlace = m => rwyHeld(m) ? ui.rwyTop.top : m.scrollTop;
+function rwyKeepPlace(m, top){ if (ui.view === "runway" && !ui.page && !ui.goalAway && !arr(ui.snap?.pucks).length) ui.rwyTop = top > scrollEnd(m) + 1 ? {top, at: m.scrollTop} : null }  // an open goal keeps its own (goalAway)
 function renderMain(hasFullSend = fsPucks().length > 0){
   const sc = syncScreen(), main = sc.main;
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
+  const fromRunway = main._floor === "runway" || main.classList.contains("rwymode");
+  main._floor = ui.view === "runway" ? "runway" : "greenlight";
   let top = keep;
-  if (ui.view !== "runway") { if (ui.goalAway) ui.goal = ui.goalAway = null; ui.rwySent = ui.rwyUndo = ui.rwyTop = null; if (!ui.page && main.classList.contains("rwymode")) top = 0 }  // Center opens at its own top, not at Runway's place
-  else if (!ui.page) { top = rwyPlace(main); ui.rwyTop = null }
+  if (ui.view !== "runway") { if (ui.goalAway) ui.goal = ui.goalAway = null; ui.rwySent = ui.rwyUndo = ui.rwyTop = null; if (!ui.page && fromRunway) top = 0 }  // Center opens at its own top, not at Runway's place
+  else if (ui.page) ui.rwyTop = null;
+  else { top = rwyPlace(main); ui.rwyTop = null }
   const {same: sameScreen, screen, wasPage, curPage} = sc;
   if (sameScreen && curPage) { const md = main.querySelector("#wp-lastmsg")?.parentElement; if (md) ui.msgOpen = md.open }
   // Runway's cards and Full send's fleet panel go by place, not by whose they are: as before, only a page that has the focus gives theirs back
@@ -8498,7 +8503,7 @@ function restoreDashState(st){
   ui.fsSel = typeof st.fsSel === "string" ? st.fsSel : null;
   ui.fsFilter = typeof st.fsFilter === "string" ? st.fsFilter : "all";
   ui.drill = typeof st.drill === "string" ? st.drill : null;
-  ui.goal = typeof st.goal === "string" ? st.goal : null; ui.goalAway = null;
+  ui.goal = typeof st.goal === "string" ? st.goal : null; ui.goalAway = ui.rwyTop = null;
   if (st.runway && rwyMem(st.runway).at >= rwyMem().at) localSet("runway", JSON.stringify(rwyMem(st.runway)));
   if (st.reviews && typeof st.reviews === "object") {
     for (const [k, r] of Object.entries(st.reviews)) {
@@ -8551,8 +8556,9 @@ function applyPendingRestore(){
   if (!ui.page) {
     const applyScrolls = () => {
       const main = document.getElementById("main");
-      if (ui.goalAway) ui.goalAway.top = num(sc.main);  // the goal's own, for when it's back; the list standing in stays at its top
-      else if (main && sc.main > 0) { main.scrollTop = sc.main; rwyKeepPlace(main, sc.main) }
+      const top = num(sc.main);
+      if (ui.goalAway) ui.goalAway.top = top;  // the goal's own, for when it's back; the list standing in stays at its top
+      else if (main && top > 0) { main.scrollTop = top; rwyKeepPlace(main, top) }
       const ac = main?.querySelector(".acards"); if (ac && sc.acards > 0) ac.scrollTop = sc.acards;
       const tw = main?.querySelector(".fstw"); if (tw && sc.fsTree > 0) tw.scrollTop = sc.fsTree;
       const pb = main?.querySelector(".fspb:not([hidden])"); if (pb && sc.fsPane > 0) pb.scrollTop = sc.fsPane;
@@ -8574,6 +8580,10 @@ function applyPendingRestore(){
 }
 document.addEventListener("scroll", e => {
   const t = e.target;
+  if (t?.id === "main" && ui.rwyTop) {
+    if (!rwyHeld(t)) ui.rwyTop = null;
+    else if (t.scrollTop < ui.rwyTop.at) ui.rwyTop.at = t.scrollTop;
+  }
   if (t && (t.id === "main" || t.classList?.contains("acards") || t.classList?.contains("fstw") || t.classList?.contains("fspb") || t.classList?.contains("dqlist"))) {
     scheduleDashSave();
   }
