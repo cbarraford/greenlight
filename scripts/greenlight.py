@@ -4476,9 +4476,10 @@ def resolve(key, why, only=None):
 def release_closed_key(key):
     """Remove `key` from `pinged.json` under `ping.lock` only when no open record owns it (never closes a newly opened question)."""
     _ensure_state_dir()
+    dec = _mod("decisions")
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if any(r.get("key") == key and _mod("decisions").is_open(r) for r in _mod("decisions").load()):
+        if any(r.get("key") == key and dec.is_open(r) for r in dec.load()):
             return False
         cur = pinged()
         if key in cur:

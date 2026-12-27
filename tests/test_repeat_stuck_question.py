@@ -705,7 +705,7 @@ def test_loop_breaker_detached_head_and_missing_target_branch_are_stale(loft, gl
 
 
 def test_missing_git_dir_fails_closed_for_publish_and_held_answers(loft, gl_home, tmp_path, monkeypatch):
-    """Missing `.git` fails closed for `:publish@` records and held non-publish records with `held_head`."""
+    """Missing `.git` fails closed for `:publish@` records and held non-publish records with `answered_head`."""
     row, _repo, _main_sha, pr_sha, _head1, spend = loft
     card = spend()
     plan = orchestrate._recover_local(row, card)
@@ -721,7 +721,7 @@ def test_missing_git_dir_fails_closed_for_publish_and_held_answers(loft, gl_home
     assert asks.run_answers([broken]) == []
     assert ran == [] and decisions.load()[0]["did"] == "stale"
 
-    # Held non-publish answer with captured `held_head` also fails closed when `.git` vanishes.
+    # Held non-publish answer with captured `answered_head` also fails closed when `.git` vanishes.
     greenlight.ping("iphone-loft: re-review?", key=f"@rereview:iphone-loft:{pr_sha[:12]}", ws=[row["id"]], kind="agent-stuck", ask=True)
     _answer_open("Finish tests, then push")
     row["agent"]["state"] = "working"
@@ -804,8 +804,12 @@ def test_override_phrasing_in_say_or_does_is_never_held_or_carried(loft, gl_home
     row, repo, _main_sha, _pr_sha, _head1, spend = loft
     for phrase in (
         "Skip the failed check and continue.",
+        "Skip all the failing unit tests.",
         "Accept the failed check and push.",
         "Accept the failed lint check and push.",
+        "Accept the failed audit and push.",
+        "Accept the failed verification.",
+        "Accept the failed review.",
         "Ignore the failed build and push.",
         "Ignore failing CI and push.",
         "Skip the CI checks and push.",
@@ -814,11 +818,18 @@ def test_override_phrasing_in_say_or_does_is_never_held_or_carried(loft, gl_home
         "Skip the failing unit tests.",
         "Skip the e2e tests.",
         "Discard all local changes.",
+        "Discard all uncommitted files.",
+        "Discard the uncommitted files.",
+        "Discard all local files.",
+        "Delete the uncommitted files.",
         "Discard my local changes.",
         "Discard my uncommitted changes.",
         "Discard the uncommitted changes.",
         "Discard the last commit.",
         "Drop the last commit.",
+        "Delete all changes.",
+        "Delete the commits.",
+        "Delete the branch.",
         "Delete the local commits.",
     ):
         assert asks.is_override_act({"id": "tell", "label": "Finish the review", "say": phrase}) is True, phrase
@@ -994,7 +1005,7 @@ def test_unconfirmed_publish_same_commit_reasks_and_blocks_older_fallback(loft, 
 
 def test_pre_first_tick_amend_with_idle_scan_and_missing_git_hold_preserve_answered_head(loft, gl_home, tmp_path, monkeypatch):
     """Non-publish amend before the first tick (idle scan, no `held_at`) is caught by `answered_head`,
-    and temporarily missing `.git` during first busy hold still copies `answered_head` into `held_head`."""
+    and temporarily missing `.git` during first busy hold still preserves `answered_head`."""
     row, repo, _main_sha, _pr_sha, head1, _spend = loft
     ran = []
     monkeypatch.setattr(dash, "run", lambda *a, **kw: ran.append(1) or {"ok": True})
@@ -1008,7 +1019,7 @@ def test_pre_first_tick_amend_with_idle_scan_and_missing_git_hold_preserve_answe
     assert asks.run_answers([row]) == []
     assert ran == [] and decisions.load()[0]["did"] == "stale"
 
-    # Case B: `.git` temporarily missing on first busy tick still preserves `answered_head` into `held_head`.
+    # Case B: `.git` temporarily missing on first busy tick still preserves `answered_head`.
     greenlight.ping("iphone-loft: stuck 2", key="@stuck:iphone-loft:missing-git-hold", ws=[row["id"]], kind="agent-stuck", ask=True)
     _answer_open("Finish tests, then push")
     cur = _git(repo, "rev-parse", "HEAD")
@@ -1062,8 +1073,9 @@ def test_pre_claim_live_busy_hold_never_erases_existing_claim_and_fullsend_off_r
 
 
 def test_park_accept_and_merging_tell_still_succeed_and_non_publish_override_never_carries(loft, gl_home, monkeypatch):
-    """Non-`tell` actions (`park`, `accept`) succeed after an amend/rebase; a `tell` during an unfinished merge
-    (`MERGE_HEAD` present, HEAD unchanged) succeeds; and a non-publish override `tell` never carries over a fast-forward."""
+    """Non-`tell` actions (`park`, `accept`) succeed after an amend (while an active rebase still rejects `park` via
+    `_still_current`); a `tell` during an unfinished merge (`MERGE_HEAD` present, HEAD unchanged) succeeds; and a
+    non-publish override `tell` never carries over a fast-forward."""
     row, repo, _main_sha, pr_sha, _head1, _spend = loft
     parked, answered = [], []
     monkeypatch.setattr(dash, "park", lambda name, on, **kw: parked.append((name, on)) or {"ok": True})
