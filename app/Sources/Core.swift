@@ -1986,7 +1986,7 @@ final class Core: ObservableObject {
     /// The connection ended before the reply. Quitting: the turn goes on, and the next launch follows it. A dropped connection:
     /// the turn still runs on the host, so follow it again (five tries, backing off from refollowDelay: about a minute) before
     /// calling it lost; even then its id stays, so the next launch picks the reply up.
-    private func lost(_ r: Run, _ code: Int32, stderrClass: String = "none") {
+    private func lost(_ r: Run, _ code: Int32, stderrClass: String) {
         if Core.quitting { return }
         if let id = r.turnId, !r.stopping, r.refollows < 5 {
             let wait = Core.refollowDelay * Double(1 << r.refollows)
