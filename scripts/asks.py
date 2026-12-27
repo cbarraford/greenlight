@@ -630,20 +630,16 @@ class AgentBusy(RuntimeError):
 _SAY_BACK_RE = re.compile(r"^[^\n]+?: couldn't do “[^\n]*?”: [^\n]*\n\n")
 _OVERRIDE_SAY_RE = re.compile(
     r"\b(?:override|bypass)(?:s|es)?\b"
-    r"|\b(?:skip|ignore|accept)s?\s+"
-    r"(?:(?:the|any|all|this|these|those|failed|failing|local|ci|unit|integration|ui|smoke|required|pending|running)\s+)*"
-    r"(?:checks?|gates?|tests?|audit|verification|reviews?|hooks?|ci|pipelines?|jobs?|verdicts?|failures?)\b"
+    r"|\b(?:skip|ignore)s?\s+(?:[\w'-]+\s+){0,3}(?:checks?|gates?|tests?|audit|verification|reviews?|hooks?|ci|pipelines?|jobs?|builds?|verdicts?|failures?)\b"
+    r"|\baccepts?\s+(?:(?:it\s+)?as\s+is\b|(?:[\w'-]+\s+){0,2}(?:failed|failing|broken|red)\s+(?:[\w'-]+\s+){0,2}(?:checks?|gates?|tests?|ci|pipelines?|jobs?|builds?|verdicts?|runs?)\b|(?:[\w'-]+\s+){0,2}(?:failures?|verdicts?)\b)"
     r"|\b(?:push(?:es)?|merges?|continues?|proceeds?)\s+(?:anyway|despite)\b"
-    r"|\b(?:discard|delete|drop)s?\s+"
-    r"(?:(?:the|any|all|local|uncommitted|staged|unstaged|unpushed)\s+)*"
-    r"(?:changes?|work|commits?|edits?|files?|rebase|branch)\b"
-    r"|\baccepts?\s+(?:it\s+)?as\s+is\b",
+    r"|\b(?:discard|drop)s?\s+(?:[\w'-]+\s+){0,3}(?:changes?|work|commits?|edits?|rebase|branch)\b"
+    r"|\bdeletes?\s+(?:[\w'-]+\s+){0,2}(?:local|uncommitted|staged|unstaged|unpushed|last|recent)\s+(?:[\w'-]+\s+){0,1}(?:changes?|work|commits?|edits?|branch)\b",
     re.I,
 )
 
 
-def _is_publish_key(key):
-    return ":publish@" in str(key or "")
+_is_publish_key = decisions.is_publish_key
 
 
 def is_override_act(act, raw=""):
@@ -753,14 +749,10 @@ def _do(row, act, by, snapshot=None):
     row["next"] = {**row["next"], "owner": "working", "action": act["label"], "cmd": None}
 
 
-def _release_publish_key(key, reason):
-    """Release a `:publish@` key from `pinged.json` unless a newer open record (e.g. an open `undo_of`) owns it."""
+def _release_publish_key(key):
+    """Atomically remove `key` from `pinged.json` under `ping.lock` unless a newer open record owns it."""
     import greenlight  # noqa: PLC0415
-    if not key:
-        return
-    if any(r.get("key") == key and decisions.is_open(r) for r in decisions.load()):
-        return
-    greenlight.resolve(key, reason)
+    greenlight.release_closed_key(key)
 
 
 def _ask_again(rec, row, recs):
@@ -772,14 +764,16 @@ def _ask_again(rec, row, recs):
     mr, latest = row.get("mr") or {}, next(r for r in reversed(recs) if r.get("key") == rec["key"])
     unconfirmed_pub = rec.get("did") == "unconfirmed" and _is_publish_key(rec.get("key"))
     if (time.time() - rec["did_at"] < AGAIN_SECS or (row.get("agent") or {}).get("state") == "working" or latest["id"] != rec["id"]
-            or (not unconfirmed_pub and (rec.get("sha"), rec.get("step")) != (mr.get("sha"), row["next"]["step"]))
-            or (unconfirmed_pub and rec.get("sha") != mr.get("sha"))):
+            or rec.get("sha") != mr.get("sha") or (not unconfirmed_pub and rec.get("step") != row["next"]["step"])):
         return False
-    with decisions.book() as book:
-        next(r for r in book if r["id"] == rec["id"])["did"] = "expired" if unconfirmed_pub else "over"
     if unconfirmed_pub:
-        _release_publish_key(rec["key"], "its answer was interrupted")
+        # Release the pinged key BEFORE persisting `expired` so a crash in between cannot leave the key permanently stuck.
+        _release_publish_key(rec["key"])
+        with decisions.book() as book:
+            next(r for r in book if r["id"] == rec["id"])["did"] = "expired"
     else:
+        with decisions.book() as book:
+            next(r for r in book if r["id"] == rec["id"])["did"] = "over"
         greenlight.resolve(rec["key"], "its agent finished")
     (_state() / "me-pings" / ws_state.safe(row["id"])).unlink(missing_ok=True)
     return True
@@ -797,10 +791,11 @@ def _say_back(rec, row, act, why, fresh=False):
         action = (row["next"].get("action") or "").strip()
         text = f"{row['name']}: couldn't do “{act['label']}”: {why}." + (f"\n\n{action}" if action else "")
         if _is_publish_key(rec.get("key")):
-            _release_publish_key(rec.get("key"), why)
+            _release_publish_key(rec.get("key"))
             if fullsend.is_member(row):
                 return None  # _recover_local asks under the current key (never under the stale publish@ key)
-            return greenlight.ping(text, row["id"], [row["id"]], rec.get("kind"), ask=True, dedupe=False)
+            notice_key = f"@stuck:{row.get('card') or row['name']}:stale-answer:{rec['id']}"
+            return greenlight.ping(text, notice_key, [row["id"]], rec.get("kind"), ask=True, dedupe=False)
         return greenlight.ping(text, rec.get("key"), [row["id"]], rec.get("kind"), ask=True, dedupe=False)
     opts = "" if rec.get("acts") or not rec.get("options") else f"\nOptions: {' | '.join(rec['options'])}"
     base = _strip_say_back(rec["question"])
@@ -1110,11 +1105,9 @@ def _publish_hard_stale_reason(rec, row, recs):
         if fullsend.is_member(row):
             if not fullsend.publication_current(row, rec):
                 return "its publication handoff or PR changed since you were asked"
-            newest = fullsend.newest_publish_record(row, recs=recs)
-        else:
-            if rec.get("answer_via") not in decisions.REPLY or not fullsend.publication_identity_matches(row, rec):
-                return "its publication handoff or PR changed since you were asked"
-            newest = fullsend.newest_publish_record(row, recs=recs, fs_generation=gen)
+        elif rec.get("answer_via") not in decisions.REPLY or not fullsend.publication_identity_matches(row, rec):
+            return "its publication handoff or PR changed since you were asked"
+        newest = fullsend.newest_publish_record(row, recs=recs, fs_generation=gen)
         if newest is None or newest.get("id") != rec.get("id"):
             return "a newer decision superseded this answer"
     return ""
@@ -1143,26 +1136,31 @@ def _publish_local_stale_reason(rec, row, act):
     return "its local branch changed since you were asked"
 
 
-def _non_publish_local_stale_reason(rec, row):
-    """Why a non-publish answer cannot apply to `row`'s current local branch (catches rewrites before or during hold)."""
+def _non_publish_local_stale_reason(rec, row, act):
+    """Why a non-publish `tell` answer cannot apply to `row`'s current local branch (catches rewrites before or during
+    hold, and refuses carrying an override/discard answer across any new commit)."""
     import fullsend  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
+    if act.get("id") != "tell":
+        return ""  # park/accept/verify/fix/fresh act on goal/verdict/loop state, not local HEAD ancestry
     pred = rec.get("valid_while") if isinstance(rec.get("valid_while"), dict) else {}
-    base_head = rec.get("held_head") or rec.get("answered_head") or pred.get("local_head_sha")
+    base_head = rec.get("answered_head") or pred.get("local_head_sha")
     if not base_head and not rec.get("held_at"):
         return ""
     path = row.get("path")
     if not path or not (Path(path) / ".git").exists():
         return "its local branch could not be verified" if base_head else ""
-    status = fullsend.relation(row)
-    if status in ("rebase", "merging"):
+    if fullsend.relation(row) == "rebase":
         return "its local branch was rewritten since you were asked"
     if base_head:
         cur_head = local_gates.head_sha(path)
         if not cur_head:
             return "its local branch could not be verified"
-        if cur_head != base_head and local_gates._git(path, "merge-base", "--is-ancestor", base_head, cur_head) is None:
-            return "its local branch was rewritten since you were asked"
+        if cur_head != base_head:
+            if is_override_answer(rec, act=act):
+                return "its local commits changed since you were asked"
+            if local_gates._git(path, "merge-base", "--is-ancestor", base_head, cur_head) is None:
+                return "its local branch was rewritten since you were asked"
     return ""
 
 
@@ -1190,10 +1188,10 @@ def _answer_local_stale_reason(rec, row, act):
     """Local branch staleness checked once no agent is working in the worktree."""
     if _is_publish_key(rec.get("key")):
         return _publish_local_stale_reason(rec, row, act)
-    return _non_publish_local_stale_reason(rec, row)
+    return _non_publish_local_stale_reason(rec, row, act)
 
 
-def _hold_busy_answer(rec, row, act, now_ts, *, unclaim=False, wake=False, busy_wids=None):
+def _hold_busy_answer(rec, row, act, now_ts, busy_wids, *, unclaim=False, wake=False):
     """Keep an answer unclaimed while an agent in this worktree is busy, and mark the row working for this tick."""
     import fullsend  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
@@ -1206,16 +1204,15 @@ def _hold_busy_answer(rec, row, act, now_ts, *, unclaim=False, wake=False, busy_
                 mine.pop("did_at", None)
             if not mine.get("held_at"):
                 mine["held_at"] = int(now_ts)
-            if not _is_publish_key(mine.get("key")) and not mine.get("held_head"):
+            if not _is_publish_key(mine.get("key")) and not mine.get("answered_head"):
                 pred = mine.get("valid_while") if isinstance(mine.get("valid_while"), dict) else {}
-                hh = mine.get("answered_head") or pred.get("local_head_sha")
+                hh = pred.get("local_head_sha")
                 if not hh and path and (Path(path) / ".git").exists():
                     hh = local_gates.head_sha(path)
                 if hh:
-                    mine["held_head"] = hh
+                    mine["answered_head"] = hh
     row["next"] = {**row["next"], "owner": "working", "action": f"waiting to apply: {act['label']}", "cmd": None}
-    if busy_wids is not None and row.get("id"):
-        busy_wids.add(row["id"])
+    busy_wids.add(row["id"])
     if wake:
         fullsend.wake(row, at=now_ts + 20)
 
@@ -1225,12 +1222,12 @@ def _check_answer_state(rec, row, act, now_ts, recs, busy_wids, can_hold):
     stale_why, late = _answer_hard_stale_reason(rec, row, now_ts, recs)
     working = (row.get("agent") or {}).get("state") == "working" or row["id"] in busy_wids
     if not stale_why and can_hold and working:
-        _hold_busy_answer(rec, row, act, now_ts, busy_wids=busy_wids)
+        _hold_busy_answer(rec, row, act, now_ts, busy_wids)
         return None
     if not stale_why:
         stale_why = _answer_local_stale_reason(rec, row, act)
         if stale_why and can_hold and _live_pane_busy(row):
-            _hold_busy_answer(rec, row, act, now_ts, wake=True, busy_wids=busy_wids)
+            _hold_busy_answer(rec, row, act, now_ts, busy_wids, wake=True)
             return None
     return stale_why, late
 
@@ -1247,17 +1244,21 @@ def _run_one_answer(rec, row, act, now_ts, recs, busy_wids):
         return None
     stale_why, late = checked
     stale = bool(stale_why)
-    needs_confirm = bool(rec.get("loop_breaker") or _is_publish_key(rec.get("key")))
+    is_pub = _is_publish_key(rec.get("key"))
+    needs_confirm = bool(rec.get("loop_breaker") or is_pub)
     with decisions.book() as book:
         mine = next((r for r in book if r["id"] == rec["id"] and not r.get("did")), None)
         if mine:  # before anything runs: a crash here loses the answer, never runs it twice
-            # A crash may follow a successful launch. Leave the claim unconfirmed permanently in that case:
-            # never replay it and never grant a fresh dispatch budget without a confirmed intervention.
+            # A crash may follow a successful launch. Loop-breaker claims stay unconfirmed permanently so the budget is
+            # never reset without confirmation; publish claims expire after AGAIN_SECS to allow re-asking without carry-over.
             claimed = "unconfirmed" if needs_confirm else "done"
             mine.update(did="stale" if stale else claimed, did_at=int(now_ts))
     # it moved, or no tick ran for a day, between your answer and this one: you hear why, and answer for where it is now
-    if mine and stale and (not late or (via not in ("auto", "deadline") and fullsend.is_member(row))):
-        _say_back(rec, row, act, stale_why, fresh=True)
+    if mine and stale:
+        if not late or (via not in ("auto", "deadline") and fullsend.is_member(row)):
+            _say_back(rec, row, act, stale_why, fresh=True)
+        elif is_pub:
+            _release_publish_key(rec["key"])
     if not mine or stale:
         return None
     who = "fullsend" if via == "auto" else "deadline" if via == "deadline" else "user"
@@ -1270,7 +1271,7 @@ def _run_one_answer(rec, row, act, now_ts, recs, busy_wids):
         return None
     except Exception as e:  # noqa: BLE001 - the reason goes back to the user with the question
         if can_hold and isinstance(e, AgentBusy):
-            _hold_busy_answer(rec, row, act, now_ts, unclaim=True, wake=True, busy_wids=busy_wids)
+            _hold_busy_answer(rec, row, act, now_ts, busy_wids, unclaim=True, wake=True)
             return None
         with decisions.book() as book:
             next(r for r in book if r["id"] == rec["id"])["did"] = "failed"

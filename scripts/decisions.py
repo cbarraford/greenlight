@@ -390,6 +390,11 @@ def norm_options(options):
 PUBLISH_KEY = re.compile(r":publish@[^:]+:[^:]+:")
 
 
+def is_publish_key(key):
+    """Whether `key` is a Full send publication hold key (`@stuck:<card>:publish@...`)."""
+    return ":publish@" in str(key or "")
+
+
 def situation_fingerprint(rec, ws=()):
     """Stable hash of a ping's situation: kind, worktree id(s), lifecycle step, and normalised options.
     Leaves out commit sha, card generation, and ephemeral ping keys except for publication gates."""
@@ -527,7 +532,7 @@ def record(text, via, key=None, ws=(), kind=None, also="", infer_ws=True):
            "question": question, "options": options}
     # one workspace: its situation. Several: what they share (the repo, the step), and each one's own under "workspaces"
     rec |= {f: (v.pop() if len(v := {s[f] for s in sits}) == 1 else None) for f in FIELDS}
-    if ":publish@" in (key or "") and rec.get("worktree_id"):
+    if is_publish_key(key) and rec.get("worktree_id"):
         gen_fn = _hook("fullsend_generation", "fullsend", "generation")
         rec["fs_generation"] = gen_fn({"id": rec["worktree_id"], "branch": rec.get("branch")})
     if len(sits) > 1:
@@ -674,7 +679,7 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
              closed=None)
     r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
     _pick(r, text)
-    if r.get("via") == "ping" and ":publish@" not in str(r.get("key") or "") and not r.get("answered_head") and by_tick(r):
+    if r.get("via") == "ping" and not is_publish_key(r.get("key")) and not r.get("answered_head") and by_tick(r):
         pred = r.get("valid_while") if isinstance(r.get("valid_while"), dict) else {}
         if pred.get("local_head_sha"):
             r["answered_head"] = pred["local_head_sha"]

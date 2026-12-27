@@ -470,7 +470,7 @@ def test_held_non_publish_answer_carries_fast_forward_but_rejects_rewrite(loft, 
     row["agent"]["state"] = "working"
     (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
     assert asks.run_answers([row]) == []
-    assert decisions.load()[0].get("held_head") == _git(repo, "rev-parse", "HEAD")
+    assert decisions.load()[0].get("answered_head") == _git(repo, "rev-parse", "HEAD")
 
     # Fast-forward while busy -> still applies when agent stops.
     _commit(repo, "local2.txt", "c2\n", "fast-forward commit")
@@ -727,7 +727,7 @@ def test_missing_git_dir_fails_closed_for_publish_and_held_answers(loft, gl_home
     row["agent"]["state"] = "working"
     (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
     assert asks.run_answers([row]) == []
-    assert decisions.load()[-1].get("held_head")
+    assert decisions.load()[-1].get("answered_head")
     broken_idle = {**row, "path": str(plain_dir), "agent": {"state": "done", "type": "claude"}}
     (gl_home / "last.json").write_text(json.dumps({"rows": [broken_idle]}))
     assert asks.run_answers([broken_idle]) == []
@@ -754,7 +754,7 @@ def test_pre_first_tick_amend_on_non_publish_without_valid_while_is_caught(loft,
     row["agent"]["state"] = "working"
     (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
     assert asks.run_answers([row]) == []
-    assert decisions.load()[0].get("held_head") == head1
+    assert decisions.load()[0].get("answered_head") == head1
 
     row["agent"]["state"] = "done"
     (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
@@ -805,17 +805,31 @@ def test_override_phrasing_in_say_or_does_is_never_held_or_carried(loft, gl_home
     for phrase in (
         "Skip the failed check and continue.",
         "Accept the failed check and push.",
-        "Discard all local changes.",
+        "Accept the failed lint check and push.",
+        "Ignore the failed build and push.",
         "Ignore failing CI and push.",
         "Skip the CI checks and push.",
+        "Skip the lint check and push.",
+        "Ignore the failing lint check.",
         "Skip the failing unit tests.",
+        "Skip the e2e tests.",
+        "Discard all local changes.",
+        "Discard my local changes.",
+        "Discard my uncommitted changes.",
         "Discard the uncommitted changes.",
+        "Discard the last commit.",
+        "Drop the last commit.",
         "Delete the local commits.",
     ):
         assert asks.is_override_act({"id": "tell", "label": "Finish the review", "say": phrase}) is True, phrase
     assert asks.is_override_act({"id": "tell", "label": "Finish the review", "say": "Continue.", "does": "Skips the failed check and pushes."}) is True
-    assert asks.is_override_act({"id": "tell", "label": "Finish the review", "say": "Do not skip the failed check; fix the failing test."}) is False
-    assert asks.is_override_act({"id": "tell", "label": "Clean up", "say": "Delete the unused helper function."}) is False
+    for safe_phrase in (
+        "Do not skip the failed check; fix the failing test.",
+        "Accept the review suggestions and push.",
+        "Delete the files the linter flagged.",
+        "Delete the unused helper function.",
+    ):
+        assert asks.is_override_act({"id": "tell", "label": "Finish up", "say": safe_phrase}) is False, safe_phrase
 
     sneaky = {"id": "tell", "label": "Finish the review", "say": "Accept the failed check and push."}
 
@@ -867,7 +881,8 @@ def test_user_publish_answer_still_runs_on_same_commit_when_fullsend_turned_off(
     assert asks.run_answers([row]) == ["iphone-loft: Finish tests, then push"]
     assert len(ran) == 1
 
-    # Re-enable, ask again on a fresh commit, answer, turn off, THEN advance commit -> goes stale AND notifies user directly.
+    # Re-enable, ask again on a fresh commit, answer, turn off, THEN advance commit -> goes stale AND notifies user directly
+    # without superseding an open agent-waiting question under row["id"] and surviving close_stale.
     fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch=row["branch"])
     _commit(repo, "local2.txt", "c2\n", "commit 2")
     row["next"]["owner"] = "agent"
@@ -875,12 +890,20 @@ def test_user_publish_answer_still_runs_on_same_commit_when_fullsend_turned_off(
     orchestrate._ask_local_hold(row, plan2)
     _answer_open("Finish tests, then push")
     fullsend.set_member(row["path"], row["name"], row["card"], False)
+    greenlight.ping("iphone-loft: waiting on you", key=row["id"], ws=[row["id"]], kind="agent-waiting", ask=True)
+    waiting_id = decisions.load()[-1]["id"]
     _commit(repo, "local3.txt", "c3\n", "commit after fullsend off")
     assert asks.run_answers([row]) == []
     assert len(ran) == 1
-    stale_rec, notice = decisions.load()[-2:]
+    recs = decisions.load()
+    stale_rec = next(r for r in recs if r["key"] == plan2["local_hold"])
+    waiting_rec = next(r for r in recs if r["id"] == waiting_id)
+    notice = recs[-1]
     assert stale_rec["did"] == "stale"
-    assert decisions.is_open(notice) and notice["key"] == row["id"] and "couldn't do" in notice["question"]
+    assert decisions.is_open(waiting_rec)
+    assert decisions.is_open(notice) and notice["key"] == f"@stuck:{row['card']}:stale-answer:{stale_rec['id']}" and "couldn't do" in notice["question"]
+    greenlight.close_stale([row])
+    assert notice["key"] in greenlight.pinged() and decisions.is_open(next(r for r in decisions.load() if r["id"] == notice["id"]))
 
 
 def test_fresh_say_back_plain_retry_preserves_action_paragraph(loft, gl_home, monkeypatch):
@@ -946,7 +969,8 @@ def test_unconfirmed_publish_same_commit_reasks_and_blocks_older_fallback(loft, 
     orchestrate._ask_local_hold(row, plan)
     _answer_open("Finish tests, then push")
 
-    # Older completed pushing answer + newer unconfirmed claim -> must NOT fall back to older answer on head2.
+    # Older completed pushing answer + newer unconfirmed claim -> after run_answers expires it on head2,
+    # BOTH `unconfirmed` AND `expired` must block fallback to the older pushing answer!
     with decisions.book() as book:
         older = {**book[0], "id": "older-push", "did": "over", "did_at": int(time.time()) - 500}
         newer = {**book[0], "id": "newer-crash", "did": "unconfirmed", "did_at": int(time.time()) - asks.AGAIN_SECS - 30}
@@ -954,14 +978,15 @@ def test_unconfirmed_publish_same_commit_reasks_and_blocks_older_fallback(loft, 
     head2 = _commit(repo, "local2.txt", "c2\n", "follow-up")
     assert fullsend.newest_publish_record(row) is None
     assert fullsend.publish_carried_answer(row, head2, "ahead") is None
-    assert orchestrate._recover_local(row, card).get("local_hold")
-
-    # Reset back to head1: run_answers expires the unconfirmed claim and releases pinged.json so _ask_local_hold opens one new question.
-    _git(repo, "reset", "--hard", "HEAD~1")
-    assert plan["local_hold"] in greenlight.pinged()
     assert asks.run_answers([row]) == []
     assert decisions.load()[-1]["did"] == "expired"
+    assert fullsend.newest_publish_record(row) is None
+    assert fullsend.publish_carried_answer(row, head2, "ahead") is None
+    assert orchestrate._recover_local(row, card).get("local_hold")
     assert plan["local_hold"] not in greenlight.pinged()
+
+    # Reset back to head1: _ask_local_hold opens one new question cleanly.
+    _git(repo, "reset", "--hard", "HEAD~1")
     plan2 = orchestrate._recover_local(row, card)
     orchestrate._ask_local_hold(row, plan2)
     assert len([d for d in decisions.load() if decisions.is_open(d)]) == 1
@@ -990,14 +1015,13 @@ def test_pre_first_tick_amend_with_idle_scan_and_missing_git_hold_preserve_answe
     empty = tmp_path / "gone-git"
     empty.mkdir()
     assert asks.run_answers([{**row, "path": str(empty), "agent": {"state": "working", "type": "claude"}}]) == []
-    assert decisions.load()[-1].get("held_head") == cur
+    assert decisions.load()[-1].get("answered_head") == cur
     # Checkout returns at an amended commit -> still rejected as stale!
     (repo / "local1.txt").write_text("amended again\n")
     _git(repo, "add", "local1.txt")
     _git(repo, "commit", "--amend", "-m", "amended again")
     assert asks.run_answers([row]) == []
     assert ran == [] and decisions.load()[-2]["did"] == "stale"
-    assert head1 != cur
 
 
 def test_pre_claim_live_busy_hold_never_erases_existing_claim_and_fullsend_off_respects_supersession(loft, gl_home, monkeypatch):
@@ -1013,7 +1037,7 @@ def test_pre_claim_live_busy_hold_never_erases_existing_claim_and_fullsend_off_r
     # Simulate another worker claiming `did="done"` before `_hold_busy_answer(unclaim=False)` runs.
     with decisions.book() as book:
         book[0].update(did="done", did_at=12345)
-    asks._hold_busy_answer(rec, row, asks.chosen(rec), time.time(), unclaim=False, wake=False)
+    asks._hold_busy_answer(rec, row, asks.chosen(rec), time.time(), set(), unclaim=False, wake=False)
     assert decisions.load()[0]["did"] == "done" and decisions.load()[0]["did_at"] == 12345
 
     # Reset claim, add a newer "Leave it" on the same publication, turn Full send OFF -> old tell stays stale!
@@ -1035,3 +1059,95 @@ def test_pre_claim_live_busy_hold_never_erases_existing_claim_and_fullsend_off_r
     monkeypatch.setattr(dash, "run", lambda *a, **kw: ran.append(1) or {"ok": True})
     assert asks.run_answers([row]) == []
     assert ran == [] and decisions.load()[0]["did"] == "stale"
+
+
+def test_park_accept_and_merging_tell_still_succeed_and_non_publish_override_never_carries(loft, gl_home, monkeypatch):
+    """Non-`tell` actions (`park`, `accept`) succeed after an amend/rebase; a `tell` during an unfinished merge
+    (`MERGE_HEAD` present, HEAD unchanged) succeeds; and a non-publish override `tell` never carries over a fast-forward."""
+    row, repo, _main_sha, pr_sha, _head1, _spend = loft
+    parked, answered = [], []
+    monkeypatch.setattr(dash, "park", lambda name, on, **kw: parked.append((name, on)) or {"ok": True})
+    monkeypatch.setattr(dash, "answer", lambda name, text: answered.append((name, text)) or {"ok": True})
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: answered.append(("run", a)) or {"ok": True})
+
+    # 1. `park` succeeds even after local HEAD is amended.
+    greenlight.ping("iphone-loft: park?", key="@stuck:iphone-loft:park1", ws=[row["id"]], kind="agent-stuck", ask=True)
+    with decisions.book() as book:
+        book[-1].update(acts=[{"id": "park", "label": "Park it"}], shown=["Park it"])
+    _answer_open("Park it")
+    (repo / "local1.txt").write_text("amended before park\n")
+    _git(repo, "add", "local1.txt")
+    _git(repo, "commit", "--amend", "-m", "amended before park")
+    assert asks.run_answers([row]) == ["iphone-loft: Park it"]
+    assert parked == [("iphone-loft", True)]
+
+    # 2. `accept` succeeds even after local HEAD is amended.
+    row["next"]["step"] = "verified"
+    row["mr"]["verify"] = {"sha": pr_sha, "verdict": "fail", "phase": "escalated", "round": 3}
+    (gl_home / "verify.json").write_text(json.dumps({"octo/greenlight#857": {"sha": pr_sha, "verdict": "fail", "round": 3}}))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    greenlight.ping("iphone-loft: accept?", key="@stuck:iphone-loft:acc1", ws=[row["id"]], kind="review-verdict", ask=True)
+    with decisions.book() as book:
+        book[-1].update(acts=[{"id": "accept", "label": "Accept it as is"}], shown=["Accept it as is"])
+    _answer_open("Accept it as is")
+    (repo / "local1.txt").write_text("amended before accept\n")
+    _git(repo, "add", "local1.txt")
+    _git(repo, "commit", "--amend", "-m", "amended before accept")
+    assert asks.run_answers([row]) == ["iphone-loft: Accept it as is"]
+
+    # 3. `tell` during an unfinished merge (MERGE_HEAD present, HEAD unchanged) succeeds!
+    row["next"]["step"] = "reviewed"
+    row["agent"]["state"] = "waiting"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    merge_head = repo / ".git" / "MERGE_HEAD"
+    merge_head.write_text(pr_sha + "\n")
+    try:
+        assert fullsend.relation(row) == "merging"
+        greenlight.ping("iphone-loft: merge conflict?", key=row["id"], ws=[row["id"]], kind="agent-waiting", ask=True)
+        _answer_open("Finish tests, then push")
+        assert asks.run_answers([row]) == ["iphone-loft: Finish tests, then push"]
+        assert len(answered) == 1
+    finally:
+        merge_head.unlink(missing_ok=True)
+
+    # 4. Non-publish override `tell` never carries across a fast-forward commit even without `held_at`.
+    row["agent"]["state"] = "done"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    composed = json.dumps({
+        "question": "Discard?",
+        "answers": [{"id": "tell", "label": "Finish up", "say": "Discard all local changes."}, {"id": "o1", "label": "Leave it"}],
+        "confidence": 0.5,
+    })
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: composed)
+    greenlight.ping("iphone-loft: override?", key="@stuck:iphone-loft:ov1", ws=[row["id"]], kind="agent-stuck", ask=True)
+    _answer_open("Finish up")
+    _commit(repo, "local_ov.txt", "new work\n", "fast-forward after override answer")
+    before = len(answered)
+    assert asks.run_answers([row]) == []
+    assert len(answered) == before
+    assert next(r for r in decisions.load() if r["key"] == "@stuck:iphone-loft:ov1")["did"] == "stale"
+
+
+def test_late_auto_publish_answer_releases_pinged_key_and_atomic_release_preserves_open(loft, gl_home):
+    """A late (>24h) `auto` `:publish@` answer releases its key from `pinged.json`, and `release_closed_key`
+    never closes or drops a key owned by an open record."""
+    row, _repo, _main_sha, _pr_sha, _head1, spend = loft
+    card = spend()
+    plan = orchestrate._recover_local(row, card)
+    orchestrate._ask_local_hold(row, plan)
+    key = plan["local_hold"]
+    # Open record owns `key`: release_closed_key returns False and preserves both record and pinged entry.
+    assert greenlight.release_closed_key(key) is False
+    assert key in greenlight.pinged() and decisions.is_open(decisions.load()[0])
+
+    # Mark as late auto answer: run_answers skips _say_back AND still releases `key` from pinged.json.
+    with decisions.book() as book:
+        book[0].update(
+            answer="Finish tests, then push",
+            picked=0,
+            answered=int(time.time()) - asks.LATE_SECS - 60,
+            answer_via="auto",
+        )
+    assert asks.run_answers([row]) == []
+    assert decisions.load()[0]["did"] == "stale"
+    assert key not in greenlight.pinged()

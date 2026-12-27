@@ -4473,6 +4473,19 @@ def resolve(key, why, only=None):
         pinged({k: t for k, t in pinged().items() if k not in keys})
 
 
+def release_closed_key(key):
+    """Remove `key` from `pinged.json` under `ping.lock` only when no open record owns it (never closes a newly opened question)."""
+    _ensure_state_dir()
+    with (STATE / "ping.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if any(r.get("key") == key and _mod("decisions").is_open(r) for r in _mod("decisions").load()):
+            return False
+        cur = pinged()
+        if key in cur:
+            pinged({k: t for k, t in cur.items() if k != key})
+        return True
+
+
 def grouped_moot(names, asked, rows):
     """A grouped question is moot once every workspace it names has finished or gone since it was asked.
     asked: their situations in its decision record, which is the last scan's view of them. One already finished then (a deploy,

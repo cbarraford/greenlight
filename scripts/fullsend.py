@@ -643,9 +643,13 @@ def publish_answer_covers(row, rec, head, status, *, act=None, allow_same_overri
     return bool((same and allow_same_override) or not asks.is_override_answer(rec, act=chosen_act))
 
 
+_STOP_PUBLISH_DIDS = frozenset({"unconfirmed", "expired"})
+_DEAD_PUBLISH_DIDS = frozenset({"undone", "stale", "failed", "late"}) | _STOP_PUBLISH_DIDS
+
+
 def newest_publish_record(row, *, recs=None, fs_generation=None):
     """The newest effective publish answer for this workspace, PR head, and hand-off, or None if none, withdrawn,
-    or blocked by an unconfirmed claim. Pass `fs_generation` when Full send is off to match records from that handoff."""
+    or blocked by an unconfirmed/expired claim. Pass `fs_generation` to match records from a specific handoff."""
     card = row.get("card")
     if not card:
         return None
@@ -660,9 +664,9 @@ def newest_publish_record(row, *, recs=None, fs_generation=None):
                 continue
         elif not publication_current(row, d):
             continue
-        if (d.get("undo_of") and d.get("answer") is None) or d.get("did") == "unconfirmed":
+        if (d.get("undo_of") and d.get("answer") is None) or d.get("did") in _STOP_PUBLISH_DIDS:
             return None
-        if d.get("answer") is None or d.get("did") in ("failed", "stale", "late", "expired"):
+        if d.get("answer") is None or d.get("did") in _DEAD_PUBLISH_DIDS:
             continue
         return d
     return None
@@ -700,7 +704,7 @@ def left_local(row, sha, status):
         return False
     recs = decisions.load()
     rec = next((d for d in reversed(recs) if d.get("answer") is not None and not d.get("undone")
-                and d.get("did") not in ("undone", "stale", "failed", "late", "unconfirmed", "expired")
+                and d.get("did") not in _DEAD_PUBLISH_DIDS
                 and str(d.get("key") or "").startswith(prefix)), None)
     if rec is not None:
         return _is_non_pushing_user_reply(row, rec, m)
