@@ -230,7 +230,7 @@ import XCTest
         XCTAssertFalse(app.descendants(matching: .any)["note"].waitForExistence(timeout: max(1, 49 - Date.now.timeIntervalSince(sent))), "the old reply's words are in the new line")
         write("Ask the shop first")
         see(text("Sent to its agent"))
-        XCTAssertEqual(try host.typed, ["Ask the shop first"])
+        XCTAssertEqual(try host.typed, ["\u{1B}", "Ask the shop first"])  // Escape closes the menu first; nothing of the old message
     }
 
     func testWordsBegunBeforeLeavingDontAnswerTheNextQuestion() throws {
