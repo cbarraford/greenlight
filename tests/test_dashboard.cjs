@@ -2197,8 +2197,9 @@ test("Runway: search finds a change by what its row says, its question, Chief's 
     const s = runwaySnap(), now = Math.floor(Date.now() / 1000), b = s.pucks.find(x => x.name === "base");
     Object.assign(b, {activity: [{ts: now - 60, kind: "decided", step: "ci_green", summary: "Chief retried the walrus job", detail: "It had timed out", ok: true}]});
     s.pucks.push({...puck("solo", "Solo goal", "working"), full_send: true, full_send_since: now - 60});
+    s.pucks.push({...puck("park-solo", "Solo parked note", "idle"), hidden: true});
     await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q7", text: "Which pelican store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, s);
-    const q = async t => { await p.evaluate(t => setSearch(t), t); return {tracks: await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), merged: await p.locator("#rwy-merged li").count(), calls: await p.locator(".rwycalls li").count(), asks: await p.locator("[id^='rwy-n-']").count(), rows: await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent)), text: await p.textContent("#main")} };
+    const q = async t => { await p.fill("#q", t); return {tracks: await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), merged: await p.locator("#rwy-merged li").count(), calls: await p.locator(".rwycalls li").count(), asks: await p.locator("[id^='rwy-n-']").count(), rows: await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent)), text: await p.textContent("#main")} };
     assert.deepEqual((await q("#1")).tracks, ["Part 1"], "its PR's number");
     const walrus = await q("walrus"); assert.deepEqual([walrus.calls, walrus.tracks], [1, ["Part 1"]], "a decision, and the change it was on");
     assert.equal((await q("timed out")).calls, 1, "a decision's detail");
@@ -2207,12 +2208,19 @@ test("Runway: search finds a change by what its row says, its question, Chief's 
     assert.match(part.text, /1 match(?!e)/);
     assert.equal((await q("merged")).merged, 1);
     assert.deepEqual((await q("quiet")).rows, ["Quiet one"], "a goal Chief hasn't got, without unfolding the list");
-    const rev = await q("review"); assert.match(rev.text, /in Center/, "a review isn't on Runway: it says where it is");
-    await q("solo"); await p.focus("#q"); await p.keyboard.press("Enter");
+    const rev = await q("review"); assert.match(rev.text, /1 workspace in Center matches\./, "a review isn't on Runway: it counts what Center has");
+    const solo = await q("solo"); assert.equal(await p.locator("#rwy-more").textContent(), "1 more in Center", "positive hits also count extra Center matches");
+    assert.deepEqual(solo.tracks, ["Solo goal"]);
+    await p.click("#rwy-more");
+    assert.deepEqual([await p.evaluate(() => [ui.view, ui.q]), await p.locator("#qn-parked").count()], [["overview", "solo"], 1], "clicking N more in Center switches to Center with the query");
+    await p.evaluate(() => mc.floor("runway"));
+    await q("solo"); await p.press("#q", "Enter");
     assert.deepEqual([await p.textContent(".rwyhead h1"), await p.evaluate(() => ui.q)], ["Solo goal", ""], "Enter opens the first match");
-    await p.keyboard.press("Escape");
-    await q("pelican"); await p.click("#rwy-n-0");
-    assert.deepEqual([await p.evaluate(() => ui.q), await p.locator(".rwycard", {hasText: "pelican"}).count()], ["", 1], "picking a question brings it up whole");
+    // Searching a question while inside an open goal clears the goal, shows the question, and leaves #q focused no more
+    await q("pelican"); await p.press("#q", "Enter");
+    assert.deepEqual([await p.evaluate(() => [ui.q, ui.goal, document.activeElement.id !== "q"]), await p.locator(".rwycard", {hasText: "pelican"}).count()], [["", null, true], 1], "Enter on a question from inside a goal brings it up and moves focus out of #q");
+    await p.waitForTimeout(450); await p.keyboard.press("1");
+    assert.equal((await posts(p, "answerPing")).at(-1)?.text, "Redis", "1-9 shortcut works right after Enter opens a question");
     assert.match((await q("zzzz")).text, /Nothing on Runway matches/);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
@@ -2220,14 +2228,28 @@ test("Runway: search finds a change by what its row says, its question, Chief's 
 test("Runway: search reads what was checked on a merge and a title that is also a state's name; Enter never closes the match", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
-    const s = runwaySnap(), top = s.pucks.find(x => x.name === "top"), q = async t => { await p.fill("#q", t); return [await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), await p.locator(".rwym").count()] };
-    top.mr.title = "Fix crashed login"; top.mr.verify = {phase: "pass", verdict: "pass", quality: {security: {state: "full", note: "Audited the zebra exchange"}, speed: {state: "part", note: "Timed one ostrich"}}};
-    s.pucks.push({...puck("dir", "Fix working directory", "idle"), full_send: true});
+    const s = runwaySnap(), now = Math.floor(Date.now() / 1000), top = s.pucks.find(x => x.name === "top"), q = async t => { await p.fill("#q", t); return [await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), await p.locator(".rwym").count()] };
+    top.mr.title = "Fix crashed login"; top.mr.verify = {phase: "pass", verdict: "pass", quality: {security: {state: "full", note: "Audited the zebra exchange"}, speed: {state: "part", note: "Timed one ostrich"}, clean_code: {state: "full", note: "Tidied helpers"}}};
+    s.pucks.push({...puck("plain-m", "Update README", "idle"), state: "done", mr: {iid: 4, state: "merged", title: "Update README", source_branch: "readme", target_branch: "main", role: "author"}, activity: [{ts: now - 30, kind: "merge", summary: "Merged #4", ok: true}]});
+    s.pucks.push({...puck("dir", "Fix working directory", "idle"), full_send: true, branch: "fix-crashed-branch"});
+    s.pucks.push({...puck("done-c", "Shipped fix", "idle"), state: "done", activity: [{ts: now - 50, kind: "decided", step: "ci_green", summary: "Chief skipped narwhal cache", detail: "Already fresh", ok: true}]});
     await p.evaluate(s => mc.update(s), s);
     assert.deepEqual([await q("zebra"), await q("ostrich"), await q("partly checked")], [[[], 1], [[], 1], [[], 1]], "the proof, by its notes and its words");
-    assert.equal((await q("crashed"))[1], 1, "a merged title"); assert.ok((await q("working"))[0].includes("Fix working directory"));
+    assert.deepEqual([await q("security"), await q("bugs"), await q("codex"), await q("checked")], [[[], 1], [[], 0], [[], 0], [[], 1]], "unrecorded proof labels never flood unrelated merges or fuzzy-match codex");
+    assert.equal((await q("crashed"))[1], 1, "a merged title"); assert.ok((await q("crashed"))[0].includes("Fix working directory"), "a state word still searches a change's branch");
+    assert.ok((await q("working"))[0].includes("Fix working directory"));
     await q("zebra"); await p.press("#q", "Enter"); await p.focus("#q"); await p.press("#q", "Enter");
     assert.deepEqual([await p.locator(".rwyproof").count(), await p.evaluate(() => document.activeElement.textContent)], [1, "Fix crashed login"], "open already: Enter goes to it");
+    // Decision-only match (shipped goal): Enter focuses Change… without firing askChief
+    const askBefore = (await posts(p, "askChief")).length;
+    await q("narwhal"); await p.press("#q", "Enter");
+    assert.deepEqual([await p.evaluate(() => document.activeElement.id), (await posts(p, "askChief")).length], ["rwy-ch-0", askBefore], "Enter on a decision-only match focuses it without asking Chief");
+    // >3 matching questions all render in search, and answer details are searchable
+    await p.evaluate(() => mc.decisions({pings: [1, 2, 3, 4].map(i => ({id: "m" + i, text: `Choose alpaca ${i}?`, options: ["Yes", "No"], ws: ["base"], ts: i, deadline: i === 4 ? {at: Math.floor(Date.now() / 1000) + 3600, label: "5pm flamingo", choice: "Yes"} : null}))}));
+    await q("alpaca");
+    assert.deepEqual([await p.locator("[id^='rwy-n-']").count(), await p.locator("#rwy-queue").count()], [4, 0], "search shows all matching questions without slicing to 3");
+    await q("flamingo");
+    assert.equal(await p.locator("[id^='rwy-n-']").count(), 1, "answer detail text is searchable");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
