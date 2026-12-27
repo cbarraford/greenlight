@@ -324,7 +324,6 @@ extension App {
         if center.chatSlot.isHidden == pane {
             center.chatSlot.isHidden = !pane
             center.split.adjustSubviews(); center.split.layoutSubtreeIfNeeded()
-            if center.isPrimary && termOrb.isVisible { placeOrb(termOrb) }
         }
         if pane && center.chatSlot.frame.width < 320 { App.defaultDivider(center.split) }  // a restored collapse comes back a sliver
         if out && !center.chatHidden {

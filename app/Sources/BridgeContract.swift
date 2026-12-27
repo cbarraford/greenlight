@@ -239,14 +239,14 @@ enum DashboardCommand {
     case fullsend(DashboardFullSendOp)
     case suggest(name: String, retry: String)
     case merge(path: String, host: String?, expected: MergeTarget?)
-    case undraft(path: String)
-    case signoff(path: String)
+    case undraft(path: String, host: String?)
+    case signoff(path: String, host: String?)
     case tree(op: String, path: String, text: String, force: Bool, req: Int?, host: String?, comparison: String)
     case edit(path: String, host: String?)
     case editPrompt(repo: String, kind: String)
     case askChief(text: String, shown: String?)
     case resetAttempts(path: String)
-    case run(name: String, prompt: String, kind: String?, saved: Bool)
+    case run(name: String, prompt: String, kind: String?, saved: Bool, host: String?, path: String?)
 
     static let maxTextBytes = 4 << 20
     static let maxTreeTextChars = 20_000
@@ -423,10 +423,10 @@ enum DashboardCommand {
             return .merge(path: path, host: d.string("host", maxLength: 120), expected: expected)
         case "undraft":
             guard let path = d.posixPath("path") else { return nil }
-            return .undraft(path: path)
+            return .undraft(path: path, host: d.string("host", maxLength: 120))
         case "signoff":
             guard let path = d.posixPath("path") else { return nil }
-            return .signoff(path: path)
+            return .signoff(path: path, host: d.string("host", maxLength: 120))
         case "tree":
             guard let op = d.string("op"), pageTreeOps.contains(op),
                   let path = d.posixPath("path") else { return nil }
@@ -456,9 +456,10 @@ enum DashboardCommand {
             return .resetAttempts(path: path)
         case "run":
             guard let name = d.string("name"), let prompt = d.string("prompt"), !prompt.isEmpty else { return nil }
+            let path = d.string("path").flatMap { $0.isEmpty ? nil : $0 }
             let kind = d.string("kind")
             let saved = d.bool("saved") && ["ci", "conflicts", "threads"].contains(kind ?? "")
-            return .run(name: name, prompt: prompt, kind: d.moveKind("kind"), saved: saved)
+            return .run(name: name, prompt: prompt, kind: d.moveKind("kind"), saved: saved, host: d.string("host", maxLength: 120), path: path)
         default:
             return nil
         }
@@ -739,10 +740,8 @@ struct DashboardJS {
     func ran(_ payload: [String: Any]) { web.callJS("window.mc && mc.ran", [payload]) }
     func ran(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.ran", payload) }
     func keysLeft(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysLeft", done: done) }
+    func keysBack(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysBack", done: done) }
     func editor(_ name: String) { web.callJS("window.mc && mc.editor", [name]) }
-    func setOrbWidth(_ width: String) {
-        web.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [width])
-    }
 }
 
 /// Compile-time checked outbound facade for `terminal.html` (`window.term.*`).
@@ -830,7 +829,6 @@ struct DashboardSyncState: Equatable {
     var decisions = ""
     var decisionsSig = ""
     var chat = ""
-    var orb = ""
     var editor = ""
 
     /// Resets all cached keys (e.g. when an L1 dashboard page reloads).
@@ -842,7 +840,6 @@ struct DashboardSyncState: Equatable {
         decisions = ""
         decisionsSig = ""
         chat = ""
-        orb = ""
         editor = ""
     }
 
@@ -852,7 +849,6 @@ struct DashboardSyncState: Equatable {
         bell = ""
         decisions = ""
         chat = ""
-        orb = ""
         editor = ""
     }
 

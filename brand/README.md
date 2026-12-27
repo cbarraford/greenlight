@@ -14,7 +14,6 @@ What Greenlight looks and sounds like, in brief. The source of truth is [`DESIGN
 | **Center** (Greenlight Center) | The dashboard and the chat. The full name stays in the window title. |
 | **Basement** | The terminal window with its sidebar: Hosts, Needs you, Working, Workspaces, Waiting on others, Done. |
 | **Pipe** | The same window without its sidebar. |
-| **the orb** | The raised disc at the bottom right that rides between floors. Going up, it shows the mark; going down, the terminal glyph. |
 | **No Man's Land** | Repos that belong to no project. |
 | **Local Lights** | The look a repo checks in (`.greenlight.json`). |
 
@@ -27,7 +26,7 @@ Every floor follows the system's light or dark appearance; Settings › Appearan
 | File | Use |
 |---|---|
 | `icon/layers/` | The icon's flat, numbered layers for Icon Composer. Settings are in [`icon/README.md`](icon/README.md). |
-| `icon/mark.svg`, `mark-idle.svg`, `mark-light.svg` | The 16-grid mark: lit, the blades alone, and the light alone. The menu bar uses it as a template (idle at rest, lit while agents work), and so do the orb and the floor control's Center. |
+| `icon/mark.svg`, `mark-idle.svg`, `mark-light.svg` | The 16-grid mark: lit, the blades alone, and the light alone. The menu bar uses it as a template (idle at rest, lit while agents work), and so does the floor control's Center. |
 | `icons/Greenlight.icns` | The bundle icon and the Dock tile. Built on a Mac by `scripts/build_icons.sh`. |
 | `icons/GreenlightDebug.icns` | The same icon with a grey light. Dev copies use it, and so does Settings › General › Dock icon › Debug. |
 

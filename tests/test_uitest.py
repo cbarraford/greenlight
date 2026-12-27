@@ -18,7 +18,7 @@ Proves:
   8. Center, Basement and Pipe share one window frame (issue 177); with UITEST_FULLSCREEN=1, a full-screen floor's
      Space is shared by every floor too.
   9. Every way between floors carries the workspace: by real clicks (AppKit's hit-testing, in-process) on the floor bars
-     (an L1 Center's and an extra Basement window's too), the orb and the glance; Center takes the keys natively, out of
+     (an L1 Center's and an extra Basement window's too) and the glance; Center takes the keys natively, out of
      the chat composer, and a click there keeps them through redraws (the Decision Queue open too); ⌘⇧U goes by where a ride is headed.
   10. Zero `webErrors`, zero `consoleErrors`, valid non-blank screenshots, and zero leaked tmux servers
      or Greenlight child processes on teardown.
@@ -2114,7 +2114,7 @@ def verify_floor_handoff(ui1: uitest.UITestSession) -> None:
 
 
 def press(ui1: uitest.UITestSession, *steps: str, timeout: float = 0.0) -> dict:
-    """The `press` action; with a timeout, retried while its window isn't shown yet (the orb comes back once a ride lands)."""
+    """The `press` action; with a timeout, retried while its window isn't shown yet (a level shows once its ride lands)."""
     deadline = time.time() + timeout
     while True:
         r = ui1.action("press", steps=list(steps))
@@ -2170,11 +2170,11 @@ def be_on(ui1: uitest.UITestSession, up: bool, desc: str) -> dict:
 
 
 def verify_floor_ways(ui1: uitest.UITestSession) -> None:
-    """Every way between floors a user takes (⌘⇧T, ⌘⇧G, the orb, the floor bars, the glance, the palette) carries the
+    """Every way between floors a user takes (⌘⇧T, ⌘⇧G, the floor bars, the glance, the palette) carries the
     workspace; a way asked mid-ride runs when the ride lands (headedUp)."""
     names, a, b = two_tabbed(ui1)
     be_on(ui1, True, "up to start")
-    for i, way in enumerate(["toggle", "orb", "floorBar:basement", "glance:basement", "palette:basement"]):
+    for i, way in enumerate(["toggle", "floorBar:basement", "glance:basement", "palette:basement"]):
         ws = (a, b)[i % 2]
         assert ui1.eval("dashboard", f"mc.ringPath({ws!r})")["result"] is True
         press(ui1, way)
@@ -2183,7 +2183,7 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
         print(f"ok  down by {way}: the Basement shows Center's workspace's tab")
         if way != "palette:basement":
             be_on(ui1, True, "back up")
-    for i, way in enumerate(["up", "orb", "floorBar:center", "glance:center", "palette:center"]):
+    for i, way in enumerate(["up", "floorBar:center", "glance:center", "palette:center"]):
         ws = (a, b)[i % 2]
         assert ui1.eval("terminal", f"term.follow({ws!r})")["result"] is True  # the Basement on that workspace's tab
         press(ui1, way)
@@ -2192,7 +2192,7 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
         print(f"ok  up by {way}: Center rings the tab's workspace")
         if way != "palette:center":
             be_on(ui1, False, "back down")
-    for steps in (["floorBar:basement", "toggle"], ["orb", "orb"], ["toggle", "up"], ["toggle", "glance:center"]):  # down, then back up mid-ride
+    for steps in (["floorBar:basement", "toggle"], ["toggle", "up"], ["toggle", "glance:center"]):  # down, then back up mid-ride
         assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
         assert ui1.eval("terminal", f"term.follow({b!r})")["result"] is True  # the Basement on another workspace's tab
         r = ui1.action("press", steps=steps)
@@ -2210,14 +2210,13 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
 
 
 def verify_real_clicks(ui1: uitest.UITestSession) -> None:
-    """A real mouse click on the floor bars, the orb and the glance's rows carries the workspace both ways. The click is an
+    """A real mouse click on the floor bars and the glance's rows carries the workspace both ways. The click is an
     AppKit mouse-down/up that NSWindow.sendEvent hit-tests to the control (in-process: --uitest's windows ignore the
     window server's mouse, and posting HID events needs an Accessibility grant); the glance is GlanceView in a panel."""
     names, a, b = two_tabbed(ui1)
     be_on(ui1, True, "up to start")
     assert ui1.state()["waitingCount"] == 0, "a waiting question puts its buttons before the glance's Center and Basement"
     ways = [("Center's floor bar", ["click:Floors#2@dashboard"], ["click:Floors#1@terminal"]),
-            ("the orb", ["click:@orb"], ["click:@orb"]),
             ("the glance", ["glance", "click:GlanceView#5@glance"], ["glance", "click:GlanceView#4@glance"])]
     for what, down, up in ways:
         assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
@@ -2303,12 +2302,12 @@ def verify_native_keys(ui1: uitest.UITestSession) -> None:
     # Which hands the keys over is a race: the ring's reply landing before Center's show() (keysOnShow, the usual one on a
     # ride) or after (at once). Each way once, then ⌘⇧G again until show() has handed them over; the extra Basement
     # window's way up (verify_window_floor_bars) always hands them at once.
-    shown = any([up_from_composer(way) for way in (["up"], ["click:Floors#1@terminal"], ["click:@orb"])])  # a list: every way runs
+    shown = any([up_from_composer(way) for way in (["up"], ["click:Floors#1@terminal"])])  # a list: every way runs
     for _ in range(8):
         if shown:
             break
         shown = up_from_composer(["up"])
-    assert shown, "show() never handed the keys over in 11 ways up"
+    assert shown, "show() never handed the keys over in 10 ways up"
     composer_keys(ui1)
     press(ui1, "queue")
     ui1.wait_for("dashboard", "ui.dq.open && document.getElementById('dq').contains(document.activeElement)", timeout=5)
@@ -2339,9 +2338,22 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     assert ringed(ui1) != names[a], "a refresh focused the ringed hex with the keys in the composer"
     assert ui1.eval("dashboard", "mc.focus().path")["result"] == a, "the ring waiting for the keys isn't Center's focus"
     print("ok  refresh with the keys in the composer: they stay there, no hex focused; the ring still reads as Center's")
-    press(ui1, "keys")  # natively, as show() hands them over: the page's focus event rings it again
+    press(ui1, "keys")  # natively, as show() hands them over: CenterWeb's keysBack / focus event rings it again
     wait_state(ui1, lambda st: st["keys"] == "page", "the page has the keys")
-    ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
+    try:
+        ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
+    except TimeoutError as e:
+        if not str(e).startswith("wait_for("):
+            raise
+        def _probe(fn, label):
+            try:
+                return fn()
+            except Exception as err:
+                return f"<{label} failed: {err}>"
+        diag = _probe(lambda: ui1.eval("dashboard", "({active: document.activeElement?.tagName, id: document.activeElement?.id || null, name: document.activeElement?.dataset?.name || null, hasFocus: document.hasFocus(), keysAway, ringLater, page: ui.page?.name || null})"), "eval")
+        st = _probe(ui1.state, "state")
+        keys = st.get("keys", st) if isinstance(st, dict) else st
+        raise TimeoutError(f"{e}; state.keys={keys!r} diag={diag}") from e
     print("ok  the keys back in the page (natively): the ring comes back with them")
     refreshed()
     assert ringed(ui1) == names[a] and ui1.state()["keys"] == "page", "a refresh with the page's keys lost the ring"
@@ -2938,7 +2950,7 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         poke_stream(ui)
         wait_state(ui, lambda s: all(s.get("agentStates", {}).get(n) == "waiting" for n in names), "both agents wait on the user", timeout=30)
         assert ui.native_click("dashboard", "button.open.ans")["ok"]  # a real click on Answer
-        ui.wait_for("dashboard", "Boolean(ui.answering && document.getElementById('anext') && !ui.ask[ui.answering]?.loading)", timeout=15)
+        ui.wait_for("dashboard", "Boolean(ui.answering && document.getElementById('anext') && !askOf(answeringPuck())?.loading)", timeout=15)
         for _ in range(20):  # Tab, as the user reaches it
             cur = ui.eval("dashboard", "(() => { window.__prev = document.activeElement; return window.__prev?.id })()")
             assert cur.get("ok"), cur
@@ -2960,7 +2972,7 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         for i, opts in enumerate(("Up/Down", "Yes/No/Later")):
             menu(sess, opts)
             poke_stream(ui)
-            ui.wait_for("dashboard", f"window.__sheets >= {2 * i + 2} && !ui.ask[ui.answering]?.loading", timeout=20)  # its refetch, then its reply
+            ui.wait_for("dashboard", f"window.__sheets >= {2 * i + 2} && !askOf(answeringPuck())?.loading", timeout=20)  # its refetch, then its reply
             for t in range(5):
                 k = ui.state()["keys"]
                 assert k == "text", f"rebuild {i + 1}, {t / 10:.1f} s: the sheet took the keys out of the composer (to {k})"
@@ -2995,9 +3007,9 @@ def open_answer_sheet(ui1: uitest.UITestSession, name: str) -> None:
     click = ui1.native_click("dashboard", f".acard[data-name={name}] .open")
     assert click["ok"], click
     try:
-        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && ui.ask[{name!r}] && !ui.ask[{name!r}].loading)", timeout=15)
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && askOf({name!r}) && !askOf({name!r}).loading)", timeout=15)
     except TimeoutError:
-        where = ui1.eval("dashboard", f"(() => {{ const a = ui.ask[{name!r}], e = document.elementFromPoint({click.get('x', 0)}, {click.get('y', 0)}); "
+        where = ui1.eval("dashboard", f"(() => {{ const a = askOf({name!r}), e = document.elementFromPoint({click.get('x', 0)}, {click.get('y', 0)}); "
                          "return {sheet: Boolean(document.querySelector('.sheet')), answering: ui.answering, page: ui.page && ui.page.name, "
                          f"card: Boolean(document.querySelector('.acard[data-name={name}] .open.ans')), hit: e && (e.id || String(e.className) || e.tagName), "
                          "ask: a ? {loading: Boolean(a.loading), err: a.err || null, sending: Boolean(a.sending)} : null} })()")
@@ -3018,9 +3030,9 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
 
     def wait_step(want: int, why: str) -> None:  # native key events reach the web process asynchronously
         try:
-            ui1.wait_for("dashboard", f"bState(ui.ask[{BATCH!r}]).step === {want}", timeout=3)
+            ui1.wait_for("dashboard", f"bState(askOf({BATCH!r})).step === {want}", timeout=3)
         except TimeoutError:
-            where = (f"[bState(ui.ask[{BATCH!r}]).step, document.activeElement && (document.activeElement.id || document.activeElement.tagName), "
+            where = (f"[bState(askOf({BATCH!r})).step, document.activeElement && (document.activeElement.id || document.activeElement.tagName), "
                      "Boolean(document.activeElement && document.activeElement.closest('.sheet')), keysAway, window.__sent && __sent.length]")
             raise AssertionError(f"{why} ({ui1.eval('dashboard', where)})") from None
 
@@ -3033,7 +3045,7 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
            "window.__sent = []; window.__post = post; post = m => m.cmd === 'answer' ? __sent.push(m) : __post(m); mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={BATCH}] .open.ans'))", timeout=10)
         # Let the initial ask RPC settle before clicking so mc.asked cannot re-render and replace the button mid-click.
-        ui1.wait_for("dashboard", f"Boolean(ui.ask[{BATCH!r}] && !ui.ask[{BATCH!r}].loading)", timeout=15)
+        ui1.wait_for("dashboard", f"Boolean(askOf({BATCH!r}) && !askOf({BATCH!r}).loading)", timeout=15)
         open_answer_sheet(ui1, BATCH)
         ok(f"mc.asked({{name: {BATCH!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'A'}}, {{key: '2', label: 'B'}}], "
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
@@ -3113,10 +3125,10 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ok(f"mc.asked({{name: {TRUST!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'Old A'}}, {{key: '2', label: 'Old B'}}], "
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
         ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)  # the picker, about to go stale
-        ok(f"Object.assign(bState(ui.ask[{TRUST!r}]), {{step: 2, picks: {{0: [0], 1: [0]}}}})")  # both answered, not sent: on a question sheet ⌘↵ would send it
+        ok(f"Object.assign(bState(askOf({TRUST!r})), {{step: 2, picks: {{0: [0], 1: [0]}}}})")  # both answered, not sent: on a question sheet ⌘↵ would send it
         ok(trusting)  # the puck turns trust under the stale batch (the ask's reply still holds it)
         ui1.wait_for("dashboard", trust_sheet, timeout=5)
-        assert ui1.eval("dashboard", f"Boolean(batchQs(ui.ask[{TRUST!r}]))")["result"] is True, "no stale batch left to guard"
+        assert ui1.eval("dashboard", f"Boolean(batchQs(askOf({TRUST!r})))")["result"] is True, "no stale batch left to guard"
         assert ui1.eval("dashboard", "document.querySelector('.sheet').getAttribute('aria-label')")["result"].startswith("Trust prompt")
         shots("sheet")
         assert ui1.native_click("dashboard", "#ahead")["ok"]
@@ -3126,7 +3138,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", "__keys.length >= 5", timeout=5)  # AppKit → WebKit delivery is async
         keys = ui1.eval("dashboard", "(() => { document.removeEventListener('keydown', __kd, true); return __keys })()")["result"]
         assert keys == ["1", "ArrowRight", "2", "ArrowLeft", "Meta+Enter"], f"the page saw {keys}"
-        step, picks = ui1.eval("dashboard", f"(b => [b.step || 0, Object.keys(b.picks || {{}}).length])(ui.ask[{TRUST!r}].b || {{}})")["result"]
+        step, picks = ui1.eval("dashboard", f"(b => [b.step || 0, Object.keys(b.picks || {{}}).length])(askOf({TRUST!r}).b || {{}})")["result"]
         assert ui1.eval("dashboard", trust_sheet)["result"] is True and not sent() and (step, picks) == (2, 2), \
             f"the trust sheet took an answer: step {step}, {picks} picks, {sent()}"
         opens = "[...document.querySelectorAll('.sheet button')].filter(b => b.textContent.trim() === 'Open workspace').length"
@@ -3148,10 +3160,10 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", "ui.dq.open && Boolean(document.querySelector('#dq'))", timeout=5)
         ui1.wait_for("dashboard", f"dqItems().some(i => i.key === 'w:{TRUST}')", timeout=5)
         for k in "j" * 12 + "k" * 24:  # j (then k) to the probe's item
-            if ui1.eval("dashboard", "dqSel()")["result"] == f"w:{TRUST}":
+            if ui1.eval("dashboard", "document.querySelector('#dq .dqsel')?.dataset.key")["result"] == f"w:{TRUST}":
                 break
             assert ui1.key("dashboard", k)["ok"]
-        assert ui1.eval("dashboard", "dqSel()")["result"] == f"w:{TRUST}", "j never reached the trust item"
+        assert ui1.eval("dashboard", "document.querySelector('#dq .dqsel')?.dataset.key")["result"] == f"w:{TRUST}", "j never reached the trust item"
         for k in ("r", "2", "3"):
             assert ui1.key("dashboard", k)["ok"]
         time.sleep(0.4)
@@ -4373,7 +4385,7 @@ def settings(binary: Path, shot_dir: Path) -> None:
         # Opening a workspace whose name fails App.swift's shell-safe regex must error cleanly, never spin forever
         ui2.eval("dashboard", "(() => { const p = ui.snap.pucks[0]; openPage(p.name); return p.name; })()")
         ui2.wait_for("dashboard", "Boolean(ui.page && !ui.page.loading && ui.page.resp && ui.page.resp.error)", timeout=8)
-        ui2.wait_for("dashboard", "Boolean(ui.ask[ui.page.name] && !ui.ask[ui.page.name].loading && ui.ask[ui.page.name].err)", timeout=8)
+        ui2.wait_for("dashboard", "Boolean(askOf(pagePuck()) && !askOf(pagePuck()).loading && askOf(pagePuck()).err)", timeout=8)
         print("ok  invalid workspace name returns error cleanly instead of hanging page/ask")
 
         # 6. Exercise clearErrors RPC and verify zero webErrors and zero consoleErrors in both instances
