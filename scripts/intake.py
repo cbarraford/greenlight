@@ -520,19 +520,15 @@ def default_base(path):
         ref = adopt.git(path, "symbolic-ref", "--short", "-q", f"refs/remotes/{rem}/HEAD", check=False)
         if ref and adopt._valid_branch(ref):
             return ref
-        for b in (f"{rem}/main", f"{rem}/master"):
-            if adopt.git(path, "rev-parse", "--verify", "-q", b, check=False):
-                return b
+        cands: list[str] = []
         if rem != "origin":
             ohead = adopt.git(path, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", check=False)
-            cands = ([f"{rem}/{ohead.removeprefix('origin/')}"] if ohead and ohead.startswith("origin/") else []) + [f"{rem}/develop"]
-            for b in dict.fromkeys(cands):
-                if adopt._valid_branch(b) and adopt.git(path, "rev-parse", "--verify", "-q", b, check=False):
-                    return b
-            refs = [r for r in adopt.git(path, "for-each-ref", "--format=%(refname:short)", f"refs/remotes/{rem}/", check=False).splitlines()
-                    if r and r != f"{rem}/HEAD"]
-            if len(refs) == 1 and adopt._valid_branch(refs[0]):
-                return refs[0]
+            if ohead and ohead.startswith("origin/"):
+                cands.append(f"{rem}/{ohead.removeprefix('origin/')}")
+        cands.extend((f"{rem}/main", f"{rem}/master", *([f"{rem}/develop"] if rem != "origin" else ())))
+        for b in dict.fromkeys(cands):
+            if adopt._valid_branch(b) and adopt.git(path, "rev-parse", "--verify", "-q", b, check=False):
+                return b
     raise IntakeError("no origin default branch")
 
 

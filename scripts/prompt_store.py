@@ -30,19 +30,23 @@ def own_prompt(repo, kind):
 
 
 def _repo_keys(repo, project=None):
-    """Short repo names in priority order: `repo`, then (on a fork clone) origin repo basename and checkout folder."""
+    """Short repo names in priority order: on a fork clone, Settings' folder/origin names precede the upstream short name;
+    when called from Settings with no `project`, stays scoped to keys owned by that checkout (never another repo's short name)."""
     proj = project or repo
     main = greenlight.repo_main(proj) if proj else None
-    names = [repo] if repo else []
-    if main:
-        names.extend(_repo_config.fallback_repo_names(main, proj))
+    if main and _repo_config.origin_project_of(main):
+        names = _repo_config.fallback_repo_names(main, project)
+        if repo:
+            names = [repo, *names] if project is None else [*names, repo]
+    else:
+        names = [repo] if repo else []
     return list(dict.fromkeys(n for n in names if n and re.fullmatch(r"[\w.-]{1,100}", n) and not n.startswith(".")))
 
 
 def own_prompt_file(repo, kind, project=None):
     """Existing user prompt file across `repo` and any fork fallback names, else `own_prompt(repo, kind)`."""
     primary = own_prompt(repo, kind)
-    if primary.exists() or not (greenlight.STATE / "prompts").is_dir():
+    if not (greenlight.STATE / "prompts").is_dir():
         return primary
     for key in _repo_keys(repo, project):
         f = own_prompt(key, kind)
@@ -152,20 +156,28 @@ def _set_prompt_agent(repo, kind, raw):
         return "bad agent pick"
     if not isinstance(o, dict):
         return "bad agent pick"
+    if not o.get("model"):
+        for key in _repo_keys(repo):
+            kf = _agents_file(key)
+            if key != repo and not kf.exists():
+                continue
+            with state_io.file_lock(kf.parent.parent / f".{key}.agents.lock"):
+                d = _read_agents_file(key)
+                state_io.set_aside(kf)
+                d.pop(kind, None)
+                if d:
+                    _atomic_write(kf, json.dumps(d, indent=1))
+                else:
+                    kf.unlink(missing_ok=True)
+        return None
     f = _agents_file(repo)
     with state_io.file_lock(f.parent.parent / f".{repo}.agents.lock"):
         d = _read_agents_file(repo)
         state_io.set_aside(f)  # damaged, it read as empty
-        if o.get("model"):
-            if not pick_of(o):
-                return "bad model id"
-            d[kind] = {"model": o["model"], **({"effort": o["effort"]} if o.get("effort") in harness.EFFORTS else {})}
-        else:
-            d.pop(kind, None)
-        if d:
-            _atomic_write(f, json.dumps(d, indent=1))
-        else:
-            f.unlink(missing_ok=True)
+        if not pick_of(o):
+            return "bad model id"
+        d[kind] = {"model": o["model"], **({"effort": o["effort"]} if o.get("effort") in harness.EFFORTS else {})}
+        _atomic_write(f, json.dumps(d, indent=1))
     return None
 
 
@@ -212,8 +224,6 @@ def autorun():
 def autorun_for(config, repo, project=None):
     """repo's Auto-run gates: yours from autorun.json (Settings › Repositories › Auto-run, even all off) when you saved
     some, else the repo config's approved automation.autorun (greenlight.repo_autorun), kinds Auto-run knows only."""
-    if repo in config:
-        return config[repo]
     if config:
         for key in _repo_keys(repo, project):
             if key in config:
@@ -384,8 +394,9 @@ def _agent_moves(r, mr, repo, on, card, attempts):
             agent, flags, available = move_launch(r, pick, order[0] if order else None, order, harness.canonical(builder))
             if not agent:  # An empty agent would make Basement fall back to the default model.
                 continue
+            edit_repo = (_repo_keys(repo, r.get("project")) or [repo])[0]
             out.append({"kind": kind, "prompt": text, "own": own, "agent": agent, "flags": flags,
-                        "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": lifestage.failed_job_names(mr)})
+                        "repo": edit_repo, "n": len(mr.get("todo_threads") or []), "jobs": lifestage.failed_job_names(mr)})
             if not available:
                 out[-1]["quota"] = True
     return out

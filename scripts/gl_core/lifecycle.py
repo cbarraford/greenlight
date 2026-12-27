@@ -101,11 +101,11 @@ def repo_config_gated(project: Any, *, gl: Any) -> dict[str, Any]:
     return secs
 
 
-def own_lifecycle(project: Any, *, state: Path, fallback_names: Any = ()) -> Path | None:
-    """Your own saved copy (~/.greenlight/lifecycles/<org>__<repo>.md or <repo>.md, plus optional fallback filenames
-    for a fork clone's origin project/folder names beneath the upstream names), else None."""
-    names = list(dict.fromkeys([*lifecycle_names(project), *fallback_names]))
-    return next((f for f in (state / "lifecycles" / n for n in names) if f.exists()), None)
+def own_lifecycle(project: Any, *, state: Path, names: Any = None) -> Path | None:
+    """Your own saved copy (~/.greenlight/lifecycles/<org>__<repo>.md or <repo>.md, or explicit candidate `names`
+    when provided by a fork-aware caller), else None."""
+    cands = lifecycle_names(project) if names is None else list(dict.fromkeys(names))
+    return next((f for f in (state / "lifecycles" / n for n in cands) if f.exists()), None)
 
 
 def base_source(project: Any, *, repo: bool = True, gl: Any) -> tuple[Path, str, str]:

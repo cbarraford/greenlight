@@ -115,18 +115,25 @@ def _repo_main_paths(tree_rows: list[dict[str, Any]] | None = None) -> dict[str,
                 paths.setdefault(repo.rsplit("/", 1)[-1], p)
         return paths
     try:
-        for r in greenlight.orca("repo", "list").get("repos") or []:
-            p = r.get("path") or ""
-            if not p:
-                continue
+        from _gl import repo_config  # noqa: PLC0415
+
+        repo_list = [r for r in greenlight.orca("repo", "list").get("repos") or [] if r.get("path")]
+        # Pass 1: primary displayName and full canonicalKey slug so fork aliases never shadow another repo's name.
+        for r in repo_list:
+            p = r["path"]
             if name := r.get("displayName"):
                 paths.setdefault(name, p)
             key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
             _, _, slug = key.partition("/")
             if slug:
                 paths.setdefault(slug, p)
+        # Pass 2: secondary short names and fork remote aliases only when unclaimed.
+        for r in repo_list:
+            p = r["path"]
+            key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
+            _, _, slug = key.partition("/")
+            if slug:
                 paths.setdefault(slug.rsplit("/", 1)[-1], p)
-            from _gl import repo_config  # noqa: PLC0415
             (_, bproj), (_, oproj) = repo_config._remotes_of(p)
             for proj in (bproj, oproj):
                 if proj:

@@ -35,10 +35,8 @@ def _handle_prompt(op: str, arg: str, stdin: str) -> dict[str, Any]:
     elif op == "prompt-set" and stdin.strip():
         state_io.atomic_write_text(f, stdin.strip() + "\n")
     elif op == "prompt-set":
-        if f.exists():
-            f.unlink(missing_ok=True)
-        elif (fb := prompt_store.own_prompt_file(repo, kind)) != f:
-            fb.unlink(missing_ok=True)
+        for key in prompt_store._repo_keys(repo):
+            prompt_store.own_prompt(key, kind).unlink(missing_ok=True)
     elif op != "prompt-get":
         return {"error": f"no op {op}"}
     cur = prompt_store.own_prompt_file(repo, kind)
@@ -116,10 +114,19 @@ def _handle_lifecycle(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_r
                 return {"error": f"invalid Local Checks declaration: {local_gates.sanitize(invalid[0])}"}
         state_io.atomic_write_text(f, _lifecycle_set_md(arg, data))
     elif op == "lifecycle-reset":
-        if f.exists():
-            f.unlink(missing_ok=True)
-        elif (own := greenlight._own_lifecycle(arg)) and own.parent == greenlight.STATE / "lifecycles":
-            own.unlink(missing_ok=True)
+        from _gl import repo_config  # noqa: PLC0415
+
+        f.unlink(missing_ok=True)
+        main = find_repo_path_fn(arg) or greenlight.repo_main(arg)
+        if main and (orig := repo_config.origin_project_of(main)):
+            lc_dir = greenlight.STATE / "lifecycles"
+            fork_names = [n for n in greenlight._lifecycle.lifecycle_names(orig) if "__" in n]
+            if "/" not in arg:
+                fork_names.extend(n for n in greenlight._lifecycle.lifecycle_names(orig) if "__" not in n)
+                if folder := repo_config.repo_name(main):
+                    fork_names.append(f"{folder}.md")
+            for name in dict.fromkeys(fork_names):
+                (lc_dir / name).unlink(missing_ok=True)
     elif op != "lifecycle-get":
         return {"error": f"no op {op}"}
     doc = greenlight.lifecycle_doc(arg)

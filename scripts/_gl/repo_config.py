@@ -626,21 +626,16 @@ def _expand_remote_url(path: str | Path, name: str) -> str:
 def _resolved_base(urls: dict[str, str], bases: list[str], path: str | Path | None = None) -> tuple[str, str, str]:
     """(remote_name, base_url, eff_origin_url) for the highest-priority same-host gh-resolved=base remote."""
     origin_url = urls.get("origin") or ""
-    ohost = _bare_host(origin_url)[0] if origin_url else ""
-    exp_origin: str | None = None
+    if not bases:
+        return "", "", origin_url
+    eff_origin = (_expand_remote_url(path, "origin") or origin_url) if (path is not None and origin_url) else origin_url
+    ohost = _bare_host(eff_origin)[0] if eff_origin else ""
     for name in bases:
-        if url := urls.get(name):
-            if name == "origin" or not ohost or _same_remote_host(url, origin_url):
-                return name, url, origin_url
-            if path is not None:
-                if exp_origin is None:
-                    exp_origin = _expand_remote_url(path, "origin") or origin_url
-                exp_url = _expand_remote_url(path, name) or url
-                if exp_url != url or exp_origin != origin_url:
-                    eh = _bare_host(exp_origin)[0] if exp_origin else ""
-                    if not eh or _same_remote_host(exp_url, exp_origin):
-                        return name, exp_url, exp_origin
-    return "", "", origin_url
+        if raw_url := urls.get(name):
+            url = eff_origin if name == "origin" else ((_expand_remote_url(path, name) or raw_url) if path is not None else raw_url)
+            if name == "origin" or not ohost or _same_remote_host(url, eff_origin):
+                return name, url, eff_origin
+    return "", "", eff_origin
 
 
 def base_remote_name(path: str | Path | None) -> str:
@@ -686,16 +681,16 @@ def origin_project_of(main: str | Path | None) -> str:
 
 
 def fallback_repo_names(main: str | Path | None, project: str | None = None) -> list[str]:
-    """Short repo names for a checkout (autorun.json / prompts/<repo>/), primary first: project basename,
-    then (on a fork clone) origin project basename and checkout folder name."""
+    """Short repo names for a checkout (autorun.json / prompts/<repo>/), priority first: on a fork clone,
+    the checkout's Settings folder name and origin repo basename precede the upstream project basename."""
     out: list[str] = []
-    if project and (short := str(project).strip("/").rsplit("/", 1)[-1]):
-        out.append(short)
     if main and (orig := origin_project_of(main)):
-        if oshort := orig.strip("/").rsplit("/", 1)[-1]:
-            out.append(oshort)
         if folder := repo_name(main):
             out.append(folder)
+        if oshort := orig.strip("/").rsplit("/", 1)[-1]:
+            out.append(oshort)
+    if project and (short := str(project).strip("/").rsplit("/", 1)[-1]):
+        out.append(short)
     return list(dict.fromkeys(out))
 
 

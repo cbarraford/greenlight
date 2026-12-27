@@ -153,19 +153,17 @@ def _default_base(repo):
     remote = repo_config.base_remote_name(repo)
     remotes = (remote, "origin") if remote != "origin" else ("origin",)
     for rem in remotes:
-        for ref in (f"{rem}/HEAD", f"{rem}/main", f"{rem}/master"):
-            if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
-                return ref
+        if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{rem}/HEAD^{{commit}}"):
+            return f"{rem}/HEAD"
+        cands: list[str] = []
         if rem != "origin":
             ohead = ade_common.git(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
-            cands = ([f"{rem}/{ohead.removeprefix('origin/')}"] if ohead and ohead.startswith("origin/") else []) + [f"{rem}/develop"]
-            for ref in dict.fromkeys(cands):
-                if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
-                    return ref
-            refs = [r for r in ade_common.git(repo, "for-each-ref", "--format=%(refname:short)", f"refs/remotes/{rem}/").splitlines()
-                    if r and r != f"{rem}/HEAD"]
-            if len(refs) == 1:
-                return refs[0]
+            if ohead and ohead.startswith("origin/"):
+                cands.append(f"{rem}/{ohead.removeprefix('origin/')}")
+        cands.extend((f"{rem}/main", f"{rem}/master", *([f"{rem}/develop"] if rem != "origin" else ())))
+        for ref in dict.fromkeys(cands):
+            if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
+                return ref
     for ref in ("main", "master"):
         if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"):
             return ref

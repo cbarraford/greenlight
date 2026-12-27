@@ -1518,10 +1518,18 @@ def test_saved_fork_lifecycle_stops_automerge_on_tick(tmp_path: Path, monkeypatc
     assert not any(a.get("do") == "merge" for a in actions)
     assert not any(c[:3] == ["gh", "pr", "merge"] for c in calls)
 
-    # Resetting via Settings clears the fallback lifecycle file cleanly when no org__app.md exists.
+    # Resetting via Settings clears BOTH org__app.md and you__app.md (never resurrecting you__app.md),
+    # and NEVER deletes a shared lifecycles/app.md owned by other repos!
+    shared_app = lc_dir / "app.md"
+    shared_app.write_text("# app\n\nOptions: `auto_merge=true`\n\n1. `merge` — Merge it.\n", encoding="utf-8")
+    # Qualified you__app.md (auto_merge=false) beats shared app.md (auto_merge=true).
+    assert greenlight.lifecycle_opts("org/app").get("auto_merge") == "false"
+    (lc_dir / "org__app.md").write_text("# org/app\n\nOptions: `auto_merge=false`\n\n1. `merge` — Merge it.\n", encoding="utf-8")
     dash_settings._handle_lifecycle("lifecycle-reset", "org/app", "",
                                     lifecycle_key_fn=admin._lifecycle_key, find_repo_path_fn=lambda _a: str(main))
+    assert not (lc_dir / "org__app.md").exists()
     assert not lc_file.exists()
+    assert shared_app.exists()  # shared app.md for other repos is untouched!
 
 
 def test_renamed_fork_preserves_autorun_prompts_agent_picks_and_settings_edits(
@@ -1568,22 +1576,61 @@ def test_renamed_fork_preserves_autorun_prompts_agent_picks_and_settings_edits(
     assert "Stop before pushing" in conf_move["auto"]
     assert "OK to git push --force-with-lease" not in conf_move["auto"]
 
-    # Settings edits under `app-fork` take effect immediately on `org/app` rows.
+    # Settings edits under `app-fork` beat any existing `app` entry in autorun.json and prompts/!
+    (greenlight.STATE / "autorun.json").write_text(json.dumps({"app": {"conflicts": 1}, "app-fork": {"conflicts": 0}}), encoding="utf-8")
+    assert prompt_store.autorun_for(prompt_store.autorun(), "app", "org/app") == {"conflicts": 0}
+    assert orchestrate.may_push(row) is False
+    mv2 = prompt_store.moves(row)
+    conf2 = next(m for m in mv2 if m["kind"] == "conflicts")
+    assert conf2["repo"] == "app-fork" and "Stop before pushing" in conf2["auto"]
+
+    (greenlight.STATE / "prompts" / "app").mkdir(parents=True, exist_ok=True)
+    (greenlight.STATE / "prompts" / "app" / "conflicts.md").write_text("Stale upstream short prompt\n", encoding="utf-8")
     dash_settings._handle_autorun("autorun-set", "app-fork", json.dumps({"conflicts": 1}))
     assert prompt_store.autorun_for(prompt_store.autorun(), "app", "org/app") == {"conflicts": 1}
     dash_settings._handle_prompt("prompt-set", "app-fork/conflicts", "Updated prompt for origin/{target}")
     updated_text, _ = prompt_store.filled_prompt(row, "conflicts")
     assert "Updated prompt for upstream/main" in updated_text
 
+    # Clearing an inherited prompt or agent pick removes BOTH primary and fallback files (no resurrection).
+    # Simulate folder named `app` with origin `you/app-fork` so `_repo_keys("app")` covers both `app` and `app-fork`.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "checkouts").mkdir()
+    app_main = tmp_path / "checkouts" / "app"
+    renamed_main.rename(app_main)
+    _git(app_main, "worktree", "repair", str(wt))
+    ade_basement.forget(str(renamed_main))
+    ade_basement.remember(str(app_main))
+    greenlight.REPO_MAIN.clear()
+    reset_p = dash_settings._handle_prompt("prompt-set", "app/conflicts", "")
+    assert reset_p["own"] is False and not (pdir / "conflicts.md").exists()
+    reset_a = dash_settings._handle_prompt("prompt-agent-set", "app/conflicts", "{}")
+    assert reset_a["model"] == "" and prompt_store.prompt_agents("app", "org/app") == {}
+
+    # _repo_main_paths indexes primary displayNames before fork aliases so a fork never shadows another repo's name.
+    import dash_rpc.admin as admin
+    other_tools = tmp_path / "app-fork-real"
+    other_tools.mkdir()
+    fake_repos = [
+        {"path": str(app_main), "displayName": "app", "gitRemoteIdentity": {"canonicalKey": "github.com/org/app"}},
+        {"path": str(other_tools), "displayName": "app-fork", "gitRemoteIdentity": {"canonicalKey": "github.com/acme/app-fork"}},
+    ]
+    with mock.patch.object(greenlight, "orca", return_value={"repos": fake_repos}):
+        paths = admin._repo_main_paths()
+    assert paths["app-fork"] == str(other_tools)
+    assert paths["org/app"] == str(app_main)
+    assert paths["you/app-fork"] == str(app_main)
+
 
 def test_insteadof_shorthand_and_develop_default_upstream(tmp_path: Path):
     import intake
+    import worktrunk
 
     env = _make_fork_checkout(tmp_path)
     main, wt = env["main"], env["wt"]
     upstream_main_sha = _git(main, "rev-parse", "upstream/main")
 
-    # 1. URL shorthand via git insteadOf on upstream (`gh:org/app.git`) agrees across repo_config, ade_common, and audit.
+    # 1a. URL shorthand via git insteadOf on upstream (`gh:org/app.git`) agrees across repo_config, ade_common, and audit.
     _git(main, "config", "url.https://github.com/.insteadOf", "gh:")
     _git(main, "remote", "set-url", "upstream", "gh:org/app.git")
     assert repo_config.base_remote_name(wt) == "upstream"
@@ -1591,8 +1638,43 @@ def test_insteadof_shorthand_and_develop_default_upstream(tmp_path: Path):
     assert ade_common.base_remote(str(wt))[0] == "upstream"
     assert audit.target_remote(str(wt)) == "upstream"
 
-    # 2. `develop`-default upstream with missing upstream/HEAD resolves upstream/develop in intake.default_base.
+    # 1b. Both remotes using `gh:` shorthand still expand to github.com.
+    _git(main, "remote", "set-url", "origin", "gh:you/app.git")
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+    assert repo_config.origin_project_of(main) == "you/app"
+
+    # 1c. No-colon shorthand on origin (`me/app.git`) rewritten to github.com vs gitlab.com (cross-host rejected!).
+    _git(main, "config", "url.https://github.com/you/.insteadOf", "me/")
+    _git(main, "remote", "set-url", "origin", "me/app.git")
+    assert repo_config.base_remote_name(wt) == "upstream"
+    assert repo_config.origin_project_of(main) == "you/app"
+    _git(main, "config", "--unset", "url.https://github.com/you/.insteadOf")
+    _git(main, "config", "url.https://gitlab.com/you/.insteadOf", "me/")
+    assert repo_config.base_remote_name(wt) == "origin"
+    assert ade_common.base_remote(str(wt))[0] == "origin"
+
+    # 1d. Cross-host rewrite of matching raw host (`github.com/org/` -> `gitlab.com/org/`) is rejected!
+    _git(main, "config", "--unset", "url.https://gitlab.com/you/.insteadOf")
+    _git(main, "remote", "set-url", "origin", "https://github.com/you/app.git")
+    _git(main, "remote", "set-url", "upstream", "https://github.com/org/app.git")
+    _git(main, "config", "url.https://gitlab.com/org/.insteadOf", "https://github.com/org/")
+    assert repo_config.base_remote_name(wt) == "origin"
+    assert ade_common.base_remote(str(wt))[0] == "origin"
+    _git(main, "config", "--unset", "url.https://gitlab.com/org/.insteadOf")
+
+    # 2a. With upstream/HEAD missing and origin/HEAD -> origin/develop, BOTH intake and worktrunk pick upstream/develop
+    # even when upstream/main ALSO exists!
     _git(main, "symbolic-ref", "-d", "refs/remotes/upstream/HEAD")
-    _git(main, "update-ref", "-d", "refs/remotes/upstream/main")
+    _git(main, "update-ref", "refs/remotes/origin/develop", _git(main, "rev-parse", "origin/main"))
+    _git(main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
     _git(main, "update-ref", "refs/remotes/upstream/develop", upstream_main_sha)
     assert intake.default_base(str(main)) == "upstream/develop"
+    assert worktrunk._default_base(str(main)) == "upstream/develop"
+
+    # 2b. A lone fetched PR branch on upstream (`refs/remotes/upstream/someones-pr`) is NEVER treated as the default base.
+    _git(main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/main")
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/develop")
+    _git(main, "update-ref", "refs/remotes/upstream/someones-pr", upstream_main_sha)
+    assert intake.default_base(str(main)) == "origin/main"
+    assert worktrunk._default_base(str(main)) == "origin/HEAD"
