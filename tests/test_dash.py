@@ -1914,7 +1914,8 @@ with tempfile.TemporaryDirectory() as _sd:
     # Regression 4: active gemini/codex agent must never cross-match a stale Claude session; remote nativeHost=False skips local disk/bin;
     # non-array JSON in agy workspace_uris must not crash
     _adb2 = sqlite3.connect(_agy_home / "conversation_summaries.db")
-    _adb2.execute("insert into conversation_summaries values (?, ?, ?, ?)", ("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "null", _agy_t2, ""))
+    _agy_t3 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_now - 900))
+    _adb2.execute("insert into conversation_summaries values (?, ?, ?, ?)", ("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "null", _agy_t3, ""))
     _adb2.commit()
     _adb2.close()
     _up = [
