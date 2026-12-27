@@ -2899,10 +2899,14 @@ function hl(name, on){
   document.querySelectorAll(`.cell${q},.fp${q},.acard${q},.lrow${q}`).forEach(e => e.classList.toggle("hl", on));
   document.querySelectorAll(".fan").forEach(f => { const hub = f.querySelector(".hub"); if (hub) hub.classList.toggle("hl", !!f.querySelector(".fp.hl")) });
 }
-function reconcileHl(main){  // clear transient .hl whose hovered source (.acard/.cell/.fp) was removed or replaced without mouseleave
+function reconcileHl(main){  // sync transient .hl against live hovered sources so removed cards clear stale .hl and rebuilt hexes inherit active hover
   const hot = new Set([...main.querySelectorAll(".acard:hover,.cell:hover,.fp:hover")].map(e => e.dataset.name).filter(Boolean));
-  main.querySelectorAll(".cell.hl,.fp.hl,.acard.hl").forEach(e => { if (!hot.has(e.dataset.name)) e.classList.remove("hl") });
+  main.querySelectorAll(".cell,.fp,.acard").forEach(e => e.classList.toggle("hl", hot.has(e.dataset.name)));
   main.querySelectorAll(".fan").forEach(f => { const hub = f.querySelector(".hub"); if (hub) hub.classList.toggle("hl", !!f.querySelector(".fp.hl")) });
+}
+function syncHstep(wrap = document.querySelector("#main > .fieldwrap")){  // lock running working-step pulses to startTime = 0 so reused, rebuilt, and resumed hexes breathe in phase
+  if (!wrap) return;
+  for (const a of wrap.getAnimations({subtree: true})) if (a.animationName === "hstep" && a.playState !== "paused" && a.startTime !== 0) a.startTime = 0;
 }
 const DOING = {mr_open:"Opening MR", ci_green:"Fixing CI", no_conflicts:"Resolving conflicts", verified:"Verifying", review_bot:"Adding review bot", milestone:"Setting milestone",
   ready:"Undrafting", threads:"Answering threads", approved:"Awaiting approval", merge:"Merging", review:"Reviewing"};
@@ -4162,7 +4166,7 @@ function renderOverview(main, prevCells){
     reconcileList(wrap, nextItems);
   } else if (prevWrap) prevWrap.remove();
   reconcileList(main, [strip, head, wrap, shelfEl].filter(Boolean));
-  if (wrap) for (const a of wrap.getAnimations({subtree: true})) if (a.animationName === "hstep" && a.playState !== "paused" && a.startTime !== 0) a.startTime = 0;
+  syncHstep(wrap);
   reconcileHl(main);
   if (main.clientWidth < cw && !main.style.overflowY) {
     const nextPrev = hexCells(main);
@@ -4191,14 +4195,15 @@ const listRowOpenClick = e => { e.stopPropagation(); const r = e.currentTarget.c
 const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p.name) };
 const toggleShowDone = () => { ui.showDone = !ui.showDone; renderMain() };
 function listAgent(p){
-  const a = p.agent, t0 = agentSince(p), bid = "lb-" + cssId(hexKey(p)), avEl = a.type ? agentAv(a.type, 9, "av xs") : null;
-  if (asking(p)) return h("div", {class:"lag"}, h("span", {class:"lsub"}, avEl, "waiting ", h("span", {class:"el", "data-since": t0}, clock(t0))),
+  const a = p.agent, t0 = agentSince(p), bid = "lb-" + cssId(hexKey(p)), avType = a.type;
+  const av = () => avType ? agentAv(avType, 9, "av xs") : null;
+  if (asking(p)) return h("div", {class:"lag"}, h("span", {class:"lsub"}, av(), "waiting ", h("span", {class:"el", "data-since": t0}, clock(t0))),
     trustAsking(p) ? h("button", {id: bid, class:"lbtn", onclick: listRowOpenClick, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
       : h("button", {id: bid, class:"lbtn", onclick: listRowAnswerClick}, "Answer"));
   if (a.state === "working") { const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : forgeSay(p, DOING[p.step]);  // nothing to add: "working" alone says it
-    return h("div", {class:"lag"}, h("span", {class:"lsub"}, avEl, "working ", h("span", {class:"el", "data-since": t0}, clock(t0))), act ? h("span", {class:"lsub"}, h("span", {class:"mono", title: act}, act)) : null) }
+    return h("div", {class:"lag"}, h("span", {class:"lsub"}, av(), "working ", h("span", {class:"el", "data-since": t0}, clock(t0))), act ? h("span", {class:"lsub"}, h("span", {class:"mono", title: act}, act)) : null) }
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
-    a.type ? h("span", {class:"lsub"}, avEl, p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : h("span", {class:"lsub"}, p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
+    avType ? h("span", {class:"lsub"}, av(), p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : h("span", {class:"lsub"}, p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
     h("button", {id: bid, class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: listRowOpenClick}, askLabel(p)));
   return h("div", {class:"lag"}, h("span", {class:"lsub"}, listPlainSay(p)));
 }
@@ -8164,7 +8169,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) flushDashSave();
   else if (!document.body.classList.contains("paused")) {
     if (pausedDirty) flushPausedRender();
-    else { tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
+    else { syncHstep(); tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
   }
 });
 window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out); flushDashSave() });
@@ -10356,7 +10361,7 @@ window.glSetPaused = paused => {
   syncTimers();
   if (!next && (prev || pausedDirty)) {
     if (pausedDirty) flushPausedRender();
-    else { tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
+    else { syncHstep(); tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
   }
 };
 let EDITOR = "editor";  // Settings › Editor's name, from the app

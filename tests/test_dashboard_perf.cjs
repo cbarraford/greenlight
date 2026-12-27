@@ -413,6 +413,7 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
     const hub0 = fan0.querySelector(":scope > .hub");
     const backdrop0 = fan0.querySelector(":scope > svg.backdrop");
     const fps0 = [...fan0.querySelectorAll(":scope > .fp")];
+    fan0.__reusedFan = true; fps0[0].__reusedFp = true;
     const cell0 = wrap0.querySelector(":scope > .cell[data-name='solo-hex']");
     const card0 = main.querySelector(".acard[data-name='ag-live']");
     const since0 = Number(card0.querySelector("[data-since]").dataset.since);
@@ -482,14 +483,14 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
   }, base);
 
   assert.equal(res.segsHaveNoInlineStyle, true, "agentCard .segs i must use CSS classes, not inline width styles");
-  assert.ok(res.afterUpdate.skewShiftMs >= 28_000 && res.afterUpdate.skewShiftMs <= 32_000, `expected ~+30000ms skew shift on reused card, got ${res.afterUpdate.skewShiftMs}`);
-  assert.equal(res.afterUpdate.clockMatches, true, "reused agent card clock text must match updated data-since");
-  assert.deepEqual({...res.afterUpdate, skewShiftMs: 30_000}, {
+  const {skewShiftMs: ovSkewMs, ...ovRest} = res.afterUpdate;
+  assert.ok(ovSkewMs >= 28_000 && ovSkewMs <= 32_000, `expected ~+30000ms skew shift on reused card, got ${ovSkewMs}`);
+  assert.deepEqual(ovRest, {
     createdEl: 0, createdNS: 0, cssTextSets: 0,
     sameWrap: true, sameFan: true, sameHub: true, sameBackdrop: true,
     sameFps: true, sameCell: true, sameCard: true,
     cellAriaUpdated: true, fpAriaUpdated: true, cardLineUpdated: true, freshDockRef: true,
-    skewShiftMs: 30_000, clockMatches: true,
+    clockMatches: true,
   });
   assert.equal(res.searchRes.cssTextSets, 0);
   assert.equal(res.searchRes.sameWrap, true);
@@ -497,23 +498,35 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
   assert.equal(res.searchRes.cellDim, true);
   assert.equal(res.searchRes.hubDim, true);
 
+  // Real click on the SAME original reused stack member (never recreated since initial render) opens its workspace page
+  await page.hover("#main .fan .hub");
+  await page.waitForSelector("#main .fan.open");
+  assert.deepEqual(await page.evaluate(() => [
+    !!document.querySelector("#main .fan")?.__reusedFan,
+    !!document.querySelector("#main .fan .fp[data-name='st-1']")?.__reusedFp,
+  ]), [true, true], "hover and click must target the reused fan and member");
+  await page.click("#main .fan .fp[data-name='st-1']");
+  assert.equal(await page.evaluate(() => ui.page?.name), "st-1");
+  await page.evaluate(() => closePage());
+
   // Hovering an agent card lights its hex; filtering the card out without mouseleave must clear stale .hl on the reused hex
   await page.hover(".acard[data-name='ag-live']");
   assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), true);
   await page.evaluate(() => setSearch("solo-hex"));
   assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), false, "stale .hl must clear when hovered source card disappears");
   await page.evaluate(() => setSearch(""));
+});
 
-  // Working-step pulse stays in phase when a second working hex is rebuilt later into the reused .fieldwrap
-  const now2 = Math.floor(Date.now() / 1000);
+test("renderOverview keeps working-step hstep pulses in phase across rebuilds and pause/resume", async page => {
+  const now = Math.floor(Date.now() / 1000);
   const sPulse = {
-    ts: now2, scanned: now2, rev: "pulse:1",
+    ts: now, scanned: now, rev: "pulse:1",
     pucks: [
       mkPuck("w-1", "working", {step_index: 1, mr: {iid: 21, ref: "#21", title: "W1", state: "opened", pipeline: "running"}}),
       mkPuck("w-2", "working", {step_index: 1, mr: {iid: 22, ref: "#22", title: "W2", state: "opened", pipeline: "running"}}),
     ],
   };
-  await page.evaluate(s => mc.update(s), sPulse);
+  await page.evaluate(s => { ui.view = "overview"; mc.update(s) }, sPulse);
   await page.waitForTimeout(350);
   const pulseSync = await page.evaluate(s => {
     const s2 = structuredClone(s);
@@ -531,12 +544,27 @@ test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across re
   assert.deepEqual(pulseSync.starts, [0, 0], "rebuilt working hex must share startTime = 0");
   assert.ok(pulseSync.diff < 1, `working hex pulses drifted by ${pulseSync.diff}ms`);
 
-  // Restore original board and verify real click on a reused stack member opens its workspace page
-  await page.evaluate(s => mc.update(s), {...base, rev: "ovm:3"});
-  await page.hover("#main .fan .hub");
-  await page.waitForSelector("#main .fan.open");
-  await page.click("#main .fan .fp[data-name='st-1']");
-  assert.equal(await page.evaluate(() => ui.page?.name), "st-1");
+  // Hidden/paused redraw followed by resume without another render also resyncs hstep animations
+  const resumeSync = await page.evaluate(async s => {
+    document.body.classList.add("gl-hidden");
+    const s3 = structuredClone(s);
+    s3.rev = "pulse:3";
+    s3.pucks[1].step_index = 0;  // rebuilt while animations are paused under gl-hidden
+    mc.update(s3);
+    await new Promise(r => setTimeout(r, 150));
+    document.body.classList.remove("gl-hidden");
+    window.glSetPaused(true);
+    window.glSetPaused(false);
+    const anims = ["w-1", "w-2"].map(n => document.querySelector(`.cell[data-name='${n}'] .step`)?.getAnimations().find(a => a.animationName === "hstep"));
+    return {
+      both: anims.every(Boolean),
+      starts: anims.map(a => a?.startTime),
+      diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
+    };
+  }, sPulse);
+  assert.equal(resumeSync.both, true);
+  assert.deepEqual(resumeSync.starts, [0, 0], "resumed working hexes must resync to startTime = 0");
+  assert.ok(resumeSync.diff < 1, `resumed working hex pulses drifted by ${resumeSync.diff}ms`);
 });
 
 test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws, clock skew, and in-place row updates", async page => {
@@ -661,12 +689,12 @@ test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws,
 
   assert.equal(res.needsMineClass, true);
   assert.equal(res.doneSegsHaveClass, true);
-  assert.ok(res.unchanged.skewShiftMs >= 28_000 && res.unchanged.skewShiftMs <= 32_000, `expected ~+30000ms skew shift on reused row, got ${res.unchanged.skewShiftMs}`);
-  assert.equal(res.unchanged.clockMatches, true, "reused list row clock text must match updated data-since");
-  assert.deepEqual({...res.unchanged, skewShiftMs: 30_000}, {
+  const {skewShiftMs: listSkewMs, ...listUnchanged} = res.unchanged;
+  assert.ok(listSkewMs >= 28_000 && listSkewMs <= 32_000, `expected ~+30000ms skew shift on reused row, got ${listSkewMs}`);
+  assert.deepEqual(listUnchanged, {
     createdEl: 0, createdNS: 0, cssTextSets: 0,
     sameSum: true, sameHead: true, sameSecs: true, sameRows: true,
-    skewShiftMs: 30_000, clockMatches: true,
+    clockMatches: true,
   });
   assert.deepEqual(res.patched, {
     createdEl: 0, createdNS: 0, cssTextSets: 0,
