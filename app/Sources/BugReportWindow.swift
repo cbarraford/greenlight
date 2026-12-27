@@ -33,13 +33,6 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     var reveal: ([URL]) -> Void = { u in if !uitest { NSWorkspace.shared.activateFileViewerSelecting(u) } }
     var tempDir: () -> URL = { FileManager.default.temporaryDirectory }
     static let cleanupQueue = DispatchQueue(label: "greenlight.bug-report-cleanup", qos: .utility)
-    private final class CleanupGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var pending = Set<String>()
-        func claim(_ path: String) -> Bool { lock.withLock { pending.insert(path).inserted } }
-        func release(_ path: String) { lock.withLock { _ = pending.remove(path) } }
-    }
-    private static let cleanupGate = CleanupGate()
 
     var can: String { report["can"] as? String ?? "form" }
     var issue: URL? { (report["url"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil } }
@@ -61,21 +54,18 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
         let fm = FileManager.default, tmp = tempDir()
         let d = tmp.appendingPathComponent("greenlight-report-\(UUID().uuidString)")
         folder = (try? fm.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) == nil ? nil : d
-        Self.sweepStaleFolders(in: tmp, keeping: d.lastPathComponent)
+        Self.sweepStaleFolders(in: tmp)
     }
 
-    /// Removes stale report folders (over a day old) off the main thread; scanning a busy temporary folder blocks the UI (#1102).
-    static func sweepStaleFolders(in dir: URL, keeping keep: String, maxAge: TimeInterval = 86400) {
-        let key = dir.path
-        guard cleanupGate.claim(key) else { return }
+    /// Removes report folders left for you to drag in, over a day before this call: a sweep that runs late (the Mac slept) never takes a
+    /// newer one. Off the main thread: listing a busy temporary folder takes seconds (#1102).
+    private static func sweepStaleFolders(in dir: URL) {
+        let cutoff = Date(timeIntervalSinceNow: -86400)
         cleanupQueue.async {
-            defer { cleanupGate.release(key) }
             let fm = FileManager.default
-            guard let names = try? fm.contentsOfDirectory(atPath: key) else { return }
-            for name in names where name.hasPrefix("greenlight-report-") && name != keep {
+            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name.hasPrefix("greenlight-report-") {
                 let old = dir.appendingPathComponent(name)
-                let at = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
-                if at.timeIntervalSinceNow < -maxAge { try? fm.removeItem(at: old) }  // left for you to drag in, a day ago
+                if let at = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate, at < cutoff { try? fm.removeItem(at: old) }
             }
         }
     }
