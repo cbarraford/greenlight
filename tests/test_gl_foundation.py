@@ -67,18 +67,12 @@ def test_write_private_atomic_permissions_and_replace(tmp_path: Path) -> None:
     assert dest.read_text(encoding="utf-8") == '{"k": 2}\n'
 
 
-def test_read_jsonl_and_append_jsonl_locked(tmp_path: Path) -> None:
+def test_append_jsonl_locked(tmp_path: Path) -> None:
     jl = tmp_path / "events.jsonl"
-    assert state_io.read_jsonl(jl) == []
-
     state_io.append_jsonl_locked(jl, {"a": 1})
     state_io.append_jsonl_locked(jl, {"b": 2}, lock_path=tmp_path / "events.lock")
     assert stat.S_IMODE(jl.stat().st_mode) == 0o600
-    assert state_io.read_jsonl(jl) == [{"a": 1}, {"b": 2}]
-
-    with open(jl, "a", encoding="utf-8") as fh:
-        fh.write("\nnot-json\n{\"c\":3}\n")
-    assert state_io.read_jsonl(jl) == [{"a": 1}, {"b": 2}, {"c": 3}]
+    assert [json.loads(line) for line in jl.read_text(encoding="utf-8").splitlines()] == [{"a": 1}, {"b": 2}]
 
 
 def test_append_jsonl_locked_refuses_symlink(tmp_path: Path) -> None:
@@ -122,7 +116,7 @@ def test_append_jsonl_locked_retries_after_concurrent_rotation(tmp_path: Path) -
         fcntl.flock(old_fh, fcntl.LOCK_UN)
     t.join(timeout=5.0)
     assert not t.is_alive() and not errors
-    assert state_io.read_jsonl(jl) == [{"rotated": True}, {"after": 2}]
+    assert [json.loads(line) for line in jl.read_text(encoding="utf-8").splitlines()] == [{"rotated": True}, {"after": 2}]
 
     # Persistent rotation/mismatch raises OSError after bounded retries instead of looping forever.
     with mock.patch("os.lstat", side_effect=FileNotFoundError("vanished")), pytest.raises(OSError, match="rotated repeatedly"):

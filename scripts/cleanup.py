@@ -104,7 +104,7 @@ GH_COMMIT_QUERY = (
 )
 
 GH_BRANCH_PRS = ("pullRequests(first:30,headRefName:$%s,orderBy:{field:CREATED_AT,direction:DESC}){nodes{"
-                 "number state headRefOid headRefName author{login} mergedAt closedAt isCrossRepository baseRefName}}")
+                 "number state headRefOid headRefName author{login} mergedAt closedAt isCrossRepository baseRefName title url}}")
 PR_HISTORY, PR_HISTORY_MAX = "pr_history.json", 500  # merged GitHub PRs' commit ids, the newest 500 PRs
 GH_BRANCHES_PER_QUERY = 50  # a query costs one point per 100 lists in it, rounded up
 
@@ -219,7 +219,7 @@ class Repo:
 
     def _gh_prs(self, branch, iids):
         """The PRs numbered iids, then every PR of `branch`: from prefetch() where it has them, else asked now."""
-        fields = "number,state,headRefOid,headRefName,author,latestReviews,mergedAt,closedAt,isCrossRepository,baseRefName"
+        fields = "number,state,headRefOid,headRefName,author,latestReviews,mergedAt,closedAt,isCrossRepository,baseRefName,title,url"
         found = getattr(self, "_gh_found", None) or {}
         by_number = {p["number"]: p for ps in found.values() for p in ps}
 
@@ -274,6 +274,7 @@ class Repo:
                     elif not ap.get("user_can_approve", True) and m["source_branch"] != branch:
                         state = "not mine to approve"  # review checkout, my commits are in it: nothing left for me
                 out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha"),
+                                 "title": m.get("title"), "web_url": m.get("web_url"),
                                  "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch"),
                                  "ended_at": _ms(m.get("merged_at") or m.get("closed_at")),
                                  "strangers": greenlight.strangers_fork(m)}
@@ -282,6 +283,7 @@ class Repo:
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
+                             "title": p.get("title"), "web_url": p.get("url"),
                              "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
                              "ended_at": _ms(p.get("mergedAt") or p.get("closedAt")),
                              "strangers": greenlight.strangers_fork(p), "state":
@@ -848,6 +850,8 @@ def _evaluate_removable(wt, repo, path, busy, mrs, reason):
         return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
     wt["merged_at"] = merged_at
     wt["verify_key"] = f"{repo.project}#{mrs[0]['iid']}" if is_merged else None  # its receipt goes with it
+    if is_merged:  # as the forge has it now: the last scan can be a commit behind, or have no row for it
+        wt["merged_mr"] = {"ref": mrs[0].get("label"), "forge": repo.forge, **{k: mrs[0].get(k) for k in ("iid", "sha", "title", "web_url")}}
     # merged, an unsent draft keeps it only as long as in_use does (its session wrote in the last ACTIVE_MINUTES, or a
     # shell printed): after that the text goes with it, and the reason says so
     draft = _unsent_draft(wt)
@@ -996,10 +1000,10 @@ def scan():
         except Exception as e:
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
-                "path": w["path"], "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
+                "path": w["path"], "repo": w.get("repo") or "", "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
                 "project": getattr(repo, "project", None) if repo and not repo.error else None,
                 "forge": getattr(repo, "forge", None) if repo and not repo.error else None,
-                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"), "verify_key": ew.get("verify_key"),
+                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"), "verify_key": ew.get("verify_key"), "merged_mr": ew.get("merged_mr"),
                 "goal_met": bool(greenlight.GOAL_MET_RE.match((w.get("comment") or "").strip())) and reason.startswith("no MR/PR")}
 
     if not wts:
@@ -1275,6 +1279,10 @@ def main():
                 except Exception as e:  # workspace is already gone: report membership failure separately and finish teardown
                     r["member_error"] = str(e)[-300:]
                 with contextlib.suppress(Exception):
+                    if r.get("verify_key"):
+                        project, iid = r["verify_key"].rsplit("#", 1)
+                        greenlight.merged_save(project, iid, r.get("merged_at"), r.get("repo") or "",  # Runway's merged list outlives the workspace
+                                               known={"name": r["name"], "path": r["path"], "mr": r.get("merged_mr")})
                     greenlight.verify_drop(r.get("verify_key"))  # a merged MR's verify receipt: nothing reads it again
                 for mod_name in ("ios", "macos_app", "web_env"):
                     with contextlib.suppress(Exception):

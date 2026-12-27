@@ -2,6 +2,8 @@
 found already met, Baseline-fix commits in the scope check, and briefs that carry them."""
 import subprocess
 
+import pytest
+
 import audit
 import greenlight
 import orchestrate
@@ -41,6 +43,16 @@ def test_verify_cli_takes_a_grade_file_whose_defects_are_objects(tmp_path, capsy
                             "minor: chip overlaps — probe: narrow window", 'minor: {"detail": "chip clips"} (a.js)', "cli one"]
     assert r["unproven"] == ["Native app view", "live merge"] and r["grade"]["average"] == 4.25
     assert json.loads(capsys.readouterr().out)["sha"] == "abc1234"
+
+
+def test_verify_cli_records_what_it_checked_of_each_quality(capsys):
+    greenlight.verify_cli(["acme/quality", "4", "uncertain", "--sha", "abc1234", "--quality", "speed=part:timed one list", "--quality", "bugs=full:ran the suite"])
+    assert greenlight.verifications()["acme/quality#4"]["quality"] == {
+        "speed": {"state": "part", "note": "timed one list"}, "bugs": {"state": "full", "note": "ran the suite"}}
+    assert "no --quality for reliability, security, design, clean_code, ux" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        greenlight.verify_cli(["acme/quality", "4", "uncertain", "--sha", "abc1234", "--quality", "speed=part"])
+    assert "--quality speed=part needs a note" in capsys.readouterr().err
 
 
 def test_waivers_are_opt_in_and_only_for_uncertain_with_waived_gaps_alone(monkeypatch):

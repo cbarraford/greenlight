@@ -37,7 +37,11 @@ extension App {
             if let b = m.body as? [String: Any] { termMessage(b, from: m.webView) }
             return
         }
-        guard let b = m.body as? [String: Any], let rawCmd = b["cmd"] as? String, let from = m.webView else { return }
+        if let b = m.body as? [String: Any], let from = m.webView { dashMessage(b, from: from) }
+    }
+
+    func dashMessage(_ b: [String: Any], from: WKWebView) {
+        guard let rawCmd = b["cmd"] as? String else { return }
         Diag.enter("dash:" + rawCmd); defer { Diag.leave() }
         if !DashboardCommand.silentCommands.contains(rawCmd) {
             Diag.event("action", ["cmd": rawCmd])  // the command, never its payload
@@ -163,12 +167,12 @@ extension App {
         case .toggleChat:
             toggleChat(in: target)  // the window's own chat
 
-        case .floor(let at):  // the page moved between Loft and Center: the floor bar follows it (a detached view has no floors)
+        case .floor(let at):  // the page moved between Runway and Center: the floor bar follows it (a detached view has no floors)
             guard from === target.web, target.floor.at != at else { return }
             target.floor.at = at
-            Diag.event("floor", ["to": at == "loft" ? "loft" : "center"])
+            Diag.event("floor", ["to": at == "runway" ? "runway" : "center"])
 
-        case .newGoal:  // Loft's "New goal…": Chief's composer, ready to type in
+        case .newGoal:  // Runway's "New goal…": Chief's composer, ready to type in
             setChat(target, hidden: false)
             if chief.input.isEmpty { chief.input = "New goal: " }
             chief.typeTick += 1
@@ -431,17 +435,30 @@ extension App {
             }
             suggest(name, retry: retry)  // already in flight (the background queue): its answer reaches this page too
 
-        case .merge(let path), .undraft(let path), .signoff(let path):
-            // The hex card's Merge (second click): dash.py tree merge, answered with mc.merged
+        case .merge(let path, let rawHost, let expected):
+            // The hex card's, workspace page's or Decision Queue's Merge (confirmed): dash.py tree merge, answered with mc.merged
+            let who = greenlight.wsName(path: path)
+            if let rawHost, !rawHost.isEmpty, resolvePageHost(rawHost) == nil {
+                from.dashboardJS.merged(["op": "merge", "path": path, "error": "merge target host changed"])
+                return
+            }
+            let h = resolvePageHost(rawHost) ?? workspaceHost(path: path, fallback: winHost)
+            greenlight.log(.greenlight, who, .action, "merging")
+            defaultExecutor.run("\(pyCmd(on: h))/dash.py tree merge \(shellQuote(path))", on: h, stdin: expected?.jsonString() ?? "", onFinish: { result in
+                chief.acted(who, actedVerb["merge"] ?? "merge", result.exitCode, result.stdout)
+                from.dashboardJS.merged(safeJSONPayload(result.stdout, fallback: ["op": "merge", "path": path, "error": noAnswer(host: h, result: result)]))
+            })
+
+        case .undraft(let path), .signoff(let path):
+            // The hex card's Mark ready / Sign off: dash.py tree ready|signoff, answered with mc.merged
             let op: String
             switch command {
             case .undraft: op = "ready"
-            case .signoff: op = "signoff"
-            default: op = "merge"
+            default: op = "signoff"
             }
             let who = greenlight.wsName(path: path)
             let h = workspaceHost(path: path, fallback: winHost)
-            greenlight.log(.greenlight, who, .action, ["merge": "merging", "ready": "marking ready", "signoff": "signing off"][op] ?? op)
+            greenlight.log(.greenlight, who, .action, ["ready": "marking ready", "signoff": "signing off"][op] ?? op)
             defaultExecutor.run("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))", on: h, onFinish: { result in
                 chief.acted(who, actedVerb[op] ?? op, result.exitCode, result.stdout)
                 let js = safeJSONPayload(result.stdout, fallback: ["op": op, "path": path, "error": noAnswer(host: h, result: result)])

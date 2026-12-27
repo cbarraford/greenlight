@@ -193,11 +193,6 @@ def retry_wait(i, err="", rate_limited=False):
     return _proc.retry_wait(i, err=err, rate_limited=rate_limited)
 
 
-def _spend_backoff(secs):
-    """Take secs from this process's rate-limit budget; False when it's spent (the call fails instead of sleeping)."""
-    return _proc.spend_backoff(secs)
-
-
 def scrub(err):
     """stderr without the names a forge CLI echoes (URLs, quoted repos and branches, !N / #N): a repo called
     login-service or MR !429 mustn't decide a failure's class or whether it's retried."""
@@ -533,10 +528,6 @@ def _gh_host_flags(project):
     return _forge.gh_host_flags(project, gl=_SELF)
 
 
-def _host_for_gl_path(path):
-    return _forge.host_for_gl_path(path, gl=_SELF)
-
-
 def gl(path, host=""):
     return _forge.gl_api(path, host=host, gl=_SELF)
 
@@ -608,10 +599,6 @@ def seed_row_main(row):
         seed_mains({row["path"]: (row.get("forge"), proj)})
 
 
-def _lifecycle_names(project):
-    return _lifecycle.lifecycle_names(project)
-
-
 def _repo_lifecycle(project):
     return _lifecycle.repo_lifecycle(project, gl=_SELF)
 
@@ -667,10 +654,6 @@ _JSON_FILE_CACHE: dict[str, tuple[tuple[str, int, int, int, int], str]] = {}
 _SCAN_CLOCK_ID: str | None = None
 
 
-def _clone_lifecycle_doc(doc):
-    return _lifecycle.clone_lifecycle_doc(doc)
-
-
 def clear_caches():
     """Reset in-process stat-keyed caches (for tests and explicit invalidation)."""
     global _SCAN_CLOCK_ID
@@ -686,10 +669,6 @@ def _file_stat_key(path):
 
 def _prompts_stat_key(main):
     return _lifecycle.prompts_stat_key(main, stat_key_fn=diag.stat_key)
-
-
-def _is_repo_untrusted(main):
-    return _lifecycle.is_repo_untrusted(main, UNTRUSTED)
 
 
 def _lifecycle_cache_key(project):
@@ -719,20 +698,12 @@ def _stamp(text):
     return _lifecycle.stamp(text)
 
 
-def _scp_url(remote):
-    return _lifecycle.scp_url(remote)
-
-
 def _forge_key(remote):
     return _lifecycle.forge_key(remote)
 
 
 def _base_id(project, kind, f=None):
     return _lifecycle.base_id(project, kind, f, gl=_SELF)
-
-
-def _part_hash(doc, k):
-    return _lifecycle.part_hash(doc, k)
 
 
 def _follow_base(project, doc, stamp):
@@ -743,10 +714,6 @@ def stamped_lifecycle_md(project, doc, unsent=()):
     return _lifecycle.stamped_lifecycle_md(project, doc, unsent=unsent, gl=_SELF)
 
 
-def _settled_md(project, doc):
-    return _lifecycle.settled_md(project, doc, state=STATE, root=ROOT)
-
-
 def _as_saved(project, f, text, kind):
     return _lifecycle.as_saved(project, f, text, kind, root=ROOT)
 
@@ -755,20 +722,8 @@ def _writes(project, doc):
     return _lifecycle.writes(project, doc)
 
 
-def _keeps_stamp(project, prev, kind, bid):
-    return _lifecycle.keeps_stamp(project, prev, kind, bid, gl=_SELF)
-
-
 def _parse_lifecycle(f, text, source):
     return _lifecycle.parse_lifecycle(f, text, source, root=ROOT)
-
-
-def _format_stage(i, s):
-    return _lifecycle.format_stage(i, s)
-
-
-def _format_options(opts):
-    return _lifecycle.format_options(opts)
 
 
 def lifecycle_md(repo, doc):
@@ -853,10 +808,6 @@ _MAC_BUILD_RE = _lifecycle._MAC_BUILD_RE
 _MAC_PKG_RE = _lifecycle._MAC_PKG_RE
 _MAC_REASON_CACHE: dict[str, tuple[float, str | None]] = {}
 _MAC_REASON_TTL = _lifecycle._MAC_REASON_TTL
-
-
-def _read_head(path, limit=8192):
-    return _lifecycle.read_head(path, limit)
 
 
 def _scan_mac_tree(root):
@@ -947,6 +898,33 @@ def verify_drop(key):
     _verify_store.verify_drop(key, state=STATE, verifications_fn=verifications)
 
 
+def merged_save(project, iid, merged_ms=None, repo="", known=None):
+    """`known`: the workspace's name, path and MR as the forge has it now, which wins over the last scan's row (or stands in for none)."""
+    row, mr = _mr_row(project, iid, (known or {}).get("path")), {k: v for k, v in ((known or {}).get("mr") or {}).items() if v}
+    if row:
+        was = row["mr"]
+        if mr.get("sha") and was.get("sha") != mr["sha"]:  # its checks and approvals were the older commit's
+            was = {k: v for k, v in was.items() if k not in ("pipeline", "approvals")}
+        row = {**row, "mr": {**was, **mr}}
+    elif known and f"{project}#{iid}" in verifications():  # verified: a change of yours, never a review
+        row = {**known, "project": project, "mr": {"iid": int(iid), **mr}}
+    return _verify_store.merged_save(row, merged_ms, repo, state=STATE, verifications_fn=verifications)
+
+
+def merged_keep(path, repo=""):
+    """A workspace deleted by hand, as cleanup does: Runway still lists its change if the last scan saw it merged."""
+    try:
+        rows = json.loads((STATE / "last.json").read_text()).get("rows") or ()
+    except (OSError, ValueError, AttributeError):
+        return False
+    row = next((r for r in rows if isinstance(r, dict) and r.get("path") == path and (r.get("mr") or {}).get("state") == "merged"), None)
+    return _verify_store.merged_save(row, None, repo, state=STATE, verifications_fn=verifications) if row else False
+
+
+def merged_rows():
+    return _verify_store.merged_rows(state=STATE)
+
+
 def verify_triage(project, iid, sha, provable, rig_only=None):
     return _verify_store.verify_triage(project, iid, sha, provable, rig_only, state=STATE, verifications_fn=verifications)
 
@@ -980,10 +958,6 @@ def waivable(defects, unproven):
     return _verify_store.waivable(defects, unproven, config=CONFIG, verify_grade_mod=verify_grade)
 
 
-def _note_line(x):
-    return _verify_store.note_line(x)
-
-
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                       scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
                       required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
@@ -998,12 +972,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
     )
 
 
-def _mr_row(project, iid):
-    return _verify_store.mr_row(project, iid, state=STATE)
-
-
-def _workspace_path_for_mr(project, iid, workspace=""):
-    return _verify_store.workspace_path_for_mr(project, iid, workspace, state=STATE)
+def _mr_row(project, iid, path=None):
+    return _verify_store.mr_row(project, iid, path, state=STATE)
 
 
 def _trigger_verify_microtick(project, iid, workspace="", spawn=True, reason="verify"):
@@ -1026,19 +996,16 @@ def _verification_pins(project, iid, workspace):
 
 def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
                   scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider="",
-                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
+                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True,
+                  quality=()):
     return _verify_store.verify_record(
         project, iid, verdict, gl=_SELF, sha=sha, summary=summary, evidence=evidence,
         defects=defects, unproven=unproven, screenshots=screenshots, scores=scores, gates=gates,
         tier=tier, runner=runner, scenarios=scenarios, telemetry=telemetry, comparisons=comparisons,
         provider=provider, workspace=workspace, trigger_microtick=trigger_microtick,
         required_gates=required_gates, docs_fasttrack=docs_fasttrack,
-        required_scenarios=required_scenarios, revision_verified=revision_verified,
+        required_scenarios=required_scenarios, revision_verified=revision_verified, quality=quality,
     )
-
-
-def _load_grade_file(path_str):
-    return _verify_store.load_grade_file(path_str)
 
 
 _GRADE_LISTS = _verify_store._GRADE_LISTS
@@ -1059,20 +1026,6 @@ def _diff_plan(project, iid, sha, workspace=""):
     )
 
 
-def _repo_root(path):
-    return _verify_store.repo_root(path)
-
-
-def _checkout_at(path, sha):
-    return _verify_store.checkout_at(path, sha)
-
-
-def _diff_files(path, target, sha):
-    import local_gates  # noqa: PLC0415
-
-    return _verify_store.diff_files(path, target, sha, local_gates_mod=local_gates)
-
-
 def _verify_tier_and_gates(a, gf):
     import verify_grade  # noqa: PLC0415
 
@@ -1085,10 +1038,6 @@ def verify_cli(args):
 
 def release_milestone(project, forge="gitlab"):
     return _forge.release_milestone(project, forge=forge, gl=_SELF)
-
-
-def _gl_mr_subfetches(project, base, mr):
-    return _forge.gl_mr_subfetches(project, base, mr, gl=_SELF)
 
 
 def mr_details(project, iid, forge="gitlab"):
@@ -1337,14 +1286,6 @@ APPROVAL_RULES_MISS_TTL = _forge.APPROVAL_RULES_MISS_TTL
 _APPROVAL_RULES_LOCK = _forge._APPROVAL_RULES_LOCK
 
 
-def _load_approval_rules(f):
-    return _forge.load_approval_rules(f)
-
-
-def _save_approval_rules(f, key, entry):
-    _forge.save_approval_rules(f, key, entry, state_dir_fn=_ensure_state_dir)
-
-
 def gh_branch_rules(project, branch):
     return _forge.gh_branch_rules(project, branch, gl=_SELF)
 
@@ -1581,22 +1522,6 @@ def _check_verify(proj, mr, workspace=None):
     return _evaluator.check_verify(proj, mr, workspace, gl=_SELF)
 
 
-def _check_pipeline(mr):
-    return _evaluator.check_pipeline(mr)
-
-
-def _check_threads(mr):
-    return _evaluator.check_threads(mr, gl=_SELF)
-
-
-def _check_metadata(step, mr, ws, milestone):
-    return _evaluator.check_metadata(step, mr, ws, milestone, gl=_SELF)
-
-
-def _blocked_merge(mr, opts):
-    return _evaluator.blocked_merge(mr, opts)
-
-
 def _audited_merge(ws, mr, merge, *, full_send=False):
     return _evaluator.audited_merge(ws, mr, merge, full_send=full_send, gl=_SELF)
 
@@ -1611,22 +1536,6 @@ def _check_merge(mr, ws):
 
 def check(step, mr, ws, milestone):
     return _evaluator.check(step, mr, ws, milestone, gl=_SELF)
-
-
-def _step_result(proj, step, hit, name):
-    return _evaluator.step_result(proj, step, hit, name, gl=_SELF)
-
-
-def _parked_step(ws, mr):
-    return _evaluator.parked_step(ws, mr, gl=_SELF)
-
-
-def _goal_step(ws, milestone, name, steps):
-    return _evaluator.goal_step(ws, milestone, name, steps, gl=_SELF)
-
-
-def _review_step(mr, me):
-    return _evaluator.review_step(mr, me, gl=_SELF)
 
 
 def evaluate(ws, mr, milestone):
@@ -2635,7 +2544,7 @@ RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "netw
 FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
 # Failures a repo's row rides out (carried, quiet) for stale_forge_max_secs when its forge isn't down: the blips, and an
 # auth failure on some repos only (a token renewed partway through a scan). The rest (404, rejected) are lasting at once.
-STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "disk_full", "other"}  # other: a forge reply nothing recognises (a proxy page)
+STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "disk_full", "ssh_mux", "other"}  # other: a forge reply nothing recognises (a proxy page)
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
 
 
@@ -3915,8 +3824,12 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     named, unname = _which_repo(key, ws)
     text = named(text)
-    q = None
-    if reuse and reuse.get("acts"):
+    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
+    if q == "later":
+        return None
+    if q:  # answered already: nothing about it is asked, whatever the caller wanted
+        reuse, ask, never_auto, verbatim = None, False, False, False
+    elif reuse and reuse.get("acts"):
         q = ({f: reuse[f] for f in ("options", "shown", "acts")}
              | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None,
                 "asked_why": {"reason": "never_auto" if never_auto else "reuse", "bar": None, "tree": ""}})
@@ -3950,6 +3863,19 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         if publication and q:
             q["binding"] = publication
         return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
+
+
+def _yolo_question(text, key, ws, kind, ask, auto_ok, yours):
+    """In YOLO mode, the answer to a question about one Full send workspace (scripts/yolo.py), or None to ask it as usual.
+    yours: you opened its answer window."""
+    if yours or (key or "").startswith("@undo:") or not _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
+        return None
+    try:
+        yolo = _mod("yolo")
+        return yolo.question(text, key, ws, kind, ask, auto_ok) if yolo.on() else None
+    except Exception as e:  # noqa: BLE001 - the question still goes out
+        diag.event("ping", ping_kind=kind, op="yolo", err=type(e).__name__)
+        return None
 
 
 def _full_send_of(keys, *, generation=False):
@@ -4072,7 +3998,13 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
     late = ""
     if q["auto"] is not None and not _composed_matches(q, saved, decisions_mod):
         late = "scan_moved"  # the scan moved on or two same-named workspaces split between compose and the record
-    elif q["auto"] is not None and _outcome_held(rid, decisions_mod):
+        if q.get("yolo"):  # written for where it was: the next tick answers for where it is
+            with decisions_mod.book() as recs:
+                for r in recs:
+                    if r["id"] == rid:
+                        r["closed"] = "superseded"
+            return None
+    elif q["auto"] is not None and not q.get("yolo") and _outcome_held(rid, decisions_mod):
         late = "outcome_held"
     if late:
         q = q | {"auto": None}
@@ -4247,6 +4179,8 @@ def _checked_loop(prop, q, *args):
 
 def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask):
     """Resolve loop hold, autonomy proposal, and Full send context for a ping."""
+    if q and q.get("yolo"):
+        return None, None, None, q
     if q and (q.get("loop") or ask or not slug):
         loop = q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
                                  if q.get("auto") is not None else None)
@@ -4355,7 +4289,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     tier 2: preselected in the app). proactive: only when autonomy.gate() lets it interrupt; held: returns {"held": gate}.
     ask: always ask, no proposal (an undo asking again)."""
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
-    if key and not ask:
+    if key and not ask and not (q and q.get("yolo")):  # yolo.question counts its own tries
         if back := _recover_auto(text, key, decisions_mod, autonomy_mod, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
@@ -4390,6 +4324,8 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
             return done
         prop, auto_failed = None, True
     if q and q["auto"] is not None:
+        if q.get("yolo"):
+            delivery_meta = delivery_meta | {"delivery": "board"}  # no banner: the daily digest has it
         diag.event("ping", **trail)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
     deadline = _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod)
@@ -4476,6 +4412,20 @@ def resolve(key, why, only=None):
         pinged({k: t for k, t in pinged().items() if k not in keys})
 
 
+def release_closed_key(key):
+    """Remove `key` from `pinged.json` under `ping.lock` only when no open record owns it (never closes a newly opened question)."""
+    _ensure_state_dir()
+    dec = _mod("decisions")
+    with (STATE / "ping.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if any(r.get("key") == key and dec.is_open(r) for r in dec.load()):
+            return False
+        cur = pinged()
+        if key in cur:
+            pinged({k: t for k, t in cur.items() if k != key})
+        return True
+
+
 def grouped_moot(names, asked, rows):
     """A grouped question is moot once every workspace it names has finished or gone since it was asked.
     asked: their situations in its decision record, which is the last scan's view of them. One already finished then (a deploy,
@@ -4549,7 +4499,12 @@ def stuck_moot(key, rec, row, card):
             return "publication handoff changed"
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
-        return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
+        head = local_gates.head_sha(row["path"])
+        if key.startswith(fullsend.hold_key(row, head, status)):
+            return ""
+        if fullsend.publish_answer_covers(row, rec, head, status):
+            return ""
+        return "its local work changed"
     if ":rebase@" in key:
         return working if row.get("rebase") else "the rebase is over"
     if ":asked@" in key:
@@ -4749,14 +4704,15 @@ SCAN_TOOLS = {"glab": "GitLab", "gh": "GitHub", "wt": "Worktrunk", "orca": "Orca
               "tmux": "tmux", "cmux": "cmux", "herdr": "herdr", "t3": "t3"}
 SCAN_WHY = {"auth": "sign-in needed", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
             "sso": "wants your organization's single sign-on", "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
-            "transient": "server error", "permission": "permission denied", "disk_full": "disk full"}
+            "transient": "server error", "permission": "permission denied", "disk_full": "disk full",
+            "ssh_mux": "shared SSH connection failed"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
 SCAN_FIX_LIMIT = {"gh": "its hourly limit can take up to an hour to reset, then ↻"}
 SCAN_FIX_CLASS = {"sso": "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻",
                   "rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
                   "missing": "install it or put it on the scan's PATH, then ↻",
                   "transient": "try ↻ again", "network": "check your connection, then ↻",
-                  "disk_full": "free up disk space, then ↻"}
+                  "disk_full": "free up disk space, then ↻", "ssh_mux": "try ↻ again"}
 
 
 def _class_fix(cls, tool, host=None):
