@@ -353,13 +353,13 @@ import XCTest
             title("Remember who signed in")
             see(text("Where should sessions be kept?"))
             shot("workspace-" + look)
-            let field = app.descendants(matching: .any)["words"].frame
+            let typed = app.descendants(matching: .any)["words"], field = typed.frame, own = Set(typed.descendants(matching: .any).allElementsBoundByIndex.map(\.label))
             if look == "dark" { line = field.height }
             if look == "large" { XCTAssertGreaterThan(field.height, line * 1.7, "one line would be 58 points and two are 94: the prompt wraps rather than being cut off") }
-            var covered: Set<String> = []  // what starts under the message field: XCTest may still call it hittable, so it's judged by place, then measured in the open
+            var covered: Set<String> = []  // words the message field hides, wholly or in part: XCTest may still call them hittable, so they're judged by place too, then measured in the open
             let fine = readable()
             found += try audit("workspace", look, wide: true) { i in
-                guard i.auditType == .contrast, let e = i.element, e.elementType == .staticText, e.frame.minY >= field.minY, !field.contains(e.frame) else { return fine(i) }
+                guard i.auditType == .contrast, let e = i.element, e.elementType == .staticText, !own.contains(e.label), !e.isHittable || e.frame.maxY > field.minY else { return fine(i) }
                 covered.insert(e.label)
                 return true
             }
@@ -367,7 +367,8 @@ import XCTest
             shot("workspace-lower-" + look)
             let open = app.screenshot().image
             for words in covered.sorted() {
-                let place = app.staticTexts[words].frame
+                let e = app.staticTexts[words], place = e.frame
+                XCTAssertTrue(e.isHittable, "\(words) is still hidden after the scroll")
                 XCTAssertLessThanOrEqual(place.maxY, field.minY, "\(words) is still under the message field")
                 XCTAssertGreaterThanOrEqual(contrast(open, place), 4.5, "workspace-lower-\(look): \(words) is hard to read")
             }
