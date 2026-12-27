@@ -2043,8 +2043,9 @@ final class Core: ObservableObject {
     /// Classifies a turn process's stderr for `lostText`. For exit 255 (SSH), scans newest-line-first with OpenSSH-specific
     /// phrases rather than `Diag.classify`'s broader HTTP/CLI telemetry regexes so hostnames like `login.example.com` or
     /// pre-auth banners don't disguise a network, timeout, or mux failure as an authentication error. A trailing proxy-close
-    /// line (`Connection closed by UNKNOWN port 65535`, and any `kex_exchange_identification` close before it) acts only as a
-    /// `"network"` fallback so a jump host's auth/timeout error above it still wins.
+    /// line (`Connection closed by UNKNOWN port 65535`, and any `kex_exchange_identification` close before it) falls back to
+    /// `"network"` only when no other non-blank diagnostic sits above it; any classified cause above it wins, and an
+    /// unclassified error above it returns `"other"` instead of blaming a lost connection.
     static func exitStderrClass(_ stderrTail: String, code: Int32) -> String {
         guard code == 255 else { return Diag.classify(stderrTail) }
         if stderrTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "none" }
@@ -2057,8 +2058,9 @@ final class Core: ObservableObject {
         ]
         let proxyClose = "Connection closed by UNKNOWN port 65535"
         let kexClose = "kex_exchange_identification: Connection closed by remote host"
-        var sawProxyClose = false
+        var sawProxyClose = false, sawUnmatched = false
         for line in stderrTail.split(whereSeparator: \.isNewline).reversed() {
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
             if line.range(of: proxyClose, options: .caseInsensitive) != nil {
                 sawProxyClose = true
                 continue
@@ -2069,8 +2071,9 @@ final class Core: ObservableObject {
             for (cls, pattern) in sshClasses where line.range(of: pattern, options: opts) != nil {
                 return cls
             }
+            sawUnmatched = true
         }
-        return sawProxyClose ? "network" : "other"
+        return (sawProxyClose && !sawUnmatched) ? "network" : "other"
     }
 
     /// Why a turn ended without its reply: a Mac with no greenlight to run, a full disk, a script traceback, or an ssh exit

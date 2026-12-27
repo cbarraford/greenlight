@@ -2959,6 +2959,21 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ex.next = RPCResult(stdout: "", stderrTail: "Connection closed by UNKNOWN port 65535\n", exitCode: 255)
         c.send("proxy silent drop")
         let proxyDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "kex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy kex drop")
+        let proxyKexDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "/bin/sh: 1: no-such-proxy: not found\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy missing bin")
+        let proxyMissingMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "proxy: failed to open tunnel\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy err")
+        let proxyErrMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "command-line line 0: Bad configuration option: bogus\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy bad opt")
+        let proxyBadOptMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "channel 0: open failed: administratively prohibited: open failed\nstdio forwarding failed\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy forbidden fwd")
+        let proxyForbidMsg = c.msgs.last?.text ?? ""
         ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Network is down\n", exitCode: 255)
         c.send("net down")
         let netDownMsg = c.msgs.last?.text ?? ""
@@ -3004,6 +3019,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && proxyAuthMsg == "SSH authentication to srv failed (exit 255)."
               && proxyTimeoutMsg == "Connection to srv timed out (exit 255)."
               && proxyDropMsg == "Lost the connection to srv (exit 255)."
+              && proxyKexDropMsg == "Lost the connection to srv (exit 255)."
+              && proxyMissingMsg == "SSH to srv failed (exit 255)."
+              && proxyErrMsg == "SSH to srv failed (exit 255)."
+              && proxyBadOptMsg == "SSH to srv failed (exit 255)."
+              && proxyForbidMsg == "SSH to srv failed (exit 255)."
               && netDownMsg == "Lost the connection to srv (exit 255)."
               && connAbortMsg == "Lost the connection to srv (exit 255)."
               && addrMacMsg == "Lost the connection to srv (exit 255)."
