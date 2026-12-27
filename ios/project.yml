@@ -66,6 +66,7 @@ targets:
       base:
         SWIFT_VERSION: "5.0"
         PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID).live
+        SWIFT_OBJC_INTERFACE_HEADER_NAME: ""  # nothing here is for Objective-C, and the script that copies the header fails when it has to replace one
   Notify:  # puts the question's words on a push
     type: app-extension
     platform: iOS

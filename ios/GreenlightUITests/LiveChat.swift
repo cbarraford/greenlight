@@ -189,10 +189,21 @@ import XCTest
         XCTAssertEqual(try sent, ["Where are we?"], "Chief got it once")
     }
 
-    /// Another host's question, opened from Notification Center over the call: asking Chief about it goes to that host's conversation.
+    /// Another host's question, opened from its banner during a call: asking Chief about it goes to that host's conversation.
     func testAnotherHostsQuestionKeepsWhatWaited() throws {
+        try openAnotherHostsQuestion { _ in XCUIDevice.shared.press(.home) }
+    }
+
+    /// The same from a banner over Control Center, which leaves the call on until the question opens.
+    func testAnotherHostsQuestionOverControlCenterKeepsWhatWaited() throws {
+        try openAnotherHostsQuestion(callGoesOn: true) { phone in
+            phone.coordinate(withNormalizedOffset: .init(dx: 0.93, dy: 0.001)).press(forDuration: 0.1, thenDragTo: phone.coordinate(withNormalizedOffset: .init(dx: 0.93, dy: 0.6)))
+        }
+    }
+
+    private func openAnotherHostsQuestion(callGoesOn: Bool = false, leave: (XCUIApplication) -> Void) throws {
         let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        defer { phone.terminate() }  // leaves Notification Center
+        defer { phone.terminate() }  // leaves whatever covers the app
         vault = ""
         launch("-fresh", "1", "-live-silent", "1", "-pushes", host2.base.absoluteString)
         try pair(host)
@@ -209,11 +220,11 @@ import XCTest
         try until("Chief started") { try host.heard == 1 }
         try host("say", ["words": "And receipts"])
         see(text("Next: “And receipts”"))
+        leave(phone)  // no banner shows over an app in use
         try host2.ask("job")
-        RunLoop.current.run(until: .now + 3)  // no banner shows over an app in use
-        phone.coordinate(withNormalizedOffset: .init(dx: 0.3, dy: 0.001)).press(forDuration: 0.1, thenDragTo: phone.coordinate(withNormalizedOffset: .init(dx: 0.3, dy: 0.9)))
         let n = phone.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'NotificationShortLookView' AND label CONTAINS 'The nightly job failed twice'")).firstMatch
-        see(n)
+        see(n, 30)
+        if callGoesOn { XCTAssertTrue(app.staticTexts["call-state"].exists, "the call is still on") }
         n.tap()
         see(app.buttons["Ask Chief about this…"])
         app.buttons["Ask Chief about this…"].tap()

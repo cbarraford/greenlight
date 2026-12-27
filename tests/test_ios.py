@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -671,3 +672,13 @@ def test_gl_sim_ax_driver_and_dash_preview_thumbs(gl_home, tmp_path, monkeypatch
         assert snap["ok"] is True and snap["run"]["platform"] == "ios"
         spawn.assert_called_once()
     assert dash.tree_preview(str(ws), json.dumps({"action": "stop"}))["ok"] is True
+
+
+def test_no_library_copies_an_objective_c_header():
+    """XcodeGen's script for that can't replace a header it copied before: the script sandbox refuses it, and every later build fails."""
+    spec = (Path(__file__).resolve().parents[1] / "ios/project.yml").read_text(encoding="utf-8")
+    targets = re.split(r"(?m)^  (?=\w+:)", spec.partition("\ntargets:\n")[2])
+    libraries = [t for t in targets if "type: library.static" in t]
+    assert libraries
+    for t in libraries:
+        assert 'SWIFT_OBJC_INTERFACE_HEADER_NAME: ""' in t, t.partition(":")[0]
