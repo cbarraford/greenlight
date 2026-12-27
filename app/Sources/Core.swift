@@ -477,14 +477,14 @@ final class Core: ObservableObject {
     }
     /// Buttons pressed since Chief's last turn (acted), oldest first. The next turn takes them (start), and gives them back if it fails.
     var doneSince: [String] = []
-    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8192
+    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8000  // chat.py done_note keeps the first 8000 characters
     static let doneMore = "- (more buttons before these, not listed)"
-    /// Collapses newlines and caps one `--done` line to `doneLineMaxBytes` UTF-8 bytes so an approval or button payload can't bloat ssh argv.
-    static func boundDoneLine(_ line: String) -> String {
+    /// Collapses newlines and caps one `--done` line to `limit` UTF-8 bytes so an approval or button payload can't bloat ssh argv.
+    static func boundDoneLine(_ line: String, limit: Int = doneLineMaxBytes) -> String {
         let flat = line.split(whereSeparator: \.isNewline).joined(separator: " ")
-        guard flat.utf8.count > doneLineMaxBytes else { return flat }
+        guard flat.utf8.count > limit else { return flat }
         let ellipsis = "…"
-        let budget = max(0, doneLineMaxBytes - ellipsis.utf8.count)
+        let budget = max(0, limit - ellipsis.utf8.count)
         var out = "", bytes = 0
         for ch in flat {
             let n = String(ch).utf8.count
@@ -492,6 +492,13 @@ final class Core: ObservableObject {
             out.append(ch); bytes += n
         }
         return out + ellipsis
+    }
+    /// The line for a denied card. Its calls share the line's bytes evenly, so one long command never hides that another was denied too.
+    static func deniedLine(_ whats: [String]) -> String {
+        let head = "Denied: ", sep = ", ", whole = head + whats.joined(separator: sep)
+        guard whole.utf8.count > doneLineMaxBytes, !whats.isEmpty else { return boundDoneLine(whole) }
+        let share = (doneLineMaxBytes - head.utf8.count) / whats.count - sep.utf8.count
+        return boundDoneLine(head + whats.map { boundDoneLine($0, limit: share) }.joined(separator: sep))
     }
     /// Caps `--done` by line count (`doneCap`) and total UTF-8 byte length (`doneMaxBytes`), keeping the newest lines.
     static func boundDone(_ all: [String]) -> [String] {
@@ -1536,7 +1543,7 @@ final class Core: ObservableObject {
         approvalsRev &+= 1
         saveTranscript()
         if sameHost(h, chatHost) {
-            keepDone(doneSince + ["Denied: " + m.approvals.map(\.what).joined(separator: ", ")])
+            keepDone(doneSince + [Core.deniedLine(m.approvals.map(\.what))])
         }
         next()
     }

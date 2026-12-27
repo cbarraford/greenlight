@@ -34,7 +34,7 @@ final class SshMux {
     private var swept = false
     var onRetire: () -> Void = {}
 
-    init(name: String = "mux") {
+    init(name: String) {
         self.name = name
     }
 
@@ -52,7 +52,7 @@ final class SshMux {
         return dir
     }
 
-    static func socketPath(dir: String, pool: String = "mux", host: String, devArgs: [String], slotId: Int, pid: pid_t = getpid()) -> String {
+    static func socketPath(dir: String, pool: String, host: String, devArgs: [String], slotId: Int, pid: pid_t = getpid()) -> String {
         let key = ([host] + devArgs).joined(separator: "\0")
         let digest = Data(SHA256.hash(data: Data(key.utf8))).prefix(6).map { String(format: "%02x", $0) }.joined()
         return "\(dir)/\(pid)-\(pool)-\(digest)-\(slotId).sock"  // ~47 bytes, well under macOS 104-byte sun_path limit

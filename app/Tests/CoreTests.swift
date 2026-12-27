@@ -103,6 +103,17 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     hugeMsg.approvals = [Approval(id: "0123456789ab", tool: "Bash", what: String(repeating: "x\n", count: 50_000))]
     mainC.deny(hugeMsg)
     let hugeDeniedLine = mainC.doneSince.last ?? ""
+    // A card's calls share the line: a long first command must not hide that the second was denied too
+    let pairMsg = Msg(.greenlight, "needs approval")
+    pairMsg.approvals = [Approval(id: "0123456789ac", tool: "Bash", what: "cat <<EOF\n" + String(repeating: "é\n", count: 5_000)),
+                         Approval(id: "0123456789ad", tool: "Bash", what: "git push origin main")]
+    mainC.deny(pairMsg)
+    let pairLine = mainC.doneSince.last ?? ""
+    let manyLine = Core.deniedLine((0..<40).map { "call\($0) " + String(repeating: "y", count: 200) })
+    check("core: a denied card names every call, however long the first is (#986)",
+          pairLine.hasPrefix("Denied: cat <<EOF é") && pairLine.hasSuffix("…, git push origin main") && pairLine.utf8.count <= Core.doneLineMaxBytes
+          && (0..<40).allSatisfy { manyLine.contains("call\($0) ") } && manyLine.utf8.count <= Core.doneLineMaxBytes
+          && Core.deniedLine(["orca host list", "ls"]) == "Denied: orca host list, ls")
     mainC.doneSince = [hugeLine]
     mainC.send("after huge done")
     let hugeSent = sent.last ?? ""
@@ -2840,9 +2851,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               String(decoding: out, as: UTF8.self).contains("direct-pty-ok"))
 
         let longHost = String(repeating: "h", count: 60) + ".example.internal"
-        let s1 = SshMux.socketPath(dir: "/tmp/gl-mux-501", host: longHost, devArgs: [], slotId: 1, pid: 99999)
-        let s2 = SshMux.socketPath(dir: "/tmp/gl-mux-501", host: longHost, devArgs: [], slotId: 2, pid: 99999)
-        let sDev = SshMux.socketPath(dir: "/tmp/gl-mux-501", host: longHost, devArgs: ["-o", "ProxyCommand=nc -U x"], slotId: 1, pid: 99999)
+        let s1 = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "rpc", host: longHost, devArgs: [], slotId: 1, pid: 99999)
+        let s2 = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "rpc", host: longHost, devArgs: [], slotId: 2, pid: 99999)
+        let sDev = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "rpc", host: longHost, devArgs: ["-o", "ProxyCommand=nc -U x"], slotId: 1, pid: 99999)
         let sTerm = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "term", host: longHost, devArgs: [], slotId: 1, pid: 99999)
         let sRpc = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "rpc", host: longHost, devArgs: [], slotId: 1, pid: 99999)
         check("sshMux: socketPath stays well under macOS 104-byte sun_path limit and isolates slots/devArgs/pools",

@@ -82,19 +82,22 @@ func sshTest() -> Never {
             try? origCfg.write(toFile: sshCfgPath, atomically: true, encoding: .utf8)
             unlink(userCmSock)
         }
+        // The user's own master, already up: ControlMaster=no alone would still go through it
+        let userMaster = Subprocess.runBounded(exe: sshBin, args: ["-o", "BatchMode=yes", host, "true"], timeout: 30)
+        let userUp = userMaster.succeeded && SshMux.socketReady(userCmSock)
+        defer { _ = Subprocess.runBounded(exe: sshBin, args: ["-O", "exit", host], timeout: 10) }
         let nDirect = logins()
         let directCmd = "echo direct-no-cm"
         let directRpc = rpc(directCmd, mux: false)
-        let cmCreated = FileManager.default.fileExists(atPath: userCmSock)
         Diag.q.sync {}
         let diagLines = (try? String(contentsOf: Diag.url, encoding: .utf8))?.split(separator: "\n") ?? []
         let lastSshExit = diagLines.reversed().compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
             .first { $0["kind"] as? String == "ssh_exit" }
         let expectedBytes = remoteArgv(directCmd, on: host).1.last?.utf8.count
-        check("ssh direct: mux:false ignores ssh_config ControlMaster auto and logs cmd_bytes on ssh_exit (#986)",
-              directRpc.out == ["direct-no-cm"] && directRpc.result?.exitCode == 0 && !cmCreated && logins() == nDirect + 1
+        check("ssh direct: mux:false signs in by itself beside a live ssh_config ControlMaster and logs cmd_bytes on ssh_exit (#986)",
+              directRpc.out == ["direct-no-cm"] && directRpc.result?.exitCode == 0 && userUp && logins() == nDirect + 1
               && (lastSshExit?["cmd_bytes"] as? Int) == expectedBytes,
-              "\(said(directRpc)) cmCreated \(cmCreated) logins \(nDirect)→\(logins()) cmd_bytes \(String(describing: lastSshExit?["cmd_bytes"])) expected \(String(describing: expectedBytes))")
+              "\(said(directRpc)) userUp \(userUp) logins \(nDirect)→\(logins()) cmd_bytes \(String(describing: lastSshExit?["cmd_bytes"])) expected \(String(describing: expectedBytes))")
     } else {
         check("ssh direct: readable loopback ssh_config", false, sshCfgPath)
     }
