@@ -135,12 +135,15 @@ def _stand(copies: list[dict[str, Any]], asked: set[int]) -> tuple[dict[str, Any
 def _decided(p: dict[str, Any], since: float) -> list[dict[str, Any]]:
     """What Chief settled here. One it answered and then carried out is logged twice: the second says why, the first only how to undo it."""
     out: list[dict[str, Any]] = []
+    carried: list[dict[str, Any]] = []
     for e in p.get("activity") or []:
         said, why = str(e.get("summary") or ""), str(e.get("detail") or "")
         if e.get("kind") != "decided" or e.get("ok") is False or (e.get("ts") or 0) < since or NOT_CHIEF.match(said):
             continue
         out.append({"what": _cap(re.sub(r"^Chief\s+", "", said))[:MAX_TEXT], "why": "" if why.startswith("undo: ") else why[:600], "goal": title(p), "workspace": p["name"], "at": int(e["ts"])})
-    for chose in sorted((d for d in out if d["what"].startswith("Chose: ")), key=lambda d: d["at"]):
+        if out[-1]["what"].startswith("Chose: ") and not e.get("model"):  # with a model, it judged something new
+            carried.append(out[-1])
+    for chose in sorted(carried, key=lambda d: d["at"]):
         said = ("Answered for you: " + chose["what"].removeprefix("Chose: "))[:MAX_TEXT]
         if before := [d for d in out if d["what"] == said and d["at"] <= chose["at"]]:
             out.remove(max(before, key=lambda d: d["at"]))  # its own answer, and no earlier one that was never carried out

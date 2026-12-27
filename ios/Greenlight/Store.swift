@@ -159,13 +159,11 @@ struct Draft {
         guard var g = copies.min(by: { stand($0.kind, $0.driven > 0) < stand($1.kind, $1.driven > 0) }),
               let name = copies.min(by: { ($0.id.hasPrefix("campaign ") ? 0 : 1, $0.id) < ($1.id.hasPrefix("campaign ") ? 0 : 1, $1.id) }) else { return nil }
         (g.id, g.title) = (name.id, name.title)  // the same whichever copy is urgent
-        let parts = parts(copies)
-        // what a copy counts and doesn't list: merges whose workspaces are gone
-        let more = copies.filter { $0.progress.unit == "parts" }.map { c in (of: c.progress.of - (c.parts?.count ?? 0), done: c.progress.done - (c.parts ?? []).count { $0.kind == .done }) }
+        let parts = parts(copies), told = copies.map(\.progress).filter { $0.unit == "parts" }
         if let first = parts.first, copies.allSatisfy({ $0.parts?.isEmpty == false }) { (g.kind, g.say) = (first.kind, first.say) }  // so it never disagrees with its page
         guard g.kind != .done else { return nil }  // each host knew of a part that another saw merge
-        let of = parts.count + max(0, more.map(\.of).max() ?? 0)
-        if of > 1 { g.progress = .init(done: min(of, parts.count { $0.kind == .done } + max(0, more.map(\.done).max() ?? 0)), of: of, unit: "parts") }
+        let of = max(parts.count, told.map(\.of).max() ?? 0)  // a count can include merges that are listed nowhere, so counts can't be added up
+        if of > 1 { g.progress = .init(done: max(parts.count { $0.kind == .done }, told.map(\.done).max() ?? 0), of: of, unit: "parts") }
         (g.driven, g.moved) = (copies.map(\.driven).max() ?? 0, copies.map(\.moved).max() ?? 0)
         return g
     }
@@ -190,10 +188,12 @@ struct Draft {
         return same.isEmpty ? goals.first { !places($0.id).isDisjoint(with: had) } : Self.goal(same.map(\.goal))
     }
 
+    private static func waits(_ copies: [(host: Host, goal: Goal)], on a: Asked) -> Bool { copies.contains { $0.host == a.host && $0.goal.asks.contains(a.q.id) } }
+
     /// The open questions a goal waits on, on any host.
     func asked(about goal: String) -> [Asked] {
         let copies = copies(goal)
-        return asked.filter { a in copies.contains { $0.host == a.host && $0.goal.asks.contains(a.q.id) } }
+        return asked.filter { Self.waits(copies, on: $0) }
     }
 
     /// The workspace a part's row opens, on the host this copy of it came from.
@@ -214,7 +214,7 @@ struct Draft {
 
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
-        joined.first { $0.copies.contains { $0.host == a.host && $0.goal.asks.contains(a.q.id) } }.flatMap { Self.goal($0.copies.map(\.goal)) }.map { "Holds up \($0.title)" } ?? a.q.headline
+        joined.first { Self.waits($0.copies, on: a) }.flatMap { Self.goal($0.copies.map(\.goal)) }.map { "Holds up \($0.title)" } ?? a.q.headline
     }
 
     // ---- the Center, across hosts

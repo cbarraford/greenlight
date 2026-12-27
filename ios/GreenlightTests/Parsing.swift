@@ -253,7 +253,7 @@ private func goalJSON(_ id: String, _ kind: String, asks: [String] = [], parts: 
 }
 
 private func partJSON(_ id: String, _ kind: String, workspace: String, driven: Bool = false) -> String {
-    #"{"id":"\#(id)","name":"n","title":"T","kind":"\#(kind)","say":"S","workspace":"\#(workspace)","driven":\#(driven)}"#
+    #"{"id":"\#(id)","title":"T","kind":"\#(kind)","say":"S","workspace":"\#(workspace)","driven":\#(driven)}"#
 }
 
 private func loftJSON(_ goals: [String], shipped: String = "", decided: String = "") -> LocalHTTP.Resp {
@@ -424,7 +424,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
     }
 
     @Test @MainActor func aGoalHasTheQuestionsAndWorkspacesOfEveryHost() async throws {
-        @Sendable func part(_ id: String, _ kind: String) -> String { #"{"id":"\#(id)","name":"n","title":"T","kind":"\#(kind)","say":"S"}"# }
+        @Sendable func part(_ id: String, _ kind: String) -> String { #"{"id":"\#(id)","title":"T","kind":"\#(kind)","say":"S"}"# }
         let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "track", asks: ["q-1"], parts: [part("a", "track"), part("b", "done")]), goalJSON("other", "track")]) }) { _ in
             .json(200, #"{"questions":[\#(questionJSON(id: "q-1")),\#(questionJSON(id: "q-2"))]}"#)
         }
@@ -473,9 +473,9 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(try await store(alone, alone).goals.map(\.detail) == ["S. 3 of 9 steps done"])
         #expect(try await store(stacked, loftJSON([goalJSON("g", "track", parts: [part("c")], progress: (0, 9, "steps"))])).goals.map(\.detail) == ["S. 1 of 3 parts done"])
         let campaign = loftJSON([goalJSON("g", "track", parts: [part("a")], progress: (3, 5, "parts"))])  // three merged, their workspaces gone
-        #expect(try await store(campaign, stacked).goals.map(\.detail) == ["S. 4 of 6 parts done"])  // and b, which the campaign's host doesn't have
-        let one = loftJSON([goalJSON("campaign c", "track", parts: [part("a")], progress: (1, 2, "parts"))]), other = loftJSON([goalJSON("a", "track", parts: [part("a"), part("c")], progress: (0, 2, "parts"))])
-        for s in [try await store(one, other), try await store(other, one)] { #expect(s.goals.map(\.detail) == ["S. 1 of 3 parts done"]) }
+        #expect(try await store(campaign, stacked).goals.map(\.detail) == ["S. 3 of 5 parts done"])
+        let tidied = loftJSON([goalJSON("campaign c", "track", parts: [part("a")], progress: (1, 2, "parts"))]), kept = loftJSON([goalJSON("campaign c", "track", parts: [part("a"), part("b", "done")], progress: (1, 2, "parts"))])
+        #expect(try await store(tidied, kept).goals.map(\.detail) == ["S. 1 of 2 parts done"], "the merge one host no longer lists is the one the other does")
     }
 
     @Test @MainActor func aGoalWithPartsOnTwoHostsIsOneAndAsUrgentAsItsPage() async throws {
@@ -493,7 +493,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         let s = try await store(loftJSON([goalJSON("campaign c", "track", asks: ["q-1"], parts: [part("#1", "track"), part("#2", "done")], progress: (1, 4, "parts"))]),
                                 loftJSON([goalJSON("#1", "off", parts: [part("#1", "off")]), goalJSON("#3", "quiet", parts: [part("#3", "quiet")]), goalJSON("#2", "quiet", parts: [part("#2", "quiet")])]))
         #expect(s.goals.map(\.id) == ["campaign c", "#3"] && s.goals.map(\.title) == ["campaign c", "#3"])
-        #expect(s.goals[0].kind == .off && s.goals[0].progress == .init(done: 0, of: 4, unit: "parts"))
+        #expect(s.goals[0].kind == .off && s.goals[0].progress == .init(done: 1, of: 4, unit: "parts"))
         #expect(s.goal("#1", had: [])?.id == "campaign c" && s.parts("#1") == s.parts("campaign c"), "a page opened before the first host answered")
         #expect(s.places("campaign c").count == 4)
     }
@@ -535,7 +535,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
     }
 
     @Test @MainActor func aGoalsWorkspaceOpensOnTheHostItCameFrom() async throws {
-        @Sendable func part(_ id: String, _ kind: String, _ more: String = #","workspace":"w""#) -> String { #"{"id":"\#(id)","name":"n","title":"T","kind":"\#(kind)","say":"S"\#(more)}"# }
+        @Sendable func part(_ id: String, _ kind: String, _ more: String = #","workspace":"w""#) -> String { #"{"id":"\#(id)","title":"T","kind":"\#(kind)","say":"S"\#(more)}"# }
         let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("other", "track", parts: [part("b", "track")]), goalJSON("g", "track", parts: [part("a", "track"), part("old", "done", "")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
         let two = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "off", parts: [part("a", "off")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
         defer { one.stop(); two.stop() }

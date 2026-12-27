@@ -161,6 +161,9 @@ def test_a_decision_carried_out_is_one_decision_and_undoing_it_is_no_reason():
     assert decided((900, "Chief answered for you: Retry it", "undo: x"), answered, chose) == [
         ("Chose: Retry it", "Runs it again"), ("Answered for you: Retry it", "")]  # the first went stale: a decision of its own
     assert decided((5, "Merged #7 (ann via chat)", "")) == []
+    judged = [{"kind": "decided", "ts": NOW - 60, "summary": "Chief chose: Retry it", "detail": "The checks failed on a new commit", "model": "fable"}]
+    judged += [{"kind": "decided", "ts": NOW - 9000, "summary": "Chief answered for you: Retry it", "detail": "undo: x"}]
+    assert len(loft(puck("live", activity=judged))["decided"]) == 2, "the same words about something new"
 
 
 def test_every_decision_of_the_day_is_listed():

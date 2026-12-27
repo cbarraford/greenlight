@@ -96,7 +96,10 @@ struct Root: View {
 
     private func stack(_ path: Binding<[Screen]>, @ViewBuilder _ home: () -> some View) -> some View {
         NavigationStack(path: path) {
-            home().navigationDestination(for: Screen.self) { screen in
+            home().overlay(alignment: .bottom) {  // the page ends at the tab bar: its glass would show the words under it, blurred and unreadable
+                Color.canvas.frame(height: 0).background(Color.canvas, ignoresSafeAreaEdges: .bottom).accessibilityHidden(true)
+            }
+            .navigationDestination(for: Screen.self) { screen in
                 Group {
                     switch screen {
                     case .answer(let id): Answer(id: id)
