@@ -1961,27 +1961,6 @@ def moved_on(d, row, dispatches=()):
 
 
 
-
-def _git_dir_stamp(p: str) -> tuple[int, ...]:
-    """Cheap stat fingerprint of a worktree's .git/index and HEAD for short-TTL local_work caching."""
-    gp = Path(p) / ".git"
-    try:
-        st = gp.stat()
-        if gp.is_file():
-            line = gp.read_text(errors="replace").strip()
-            if line.startswith("gitdir:"):
-                gd = Path(line.split(":", 1)[1].strip())
-                gp = gd if gd.is_absolute() else (Path(p) / gd)
-        parts = [st.st_mtime_ns]
-        for name in ("HEAD", "index"):
-            with contextlib.suppress(OSError):
-                fst = (gp / name).stat()
-                parts.extend(diag.stat_key(gp / name, fst))
-        return tuple(parts)
-    except OSError:
-        return ()
-
-
 def _local_work_v2(path: str, mr_sha: str) -> dict:
     """Single-fork fast path using `git status --porcelain=v2 --branch`."""
     out = git(path, "status", "--porcelain=v2", "--branch", "--untracked-files=normal")

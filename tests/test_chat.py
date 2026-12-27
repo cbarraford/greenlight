@@ -3172,7 +3172,7 @@ def test_board_note_stamps_last_full_scan_time_not_current_time(monkeypatch):
 
     # 3) Missing or invalid timestamp omits the time instead of stamping current time.
     for bad in (None, 0, -1, True, float("inf")):
-        assert chat._format_scan_time(bad) == ""
+        assert chat._cc_context.format_scan_time(bad) == ""
     seen_plain = {"key": "claude:s3", "board": None, "lines": {}, "context": {}}
     note_plain = chat.board_note("status", "claude:s3", seen_plain, (line, {}))
     assert note_plain.startswith("BOARD (greenlight's latest scan):\n"), note_plain
@@ -3550,23 +3550,23 @@ def test_stop_interrupts_live_merge_check(gl_home, monkeypatch):
 def test_identity_moved_ignores_head_only_for_commit_free_questions():
     old = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "review/me")
     pushed = ("github", "octo/app", "#42", "B", "", "main", "id-qa", "feature", "ci/agent")
-    assert chat._identity_moved(pushed, old, True) and not chat._identity_moved(pushed, old, False)
+    assert chat._identity_change(pushed, old, True) is not None and chat._identity_change(pushed, old, False) is None
     retargeted = old[:5] + ("release",) + old[6:]
-    assert chat._identity_moved(retargeted, old, True) and not chat._identity_moved(retargeted, old, False)
-    assert chat._identity_moved(pushed[:7] + ("other",) + pushed[8:], old, False)  # branch changed
-    assert chat._identity_moved(pushed[:8] + ("done/done",), old, False)  # finished meanwhile
-    assert chat._identity_moved(old[:8] + ("done/done",), old, True)
-    assert chat._identity_moved(None, old, False)
+    assert chat._identity_change(retargeted, old, True) is not None and chat._identity_change(retargeted, old, False) is None
+    assert chat._identity_change(pushed[:7] + ("other",) + pushed[8:], old, False) is not None  # branch changed
+    assert chat._identity_change(pushed[:8] + ("done/done",), old, False) is not None  # finished meanwhile
+    assert chat._identity_change(old[:8] + ("done/done",), old, True) is not None
+    assert chat._identity_change(None, old, False) is not None
 
 
 def test_only_ready_to_merge_can_change_stage_for_commit_confirmation():
     ready = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "draft ready/me")
     merge = ready[:8] + ("reviewed merge/me",)
     deploy = ready[:8] + ("merged deploy/me",)
-    assert not chat._identity_moved(merge, ready, True)
-    assert chat._identity_moved(ready, merge, True)
-    assert chat._identity_moved(deploy, merge, True)
-    assert chat._identity_moved(merge[:5] + ("release",) + merge[6:], ready, True)
+    assert chat._identity_change(merge, ready, True) is None
+    assert chat._identity_change(ready, merge, True) is not None
+    assert chat._identity_change(deploy, merge, True) is not None
+    assert chat._identity_change(merge[:5] + ("release",) + merge[6:], ready, True) is not None
 
 
 def test_answer_to_commit_free_question_after_push_is_heard(tmp_path, monkeypatch):
@@ -5640,16 +5640,16 @@ def test_issue_632_status_mentions_and_substep_or_owner_changes_keep_question():
 
     # Sub-step and owner changes on the same step do not invalidate the question
     for after in ("4.4 review/me", "4.2 review/working", "4.4 review/working"):
-        assert not chat._identity_moved(ident(2, after), pool["mr-2"], bound)
-        assert not chat._identity_moved(ident(1, after), pool["mr-1"], bound)
+        assert chat._identity_change(ident(2, after), pool["mr-2"], bound) is None
+        assert chat._identity_change(ident(1, after), pool["mr-1"], bound) is None
 
     # Head, target branch, goal, done, and lifecycle step changes still invalidate it
     assert chat._identity_change(ident(1, "4.2 review/me", sha="b" * 40), pool["mr-1"], bound) == "sha"
-    assert chat._identity_moved(ident(1, "4.2 review/me", sha="b" * 40), pool["mr-1"], bound)
+    assert chat._identity_change(ident(1, "4.2 review/me", sha="b" * 40), pool["mr-1"], bound) is not None
     assert chat._identity_change(ident(1, "4.2 review/me", target="release"), pool["mr-1"], bound) == "target_branch"
-    assert chat._identity_moved(ident(1, "4.2 review/me", target="release"), pool["mr-1"], bound)
+    assert chat._identity_change(ident(1, "4.2 review/me", target="release"), pool["mr-1"], bound) is not None
     assert chat._identity_change(ident(1, "4.2 review/me", goal="other goal"), pool["mr-1"], bound) == "goal"
-    assert chat._identity_moved(ident(1, "4.2 review/me", goal="other goal"), pool["mr-1"], bound)
+    assert chat._identity_change(ident(1, "4.2 review/me", goal="other goal"), pool["mr-1"], bound) is not None
     assert chat._identity_change(ident(1, "4.2 review/done"), pool["mr-1"], bound) == "done"
     assert chat._identity_change(ident(1, "3.1 ci/agent"), pool["mr-1"], bound) == "stage"
 
