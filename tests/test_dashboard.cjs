@@ -1659,8 +1659,13 @@ test("Runway: one MR open in two workspaces is one part, and search works while 
     assert.doesNotMatch(await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent).join()), /Part 1|Base/, "the copy isn't offered to Chief a second time");
     await row.locator(".rwyname").click();
     assert.equal(await p.locator(".rwyt.parts tbody tr").count(), 2);
+    assert.match(await p.textContent("#rwy-back"), /Runway/);
+    const head = () => p.textContent(".rwyhead h1");
+    await p.evaluate(() => openGoal(null));
+    const before = await head();
     await p.evaluate(() => { ui.q = "store"; renderMain() });
     assert.deepEqual(await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent)), ["Pick a store"]);
+    assert.deepEqual([await head(), await p.locator(".rwyhead p").count()], [before, 0], "a search narrows the lists, it doesn't say Chief drives nothing");
     await p.click(".rwyt .rwyname");
     assert.deepEqual([await p.textContent(".rwyhead h1"), await p.evaluate(() => ui.q)], ["Pick a store", ""], "opening a match ends the search");
     await p.evaluate(() => { ui.q = "nothing like it"; renderMain() });

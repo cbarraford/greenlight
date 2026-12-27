@@ -3135,7 +3135,7 @@ function topBar(fsAll){
     bar._mode = "page"; bar._page = page; bar._board = null;
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
-    bar.append(h("button", {class:"btn back", id:"pb-back", onclick: closePage}, icon("chevron-left"), ui.view !== "runway" ? "Workspaces" : ui.goal ? "Goal" : "Goals"),
+    bar.append(h("button", {class:"btn back", id:"pb-back", onclick: closePage}, icon("chevron-left"), ui.view !== "runway" ? "Workspaces" : ui.goal ? "Goal" : "Runway"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
     const busy = agentBusy(p) || (p && ui.acting[p.name] ? "Greenlight is on it" : null);
@@ -5926,18 +5926,18 @@ function renderRunway(main, keep){  // returns where to leave the scroll
   if (open && !searching()) { renderGoal(main, open); return away ? away.top : keep }  // a search looks through the goals: clearing it goes back to this one
   const find = searching(), q = ui.q.trim().toLowerCase(), hit = g => g.title.toLowerCase().includes(q) || g.ps.some(matches), now = Date.now() / 1000, since = rwyLooked(now);
   const order = RWY_URGENT, urgent = k => (order.indexOf(k) + 4) % 4, seen = find ? goals.filter(hit) : goals;
-  const tracks = seen.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))).filter(({p, g}) => g.part.has(p)).sort((a, b) => urgent(rwyPart(a.g, a.p).kind) - urgent(rwyPart(b.g, b.p).kind) || b.t.now - a.t.now);
+  const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))).filter(({p, g}) => g.part.has(p)), tracks = driven.filter(({g}) => seen.includes(g)).sort((a, b) => urgent(rwyPart(a.g, a.p).kind) - urgent(rwyPart(b.g, b.p).kind) || b.t.now - a.t.now);
   const rows = seen.filter(g => g.chief.length < g.live.length), folds = tracks.length > 0 && !find, shut = folds && !ui.rwyGoals;  // the goals Chief hasn't got (all of): a count while he has others, the list when he has none
   if (find) SEARCH.top = (tracks[0]?.g || rows[0])?.id || null;
-  const n = asks.length, T = tracks.length, calls = runwayCalls(all), merged = runwayMerged().filter(r => !find || `${goalTitle({...r.p, campaign: null})} ${mrRef(r.p.mr)}`.toLowerCase().includes(q)), judged = T ? goals.filter(g => g.chief.length) : goals;
+  const n = asks.length, T = tracks.length, calls = runwayCalls(all), merged = runwayMerged().filter(r => !find || `${goalTitle({...r.p, campaign: null})} ${mrRef(r.p.mr)}`.toLowerCase().includes(q)), drives = driven.length > 0, judged = drives ? goals.filter(g => g.chief.length) : goals;  // a search narrows the lists, never the heading
   const count = (k, one, many) => { const c = judged.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };
-  const look = rows.filter(g => !judged.includes(g) && order.includes(g.kind)).length;
+  const look = goals.filter(g => g.chief.length < g.live.length && !judged.includes(g) && order.includes(g.kind)).length;
   const {empty, part, bad, say} = boardGap(), noGoals = empty || part && !goals.length;  // no board to judge by: say that, never "Nothing needs you"
   const head = n ? `${COUNT[n] || n} answer${n === 1 ? "" : "s"} needed` : count("move", "goal ready for you", "goals ready for you") || count("off", "goal off track", "goals off track")
-    || count("needs", "goal needs you", "goals need you") || empty || part || (look || more ? T ? "Chief needs nothing from you" : "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
+    || count("needs", "goal needs you", "goals need you") || empty || part || (look || more ? drives ? "Chief needs nothing from you" : "No goal needs you" : "Nothing needs you");  // never calmer than the rows under it, or the queue
   const free = tracks.filter(({p, g}) => rwyPart(g, p).kind !== "needs").length, landed = merged.filter(r => r.ts > since).length, went = tracks.filter(({t}) => t.now - t.was > .001).length, sent = ui.rwySent && Date.now() - ui.rwySent.at < 300e3 ? ui.rwySent : null;
   const has = !free ? "" : free < T ? `Chief has the other ${free === 1 ? "change" : `${free} changes`}` : `Chief has ${T === 1 ? "the one change" : T === 2 ? "both changes" : `all ${T} changes`}`;
-  const sub = [sent && `Sent: “${short(sent.label, 80)}”.`, has && `${has}${sent && !n ? ", and will ask if that changes" : ""}.`, !T && goals.length && "Chief isn't driving anything yet.",
+  const sub = find ? "" : [sent && `Sent: “${short(sent.label, 80)}”.`, has && `${has}${sent && !n ? ", and will ask if that changes" : ""}.`, !T && goals.length && "Chief isn't driving anything yet.",
     (landed || went) && `${[landed && `${landed} merged`, went && `${went} moved forward`].filter(Boolean).join(" and ")} since you last looked.`, look && T && `${look} goal${look > 1 ? "s" : ""} without Chief could use a look.`].filter(Boolean).join(" ");
   const goalOf = it => goals.find(g => g.items.includes(it)), ask = asks.find(it => it.key === ui.rwyAsk) || asks[0], next = asks.filter(it => it !== ask);
   const row = g => h("tr", {class: "rwyrow", onclick: e => { if (!e.target.closest("button, a")) openGoal(g.id) }},
@@ -5979,7 +5979,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
 function renderGoal(main, g){
   const more = g.cur.unit === "parts" ? g.cur.of - g.ps.length : 0, asks = g.items, on = g.chief.length;
   main.append(h("div", {class: "rwy"},
-    h("nav", {class: "rwycrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "rwy-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Goals")),
+    h("nav", {class: "rwycrumb", "aria-label": "Breadcrumb"}, h("button", {type: "button", id: "rwy-back", class: "btn quiet sm", onclick: () => openGoal(null)}, icon("chevron-left", 14), "Runway")),
     h("header", {class: "rwyhead"}, h("div", {}, h("h1", {}, g.title), h("p", {}, g.ps.length > 1 || more ? `Done when ${g.cur.of === 2 ? "both" : `all ${g.cur.of}`} parts are merged` : g.ps[0].mr?.iid ? ["Done when ", prLink(g.ps[0].mr), " is merged"] : "Done when its change is merged")),
       h("div", {class: "rwyacts"}, on ? h("button", {type: "button", id: "rwy-pause", class: "btn quiet sm", title: "Chief stops driving it. The work stays where it is, in Center", onclick: () => fullSend(g.held.map(p => p.name), false, g.held)}, "Take back from Chief") : null,
         on < g.live.length ? goalDrive(g, "rwy-hand") : null,
