@@ -779,6 +779,13 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   5. Stat tiles in a 4-up grid of `label` and value.
   6. Footer with quiet links.
 - **Sizing:** it never scrolls inside itself. If content overflows, drop the tiles first.
+- **Swimlane colour** (a workspace's own lanes, in Full send and in an open Runway row): the one place colour also tells history, not only "look here". Only what the log recorded is drawn; what wasn't is left out, never guessed.
+  - **Stage:** hue is whose turn it was: `status.working` agents, `status.ci` tests, `status.needs` you. Waiting has no hue, only a dashed outline. A step entered again gets a stronger shade (32%, 52%, then solid) and its number ("Verify 2"). A step cut by turns has its name on the widest part.
+  - **Check bars:** eight short bars above a step that reported its checks, in Runway's order (does the job, bugs, reliability, security, speed, design, clean code, look and feel): `accent` passed, `accent` at half partly checked, `status.crashed` and taller for a problem, `neutral.7` not looked at. The tip names all eight.
+  - **Chief:** a decision's percentage over a bar as solid as he was sure; under 50% it is dashed.
+  - **Agents:** `status.working` only, light where the run was quiet and full where it was busy. A plain arrow at the end of a step's last run says it moved on or was sent back; its tip says why.
+  - **Tests:** a finished run ends in `accent` or `status.crashed` with its icon. A wait for a free test machine is "Busy", dashed.
+  - **Off from usual** is the numbered pin here, never a fill. **Time so far** sums whose time it was. The legend is closed until "Legend" is pressed, and the choice is kept.
 - **Timeline tip** (the swimlanes, in Full send and in an open Runway row, `#fstip`): the popover recipe on every bar and mark, 320 wide, with no buttons in it.
   - In order: what it is (`strong`) and how it ended (glyph and word); from, to and how long; why, in `body-copy`, at most 4 lines; `label` and value rows, empty ones left out; what happened inside it, at most 4 moves, failures first; anything off about it, on the needs tint. A pin on a bar opens the bar's tip.
   - Beside the pointer and under its bar, over it when there's no room, never past the window's edge. A neighbour's opens at once within 300ms.

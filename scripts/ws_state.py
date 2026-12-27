@@ -644,7 +644,9 @@ def merge(*lists):
 
 ACTIVITY_EXTRA = {"state": str, "secs": int, "agent": str, "model": str, "effort": str, "subscription": str, "prob": float,
                   "role": str, "handoff_from": str, "routed": str,  # role: verify/push/build; handoff_from/routed: token handoff
-                  "verdict": str, "score": float}  # a verifier's pass/fail/uncertain and its grade's average, out of 5
+                  "verdict": str, "score": float,  # a verifier's pass/fail/uncertain and its grade's average, out of 5
+                  "checks": str,  # what a step checked: "goal=f,bugs=p" (verify_checks)
+                  "busy": str}  # how busy an agent's run was: ten digits, start to end (transcripts.busy_string)
 BUILD_KINDS = ("conflicts", "ci", "threads")  # the moves that change the MR's code (not verify, review, or the suggested next step):
 # orchestrate.FIX_KIND's values but "verify" (not imported here: orchestrate imports this module)
 
@@ -689,6 +691,19 @@ def record_activity(name, summary, **kw):
 VERDICT_SAY = {"pass": "Verify passed", "fail": "Verify failed", "uncertain": "Verify uncertain"}
 
 
+def verify_checks(rec):
+    """What a try-out checked, as "goal=f,bugs=p": f checked, p partly, n not, x found a problem. Only what it recorded, never a guess."""
+    said = {k: v["state"][0] for k, v in (rec.get("quality") or {}).items() if v.get("state") in ("full", "part", "none")}
+    scores = rec.get("scores") or {}
+    for area, key in (("goal", "goal_fit"), ("reliability", "surface_realism"), ("ux", "ux_craft")):
+        n = (scores.get(key) or {}).get("score")
+        if area not in said and isinstance(n, int | float):
+            said[area] = "f" if n >= 4 else "p" if n >= 3 else "n"
+    if rec.get("verdict") == "fail":
+        said["goal"] = "x"
+    return ",".join(f"{k}={v}" for k, v in said.items())
+
+
 def record_verdict(project, iid, rec):
     """Log a verifier's verdict on every scanned workspace of `project`'s MR `iid`: verify.json keeps only the latest one."""
     sha, score = str(rec.get("sha") or ""), (rec.get("grade") or {}).get("average")
@@ -698,7 +713,7 @@ def record_verdict(project, iid, rec):
     summary = VERDICT_SAY[rec["verdict"]] + (f": {score:g} of 5" if isinstance(score, int | float) else "")
     for key, row in (x for rows in found.values() for x in rows):
         record_activity(key, summary, kind="verify", step="verified", sha=sha, target=(row.get("mr") or {}).get("target_branch"),
-                        detail=rec.get("summary"), ok=rec["verdict"] != "fail", ts=rec.get("ts"), verdict=rec["verdict"], score=score)
+                        detail=rec.get("summary"), ok=rec["verdict"] != "fail", ts=rec.get("ts"), verdict=rec["verdict"], score=score, checks=verify_checks(rec) or None)
 
 
 def activity_of(card, limit=30):
@@ -1036,9 +1051,14 @@ def _note_agent_done(c, row, sha, target):
         secs = total - flow.get("work_base", 0)
         flow["work_base"] = total
     agent = d.get("agent") or (row.get("agent") or {}).get("type") or "agent"
+    busy = None
+    if d and row.get("path"):
+        from dash_rpc import transcripts  # noqa: PLC0415
+
+        busy = transcripts.busy_string(row["path"], d["ts"], now) or None
     append_activity(c, f"{agent} finished {d.get('step') or 'its turn'}", kind="agent_done", step=d.get("step") or "",
                     sha=sha, target=target or "", agent=agent, model=d.get("model"), effort=d.get("effort"),
-                    secs=secs)
+                    secs=secs, busy=busy)
 
 
 def _observe_steward(c, row, old_mr, new_mr, sha, target):
