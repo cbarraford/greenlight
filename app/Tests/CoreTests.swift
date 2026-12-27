@@ -1819,51 +1819,44 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         store.open("widgets")
         check("settings: a repo with no auto-run jobs counts as loaded, and isn't asked for again", store.autoKinds.isEmpty && asks.isEmpty)
 
-        // Saved, left and come back to: the save's reply lands on a blank page, which nobody typed
+        /// Whether op's newest request for arg is still out, once every older one got a stale reply.
+        func newest(_ op: String, _ arg: String) -> Bool {
+            while asks.filter({ $0.op == op && $0.arg == arg }).count > 1 { _ = reply(op, arg, "stale") }
+            return asks.contains { $0.op == op && $0.arg == arg }
+        }
+        // Saved, left and come back to: the save's reply lands on a blank page, which nobody typed. It's loaded again, now that it's saved
         store.rules = "Mine"; store.save()
         store.open("gadgets"); store.open("widgets")
         sent = reply("lifecycle-set", "widgets", "Mine")
-        let savedShown = sent && store.rules == "Mine" && store.stages.count == 1 && !store.lifecycleEdited
-        store.rules = "Mine, and more"  // typed before this visit's own reply
-        sent = reply("lifecycle-get", "widgets", "Mine")
-        let typedKept = sent && store.rules == "Mine, and more" && store.lifecycleEdited
+        let blank = sent && !store.lifecycleLoaded && !store.lifecycleEdited
+        sent = newest("lifecycle-get", "widgets") && !store.lifecycleLoaded && reply("lifecycle-get", "widgets", "Mine")
         check("settings: a save answered after you left the repo and came back shows what was saved, never a blank page as your edit",
-              savedShown && typedKept)
+              blank && sent && store.rules == "Mine" && store.stages.count == 1 && !store.lifecycleEdited)
         replyAll("Mine"); store.rules = "Mine"
 
         store.review = "My prompt"; store.saveReview()
         sent = reply("prompt-agent-set", "widgets/review", "")
         store.pickKind("ci"); store.pickKind("review")
         sent = reply("prompt-set", "widgets/review", "My prompt") && sent
-        let promptShown = sent && store.review == "My prompt" && store.reviewOwn && !store.promptEdited
-        store.review = "My prompt, longer"
-        sent = reply("prompt-get", "widgets/review", "My prompt")
+        let promptBlank = sent && !store.promptLoaded && !store.promptEdited
+        sent = newest("prompt-get", "widgets/review") && !store.promptLoaded && reply("prompt-get", "widgets/review", "My prompt")
         check("settings: so does a prompt's save after you switched prompts and back",
-              promptShown && sent && store.review == "My prompt, longer" && store.promptEdited)
+              promptBlank && sent && store.review == "My prompt" && store.reviewOwn && !store.promptEdited)
         replyAll("My prompt"); store.review = "My prompt"
 
-        // The same trips, but the reload read the host before the save did: its older text never replaces what was saved, whichever answers first
-        for loadFirst in [false, true] {
-            let when = loadFirst ? "before" : "after"
-            store.rules = "Old"; store.save(); replyAll("Old")
-            store.rules = "New"; store.save()
-            store.open("gadgets"); store.open("widgets")
-            var ops = [("lifecycle-set", "New"), ("lifecycle-get", "Old")]
-            if loadFirst { ops.reverse() }
-            sent = ops.allSatisfy { reply($0.0, "widgets", $0.1) }
-            check("settings: a reload's older rules, answered \(when) the save, don't replace the saved ones", sent && store.rules == "New" && !store.lifecycleEdited)
-            replyAll("New")
+        // The same trips, but this visit's load read the host before the save did, and is answered first: its older text isn't yours
+        store.rules = "New"; store.save()
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-get", "widgets", "Mine") && reply("lifecycle-set", "widgets", "New")
+        check("settings: a reload's older rules, answered before the save, don't replace the saved ones", sent && store.rules == "New" && !store.lifecycleEdited)
+        replyAll("New")
+        store.review = "New"; store.saveReview()
+        sent = reply("prompt-agent-set", "widgets/review", "")
+        store.pickKind("ci"); store.pickKind("review")
+        sent = reply("prompt-get", "widgets/review", "My prompt") && reply("prompt-set", "widgets/review", "New") && sent
+        check("settings: nor does a reload's older prompt", sent && store.review == "New" && !store.promptEdited)
+        replyAll("New")
 
-            store.review = "Old"; store.saveReview(); replyAll("Old")
-            store.review = "New"; store.saveReview()
-            sent = reply("prompt-agent-set", "widgets/review", "")
-            store.pickKind("ci"); store.pickKind("review")
-            ops = [("prompt-set", "New"), ("prompt-get", "Old")]
-            if loadFirst { ops.reverse() }
-            sent = sent && ops.allSatisfy { reply($0.0, "widgets/review", $0.1) }
-            check("settings: nor does a reload's older prompt, answered \(when) the save", sent && store.review == "New" && !store.promptEdited)
-            replyAll("New")
-        }
         store.rules = "Sent"; store.save()
         store.open("gadgets"); store.open("widgets")
         sent = reply("lifecycle-get", "widgets", "New")
@@ -1879,27 +1872,37 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         sent = reply("prompt-set", "widgets/review", "Sent") && sent
         check("settings: and so does a prompt typed on its reloaded page", sent && store.review == "New, typed after" && store.promptEdited)
         replyAll("Sent"); store.review = "Sent"
-        store.setAuto("ci", 0)
-        store.open("gadgets"); store.open("widgets")
-        sent = reply("autorun-set", "widgets", "ci") && reply("autorun-get", "widgets", "stale")
-        check("settings: an auto-run switch saved before you left isn't flipped back by an older reload", sent && Set(store.autoOn.keys) == ["ci"])
-        replyAll("x")
 
-        // The save's answer takes the reload's place, so it brings the repo's host too, but never over one picked since
-        for picks in [false, true] {
-            store.save()
-            store.open("gadgets"); store.open("widgets")
-            if picks { store.setHost("auto") }
-            let hosted = #"{"stages":[{"key":"ci","req":"ci"}],"options":{"host":"mac"},"host_info":{"mode":"mac"},"rules":"Sent","source":"yours","builtins":{"ci":"CI"}}"#
-            for op in ["lifecycle-set", "lifecycle-get"] {
-                if let i = asks.firstIndex(where: { $0.op == op && $0.arg == "widgets" }) { asks.remove(at: i).done(hosted) }
+        // Use default and a save, with the host picked before you left or after you came back: the older answer never brings back the last one
+        for (op, late) in [("lifecycle-set", false), ("lifecycle-set", true), ("lifecycle-reset", false), ("lifecycle-reset", true)] {
+            func hosted(_ mode: String) -> String {
+                #"{"stages":[{"key":"ci","req":"ci"}],"options":{"host":"\#(mode)"},"host_info":{"mode":"\#(mode)"},"mode":"\#(mode)","rules":"Sent","source":"yours","builtins":{"ci":"CI"}}"#
             }
-            let want = picks ? "auto" : "mac"
-            check("settings: a save answered before the reload \(picks ? "keeps the host picked since" : "shows the repo's host")",
-                  store.options["host"] == want && store.repoHostMode == want && !store.lifecycleEdited)
-            if picks, let i = asks.firstIndex(where: { $0.op == "host-set" }) { asks.remove(at: i).done(#"{"options":{},"mode":"server"}"#) }
+            func answer(_ op: String, _ mode: String) -> Bool {
+                guard let i = asks.firstIndex(where: { $0.op == op && $0.arg == "widgets" }) else { return false }
+                asks.remove(at: i).done(hosted(mode)); return true
+            }
+            if op == "lifecycle-set" { store.save() } else { store.reset() }
+            if !late { store.setHost("auto"); sent = answer("host-set", "auto") } else { sent = true }
+            store.open("gadgets"); store.open("widgets")
+            if late { store.setHost("auto") }
+            sent = answer(op, "mac") && sent
+            sent = newest("lifecycle-get", "widgets") && answer("lifecycle-get", late ? "mac" : "auto") && sent
+            if late { sent = answer("host-set", "auto") && sent }
+            check("settings: \(op) answered after you came back keeps the host picked \(late ? "since" : "before you left")",
+                  sent && store.lifecycleLoaded && store.options["host"] == "auto" && store.repoHostMode == "auto" && !store.lifecycleEdited)
             replyAll("Sent")
         }
+
+        // Two auto-run switches saved, the second answered first, then away and back: the first's answer is no longer the latest
+        store.setAuto("ci", 0); store.setAuto("threads", 0)
+        let firstAuto = asks.firstIndex { $0.op == "autorun-set" }.map { asks.remove(at: $0) }
+        sent = reply("autorun-set", "widgets", "both")
+        store.open("gadgets"); store.open("widgets")
+        firstAuto?.done(body("autorun-set", "widgets", "first"))
+        sent = newest("autorun-get", "widgets") && !store.autoLoaded && reply("autorun-get", "widgets", "both") && sent
+        check("settings: an older auto-run save answered after you came back never hides a newer one", firstAuto != nil && sent && Set(store.autoOn.keys) == ["both"])
+        replyAll("x")
 
         // An auto-run switch flipped while an older load is out: the load's reply doesn't flip it back
         store.pick("widgets"); store.setAuto("ci", 0)

@@ -448,10 +448,11 @@ final class RulesStore: ObservableObject {
             self.got(j, for: r, clearOnChange: false, applyHost: self.hostSeqByRepo[r] == seq)
         }
     }
-    /// Whether an answer asked for at seq shows r's host: not over a later pick. One that takes a load's place (got) shows it for that load.
-    private func showsHost(_ r: String, _ seq: Int) -> Bool {
-        let now = hostSeqByRepo[r]
-        return now == seq || (repo == r && lifecycleLoading == r && now == lifecycleHostSeq)
+    /// A change answered after you left r and came back, before its page loaded: that load may have read the host before the change,
+    /// and the answer may be older than another change since. Load again instead; what's read now has them all.
+    private func reloadLifecycle(_ r: String) -> Bool {
+        guard repo == r, !lifecycleLoaded else { return false }
+        getLifecycle(r, lifecycleHostSeq); return true
     }
     private func getAuto(_ r: String) {
         autoLoadSeq += 1
@@ -622,7 +623,7 @@ final class RulesStore: ObservableObject {
     func gotAuto(_ j: [String: Any]) {
         autoKinds = (j["kinds"] as? [[String: Any]] ?? []).map { (kind: $0["kind"] as? String ?? "", when: $0["when"] as? String ?? "", gates: $0["gates"] as? [String] ?? []) }
         autoOn = j["on"] as? [String: Int] ?? [:]
-        autoRepo = repo; autoLoadSeq += 1; autoLoading = ""  // as in got
+        autoRepo = repo
     }
     func setAuto(_ k: String, _ gate: Int?) {  // saved at once; nil = off
         let r = repo, before = autoOn
@@ -631,7 +632,8 @@ final class RulesStore: ObservableObject {
         autoLoadSeq += 1; autoLoading = ""
         let s = String(decoding: (try? JSONSerialization.data(withJSONObject: autoOn)) ?? Data(), as: UTF8.self)
         call("autorun-set", r, s, onError: { [weak self] in if self?.repo == r { self?.autoOn = before } }) { [weak self] j in  // not saved: not on
-            if self?.repo == r { self?.gotAuto(j) }
+            guard let self, self.repo == r else { return }
+            if self.autoLoaded { self.gotAuto(j) } else { self.getAuto(r) }  // see reloadLifecycle
         }
     }
     func getPrompt() {
@@ -652,7 +654,6 @@ final class RulesStore: ObservableObject {
     }
     func gotReview(_ j: [String: Any]) {
         guard j["kind"] as? String == kind else { return }  // an answer for the tab you just left
-        promptLoadSeq += 1; promptLoading = ""  // as in got
         review = j["text"] as? String ?? ""; reviewDefault = j["default"] as? String ?? ""; reviewOwn = j["own"] as? Bool ?? false
         reviewVars = (j["vars"] as? [String] ?? []).map { "{\($0)}" } + ["{default}"]
         promptModel = j["model"] as? String ?? ""; promptEffort = j["effort"] as? String ?? ""
@@ -668,7 +669,8 @@ final class RulesStore: ObservableObject {
             guard let self else { return }
             self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
                 guard let self, self.repo == r else { return }
-                let edited = self.kind == k && self.promptLoaded && self.promptNow != sent && (self.promptLoadSeq == asked || self.promptEdited), typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
+                if self.kind == k && !self.promptLoaded { self.getPrompt(); return }  // see reloadLifecycle
+                let edited = self.kind == k && self.promptNow != sent && (self.promptLoadSeq == asked || self.promptEdited), typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
                 self.gotReview(j)
                 if edited { (self.review, self.reviewOwn, self.promptModel, self.promptEffort) = typed }  // typed while the save ran
                 if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
@@ -684,7 +686,6 @@ final class RulesStore: ObservableObject {
         let r = targetRepo ?? repo
         let keptHostOpt = options["host"]
         if repo == r {
-            lifecycleLoadSeq += 1; lifecycleLoading = ""  // a load still out was asked before this answer, and may hold older text
             builtins = j["builtins"] as? [String: String] ?? [:]
             stages = ((j["stages"] as? [[String: String]]) ?? []).map {
                 Stage(key: $0["key"] ?? "", req: $0["req"] ?? "", done: $0["done"] ?? "", run: $0["run"] ?? "", owner: $0["owner"] ?? "", phase: $0["phase"] ?? "",
@@ -731,10 +732,11 @@ final class RulesStore: ObservableObject {
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-set", r), on: "local", stdin: s)
             }
+            if self.reloadLifecycle(r) { return }
             // reloaded since (you left and came back): what differs from sent may be the host's older text, not yours
-            let edited = self.repo == r && self.lifecycleLoaded && self.lifecycleNow != sent && (self.lifecycleLoadSeq == asked || self.lifecycleEdited), typed = (self.stages, self.options, self.rules, self.checklist, self.intro)
-            self.got(j, for: r, clearOnChange: true, applyHost: self.showsHost(r, seq))
-            if edited {  // typed while the save ran (not a page blanked by leaving and coming back); the host saves by itself
+            let edited = self.repo == r && self.lifecycleNow != sent && (self.lifecycleLoadSeq == asked || self.lifecycleEdited), typed = (self.stages, self.options, self.rules, self.checklist, self.intro)
+            self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
+            if edited {  // typed while the save ran; the host saves by itself
                 let host = self.options["host"]
                 (self.stages, self.options, self.rules, self.checklist, self.intro) = typed; self.options["host"] = host
             }
@@ -760,7 +762,8 @@ final class RulesStore: ObservableObject {
             if !isLocalHost(host) && !uitest && !selftest {
                 self.executor.run(DashCommand.task("lifecycle-reset", r), on: "local")
             }
-            self.got(j, for: r, clearOnChange: true, applyHost: self.showsHost(r, seq))
+            if self.reloadLifecycle(r) { return }
+            self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
             if self.repo == r { self.status = "Back to the \(self.source) lifecycle." }
         }
     }
