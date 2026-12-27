@@ -154,10 +154,13 @@ def conflict_prompt(
             f"Run `{command}`.",
         )
     text = text.replace("gate push --execute --force-with-lease", "gate push --execute")
+    br = base_remote or "origin"
+    fetch_note = f"after running `git fetch --multiple origin {shlex.quote(br)}`" if br != "origin" else "after fetching"
+    refetch_note = f"run `git fetch --multiple origin {shlex.quote(br)}`" if br != "origin" else "fetch"
     return (
         text
-        + f"\nFor the integration step use only `{command}`, after fetching. If it says the source or target changed, run "
-        f"`python3 {shlex.quote(str(fullsend_script.with_name('greenlight.py')))} scan --workspace .`, fetch and run it once more. "
+        + f"\nFor the integration step use only `{command}`, {fetch_note}. If it says the source or target changed, run "
+        f"`python3 {shlex.quote(str(fullsend_script.with_name('greenlight.py')))} scan --workspace .`, {refetch_note} and run it once more. "
         "It merges the target when allowed, otherwise uses the managed rebase or stops. Respect stricter repository rules. "
         "On a merge conflict preserve both histories, resolve and commit the merge normally. Push it without force flags. "
         "Only for a managed rebase use fullsend.py rebase --continue, then add --force-with-lease --recorded-rebase "

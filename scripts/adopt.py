@@ -786,7 +786,7 @@ _FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
 def _verify_fetched_sha(fetched: str, expected: str | None, label: str) -> None:
-    if expected and _FULL_SHA_RE.fullmatch(expected) and _FULL_SHA_RE.fullmatch(fetched) and fetched != expected:
+    if expected and _FULL_SHA_RE.fullmatch(expected) and fetched != expected:
         raise RuntimeError(f"fetched {label} is {fetched[:12]}, expected {expected[:12]}")
 
 
@@ -794,8 +794,7 @@ def _fetch_adopt_base(path, c, fo):
     """Fetch the PR/MR commit from the right remote (base remote for upstream PRs/same-repo heads, origin for own fork).
     Returns `(base, want, upstream, tmp_ref, own_fork)`."""
     base_remote = fo[2] if fo else "origin"
-    own_fork = (bool(fo) and c["role"] == "author" and bool(c.get("fork"))
-                and bool(c.get("head_repo")) and c["head_repo"].lower() == fo[1].lower())
+    own_fork = bool(fo) and c["role"] == "author" and greenlight._forge.gh_matches_head_repo(c, fo[1])
     if c["role"] == "author" and (not fo or own_fork or not c.get("fork")):
         sb = c.get("source_branch")
         if not _valid_branch(sb):
@@ -805,7 +804,10 @@ def _fetch_adopt_base(path, c, fo):
             fetched = git(path, "rev-parse", "--verify", f"refs/remotes/{base_remote}/{sb}^{{commit}}")
             _verify_fetched_sha(fetched, c.get("sha"), f"{base_remote}/{sb}")
             return f"{base_remote}/{sb}", sb, None, None, False
-        git(path, "fetch", "origin", "--", f"refs/heads/{sb}")
+        if own_fork:
+            git(path, "fetch", "--", "origin", f"+refs/heads/{sb}:refs/remotes/origin/{sb}")
+        else:
+            git(path, "fetch", "origin", "--", f"refs/heads/{sb}")
         if _FULL_SHA_RE.fullmatch(c.get("sha") or "") and os.path.isdir(path):
             fetched = git(path, "rev-parse", "--verify", f"refs/remotes/origin/{sb}^{{commit}}")
             _verify_fetched_sha(fetched, c.get("sha"), f"origin/{sb}")
@@ -819,9 +821,13 @@ def _fetch_adopt_base(path, c, fo):
         want = f"mr-{c['iid']}"
     head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
     tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
-    git(path, "fetch", "--", base_remote, f"+{head}:{tmp_ref}")
-    base = git(path, "rev-parse", tmp_ref)
-    _verify_fetched_sha(base, c.get("sha"), f"{base_remote} {head}")
+    try:
+        git(path, "fetch", "--", base_remote, f"+{head}:{tmp_ref}")
+        base = git(path, "rev-parse", tmp_ref)
+        _verify_fetched_sha(base, c.get("sha"), f"{base_remote} {head}")
+    except Exception:
+        git(path, "update-ref", "-d", tmp_ref, check=False)
+        raise
     return base, want, None, tmp_ref, False
 
 

@@ -1397,7 +1397,9 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
         base, ref = _branch_base(path, git)
         if not base:
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
-        label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix("origin/") or ref
+        abbrev = git("rev-parse", "--abbrev-ref", ref).stdout.strip()
+        rem_prefix = f"{ref.partition('/')[0]}/" if "/" in ref else "origin/"
+        label = (abbrev[len(rem_prefix):] if abbrev.startswith(rem_prefix) else abbrev.removeprefix("origin/")) or ref
     elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
         base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)

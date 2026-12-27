@@ -613,19 +613,24 @@ def _same_remote_host(url_a: str, url_b: str) -> bool:
     return False
 
 
+def _resolved_base(urls: dict[str, str], bases: list[str]) -> tuple[str, str]:
+    """(remote_name, url) for the highest-priority same-host gh-resolved=base remote, else ('', '')."""
+    origin_url = urls.get("origin") or ""
+    ohost = _bare_host(origin_url)[0] if origin_url else ""
+    for name in bases:
+        if url := urls.get(name):
+            if name == "origin" or not ohost or _same_remote_host(url, origin_url):
+                return name, url
+    return "", ""
+
+
 def base_remote_name(path: str | Path | None) -> str:
     """Remote name that holds the base/target repo: same-host gh-resolved=base remote, else 'origin'."""
     files = _git_config_files(path, allow_linked=True)
     if not files:
         return "origin"
     urls, bases = _read_git_remotes(files)
-    origin_url = urls.get("origin") or ""
-    ohost = _bare_host(origin_url)[0] if origin_url else ""
-    for name in bases:
-        if url := urls.get(name):
-            if name == "origin" or not ohost or _same_remote_host(url, origin_url):
-                return name
-    return "origin"
+    return _resolved_base(urls, bases)[0] or "origin"
 
 
 def _remote_url(main: str | Path | None) -> str:
@@ -634,13 +639,8 @@ def _remote_url(main: str | Path | None) -> str:
     if not files:
         return ""
     urls, bases = _read_git_remotes(files)
-    origin_url = urls.get("origin") or ""
-    ohost = _bare_host(origin_url)[0] if origin_url else ""
-    for name in bases:
-        if url := urls.get(name):
-            if name == "origin" or not ohost or _same_remote_host(url, origin_url):
-                return url
-    return origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
+    _, base_url = _resolved_base(urls, bases)
+    return base_url or urls.get("origin") or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
 
 
 def _remotes_of(main: str | Path | None) -> tuple[tuple[str, str], tuple[str, str]]:
@@ -651,13 +651,7 @@ def _remotes_of(main: str | Path | None) -> tuple[tuple[str, str], tuple[str, st
         return ("", ""), ("", "")
     urls, bases = _read_git_remotes(files)
     origin_url = urls.get("origin") or ""
-    ohost_bare = _bare_host(origin_url)[0] if origin_url else ""
-    base_url = ""
-    for name in bases:
-        if url := urls.get(name):
-            if name == "origin" or not ohost_bare or _same_remote_host(url, origin_url):
-                base_url = url
-                break
+    _, base_url = _resolved_base(urls, bases)
     resolved = base_url or origin_url or urls.get("upstream") or (next(iter(urls.values())) if len(urls) == 1 else "")
     base_hp = _remote_host_path(resolved) if resolved else ("", "")
     if not origin_url or not base_url or base_url == origin_url:
@@ -798,6 +792,10 @@ def stems(project: str | None, main: str | Path | None = None) -> list[str]:
             names.append(oq)
     if parts and (len(parts) == 1 or "__" not in parts[-1]):
         names.append(parts[-1])
+    if ohost and opath:
+        oparts = _parts_of(opath)
+        if oparts and (len(oparts) == 1 or "__" not in oparts[-1]):
+            names.append(oparts[-1])
     return list(dict.fromkeys(n for n in names if _valid_stem(n)))
 
 

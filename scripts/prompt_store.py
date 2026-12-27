@@ -299,7 +299,9 @@ def filled_prompt(r, kind, vals=None):
     text, own = _effective_prompt_of(r["project"].rsplit("/", 1)[-1], kind, r["project"])
     base_remote = vals.get("base_remote") or _repo_config.base_remote_name(r.get("path"))
     if base_remote and base_remote != "origin":
+        text = text.replace("git fetch origin {target}", f"git fetch {base_remote} {{target}}")
         text = text.replace("origin/{target}", f"{base_remote}/{{target}}")
+        text = re.sub(r"\bgit fetch\b(?![ \t]+(?:--|[A-Za-z0-9_./]))", f"git fetch --multiple origin {base_remote}", text)
     text = re.sub(r"\{(\w+)\}", lambda m: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
     return _strip_ctrl(text), own
 
@@ -401,7 +403,7 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
 
 
 FULL_SEND_CI = ("Full send, a failure that isn't this change's (step 3: flaky, infra, or already broken on {target}): don't stop for me. "
-                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, merge {base_remote}/{target} in "
+                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, {fetch_target}merge {base_remote}/{target} in "
                 "(rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack), run the "
                 "failed job's own check, and push through the gate (after a rebase, with `--force-with-lease`). Otherwise, if it's flaky or infra, retry "
                 "only the failed jobs, once (`gh run rerun <run id> --failed`; GitLab: `glab ci retry <job id>`). Once per commit: "
@@ -413,7 +415,9 @@ def full_send_ci(text, branch, target, base_remote="origin"):
     failure isn't the diff's (a red job nobody may retry otherwise sends every such member back to the user)."""
     for stop in ("don't retry jobs.", "Retry a flaky job only when I say so."):
         text = text.replace(stop, "")
-    return f"{text.rstrip()}\n\n{FULL_SEND_CI.format(branch=branch, target=target, base_remote=base_remote or 'origin')}"
+    br = base_remote or "origin"
+    fetch_target = f"run `git fetch {br} {target}` and " if br != "origin" else ""
+    return f"{text.rstrip()}\n\n{FULL_SEND_CI.format(branch=branch, target=target, base_remote=br, fetch_target=fetch_target)}"
 
 
 

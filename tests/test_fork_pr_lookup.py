@@ -968,18 +968,13 @@ def test_adopt_create_on_fork_fetches_upstream_and_verifies_sha(tmp_path: Path, 
     def local_adopt_git(path, *args, check=True):
         if args and args[0] == "fetch":
             mapped = list(args)
-            rem_name = ""
             for idx, tok in enumerate(mapped):
                 if tok == "origin":
-                    rem_name, mapped[idx] = "origin", str(fork_bare)
+                    mapped[idx] = str(fork_bare)
                     break
                 if tok == "upstream":
-                    rem_name, mapped[idx] = "upstream", str(upstream_bare)
+                    mapped[idx] = str(upstream_bare)
                     break
-            if rem_name:
-                for idx, tok in enumerate(mapped):
-                    if tok.startswith("refs/heads/") and ":" not in tok:
-                        mapped[idx] = f"+{tok}:refs/remotes/{rem_name}/{tok.removeprefix('refs/heads/')}"
             return real_adopt_git(path, *mapped, check=check)
         return real_adopt_git(path, *args, check=check)
 
@@ -1002,10 +997,13 @@ def test_adopt_create_on_fork_fetches_upstream_and_verifies_sha(tmp_path: Path, 
     assert _git(Path(rev_out["path"]), "rev-parse", "HEAD") == upstream_rev_sha
     assert worktree_trust.is_untrusted_checkout(rev_out["path"]) is True
 
-    # 2. Mismatched expected SHA fails closed rather than checking out the wrong commit.
+    # 2. Mismatched expected SHA fails closed AND cleans up refs/greenlight/adopt/*.
     bad_cand = {**rev_cand, "iid": 22, "sha": "f" * 40}
     with pytest.raises(RuntimeError, match="expected ffffffffffff"):
         adopt.create(bad_cand)
+    assert _git(main, "for-each-ref", "refs/greenlight/adopt") == ""
+    with pytest.raises(RuntimeError, match="expected aaaaaaaaaaaa"):
+        adopt._verify_fetched_sha("not-a-sha", "a" * 40, "upstream refs/pull/22/head")
 
     # 3. Author's same-repo PR on upstream fetches refs/heads/up-own from upstream and stays trusted.
     up_cand = {"project": "org/app", "role": "author", "iid": 23, "title": "Upstream branch",
@@ -1060,21 +1058,31 @@ def test_prompts_review_scope_and_base_refs_use_upstream_on_fork(tmp_path: Path)
     assert local_gates.touched(str(wt), "main") == ["feature.txt"]
     assert fullsend.conflict_target(row) == upstream_main_sha
 
-    # Conflict, review, and verify prompts all name upstream/main instead of origin/main.
+    # Conflict, review, and verify prompts all fetch both origin and upstream and name upstream/main instead of origin/main.
     for kind in ("conflicts", "review", "verify"):
         text, _ = prompt_store.filled_prompt(row, kind)
         assert "upstream/main" in text, (kind, text)
         assert "origin/main" not in text, (kind, text)
+        assert "git fetch --multiple origin upstream" in text, (kind, text)
 
-    # Full-send conflict rewrite still replaces step 2 cleanly when the prompt names upstream/main.
+    # Custom saved prompt with `git fetch origin {target}` is also rewritten to `git fetch upstream main`.
+    custom = greenlight.STATE / "prompts" / "app" / "conflicts.md"
+    custom.parent.mkdir(parents=True, exist_ok=True)
+    custom.write_text("git fetch origin {target} && git merge origin/{target}\n", encoding="utf-8")
+    custom_text, own = prompt_store.filled_prompt(row, "conflicts")
+    assert own is True and custom_text == "git fetch upstream main && git merge upstream/main"
+    custom.unlink()
+
+    # Full-send conflict rewrite replaces step 2 and names explicit fetch of origin + upstream.
     conflicts_text, _ = prompt_store.filled_prompt(row, "conflicts")
     fs_conflicts = orchestrate._conflict_prompt({**row, "_fs_generation": "gen1"}, conflicts_text)
     assert "fullsend.py integrate --full-send-generation gen1" in fs_conflicts
     assert "Merge upstream/main" not in fs_conflicts
+    assert "git fetch --multiple origin upstream" in fs_conflicts
 
-    # Full-send CI text and orchestrate._review_round also target upstream/main.
+    # Full-send CI text and orchestrate._review_round also fetch and target upstream/main.
     ci_text = prompt_store.full_send_ci("Fix CI.", "feat", "main", base_remote="upstream")
-    assert "merge upstream/main in" in ci_text and "origin/main" not in ci_text
+    assert "git fetch upstream main" in ci_text and "merge upstream/main in" in ci_text and "origin/main" not in ci_text
     rev_round = orchestrate._review_round(row, mr)
     assert f"git fetch upstream main && git merge-base upstream/main {sha}" in rev_round
 
@@ -1108,11 +1116,17 @@ def test_fork_checkout_loads_saved_origin_overrides_and_allows_update_reset(tmp_
     repo_config.set_override(hstem, "setup", "echo new-setup", fallback_stems=hfb)
     assert repo_config.hook_override(main, "setup") == (True, "echo new-setup")
 
-    # Resetting walks top-down across both new and legacy fork layers.
-    for key in ("setup", "setup"):
+    # Resetting walks top-down across both new and legacy fork layers (both hooks and lifecycle.*).
+    for key in ("setup", "setup", "lifecycle.auto_merge", "lifecycle.auto_merge"):
         rstem, rfb = dash_settings._choose_override_stem(key, True, "org/app", str(main))
         repo_config.set_override(rstem, key, reset=True, fallback_stems=rfb)
     assert repo_config.hook_override(main, "setup") == (False, None)
+    assert "auto_merge" not in (repo_config.override_for(main, "org/app").get("lifecycle") or {})
+
+    # Renamed fork (`origin=you/my-app`, `upstream=org/app`) also retains a legacy bare basename override `my-app.json`.
+    _git(main, "remote", "set-url", "origin", "https://github.com/you/my-app.git")
+    repo_config.set_override("my-app", "lifecycle.auto_stack", True)
+    assert repo_config.override_for(main, "org/app")["lifecycle"]["auto_stack"] is True
 
 
 def test_own_fork_pr_stays_trusted_while_review_and_stranger_fork_stay_untrusted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1146,3 +1160,154 @@ def test_own_fork_pr_stays_trusted_while_review_and_stranger_fork_stay_untrusted
         (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{**res["rows"][0], "mr": bad_mr}]}), encoding="utf-8")
         assert worktree_trust.is_untrusted_checkout(str(wt)) is True
         assert worktree_trust.trust_args("codex", str(wt), bypass=True) == []
+
+
+def test_fork_base_remote_across_intake_dwim_trees_tryout_rewrite_fullsend_orch_and_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    import dash_rpc.trees as trees
+    import dwim
+    import intake
+    import local_gates
+    import orchestrate
+    import rewrite_review
+    import tryout
+    import worktree_trust
+
+    env = _make_fork_checkout(tmp_path)
+    main, wt = env["main"], env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+    upstream_main_sha = _git(wt, "rev-parse", "upstream/main")
+    origin_main_sha = _git(wt, "rev-parse", "origin/main")
+    assert upstream_main_sha != origin_main_sha
+
+    # 1. intake.default_base prefers upstream/main even when refs/remotes/upstream/HEAD is absent and origin/HEAD exists!
+    _git(main, "symbolic-ref", "-d", "refs/remotes/upstream/HEAD")
+    assert intake.default_base(str(main)) == "upstream/main"
+    fetched_remotes: list[tuple[str, ...]] = []
+    real_adopt_git = adopt.git
+
+    def track_git(path, *args, check=True):
+        if args and args[0] == "fetch":
+            fetched_remotes.append(args)
+            return ""
+        return real_adopt_git(path, *args, check=check)
+
+    orca_calls: list[tuple[str, ...]] = []
+    with (mock.patch.object(adopt, "git", side_effect=track_git),
+          mock.patch.object(greenlight, "orca", side_effect=lambda *a: (orca_calls.append(a), {"worktree": {}})[1])):
+        intake.create_ws({"name": "issue-9-fix", "id": "9", "title": "Fix", "goal": "Fix #9", "url": "https://x/9",
+                          "ade": {"id": str(main), "path": str(main)}})
+    assert fetched_remotes == [("fetch", "upstream")]
+    assert orca_calls and orca_calls[0][orca_calls[0].index("--base-branch") + 1] == "upstream/main"
+
+    # 2. dwim.card_diff and dash_rpc.trees (_branch_base + tree_diff) diff against upstream/main and label it "main".
+    mr = {"iid": 42, "ref": "#42", "sha": sha, "source_branch": "feat", "target_branch": "main", "role": "author",
+          "state": "opened", "conflicts": True}
+    row = {"id": str(wt), "card": "feat", "name": "feat", "path": str(wt), "branch": "feat",
+           "project": "org/app", "forge": "github", "mr": mr, "next": {"step": "ci_green", "owner": "agent"}}
+    cd = dwim.card_diff("diff", [], row)
+    assert cd is not None and [f["path"] for f in cd["files"]] == ["feature.txt"]
+    with mock.patch.object(trees, "_scanned_row_for", return_value=row):
+        td = trees.tree_diff(str(wt), "branch")
+    assert td.get("base") == "main" and [f[0] for f in td.get("files") or []] == ["feature.txt"]
+
+    # 3. tryout._target_of strips at most one matching prefix and _named_local_checks/_append_local_checks target upstream/main.
+    assert tryout._target_of(wt, "upstream/main") == "main"
+    assert tryout._target_of(wt, "upstream/origin/release") == "origin/release"
+    assert tryout._target_of(wt, "origin/main") == "main"
+    gate = {"name": "py", "cmd": "true", "argv": ["true"], "globs": ["feature.txt"], "timeout": 30, "on": ["verify"]}
+    gate_up = {"name": "up", "cmd": "true", "argv": ["true"], "globs": ["upstream_only.txt"], "timeout": 30, "on": ["verify"]}
+    with (mock.patch.object(audit, "row_for", return_value=row),
+          mock.patch.object(local_gates, "declared", return_value={"gates": [gate, gate_up], "invalid": []})):
+        picked = tryout._named_local_checks(wt, [], "local", "org/app#42", "upstream/main")
+    assert [g["name"] for g in picked] == ["py"]
+    bundle: dict = {"ok": True, "gates": [], "runner": "cache"}
+    tryout._append_local_checks(bundle, wt, [gate], sha, "upstream/main", 60)
+    assert bundle["ok"] is True and bundle["local_checks"] == {"py": "pass"}
+
+    # 4. rewrite_review._binding verifies refs/remotes/upstream/main (not stale origin/main).
+    _git(wt, "update-ref", "refs/remotes/origin/feat", sha)
+    identity = {"generation": "g1", "remote": sha, "branch": "feat", "target": "main"}
+    with (mock.patch.object(fullsend, "rebase_identity", return_value=identity),
+          mock.patch.object(orchestrate, "last_builder", return_value="claude")):
+        assert rewrite_review._binding(row, sha, origin_main_sha) is None
+        bound = rewrite_review._binding(row, sha, upstream_main_sha)
+    assert bound is not None and bound["onto"] == upstream_main_sha
+
+    # 5. fullsend (_target_ref, _git_rebase_matches, hold_question, integrate, managed_rebase) & orchestrate (_recover_local, prebake_tryout).
+    assert fullsend._target_ref(str(wt), "main") == "refs/remotes/upstream/main"
+    with mock.patch.object(fullsend, "rebase_identity", return_value=identity), \
+         mock.patch.object(fullsend, "_trace_branch", return_value=True):
+        assert fullsend._git_rebase_matches(row, sha, origin_main_sha) is False
+        assert fullsend._git_rebase_matches(row, sha, upstream_main_sha) is True
+    hq = fullsend.hold_question(row, "diverged", sha)
+    assert "1 commit on top of main" in hq  # against upstream/main (1 commit), NOT origin/main (2 commits)
+
+    monkeypatch.chdir(wt)
+    real_sub_run = subprocess.run
+    intercepted: list[list[str]] = []
+
+    def sub_wrapper(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:2] in (["git", "merge"], ["git", "rebase"]):
+            intercepted.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_sub_run(cmd, *a, **kw)
+
+    with (mock.patch.object(audit, "row_for", return_value=row),
+          mock.patch.object(fullsend, "generation", return_value="g1"),
+          mock.patch.object(audit, "unread_row", return_value=False),
+          mock.patch.object(orchestrate, "may_push", return_value=True),
+          mock.patch.object(fullsend, "_integration_method", return_value="merge"),
+          mock.patch.object(audit, "forge_refs", return_value=audit._ForgeRefs(sha, "main", upstream_main_sha, head_repo="you/app")),
+          mock.patch.object(audit, "source_is_origin", return_value=True),
+          mock.patch.object(fullsend, "conflict_target", return_value=upstream_main_sha),
+          mock.patch.object(orchestrate, "held", return_value=False),
+          mock.patch.object(orchestrate, "open_question", return_value=""),
+          mock.patch.object(orchestrate, "parked", return_value=False),
+          mock.patch.object(fullsend, "relation", return_value="synchronized"),
+          mock.patch.object(subprocess, "run", side_effect=sub_wrapper)):
+        assert fullsend.integrate("g1", sha) == 0
+    assert intercepted and intercepted[-1][-1] == upstream_main_sha
+
+    with (mock.patch.object(audit, "row_for", return_value=row),
+          mock.patch.object(fullsend, "rebase_identity", return_value=identity),
+          mock.patch.object(audit, "unread_row", return_value=False),
+          mock.patch.object(orchestrate, "held", return_value=False),
+          mock.patch.object(fullsend, "relation", return_value="synchronized"),
+          mock.patch.object(fullsend, "_save_rebase"),
+          mock.patch.object(subprocess, "run", side_effect=sub_wrapper)):
+        assert fullsend.managed_rebase(expected="g1", head=sha, onto=upstream_main_sha) == 0
+    assert intercepted[-1] == ["git", "rebase", upstream_main_sha]
+
+    # orchestrate._recover_local passes upstream_main_sha to audit.push_objection, and prebake_tryout passes upstream/main.
+    (wt / "feature.txt").write_text("ahead change\n", encoding="utf-8")
+    _git(wt, "commit", "-q", "-am", "ahead")
+    seen_targets: list[str] = []
+    with (mock.patch.object(fullsend, "is_member", return_value=True),
+          mock.patch.object(fullsend, "relation", return_value="ahead"),
+          mock.patch.object(fullsend, "publication_undo", return_value=None),
+          mock.patch.object(fullsend, "left_local", return_value=False),
+          mock.patch.object(orchestrate, "may_push", return_value=True),
+          mock.patch.object(orchestrate, "held", return_value=False),
+          mock.patch.object(audit, "push_objection", side_effect=lambda _r, _h, t: (seen_targets.append(t), None)[1])):
+        orchestrate._recover_local(row, {"dispatches": []})
+    assert seen_targets == [upstream_main_sha]
+
+    _git(wt, "reset", "-q", "--hard", sha)
+    seen_bases: list[str] = []
+    with (mock.patch.object(tryout, "make_plan", side_effect=lambda _p, base="": (seen_bases.append(base), {"required_gates": []})[1]),
+          mock.patch.object(orchestrate, "_repo_supports_tryout", return_value=False)):
+        orchestrate.prebake_tryout(row)
+    assert seen_bases == ["upstream/main"]
+
+    # 6. worktree_trust._is_foreign_base allows upstream/main, blocks flagged/review upstream refs and non-base remotes.
+    assert worktree_trust._is_foreign_base(str(main), "upstream/main") is False
+    _git(main, "update-ref", "refs/remotes/upstream/mr-9", upstream_main_sha)
+    assert worktree_trust._is_foreign_base(str(main), "upstream/mr-9") is True
+    _git(main, "update-ref", "refs/remotes/upstream/flagged-up", upstream_main_sha)
+    worktree_trust.flag_untrusted_branch(str(main), "flagged-up")
+    assert worktree_trust._is_foreign_base(str(main), "upstream/flagged-up") is True
+    _git(main, "remote", "add", "stranger", "https://github.com/stranger/app.git")
+    _git(main, "update-ref", "refs/remotes/stranger/main", upstream_main_sha)
+    assert worktree_trust._is_foreign_base(str(main), "stranger/main") is True

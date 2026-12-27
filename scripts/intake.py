@@ -549,7 +549,6 @@ def default_base(path):
         ref = adopt.git(path, "symbolic-ref", "--short", "-q", f"refs/remotes/{rem}/HEAD", check=False)
         if ref and adopt._valid_branch(ref):
             return ref
-    for rem in remotes:
         for b in (f"{rem}/main", f"{rem}/master"):
             if adopt.git(path, "rev-parse", "--verify", "-q", b, check=False):
                 return b
