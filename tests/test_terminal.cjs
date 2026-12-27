@@ -5447,19 +5447,19 @@ test("dlgClose resolves superseded ask() Promises and runs prior dlgForm onEnd c
 });
 
 test("workspace card: an armed Merge survives an unchanged poll and expires when its MR, head, target or method changes (#1050)", async page => {
-  const poll = (mr = {}, move = {}) => page.evaluate(([mr, move]) => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", forge: "gitlab", name: "mg3", path: "/w/mg3", branch: "mg3",
-    main: false, agent: "done", state: "needs", puck: "mg3", mr: {ref: "!42", state: "opened", sha: "aaa111", target_branch: "main", ...mr}, moves: [{kind: "merge", how: "Squash", target: "main", ...move}]}]}), [mr, move]);
+  const poll = (mr = {}, move = {}, row = {}) => page.evaluate(([mr, move, row]) => term.workspaces({trees: [{...row, ade: "cmux", project: "octo/greenlight", forge: "gitlab", name: "mg3", path: "/w/mg3", branch: "mg3",
+    main: false, agent: "done", state: "needs", puck: "mg3", mr: {ref: "!42", state: "opened", sha: "aaa111", target_branch: "main", ...mr}, moves: [{kind: "merge", how: "Squash", target: "main", ...move}]}]}), [mr, move, row]);
   const go = () => page.$eval("#card .mg .go b", b => b.textContent), merges = async () => (await posts(page, "tree")).filter(p => p.op === "merge");
   await poll();
   await page.locator(".ws", {hasText: "mg3"}).first().click({button: "right"});
   await page.waitForSelector("#card:not([hidden])");
-  for (const [what, mr, move, ref] of [["MR", {ref: "!43", sha: "bbb222"}, {}, "!43"], ["head", {sha: "ccc333"}, {}, "!42"],
-    ["target", {target_branch: "release"}, {target: "release"}, "!42"], ["method", {}, {how: "Merge"}, "!42"], ["project", {web_url: "https://gl/b/lib/-/merge_requests/42"}, {}, "!42"]]) {
+  for (const [what, mr, move, ref, row] of [["MR", {ref: "!43", sha: "bbb222"}, {}, "!43"], ["head", {sha: "ccc333"}, {}, "!42"],
+    ["target", {target_branch: "release"}, {target: "release"}, "!42"], ["method", {}, {how: "Merge"}, "!42"], ["project", {web_url: "https://gl/b/lib/-/merge_requests/42"}, {}, "!42"], ["host", {}, {}, "!42", {_runHost: "other-host"}]]) {
     await poll();
     await page.click("#card .mg .go");
     await poll({title: "reworded"});
     assert.equal(await go(), "Confirm merge !42", "an unchanged target stays armed");
-    await poll(mr, move);
+    await poll(mr, move, row);
     assert.equal(await go(), `Merge ${ref}`, `a changed ${what} drops the armed click`);
     await page.click("#card .mg .go");
     assert.deepEqual(await merges(), [], `the next click after a changed ${what} only arms`);
