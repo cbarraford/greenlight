@@ -23,6 +23,7 @@ final class SshMux {
     static let failCooldown: TimeInterval = 5
     static let readyTimeout: TimeInterval = 15
 
+    let name: String
     private var slots = [String: [Slot]]()
     private var lastFail = [String: Date]()
     private var nextId = 0
@@ -32,6 +33,10 @@ final class SshMux {
     private var lastPathSummary: String?
     private var swept = false
     var onRetire: () -> Void = {}
+
+    init(name: String = "mux") {
+        self.name = name
+    }
 
     static func socketDir() -> String? {
         let dir = "/tmp/gl-mux-\(getuid())"
@@ -47,10 +52,10 @@ final class SshMux {
         return dir
     }
 
-    static func socketPath(dir: String, host: String, devArgs: [String], slotId: Int, pid: pid_t = getpid()) -> String {
+    static func socketPath(dir: String, pool: String = "mux", host: String, devArgs: [String], slotId: Int, pid: pid_t = getpid()) -> String {
         let key = ([host] + devArgs).joined(separator: "\0")
         let digest = Data(SHA256.hash(data: Data(key.utf8))).prefix(6).map { String(format: "%02x", $0) }.joined()
-        return "\(dir)/\(pid)-\(digest)-\(slotId).sock"  // ~42 bytes, well under macOS 104-byte sun_path limit
+        return "\(dir)/\(pid)-\(pool)-\(digest)-\(slotId).sock"  // ~47 bytes, well under macOS 104-byte sun_path limit
     }
 
     static func socketReady(_ path: String) -> Bool {
@@ -192,7 +197,7 @@ final class SshMux {
         sweepStaleSockets(in: dir)
         nextId += 1
         let devArgs = devSsh(targetHost)
-        let sock = Self.socketPath(dir: dir, host: targetHost, devArgs: devArgs, slotId: nextId)
+        let sock = Self.socketPath(dir: dir, pool: name, host: targetHost, devArgs: devArgs, slotId: nextId)
         unlink(sock)
         let slot = Slot(id: nextId, host: targetHost, devArgs: devArgs, sockPath: sock)
         let p = Process()

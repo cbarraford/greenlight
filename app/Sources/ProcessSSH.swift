@@ -306,6 +306,7 @@ final class SSHExecutor: RemoteExecutor {
         let rpcSlot: SshMux.Slot? = (mux && Thread.isMainThread && !isLocalHost(h)) ? sshRpcMux?.acquire(host: h) : nil
         let p = Process()
         let (exe, args) = remoteArgv(remote, on: h, muxSocket: rpcSlot?.sockPath)
+        let cmdBytes = (args.last ?? remote).utf8.count
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
         let inPipe = Pipe(), out = Pipe()
@@ -353,10 +354,12 @@ final class SSHExecutor: RemoteExecutor {
                 let deadline = DispatchTime.now() + 0.3
                 errReader.finish(until: deadline)
                 Diag.event("ssh_exit", ["verb": verb, "rc": Int(rc), "secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
+                                        "cmd_bytes": cmdBytes,
                                         "msg_class": Diag.classify(String(decoding: tail.s, as: UTF8.self))])
                 outReader.finish(until: deadline)
             } else {
-                Diag.event("ssh_exit", ["verb": verb, "rc": 0, "secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000])
+                Diag.event("ssh_exit", ["verb": verb, "rc": 0, "secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
+                                        "cmd_bytes": cmdBytes])
                 errReader.finish(within: 0)
                 outReader.finish(within: 0.3)
             }
@@ -393,7 +396,7 @@ final class SSHExecutor: RemoteExecutor {
             p.terminationHandler = nil
             try? inPipe.fileHandleForWriting.close()
             if let rpcSlot { DispatchQueue.main.async { sshRpcMux?.release(rpcSlot) } }
-            Diag.event("ssh_exit", ["verb": verb, "rc": -1, "msg_class": "spawn"])
+            Diag.event("ssh_exit", ["verb": verb, "rc": -1, "cmd_bytes": cmdBytes, "msg_class": "spawn"])
             let res = RPCResult(stdout: "", stderrTail: error.localizedDescription, exitCode: -1, isUsageError: false)
             DispatchQueue.main.async { Diag.enter(op); defer { Diag.leave() }; onFinish(res) }
             return p

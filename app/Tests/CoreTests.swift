@@ -93,6 +93,24 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           capped.count == Core.doneCap && capped.first == Core.doneMore && capped.last == "- park on ws19: done"
           && sent.count == 2 && sent.allSatisfy { $0.contains(" --done ") && $0.contains("park on ws19") } && kept == capped
           && mainC.doneSince.isEmpty && !mainC.msgs.contains { $0.text.contains("--done") || $0.text.contains("park on ws19") })
+    // #986: oversized --done lines (such as a huge denied approval command) are newline-collapsed and capped in bytes
+    let hugeLine = "Denied: " + String(repeating: "a\nb", count: 100_000)
+    let boundedOne = Core.boundDone([hugeLine])
+    let twelveLarge = (0..<12).map { i in "Denied \(i): " + String(repeating: "z", count: 900) }
+    let boundedMany = Core.boundDone(twelveLarge)
+    let boundedManyBytes = boundedMany.joined(separator: "\n").utf8.count
+    let hugeMsg = Msg(.greenlight, "needs approval")
+    hugeMsg.approvals = [Approval(id: "0123456789ab", tool: "Bash", what: String(repeating: "x\n", count: 50_000))]
+    mainC.deny(hugeMsg)
+    let hugeDeniedLine = mainC.doneSince.last ?? ""
+    mainC.doneSince = [hugeLine]
+    mainC.send("after huge done")
+    let hugeSent = sent.last ?? ""
+    check("core: --done bounds each line and total byte size even for oversized denied commands (#986)",
+          boundedOne.count == 1 && boundedOne[0].utf8.count <= Core.doneLineMaxBytes && boundedOne[0].hasSuffix("…") && !boundedOne[0].contains("\n")
+          && boundedMany.first == Core.doneMore && boundedMany.last?.hasPrefix("Denied 11: ") == true && boundedManyBytes <= Core.doneMaxBytes
+          && hugeDeniedLine.hasPrefix("Denied: ") && hugeDeniedLine.utf8.count <= Core.doneLineMaxBytes && !hugeDeniedLine.contains("\n")
+          && hugeSent.contains(" --done ") && hugeSent.utf8.count < Core.doneMaxBytes + 2048 && mainC.doneSince.isEmpty)
     mainC.fed([["name": "w1", "state": "working", "step": "ci", "owner": "agent"]])
     mainC.fed([["name": "w1", "state": "needs", "step": "review", "owner": "me"]])
     mainC.model = "codex"
@@ -2825,8 +2843,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let s1 = SshMux.socketPath(dir: "/tmp/gl-mux-501", host: longHost, devArgs: [], slotId: 1, pid: 99999)
         let s2 = SshMux.socketPath(dir: "/tmp/gl-mux-501", host: longHost, devArgs: [], slotId: 2, pid: 99999)
         let sDev = SshMux.socketPath(dir: "/tmp/gl-mux-501", host: longHost, devArgs: ["-o", "ProxyCommand=nc -U x"], slotId: 1, pid: 99999)
-        check("sshMux: socketPath stays well under macOS 104-byte sun_path limit and isolates slots/devArgs",
-              s1.utf8.count < 80 && s1 != s2 && s1 != sDev && s1.hasSuffix(".sock"))
+        let sTerm = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "term", host: longHost, devArgs: [], slotId: 1, pid: 99999)
+        let sRpc = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "rpc", host: longHost, devArgs: [], slotId: 1, pid: 99999)
+        check("sshMux: socketPath stays well under macOS 104-byte sun_path limit and isolates slots/devArgs/pools",
+              s1.utf8.count < 80 && s1 != s2 && s1 != sDev && s1.hasSuffix(".sock")
+              && sTerm != sRpc && sTerm.utf8.count < 80 && sRpc.utf8.count < 80)
 
         let mArgs = SshMux.masterArgs(host: "box", sockPath: s1, devArgs: ["-o", "ProxyCommand=nc -U x"])
         check("sshMux: masterArgs sets ControlPersist=no, BatchMode=yes, ClearAllForwardings=yes, keepalives",

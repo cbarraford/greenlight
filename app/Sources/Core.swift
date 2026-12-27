@@ -477,9 +477,35 @@ final class Core: ObservableObject {
     }
     /// Buttons pressed since Chief's last turn (acted), oldest first. The next turn takes them (start), and gives them back if it fails.
     var doneSince: [String] = []
-    static let doneCap = 12, doneMore = "- (more buttons before these, not listed)"
+    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8192
+    static let doneMore = "- (more buttons before these, not listed)"
+    /// Collapses newlines and caps one `--done` line to `doneLineMaxBytes` UTF-8 bytes so an approval or button payload can't bloat ssh argv.
+    static func boundDoneLine(_ line: String) -> String {
+        let flat = line.split(whereSeparator: \.isNewline).joined(separator: " ")
+        guard flat.utf8.count > doneLineMaxBytes else { return flat }
+        let ellipsis = "…"
+        let budget = max(0, doneLineMaxBytes - ellipsis.utf8.count)
+        var out = "", bytes = 0
+        for ch in flat {
+            let n = String(ch).utf8.count
+            if bytes + n > budget { break }
+            out.append(ch); bytes += n
+        }
+        return out + ellipsis
+    }
+    /// Caps `--done` by line count (`doneCap`) and total UTF-8 byte length (`doneMaxBytes`), keeping the newest lines.
+    static func boundDone(_ all: [String]) -> [String] {
+        let raw = all.map { $0 == doneMore ? doneMore : boundDoneLine($0) }
+        let totalBytes = { (xs: [String]) in xs.reduce(0) { $0 + $1.utf8.count } + max(0, xs.count - 1) }
+        if raw.count <= doneCap && totalBytes(raw) <= doneMaxBytes { return raw }
+        var kept = raw.filter { $0 != doneMore }
+        if kept.count > doneCap - 1 { kept = Array(kept.suffix(doneCap - 1)) }
+        let maxKeptBytes = doneMaxBytes - doneMore.utf8.count - 1
+        while kept.count > 1 && totalBytes(kept) > maxKeptBytes { kept.removeFirst() }
+        return [doneMore] + kept
+    }
     private func keepDone(_ all: [String]) {
-        doneSince = all.count <= Core.doneCap ? all : [Core.doneMore] + all.filter { $0 != Core.doneMore }.suffix(Core.doneCap - 1)
+        doneSince = Core.boundDone(all)
     }
     /// A snapshot's agent and lifecycle changes, into the feed.
     func fed(_ pucks: [[String: Any]]) {
@@ -1923,8 +1949,9 @@ final class Core: ObservableObject {
         run = r
         var remote = remote
         if tellDone && !doneSince.isEmpty {
-            r.told = doneSince; doneSince = []
-            remote += " --done " + shellQuote(r.told.joined(separator: "\n"))
+            let bounded = Core.boundDone(doneSince)
+            r.told = bounded; doneSince = []
+            remote += " --done " + shellQuote(bounded.joined(separator: "\n"))
         }
         r.model = model
         r.voiceVia = !r.spoken ? "typed" : (voice.isLive ? (voice.live.api.holdsCalls ? "live_gemini" : "live_openai") : "local_voice")
