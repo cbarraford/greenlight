@@ -75,7 +75,7 @@ from gl_core import (  # noqa: E402
 
 _SELF = sys.modules[__name__]
 
-_LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks", "campaigns"})
+_LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks"})
 
 
 def _mod(name):
@@ -2778,7 +2778,7 @@ def _write_last(result):
 # The types last.json's readers count on, by row section ("" is the row itself); an absent or null field is fine.
 _ROW_TYPES: dict[str, dict[str, Any]] = {
     "": dict.fromkeys(("name", "path", "branch", "project", "forge", "goal", "comment", "card", "_stale_class"), str)
-        | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit", "campaign"), dict)
+        | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit"), dict)
         | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
     "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
     "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str)},
@@ -3236,19 +3236,12 @@ class RowScanner:
         self.looked_up = {}  # {(project, branch): PR number or None}: look_up_branches()
         self.prune_candidates = []
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
-        self.newly_merged = []  # campaign members this scan saw merge (campaigns.rollup)
-        self.campaigns = None  # (campaigns.json as loaded, this scan's rows, the previous scan's): sync_closed's inputs
 
     def persist(self):
-        """After keep() accepted this scan: only an accepted scan moves the stack graph and the campaigns on (a stale one
-        never re-pins a cascade)."""
+        """After keep() accepted this scan: only an accepted scan moves the stack graph on (a stale one never re-pins a cascade)."""
         if ctx := self.stack_ctx:
             stacks_mod = _mod("stacks")
             stacks_mod.update(lambda d: stacks_mod.observe(stacks_mod.apply(d, ctx["changes"]), ctx["listing"], ctx["scanned"]))
-        if self.campaigns and self.campaigns[0]["campaigns"]:
-            _, rows, prev_list = self.campaigns
-            camps_mod = _mod("campaigns")
-            camps_mod.update(lambda d: camps_mod.sync_closed(camps_mod.mark_merged(d, self.newly_merged), rows, prev_list))
 
     def closing(self, r, issue):
         """The open MR/PR that closes issue N ("Merge MR for #N")."""
@@ -3421,10 +3414,6 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
         p = prev_rows.get(r["id"])
         if p and p.get("goal") == r["goal"] and p.get("comment") == r["comment"] and p.get("_revisit"):
             r["_revisit"] = p["_revisit"]
-    prev_list = list(prev_rows.values())
-    camps_mod = _mod("campaigns")
-    camps = camps_mod.load()
-    camps_mod.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
     down = down_forges({(r["forge"], r["project"]) for r in rows}, failed)
     stale = [stale_forge_row(r, _carry_forward(p, cls, d), cls, scanner.roster, since=_alone_since(p, d), down=d)
              for r in rows if (cls := failed.get((r["forge"], r["project"])))
@@ -3457,10 +3446,8 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
             rows = list(ex.map(_eval_one, live_rows)) + stale
     else:
         rows = [_eval_one(r) for r in live_rows] + stale
-    after_holds(rows, prev_list)  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
+    after_holds(rows, list(prev_rows.values()))  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
     asking_holds(rows)
-    scanner.newly_merged = camps_mod.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
-    scanner.campaigns = (camps, rows, prev_list)
     return rows
 
 
@@ -3824,7 +3811,14 @@ def _which_repo(key, ws):
     return (lambda text: with_repo(text, name, project, others)), (lambda text: without_repo(text, name, project))
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
+def _never_given(q):
+    """The question with no answer Greenlight may give for you, and a reason why it was asked."""
+    raw_why = q.get("asked_why")
+    why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
+    return q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
+
+
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
@@ -3863,10 +3857,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             meta = {**(meta or {}), "asked_why": {"reason": "compose_error", "bar": None, "tree": ""}}
     if q:
         q["text"] = named(q["text"])
-    if q and never_auto:
-        raw_why = q.get("asked_why")
-        why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
-        q = q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
+        q = _never_given(q) if never_auto else q
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):
@@ -3875,7 +3866,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             return {"superseded": True}
         if publication and q:
             q["binding"] = publication
-        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
 
 
 def _yolo_question(text, key, ws, kind, ask, auto_ok, yours):
@@ -4256,7 +4247,7 @@ def _schedule_deadline_wake(decision_ws, deadline):
 
 
 def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                          decisions_mod, delivery_meta, trail, publication=None, extra=None, deadline=None, extra_meta=None, infer_ws=True):
+                          decisions_mod, delivery_meta, trail, publication=None, deadline=None, extra_meta=None, infer_ws=True):
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
     auto_valid_while = None
     key_s = str(key or "")
@@ -4281,7 +4272,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
                 _schedule_deadline_wake(decision_ws, match["deadline"])
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
-    meta = ((auto_valid_while or {}) | (extra_meta or {}) | (publication or {}) | (extra or {})
+    meta = ((auto_valid_while or {}) | (extra_meta or {}) | (publication or {})
             | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
             | ({"deadline": deadline} if deadline else {})) or None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
@@ -4295,7 +4286,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     return res
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -4347,7 +4338,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
         trail = trail | {"delivery": "desk"}
         ev = ev | {"delivery": "desk", "deadline": deadline}
     return _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                                 decisions_mod, delivery_meta, trail, publication=publication, extra=extra, deadline=deadline, extra_meta=meta, infer_ws=infer_ws)
+                                 decisions_mod, delivery_meta, trail, publication=publication, deadline=deadline, extra_meta=meta, infer_ws=infer_ws)
 
 
 FLAP = 24 * 3600
@@ -4425,6 +4416,20 @@ def resolve(key, why, only=None):
         pinged({k: t for k, t in pinged().items() if k not in keys})
 
 
+def release_closed_key(key):
+    """Remove `key` from `pinged.json` under `ping.lock` only when no open record owns it (never closes a newly opened question)."""
+    _ensure_state_dir()
+    dec = _mod("decisions")
+    with (STATE / "ping.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if any(r.get("key") == key and dec.is_open(r) for r in dec.load()):
+            return False
+        cur = pinged()
+        if key in cur:
+            pinged({k: t for k, t in cur.items() if k != key})
+        return True
+
+
 def grouped_moot(names, asked, rows):
     """A grouped question is moot once every workspace it names has finished or gone since it was asked.
     asked: their situations in its decision record, which is the last scan's view of them. One already finished then (a deploy,
@@ -4498,7 +4503,12 @@ def stuck_moot(key, rec, row, card):
             return "publication handoff changed"
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
-        return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
+        head = local_gates.head_sha(row["path"])
+        if key.startswith(fullsend.hold_key(row, head, status)):
+            return ""
+        if fullsend.publish_answer_covers(row, rec, head, status):
+            return ""
+        return "its local work changed"
     if ":rebase@" in key:
         return working if row.get("rebase") else "the rebase is over"
     if ":asked@" in key:

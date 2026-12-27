@@ -390,6 +390,11 @@ def norm_options(options):
 PUBLISH_KEY = re.compile(r":publish@[^:]+:[^:]+:")
 
 
+def is_publish_key(key):
+    """Whether `key` is a Full send publication hold key (`@stuck:<card>:publish@...`)."""
+    return ":publish@" in str(key or "")
+
+
 def situation_fingerprint(rec, ws=()):
     """Stable hash of a ping's situation: kind, worktree id(s), lifecycle step, and normalised options.
     Leaves out commit sha, card generation, and ephemeral ping keys except for publication gates."""
@@ -527,7 +532,7 @@ def record(text, via, key=None, ws=(), kind=None, also="", infer_ws=True):
            "question": question, "options": options}
     # one workspace: its situation. Several: what they share (the repo, the step), and each one's own under "workspaces"
     rec |= {f: (v.pop() if len(v := {s[f] for s in sits}) == 1 else None) for f in FIELDS}
-    if ":publish@" in (key or "") and rec.get("worktree_id"):
+    if is_publish_key(key) and rec.get("worktree_id"):
         gen_fn = _hook("fullsend_generation", "fullsend", "generation")
         rec["fs_generation"] = gen_fn({"id": rec["worktree_id"], "branch": rec.get("branch")})
     if len(sits) > 1:
@@ -674,6 +679,18 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
              closed=None)
     r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
     _pick(r, text)
+    if r.get("via") == "ping" and not is_publish_key(r.get("key")) and not r.get("answered_head") and by_tick(r):
+        pred = r.get("valid_while") if isinstance(r.get("valid_while"), dict) else {}
+        if pred.get("local_head_sha"):
+            r["answered_head"] = pred["local_head_sha"]
+        elif r.get("worktree_id"):
+            row = next((x for x in rows() if x.get("id") == r["worktree_id"]), None)
+            path = (row or {}).get("path")
+            if path and (Path(path) / ".git").exists():
+                with contextlib.suppress(Exception):
+                    import ping_validity  # noqa: PLC0415
+                    if sha := ping_validity.local_head_sha(path):
+                        r["answered_head"] = sha
     if not enqueue:
         return
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
@@ -741,75 +758,6 @@ def _stale_diagnostic(rec):
             return str(exc)
         raise
     return None
-
-
-_REVIEW_RUNNING_TTL = 60  # reclaim a crashed/SIGKILLed fleet-review running claim after 60 s
-
-
-def _match_review_proposal(rec, answer):
-    """Match a one-tap answer against a fleet-review Desk item's review_proposals list."""
-    props = rec.get("review_proposals")
-    if rec.get("kind") != "fleet-review" or not isinstance(props, list):
-        return None
-    norm = " ".join(str(answer or "").lower().split())
-    return next((p for p in props if isinstance(p, dict) and " ".join(str(p.get("label") or "").lower().split()) == norm), None)
-
-
-def _reset_review_claim(r):
-    """Release a fleet-review Desk item's answer and running claim fields."""
-    r["answer"] = r["answered"] = r["answered_ns"] = r["answer_via"] = r["choice"] = None
-    r.pop("did", None)
-    r.pop("did_at", None)
-    r.pop("did_token", None)
-
-
-def _clear_stale_review_claim(r):
-    """Release an abandoned fleet-review 'running' claim left behind by a crash/SIGKILL."""
-    if r.get("kind") != "fleet-review" or r.get("did") != "running":
-        return
-    did_at = r.get("did_at")
-    if isinstance(did_at, (int, float)) and time.time() - did_at < _REVIEW_RUNNING_TTL:
-        return
-    _reset_review_claim(r)
-
-
-def _deliver_fleet_review(rec_id, review_act, token):
-    """Execute one tapped weekly fleet-review proposal synchronously and record the result if still claim owner."""
-    try:
-        import fleet_review  # noqa: PLC0415
-        prop_arg = review_act.get("proposal") if isinstance(review_act.get("proposal"), dict) else str(review_act.get("proposal_id") or "")
-        res = fleet_review.apply_proposal(prop_arg, state=_state())
-    except Exception as exc:  # noqa: BLE001 - release claim so user can retry on transient failure
-        res = {"ok": False, "error": str(exc)[:200]}
-    ok = bool(res.get("ok"))
-    said = str(res.get("summary") or "Applied.") if ok else str(res.get("error") or "could not apply proposal")
-    with book() as recs:
-        target = next((x for x in recs if x["id"] == rec_id), None)
-        if target is not None and target.get("did") == "running" and target.get("did_token") == token:
-            if ok:
-                target.update(did="done", did_at=int(time.time()), did_said=said, action_id=res.get("action_id"))
-                target.pop("did_token", None)
-            else:
-                _reset_review_claim(target)
-    return {"did": "tick", "id": rec_id, "said": said, "agent": False} if ok else {"did": "failed", "id": rec_id, "why": said}
-
-
-def _claim_review_act(r, answer, via):
-    """If `r` is a fleet-review Desk item and `answer` matches a proposal button, claim it or return an early response."""
-    review_act = _match_review_proposal(r, answer)
-    if review_act is None:
-        return None, None
-    if r.get("did") == "done":
-        return None, {"did": "tick", "id": r["id"], "said": str(r.get("did_said") or "Done."), "agent": False}
-    if r.get("did") == "running":
-        return None, {"did": "tick", "id": r["id"], "said": "Already applying.", "agent": False}
-    settle(r, answer, via)
-    if review_act.get("action") == "dismiss":
-        r.update(did="done", did_at=int(time.time()), did_said="Dismissed.")
-        return None, {"did": "tick", "id": r["id"], "said": "Dismissed.", "agent": False}
-    token = secrets.token_hex(8)
-    r.update(did="running", did_at=int(time.time()), did_token=token)
-    return (r["id"], review_act, token), None
 
 
 def _apply_promotion_reply(r, answer, via):
@@ -893,7 +841,6 @@ def land(find, via, device=None, *, tick_only=False, held_why=None):
     there's nothing to record; it runs under the lock, so what it checks still holds when the answer is written.
     device: the paired phone it came from (phone_answers.py), None for the Mac app: the same words from another device are
     late, not a retry, or both would have Chief act on them. tick_only: refuse instead of settling when no tick can carry it out."""
-    claimed_review = None
     promo_done = None
     act, tick, drain = None, False, False
     with book() as recs:
@@ -901,22 +848,14 @@ def land(find, via, device=None, *, tick_only=False, held_why=None):
         if isinstance(found, dict):
             return found
         r, answer = found
-        if not tick_only:
-            _clear_stale_review_claim(r)
         if why := _too_late(r, answer, device):
             return {"did": "stale", "why": why}
-        if not tick_only:
-            claimed_review, early = _claim_review_act(r, answer, via)
-            if early is not None:
-                return early
-            if claimed_review is None and (promo := _apply_promotion_reply(r, answer, via)) is not None:
-                promo_done = (r["id"], promo[0], promo[1])
-        if claimed_review is None and promo_done is None:
+        if not tick_only and (promo := _apply_promotion_reply(r, answer, via)) is not None:
+            promo_done = (r["id"], promo[0], promo[1])
+        if promo_done is None:
             early, act, tick, drain = _settle_or_hold(r, answer, via, device, tick_only, held_why)
             if early is not None:
                 return early
-    if claimed_review is not None:
-        return _deliver_fleet_review(*claimed_review)
     if promo_done is not None:
         rid, said = _finish_promotion(promo_done)
         return {"did": "tick", "id": rid, "said": said, "agent": False}
