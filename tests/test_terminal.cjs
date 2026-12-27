@@ -3790,7 +3790,7 @@ test("workspace card: Merge asks once more, then merges; the forge's refusal sho
   assert.equal((await posts(page, "tree")).filter(p => p.op === "merge").length, 0, "a double-click or a held Enter only arms it");
   await page.click("#card .mg .lnk");
   await page.click("#card .mg .go"); await page.click("#card .mg .go");
-  assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "merge", path: "/w/mg"});
+  assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "merge", path: "/w/mg", text: JSON.stringify({ref: "!61", target: "main", how: "Squash"})});
   assert.match(await page.$eval("#card .mg", b => b.textContent), /Merging !61/);
   await page.evaluate(() => term.tree({op: "merge", path: "/w/mg", error: "405: Branch cannot be merged"}));
   assert.equal(await page.$eval("#card .mg code", b => b.textContent), "405: Branch cannot be merged");
@@ -5444,6 +5444,34 @@ test("dlgClose resolves superseded ask() Promises and runs prior dlgForm onEnd c
   assert.equal(res.inDiffs1, true);
   assert.equal(res.inDiffsAfterSwap, true, "switching diff mode keeps ws in diffs");
   assert.equal(res.inDiffsAfterReplace, false, "superseding Diff runs diffs.delete(ws)");
+});
+
+test("workspace card: an armed Merge survives an unchanged poll and expires when its MR, head, target or method changes (#1050)", async page => {
+  const poll = (mr = {}, move = {}, row = {}) => page.evaluate(([mr, move, row]) => term.workspaces({trees: [{...row, ade: "cmux", project: "octo/greenlight", forge: "gitlab", name: "mg3", path: "/w/mg3", branch: "mg3",
+    main: false, agent: "done", state: "needs", puck: "mg3", mr: {ref: "!42", state: "opened", sha: "aaa111", target_branch: "main", ...mr}, moves: [{kind: "merge", how: "Squash", target: "main", ...move}]}]}), [mr, move, row]);
+  const go = () => page.$eval("#card .mg .go b", b => b.textContent), merges = async () => (await posts(page, "tree")).filter(p => p.op === "merge");
+  await poll();
+  await page.locator(".ws", {hasText: "mg3"}).first().click({button: "right"});
+  await page.waitForSelector("#card:not([hidden])");
+  for (const [what, mr, move, ref, row] of [["MR", {ref: "!43", sha: "bbb222"}, {}, "!43"], ["head", {sha: "ccc333"}, {}, "!42"],
+    ["target", {target_branch: "release"}, {target: "release"}, "!42"], ["method", {}, {how: "Merge"}, "!42"], ["project", {web_url: "https://gl/b/lib/-/merge_requests/42"}, {}, "!42"], ["host", {}, {}, "!42", {_runHost: "other-host"}]]) {
+    await poll();
+    await page.click("#card .mg .go");
+    await poll({title: "reworded"});
+    assert.equal(await go(), "Confirm merge !42", "an unchanged target stays armed");
+    await poll(mr, move, row);
+    assert.equal(await go(), `Merge ${ref}`, `a changed ${what} drops the armed click`);
+    await page.click("#card .mg .go");
+    assert.deepEqual(await merges(), [], `the next click after a changed ${what} only arms`);
+    await page.click("#card .mg .lnk");
+  }
+  await poll();
+  await page.click("#card .mg .go");
+  await page.evaluate(() => term.workspaces({trees: []}));
+  await poll();
+  assert.equal(await go(), "Merge !42", "a workspace gone and back doesn't come back armed");
+  await page.click("#card .mg .go"); await page.click("#card .mg .go");
+  assert.deepEqual(await merges(), [{cmd: "tree", op: "merge", path: "/w/mg3", text: JSON.stringify({forge: "gitlab", ref: "!42", sha: "aaa111", target: "main", how: "Squash"})}]);
 });
 
 test("mergeDone updates only the .mg.st element when multiple .mg landing buttons exist (BUG-UI-8)", async page => {

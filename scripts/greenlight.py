@@ -2512,7 +2512,7 @@ RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "netw
 FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
 # Failures a repo's row rides out (carried, quiet) for stale_forge_max_secs when its forge isn't down: the blips, and an
 # auth failure on some repos only (a token renewed partway through a scan). The rest (404, rejected) are lasting at once.
-STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "disk_full", "other"}  # other: a forge reply nothing recognises (a proxy page)
+STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "disk_full", "ssh_mux", "other"}  # other: a forge reply nothing recognises (a proxy page)
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
 
 
@@ -4666,14 +4666,15 @@ SCAN_TOOLS = {"glab": "GitLab", "gh": "GitHub", "wt": "Worktrunk", "orca": "Orca
               "tmux": "tmux", "cmux": "cmux", "herdr": "herdr", "t3": "t3"}
 SCAN_WHY = {"auth": "sign-in needed", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
             "sso": "wants your organization's single sign-on", "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
-            "transient": "server error", "permission": "permission denied", "disk_full": "disk full"}
+            "transient": "server error", "permission": "permission denied", "disk_full": "disk full",
+            "ssh_mux": "shared SSH connection failed"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
 SCAN_FIX_LIMIT = {"gh": "its hourly limit can take up to an hour to reset, then ↻"}
 SCAN_FIX_CLASS = {"sso": "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻",
                   "rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
                   "missing": "install it or put it on the scan's PATH, then ↻",
                   "transient": "try ↻ again", "network": "check your connection, then ↻",
-                  "disk_full": "free up disk space, then ↻"}
+                  "disk_full": "free up disk space, then ↻", "ssh_mux": "try ↻ again"}
 
 
 def _class_fix(cls, tool, host=None):
