@@ -6552,8 +6552,16 @@ def test_head_bound_ignores_status_prose_and_allows_agent_next_steps():
         "runway-merged-fold's push landed and it merges cleanly. Should I have the agent run the tests and fix the audit?",
         "The merge on #41 landed cleanly. Start a space to fix the flaky test?",
         "CI passed on your push and it merges cleanly. Should I have it keep working on the fix?",
+        "Merged #41. Want me to watch #42?",
+        "Pushed the fix to #42. Should I have it work on the audit?",
+        # Option-only commit-free asks and punctuated Options lines
+        "#42?\nOptions: Watch #42 | Hold #42",
+        "What next for #42?\nOptions: Watch #42 | Hold #42",
+        "#42 is green. What next?\nOptions: Full send #42 | Hold #42",
+        "Should I watch #42?\nOptions: Yes, watch it. | No, leave it.",
     ):
         assert not chat.head_bound(free_q), free_q
+    assert not chat.head_bound("#42?", ["Watch #42", "Hold #42"])
 
 
 def test_head_bound_keeps_commit_bound_asks_and_options_protected():
@@ -6585,10 +6593,40 @@ def test_head_bound_keeps_commit_bound_asks_and_options_protected():
         "Your push landed ... should I have it take the change through review?\nOptions: Yes | Finish it when green",
         "Your push landed ... should I have it take the change through review?\n"
         "Options: Yes | Just finish this change and merge it",
-        # "Just finish this change" only narrows a commit-free work ask, never "Watch #42?"
+        # "Just finish this change" only narrows a commit-free agent-work ask, never "Watch", "Investigate", or "this PR"
         "Watch #42?\nOptions: Yes | Just finish this change",
-        # Commit-bound proposals hidden beside status prose or after the ask still bind
+        "Should I investigate #42?\nOptions: Investigate | Just finish this PR",
+        "Start a space for the flaky test?\nOptions: Start space | Just finish this PR",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Just finish this PR",
+        "#42?\nOptions: Just finish this change",
+        # Vague/anaphoric/lifecycle agent directions stay bound
+        "#42 is ready to merge. Should I have it handle that?",
+        "PR #42 is ready to merge. Should I have it handle it?",
+        "Should I have it handle the fast-forward of #42?",
+        "Should I have it take #1145 through the lifecycle?",
+        "Should I have it take #1145 through the pipeline?",
+        "Should I have it make #42 live?",
+        "Should I have it make it go in?",
+        "Should I have it sort out #42?",
+        "#42 is ready to merge. Should I have it fix that?",
+        "#42 is ready to merge. Should I have it fix it?",
+        "#42 is ready to merge. Should I have it take the change through review and handle that?",
+        "Should I have it take the change through review and handle the fast-forward of #42?",
+        "Should I have it take the change through review and make #42 live?",
+        # Commit-bound proposals hidden beside status prose, as plans, or after the ask still bind
         "Your push landed; merge #42 — should I watch #43?",
+        "Your push landed; merge #42. Should I watch #42?",
+        "Your push landed — merge #42. Should I watch #42?",
+        "The PR is green; approve #42. Should I watch #42?",
+        "Merged #41; merge #42. Want me to watch #43?",
+        "The plan is to merge #42 when green. Want me to watch it?",
+        "My recommendation is to merge #42 now. Should I also watch #43?",
+        "I intend to merge #42. Should I watch #42?",
+        "I want to merge #42. Should I watch #42?",
+        "I'm merging #42. Should I watch #42?",
+        "#42 merges into main on your yes. Should I also watch #42?",
+        "That merges #42 into main. Turn full send on for #42?",
+        "PR #42 lands on main once you say yes. Should I watch #43?",
         "Let's merge #42. Should I watch #43?",
         "#42: merge it.\nShould I watch #43?",
         "Turn full send on for #42?\n\nThat merges #42 into main.",
@@ -6596,6 +6634,18 @@ def test_head_bound_keeps_commit_bound_asks_and_options_protected():
         "runway-merged-fold (#1145): merge it now.\n\nShould I watch #1146?",
     ):
         assert chat.head_bound(bound_q), bound_q
+    for blocked_msg in (
+        "Your push landed; merge #42. Watch #42",
+        "#42 merges into main. Watch #42 please.",
+        "I intend to merge #42. Watch #42",
+    ):
+        assert not chat.new_instruction(blocked_msg), blocked_msg
+    # Deep colon/status prefixes must not hit RecursionError
+    assert not chat.head_bound("a: " * 1000 + "watch #42")
+    assert chat.new_instruction("a: " * 1000 + "watch #42")
+    assert not chat.head_bound("a: " * 1000 + "should I watch #42?")
+    assert chat.head_bound("foo (#1): " * 1000 + "done. Watch #42?")
+    assert not chat.head_bound("foo (#1): " * 1000 + "it is done. Watch #42?")
 
 
 def test_incident_1161_reply_survives_head_move_during_compose_and_answer(gl_home, monkeypatch):
@@ -6662,17 +6712,49 @@ def test_incident_1161_reply_survives_head_move_during_compose_and_answer(gl_hom
 
 
 def test_reply_reports_head_matches_only_visible_current_sha_prefix():
+    import time
+
     sha_a = "aaaa111122223333444455556666777788889999"
     sha_b = "bbbb999988887777666655554444333322221111"
+    sha_c = "cccc333344445555666677778888999900001111"
     assert chat._reply_reports_head("Your push landed at bbbb999. Merge #42?", sha_b)
     assert chat._reply_reports_head(f"Now at `{sha_b}`. Approve #42?", sha_b)
     assert chat._reply_reports_head("Moved from aaaa111 to bbbb999. Approve #42?", sha_b)
     assert not chat._reply_reports_head("Moved from aaaa111 to bbbb999. Approve #42?", sha_a)
     assert not chat._reply_reports_head("Pushed bbbb999 (was aaaa111). Approve #42?", sha_a)
+    assert not chat._reply_reports_head("Previous head: **BBBB999**. Approve #42 at aaaa111?", sha_b)
+    assert not chat._reply_reports_head("Previous head: bbbb999. Approve #42 at aaaa111?", sha_b)
+    assert not chat._reply_reports_head("Moved from **bbbb999** to **aaaa111**. Approve #42?", sha_b)
+    assert not chat._reply_reports_head("Was at bbbb999. Approve #42 at aaaa111?", sha_b)
+    assert not chat._reply_reports_head(
+        "I reviewed aaaa111; bbbb999 just landed and I haven't looked at it. Approve #42 at aaaa111?", sha_b
+    )
+    assert not chat._reply_reports_head("bbbb999 just landed and I haven't looked at it. Approve #42?", sha_b)
+    assert not chat._reply_reports_head('PR #42 ("bump to bbbb999") is ready. Approve #42?', sha_b)
+    assert not chat._reply_reports_head("var dead_beef = 1. Approve #42?", "deadbeef11112222333344445555666677778888")
     assert not chat._reply_reports_head("Your push landed. Merge #42?", sha_b)
     assert not chat._reply_reports_head("Short sha bbbb99 doesn't count.", sha_b)
     assert not chat._reply_reports_head(f"Hidden in [link](https://example.com/{sha_b}). Merge #42?", sha_b)
     assert not chat._reply_reports_head("Merge #42 at B?", "B")
+    # Target attribution: cross-PR and multi-target scoping
+    assert not chat._reply_reports_head("Pushed bbbb999 on #99. Approve #42?", sha_b, target_ref="#42", target_label="qa")
+    assert not chat._reply_reports_head(
+        "Pushed bbbb999. Approve #42 and #43?", sha_b, target_ref="#42", target_label="qa", multi_target=True
+    )
+    assert not chat._reply_reports_head(
+        "Pushed bbbb999 on #43. Approve #42 and #43?", sha_b, target_ref="#42", target_label="qa", multi_target=True
+    )
+    assert chat._reply_reports_head(
+        "Pushed bbbb999 on #43. Approve #42 and #43?", sha_b, target_ref="#43", target_label="other", multi_target=True
+    )
+    multi = "#42 is at bbbb999 and #43 is at cccc333. Approve #42 and #43?"
+    assert chat._reply_reports_head(multi, sha_b, target_ref="#42", target_label="qa", multi_target=True)
+    assert chat._reply_reports_head(multi, sha_c, target_ref="#43", target_label="other", multi_target=True)
+    assert not chat._reply_reports_head(multi, sha_c, target_ref="#42", target_label="qa", multi_target=True)
+    # Linear-time link stripping on pathological unmatched '[' runs
+    t0 = time.monotonic()
+    assert chat._reply_reports_head("[" * 16000 + " Pushed bbbb999. Approve #42?", sha_b)
+    assert time.monotonic() - t0 < 0.5
 
 
 def test_head_bound_question_accepts_new_head_reported_in_reply_and_pins_it(gl_home, monkeypatch):
@@ -6776,10 +6858,19 @@ def test_head_bound_question_accepts_new_head_reported_in_reply_and_pins_it(gl_h
         live_shas={"id-qa": sha_b},
     ) is False
 
-    # 3. Fail-closed cases: no SHA cited, old SHA cited, third push sha_c, target branch changed, or stale last.json
+    # Missing target reports "missing" even when live_shas is populated
+    _, failure = chat._check_save_targets(
+        {"qa": ("github", "octo/app", "#42", sha_a, "ship it", "main", "id-qa", "feature", "merge/me")},
+        {}, True, "Pushed bbbb999. Merge #42?", {"id-qa": sha_a}, question_text="Merge #42?",
+    )
+    assert failure is not None and failure[0] == "missing"
+
+    # 3. Fail-closed cases: no SHA cited, old SHA cited, unreviewed/conflicting SHA, third push sha_c, target branch changed, or stale last.json
     for kw in (
         dict(reply_text="Your push landed. Approve #42?\nOptions: Approve | Wait"),
         dict(reply_text="Approve #42 at aaaa111?\nOptions: Approve | Wait"),
+        dict(reply_text="I reviewed aaaa111; bbbb999 just landed and I haven't looked at it. Approve #42 at aaaa111?\nOptions: Approve | Wait"),
+        dict(reply_text="Previous head: **BBBB999**. Approve #42 at aaaa111?\nOptions: Approve | Wait"),
         dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", fresh_sha=sha_c),
         dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", fresh_target="release"),
         dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", scan_sha=sha_a),
