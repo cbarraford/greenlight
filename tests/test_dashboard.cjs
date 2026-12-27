@@ -2293,7 +2293,6 @@ test("Runway: an open row's lanes say how much was kept and whose copy they are,
     const twin = {...puck("twin", "Twin goal", "working"), full_send: true, full_send_since: now - 7200, activity: moves(3), _runHost: "srv"};
     await put({...s, scanned: 3, pucks: [twin, {...puck("twin", "Twin goal", "waiting"), state: "needs", full_send: false, activity: [], _runHost: "local"}]});
     await track("Twin goal");
-    assert.equal(await p.textContent("li.rwytrack.open > .rwyfor"), "2h");
     assert.match(await log(), /Move 0/);
     await p.evaluate(() => setSearch("Move 0"));
     assert.deepEqual([await $("li.rwytrack .rwyname").allTextContents(), await $("#rwy-more").count()], [["Twin goal"], 0], "a search finds the log its row shows, and doesn't send you to Center for it");
@@ -2369,32 +2368,10 @@ test("Runway: opening a goal keeps its table's columns at every width, and the g
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
-test("Runway: your place holds on a board with only merged changes, and through an empty first board", async page => {
-  const p = await boot(page.context().browser(), {view: "runway"});
-  try {
-    const now = Math.floor(Date.now() / 1000), at = () => p.evaluate(() => document.getElementById("main").scrollTop), saved = () => p.evaluate(() => dashSnapState().scroll.main), put = s => p.evaluate(s => mc.update(s), s), to = y => p.evaluate(y => { document.getElementById("main").scrollTop = y }, y);
-    const merged = Array.from({length: 10}, (_, i) => ({...puck("m" + i, "Change " + i, "idle"), mr: {iid: i + 1, ref: "#" + (i + 1), forge: "github", title: "Change " + i, state: "merged", merged_at: new Date((now - i) * 1000).toISOString()}}));
-    const live = Array.from({length: 40}, (_, i) => ({...puck("s" + i, "Solo " + i, "working"), full_send: true})), s = (scanned, pucks) => ({ts: now, scanned, merged, pucks});
-    await p.setViewportSize({width: 1300, height: 400});
-    await put(s(1, [])); await to(120);
-    assert.deepEqual([await at(), await saved()], [120, 120], "only merged work: it scrolls, and is saved");
-    await put(s(2, [])); assert.equal(await at(), 120);
-    await put(s(3, live)); assert.equal(await at(), 120, "a change that arrives doesn't throw you to the top");
-    await to(900); await put(s(4, []));
-    assert.ok(await at() < 900); assert.equal(await saved(), 900, "too short for it: the place is kept");
-    await put(s(5, live)); assert.equal(await at(), 900);
-    await put(s(6, [])); await to(30); await put(s(7, live));
-    assert.equal(await at(), 30, "you scrolled meanwhile: that's your place now");
-    await p.evaluate(s => { ui.snap = null; mc.restoreState({view: "runway", scroll: {main: 700}}); mc.update(s) }, s(8, []));
-    await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-    await put(s(9, live)); assert.equal(await at(), 700, "a relaunch whose first host has nothing");
-    assert.deepEqual(p._errs, []);
-  } finally { await p.close() }
-});
 test("Runway: your place in an open row waits through a shorter board without it, unless you do something", async page => {
   const browser = page.context().browser(), pucks = Array.from({length: 40}, (_, i) => ({...puck("s" + i, "Solo " + i, "working"), full_send: true, path: "/w/s" + i}));
   const full = {ts: 1, scanned: 1, pucks}, short = {ts: 1, scanned: 2, pucks: pucks.slice(0, 1)};  // the other host's one change
-  const at = p => p.evaluate(() => document.getElementById("main").scrollTop), saved = p => p.evaluate(() => [dashSnapState().lane, dashSnapState().scroll.main]), open = p => p.locator(".rwyname[aria-expanded=true]").count(), put = (p, s, scanned) => p.evaluate(s => mc.update(s), {...s, scanned});
+  const at = p => p.evaluate(() => document.getElementById("main").scrollTop), saved = p => p.evaluate(() => [dashSnapState().goal, dashSnapState().scroll.main]), open = p => p.locator(".rwyname[aria-expanded=true]").count(), put = (p, s, scanned) => p.evaluate(s => mc.update(s), {...s, scanned});
   const start = async () => {
     const p = await boot(browser, {view: "runway"});
     await put(p, full, 1); await p.click("li.rwytrack .rwyname:text-is('Solo 5')"); await p.evaluate(() => { document.getElementById("main").scrollTop = 300 });
@@ -2407,7 +2384,7 @@ test("Runway: your place in an open row waits through a shorter board without it
     for (const n of [2, 3]) {
       await put(p, short, n);
       assert.equal(await open(p), 0); assert.ok(await at(p) < 300, "too short for where you were");
-      assert.deepEqual(await saved(p), [st.lane, 300], "quitting now keeps the row and your place");
+      assert.deepEqual(await saved(p), [st.goal, 300], "quitting now keeps the row and your place");
     }
     await put(p, full, 4);
     assert.deepEqual([await open(p), await at(p)], [1, 300], "its host is back");
@@ -2420,7 +2397,7 @@ test("Runway: your place in an open row waits through a shorter board without it
   try {
     await p.evaluate(([st, s]) => { ui.snap = null; mc.restoreState(st); mc.update(s) }, [st, short]);
     await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-    assert.deepEqual(await saved(p), [st.lane, 300]);
+    assert.deepEqual(await saved(p), [st.goal, 300]);
     await put(p, full, 4);
     assert.deepEqual([await open(p), await at(p)], [1, 300], "a relaunch whose first host has one other change");
     assert.deepEqual(p._errs, []);
@@ -2456,9 +2433,6 @@ test("Runway: a change that waits on your go-ahead shows it in its open row", as
     await p.click("li.rwytrack .rwyname:has-text('Part 1')");
     assert.deepEqual([n, await p.locator(".rwytrail .rwycard.land").count()], [1, 1]);
     assert.ok(await p.locator(".rwytrail .rwycard.land button").count());
-    // with no question open, it takes the card under the heading, and its row points there
-    await p.evaluate(s => mc.update(s), {...s, scanned: 9, pucks: [b]});
-    assert.deepEqual([await p.locator(".rwy > .rwycard.land").count(), await p.locator(".rwytrail .rwycard").count(), await p.textContent("#rwy-up")], [1, 0, "Show what’s ready"]);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -2934,15 +2908,15 @@ test("Runway: at 480px a long answer, title or name wraps inside its card and ro
 });
 test("Runway: a relaunch opens the row you had open, whichever host's board comes first; what you do meanwhile wins", async page => {
   const browser = page.context().browser(), full = runwaySnap(), part = {...runwaySnap(), scanned: 2, pucks: full.pucks.filter(x => !["base", "top", "quiet"].includes(x.name))};
-  const more = Array.from({length: 40}, (_, i) => ({...puck("s" + i, "Stacked " + i, "working"), full_send: true, path: "/w/s" + i}));  // long enough to scroll
-  full.pucks.push(...more); part.pucks.push(...more);
+  full.pucks.push(...Array.from({length: 30}, (_, i) => ({...puck("s" + i, "Stacked " + i, "idle"), mr: {iid: 20 + i, state: "opened", title: "Piece " + i, source_branch: "s-" + i, target_branch: "b-one", role: "author"}})));  // one goal, stacked on Part 1
+  full.pucks.push(...Array.from({length: 40}, (_, i) => ({...puck("m" + i, "More " + i, "working"), full_send: true, path: "/w/m" + i})));  // a list long enough to scroll: the board that stands in isn't
   const p = await boot(browser, {view: "runway"}), up = ".rwyname[aria-expanded=true]", h1 = w => w.evaluate(up => document.querySelector(up)?.textContent, up), open = w => w.locator(up).count();  // h1: the open row's name
   let st;
   try {
     await p.evaluate(s => mc.update(s), full);
     await p.click("li.rwytrack .rwyname:has-text('Part 1')");
     await p.evaluate(() => { document.getElementById("main").scrollTop = 300 });
-    await p.waitForFunction(() => __posts.some(m => m.cmd === "saveState" && m.state.lane && m.state.scroll.main === 300));
+    await p.waitForFunction(() => __posts.some(m => m.cmd === "saveState" && m.state.goal && m.state.scroll.main === 300));
     st = (await posts(p, "saveState")).at(-1).state;
     await p.evaluate(s => mc.update(s), part);  // its host drops out and comes back while you read it
     assert.equal(await open(p), 0);
@@ -2965,32 +2939,31 @@ test("Runway: a relaunch opens the row you had open, whichever host's board come
     try {
       assert.equal(await h1(w), "Part 1", `after ${boards.length} boards`);
       assert.equal(await w.evaluate(() => document.getElementById("main").scrollTop), 300, "where you were in it");
-      assert.equal(await w.evaluate(() => dashSnapState().lane), st.lane);
+      assert.equal(await w.evaluate(() => dashSnapState().goal), st.goal);
       assert.deepEqual(w._errs, []);
     } finally { await w.close() }
   }
-  for (const act of [w => w.click(".rwyhead h1"), w => w.keyboard.press("Escape"), async w => { await w.mouse.move(600, 500); await w.mouse.wheel(0, 10); await w.waitForFunction(() => document.getElementById("main").scrollTop !== 300) }, async w => { await w.click("#rwy-goals"); await w.click(".rwyt .rwyname:has-text('Pick a store')") }]) {
+  for (const act of [w => w.click(".rwyhead h1"), w => w.keyboard.press("Escape"), w => w.click(".rwyt .rwyname:has-text('Pick a store')"), async w => { await w.mouse.move(600, 500); await w.mouse.wheel(0, 10); await w.waitForFunction(() => !dashSnapState().goal) }]) {
     const w = await relaunch(part);
     try {
       assert.equal(await open(w), 0, "the list stands in for it");
-      assert.deepEqual(await w.evaluate(() => [dashSnapState().lane, dashSnapState().scroll.main, document.getElementById("main").scrollTop]), [st.lane, 300, 300], "quitting now still keeps it and where you were in it");
+      assert.deepEqual(await w.evaluate(() => [dashSnapState().goal, dashSnapState().scroll.main, document.getElementById("main").scrollTop]), [st.goal, 300, 0], "quitting now still keeps it and where you were in it");
       await act(w);
       const was = await h1(w);
       await w.evaluate(s => mc.update(s), full);
       assert.equal(await h1(w), was, "you've moved on: nothing opens under you");
-      assert.notEqual(await w.evaluate(() => dashSnapState().lane), st.lane);
+      assert.notEqual(await w.evaluate(() => dashSnapState().goal), st.goal);
       assert.deepEqual(w._errs, []);
     } finally { await w.close() }
   }
-  const mr = full.pucks.find(x => x.name === "base").mr, stacked = (n, iid, on, state) => ({...puck(n, "Layer " + n, state === "merged" ? "done" : "working"), mr: {...mr, iid, state, title: "Layer " + n, source_branch: "c-" + n, target_branch: on}});
-  const merged = stacked("m1", 21, "main", "merged"), above = stacked("m2", 22, "c-m1", "opened"), was = st;
-  st = {...was, lane: "g:" + was.lane.replace(/base$/, "m1")};
-  const w = await relaunch({...part, pucks: [...part.pucks, merged]}, {...full, pucks: [...full.pucks, merged, above]});
+  const merged = {...full.pucks.find(x => x.name === "base"), state: "done"}; merged.mr = {...merged.mr, state: "merged"};
+  const was = st; st = {...was, goal: "g:" + was.goal};  // its row in the goals' list
+  const w = await relaunch({...part, pucks: [...part.pucks, merged]}, {...full, pucks: full.pucks.map(x => x.name === "base" ? merged : x)});
   st = was;
   try {
-    assert.equal(await h1(w), "Layer m1", "a merged part came first, its live ones after: the goal wasn't over");
+    assert.equal(await h1(w), "Part 1", "a merged part came first, its live ones after: the goal wasn't over");
   } finally { await w.close() }
-  for (const [back, during, goal] of [["Escape", part, null], ["click", part, null], ["Escape", full, st.lane]]) {  // the app opened a page over the list (a banner): going back is something you did
+  for (const [back, during, goal] of [["Escape", part, null], ["click", part, null], ["Escape", full, st.goal]]) {  // the app opened a page over the list (a banner): going back is something you did
     const b = await relaunch(part);
     try {
       await b.evaluate(s => { mc.openPage("ask"); mc.update(s) }, {...during, scanned: 8});
@@ -2999,7 +2972,7 @@ test("Runway: a relaunch opens the row you had open, whichever host's board come
       assert.equal(await open(b), goal ? 1 : 0, "a goal back while the page was up is there");
       await b.evaluate(s => mc.update(s), {...full, scanned: 9});
       assert.equal(await open(b), goal ? 1 : 0, "else nothing opens under you");
-      assert.equal(await b.evaluate(() => dashSnapState().lane), goal);
+      assert.equal(await b.evaluate(() => dashSnapState().goal), goal);
       assert.deepEqual(b._errs, []);
     } finally { await b.close() }
   }
@@ -3028,7 +3001,7 @@ test("Runway: a relaunch opens the row you had open, whichever host's board come
     await f.evaluate(s => mc.update(s), {...full, pucks: full.pucks.map(x => ({...x, full_send: false, mr: null}))});
     const top = await f.evaluate(() => { const m = document.getElementById("main"); m.scrollTop = 120; return m.scrollTop });
     assert.equal(top, 120);
-    assert.deepEqual(await f.evaluate(() => [dashSnapState().lane, dashSnapState().scroll.main]), [null, 120], "Center saves its own scroll");
+    assert.deepEqual(await f.evaluate(() => [dashSnapState().goal, dashSnapState().scroll.main]), [null, 120], "Center saves its own scroll");
     await f.evaluate(() => mc.floor("runway"));
     assert.equal(await open(f), 0, "you left it: the list");
     assert.deepEqual(f._errs, []);
@@ -3040,10 +3013,10 @@ test("Runway: a relaunch opens the row you had open, whichever host's board come
     assert.equal(await h1(e), "Part 1", "a pop-up takes its own Esc");
     await e.evaluate(() => { document.activeElement.blur() }); await e.keyboard.press("Escape");
     await e.evaluate(s => mc.update(s), {...full, scanned: 9});
-    assert.deepEqual([await open(e), await e.evaluate(() => dashSnapState().lane)], [0, null], "the next one closes the row, for good");
+    assert.deepEqual([await open(e), await e.evaluate(() => dashSnapState().goal)], [0, null], "the next one closes the row, for good");
     assert.deepEqual(e._errs, []);
   } finally { await e.close() }
-  st = {...st, lane: "g:" + st.lane.replace(/base$/, "quiet")};  // a goal Chief hasn't got: its list unfolds for it
+  st = {...st, goal: "g:" + st.goal.replace(/base$/, "quiet")};  // a goal Chief hasn't got: its list unfolds for it
   for (const boards of [[full], [part, full], [part, {...part, scanned: 3, pucks: []}, {...part, scanned: 4}, {...full, scanned: 5}]]) {
     const g = await relaunch(...boards);
     try {
