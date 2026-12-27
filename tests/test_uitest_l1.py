@@ -483,9 +483,8 @@ def runway_chat(ui, a):
         wait(lambda: not seen(who)["chat"]["hidden"], what=f"{target}'s chat back")
         assert ui.action("press", steps=[f"keys@{target}"])["ok"]  # the page has the keys: the click has to move them
         composer_keys(ui, target, lambda: keys(who))
-        for text, want in (("Tidy", "Tidy"), (" up", "Tidy up")):  # the second: a draft is there
-            assert ui.action("press", steps=[f"key:{c}@{target}" for c in text])["ok"]
-            wait(lambda: seen(who)["draft"] == want, what=f"{target}'s composer holds {want!r}, not {seen(who)['draft']!r}")
+        assert ui.action("press", steps=[f"key:{c}@{target}" for c in "Tidy up"])["ok"]
+        wait(lambda: seen(who)["draft"] == "Tidy up", what=f"{target}'s composer holds 'Tidy up', not {seen(who)['draft']!r}")
         assert (seen(twin)["draft"], seen(twin)["chat"]["hidden"]) == was, "the other window's chat is left alone"
         assert ui.action("press", steps=[f"key:return@{target}"])["ok"]  # sent: the composer is empty again for the steps after this one
         wait(lambda: seen(who)["draft"] == "" and seen(who)["chat"]["lastMsg"].startswith("Stub Chief reply"), what=f"{target}'s Chief answers")

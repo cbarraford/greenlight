@@ -6231,7 +6231,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
   const runwayEmpty = () => {
     const [ic, h2, body, btn] = find
       ? ["search", "No goals match", "Center's search looks through every workspace.", h("button", {type: "button", id: "rwy-center", class: "btn", onclick: () => toView("overview")}, "Search in Center")]
-      : noGoals ? (bad ? ["bolt", "No goals to show", say, null] : ["bolt", "Your goals appear here", say, null])
+      : noGoals ? ["bolt", bad ? "No goals to show" : "Your goals appear here", say, null]
       : ["bolt", "No goals yet", "Tell Chief what you want done. It becomes a goal here.", null];
     return h("div", {class: "rwynone"}, icon(ic, 20), h("h2", {}, h2), h("p", {}, body), btn);
   };
