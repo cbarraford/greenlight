@@ -348,7 +348,7 @@ import XCTest
             app.tabBars.buttons["Center"].tap()
             see(hexOrRow("sign-in"))
             shot("center-" + look)
-            found += try audit("center", look, wide: true, known: readable)
+            found += try audit("center", look, wide: true, known: readable())
             hexOrRow("sign-in").tap()
             title("Remember who signed in")
             see(text("Where should sessions be kept?"))
@@ -356,13 +356,13 @@ import XCTest
             let field = app.descendants(matching: .any)["words"].frame.height
             if look == "dark" { line = field }
             if look == "large" { XCTAssertGreaterThan(field, line * 1.7, "one line would be 58 points and two are 94: the prompt wraps rather than being cut off") }
-            found += try audit("workspace", look, wide: true, known: readable)
+            found += try audit("workspace", look, wide: true, known: readable())
             app.swipeUp()
             shot("workspace-lower-" + look)
             text("Watch the terminal").tap()
             see(text("Where should sessions be kept?"))
             shot("terminal-" + look)
-            found += try audit("terminal", look, wide: true, known: readable)
+            found += try audit("terminal", look, wide: true, known: readable())
         }
         XCTAssertEqual(found, [])
     }

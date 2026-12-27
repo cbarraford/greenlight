@@ -137,23 +137,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// What Apple's accessibility audit finds on this screen, all of it. `known`: what a new screen's own test says is right as it is, and why.
     /// `wide`: one line may grow in width alone, as in a button with a fixed height, and a navigation bar's title keeps its size.
-    /// `again`: look a second time if the audit itself moved the words. Only for the system's time pickers: it makes them grow as it starts,
-    /// then finds words where they no longer are. They stay that way, so the second look is at a still screen.
-    func audit(_ screen: String, _ look: String, wide: Bool = false, again: Bool = false, known: () -> (XCUIAccessibilityAuditIssue) -> Bool = { { _ in false } }) throws -> [String] {
-        let before = again ? places(try app.snapshot()) : []
-        var found = try issues(screen, look, known()), now = try app.snapshot()
-        if again, places(now) != before { (found, now) = (try issues(screen, look, known()), try app.snapshot()) }  // `known` is asked again: it may compare with a picture
-        // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
-        let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(now).filter { !bars.contains($0.key) }
-        if look == "large" {
-            found += sizes.filter { let was = normal[screen]?[$0.key] ?? .zero; return $0.value.height < was.height * 1.3 && !(wide && $0.value.width >= was.width * 1.3) }
-                .map { "\(screen): doesn't grow with the text size [\($0.key)]" }
-        }
-        if look == "dark" { normal[screen] = sizes }
-        return found
-    }
-
-    private func issues(_ screen: String, _ look: String, _ known: @escaping (XCUIAccessibilityAuditIssue) -> Bool) throws -> [String] {
+    func audit(_ screen: String, _ look: String, wide: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
         var found: [String] = []
         try app.performAccessibilityAudit(for: [.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
             let e = issue.element
@@ -166,11 +150,15 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             if !fine && !known(issue) { found.append("\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")") }
             return true
         }
+        // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
+        let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
+        if look == "large" {
+            found += sizes.filter { let was = normal[screen]?[$0.key] ?? .zero; return $0.value.height < was.height * 1.3 && !(wide && $0.value.width >= was.width * 1.3) }
+                .map { "\(screen): doesn't grow with the text size [\($0.key)]" }
+        }
+        if look == "dark" { normal[screen] = sizes }
         return found
     }
-
-    /// Where every line of words is.
-    private func places(_ e: XCUIElementSnapshot) -> [CGRect] { (e.elementType == .staticText ? [e.frame] : []) + e.children.flatMap(places) }
 
     private func texts(_ e: XCUIElementSnapshot) -> [String: CGSize] {
         e.children.map(texts).reduce(e.elementType == .staticText ? [e.label: e.frame.size] : [:]) { $0.merging($1) { a, _ in a } }

@@ -332,7 +332,7 @@ import XCTest
             let nav = app.navigationBars.firstMatch
             let top = nav.exists && nav.frame.maxY > 0 ? nav.frame.maxY : app.staticTexts["title"].frame.minY
             var covered: Set<String> = []
-            found += try audit("loft", look, known: { self.underTheBar { covered.insert($0.label) } })
+            found += try audit("loft", look, known: underTheBar { covered.insert($0.label) })
             let bar = app.tabBars.firstMatch.frame
             let clear: (String) -> Bool = { label in
                 let matches = self.app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).allElementsBoundByIndex
@@ -348,7 +348,7 @@ import XCTest
                 }
             }
             shot("loft-lower-" + look)
-            found += try audit("loft-lower", look, known: { self.underBars(top: top) })
+            found += try audit("loft-lower", look, known: underBars(top: top))
             app.swipeDown(velocity: .fast)
             app.swipeDown(velocity: .fast)
             for tab in ["Center", "Loft"] {  // it shows on both floors
