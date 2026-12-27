@@ -286,6 +286,28 @@ def test_pane_ask_and_run_ops_with_source(tmp_path):
     assert "no workspace" in run_ops.run_fresh("missing", "do it", "wid1", "claude", source=empty_src)["error"]
     assert run_ops.tree_attempt("/tmp/nope", source=empty_src)["ok"] is False
 
+    # Same-host twins: --path disambiguates run() so /b/twin launches in /b/twin, not /a/twin (#1126, #1128)
+    twins_src = DashDataSource(
+        live_agents=lambda: {
+            "wt-a": ({"worktreeId": "wt-a", "displayName": "twin", "path": "/a/twin", "branch": "a"}, {}),
+            "wt-b": ({"worktreeId": "wt-b", "displayName": "twin", "path": "/b/twin", "branch": "b"}, {}),
+        },
+        _active_pane_error=lambda w, ag: w["worktreeId"],
+        _scanned_row_for=lambda **kw: {},
+    )
+    assert run_ops.run("twin", "Fix CI", kind="ci", path="/b/twin", data_source=twins_src)["error"] == "wt-b"
+    assert "no workspace" in run_ops.run("twin", "Fix CI", kind="ci", path="/c/twin", data_source=twins_src)["error"]
+
+    with (
+        mock.patch.object(dash, "run", return_value={"ok": True}) as run_mock,
+        mock.patch.object(dash.sys, "stdin", io.StringIO("Fix CI")),
+    ):
+        dash._cli_run(["run", "twin", "--path", "/w/o'brien/twin", "--kind", "ci"])
+    run_mock.assert_called_once_with("twin", "Fix CI", kind="ci", saved=False, unattended=False, path="/w/o'brien/twin")
+    for bad_argv in (["run", "twin", "--path"], ["run", "twin", "--path", ""]):
+        with pytest.raises(SystemExit, match="bad --path"):
+            dash._cli_run(bad_argv)
+
 
 def test_trees_snapshot_stream_with_source(tmp_path, monkeypatch):
     """dash_rpc.trees, snapshot, and stream work with DashDataSource injection."""

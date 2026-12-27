@@ -460,13 +460,13 @@ A model can only add to what the patterns find: it can add a hold or a draft but
 
 The top floor, for work you've handed over. Reach it from the floor bar, with ⌘↑ from Center, or as "Runway" in the command palette.
 If something needs you, one question sits on top with its context and its answers: pick one there, or press its number. Under it, each
-change Chief is driving is a track over Build, Review, Check, Try it out and Merge, bright where it moved since you last looked, with
+change Chief is driving is a track over Build, Review, Check, Try it out and Merge (earliest stage first), bright where it moved since you last looked, with
 its PR link and how long Chief has had it. Merged changes stay listed, newest first, with what was checked and what wasn't, until you
-clear them. Goals you haven't handed over are one line: open it and use **Hand to Chief**. Reviews stay in Center.
+clear them, or press **Hide** to keep them folded to a count until **Show** (search still finds them). Goals you haven't handed over are one line: open it and use **Hand to Chief**. Reviews stay in Center.
 
 ## Full send
 
-Start dragging a workspace to reveal the **Full send** box at the bottom right, beside the orb. Drop it there to hand it to
+Start dragging a workspace to reveal the **Full send** box at the bottom right. Drop it there to hand it to
 Chief. The box stays while Chief is driving work, with how many need you: click it to open **Full send**.
 The workspace moves from the Overview and List into **Full send**. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
 (the fresh verifier keeps its own, different agent). The merge that would be yours ("merge it?", or your solo review) is

@@ -1058,11 +1058,11 @@ const HARNESS_RESUME_ID = Object.freeze({claude: id => `claude --resume ${id}`, 
 <div id="pal" hidden><div class="pbox" role="dialog" aria-label="Jump"><div class="hd"><span id="pmode" class="mode" hidden>Actions</span><input id="pq" aria-label="Jump to" role="combobox" aria-controls="pres" aria-expanded="true" autocomplete="off" spellcheck="false"><div id="pscope" class="scope" role="tablist" aria-label="Scope"></div><span id="phint" class="hint" hidden>⌫ back to Jump</span></div><div class="bd"><div id="pres" role="listbox" aria-label="Results"></div><div id="pv"></div></div><div id="pft" class="ft"></div></div></div>
 <script>
 "use strict";
-// The T orb's terminal: Ghostty's VT core (ghostty-web, wasm) drawing login shells the app runs on ptys, one per pane; tabs hold split panes.
+// The Basement's terminal: Ghostty's VT core (ghostty-web, wasm) drawing login shells the app runs on ptys, one per pane; tabs hold split panes.
 // The sidebar groups tabs by workspace (a worktree path; "" is Local, your home): the strip shows the current workspace's tabs.
 // Each pane is a tmux session the app keeps alive across restarts; the layout is saved through the app (terminals.json).
 // app → page: term.restore(state), term.workspaces({trees, ts, scanned, scan_error}), term.rescanned(exit code), term.turn(dash.py turn answer), term.tree(dash.py tree info|rm|goal|cfg answer), term.feed(id, b64), term.exited(id), term.closeTab(), term.named(tab, name), term.palette(open), term.ws(path), term.projects(list), term.closeAll() → [{session, ws}], term.slide(seconds), term.localName(name)
-// page → app: open/in/size/close (by pane id; open carries the tmux session and workspace), turn (a pane's session: how its agent's turn ended), name (a tab's recent output → a short name), save, trees, tree (op, path; cfg writes a repo's .greenlight.json), hide, rescan (a greenlight scan, the footer's ↻), settings (open them: {tab: "Projects"} for Edit projects…, or a repo's prompt), window (open one: {only: project ids | null}), only (this window's projects, changed in place), look (prompt → term.looked(the model's reply)), band (the strip's color for the title band), side (the sidebar opened or closed: the app shows the orb up to Greenlight Center only while it's open)
+// page → app: open/in/size/close (by pane id; open carries the tmux session and workspace), turn (a pane's session: how its agent's turn ended), name (a tab's recent output → a short name), save, trees, tree (op, path; cfg writes a repo's .greenlight.json), hide, rescan (a greenlight scan, the footer's ↻), settings (open them: {tab: "Projects"} for Edit projects…, or a repo's prompt), window (open one: {only: project ids | null}), only (this window's projects, changed in place), look (prompt → term.looked(the model's reply)), band (the strip's color for the title band), side (the sidebar opened or closed)
 const q = new URLSearchParams(location.search);
 const post = m => webkit.messageHandlers.term.postMessage(m);
 // look: the app's theme with your Ghostty config's theme + colors + font over it (ghostty-web ITheme keys, plus font/size)
@@ -4536,7 +4536,7 @@ $("tree").addEventListener("keydown", e => {
 // usage-meters:start
 // usage meters (issue 193): each configured agent's plan usage (usage.py, through the snapshot or dash.py trees). The footer shows one
 // meter per agent, in config `agents` order: its mark, a bar, % used and the tightest window's reset; clicking a meter opens that provider's windows.
-const UM = {list: [], pop: null, at: "", hint: "", clear: () => 0, reset: null, confirm: null, busy: new Set(), feedback: new Map()};  // clear: what the page keeps free at its right
+const UM = {list: [], pop: null, at: "", hint: "", reset: null, confirm: null, busy: new Set(), feedback: new Map()};
 const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
 const umRowKey = (provider, sub) => `${provider}#${sub || "default"}`;
@@ -4781,7 +4781,7 @@ function umPlace(){
   if (!anchor) return umClose();
   const r = anchor.getBoundingClientRect();
   if (!r.width && !r.height) return umClose();
-  const left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8 - UM.clear()));
+  const left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8));
   UM.pop.style.left = left + "px"; UM.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;  // grows from its meter
   UM.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
 }
@@ -6550,7 +6550,7 @@ window.term = {
   accent: a => { if (typeof a === "string" && /^[a-z]{1,20}$/.test(a)) document.documentElement.dataset.accent = a },  // Settings › Accent, live (the tokens' data-accent sets)
   theme: (t, vars) => applyTheme(t, vars),  // Settings › Appearance › Theme and its Advanced colours, live
   showPane: (id, ws, session) => { const p = panes.get(id); if (!p || (ws && p.tab.ws !== ws) || (session && p.session !== session)) return false; focusPane(p); return true },  // a ping's banner, clicked; gone (or a reloaded page's new pane by that id): false, the app follows its workspace
-  follow: path => {  // a plain switch down (⌘⇧T, the orb, the floor bar): Center's workspace, only if it has a tab here; never a new one
+  follow: path => {  // a plain switch down (⌘⇧T, the floor bar): Center's workspace, only if it has a tab here; never a new one
     if (typeof path !== "string" || !path) return false;
     if (pendingWs) firstWait = false;
     cancelOpen();

@@ -1098,7 +1098,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         return [name, on ? "on" : "off", h ?? "nil"]
     }
     if case .floor(let at)? = DashboardCommand.decode(["cmd": "floor", "at": "runway"]), at == "runway",
-       DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil, case .newGoal? = DashboardCommand.decode(["cmd": "newGoal"]) {
+       DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil {
         check("Runway: the page reports only its own two floors", true)
     } else { check("Runway: the page reports only its own two floors", false) }
     if case .answer(_, _, _, _, _, let h)? = DashboardCommand.decode(["cmd": "answer", "name": "ws", "text": "yes", "host": "local"]),
@@ -1139,11 +1139,50 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let sent = mock.calls.first.flatMap { try? JSONSerialization.jsonObject(with: Data($0.stdin.utf8)) } as? [String: Any]
         check("bridge: a confirmed merge runs on its own host with the MR it was confirmed for on stdin, and answers the page",
               mock.calls.count == 1 && mock.calls[0].host == "local" && mock.calls[0].remote.hasSuffix("/dash.py tree merge '/w/a b'")
-              && sent.map { NSDictionary(dictionary: $0).isEqual(to: expected) } == true && replies.count == 1 && replies[0].contains("\"ok\""))
+              && sent.map { NSDictionary(dictionary: $0).isEqual(to: expected) } == true && replies.count == 1 && replies[0].contains("\"ok\"") && replies[0].contains("\"host\":\"local\""))
         mock.reset(); replies = []
         app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "a-host-no-longer-shown", "expected": expected], from: web)
         check("bridge: a merge confirmed on a host the app no longer shows is refused, never run on another",
-              mock.calls.isEmpty && replies.count == 1 && replies[0].contains("merge target host changed"))
+              mock.calls.isEmpty && replies.count == 1 && replies[0].contains("merge target host changed") && replies[0].contains("a-host-no-longer-shown"))
+        // undraft, signoff, answer and run also carry host in requests and echo host in replies (#1126, #1128)
+        mock.reset()
+        var ranReplies = [String](), ansReplies = [String]()
+        callJSObserver = { w, fn, json in
+            guard w === web else { return }
+            if fn.contains("mc.merged") { replies.append(json) }
+            else if fn.contains("mc.ran") { ranReplies.append(json) }
+            else if fn.contains("mc.answered") { ansReplies.append(json) }
+        }
+        let firstArg: (String) -> [String: Any]? = { (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: Any]])?.first }
+        replies = []
+        app.dashMessage(["cmd": "undraft", "path": "/w/a b", "host": "local"], from: web)
+        app.dashMessage(["cmd": "signoff", "path": "/w/a b", "host": "local"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/a b", "prompt": "Fix CI", "kind": "ci", "host": "local"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/o'brien/fix-ci", "prompt": "Fix CI", "kind": "ci", "host": "local"], from: web)
+        app.dashMessage(["cmd": "answer", "name": "twin", "text": "yes", "host": "local"], from: web)
+        check("bridge: undraft, signoff, run and answer route to the named host, pass --path on run, and echo host/path in replies",
+              mock.calls.count == 5 && mock.calls.allSatisfy { $0.host == "local" }
+              && mock.calls[2].remote.contains("--path '/w/a b'")
+              && mock.calls[3].remote.contains("--path '/w/o'\\''brien/fix-ci'")
+              && replies.count == 2 && replies.allSatisfy { firstArg($0)?["host"] as? String == "local" }
+              && ranReplies.count == 2
+              && firstArg(ranReplies[0])?["host"] as? String == "local" && firstArg(ranReplies[0])?["path"] as? String == "/w/a b"
+              && firstArg(ranReplies[1])?["host"] as? String == "local" && firstArg(ranReplies[1])?["path"] as? String == "/w/o'brien/fix-ci"
+              && ansReplies.count == 1 && firstArg(ansReplies[0])?["host"] as? String == "local")
+        mock.reset(); replies = []; ranReplies = []; ansReplies = []
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/bad\0path", "prompt": "Fix CI", "host": "local"], from: web)
+        check("bridge: run refuses a NUL-bearing path instead of falling back to name-only launch",
+              mock.calls.isEmpty && ranReplies.count == 1
+              && firstArg(ranReplies[0])?["error"] as? String == "invalid workspace path"
+              && firstArg(ranReplies[0])?["path"] as? String == "/w/bad\0path")
+        mock.reset(); replies = []; ranReplies = []; ansReplies = []
+        app.dashMessage(["cmd": "undraft", "path": "/w/a b", "host": "gone-host"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/a b", "prompt": "Fix CI", "host": "gone-host"], from: web)
+        app.dashMessage(["cmd": "answer", "name": "twin", "text": "yes", "host": "gone-host"], from: web)
+        check("bridge: undraft, run and answer on a removed host refuse without falling back to another host",
+              mock.calls.isEmpty && replies.count == 1 && firstArg(replies[0])?["host"] as? String == "gone-host"
+              && ranReplies.count == 1 && firstArg(ranReplies[0])?["host"] as? String == "gone-host" && firstArg(ranReplies[0])?["path"] as? String == "/w/a b"
+              && ansReplies.count == 1 && firstArg(ansReplies[0])?["host"] as? String == "gone-host")
         check("bridge: a confirmation that names nothing still says so, and dash.py refuses it", MergeTarget.decode([:])?.jsonString() == "{}")
         mock.reset()
         let pane = NSWindow(); pane.isReleasedWhenClosed = false; pane.contentView = web; app.termWins[0] = pane  // the page of a terminal window
