@@ -1815,21 +1815,20 @@ test("Runway: a decision's icon keeps its size beside a goal too long for the ca
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
-test("Runway: a goal opens on its parts, Esc closes it, and handing one over tells the app", async page => {
+test("Runway: a change opens in place, Esc closes it, and handing a goal over tells the app", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
     await p.evaluate(s => mc.update(s), runwaySnap());
     await p.click("li.rwytrack .rwyname:has-text('Part 1')");
-    assert.match(await p.textContent(".rwyhead p"), /Done when both parts are merged/);
-    assert.deepEqual(await p.$$eval(".rwyt.parts .pill", es => es.map(e => e.textContent)), ["On track", "Done"]);
+    assert.match(await p.textContent("li.rwytrack.open .rwypart"), /1 of 2 parts merged/);
+    assert.equal(await p.locator(".rwyhead h1").count(), 1, "the list stays where it was");
     await p.keyboard.press("Escape");
-    assert.equal(await p.locator(".rwyt.parts").count(), 0);
+    assert.equal(await p.locator(".rwytrail").count(), 0);
     assert.equal(await p.evaluate(() => document.activeElement.textContent), "Part 1", "focus goes back to its row");
     await p.click("#rwy-goals");
     await p.click(".rwyt tbody tr:first-child .rwyc-by button");
     assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["ask", "on"]]);
-    await p.click("#rwy-new");
-    assert.equal((await posts(p, "newGoal")).length, 1);
+    assert.doesNotMatch(await p.textContent("#main"), /New goal/);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1861,7 +1860,8 @@ test("Runway: a question on one part shows on the goal, in its line and on that 
     await p.evaluate(ts => mc.decisions({pings: [{id: "q2", text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts}]}), Math.floor(Date.now() / 1000) - 605);
     assert.equal(await row.locator(".rwysay").textContent(), "Waiting on your answer, 10m", "from when it was asked, not from the last step");
     await row.locator(".rwyname").click();
-    assert.deepEqual(await p.$$eval(".rwyt.parts tbody tr", es => es.map(e => [e.querySelector(".rwysay").textContent, e.querySelector(".pill").textContent])), [["Waiting on your answer, with Chief 2h", "Needs you"], ["Done", "Done"]]);
+    const shown = async t => await p.locator(".rwytrail .rwycard", {hasText: t}).count() + (await p.locator("#rwy-up").count() && await p.locator(".rwycard", {hasText: t}).count());
+    assert.equal(await shown("Which store?"), 1, "its question is in its row, or the row leads up to it: never both");
     await p.keyboard.press("Escape");
     await p.evaluate(() => mc.decisions({pings: [{id: "chat:1", ping: false, text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}));  // Chief's own, asked in its chat: nothing on the board says it waits
     await pickAsk(p, "Which store?"); await p.click(".rwycard button:has-text(\'Details…\')");
@@ -1909,7 +1909,7 @@ test("Runway: a card keeps the suggested answer in view, writes out its deadline
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
-test("Runway: one MR open in two workspaces is one part, and search works while a goal is open", async page => {
+test("Runway: one MR open in two workspaces is one part, and a search narrows the lists", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
     const s = runwaySnap(), base = s.pucks.find(x => x.name === "base");
@@ -1919,16 +1919,15 @@ test("Runway: one MR open in two workspaces is one part, and search works while 
     assert.equal(await row.count(), 1);
     assert.doesNotMatch(await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent).join()), /Part 1|Base/, "the copy isn't offered to Chief a second time");
     await row.locator(".rwyname").click();
-    assert.equal(await p.locator(".rwyt.parts tbody tr").count(), 2);
-    assert.match(await p.textContent("#rwy-back"), /Runway/);
+    assert.match(await p.textContent(".rwytrail .rwypart"), /1 of 2 parts/, "the copy isn't a third part");
     const head = () => p.textContent(".rwyhead h1");
-    await p.evaluate(() => openGoal(null));
+    await p.keyboard.press("Escape");
     const before = await head();
     await p.evaluate(() => { ui.q = "store"; renderMain() });
     assert.deepEqual(await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent)), ["Pick a store"]);
     assert.deepEqual([await head(), await p.locator(".rwyhead p").count()], [before, 0], "a search narrows the lists, it doesn't say Chief drives nothing");
     await p.click(".rwyt .rwyname");
-    assert.deepEqual([await p.textContent(".rwyhead h1"), await p.evaluate(() => ui.q)], ["Pick a store", ""], "opening a match ends the search");
+    assert.deepEqual([await p.textContent(".rwyrow.open .rwyname"), await p.evaluate(() => ui.q)], ["Pick a store", "store"], "a match opens where it is");
     await p.evaluate(() => { ui.q = "nothing like it"; renderMain() });
     await p.evaluate(s => { ui.q = ""; mc.update(s) }, {...s, scanned: 2, pucks: [base, {...puck("base-copy", "Base", "waiting"), mr: base.mr}]});
     await p.click(".rwycard button:has-text('Answer…')");
@@ -2222,35 +2221,33 @@ test("a question that waits is Runway's heading even before the board has loaded
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
-test("Runway: a change opens on where it stands and its swimlanes, a part's name switches them, and the range and filter hold through a refresh", async page => {
+test("Runway: a row opens its swimlanes under it, one row at a time, with the ways on to its agent and workspace; the range and filter hold through a refresh", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
-    const s = runwaySnap(), now = Math.floor(Date.now() / 1000), base = s.pucks.find(x => x.name === "base"), $ = sel => p.locator(sel), log = () => p.textContent("#fs-actlog");
-    base.mr.web_url = "https://github.com/acme/widgets/pull/1";
+    const s = runwaySnap(), now = Math.floor(Date.now() / 1000), base = s.pucks.find(x => x.name === "base"), $ = sel => p.locator(sel), log = () => p.textContent("#fs-actlog"), track = t => p.click(`li.rwytrack .rwyname:has-text('${t}')`);
+    base.mr.web_url = "https://github.com/acme/widgets/pull/1"; base.full_send_status = "Rebasing";
     base.activity = [{ts: now - 60, kind: "decided", step: "ci_green", summary: "Chief retried the job", ok: true}, {ts: now - 6000, kind: "stage", summary: "(new) → 2.0 mr_open/agent", ok: true}];
     s.pucks.push({...puck("solo", "Solo goal", "working"), full_send: true, full_send_since: now - 10800, full_send_status: "Checks are running again", activity: [{ts: now - 9000, kind: "dispatch", summary: "Sent an agent", ok: true}, {ts: now - 9500, kind: "decided", summary: "Chief picked the plan", ok: true}]},
       {...puck("fresh", "Fresh goal", "working"), full_send: true, full_send_since: now - 5});
     await p.evaluate(s => mc.update(s), s);
-    await p.click("li.rwytrack .rwyname:has-text('Part 1')");
-    assert.deepEqual([await $(".rwytrail .fsx").count(), await $("#fs-strip").count(), await $(".rwyrow.on").count()], [1, 1, 1]);
-    assert.match(await p.textContent(".rwyrow.on"), /Part 1.*!1/);
+    const row = $("li.rwytrack", {hasText: "Part 1"}).filter({hasText: "Part 1"});
+    assert.match(await row.locator(".rwyt0").textContent(), /^!1Part 1/, "the PR's number comes first");
+    await track("Part 1");
+    assert.deepEqual([await row.locator(".rwytrail .fsx").count(), await row.locator("#fs-strip").count(), await $(".rwytrail").count(), await row.locator(".rwyname").getAttribute("aria-expanded")], [1, 1, 1, "true"]);
+    assert.doesNotMatch(await p.textContent(".rwytrail"), /\[object/);
     await p.click("#fsw-all");
     assert.match(await log(), /Started at/, "a step's move in words, not its code");
     assert.doesNotMatch(await log(), /mr_open/);
     assert.match(await log(), /Chief retried the job/);
-    await p.click(".rwyt.parts .rwyname:has-text('Part 2')");
-    assert.match(await p.textContent(".rwyrow.on"), /Part 2/);
-    assert.match(await log(), /Merged #2/);
-    assert.doesNotMatch(await log(), /Chief retried/);
-    await p.click(".rwyt.parts .rwyname:has-text('Part 1')");
-    await p.keyboard.press("Escape");
-    assert.match(await p.evaluate(() => document.activeElement.textContent), /Part 1/, "back on the track you opened");
-    await p.click("li.rwytrack .rwyname:has-text('Solo goal')");
-    assert.match(await p.textContent(".rwywhere"), /with Chief for 3h · \w[\w ]*, part \d of 5/);
+    await p.click(".rwytrail [id^='tj-']");
+    assert.deepEqual((await posts(p, "basement")).map(m => m.path), [base.path], "Jump: its session in the Basement");
+    await track("Solo goal");
+    assert.deepEqual([await $(".rwytrail").count(), await $("li.rwytrack.open .rwyname").textContent()], [1, "Solo goal"], "opening one closes the other");
     assert.match(await p.textContent(".rwytrail"), /Checks are running again/);
     await p.click("#fsf-chief");
     assert.doesNotMatch(await log(), /Sent an agent/);
     await p.click("#fsw-all");
+    await $("#fs-brush-l").scrollIntoViewIfNeeded();
     const box = await $("#fs-brush-l").boundingBox(), y = box.y + box.height / 2;
     await p.mouse.move(box.x + box.width / 2, y); await p.mouse.down(); await p.mouse.move(box.x + 150, y, {steps: 4});
     await p.evaluate(s => mc.update(s), {...s, scanned: 2});
@@ -2261,14 +2258,99 @@ test("Runway: a change opens on where it stands and its swimlanes, a part's name
     assert.doesNotMatch(await log(), /picked the plan/, "the log follows the range");
     await p.evaluate(s => mc.update(s), {...s, scanned: 3});
     assert.deepEqual(await p.evaluate(() => [ui.fsRanges.solo.w0, ui.fsFilter]), [range.w0, "chief"]);
-    await p.click("#rwy-back"); await p.click("li.rwytrack .rwyname:has-text('Fresh goal')");
+    await track("Fresh goal");
     assert.equal(await $(".fsx").count(), 0, "no moves yet: words, never an empty chart");
     assert.match(await p.textContent(".rwytrail"), /Chief hasn't made a move on it yet/);
-    await p.click("#rwy-back"); if (await $("#rwy-goals").count()) await p.click("#rwy-goals");
+    await track("Fresh goal");
+    assert.equal(await $(".rwytrail").count(), 0, "its name closes it again");
+    await p.click("#rwy-goals");
     await p.click(".rwyt .rwyname:has-text('Quiet one')");
-    assert.match(await p.textContent(".rwytrail"), /Nothing recorded yet/);
+    assert.match(await p.textContent(".rwyunder .rwytrail"), /Nothing recorded yet/);
     await p.click(".rwytrail [id^='tp-']");
     assert.equal(await p.evaluate(() => ui.page?.name), "quiet");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: an open row's lanes say whose turn it was, how much was kept and whose copy they are, and a view change ends a drag", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const s = runwaySnap(), now = Math.floor(Date.now() / 1000), $ = sel => p.locator(sel), of = n => s.pucks.find(x => x.name === n), log = () => p.textContent("#fs-actlog"), track = t => p.click(`li.rwytrack .rwyname:has-text('${t}')`);
+    const moves = n => Array.from({length: n}, (_, i) => ({ts: now - 60 * (i + 1), kind: "decided", summary: `Move ${i}`, ok: true})), put = s => p.evaluate(s => mc.update(s), s);
+    of("quiet").activity = moves(25);  // the host's cut for a workspace that isn't in full send
+    of("base").activity = [{ts: now - 60, kind: "stage", summary: "2.0 no_conflicts/agent → 2.0 no_conflicts/ci", ok: true}, {ts: now - 90, kind: "stage", summary: "2.0 no_conflicts/ci → 2.0 no_conflicts/ci", ok: true}, {ts: now - 120, kind: "stage", summary: "1.0 reviewed/agent → 2.0 no_conflicts/agent", ok: true}];
+    await put(s);
+    await track("Part 1");
+    assert.match(await log(), /Still at [^,]+, now with CI/, "the same step in other hands says whose");
+    assert.match(await log(), /Review[^→]* → [A-Z]/, "a move between steps names both"); assert.doesNotMatch(await log(), /no_conflicts|reviewed\/|\/agent/);
+    assert.equal((await log()).match(/now with/g).length, 1, "a new commit in the same hands names nobody");
+    await p.click("#rwy-goals"); await p.click(".rwyt .rwyname:has-text('Quiet one')");
+    assert.match(await p.textContent(".fswh b"), /in the last 25 moves$/, "older moves weren't sent: never called its first");
+    assert.match(await p.textContent(".fskept"), /From the last 25 moves/);
+    await put({...s, scanned: 2, pucks: s.pucks.map(x => x.name === "quiet" ? {...x, activity: moves(24)} : x)});
+    assert.match(await p.textContent(".fswh b"), /since its first move$/);
+    assert.equal(await $(".fskept").count(), 0);
+
+    // one workspace on two hosts: the copy that waits on you stands for it, the copy Chief drives has his moves
+    const twin = {...puck("twin", "Twin goal", "working"), full_send: true, full_send_since: now - 7200, activity: moves(3), _runHost: "srv"};
+    await put({...s, scanned: 3, pucks: [twin, {...puck("twin", "Twin goal", "waiting"), state: "needs", full_send: false, activity: [], _runHost: "local"}]});
+    await track("Twin goal");
+    assert.equal(await p.textContent("li.rwytrack.open > .rwyfor"), "2h");
+    assert.match(await log(), /Move 0/);
+
+    // the same workspace's strip is on both floors: leaving one mid-drag ends the drag
+    const u = {...s, scanned: 4, pucks: [{...puck("solo", "Solo goal", "working"), full_send: true, full_send_since: now - 7200, activity: moves(3)}]};
+    await put(u); await p.evaluate(() => { ui.fsSel = "solo"; ui.fsLogOpen = true });
+    await track("Solo goal"); await p.click("#fsw-all");
+    const box = await $("#fs-brush-l").boundingBox(), y = box.y + box.height / 2;
+    await p.mouse.move(box.x + box.width / 2, y); await p.mouse.down(); await p.mouse.move(box.x + 100, y, {steps: 3});
+    assert.equal(await p.evaluate(() => !!ui.fsDrag), true);
+    await p.evaluate(() => mc.paletteAction("view", "fullsend"));
+    assert.deepEqual([await $("#fs-strip").count(), await p.evaluate(() => !!ui.fsDrag || document.body.matches(".fsedge,.fsscrub"))], [1, false]);
+    await p.mouse.up();
+
+    // Full send keeps its drawn log through a refresh that changes none of it: a key on the strip still reads the newest board
+    const v = structuredClone(u); v.scanned = 5; v.pucks[0].mr = {...v.pucks[0].mr, verify: {verdict: "pass"}};
+    await put(v); await p.focus("#fs-brush"); await p.keyboard.press("ArrowLeft");
+    assert.equal(await p.evaluate(() => fsLane("solo") === ui.snap.pucks[0]), true);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a change that waits on your go-ahead shows it in its open row", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const s = runwaySnap(), b = s.pucks.find(x => x.name === "base");
+    Object.assign(b, {state: "raised", why: "Ready to merge"});
+    await p.evaluate(s => mc.update(s), s);
+    const n = await p.evaluate(() => runwayGoals().goals.flatMap(g => g.items).filter(it => it.tier === "land").length);
+    await p.click("li.rwytrack .rwyname:has-text('Part 1')");
+    assert.deepEqual([n, await p.locator(".rwytrail .rwycard.land").count()], [1, 1]);
+    assert.ok(await p.locator(".rwytrail .rwycard.land button").count());
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: search finds a change by what its row says, its question, Chief's decisions and merged work, and says what else Center has", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const s = runwaySnap(), now = Math.floor(Date.now() / 1000), b = s.pucks.find(x => x.name === "base");
+    Object.assign(b, {full_send_status: "Holding for flamingo", activity: [{ts: now - 60, kind: "decided", step: "ci_green", summary: "Chief retried the walrus job", detail: "It had timed out", ok: true}]});
+    s.pucks.push({...puck("solo", "Solo goal", "working"), full_send: true, full_send_since: now - 60});
+    await p.evaluate(s => { mc.update(s); mc.decisions({pings: [{id: "q7", text: "Which pelican store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}) }, s);
+    const q = async t => { await p.evaluate(t => setSearch(t), t); return {tracks: await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent)), merged: await p.locator("#rwy-merged li").count(), calls: await p.locator(".rwycalls li").count(), asks: await p.locator("[id^='rwy-n-']").count(), rows: await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent)), text: await p.textContent("#main")} };
+    assert.deepEqual((await q("flamingo")).tracks, ["Part 1"], "what Chief is doing on it");
+    assert.deepEqual((await q("#1")).tracks, ["Part 1"], "its PR's number");
+    const walrus = await q("walrus"); assert.deepEqual([walrus.calls, walrus.tracks], [1, ["Part 1"]], "a decision, and the change it was on");
+    assert.equal((await q("timed out")).calls, 1, "a decision's detail");
+    assert.equal((await q("pelican")).asks, 1, "a question"); assert.equal((await q("sqlite")).asks, 1, "one of its answers");
+    const part = await q("part 2"); assert.deepEqual([part.merged, part.tracks], [1, []], "a merged part, not its sibling");
+    assert.match(part.text, /1 match(?!e)/);
+    assert.equal((await q("merged")).merged, 1);
+    assert.deepEqual((await q("quiet")).rows, ["Quiet one"], "a goal Chief hasn't got, without unfolding the list");
+    const rev = await q("review"); assert.match(rev.text, /in Center/, "a review isn't on Runway: it says where it is");
+    await q("solo"); await p.focus("#q"); await p.keyboard.press("Enter");
+    assert.equal(await p.locator("li.rwytrack.open .rwyname").textContent(), "Solo goal", "Enter opens the first match in place");
+    await q("pelican"); await p.click("#rwy-n-0");
+    assert.deepEqual([await p.evaluate(() => ui.q), await p.locator(".rwycard", {hasText: "pelican"}).count()], ["", 1], "picking a question brings it up whole");
+    assert.match((await q("zzzz")).text, /Nothing on Runway matches/);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -2287,11 +2369,11 @@ test("Runway: the keys stay in the page when their control goes, and a goal's li
     const top = await p.evaluate(() => document.getElementById("main").scrollTop);
     assert.ok(top > 0);
     await name.click();
-    assert.equal(await p.locator(".rwyt.parts").count(), 0, "one part: no table of one row");
+    assert.equal(await p.locator(".rwyparts").count(), 0, "one part: no list of one row");
     await p.click(".rwytrail [id^='tp-']");
-    assert.match(await p.textContent("#bar .back"), /Goal$/);
+    assert.match(await p.textContent("#bar .back"), /Runway$/);
     await p.keyboard.press("Escape");
-    assert.match(await focused(), /^tp-/, "back on the part it was opened from");
+    assert.match(await focused(), /^tp-/, "back on the row it was opened from");
     await p.keyboard.press("Escape");
     assert.equal(await p.evaluate(() => document.activeElement.textContent), "Goal 30");
     assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), top);
@@ -2328,7 +2410,7 @@ test("Runway: the floor bar goes up to it and back down to the Center view you l
     const st = await main.evaluate(() => dashSnapState());
     await main.close();
     const again = await open("main", st);
-    assert.equal(await again.textContent(".rwyhead h1"), "Part 1", "the goal that was open");
+    assert.equal(await again.textContent("li.rwytrack.open .rwyname"), "Part 1", "the row that was open");
     await again.evaluate(() => mc.floor("greenlight"));
     assert.equal(await again.getAttribute("#bar .seg button[data-view=list]", "aria-pressed"), "true", "its own Center view, not the other window's");
     const st3 = await third.evaluate(() => dashSnapState());
@@ -2342,14 +2424,18 @@ test("Runway: a campaign is one goal, its merged members counted even with no wo
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
     const s = runwaySnap(), camp = {id: "c1", title: "Move the billing store", members: 4, merged: 1}, mr = s.pucks.find(x => x.name === "base").mr;
-    const member = (n, iid) => ({...puck(n, "Member " + n, "working"), campaign: camp, mr: {...mr, iid, title: `Member ${n}`, source_branch: "c-" + n}});
+    const member = (n, iid) => ({...puck(n, "Member " + n, "working"), campaign: camp, activity: [{ts: Math.floor(Date.now() / 1000) - 60, kind: "dispatch", summary: "Move of " + n, ok: true}], mr: {...mr, iid, title: `Member ${n}`, source_branch: "c-" + n}});
     s.pucks = [member("m1", 21), puck("alone", "Alone", "working"), member("m2", 22)];
     await p.evaluate(s => mc.update(s), s);
     assert.deepEqual((await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent))).sort(), ["Alone", "Move the billing store"]);
     assert.match(await p.locator(".rwyt tbody tr", {hasText: "billing"}).locator(".rwydone").textContent(), /1 of 4 parts/);
     await p.click(".rwyt .rwyname:has-text('billing')");
-    assert.deepEqual(await p.$$eval(".rwyt.parts .rwyname", es => es.map(e => e.textContent)), ["Member m1", "Member m2"]);
-    assert.match(await p.textContent(".rwy"), /Done when all 4 parts are merged[\s\S]*2 more parts aren't listed/);
+    assert.deepEqual(await p.$$eval(".rwyparts .rwyname", es => es.map(e => e.textContent)), ["Member m1", "Member m2"]);
+    assert.match(await p.textContent(".rwytrail"), /2 more parts aren't listed/);
+    assert.match(await p.textContent("#fs-actlog"), /Move of m1/);
+    await p.click(".rwyparts .rwyname:has-text('Member m2')");
+    assert.equal(await p.textContent(".rwyparts [aria-current=true]"), "Member m2");
+    assert.match(await p.textContent("#fs-actlog"), /Move of m2/); assert.doesNotMatch(await p.textContent("#fs-actlog"), /Move of m1/, "the lanes are the picked part's");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -2361,7 +2447,7 @@ test("Runway: a question that names several goals' workspaces is on each of them
     await p.evaluate(([s, q]) => { mc.update(s); mc.decisions({pings: [q]}) }, [s, q]);
     for (const [g, n] of [["Goal one", 1], ["Goal two", 1], ["Goal three", 0]]) {
       await p.click(`.rwyt .rwyname:has-text('${g}')`);
-      assert.equal(await p.locator(".rwycard").count(), n, g);
+      assert.equal(await p.locator("#rwy-up").count(), n, g);  // the card on top has it: the row leads up to it
       await p.keyboard.press("Escape");
     }
     assert.deepEqual(p._errs, []);
@@ -2374,19 +2460,19 @@ test("Runway: a workspace is Chief's whichever host's copy shows, and taking a g
     s.pucks = [t, {...puck("twin", "Twin", "waiting"), _runHost: "local"}];
     await p.evaluate(s => mc.update(s), s);
     assert.deepEqual([await p.locator("li.rwytrack .d.k-needs").count(), await p.locator("li.rwytrack").count(), await p.locator(".rwyt, #rwy-goals").count()], [1, 1, 0], "never handed over a second time");
-    await p.click("li.rwytrack .rwyname"); await p.click("#rwy-pause");
+    await p.click("li.rwytrack [id^='tb-']");
     assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op, m.host]), [["twin", "off", "srv"]]);
     const ping = {id: "q5", text: "Which store?", options: ["Redis", "SQLite"], ws: ["twin"], ts: 1, host: "local"};  // both copies ask: the server's stands for it, the Mac's question is still its own
-    await p.evaluate(([s, ping]) => { ui.goal = null; ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s); mc.decisions({pings: [ping]}) }, [{...s, scanned: 3, pucks: [{...puck("twin", "Twin", "waiting"), full_send: true, _runHost: "srv", path: "/srv/twin"}, s.pucks[1]]}, ping]);
+    await p.evaluate(([s, ping]) => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s); mc.decisions({pings: [ping]}) }, [{...s, scanned: 3, pucks: [{...puck("twin", "Twin", "waiting"), full_send: true, _runHost: "srv", path: "/srv/twin"}, s.pucks[1]]}, ping]);
     await p.click("li.rwytrack .rwyname");
     assert.equal(await p.locator(".rwycard", {hasText: "Which store?"}).count(), 1);
     await p.evaluate(() => mc.decisions({pings: []}));
-    await p.evaluate(s => { ui.goal = null; mc.update(s) }, {...s, scanned: 5, pucks: [{...puck("twin", "Twin", "idle"), state: "crashed", full_send: true, _runHost: "srv", path: "/srv/twin"}, s.pucks[1]]});
+    await p.evaluate(s => { mc.update(s) }, {...s, scanned: 5, pucks: [{...puck("twin", "Twin", "idle"), state: "crashed", full_send: true, _runHost: "srv", path: "/srv/twin"}, s.pucks[1]]});
     await p.click(".rwycard button:has-text('Answer…')"); await p.keyboard.press("z"); await p.keyboard.press("Escape");
     assert.deepEqual([await p.locator(".rwycard").count(), await p.locator("li.rwytrack .d.k-needs").count()], [0, 1], "snoozed on one host, crashed on the other: it still waits on you");
     const base = runwaySnap().pucks.find(x => x.name === "base");
-    await p.evaluate(s => { ui.goal = null; window.__posts = []; mc.update(s) }, {...s, scanned: 6, pucks: [base, {...base, name: "base-2", path: "/w/base-2"}]});
-    await p.click("li.rwytrack .rwyname"); await p.click("#rwy-pause");
+    await p.evaluate(s => { window.__posts = []; mc.update(s) }, {...s, scanned: 6, pucks: [base, {...base, name: "base-2", path: "/w/base-2"}]});
+    await p.click("li.rwytrack [id^='tb-']");
     assert.deepEqual((await posts(p, "fullsend")).map(m => [m.name, m.op]), [["base", "off"], ["base-2", "off"]]);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
@@ -2677,7 +2763,7 @@ test("Runway: at 480px a long answer, title or name wraps inside its card and ro
     await pickAsk(p, "Which store?");
     const over = () => p.evaluate(() => {  // what a reader can't see: text or a button past its card, its row or the window, or cut inside its own button
       const out = [];
-      for (const box of document.querySelectorAll(".rwycard, .rwycalls li, .rwyhead")) {
+      for (const box of document.querySelectorAll(".rwycard, .rwycalls li, .rwyhead, .rwytrail > h2")) {
         const b = box.getBoundingClientRect(), right = Math.min(b.right, innerWidth) + .5;
         for (const e of box.querySelectorAll("button, h1, h3, p, b, .muted")) {
           const r = document.createRange(); r.selectNodeContents(e);
@@ -2697,112 +2783,46 @@ test("Runway: at 480px a long answer, title or name wraps inside its card and ro
       assert.equal(await p.locator(".rwycard button").filter({hasText: long}).count(), 1, "the whole answer is on it");
       assert.deepEqual(await over(), [], `the list, ${colorScheme}`);
       await p.click("li.rwytrack .rwyname:has-text('LongGoal')");
-      assert.equal(await p.locator(".rwyt.parts").count(), 1);
-      assert.deepEqual(await over(), [], `a goal, ${colorScheme}`);
-      await p.click("#rwy-back");
+      assert.equal(await p.locator(".rwytrail").count(), 1);
+      assert.deepEqual(await over(), [], `an open row, ${colorScheme}`);
+      await p.keyboard.press("Escape");
     }
     await p.click(`.rwycard button:has-text('${long.slice(0, 30)}')`);
     assert.deepEqual((await posts(p, "answerPing")).map(m => m.text), [long]);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
-test("Runway: a relaunch opens the goal you had open, whichever host's board comes first; what you do meanwhile wins", async page => {
+test("Runway: a relaunch opens the row you had open, whichever host's board comes first; what you do meanwhile wins", async page => {
   const browser = page.context().browser(), full = runwaySnap(), part = {...runwaySnap(), scanned: 2, pucks: full.pucks.filter(x => !["base", "top"].includes(x.name))};
-  full.pucks.push(...Array.from({length: 30}, (_, i) => ({...puck("s" + i, "Stacked " + i, "idle"), mr: {iid: 20 + i, state: "opened", title: "Piece " + i, source_branch: "s-" + i, target_branch: "b-one", role: "author"}})));  // a goal page long enough to scroll
-  const p = await boot(browser, {view: "runway"}), h1 = w => w.textContent(".rwyhead h1"), open = w => w.locator("#rwy-back").count();
-  let st;
-  try {
-    await p.evaluate(s => mc.update(s), full);
-    await p.click("li.rwytrack .rwyname:has-text('Part 1')");
-    await p.evaluate(() => { document.getElementById("main").scrollTop = 300 });
-    await p.waitForFunction(() => __posts.some(m => m.cmd === "saveState" && m.state.goal && m.state.scroll.main === 300));
-    st = (await posts(p, "saveState")).at(-1).state;
-    await p.evaluate(s => mc.update(s), part);  // its host drops out and comes back while you read it
-    assert.equal(await open(p), 0);
-    await p.evaluate(s => mc.update(s), {...full, scanned: 3});
-    assert.equal(await h1(p), "Part 1");
-    assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), 300);
-    assert.deepEqual(p._errs, []);
-  } finally { await p.close() }
-  const relaunch = async (...boards) => {
-    const w = await browser.newPage({viewport: {width: 1300, height: 900}});
-    w._errs = []; w.on("pageerror", e => w._errs.push(e.message));
-    await w.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
-    await w.goto(PAGE);
-    await w.evaluate(st => mc.restoreState(st), st);
-    for (const b of boards) { await w.evaluate(s => mc.update(s), b); await w.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))) }
-    return w;
+  const open = w => w.$$eval(".rwyname[aria-expanded=true]", es => es.map(e => e.textContent)), put = (w, s) => w.evaluate(s => mc.update(s), s);
+  const saved = async click => {  // open it, quit
+    const p = await boot(browser, {view: "runway"});
+    try {
+      await put(p, full); await click(p);
+      await p.waitForFunction(() => __posts.some(m => m.cmd === "saveState" && m.state.lane));
+      await put(p, part); assert.deepEqual(await open(p), full.pucks && (await open(p)).filter(t => t !== "Part 1"), "its host dropped out");
+      await put(p, {...full, scanned: 3}); assert.equal((await open(p)).length, 1, "and came back while you read it");
+      assert.deepEqual(p._errs, []);
+      return (await posts(p, "saveState")).at(-1).state;
+    } finally { await p.close() }
   };
-  for (const boards of [[full], [part, full], [part, {...part, scanned: 3}, {...part, scanned: 4, pucks: []}, {...part, scanned: 5}, {...part, scanned: 6}, {...part, scanned: 7}, full]]) {
-    const w = await relaunch(...boards);
+  const relaunch = async (st, ...boards) => { const w = await boot(browser, {view: "runway"}); await w.evaluate(st => mc.restoreState(st), st); for (const b of boards) await put(w, b); return w };
+  const track = await saved(p => p.click("li.rwytrack .rwyname:has-text('Part 1')")), goal = await saved(async p => { await p.click("#rwy-goals"); await p.click(".rwyt .rwyname:has-text('Quiet one')") });
+  for (const [st, name] of [[track, "Part 1"], [goal, "Quiet one"]]) for (const boards of [[full], [part, full], [part, {...part, scanned: 3, pucks: []}, {...part, scanned: 4}, {...full, scanned: 5}]]) {
+    const w = await relaunch(st, ...boards);
     try {
-      assert.equal(await h1(w), "Part 1", `after ${boards.length} boards`);
-      assert.equal(await w.evaluate(() => document.getElementById("main").scrollTop), 300, "where you were in it");
-      assert.equal(await w.evaluate(() => dashSnapState().goal), st.goal);
+      assert.deepEqual(await open(w), [name], `after ${boards.length} boards`);
+      assert.equal(await w.evaluate(() => dashSnapState().lane), st.lane);
       assert.deepEqual(w._errs, []);
     } finally { await w.close() }
   }
-  for (const act of [w => w.click(".rwyhead h1"), w => w.keyboard.press("Escape"), w => w.click(".rwyt .rwyname:has-text('Pick a store')")]) {
-    const w = await relaunch(part);
-    try {
-      assert.equal(await open(w), 0, "the list stands in for it");
-      assert.deepEqual(await w.evaluate(() => [dashSnapState().goal, dashSnapState().scroll.main, document.getElementById("main").scrollTop]), [st.goal, 300, 0], "quitting now still keeps it and where you were in it");
-      await act(w);
-      const was = await h1(w);
-      await w.evaluate(s => mc.update(s), full);
-      assert.equal(await h1(w), was, "you've moved on: nothing opens under you");
-      assert.notEqual(await w.evaluate(() => dashSnapState().goal), st.goal);
-      assert.deepEqual(w._errs, []);
-    } finally { await w.close() }
-  }
-  const merged = {...full.pucks.find(x => x.name === "base"), state: "done"}; merged.mr = {...merged.mr, state: "merged"};
-  const w = await relaunch({...part, pucks: [...part.pucks, merged]}, {...full, pucks: full.pucks.map(x => x.name === "base" ? merged : x)});
+  const w = await relaunch(track, part);
   try {
-    assert.equal(await h1(w), "Part 1", "a merged part came first, its live ones after: the goal wasn't over");
+    assert.equal(await w.evaluate(() => dashSnapState().lane), track.lane, "quitting before its host answers still keeps it");
+    await w.click(".rwyt .rwyname:has-text('Pick a store')"); await put(w, {...full, scanned: 9});
+    await w.evaluate(() => { ui.rwyGoals = true; renderMain() });
+    assert.deepEqual(await open(w), ["Pick a store"], "you've moved on: nothing else opens under you");
   } finally { await w.close() }
-  for (const [back, during, goal] of [["Escape", part, null], ["click", part, null], ["Escape", full, st.goal]]) {  // the app opened a page over the list (a banner): going back is something you did
-    const b = await relaunch(part);
-    try {
-      await b.evaluate(s => { mc.openPage("ask"); mc.update(s) }, {...during, scanned: 8});
-      back === "click" ? await b.click("#bar .btn.back") : await b.keyboard.press("Escape");
-      assert.equal(await b.evaluate(() => ui.page), null);
-      assert.equal(await open(b), goal ? 1 : 0, "a goal back while the page was up is there");
-      await b.evaluate(s => mc.update(s), {...full, scanned: 9});
-      assert.equal(await open(b), goal ? 1 : 0, "else nothing opens under you");
-      assert.equal(await b.evaluate(() => dashSnapState().goal), goal);
-      assert.deepEqual(b._errs, []);
-    } finally { await b.close() }
-  }
-  const o = await relaunch(part);
-  try {
-    await o.evaluate(() => mc.pickProjects());  // the app's menu: the pop-up takes its own Esc, and that's still something you did
-    await o.waitForSelector("#pp:not([hidden])");
-    await o.keyboard.press("Escape");
-    await o.waitForSelector("#pp", {state: "hidden"});
-    await o.evaluate(s => mc.update(s), full);
-    assert.equal(await open(o), 0, "nothing opens under you after a pop-up's Esc");
-    assert.deepEqual(o._errs, []);
-  } finally { await o.close() }
-  const q = await relaunch();
-  try {
-    await q.setViewportSize({width: 1300, height: 300});
-    const many = {...full, pucks: full.pucks.map(x => ({...x, mr: null}))};
-    await q.evaluate(([a, b]) => { mc.update(a); mc.floor("greenlight"); mc.paletteAction("view", "list"); mc.update(b) }, [part, many]);  // before the frame that puts the scroll back
-    await q.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-    assert.deepEqual(await q.evaluate(() => { const m = document.getElementById("main"); return [m.scrollTop, m.scrollHeight > m.clientHeight + 300] }), [0, true], "the goal's scroll isn't put on Center");
-  } finally { await q.close() }
-  const f = await relaunch(part);
-  try {
-    await f.setViewportSize({width: 1300, height: 300});
-    await f.evaluate(() => { mc.floor("greenlight"); mc.paletteAction("view", "list") });  // the native floor bar: no click in the page
-    await f.evaluate(s => mc.update(s), {...full, pucks: full.pucks.map(x => ({...x, mr: null}))});
-    const top = await f.evaluate(() => { const m = document.getElementById("main"); m.scrollTop = 120; return m.scrollTop });
-    assert.equal(top, 120);
-    assert.deepEqual(await f.evaluate(() => [dashSnapState().goal, dashSnapState().scroll.main]), [null, 120], "Center saves its own scroll");
-    await f.evaluate(() => mc.floor("runway"));
-    assert.equal(await open(f), 0, "you left it: the list");
-    assert.deepEqual(f._errs, []);
-  } finally { await f.close() }
 });
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's

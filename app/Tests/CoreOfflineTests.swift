@@ -1098,7 +1098,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         return [name, on ? "on" : "off", h ?? "nil"]
     }
     if case .floor(let at)? = DashboardCommand.decode(["cmd": "floor", "at": "runway"]), at == "runway",
-       DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil, case .newGoal? = DashboardCommand.decode(["cmd": "newGoal"]) {
+       DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil {
         check("Runway: the page reports only its own two floors", true)
     } else { check("Runway: the page reports only its own two floors", false) }
     if case .answer(_, _, _, _, _, let h)? = DashboardCommand.decode(["cmd": "answer", "name": "ws", "text": "yes", "host": "local"]),
