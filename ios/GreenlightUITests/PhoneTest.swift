@@ -222,8 +222,12 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             let a = pixels(before, rect), b = pixels(after, rect)
             XCTAssertTrue(!a.isEmpty && a.count == b.count, "\(name): couldn't crop screenshot \(rect)", line: line)
             guard !a.isEmpty, a.count == b.count else { return 1 }
-            let diff = stride(from: 0, to: a.count, by: 4).count { i in
-                max(abs(Int(a[i]) - Int(b[i])), abs(Int(a[i + 1]) - Int(b[i + 1])), abs(Int(a[i + 2]) - Int(b[i + 2]))) > 6
+            var diff = 0
+            for i in stride(from: 0, to: a.count, by: 4) {
+                let dr = abs(Int(a[i]) - Int(b[i]))
+                let dg = abs(Int(a[i + 1]) - Int(b[i + 1]))
+                let db = abs(Int(a[i + 2]) - Int(b[i + 2]))
+                if max(dr, max(dg, db)) > 6 { diff += 1 }
             }
             return Double(diff) / Double(a.count / 4)
         }
