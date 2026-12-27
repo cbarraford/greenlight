@@ -445,10 +445,6 @@ struct StreamRestartBackoff {
     private(set) var attempts = 0
     private(set) var lastRestartAt = Date.distantPast
 
-    var nextCooldown: TimeInterval {
-        Self.schedule[min(attempts, Self.schedule.count - 1)]
-    }
-
     mutating func shouldRestart(frameAt: Date, running: Bool, now: Date) -> Bool {
         guard running, now.timeIntervalSince(frameAt) > Self.silentThreshold else { return false }
         if attempts > 0 {
