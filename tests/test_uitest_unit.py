@@ -1509,6 +1509,19 @@ def test_stop_cli_leaves_a_reused_pid_and_a_foreign_suite_or_symlinked_root_alon
     finally:
         other.kill()
         other.wait()
+    # its number may also be a group's whose leader has exited: that group isn't the app's either
+    code = "import subprocess, sys; print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL).pid, flush=True)"
+    leader = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, start_new_session=True)
+    child = int(leader.communicate(timeout=10)[0])
+    try:
+        root.mkdir()
+        (root / "meta.json").write_text(json.dumps({"pid": leader.pid, "pgid": leader.pid, "root": str(root)}))
+        uitest._stop_cli(root / "ui.sock")
+        time.sleep(0.2)
+        assert _proc_alive(child)
+    finally:
+        with contextlib.suppress(OSError):
+            os.kill(child, uitest.signal.SIGKILL)
     root.mkdir()
     (root / "meta.json").write_text(json.dumps({"root": str(root), "suite": "dev.greenlight.uitest.s0123abcd"}))
     uitest._stop_cli(root / "ui.sock")
@@ -1543,6 +1556,15 @@ def test_reap_still_kills_when_ps_stops_answering(tmp_path, monkeypatch):
     finally:
         p.kill()
         p.wait()
+
+
+def test_find_session_pids_reads_undecodable_argv(tmp_path, monkeypatch):
+    """One process on the host with bytes in its argv that aren't text must not stop a killed driver's cleanup."""
+    ps = tmp_path / "ps"
+    ps.write_text("#!/bin/sh\nprintf '4242 1 app /tmp/gl-uitest-bytes-0000/x\\n4243 1 \\377\\n'\n")
+    ps.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    assert uitest._find_session_pids(Path("/tmp/gl-uitest-bytes-0000")) == {4242}
 
 
 def test_reap_kills_what_a_dying_process_started_last(tmp_path, monkeypatch):
@@ -1595,7 +1617,8 @@ def test_detached_launch_names_its_session_before_the_app_answers(tmp_path, monk
         shutil.rmtree(sess.root, ignore_errors=True)
 
 
-def test_exec_local_sigterm_stops_parallel_gates(tmp_path):
+@pytest.mark.parametrize("when", ["running", "starting"])
+def test_exec_local_sigterm_stops_parallel_gates(tmp_path, when):
     """Two gates run in worker threads, which the main thread's unwind can't reach by itself: it waited out each gate's own
     timeout, and the SIGKILL that came first orphaned both trees."""
     code = (
@@ -1605,6 +1628,16 @@ def test_exec_local_sigterm_stops_parallel_gates(tmp_path):
         "gate = lambda f: [sys.executable, '-c', 'import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)', f]\n"
         f"d = pathlib.Path({str(tmp_path)!r})\n"
         "tryout.GATE_CMDS.update({'lint': gate(str(d / 'a')), 'test-py': gate(str(d / 'b'))})\n"
+        f"if {when!r} == 'starting':\n"  # the signal lands between the two gates' submissions
+        "    import os, signal, time\n"
+        "    class Pool(tryout.ThreadPoolExecutor):\n"
+        "        def submit(self, *a):\n"
+        "            f = super().submit(*a)\n"
+        "            while not ((d / 'a').exists() and (d / 'a').read_text()): time.sleep(0.02)\n"
+        "            (d / 'b').write_text((d / 'a').read_text())\n"
+        "            os.kill(os.getpid(), signal.SIGTERM)\n"
+        "            return f\n"
+        "    tryout.ThreadPoolExecutor = Pool\n"
         "with tryout._unwind_on_kill():\n"
         "    tryout._run_gate_batch(d, ['lint', 'test-py'], fail_fast=False)\n"
     )
@@ -1616,7 +1649,8 @@ def test_exec_local_sigterm_stops_parallel_gates(tmp_path):
             pids = [int(t) for f in ("a", "b") if (tmp_path / f).exists() and (t := (tmp_path / f).read_text())]
             time.sleep(0.05)
         assert len(pids) == 2, "the gates never started"
-        os.kill(p.pid, uitest.signal.SIGTERM)
+        if when == "running":
+            os.kill(p.pid, uitest.signal.SIGTERM)
         assert p.wait(timeout=15) == 128 + uitest.signal.SIGTERM
         assert not any(map(_proc_alive, pids)), "a gate outlived SIGTERM to its runner"
     finally:

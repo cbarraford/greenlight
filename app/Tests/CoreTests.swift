@@ -2184,7 +2184,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             defer { try? FileManager.default.removeItem(at: pidPath) }
             let sh = Process()
             sh.executableURL = URL(fileURLWithPath: "/bin/sh")
-            sh.arguments = ["-c", "/bin/sh -c 'set -m; sleep 60 & echo $! > \(pidPath.path); wait'; sleep 60"]
+            sh.arguments = ["-c", "/bin/sh -c 'set -m; sleep 60 & echo $! > \(pidPath.path); wait'; :"]
             sh.standardOutput = FileHandle.nullDevice; sh.standardError = FileHandle.nullDevice
             try sh.run()
             var kidPid: Int32 = 0
@@ -2196,7 +2196,6 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             UITestServer.killDescendants(of: sh.processIdentifier)
             let kidDied = kidPid > 1 && spin(until: { kill(kidPid, 0) != 0 && errno == ESRCH })
             if kidPid > 1 && kill(kidPid, 0) == 0 { kill(kidPid, SIGKILL) }
-            UITestServer.killDescendants(of: sh.processIdentifier)  // the shell's second sleep
             sh.terminate()
             check("UITestServer: killDescendants ends a grandchild that leads its own process group", ownGroup && kidDied)
         } catch {

@@ -952,8 +952,8 @@ def _run_parallel_gates(
     failed = False
     try:
         with ThreadPoolExecutor(max_workers=len(gates)) as ex:
-            futs = {ex.submit(_invoke_gate, cwd, g, GATE_CMDS[g], cancel, extra_env, gate_timeout, deadline): g for g in gates}
             try:
+                futs = {ex.submit(_invoke_gate, cwd, g, GATE_CMDS[g], cancel, extra_env, gate_timeout, deadline): g for g in gates}
                 for fut in as_completed(futs):
                     res = fut.result()
                     by_name[futs[fut]] = res
