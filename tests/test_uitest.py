@@ -2801,6 +2801,7 @@ def verify_runway_offer(ui: uitest.UITestSession, shot_dir: Path) -> None:
         assert ui.action("composerText", window="dashboard", text=f"send {names[0]}")["ok"]
         ui.wait_for("dashboard", "document.querySelectorAll('#main .named').length === 1", timeout=5)
         board_shots(ui, shot_dir, "runway-tell", still="document.querySelectorAll('#main .named').length === 1")
+        composer_keys(ui)  # switching light and dark for the shots took the keys out of it
         press(ui, "key:return@dashboard")
         fs_wait(home, names[0], True, "“send …” in the composer")
         assert ui.state()["coreBusy"] is False, "it took a Chief turn"
