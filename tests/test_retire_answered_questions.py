@@ -254,6 +254,17 @@ def test_distinct_chat_questions_stay_independently_open(env):
          "PR #11 is ready.\n\nShould I proceed?\nOptions: Yes | No"),
         ("The staging backup is old. Should I delete it?\nOptions: Yes | No",
          "The production backup is old. Want me to delete it?\nOptions: Yes | No"),
+        # 'these' demonstrative, 'when'/'where' question words, and 'not only ... but also ...' widening must stay distinct.
+        ("Staging is full. Should I delete these old runner logs?\nOptions: Yes | No",
+         "Production is full. Should I delete these old runner logs?\nOptions: Yes | No"),
+        ("When should I deploy the parser build?\nOptions: Yes | No",
+         "Where should I deploy the parser build?\nOptions: Yes | No"),
+        ("Should I deploy the patch?\nOptions: Yes | No",
+         "Still open: should I deploy the patch, not only to staging but also to production?\nOptions: Yes | No"),
+        ("Should I delete the runner logs on host-a?\nOptions: Yes | No",
+         "Still open: should I delete the runner logs on host-a, not only there but on every host?\nOptions: Yes | No"),
+        ("Should I delete the old runner logs?\nOptions: Yes | No",
+         "Still open: should I delete the old runner logs, not only on host-a but also on host-b?\nOptions: Yes | No"),
     ]
     for q_a, q_b in pairs:
         rec_a, rec_b = decisions.record(q_a, "chat"), decisions.record(q_b, "chat")
@@ -269,17 +280,49 @@ def test_distinct_chat_questions_stay_independently_open(env):
 
 
 def test_short_reminder_with_matching_target_supersedes(env):
-    """Short reminders ('Merge #10?' -> 'Still open: merge #10?' or 'Still open: ready to merge #10?') and status-sentence preambles supersede cleanly."""
-    q1 = decisions.said("Merge #10?\nOptions: Yes | No")
-    q2 = decisions.said("Still open: ready to merge #10?\nOptions: Proceed | Cancel")
+    """Short reminders, lead-in ask phrases, status-preamble PRs, and pronoun-to-target expansions supersede cleanly."""
+    cases = [
+        ("Merge #10?\nOptions: Yes | No", "Still open: ready to merge #10?\nOptions: Proceed | Cancel"),
+        ("Ready to merge #10?\nOptions: Yes | No", "Still open: ready to merge #10?\nOptions: Yes | No"),
+        ("Should I merge #10?\nOptions: Yes | No", "Still open: want me to merge #10?\nOptions: Yes | No"),
+        ("PR #10 is ready. Should I merge it?\nOptions: Yes | No", "Still open: should I merge PR #10?\nOptions: Yes | No"),
+        ("Rebased #42. Should I restart the runner on host-a?\nOptions: Yes | No",
+         "Still open: should I restart the runner on host-a?\nOptions: Yes | No"),
+        ("Merged #42.\n\nShould I restart the runner on host-a?\nOptions: Yes | No",
+         "Started #43.\n\nStill open: should I restart the runner on host-a?\nOptions: Yes | No"),
+        ("Rebased #42. Should I merge #10?\nOptions: Yes | No",
+         "Still open: should I merge #10?\nOptions: Yes | No"),
+        ("Tests pass. Deploy the website?\nOptions: Yes | No",
+         "Still open: deploy the website?\nOptions: Yes | No"),
+        ("Rebased the branch. Should I restart the runner?\nOptions: Yes | No",
+         "Still open: should I restart the runner?\nOptions: Yes | No"),
+        ("The auth branch is rebased. Should I push it?\nOptions: Yes | No",
+         "Still open: should I push it?\nOptions: Yes | No"),
+        ("Should I restart the runner on host-a?\nOptions: Yes | No",
+         "Still open: do you want me to restart the runner on host-a?\nOptions: Yes | No"),
+    ]
+    for first, second in cases:
+        q1 = decisions.said(first)
+        q2 = decisions.said(second)
+        recs = {r["id"]: r for r in decisions.load()}
+        assert recs[q1]["closed"] == "superseded" and recs[q1]["superseded_by"] == q2, (first, second)
+        decisions.forget_chat()
+    # Reported verifiers pair with fix-pr-lookup seeded in last.json (copy 1 names workspace, copy 2 names only #42).
+    (env / "last.json").write_text(json.dumps({
+        "rows": [{"name": "fix-pr-lookup", "id": "id-fork", "branch": "fix-pr-lookup", "project": "acme/app", "mr": {"ref": "#42"}}]
+    }), encoding="utf-8")
+    v1 = decisions.said(
+        "Started a fresh agent in `fix-pr-lookup` for #42.\n\n"
+        "That safety rule only covers this agent. Should I also dispatch a fix so every verifier gets it?\n"
+        "Options: Yes, fix the verifiers | No"
+    )
+    v2 = decisions.said(
+        "Got it, cutting down #42.\n\n"
+        "One thing still open: should I dispatch a fix so every verifier gets the safety rule, not only this agent?\n"
+        "Options: Yes, fix the verifiers | No"
+    )
     recs = {r["id"]: r for r in decisions.load()}
-    assert recs[q1]["closed"] == "superseded" and recs[q1]["superseded_by"] == q2
-    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
-    # A PR mentioned only in a preceding status sentence does not block a concrete repeat.
-    q3 = decisions.said("Rebased #42. Should I restart the runner on host-a?\nOptions: Yes | No")
-    q4 = decisions.said("Still open: should I restart the runner on host-a?\nOptions: Yes | No")
-    recs = {r["id"]: r for r in decisions.load()}
-    assert recs[q3]["closed"] == "superseded" and recs[q3]["superseded_by"] == q4
+    assert recs[v1]["closed"] == "superseded" and recs[v1]["superseded_by"] == v2
 
 
 def test_relabelled_options_on_identical_question_supersede_without_chaining_incompatible_queued_answer(env):
@@ -299,7 +342,7 @@ def test_relabelled_options_on_identical_question_supersede_without_chaining_inc
 
 
 def test_widened_followup_never_supersedes_or_consumes_queued_narrow_answer(env):
-    """A follow-up widening scope ('Merge #10 and deploy to production?' or '#10 and #11') stays separate and never absorbs a queued 'Yes' to #10."""
+    """A follow-up widening scope ('and deploy', '#10 and #11', or 'not only ... but also ...') stays separate and never absorbs a queued narrow 'Yes'."""
     q1 = decisions.said("Merge #10?\nOptions: Yes | No")
     q1_text = next(r["question"] for r in decisions.load() if r["id"] == q1)
     q2 = decisions.said("Still open: merge #10 and deploy to production?\nOptions: Yes | No")
@@ -307,6 +350,14 @@ def test_widened_followup_never_supersedes_or_consumes_queued_narrow_answer(env)
     settled = decisions.heard(f'(Replying to your chat question #1@{q1}: "{q1_text}")\nYes')
     assert settled is not None and settled["id"] == q1
     assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
+    decisions.forget_chat()
+    q3 = decisions.said("Should I delete the old runner logs?\nOptions: Yes | No")
+    q3_text = next(r["question"] for r in decisions.load() if r["id"] == q3)
+    q4 = decisions.said("Still open: should I delete the old runner logs, not only on host-a but also on host-b?\nOptions: Yes | No")
+    assert {r["id"] for r in decisions.load() if decisions.is_open(r)} == {q3, q4}
+    settled2 = decisions.heard(f'(Replying to your chat question #1@{q3}: "{q3_text}")\nYes')
+    assert settled2 is not None and settled2["id"] == q3
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q4]
 
 
 def test_queued_answer_follows_superseded_by_chain_to_open_successor(env):
@@ -328,15 +379,17 @@ def test_queued_answer_follows_superseded_by_chain_to_open_successor(env):
 
 
 def test_markdown_link_regex_is_linear_on_unmatched_brackets():
-    """Malformed input with thousands of unmatched '[' must normalize in linear time without backtracking stalls."""
+    """Malformed input with thousands of unmatched '[' or spaces must normalize in linear time without backtracking stalls."""
     t0 = time.monotonic()
-    bad = "[" * 8000
-    assert not decisions.same_chat_question({"question": bad, "options": []}, {"question": "abc", "options": []})
+    assert not decisions.same_chat_question({"question": "[" * 8000, "options": []}, {"question": "abc", "options": []})
+    assert not decisions.same_chat_question({"question": "Merge" + " " * 16000 + "now?", "options": []}, {"question": "abc", "options": []})
     assert time.monotonic() - t0 < 0.2
 
 
 def test_delivered_ping_emits_resolve_record_once_and_retries_after_outbox_error(env, monkeypatch):
-    """retire_delivered_ping + heard() emits resolve_record exactly once, and retries if an earlier outbox append failed."""
+    """retire_delivered_ping + heard() emits resolve_record exactly once (even concurrently) and retries after an outbox error."""
+    import concurrent.futures
+
     rid = decisions.asked("ws-once: keep or drop?\nOptions: Keep | Drop", via="ping", key="ws-once", kind="other")
     msg = '(Replying to your question: "ws-once: keep or drop?")\nKeep'
     assert decisions.deliver(msg) == {"did": "chief", "id": rid}
@@ -347,15 +400,15 @@ def test_delivered_ping_emits_resolve_record_once_and_retries_after_outbox_error
     assert decisions.retire_delivered_ping(msg) is None
     assert not any(ev.get("resolve_record") == rid for ev in _outbox(env))
 
-    # Once outbox recovers, retire_delivered_ping succeeds and a subsequent heard() emits nothing extra and adds no record.
+    # Concurrent callers under recovery must still emit resolve_record exactly once.
     monkeypatch.setattr(decisions, "_emit_outbox", real_emit)
-    assert decisions.retire_delivered_ping(msg) == rid
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(decisions.retire_delivered_ping, [msg, msg]))
+    assert sorted(r for r in results if r is not None) == [rid]
     before_count = len(decisions.load())
     assert decisions.heard(msg) is None
     assert len(decisions.load()) == before_count
-    assert [ev for ev in _outbox(env) if ev.get("resolve_record") == rid] == [
-        next(ev for ev in _outbox(env) if ev.get("resolve_record") == rid)
-    ]
+    assert len([ev for ev in _outbox(env) if ev.get("resolve_record") == rid]) == 1
 
 
 def test_chief_handled_ping_retires_on_failed_turn_too(env, monkeypatch):
