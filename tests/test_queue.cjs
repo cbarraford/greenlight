@@ -1516,27 +1516,90 @@ test("Issue #1055: a reply refused while a same-named agent's is still sending k
   assert.equal(await page.inputValue("#dq-reply"), "for box");
 });
 
-test("Issue #1055: a failed Steward confirm brings back only its own same-named workspace, and both when both are on their way", async page => {
-  const drifts = host => twin(host, {mr: MR(host === "mac" ? 31 : 32), steward: true, steward_drift: {kind: "target_changed", sha: "", target: "main", ts: host === "mac" ? 1 : 2}});
+const drifts = (host, target = "main") => twin(host, {mr: MR(host === "mac" ? 31 : 32), steward: true, steward_drift: {kind: "target_changed", sha: "", target, ts: host === "mac" ? 1 : 2}});
+const lands = host => twin(host, {state: "raised", mr: {...MR(host === "mac" ? 31 : 32), updated_ts: host === "mac" ? 1 : 2}, moves: [{kind: "merge", how: "Squash", target: "main"}]});
+
+test("Issue #1055: a failed Steward confirm comes back whichever same-named one's reply is first; one that went through leaves with its drift", async page => {
   const board = [drifts("mac"), drifts("box")];
-  await load(page, board);
+  for (const replies of [["error"], ["ok", "error"], ["error", "ok"]]) {
+    await page.evaluate(() => { ui.dq.done = {}; render() });
+    await load(page, board);
+    if (!await page.$("#dq")) await open(page);
+    assert.deepEqual((await titles(page)).map(t => t.replace(" *", "")), ["Ship 31", "Ship 32"]);
+    await page.keyboard.press("1"); await page.keyboard.press("1");
+    assert.deepEqual(await titles(page), []);
+    for (const r of replies) await page.evaluate(r => window.mc.steward({name: "twin", ...(r === "ok" ? {ok: true, steward: true} : {error: "host unreachable"})}), r);
+    await load(page, board, 5001);
+    assert.deepEqual((await titles(page)).map(t => t.replace(" *", "")), ["Ship 31", "Ship 32"], replies + ": which one failed isn't said, so neither is hidden");
+    await load(page, [board[0], twin("box")], 5002);  // the scan sees the one that went through
+    assert.deepEqual(await titles(page), ["Ship 31 *"]);
+  }
+});
+
+test("Issue #1055: a drift that changes while its button is pressed isn't confirmed, and a same-named one's change doesn't stop it", async page => {
+  await load(page, [drifts("mac"), drifts("box")]);
   await open(page);
-  assert.deepEqual(await titles(page), ["Ship 31 *", "Ship 32"]);
+  await page.keyboard.press("j");
+  const press = async pucks => {  // a new board lands between the press and the release
+    const b = await page.locator("#dq .dqsel button", {hasText: "Confirm and keep watching"}).boundingBox();
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+    await load(page, pucks, 5001);
+    await page.mouse.up();
+  };
+  await press([drifts("mac"), drifts("box", "release")]);
+  assert.equal((await posts(page, "steward")).length, 0, "its own drift changed");
+  await page.waitForFunction(() => /Target changed to release/.test(document.querySelector("#dq .dqsel").textContent));
+  await press([drifts("mac", "other"), drifts("box", "release")]);
+  assert.equal((await posts(page, "steward")).length, 1, "only the other one's did");
+});
+
+for (const [first, ok] of [["answer", true], ["answer", false], ["merge", false]])
+  test(`Issue #1055: a reply and a same-named merge both on their way, the ${first} heard back on first, the reply ${ok ? "delivered" : "failed"}: a failure brings back its own item, with its words`, async page => {
+    await load(page, [twinAsks("box"), lands("mac")]);
+    await open(page);
+    await typeReply(page, "reply for box");
+    await page.keyboard.press("1"); await page.keyboard.press("Enter");
+    assert.deepEqual(await titles(page), []);
+    assert.equal((await posts(page, "merge")).length, 1);
+    const answered = () => page.evaluate(ok => window.mc.answered({name: "twin", ...(ok ? {ok: true} : {error: "pane closed"})}), ok);
+    const merged = () => page.evaluate(() => window.mc.merged({path: "/mac/twin", op: "merge", error: "pipeline still running"}));
+    if (first === "answer") { await answered(); await merged() }
+    else { await merged(); assert.deepEqual(await titles(page), ["Ship 31 *"], "the reply is still on its way"); await answered() }
+    assert.deepEqual((await titles(page)).map(t => t.replace(" *", "")), ok ? ["Ship 31"] : ["Do it on box", "Ship 31"]);
+    if (ok) return;
+    await page.locator("#dq .dqrow", {hasText: "Do it on box"}).click();
+    assert.equal(await page.inputValue("#dq-reply"), "reply for box");
+    assert.match(await page.textContent("#dq .dqsel"), /Your reply didn't send: pane closed/);
+  });
+
+test("a merge that fails after the page stopped waiting for it still comes back", async page => {
+  await load(page, [lands("mac")]);
+  await open(page);
+  await page.keyboard.press("1"); await page.keyboard.press("Enter");
+  await page.evaluate(() => { ui.acting = {}; render() });  // as settle() leaves it after ACT_LOST
+  await page.evaluate(() => window.mc.merged({path: "/mac/twin", op: "merge", error: "pipeline still running"}));
+  assert.deepEqual(await titles(page), ["Ship 31 *"]);
+});
+
+test("a reply that went doesn't come back as a draft when a later option pick on the same agent fails", async page => {
+  await load(page, [twinAsks("mac")]);
+  await open(page);
+  await page.evaluate(() => window.mc.asked({name: "twin", host: "local", kind: "prompt", question: "Which one on mac?", options: []}));
+  await typeReply(page, "old words");
+  await page.evaluate(() => window.mc.answered({name: "twin", ok: true}));
+  const again = twinAsks("mac"); again.agent.since += 5000; again.agent.last = "And the port?";
+  await load(page, [again], 5001);
+  await page.locator("#dq .dqrow", {hasText: "Do it on mac"}).click();
+  await page.waitForFunction(() => ui.ask.twin?.key.includes("And the port?"));  // it asks the host what the new question's options are
+  await page.evaluate(() => window.mc.asked({name: "twin", host: "local", kind: "menu", question: "And the port?", options: [{key: "1", label: "80"}, {key: "2", label: "443"}]}));
   await page.keyboard.press("1");
-  await page.evaluate(() => window.mc.steward({name: "twin", ok: true, steward: true}));
-  await page.keyboard.press("1");
-  await page.evaluate(() => window.mc.steward({name: "twin", error: "host unreachable"}));
-  await load(page, board, 5001);
-  assert.deepEqual(await titles(page), ["Ship 32 *"], "the confirmed one stays out");
-  await page.evaluate(() => { ui.dq.done = {}; render() });
-  await page.keyboard.press("1"); await page.keyboard.press("1");
-  assert.deepEqual(await titles(page), []);
-  await page.evaluate(() => window.mc.steward({name: "twin", error: "host unreachable"}));
-  assert.deepEqual(await titles(page).then(t => t.map(x => x.replace(" *", ""))), ["Ship 31", "Ship 32"], "which one failed isn't said: neither is lost");
+  assert.deepEqual((await posts(page, "answer")).map(m => m.text), ["old words", "1"]);
+  await page.evaluate(() => window.mc.answered({name: "twin", error: "pane closed"}));
+  assert.deepEqual(await titles(page), ["Do it on mac *"]);
+  assert.equal(await page.inputValue("#dq-reply"), "");
 });
 
 test("Issue #1055: a failed merge brings back only its own same-named workspace", async page => {
-  const lands = host => twin(host, {state: "raised", mr: {...MR(host === "mac" ? 31 : 32), updated_ts: host === "mac" ? 1 : 2}, moves: [{kind: "merge", how: "Squash", target: "main"}]});
   const board = [lands("mac"), lands("box")];
   await load(page, board);
   await open(page);
