@@ -425,6 +425,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         rescan()
         if !uitest { hotKey() }
         if !uitest && !selftest { startNetworkReconnect() }
+        TestHostWorker.shared.sync(enabled: greenlight.testHostEnabled, server: host, workerLabel: greenlight.localShown)
         mainMenu()
         if let snap = restoredSnap {
             restoreSession(snap)
@@ -2749,6 +2750,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self?.warmLocalTmux()
             self?.greenlight.outboxWoke()  // held pings wait for the tails to catch up on what was resolved during the sleep
             self?.allCenters.forEach { $0.core.flushAwayHeld() }
+            TestHostWorker.shared.woke()
         }
         let mon = NWPathMonitor()
         mon.pathUpdateHandler = { [weak self] path in
@@ -3246,6 +3248,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         discardStandbyTermWeb()
         discardAllPreopens()
         termBridge.stopAll()
+        TestHostWorker.shared.stop()
         sshMux.stopAll()
         sshRpcMux?.stopAll(); sshRpcMux = nil
         flushTermStates()

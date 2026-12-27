@@ -16,6 +16,7 @@ import audit
 import dash
 import diag
 import greenlight
+import lifestage
 import local_gates
 import orchestrate
 import ws_state
@@ -525,6 +526,31 @@ def test_bundled_lint_gate_covers_its_own_config():
     for f in ("Makefile", "ruff.toml", "pyproject.toml", "app/build.sh", "scripts/x.py"):
         assert local_gates.applies(lint, [f], "push"), f
     assert lint["timeout"] == 300
+
+
+def test_an_app_change_needs_three_pinned_scenarios_before_a_push(branch):
+    gl_lc = greenlight.ROOT / ".greenlight" / "lifecycle.md"
+    doc = greenlight._parse_lifecycle(gl_lc, gl_lc.read_text(), "repo")
+    gate = next(g for g in local_gates.parse(doc["local_checks"])[0] if g["name"] == "scenarios")
+    for f, hit in (("app/Sources/Core.swift", True), ("app/dashboard.html", True), ("app/web/shared/x.js", True),
+                   ("app/Tests/SshTests.swift", False), ("app/build.sh", False), ("scripts/x.py", False)):
+        assert local_gates.applies(gate, [f], "push") is hit, f
+    assert not local_gates.applies(gate, ["app/dashboard.html"], "verify")  # a verifier's own checkout has no pins
+
+    gate["cmd"] = gate["cmd"].replace("python3 scripts/", f"{PY} {greenlight.ROOT}/scripts/")
+    push = lambda: local_gates.run(str(branch), phase="push", target="main", gates=[gate])  # noqa: E731
+    assert push()["skipped"] == ["scenarios"]  # this branch only changes scripts/
+    (branch / "app").mkdir()
+    (branch / "app" / "dashboard.html").write_text("<p>new</p>\n")
+    _git(branch, "add", "-A")
+    _git(branch, "commit", "-q", "-m", "page")
+    pins = ["click A: B opens", "press Esc: B closes", "reload: B stays closed"]
+    for items in ([], pins[:2], [pins[0], pins[0], pins[1] + " ", pins[1]]):
+        lifestage.scenarios_save(str(branch), items)
+        res = push()
+        assert not res["ok"] and "of at least 3 acceptance scenarios" in local_gates.failure_text(res), items
+    lifestage.scenarios_save(str(branch), pins)
+    assert push()["ok"]
 
 
 def test_invalid_lines_are_counted_in_diag(branch, gl_home):

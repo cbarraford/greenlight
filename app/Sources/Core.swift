@@ -728,6 +728,7 @@ final class Core: ObservableObject {
     var rideTime: Double { get { settings.rideTime } set { settings.rideTime = newValue } }
     var localName: String { get { settings.localName } set { settings.localName = newValue } }
     var localShown: String { settings.localShown }
+    var testHostEnabled: Bool { get { settings.testHostEnabled } set { settings.testHostEnabled = newValue } }
     var runHost: String { get { settings.runHost } set { settings.runHost = newValue } }
     var runHome: String { get { settings.runHome } set { settings.runHome = newValue } }
     var runCode: String { get { settings.runCode } set { settings.runCode = newValue } }

@@ -344,6 +344,7 @@ def acquire_slot(
     wait_secs: float = 1800,
     label: str = "",
     poll_secs: float = 2.0,
+    cancel_event: Any = None,
 ):
     """Acquire one of `max_slots` atomic lock directories with atomic metadata & PID-checked release."""
     lock_dir.mkdir(parents=True, exist_ok=True)
@@ -351,6 +352,8 @@ def acquire_slot(
     held: Path | None = None
     my_pid = os.getpid()
     while held is None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TimeoutError("slot wait cancelled")
         for slot in range(1, max(1, max_slots) + 1):
             d = lock_dir / f"slot-{slot}.lock"
             try:
@@ -364,7 +367,11 @@ def acquire_slot(
             break
         if time.monotonic() >= deadline:
             raise TimeoutError(f"all {max_slots} slot(s) busy in {lock_dir} after {wait_secs}s")
-        time.sleep(poll_secs)
+        if cancel_event is not None:
+            if cancel_event.wait(min(poll_secs, 0.25)):
+                raise TimeoutError("slot wait cancelled")
+        else:
+            time.sleep(poll_secs)
     try:
         yield held
     finally:

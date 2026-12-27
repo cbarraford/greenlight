@@ -133,6 +133,7 @@ struct SettingsView: View {
     @ObservedObject var telemetry: TelemetryStore
     @ObservedObject var preview = LivePreview.shared
     @ObservedObject var audio = AudioDevices.shared  // the pickers follow devices plugged in or out while Settings is open
+    @ObservedObject var testHost = TestHostWorker.shared
     @StateObject var rs = RulesStore.reopened()
     @FocusState private var searching: Bool
     var actions = SettingsActions()
@@ -149,7 +150,7 @@ struct SettingsView: View {
                       ("Chat & voice", "chat", "model effort dictation voice whisper engine shortcut microphone mic input output speakers headphones audio device speak daily briefs morning handoff"),
                       ("Keyboard", "keyboard", "vim shortcuts keys"),
                       ("Terminal", "terminal", "tab names model effort basement orbs floors sidebar slide ride animation up button"),
-                      ("Hosts", "server", "ssh host state code relaunch connection"),
+                      ("Hosts", "server", "ssh host state code relaunch connection test host laptop worker wake pmset battery plugged"),
                       ("Updates", "refresh", "version check for updates channel stable main release restart new")]
     static let gl = [("Automation", "bolt", "subscriptions usage sign in scan interval background agents pages suggestions model effort system one jev haiku typesafe decisions full send opus neon"),
                      ("Autonomy", "wand", "confidence auto answer preselect likely calibration graduate ping gate check-in watch dismiss undo notifications delivery banner desk board pings rounds round budget away hours overnight interrupt quiet full send answers bar written confidence sure strict balanced lenient deadline defaults countdown morning brief handoff daily briefs"),

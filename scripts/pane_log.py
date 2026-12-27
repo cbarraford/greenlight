@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import errno
 import fcntl
+import io
 import json
 import math
 import os
@@ -27,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +58,8 @@ CURSOR_RE = re.compile(r"^([A-Za-z0-9_.-]{1,128})\.g(\d{1,9}):(\d{1,9})$")
 DEFAULT_MAX_BYTES = 2 << 20  # 2 MiB total per session (1 MiB active + 1 MiB rotated .1)
 COALESCE_SECS = 0.05
 COALESCE_BYTES = 16384
+DISK_FULL_WAIT_SECS = 240.0  # then fail: session_reaper.py trusts tmux's clock only once the recorder is gone
+DISK_FULL_RETRY_SECS = 1.0
 STALE_SECS = 7 * 86400
 MAX_SESSIONS = 100
 MAX_LINE_LEN = 4000
@@ -141,10 +146,42 @@ def _ensure_dir(d: Path) -> Path:
     return d
 
 
+def _patiently(call: Callable[[], int], wait: float) -> int:
+    """call(), tried again for up to `wait` seconds while a full disk refuses it. tmux holds the pane's output meanwhile,
+    and starts a dead recorder again only when someone opens the pane, so a brief full disk must not end the recording."""
+    give_up = None  # counted from the first refusal: a call can stall first
+    while True:
+        try:
+            return call()
+        except OSError as e:
+            now = time.monotonic()
+            give_up = now + wait if give_up is None else give_up
+            if e.errno not in (errno.ENOSPC, errno.EDQUOT) or now >= give_up:
+                raise
+        time.sleep(DISK_FULL_RETRY_SECS)
+
+
+class _PatientFile(io.FileIO):
+    """An append-only file whose writes wait out a full disk."""
+
+    _broken = False  # the last write didn't finish (time up, or the recorder was stopped): the next ones don't wait
+
+    def write(self, data: Any) -> int:
+        wait = 0.0 if self._broken else DISK_FULL_WAIT_SECS
+        self._broken = True
+        n = _patiently(lambda: os.write(self.fileno(), data), wait)
+        self._broken = False
+        return n
+
+
+def _open_patiently(path: Path, flags: int) -> int:
+    """An fd for `path`, created if need be: a full disk can refuse that too."""
+    flags |= os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    return _patiently(lambda: os.open(str(path), flags, 0o600), DISK_FULL_WAIT_SECS)
+
+
 def _open_append(path: Path):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags, 0o600)
-    return os.fdopen(fd, "a", encoding="utf-8")
+    return io.TextIOWrapper(io.BufferedWriter(_PatientFile(_open_patiently(path, os.O_APPEND), "a")), encoding="utf-8")
 
 
 def _acquire_session_lock(d: Path, session: str) -> int | None:
@@ -152,8 +189,7 @@ def _acquire_session_lock(d: Path, session: str) -> int | None:
     lock_path = d / f"{session}.lock"
     if lock_path.is_symlink():
         raise OSError(f"refusing symlink session lock: {lock_path}")
-    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
+    fd = _open_patiently(lock_path, 0)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -511,7 +547,7 @@ def record(
         except _StopRecord:
             pass
         tail = decoder.decode(b"", final=True)
-        if tail:
+        if tail and not fh.closed:  # closed: stopped in the middle of a rotation
             _record_osc(session, tail, osc_carry, state_home, seen)
             rec = json.dumps({"ts": int(time.time() * 1000), "d": tail}, ensure_ascii=False) + "\n"
             fh.write(rec)

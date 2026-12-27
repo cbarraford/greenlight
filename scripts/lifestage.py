@@ -664,14 +664,29 @@ def of(r):
     return now(life, ag.get("state"), "logged out" in (r.get("next") or {}).get("action", ""), block_of(r, blocks()), ag.get("asking"))
 
 
+def _scenarios_min(root, need):
+    have = len({" ".join(str(x).split()) for x in (scenarios_for({"path": root}) or {}).get("items") or ()} - {""})
+    if have >= need:
+        print(f"{have} acceptance scenarios pinned")
+        return 0
+    print(f"{have} of at least {need} acceptance scenarios pinned for this worktree. Write them from the goal, not from the "
+          "diff: each is one thing a user does and what they must then see. The verifier tries every one.\n"
+          "Pin the whole list in one call (it replaces the old one):\n"
+          "python3 ~/.claude/skills/greenlight/scripts/lifestage.py scenarios --set '<scenario>' --set '<scenario>' --set '<scenario>'")
+    return 1
+
+
 def _scenarios_cli(argv):
-    """lifestage.py scenarios [--set <scenario>...] [--clear] [--json]: pin or list acceptance scenarios for this worktree."""
+    """lifestage.py scenarios [--set <scenario>...] [--clear] [--json] [--min N]: pin or list acceptance scenarios for
+    this worktree. `--min N` only checks: exit 1 with how to pin them when fewer than N different ones are (a Local Check)."""
     root = _git(".", "rev-parse", "--show-toplevel")
     if "--clear" in argv:
         f = _file("scenarios", root)
         f.unlink(missing_ok=True)
         print(json.dumps({"cleared": True}))
         return 0
+    if "--min" in argv:
+        return _scenarios_min(root, int(argv[argv.index("--min") + 1]))
     items = []
     i = 0
     while i < len(argv):
