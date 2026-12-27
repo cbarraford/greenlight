@@ -88,6 +88,30 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")  // it covers the tabs
     }
 
+    /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
+    func fill(_ field: String, _ text: String, line: UInt = #line) {
+        let f = app.textFields[field]
+        see(f, line: line)
+        f.tap()
+        let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
+        if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
+        f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
+        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
+        XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
+    }
+
+    /// Pairs again without leaving the running app, from the Loft. Opening a link starts it afresh in a test, and what it held in memory is gone.
+    func pairByHand() throws {
+        app.buttons["Hosts"].tap()
+        app.buttons["Pair another host…"].tap()
+        let c = try host("code")
+        fill("Address", try XCTUnwrap(c["url"] as? String))
+        fill("Code", try XCTUnwrap(c["code"] as? String))
+        app.buttons["pair"].tap()
+        XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")
+        app.navigationBars.buttons.firstMatch.tap()
+    }
+
     func see(_ e: XCUIElement, _ secs: TimeInterval = 15, line: UInt = #line) {
         XCTAssertTrue(e.waitForExistence(timeout: secs), "\(e) never showed\n\(app.debugDescription)", line: line)
     }

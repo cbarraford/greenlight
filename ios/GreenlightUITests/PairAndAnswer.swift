@@ -59,18 +59,6 @@ import XCTest
         see(app.buttons["Retry it"])
     }
 
-    /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
-    private func fill(_ field: String, _ text: String, line: UInt = #line) {
-        let f = app.textFields[field]
-        see(f, line: line)
-        f.tap()
-        let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
-        if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
-        f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
-        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
-        XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
-    }
-
     func testUnpairHereAndRevokeThere() throws {
         launch()
         try pair()
