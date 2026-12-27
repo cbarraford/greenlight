@@ -28,10 +28,8 @@ import XCTest
     }
 
     override func tearDown() {
-        MainActor.assumeIsolated {
-            continueAfterFailure = true
-            Self.restartSpringBoard()  // leaves Notification Center and the Lock Screen
-        }
+        continueAfterFailure = true
+        MainActor.assumeIsolated { Self.restartSpringBoard() }  // leaves Notification Center and the Lock Screen
         super.tearDown()
     }
 
