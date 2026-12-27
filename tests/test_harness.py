@@ -1211,7 +1211,7 @@ def test_argv_claude_settings_before_allowed_tools(harness_env):
     cmd, _ = harness.argv("claude", "hi", allow=("WebSearch",), settings=prof)
     i = cmd.index("--settings")
     merged = json.loads(cmd[i + 1])
-    assert merged["permissions"] == prof["permissions"] and "hooks" not in prof  # caller dict not mutated
+    assert set(merged.keys()) == {"permissions", "hooks"} and merged["permissions"] == prof["permissions"] and "hooks" not in prof  # caller dict not mutated
     assert merged["hooks"]["PreToolUse"][0]["matcher"] == "^Bash$"
     assert "--claude-guard-rm" in merged["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     assert i < cmd.index("--allowedTools") and cmd[-2:] == ["--allowedTools", "WebSearch"]

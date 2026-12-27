@@ -1023,7 +1023,7 @@ assert back["checklist"] == doc["checklist"], back
 rev = greenlight.lifecycle_doc("acme/rev")
 assert [s["key"] for s in rev["stages"]] == ["merge"] and rev["checklist"] == "- `a.py`: test a" and rev["rules"] == "Be careful.", rev
 gl_doc = greenlight.lifecycle_doc("octo/greenlight")  # the bundled one carries both, with no stray template braces
-assert gl_doc["rules"] and gl_doc["checklist"] and not greenlight.re.search(r"\{\w+\}", gl_doc["rules"] + gl_doc["checklist"]), gl_doc
+assert gl_doc["rules"] and gl_doc["checklist"] and "{" not in (gl_doc["rules"] + gl_doc["checklist"]).replace("${VAR:?}", "").replace("${TMPDIR_RIG:?}", ""), gl_doc
 assert greenlight.lifecycle_doc("acme/release-train")["checklist"] == ""  # a lifecycle with none
 # your saved copy follows each part of its base you never changed (#417's reorder reached no one with an old full copy)
 _bf = greenlight.STATE / "base-follow.md"
