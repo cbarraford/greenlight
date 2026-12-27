@@ -160,6 +160,9 @@ func runCenterWindowUnitTests(check: (String, Bool) -> Void) {
 
         // During a mouse-down in CenterWindow, becomeFirstResponder defers keysBack to the next main-queue turn so
         // mouseDown reaches WebKit before keysBack() can fan open a stack over the click target.
+        w.alphaValue = 0
+        w.orderBack(nil)
+        defer { w.orderOut(nil) }
         _ = w.makeFirstResponder(tf)
         web.resetLeaving()
         calls.removeAll()
@@ -208,5 +211,6 @@ private final class ClickProbeView: NSView {
     var onDown: () -> Void
     init(frame: NSRect, onDown: @escaping () -> Void) { self.onDown = onDown; super.init(frame: frame) }
     required init?(coder: NSCoder) { fatalError() }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { onDown() }
 }
