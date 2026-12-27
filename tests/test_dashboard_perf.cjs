@@ -340,6 +340,417 @@ test("renderFullSend syncs #fs-logtog aria-expanded, title, and chevron when reo
   assert.equal(res.reopened.icon, "chevron-down");
 });
 
+test("h() sets inline styles via setAttribute under CSP without touching style.cssText", async page => {
+  const res = await page.evaluate(async () => {
+    const violations = [];
+    const onViolate = e => violations.push(`${e.violatedDirective}:${e.blockedURI}`);
+    document.addEventListener("securitypolicyviolation", onViolate);
+    let cssTextSets = 0, styleAttrSets = 0;
+    const cssDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "cssText");
+    const origSetAttr = Element.prototype.setAttribute;
+    Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", {
+      configurable: true,
+      get() { return cssDesc.get.call(this); },
+      set(v) { cssTextSets++; return cssDesc.set.call(this, v); },
+    });
+    Element.prototype.setAttribute = function(k, v) {
+      if (k === "style") styleAttrSets++;
+      return origSetAttr.call(this, k, v);
+    };
+    let styled, empty;
+    try {
+      styled = h("div", {style: "color:rgb(12, 34, 56);--test-var:42px"}, "ok");
+      empty = h("div", {style: ""}, "empty");
+      document.body.append(styled, empty);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const cs = getComputedStyle(styled);
+      return {
+        cssTextSets,
+        styleAttrSets,
+        attr: styled.getAttribute("style"),
+        hasEmptyAttr: empty.hasAttribute("style"),
+        color: cs.color,
+        customProp: cs.getPropertyValue("--test-var").trim(),
+        violations,
+      };
+    } finally {
+      styled?.remove();
+      empty?.remove();
+      document.removeEventListener("securitypolicyviolation", onViolate);
+      Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", cssDesc);
+      Element.prototype.setAttribute = origSetAttr;
+    }
+  });
+  assert.equal(res.cssTextSets, 0, "dashboard.html: h() must not assign e.style.cssText");
+  assert.equal(res.styleAttrSets, 1, "dashboard.html: h() must use setAttribute('style', v) for non-empty style");
+  assert.equal(res.hasEmptyAttr, false, "dashboard.html: h() must omit empty style strings");
+  assert.equal(res.color, "rgb(12, 34, 56)", "dashboard.html: inline style must apply under page CSP");
+  assert.equal(res.customProp, "42px", "dashboard.html: CSS custom property must apply under page CSP");
+  assert.deepEqual(res.violations, [], "dashboard.html: zero CSP violations");
+});
+
+test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across redraws, clock skew, and text/tool updates", async page => {
+  const now = Math.floor(Date.now() / 1000) - 5;  // 5s behind local clock so hostSkewMs is active (>= 3s) while footer stays Live (< 45s)
+  const base = {
+    ts: now, scanned: now, rev: "ovm:1",
+    pucks: [
+      mkPuck("ag-live", "working", {
+        mr: {iid: 1, ref: "#1", title: "Live agent", state: "opened", pipeline: "running"},
+        agent: {state: "working", type: "claude", tool: "Bash", input: "make lint", since: (now - 120) * 1000, last: "Running lint"},
+      }),
+      mkPuck("solo-hex", "raised", {why: "ready for review", mr: {iid: 2, ref: "#2", title: "Solo", state: "opened", pipeline: "success"}}),
+      // 3 identical (state, step, owner) workspaces fold into a stack fan
+      mkPuck("st-1", "queued", {step: "ci_green", owner: "greenlight", why: "waiting 1", mr: {iid: 3, ref: "#3", title: "Stack 1", state: "opened", pipeline: "pending"}}),
+      mkPuck("st-2", "queued", {step: "ci_green", owner: "greenlight", why: "waiting 2", mr: {iid: 4, ref: "#4", title: "Stack 2", state: "opened", pipeline: "pending"}}),
+      mkPuck("st-3", "queued", {step: "ci_green", owner: "greenlight", why: "waiting 3", mr: {iid: 5, ref: "#5", title: "Stack 3", state: "opened", pipeline: "pending"}}),
+    ],
+  };
+  await page.evaluate(s => { ui.view = "overview"; mc.update(s) }, base);
+  const res = await page.evaluate(baseSnap => {
+    const main = document.getElementById("main");
+    const wrap0 = main.querySelector(":scope > .fieldwrap");
+    const fan0 = wrap0.querySelector(":scope > .fan");
+    const hub0 = fan0.querySelector(":scope > .hub");
+    const backdrop0 = fan0.querySelector(":scope > svg.backdrop");
+    const fps0 = [...fan0.querySelectorAll(":scope > .fp")];
+    fan0.__reusedFan = true; fps0[0].__reusedFp = true;
+    const cell0 = wrap0.querySelector(":scope > .cell[data-name='solo-hex']");
+    const card0 = main.querySelector(".acard[data-name='ag-live']");
+    const since0 = Number(card0.querySelector("[data-since]").dataset.since);
+    const segsHaveNoInlineStyle = [...card0.querySelectorAll(".segs i")].every(i => !i.hasAttribute("style"));
+
+    let createdEl = 0, createdNS = 0, cssTextSets = 0;
+    const origCreate = document.createElement.bind(document);
+    const origCreateNS = document.createElementNS.bind(document);
+    const cssDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "cssText");
+    document.createElement = (...a) => { createdEl++; return origCreate(...a) };
+    document.createElementNS = (...a) => { createdNS++; return origCreateNS(...a) };
+    Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", {
+      configurable: true,
+      get() { return cssDesc.get.call(this); },
+      set(v) { cssTextSets++; return cssDesc.set.call(this, v); },
+    });
+
+    try {
+      // 1. Redraw with shifted snapshot ts (+30s more skew, still < 45s so footer stays Live), updated why/action on cell & fan member, and updated agent tool/input/last
+      const s2 = structuredClone(baseSnap);
+      s2.rev = "ovm:2";
+      s2.ts = baseSnap.ts - 30;  // shifts ui.skew by +30s so data-since & displayed clock must adjust in place
+      s2.pucks[0].agent.tool = "Edit";
+      s2.pucks[0].agent.input = "app/dashboard.html";
+      s2.pucks[0].agent.last = "Updated renderOverview";
+      s2.pucks[1].why = "updated solo status";
+      s2.pucks[2].why = "updated stack member status";
+      mc.update(s2);
+
+      const fps1 = [...fan0.querySelectorAll(":scope > .fp")];
+      const since1 = Number(card0.querySelector("[data-since]").dataset.since);
+      const clockText1 = card0.querySelector("[data-since]").textContent;
+      const afterUpdate = {
+        createdEl, createdNS, cssTextSets,
+        sameWrap: main.querySelector(":scope > .fieldwrap") === wrap0,
+        sameFan: wrap0.querySelector(":scope > .fan") === fan0,
+        sameHub: fan0.querySelector(":scope > .hub") === hub0,
+        sameBackdrop: fan0.querySelector(":scope > svg.backdrop") === backdrop0,
+        sameFps: fps0.length === 3 && fps0.every((el, i) => el === fps1[i]),
+        sameCell: wrap0.querySelector(":scope > .cell[data-name='solo-hex']") === cell0,
+        sameCard: main.querySelector(".acard[data-name='ag-live']") === card0,
+        cellAriaUpdated: cell0.getAttribute("aria-label").includes("updated solo status"),
+        fpAriaUpdated: fps1[0].getAttribute("aria-label").includes("updated stack member status"),
+        cardLineUpdated: card0.querySelector(".aline .mono").textContent === "Edit: app/dashboard.html",
+        freshDockRef: ui.dk["st-1"]?.why === "updated stack member status" && ui.dk["solo-hex"]?.why === "updated solo status",
+        skewShiftMs: since1 - since0,
+        clockMatches: clockText1 === clock(since1),
+      };
+
+      // 2. Search toggle (keeping ag-live matched so strip height stays constant) dims non-matching stacks without rebuilding DOM
+      createdEl = createdNS = cssTextSets = 0;
+      setSearch("live");
+      const searchRes = {
+        createdEl, createdNS, cssTextSets,
+        sameWrap: main.querySelector(":scope > .fieldwrap") === wrap0,
+        sameFan: wrap0.querySelector(":scope > .fan") === fan0,
+        cellDim: cell0.classList.contains("dim"),
+        hubDim: hub0.classList.contains("dim"),
+      };
+      setSearch("");
+      return {segsHaveNoInlineStyle, afterUpdate, searchRes};
+    } finally {
+      document.createElement = origCreate;
+      document.createElementNS = origCreateNS;
+      Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", cssDesc);
+    }
+  }, base);
+
+  assert.equal(res.segsHaveNoInlineStyle, true, "agentCard .segs i must use CSS classes, not inline width styles");
+  const {skewShiftMs: ovSkewMs, ...ovRest} = res.afterUpdate;
+  assert.ok(ovSkewMs >= 28_000 && ovSkewMs <= 32_000, `expected ~+30000ms skew shift on reused card, got ${ovSkewMs}`);
+  assert.deepEqual(ovRest, {
+    createdEl: 0, createdNS: 0, cssTextSets: 0,
+    sameWrap: true, sameFan: true, sameHub: true, sameBackdrop: true,
+    sameFps: true, sameCell: true, sameCard: true,
+    cellAriaUpdated: true, fpAriaUpdated: true, cardLineUpdated: true, freshDockRef: true,
+    clockMatches: true,
+  });
+  assert.equal(res.searchRes.cssTextSets, 0);
+  assert.equal(res.searchRes.sameWrap, true);
+  assert.equal(res.searchRes.sameFan, true);
+  assert.equal(res.searchRes.cellDim, true);
+  assert.equal(res.searchRes.hubDim, true);
+
+  // Real click on the SAME original reused stack member (never recreated since initial render) opens its workspace page
+  await page.hover("#main .fan .hub");
+  await page.waitForSelector("#main .fan.open");
+  assert.deepEqual(await page.evaluate(() => [
+    !!document.querySelector("#main .fan")?.__reusedFan,
+    !!document.querySelector("#main .fan .fp[data-name='st-1']")?.__reusedFp,
+  ]), [true, true], "hover and click must target the reused fan and member");
+  await page.click("#main .fan .fp[data-name='st-1']");
+  assert.equal(await page.evaluate(() => ui.page?.name), "st-1");
+  await page.evaluate(() => closePage());
+
+  // Hovering an agent card lights its hex; rebuilding the hex while hovered inherits .hl, and filtering the card out clears stale .hl
+  await page.hover(".acard[data-name='ag-live']");
+  assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), true);
+  const rebuiltHl = await page.evaluate(s => {
+    const before = document.querySelector(".cell[data-name='ag-live']");
+    const sNext = structuredClone(s);
+    sNext.rev = "ovm:rebuilt-hl";
+    sNext.pucks[0].steward = true;  // forces ag-live's hex cell to rebuild while its .acard stays hovered
+    mc.update(sNext);
+    const after = document.querySelector(".cell[data-name='ag-live']");
+    return {rebuilt: after !== before, hasHl: after?.classList.contains("hl")};
+  }, base);
+  assert.deepEqual(rebuiltHl, {rebuilt: true, hasHl: true}, "rebuilt hex must inherit .hl while its agent card stays hovered");
+  await page.evaluate(() => setSearch("solo-hex"));
+  assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), false, "stale .hl must clear when hovered source card disappears");
+  await page.evaluate(() => setSearch(""));
+});
+
+test("renderOverview keeps working-step hstep pulses in phase across rebuilds and pause/resume", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const sPulse = {
+    ts: now, scanned: now, rev: "pulse:1",
+    pucks: [
+      mkPuck("w-1", "working", {step_index: 1, mr: {iid: 21, ref: "#21", title: "W1", state: "opened", pipeline: "running"}}),
+      mkPuck("w-2", "working", {step_index: 1, mr: {iid: 22, ref: "#22", title: "W2", state: "opened", pipeline: "running"}}),
+    ],
+  };
+  await page.evaluate(s => { ui.view = "overview"; mc.update(s) }, sPulse);
+  await page.waitForTimeout(350);
+  const pulseSync = await page.evaluate(s => {
+    const s2 = structuredClone(s);
+    s2.rev = "pulse:2";
+    s2.pucks[1].step_index = 2;  // rebuilds w-2's cell inside the reused .fieldwrap
+    mc.update(s2);
+    const anims = ["w-1", "w-2"].map(n => document.querySelector(`.cell[data-name='${n}'] .step`)?.getAnimations().find(a => a.animationName === "hstep"));
+    return {
+      both: anims.every(Boolean),
+      starts: anims.map(a => a?.startTime),
+      diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
+    };
+  }, sPulse);
+  assert.equal(pulseSync.both, true);
+  assert.deepEqual(pulseSync.starts, [0, 0], "rebuilt working hex must share startTime = 0");
+  assert.ok(pulseSync.diff < 1, `working hex pulses drifted by ${pulseSync.diff}ms`);
+
+  // Hidden/paused redraw followed by resume without another render also resyncs hstep animations
+  const resumeSync = await page.evaluate(async s => {
+    document.body.classList.add("gl-hidden");
+    const s3 = structuredClone(s);
+    s3.rev = "pulse:3";
+    s3.pucks[1].step_index = 0;  // rebuilt while animations are paused under gl-hidden
+    mc.update(s3);
+    await new Promise(r => setTimeout(r, 150));
+    document.body.classList.remove("gl-hidden");
+    window.glSetPaused(true);
+    window.glSetPaused(false);
+    const anims = ["w-1", "w-2"].map(n => document.querySelector(`.cell[data-name='${n}'] .step`)?.getAnimations().find(a => a.animationName === "hstep"));
+    return {
+      both: anims.every(Boolean),
+      starts: anims.map(a => a?.startTime),
+      diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
+    };
+  }, sPulse);
+  // Real visibilitychange resume path (without calling glSetPaused) also resyncs hstep animations after a hidden redraw
+  const visResumeSync = await page.evaluate(async s => {
+    let hidden = true;
+    const origDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
+    Object.defineProperty(document, "hidden", {configurable: true, get: () => hidden});
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+      const s4 = structuredClone(s);
+      s4.rev = "pulse:4";
+      s4.pucks[1].step_index = 2;  // rebuilt while animations are paused under visibilitychange -> gl-hidden
+      mc.update(s4);
+      await new Promise(r => setTimeout(r, 150));
+      hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      const anims = ["w-1", "w-2"].map(n => document.querySelector(`.cell[data-name='${n}'] .step`)?.getAnimations().find(a => a.animationName === "hstep"));
+      return {
+        both: anims.every(Boolean),
+        starts: anims.map(a => a?.startTime),
+        diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
+      };
+    } finally {
+      Object.defineProperty(document, "hidden", origDesc);
+      document.body.classList.remove("gl-hidden");
+    }
+  }, sPulse);
+  assert.equal(visResumeSync.both, true);
+  assert.deepEqual(visResumeSync.starts, [0, 0], "visibilitychange resume must resync working hexes to startTime = 0");
+  assert.ok(visResumeSync.diff < 1, `visibilitychange resumed working hex pulses drifted by ${visResumeSync.diff}ms`);
+});
+
+test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws, clock skew, and in-place row updates", async page => {
+  const now = Math.floor(Date.now() / 1000) - 5;
+  const base = {
+    ts: now, scanned: now, rev: "lm:1",
+    pucks: [
+      mkPuck("row-work", "working", {
+        step_index: 1,
+        why: "initial working reason",
+        mr: {iid: 11, ref: "#11", title: "Work PR", state: "opened", pipeline: "running", conflicts: false, threads: 0, approvals: 0, approvals_required: 2},
+        agent: {state: "working", type: "claude", tool: "Bash", input: "make test", since: (now - 90) * 1000, idle_h: 0.5},
+      }),
+      mkPuck("row-needs", "needs", {
+        why: "initial needs reason",
+        mr: {iid: 12, ref: "#12", title: "Needs PR", state: "opened", pipeline: "success", conflicts: false, threads: 1, approvals: 1, approvals_required: 2},
+        agent: {state: "none", type: "claude", idle_h: 1.0},
+      }),
+      mkPuck("row-quiet", "quiet", {
+        why: "waiting on Alice",
+        mr: {iid: 13, ref: "#13", title: "Quiet PR", state: "opened", pipeline: "success"},
+        agent: {state: "none", type: "claude", idle_h: 2.0},
+      }),
+    ],
+  };
+  await page.evaluate(s => { ui.view = "list"; mc.update(s) }, base);
+  const res = await page.evaluate(baseSnap => {
+    const main = document.getElementById("main");
+    const sum0 = main.querySelector(".lsum");
+    const head0 = main.querySelector(".lrow.lhead");
+    const secs0 = [...main.querySelectorAll("h2.lsec")];
+    const rWork0 = main.querySelector("article.lrow[data-name='row-work']");
+    const rNeeds0 = main.querySelector("article.lrow[data-name='row-needs']");
+    const rQuiet0 = main.querySelector("article.lrow[data-name='row-quiet']");
+    const workSince0 = Number(rWork0.querySelector("[data-since]").dataset.since);
+    const needsMineClass = rNeeds0.classList.contains("mine") && !rWork0.classList.contains("mine");
+    const doneSegsHaveClass = rWork0.querySelector(".lsegs span")?.classList.contains("done") && !rWork0.querySelector(".lsegs span")?.hasAttribute("style");
+
+    let createdEl = 0, createdNS = 0, cssTextSets = 0;
+    const origCreate = document.createElement.bind(document);
+    const origCreateNS = document.createElementNS.bind(document);
+    const cssDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "cssText");
+    document.createElement = (...a) => { createdEl++; return origCreate(...a) };
+    document.createElementNS = (...a) => { createdNS++; return origCreateNS(...a) };
+    Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", {
+      configurable: true,
+      get() { return cssDesc.get.call(this); },
+      set(v) { cssTextSets++; return cssDesc.set.call(this, v); },
+    });
+
+    try {
+      // 1. Unchanged redraw with shifted clock skew (+30s, still < 45s Live): zero elements allocated, data-since & clock text sync in place
+      const s2 = structuredClone(baseSnap);
+      s2.rev = "lm:2";
+      s2.ts = baseSnap.ts - 30;
+      mc.update(s2);
+      const workSince1 = Number(rWork0.querySelector("[data-since]").dataset.since);
+      const unchanged = {
+        createdEl, createdNS, cssTextSets,
+        sameSum: main.querySelector(".lsum") === sum0,
+        sameHead: main.querySelector(".lrow.lhead") === head0,
+        sameSecs: secs0.every((el, i) => el === main.querySelectorAll("h2.lsec")[i]),
+        sameRows: main.querySelector("article.lrow[data-name='row-work']") === rWork0
+          && main.querySelector("article.lrow[data-name='row-needs']") === rNeeds0
+          && main.querySelector("article.lrow[data-name='row-quiet']") === rQuiet0,
+        skewShiftMs: workSince1 - workSince0,
+        clockMatches: rWork0.querySelector("[data-since]").textContent === clock(workSince1),
+      };
+
+      // 2. In-place row updates: title, why, quiet reason, step_index, and age all update with 0 element creations!
+      createdEl = createdNS = cssTextSets = 0;
+      const s3 = structuredClone(s2);
+      s3.rev = "lm:3";
+      s3.pucks[0].mr.title = "Work PR v2";
+      s3.pucks[0].why = "running final checks";
+      s3.pucks[0].step_index = 2;
+      s3.pucks[0].agent.idle_h = 3.0;
+      s3.pucks[2].why = "waiting on Bob";
+      mc.update(s3);
+      const patched = {
+        createdEl, createdNS, cssTextSets,
+        sameWorkRow: main.querySelector("article.lrow[data-name='row-work']") === rWork0,
+        sameQuietRow: main.querySelector("article.lrow[data-name='row-quiet']") === rQuiet0,
+        title: rWork0.querySelector(".t b").textContent,
+        why: rWork0.querySelector(".lwhy").textContent,
+        doneSegs: rWork0.querySelectorAll(".lsegs span.done").length,
+        age: rWork0.querySelector(".lage").textContent,
+        quietLag: rQuiet0.querySelector(".lag").textContent,
+      };
+
+      // 3. Empty-string reason transitions ("" -> text -> "") must create and remove .lwhy cleanly
+      const s4 = structuredClone(s3);
+      s4.rev = "lm:4"; s4.pucks[0].why = ""; s4.pucks[0].action = "";
+      mc.update(s4);
+      const afterClearWhy = rWork0.querySelector(".lwhy");
+      const s5 = structuredClone(s4);
+      s5.rev = "lm:5"; s5.pucks[0].why = "Waiting for approval";
+      mc.update(s5);
+      const afterRestoreWhy = rWork0.querySelector(".lwhy")?.textContent || null;
+
+      // 4. Filter out and restore row-work after a skew shift updates its detached clock too
+      setSearch("row-needs");
+      ui.skew = (ui.skew || 0) + 40;
+      setSearch("");
+      const restoredSince = Number(rWork0.querySelector("[data-since]").dataset.since);
+      const restoredClockMatches = rWork0.querySelector("[data-since]").textContent === clock(restoredSince);
+
+      // 5. Update row-needs snapshot with a new mr.title while keeping lagSig identical, then verify row._p is fresh
+      const s6 = structuredClone(s5);
+      s6.rev = "lm:6";
+      s6.pucks[1].mr.title = "Needs PR fresh";
+      mc.update(s6);
+      const freshNeedsPuckTitle = rNeeds0._p?.mr?.title;
+      return {needsMineClass, doneSegsHaveClass, unchanged, patched, afterClearWhy: !!afterClearWhy, afterRestoreWhy,
+        restoredSkewShiftMs: restoredSince - workSince1, restoredClockMatches, freshNeedsPuckTitle};
+    } finally {
+      document.createElement = origCreate;
+      document.createElementNS = origCreateNS;
+      Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", cssDesc);
+    }
+  }, base);
+
+  assert.equal(res.needsMineClass, true);
+  assert.equal(res.doneSegsHaveClass, true);
+  const {skewShiftMs: listSkewMs, ...listUnchanged} = res.unchanged;
+  assert.ok(listSkewMs >= 28_000 && listSkewMs <= 32_000, `expected ~+30000ms skew shift on reused row, got ${listSkewMs}`);
+  assert.deepEqual(listUnchanged, {
+    createdEl: 0, createdNS: 0, cssTextSets: 0,
+    sameSum: true, sameHead: true, sameSecs: true, sameRows: true,
+    clockMatches: true,
+  });
+  assert.deepEqual(res.patched, {
+    createdEl: 0, createdNS: 0, cssTextSets: 0,
+    sameWorkRow: true, sameQuietRow: true,
+    title: "Work PR v2",
+    why: "running final checks",
+    doneSegs: 2,
+    age: "3h",
+    quietLag: "waiting on Bob",
+  });
+  assert.equal(res.afterClearWhy, false, "clearing why to empty string must remove .lwhy");
+  assert.equal(res.afterRestoreWhy, "Waiting for approval", "restoring why from empty string must render .lwhy");
+  assert.ok(res.restoredSkewShiftMs >= 38_000 && res.restoredSkewShiftMs <= 42_000, `expected ~+40000ms skew shift on restored row, got ${res.restoredSkewShiftMs}`);
+  assert.equal(res.restoredClockMatches, true, "restored list row clock text must match updated data-since");
+  assert.equal(res.freshNeedsPuckTitle, "Needs PR fresh", "reused row._p must reference the latest snapshot puck");
+
+  // Real click on a reused row's action button opens the workspace page with the latest puck
+  await page.click("article.lrow[data-name='row-needs'] .lbtn");
+  assert.deepEqual(await page.evaluate(() => [ui.page?.name, pagePuck()?.mr?.title]), ["row-needs", "Needs PR fresh"]);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let passed = 0;
