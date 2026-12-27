@@ -177,6 +177,7 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
   const check = await page.evaluate(baseSnap => {
     const main = document.getElementById("main");
+    const fsv0 = main.querySelector(".fsv");
     const fsMain0 = main.querySelector(".fsmain");
     const dial0 = document.getElementById("fs-dial");
     const sec0 = main.querySelector("section.fssec");
@@ -184,12 +185,13 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
     const row2_0 = document.getElementById("fs-fs-2");
     const log0 = main.querySelector("aside.fslog");
 
-    // 1. Update only an unrelated non-fullsend workspace: all Full Send inner subtrees stay identical.
+    // 1. Update only an unrelated non-fullsend workspace: all Full Send subtrees (including .fsv) stay identical.
     const s2 = structuredClone(baseSnap);
     s2.rev = "fs:2";
     s2.pucks[2].why = "unrelated change";
     mc.update(s2);
     const unrelated = {
+      sameFsv: main.querySelector(".fsv") === fsv0,
       sameFsMain: main.querySelector(".fsmain") === fsMain0,
       sameDial: document.getElementById("fs-dial") === dial0,
       sameSec: main.querySelector("section.fssec") === sec0,
@@ -198,12 +200,13 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
       sameLog: main.querySelector("aside.fslog") === log0,
     };
 
-    // 2. Update only fs-1's full_send_status: .fsmain, #fs-dial, .fssec, and fs-2 stay identical; fs-1 updates.
+    // 2. Update only fs-1's full_send_status: .fsv, .fsmain, #fs-dial, .fssec, and fs-2 stay identical; fs-1 updates.
     const s3 = structuredClone(s2);
     s3.rev = "fs:3";
     s3.pucks[0].full_send_status = "Waiting for test Mac · Position 1";
     mc.update(s3);
     const oneRow = {
+      sameFsv: main.querySelector(".fsv") === fsv0,
       sameFsMain: main.querySelector(".fsmain") === fsMain0,
       sameDial: document.getElementById("fs-dial") === dial0,
       sameSec: main.querySelector("section.fssec") === sec0,
@@ -213,11 +216,60 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
     return {unrelated, oneRow};
   }, base);
   assert.deepEqual(check.unrelated, {
-    sameFsMain: true, sameDial: true, sameSec: true, sameRow1: true, sameRow2: true, sameLog: true,
+    sameFsv: true, sameFsMain: true, sameDial: true, sameSec: true, sameRow1: true, sameRow2: true, sameLog: true,
   });
   assert.deepEqual(check.oneRow, {
-    sameFsMain: true, sameDial: true, sameSec: true, sameRow2: true, row1Updated: true,
+    sameFsv: true, sameFsMain: true, sameDial: true, sameSec: true, sameRow2: true, row1Updated: true,
   });
+});
+
+test("renderFullSend keeps focus on controls across snapshot refreshes even when document.hasFocus() is false", async page => {
+  await page.clock.setFixedTime(new Date());
+  const now = Math.floor(Date.now() / 1000);
+  const base = {
+    ts: now, scanned: now, rev: "fs-focus:1",
+    full_send: {model: "claude-opus-4-6", effort: "high", label: "Opus 4.6 · high", min_confidence: 0.7, zone: "balanced", yolo: false},
+    pucks: [
+      mkPuck("fs-1", "working", {full_send: true, full_send_since: now - 600, activity: [{ts: now - 300, kind: "stage", step: "ci_green", summary: "ci"}]}),
+      mkPuck("other-1", "raised", {full_send: false}),
+    ],
+  };
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
+  const res = await page.evaluate(baseSnap => {
+    const origHasFocus = document.hasFocus.bind(document);
+    document.hasFocus = () => false;  // background window (e.g. --uitest): renderMain must not drop focus by detaching .fsv
+    try {
+      const fsv0 = document.querySelector(".fsv");
+      const tog0 = document.getElementById("fs-logtog");
+      tog0.focus();
+      const s2 = structuredClone(baseSnap);
+      s2.rev = "fs-focus:2";
+      s2.pucks[1].why = "background tick";
+      mc.update(s2);
+      const afterUnchangedLog = {
+        sameFsv: document.querySelector(".fsv") === fsv0,
+        activeId: document.activeElement?.id || "",
+        sameTog: document.activeElement === tog0,
+      };
+
+      const boldBtn = document.getElementById("fs-conf-z-bold");
+      boldBtn.focus();
+      const s3 = structuredClone(s2);
+      s3.rev = "fs-focus:3";
+      s3.pucks[0].activity = [...s3.pucks[0].activity, {ts: baseSnap.ts - 60, kind: "dispatch", step: "ci_green", summary: "Started claude"}];
+      mc.update(s3);
+      const afterLogRebuild = {
+        sameFsv: document.querySelector(".fsv") === fsv0,
+        activeId: document.activeElement?.id || "",
+        sameBtn: document.activeElement === boldBtn,
+      };
+      return {afterUnchangedLog, afterLogRebuild};
+    } finally {
+      document.hasFocus = origHasFocus;
+    }
+  }, base);
+  assert.deepEqual(res.afterUnchangedLog, {sameFsv: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterLogRebuild, {sameFsv: true, activeId: "fs-conf-z-bold", sameBtn: true});
 });
 
 test("window.glSetPaused pauses animations & periodic timers, defers updates, and flushes cleanly on unpause", async page => {

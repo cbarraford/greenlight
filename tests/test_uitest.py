@@ -2489,6 +2489,42 @@ def verify_fullsend_timeline_drag(
             fs_path.write_text(prev_fs)
 
 
+def tab_to_id(ui: uitest.UITestSession, target: str, want_id: str, *, limit: int = 40, what: str = "") -> list[str]:
+    """Press native Tab until `document.activeElement.id == want_id`, waiting for each async WebKit focus move
+    before reading again (issue 846). Returns the visited activeElement trail and includes it in any failure."""
+    label = what or f"#{want_id}"
+    seen: list[str] = []
+    read_js = (
+        "(() => { window.__prev = document.activeElement; const e = window.__prev;"
+        " return [e?.id || '', e ? (e.id || e.tagName + (e.className ? '.' + String(e.className).split(' ')[0] : '')) : 'null']; })()"
+    )
+    for _ in range(limit):
+        cur = ui.eval(target, read_js)
+        assert cur.get("ok"), cur
+        cur_id, desc = cur["result"]
+        seen.append(desc)
+        if cur_id == want_id:
+            return seen
+        assert ui.key(target, "tab")["ok"]
+        try:  # native keys reach WebKit asynchronously; a rebuild refocuses a new node with the same id, not a Tab
+            ui.wait_for(
+                target,
+                "document.activeElement !== window.__prev && (!window.__prev?.id || document.activeElement?.id !== window.__prev.id)",
+                timeout=3,
+            )
+        except TimeoutError as e:
+            if not str(e).startswith("wait_for("):
+                raise
+            at = ui.eval(target, "(document.activeElement?.id || document.activeElement?.className || document.activeElement?.tagName || '')")
+            raise AssertionError(f"Tab stalled on {at.get('result', at)!r} before reaching {label} (visited: {seen})") from e
+    final = ui.eval(target, read_js)
+    assert final.get("ok"), final
+    final_id, final_desc = final["result"]
+    seen.append(final_desc)
+    assert final_id == want_id, f"Tab never reaches {label} after {limit} presses (visited: {seen})"
+    return seen
+
+
 def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Full send's log panel along the bottom (fsLog), in the real WKWebView: a real click folds and opens it; a real drag on
     its top edge resizes it, a drag held across a refresh carries on, and a double click restores the default; Tab reaches
@@ -2502,10 +2538,11 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     fs = home / "fullsend.json"  # the fixture's workspace handed to Chief, as fullsend.py keeps it: every rescan reads it
     fs.write_text(json.dumps({"members": {path: {"name": name, "card": name, "since": time.time() - 7200, "branch": branch}}}))
 
-    def refreshed() -> None:  # a rescan: the snapshot's renderMain, the log rebuilt
-        ui1.eval("dashboard", "(() => { document.querySelector('.fsv').__old = 1; return true })()")
+    def refreshed() -> None:  # a rescan: a newer snapshot landed and ran renderMain (keeping .fsv in place)
+        prev = ui1.eval("dashboard", "(() => { const v = document.querySelector('.fsv'); if (v) v.__keep = 1; return ui.lastSnapSig })()")["result"]
         rescan(ui1)
-        ui1.wait_for("dashboard", "Boolean(document.querySelector('.fsv') && !document.querySelector('.fsv').__old)", timeout=30)
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.fsv') && ui.lastSnapSig !== {prev!r})", timeout=30)
+        assert ui1.eval("dashboard", "Boolean(document.querySelector('.fsv')?.__keep)")["result"] is True, "a refresh replaced .fsv instead of updating it in place"
         time.sleep(0.5)
 
     try:
@@ -2549,15 +2586,11 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         print(f"ok  a native double click on the log's top edge restores its default ({h2} → {fs_h(ui1)} px)")
         fs_click(ui1, True)  # folded again, for the keys below
 
-        for _ in range(40):  # Tab to it, as Full Keyboard Access lets a keyboard user (a Mac button never takes the keys on a click)
-            if ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog":
-                break
-            assert ui1.key("dashboard", "tab")["ok"]
-        assert ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog", "Tab never reaches the log's toggle"
+        tab_to_id(ui1, "dashboard", "fs-logtog", limit=40, what="the log's toggle")
         for k, folded in (("return", False), ("space", True)):
             assert ui1.key("dashboard", k)["ok"]
             ui1.wait_for("dashboard", f"{FS_TOG}.getAttribute('aria-expanded') === {str(not folded).lower()!r}", timeout=5)
-            assert fs_folded(ui1) is folded and ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog", f"{k}: the keys left the toggle"
+            assert fs_folded(ui1) is folded and ui1.eval("dashboard", "document.activeElement?.id")["result"] == "fs-logtog", f"{k}: the keys left the toggle"
             print(f"ok  native {k} {'folds' if folded else 'opens'} the log; the keys stay on its toggle")
         refreshed()
         assert fs_folded(ui1) is True and ui1.state()["keys"] == "page", "a refresh opened the folded log, or took the page's keys"

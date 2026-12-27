@@ -5651,7 +5651,11 @@ function renderFullSend(main, liveFs){
       logEl = fsPanel(all);
       logEl._fsPanelSig = pSig;
     }
-    main.replaceChildren(h("div", {class: "fsv", "data-k": nextK}, fsMain, logEl));
+    liveFs.dataset.k = nextK;
+    if (logEl !== oldLog) {
+      if (oldLog) oldLog.replaceWith(logEl);
+      else liveFs.append(logEl);
+    }
     if (ui.fsConfPop) fsConfPopRender();
     return;
   }
