@@ -447,6 +447,14 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "cd /; pushd -n /tmp/rig; rm -rf srv",
         "cd /; pushd /tmp/rig; popd; rm -rf srv",
         "pushd /; popd +1; rm -rf srv",
+        "pushd /; popd +" + ("9" * 4500) + "; rm -rf srv",
+        "pushd /; popd -" + ("9" * 4500) + "; rm -rf srv",
+        "cd /; pushd -n /nonexistent/rig; popd; rm -rf srv",
+        "cd /; pushd -n /nonexistent/rig; pushd; rm -rf srv",
+        "cd /; unset OLDPWD; cd -; rm -rf srv",
+        "cd /; OLDPWD=; cd -; rm -rf srv",
+        "cd /; OLDPWD=/nope cd -; rm -rf srv",
+        "unset PWD; cd /; cd -; rm -rf srv",
         "cd /; pushd /tmp/rig; pushd; rm -rf srv",
         "cd /tmp/rig; pushd -n /; popd; rm -rf srv",
         "cd /; cd /tmp/rig; cd -; rm -rf srv",
@@ -511,6 +519,11 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "bash <<EOF\nrm -rf '$E/srv'\nEOF",
         "bash -s -- arg <<'EOF'\nrm -rf /srv\nEOF",
         "bash /dev/stdin <<'EOF'\nrm -rf /srv\nEOF",
+        "bash /dev/./stdin <<'EOF'\nrm -rf /srv\nEOF",
+        "bash /proc/self/fd/./0 <<'EOF'\nrm -rf /srv\nEOF",
+        "bash --rcfile /dev/null <<'EOF'\nrm -rf /srv\nEOF",
+        "bash --init-file /dev/null <<'EOF'\nrm -rf /srv\nEOF",
+        "bash -uO extglob <<'EOF'\nrm -rf /srv\nEOF",
         "bash <<< 'rm -rf /srv'",
         "cat <<'EOF' | bash\nrm -rf /srv\nEOF",
         "cat <<'EOF' | (bash)\nrm -rf /srv\nEOF",
@@ -535,6 +548,12 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
         "(cd /; n=$((x*(y+1))); rm -rf srv)",
         "echo $((rm -rf /srv); true)",
         'echo "$((rm -rf /srv); true)"',
+        "echo $((1 + $(rm -rf /srv; echo 0)))",
+        "echo $(( `rm -rf /srv` + 1 ))",
+        'echo "$(( $(rm -rf /srv; echo 1) + 1 ))"',
+        "cat <<EOF\n$(( $(rm -rf /srv; echo 1) + 1 ))\nEOF",
+        "rm -rf /tmp/rig/$((1+$E))",
+        'rm -rf "/tmp/rig/$(( $(echo 1) + 1 ))"',
         'x="$(cat <<< EOF\n)"\nrm -rf /srv # "\nEOF\n# )"',
         "cat <<EOF\n# $(rm -rf /srv)\nEOF",
         "cat > /tmp/setup-rig.sh <<'EOF'\nrm -rf $E/srv\nEOF\nbash /tmp/setup-rig.sh",
@@ -601,6 +620,8 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     assert agent_hook.detect_unsafe_rm("((1<<X))\n" * 4000) is None
     assert agent_hook.detect_unsafe_rm("xargs echo" + " rm" * 4000) is None
     assert agent_hook.detect_unsafe_rm("cat <<X\n" * 4000) is None
+    assert agent_hook.detect_unsafe_rm("x=$(cat <<EOF\nhi\nEOF\n)\n" * 400) is None
+    assert agent_hook.detect_unsafe_rm("x=$(echo hi)\n" * 4000) is None
     cond_cds = " && ".join(f"cd d{i}" for i in range(20))
     assert agent_hook.detect_unsafe_rm(f"{cond_cds} && rm -rf /tmp/verify-ok/sub", cwd=tmp_path) is None
     assert agent_hook.detect_unsafe_rm(f"{cond_cds} && rm -rf sub", cwd=tmp_path)  # capped possible_dirs fails closed on relative rm
@@ -638,6 +659,12 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     (dir_a / "run.sh").write_text('#!/bin/bash\nset -euo pipefail\nrm -rf "${E:?}/x"\n')
     (dir_b / "run.sh").write_text("#!/bin/bash\nrm -rf /srv\n")
     assert agent_hook.detect_unsafe_rm(f"cd {dir_a} && cd {dir_b} && bash run.sh")
+
+    # Rewriting an existing unsafe temp script in the same command supersedes its stale disk content.
+    rewrite_cmd = f"cat > {bad_script} <<'EOF'\n#!/bin/bash\nset -euo pipefail\nrm -rf \"${{E:?}}/srv\"\nEOF\nbash {bad_script}"
+    assert agent_hook.detect_unsafe_rm(rewrite_cmd) is None
+    rewrite_direct = f"cat > {bad_script} <<'EOF'\n#!/bin/bash -eu\nrm -rf \"${{E:?}}/srv\"\nEOF\n{bad_script}"
+    assert agent_hook.detect_unsafe_rm(rewrite_direct) is None
 
     # Outside temp roots: repo scripts like app/build.sh are not falsely blocked.
     monkeypatch.setattr(agent_hook, "_temp_roots", lambda: (tmp_path / "other-tmp",))
