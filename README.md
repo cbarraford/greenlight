@@ -548,7 +548,6 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/decisions.py` | the decision record: every question Greenlight asked you, the situation, and your answer (`~/.greenlight/decisions.jsonl`) |
 | `scripts/auto.py` | Greenlight's own cron-style automations (`--orchestrator`: the deterministic tick instead of an agent) |
 | `scripts/microtick.py` | the micro-tick queue: debounced, cooled-down single-workspace ticks (`enqueue`, `drain`, `poll`, `watch`) |
-| `scripts/web_terminal.py` | opt-in read-only web/phone server for `app/terminal.html` over loopback or Tailscale (`init-token`, `check`, `serve`; see [docs/web-terminal.md](docs/web-terminal.md)) |
 | `scripts/phone_api.py` | opt-in server for the iPhone app: pair and revoke phones, open questions out, answers in, on loopback behind `tailscale serve` (`check`, `pair`, `revoke`, `install`; see [docs/iphone.md](docs/iphone.md)) |
 | `scripts/phone_answers.py` | what a paired phone may see and answer; merges, sign-offs, promotions, verdicts and trust stay on the Mac |
 | `scripts/phone_push.py` | tells paired phones, straight through Apple's push service, that a question holds you up or has closed; no question text in the push |
