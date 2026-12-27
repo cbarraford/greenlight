@@ -802,9 +802,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && neon?.supportedEfforts == ["low", "medium", "high", "xhigh"]
               && neonMax?.modelId == "gemini-4-neon-xhigh" && neonMax?.effort == "xhigh"
               && neonLow?.modelId == "gemini-4-neon-low" && neonLow?.effort == "low"
-              && oss?.fixedEffort == "medium"
+              && (oss?.supportedEfforts.count ?? 9) <= 1 && oss?.fixedEffort == "medium"
               && gemCli?.supportedEfforts.isEmpty == true && gemCli?.fixedEffort == nil
               && other?.choices.map(\.id) == ["opencode"]
+              && neon?.matches(modelId: "gemini-4-neon-high") == true
               && neon.map { currentModelEffort(for: $0, modelId: "gemini-4-neon-high", storedEffort: "low") } == "high"
               && customCat.first { $0.manufacturer == .other }?.choices.contains { $0.id == "mystery-custom" } == true)
 
@@ -832,7 +833,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && modelCostRank("claude-mystery-9") > modelCostRank("claude-haiku-5-5"))
 
         // Favorites: a model and its effort, toggled by the star, saved to ud.
-        let favNeon = ModelFavorite(model: "gemini-4-neon-xhigh", effort: "xhigh")
+        let favNeon = ModelFavorite(model: neonMax?.modelId ?? "", effort: neonMax?.effort ?? "")
         let favOpus = ModelFavorite(model: "claude-opus-5-5", effort: "high")
         let once = togglingFavorite(favOpus, in: [])
         if let d = try? JSONEncoder().encode([favOpus, favNeon]) { ud.set(d, forKey: "testModelFavorites") }
@@ -840,6 +841,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("config: favorites remember model and effort, toggle, and persist",
               once == [favOpus] && togglingFavorite(favOpus, in: once).isEmpty
               && togglingFavorite(ModelFavorite(model: "claude-opus-5-5", effort: "low"), in: once).count == 2
+              && favNeon == ModelFavorite(model: "gemini-4-neon-xhigh", effort: "xhigh")
               && savedModelFavorites("testModelFavorites") == [favOpus, favNeon]
               && savedModelFavorites("testBadFavorites").isEmpty && savedModelFavorites("testUnsetFavorites").isEmpty)
 
