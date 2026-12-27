@@ -54,7 +54,7 @@ from _gl import forge_limit  # noqa: E402
 HERE = Path(__file__).resolve().parent
 DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900, "settle": 120,
                            "lock_wait": 600}
-REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "verify", "manual", "step",
+REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "verify", "manual", "step",
                      "stale", "agent_done", "agent_waiting", "answer", "auto_answer", "deadline", "full_send", "recheck", "sibling"})
 CHAINED = frozenset({"step", "stale", "auto_answer", "recheck", "sibling"})  # greenlight's own re-queues are bounded
 CHAIN_MAX = 6  # CHAINED: a step that went through (or went stale, or greenlight answered itself) queues the next; this many in
@@ -487,7 +487,7 @@ def watch(interval: float = 2.0, once: bool = False) -> None:
 
 
 def scanned_rows() -> list[dict[str, Any]]:
-    """The last scan's workspace rows that have a path (poll()), [] when there's no readable scan."""
+    """The last scan's workspace rows that have a path, or [] when there's no readable scan."""
     try:
         with open(home() / "last.json", encoding="utf-8") as fh:
             rows = json.load(fh).get("rows") or []
