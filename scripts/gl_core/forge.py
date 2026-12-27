@@ -832,28 +832,36 @@ def gh_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]
     return out
 
 
-def _pick_branch_pr(nodes: list[Any], head_repo: str) -> int | None:
+_FORK_PR_FIELDS = "number isCrossRepository headRepository { name nameWithOwner } headRepositoryOwner { login }"
+
+
+def gh_fork_candidates(nodes: list[Any], head_repo: str) -> list[dict[str, Any]]:
+    """Filter PR nodes to exact `head_repo` matches or deleted-fork owner-match candidates."""
+    return [p for p in nodes if isinstance(p, dict) and (gh_matches_head_repo(p, head_repo) or gh_deleted_fork_owner_match(p, head_repo))]
+
+
+def _pick_branch_pr(nodes: list[Any], head_repo: str) -> tuple[int | None, bool]:
+    """Return `(pr_number, is_exact)`. When `head_repo` is set, prefers exact repo match over deleted-fork owner match."""
     if not head_repo:
-        return int(nodes[0]["number"]) if nodes else None
+        return (int(nodes[0]["number"]), True) if nodes else (None, True)
     deleted_hit: int | None = None
     for node in nodes:
         if gh_matches_head_repo(node, head_repo):
-            return int(node["number"])
+            return int(node["number"]), True
         if deleted_hit is None and gh_deleted_fork_owner_match(node, head_repo):
             deleted_hit = int(node["number"])
-    return deleted_hit
+    return deleted_hit, False
 
 
 def gh_branch_prs(project: str, branches: Any, *, head_repo: str = "", gl: Any) -> dict[str, Any]:
     """{branch: its newest PR's number of any state, or None} for many head branches, a point per batch. A branch it
-    couldn't ask about (including a full fork page with no match) is omitted."""
+    couldn't ask about (including a full fork page with no exact match) is omitted."""
     owner, name = project.split("/", 1)
     todo = sorted(set(branches))
     out: dict[str, Any] = {}
     batch_size = 5 if head_repo else GH_LIVE_BATCH  # 5 * 20 = 100 nodes = 1 GraphQL point
     per_branch = 20 if head_repo else 1
-    conn_body = ("pageInfo { hasNextPage } nodes { number isCrossRepository headRepository { name nameWithOwner } headRepositoryOwner { login } }"
-                 if head_repo else "nodes { number }")
+    conn_body = f"pageInfo {{ hasNextPage }} nodes {{ {_FORK_PR_FIELDS} }}" if head_repo else "nodes { number }"
     for i in range(0, len(todo), batch_size):
         batch = todo[i:i + batch_size]
         heads = "\n".join(
@@ -869,23 +877,23 @@ def gh_branch_prs(project: str, branches: Any, *, head_repo: str = "", gl: Any) 
                 continue
             for k, b in enumerate(batch):
                 conn = repo.get(f"b{k}")
-                nodes = conn.get("nodes") if isinstance(conn, dict) else None
+                if not isinstance(conn, dict):
+                    continue
+                nodes = conn.get("nodes")
                 if not (isinstance(nodes, list) and all(isinstance(n, dict) and type(n.get("number")) is int and n["number"] > 0 for n in nodes)):
                     continue
-                pick = _pick_branch_pr(nodes, head_repo)
-                has_more = bool((conn.get("pageInfo") or {}).get("hasNextPage")) if (head_repo and isinstance(conn, dict)) else False
-                if pick is not None or not has_more:
+                pick, exact = _pick_branch_pr(nodes, head_repo)
+                has_more = bool((conn.get("pageInfo") or {}).get("hasNextPage"))
+                if (pick is not None and exact) or not has_more:
                     out[b] = pick
     return out
-
-
-_FORK_PR_FIELDS = "number isCrossRepository headRepository { name nameWithOwner } headRepositoryOwner { login }"
 
 
 def gh_find_fork_prs(project: str, branch: str, head_repo: str, *, fields: str = _FORK_PR_FIELDS,
                      first_only: bool = False, max_pages: int = 5, gl: Any) -> tuple[list[dict[str, Any]], bool]:
     """Paginate `pullRequests(headRefName: branch)` on `project` filtering to `head_repo` (exact or deleted-fork owner
-    candidate). Returns `(matches, truncated)`. When `first_only` is True, stops at the first exact match."""
+    candidate). Returns `(matches, truncated)`. When `first_only` is True, stops at the first exact match and defers any
+    deleted-fork owner-only fallback until pagination completes."""
     owner, name = project.split("/", 1)
     query = (
         f"query($owner: String!, $name: String!, $branch: String!, $after: String) {{ "
@@ -893,7 +901,6 @@ def gh_find_fork_prs(project: str, branch: str, head_repo: str, *, fields: str =
         f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }} }}"
     )
     matches: list[dict[str, Any]] = []
-    deleted_fallback: dict[str, Any] | None = None
     after: str | None = None
     seen_cursors: set[str] = set()
     for _ in range(max_pages):
@@ -903,29 +910,24 @@ def gh_find_fork_prs(project: str, branch: str, head_repo: str, *, fields: str =
             cmd += ["-f", f"after={after}"]
         data = json.loads(gl.run(cmd, timeout=45, tries=3))["data"]
         conn = (data.get("repository") or {}).get("pullRequests") or {}
-        nodes = conn.get("nodes") or []
-        for node in nodes:
+        for node in conn.get("nodes") or []:
             if not isinstance(node, dict):
                 continue
             if gh_matches_head_repo(node, head_repo):
                 if first_only:
                     return [node], False
                 matches.append(node)
-            elif gh_deleted_fork_owner_match(node, head_repo):
-                if first_only:
-                    if deleted_fallback is None:
-                        deleted_fallback = node
-                else:
-                    matches.append(node)
+            elif gh_deleted_fork_owner_match(node, head_repo) and not (first_only and matches):
+                matches.append(node)
         pi = conn.get("pageInfo") or {}
         if not pi.get("hasNextPage"):
-            return ([deleted_fallback] if first_only and deleted_fallback is not None else matches), False
+            return matches, False
         cursor = pi.get("endCursor")
         if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
-            return ([deleted_fallback] if first_only and deleted_fallback is not None else matches), True
+            return ([] if first_only else matches), True
         seen_cursors.add(cursor)
         after = cursor
-    return ([deleted_fallback] if first_only and deleted_fallback is not None else matches), True
+    return ([] if first_only else matches), True
 
 
 def _gh_renew_one(cache: MrCache, project: str, n: int, fp: Any, mr: dict[str, Any], p: dict[str, Any], *, gl: Any) -> None:

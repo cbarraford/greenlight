@@ -1,6 +1,7 @@
 """Regression tests for #893: fork clones where origin is your fork and upstream has gh-resolved = base."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -20,7 +21,7 @@ import audit
 import cleanup
 import fullsend
 import greenlight
-from _gl import repo_config
+from _gl import repo_config, ssh_util
 from gl_core import forge as gl_forge
 from gl_core import lifecycle as gl_lifecycle
 
@@ -261,7 +262,7 @@ def test_git_config_parsing_keeps_first_url_handles_mixed_case_and_worktree_conf
     assert repo_config.gh_resolved_bases(wt) == ["upstream"]
     assert repo_config.remote_of(main) == ("github.com", "org/app")
 
-    # 3. config.worktree is ignored unless extensions.worktreeConfig = true, and read for both main and linked when enabled.
+    # 3. config.worktree is ignored unless extensions.worktreeConfig is true (last value wins; quotes & bare key supported).
     cfg.write_text(
         '[remote "origin"]\n\turl = https://github.com/you/app.git\n'
         '[remote "upstream"]\n\turl = https://github.com/org/app.git\n',
@@ -273,10 +274,67 @@ def test_git_config_parsing_keeps_first_url_handles_mixed_case_and_worktree_conf
     assert repo_config.gh_resolved_bases(wt) == []
     assert repo_config.gh_resolved_bases(main) == []
 
-    cfg.write_text(cfg.read_text() + "[extensions]\n\tworktreeConfig = true\n", encoding="utf-8")
+    # Quoted "true" works, and a later "false" overrides it (matching Git's boolean parser).
+    base_cfg = cfg.read_text()
+    cfg.write_text(base_cfg + '[extensions]\n\tworktreeConfig = "true"\n', encoding="utf-8")
     assert repo_config.gh_resolved_bases(wt) == ["upstream"]
     assert repo_config.gh_resolved_bases(main) == ["upstream"]
     assert repo_config.remote_of(main) == ("github.com", "org/app")
+
+    cfg.write_text(base_cfg + '[extensions]\n\tworktreeConfig = true\n\tworktreeConfig = false\n', encoding="utf-8")
+    assert repo_config.gh_resolved_bases(wt) == []
+
+    cfg.write_text(base_cfg + "[extensions]\n\tworktreeConfig\n", encoding="utf-8")
+    assert repo_config.gh_resolved_bases(wt) == ["upstream"]
+
+
+def test_ssh_port_and_ssh_alias_origins_agree_across_repo_config_base_remote_and_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ssh_443 = "ssh://git" + "@ssh.github.com:443/you/app.git"
+    env = _make_fork_checkout(tmp_path, origin_url=ssh_443, upstream_url="https://github.com/org/app.git")
+    main, wt = env["main"], env["wt"]
+
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+    assert ade_common.base_remote(wt) == ("upstream", "https://github.com/org/app.git")
+    assert audit.target_remote(str(wt)) == "upstream"
+
+    # SSH Host alias (`git@github-work:you/app.git` -> HostName github.com) also agrees everywhere.
+    alias_url = "git" + "@github-work:you/app.git"
+    _git(main, "remote", "set-url", "origin", alias_url)
+    monkeypatch.setattr(ssh_util, "ssh_hostname", lambda a: "github.com" if a == "github-work" else "")
+    assert repo_config.remote_of(main) == ("github.com", "org/app")
+    assert ade_common.base_remote(wt) == ("upstream", "https://github.com/org/app.git")
+    assert audit.target_remote(str(wt)) == "upstream"
+
+
+def test_per_worktree_config_sets_head_repo_even_when_main_has_no_gh_resolved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(greenlight, "ME", "you")
+    env = _make_fork_checkout(tmp_path, resolved="")
+    main, wt = env["main"], env["wt"]
+    sha = _git(wt, "rev-parse", "HEAD")
+
+    # Enable extensions.worktreeConfig and set gh-resolved = base ONLY on the linked worktree (not main).
+    _git(main, "config", "extensions.worktreeConfig", "true")
+    _git(wt, "config", "--worktree", "remote.upstream.gh-resolved", "base")
+
+    prs = [
+        _gh_pr_node(10, branch="feat", sha="1" * 40, head_repo="org/app", head_owner="org", cross=False, author="maintainer"),
+        _gh_pr_node(12, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, author="you"),
+    ]
+    _install_gh_stub(monkeypatch, prs=prs, viewer="you")
+    main_info = ade_common.git_info(str(main))
+    wt_info = ade_common.git_info(str(wt))
+    wts = [
+        {**main_info, "id": str(main), "worktreeId": str(main), "displayName": "main", "comment": "", "agents": []},
+        {**wt_info, "id": str(wt), "worktreeId": str(wt), "displayName": "feat", "comment": "Fix", "agents": []},
+    ]
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": wts})
+    monkeypatch.setattr(ade_basement, "terminals", lambda **_k: [])
+
+    res = greenlight.scan(save=False)
+    assert len(res["rows"]) == 1
+    assert res["rows"][0]["project"] == "org/app"
+    assert res["rows"][0]["_head_repo"] == "you/app"
+    assert res["rows"][0]["mr"] is not None and res["rows"][0]["mr"]["iid"] == 12
 
 
 def test_cross_host_gh_resolved_keeps_origin_everywhere_and_custom_remote_name_works(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -324,7 +382,6 @@ def test_repo_main_adopt_and_lifecycle_base_id_resolve_fork_to_upstream(tmp_path
     # lifecycle.base_id hashes the upstream repo (org/app), not the fork (you/app).
     expected_id = gl_lifecycle.base_id("org/app", "repo", gl=greenlight._SELF)
     assert expected_id is not None
-    import hashlib
     assert expected_id == hashlib.sha256(b"github.com/org/app").hexdigest()[:8]
 
     # adopt.repo_map resolves upstream both with fallback (no gitRemoteIdentity) AND when Orca sends origin's canonicalKey.
@@ -441,20 +498,22 @@ def test_fork_branch_lookup_paginates_past_100_strangers_and_never_caches_trunca
     wt = env["wt"]
     sha = _git(wt, "rev-parse", "HEAD")
 
-    # 110 newer stranger PRs all named "patch-1" ahead of our merged fork PR #111.
+    # 1. Deleted-fork candidate on truncated page 1 must NOT hide exact match #111 on page 2.
+    deleted_p1 = _gh_pr_node(9999, branch="patch-1", sha="d" * 40, head_repo=None, head_owner="you",
+                             cross=True, state="CLOSED", author="you")
     strangers = [
-        _gh_pr_node(1000 - i, branch="patch-1", sha=f"{i:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
+        _gh_pr_node(2000 - i, branch="patch-1", sha=f"{i + 1:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
                     cross=True, state="CLOSED", author=f"s{i}")
         for i in range(110)
     ]
     ours = _gh_pr_node(111, branch="patch-1", sha=sha, head_repo="you/app", head_owner="you",
                        cross=True, state="MERGED", author="you", merged_at="2099-01-01T00:00:00Z")
-    _install_gh_stub(monkeypatch, prs=[*strangers, ours], viewer="you")
+    _install_gh_stub(monkeypatch, prs=[deleted_p1, *strangers, ours], viewer="you")
 
-    # Batched gh_branch_prs (first: 20) omits truncated "patch-1" instead of returning a false None.
+    # Batched gh_branch_prs (first: 20) omits truncated "patch-1" even with deleted_p1 on page 1.
     assert greenlight.gh_branch_prs("org/app", ["patch-1"], head_repo="you/app") == {}
 
-    # Single-branch paginated lookup finds PR #111 on page 2!
+    # Single-branch paginated lookup skips deleted_p1 and finds exact match PR #111 on page 2!
     cache = greenlight.MrCache(force_refresh=False)
     scanner = greenlight.RowScanner(({}, {}, {}, {}), cache, {}, {}, {}, False)
     row = {"id": str(wt), "name": "patch-1", "path": str(wt), "branch": "patch-1", "project": "org/app",
@@ -463,13 +522,33 @@ def test_fork_branch_lookup_paginates_past_100_strangers_and_never_caches_trunca
     mr = scanner.find_mr(row)
     assert mr is not None and mr["iid"] == 111
 
-    # When truncated past max_pages with no match, by_branch returns None WITHOUT caching a false negative.
-    _install_gh_stub(monkeypatch, prs=strangers, viewer="you")
-    monkeypatch.setattr(gl_forge, "gh_find_fork_prs", lambda *a, **kw: ([], True))
+    # 2. Real max_pages exhaustion (>500 stranger PRs, plus a page-1 deleted-fork candidate): returns None WITHOUT caching a false miss!
+    overflow = [
+        deleted_p1,
+        *(
+            _gh_pr_node(5000 - i, branch="patch-1", sha=f"{i + 1:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
+                        cross=True, state="CLOSED", author=f"s{i}")
+            for i in range(505)
+        ),
+    ]
+    _install_gh_stub(monkeypatch, prs=overflow, viewer="you")
     cache2 = greenlight.MrCache(force_refresh=False)
     scanner2 = greenlight.RowScanner(({}, {}, {}, {}), cache2, {}, {}, {}, False)
     assert scanner2.by_branch(row, "patch-1", head_sha=sha, head_repo="you/app") is None
     assert cache2.get_branch("github", "org/app", greenlight.branch_cache_key("patch-1", "you/app"), sha) is greenlight._BRANCH_MISS
+
+    # 3. Missing or repeated endCursor stops safely with truncated=True (no infinite loop, no poisoned cache).
+    monkeypatch.setattr(greenlight, "run", lambda _cmd, **_kw: json.dumps({
+        "data": {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": [deleted_p1]}}},
+    }))
+    hits_null, trunc_null = gl_forge.gh_find_fork_prs("org/app", "patch-1", "you/app", first_only=True, gl=greenlight._SELF)
+    assert hits_null == [] and trunc_null is True
+
+    monkeypatch.setattr(greenlight, "run", lambda _cmd, **_kw: json.dumps({
+        "data": {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": True, "endCursor": "stuck"}, "nodes": []}}},
+    }))
+    hits_rep, trunc_rep = gl_forge.gh_find_fork_prs("org/app", "patch-1", "you/app", first_only=True, gl=greenlight._SELF)
+    assert hits_rep == [] and trunc_rep is True
 
 
 def test_scan_does_not_match_same_repo_pr_for_fork_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -561,20 +640,34 @@ def test_cleanup_queries_upstream_paginates_and_blocks_unrelated_deleted_fork(tm
     verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
     assert verdict == "keep" and "#40" not in reason and "#41" not in reason and "#410" not in reason
 
-    # 2. Open fork PR (#42) hidden past 35 newer stranger PRs: prefetch skips truncated branch and _gh_prs paginates!
+    # 2. Newer closed fork PR (#43) on page 1 + older OPEN fork PR (#42) past 35 strangers on page 2:
+    #    prefetch MUST omit the truncated page so _gh_prs paginates and keeps the workspace!
     many_strangers = [
         _gh_pr_node(900 - i, branch="feat", sha=f"{i + 1:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
                     cross=True, state="CLOSED", author=f"s{i}")
         for i in range(35)
     ]
+    our_closed_newer = _gh_pr_node(43, branch="feat", sha=sha, head_repo="you/app", head_owner="you",
+                                   cross=True, state="CLOSED", author="you", merged_at="2099-01-01T00:00:00Z")
     our_open = _gh_pr_node(42, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, state="OPEN", author="you")
-    _install_gh_stub(monkeypatch, prs=[*many_strangers, our_open], viewer="you")
+    _install_gh_stub(monkeypatch, prs=[our_closed_newer, *many_strangers, our_open], viewer="you")
     repo.prefetch(["feat"])
-    assert "feat" not in repo._gh_found  # truncated page omitted so _gh_prs paginates
+    assert "feat" not in repo._gh_found  # truncated page omitted even though #43 was on page 1
     verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
     assert verdict == "keep" and "#42 is open" in reason
 
-    # 3. Once our fork PR (#42) merges on upstream (even while origin/main is stale), cleanup marks it as a candidate.
+    # 3. Truncated fork lookup (>500 PRs with no open fork PR) MUST fail closed and refuse deletion.
+    overflow_strangers = [
+        _gh_pr_node(5000 - i, branch="feat", sha=f"{i + 1:040x}", head_repo=f"s{i}/app", head_owner=f"s{i}",
+                    cross=True, state="CLOSED", author=f"s{i}")
+        for i in range(505)
+    ]
+    _install_gh_stub(monkeypatch, prs=[our_closed_newer, *overflow_strangers], viewer="you")
+    repo.prefetch(["feat"])
+    verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
+    assert verdict == "skip" and "truncated" in reason
+
+    # 4. Once our fork PR (#42) merges on upstream (even while origin/main is stale), cleanup marks it as a candidate.
     our_merged = _gh_pr_node(42, branch="feat", sha=sha, head_repo="you/app", head_owner="you", cross=True, state="MERGED", author="you", merged_at="2099-01-01T00:00:00Z")
     _install_gh_stub(monkeypatch, prs=[*many_strangers, our_merged], viewer="you")
     monkeypatch.setattr(cleanup, "outside_agent", lambda *_a, **_k: None)
@@ -582,7 +675,7 @@ def test_cleanup_queries_upstream_paginates_and_blocks_unrelated_deleted_fork(tm
     verdict, reason = cleanup.evaluate(wt_rec, repo, set(), allow_seed=False)
     assert verdict == "candidate" and "#42 merged" in reason
 
-    # 4. _seed_from_mr_cache reads the fork-scoped branch cache key (not the unscoped upstream key).
+    # 5. _seed_from_mr_cache reads the fork-scoped branch cache key (not the unscoped upstream key).
     cleanup.clear_caches()
     greenlight._ensure_state_dir()
     bkey = greenlight.branch_cache_key("feat", "you/app")

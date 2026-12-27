@@ -233,10 +233,7 @@ class Repo:
                     continue
                 head_repo = getattr(self, "head_repo", "")
                 if head_repo and (conn.get("pageInfo") or {}).get("hasNextPage"):
-                    matched = [p for p in nodes if greenlight._forge.gh_matches_head_repo(p, head_repo)
-                               or greenlight._forge.gh_deleted_fork_owner_match(p, head_repo)]
-                    if not matched:
-                        continue  # truncated page with no fork match: let _gh_prs paginate
+                    continue  # truncated fork page: let _gh_prs paginate so an older open PR isn't hidden by a newer closed one
                 found[b] = nodes
         self._gh_found = found
 
@@ -251,17 +248,17 @@ class Repo:
             return json.loads(run(["gh", "pr", "view", str(n), "-R", self._gh_repo(), "--json", fields]).stdout)
 
         ps = [by_number.get(n) or view(n) for n in iids]
-        by_branch = []
+        by_branch: list = []
         head_repo = getattr(self, "head_repo", "")
         if branch in found:
-            by_branch = found[branch]
-            if head_repo:
-                by_branch = [p for p in by_branch if greenlight._forge.gh_matches_head_repo(p, head_repo)
-                             or greenlight._forge.gh_deleted_fork_owner_match(p, head_repo)]
+            by_branch = greenlight._forge.gh_fork_candidates(found[branch], head_repo) if head_repo else found[branch]
         elif branch and head_repo:
-            by_branch, _ = greenlight._forge.gh_find_fork_prs(
+            by_branch, truncated = greenlight._forge.gh_find_fork_prs(
                 self.project, branch, head_repo, fields=GH_BRANCH_PR_FIELDS, first_only=False, gl=greenlight._SELF,
             )
+            has_open = any(p.get("state") == "OPEN" and greenlight._forge.gh_matches_head_repo(p, head_repo) for p in by_branch)
+            if truncated and not has_open:
+                raise RuntimeError(f"fork PR lookup truncated for {self.project}:{branch}")
         elif branch:
             by_branch = json.loads(run(["gh", "pr", "list", "-R", self._gh_repo(), "--head", branch, "--state", "all",
                                         "--json", fields]).stdout)

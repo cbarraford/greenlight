@@ -3185,7 +3185,12 @@ def _scan_rows(wts, projects, backfills, save=False):
             continue
         row, superseded = workspace_row(w, branch, forge, project, backfills)
         if forge == "github":
-            hrepo, brem = fork_by_repo.get(w["repoId"], ("", ""))
+            wpath = w.get("path") or ""
+            if wpath and os.path.isdir(wpath) and _repo_config.has_worktree_config(wpath):
+                fo = ade_common.fork_origin(wpath)
+                hrepo, brem = (fo[1], fo[2]) if fo else ("", "")
+            else:
+                hrepo, brem = fork_by_repo.get(w["repoId"], ("", ""))
             row["_head_repo"] = hrepo  # always set (including "") so _row_head_repo avoids re-reading .git/config
             if brem:
                 row["_base_remote"] = brem

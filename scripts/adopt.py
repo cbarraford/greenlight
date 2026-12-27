@@ -131,8 +131,9 @@ def repo_map():
         if key:
             host, proj = parse_remote(key)
             if host and proj and r.get("path") and (fo := greenlight.ade_common.fork_origin(r["path"])):
-                if host.lower() == fo[0].lower() and proj.lower() == fo[1].lower():
-                    host, proj = fo[0], fo[3]
+                fo_host, fo_origin, _, fo_base = fo
+                if host.lower() == fo_host.lower() and proj.lower() == fo_origin.lower():
+                    host, proj = fo_host, fo_base
         elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve same-host gh-resolved=base or origin URL
             url = git(r["path"], "remote", "get-url", "origin", check=False)
             ohost = greenlight.ade_common.parse_remote_url(url)[0] if url else None
