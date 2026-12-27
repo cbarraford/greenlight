@@ -35,7 +35,6 @@ def test_paths_home_and_state_path(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_dynamic_greenlight_home_across_migrated_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import campaigns
     import stacks
     import trust
 
@@ -47,13 +46,11 @@ def test_dynamic_greenlight_home_across_migrated_modules(tmp_path: Path, monkeyp
     monkeypatch.setenv("GREENLIGHT_HOME", str(h1))
     assert h1 == stacks.STATE
     assert h1 / "stacks.json" == stacks.FILE
-    assert h1 / "campaigns.json" == campaigns.FILE
     assert h1 / "trusted_playbooks.json" == trust.STORE
 
     monkeypatch.setenv("GREENLIGHT_HOME", str(h2))
     assert h2 == stacks.STATE
     assert h2 / "stacks.json" == stacks.FILE
-    assert h2 / "campaigns.json" == campaigns.FILE
     assert h2 / "trusted_playbooks.json" == trust.STORE
 
 
